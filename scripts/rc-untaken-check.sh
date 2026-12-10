@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# Fails if `rc_insert` leaves ANY ownership class to the lowerer's hand-placed RC ("untaken") over the
-# test corpus.
+# Fails if `rc_insert` leaves ANY ownership class "untaken" (unmodelled) over the test corpus.
 #
-# Since ADR-126's flip the lowerer's RC is stripped after `rc_insert` runs, except on the classes the
-# pass leaves untaken, which keep the lowerer's RC as a fallback (#708) and are reported by a
-# `warning: [rc-untaken]` line. That fallback is the pre-flip behaviour, not a model of the value's
-# ownership, and it goes when the lowerer's RC emission is deleted. This is the gate that stops an
-# untaken class creeping back in: a new conversion, intrinsic or instruction whose ownership
-# `rc_insert` does not model shows up here as a non-zero count, named by its reason.
+# `rc_insert` is the sole source of reference counting (ADR-126): the lowerer emits none, so a class the
+# pass does not model would get no RC at all. A compilation stops on one with an internal compiler error
+# that names the function, the type and the reason. Under `LIN_RC_INSERT_STATS=1` the pass counts instead
+# of stopping, which is what this gate reads, so a new conversion, intrinsic or instruction whose
+# ownership `rc_insert` does not model shows up here as a non-zero count, named by its reason, over the
+# whole corpus at once.
 #
 # Usage: scripts/rc-untaken-check.sh [path/to/lin]        (default target/debug/lin)
 #   RC_UNTAKEN_PATHS=...     `lin test` paths to measure (default: the corpus CI runs with LIN_VERIFY_RC,
@@ -15,9 +14,9 @@
 #   RC_UNTAKEN_PROGRAMS=...  programs to `lin build` (default: benchmarks/, the compare workloads, each example
 #                            project's main.lin and the docs-site programs; set it empty to skip)
 #   RC_UNTAKEN_BUDGET=n    allow up to n untaken classes (for bisecting locally; CI leaves it at 0)
-# Find the offenders with `LIN_RC_UNTAKEN_WARN=1 lin test <path>` (one `[rc-untaken]` line per class,
-# with its function, type and reason) or `LIN_RC_INSERT_WHY=bad` (`[rc-bad]` lines for every untaken
-# class; `=1` lists only the array ones, `=all` adds the `[rc-why]` use lines).
+# Find the offenders by building or testing the program without `LIN_RC_INSERT_STATS` (the internal compiler
+# error lists each class with its function, type and reason) or with `LIN_RC_INSERT_WHY=bad` (`[rc-bad]` lines
+# for every untaken class; `=1` lists only the array ones, `=all` adds the `[rc-why]` use lines).
 # A corpus file that fails to COMPILE fails this gate: its classes would silently drop out of the count.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -64,6 +63,6 @@ if compile_failures:
     sys.exit(f"rc-untaken-check: {len(compile_failures)} corpus file(s) failed to compile, so their classes are not counted")
 if untaken > budget:
     sys.exit(f"rc-untaken-check: {untaken} untaken ownership classes (allowed {budget}). Some instruction's ownership is "
-             "not modelled by rc_insert, so the value falls back to the lowerer's hand-placed RC, which is going away. "
-             "Find it with LIN_RC_UNTAKEN_WARN=1 (or LIN_RC_INSERT_WHY=bad) and model it in rc_insert.")
+             "not modelled by rc_insert, so compiling that program is an internal compiler error. "
+             "Build it without LIN_RC_INSERT_STATS (or with LIN_RC_INSERT_WHY=bad) to see where, and model it in rc_insert.")
 EOF

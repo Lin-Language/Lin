@@ -61,10 +61,6 @@ pub(crate) fn lower_if(
     // the ACTUAL predecessor (the block current at the end of the branch, which may differ
     // from the branch entry if the branch contained nested control flow).
     let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
-    // Whether the merged value carries an independent +1 (so the enclosing scope owns/releases
-    // it). Determined by the branch coercion; both branches agree (it is a function of the
-    // result representation). Defaults to the concrete-rc rule if neither branch falls through.
-    let mut merge_owned = is_rc_type(result_type) || is_union_ty(result_type) || is_nullable_sum(result_type);
 
     // Snapshot the plain SSA var-slot → temp map BEFORE the branches. A `var` mutated inside a
     // branch (`LocalSet` for a plain SSA-temp slot, line ~1853) just rebinds `slots[slot]` to a
@@ -78,7 +74,6 @@ pub(crate) fn lower_if(
 
     // --- then branch ---
     builder.switch_to(then_block);
-    builder.push_scope();
     // UNBOXED SUM TYPE: a sum-eligible object LITERAL branch flowing into a sum-typed `if` result
     // is constructed DIRECTLY as a SumNode (skip the build-boxed-then-project round-trip). When it
     // fires, the branch value already carries the sum type, so `coerce_if_branch` sees value_ty ==
@@ -91,23 +86,13 @@ pub(crate) fn lower_if(
     let mut then_reassigned: Vec<(usize, Temp)> = Vec::new();
     let mut then_pred = builder.current_block;
     let then_live = if !builder.is_current_block_terminated() {
-        let (then_val, mut keep, owned) = coerce_if_branch(then_raw, &then_eff_ty, result_type, builder);
-        merge_owned = owned;
-        // A slot the branch rebound holds a value registered owned in THIS branch scope (the
-        // LocalSet's value temp). It must survive the branch pop so the join phi can forward it,
-        // so add it to the keep-set: its +1 transfers up to the enclosing scope, where the phi
-        // result becomes the slot's single owner (see below).
+        let then_val = coerce_if_branch(then_raw, &then_eff_ty, result_type, builder);
         then_reassigned = builder.collect_reassigned_slots(&pre_slots, ctx);
-        for (_, t) in &then_reassigned {
-            keep.push(*t);
-        }
-        builder.pop_scope_releasing_keep(&keep);
         then_pred = builder.current_block;
         incomings.push((then_val, builder.current_block));
         builder.terminate(Terminator::Jump(merge_block));
         true
     } else {
-        builder.discard_scope();
         false
     };
     // Restore the slot map to its pre-if state so the else branch sees the ORIGINAL slot temps,
@@ -116,7 +101,6 @@ pub(crate) fn lower_if(
 
     // --- else branch ---
     builder.switch_to(else_block);
-    builder.push_scope();
     let (else_raw, else_eff_ty) = match lit_target.as_ref().and_then(|lt| try_lower_sum_literal(else_br, lt, builder, ctx)) {
         Some(t) => (t, lit_target.clone().unwrap()),
         None => {
@@ -153,19 +137,13 @@ pub(crate) fn lower_if(
     let mut else_reassigned: Vec<(usize, Temp)> = Vec::new();
     let mut else_pred = builder.current_block;
     let else_live = if !builder.is_current_block_terminated() {
-        let (else_val, mut keep, owned) = coerce_if_branch(else_raw, &else_eff_ty, result_type, builder);
-        merge_owned = owned;
+        let else_val = coerce_if_branch(else_raw, &else_eff_ty, result_type, builder);
         else_reassigned = builder.collect_reassigned_slots(&pre_slots, ctx);
-        for (_, t) in &else_reassigned {
-            keep.push(*t);
-        }
-        builder.pop_scope_releasing_keep(&keep);
         else_pred = builder.current_block;
         incomings.push((else_val, builder.current_block));
         builder.terminate(Terminator::Jump(merge_block));
         true
     } else {
-        builder.discard_scope();
         false
     };
 
@@ -193,11 +171,6 @@ pub(crate) fn lower_if(
         ty: result_type.clone(),
         incomings,
     });
-    // The merged result is owned by the enclosing scope (released there, or kept if it is
-    // the block's return value).
-    if merge_owned {
-        builder.register_owned(result_dst, result_type.clone());
-    }
     result_dst
 }
 
@@ -258,18 +231,6 @@ pub(crate) fn merge_var_slots_n(
         }
         let phi_dst = builder.alloc_temp(ty.clone());
         builder.emit(Instruction::Phi { dst: phi_dst, ty: ty.clone(), incomings });
-        // The pre-branch value and each branch-rebound value were registered owned in the
-        // enclosing scope. After the join exactly ONE is live, reachable only as the phi result,
-        // so drop those registrations and register the phi as the slot's single owner.
-        if needs_owning(ty) {
-            builder.unregister_owned(*pre_temp);
-            for m in &maps {
-                if let Some(&t) = m.get(slot) {
-                    builder.unregister_owned(t);
-                }
-            }
-            builder.register_owned(phi_dst, ty.clone());
-        }
         builder.slots.insert(*slot, phi_dst);
     }
 }
@@ -317,15 +278,11 @@ pub(crate) fn lower_short_circuit(
 
     // --- RHS block: evaluate the right operand (its own ownership scope) ---
     builder.switch_to(rhs_block);
-    builder.push_scope();
     let rhs_raw = lower_cond_as_bool(right, builder, ctx);
     if !builder.is_current_block_terminated() {
         // rhs is a Bool scalar; keep it across the scope pop (nothing to release for a bool).
-        builder.pop_scope_releasing_keep(&[rhs_raw]);
         incomings.push((rhs_raw, builder.current_block));
         builder.terminate(Terminator::Jump(merge_block));
-    } else {
-        builder.discard_scope();
     }
 
     // --- short-circuit block: yield the constant that the LHS already determined ---
@@ -592,7 +549,6 @@ pub(crate) fn emit_discriminator(
                 });
                 return dst;
             }
-            builder.push_scope();
             // got = scrut[key]
             let key_temp = builder.const_temp(Const::Str(key.clone()));
             // One set of operand types for the emitted Index AND its ownership decision, so the
@@ -602,10 +558,6 @@ pub(crate) fn emit_discriminator(
             let got_key_ty = Type::Str;
             let got_ty = Type::TypeVar(u32::MAX);
             let got = builder.alloc_temp(got_ty.clone());
-            let got_owned = matches!(
-                crate::ownership_verify::index_result_convention(&got_obj_ty, &got_key_ty),
-                crate::ir::Convention::Own
-            );
             builder.emit(Instruction::Index {
                 dst: got,
                 object: scrut,
@@ -616,19 +568,9 @@ pub(crate) fn emit_discriminator(
                 nonneg: false,
                 proven_inbounds: false,
             });
-            // The fetched field is an OWNED +1 box when codegen's union/Json string-key Index
-            // normalises its result (`index_result_convention`); the boxed literal is a fresh
-            // shell over an immortal string. Neither was registered, so the scope pop below
-            // released nothing and every discriminator test leaked two 16-byte boxes (issue #87).
-            if got_owned {
-                builder.register_owned(got, got_ty);
-            }
             // lit = box("value")
             let lit_raw = builder.const_temp(Const::Str(value.clone()));
             let lit = box_to_json(lit_raw, &Type::Str, builder);
-            if lit != lit_raw {
-                builder.register_box_shell(lit);
-            }
             let eq = builder.alloc_temp(Type::Bool);
             builder.emit(Instruction::Binary {
                 dst: eq,
@@ -640,7 +582,6 @@ pub(crate) fn emit_discriminator(
             });
             // `eq` is a Bool (not RC) so it survives; transient RC temps (fetched
             // field, boxed literal) are released in this scope.
-            builder.pop_scope_releasing(Temp(u32::MAX));
             eq
         }
     }
@@ -884,7 +825,6 @@ pub(crate) fn lower_match(
         let json_ty = Type::TypeVar(u32::MAX);
         let boxed = builder.alloc_temp(json_ty.clone());
         builder.emit(Instruction::Coerce { dst: boxed, src: raw_scrut, from_ty: scrut_ty.clone(), to_ty: json_ty.clone() });
-        builder.register_owned(boxed, json_ty);
         boxed
     } else if scrutinee_needs_boxing(&scrut_ty, arms) {
         let boxed = box_to_json(raw_scrut, &scrut_ty, builder);
@@ -899,11 +839,9 @@ pub(crate) fn lower_match(
             {
                 // The sealed->Json box owns its own +1 of the struct (`lin_box_record` retains,
                 // or a fresh materialised map): release shell AND inner at scope exit.
-                builder.register_owned(boxed, Type::TypeVar(u32::MAX));
             } else {
                 // Every other box borrows the payload (the raw value keeps its own +1), so only
                 // the shell is reclaimed.
-                builder.register_box_shell(boxed);
             }
         }
         boxed
@@ -931,7 +869,6 @@ pub(crate) fn lower_match(
         let json_ty = Type::TypeVar(u32::MAX);
         let boxed = builder.alloc_temp(json_ty.clone());
         builder.emit(Instruction::Coerce { dst: boxed, src: scrut_temp, from_ty: scrut_ty.clone(), to_ty: json_ty.clone() });
-        builder.register_owned(boxed, json_ty);
         builder.sum_scrut_box.insert(scrut_temp, boxed);
         sum_box_key = Some(scrut_temp);
     }
@@ -940,35 +877,6 @@ pub(crate) fn lower_match(
     // Collect (arm_result, predecessor_block) for a Phi in the merge block — a shared
     // Copy target would be overwritten per-arm by the single-pass codegen.
     let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
-    let mut sum_mat_arms = 0usize;
-    let mut other_arms = 0usize;
-    // `T | Null` sealed-record scrutinee: arms that merely re-read it (each re-read took its own owning retain) and arms that
-    // are `Null`; any other arm shape is left to the existing ownership rules
-    let mut nullable_reread_arms = 0usize;
-    // A boxed-union result with a `T | Null` sealed-record arm: that arm is boxed by the RETAINING `lin_box_record` (its own +1,
-    // independent of the arm's own read), a scalar arm by a fresh box, a `Null` arm by the immortal null box, so every
-    // such arm gives the merge an owned box and the arm's own raw read is released with the arm (#348: `get<T, D>` leaked the
-    // read and the box per call).
-    let nr_boxed_result = is_union_ty(result_type)
-        && !is_nullable_sealed_record(result_type)
-        && !crate::repr::sum_type_eligible(result_type)
-        && !is_nullable_sum(result_type)
-        // a self-recursive `Node | Null` result is boxed without a retain (`NullableRecordBox` returns the same raw pointer), so its
-        // arm does not own an independent +1 the way `lin_box_record` gives one
-        && !crate::repr::is_named_nullable_union(result_type)
-        && arms.iter().any(|a| is_nullable_sealed_record(&a.body.ty()));
-    let mut nullable_other_arms = 0usize;
-    // A `T | Null` sealed-record result over a scrutinee that is NOT itself a nullable record: arms whose value this arm
-    // owns (a retained read, a fresh record) or that are the `null` constant, versus any other arm (#490: a
-    // `match c is 1 => r else => null` merge carried each arm's +1 but was never registered, so a return that
-    // re-projected it into another record layout leaked it).
-    let mut nr_result_owned_arms = 0usize;
-    let mut nr_result_other_arms = 0usize;
-    // True while EVERY arm that reached the merge was a CONCRETE (non-union) heap/scalar value boxed
-    // into the union result by `coerce_to_slot_type`: such an arm box wraps the arm's own +1 (the
-    // read-retained inner is kept with it), so the merged box is solely owned here (#272: the generic
-    // stream `collect`'s `match r is Error => r else => out` leaked a box + its inner per call).
-    let mut all_arms_fresh_concrete_box = true;
     // Plain SSA `var` slots reassigned inside arms are reconciled at the merge with join phis
     // (same scheme as `lower_if`); otherwise a read after the match sees an arm-local temp.
     let pre_slots = builder.plain_var_slot_snapshot(ctx);
@@ -1038,7 +946,6 @@ pub(crate) fn lower_match(
         // enclosing scope exit, where only one arm actually executed (releasing another
         // arm's temps there frees an undefined value / breaks SSA dominance).
         builder.switch_to(body_block);
-        builder.push_scope();
 
         // Bind pattern variables BEFORE the guard — the guard may reference them
         // (e.g. `has { name, age } when age > 30`).
@@ -1081,137 +988,15 @@ pub(crate) fn lower_match(
             None => (lower_expr(&arm.body, builder, ctx), arm.body.ty()),
         };
         if !builder.is_current_block_terminated() {
-            // ADR-099: a `S | Null` match result owns an independent +1 per arm (or null).
-            let mut ns_keep: Vec<Temp> = Vec::new();
             let arm_val = if branch_owned {
-                let (v, keep, _owned) = coerce_if_branch(arm_raw, &arm_ty, result_type, builder);
-                ns_keep = keep;
-                v
+                coerce_if_branch(arm_raw, &arm_ty, result_type, builder)
             } else {
                 coerce_to_slot_type(arm_raw, &arm_ty, result_type, builder)
             };
-            // If an arm returns the scrutinee itself (e.g. `match x is {..} => x`), the match
-            // result aliases the scrutinee temp. The scrutinee is owned by an ENCLOSING scope
-            // (it's a val/expr lowered before the match); transferring it into the match result
-            // (also registered owned at the merge) would double-own it → the enclosing
-            // scope-exit release frees the still-live result. Drop it from the enclosing scope
-            // so exactly one owner (the match result) remains.
-            // EXCEPT when the arm result is a BOX of the scrutinee built by a RETAINING boxer
-            // (`lin_box_record` for a `T | Null` / sealed record): that box carries its OWN +1, so the
-            // scrutinee's registrations must all stay to be released normally (transferring one
-            // would leak a reference per match).
-            // Likewise when the scrutinee itself is a `T | Null` sealed record: its reads now take an
-            // owning retain, so an arm that merely re-reads it (often narrowed to `Null`, no new
-            // registration of its own) transfers nothing -- `arm_raw == raw_scrut` is just the same
-            // slot temp.
-            let retaining_box = (arm_val != arm_raw
-                && (is_nullable_sealed_record(&arm_ty) || is_sealed_scalar_repr(&arm_ty)))
-                || is_nullable_sealed_record(&scrut_ty)
-                || is_nullable_sum(&scrut_ty)
-                || branch_owned;
-            if is_nullable_sealed_record(&scrut_ty) {
-                if arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut {
-                    nullable_reread_arms += 1;
-                    if matches!(arm_ty, Type::Null) && !builder.is_const_def(arm_val) && !builder.is_owned_in_current_scope(arm_val) {
-                        // the `is Null => u` arm: null at runtime, but it takes the same null-safe reference as the others
-                        builder.emit(Instruction::Retain { val: arm_val, ty: result_type.clone() });
-                    }
-                } else if matches!(arm_ty, Type::Null) {
-                    // a `Null`-narrowed read of the scrutinee: null at runtime, but it takes the same null-safe reference as the
-                    // other arms so every merge operand holds one (see `coerce_if_branch`)
-                    if !builder.is_const_def(arm_val) && !builder.is_owned_in_current_scope(arm_val) {
-                        builder.emit(Instruction::Retain { val: arm_val, ty: result_type.clone() });
-                    }
-                } else if builder.is_owned_in_current_scope(arm_val) || builder.is_owned_in_current_scope(arm_raw) {
-                    // a value this arm owns (a narrowed re-read with its own retain, a fresh literal): its +1 is kept across the
-                    // arm's scope pop, so the merge must own it
-                    nullable_reread_arms += 1;
-                } else {
-                    nullable_other_arms += 1;
-                }
-            } else if is_nullable_sealed_record(result_type) && !branch_owned {
-                if matches!(arm_ty, Type::Null) && builder.is_const_def(arm_val) {
-                    // the null constant: nothing to own
-                } else if builder.is_owned_in_current_scope(arm_val) || builder.is_owned_in_current_scope(arm_raw) {
-                    nr_result_owned_arms += 1;
-                } else {
-                    nr_result_other_arms += 1;
-                }
-            }
-            if !retaining_box
-                && (arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut)
-            {
-                // Transfer exactly ONE registration (the scrutinee evaluation's own +1) into the
-                // match result. `unregister_owned` would also drop an enclosing `val`'s own
-                // registration, a read-retain, and the `lin_box_record` box registered above.
-                builder.unregister_owned_once(raw_scrut);
-            }
-            // A `*SumNode` arm value flowing into a NON-sum union result is MATERIALIZED to a fresh,
-            // independent boxed map by the coerce (#159): the merge owns the box, and the raw node
-            // stays with this arm's scope, so release it with the arm instead of keeping it.
-            let sum_materialized = arm_val != arm_raw
-                && crate::repr::sum_type_eligible(&arm_ty)
-                && !crate::repr::sum_type_eligible(result_type)
-                && is_union_ty(result_type);
-            if sum_materialized {
-                sum_mat_arms += 1;
-            } else if !matches!(arm_ty, Type::Null) {
-                other_arms += 1;
-            }
-            let concrete_boxed_arm = !branch_owned
-                && (arm_val != arm_raw || matches!(arm_ty, Type::Null))
-                && !is_union_ty(&arm_ty)
-                && !is_sealed_scalar_repr(&arm_ty)
-                && !crate::repr::sum_type_eligible(&arm_ty)
-                && matches!(arm_ty,
-                    Type::Null | Type::Str | Type::Array(_) | Type::Map { .. }
-                    | Type::Object { sealed: false, .. });
-            let nr_box_arm = nr_boxed_result && !branch_owned && arm_val != arm_raw && is_nullable_sealed_record(&arm_ty);
-            // A fresh sealed-scalar record literal coerced into a boxed union result (`{ "x": 1 }` into an `AnyVal`/union):
-            // the retaining boxer takes its OWN reference, so the arm's raw literal is still owned by this arm and must be
-            // released with it (the `if` lowering does the same); keeping it leaked the record per evaluation (#472).
-            let sealed_box_arm = !branch_owned
-                && !nr_boxed_result
-                && arm_val != arm_raw
-                && is_sealed_scalar_repr(&arm_ty)
-                && !crate::repr::sum_type_eligible(&arm_ty)
-                && is_union_ty(result_type)
-                && !crate::repr::sum_type_eligible(result_type);
-            let nr_fresh_scalar_arm = nr_boxed_result
-                && !branch_owned
-                && arm_val != arm_raw
-                && matches!(lin_check::classify::classify(&arm_ty), lin_check::classify::TypeClass::Scalar);
-            if !(concrete_boxed_arm || nr_box_arm || nr_fresh_scalar_arm || (nr_boxed_result && matches!(arm_ty, Type::Null))) {
-                all_arms_fresh_concrete_box = false;
-            }
-            // Slots this arm rebound survive the arm scope pop (their +1 transfers up to the
-            // phi that becomes the slot's owner at the merge).
             let arm_reassigned = builder.collect_reassigned_slots(&pre_slots, ctx);
-            let reassigned_keep: Vec<Temp> = arm_reassigned.iter().map(|(_, t)| *t).collect();
-            // Release this arm's owned temps, keeping the result and its raw pre-coercion temp.
-            if branch_owned {
-                ns_keep.push(arm_val);
-                ns_keep.extend(reassigned_keep);
-                builder.pop_scope_releasing_keep(&ns_keep);
-            } else if sum_materialized {
-                let mut k = vec![arm_val];
-                k.extend(reassigned_keep);
-                builder.pop_scope_releasing_keep(&k);
-            } else if nr_box_arm || sealed_box_arm {
-                // the box owns its own +1: release the arm's raw read with the arm
-                let mut k = vec![arm_val];
-                k.extend(reassigned_keep);
-                builder.pop_scope_releasing_keep(&k);
-            } else {
-                let mut k = vec![arm_val, arm_raw];
-                k.extend(reassigned_keep);
-                builder.pop_scope_releasing_keep(&k);
-            }
             incomings.push((arm_val, builder.current_block));
             arm_branches.push((arm_reassigned, Some(builder.current_block)));
             builder.terminate(Terminator::Jump(merge_block));
-        } else {
-            builder.discard_scope();
         }
         builder.restore_plain_var_slots(&pre_slots);
 
@@ -1235,34 +1020,6 @@ pub(crate) fn lower_match(
         ty: result_type.clone(),
         incomings,
     });
-    // Only CONCRETE rc merge results are owned (see lower_if): a boxed-union match-result may be
-    // a borrowed arm value (carrying no +1), so registering+releasing it would double-free.
-    // ADR-099: every `S | Null` arm value carries its own +1 (or is null), so the merge owns it.
-    if is_rc_type(result_type) || branch_owned {
-        builder.register_owned(result_dst, result_type.clone());
-    } else if is_nullable_sealed_record(result_type) && is_nullable_sealed_record(&scrut_ty) && nullable_reread_arms > 0 && nullable_other_arms == 0 {
-        // every arm is `null` or a re-read of the `T | Null` scrutinee, which took its own owning retain: the merge owns it
-        // (a match with only `else => v0` leaked that reference per evaluation)
-        builder.register_owned(result_dst, result_type.clone());
-    } else if is_nullable_sealed_record(result_type)
-        && !is_nullable_sealed_record(&scrut_ty)
-        && nr_result_owned_arms > 0
-        && nr_result_other_arms == 0
-    {
-        // every arm handed the merge its own +1 (or is `null`): the merge owns it, as `lower_if`'s does
-        builder.register_owned(result_dst, result_type.clone());
-    } else if is_union_ty(result_type)
-        && !crate::repr::sum_type_eligible(result_type)
-        && (other_arms > 0 || nr_boxed_result)
-        && sum_mat_arms == 0
-        && all_arms_fresh_concrete_box
-    {
-        builder.register_owned(result_dst, result_type.clone());
-    } else if sum_mat_arms > 0 && other_arms == 0 && is_union_ty(result_type) {
-        // Every non-Null arm produced a FRESH materialized box (sum -> non-sum union, #159) and Null
-        // arms are immortal cached boxes, so the merged box is solely owned here.
-        builder.register_owned(result_dst, result_type.clone());
-    }
     result_dst
 }
 
@@ -1384,7 +1141,6 @@ pub(crate) fn lower_match_pattern(
             });
             // The literal's box was only read by the comparison: reclaim it (one shell leaked per
             // `match x is "lit"` over a boxed scrutinee; found by the exact ownership verifier).
-            super::expr::free_transient_test_box(lit_raw, lit_temp, &lit_ty, builder);
             PatternTest::Cond(dst)
         }
         // Array pattern (`is []`, `is [a, b]`, `is [x, ...rest]`): the value must be an
@@ -1592,7 +1348,6 @@ pub(crate) fn lower_array_pattern_test(
         let next = builder.alloc_block("arr_pat_sub");
         builder.terminate(Terminator::CondJump { cond, then_block: next, else_block: fail_block });
         builder.switch_to(next);
-        builder.push_scope();
         let idx = builder.const_temp(Const::Int(i as i64, Type::Int64));
         let elem = builder.alloc_temp(json_ty.clone());
         builder.emit(Instruction::Index {
@@ -1602,14 +1357,12 @@ pub(crate) fn lower_array_pattern_test(
             proven_inbounds: false,
         });
         // The boxed element fetch is a fresh +1; release it with this sub-test's scope.
-        builder.register_owned(elem, json_ty.clone());
         let test = match lower_match_pattern(
             &TypedMatchPattern::Is(sub.clone()), elem, &json_ty, &TypedExpr::NullLit(lin_common::Span::dummy()), builder, ctx,
         ) {
             PatternTest::Cond(c) => c,
             PatternTest::Always => builder.const_temp(Const::Bool(true)),
         };
-        builder.pop_scope_releasing_keep(&[test]);
         cond = test;
     }
     let done = builder.current_block;
@@ -1646,7 +1399,6 @@ pub(crate) fn lower_object_pattern_test(
     // `LinMap`, TAG_MAP) first, so `HasPattern` and the discriminant `Index` value-constraints see a
     // valid tagged object. The materialized pointer is registered as owned and released at scope end.
     let json_ty = Type::TypeVar(u32::MAX);
-    builder.push_scope();
     let actual_scrut = {
         let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(json_ty.clone());
         // ADR-099: a raw `S | Null` node too (a null node materialises to the null box, which no
@@ -1656,7 +1408,6 @@ pub(crate) fn lower_object_pattern_test(
             builder.emit(Instruction::Coerce {
                 dst: materialized, src: scrut, from_ty: scrut_ty, to_ty: json_ty.clone(),
             });
-            builder.register_owned(materialized, json_ty.clone());
             materialized
         } else {
             scrut
@@ -1702,7 +1453,6 @@ pub(crate) fn lower_object_pattern_test(
                     proven_inbounds: false,
                 });
                 // Fresh +1 boxed fetch: released with this test's scope.
-                builder.register_owned(got, json_ty.clone());
                 let test = match &**tt {
                     // `is Error` desugars to an object discriminant pattern: test the fetched
                     // field with the full object-pattern lowering.
@@ -1742,10 +1492,6 @@ pub(crate) fn lower_object_pattern_test(
                 let lit_ty = vp.ty();
                 let lit_raw = lower_expr(vp, builder, ctx);
                 let lit = box_to_json(lit_raw, &lit_ty, builder);
-                // A fresh literal box borrows its payload: reclaim just the shell (null/cached safe).
-                if lit != lit_raw {
-                    builder.register_box_shell(lit);
-                }
                 // got = actual_scrut[key]
                 let key_temp = builder.const_temp(Const::Str(field.key.clone()));
                 let got = builder.alloc_temp(json_ty.clone());
@@ -1755,7 +1501,6 @@ pub(crate) fn lower_object_pattern_test(
                 nonneg: false,
                 proven_inbounds: false,
                 });
-                builder.register_owned(got, json_ty.clone());
                 let eq = builder.alloc_temp(Type::Bool);
                 builder.emit(Instruction::Binary {
                     dst: eq, op: BinOp::Eq, lhs: got, rhs: lit,
@@ -1772,7 +1517,6 @@ pub(crate) fn lower_object_pattern_test(
     }
     // `cond` is a Bool (not RC), so it survives the scope pop. The transient RC temps
     // (literal strings, fetched fields, and the materialized SumNode object if any) are released.
-    builder.pop_scope_releasing(Temp(u32::MAX));
     PatternTest::Cond(cond)
 }
 
@@ -1851,10 +1595,9 @@ pub(crate) fn lower_typed_pattern_bindings(
                 // A boxed union narrowed to a `T | Null` sealed record is a FRESH +1 projection
                 // (`nr_proj`), like `narrowed_to_sealed`: own it without a further retain (#137).
                 let owned = if is_fresh_nr_projection(&scrut_ty_for_bind, ty) {
-                    builder.register_owned(t, ty.clone());
                     t
                 } else {
-                    own_for_read(t, ty, builder)
+                    t
                 };
                 builder.slots.insert(*slot, owned);
                 return;
@@ -1886,10 +1629,8 @@ pub(crate) fn lower_typed_pattern_bindings(
                         nonneg: false,
                         proven_inbounds: false,
                     });
-                    builder.register_owned(boxed, json_ty.clone());
                     let t = builder.alloc_temp(field.ty.clone());
                     builder.emit(Instruction::Coerce { dst: t, src: boxed, from_ty: json_ty, to_ty: field.ty.clone() });
-                    builder.register_owned(t, field.ty.clone());
                     builder.slots.insert(slot, t);
                 } else if let Some(slot) = field.binding_slot {
                     // #554: a field of a boxed (AnyVal / union) scrutinee is codegen's tag-dispatch union
@@ -1914,7 +1655,7 @@ pub(crate) fn lower_typed_pattern_bindings(
                             Type::Union(vs) => vs.iter().any(|v| matches!(v, Type::Map { key, .. } if !key.is_integer())),
                             _ => false,
                         };
-                        if is_map_scrut && !is_union_ty(&field.ty) { own_for_read(t, &field.ty, builder) } else { t }
+                        if is_map_scrut && !is_union_ty(&field.ty) { t } else { t }
                     };
                     builder.slots.insert(slot, t);
                 }
@@ -1935,7 +1676,6 @@ pub(crate) fn lower_typed_pattern_bindings(
                                 result_ty: json_ty.clone(),
                             });
                             // Fresh +1 boxed fetch: released at the arm's scope exit.
-                            builder.register_owned(t, json_ty);
                             t
                         };
                         lower_typed_pattern_bindings(sub, t, builder, ctx);
@@ -1951,7 +1691,6 @@ pub(crate) fn lower_typed_pattern_bindings(
                 let (src, src_ty) = if crate::repr::sum_type_eligible(&scrut_ty) || is_nullable_sum(&scrut_ty) {
                     let m = builder.alloc_temp(rest_ty.clone());
                     builder.emit(Instruction::Coerce { dst: m, src: scrut, from_ty: scrut_ty.clone(), to_ty: rest_ty.clone() });
-                    builder.register_owned(m, rest_ty.clone());
                     (m, rest_ty.clone())
                 } else {
                     (scrut, scrut_ty.clone())
@@ -1963,7 +1702,6 @@ pub(crate) fn lower_typed_pattern_bindings(
                     src_ty,
                     exclude: fields.iter().map(|f| f.key.clone()).collect(),
                 });
-                builder.register_owned(dst, rest_ty);
                 builder.slots.insert(*rest_slot, dst);
             }
         }
@@ -2001,7 +1739,6 @@ pub(crate) fn lower_typed_pattern_bindings(
                 });
                 if matches!(elem_pat, TypedPattern::Object { .. } | TypedPattern::Array { .. }) {
                     // Fresh +1 boxed fetch: released at the arm's scope exit.
-                    builder.register_owned(elem_t, Type::TypeVar(u32::MAX));
                 }
                 // An element binding (`is [x]`, also `_`) IS the fetched element, already at the
                 // binding's type: name the fetch, like an object field binding. An alias `Bind`
@@ -2039,7 +1776,6 @@ pub(crate) fn lower_typed_pattern_bindings(
                     args: vec![arr_raw, start, len, tag],
                     ret_ty: rest_ty.clone(),
                 });
-                builder.register_owned(dst, rest_ty.clone());
                 builder.slots.insert(*rest_slot, dst);
             }
         }
@@ -2060,7 +1796,6 @@ pub(crate) fn pattern_elem_type(pattern: &TypedPattern) -> Type {
         _ => Type::Null,
     }
 }
-
 
 /// True if `t` is `Null` or a union with a `Null` member (the only forms that make a bare
 /// variable sub-pattern irrefutable; deliberately not `AnyVal`/aliases).

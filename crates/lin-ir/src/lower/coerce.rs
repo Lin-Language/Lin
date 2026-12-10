@@ -328,33 +328,6 @@ pub(crate) fn arg_box_is_caller_owned_shell(arg_ty: &Type, param_ty: Option<&Typ
     }
 }
 
-/// Whether passing a SCALAR (Int/Float/Bool/Null) argument to a `Json`/union parameter boxes it
-/// into a fresh, caller-owned `TaggedVal*` shell (`lin_box_int32`/`box_float64`/…) that the callee
-/// borrows and never releases. A NON-cached scalar box (a large int / any float) is a fresh heap
-/// shell with NO heap inner payload, so reclaiming the SHELL after the call balances it. Freeing is
-/// done via `FreeBoxShellIfDistinct` → `lin_tagged_free_box_if_distinct`, which is CACHED-BOX SAFE
-/// (small-int/bool boxes are immortal statics and never freed) and result-alias safe (a callee that
-/// returns its Json param hands the same box back as the result — skipped when shell == result).
-/// Without this, `f(1_000_000)` / `f(3.14)` into a Json param leaked the 16-byte box shell per call.
-///
-/// A `T | Null` NullableRecord is EXCLUDED: `is_union_ty` reports it `false` (it is a raw-pointer
-/// repr, not a `TaggedVal` union), so it would otherwise slip through this "not-union, not-heap →
-/// scalar-like" gate. But it is NOT a cached scalar — when the value is PHYSICALLY boxed (e.g. a
-/// `Record | Null` bound to a union field-index result, `r["value"]`), the box→Json coerce is an
-/// IDENTITY that shares the box, so `FreeBoxShellIfDistinct` would free the still-live source value
-/// (`toString(v)` then reusing `v` → use-after-free). Leaving it out costs at most a 16-byte shell
-/// per call in the rarer genuine-raw-pointer case; correctness on the boxed case is mandatory.
-pub(crate) fn arg_box_is_caller_owned_scalar_shell(arg_ty: &Type, param_ty: Option<&Type>) -> bool {
-    match param_ty {
-        Some(p) => is_union_ty(p) && !is_union_ty(arg_ty) && !is_heap_ty(arg_ty)
-            && !is_sealed_scalar_repr(arg_ty)
-            && !is_nullable_sealed_record(arg_ty)
-            && !is_nullable_sum(arg_ty)
-            && !sum_arg_projected(arg_ty, p),
-        None => false,
-    }
-}
-
 /// Whether an argument expression produces a freshly-allocated value (a function/closure
 /// literal, a literal allocation, or a call result) whose +1 reference can be transferred
 /// to a consuming callee or container. Mirrors AST `expr_is_owned_alloc` exactly.
@@ -376,26 +349,6 @@ pub(crate) fn expr_is_fresh_alloc(expr: &TypedExpr) -> bool {
         TypedExpr::Block { expr, .. } => expr_is_fresh_alloc(expr),
         TypedExpr::Coerce { expr, .. } => expr_is_fresh_alloc(expr),
         _ => false,
-    }
-}
-
-/// After a (non-tail) call, free the 16-byte `TaggedVal*` SHELL of each argument box that
-/// WE freshly allocated by coercing a concrete heap value into a Json/union parameter (see
-/// `arg_box_is_caller_owned_shell`). Json/union params are BORROWED: the callee never
-/// releases them (every parameter of a Lin function is a borrow, function-typed ones included —
-/// the universal convention, incl. stdlib for/map/filter/reduce), so the caller owns and must
-/// reclaim the shell.
-///
-/// Frees only the shell, never the inner heap payload (that pointer is owned separately and
-/// released by the arg's own scope-exit release — freeing it here would double-free).
-///
-/// Uses `FreeBoxShellIfDistinct` against the call result `dst`: a callee that simply returns
-/// its Json param (e.g. an identity/pass-through) hands the very same box back as the result,
-/// which the caller now owns (`register_owned(dst)`) and will release later — freeing that
-/// shell here would corrupt the returned value, so we skip it when the shell == result.
-pub(crate) fn free_arg_box_shells(shell_boxes: &[Temp], dst: Temp, builder: &mut FuncBuilder) {
-    for &shell in shell_boxes {
-        builder.emit(Instruction::FreeBoxShellIfDistinct { val: shell, other: dst });
     }
 }
 
@@ -452,7 +405,6 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
                     from_ty: arg_ty.clone(),
                     to_ty: sealed_ty.clone(),
                 });
-                builder.register_owned(dst, sealed_ty);
                 return dst;
             }
             // Any Object (sealed or unsealed) flowing into a `Named` param where the callee
@@ -507,7 +459,6 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         }
         let dst = builder.alloc_temp(param_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
-        builder.register_owned(dst, param_ty.clone());
         return dst;
     }
     // ADR-099 NullableSumNode ARG into a non-nullable-sum param. Into a sum param (a narrowed
@@ -520,7 +471,6 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         }
         let dst = builder.alloc_temp(param_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
-        builder.register_owned(dst, param_ty.clone());
         return dst;
     }
     // UNBOXED SUM TYPE (unboxed-sumtype Stage 3): a BOXED/Json arg flowing into a sum-typed PARAM
@@ -539,7 +489,6 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     {
         let dst = builder.alloc_temp(param_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
-        builder.register_owned(dst, param_ty.clone());
         return dst;
     }
     // #163: a BOXED sub-union of a recursive sum (`Named(n)` children) passed to a parameter that
@@ -590,7 +539,6 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
                     from_ty: arg_ty.clone(),
                     to_ty: param_ty.clone(),
                 });
-                builder.register_owned(dst, param_ty.clone());
                 return dst;
             }
         }
@@ -609,7 +557,6 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
                     from_ty: arg_ty.clone(),
                     to_ty: param_ty.clone(),
                 });
-                builder.register_owned(dst, param_ty.clone());
                 return dst;
             }
         }
@@ -650,7 +597,6 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
                     from_ty: arg_ty.clone(),
                     to_ty: resolved.clone(),
                 });
-                builder.register_owned(dst, resolved);
                 return dst;
             }
         }
@@ -680,15 +626,6 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // (both the UNBOX heap/scalar split below and the WIDEN sealed-record exception further down
         // are now decided by the single ownership authority `escape_alias_convention`, which encodes
         // exactly this `is_union_ty`/`is_rc_type`/`is_sealed_scalar_repr` predicate — see its doc.)
-        // A `Fresh` conversion result is an independent +1 (it owns its own reference, or is a copy), so
-        // it does not alias `arg`'s inner: the source box must still be released across a self-tail-call
-        // back-edge, not kept as an alias of it.
-        let unbox_fresh = crate::lower::conv::convert(arg_ty, param_ty).is_some_and(|p| {
-            p.kind == crate::lower::conv::ConvKind::Unbox && p.result == crate::lower::conv::Ownership::Fresh
-        });
-        if !unbox_fresh && crate::ownership_verify::escape_alias_convention(arg_ty, param_ty, is_sealed_scalar_repr(arg_ty)) {
-            builder.record_escape_alias(dst, arg);
-        }
         // WIDEN (concrete heap arg → union param): the Coerce `box_object`/`box_array`/… wraps the
         // inner WITHOUT bumping its rc — the box `dst` ALIASES `arg`'s inner heap payload. The source
         // `arg` stays registered owned in scope (its +1 is released at scope exit). For a normal call
@@ -721,35 +658,6 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // call above — the predicate it evaluates is exactly the union of these two conditions.]
         // A boxed union arg into a `T | Null` sealed-record param is PROJECTED into a fresh +1
         // struct (#123 family): reclaim it with the call's arg scope.
-        let _ = register_nr_projection(arg, dst, arg_ty, param_ty, builder);
-        // #224: a raw `*SumNode` arg flowing into a CONCRETE (non-union) param — `keys(sum)` /
-        // `values(sum)` take `{ K: V }` — is MATERIALIZED to a fresh +1 `LinMap`, independent of the
-        // node. Own it so the call scope releases it (it leaked the whole materialized map per call).
-        if crate::repr::sum_type_eligible(arg_ty) && !is_union_ty(param_ty) && is_rc_type(param_ty) {
-            builder.register_owned(dst, param_ty.clone());
-        }
-        // A `Named` (unexpanded recursive-alias) arg into a SEALED scalar-record param — e.g. an
-        // element read from a `Tree[]` field (`kids.for(k => walk(k))`) — is PROJECTED by the unbox
-        // into a fresh +1 struct that the callee only borrows. Reclaim it with the call's arg scope,
-        // else every such call leaks the node (#173: a plain recursive tree walk leaked the tree).
-        if matches!(arg_ty, Type::Named(_)) && is_sealed_scalar_repr(param_ty) {
-            builder.register_owned(dst, param_ty.clone());
-        }
-        // Likewise a boxed Json/generic-`T` (`TypeVar`) arg into a SEALED record param (an un-substituted
-        // generic lambda param passed on to a typed callback: `arr.for(item => keyFn(item))`): the
-        // unbox PROJECTS a fresh +1 struct the callee only borrows (#262: countBy/groupBy/scan/… leaked
-        // one struct per element).
-        if matches!(arg_ty, Type::TypeVar(_)) && is_sealed_scalar_repr(param_ty) {
-            builder.register_owned(dst, param_ty.clone());
-        }
-        // The conversion table is the authority for what the result owns: any conversion it calls
-        // `Fresh` that no branch above registered (an `AnyVal` unboxed to a flat scalar array via
-        // `lin_array_as_flat`, or to a `{ K: V }` map via `lin_to_map`: each returns an independent
-        // +1 the callee only borrows) leaks one allocation per call unless the call scope owns it
-        // (#309).
-        if unbox_fresh && !builder.is_owned_in_current_scope(dst) {
-            builder.register_owned(dst, param_ty.clone());
-        }
         return dst;
     }
     // A tuple or a flat scalar array of a different element type flowing into a flat numeric array
@@ -757,7 +665,6 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     if flat_scalar_array_repr_differs(arg_ty, param_ty) {
         let dst = builder.alloc_temp(param_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
-        builder.register_owned(dst, param_ty.clone());
         return dst;
     }
     // Numeric width/kind mismatch between two concrete numeric types.
@@ -774,34 +681,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     if type_repr_differs(arg_ty, param_ty) {
         let dst = builder.alloc_temp(param_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
-        // A projection that produces a sealed scalar record is a fresh +1 owned struct: register
-        // it so the call's arg-scope releases it (sealed release path). Materialization to a boxed
-        // object is likewise fresh and registered by its own (object) owning model downstream.
-        if is_sealed_scalar_repr(param_ty) {
-            builder.register_owned(dst, param_ty.clone());
-        }
         // An unsealed object / boxed value projected into a `T | Null` record param is a fresh +1 too.
-        let _ = register_nr_projection(arg, dst, arg_ty, param_ty, builder);
-        // A packed sealed record flowing into a BOXED-object param (a record type with a
-        // non-packable field, e.g. `String | Null`): codegen materializes a fresh `LinMap` the
-        // callee only borrows. Own it so the call scope releases it (#250).
-        if is_sealed_scalar_repr(arg_ty)
-            && matches!(param_ty, Type::Object { .. })
-            && !is_sealed_scalar_repr(param_ty)
-        {
-            builder.register_owned(dst, param_ty.clone());
-        }
-        // The same for a packed record handed to a generic keyed-map parameter (`keys`/`values`/
-        // `entries({ "a": 1 })`): the record is materialised into a fresh map the callee only borrows.
-        if is_sealed_scalar_repr(arg_ty) && matches!(param_ty, Type::Map { .. }) && !builder.is_owned_in_current_scope(dst) {
-            builder.register_owned(dst, param_ty.clone());
-        }
-        // A `*SumNode` arg flowing into a NON-sum union param (`S | Null`, Json): codegen MATERIALIZES
-        // it into a fresh boxed map (`TaggedVal*` + `LinObject`) the callee only borrows. Register
-        // it owned so the call scope releases it, else every call leaks the whole subtree (#159).
-        if crate::repr::sum_type_eligible(arg_ty) && is_union_ty(param_ty) && !crate::repr::sum_type_eligible(param_ty) {
-            builder.register_owned(dst, param_ty.clone());
-        }
         return dst;
     }
     arg
@@ -846,7 +726,7 @@ pub(crate) fn try_lower_sealed_literal(
             // every later read walk a TaggedVal as a struct.
             if let Some(ft) = target_fields.get(k) {
                 if is_nullable_sealed_record(ft) && is_fresh_nr_projection(&vty, ft) {
-                    return (k.clone(), coerce_to_slot_type_owning_bind(t, &vty, ft, builder));
+                    return (k.clone(), coerce_to_slot_type(t, &vty, ft, builder));
                 }
             }
             (k.clone(), coerce_tuple_field_to_flat(t, &vty, target_fields.get(k), builder))
@@ -854,7 +734,6 @@ pub(crate) fn try_lower_sealed_literal(
         .collect();
     let dst = builder.alloc_temp(slot_ty.clone());
     builder.emit(Instruction::MakeObject { dst, fields: lowered_fields, spreads: vec![], computed_fields: vec![], order: vec![], ty: slot_ty.clone(), stack: false });
-    builder.register_owned(dst, slot_ty.clone());
     Some(dst)
 }
 
@@ -864,7 +743,6 @@ pub(crate) fn coerce_tuple_field_to_flat(t: Temp, value_ty: &Type, field_ty: Opt
     let Some(field_ty) = field_ty else { return t };
     if matches!(value_ty, Type::FixedArray(_)) && flat_scalar_array_repr_differs(value_ty, field_ty) {
         let dst = coerce_to_slot_type(t, value_ty, field_ty, builder);
-        builder.register_owned(dst, field_ty.clone());
         return dst;
     }
     t
@@ -929,17 +807,8 @@ pub(crate) fn try_lower_sealed_array_field(
         arr_ty,
         result_ty: concrete_field_ty.clone(),
     });
-    // Heap field: the load yields a BORROWED interior pointer owned by the packed buffer.
-    // Retain it so the caller holds an independent +1 (snapshot semantics — same as FieldGet).
-    if heap_field {
-        builder.emit(Instruction::Retain { val: raw, ty: concrete_field_ty.clone() });
-        builder.register_owned(raw, concrete_field_ty.clone());
-    }
     // Coerce to result_ty if needed (e.g. widening, boxing). When they match, this is a no-op.
     let coerced = coerce_to_slot_type(raw, &concrete_field_ty, result_ty, builder);
-    if coerced != raw && is_union_ty(result_ty) {
-        builder.register_owned(coerced, result_ty.clone());
-    }
     Some(coerced)
 }
 
@@ -1006,18 +875,9 @@ pub(crate) fn try_lower_packed_elem_field(
         arr_ty,
         result_ty: concrete_field_ty.clone(),
     });
-    // A HEAP field read is a BORROWED interior pointer (the packed buffer owns it). Snapshot
-    // semantics: the reader must own its own reference, so retain it (and register owned so the body
-    // scope releases it). This mirrors the generic FieldGet's `is_rc_type` retain. A scalar needs no
-    // RC. The subsequent coerce-to-Json (if any) boxes the (now-owned) value into a TaggedVal*.
-    if heap_field {
-        builder.emit(Instruction::Retain { val: raw, ty: concrete_field_ty.clone() });
-        builder.register_owned(raw, concrete_field_ty.clone());
-    }
     let coerced = coerce_to_slot_type(raw, &concrete_field_ty, result_ty, builder);
     if coerced != raw && is_union_ty(result_ty) {
         // A freshly boxed scalar (or boxed heap value): own it so scope exit reclaims the box.
-        builder.register_owned(coerced, result_ty.clone());
     }
     Some(coerced)
 }
@@ -1107,7 +967,7 @@ pub(crate) fn try_lower_boxed_array_field(
     // field is retained; a scalar needs nothing. This is the owning-read trichotomy — route it
     // through `own_for_read` (→ the ownership authority `owning_strategy`) instead of re-deriving the
     // union/rc/scalar split inline.
-    Some(own_for_read(dst, result_ty, builder))
+    Some(dst)
 }
 
 /// Lower `value` into a slot of declared type `slot_ty`, producing a temp in the slot's
@@ -1126,7 +986,7 @@ pub(crate) fn lower_value_into_slot(
         return t;
     }
     let t = lower_expr(value, builder, ctx);
-    coerce_to_slot_type_owning_bind(t, &value.ty(), slot_ty, builder)
+    coerce_to_slot_type(t, &value.ty(), slot_ty, builder)
 }
 
 /// UNBOXED SUM TYPE (unboxed-sumtype Stage 1) — direct SumNode construction fast path. When `value`
@@ -1177,13 +1037,6 @@ pub(crate) fn try_lower_sum_literal(
     // whose CHILD SUM TYPE is `slot_ty` itself (direct self-recursion). Used to push a nested literal
     // into the right child sum slot so it constructs a `SumNode`.
     let self_name = crate::repr::sum_recursive_self_name(slot_ty);
-    // `recursive_children` stores (slot_temp, src_expr, raw_temp_before_coerce).
-    // `slot_temp` is the SumNode*-typed temp passed to MakeObject (after coerce if any).
-    // `raw_temp_before_coerce` is the temp produced by lower_expr BEFORE any coerce was
-    // applied; it may equal `slot_temp` when no coerce was needed.
-    let mut recursive_children: Vec<(Temp, &TypedExpr, Temp)> = Vec::new();
-    // Nullable child slots (ADR-100), same triple: their ownership transfer differs (below).
-    let mut nullable_children: Vec<(Temp, &TypedExpr, Temp)> = Vec::new();
     let lowered_fields: Vec<(String, Temp)> = fields
         .iter()
         .map(|(k, v)| {
@@ -1236,7 +1089,7 @@ pub(crate) fn try_lower_sum_literal(
                     Some(x) => x,
                     None => (lower_expr(v, builder, ctx), v.ty()),
                 };
-                coerce_to_slot_type_owning_bind(t_raw, &raw_ty, &nr_ty, builder)
+                coerce_to_slot_type(t_raw, &raw_ty, &nr_ty, builder)
             } else if is_nullable_child {
                 let ns_ty = nullable_sum_slot_ty(slot_ty);
                 // A nested literal is built straight into the child sum (`slot_ty`): its temp is
@@ -1247,15 +1100,9 @@ pub(crate) fn try_lower_sum_literal(
                 } else {
                     (lower_expr(v, builder, ctx), v.ty())
                 };
-                let t_coerced = coerce_to_slot_type_owning_bind(t_raw, &raw_ty, &ns_ty, builder);
-                nullable_children.push((t_coerced, v, t_raw));
-                t_coerced
+                coerce_to_slot_type(t_raw, &raw_ty, &ns_ty, builder)
             } else if is_recursive_child {
                 // Lower the raw value first (without the coerce), then coerce to the slot type.
-                // We record BOTH so the ownership-transfer decision below can distinguish a
-                // pfb-Coerce case (raw_temp IS owned — the CloneBox result — but the returned
-                // coerced SumNode* is NOT, because pfb already provides +1) from a bare-param
-                // case (raw_temp NOT owned either).
                 let (t_raw, raw_ty) = if let Some(inner) = try_lower_sum_literal(v, slot_ty, builder, ctx) {
                     // Nested literal: already a SumNode* (type = the child sum slot), registered
                     // owned. No coerce needed. Using the literal's own variant-record type here (#216)
@@ -1268,9 +1115,7 @@ pub(crate) fn try_lower_sum_literal(
                 } else {
                     (lower_expr(v, builder, ctx), v.ty())
                 };
-                let t_coerced = coerce_to_slot_type_owning_bind(t_raw, &raw_ty, slot_ty, builder);
-                recursive_children.push((t_coerced, v, t_raw));
-                t_coerced
+                coerce_to_slot_type(t_raw, &raw_ty, slot_ty, builder)
             } else {
                 lower_expr(v, builder, ctx)
             };
@@ -1300,69 +1145,6 @@ pub(crate) fn try_lower_sum_literal(
         ty: slot_ty.clone(),
         stack: false,
     });
-    // Transfer each recursive child's ownership into the SumNode (the node owns +1 of each child,
-    // released by its KIND_SUMNODE drop walk). A fresh child literal's +1 MOVES into the node
-    // (unregister from this scope); a borrowed child sub-expr is retained. Mirrors the
-    // `transfer_into_container` rule for array/object element inserts — codegen does not retain at
-    // the store, so this is the sole balancing reference for the node's owned child slot.
-    //
-    // EXCEPTION — SUMNODE-COERCE RECURSIVE CHILD (SumNode double-retain fix):
-    // When a recursive child value `v` has a type that is NOT directly sum-type-eligible (e.g.
-    // `Union([...with Named("Ast") children...])` — an intermediate form the monomorphizer may
-    // produce when one level of Named alias is expanded), but the `slot_ty` IS sum-type-eligible,
-    // `type_repr_differs` detects a repr change and a Coerce instruction is emitted. Codegen's
-    // `compile_ir_coerce` for this cross-SumNode-boundary case calls `sumnode_project_from_boxed`
-    // (pfb) → the pfb_kp or pfb_proj path — BOTH of which already provide +1 for the SumNode slot.
-    //
-    // In this case `t_coerced` (the SumNode* from pfb) is NOT registered owned (the Coerce
-    // instruction does not register its result), but `t_raw` (the pre-Coerce value, e.g. a
-    // TaggedVal* from a CloneBox) IS owned in scope. The scope-exit Release of `t_raw` emits
-    // `lin_tagged_release` which decrements the inner SumNode once — exactly cancelling the
-    // `lin_tagged_clone`'s +1. Pfb's +1 then accounts for the BinOp.right slot ownership.
-    //
-    // Emitting an ADDITIONAL `Retain` via `transfer_into_container` adds a second +1 that is
-    // never balanced → SumNode leak (one per BinOp construction). SKIP the Retain by checking:
-    //   `t_raw IS owned` (a CloneBox/fresh source) AND `t_coerced != t_raw` (a Coerce fired).
-    //
-    // By contrast, for a BORROWED param child (e.g. `"left": left`):
-    //   `t_raw NOT owned` AND `t_coerced == t_raw` (no Coerce, same repr) → Retain STILL fires.
-    // For a FRESH literal child (nested SumNode literal, `try_lower_sum_literal` path):
-    //   `t_raw IS owned` AND `t_coerced == t_raw` (no Coerce, already SumNode*) → Transfer.
-    // A nullable child: when a conversion fired (a variant record / boxed value PROJECTED into
-    // `S | Null`), the projection is a fresh +1 that `coerce_to_slot_type_owning_bind` registered
-    // for this scope — MOVE it into the node (the scope would otherwise free the slot's node). The
-    // raw source keeps its own registration. Same pointer (no conversion): the standard
-    // container-insert rule (transfer a fresh value, retain a borrowed one).
-    for (t_coerced, src, t_raw) in &nullable_children {
-        if t_coerced != t_raw {
-            if builder.is_owned_in_scope(*t_coerced) {
-                builder.unregister_owned_once(*t_coerced);
-            } else {
-                builder.emit(Instruction::Retain { val: *t_coerced, ty: nullable_sum_slot_ty(slot_ty) });
-            }
-        } else {
-            builder.transfer_into_container(*t_coerced, src, true);
-        }
-    }
-    for (t_coerced, src, t_raw) in &recursive_children {
-        let raw_owned = builder.is_owned_in_scope(*t_raw);
-        let coerce_fired = t_coerced != t_raw;
-        let pfb_provides_plus1 = coerce_fired && raw_owned;
-        // The coerced child is a fresh +1 projection that `coerce_to_slot_type_owning_bind`
-        // REGISTERED for this scope (e.g. a sealed variant record `Num` projected into the sum's
-        // child slot): MOVE that +1 into the node instead of leaving the scope to release it (a
-        // double-release of the child; #204).
-        if coerce_fired && builder.is_owned_in_scope(*t_coerced) {
-            builder.unregister_owned_once(*t_coerced);
-            continue;
-        }
-        if !pfb_provides_plus1 {
-            builder.transfer_into_container(*t_coerced, src, true);
-        }
-        // When pfb_provides_plus1 is true: skip — pfb (+1) + scope-exit tagged_release (-1 on
-        // inner SumNode) net to exactly +1 for the slot ownership. No extra Retain needed.
-    }
-    builder.register_owned(dst, slot_ty.clone());
     Some(dst)
 }
 
@@ -1464,39 +1246,6 @@ pub(crate) fn is_fresh_ns_projection(value_ty: &Type, slot_ty: &Type) -> bool {
     is_nullable_sum(slot_ty) && type_repr_differs(value_ty, slot_ty)
 }
 
-/// ADR-099: a `S | Null` value coerced OUT to a boxed (union / Json) slot is boxed into a FRESH
-/// +1 materialized map (or the null box), independent of the source node.
-pub(crate) fn is_fresh_ns_box(value_ty: &Type, slot_ty: &Type) -> bool {
-    is_nullable_sum(value_ty) && is_union_ty(slot_ty)
-}
-
-/// Returns true when `coerced` was registered owned: the scope then releases it in full, so a
-/// caller must NOT also `FreeBoxShell` it (a double free of the shell).
-pub(crate) fn register_nr_projection(t: Temp, coerced: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> bool {
-    if coerced != t && (is_fresh_ns_projection(value_ty, slot_ty) || is_fresh_ns_box(value_ty, slot_ty)) {
-        builder.register_owned(coerced, slot_ty.clone());
-        return true;
-    }
-    if coerced != t && (is_fresh_nr_projection(value_ty, slot_ty) || is_fresh_nr_box(value_ty, slot_ty)) {
-        builder.register_owned(coerced, slot_ty.clone());
-        return true;
-    }
-    false
-}
-
-/// A boxed union / Json value (e.g. a `lin_array_slice_dyn` result) coerced into a packed
-/// sealed-record ARRAY slot is PROJECTED by `sealed_array_project_owned` into a fresh +1 array
-/// independent of the source box. When the result is then stored (retained) into a cell / global,
-/// that projection's own +1 must be reclaimed: register it for scope-exit release (#273: `sliding`
-/// leaked one packed array per call). Returns true when registered.
-pub(crate) fn register_sealed_array_projection(t: Temp, coerced: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> bool {
-    if coerced != t && is_sealed_scalar_array(slot_ty) && is_union_ty(value_ty) && !is_sealed_scalar_array(value_ty) {
-        builder.register_owned(coerced, slot_ty.clone());
-        return true;
-    }
-    false
-}
-
 /// A raw nullable record (`P | Null`, resolved) coerced into a BOXED union / Json slot: codegen's
 /// `box_nullable_record` builds a FRESH +1 box (`lin_box_record` retains the struct; null is the
 /// null box), independent of the source. Nothing else reclaims it (a borrowed field read printed
@@ -1506,156 +1255,6 @@ pub(crate) fn is_fresh_nr_box(value_ty: &Type, slot_ty: &Type) -> bool {
         && is_union_ty(slot_ty)
         && !matches!(slot_ty, Type::Named(_))
         && !crate::repr::is_named_nullable_union(slot_ty)
-}
-
-
-/// Coerce a value into a (plain, non-cell) local/global SLOT the binding will OWN, transferring
-/// ownership of any transient coercion box into the scope's owned set so scope-exit reclaims it.
-///
-/// This is the BINDING analogue of `coerce_and_own_store` (the CELL/global case, which clones the
-/// box and frees the transient shell). Here the binding does NOT clone — the box IS the value the
-/// slot holds — so the scope must OWN the box itself.
-///
-/// The leak this fixes: when `coerce_to_slot_type` boxes a CONCRETE heap value (`is_rc_type`
-/// true: Str/Array/FixedArray/Object/Iterator) into a UNION slot, it emits a `Coerce`
-/// (`lin_box_object`/`lin_box_array`/`lin_box_str`) producing a fresh 16-byte `TaggedVal*` shell
-/// `b` that wraps the raw inner WITHOUT bumping the inner's rc, and registers NOTHING for `b`.
-/// `lower_expr` already `register_owned`'d the raw inner (a fresh alloc, or a retained read).
-/// Scope-exit then releases the raw inner (rc 1→0, frees it) but orphans `b`'s shell → 16 B leak.
-///
-/// Fix: the box `b` becomes the owned union representation. `register_owned(b, slot_ty)` so
-/// scope-exit releases it via `lin_tagged_release` — which frees BOTH the shell AND drops the
-/// inner's rc — and `unregister_owned(raw)` so the inner's single +1 transfers INTO the box
-/// (otherwise scope-exit would also release the inner → double-free). Exactly mirrors the
-/// `coerce_if_branch` "concrete value boxed to union" case (the box owns its inner via the kept
-/// raw temp) and `transfer_into_container`'s fresh-alloc unregister.
-///
-/// No-op (delegates to `coerce_to_slot_type` only) when: representations match (no box made), the
-/// slot is not a union (e.g. sealed-scalar element coercion — the only other caller of
-/// `lower_value_into_slot`), or the value is already a union (the box is a clone/forward handled
-/// elsewhere) or non-rc (scalar→union boxing carries no inner heap payload to balance — the cached
-/// scalar box has nothing to release, and the raw scalar is not registered owned anyway).
-pub(crate) fn coerce_to_slot_type_owning_bind(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
-    // Box-transfer ownership fact (whether widening this concrete-rc value into the union slot makes
-    // a fresh box that takes over the source's inner +1 — so the lowerer must MOVE that reference)
-    // lives in the ownership authority; `type_repr_differs` is the lower-only repr predicate it
-    // requires, passed in. Distinct from `box_shell_reclaim` (the cell/global clone case) by the
-    // `is_rc_type(value)` conjunct it folds in — see `bound_box_moves_inner`.
-    let made_fresh_box = crate::ownership_verify::bound_box_moves_inner(
-        value_ty,
-        slot_ty,
-        type_repr_differs(value_ty, slot_ty),
-    );
-    // A flat scalar array kind/width change (e.g. UInt8[] → Int32[]) MATERIALIZES a fresh,
-    // independent +1-owned buffer (codegen's `flat_array_widen`) — the source array keeps its own
-    // reference (released by its own scope). Unlike the union-box case the source is NOT consumed,
-    // so leave `t` registered; just register the fresh result so the binding's scope releases it.
-    let made_fresh_array = flat_scalar_array_repr_differs(value_ty, slot_ty);
-    // A BOXED-element array (a combinator result `pts.map(...)` whose lambda returns an unsealed
-    // object literal, runtime repr = `Object[]` of boxed `LinObject`s) bound to a packed
-    // sealed-scalar-array slot (`Pt[]`). `type_repr_differs`'s new sealed-array arm emits a `Coerce`
-    // whose codegen `sealed_array_project_owned` PROJECTS the boxed array into a FRESH +1-owned packed
-    // 0xFE buffer (rebuild branch — the source is genuinely boxed, never keep-packed here because a
-    // keep-packed source would be a bare Json/union caught by the union arm, not an
-    // `Array(boxed-element)`). Like the flat-array widen, the source array (`t`) is NOT consumed and
-    // keeps its own +1 (released by its own scope); register the fresh packed result so the binding's
-    // scope releases it. Mirrors the explicit-`TypedExpr::Coerce` sealed-array arm (lower_expr ~3337).
-    let sealed_array_reprojected =
-        param_elem_is_boxed_repr(value_ty) && is_sealed_scalar_array(slot_ty);
-    // A KEEP-PACKED sealed array (P[]) boxed into a union/AnyVal slot: codegen's `lin_box_array`
-    // produces a 16-byte shell that BORROWS the source pointer (no rc bump). The source (`t`) is
-    // already registered owned and will be released separately. The box shell must be freed via
-    // FreeBoxShell only — NOT lin_tagged_release (which would also release the inner, causing a
-    // spurious extra release → double-free). Register the box for shell-only reclaim.
-    let keep_packed_arr_shell = made_fresh_box && is_sealed_scalar_array(value_ty);
-    // A KEEP-PACKED sealed record (P) boxed into a union/AnyVal slot: codegen's `lin_box_record`
-    // RETAINS the inner (+1), so the box is truly owned (shell + inner retain). The source (`t`)
-    // keeps all its own registrations (alloc rc + own_for_read retain); the box adds one MORE owned
-    // reference that must be released via lin_tagged_release (decrement inner + free shell).
-    // Do NOT unregister_owned(t) — the source's registrations still balance its references.
-    let keep_packed_rec_owned = made_fresh_box && (is_sealed_scalar_repr(value_ty) || is_nullable_sum(value_ty));
-    let coerced = coerce_to_slot_type(t, value_ty, slot_ty, builder);
-    // Did this site register `coerced` as a fresh owned result (or box shell)? Cross-checked against
-    // the conversion table's ownership under `LIN_CONV_DRIFT` (`conv::ownership_drift_check`).
-    let mut registered_fresh = false;
-    if sealed_array_reprojected {
-        // The reproject builds a new packed buffer that does NOT consume the source: the source
-        // array (`t`) keeps its own +1 (released by its own scope), so register only the fresh
-        // result for scope-exit release.
-        if coerced != t {
-            builder.register_owned(coerced, slot_ty.clone());
-            registered_fresh = true;
-        }
-    } else if keep_packed_arr_shell {
-        // Shell-only box: the source (`t`) remains registered; only free the box shell at scope exit.
-        if coerced != t {
-            builder.register_box_shell(coerced);
-            registered_fresh = true;
-        }
-    } else if keep_packed_rec_owned {
-        // Owned box (lin_box_record retains): register for full lin_tagged_release; source stays registered.
-        if coerced != t {
-            builder.register_owned(coerced, slot_ty.clone());
-            registered_fresh = true;
-        }
-    } else if made_fresh_box {
-        // The box now owns the inner's +1; the scope releases the box (freeing shell + inner). Drop only
-        // the MOST RECENT registration of the source: a read of a named binding holds the binding's own
-        // registration (its creation +1) under the read's retain, and removing every registration would
-        // lose the binding's release (one closure leaked per `val u: A | F = g`, #437).
-        builder.unregister_owned_once(t);
-        builder.register_owned(coerced, slot_ty.clone());
-        registered_fresh = true;
-    } else if made_fresh_array && coerced != t {
-        builder.register_owned(coerced, slot_ty.clone());
-        registered_fresh = true;
-    } else if coerced != t
-        && crate::repr::sum_type_eligible(value_ty)
-        && !crate::repr::sum_type_eligible(slot_ty)
-        && is_union_ty(slot_ty)
-    {
-        // `*SumNode` bound into a non-sum union slot (`val o: Ex | Null = e`): codegen MATERIALIZES a
-        // fresh independent boxed map; the source node keeps its own scope. Own the box (#159).
-        builder.register_owned(coerced, slot_ty.clone());
-        registered_fresh = true;
-    } else if coerced != t
-        && is_sealed_scalar_repr(value_ty)
-        && matches!(slot_ty, Type::Object { .. })
-        && !is_sealed_scalar_repr(slot_ty)
-    {
-        // A packed sealed record bound to a BOXED-object slot (a record type with a non-sealable
-        // field, e.g. `{ v: Int32, n: Int32 | Null }`): codegen MATERIALIZES a fresh independent
-        // `LinMap` (+1); the source keeps its own scope. Own the map or it leaks (#250).
-        builder.register_owned(coerced, slot_ty.clone());
-        registered_fresh = true;
-    } else if coerced != t
-        && crate::repr::sum_type_eligible(slot_ty)
-    {
-        // A value bound into a sum slot through a re-projection: a `*SumNode` of a DIFFERENT node
-        // layout, or a boxed union whose payload is not yet packable (e.g. a generic
-        // `Result<Int32, ?E>` call result bound as `Result<Int32, String>`). Codegen builds a fresh
-        // independent `*SumNode` (+1); the source keeps its own scope. Own the projection or it leaks one node per evaluation (found by the conversion
-        // table's ownership cross-check: `SumReproject` is `Fresh`).
-        builder.register_owned(coerced, slot_ty.clone());
-        registered_fresh = true;
-    } else {
-        registered_fresh = register_nr_projection(t, coerced, value_ty, slot_ty, builder);
-        // The conversion table is the authority for what a conversion's result owns
-        // (`conv::convert(..).result`). Any conversion it calls `Fresh` that no branch above
-        // registered (a boxed value projected into a sealed record, a nullable record re-laid-out,
-        // an unsealed object projected into a record: each builds an independent +1) would leak one
-        // allocation per evaluation; own it. The source keeps its own scope.
-        if !registered_fresh
-            && coerced != t
-            && crate::lower::conv::convert(value_ty, slot_ty)
-                .is_some_and(|p| p.result == crate::lower::conv::Ownership::Fresh)
-        {
-            builder.register_owned(coerced, slot_ty.clone());
-            registered_fresh = true;
-        }
-    }
-    super::conv::ownership_drift_check(value_ty, slot_ty, coerced != t, registered_fresh);
-    coerced
 }
 
 /// Coerce a value temp to a slot's declared type when their runtime representations
@@ -1701,188 +1300,46 @@ pub(crate) fn coerce_scalar_exact(t: Temp, value_ty: &Type, slot_ty: &Type, buil
     coerce_to_slot_type(t, value_ty, slot_ty, builder)
 }
 
-/// Coerce one branch of an `if` (used as a value) to the merge's result representation, producing
-/// a result the merge OWNS independently. Returns `(merge_value, keep_set, owns_plus_one)`:
-/// `keep_set` lists temps the branch scope must NOT release; `owns_plus_one` is true when
-/// `merge_value` carries an independent +1 reference (so the merge must register+release it).
-///
-/// Two use-after-free hazards drive this, both for the `if isFailure(r) then r else …`
-/// propagation idiom where `r` is an owned local (`val r = deep()`) whose +1 lives in the
-/// ENCLOSING (function-body) scope — not the branch scope:
-///
-/// 1. UNBOX to a CONCRETE merge type. A plain `Coerce` (union → concrete) yields the box's
-///    INTERIOR pointer with NO new reference, so the concrete value ALIASES the box's inner
-///    payload. The merge releases it once; meanwhile the enclosing scope releases `r`'s box —
-///    freeing the very payload the result aliases.
-/// 2. A UNION merge value that aliases `r`'s box. The merge phi just forwards `r`'s box; the
-///    enclosing scope releases `r` BEFORE the function-return clone (or any later use) runs,
-///    so the forwarded box dangles.
-///
-/// Fix in both cases: take an INDEPENDENT reference. For (1), `CloneBox` then unbox the clone
-/// then free the clone's shell — the concrete result owns a +1 inner. For (2), `CloneBox` a
-/// branch value that is NOT owned by the branch's own scope (a `val`-local read, a param, a
-/// projection) into a fresh +1 box. A value already owned by the CURRENT branch scope (a fresh
-/// allocation / call result) just transfers its +1. A concrete value boxed to union transfers
-/// via the kept raw temp.
-pub(crate) fn coerce_if_branch(
-    raw: Temp,
-    value_ty: &Type,
-    result_type: &Type,
-    builder: &mut FuncBuilder,
-) -> (Temp, Vec<Temp>, bool) {
-    // (1) Unbox a union/Json value to a CONCRETE rc merge representation: take an independent
-    // reference via clone-then-unbox so the merge result does not alias a payload freed by the
-    // source box's own owner.
+/// Coerce one branch of an `if`/`match` (used as a value) to the representation the merge phi
+/// carries. Ownership of the merged value is the ownership pass's (`rc_insert`); this only decides
+/// how each branch value enters the phi.
+pub(crate) fn coerce_if_branch(raw: Temp, value_ty: &Type, result_type: &Type, builder: &mut FuncBuilder) -> Temp {
+    let explicit = |builder: &mut FuncBuilder| {
+        let dst = builder.alloc_temp(result_type.clone());
+        builder.emit(Instruction::Coerce { dst, src: raw, from_ty: value_ty.clone(), to_ty: result_type.clone() });
+        dst
+    };
+    // A union/Json value into a CONCRETE rc merge: unbox it.
     if is_union_ty(value_ty) && !is_union_ty(result_type) && is_rc_type(result_type) {
-        let cloned = builder.alloc_temp(value_ty.clone());
-        builder.emit(Instruction::CloneBox { dst: cloned, src: raw, ty: value_ty.clone() });
-        let unboxed = builder.alloc_temp(result_type.clone());
-        builder.emit(Instruction::Coerce {
-            dst: unboxed, src: cloned, from_ty: value_ty.clone(), to_ty: result_type.clone(),
-        });
-        // The clone's inner payload (+1) now lives on as `unboxed`; reclaim the clone's
-        // 16-byte box shell (the inner survives). `raw` (the source box) is left to its own
-        // owner — do not keep it. The merge owns `unboxed` (+1 concrete rc).
-        builder.emit(Instruction::FreeBoxShell { val: cloned });
-        return (unboxed, vec![unboxed], true);
+        return explicit(builder);
     }
-    // ADR-099 `S | Null` merge result (a raw nullable `*SumNode`). A `*SumNode` / `S | Null` branch
-    // value is the same pointer: transfer its +1 when the branch scope owns it, else retain so the
-    // merge owns an independent reference. `null` carries nothing. Anything else (a boxed union, a
-    // variant record) is projected into a fresh +1 node.
+    let same_repr = !matches!(value_ty, Type::Null) && !type_repr_differs(value_ty, result_type);
+    // ADR-099 `S | Null` merge (a raw nullable `*SumNode`): a `*SumNode` / `S | Null` branch value is
+    // the same pointer; anything else (`null`, a boxed union, a variant record) is converted.
     if is_nullable_sum(result_type) {
-        if matches!(value_ty, Type::Null) {
-            // The null pointer: releasing it is a no-op, so the merge may own it uniformly with
-            // the other branch (an `if c then e else null` merge must stay registered).
-            let v = coerce_to_slot_type(raw, value_ty, result_type, builder);
-            return (v, vec![v, raw], true);
-        }
-        if !type_repr_differs(value_ty, result_type) {
-            if builder.is_owned_in_current_scope(raw) {
-                return (raw, vec![raw], true);
-            }
-            builder.emit(Instruction::Retain { val: raw, ty: result_type.clone() });
-            return (raw, vec![raw], true);
-        }
-        let converted = coerce_to_slot_type(raw, value_ty, result_type, builder);
-        return (converted, vec![converted], true);
+        return if same_repr { raw } else { coerce_to_slot_type(raw, value_ty, result_type, builder) };
     }
-    // `R | Null` merge result (R a sealed record; a raw nullable struct pointer, ADR-095). Same
-    // convention as the nullable-sum arm above: the merge owns exactly one independent reference.
-    // A branch value that is a +1 owned by this branch scope transfers it; a borrowed one is
-    // retained; `null` carries nothing (release is null-safe); a value needing a re-layout is a
-    // fresh projection. Falling through to the concrete-merge arm reported `owned = false`
-    // (`is_rc_type` excludes nullable records), orphaning the branch's +1: one record leaked per
-    // evaluation (#290, `val v: P | Null = if c then x else x`).
-    if is_nullable_sealed_record(result_type) {
-        if matches!(value_ty, Type::Null) {
-            let v = coerce_to_slot_type(raw, value_ty, result_type, builder);
-            // A `Null`-narrowed READ of a nullable record (`if v == null then v else v`) is null at runtime, but the other arm
-            // carries a +1: take the same (null-safe, no-op) reference here so both phi operands hold one and the merge's single
-            // release is balanced on every path (the exact verifier saw a borrowed parameter against an owned value)
-            if !builder.is_const_def(v) && !builder.is_owned_in_current_scope(v) {
-                builder.emit(Instruction::Retain { val: v, ty: result_type.clone() });
-            }
-            return (v, vec![v, raw], true);
-        }
-        if !type_repr_differs(value_ty, result_type) {
-            // A PACKED record flowing into the `R | Null` merge is the same pointer, but it must go
-            // through an explicit identity Coerce: the producer's repr (PackedStruct) and the merge's
-            // (NullableRecord) are different carry classes (an un-annotated `if c then { .. } else null`).
-            let src = if is_sealed_scalar_repr(value_ty) {
-                let d = builder.alloc_temp(result_type.clone());
-                builder.emit(Instruction::Coerce { dst: d, src: raw, from_ty: value_ty.clone(), to_ty: result_type.clone() });
-                d
-            } else {
-                raw
-            };
-            if builder.is_owned_in_current_scope(raw) {
-                return (src, vec![raw, src], true);
-            }
-            builder.emit(Instruction::Retain { val: src, ty: result_type.clone() });
-            return (src, vec![src], true);
-        }
+    // `R | Null` merge (R a sealed record, a raw nullable struct pointer, ADR-095): a PACKED record is
+    // the same pointer but enters through an explicit identity Coerce, since the producer's repr
+    // (PackedStruct) and the merge's (NullableRecord) are different carry classes.
+    if is_nullable_sealed_record(result_type) && same_repr {
+        return if is_sealed_scalar_repr(value_ty) { explicit(builder) } else { raw };
     }
-    // ADR-099: a `S | Null` value merging into a wider BOXED union (`if f then e else "none"`) is
-    // boxed into an INDEPENDENT fresh +1 copy (`box_nullable_sumnode`): the merge owns the box,
-    // the raw node stays with (and is released by) its own scope.
-    if is_nullable_sum(value_ty) && is_union_ty(result_type) {
-        let converted = coerce_to_slot_type(raw, value_ty, result_type, builder);
-        return (converted, vec![converted], true);
+    // A `S | Null` or `*SumNode` value merging into a wider boxed union is materialised, and a boxed
+    // union merging into an eligible SUM result is re-projected (#302): both put a single carry
+    // class in the phi. Any other union value into a union merge is forwarded as it is.
+    let converts = (is_nullable_sum(value_ty) && is_union_ty(result_type))
+        || (crate::repr::sum_type_eligible(value_ty)
+            && !crate::repr::sum_type_eligible(result_type)
+            && is_union_ty(result_type))
+        || (crate::repr::sum_type_eligible(result_type)
+            && !crate::repr::sum_type_eligible(value_ty)
+            && !matches!(value_ty, Type::Null)
+            && type_repr_differs(value_ty, result_type));
+    if !converts && is_union_ty(result_type) && is_union_ty(value_ty) {
+        return raw;
     }
-    // A sum-typed value (physically a `*SumNode`) merging into a non-sum union result (e.g. an
-    // inner `Shape` if-result flowing into a `Shape | Null` merge) is a representation change:
-    // materialize it explicitly. Forwarding it as a union would put a SumNode and a boxed value in
-    // one phi carry class. The coerce result is a fresh +1 owned by the merge; the source stays
-    // with its own scope.
-    if crate::repr::sum_type_eligible(value_ty)
-        && !crate::repr::sum_type_eligible(result_type)
-        && is_union_ty(result_type)
-    {
-        let converted = coerce_to_slot_type(raw, value_ty, result_type, builder);
-        return (converted, vec![converted], true);
-    }
-    // A BOXED union (a generic call result, `Result<Int32, ?E>`) merging into an eligible SUM result
-    // (`Result<Int32, String>`): the sum merge is physically a `*SumNode`, so the branch value must be
-    // re-projected (`ConvKind::SumReproject`, result `Fresh`). Forwarding the box (the union rule
-    // below, `is_union_ty(sum)` is true) put a boxed value and a `*SumNode` in one phi carry class,
-    // which resolved `Boxed` while consumers read it as a SumNode (#302). The projection is an
-    // independent +1 the merge owns; the source box stays with its branch scope.
-    if crate::repr::sum_type_eligible(result_type)
-        && !crate::repr::sum_type_eligible(value_ty)
-        && !matches!(value_ty, Type::Null)
-        && type_repr_differs(value_ty, result_type)
-    {
-        let converted = coerce_to_slot_type(raw, value_ty, result_type, builder);
-        return (converted, vec![converted], true);
-    }
-    // (2) Union merge value. Ensure it is an independently-owned +1 box.
-    if is_union_ty(result_type) {
-        if is_union_ty(value_ty) {
-            if builder.is_owned_in_current_scope(raw) {
-                // Fresh in this branch (a call result / allocation owned by the branch scope):
-                // transfer its +1 to the merge. Keep it across the branch pop.
-                return (raw, vec![raw], true);
-            }
-            // Borrowed (a `val`-local read like `r`, a param, a projection): clone into a fresh
-            // +1 box so an enclosing release of the source box cannot free what the merge holds.
-            let cloned = builder.alloc_temp(value_ty.clone());
-            builder.emit(Instruction::CloneBox { dst: cloned, src: raw, ty: value_ty.clone() });
-            return (cloned, vec![cloned], true);
-        }
-        // Concrete value boxed to union: the fresh box owns its inner (the kept raw transfers
-        // its +1 into the box). The merge owns the box.
-        let boxed = coerce_to_slot_type(raw, value_ty, result_type, builder);
-        // A SEALED record is boxed by `lin_box_record` (which RETAINS the struct) or materialised into a fresh map: either way the
-        // box owns an independent reference and the branch's own reference to the record stays the branch scope's to release
-        // (keeping `raw` leaked one record per evaluation, #370 `Int32 | Error`). The borrowing boxers (`lin_box_str`, ...) take
-        // no reference, so there the raw's +1 is what the box carries.
-        if is_sealed_scalar_repr(value_ty) {
-            return (boxed, vec![boxed], true);
-        }
-        // A nullable sealed record (`R | Null`, a raw nullable struct pointer) is boxed the same way
-        // (`NullableRecordBox`, `box_nullable_record` -> the retaining `lin_box_record`, a fresh +1 in
-        // the conversion table): the branch keeps its own reference to release (keeping `raw` leaked
-        // a `NodeR | Null` call result per evaluation of `if c then head["next"] else mkN(i)`, #523).
-        if is_nullable_sealed_record(value_ty) && boxed != raw {
-            return (boxed, vec![boxed], true);
-        }
-        return (boxed, vec![boxed, raw], true);
-    }
-    // Concrete merge, concrete branch (or scalar unbox): the existing coercion, no extra
-    // ownership. Keep BOTH the value and the raw pre-coercion temp — a box (e.g. lin_box_object)
-    // shares the underlying pointer, so releasing the raw would free what the kept box wraps.
-    //
-    // RC OWNERSHIP: for heap result types (String/Array/Object) the branch may contain a retained
-    // read of the raw value (e.g. a narrowed-union LocalGet emits Coerce+Retain+register_owned in
-    // the branch scope). That Retain is kept by `pop_scope_releasing_keep` but NOT re-registered in
-    // the parent scope when `owned=false` — the +1 is orphaned, causing an RC leak that inflates to
-    // u32 overflow under high-iteration workloads (RAPTOR queue-factory: malloc_consolidate error).
-    // Fix: return `owned=true` for RC result types so `lower_if` calls `register_owned(result_dst)`
-    // in the enclosing scope, balancing the branch's kept Retain via the normal scope-exit Release.
-    // Scalar result types (Bool/Int/Float/Null) are unaffected: `needs_owning` guards register_owned.
-    let val = coerce_to_slot_type(raw, value_ty, result_type, builder);
-    (val, vec![val, raw], is_rc_type(result_type))
+    coerce_to_slot_type(raw, value_ty, result_type, builder)
 }
 
 pub(crate) fn const_type(c: &Const) -> Type {

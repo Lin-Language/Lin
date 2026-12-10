@@ -622,31 +622,7 @@ fn is_flat_union_scalar_nullable(ty: &Type) -> bool {
     crate::repr::flat_nullable_scalar(ty).is_some()
 }
 
-/// Cross-check of the table's ownership against what `coerce_to_slot_type_owning_bind` actually did.
-/// `converted` = a `Coerce` was emitted; `registered_fresh` = the site registered the result as an
-/// owned value / box shell. Prints `LIN_CONV_OWN <mismatch> <kind> <from> -> <to>` with
-/// `LIN_CONV_TRACE`; report only: the integration suite exercises record projections whose registration happens at the caller, so a mismatch here is a lead to check with the leak-count oracle, not yet an error.
-pub(crate) fn ownership_drift_check(from: &Type, to: &Type, converted: bool, registered_fresh: bool) {
-    if !converted || (!drift_enabled() && !trace_enabled()) {
-        return;
-    }
-    let Some(p) = convert(from, to) else { return };
-    let table_fresh = p.result == Ownership::Fresh;
-    if table_fresh == registered_fresh {
-        return;
-    }
-    let what = if registered_fresh { "site-owns-table-doesnt" } else { "table-owns-site-doesnt" };
-    if trace_enabled() {
-        eprintln!("LIN_CONV_OWN {what} {:?} {:?} -> {:?}", p.kind, from, to);
-    }
-}
-
 // ---- the drift gate -------------------------------------------------------------------------
-
-fn drift_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LIN_CONV_DRIFT").is_some())
-}
 
 fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

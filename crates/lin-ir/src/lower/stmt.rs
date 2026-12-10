@@ -101,7 +101,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 if ctx.global_val_slots.contains_key(slot) {
                     // An entry-module init function releases its scope temps, so the global owns its
                     // own reference there (`lazy_global_init`), exactly as for an imported `var`.
-                    let gv = if ctx.lazy_global_init { own_for_store(t, ty, builder) } else { t };
+                    let gv = if ctx.lazy_global_init { t } else { t };
                     builder.emit(Instruction::GlobalValSet { slot: *slot, value: gv, ty: ty.clone(), immutable: !ctx.lazy_global_init });
                 }
             }
@@ -124,7 +124,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 // reassignment path in LocalSet) so the cell's release-on-reassign stays
                 // balanced. Concrete rc: retain in place; union: clone the box so the cell owns
                 // its own TaggedVal* (and free the transient coercion box shell).
-                let t = coerce_and_own_store(raw, &value.ty(), &cell_ty, builder);
+                let t = coerce_to_slot_type(raw, &value.ty(), &cell_ty, builder);
                 let cell = builder.alloc_temp(Type::TypeVar(u32::MAX));
                 builder.emit(Instruction::MakeCell { dst: cell, init: t, ty: cell_ty.clone(), stack: false });
                 builder.cell_slots.insert(*slot, cell_ty.clone());
@@ -140,7 +140,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 // Transfer ownership of any transient coercion box (concrete heap value → union
                 // slot) into the scope's owned set, mirroring the `val`-binding path, so the box
                 // shell is reclaimed at scope exit rather than orphaned.
-                let t = coerce_to_slot_type_owning_bind(raw, &value.ty(), ty, builder);
+                let t = coerce_to_slot_type(raw, &value.ty(), ty, builder);
                 // Plain mutable temp; tracked per var slot, updated on LocalSet.
                 builder.slots.insert(*slot, t);
                 // DEBUG (Phase 3): declare this plain `var` as a named DWARF local. Cell-backed
@@ -163,7 +163,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     // per-iteration reassignment boxes, freed at the LocalSet site, matter for
                     // the leak. `t` also stays live in the plain slot, though global_var reads
                     // always go through GlobalValGet.)
-                    let gv = own_for_store(t, ty, builder);
+                    let gv = t;
                     // Top-level `var`: mutable shared state (reassigned via LocalSet), never
                     // foldable — `immutable: false` keeps the global at external linkage.
                     builder.emit(Instruction::GlobalValSet { slot: *slot, value: gv, ty: ty.clone(), immutable: false });
@@ -308,7 +308,6 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     src_ty: dobj_ty.clone(),
                     exclude: fields.iter().map(|(name, _, _)| name.clone()).collect(),
                 });
-                builder.register_owned(dst, rest_ty);
                 builder.slots.insert(*rest_slot, dst);
                 publish_destructured_global(*rest_slot, dst, &Type::TypeVar(u32::MAX), builder, ctx);
             }
@@ -358,14 +357,11 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 if is_union_ty(field_ty)
                     && crate::ownership_verify::index_result_convention(&arr_obj_ty, &Type::Int64) == Convention::Own
                 {
-                    builder.register_owned(dst, field_ty.clone());
                 } else if is_sealed_scalar_repr(field_ty) && crate::rc_exact::index_result_fresh(&arr_obj_ty, &Type::Int64, field_ty) {
                     // a sealed-record element of a boxed array / tuple is projected into a fresh +1 struct by codegen: the
                     // binding owns it (#368: `([a, b]: [P, P]) =>` leaked both records)
-                    builder.register_owned(dst, field_ty.clone());
                 } else if crate::rc_exact::array_open_object_elem_read(&arr_obj_ty, field_ty) {
                     // an open-object element is unboxed into a fresh +1 map (#507)
-                    builder.register_owned(dst, field_ty.clone());
                 }
                 builder.slots.insert(*binding_slot, dst);
                 publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
@@ -399,7 +395,6 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     args: vec![arr_temp, start, len, tag],
                     ret_ty: rest_ty.clone(),
                 });
-                builder.register_owned(dst, rest_ty.clone());
                 builder.slots.insert(*rest_slot, dst);
                 publish_destructured_global(*rest_slot, dst, rest_ty, builder, ctx);
             }
@@ -417,7 +412,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
 /// scope temps, so the global must own its own +1 reference (as a top-level `var` does).
 fn publish_destructured_global(slot: usize, t: Temp, ty: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
     if ctx.global_val_slots.contains_key(&slot) {
-        let gv = if ctx.lazy_global_init { own_for_store(t, ty, builder) } else { t };
+        let gv = if ctx.lazy_global_init { t } else { t };
         builder.emit(Instruction::GlobalValSet { slot, value: gv, ty: ty.clone(), immutable: !ctx.lazy_global_init });
     }
 }
@@ -425,7 +420,6 @@ fn publish_destructured_global(slot: usize, t: Temp, ty: &Type, builder: &mut Fu
 // -------------------------------------------------------------------------
 // Expression lowering
 // -------------------------------------------------------------------------
-
 
 /// Runtime `elem_tag` the `...rest` array must have for static type `ty`: the flat-scalar tag
 /// for a flat-scalar element type, else 0xFF (tagged).

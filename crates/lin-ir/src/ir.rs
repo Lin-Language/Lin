@@ -683,10 +683,8 @@ pub enum Terminator {
     Switch { val: Temp, cases: Vec<(u8, BlockId)>, default: BlockId },
     /// Tail-call optimization: re-enter function with new args.
     ///
-    /// `fresh` lists the arg positions whose value carries its OWN freshly-retained +1 (a borrowed
-    /// packed child retained by `retain_borrowed_tail_args`, issue #158). Such an arg may
-    /// legitimately equal the slot's old value (`f(o["i"], o, ..)` re-reading the same child); the
-    /// back-edge must then still drop the slot's old +1, so it is excluded from the alias guard.
+    /// `fresh` lists the arg positions whose value carries its OWN +1 into the parameter slot. Set by
+    /// `rc_insert` for the slots in `LinFunction::tco_exact_slots`; the lowerer leaves it empty.
     TailCall { args: Vec<Temp>, fresh: Vec<usize> },
     /// Control flow never reaches here (after a Panic, etc.)
     Unreachable,
@@ -778,12 +776,12 @@ pub struct LinFunction {
     /// last use. `rc_elide` uses it to tell which writes can invalidate such a read.
     pub read_parent: HashMap<Temp, Temp>,
     /// Set by `rc_insert`: the user-parameter slots (indices into `user_params()`) of a self-tail-calling
-    /// function whose back-edge ownership is EXACT. For such a slot codegen's TCO machinery follows the
-    /// pass's protocol instead of the lowerer's alias-guard heuristics: an argument that is the slot's own
-    /// parameter temp is passed through (nothing happens), an argument listed in `TailCall::fresh` carries
-    /// its own +1 (the slot's previous loop-owned value is released unconditionally, the slot becomes
-    /// loop-owned), any other argument is not owned (the previous value is released, the slot becomes
-    /// borrowed). At loop exit a loop-owned slot is released with no entry-pointer guard.
+    /// function whose parameter class the pass takes. Only these slots carry TCO ownership in codegen: an
+    /// argument that is the slot's own parameter temp is passed through (nothing happens), an argument listed
+    /// in `TailCall::fresh` carries its own +1 (the slot's previous loop-owned value is released, the slot
+    /// becomes loop-owned), any other argument is not owned (the previous value is released, the slot becomes
+    /// borrowed). At loop exit a loop-owned slot is released. Any other slot (a scalar, an immortal value)
+    /// has no TCO ownership at all.
     pub tco_exact_slots: Vec<usize>,
     /// Set by `rc_insert`: the module-global slots whose (immutable) store this function's pass-taken class
     /// CONSUMES, i.e. moves its reference into the global. Keyed by slot, not by the stored temp, so that the exact

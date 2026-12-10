@@ -244,9 +244,9 @@ jobs:
           LIN_VERIFY_RC: exact
         run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
 
-      - name: No ownership class is left to the lowerer's RC
-        # The lowerer's hand-placed RC is stripped after rc_insert (ADR-126), so a class rc_insert
-        # does not take is unmanaged, not merely unoptimised. The gate must stay at zero.
+      - name: No ownership class is left unmodelled by rc_insert
+        # rc_insert is the sole source of RC (ADR-126); a class it does not take is an internal
+        # compiler error. The gate counts them over the whole corpus and must stay at zero.
         run: scripts/rc-untaken-check.sh ./target/debug/lin
 
       - name: Type-check the RAPTOR port (every module and entry point)

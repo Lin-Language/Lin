@@ -160,20 +160,20 @@ RC is inserted, optimised, and lowered entirely through the **LinIR pipeline** �
 
 ```
 TypedModule
-  → lower_module_with_imports (lin-ir/src/lower) : scope-frame ownership inserts
-                                                   pessimistic Retain/Release/CloneBox/FreeBoxShell
+  → lower_module_with_imports (lin-ir/src/lower) : flat IR with no RC instructions
+  → rc_insert::run (lin-ir/src/rc_insert)        : derives every Retain/Release/CloneBox/shell free
   → ownership_verify::infer_conventions          : per-param/per-return ownership annotation
   → rc_elide::elide_rc (lin-ir/src/rc_elide)     : liveness-driven elision of redundant pairs
   → compile_module_from_ir (lin-codegen)         : each Retain/Release → a repr-dispatched runtime call
 ```
 
-All four stages run on every build; the elision pass is **always** invoked (`rc_elide::elide_rc(&mut ir_module)` in `lib.rs`), not gated or optional.
+All five stages run on every build; the elision pass is **always** invoked (`rc_elide::elide_rc(&mut ir_module)` in `lib.rs`), not gated or optional.
 
-### Lowering (`lin-ir/src/lower`)
+### Lowering (`lin-ir/src/lower`) and the ownership pass (`lin-ir/src/rc_insert.rs`)
 
-Lowering inserts RC **pessimistically** — `elide_rc` removes provably-redundant pairs afterward. Ownership is tracked by a stack of **scope frames** (`scope_owned: Vec<Vec<(Temp, Type)>>`): every freshly-owned heap/union temp is `register_owned`-ed at its origin and released when its scope pops (`pop_scope_releasing_keep`, which transfers — rather than releases — temps named in the `keep` set so a returned value's obligation moves to the caller). Container inserts, call-argument boxing, var/global stores, index/field projections, and tail calls each adjust ownership at their site. The model: each owned reference has exactly one releasing owner; transfers move the obligation; borrows net to zero.
+The lowerer emits no reference counting (ADR-126, stage 9 items 8-9; a `debug_assert` in `FuncBuilder::emit` enforces it). The scope-frame model it used to run (`scope_owned`, `register_owned`, `pop_scope_releasing_keep`, `transfer_into_container`, `release_owned_for_tail_call`, `retain_borrowed_tail_args`) is deleted. `rc_insert` derives every RC instruction from what each definition gives the function and what each use does with its operand. It works per alias class, Perceus style. A value it does not model (an *untaken* class) is an internal compiler error that names the function, the type and the reason. There is no fallback, and `scripts/rc-untaken-check.sh` keeps the corpus at zero. See `docs/COMPILER.md` (Ownership insertion pass) for the model.
 
-The **tail-call path** is special: scope-exit releases emitted *after* a `TailCall` would land in the dead `tco_post` block and never run (leaking once per iteration), so owned temps are drained on the *live* block before the back-edge (`release_owned_for_tail_call`), distinguishing pass-through args (release the registration) from transferring args (keep the transferred +1).
+Self tail calls follow the same protocol. `rc_insert` lists the parameter slots whose class it takes (`tco_exact_slots`) and the tail arguments that carry their own +1 (`TailCall::fresh`). Codegen keeps an ownership flag only for those slots. The flag says whether the loop owns the slot's current value, which is released on the next back-edge or at loop exit.
 
 **RC-related IR instructions** (`lin-ir/src/ir.rs`):
 

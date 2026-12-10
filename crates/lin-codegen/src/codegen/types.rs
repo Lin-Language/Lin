@@ -465,10 +465,10 @@ impl<'ctx> Codegen<'ctx> {
     /// param slot, each iteration overwrites the slot with a fresh packed struct WITHOUT releasing
     /// the prior one — the old struct + ALL its heap fields (stopTimes buffer, maps, strings) leak
     /// once per iteration (linear scaling). Including heap-bearing sealed records here arms the
-    /// back-edge `emit_tco_release_old` + loop-exit `emit_tco_release_final` for them (both route
-    /// through `emit_release_repr` → `emit_sealed_release`, which decrements the header rc and walks
-    /// the heap fields). The alias guards in those helpers prevent double-freeing a struct still
-    /// referenced by a new arg / the returned value / a borrowed entry param.
+    /// back-edge and loop-exit releases (`emit_tco_release_owned` / `emit_tco_release_exit`) for them
+    /// (both route through `emit_release_repr` → `emit_sealed_release`, which decrements the header rc
+    /// and walks the heap fields). Whether the loop owns the slot's value is `rc_insert`'s protocol
+    /// (`tco_exact_slots` / `TailCall::fresh`).
     ///
     /// A PURELY-scalar sealed record (`sealed_record_is_heap_bearing` is false) is RC-SUPPRESSED and
     /// often stack-resident (an immortal-rc `sealed_stack` alloca): it holds no owned heap reference,
