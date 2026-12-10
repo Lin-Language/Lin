@@ -674,6 +674,17 @@ fn cmp_int_float(i: i128, f: f64) -> std::cmp::Ordering {
     }
 }
 
+/// Total order on two floats: NaN after every number (all NaNs equal), `-0.0 == 0.0`.
+fn sort_cmp_floats(x: f64, y: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (x.is_nan(), y.is_nan()) {
+        (true, true) => Equal,
+        (true, false) => Greater,
+        (false, true) => Less,
+        (false, false) => x.partial_cmp(&y).unwrap_or(Equal),
+    }
+}
+
 /// Exact total order on primitive numbers for `sortBy` keys: integers and floats compare by
 /// mathematical value with no lossy conversion (so `2^53 + 1` sorts after the float `2^53`), and
 /// NaN sorts after every other number (all NaNs equal). `-0.0` equals `0.0`.
@@ -681,12 +692,7 @@ unsafe fn sort_cmp_numbers(at: u8, ap: u64, bt: u8, bp: u64) -> std::cmp::Orderi
     use std::cmp::Ordering::*;
     match (sort_num(at, ap), sort_num(bt, bp)) {
         (SortNum::Int(x), SortNum::Int(y)) => x.cmp(&y),
-        (SortNum::Float(x), SortNum::Float(y)) => match (x.is_nan(), y.is_nan()) {
-            (true, true) => Equal,
-            (true, false) => Greater,
-            (false, true) => Less,
-            (false, false) => x.partial_cmp(&y).unwrap_or(Equal),
-        },
+        (SortNum::Float(x), SortNum::Float(y)) => sort_cmp_floats(x, y),
         (SortNum::Int(x), SortNum::Float(y)) => {
             if y.is_nan() { Less } else { cmp_int_float(x, y) }
         }
@@ -764,6 +770,43 @@ pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 
     }
 }
 
+/// Stable permutation for keys that are all `Int32`, all `Int64` or all `Float64`: sorts `(key, index)`
+/// pairs with a direct comparison (same order as `lin_tagged_sort_cmp`: NaN after every number, all NaNs
+/// equal, `-0.0 == 0.0`). `None` for any other key mix.
+unsafe fn sort_perm_uniform_numeric(views: &[TaggedVal]) -> Option<Vec<u32>> {
+    let first = views.first()?.tag;
+    if !views.iter().all(|v| v.tag == first) {
+        return None;
+    }
+    match first {
+        TAG_INT32 | TAG_INT64 => {
+            let mut keyed: Vec<(i64, u32)> = views
+                .iter()
+                .enumerate()
+                .map(|(i, v)| match sort_num(v.tag, v.payload) {
+                    SortNum::Int(k) => (k as i64, i as u32),
+                    SortNum::Float(_) => unreachable!("integer tag decoded as float"),
+                })
+                .collect();
+            keyed.sort_by_key(|&(k, _)| k);
+            Some(keyed.into_iter().map(|(_, i)| i).collect())
+        }
+        TAG_FLOAT64 => {
+            let mut keyed: Vec<(f64, u32)> = views
+                .iter()
+                .enumerate()
+                .map(|(i, v)| match sort_num(v.tag, v.payload) {
+                    SortNum::Float(k) => (k, i as u32),
+                    SortNum::Int(_) => unreachable!("float tag decoded as integer"),
+                })
+                .collect();
+            keyed.sort_by(|a, b| sort_cmp_floats(a.0, b.0));
+            Some(keyed.into_iter().map(|(_, i)| i).collect())
+        }
+        _ => None,
+    }
+}
+
 /// `sortBy` permutation (std/array, via a `lin-runtime` FFI import): the stable ascending order of the
 /// indices `0..keys.len()` by `keys[i]`, as a fresh flat `Int32[]`. Orders with `lin_tagged_sort_cmp`
 /// (ADR-127) over borrowed views of the keys, so there is no closure call or allocation per comparison.
@@ -787,6 +830,13 @@ pub unsafe extern "C-unwind" fn lin_sort_perm(arr: *const crate::array::LinArray
         crate::fault::runtime_fault("sortBy: too many elements to sort");
     }
     let views: Vec<TaggedVal> = (0..n).map(|i| sort_elem(arr, i)).collect();
+    if let Some(order) = sort_perm_uniform_numeric(&views) {
+        let out = crate::array::lin_flat_array_alloc_i32(n as u64);
+        for i in order {
+            crate::array::lin_flat_array_push_i32(out, i as i32);
+        }
+        return out;
+    }
     let mut order: Vec<u32> = (0..n as u32).collect();
     // `sort_by` may panic on a comparator that is not a total order; a panic must not cross the C ABI.
     let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
