@@ -763,11 +763,11 @@ pub struct LinFunction {
     /// Empty by default; the pass is a no-op when the pattern is absent.
     pub substr_fuse: HashMap<Temp, [Temp; 3]>,
     /// Get-set fusion set (populated by `getset_map_fuse::run`). Contains the `dst` temp of an
-    /// `Index { key: fused_slice_key }` instruction whose NEXT instruction in the same block is an
-    /// `IndexSet { object: same, key: same_fused_key }` and whose `dst` is used ONLY by that
-    /// `IndexSet`'s value computation (so the combined read-modify-write is safe to fuse into a
-    /// single `lin_map_upsert_slot_bytes` probe).  Codegen uses this to emit ONE probe instead of
-    /// a separate `get_bytes` + `set_bytes`.
+    /// `Index` on a flat-scalar `{ String: T }` / `{ Int: T }` global map whose key temp is written
+    /// back by an `IndexSet` on EVERY path before the function exits (see the pass header for the
+    /// full contract). Codegen emits ONE find-or-insert probe (`lin_map_upsert_slot[_bytes|_int]`)
+    /// at the `Index` and writes the new value through the returned slot at each such `IndexSet`,
+    /// falling back to the plain get/set when the runtime declines the slot.
     pub getset_fuse: std::collections::HashSet<Temp>,
     /// Set by `rc_insert` when it took at least one class of this function: its retains and releases
     /// are then placed by liveness (a parent can be released at its last use), and `rc_elide` must not

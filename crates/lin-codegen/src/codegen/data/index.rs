@@ -1188,7 +1188,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Get-set fusion: emit `lin_map_upsert_slot_bytes` / `lin_map_upsert_slot` for the Index half of a fused pair.
     ///
-    /// Called at Index-emit time when `dst ∈ func.getset_fuse` AND the key is a byte-slice temp.
+    /// Called at Index-emit time when `dst ∈ func.getset_fuse`; the key is a byte-slice temp or a `LinString*`.
     /// Emits ONE probe that finds-or-inserts the slot and returns the old value as a `TaggedVal*`.
     /// Stores `(object, key, slot_ptr, is_new_alloca)` in `upsert_slot_map` for the matching IndexSet.
     ///
@@ -1197,7 +1197,10 @@ impl<'ctx> Codegen<'ctx> {
     ///   - Pointer to an entry-block TaggedVal alloca holding `{tag: value_tag, payload: old_payload}`
     ///     when the key already existed.
     ///
-    /// Only safe when `is_flat_scalar_map(obj_ty)` (guaranteed by the IR pass).
+    /// Only safe when the container is a flat-scalar map (guaranteed by the IR pass). When the runtime
+    /// declines the slot (null: MIXED layout, another value tag, a null container) the read is the
+    /// ordinary get produced by `plain_get`, and `upsert_slot_map` holds the null slot so the
+    /// matching IndexSet falls back to the ordinary set.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_upsert_index(
         &mut self,
@@ -1256,28 +1259,63 @@ impl<'ctx> Codegen<'ctx> {
         // Store keyed by key_temp: the IndexSet will look up by its own key temp.
         upsert_slot_map.insert(key_temp, (dst, slot_ptr, is_new_alloca));
 
-        // Build the `cur` result: null ptr when is_new==1, else a TaggedVal pointing to old_tv_alloca.
-        let is_new_val = self.builder.load(i8_ty, is_new_alloca, "gs_isnewv").into_int_value();
-        let is_new_bool = self.builder.int_compare(
-            IntPredicate::NE, is_new_val, i8_ty.const_zero(), "gs_isnew_bool");
+        // The runtime declines a slot (null) for a map it cannot hold as bare payloads (MIXED layout,
+        // another value tag, a null container). The read is then an ordinary get whose result is
+        // copied into the same `is_new` / `old_tv` allocas the fast path fills, so `cur` is built
+        // identically below; the write falls back to an ordinary set.
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let fast_b = self.context.append_basic_block(llvm_fn, "gs_fast");
+        let slow_b = self.context.append_basic_block(llvm_fn, "gs_plain");
+        let slow_has_b = self.context.append_basic_block(llvm_fn, "gs_plain_has");
+        let slow_none_b = self.context.append_basic_block(llvm_fn, "gs_plain_none");
+        let tail_b = self.context.append_basic_block(llvm_fn, "gs_tail");
+        let tv_tag_p = unsafe {
+            self.builder.gep(i8_ty, old_tv_alloca, &[i64_ty.const_zero()], "gs_tvtag_p")
+        };
+        let tv_pay_p = unsafe {
+            self.builder.gep(i8_ty, old_tv_alloca, &[i64_ty.const_int(8, false)], "gs_tvpay_p")
+        };
 
-        // Load old payload from slot+SLOT_VAL_OFF (8 bytes).
+        let slot_i = self.builder.ptr_to_int(slot_ptr, i64_ty, "gs_slot_i");
+        let slot_null = self.builder.int_compare(IntPredicate::EQ, slot_i, i64_ty.const_zero(), "gs_slot_null");
+        self.builder.conditional_branch(slot_null, slow_b, fast_b);
+
+        self.builder.position_at_end(slow_b);
+        let got = match key {
+            UpsertKey::Bytes(data_ptr, key_len) => self.builder.call(
+                self.rt.map_get_bytes, &[map_ptr.into(), data_ptr.into(), key_len.into()], "gs_plain_get"),
+            UpsertKey::Str(key_ptr) => self.builder.call(
+                self.rt.map_get, &[map_ptr.into(), key_ptr.into()], "gs_plain_get"),
+        }.try_as_basic_value().unwrap_basic().into_pointer_value();
+        let got_i = self.builder.ptr_to_int(got, i64_ty, "gs_got_i");
+        let got_null = self.builder.int_compare(IntPredicate::EQ, got_i, i64_ty.const_zero(), "gs_got_null");
+        self.builder.conditional_branch(got_null, slow_none_b, slow_has_b);
+        self.builder.position_at_end(slow_none_b);
+        self.builder.store(is_new_alloca, i8_ty.const_int(1, false));
+        self.builder.unconditional_branch(tail_b);
+        self.builder.position_at_end(slow_has_b);
+        self.builder.store(is_new_alloca, i8_ty.const_zero());
+        let got_tag = self.builder.load(i8_ty, got, "gs_got_tag");
+        self.builder.store(tv_tag_p, got_tag);
+        let got_pay_p = unsafe { self.builder.gep(i8_ty, got, &[i64_ty.const_int(8, false)], "gs_got_pp") };
+        let got_pay = self.builder.load(i64_ty, got_pay_p, "gs_got_pay");
+        self.builder.store(tv_pay_p, got_pay);
+        self.builder.unconditional_branch(tail_b);
+
+        self.builder.position_at_end(fast_b);
         let slot_val_p = unsafe {
             self.builder.gep(i8_ty, slot_ptr, &[i64_ty.const_int(8, false)], "gs_slot_vp")
         };
         let old_payload = self.builder.load(i64_ty, slot_val_p, "gs_old_pl").into_int_value();
-
-        // Write {tag, payload} into old_tv_alloca (tag @+0 as i8, payload @+8 as i64).
-        let tv_tag_p = unsafe {
-            self.builder.gep(i8_ty, old_tv_alloca, &[i64_ty.const_zero()], "gs_tvtag_p")
-        };
         self.builder.store(tv_tag_p, i8_ty.const_int(value_tag as u64, false));
-        let tv_pay_p = unsafe {
-            self.builder.gep(i8_ty, old_tv_alloca, &[i64_ty.const_int(8, false)], "gs_tvpay_p")
-        };
         self.builder.store(tv_pay_p, old_payload);
+        self.builder.unconditional_branch(tail_b);
 
-        // Select: if is_new → null ptr (caller sees TAG_NULL / absent key); else → &old_tv_alloca.
+        self.builder.position_at_end(tail_b);
+        // `cur`: null ptr when the key was absent, else the old value in `old_tv_alloca`.
+        let is_new_val = self.builder.load(i8_ty, is_new_alloca, "gs_isnewv").into_int_value();
+        let is_new_bool = self.builder.int_compare(
+            IntPredicate::NE, is_new_val, i8_ty.const_zero(), "gs_isnew_bool");
         let null_ptr_v: BasicValueEnum<'ctx> = ptr_ty.const_null().into();
         let old_tv_ptr: BasicValueEnum<'ctx> = old_tv_alloca.into();
         let cur_tv = self.builder.select(is_new_bool, null_ptr_v, old_tv_ptr, "gs_cur_tv");

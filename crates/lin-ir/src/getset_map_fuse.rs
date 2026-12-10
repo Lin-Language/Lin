@@ -42,10 +42,12 @@ fn run_fn(func: &mut LinFunction) {
 
     // Map from temp → GlobalValGet slot (for temps that are direct GlobalValGet results).
     let mut gvg_slot: HashMap<Temp, usize> = HashMap::new();
-    for block in &func.blocks {
-        for instr in &block.instructions {
+    let mut gvg_def: HashMap<Temp, (usize, usize)> = HashMap::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (ii, instr) in block.instructions.iter().enumerate() {
             if let Instruction::GlobalValGet { dst, slot, .. } = instr {
                 gvg_slot.insert(*dst, *slot);
+                gvg_def.insert(*dst, (bi, ii));
             }
         }
     }
@@ -85,17 +87,36 @@ fn run_fn(func: &mut LinFunction) {
                 None => continue,
             };
 
+            // `m` must be a fresh load of the slot in this block with nothing that could reassign the
+            // slot or grow the map between that load and the Index (the key expression is evaluated
+            // after the object load).
+            let def_ok = match gvg_def.get(&m) {
+                Some(&(db, di)) if db == bi && di < ii => {
+                    !func.blocks[bi].instructions[di + 1..ii].iter().any(|i| check_map_write(slot_s, i, &gvg_slot))
+                }
+                _ => false,
+            };
+            if !def_ok { continue; }
+
             // Every path from the Index must reach an IndexSet on (slot_s, k) before the function
-            // returns, with no call, no other write to the map and no loop back to the Index in between.
+            // returns, with no call, no other write to any map, no reassignment of the slot and no
+            // loop back to the Index in between.
             let mut reached: HashSet<(usize, usize)> = HashSet::new();
-            let mut in_progress: HashSet<usize> = HashSet::new();
-            let mut done: HashSet<usize> = HashSet::new();
-            in_progress.insert(bi);
-            let ok = paths_reach_set(
-                func, &succs, &gvg_slot, slot_s, k, bi, ii + 1,
-                &mut in_progress, &mut done, &mut reached,
-            );
-            if !ok || reached.is_empty() { continue; }
+            let mut window_gvgs: HashSet<Temp> = HashSet::new();
+            if !paths_reach_set(func, &succs, &gvg_slot, slot_s, k, bi, ii + 1, &mut reached, &mut window_gvgs)
+                || reached.is_empty()
+            {
+                continue;
+            }
+
+            // Each fused write must target the map the Index read: the same load, or a load made inside
+            // the window (a load made before the Index could name a different map if a call or a
+            // reassignment of the slot sits between it and the Index).
+            let objects_ok = reached.iter().all(|&(rb, ri)| match &func.blocks[rb].instructions[ri] {
+                Instruction::IndexSet { object, .. } => *object == m || window_gvgs.contains(object),
+                _ => false,
+            });
+            if !objects_ok { continue; }
 
             // Each IndexSet on this key temp anywhere in the function must be one of those targets
             // (a stray one would be fused against a slot pointer that does not dominate it).
@@ -126,7 +147,8 @@ fn run_fn(func: &mut LinFunction) {
 
 /// True when every control-flow path leaving `(block, start)` reaches an `IndexSet` of `key` on map
 /// slot `slot_s` without passing a hazard (`check_map_write`), a function exit, or a cycle. The
-/// `IndexSet`s that end each path are collected in `reached`.
+/// `IndexSet`s that end each path are collected in `reached`, and every load of the slot met on the
+/// way in `window_gvgs`. Iterative, so a long chain of blocks cannot overflow the stack.
 #[allow(clippy::too_many_arguments)]
 fn paths_reach_set(
     func: &LinFunction,
@@ -136,55 +158,88 @@ fn paths_reach_set(
     key: Temp,
     block: usize,
     start: usize,
-    in_progress: &mut HashSet<usize>,
-    done: &mut HashSet<usize>,
     reached: &mut HashSet<(usize, usize)>,
+    window_gvgs: &mut HashSet<Temp>,
 ) -> bool {
-    let instrs = &func.blocks[block].instructions;
-    for pos in start..instrs.len() {
-        if let Instruction::IndexSet { key: k2, object: m2, obj_ty, .. } = &instrs[pos] {
-            if *k2 == key && gvg_slot.get(m2).copied() == Some(slot_s) && is_flat_scalar_map(obj_ty) {
-                reached.insert((block, pos));
-                return true;
+    // Some(true): every path from here ends in a write; Some(false): a bad path; None: look at successors.
+    let mut scan = |b: usize, from: usize| -> Option<bool> {
+        let instrs = &func.blocks[b].instructions;
+        for pos in from..instrs.len() {
+            match &instrs[pos] {
+                Instruction::IndexSet { key: k2, object: m2, obj_ty, .. }
+                    if *k2 == key && gvg_slot.get(m2).copied() == Some(slot_s) && is_flat_scalar_map(obj_ty) =>
+                {
+                    reached.insert((b, pos));
+                    return Some(true);
+                }
+                Instruction::GlobalValGet { dst, slot, .. } if *slot == slot_s => {
+                    window_gvgs.insert(*dst);
+                }
+                instr => {
+                    if check_map_write(slot_s, instr, gvg_slot) {
+                        return Some(false);
+                    }
+                }
             }
         }
-        if check_map_write(slot_s, &instrs[pos], gvg_slot) {
+        if succs[b].is_empty() { Some(false) } else { None }
+    };
+
+    match scan(block, start) {
+        Some(r) => return r,
+        None => {}
+    }
+    let mut in_progress: HashSet<usize> = HashSet::new();
+    let mut done: HashSet<usize> = HashSet::new();
+    in_progress.insert(block);
+    let mut stack: Vec<(usize, usize)> = vec![(block, 0)];
+    while let Some(top) = stack.last_mut() {
+        let (b, i) = (top.0, top.1);
+        if i >= succs[b].len() {
+            stack.pop();
+            in_progress.remove(&b);
+            done.insert(b);
+            continue;
+        }
+        top.1 += 1;
+        let s = succs[b][i];
+        if done.contains(&s) {
+            continue;
+        }
+        if in_progress.contains(&s) {
             return false;
         }
-    }
-    if succs[block].is_empty() {
-        return false;
-    }
-    for &s in &succs[block] {
-        if done.contains(&s) { continue; }
-        if in_progress.contains(&s) { return false; }
-        in_progress.insert(s);
-        let ok = paths_reach_set(func, succs, gvg_slot, slot_s, key, s, 0, in_progress, done, reached);
-        in_progress.remove(&s);
-        if !ok { return false; }
-        done.insert(s);
+        match scan(s, 0) {
+            Some(true) => {
+                done.insert(s);
+            }
+            Some(false) => return false,
+            None => {
+                in_progress.insert(s);
+                stack.push((s, 0));
+            }
+        }
     }
     true
 }
 
-/// Returns true if `instr` could invalidate the held upsert slot pointer across the
-/// get→set window: a write to slot_s (GlobalValSet), an IndexSet on slot_s, OR ANY CALL.
+/// Returns true if `instr` could invalidate the held upsert slot pointer, or redirect the fused
+/// write, between the read and the write: a `GlobalValSet` of the slot, any call, or any
+/// `IndexSet` / `FieldSet` (other than the fused write itself, which the caller matches first) on
+/// something that is not provably an array.
 ///
-/// The Call guard is load-bearing for SOUNDNESS: the fused codegen holds the raw slot
-/// pointer returned by `lin_map_upsert_slot_bytes` (obtained at the get) and writes through
-/// it at the set. A call in the window that inserts into the SAME map can trigger a
-/// SwissTable grow → the slots array is reallocated and freed → the held pointer dangles
-/// (use-after-free at the set). A callee can reach the map via the global slot even when
-/// it is not visible as an IndexSet in this function's CFG, so we cannot prove a call is
-/// map-free here. Conservatively disqualify the fusion whenever the window contains a call.
-/// (knucleotide's window is pure null-check + i64 add, so it still fuses.)
-fn check_map_write(slot_s: usize, instr: &Instruction, gvg_slot: &HashMap<Temp, usize>) -> bool {
+/// The call and map-write guards are load-bearing for SOUNDNESS: codegen holds the raw slot pointer
+/// returned by `lin_map_upsert_slot*` at the read and writes through it at the write. An insert into
+/// the SAME map in between can grow the table, freeing the slots array and leaving the held pointer
+/// dangling. A callee, or a write through an alias of the map (another global, a capture, a
+/// parameter), can reach the map without being visible as an IndexSet on this slot, so any call, and
+/// any write to a value that might be a map, disqualifies the pair. (knucleotide's window is a null
+/// check and an add, so it still fuses.)
+fn check_map_write(slot_s: usize, instr: &Instruction, _gvg_slot: &HashMap<Temp, usize>) -> bool {
     match instr {
         Instruction::GlobalValSet { slot, .. } => *slot == slot_s,
-        Instruction::IndexSet { object: m2, .. } => {
-            gvg_slot.get(m2).copied() == Some(slot_s)
-        }
-        // Any call may grow/reallocate the map (directly or transitively) → dangling slot.
+        Instruction::IndexSet { obj_ty, .. } => !matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)),
+        Instruction::FieldSet { .. } => true,
         Instruction::Call { .. } | Instruction::CallIntrinsic { .. } => true,
         _ => false,
     }
