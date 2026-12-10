@@ -474,7 +474,7 @@ jobs:
   # under TSan, building std instrumented via -Zbuild-std (requires the rust-src component).
   tsan:
     name: TSan (lin-runtime, Linux)
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    runs-on: ubuntu-22.04
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
@@ -507,8 +507,7 @@ jobs:
 
       - name: Restore cargo cache
         id: cache
-        continue-on-error: true
-        uses: useblacksmith/cache/restore@v5
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -545,8 +544,7 @@ jobs:
       # cancelled by the next push long before their tests finish.
       - name: Save cargo cache
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: useblacksmith/cache/save@v5
+        uses: actions/cache/save@v4
         with:
           path: |
             ~/.cargo/registry
