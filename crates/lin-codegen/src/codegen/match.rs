@@ -1164,7 +1164,7 @@ impl<'ctx> Codegen<'ctx> {
                 // retain/release — verified leak-free (RSS-flat over millions of narrowings). The
                 // owning side (func.rs `sealed_array_projection_from_union`) fully releases the source
                 // box to balance this retain.
-                return self.sealed_array_project_owned(val, from_ty, to_ty);
+                return self.sealed_array_project_owned(val, from_ty, to_ty, true);
             }
             // Non-union source (e.g. `Array<Json> → R[]` from a val binding's Coerce). The source array
             // is independently registered_owned in the IR scope, so the lowerer emits TWO scope-exit
@@ -1174,7 +1174,7 @@ impl<'ctx> Codegen<'ctx> {
             // before the caller's reference is dropped → UAF. Use `sealed_array_project_owned`, which
             // RETAINS in kp path, balancing the two scope-exit releases against the two decrements.
             // (Its rebuild path is unconditionally +1, so only the kp path's retain matters here.)
-            return self.sealed_array_project_owned(val, from_ty, to_ty);
+            return self.sealed_array_project_owned(val, from_ty, to_ty, true);
         }
         if from_sealed_arr && !to_sealed_arr {
             if Self::is_union_type(to_ty) {
