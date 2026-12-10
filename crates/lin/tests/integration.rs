@@ -33388,8 +33388,8 @@ print("${shape({ "kind": "a", "n": 1 })}${shape({ "kind": "b", "n": 1 })}${shape
     );
     let shape = ir_function(&ir, "shape");
     assert!(
-        shape.contains("@lin_tagged_eq"),
-        "an object-shape match must still dispatch through lin_tagged_eq:\n{shape}"
+        shape.contains("@lin_value_has_field") && !shape.contains("@lin_box_str") && !shape.contains("@lin_tagged_eq"),
+        "an object-shape match tests the field inline without boxing the literal:\n{shape}"
     );
     let out = run(src);
     assert_eq!(out, vec!["str-hi int-7 str int", "AB?"]);
