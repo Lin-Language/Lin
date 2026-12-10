@@ -13,7 +13,7 @@ use crate::liveness::instr_use_def;
 use lin_check::types::Type;
 
 fn is_plain_scalar(t: &Type) -> bool {
-    (t.is_numeric() && !matches!(t, Type::IntLit(_))) || matches!(t, Type::Bool)
+    t.is_numeric() || matches!(t, Type::Bool)
 }
 
 pub fn run(module: &mut LinModule) {

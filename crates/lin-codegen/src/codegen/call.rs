@@ -296,7 +296,7 @@ impl<'ctx> Codegen<'ctx> {
         typed: Option<(u32, PointerValue<'ctx>)>,
     ) -> BasicValueEnum<'ctx> {
         let wrapper_fn = self.boxed_abi_wrapper_ret(named_fn, lin_ret_ty, lin_param_tys);
-        let desc_name = descriptor.map(|d| inkwell::values::AnyValue::print_to_string(&d).to_string()).unwrap_or_default();
+        let desc_name = descriptor.map(|d| d.get_name().to_string_lossy().into_owned()).unwrap_or_default();
         let key = format!("__scls_{}_{}_{}", wrapper_fn.get_name().to_string_lossy(), desc_name, typed.map_or(0, |t| t.0));
         if let Some(g) = self.module.get_global(&key) {
             return g.as_pointer_value().into();

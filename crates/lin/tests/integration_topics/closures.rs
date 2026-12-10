@@ -137,6 +137,37 @@ print(await(async(() => n(1))))
     let many = leak_counts_with_leak_runtime_env(&src.replace("range(0, 600)", "range(0, 1200)"), "inline_env_b", &[]);
     if let (Some((live_a, total_a)), Some((live_b, total_b))) = (few, many) {
         assert_eq!(live_a, live_b, "closures leaked per creation");
-        assert!(total_b - total_a <= 600 + 100, "a closure and its env took more than one allocation: {total_a} vs {total_b}");
+        assert!(total_b - total_a <= 700, "a closure and its env took more than one allocation: {total_a} vs {total_b}");
+    }
+}
+
+#[test]
+fn test_six_capture_closure_cloned_through_async_and_partial_application_release_cleanly() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { async, await } from "std/async"
+val mk6 = (a: Int64, b: Int64, c: Int64, d: String, e: Int64, f: Int64): (Int64) => String =>
+  (x: Int64): String => "${d}${toString(x + a + b + c + e + f)}"
+val add6 = (a: Int64, b: Int64, c: Int64, d: Int64, e: Int64, f: Int64): Int64 => a + b + c + d + e + f
+val g = mk6(1, 2, 3, "s", 4, 5)
+val p = add6(1, 2, 3, 4, 5,)
+var total: Int64 = 0
+range(0, 40).for(i =>
+  val h = mk6(i, 2, 3, "t", 4, 5)
+  val r = await(async(() => h(i)))
+  val q = await(async(() => g(i)))
+  total = total + p(i)
+  print("${r} ${q}")
+)
+print(toString(total))
+"#;
+    let out = run(src);
+    assert_eq!(out.len(), 41);
+    assert_eq!(out[0], "t14 s15");
+    let few = leak_counts_with_leak_runtime_env(src, "six_cap_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&src.replace("range(0, 40)", "range(0, 80)"), "six_cap_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "six-capture closures leaked per use");
     }
 }

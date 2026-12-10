@@ -172,11 +172,12 @@ pub unsafe extern "C" fn lin_closure_release(ptr: *mut u8) {
             release_captures(env_ptr, cap_desc);
         }
         // A closure built with its env in the same allocation points `env_ptr` just past the 56-byte
-        // header and records `env_size == 0`; the env's own offset-0 word holds the env byte size, so
+        // header and records `env_size == 0` (a separate env always records its non-zero size, so an
+        // env that merely sits next to the closure is never mistaken for an inline one); the env's own offset-0 word holds the env byte size, so
         // the one block is `56 + env bytes`. Otherwise the env is a separate allocation.
         let mut total = 56usize;
         if !env_ptr.is_null() {
-            if env_ptr == ptr.add(56) {
+            if env_size == 0 && env_ptr == ptr.add(56) {
                 total += *(env_ptr as *const u64) as usize;
             } else if env_size > 0 {
                 let env_layout = std::alloc::Layout::from_size_align_unchecked(env_size as usize, 8);
