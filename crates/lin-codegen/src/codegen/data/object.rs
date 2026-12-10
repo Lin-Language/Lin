@@ -2469,7 +2469,7 @@ impl<'ctx> Codegen<'ctx> {
                         child
                     } else {
                         let child = self.unbox_tagged_val_to_type(tagged, fty);
-                        if Self::is_sum_type(fty) || Self::nullable_sum_type(fty).is_some() {
+                        if Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode) {
                             fresh_sums.push(child);
                         }
                         child

@@ -29630,10 +29630,9 @@ print(opN(null))
     assert_eq!(output, vec!["2003", "2003", "1002", "1002", "9", "0"]);
 }
 
-/// #654: narrowing an `Ex` to the sub-union `Op` re-projects the node into `Op`'s layout, whose `Ex`-typed child
-/// slots are projected fresh (+1) and then retained by the new node; the projector's own reference was never
-/// dropped, so every narrowing leaked the children. Checked under the ASan leak detector and by live-allocation
-/// count (the count must not grow with the number of narrowings).
+/// Narrowing an `Ex` to the sub-union `Op` builds a node in `Op`'s layout whose `Ex`-typed child slots own their
+/// children: a narrowing must not leave a reference behind. Checked under the ASan leak detector and by
+/// live-allocation count (independent of the number of narrowings). #654.
 #[test]
 fn test_recursive_sub_union_narrowing_does_not_leak_children() {
     let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
@@ -29647,14 +29646,18 @@ val route = (e: Ex): Int32 => match e
 val t: Ex = {{ "k": "add", "l": {{ "k": "num", "v": 3 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }} }}
 print(range(0, {n}).reduce(0, (acc, i) => acc + route(t)))
 "#);
-    if let Some(output) = run_asan_case(&prog(3), true, true) {
-        assert_eq!(output, vec!["6009"]);
+    assert_eq!(run_asan_case(&prog(3), false, false).unwrap(), vec!["6009"]);
+    let require = std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_some();
+    match run_asan_case(&prog(3), true, true) {
+        Some(output) => assert_eq!(output, vec!["6009"]),
+        None => assert!(!require, "ASan runtime required but not built"),
     }
-    if let (Some(a), Some(b)) = (
+    match (
         live_allocs_with_leak_runtime(&prog(60), "sub_union_narrow_a"),
         live_allocs_with_leak_runtime(&prog(120), "sub_union_narrow_b"),
     ) {
-        assert_eq!(a, b, "live allocations grow with the number of narrowings ({a} -> {b})");
+        (Some(a), Some(b)) => assert_eq!(a, b, "live allocations grow with the number of narrowings ({a} -> {b})"),
+        _ => assert!(!require, "leak-count runtime required but not built"),
     }
 }
 
