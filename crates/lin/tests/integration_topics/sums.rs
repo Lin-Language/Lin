@@ -101,7 +101,7 @@ val p = async(() => show(mk(2)))
 print(await(p))
 
 type Leaf = { "k": "leaf", "tag": String | Null, "v": Int32 }
-type Node = { "k": "node", "meta": AnyVal, "l": Tree, "r": Tree | Null }
+type Node = { "k": "node", "meta": Int32[] | Null, "l": Tree, "r": Tree | Null }
 type Tree = Leaf | Node
 val build = (d: Int32): Tree =>
   if d == 0 then { "k": "leaf", "tag": if true then "t" else null, "v": d }
@@ -242,4 +242,54 @@ print(area(c) + area(r))
     let body = &body[..body.find("\n}").unwrap_or(body.len())];
     assert!(body.contains("sumnode_tag"), "area must switch on the inline tag:\n{body}");
     assert!(!body.contains("lin_map_get"), "area must not look fields up in a map:\n{body}");
+}
+
+fn emitted_ir(src: &str, tag: &str) -> String {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_{tag}_{id}.lin"));
+    let bin_path = ws.join(format!("target/lin_test_{tag}_{id}"));
+    let ll_path = bin_path.with_extension("ll");
+    fs::write(&src_path, src).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(&ll_path).expect("LLVM IR not emitted");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(&ll_path);
+    ll
+}
+
+// A recursive sum with a tagged field and a nullable child is a packed node; the same sum with an
+// `AnyVal` nested anywhere in a field type (array, record, function) stays boxed.
+#[test]
+fn test_recursive_sum_with_tagged_field_is_packed_and_nested_anyval_stays_boxed() {
+    let packed = |field: &str| {
+        let src = format!(
+            r##"import {{ print }} from "std/io"
+type Leaf = {{ "k": "leaf", "v": Int32 }}
+type Node = {{ "k": "node", "meta": {field}, "l": Tree, "r": Tree | Null }}
+type Tree = Leaf | Node
+val build = (d: Int32): Tree =>
+  if d == 0 then {{ "k": "leaf", "v": d }}
+  else {{ "k": "node", "meta": null, "l": build(d - 1), "r": null }}
+val depth = (t: Tree): Int32 =>
+  match t
+    is Leaf => 0
+    is Node => 1 + depth(t["l"])
+print(depth(build(3)))
+"##
+        );
+        emitted_ir(&src, "sumpk").contains("call ptr @lin_sumnode_alloc")
+    };
+    assert!(packed("Int32[] | Null"), "a recursive sum with a tagged field must be packed");
+    for field in ["AnyVal[] | Null", "{ \"x\": AnyVal } | Int32 | Null", "((AnyVal) => Int32) | Null"] {
+        assert!(!packed(field), "a field `{field}` mentioning AnyVal must keep the sum boxed");
+    }
 }

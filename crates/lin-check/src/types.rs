@@ -811,11 +811,19 @@ impl Type {
         )
     }
 
-    /// True when `self` is, or contains as a union member, the `AnyVal` marker.
+    /// True when `AnyVal` appears anywhere in `self`'s structure.
     fn mentions_any_val(&self) -> bool {
         match self {
-            Type::TypeVar(u32::MAX) => true,
-            Type::Union(ms) => ms.iter().any(|m| m.mentions_any_val()),
+            Type::TypeVar(n) => *n == u32::MAX,
+            Type::Array(inner)
+            | Type::Iterator(inner)
+            | Type::Stream(inner)
+            | Type::Shared(inner)
+            | Type::Promise(inner) => inner.mentions_any_val(),
+            Type::FixedArray(elems) | Type::Union(elems) | Type::Opaque(_, elems) => elems.iter().any(|t| t.mentions_any_val()),
+            Type::Object { fields, .. } => fields.values().any(|t| t.mentions_any_val()),
+            Type::Map { key, value, .. } => key.mentions_any_val() || value.mentions_any_val(),
+            Type::Function { params, ret, .. } => params.iter().any(|t| t.mentions_any_val()) || ret.mentions_any_val(),
             _ => false,
         }
     }
@@ -1101,7 +1109,7 @@ impl Type {
                         continue;
                     }
                     if let Some(prev) = shared.insert(fk.as_str(), fty) {
-                        if prev != fty && (prev.is_sealed_tagged_field() || fty.is_sealed_tagged_field()) {
+                        if sum_tagged_fields_enabled() && prev != fty && (prev.is_sealed_tagged_field() || fty.is_sealed_tagged_field()) {
                             return None;
                         }
                     }
