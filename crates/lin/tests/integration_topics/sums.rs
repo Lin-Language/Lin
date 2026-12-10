@@ -2,3 +2,244 @@
 
 #[allow(unused_imports)]
 use super::*;
+
+// Sum variants carrying tagged-slot fields (`T | Null`, unions, function types) are packed
+// `SumNode`s: build, match, field read, equality, print, `toJson`/`fromJson` (including rejection of
+// a wrongly typed field), records/arrays/maps holding them, worker transfer, freeze, async, and a
+// recursive sum with a tagged field. The expected output is what the boxed representation
+// (`LIN_NO_SUM_TAGGED=1`) produces.
+#[test]
+fn test_sum_variants_with_tagged_slot_fields() {
+    let out = run(r##"import { print } from "std/io"
+import { toJson, fromJson } from "std/json"
+import { for, range, map } from "std/iter"
+import { push } from "std/array"
+import { worker, request, frozen, async, await } from "std/async"
+
+type A = { "k": "a", "label": String | Null, "n": Int32 }
+type B = { "k": "b", "opt": Int32 | Null, "f": Float64 | Null }
+type C = { "k": "c", "any": Int32 | String[] | Null, "tail": Int32 }
+type D = { "k": "d", "u": Int64 | String, "name": String }
+type E = { "k": "e", "fn": (Int32) => Int32, "base": Int32 }
+type G = { "k": "g", "n": Int32 }
+type S = A | B | C | D
+type F = E | G
+
+val mk = (i: Int32): S =>
+  val r = i % 5
+  if r == 0 then { "k": "a", "label": if i % 2 == 0 then "L${i}" else null, "n": i }
+  else if r == 1 then { "k": "b", "opt": if i % 3 == 0 then null else i, "f": if i % 2 == 0 then 1.5 else null }
+  else if r == 2 then { "k": "c", "any": if i % 2 == 0 then ["a${i}", "b"] else if i % 3 == 0 then i else null, "tail": i }
+  else { "k": "d", "u": if i % 2 == 0 then 7i64 else "s${i}", "name": "nm${i}" }
+
+val mkF = (i: Int32): F =>
+  if i % 2 == 0 then { "k": "e", "fn": (x: Int32) => x + i, "base": i } else { "k": "g", "n": i }
+
+val showF = (f: F): String =>
+  match f
+    is E => "E ${f["fn"](10)} ${f["base"]}"
+    is G => "G ${f["n"]}"
+
+val show = (s: S): String =>
+  match s
+    is A => "A ${s["label"]} ${s["n"]}"
+    is B => "B ${s["opt"]} ${s["f"]}"
+    is C => "C ${s["any"]} ${s["tail"]}"
+    is D => "D ${s["u"]} ${s["name"]}"
+
+range(0, 10).for(i => print(show(mk(i))))
+range(0, 4).for(i => print(showF(mkF(i))))
+
+type Holder = { "a": S, "b": S[] }
+val h: Holder = { "a": mk(0), "b": [mk(0), mk(1), mk(2), mk(3), mk(4)] }
+print(show(h["a"]))
+h["b"].for(x => print(show(x)))
+
+val m = { "p": mk(5), "q": mk(6) }
+print(show(m["p"]))
+print(show(m["q"]))
+
+print(mk(0) == mk(0))
+print(mk(0) == mk(10))
+print(mk(0) == mk(1))
+print(toJson(mk(0)))
+print(toJson(mk(1)))
+print(toJson(mk(3)))
+print(mk(2))
+print(mk(0))
+
+val back = (j: AnyVal): String =>
+  val r = S.fromJson(j)
+  match r
+    is Error => "ERR"
+    else => show(r)
+print(back(mk(0)))
+print(back(mk(1)))
+print(back({ "k": "a", "label": "x", "n": 1 }))
+print(back({ "k": "a", "n": 2 }))
+print(back({ "k": "b", "opt": 4, "f": 2.5 }))
+print(back({ "k": "c", "any": ["z", "y"], "tail": 3 }))
+print(back({ "k": "c", "any": { "z": 1 }, "tail": 3 }))
+print(back({ "k": "d", "u": "str", "name": "q" }))
+print(back({ "k": "d", "u": 12, "name": "q" }))
+print(back({ "k": "a", "label": 5, "n": 1 }))
+print(back({ "k": "b", "opt": "x", "f": null }))
+print(back({ "k": "d", "u": true, "name": "q" }))
+
+val w = worker((msg: S) => show(msg), () => null)
+print(request(w, mk(0)))
+print(request(w, mk(1)))
+print(request(w, mk(3)))
+print(await(async(() => show(mk(4)))))
+
+val fz = frozen(mk(1))
+print(show(fz))
+val fz2 = frozen([mk(0), mk(2), mk(3)])
+fz2.for(x => print(show(x)))
+
+val p = async(() => show(mk(2)))
+print(await(p))
+
+type Leaf = { "k": "leaf", "tag": String | Null, "v": Int32 }
+type Node = { "k": "node", "meta": AnyVal, "l": Tree, "r": Tree | Null }
+type Tree = Leaf | Node
+val build = (d: Int32): Tree =>
+  if d == 0 then { "k": "leaf", "tag": if true then "t" else null, "v": d }
+  else { "k": "node", "meta": [d], "l": build(d - 1), "r": if d % 2 == 0 then build(d - 1) else null }
+val sum = (t: Tree): Int32 =>
+  match t
+    is Leaf => t["v"] + 1
+    is Node =>
+      val r = t["r"]
+      sum(t["l"]) + (if r == null then 0 else sum(r))
+print(sum(build(6)))
+print(build(2))
+print(build(3) == build(3))
+"##);
+    assert_eq!(
+        out,
+        vec![
+            "A L0 0",
+            "B 1 null",
+            "C [\"a2\", \"b\"] 2",
+            "D s3 nm3",
+            "D 7 nm4",
+            "A null 5",
+            "B null 1.5",
+            "C null 7",
+            "D 7 nm8",
+            "D s9 nm9",
+            "E 10 0",
+            "G 1",
+            "E 12 2",
+            "G 3",
+            "A L0 0",
+            "A L0 0",
+            "B 1 null",
+            "C [\"a2\", \"b\"] 2",
+            "D s3 nm3",
+            "D 7 nm4",
+            "A null 5",
+            "B null 1.5",
+            "true",
+            "false",
+            "false",
+            "{\"k\":\"a\",\"label\":\"L0\",\"n\":0}",
+            "{\"k\":\"b\",\"opt\":1,\"f\":null}",
+            "{\"k\":\"d\",\"u\":\"s3\",\"name\":\"nm3\"}",
+            "{\"k\": \"c\", \"any\": [\"a2\", \"b\"], \"tail\": 2}",
+            "{\"k\": \"a\", \"label\": \"L0\", \"n\": 0}",
+            "A L0 0",
+            "B 1 null",
+            "A x 1",
+            "A null 2",
+            "B 4 2.5",
+            "C [\"z\", \"y\"] 3",
+            "ERR",
+            "D str q",
+            "D 12 q",
+            "ERR",
+            "ERR",
+            "ERR",
+            "A L0 0",
+            "B 1 null",
+            "D s3 nm3",
+            "D 7 nm4",
+            "B 1 null",
+            "A L0 0",
+            "C [\"a2\", \"b\"] 2",
+            "D s3 nm3",
+            "C [\"a2\", \"b\"] 2",
+            "8",
+            "{\"k\": \"node\", \"meta\": [2], \"l\": {\"k\": \"node\", \"meta\": [1], \"l\": {\"k\": \"leaf\", \"tag\": \"t\", \"v\": 0}, \"r\": null}, \"r\": {\"k\": \"node\", \"meta\": [1], \"l\": {\"k\": \"leaf\", \"tag\": \"t\", \"v\": 0}, \"r\": null}}",
+            "true",
+        ]
+    );
+}
+
+// An un-narrowed read of a tagged field (`f["expected"]` on the whole sum) hands back an owned copy.
+#[test]
+fn test_sum_tagged_field_read_without_narrowing_is_owned() {
+    let out = run(r##"import { print } from "std/io"
+import { for } from "std/iter"
+import { toJson } from "std/json"
+type Pass = { "type": "pass" }
+type Fail = { "type": "fail", "message": String, "expected": Int32 | String | Null, "actual": Int32 | String | Null }
+type Assertion = Pass | Fail
+val mk = (message: String, expected: Int32 | String | Null, actual: Int32 | String | Null): Assertion =>
+  { "type": "fail", "message": message, "expected": expected, "actual": actual }
+val a = mk("m", 3, "two")
+val arr: Assertion[] = [a, { "type": "pass" }]
+arr.for(f =>
+  print("${toJson(f["expected"])} ${toJson(f["actual"])}")
+)
+print("${toJson(a["expected"])} ${toJson(a["actual"])}")
+val passed: Assertion = { "type": "pass" }
+print(toJson(passed["expected"]))
+"##);
+    assert_eq!(out, vec!["3 \"two\"", "null null", "3 \"two\"", "null"]);
+}
+
+#[test]
+fn test_sum_with_tagged_field_matches_without_map_lookups() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_sumtag_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_sumtag_{}", id));
+    let ll_path = bin_path.with_extension("ll");
+    fs::write(
+        &src_path,
+        r#"import { print } from "std/io"
+type Circle = { "k": "c", "r": Float64, "label": String | Null }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"] * s["r"] * 3.0
+    is Rect => s["w"] * s["h"]
+val c: Shape = { "k": "c", "r": 2.0, "label": null }
+val r: Shape = { "k": "r", "w": 2.0, "h": 3.0 }
+print(area(c) + area(r))
+"#,
+    )
+    .unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(&ll_path).expect("LLVM IR not emitted");
+    let run_out = Command::new(&bin_path).output().expect("run built binary");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(&ll_path);
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "18.0");
+    let start = ll.find("define internal double @area").or_else(|| ll.find("define double @area")).expect("area function");
+    let body = &ll[start..];
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    assert!(body.contains("sumnode_tag"), "area must switch on the inline tag:\n{body}");
+    assert!(!body.contains("lin_map_get"), "area must not look fields up in a map:\n{body}");
+}

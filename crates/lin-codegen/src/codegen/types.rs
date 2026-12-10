@@ -916,6 +916,8 @@ impl<'ctx> Codegen<'ctx> {
             // slot — `Named(self) | Null` (KIND_SEALED below would agree) or, in a narrowed
             // variant whose child the checker unrolled, the `S | Null` union itself.
             8
+        } else if Self::field_slot(fty).is_tagged() {
+            16 // inline `TaggedVal` slot (8-aligned, see `sumnode_slot_align`)
         } else if Self::field_slot(fty).is_heap() && !Self::is_sum_scalar_field(fty) {
             8 // heap field (String/Array/nested-sealed): owned heap pointer slot (Stage 3)
         } else if fty.is_pure_int_lit_union() || matches!(fty, Type::IntLit(_)) {
@@ -935,7 +937,8 @@ impl<'ctx> Codegen<'ctx> {
         let mut offset = Self::SUMNODE_HEADER;
         for (k, fty) in payload_fields.iter() {
             let sz = Self::sumnode_slot_size(fty);
-            offset = (offset + sz - 1) / sz * sz;
+            let al = sz.min(8);
+            offset = (offset + al - 1) / al * al;
             if k == field {
                 return offset;
             }
@@ -949,7 +952,8 @@ impl<'ctx> Codegen<'ctx> {
         let mut offset = Self::SUMNODE_HEADER;
         for fty in payload_fields.values() {
             let sz = Self::sumnode_slot_size(fty);
-            offset = (offset + sz - 1) / sz * sz;
+            let al = sz.min(8);
+            offset = (offset + al - 1) / al * al;
             offset += sz;
         }
         (offset + 7) / 8 * 8

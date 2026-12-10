@@ -393,7 +393,7 @@ impl<'ctx> Codegen<'ctx> {
 
         for (_, slots, bb) in variant_bbs.iter().filter(|(_, v, _)| !v.is_empty()) {
             self.builder.position_at_end(*bb);
-            let known = |k: u32| matches!(k, Self::KIND_STRING | Self::KIND_ARRAY | Self::KIND_SEALED | Self::KIND_SUMNODE | Self::KIND_VARIANT_MAP);
+            let known = |k: u32| matches!(k, Self::KIND_STRING | Self::KIND_ARRAY | Self::KIND_SEALED | Self::KIND_SUMNODE | Self::KIND_VARIANT_MAP | Self::KIND_TAGGED);
             if !slots.iter().all(|(_, k, _, _)| known(*k)) {
                 // A kind the generator does not know: the whole node is finished by the runtime walk.
                 self.builder.call(self.rt.sumnode_release_deep, &[p.into()], "");
@@ -402,6 +402,10 @@ impl<'ctx> Codegen<'ctx> {
             }
             for (off, kind, recursive, fty) in slots.iter().rev() {
                 let slot_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(*off, false)], "dropS_slot") };
+                if *kind == Self::KIND_TAGGED {
+                    self.builder.call(self.rt.tagged_slot_release, &[slot_p.into()], "");
+                    continue;
+                }
                 let v = self.builder.load(ptr_ty, slot_p, "dropS_v").into_pointer_value();
                 match *kind {
                     Self::KIND_STRING => { self.builder.call(self.rt.string_release, &[v.into()], ""); }

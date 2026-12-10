@@ -54,7 +54,7 @@ unsafe fn clone_string(s: *const LinString) -> *mut LinString {
 /// Every other tag keeps its tag with a deep-cloned payload via `transfer_payload` (scalars
 /// verbatim; string/array/map deep-copy; Shared/TarEntry retained). Used by `clone_map`,
 /// `clone_array`, and the CAP_OBJECT env clone so they share one correct implementation.
-unsafe fn transfer_clone_value(src: &TaggedVal) -> TaggedVal {
+pub(crate) unsafe fn transfer_clone_value(src: &TaggedVal) -> TaggedVal {
     use crate::tagged::{TAG_MAP, TAG_RECORD, TAG_SUMNODE};
     if src.tag == TAG_RECORD {
         // Deep-copy the sealed struct directly via clone_sealed (descriptor-walk, no intermediate LinMap).
@@ -150,6 +150,10 @@ pub(crate) unsafe fn clone_sumnode(src: *mut u8) -> *mut u8 {
     crate::sumnode::for_each_variant_slot(fresh, desc, false, |slot| {
         use crate::sumnode::VariantSlot;
         let (p, f): (*mut *mut u8, unsafe fn(*mut u8) -> *mut u8) = match slot {
+            VariantSlot::Tagged(tv) => {
+                *tv = transfer_clone_value(&*tv);
+                return;
+            }
             VariantSlot::Str(p) => (p, |x| clone_string(x as *const LinString) as *mut u8),
             VariantSlot::Array(p) => (p, |x| clone_array(x as *const LinArray) as *mut u8),
             VariantSlot::Sealed(p) => (p, |x| clone_sealed(x as *const u8)),

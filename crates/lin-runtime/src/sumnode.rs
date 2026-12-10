@@ -416,6 +416,8 @@ pub enum VariantSlot {
     Child(*mut *mut u8),
     /// A `{ String: T }` map (`KIND_VARIANT_MAP`).
     Map(*mut *mut u8),
+    /// A 16-byte inline `TaggedVal` slot (`sealed::KIND_TAGGED`), its payload owned by tag.
+    Tagged(*mut crate::tagged::TaggedVal),
 }
 
 /// THE variant-descriptor walk: calls `f` for every heap slot of `node`'s CURRENT variant (selected by
@@ -458,6 +460,7 @@ pub unsafe fn for_each_variant_slot(node: *mut u8, desc: *const u8, reverse: boo
             crate::sealed::KIND_SEALED => f(VariantSlot::Sealed(slot)),
             KIND_SUMNODE => f(VariantSlot::Child(slot)),
             KIND_VARIANT_MAP => f(VariantSlot::Map(slot)),
+            crate::sealed::KIND_TAGGED => f(VariantSlot::Tagged(slot as *mut crate::tagged::TaggedVal)),
             _ => debug_assert!(false, "sumnode descriptor: unknown kind {kind} — possible namespace violation"),
         }
     };
@@ -508,6 +511,7 @@ unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(DropChild))
                 crate::map::lin_map_release(*p as *mut crate::map::LinMap)
             }
         }
+        VariantSlot::Tagged(tv) => crate::tagged::release_tagged_payload_pub(&*tv),
     });
 }
 
@@ -554,6 +558,7 @@ pub unsafe extern "C" fn lin_sumnode_freeze(ptr: *mut u8) {
                 crate::frozen::freeze_map(*p as *mut crate::map::LinMap)
             }
         }
+        VariantSlot::Tagged(tv) => crate::frozen::freeze_payload((*tv).tag, (*tv).payload),
     });
 }
 
