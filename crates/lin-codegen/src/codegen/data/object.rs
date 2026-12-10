@@ -1827,7 +1827,7 @@ impl<'ctx> Codegen<'ctx> {
     // ── Unboxed tagged sum type (`SumNode`) — unboxed-sumtype Stage 1 ─────────────────────────────
 
     /// Construct a `SumNode` for the variant whose discriminant value is `disc`. Allocates a
-    /// max-variant-sized node (`lin_sumnode_alloc`, desc NULL — Stage 1 scalar-only), stores the
+    /// max-variant-sized node (`lin_obj_alloc` with an inline header, desc NULL — Stage 1 scalar-only), stores the
     /// dense variant tag inline at offset 16, then stores each scalar payload field by offset. The
     /// discriminant field itself is NOT stored (it is the inline tag). `field_vals` are the literal's
     /// (name, value, value_ty) — including the discriminant, which is skipped. Returns a +1 node.
