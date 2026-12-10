@@ -40175,6 +40175,181 @@ print(rl(ls[0]))
     }
 }
 
+/// AnyVal-view writes (payload field, same-value discriminant, nullable record field, sum child, nested child field) give the same result whether the sum element is packed or decoded from `fromJson` (#591).
+#[test]
+fn test_sum_element_writes_match_between_packed_and_decoded_storage() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { fromJson } from "std/json"
+type B = { "v": Int32, "nxt": B | Null }
+type T = { "k": "leaf", "n": Int32 } | { "k": "node", "n": Int32, "next": B | Null, "left": T }
+val seed: AnyVal = [{ "k": "node", "n": 1, "next": { "v": 1, "nxt": null }, "left": { "k": "leaf", "n": 2 } }]
+val packed: T[] = []
+push(packed, { "k": "node", "n": 1, "next": { "v": 1, "nxt": null }, "left": { "k": "leaf", "n": 2 } })
+val dec = fromJson(T[], seed)
+val decoded: T[] = if dec is Error then [] else dec
+val write = (xs: AnyVal): Null =>
+  xs[0]["n"] = 5
+  xs[0]["k"] = "node"
+  xs[0]["next"] = { "v": 7, "nxt": null }
+  xs[0]["left"] = { "k": "leaf", "n": 9 }
+  xs[0]["left"]["n"] = 10
+  null
+write(packed)
+write(decoded)
+print(toString(packed))
+print(toString(decoded))
+print(toString(packed == decoded))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[{"k": "node", "n": 5, "next": {"v": 7, "nxt": null}, "left": {"k": "leaf", "n": 10}}]"##,
+            r##"[{"k": "node", "n": 5, "next": {"v": 7, "nxt": null}, "left": {"k": "leaf", "n": 10}}]"##,
+            r##"true"##,
+            ]
+        );
+    }
+}
+
+/// A write through a sum field of a record, and through a sum-array element, reaches the shared child node (#591).
+#[test]
+fn test_nested_sum_write_through_record_parent_and_array_element() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Tree = { "k": "leaf", "n": Int32 } | { "k": "node", "n": Int32, "left": Tree, "right": Tree }
+type Holder = { "t": Tree, "id": Int32 }
+val h: Holder = { "t": { "k": "node", "n": 1, "left": { "k": "leaf", "n": 2 }, "right": { "k": "leaf", "n": 3 } }, "id": 7 }
+val a: AnyVal = h
+a["t"]["n"] = 9
+a["t"]["left"]["n"] = 20
+print(toString(h))
+val ts: Tree[] = []
+push(ts, { "k": "node", "n": 1, "left": { "k": "leaf", "n": 2 }, "right": { "k": "leaf", "n": 3 } })
+val v: AnyVal = ts
+v[0]["k"] = "node"
+v[0]["left"] = { "k": "leaf", "n": 5 }
+print(toString(ts))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"{"t": {"k": "node", "n": 9, "left": {"k": "leaf", "n": 20}, "right": {"k": "leaf", "n": 3}}, "id": 7}"##,
+            r##"[{"k": "node", "n": 1, "left": {"k": "leaf", "n": 5}, "right": {"k": "leaf", "n": 3}}]"##,
+            ]
+        );
+    }
+}
+
+/// Adding a key to a sum element is refused with a sum-specific message (#591).
+#[test]
+fn test_sum_element_write_that_leaves_the_sum_type_faults() {
+    let err = run_expecting_fault(r##"import { print } from "std/io"
+import { push } from "std/array"
+type C = { "k": "c", "r": Int32 }
+type R = { "k": "r", "w": Int32 }
+type S = C | R
+val xs: S[] = []
+push(xs, { "k": "c", "r": 1 })
+val v: AnyVal = xs
+v[0]["zzz"] = 5
+print("after")
+"##);
+    assert!(err.contains("of a sum value"), "unexpected fault: {err}");
+}
+
+/// A field write into a frozen sum element faults instead of mutating shared memory (#591).
+#[test]
+fn test_write_to_a_frozen_sum_element_faults() {
+    let err = run_expecting_fault(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { frozen } from "std/async"
+type C = { "k": "c", "r": Int32 }
+type R = { "k": "r", "w": Int32 }
+type S = C | R
+val xs: S[] = []
+push(xs, { "k": "c", "r": 1 })
+val f = frozen(xs)
+val v: AnyVal = f
+print("before")
+v[0]["r"] = 5
+print("after")
+"##);
+    assert!(err.contains("frozen value"), "unexpected fault: {err}");
+}
+
+/// A dynamic field write into a frozen record faults (#591).
+#[test]
+fn test_write_to_a_frozen_record_faults() {
+    let err = run_expecting_fault(r##"import { print } from "std/io"
+import { frozen } from "std/async"
+type P = { "x": Int32, "y": Int32 }
+val p = frozen({ "x": 1, "y": 2 })
+val v: AnyVal = p
+v["x"] = 5
+print("after")
+"##);
+    assert!(err.contains("frozen value"), "unexpected fault: {err}");
+}
+
+/// The keep-packed read path is taken for a sum whose element is built through a differently spelled
+/// (inline) return type: reading 20k elements allocates nothing per read (#591).
+#[test]
+fn test_sum_array_reads_allocate_nothing_per_element() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { push } from "std/array"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val mk = (i: Int32): { "k": "c", "r": Float64 } | { "k": "r", "w": Float64, "h": Float64 } =>
+  if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
+val shapes: Shape[] = []
+range(0, 1000).for(i => push(shapes, mk(i)))
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"] * s["r"]
+    is Rect => s["w"] * s["h"]
+var total = 0.0
+range(0, 20).for(r =>
+  range(0, 1000).for(i => total = total + area(shapes[i]))
+)
+print(toString(total))
+"##;
+    let ws = workspace_root();
+    let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
+    if !rt.exists() {
+        eprintln!("skipped: leak-count runtime not built");
+        return;
+    }
+    let srcp = ws.join("target/lin_leak_sumread.lin");
+    let bin = ws.join("target/lin_leak_sumread");
+    fs::write(&srcp, src).unwrap();
+    let compile = lin_cmd()
+        .args(["build", srcp.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_RUNTIME_LIB", &rt)
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&srcp);
+    assert!(compile.status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let total: u64 = err
+        .lines()
+        .find_map(|l| l.split("total_allocs=").nth(1))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no LEAK_COUNT line: {err}"));
+    assert!(total < 5000, "20k sum-array reads allocated {total} times");
+}
+
 /// #217 review: a sum-variant literal whose discriminant is not a string literal falls back to the
 /// generic path; its field expressions must be evaluated exactly once.
 #[test]

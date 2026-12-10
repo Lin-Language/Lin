@@ -423,7 +423,7 @@ impl<'ctx> Codegen<'ctx> {
             vfields.push(entry);
         }
         // The table also names the discriminant (it is not a payload field, so no NamedDesc row has
-        // it): `[disc_key | NamedDesc * N | disc_value * N]`, the names immortal string literals.
+        // it): `[disc_key | NamedDesc * N | disc_value * N | projector]`, the names immortal string literals.
         let mut vtab_entries: Vec<inkwell::values::PointerValue<'ctx>> = Vec::with_capacity(1 + 2 * variants.len());
         vtab_entries.push(self.compile_string_lit(&disc_key).into_pointer_value());
         vtab_entries.extend(vfields.iter().copied());
@@ -437,6 +437,10 @@ impl<'ctx> Codegen<'ctx> {
             };
             vtab_entries.push(self.compile_string_lit(&val).into_pointer_value());
         }
+        // The projector rebuilds a node from a map: the runtime's fallback for a by-name write that has
+        // no in-place slot writer.
+        let projector = self.get_or_build_sumnode_projector(sum_ty);
+        vtab_entries.push(projector.as_global_value().as_pointer_value());
         let vfields = vtab_entries;
         let vtab_arr_ty = ptr_ty.array_type(vfields.len() as u32);
         let vtab_init = ptr_ty.const_array(&vfields);

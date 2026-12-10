@@ -1629,11 +1629,6 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(owned_set, &[arr.into(), idx.into(), boxed.into()], "");
     }
 
-    /// Store `value` into the packed record `obj` through a RUNTIME key (`lin_record_set_field`): the
-    /// value is boxed BY REPR for the call (the runtime retains what it keeps; the box is reclaimed
-    /// here): a raw nullable record / `S | Null` / sum node is boxed from its raw pointer, a packed
-    /// record by pointer (`TAG_RECORD`, so a same-layout record is aliased), a packed array
-    /// keep-packed, a boxed union as is.
     /// Owned `+1` box of field `key` of a boxed `TAG_RECORD` or `TAG_SUMNODE` value `obj` (`tag` is its
     /// runtime tag, `payload` the unboxed struct / node pointer): the descriptor-driven reader that
     /// matches the representation.
@@ -1667,6 +1662,11 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
+    /// Store `value` into the packed record `obj` through a RUNTIME key (`lin_record_set_field`): the
+    /// value is boxed BY REPR for the call (the runtime retains what it keeps; the box is reclaimed
+    /// here): a raw nullable record / `S | Null` / sum node is boxed from its raw pointer, a packed
+    /// record by pointer (`TAG_RECORD`, so a same-layout record is aliased), a packed array
+    /// keep-packed, a boxed union as is.
     pub(crate) fn emit_record_set_by_name(
         &mut self,
         obj: BasicValueEnum<'ctx>,

@@ -192,31 +192,89 @@ pub unsafe extern "C" fn lin_sumnode_get_field(node: *mut u8, key: *const crate:
     r
 }
 
-/// Write one payload field of a sum node in place by name: the old heap value is released, the new
-/// one retained. The discriminant and unknown keys are not payload fields and fault.
+/// The per-type projector (`LinMap* -> *SumNode`, +1) the variant table carries, or null.
+unsafe fn projector_of(node: *const u8) -> Option<unsafe extern "C" fn(*mut u8) -> *mut u8> {
+    let desc = desc_of(node);
+    if desc.is_null() {
+        return None;
+    }
+    let vtab = *(desc.add(8) as *const *const *const u8);
+    if vtab.is_null() {
+        return None;
+    }
+    let n = *(desc.add(SUMDESC_TABLE_OFFSET) as *const u32) as usize;
+    let f = *vtab.add(1 + 2 * n);
+    if f.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8) -> *mut u8>(f))
+    }
+}
+
+/// Write a field that has no in-place slot writer (the discriminant, a sum-typed child, a field the
+/// variant table does not describe) by rebuilding the node: materialise it to a map, set the key,
+/// project the map back to a node, and move the result over `node`. A write that leaves the value
+/// outside its sum type (an unknown key, a discriminant with the wrong payload) faults, as does any
+/// value the projector rejects.
+unsafe fn set_field_by_rebuild(node: *mut u8, key: *const crate::string::LinString, val: *const u8, key_bytes: &[u8]) {
+    let (Some(project), true) = (projector_of(node), !desc_of(node).is_null()) else {
+        sumnode_write_fault(key_bytes);
+    };
+    let m = lin_sumnode_materialize(node) as *mut crate::map::LinMap;
+    if m.is_null() || crate::map::lin_map_has(m, key) == 0 {
+        if !m.is_null() {
+            crate::map::lin_map_release(m);
+        }
+        sumnode_write_fault(key_bytes);
+    }
+    if val.is_null() {
+        let null_tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
+        crate::map::lin_map_set(m, key as *mut crate::string::LinString, &null_tv);
+    } else {
+        crate::map::lin_map_set(m, key as *mut crate::string::LinString, val as *const crate::tagged::TaggedVal);
+    }
+    let rebuilt = project(m as *mut u8);
+    crate::map::lin_map_release(m);
+    if rebuilt.is_null() {
+        sumnode_write_fault(key_bytes);
+    }
+    let size = *((node as *const u32).add(1)) as usize;
+    // Drop the old payload's references (children included), then take over the rebuilt node's bytes.
+    release_heap_fields(node, |c| {
+        let csize = *((c as *const u32).add(1)) as usize;
+        lin_sumnode_release(c, csize);
+    });
+    std::ptr::copy_nonoverlapping(rebuilt.add(8), node.add(8), size.max(SUMNODE_HEADER) - 8);
+    dealloc(rebuilt, Layout::from_size_align_unchecked(size.max(SUMNODE_HEADER), 8));
+}
+
+#[cold]
+fn sumnode_write_fault(key_bytes: &[u8]) -> ! {
+    let mut m = String::from("Runtime error: cannot assign the field `");
+    m.push_str(&String::from_utf8_lossy(key_bytes));
+    m.push_str("` of a sum value: the result would not be a value of the sum type");
+    crate::fault::runtime_fault(&m)
+}
+
+/// Write one field of a sum node by name. A payload field with a table row is written in place (old
+/// heap value released, new one retained); anything else is rebuilt through the map form (see
+/// `set_field_by_rebuild`). A frozen node is shared across threads and is never written.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sumnode_set_field(node: *mut u8, key: *const crate::string::LinString, val: *const u8) {
     if node.is_null() || key.is_null() {
         return;
     }
+    if *(node as *const u32) >= crate::string::IMMORTAL_RC {
+        crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
+    }
     let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
     let nd = variant_named_desc(node);
-    let row = crate::sealed::record_find_field(nd, key_bytes);
-    if let Some((_, nkind, _)) = row {
-        if nkind == lin_common::tags::NKIND_SUMNODE {
-            let mut m = String::from("Runtime error: cannot assign the sum-typed field `");
-            m.push_str(&String::from_utf8_lossy(key_bytes));
-            m.push_str("` of a sum value; write through the child value instead");
-            crate::fault::runtime_fault(&m);
+    match crate::sealed::record_find_field(nd, key_bytes) {
+        Some((_, nkind, _)) if nkind != lin_common::tags::NKIND_SUMNODE => {
+            crate::sealed::record_set_field_desc(node, nd, key_bytes, val);
         }
+        _ => set_field_by_rebuild(node, key, val, key_bytes),
     }
-    if row.is_none() {
-        let mut m = String::from("Runtime error: cannot assign the field `");
-        m.push_str(&String::from_utf8_lossy(key_bytes));
-        m.push_str("` of a sum value (only the variant's payload fields can be written)");
-        crate::fault::runtime_fault(&m);
-    }
-    crate::sealed::record_set_field_desc(node, nd, key_bytes, val);
 }
 
 /// Read the descriptor pointer from a sum node's header (offset 8). Null = no heap fields anywhere.

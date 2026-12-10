@@ -1157,11 +1157,11 @@ pub(crate) unsafe fn box_field_value(
             crate::tagged::lin_box_record(p)
         }
         Some(NKind::SumNode) => {
+            // Shared, not copied: a write through the returned child reaches the child node itself.
             let p = *(slot as *const *mut u8);
             if p.is_null() { return std::ptr::null_mut(); }
-            let sum_map = crate::sumnode::lin_sumnode_materialize(p);
-            if sum_map.is_null() { return std::ptr::null_mut(); }
-            alloc_tagged(TAG_MAP, sum_map as u64)
+            crate::memory::lin_rc_retain(p as *mut u32);
+            crate::tagged::lin_box_sumnode(p)
         }
         Some(NKind::Tagged) => lin_tagged_slot_read(slot),
         None => std::ptr::null_mut(),
@@ -1539,6 +1539,9 @@ pub unsafe extern "C" fn lin_record_set_field(sealed: *mut u8, key: *const crate
 
 /// [`lin_record_set_field`] over an explicit NamedDesc (see [`record_get_field_found_desc`]).
 pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
+    if *(sealed as *const u32) >= crate::string::IMMORTAL_RC {
+        crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
+    }
     let total = struct_size_from_named_desc(named_desc);
     // The kind of the target row (and its slot offset) decides how to store.
     let mut target: Option<(u32, u32)> = None;
