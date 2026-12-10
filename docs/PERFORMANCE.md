@@ -1340,7 +1340,7 @@ whatever pushed it, so a write through such a view is visible to every holder of
 | | master | typed `==` |
 |---|---:|---:|
 | total Ir | 247 431 436 | 36 169 399 |
-| `total_allocs` (leak-count runtime, earlier variant of the benchmark) | 1 653 255 | 692 455 |
+| `total_allocs` (leak-count runtime) | 1 152 751 | 191 951 |
 
 Per section (setup 21.5M Ir included in each): heap-field record 88.2M -> 27.6M, record array 104.8M -> 26.3M, union-vs-literal 28.6M -> 25.6M, all-scalar record unchanged (already inline).
 
