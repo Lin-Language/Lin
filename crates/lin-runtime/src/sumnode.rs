@@ -70,7 +70,7 @@ pub const SUMDESC_TABLE_OFFSET: usize = 16;
 /// The materializer function pointer signature: `*SumNode -> *LinMap` (the per-type
 /// `lin_summat_<key>` codegen emits). Used to materialize a kept-packed `TAG_SUMNODE` slot that
 /// escaped a record field into the type-erased dynamic domain (toString/eq/json).
-type SumMatFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
+type SumMatFn = unsafe extern "C-unwind" fn(*mut u8) -> *mut u8;
 
 /// Materialize an unboxed `*SumNode` to a fresh +1 `LinMap*`, via the per-type materializer
 /// fn-ptr stored at the head of the node's SumDesc. Returns a `*mut LinMap` cast as `*mut u8`.
@@ -79,7 +79,7 @@ type SumMatFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
 /// dynamic-boundary walkers (`lin_tagged_to_string` / `push_json_value` / `lin_tagged_eq`) for a
 /// TAG_SUMNODE payload.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sumnode_materialize(node: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_sumnode_materialize(node: *mut u8) -> *mut u8 {
     if node.is_null() {
         return std::ptr::null_mut();
     }
@@ -193,7 +193,7 @@ pub unsafe extern "C" fn lin_sumnode_get_field(node: *mut u8, key: *const crate:
 }
 
 /// The per-type projector (`LinMap* -> *SumNode`, +1) the variant table carries, or null.
-unsafe fn projector_of(node: *const u8) -> Option<unsafe extern "C" fn(*mut u8) -> *mut u8> {
+unsafe fn projector_of(node: *const u8) -> Option<unsafe extern "C-unwind" fn(*mut u8) -> *mut u8> {
     let desc = desc_of(node);
     if desc.is_null() {
         return None;
@@ -207,7 +207,7 @@ unsafe fn projector_of(node: *const u8) -> Option<unsafe extern "C" fn(*mut u8) 
     if f.is_null() {
         None
     } else {
-        Some(std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8) -> *mut u8>(f))
+        Some(std::mem::transmute::<*const u8, unsafe extern "C-unwind" fn(*mut u8) -> *mut u8>(f))
     }
 }
 
@@ -260,7 +260,7 @@ fn sumnode_write_fault(key_bytes: &[u8]) -> ! {
 /// heap value released, new one retained); anything else is rebuilt through the map form (see
 /// `set_field_by_rebuild`). A frozen node is shared across threads and is never written.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sumnode_set_field(node: *mut u8, key: *const crate::string::LinString, val: *const u8) {
+pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const crate::string::LinString, val: *const u8) {
     if node.is_null() || key.is_null() {
         return;
     }

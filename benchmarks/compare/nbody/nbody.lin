@@ -15,14 +15,14 @@
 // agreement); and the tail-recursive traversal visits pairs in the SAME order as the
 // other languages' nested i<j loops, so the (non-associative) float sums match
 // bit-for-bit. RESULT = toInt32(energy * 1e9) (truncate toward zero).
-// Parameters (identical across all languages): N=5000000, dt=0.01.
+// Parameters (identical across all languages): N=30000000, dt=0.01.
 import { print } from "std/io"
 import { toString } from "std/string"
 import { set } from "std/array"
 import { sqrt } from "std/math"
 import { toInt32 } from "std/number"
 
-val N = 5000000
+val N = 30000000
 val PI = 3.141592653589793
 val SOLAR_MASS = 4.0 * PI * PI
 val DAYS_PER_YEAR = 365.24

@@ -2,8 +2,8 @@
 # (the fair analog of a record) threaded through field-read + reconstruct cycles.
 # Prints "RESULT=<int>".
 #
-# Parameters (identical across all languages): N=50000000, MOD=2147483647.
-N = 50000000
+# Parameters (identical across all languages): N=400000000, MOD=2147483647.
+N = 400000000
 MOD = 2147483647
 
 
