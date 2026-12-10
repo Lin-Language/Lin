@@ -1167,6 +1167,16 @@ impl Type {
         })
     }
 
+    /// The fields of the sealed record alias `name` when it was registered with ONE layout
+    /// (`register_record_alias`): the record a bare `Named(name)` reference (a recursive record's
+    /// cycle-breaking self-reference) stands for.
+    pub fn named_record_fields(name: &str) -> Option<IndexMap<String, Type>> {
+        RECORD_ALIASES.with(|m| match m.borrow().get(name).map(|v| v.as_slice()) {
+            Some([only]) => Some(only.clone()),
+            _ => None,
+        })
+    }
+
     /// True iff `name` is a registered sealed record alias with ONE layout and that layout is
     /// `fields` (`same_layout`: ordered field names and physical slots; record names are ignored).
     pub fn record_alias_has_layout(name: &str, fields: &IndexMap<String, Type>) -> bool {

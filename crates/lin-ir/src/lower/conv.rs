@@ -312,6 +312,11 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
     if is_sealed_scalar_repr(from) && is_sealed_scalar_repr(to) && !from.layout_eq(to) {
         return Some(SealedRecordReproject);
     }
+    // A recursive record's own array field (`Array(Named("Tree"))`) into a packed `Tree[]` (#710):
+    // codegen retains a buffer that is already packed and converts a tagged one in place.
+    if crate::repr::named_record_array_into_packed(from, to) {
+        return Some(SealedArrayBox);
+    }
     // The sealed-record ARRAY boundary: a packed sealed-scalar array vs a boxed-element array.
     if is_sealed_scalar_array(from) && param_elem_is_boxed_repr(to) {
         return Some(SealedArrayBox);
