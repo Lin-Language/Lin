@@ -1643,6 +1643,8 @@ impl<'ctx> Codegen<'ctx> {
             // Re-apply the fallback: a prologue path above may have cleared the location, and the
             // first block's calls to the inlinable helpers need a `!dbg`.
             self.set_fallback_debug_location(func.id);
+            let tested = anyval_tested_in_block(func);
+            let statically_typed = boxed_temps_of_static_type(func);
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -3966,6 +3968,17 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                 }
                                 let src_repr = func.repr_of(*src);
+                                // ADR-143 (#536): an `AnyVal` box (or an unresolved type variable, which
+                                // after monomorphisation is a dynamic box too) crossing into a concrete slot is a
+                                // CHECKED unbox: a value of the wrong kind is a runtime fault, never a
+                                // reinterpretation of its payload.
+                                if Self::is_dynamic_source(from_ty)
+                                    && matches!(src_repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown)
+                                    && !tested.get(&(block.id, *src)).is_some_and(|ts| ts.contains(to_ty))
+                                    && statically_typed.get(src) != Some(to_ty)
+                                {
+                                    self.emit_anyval_expect(sv, to_ty);
+                                }
                                 let result = self.compile_ir_coerce_with_repr(sv, from_ty, to_ty, &src_repr, llvm_fn);
                                 // Checker: a crossing the table calls the identity must not change the
                                 // value. `LIN_CONV_TRACE=1` lists the cases where the cascade does more
@@ -4450,3 +4463,77 @@ fn set_layout_options() {
 /// LLVM's `cl::ParseCommandLineOptions` mutates process-global state and is not thread-safe;
 /// every caller (PGO-use, layout options) takes this lock.
 static LLVM_OPTIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// `(block, temp) -> types` where `block` is entered only through the TRUE edge of a
+/// `temp is type` test: the single-predecessor `then_block` of a `CondJump` on an `IsType` /
+/// `MatchesSchema` result (the arm of `match v is T => ...`). A checked `AnyVal` unbox of `temp` to
+/// `type` there (ADR-143) is already proven by the test, so it is not repeated.
+fn anyval_tested_in_block(func: &lir::LinFunction) -> std::collections::HashMap<(lir::BlockId, lir::Temp), Vec<lin_check::types::Type>> {
+    use lir::{Instruction, Terminator};
+    let mut preds: std::collections::HashMap<lir::BlockId, usize> = std::collections::HashMap::new();
+    for b in &func.blocks {
+        let succs: Vec<lir::BlockId> = match &b.terminator {
+            Terminator::Jump(t) => vec![*t],
+            Terminator::CondJump { then_block, else_block, .. } => vec![*then_block, *else_block],
+            Terminator::Switch { cases, default, .. } => cases.iter().map(|(_, t)| *t).chain(std::iter::once(*default)).collect(),
+            // A TCO back-edge re-enters the loop header, never an arm block.
+            Terminator::Return(_) | Terminator::TailCall { .. } | Terminator::Unreachable => vec![],
+        };
+        for succ in succs {
+            *preds.entry(succ).or_default() += 1;
+        }
+    }
+    let mut out: std::collections::HashMap<(lir::BlockId, lir::Temp), Vec<lin_check::types::Type>> = std::collections::HashMap::new();
+    for b in &func.blocks {
+        let Terminator::CondJump { cond, then_block, .. } = &b.terminator else { continue };
+        if preds.get(then_block).copied() != Some(1) {
+            continue;
+        }
+        for ins in &b.instructions {
+            match ins {
+                Instruction::IsType { dst, val, ty } if dst == cond => {
+                    out.entry((*then_block, *val)).or_default().push(ty.clone());
+                }
+                Instruction::MatchesSchema { dst, val, target, .. } if dst == cond => {
+                    out.entry((*then_block, *val)).or_default().push(target.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Boxed temps whose static type is known although the IR types them as the dynamic box
+/// (`TypeVar(MAX)`), mapped to that type. A checked `AnyVal` unbox (ADR-143) of one into exactly that
+/// type is not a dynamic crossing, so it is not checked:
+/// - an element read off a concretely typed array (`Index` over `E[]` whose result the lowerer boxes,
+///   as the `for` lowering does), which is an `E`;
+/// - the result of an indirect call through a closure typed `(..) => R` with a concrete `R`, which the
+///   lowerer takes boxed and re-types as `R` (the closure-record bridge in `lower/call.rs`).
+fn boxed_temps_of_static_type(func: &lir::LinFunction) -> std::collections::HashMap<lir::Temp, lin_check::types::Type> {
+    use lin_check::types::Type;
+    use lir::{CallTarget, Instruction};
+    let concrete = |t: &Type| !Codegen::is_dynamic_source(t);
+    let mut out = std::collections::HashMap::new();
+    for b in &func.blocks {
+        for ins in &b.instructions {
+            match ins {
+                Instruction::Index { dst, obj_ty: Type::Array(elem), result_ty, .. }
+                    if Codegen::is_dynamic_source(result_ty) && concrete(elem) =>
+                {
+                    out.insert(*dst, (**elem).clone());
+                }
+                Instruction::Call { dst, callee: CallTarget::Indirect(f), ret_ty, .. } if Codegen::is_dynamic_source(ret_ty) => {
+                    if let Some(Type::Function { ret, .. }) = func.temp_types.get(f) {
+                        if concrete(ret) {
+                            out.insert(*dst, (**ret).clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
