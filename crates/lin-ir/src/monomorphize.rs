@@ -1561,7 +1561,8 @@ fn monomorphize_inner(
     let generic_slots: std::collections::HashSet<usize> = state.generics.keys().copied().collect();
     let alias_slots: std::collections::HashSet<usize> = state.aliases.keys().copied().collect();
     let mut value_use: Option<(usize, lin_common::Span)> = None;
-    for stmt in stmts.iter().chain(materialized.iter()) {
+    let scanned = stmts.iter().filter(|s| !is_dropped_generic_original(s, &generic_slots, &state, keep_all_originals));
+    for stmt in scanned.chain(materialized.iter()) {
         scan_value_uses(stmt, &generic_slots, &alias_slots, &mut |slot, span| {
             if value_use.is_none() {
                 value_use = Some((slot, span));
@@ -3030,6 +3031,11 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     for (p, a) in params.iter().zip(args.iter()) {
                         lin_check::weak_anyval_bind(&p.ty, &a.ty(), &mut subs);
                     }
+                    if g.origin.as_deref() == Some("std/array") && g.name == "push" {
+                        let ptys: Vec<Type> = params.iter().map(|p| p.ty.clone()).collect();
+                        let atys: Vec<Type> = args.iter().map(|a| a.ty()).collect();
+                        lin_check::dynamic_container_record_item_bind(&ptys, &atys, &mut subs);
+                    }
 
                     // ITERABLE-UNION over a source with NO usable static element type. A combinator
                     // param of the form `T[] | Iterator | Stream` (the `for`/`while`/`map`/… iterable
@@ -3459,6 +3465,24 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                 }
             }
         }
+    }
+}
+
+/// A generic function's ORIGINAL definition that step 4 drops (not used as a value, not a boxed-fallback
+/// target, not kept for importers). Its body is never lowered, so a generic function named as a value
+/// inside it (`<T>(xs: T[]) => xs.filter(isError)`, where `T` is still rigid) is not a first-class use:
+/// each specialisation rewrites its own copy at the concrete type (ADR-134). Mirrors step 4's `keep`.
+fn is_dropped_generic_original(
+    stmt: &TypedStmt,
+    generic_slots: &std::collections::HashSet<usize>,
+    state: &MonoState,
+    keep_all_originals: bool,
+) -> bool {
+    match stmt {
+        TypedStmt::Val { slot, value: TypedExpr::Function { .. }, .. } if generic_slots.contains(slot) => {
+            !keep_all_originals && !state.used_generic_slots.contains(slot) && !state.boxed_fallback_used.contains(slot)
+        }
+        _ => false,
     }
 }
 

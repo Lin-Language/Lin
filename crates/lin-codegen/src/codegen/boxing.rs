@@ -428,6 +428,175 @@ impl<'ctx> Codegen<'ctx> {
         ptr
     }
 
+    /// A static type whose runtime value may be any boxed value: `AnyVal`, an unresolved type variable
+    /// (after monomorphisation, a dynamic box), or a union with such a member (`AnyVal | Int32`). A
+    /// conversion out of one to a concrete type is checked (ADR-143); a narrowing out of an ordinary
+    /// union is not, because the checker proved the member.
+    pub(crate) fn is_dynamic_source(ty: &Type) -> bool {
+        match ty {
+            Type::TypeVar(_) => true,
+            Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::TypeVar(_))),
+            _ => false,
+        }
+    }
+
+    /// The checked `AnyVal` -> concrete boundary (ADR-143, #536): before a boxed `AnyVal` value is
+    /// unboxed / projected into a slot of the concrete type `to_ty`, test that its runtime kind
+    /// matches. The target's primary tag is tested inline; any other tag calls the cold
+    /// `lin_anyval_expect`, which accepts the other valid encodings (an integer of another width that
+    /// fits, any number for a float, a packed record for an object) and otherwise raises a runtime
+    /// fault. Targets whose representation is the box itself (unions, generics, handles) and `Null`
+    /// (a discarded value) are not checked: nothing is reinterpreted there.
+    pub(crate) fn emit_anyval_expect(&mut self, val: BasicValueEnum<'ctx>, to_ty: &Type) {
+        use lin_common::tags::*;
+        if !val.is_pointer_value() {
+            return;
+        }
+        // (expect code, inline primary tag; `None` = always take the runtime check)
+        let (expect, primary): (u32, Option<u8>) = match to_ty {
+            Type::Int8 => (0, Some(TAG_INT8)),
+            Type::Int16 => (1, Some(TAG_INT16)),
+            Type::Int32 => (2, Some(TAG_INT32)),
+            Type::Int64 => (3, Some(TAG_INT64)),
+            Type::UInt8 => (4, Some(TAG_UINT8)),
+            Type::UInt16 => (5, Some(TAG_UINT16)),
+            Type::UInt32 => (6, Some(TAG_UINT32)),
+            Type::UInt64 => (7, Some(TAG_UINT64)),
+            Type::IntLit(_) => (8, None),
+            Type::Float32 => (9, Some(TAG_FLOAT32)),
+            Type::Float64 => (9, Some(TAG_FLOAT64)),
+            Type::Bool => (10, Some(TAG_BOOL)),
+            Type::Str | Type::StrLit(_) => (11, Some(TAG_STR)),
+            Type::Array(_) | Type::FixedArray(_) => (12, Some(TAG_ARRAY)),
+            // A map with a type-variable key is the tag-aware `keys`/`values`/`entries` bridge
+            // (ADR-090): a non-object reads as empty there, so it is not a kind error.
+            Type::Map { key, .. } if matches!(**key, Type::TypeVar(_)) => return,
+            Type::Object { .. } | Type::Map { .. } => (13, Some(TAG_MAP)),
+            Type::Function { .. } => (14, Some(TAG_FUNCTION)),
+            _ => return,
+        };
+        let lit = if let Type::IntLit(n) = to_ty { *n } else { 0 };
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let slow_bb = self.context.append_basic_block(llvm_fn, "av_expect_slow");
+        let ok_bb = self.context.append_basic_block(llvm_fn, "av_expect_ok");
+        match primary {
+            Some(tag) => {
+                // The hot path is call-free: a null test and an inline load of the box's tag byte
+                // (`TaggedVal.tag`, offset 0; a null box is `Null`, which no primary tag equals). A
+                // miss goes to the cold out-of-line check, weighted as unlikely.
+                let p = val.into_pointer_value();
+                let load_bb = self.context.append_basic_block(llvm_fn, "av_expect_tag");
+                let is_null = self.builder.build_is_null(p, "av_isnull").unwrap();
+                let br = self.builder.conditional_branch(is_null, slow_bb, load_bb);
+                self.set_branch_weights(br, 1, 2000);
+                self.builder.position_at_end(load_bb);
+                let t = self.builder.build_load(i8_ty, p, "av_tag").unwrap().into_int_value();
+                let hit = self.builder.int_compare(inkwell::IntPredicate::EQ, t, i8_ty.const_int(tag as u64, false), "av_hit");
+                let br = self.builder.conditional_branch(hit, ok_bb, slow_bb);
+                self.set_branch_weights(br, 2000, 1);
+            }
+            None => {
+                self.builder.unconditional_branch(slow_bb);
+            }
+        }
+        self.builder.position_at_end(slow_bb);
+        let f = match self.module.get_function("lin_anyval_expect") {
+            Some(f) => f,
+            None => {
+                let f = self.get_or_declare_fn(
+                    "lin_anyval_expect",
+                    self.context.void_type().fn_type(&[ptr_ty.into(), i32_ty.into(), i64_ty.into(), ptr_ty.into()], false),
+                );
+                let cold = inkwell::attributes::Attribute::get_named_enum_kind_id("cold");
+                f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(cold, 0));
+                // `memory(argmem: read, inaccessiblemem: readwrite, errnomem: readwrite, other: read)`
+                // (LLVM 22's packing: 2 bits each for argmem, inaccessiblemem, errnomem, other = 1 | 3<<2 |
+                // 3<<4 | 1<<6). It reads the box and what it points to and never writes memory
+                // the generated module can see: on a kind mismatch it prints and exits, or unwinds to a
+                // runtime `catch_fault` (allocator, IO and panic state are all runtime-internal). Without
+                // it the cold call clobbers every global and heap load around the hot path, which cost
+                // ~5% on cmp_dijkstra. Not `willreturn` (it may exit), so it is never deleted.
+                let mem = inkwell::attributes::Attribute::get_named_enum_kind_id("memory");
+                if mem != 0 {
+                    f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(mem, 125));
+                }
+                f
+            }
+        };
+        let name = self.compile_string_lit(&to_ty.to_string());
+        self.builder.call(
+            f,
+            &[val.into(), i32_ty.const_int(expect as u64, false).into(), i64_ty.const_int(lit as u64, true).into(), name.into()],
+            "",
+        );
+        self.builder.unconditional_branch(ok_bb);
+        self.builder.position_at_end(ok_bb);
+    }
+
+    /// Attach `!prof !{"branch_weights", then, else}` to a conditional branch (a cold edge is weighted
+    /// down so LLVM lays its block out of line).
+    pub(crate) fn set_branch_weights(&self, br: inkwell::values::InstructionValue<'ctx>, then_w: u32, else_w: u32) {
+        let i32_ty = self.context.i32_type();
+        let md = self.context.metadata_node(&[
+            self.context.metadata_string("branch_weights").into(),
+            i32_ty.const_int(then_w as u64, false).into(),
+            i32_ty.const_int(else_w as u64, false).into(),
+        ]);
+        let _ = br.set_metadata(md, self.context.get_kind_id("prof"));
+    }
+
+    /// `v[i]` on a dynamically typed box (`lin_union_get_int`'s contract: an OWNED +1 box, null =
+    /// `Null`), with the common case inline: a non-null `TAG_ARRAY` box and a non-negative index go
+    /// straight to `lin_array_get_tagged` on the payload (exactly what `lin_union_get_int` does for that
+    /// case, minus its call). A null box, another kind or a negative index takes the cold
+    /// `lin_union_get_int` (map / record lookup, `Null`, or the negative-index fault).
+    pub(crate) fn emit_union_get_int(&mut self, obj: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, name: &str) -> BasicValueEnum<'ctx> {
+        use lin_common::tags::TAG_ARRAY;
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let idx = if idx.get_type().get_bit_width() == 64 { idx } else { self.builder.int_s_extend_or_bit_cast(idx, i64_ty, "ugi_idx") };
+        let slow_fn = self.get_or_declare_fn("lin_union_get_int", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        if !obj.is_pointer_value() {
+            return self.builder.call(slow_fn, &[obj.into(), idx.into()], name).try_as_basic_value().unwrap_basic();
+        }
+        let get_tagged = self.get_or_declare_fn("lin_array_get_tagged", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        let p = obj.into_pointer_value();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let tag_bb = self.context.append_basic_block(llvm_fn, "ugi_tag");
+        let fast_bb = self.context.append_basic_block(llvm_fn, "ugi_arr");
+        let slow_bb = self.context.append_basic_block(llvm_fn, "ugi_slow");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "ugi_merge");
+        let is_null = self.builder.build_is_null(p, "ugi_isnull").unwrap();
+        let br = self.builder.conditional_branch(is_null, slow_bb, tag_bb);
+        self.set_branch_weights(br, 1, 2000);
+        self.builder.position_at_end(tag_bb);
+        let tag = self.builder.build_load(i8_ty, p, "ugi_tagv").unwrap().into_int_value();
+        let is_arr = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, i8_ty.const_int(TAG_ARRAY as u64, false), "ugi_isarr");
+        let nonneg = self.builder.int_compare(inkwell::IntPredicate::SGE, idx, i64_ty.const_zero(), "ugi_nonneg");
+        let ok = self.builder.build_and(is_arr, nonneg, "ugi_ok").unwrap();
+        let br = self.builder.conditional_branch(ok, fast_bb, slow_bb);
+        self.set_branch_weights(br, 2000, 1);
+        self.builder.position_at_end(fast_bb);
+        let payload_p = unsafe { self.builder.build_gep(i8_ty, p, &[i64_ty.const_int(8, false)], "ugi_pp").unwrap() };
+        let arr = self.builder.build_load(ptr_ty, payload_p, "ugi_arrp").unwrap();
+        let fast = self.builder.call(get_tagged, &[arr.into(), idx.into()], "ugi_fast").try_as_basic_value().unwrap_basic();
+        let fast_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(slow_bb);
+        let slow = self.builder.call(slow_fn, &[obj.into(), idx.into()], "ugi_slowv").try_as_basic_value().unwrap_basic();
+        let slow_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.build_phi(ptr_ty, name).unwrap();
+        phi.add_incoming(&[(&fast, fast_end), (&slow, slow_end)]);
+        phi.as_basic_value()
+    }
+
     /// Unbox a tagged union pointer to the concrete type `target_ty`.
     /// Handles the same type set as `unbox_tagged_val_to_type`; call sites in the closure-wrapper
     /// ABI (call.rs) and index key paths use this entry point with concrete scalar/ptr types.

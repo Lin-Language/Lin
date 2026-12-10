@@ -12,7 +12,7 @@ mod call;
 mod expr;
 mod function;
 mod helpers;
-pub use helpers::weak_anyval_bind;
+pub use helpers::{dynamic_container_record_item_bind, weak_anyval_bind};
 mod intrinsics;
 mod ops;
 mod pattern;
@@ -169,6 +169,8 @@ pub struct Checker {
     /// slots has its key function's return type checked for orderability (ADR-127): an object
     /// key would silently compare equal at runtime, so it is a compile-time error.
     pub(crate) sort_key_slots: std::collections::HashSet<usize>,
+    /// Import binding slots of std/array's `push` (`dynamic_container_record_item_bind`).
+    pub(crate) std_push_slots: std::collections::HashSet<usize>,
     /// Collected `replace` overrides (ADR-046), threaded into `TypedModule::replacements`.
     replacements: Vec<crate::typed_ir::Replacement>,
     /// Sum aliases this module's own type decls registered (persisted as `TypedModule.sum_aliases`).
@@ -295,6 +297,7 @@ impl Checker {
             import_origins: std::collections::HashMap::new(),
             object_map_reader_slots: std::collections::HashSet::new(),
             sort_key_slots: std::collections::HashSet::new(),
+            std_push_slots: std::collections::HashSet::new(),
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
             module_tag: String::new(),
