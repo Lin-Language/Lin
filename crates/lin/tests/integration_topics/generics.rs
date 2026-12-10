@@ -64,3 +64,17 @@ print(label([true]))
     let (_, out) = run_with_spec_budget(src, "1");
     assert_eq!(out, vec!["12", "12", "12", "n", "n", "n"]);
 }
+
+#[test]
+fn test_kept_generic_original_specialisations_ignore_the_exhausted_budget() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val ident = <T>(x: T): T => x
+print(ident("s"))
+val f = <T>(xs: T[]): Int32 => ident(5)
+print(toString(f([1])))
+print(toString(f(["a"])))
+"#;
+    let (_, out) = run_with_spec_budget(src, "1");
+    assert_eq!(out, vec!["s", "5", "5"]);
+}

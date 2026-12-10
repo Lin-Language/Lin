@@ -3111,7 +3111,7 @@ fn specialise_concrete_calls_in_template(expr: &mut TypedExpr, state: &mut MonoS
 /// used as a value, or the target of a boxed-fallback call) and not yet processed. Returns whether any
 /// original was processed.
 fn specialise_kept_originals(stmts: &mut [TypedStmt], state: &mut MonoState<'_>, done: &mut HashSet<usize>) -> bool {
-    let kept: Vec<usize> = state
+    let kept: HashSet<usize> = state
         .used_generic_slots
         .union(&state.boxed_fallback_used)
         .copied()
