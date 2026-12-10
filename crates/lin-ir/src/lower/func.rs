@@ -917,6 +917,25 @@ pub(crate) fn lower_function_expr_with_id(
                 builder.alloc_temp(cap.ty.clone())
             }
         });
+        // A capture of a union slot NARROWED to a concrete member (`if r is Tree then
+        // for(xs, k => r["kids"])`: `r` stored as the `Tree | Error` box, captured at `Tree`) is
+        // read through the ordinary narrowing `LocalGet`, so the env holds the member's
+        // representation the closure body reads it at. Storing the box itself made the body
+        // read the box header as the sealed struct (a garbage length / segfault, #737). The read
+        // is owned and released at scope exit; the owning-capture logic below takes the env's +1.
+        let base = match builder.temp_types.get(&base).cloned() {
+            Some(stored)
+                if !cap.is_mutable
+                    && builder.slots.contains_key(&cap.outer_slot)
+                    && stored != cap.ty
+                    && is_union_ty(&stored)
+                    && !is_union_ty(&cap.ty) =>
+            {
+                let read = TypedExpr::LocalGet { slot: cap.outer_slot, ty: cap.ty.clone(), span: body.span() };
+                lower_expr(&read, builder, ctx)
+            }
+            _ => base,
+        };
         // Mutable-cell captures (the var-by-reference cell pointer) stay borrow-only — the cell
         // has its own MakeCell/FreeCell/escaping-cell lifecycle, so the env must NOT own it.
         if cap.is_mutable {
