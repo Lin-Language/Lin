@@ -1919,6 +1919,13 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.int_s_extend_or_bit_cast(iv, i64_ty, "ir_aidx_i64")
             }
         } else if key.is_pointer_value() {
+            // A dynamic key (`xs[j["k"]]`, ADR-143) is checked before its payload is read as an index:
+            // the inline `TAG_INT32` test is the hot path, another integer width that fits goes through
+            // the cold `lin_anyval_expect`, and any other kind is a clean fault (not a pointer read as
+            // a huge index).
+            if Self::is_dynamic_source(key_ty) {
+                self.emit_anyval_expect(key, &Type::Int32);
+            }
             self.unbox_value(key, &Type::Int64).into_int_value()
         } else {
             i64_ty.const_zero()

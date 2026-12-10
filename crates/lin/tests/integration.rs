@@ -52083,6 +52083,30 @@ fn test_if_else_null_record_literal_with_anyval_field_is_a_checked_unbox() {
     assert!(err.contains("AnyVal value used as Int32 is String"), "{err}");
 }
 
+/// #529 round 5: `v[i]` on an `AnyVal` takes an inline array fast path (`lin_array_get_tagged`) and
+/// keeps `lin_union_get_int`'s semantics for every other case: a map/record key lookup, `Null` for a
+/// scalar, and a fault for a negative or out-of-range array index. An `AnyVal` key into a typed array
+/// is checked too.
+#[test]
+fn test_anyval_integer_index_fast_path_keeps_the_dynamic_semantics() {
+    let pre = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nimport { for } from \"std/iter\"\nval run = (x: AnyVal, i: Int32) => print(toString(x[i]))\n";
+    let ok = format!("{pre}run([10, 20, 30], 1)\nrun({{ \"1\": \"m\" }}, 1)\nrun(5, 0)\nrun(null, 0)\nval each = (adj: AnyVal) => adj[0].for(e => print(toString(e[\"to\"])))\neach([[{{ \"to\": 1 }}, {{ \"to\": 2 }}]])\n");
+    assert_eq!(run(&ok), vec!["20", "m", "null", "null", "1", "2"]);
+    let oob = run_expecting_fault(&format!("{pre}run([10, 20, 30], 7)\n"));
+    assert!(oob.contains("out of bounds"), "{oob}");
+    let neg = run_expecting_fault(&format!("{pre}run([10, 20, 30], -1)\n"));
+    assert!(neg.contains("out of bounds"), "{neg}");
+    let key = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nimport { set } from \"std/array\"\nval xs: Int32[] = [1, 2, 3]\nval run = (j: AnyVal) =>\n  val k = j[\"k\"]\n  set(xs, k, 9)\n  print(toString(xs))\n";
+    assert_eq!(run(&format!("{key}run({{ \"k\": 1 }})\n")), vec!["[1, 9, 3]"]);
+    let wrong = run_expecting_fault(&format!("{key}run({{ \"k\": \"s\" }})\n"));
+    assert!(wrong.contains("AnyVal value used as Int32 is String"), "{wrong}");
+    // A read with a wrong-kind key faults on the key, not on its payload read as a huge index.
+    let get = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nval xs: Int32[] = [1, 2, 3]\nval run = (j: AnyVal) =>\n  val k = j[\"k\"]\n  print(toString(xs[k]))\n";
+    assert_eq!(run(&format!("{get}run({{ \"k\": 2 }})\n")), vec!["3"]);
+    let wrong_get = run_expecting_fault(&format!("{get}run({{ \"k\": \"s\" }})\n"));
+    assert!(wrong_get.contains("AnyVal value used as Int32 is String"), "{wrong_get}");
+}
+
 /// #529 round-4 review: `unwrapOr`'s `Error` arm cancels a structural Error subtype (a record whose
 /// `"type"` is the literal `"error"`), so `Int32 | ME` binds `T = Int32`.
 #[test]
