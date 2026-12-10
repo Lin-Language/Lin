@@ -182,6 +182,8 @@ pub struct Codegen<'ctx> {
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
     /// compare against a constant operand.
     str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
+    /// Generated equality functions by canonical layout key (`data/eq.rs`).
+    eq_fns: std::cell::RefCell<HashMap<String, FunctionValue<'ctx>>>,
     /// VA.1 CPR return-flattening: the set of IR functions that return a simple scalar nullable
     /// union (`T | Null` where T is a scalar) via a flat `{ i1 is_null, i64 value }` LLVM struct
     /// instead of a heap-allocated `TaggedVal*`. Direct call sites unpack the struct in registers;
@@ -244,6 +246,7 @@ impl<'ctx> Codegen<'ctx> {
             nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
+            eq_fns: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
@@ -1759,6 +1762,26 @@ impl<'ctx> Codegen<'ctx> {
                                 // leaked it, one tree per `==`).
                                 let l_sn = lrepr.sumnode_sum_ty().is_some() && lv.is_pointer_value();
                                 let r_sn = rrepr.sumnode_sum_ty().is_some() && rv.is_pointer_value();
+                                // Both operands the SAME sum type: compare the nodes in place with the
+                                // generated per-type equality function (no materialised maps).
+                                {
+                                    let l_sum = l_ns.clone().or_else(|| lrepr.sumnode_sum_ty().cloned());
+                                    let r_sum = r_ns.clone().or_else(|| rrepr.sumnode_sum_ty().cloned());
+                                    if let (Some(ls), Some(rs)) = (l_sum, r_sum) {
+                                        if ls.layout_eq(&rs) && lv.is_pointer_value() && rv.is_pointer_value() && Self::sum_eq_supported(&ls) {
+                                            let eq = if l_ns.is_some() || r_ns.is_some() {
+                                                self.emit_nullable_sum_eq_call(&ls, lv, rv)
+                                            } else {
+                                                self.emit_sum_eq_call(&ls, lv, rv)
+                                            };
+                                            let res = if matches!(op, lin_parse::ast::BinOp::NotEq) {
+                                                self.builder.not(eq, "sum_ne")
+                                            } else { eq };
+                                            temp_map.insert(*dst, res.into());
+                                            continue;
+                                        }
+                                    }
+                                }
                                 if (l_ns.is_some() && lv.is_pointer_value()) || (r_ns.is_some() && rv.is_pointer_value()) || l_sn || r_sn {
                                     let lhs_null_ty = matches!(func.temp_types.get(lhs), Some(Type::Null));
                                     let rhs_null_ty = matches!(&rty, Type::Null);
