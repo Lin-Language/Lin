@@ -1558,6 +1558,24 @@ impl Checker {
                 // `concat`'s SECOND stream arg. A non-stream argument is NOT streamish, so it is still
                 // checked exactly as before; and a stream flowing into a genuinely non-stream-accepting
                 // param is still rejected.
+                // POLYMORPHIC RECURSION (#525 re-review): a direct self-recursive call
+                // re-instantiates the generic's OWN type parameters — `depth(if n > 2 then x else
+                // null, n - 1)` inside `<T>(x: T, …)` instantiates `T = T | Null`, and `nest([x],
+                // …)` instantiates `T = T[]`. The callee's `T` is a slot to bind, not a concrete
+                // target, so the rigid rule (ADR-141) must not fire for it, exactly as it does not
+                // for a call of some OTHER generic (whose parameter ids are not rigid here). The
+                // suspension covers only the compatibility checks below — the arguments were
+                // already typed above, so a rigid misuse INSIDE an argument is still reported.
+                let _poly_rec = if matches!(func, Expr::Ident(n, _) if Some(n.as_str()) == self.current_function.as_deref())
+                {
+                    let mut ids = Vec::new();
+                    for p in &concrete_params {
+                        crate::compat::rigid_ids_in(p, &mut ids);
+                    }
+                    crate::compat::RigidSuspend::many(&ids)
+                } else {
+                    None
+                };
                 for (i, (arg, param_ty)) in
                     typed_args.iter().zip(concrete_params.iter()).enumerate()
                 {

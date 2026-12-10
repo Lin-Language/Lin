@@ -1127,7 +1127,6 @@ fn monomorphize_inner(
         current_spec: None,
         budget: specialization_budget(),
         imports,
-        replaced,
         drain_key: None,
         spec_parent: HashMap::new(),
         rehomed_imports: Vec::new(),
@@ -2208,8 +2207,6 @@ struct MonoState<'a> {
     /// Imported TypedModules, keyed by import path — the source of cross-module generic bodies
     /// and the scope used to classify a re-homed body's free references.
     imports: &'a HashMap<String, TypedModule>,
-    /// ADR-046 test `replace` targets; a replaced sibling must stay a boxed call to the mock.
-    replaced: &'a ReplacedExports,
     /// The specialisation whose body is currently being re-monomorphized.
     drain_key: Option<SpecKey>,
     /// The specialisation whose body was being re-monomorphized when each spec was first requested.
@@ -2932,6 +2929,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     // CALLBACK DEVIRT for a non-generic function: a direct call whose function-typed parameter
     // receives a bare top-level no-capture function is repointed at a clone of the callee in which
     // that parameter is the known function, so the per-element call is direct instead of boxed.
+    let devirt_site = expr.span();
     if let TypedExpr::Call { func, args, partial: false, .. } = expr {
         if let TypedExpr::LocalGet { slot: fn_slot, .. } = func.as_ref() {
             let fn_slot = *fn_slot;
@@ -2946,7 +2944,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                             let key = instantiation_key(fn_slot, &subs, &Some(cb.clone()));
                             {
                                 let base_name = g_name(state, fn_slot);
-                                let spec_slot = native_spec_slot(state, fn_slot, &base_name, key, subs, Some(cb.clone()));
+                                let spec_slot = native_spec_slot(state, fn_slot, &base_name, key, subs, Some(cb.clone()), devirt_site);
                                 let drops = spec_drops_callback_param(&base_name, None);
                                 if let TypedExpr::Call { func, args, .. } = expr {
                                     if let TypedExpr::LocalGet { slot, ty, .. } = func.as_mut() {

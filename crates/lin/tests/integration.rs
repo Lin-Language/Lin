@@ -51837,6 +51837,27 @@ print(toString(sum(ds)))
     assert_eq!(run(src), vec!["14", "15", "28", "3"]);
 }
 
+/// #525 re-review: a direct self-recursive call re-instantiates the generic's own type parameters
+/// (polymorphic recursion), so the rigid rule must not treat the callee's `T` as a concrete
+/// target. A rigid misuse INSIDE such an argument is still reported.
+#[test]
+fn test_generic_polymorphic_recursion_is_accepted() {
+    let src = r#"import { print } from "std/io"
+val g = <T>(x: T, n: Int32): Int32 =>
+  if n <= 0 then 0 else 1 + g([x], n - 1)
+val d = <T>(x: T, n: Int32): Int32 =>
+  if n <= 0 then 0 else 1 + d(if n > 2 then x else null, n - 1)
+print(g(1, 3))
+print(d(1, 4))
+"#;
+    assert_eq!(run(src), vec!["3", "4"]);
+
+    let err = run_expect_err(
+        "import { print } from \"std/io\"\nval takesInt = (v: Int32): Int32 => v + 1\nval f = <T>(x: T, n: Int32): Int32 =>\n  if n <= 0 then 0 else f(takesInt(x), n - 1)\nprint(f(1, 2))\n",
+    );
+    assert!(err.contains("Argument 1 has type T, expected Int32"), "got:\n{err}");
+}
+
 /// #525 review: diagnostics never show internal type-variable ids.
 #[test]
 fn test_generic_diagnostics_do_not_leak_type_var_ids() {

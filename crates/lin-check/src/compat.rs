@@ -1123,22 +1123,62 @@ thread_local! {
     static RIGID_SUSPENDED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// RAII scope in which one rigid type parameter is treated as free: while checking the default of
-/// a parameter that the default itself binds (`default: D = null`).
-pub(crate) struct RigidSuspend;
+/// RAII scope in which rigid type parameters are treated as free: while checking the default of
+/// a parameter that the default itself binds (`default: D = null`), and while checking the
+/// arguments of a call that re-instantiates the enclosing generic's own parameters (polymorphic
+/// recursion, #525 re-review).
+pub(crate) struct RigidSuspend {
+    count: usize,
+}
 
 impl RigidSuspend {
     pub(crate) fn new(id: u32) -> Self {
         RIGID_SUSPENDED.with(|r| r.borrow_mut().push(id));
-        RigidSuspend
+        RigidSuspend { count: 1 }
+    }
+
+    /// Suspend several ids at once. `None` when `ids` is empty, so a caller can hold the guard in
+    /// an `Option` and suspend nothing when there is nothing to suspend.
+    pub(crate) fn many(ids: &[u32]) -> Option<Self> {
+        if ids.is_empty() {
+            return None;
+        }
+        RIGID_SUSPENDED.with(|r| r.borrow_mut().extend_from_slice(ids));
+        Some(RigidSuspend { count: ids.len() })
     }
 }
 
 impl Drop for RigidSuspend {
     fn drop(&mut self) {
         RIGID_SUSPENDED.with(|r| {
-            r.borrow_mut().pop();
+            let mut r = r.borrow_mut();
+            let keep = r.len().saturating_sub(self.count);
+            r.truncate(keep);
         });
+    }
+}
+
+/// Every rigid type parameter mentioned in `t` (#525 re-review: the ids a polymorphically
+/// recursive call re-instantiates).
+pub(crate) fn rigid_ids_in(t: &Type, out: &mut Vec<u32>) {
+    match t {
+        Type::TypeVar(id) => {
+            if is_rigid_type_param(*id) && !out.contains(id) {
+                out.push(*id);
+            }
+        }
+        Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => rigid_ids_in(e, out),
+        Type::FixedArray(es) | Type::Union(es) | Type::Opaque(_, es) => es.iter().for_each(|e| rigid_ids_in(e, out)),
+        Type::Map { key, value, .. } => {
+            rigid_ids_in(key, out);
+            rigid_ids_in(value, out);
+        }
+        Type::Object { fields, .. } => fields.values().for_each(|f| rigid_ids_in(f, out)),
+        Type::Function { params, ret, .. } => {
+            params.iter().for_each(|pp| rigid_ids_in(pp, out));
+            rigid_ids_in(ret, out);
+        }
+        _ => {}
     }
 }
 
