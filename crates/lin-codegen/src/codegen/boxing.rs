@@ -737,6 +737,19 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Build a stack-allocated TaggedVal from a runtime tag and a raw 64-bit payload.
+    pub(crate) fn stack_view_box(&mut self, tag: inkwell::values::IntValue<'ctx>, payload: inkwell::values::IntValue<'ctx>) -> PointerValue<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let tagged_ty = self.context.struct_type(&[i8_ty.into(), i8_ty.array_type(7).into(), i64_ty.into()], false);
+        let alloca = self.entry_block_alloca(tagged_ty, "tv");
+        let tag_ptr = self.builder.struct_gep(tagged_ty, alloca, 0, "tv_tag");
+        self.builder.store(tag_ptr, tag);
+        let payload_ptr = self.builder.struct_gep(tagged_ty, alloca, 2, "tv_payload");
+        self.builder.store(payload_ptr, payload);
+        alloca
+    }
+
     /// Build a stack-allocated TaggedVal from a value + type, return its alloca ptr.
     pub(crate) fn build_tagged_val_alloca(&mut self, val: &BasicValueEnum<'ctx>, val_ty: &Type) -> PointerValue<'ctx> {
         // TaggedVal layout: { tag: u8, pad: [u8;7], payload: u64 } = 16 bytes total
