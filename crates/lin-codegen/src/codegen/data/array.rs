@@ -516,6 +516,20 @@ impl<'ctx> Codegen<'ctx> {
     /// site's own scope-exit Release and the `rc_elide` pass cancels them (RSS-flat over millions of
     /// narrowings), so a single always-owned method serves both.
     pub(crate) fn sealed_array_project_owned(&mut self, src: BasicValueEnum<'ctx>, src_ty: &Type, arr_ty: &Type, strict: bool) -> BasicValueEnum<'ctx> {
+        self.sealed_array_project(src, src_ty, arr_ty, strict, false)
+    }
+
+    /// [`Self::sealed_array_project_owned`] for a source whose storage is the SAME value as the
+    /// target, only not yet packed: a recursive record's `Array(Named(n))` field (a tagged 0xFF
+    /// literal / `fromJson` buffer) crossing into a packed `n[]` slot. The rebuild converts the
+    /// source array IN PLACE (`lin_array_adopt_contents`), so the param / alias and the field keep
+    /// one buffer: a `push` / `set` / index write through either is visible through the other, and
+    /// the next crossing is the O(1) keep-packed retain.
+    pub(crate) fn sealed_array_project_aliased(&mut self, src: BasicValueEnum<'ctx>, src_ty: &Type, arr_ty: &Type, strict: bool) -> BasicValueEnum<'ctx> {
+        self.sealed_array_project(src, src_ty, arr_ty, strict, true)
+    }
+
+    fn sealed_array_project(&mut self, src: BasicValueEnum<'ctx>, src_ty: &Type, arr_ty: &Type, strict: bool, in_place: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         if Self::sealed_array_elem(arr_ty).is_none() {
@@ -551,7 +565,11 @@ impl<'ctx> Codegen<'ctx> {
         // Rebuild: a genuinely-boxed `Object[]` (e.g. a Json literal field) → element-wise rebuild into
         // a fresh +1 pointer-backed (0xFD) buffer.
         self.builder.position_at_end(rebuild_b);
-        let rebuilt = self.sealed_array_rebuild_from_boxed(src_raw, arr_ty, strict);
+        let mut rebuilt = self.sealed_array_rebuild_from_boxed(src_raw, arr_ty, strict);
+        if in_place {
+            rebuilt = self.builder.call(self.rt.array_adopt_contents, &[src_raw.into(), rebuilt.into()], "sarrpo_adopt")
+                .try_as_basic_value().unwrap_basic();
+        }
         let rebuild_exit = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_b);
         self.builder.position_at_end(merge_b);

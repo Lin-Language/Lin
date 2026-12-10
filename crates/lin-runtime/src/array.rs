@@ -210,6 +210,29 @@ pub unsafe extern "C" fn lin_array_free(arr: *mut LinArray) {
     dealloc(arr as *mut u8, array_layout());
 }
 
+/// Convert `src` IN PLACE to the representation of `fresh` (a +1 rebuild of `src`'s elements, e.g.
+/// a tagged 0xFF `Tree[]` field rebuilt into a 0xFD pointer-backed buffer) and return `src` with a
+/// +1 for the caller. The header pointer is kept, so every alias of `src` (the record field it was
+/// read from, other bindings) sees the converted buffer and a later `push`/`set` through any of them
+/// writes the one shared array. `fresh` takes `src`'s old contents and is released, which drops the
+/// old elements. A frozen (immortal) `src` is never mutated: `fresh` is returned as the copy.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_adopt_contents(src: *mut LinArray, fresh: *mut LinArray) -> *mut LinArray {
+    if src.is_null() || fresh.is_null() || src == fresh || (*src).refcount >= crate::string::IMMORTAL_RC {
+        return fresh;
+    }
+    core::mem::swap(&mut (*src).elem_tag, &mut (*fresh).elem_tag);
+    core::mem::swap(&mut (*src).len, &mut (*fresh).len);
+    core::mem::swap(&mut (*src).cap, &mut (*fresh).cap);
+    core::mem::swap(&mut (*src).data, &mut (*fresh).data);
+    core::mem::swap(&mut (*src).elem_stride, &mut (*fresh).elem_stride);
+    core::mem::swap(&mut (*src).elem_desc, &mut (*fresh).elem_desc);
+    core::mem::swap(&mut (*src).elem_named_desc, &mut (*fresh).elem_named_desc);
+    lin_array_release(fresh);
+    (*src).refcount += 1;
+    src
+}
+
 /// Decrement refcount; when it reaches zero, release all heap-typed elements then free.
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_release(arr: *mut LinArray) {

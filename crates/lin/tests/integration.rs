@@ -56987,3 +56987,95 @@ print(tot + 1000000)
     };
     assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
 }
+
+// #710 follow-up: a recursive record's tagged `Tree[]` field (a literal or `fromJson` buffer) crossing
+// into a packed `Tree[]` param / annotated alias / return is converted IN PLACE, so the field and the
+// packed value keep one buffer: a `push`, `set`, index write or field write through the param or
+// alias is visible through the field and every other alias (mutation through a parameter is visible
+// to all aliases). The conversion used to build a fresh packed copy, which dropped the write.
+const RECURSIVE_ARRAY_ALIAS_DECLS: &str = r#"import { print } from "std/io"
+import { map, range, for, reduce } from "std/iter"
+import { push, length, set } from "std/array"
+type Tree = { "v": Int32, "kids": Tree[] }
+val leaf = (v: Int32): Tree => { "v": v, "kids": [] }
+val addP = (ks: Tree[]): Null => push(ks, leaf(9))
+val setP = (ks: Tree[]): Null => set(ks, 0, leaf(77))
+val writeP = (ks: Tree[]): Null =>
+  ks[0]["v"] = 55
+  null
+val retK = (t: Tree): Tree[] => t["kids"]
+val sumT = (ks: Tree[]): Int32 => ks.reduce(0, (a, k) => a + k["v"] + sumT(k["kids"]))
+"#;
+
+const RECURSIVE_ARRAY_ALIAS_LITERAL_BODY: &str = r#"  val t: Tree = { "v": 1, "kids": [leaf(2), leaf(3)] }
+  addP(t["kids"])
+  print(length(t["kids"]))
+  val ks: Tree[] = t["kids"]
+  push(ks, leaf(10))
+  print(length(t["kids"]))
+  print(length(ks))
+  val r = retK(t)
+  push(r, leaf(11))
+  print(length(t["kids"]))
+  print(length(r))
+  setP(t["kids"])
+  print(t["kids"][0]["v"])
+  ks[1] = leaf(42)
+  print(t["kids"][1]["v"])
+  print(r[1]["v"])
+  writeP(t["kids"])
+  print(ks[0]["v"])
+  print(sumT(t["kids"]))
+  val m: Tree = { "v": 0, "kids": range(0, 2).map(j => leaf(j)) }
+  addP(m["kids"])
+  print(length(m["kids"]))
+  val c: Tree = { "v": 0, "kids": [{ "v": 5, "kids": [leaf(6)] }] }
+  addP(c["kids"][0]["kids"])
+  print(length(c["kids"][0]["kids"]))
+  print(sumT(c["kids"]))
+"#;
+
+const RECURSIVE_ARRAY_ALIAS_JSON_BODY: &str = r#"  val j = Tree.fromJson({ "v": 1, "kids": [{ "v": 2, "kids": [] }] })
+  if j is Tree then
+    addP(j["kids"])
+    print(length(j["kids"]))
+    setP(j["kids"])
+    print(j["kids"][0]["v"])
+    val jk: Tree[] = j["kids"]
+    jk[1] = leaf(43)
+    print(j["kids"][1]["v"])
+    print(sumT(j["kids"]))
+"#;
+
+#[test]
+fn test_recursive_record_array_field_writes_through_packed_params_and_aliases_are_visible() {
+    let prog = |k: u32| {
+        format!("{RECURSIVE_ARRAY_ALIAS_DECLS}range(0, {k}).for(i =>\n{RECURSIVE_ARRAY_ALIAS_LITERAL_BODY}{RECURSIVE_ARRAY_ALIAS_JSON_BODY})\n")
+    };
+    let lit = ["3", "4", "4", "5", "5", "77", "42", "42", "55", "127", "3", "2", "20"];
+    let json = ["2", "77", "43", "120"];
+    let once: Vec<&str> = lit.iter().chain(json.iter()).copied().collect();
+    let expected: Vec<&str> = once.iter().chain(once.iter()).copied().collect();
+    let src = prog(2);
+    assert_eq!(run(&src), expected);
+    assert_eq!(run_env(&src, &[("LIN_LOWERER_RC", "1")]), expected);
+    // ASan with the leak detector (not the exact verifier: nested recursive literals trip it, #704).
+    if let Some(out) = run_asan_case_full(&src, None, true, true, false) {
+        assert_eq!(out, expected);
+    }
+
+    // The exact ownership verifier over the `fromJson`-built tree.
+    let src = format!("{RECURSIVE_ARRAY_ALIAS_DECLS}range(0, 2).for(i =>\n{RECURSIVE_ARRAY_ALIAS_JSON_BODY})\n");
+    let json2: Vec<&str> = json.iter().chain(json.iter()).copied().collect();
+    assert_eq!(run_rc_exact(&src), json2);
+
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_arr_alias_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_arr_alias_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}

@@ -179,6 +179,9 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub tagged_to_string: FunctionValue<'ctx>,
     pub string_release: FunctionValue<'ctx>,
     pub array_release: FunctionValue<'ctx>,
+    /// `lin_array_adopt_contents(src, fresh) -> src|fresh`: convert `src` in place to `fresh`'s
+    /// representation (aliases keep one buffer) and return it +1; a frozen `src` returns `fresh`.
+    pub array_adopt_contents: FunctionValue<'ctx>,
     pub closure_release: FunctionValue<'ctx>,
     pub tagged_release: FunctionValue<'ctx>,
     /// `lin_sealed_array_elem_fault(partial_out, elem_box)`: cold, diverging fault for an element that
@@ -468,6 +471,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             "lin_string_release", void_type.fn_type(&[ptr_type.into()], false), None));
         let array_release = decl("lin_array_release", MemClass::RC, module.add_function(
             "lin_array_release", void_type.fn_type(&[ptr_type.into()], false), None));
+        // Writes through both args and frees `fresh`'s old contents → Opaque.
+        let array_adopt_contents = decl("lin_array_adopt_contents", MemClass::Opaque, module.add_function(
+            "lin_array_adopt_contents", ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None));
         let closure_release = decl("lin_closure_release", MemClass::RC, module.add_function(
             "lin_closure_release", void_type.fn_type(&[ptr_type.into()], false), None));
         let tagged_release = decl("lin_tagged_release", MemClass::RC, module.add_function(
@@ -648,6 +654,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             tagged_to_string,
             string_release,
             array_release,
+            array_adopt_contents,
             closure_release,
             tagged_release,
             sealed_array_elem_fault,

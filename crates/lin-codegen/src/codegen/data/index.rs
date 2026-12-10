@@ -44,15 +44,15 @@ fn sealed_seq_int_key_layout(fields: &indexmap::IndexMap<String, Type>) -> Optio
 
 impl<'ctx> Codegen<'ctx> {
 
-    /// The sealed-field map of a `T | Null` value's raw representation: the resolved fields for a
-    /// resolved nullable sealed record, EMPTY for the self-recursive `Named | Null` form (whose
-    /// layout is only known to the struct's own descriptor). `None` for any other type.
     /// An array container, also behind a union whose only other member is `Null` (#713): its element
     /// reads go through the same element-type arms (the predicate the repr seed shares).
     pub(crate) fn array_like_container(ty: &Type) -> bool {
         lin_ir::repr::array_like_container(ty)
     }
 
+    /// The sealed-field map of a `T | Null` value's raw representation: the resolved fields for a
+    /// resolved nullable sealed record, EMPTY for the self-recursive `Named | Null` form (whose
+    /// layout is only known to the struct's own descriptor). `None` for any other type.
     pub(crate) fn nr_like_fields(ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
         if let Some(f) = Self::nullable_sealed_record_type(ty) {
             Some(f.clone())
@@ -71,6 +71,18 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         tagged: BasicValueEnum<'ctx>,
         fields: &indexmap::IndexMap<String, Type>,
+    ) -> BasicValueEnum<'ctx> {
+        self.project_nr_from_box_or_map(tagged, fields, None)
+    }
+
+    /// [`Self::project_nr_from_box`]; for the self-recursive form (empty `fields`), a box that is
+    /// not a TAG_RECORD (a `fromJson` map) is projected at `map_fields`, the alias's resolved
+    /// layout, when given (instead of trapping). A TAG_RECORD box is still unwrapped as is.
+    pub(crate) fn project_nr_from_box_or_map(
+        &mut self,
+        tagged: BasicValueEnum<'ctx>,
+        fields: &indexmap::IndexMap<String, Type>,
+        map_fields: Option<&indexmap::IndexMap<String, Type>>,
     ) -> BasicValueEnum<'ctx> {
         if !fields.is_empty() {
             return self.nullable_record_from_borrowed_tagged(tagged, fields);
@@ -94,10 +106,21 @@ impl<'ctx> Codegen<'ctx> {
         let bad_bb = self.context.append_basic_block(llvm_fn, "nrn_bad");
         self.builder.conditional_branch(is_rec, rec_bb, bad_bb);
         self.builder.position_at_end(bad_bb);
-        let msg = self.compile_string_lit("internal error: recursive nullable record held a non-record box");
-        let zero_i32 = self.context.i32_type().const_zero();
-        self.builder.call(self.rt.panic, &[msg.into(), zero_i32.into(), zero_i32.into()], "");
-        self.builder.unreachable();
+        let map_proj = match map_fields {
+            Some(mf) => {
+                let p = self.sealed_project_from_hint(tagged, &Type::TypeVar(u32::MAX), mf, Some(mf));
+                let pred = self.builder.get_insert_block().unwrap();
+                self.builder.unconditional_branch(merge_bb);
+                Some((p, pred))
+            }
+            None => {
+                let msg = self.compile_string_lit("internal error: recursive nullable record held a non-record box");
+                let zero_i32 = self.context.i32_type().const_zero();
+                self.builder.call(self.rt.panic, &[msg.into(), zero_i32.into(), zero_i32.into()], "");
+                self.builder.unreachable();
+                None
+            }
+        };
         self.builder.position_at_end(rec_bb);
         let payload = self.builder.call(self.rt.unbox_ptr, &[tagged.into()], "nrn_payload")
             .try_as_basic_value().unwrap_basic();
@@ -107,6 +130,9 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(merge_bb);
         let phi = self.builder.phi(ptr_ty_local, "nrn_phi");
         phi.add_incoming(&[(&ptr_ty_local.const_null(), miss_pred), (&payload, hit_pred)]);
+        if let Some((p, pred)) = map_proj {
+            phi.add_incoming(&[(&p, pred)]);
+        }
         phi.as_basic_value()
     }
 
@@ -676,13 +702,13 @@ impl<'ctx> Codegen<'ctx> {
             // `TaggedVal*`. Read the owned element box and project it (fresh +1 struct / null).
             if let (Some(fields), true) = (Self::nr_like_fields(result_ty), Self::array_like_container(obj_ty)) {
                 // The self-recursive `Named | Null` form: a literal stores the element as a record
-                // box, but `fromJson` stores a map. Project either at the record's layout when the
-                // alias resolves (#714).
-                let fields = if fields.is_empty() { Type::nullable_record_fields(result_ty).unwrap_or(fields) } else { fields };
+                // box (unwrapped as is), but `fromJson` stores a map, projected at the record's
+                // layout when the alias resolves (#714).
+                let map_fields = if fields.is_empty() { Type::nullable_record_fields(result_ty) } else { None };
                 let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
                 let res = self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_nr").try_as_basic_value().unwrap_basic();
-                let projected = self.project_nr_from_box(res, &fields);
+                let projected = self.project_nr_from_box_or_map(res, &fields, map_fields.as_ref());
                 self.builder.call(self.rt.tagged_release, &[res.into()], "");
                 return projected;
             }

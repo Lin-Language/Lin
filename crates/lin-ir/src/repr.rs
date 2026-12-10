@@ -2759,6 +2759,21 @@ pub fn array_like_container(ty: &Type) -> bool {
     }
 }
 
+/// A recursive record's own array field (`Array(Named(n))`) crossing into a packed array of `n`'s
+/// layout (#710). The field's storage is not fixed by its type (a literal / `fromJson` builds a
+/// tagged 0xFF array, a combinator result keeps its pointer-backed 0xFD form), so the boundary is a
+/// `SealedArrayBox` conversion; codegen converts a tagged source IN PLACE so the field and the packed
+/// param / alias keep one buffer (a write through either is visible through both).
+pub fn named_record_array_into_packed(from: &Type, to: &Type) -> bool {
+    match from {
+        Type::Array(e) => match e.as_ref() {
+            Type::Named(n) => matches!(Type::sealed_array_elem(to), Some(f) if Type::record_alias_has_layout(n, f)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// True when an `Index` receiver of this static type is a typed `{ K: V }` map, or a union made only
 /// of maps / arrays / `Null` that contains one (e.g. `{ K: V } | Null` after safe-access). Codegen reads
 /// a `T | Null` result out of such a receiver as a fresh +1 raw sealed pointer (ADR-095). A union that
