@@ -10483,6 +10483,11 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
 
 /// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_LOWERER_RC=1`).
 fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<u64> {
+    leak_counts_with_leak_runtime_env(source, tag, env).map(|(live, _)| live)
+}
+
+/// `(live_allocs, total_allocs)` of `source` run against the leak-count runtime, or `None` when it is not built.
+fn leak_counts_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<(u64, u64)> {
     let ws = workspace_root();
     let rt = match std::env::var_os("LIN_FUZZ_LEAK_RUNTIME") {
         Some(p) => PathBuf::from(p),
@@ -10513,13 +10518,16 @@ fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
     let out = Command::new(&bin).output().unwrap();
     let _ = fs::remove_file(&bin);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
-    let n = err
+    let line = err
         .lines()
         .find_map(|l| l.strip_prefix("LEAK_COUNT: live_allocs="))
-        .and_then(|r| r.split_whitespace().next())
-        .and_then(|n| n.parse().ok())
         .unwrap_or_else(|| panic!("no LEAK_COUNT line: {err}"));
-    Some(n)
+    let live = line.split_whitespace().next().and_then(|n| n.parse().ok());
+    let total = line.split("total_allocs=").nth(1).and_then(|n| n.trim().parse().ok());
+    match (live, total) {
+        (Some(l), Some(t)) => Some((l, t)),
+        _ => panic!("malformed LEAK_COUNT line: {err}"),
+    }
 }
 
 // #510: `make_response_object` stored a fresh empty `headers` map in the response with `lin_map_set`
@@ -54520,11 +54528,96 @@ fn test_sum_chain_through_var_and_reduce_is_linear() {
 #[test]
 fn test_sum_chain_through_var_and_reduce_does_not_leak() {
     let tail = "print(toString(viaVar(N) + viaReduce(N)))";
-    let small = live_allocs_with_leak_runtime(&sum_chain_program(500, tail), "sumchain_a");
-    let big = live_allocs_with_leak_runtime(&sum_chain_program(3000, tail), "sumchain_b");
-    if let (Some(a), Some(b)) = (small, big) {
-        assert_eq!(a, b, "live allocations grew with chain length: {a} -> {b}");
-    }
+    let small = leak_counts_with_leak_runtime_env(&sum_chain_program(500, tail), "sumchain_a", &[]);
+    let big = leak_counts_with_leak_runtime_env(&sum_chain_program(3000, tail), "sumchain_b", &[]);
+    let (Some((live_a, total_a)), Some((live_b, total_b))) = (small, big) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh); set LIN_REQUIRE_LEAKCOUNT_RUNTIME=1 to make this fatal");
+        return;
+    };
+    assert_eq!(live_a, live_b, "live allocations grew with chain length: {live_a} -> {live_b}");
+    // 6x the chain length: a linear build allocates about 6x as much, a per-step re-projection far more.
+    assert!(total_b < total_a * 12, "allocations grew superlinearly with chain length: {total_a} -> {total_b}");
+}
+
+/// #692 review: the chain's sum child is kept packed only into the sum's own recursive slot. A sum-typed
+/// value stored into a record- or `AnyVal`-typed field of another sum's variant is materialized, so it
+/// prints, compares and narrows like any object.
+#[test]
+fn test_sealed_variant_into_sum_non_recursive_sum_field_is_materialized() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+type Inner = { "k": String }
+type A = { "t": "w", "inner": Inner }
+type B = { "t": "x" }
+type W = A | B
+type AA = { "t": "w", "inner": AnyVal }
+type WW = AA | B
+val run = (): Null =>
+  val l: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+  var w: W = { "t": "x" }
+  w = { "t": "w", "inner": l }
+  match w
+    is A =>
+      print(toString(w["inner"]["k"]))
+      print(toString(w["inner"]))
+    else => print("no")
+  var x: WW = { "t": "x" }
+  x = { "t": "w", "inner": l }
+  print(toString(x))
+  match x
+    is AA =>
+      print(toString(x["inner"]))
+      print(toString(x["inner"] == x["inner"]))
+    else => print("no")
+  null
+run()
+"##);
+    assert_eq!(
+        out,
+        vec![
+            "cons",
+            r##"{"k": "cons"}"##,
+            r##"{"t": "w", "inner": {"k": "cons", "v": 1, "rest": {"k": "nil"}}}"##,
+            r##"{"k": "cons", "v": 1, "rest": {"k": "nil"}}"##,
+            "true",
+        ]
+    );
+}
+
+/// #692 review: a sum child assigned into a new node through a `var` is shared by reference, exactly like
+/// the same literal bound with `val` and like a nested record field (records are reference types).
+#[test]
+fn test_sum_child_through_var_is_shared_like_val_and_records() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+type H = { "l": L }
+type R = { "v": Int64 }
+type Box = { "r": R }
+val run = (): Null =>
+  val l: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+  val h: H = { "l": l }
+  var viaVar: L = { "k": "nil" }
+  viaVar = { "k": "cons", "v": 2, "rest": l }
+  val viaVal: L = { "k": "cons", "v": 2, "rest": l }
+  val any: AnyVal = h
+  any["l"]["v"] = 99
+  print(toString(h["l"]["v"]))
+  print(toString(viaVar["rest"]["v"]))
+  print(toString(viaVal["rest"]["v"]))
+  val r: R = { "v": 1 }
+  val bx: Box = { "r": r }
+  r["v"] = 99
+  print(toString(bx["r"]["v"]))
+  null
+run()
+"##);
+    assert_eq!(out, vec!["99", "99", "99", "99"]);
 }
 
 const PAPP_FIXTURE_PROG: &str = r#"import { print } from "std/io"
