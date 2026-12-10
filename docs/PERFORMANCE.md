@@ -1355,6 +1355,14 @@ Per section (setup 21.5M Ir included in each): heap-field record 88.2M -> 27.6M,
 
 **Limit.** interp's remaining drop cost is array-element drops (`lin_array_drop` -> `lin_sealed_release_self` -> `drop_rec`) and release of nodes behind type-erased slots; those have no static type at the release site and still walk the descriptor.
 
+### 5.29 Record and sum-node allocation visible to LLVM, no zeroing (issues #583, #584) — 2026-12-10
+
+**Mechanism.** A record or sum-node construction no longer calls `lin_sealed_alloc` / `lin_sumnode_alloc`. Codegen calls the raw allocator `lin_obj_alloc(size)` (an LLVM allocation family `lin_obj`: `noalias nonnull`, `allockind("alloc,uninitialized")`, `allocsize(0)`; `lin_sealed_free` / `lin_sumnode_free` are its `allockind("free")` members) and writes the header (rc = 1, size, descriptors) inline. LLVM forwards the rc = 1 store through the release's load, folds the at-zero branch and deletes an allocation whose only uses are stores and the matching free, so a record that is dead once its constructor is inlined costs nothing. The allocator also stops zeroing: construction stores zero over every byte that no plain field store covers (omitted fields, padding, a sum variant's unused tail, every tagged slot, which reads its old content on store). Runtime-side constructors (JSON decode, transfer, freeze) keep the zeroing `lin_sealed_alloc`. Debug runtimes fill `lin_obj_alloc` blocks with `0xA5`, so the whole test corpus doubles as an uninitialised-read check.
+
+**Construction window invariant.** Between `lin_obj_alloc` and the last slot store a construction may retain or release other objects and convert the incoming values, but the new block itself is never read, released or walked, so no drop sees an unwritten slot.
+
+**Measured** (release, callgrind Ir, vs master `3c69554e`): binarytrees (full size) 23.87G -> 19.69G (-17.5%; the zeroed-allocator step alone -6.9%); interp 21.10G -> 19.30G (-8.5%); `micro_tailrec_walk` 3111M -> 329M (-89%); bytecode and optres unchanged. Wall (min of 5, locked): `micro_match_nullable` 74 -> 2 ms, `micro_tailrec_walk` 129 -> 20 ms, binarytrees 1050 -> 979 ms, interp 817 -> 809 ms (noise).
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the
