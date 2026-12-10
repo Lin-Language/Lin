@@ -186,7 +186,7 @@ impl<'ctx> Codegen<'ctx> {
                 let i64_ty = self.context.i64_type();
                 let arg_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
                 // Dispatch on the argument's STATIC type, mirroring the AST `lin_length`:
-                // string→lin_string_length, array→lin_array_length, object→lin_object_length,
+                // string→lin_string_length, array→inline header length load, object→lin_object_length,
                 // Json/union→lin_length_dyn (runtime tag dispatch). Calling lin_array_length on
                 // a boxed Json (TaggedVal*) would read garbage.
                 let raw_len = match &arg_ty {
@@ -235,11 +235,15 @@ impl<'ctx> Codegen<'ctx> {
                     let elem_ty = arg_tys.get(1).cloned().unwrap_or_else(|| Type::TypeVar(u32::MAX));
                     // A statically FLAT-scalar array (e.g. `val r: Int32[] = []` then `push(r, x)`):
                     // the `[]` literal allocated a FLAT buffer (lin_flat_array_alloc_*), so a tagged
-                    // push (`lin_array_push_tagged`) would corrupt it. Route through `lin_push_dyn`,
-                    // which reads the array's runtime `elem_tag` and coerces the boxed element into
-                    // the flat slot. Scalars carry no refcount, so no RC balancing is needed (the
-                    // boxed element shell is a fresh cached/heap box freed after the move). This is
-                    // the `[]`+push flat-representation consistency fix (ADR-044).
+                    // push (`lin_array_push_tagged`) would corrupt it. With a concrete scalar element
+                    // the fast path below stores inline, guarded by a non-null array and a matching
+                    // runtime `elem_tag`; a null array or a tag mismatch (a `[]` can still be a tagged
+                    // buffer) goes through `lin_push_dyn`, which reads the array's runtime `elem_tag`
+                    // and coerces the boxed element into the slot. Every other case (union or
+                    // dynamic arrays and elements) is routed to `lin_push_dyn` directly. Scalars carry
+                    // no refcount, so no RC balancing is needed (the boxed element shell is a fresh
+                    // cached/heap box freed after the move). This is the `[]`+push
+                    // flat-representation consistency fix (ADR-044).
                     //
                     // A SEALED-RECORD ARRAY: pointer-backed (0xFD). The element value arrives as a
                     // STANDALONE sealed-struct pointer (the monomorphized `push$<T>` body constructs
@@ -277,6 +281,73 @@ impl<'ctx> Codegen<'ctx> {
                         }
                     }
                     let arr_elem_flat = matches!(&arr_ty, Type::Array(e) if Self::is_flat_scalar(e));
+                    // A statically concrete flat-scalar array receiving a concrete scalar of the same
+                    // static element type (or another integer, width-converted): when the buffer is
+                    // flat with exactly that element tag, store inline with no box or dynamic
+                    // dispatch. Union-typed arrays and `AnyVal[]` (which may hold a flat buffer) are
+                    // excluded and keep `lin_push_dyn`.
+                    if let Type::Array(e) = &arr_ty {
+                        let e = (**e).clone();
+                        let direct = Self::is_flat_scalar(&e)
+                            && arr.is_pointer_value()
+                            && (elem.is_int_value() || elem.is_float_value())
+                            && Self::is_flat_scalar(&elem_ty)
+                            && ((elem_ty == e && elem.get_type() == self.llvm_type(&e))
+                                || (e.is_integer() && elem_ty.is_integer() && elem.is_int_value()));
+                        if direct {
+                            let val = if elem_ty == e {
+                                elem
+                            } else {
+                                let tgt = self.llvm_type(&e).into_int_type();
+                                let iv = elem.into_int_value();
+                                let (from, to) = (iv.get_type().get_bit_width(), tgt.get_bit_width());
+                                if from == to {
+                                    elem
+                                } else if to > from {
+                                    if elem_ty.is_signed() {
+                                        self.builder.int_s_extend(iv, tgt, "push_sext").into()
+                                    } else {
+                                        self.builder.int_z_extend(iv, tgt, "push_zext").into()
+                                    }
+                                } else {
+                                    self.builder.int_truncate(iv, tgt, "push_trunc").into()
+                                }
+                            };
+                            // A `[]` literal can still be a tagged buffer at runtime despite a flat static
+                            // type, so guard on the header's elem_tag and keep the dynamic path for that.
+                            // `lin_push_dyn` also tolerates a null array, so null goes there too.
+                            let i8_ty = self.context.i8_type();
+                            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                            let tag_b = self.context.append_basic_block(llvm_fn, "push_tagchk");
+                            let flat_b = self.context.append_basic_block(llvm_fn, "push_flat");
+                            let dyn_b = self.context.append_basic_block(llvm_fn, "push_dyn");
+                            let done_b = self.context.append_basic_block(llvm_fn, "push_done");
+                            let arr_int = self.builder.ptr_to_int(arr.into_pointer_value(), self.context.i64_type(), "push_arr_i");
+                            let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, arr_int, self.context.i64_type().const_zero(), "push_arr_null");
+                            self.builder.conditional_branch(is_null, dyn_b, tag_b);
+                            self.builder.position_at_end(tag_b);
+                            let tag_p = unsafe {
+                                self.builder.gep(i8_ty, arr.into_pointer_value(), &[self.context.i64_type().const_int(4, false)], "push_tag_p")
+                            };
+                            let tag = self.builder.load(i8_ty, tag_p, "push_tag").into_int_value();
+                            self.tbaa_tag_hdr(tag.into());
+                            let want = i8_ty.const_int(self.flat_elem_tag(&e) as u64, false);
+                            let is_flat = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, want, "push_is_flat");
+                            self.builder.conditional_branch(is_flat, flat_b, dyn_b);
+                            self.builder.position_at_end(flat_b);
+                            self.flat_array_push(arr, val, &e);
+                            self.builder.unconditional_branch(done_b);
+                            self.builder.position_at_end(dyn_b);
+                            let boxed = self.box_value(elem, &elem_ty);
+                            let push_dyn_fn = self.get_or_declare_fn("lin_push_dyn",
+                                self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                            self.builder.call(push_dyn_fn, &[arr.into(), boxed.into()], "");
+                            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                            self.builder.unconditional_branch(done_b);
+                            self.builder.position_at_end(done_b);
+                            return ptr_ty.const_null().into();
+                        }
+                    }
                     // A `Json[]` array (`Array(TypeVar(MAX))`, the Json/wildcard element) can hold a
                     // FLAT runtime array at runtime — a concrete `Int32[]` boxed into a `Json`-typed
                     // slot keeps its flat representation. A static tagged push would do a 16-byte
