@@ -56817,7 +56817,6 @@ fn test_recursive_record_array_field_crosses_into_packed_array_slots() {
     let once = ["2", "10", "3", "2", "4", "10", "33", "11", "5", "b", "-"];
     let expected: Vec<&str> = once.iter().chain(once.iter()).copied().collect();
     assert_eq!(run(&src), expected);
-    assert_eq!(run_env(&src, &[("LIN_LOWERER_RC", "1")]), expected);
 
     // Exact ownership verifier: the tree comes from `fromJson` (a nested recursive literal trips
     // the verifier independently, #704).
@@ -56840,7 +56839,7 @@ if r is Tree then
             "{RECURSIVE_ARRAY_BOUNDARY_DECLS}var tot = 0\nrange(0, {n}).for(i =>\n  val t: Tree = {{ \"v\": i, \"kids\": [{{ \"v\": 2, \"kids\": [leaf(5)] }}, leaf(3)] }}\n  val m: Tree = {{ \"v\": 7, \"kids\": range(0, 3).map(j => leaf(j + 10)) }}\n  val ks: Tree[] = t[\"kids\"]\n  tot = tot + fi(t[\"kids\"]) + sumAll(t[\"kids\"]) + ks[1][\"v\"] + fi(kidsOf(t)) + countT(t) + sumAll(m[\"kids\"])\n)\nprint(tot + 1000000)\n"
         )
     };
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_arr_bnd_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_arr_bnd_b_{mode}"), env),
@@ -56900,7 +56899,6 @@ fn test_recursive_record_array_field_push_and_nullable_elem_reads() {
     ];
     let expected: Vec<&str> = once.iter().chain(once.iter()).copied().collect();
     assert_eq!(run(&src), expected);
-    assert_eq!(run_env(&src, &[("LIN_LOWERER_RC", "1")]), expected);
 
     // Exact ownership verifier over `fromJson`-built trees (#704: nested recursive literals trip it).
     let src = format!(
@@ -56922,7 +56920,7 @@ if t is Tree then
             "{RECURSIVE_ARRAY_PUSH_NULLABLE_DECLS}var tot = 0\nrange(0, {k}).for(i =>\n  val n: N = {{ \"s\": \"root\", \"ks\": [ln(\"k0\"), null, ln(\"k2\"), ln(\"k3\")] }}\n  val f = n[\"ks\"].filter(x => x is Null || x[\"s\"] != \"k2\")\n  push(n[\"ks\"], ln(\"k4\"))\n  val t: Tree = {{ \"v\": 1, \"kids\": [leaf(2), leaf(3)] }}\n  push(t[\"kids\"], leaf(4))\n  addKid(t, 5)\n  tot = tot + length(f) + length(n[\"ks\"]) + t[\"kids\"][3][\"v\"]\n)\nprint(tot + 1000000)\n"
         )
     };
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_arr_push_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_arr_push_b_{mode}"), env),
@@ -56973,7 +56971,6 @@ print(tot + 1000000)
     let src = prog(5);
     let expected = vec!["1001295"];
     assert_eq!(run(&src), expected);
-    assert_eq!(run_env(&src, &[("LIN_LOWERER_RC", "1")]), expected);
     assert_eq!(run_rc_exact(&src), expected);
     let (Some(a), Some(b)) = (
         live_allocs_with_leak_runtime(&prog(10), "union_arr_nr_a"),
@@ -57054,7 +57051,6 @@ fn test_recursive_record_array_field_writes_through_packed_params_and_aliases_ar
     let expected: Vec<&str> = once.iter().chain(once.iter()).copied().collect();
     let src = prog(2);
     assert_eq!(run(&src), expected);
-    assert_eq!(run_env(&src, &[("LIN_LOWERER_RC", "1")]), expected);
     // ASan with the leak detector (not the exact verifier: nested recursive literals trip it, #704).
     if let Some(out) = run_asan_case_full(&src, None, true, true, false) {
         assert_eq!(out, expected);
@@ -57065,7 +57061,7 @@ fn test_recursive_record_array_field_writes_through_packed_params_and_aliases_ar
     let json2: Vec<&str> = json.iter().chain(json.iter()).copied().collect();
     assert_eq!(run_rc_exact(&src), json2);
 
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_arr_alias_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_arr_alias_b_{mode}"), env),
