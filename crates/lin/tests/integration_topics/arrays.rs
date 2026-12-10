@@ -94,7 +94,7 @@ print(toString(b.length()))
 }
 
 #[test]
-fn test_empty_array_default_sent_to_a_worker() {
+fn test_empty_array_default_escaping_to_a_worker_stays_a_heap_array() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { worker, request, close } from "std/async"
