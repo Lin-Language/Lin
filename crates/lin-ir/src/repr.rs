@@ -832,10 +832,10 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`) is projected the same way
                 // (codegen's tag-dispatch union read finishes with the raw nullable struct, #384), so it is a
                 // NullableRecord too — never a boxed value that a packed record could meet at a phi unconverted.
-                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_nullable_record_read(obj_ty, key_ty, result_ty) || anyval_int_nullable_record_read(obj_ty, key_ty, result_ty) {
+                if index_receiver_is_map(obj_ty) || array_like_container(obj_ty) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_nullable_record_read(obj_ty, key_ty, result_ty) || anyval_int_nullable_record_read(obj_ty, key_ty, result_ty) {
                     set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
                 }
-            } else if is_named_nullable_union(result_ty) && matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
+            } else if is_named_nullable_union(result_ty) && array_like_container(obj_ty) {
                 set(seeds, *dst, type_seed(result_ty));
             } else if let Some(f) = sealed_fields(result_ty) {
                 set(seeds, *dst, Repr::Packed(Layout::PackedStruct { fields: f.clone() }));
@@ -2745,6 +2745,33 @@ pub fn anyval_int_nullable_record_read(obj_ty: &Type, key_ty: &Type, result_ty: 
         && !lin_check::classify::classify(key_ty).is_boxed_union()
         && key_ty.is_numeric()
         && nullable_sealed_record(result_ty).is_some()
+}
+
+/// An array (or fixed array) `Index` receiver, also behind a union whose only other member is `Null`
+/// (`t["children"]` over a `Tree | Error`, #713). Codegen's array arm reads an element of such a
+/// receiver at its result type (projecting a `T | Null` element box into the raw nullable struct),
+/// so the repr seed, the lowerer's `is_raw_nullable_ptr_expr` and codegen share this predicate.
+pub fn array_like_container(ty: &Type) -> bool {
+    match ty {
+        Type::Array(_) | Type::FixedArray(_) => true,
+        Type::Union(vs) => vs.iter().any(|v| matches!(v, Type::Array(_))) && vs.iter().all(|v| matches!(v, Type::Array(_) | Type::Null)),
+        _ => false,
+    }
+}
+
+/// A recursive record's own array field (`Array(Named(n))`) crossing into a packed array of `n`'s
+/// layout (#710). The field's storage is not fixed by its type (a literal / `fromJson` builds a
+/// tagged 0xFF array, a combinator result keeps its pointer-backed 0xFD form), so the boundary is a
+/// `SealedArrayBox` conversion; codegen converts a tagged source IN PLACE so the field and the packed
+/// param / alias keep one buffer (a write through either is visible through both).
+pub fn named_record_array_into_packed(from: &Type, to: &Type) -> bool {
+    match from {
+        Type::Array(e) => match e.as_ref() {
+            Type::Named(n) => matches!(Type::sealed_array_elem(to), Some(f) if Type::record_alias_has_layout(n, f)),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// True when an `Index` receiver of this static type is a typed `{ K: V }` map, or a union made only

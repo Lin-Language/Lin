@@ -152,7 +152,19 @@ fn receiver_mutator_over_boxed_indexed_array(name: &str, args: &[TypedExpr]) -> 
     match args.first() {
         // The receiver must be a container index read. A plain local/param binding (`var arr: Pt[]`)
         // routes its own packed array correctly and MUST keep the packed fast path.
-        Some(TypedExpr::Index { result_type, .. }) => !is_packed_sealed_array(result_type),
+        // A recursive record's own array field (`t["kids"]`, `Array(Named("Tree"))`) is a field
+        // read too, and its storage is not packed either (#714).
+        Some(TypedExpr::Index { result_type, .. } | TypedExpr::FieldGet { result_type, .. }) => !is_packed_sealed_array(result_type),
+        _ => false,
+    }
+}
+
+/// `ty` names a recursive record through its cycle-breaking `Named` alias.
+fn mentions_named(ty: &Type) -> bool {
+    match ty {
+        Type::Named(_) => true,
+        Type::Array(t) => mentions_named(t),
+        Type::Union(ts) => ts.iter().any(mentions_named),
         _ => false,
     }
 }
@@ -676,6 +688,11 @@ struct AnonSubst {
     /// Intrinsic slots: their codegen dispatches on the argument types, so their call results follow
     /// the substitution like any other node.
     intrinsics: HashSet<usize>,
+    /// Slots that keep their DECLARED type: the spec's non-layout params, and the closures (and
+    /// their params and `val` aliases) that escape the body (`freeze_escaping_closures`, #724).
+    fixed: HashSet<usize>,
+    /// The escaping closure literals ([`closure_key`]): their signatures stay declared.
+    frozen_fns: HashSet<(u32, u32, u32)>,
 }
 
 fn anon_key(ty: &Type) -> String {
@@ -706,7 +723,7 @@ impl AnonSubst {
             .collect();
         let mut locals = HashSet::new();
         collect_local_slots(func, &mut locals);
-        AnonSubst { by_key, by_slot, locals, intrinsics }
+        AnonSubst { by_key, by_slot, locals, intrinsics, fixed: HashSet::new(), frozen_fns: HashSet::new() }
     }
 
     fn ty(&self, ty: &Type) -> Type {
@@ -716,6 +733,9 @@ impl AnonSubst {
     /// The type of a reference to `slot`: an anon param read at its declared type takes its own
     /// layout; anything else takes the keyed substitution.
     fn slot_ty(&self, slot: usize, ty: &Type) -> Type {
+        if self.fixed.contains(&slot) {
+            return ty.clone();
+        }
         match self.by_slot.get(&slot) {
             Some((key, concrete)) if anon_key(ty) == *key => concrete.clone(),
             _ => self.ty(ty),
@@ -728,7 +748,14 @@ impl AnonSubst {
 
     /// A plain keyed substitution (a pattern's literal), with no params in scope.
     fn keyed(by_key: &HashMap<String, Type>) -> Self {
-        AnonSubst { by_key: by_key.clone(), by_slot: HashMap::new(), locals: HashSet::new(), intrinsics: HashSet::new() }
+        AnonSubst {
+            by_key: by_key.clone(),
+            by_slot: HashMap::new(),
+            locals: HashSet::new(),
+            intrinsics: HashSet::new(),
+            fixed: HashSet::new(),
+            frozen_fns: HashSet::new(),
+        }
     }
 }
 
@@ -737,75 +764,194 @@ impl AnonSubst {
 /// record literal or a closure, or the result of a call it is passed to. Only then does an
 /// anon-layout specialisation RETURN the caller's packed layout (`anon_spec_ret`). A freshly built
 /// value (`{ ...o, "b": 1 }`) is returned at the declared type, with no packed round trip.
-fn anon_result_from_params(e: &TypedExpr, params: &mut HashSet<usize>, s: &AnonSubst) -> bool {
+fn anon_result_from_params(e: &TypedExpr, params: &mut HashSet<usize>, s: &AnonSubst, cx: &mut AnonRetCx<'_>) -> bool {
     match e {
         TypedExpr::LocalGet { slot, .. } => params.contains(slot),
         TypedExpr::Block { stmts, expr, .. } => {
             for st in stmts {
                 if let TypedStmt::Val { slot, value, .. } = st {
-                    if anon_result_from_params(value, params, s) {
+                    if anon_result_from_params(value, params, s, cx) {
                         params.insert(*slot);
                     }
                 }
             }
-            anon_result_from_params(expr, params, s)
+            anon_result_from_params(expr, params, s, cx)
         }
-        TypedExpr::If { then_br, else_br, .. } => anon_result_from_params(then_br, params, s) && anon_result_from_params(else_br, params, s),
-        TypedExpr::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| anon_result_from_params(&a.body, params, s)),
+        TypedExpr::If { then_br, else_br, .. } => anon_result_from_params(then_br, params, s, cx) && anon_result_from_params(else_br, params, s, cx),
+        TypedExpr::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| anon_result_from_params(&a.body, params, s, cx)),
         TypedExpr::MakeArray { elements, spreads, .. } => {
-            spreads.is_empty() && !elements.is_empty() && elements.iter().all(|x| anon_result_from_params(x, params, s))
+            spreads.is_empty() && !elements.is_empty() && elements.iter().all(|x| anon_result_from_params(x, params, s, cx))
         }
         TypedExpr::MakeObject { fields, spreads, computed_fields, .. } => {
             spreads.is_empty()
                 && computed_fields.is_empty()
                 && fields.iter().any(|(_, v)| s.changes(&v.ty()))
-                && fields.iter().all(|(_, v)| !s.changes(&v.ty()) || anon_result_from_params(v, params, s))
+                && fields.iter().all(|(_, v)| !s.changes(&v.ty()) || anon_result_from_params(v, params, s, cx))
         }
-        // A returned closure returns at its declared type (`restore_returned_closure_rets`).
+        // A returned closure returns at its declared type (`freeze_escaping_closures`).
         TypedExpr::Function { .. } => false,
-        TypedExpr::Call { args, .. } => args.iter().any(|a| anon_result_from_params(a, params, s)),
-        TypedExpr::Coerce { expr, .. } => anon_result_from_params(expr, params, s),
+        // A call is param-derived only when it is re-specialised at the layouts of param-derived
+        // arguments and that specialisation's own result is packed (#724): `k(o, { "b": 9 })`
+        // returning its unspecialised second param is a plain `{ "b": Int32 }`, not `o`'s layout.
+        TypedExpr::Call { func, args, result_type, partial: false, .. } => {
+            let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return false };
+            anon_call_result_packed(*slot, args, result_type, params, s, cx)
+        }
+        TypedExpr::Coerce { expr, .. } => anon_result_from_params(expr, params, s, cx),
         _ => false,
     }
 }
 
-/// Visit each closure literal in a result position of `e` (the tail of a block, an `if`/`match` arm).
-fn result_closures(e: &TypedExpr, f: &mut impl FnMut(&TypedExpr)) {
-    match e {
-        TypedExpr::Function { .. } => f(e),
-        TypedExpr::Block { expr, .. } => result_closures(expr, f),
-        TypedExpr::If { then_br, else_br, .. } => {
-            result_closures(then_br, f);
-            result_closures(else_br, f);
+/// What [`anon_result_from_params`] needs to follow a call into the callee it re-specialises: the
+/// anon-param functions by slot (in the importer's slot space), the imported modules (a re-homed
+/// callee's body still uses its origin module's slots), and the specialisations being analysed.
+struct AnonRetCx<'a> {
+    anon_fns: &'a HashMap<usize, AnonFn>,
+    imports: &'a HashMap<String, TypedModule>,
+    generics: &'a HashMap<usize, GenericFn>,
+    aliases: &'a HashMap<usize, usize>,
+    /// The slot space of the body being analysed: `None` for the importer, `Some(path)` for an
+    /// imported function's (not yet re-homed) body.
+    origin: Option<String>,
+    /// (slot space, callee slot, layout key) of every specialisation on the analysis stack. A call
+    /// back into one of them (recursion) is assumed packed: it is the same specialisation.
+    stack: Vec<(Option<String>, AnonLayoutKey)>,
+}
+
+impl<'a> AnonRetCx<'a> {
+    fn new(state: &'a MonoState<'_>) -> Self {
+        AnonRetCx { anon_fns: &state.anon_fns, imports: state.imports, generics: &state.generics, aliases: &state.aliases, origin: None, stack: Vec::new() }
+    }
+
+    /// The generic function a call through `slot` names (directly or through a `val` alias), in
+    /// the importer's slot space only.
+    fn generic(&self, slot: usize) -> Option<&'a TypedExpr> {
+        if self.origin.is_some() {
+            return None;
         }
-        TypedExpr::Match { arms, .. } => arms.iter().for_each(|a| result_closures(&a.body, f)),
-        _ => {}
+        let g = if self.generics.contains_key(&slot) { slot } else { *self.aliases.get(&slot)? };
+        self.generics.get(&g).map(|g| &g.func)
+    }
+
+    /// The anon-param function a call through `slot` names in the current slot space, and the slot
+    /// space of its body.
+    fn callee(&self, slot: usize) -> Option<(&'a TypedExpr, Option<String>)> {
+        match &self.origin {
+            None => self.anon_fns.get(&slot).map(|af| (&af.func, af.origin.clone())),
+            Some(path) => {
+                let module = self.imports.get(path)?;
+                let TypedStmt::Val { name: Some(name), value: func @ TypedExpr::Function { params, .. }, .. } =
+                    module.statements.iter().find(|st| matches!(st, TypedStmt::Val { slot: s, .. } if *s == slot))?
+                else {
+                    return None;
+                };
+                let defs = module.statements.iter().filter(|s| matches!(s, TypedStmt::Val { name: Some(n), .. } if n == name)).count();
+                let anon = params.iter().any(|p| is_anon_struct_param(&p.ty)) && !params.iter().any(|p| mentions_generic_tv(&p.ty));
+                (defs == 1 && anon).then(|| (func, Some(path.clone())))
+            }
+        }
     }
 }
 
-/// A closure an anon-layout specialisation RETURNS (`(o: { "b": Int32 }) => () => [o]`) keeps its
-/// declared result type, `rets` (collected by [`result_closures`] before the substitution, in the
-/// same order), and its body is converted to it. The caller only knows the declared closure type,
-/// and a closure's boxed return cannot carry the packed layout back to it: a `{ "b", "a" }[]`
-/// unboxed as `{ "b": Int32 }[]` read packed records as maps (#516).
-fn restore_returned_closure_rets(e: &mut TypedExpr, rets: &mut impl Iterator<Item = Type>) {
+/// The type of `e` under the substitution `s`.
+fn anon_subst_ty(e: &TypedExpr, s: &AnonSubst) -> Type {
     match e {
-        TypedExpr::Function { ret_type, body, .. } => {
-            let Some(declared) = rets.next() else { return };
-            if anon_key(ret_type) != anon_key(&declared) {
-                let from = std::mem::replace(ret_type, declared.clone());
-                let span = body.span();
-                let inner = std::mem::replace(body.as_mut(), TypedExpr::NullLit(span));
-                **body = TypedExpr::Coerce { expr: Box::new(inner), from, to: declared, span };
+        TypedExpr::LocalGet { slot, ty, .. } => s.slot_ty(*slot, ty),
+        _ => s.ty(&e.ty()),
+    }
+}
+
+/// True when the call `slot(args)` (inside a body under `s`) is re-specialised at the layout of
+/// param-derived arguments and that specialisation returns its packed result, of the type the
+/// caller's substitution gives the call.
+fn anon_call_result_packed(
+    slot: usize,
+    args: &[TypedExpr],
+    result_type: &Type,
+    params: &mut HashSet<usize>,
+    s: &AnonSubst,
+    cx: &mut AnonRetCx<'_>,
+) -> bool {
+    // A generic callee returning its type param `T` (`gen = <T>(x: T): T => x`) is specialised at
+    // its arguments' types: its result is the packed layout exactly when every `T` argument is
+    // param-derived and the call's substituted type is that layout.
+    if let Some(TypedExpr::Function { params: gparams, ret_type: Type::TypeVar(tv), .. }) = cx.generic(slot) {
+        let t_args: Vec<&TypedExpr> =
+            gparams.iter().zip(args.iter()).filter(|(p, _)| matches!(p.ty, Type::TypeVar(id) if id == *tv)).map(|(_, a)| a).collect();
+        let want = anon_key(&s.ty(result_type));
+        return !t_args.is_empty()
+            && t_args.iter().all(|a| anon_key(&anon_subst_ty(a, s)) == want)
+            && t_args.iter().all(|a| anon_result_from_params(a, params, s, cx));
+    }
+    let Some((callee, callee_origin)) = cx.callee(slot) else { return false };
+    let TypedExpr::Function { params: cparams, ret_type, body, .. } = callee else { return false };
+    let layouts: Vec<(usize, Type)> = cparams
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            if !is_anon_struct_param(&p.ty) {
+                return None;
+            }
+            let at = anon_subst_ty(args.get(i)?, s);
+            anon_layout_needs_spec(&p.ty, &at).then_some((i, at))
+        })
+        .collect();
+    if layouts.is_empty() || !layouts.iter().all(|(i, _)| anon_result_from_params(&args[*i], params, s, cx)) {
+        return false;
+    }
+    let cs = AnonSubst::new(callee, &layouts, HashSet::new());
+    if anon_key(&cs.ty(ret_type)) != anon_key(&s.ty(result_type)) {
+        return false;
+    }
+    let key = (cx.origin.clone(), anon_layout_key(slot, &layouts.iter().map(|(i, t)| (*i, t)).collect::<Vec<_>>()));
+    if cx.stack.contains(&key) {
+        return true;
+    }
+    if cx.stack.len() >= 16 {
+        return false;
+    }
+    let mut from: HashSet<usize> = layouts.iter().filter_map(|(i, _)| cparams.get(*i).map(|p| p.slot)).collect();
+    cx.stack.push(key);
+    let saved = std::mem::replace(&mut cx.origin, callee_origin);
+    let packed = anon_result_from_params(body, &mut from, &cs, cx);
+    cx.origin = saved;
+    cx.stack.pop();
+    packed
+}
+
+/// An anon-layout specialisation that returns its DECLARED type `ret` (its result is not a packed
+/// param, `anon_spec_ret`) converts each result position to `ret` itself, rather than converting
+/// the substituted (packed) body value at the return. A result the substitution only wrapped in a
+/// conversion to the packed layout (a module-level call such as `k(o, { "b": 9 })`, `subst_expr_anon`)
+/// is then returned as is: the round trip through the packed record would invent its missing
+/// fields as `null` and keep them in the result (#724).
+fn sink_result_conversion(e: &mut TypedExpr, ret: &Type) {
+    match e {
+        TypedExpr::Block { ty, expr, .. } => {
+            *ty = ret.clone();
+            sink_result_conversion(expr, ret);
+        }
+        TypedExpr::If { result_type, then_br, else_br, .. } => {
+            *result_type = ret.clone();
+            sink_result_conversion(then_br, ret);
+            sink_result_conversion(else_br, ret);
+        }
+        TypedExpr::Match { result_type, arms, .. } => {
+            *result_type = ret.clone();
+            arms.iter_mut().for_each(|a| sink_result_conversion(&mut a.body, ret));
+        }
+        TypedExpr::Coerce { expr, from, .. } if anon_key(from) == anon_key(ret) => {
+            let inner = std::mem::replace(expr.as_mut(), TypedExpr::NullLit(lin_common::Span::dummy()));
+            *e = inner;
+        }
+        _ => {
+            let from = e.ty();
+            if anon_key(&from) != anon_key(ret) {
+                let span = e.span();
+                let inner = std::mem::replace(e, TypedExpr::NullLit(span));
+                *e = TypedExpr::Coerce { expr: Box::new(inner), from, to: ret.clone(), span };
             }
         }
-        TypedExpr::Block { expr, .. } => restore_returned_closure_rets(expr, rets),
-        TypedExpr::If { then_br, else_br, .. } => {
-            restore_returned_closure_rets(then_br, rets);
-            restore_returned_closure_rets(else_br, rets);
-        }
-        TypedExpr::Match { arms, .. } => arms.iter_mut().for_each(|a| restore_returned_closure_rets(&mut a.body, rets)),
-        _ => {}
     }
 }
 
@@ -820,9 +966,16 @@ fn restore_returned_closure_rets(e: &mut TypedExpr, rets: &mut impl Iterator<Ite
 ///   at the spec's result, and `rewrite_expr` folds the round-trip `Coerce` away);
 /// - an object literal with a spread or a computed key is always built as a map.
 fn subst_expr_anon(expr: &mut TypedExpr, s: &AnonSubst) {
+    let frozen_closure = matches!(expr, TypedExpr::Function { .. }) && frozen_value(expr, s);
+    let pre_array_elem = match expr {
+        TypedExpr::MakeArray { ty: Type::Array(e), .. } => Some((**e).clone()),
+        _ => None,
+    };
     let declared = match expr {
         TypedExpr::Call { func, result_type, partial: false, .. } => match func.as_ref() {
-            TypedExpr::LocalGet { slot, .. } if !s.locals.contains(slot) && !s.intrinsics.contains(slot) => Some(result_type.clone()),
+            TypedExpr::LocalGet { slot, .. } if s.fixed.contains(slot) || (!s.locals.contains(slot) && !s.intrinsics.contains(slot)) => {
+                Some(result_type.clone())
+            }
             _ => None,
         },
         TypedExpr::MakeObject { spreads, computed_fields, ty, .. } if !spreads.is_empty() || !computed_fields.is_empty() => Some(ty.clone()),
@@ -885,7 +1038,9 @@ fn subst_expr_anon(expr: &mut TypedExpr, s: &AnonSubst) {
                 p.ty = s.slot_ty(p.slot, &p.ty);
                 if let Some(d) = p.default.as_mut() { subst_expr_anon(d, s); }
             }
-            *ret_type = s.ty(ret_type);
+            if !frozen_closure {
+                *ret_type = s.ty(ret_type);
+            }
             for c in captures.iter_mut() { c.ty = s.slot_ty(c.outer_slot, &c.ty); }
         }
         TypedExpr::MakeObject { ty, .. } | TypedExpr::MakeArray { ty, .. } => {
@@ -908,6 +1063,149 @@ fn subst_expr_anon(expr: &mut TypedExpr, s: &AnonSubst) {
         }
     }
     for_each_child_mut(expr, &mut |c| subst_expr_anon(c, s));
+    // An escaping closure keeps its declared signature: its (substituted) body is converted to the
+    // declared result. A literal array / record holding one takes the element / field types.
+    match expr {
+        TypedExpr::Function { body, ret_type, .. } if frozen_closure => {
+            if anon_key(&body.ty()) != anon_key(ret_type) {
+                sink_result_conversion(body, ret_type);
+            }
+        }
+        TypedExpr::MakeArray { elements, ty, .. } if elements.iter().any(|e| frozen_value(e, s)) => {
+            if let Some(first) = elements.first() {
+                *ty = Type::Array(Box::new(first.ty()));
+            }
+        }
+        // Elements that disagree on the substituted element type (a packed param next to an open
+        // value: `[o, x]` with `x` a fixed-type param): the literal keeps its declared element type
+        // and each element is converted to it.
+        TypedExpr::MakeArray { elements, spreads, ty: Type::Array(elem), .. }
+            if spreads.is_empty() && elements.iter().any(|e| anon_key(&e.ty()) != anon_key(elem)) =>
+        {
+            let declared = pre_array_elem.clone().unwrap_or_else(|| (**elem).clone());
+            if elements.iter().any(|e| anon_key(&e.ty()) == anon_key(&declared)) {
+                for e in elements.iter_mut() {
+                    let from = e.ty();
+                    if anon_key(&from) != anon_key(&declared) {
+                        let span = e.span();
+                        let inner = std::mem::replace(e, TypedExpr::NullLit(span));
+                        *e = TypedExpr::Coerce { expr: Box::new(inner), from, to: declared.clone(), span };
+                    }
+                }
+                **elem = declared;
+            }
+        }
+        TypedExpr::MakeObject { fields, ty: Type::Object { fields: tf, .. }, .. } => {
+            for (k, v) in fields.iter() {
+                if frozen_value(v, s) {
+                    if let Some(t) = tf.get_mut(k) {
+                        *t = v.ty();
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The identity of a closure literal: its checker lambda id and source span.
+fn closure_key(e: &TypedExpr) -> Option<(u32, u32, u32)> {
+    match e {
+        TypedExpr::Function { lambda_id, span, .. } => Some((*lambda_id, span.start, span.end)),
+        _ => None,
+    }
+}
+
+/// `e` is an escaping closure, or a reference to one, kept at its declared type.
+fn frozen_value(e: &TypedExpr, s: &AnonSubst) -> bool {
+    match e {
+        TypedExpr::Function { .. } => closure_key(e).is_some_and(|k| s.frozen_fns.contains(&k)),
+        TypedExpr::LocalGet { slot, ty, .. } => s.fixed.contains(slot) && mentions_function(ty),
+        _ => false,
+    }
+}
+
+/// Closures created in an anon-layout specialisation that ESCAPE it keep their declared signatures
+/// (#724, #516). The specialisation is shared by every caller with the same param layouts, and the
+/// closure's signature is all a consumer outside sees: one returned (directly, through a `val`
+/// alias, or inside an array / record literal), or passed to a function compiled at its declared
+/// signature (a module-level function or anon-layout function, or a fixed-type local such as a
+/// function-typed param), would otherwise take or return the packed layout where the consumer
+/// reads the open one. A closure only called locally, or passed to a generic or intrinsic call
+/// (whose specialisation follows its argument types), keeps the substituted signature.
+fn freeze_escaping_closures(body: &TypedExpr, generics: &HashSet<usize>, s: &mut AnonSubst) {
+    let mut vals: HashMap<usize, TypedExpr> = HashMap::new();
+    collect_fn_vals(body, &mut vals);
+    freeze_value(body, &vals, s);
+    freeze_call_args(body, &vals, generics, s);
+}
+
+fn mentions_function(ty: &Type) -> bool {
+    match ty {
+        Type::Function { .. } => true,
+        Type::Array(t) => mentions_function(t),
+        Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(mentions_function),
+        Type::Object { fields, .. } => fields.values().any(mentions_function),
+        _ => false,
+    }
+}
+
+/// Every `val` in `e` whose type holds a function.
+fn collect_fn_vals(e: &TypedExpr, vals: &mut HashMap<usize, TypedExpr>) {
+    if let TypedExpr::Block { stmts, .. } = e {
+        for st in stmts {
+            if let TypedStmt::Val { slot, value, ty, .. } = st {
+                if mentions_function(ty) {
+                    vals.insert(*slot, value.clone());
+                }
+            }
+        }
+    }
+    for_each_child(e, &mut |c| collect_fn_vals(c, vals));
+}
+
+/// Freeze the closures the value of `e` can be.
+fn freeze_value(e: &TypedExpr, vals: &HashMap<usize, TypedExpr>, s: &mut AnonSubst) {
+    match e {
+        TypedExpr::Function { params, .. } => {
+            if let Some(k) = closure_key(e) {
+                if s.frozen_fns.insert(k) {
+                    s.fixed.extend(params.iter().map(|p| p.slot));
+                }
+            }
+        }
+        TypedExpr::LocalGet { slot, .. } => {
+            if let Some(v) = vals.get(slot) {
+                if s.fixed.insert(*slot) {
+                    freeze_value(v, vals, s);
+                }
+            }
+        }
+        TypedExpr::Block { expr, .. } => freeze_value(expr, vals, s),
+        TypedExpr::If { then_br, else_br, .. } => {
+            freeze_value(then_br, vals, s);
+            freeze_value(else_br, vals, s);
+        }
+        TypedExpr::Match { arms, .. } => arms.iter().for_each(|a| freeze_value(&a.body, vals, s)),
+        TypedExpr::MakeArray { elements, .. } => elements.iter().for_each(|x| freeze_value(x, vals, s)),
+        TypedExpr::MakeObject { fields, .. } => fields.iter().for_each(|(_, v)| freeze_value(v, vals, s)),
+        TypedExpr::Coerce { expr, .. } => freeze_value(expr, vals, s),
+        _ => {}
+    }
+}
+
+/// Freeze the closures passed to a callee compiled at its declared signature.
+fn freeze_call_args(e: &TypedExpr, vals: &HashMap<usize, TypedExpr>, generics: &HashSet<usize>, s: &mut AnonSubst) {
+    if let TypedExpr::Call { func, args, .. } = e {
+        if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
+            let declared_sig = s.fixed.contains(slot)
+                || (!s.locals.contains(slot) && !s.intrinsics.contains(slot) && !generics.contains(slot));
+            if declared_sig {
+                args.iter().for_each(|a| freeze_value(a, vals, s));
+            }
+        }
+    }
+    for_each_child(e, &mut |c| freeze_call_args(c, vals, generics, s));
 }
 
 fn subst_match_pattern_anon(pat: &mut TypedMatchPattern, anon_subs: &HashMap<String, Type>) {
@@ -944,7 +1242,10 @@ fn subst_pattern_anon(pat: &mut TypedPattern, anon_subs: &HashMap<String, Type>)
 fn subst_stmt_types_anon(stmt: &mut TypedStmt, s: &AnonSubst) {
     let anon_subs = &s.by_key;
     match stmt {
-        TypedStmt::Val { ty, .. } | TypedStmt::Var { ty, .. } => {
+        TypedStmt::Val { slot, ty, .. } | TypedStmt::Var { slot, ty, .. } => {
+            if s.fixed.contains(slot) {
+                return;
+            }
             *ty = subst_anon_type(ty, anon_subs);
         }
         TypedStmt::Destructure { obj_ty, fields, .. } => {
@@ -1008,11 +1309,18 @@ fn anon_layout_needs_spec(anon_param_ty: &Type, concrete_ty: &Type) -> bool {
 /// `{ "b", "a" }` returns the packed record with no conversion. Any other result (a new object
 /// built from the param, `{ ...o, "b": 1 }`) is returned at the declared type. The call site
 /// (`anon_spec_call`) and the materialised spec (the anon worklist drain) both use this.
-fn anon_spec_ret(func: &TypedExpr, layouts: &[(usize, Type)]) -> Type {
+fn anon_spec_ret(fn_slot: usize, layouts: &[(usize, Type)], state: &MonoState<'_>) -> Type {
+    let Some(af) = state.anon_fns.get(&fn_slot) else { return Type::Null };
+    let func = &af.func;
     let TypedExpr::Function { params, ret_type, body, .. } = func else { return Type::Null };
     let s = AnonSubst::new(func, layouts, HashSet::new());
     let mut from: HashSet<usize> = layouts.iter().filter_map(|(i, _)| params.get(*i).map(|p| p.slot)).collect();
-    if anon_result_from_params(body, &mut from, &s) {
+    let mut cx = AnonRetCx::new(state);
+    if af.origin.is_none() {
+        cx.stack.push((None, anon_layout_key(fn_slot, &layouts.iter().map(|(i, t)| (*i, t)).collect::<Vec<_>>())));
+    }
+    cx.origin = af.origin.clone();
+    if anon_result_from_params(body, &mut from, &s, &mut cx) {
         s.ty(ret_type)
     } else {
         ret_type.clone()
@@ -1479,7 +1787,7 @@ fn monomorphize_inner(
         let origin = state.anon_fns[&fn_slot].origin.clone();
         let mut func = state.anon_fns[&fn_slot].func.clone();
         let span = func.span();
-        let spec_ret = anon_spec_ret(&func, &layouts);
+        let spec_ret = anon_spec_ret(fn_slot, &layouts, &state);
         // D3 cross-module: re-home the cloned body into the importing module's slot space, exactly
         // like generic specializations. Runs BEFORE the substitution, which tells module-level
         // callees and intrinsics apart by their importer slots, and before `rewrite_expr`, so nested
@@ -1491,19 +1799,24 @@ fn monomorphize_inner(
         // type is `anon_spec_ret`, which every call repointed here already carries (`anon_spec_call`,
         // #507); a body value of another type is converted by the return.
         let intrinsics: HashSet<usize> = module_intrinsic_slots.iter().copied().chain(state.rehomed_intrinsics.keys().copied()).collect();
-        let anon_subst = AnonSubst::new(&func, &layouts, intrinsics);
-        let mut returned_closure_rets = Vec::new();
-        if let TypedExpr::Function { body, .. } = &func {
-            result_closures(body, &mut |f| {
-                if let TypedExpr::Function { ret_type, .. } = f {
-                    returned_closure_rets.push(ret_type.clone());
+        let mut anon_subst = AnonSubst::new(&func, &layouts, intrinsics);
+        // The spec's signature is its declared one except at the layout params (the repointed
+        // call's `spec_fn_ty`): every other param keeps its declared type in the body too.
+        if let TypedExpr::Function { params, body, .. } = &func {
+            for (i, p) in params.iter().enumerate() {
+                if !layouts.iter().any(|(li, _)| *li == i) && anon_subst.changes(&p.ty) {
+                    anon_subst.fixed.insert(p.slot);
                 }
-            });
+            }
+            let generics: HashSet<usize> = state.generics.keys().chain(state.aliases.keys()).copied().collect();
+            freeze_escaping_closures(body, &generics, &mut anon_subst);
         }
         subst_expr_anon(&mut func, &anon_subst);
         if let TypedExpr::Function { ret_type, body, .. } = &mut func {
+            if anon_key(&body.ty()) != anon_key(&spec_ret) {
+                sink_result_conversion(body, &spec_ret);
+            }
             *ret_type = spec_ret;
-            restore_returned_closure_rets(body, &mut returned_closure_rets.into_iter());
         }
         if let TypedExpr::Function { name, body, .. } = &mut func {
             *name = Some(spec_name.clone());
@@ -3112,7 +3425,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // boxed array; a typed `Pt[]` local/param keeps its packed fast path untouched.
                     if receiver_mutator_over_boxed_indexed_array(&g_name(state, gslot), args) {
                         for v in subs.values_mut() {
-                            if mentions_sealed(v) {
+                            if mentions_sealed(v) || mentions_named(v) {
                                 *v = Type::TypeVar(u32::MAX);
                             }
                         }
@@ -3449,7 +3762,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         }
                     }).collect();
                     let required = params.iter().filter(|p| p.default.is_none()).count();
-                    let spec_ret = anon_spec_ret(&anon_fn.func, &layouts);
+                    let spec_ret = anon_spec_ret(fn_slot, &layouts, &state);
                     let spec_fn_ty = Type::Function {
                         params: spec_params,
                         ret: Box::new(spec_ret.clone()),
