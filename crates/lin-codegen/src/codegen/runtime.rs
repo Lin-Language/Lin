@@ -315,7 +315,7 @@ impl<'ctx> RuntimeFns<'ctx> {
     /// | lin_map_release         | RC             | dec refcount + key/value release + free — map.rs:900 |
     /// | lin_union_force_to_map  | Opaque         | may allocate new LinMap, touches multiple arg types |
     /// | lin_map_eq              | Opaque         | calls lin_map_get (writes TLS scratch) |
-    /// | lin_map_get_int         | Opaque         | writes thread-local GET_SCRATCH ring — map.rs:236 |
+    /// | lin_map_get_int_into    | Opaque         | writes the caller's `out` TaggedVal on homogeneous maps |
     /// | lin_map_set_int         | Writer         | mutates map slots — map.rs:710 |
     /// | lin_sealed_drop_at_zero | RC             | field walk + free (called from inline dec-to-zero path) — sealed.rs:275 |
     pub(crate) fn new(context: &'ctx Context, module: &Module<'ctx>) -> Self {
@@ -513,9 +513,9 @@ impl<'ctx> RuntimeFns<'ctx> {
         let map_eq = module.add_function(
             "lin_map_eq", i8_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         // Int-keyed map entry points
-        // lin_map_get_int: writes thread-local GET_SCRATCH ring → Opaque
+        // lin_map_get_int_into(map, key, out): rebuilds a homogeneous value into `out` → Opaque
         let map_get_int = module.add_function(
-            "lin_map_get_int", ptr_type.fn_type(&[ptr_type.into(), i64_type.into()], false), None);
+            "lin_map_get_int_into", ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), ptr_type.into()], false), None);
         let map_set_int = decl("lin_map_set_int", MemClass::Writer, module.add_function(
             "lin_map_set_int", void_type.fn_type(&[ptr_type.into(), i64_type.into(), ptr_type.into()], false), None));
         // lin_map_get_bytes / lin_map_set_bytes: byte-slice keyed variants for substring-fusion.

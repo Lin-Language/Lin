@@ -19,7 +19,7 @@ use crate::tagged::{TaggedVal, TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLO
 pub struct LinString {
     pub refcount: u32,
     pub len: u32,
-    pub hash: u64,   // `lin_common::hash::hash_word` of data (FNV-1a, ASCII state in bits 55-56); 0 = not yet computed
+    pub hash: u64,   // `lin_common::hash::hash_word` of data (multiply-fold, ASCII state in bits 55-56); 0 = not yet computed
     pub data: [u8; 0],
 }
 
@@ -150,7 +150,7 @@ pub(crate) unsafe fn intern_csv_field_in(
     if len > 0 {
         std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len as usize);
     }
-    LinString::store_hash(ptr, fnv1a_bytes_str(bytes));
+    LinString::store_hash(ptr, string_hash_word(bytes));
     map.insert(bytes.to_vec().into_boxed_slice(), ptr);
     #[cfg(feature = "lsan-roots")]
     CSV_INTERNED_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).push(ptr as usize);
@@ -266,7 +266,7 @@ pub unsafe extern "C" fn lin_string_literal(data: *const u8, len: u32) -> *mut L
                 }
                 // Precompute and cache the hash so lin_map_get/set can use it without recomputing.
                 let bytes = std::slice::from_raw_parts(data, len as usize);
-                LinString::store_hash(ptr, fnv1a_bytes_str(bytes));
+                LinString::store_hash(ptr, string_hash_word(bytes));
                 g.insert(key, ptr as usize);
                 ptr
             }
@@ -327,7 +327,7 @@ impl LinString {
         (*Self::hash_cell(this)).store(word, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Return the cached hash word of this string's bytes (`lin_common::hash::hash_word`: FNV-1a
+    /// Return the cached hash word of this string's bytes (`lin_common::hash::hash_word`: multiply-fold
     /// with the ASCII state in bits 55-56), computing it if absent.
     /// A zero `hash` field means "not yet computed"; this writes the computed value back.
     /// SAFETY: as `hash_cell`; must not be called on a string stored in read-only memory (rodata)
@@ -341,7 +341,7 @@ impl LinString {
             return cached;
         }
         let bytes = std::slice::from_raw_parts((*this).data.as_ptr(), (*this).len as usize);
-        let h = fnv1a_bytes_str(bytes);
+        let h = string_hash_word(bytes);
         Self::store_hash(this, h);
         h
     }
@@ -361,7 +361,7 @@ impl LinString {
                 return None;
             }
             let bytes = std::slice::from_raw_parts((*this).data.as_ptr(), (*this).len as usize);
-            word = fnv1a_bytes_str(bytes);
+            word = string_hash_word(bytes);
             Self::store_hash(this, word);
         }
         Some(lin_common::hash::ascii_state(word) == lin_common::hash::ASCII_STATE_ASCII)
@@ -410,7 +410,7 @@ const ASCII_PROBE_THRESHOLD: usize = 32;
 
 /// Cached hash word for a string's bytes; see `lin_common::hash::hash_word`.
 #[inline]
-pub(crate) fn fnv1a_bytes_str(bytes: &[u8]) -> u64 {
+pub(crate) fn string_hash_word(bytes: &[u8]) -> u64 {
     lin_common::hash::hash_word(bytes)
 }
 
@@ -755,7 +755,7 @@ fn int_str_cache() -> &'static IntStrCache {
                     std::ptr::copy_nonoverlapping(s.as_ptr(), (*ptr).data.as_mut_ptr(), s.len());
                 }
                 // Precompute hash so these strings are instantly usable as map keys.
-                LinString::store_hash(ptr, fnv1a_bytes_str(s.as_bytes()));
+                LinString::store_hash(ptr, string_hash_word(s.as_bytes()));
                 v.push(ptr);
             }
         }
@@ -781,7 +781,7 @@ fn build_ascii_str_cache() -> AsciiStrCache {
             let ptr = lin_string_alloc(1);
             (*ptr).refcount = IMMORTAL_RC;
             *(*ptr).data.as_mut_ptr() = i as u8;
-            LinString::store_hash(ptr, fnv1a_bytes_str(&[i as u8]));
+            LinString::store_hash(ptr, string_hash_word(&[i as u8]));
             *slot = ptr;
         }
     }
@@ -2117,7 +2117,7 @@ mod hash_cache_tests {
             let h = LinString::get_or_init_hash(s);
             assert_ne!(h, 0);
             assert_eq!(LinString::load_hash(s), h);
-            assert_eq!(h, fnv1a_bytes_str(b"hash me please"));
+            assert_eq!(h, string_hash_word(b"hash me please"));
             assert_eq!(LinString::get_or_init_hash(s), h);
             lin_string_release(s);
         }

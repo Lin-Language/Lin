@@ -485,7 +485,7 @@ impl<'ctx> Codegen<'ctx> {
             if int_map_variant.is_some() {
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
                 // lin_map_get_int returns a BORROWED interior `*const TaggedVal`.
-                let tagged = self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.into()], "ir_nmget_int").try_as_basic_value().unwrap_basic();
+                let tagged = self.emit_map_get_int(container, i64_key, "ir_nmget_int").try_as_basic_value().unwrap_basic();
                 if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
                     let fields = fields.clone();
                     return self.nullable_record_from_borrowed_tagged(tagged, &fields);
@@ -535,7 +535,7 @@ impl<'ctx> Codegen<'ctx> {
             // Int-keyed map: coerce the key to i64 and call lin_map_get_int.
             if map_key_ty.is_int_map_key() {
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
-                let tagged = self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.into()], "ir_mget_int").try_as_basic_value().unwrap_basic();
+                let tagged = self.emit_map_get_int(container, i64_key, "ir_mget_int").try_as_basic_value().unwrap_basic();
                 return self.map_slot_to_result(tagged, result_ty);
             }
             // String-keyed map path (existing logic).
@@ -626,7 +626,7 @@ impl<'ctx> Codegen<'ctx> {
             };
             if let Some(_elem) = int_map_elem {
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
-                let tagged = self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.into()], "ir_umget_int").try_as_basic_value().unwrap_basic();
+                let tagged = self.emit_map_get_int(container, i64_key, "ir_umget_int").try_as_basic_value().unwrap_basic();
                 return self.map_slot_to_result(tagged, result_ty);
             }
         }
@@ -2525,6 +2525,21 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
+    /// Call `lin_map_get_int_into` with an entry-block stack slot for the rebuilt homogeneous
+    /// value. Returns the BORROWED `*const TaggedVal` (null when absent); the slot is reused each time
+    /// this site runs.
+    fn emit_map_get_int(
+        &mut self,
+        container: BasicValueEnum<'ctx>,
+        i64_key: impl inkwell::values::BasicValue<'ctx>,
+        label: &str,
+    ) -> inkwell::values::CallSiteValue<'ctx> {
+        let tv_ty = self.context.struct_type(
+            &[self.context.i8_type().array_type(8).into(), self.context.i64_type().into()], false);
+        let out = self.entry_block_alloca(tv_ty, &format!("{label}_out"));
+        self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.as_basic_value_enum().into(), out.into()], label)
+    }
+
     /// Inline the FAST (hit) path of `lin_map_get` for string-keyed maps.
     ///
     /// Emits: FNV-1a hash of `key_str` → probe the FIRST slot → on exact hit return the
@@ -2533,7 +2548,7 @@ impl<'ctx> Codegen<'ctx> {
     ///
     /// Exactly mirrors the runtime semantics:
     ///   - Empty slot marker: `slot_hash == 0`
-    ///   - Hash: FNV-1a over key bytes (init=0xcbf29ce484222325, mul=0x100000001b3, ASCII state in bits 55-56, never 0; see lin_common::hash)
+    ///   - Hash: the cached `lin_common::hash::hash_word` of the key bytes (ASCII state in bits 55-56, never 0)
     ///   - Key equality: `lin_string_eq`
     ///   - Return: for VKIND_MIXED an interior pointer to the 16-byte `TaggedVal` in the slot;
     ///     for homogeneous an entry-block-alloca `TaggedVal` built from `(value_kind_u8, payload)`.
