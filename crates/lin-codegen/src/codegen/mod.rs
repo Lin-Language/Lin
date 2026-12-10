@@ -1428,6 +1428,59 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 set
             };
+            // A string literal boxed only to be compared (`Coerce` of a literal to a union whose sole
+            // uses are `==`/`!=` operands and `FreeBoxShell`) is never materialised: the compare is
+            // done inline against the literal (`emit_tagged_eq_str_literal`) and the shell free is a
+            // no-op (`temp_map` has no entry for it). Only temps whose EVERY compare partner is a
+            // plain boxed union qualify; any other use keeps the box built once at its `Coerce`.
+            // Maps boxed temp -> (literal temp, bytes).
+            let mut lit_box_cmp: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
+            {
+                let mut str_consts: StdMap<lir::Temp, String> = StdMap::new();
+                let mut cands: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
+                for blk in &func.blocks {
+                    for ins in &blk.instructions {
+                        match ins {
+                            Instruction::Const { dst, val: Const::Str(s) } => { str_consts.insert(*dst, s.clone()); }
+                            Instruction::Coerce { dst, src, from_ty, to_ty } if from_ty.is_string_ish() && Self::is_union_type(to_ty) => {
+                                if let Some(bytes) = str_consts.get(src) {
+                                    cands.insert(*dst, (*src, bytes.clone()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !cands.is_empty() {
+                    for blk in &func.blocks {
+                        for ins in &blk.instructions {
+                            if matches!(ins, Instruction::FreeBoxShell { .. }) {
+                                continue;
+                            }
+                            if let Instruction::Binary { op: lin_parse::ast::BinOp::Eq | lin_parse::ast::BinOp::NotEq, lhs, rhs, .. } = ins {
+                                match (cands.contains_key(lhs), cands.contains_key(rhs)) {
+                                    (true, true) => {
+                                        cands.remove(lhs);
+                                        cands.remove(rhs);
+                                    }
+                                    (true, false) if !Self::plain_boxed_union_operand(func, *rhs) => { cands.remove(lhs); }
+                                    (false, true) if !Self::plain_boxed_union_operand(func, *lhs) => { cands.remove(rhs); }
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            let (uses, _) = lin_ir::liveness::instr_use_def(ins);
+                            for u in uses {
+                                cands.remove(&u);
+                            }
+                        }
+                        for u in lin_ir::liveness::terminator_uses(&blk.terminator) {
+                            cands.remove(&u);
+                        }
+                    }
+                    lit_box_cmp = cands;
+                }
+            }
             // Substring-key fusion (substr_map_fuse pass): for each fused slice temp, store
             // the (data_ptr, key_len_i32) LLVM values produced inline from the source string,
             // skipping the actual lin_string_byte_slice heap allocation.
@@ -1657,9 +1710,18 @@ impl<'ctx> Codegen<'ctx> {
                             pending_phis.push((phi, incomings.clone()));
                         }
                         Instruction::Binary { dst, op, lhs, rhs, operand_ty, ty } => {
-                            // A missing operand temp means malformed IR (an undefined SSA temp) —
-                            // the old null-pointer fallback silently miscompiled to garbage
-                            // arithmetic. Fail loudly with the offending temp instead.
+                            if matches!(op, lin_parse::ast::BinOp::Eq | lin_parse::ast::BinOp::NotEq) {
+                                let lit = lit_box_cmp.get(rhs).map(|l| (*lhs, l)).or_else(|| lit_box_cmp.get(lhs).map(|l| (*rhs, l)));
+                                if let Some((other, (lit_t, bytes))) = lit {
+                                    let ov = *temp_map.get(&other).unwrap_or_else(|| panic!("Binary: undefined operand temp {other:?}"));
+                                    let lit_v = *temp_map.get(lit_t).unwrap_or_else(|| panic!("Binary: undefined literal temp {lit_t:?}"));
+                                    assert!(ov.is_pointer_value() && lit_v.is_pointer_value(), "literal compare candidate with a non-pointer operand");
+                                    let eq = self.emit_tagged_eq_str_literal(ov.into_pointer_value(), lit_v.into_pointer_value(), bytes.as_bytes());
+                                    let res = if matches!(op, lin_parse::ast::BinOp::NotEq) { self.builder.not(eq, "ir_tlne") } else { eq };
+                                    temp_map.insert(*dst, res.into());
+                                    continue;
+                                }
+                            }
                             let mut lv = *temp_map.get(lhs).unwrap_or_else(|| panic!("Binary: undefined lhs temp {lhs:?}"));
                             let mut rv = *temp_map.get(rhs).unwrap_or_else(|| panic!("Binary: undefined rhs temp {rhs:?}"));
                             // A flat `Scalar | Null` operand is only proven flat when compared with
@@ -3099,6 +3161,7 @@ impl<'ctx> Codegen<'ctx> {
                                         void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false)))
                                 } else { None };
                                 let mut spread_idx = 0;
+                                let mut boxed_nr_shells: Vec<lin_ir::ir::Temp> = Vec::new();
                                 for (elem_idx, e_temp) in elements.iter().enumerate() {
                                     while spread_idx < spreads.len() && spreads[spread_idx].0 <= elem_idx {
                                         let (_, s_temp) = &spreads[spread_idx];
@@ -3143,7 +3206,39 @@ impl<'ctx> Codegen<'ctx> {
                                             self.builder.call(rel_payload, &[ev.into()], "");
                                         } else {
                                             self.tagged_array_push_value(arr_v, ev, elem_ty);
+                                            // A boxed element whose static type is a raw nullable record (an element read
+                                            // out of a boxed `T[] | Null`): the slot copies the box's payload reference and
+                                            // the shell is left over. The ownership model counts no shell for that type, so
+                                            // free it here, once per box, after every slot has copied it (#613). Only when
+                                            // nothing else uses the box (its other uses are the retains that pin it for these
+                                            // slots): a later read or release of it would touch the freed shell.
+                                            let ety = func.temp_types.get(e_temp);
+                                            let only_stored_here = || {
+                                                func.blocks.iter().all(|b| {
+                                                    !matches!(&b.terminator, lin_ir::ir::Terminator::Return(Some(t)) if t == e_temp)
+                                                        && !matches!(&b.terminator, lin_ir::ir::Terminator::TailCall { args, .. } if args.contains(e_temp))
+                                                        && b.instructions.iter().all(|i| {
+                                                            std::ptr::eq(i, instr)
+                                                                || matches!(i, Instruction::Retain { val, .. } if val == e_temp)
+                                                                || !lin_ir::liveness::instr_use_def(i).0.contains(e_temp)
+                                                        })
+                                                })
+                                            };
+                                            if ev.is_pointer_value()
+                                                && matches!(er, lin_ir::repr::Repr::Boxed(_))
+                                                && ety.is_some_and(|t| Self::nullable_sealed_record_type(t).is_some() || Self::is_named_nullable_union(t))
+                                                && !boxed_nr_shells.contains(e_temp)
+                                                && only_stored_here()
+                                            {
+                                                boxed_nr_shells.push(*e_temp);
+                                            }
                                         }
+                                    }
+                                }
+                                for t in &boxed_nr_shells {
+                                    if let Some(&ev) = temp_map.get(t) {
+                                        let free_fn = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                                        self.builder.call(free_fn, &[ev.into()], "");
                                     }
                                 }
                                 while spread_idx < spreads.len() {
@@ -3467,6 +3562,7 @@ impl<'ctx> Codegen<'ctx> {
                                 // Globals hold the uniform boxed representation; the classifier
                                 // boxes flat temps stored here at their definition.
                                 debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a global");
+                                let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);
                                 self.builder.store(glob.as_pointer_value(), v);
                             }
                         }
@@ -3555,6 +3651,7 @@ impl<'ctx> Codegen<'ctx> {
                                         self.emit_release(old, ty);
                                     }
                                     debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a cell");
+                                    let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);
                                     self.builder.store(c.into_pointer_value(), v);
                                 }
                             }
@@ -3716,6 +3813,7 @@ impl<'ctx> Codegen<'ctx> {
                                 temp_map.insert(*dst, result.into());
                             }
                         }
+                        Instruction::Coerce { dst, .. } if lit_box_cmp.contains_key(dst) => {}
                         Instruction::Coerce { dst, src, from_ty, to_ty } => {
                             if let Some(&sv) = temp_map.get(src) {
                                 // VA.1 CPR: intercept coercions involving flat-union values.

@@ -10486,7 +10486,7 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     live_allocs_with_leak_runtime_env(source, tag, &[])
 }
 
-/// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_NO_LOWERER_RC=1`).
+/// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_LOWERER_RC=1`).
 fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<u64> {
     let ws = workspace_root();
     let rt = match std::env::var_os("LIN_FUZZ_LEAK_RUNTIME") {
@@ -10507,8 +10507,8 @@ fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .env("LIN_RUNTIME_LIB", &rt)
-        // each leg sets its own mode: an inherited `LIN_NO_LOWERER_RC` must not leak into the default leg
-        .env_remove("LIN_NO_LOWERER_RC")
+        // each leg sets its own mode: an inherited `LIN_LOWERER_RC` must not leak into the default leg
+        .env_remove("LIN_LOWERER_RC")
         .envs(env.iter().copied())
         .current_dir(&ws)
         .output()
@@ -31881,6 +31881,25 @@ print(mk(9, "nine")[9] ?? "none")
 }
 
 #[test]
+fn test_map_eq_swiss_int_vs_dense() {
+    let output = run(r#"import { print } from "std/io"
+val k: Int64 = 3
+val a: { Int64: String } = { [k]: "x", 5: "y" }
+val u: UInt32 = 3
+val b: { UInt32: String } = { [u]: "x", 5: "y" }
+print(a == b)
+print(b == a)
+val c: { Int64: String } = { [k]: "x", 5: "z" }
+print(c == b)
+print(b == c)
+val n: { Int64: String } = { [k]: "x", -1: "y" }
+print(n == b)
+print(b == n)
+"#);
+    assert_eq!(output, vec!["true", "true", "false", "false", "false", "false"]);
+}
+
+#[test]
 fn test_computed_key_rejects_float_key() {
     let err = run_expect_err(r#"val f = 1.5
 val m = { [f]: 1 }
@@ -33546,8 +33565,8 @@ print("${shape({ "kind": "a", "n": 1 })}${shape({ "kind": "b", "n": 1 })}${shape
     );
     let shape = ir_function(&ir, "shape");
     assert!(
-        shape.contains("@lin_tagged_eq"),
-        "an object-shape match must still dispatch through lin_tagged_eq:\n{shape}"
+        shape.contains("@lin_value_has_field") && !shape.contains("@lin_box_str") && !shape.contains("@lin_tagged_eq"),
+        "an object-shape match tests the field inline without boxing the literal:\n{shape}"
     );
     let out = run(src);
     assert_eq!(out, vec!["str-hi int-7 str int", "AB?"]);
@@ -42239,6 +42258,104 @@ print(t)
 }
 
 #[test]
+fn test_literal_discriminant_patterns_match_without_boxing_the_literal() {
+    // #677: `is Error` / `is { "type": "lit" }` compare the field against the literal inline.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString } from "std/string"
+type Ok = { "type": "ok", "value": Int64 }
+type Fail = { "type": "fail", "code": Int64 }
+val mk = (x: Int64): Int64 | Error =>
+  if x % 7 == 0 then { "type": "error", "message": "bad" } else x
+val addOne = (v: Int64 | Error): Int64 | Error =>
+  match v
+    is Error => v
+    else => v + 1
+val kind = (r: Ok | Fail): String =>
+  match r
+    is { "type": "ok" } => "ok"
+    is { "type": "fail" } => "fail"
+val any = (v: AnyVal): String =>
+  match v
+    is { "type": "error" } => "error"
+    is { "type": "ok" } => "ok"
+    else => "other"
+var n = 0i64
+var k = 0
+range(0, 300000).for(i =>
+  val r = addOne(mk(i))
+  match r
+    is Error => n = n + 1
+    else => n = n + 2
+  val o: Ok | Fail = if i % 2 == 0 then { "type": "ok", "value": i } else { "type": "fail", "code": i }
+  if kind(o) == "ok" then k = k + 1
+)
+print(n)
+print(k)
+print(any({ "type": "error", "message": "m" }))
+print(any({ "type": "ok" }))
+print(any({ "type": "okay" }))
+print(any({ "type": 5 }))
+print(any({ "kind": "error" }))
+print(any({ "type": null }))
+print(any(null))
+print(any("error"))
+print(any(7))
+print(any([1, 2]))
+"#);
+    assert_eq!(output, vec!["557142", "150000", "error", "ok", "other", "other", "other", "other", "other", "other", "other", "other"]);
+}
+
+#[test]
+fn test_literal_compare_fallback_operand_shapes_balance() {
+    // #677 review: a literal compared against sum-node / nullable-record / plain-string operands and
+    // at several sites in different branches keeps one box per literal, freed on every path.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type A = { "kind": "a", "n": Int32 }
+type B = { "kind": "b", "s": String }
+type Sum = A | B
+type Rec = { "type": "x", "v": Int32 }
+val sumKind = (v: Sum): String =>
+  match v
+    is { "kind": "a" } => "a"
+    is { "kind": "b" } => "b"
+val nullableKind = (r: Rec | Null): String =>
+  match r
+    is { "type": "x" } => "x"
+    else => "none"
+val branchy = (c: Boolean, v: AnyVal): Int32 =>
+  if c then
+    match v
+      is { "type": "error" } => 1
+      else => 2
+  else
+    match v
+      is { "type": "error" } => 3
+      else => 4
+val plain = (s: String, t: String | Null): Int32 =>
+  (if s == "error" then 1 else 0) + (if t == "error" then 10 else 0) + (if t != "error" then 100 else 0)
+var t = 0
+range(0, 200000).for(i =>
+  val sv: Sum = if i % 2 == 0 then { "kind": "a", "n": i } else { "kind": "b", "s": "q" }
+  if sumKind(sv) == "a" then t = t + 1
+  val r: Rec | Null = if i % 3 == 0 then null else { "type": "x", "v": i }
+  if nullableKind(r) == "x" then t = t + 1
+  val e: AnyVal = if i % 5 == 0 then { "type": "error" } else { "type": "ok" }
+  t = t + branchy(i % 2 == 0, e)
+  t = t + plain(if i % 4 == 0 then "error" else "fine", if i % 6 == 0 then null else if i % 2 == 0 then "error" else "z")
+)
+print(t)
+print(branchy(true, { "type": "error" }))
+print(branchy(false, { "type": "error" }))
+print(branchy(true, null))
+print(nullableKind(null))
+print(plain("error", null))
+"#);
+    assert_eq!(output, vec!["14843393", "1", "3", "2", "none", "101"]);
+}
+
+#[test]
 fn test_reverse_sort_of_record_array_does_not_leak() {
     // Issue #240: `reverse`/`sort` on `{..}[]` leaked the per-element box shell of the generic
     // `arr.for(item => ..)` body (an un-substituted `T` lambda param bound to a borrowed object).
@@ -46589,6 +46706,11 @@ fn run_asan_case_lib(source: &str, lib: Option<&str>, asan: bool, leaks: bool) -
 
 /// [`run_asan_case_lib`] with the exact ownership verifier optional (`exact`).
 fn run_asan_case_full(source: &str, lib: Option<&str>, asan: bool, leaks: bool, exact: bool) -> Option<Vec<String>> {
+    run_asan_case_full_env(source, lib, asan, leaks, exact, &[])
+}
+
+/// [`run_asan_case_full`] with extra compiler environment (e.g. `LIN_LOWERER_RC=1`).
+fn run_asan_case_full_env(source: &str, lib: Option<&str>, asan: bool, leaks: bool, exact: bool, env: &[(&str, &str)]) -> Option<Vec<String>> {
     let ws = workspace_root();
     if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
         eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
@@ -46607,6 +46729,8 @@ fn run_asan_case_full(source: &str, lib: Option<&str>, asan: bool, leaks: bool, 
     if exact {
         cmd.env("LIN_VERIFY_RC", "exact");
     }
+    // each mode sets its own RC mode: an inherited `LIN_LOWERER_RC` must not leak into the default one
+    cmd.env_remove("LIN_LOWERER_RC").envs(env.iter().copied());
     if asan {
         // `lin_cmd()` points `LIN_RUNTIME_LIB` at the mimalloc runtime, which `lin build` prefers over the
         // ASan one: drop it so the ASan runtime (mimalloc-free, instrumented) is what gets linked.
@@ -52254,6 +52378,140 @@ print(total)
     assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
 }
 
+// #555: a generic over an array of a self-recursive record (`type Tree = { ..., "l": Tree | Null }`)
+// segfaulted. The sealed-array gate admitted the `Named("Tree") | Null` row only when the element
+// Object's `name` was `Tree`, and the monomorphizer drops names, so `Tree[]` was a packed pointer
+// array at the call site and a boxed array inside `first$SObj_...`. The gate now matches the alias by
+// layout. Covers first/last/index, a generic map/filter, an anonymous record of the same shape, and a
+// nested recursive record.
+#[test]
+fn test_generic_over_recursive_record_array_keeps_the_packed_repr() {
+    let out = run_rc_exact(r#"import { print } from "std/io"
+import { map, filter, take, drop } from "std/iter"
+import { length, at, reverse, zip, slice } from "std/array"
+import { toString } from "std/string"
+type Tree = { "v": Int32, "tag": String, "l": Tree | Null }
+type S = { "x": Int32, "nxt": S | Null }
+type Inner = { "x": Int32, "s": String }
+type Deep = { "in": Inner, "name": String, "next": Deep | Null }
+val first = <T>(xs: T[]): T => xs[0]
+val lastOf = <T>(xs: T[]): T => xs[length(xs) - 1]
+val pick = <T>(xs: T[], i: Int32): T => xs[i]
+val ident = <T>(xs: T[]): T[] => xs
+val t0: Tree = { "v": 0, "tag": "leaf", "l": null }
+val t1: Tree = { "v": 1, "tag": "a", "l": t0 }
+val t2: Tree = { "v": 2, "tag": "b", "l": t1 }
+val ts: Tree[] = [t1, t2]
+print(first(ts)["tag"])
+print(lastOf(ts)["tag"])
+print(pick(ts, 1)["v"])
+val la = ts.at(1)
+print(if la is Null then "none" else la["tag"])
+val l = first(ts)["l"]
+print(if l is Null then "null" else l["tag"])
+print(ident(ts).map(t => t["tag"]))
+print(ts.filter(t => t["v"] > 1).map(t => t["tag"]))
+print(ts.map(t => first([t, t])["v"]))
+print(first(ident(ts))["tag"])
+val anon = [{ "v": 7, "tag": "anon", "l": null }]
+print(first(anon)["tag"])
+val d1: Deep = { "in": { "x": 1, "s": "p" }, "name": "d1", "next": null }
+val d2: Deep = { "in": { "x": 2, "s": "q" }, "name": "d2", "next": d1 }
+val ds: Deep[] = [d2, d1]
+print(first(ds)["in"]["s"])
+print(lastOf(ds)["name"])
+val dn = first(ds)["next"]
+print(if dn is Null then "null" else dn["in"]["x"].toString())
+print(ident(ds).map(d => d["name"]))
+val ss: S[] = [{ "x": 1, "nxt": { "x": 2, "nxt": null } }, { "x": 3, "nxt": null }]
+print(ss.reverse())
+print(ts.reverse().map(t => t["tag"]))
+print(ts.zip(ts).map(p => p[0]["tag"]))
+print(ts.take(1).map(t => t["tag"]))
+print(ts.drop(1).map(t => t["tag"]))
+print(ts.slice(1, 2).map(t => t["tag"]))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "a", "b", "2", "b", "leaf", "[\"a\", \"b\"]", "[\"b\"]", "[1, 2]", "a", "anon", "q", "d1", "1", "[\"d2\", \"d1\"]",
+            "[{\"x\": 3, \"nxt\": null}, {\"x\": 1, \"nxt\": {\"x\": 2, \"nxt\": null}}]",
+            "[\"b\", \"a\"]", "[\"a\", \"b\"]", "[\"a\"]", "[\"b\"]", "[\"b\"]",
+        ]
+    );
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Tree = {{ "v": Int32, "tag": String, "l": Tree | Null }}
+val first = <T>(xs: T[]): T => xs[0]
+var total = 0
+range(0, {n}).for(i =>
+  val t: Tree = {{ "v": i, "tag": "t${{i}}", "l": {{ "v": i + 1, "tag": "c", "l": null }} }}
+  val ts: Tree[] = [t, t]
+  total = total + first(ts)["v"])
+print(total)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["3"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "generic_rec_arr_a"),
+        live_allocs_with_leak_runtime(&prog(30), "generic_rec_arr_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
+}
+
+// #555: the same crossing through generics imported from another module, at a record type that
+// module exports.
+#[test]
+fn test_imported_generic_over_recursive_record_array() {
+    let dir = std::env::temp_dir().join(format!("lin_555_xmod_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("lib.lin"), r#"export type Node = { "id": Int32, "label": String, "next": Node | Null }
+export val head = <T>(xs: T[]): T => xs[0]
+export val mk = (id: Int32, label: String, next: Node | Null): Node => { "id": id, "label": label, "next": next }
+"#).unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ head, mk, Node }} from "{}/lib"
+val first = <T>(xs: T[]): T => xs[0]
+val n1 = mk(1, "one", null)
+val n2 = mk(2, "two", n1)
+val ns: Node[] = [n2, n1]
+print(head(ns)["label"])
+print(first(ns)["label"])
+val nx = head(ns)["next"]
+print(if nx is Null then "null" else nx["label"])
+"#, dir.to_str().unwrap());
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output, vec!["two", "two", "one"]);
+}
+
+// #556: a `: Null` function whose body ends in a sum value discards it (an owned call result, or a
+// borrowed parameter). Codegen materialized the `*SumNode` into a fresh map for the `Coerce` to
+// `Null` and never released it. The discard now
+// yields the null constant (the source keeps its own Release), as it already did for a sealed record.
+#[test]
+fn test_sum_value_discarded_into_null_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Num = {{ "k": "num", "n": Int32 }}
+type Neg = {{ "k": "neg", "e": E }}
+type E = Num | Neg
+val mkE = (i: Int32): E => if i % 2 == 0 then {{ "k": "num", "n": i }} else {{ "k": "neg", "e": {{ "k": "num", "n": i }} }}
+val discard = (i: Int32): Null => mkE(i)
+val discardP = (e: E): Null => e
+range(0, {n}).for(i => discard(i))
+range(0, {n}).for(i =>
+  val e = mkE(i)
+  discardP(e))
+print("done")
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["done"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sum_discard_null_a"),
+        live_allocs_with_leak_runtime(&prog(30), "sum_discard_null_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
+}
+
 // Stage 9 (ADR-126): the three shapes the insertion pass now owns: an object rest (`{ a, ...rest }`, a new boxed map
 // that only reads its source), a boxed union stored into an `AnyVal` container by an int key (the runtime clones it,
 // the caller keeps its box) and the generic `max` / `min` merge (a guarded shell free against a merge of fresh
@@ -52283,7 +52541,7 @@ range(0, {n}).for(i =>
 print(t)
 print(j)
 "#);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_max_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(400), &format!("rest_max_b_{mode}"), env),
@@ -52314,7 +52572,7 @@ range(0, {n}).for(i =>
 )
 print(t)
 "#);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("ilu_fg_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("ilu_fg_b_{mode}"), env),
@@ -52342,7 +52600,7 @@ range(0, {n}).for(i =>
 )
 print(t)
 "#);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("bnr_elem_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("bnr_elem_b_{mode}"), env),
@@ -52373,7 +52631,7 @@ range(0, 3).for(i =>
 "#;
     let expected = vec!["0s0", "0s0", "1s1", "1s1", "2s2", "2s2"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, expected);
     }
@@ -52398,7 +52656,7 @@ range(0, {n}).for(i =>
 print(t)
 "#);
     assert_eq!(run_rc_exact(&prog(3)), vec!["21"]);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("nr_fallback_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("nr_fallback_b_{mode}"), env),
@@ -52428,7 +52686,7 @@ print(t)
 print(it[1][3])
 "#);
     assert_eq!(run_rc_exact(&prog(3)), vec!["6", r#"{"4": {}}"#]);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("itree_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("itree_b_{mode}"), env),
@@ -52439,6 +52697,82 @@ print(it[1][3])
     }
 }
 
+// #578: an element read out of a boxed `R[] | Null` (`f(i)[0]`) or out of a union's array field (`g(i)["rs"][0]`) is a
+// fresh box typed `R | Null`. Narrowed into `R`, codegen projects a fresh struct (`sealed_project_from_hint`) and the
+// box keeps its own reference, but the type table calls the crossing the identity, so the box was never released
+// (`nullable_record_projection_is_fresh`). Live allocations must not grow, with or without the lowerer's RC.
+#[test]
+fn test_boxed_nullable_record_narrowed_to_record_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type R = {{ "name": String, "n": Int32 }}
+type Err = {{ "error": String }}
+type W = {{ "rs": R[] }}
+val f = (i: Int32): R[] | Null => if i % 3 == 0 then null else [{{ "name": "r${{i}}", "n": i }}]
+val g = (i: Int32): W | Err => if i % 3 == 0 then {{ "error": "e" }} else {{ "rs": [{{ "name": "g${{i}}", "n": i }}] }}
+var t = 0
+range(0, {n}).for(i =>
+  val r = f(i)[0]
+  val s = g(i)["rs"][0]
+  t = t + (if r == null then 0 else r["n"]) + (if s == null then 0 else s["n"])
+)
+print(t)
+"#);
+    assert_eq!(run_rc_exact(&prog(6)), vec!["24"]);
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("bnr_narrow_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("bnr_narrow_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// #613: a `Tree | Null` element read out of a boxed `Tree[]` (a fresh box) stored into a global `var` (r1: the slot is
+// read back as the raw nullable pointer, so the box is projected on the store), read through twice (r2), put into an
+// array literal twice and read back (r3: the slots copy the payload, the shell is freed) and narrowed by a match (q3).
+// The output and live allocations must not change with the iteration count, with or without the lowerer's RC.
+#[test]
+fn test_boxed_tree_element_reads_stored_nested_and_narrowed_do_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ fromJson }} from "std/json"
+type Tree = {{ "value": Int32, "children": Tree[] }}
+var last: Tree | Null = null
+var t = 0
+range(0, {n}).for(i =>
+  val tr = Tree.fromJson({{ "value": 1, "children": [{{ "value": i, "children": [{{ "value": 7, "children": [] }}] }}] }})
+  last = tr["children"][0]
+  val g = tr["children"][0]["children"][0]
+  val c = tr["children"][0]
+  val xs = [c, c]
+  val d = xs[1]
+  val c2 = tr["children"][0]
+  match c2
+    is Null => t = t + 0
+    else => t = t + c2["value"]
+  t = t + (if g == null then 0 else g["value"]) + (if d == null then 0 else d["value"])
+)
+print(t)
+print(last)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["27", r#"{"value": 2, "children": [{"value": 7, "children": []}]}"#]);
+    // Both counts are over the trip count at which the loop is unrolled: under it the program keeps a fixed ~65k
+    // allocations alive on purpose (a trivial `range(0, 10).for(i => t = t + i)` keeps the same ones), and the
+    // leak-count oracle only cancels what BOTH runs keep (see `leak_count.rs`), so straddling that point compares
+    // two different baselines. A per-iteration leak still shows: it would grow by 300 between these two.
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("tree613_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(600), &format!("tree613_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
 /// A boxed record array of more than 1M elements converts to a `P[]` without a capacity fault.
 #[test]
 fn test_large_boxed_record_array_converts_to_sealed() {
@@ -53344,4 +53678,808 @@ range(0, {n}).for(i =>
         return;
     };
     assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): boxed variant field leaks its sum operand");
+}
+
+// #566: a generic whose type argument is a recursive record's own self-reference field
+// (`T = Node | Null`) — both the bracket read (`r["next"]`) and the destructured binding
+// (`{ next }`). Monomorphization left the binding as `Named("Node") | Null`, so the specialized
+// body read the field off its boxed (anon-layout) record parameter as a boxed union and handed the
+// box back where the caller expects the raw nullable `*sealed Node`. The binding is now unrolled one
+// level (ADR-095), and a nullable sealed-record field of a boxed record destructures through the
+// projecting `o["k"]` read instead of a borrowed `FieldGet`.
+#[test]
+fn test_generic_over_recursive_records_self_reference_field() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Node = { "v": Int32, "next": Node | Null, "s": String }
+val nextOf = <T>(r: { "v": Int32, "next": T, "s": String }): T => r["next"]
+val nextDes = <T>({ next }: { "v": Int32, "next": T, "s": String }): T => next
+val tail: Node = { "v": 2, "next": null, "s": "b" }
+val n: Node = { "v": 1, "next": tail, "s": "a" }
+print(toString(nextOf(n)))
+print(toString(nextDes(n)))
+val m = nextOf(n)
+print(if m is Null then "null" else m["s"])
+print(toString(nextDes(tail)))
+"#;
+    let expected = vec![r#"{"v": 2, "next": null, "s": "b"}"#, r#"{"v": 2, "next": null, "s": "b"}"#, "b", "null"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}
+
+// #569: a recursive record's ARRAY field (`type Tree = { "kids": Tree[] }`) keeps the
+// cycle-breaking `Array(Named("Tree"))`, so `xs[i]` typed the element as a bare `Named("Tree")`.
+// Flowing into a `Tree`-typed slot (a `: Tree` return) the array's `TaggedVal*` box was carried
+// through and then read as a sealed struct — silently wrong values (0) and, on a deeper read, a
+// heap-buffer-overflow. The element type is now unrolled at the read, so the box is projected.
+#[test]
+fn test_bare_named_recursive_array_element_is_projected_not_the_box() {
+    let src = r#"import { print } from "std/io"
+import { map, reduce } from "std/iter"
+type Tree = { "v": Int32, "kids": Tree[] }
+val sum = (x: Tree): Int32 => x["v"] + x["kids"].reduce(0, (acc, k) => acc + sum(k))
+val firstKid = (x: Tree): Tree => x["kids"][0]
+val kidAt = (x: Tree, i: Int32): Tree => x["kids"][i]
+val first = <T>(xs: T[]): T => xs[0]
+val t: Tree = { "v": 1, "kids": [{ "v": 2, "kids": [] }, { "v": 3, "kids": [{ "v": 4, "kids": [] }, { "v": 5, "kids": [] }] }] }
+print(sum(t))
+print(sum(firstKid(t["kids"][1])))
+print(firstKid(t)["v"])
+val k = t["kids"][1]
+print(k["kids"][1]["v"])
+print(first(t["kids"])["v"])
+val f: Tree = first(t["kids"])
+print(f["v"])
+print(kidAt(kidAt(t, 1), 1)["v"])
+print(k["kids"].map(kid => firstKid(t)["v"] + kid["v"]))
+print(firstKid(kidAt(t, 1))["kids"].reduce(0, (a, kid) => a + kid["v"]))
+"#;
+    let expected = vec!["15", "4", "2", "5", "2", "2", "5", "[6, 7]", "0"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+
+    // The issue's shape with the tree built by `fromJson`, also under the exact ownership verifier.
+    // (A main-module recursive `Tree` LITERAL trips the exact verifier independently of this fix,
+    // so the literal program above is not run under it.)
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+type Tree = { "v": Int32, "kids": Tree[] }
+val sum = (x: Tree): Int32 => x["v"] + x["kids"].reduce(0, (acc, k) => acc + sum(k))
+val firstKid = (x: Tree): Tree => x["kids"][0]
+val r = Tree.fromJson({ "v": 1, "kids": [{ "v": 2, "kids": [] }, { "v": 3, "kids": [{ "v": 4, "kids": [] }, { "v": 5, "kids": [] }] }] })
+if r is Tree then
+  print(sum(r))
+  print(sum(firstKid(r["kids"][1])))
+  print(firstKid(r["kids"][1])["v"])
+"#;
+    let expected = vec!["15", "4", "4"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}
+
+// #612: a function returning `Tree | Null` out of `tr["children"][0]` (the same bare-`Named`
+// recursive array element as #569, now flowing into a nullable-record return) handed the element's
+// box back as the raw nullable sealed pointer — ASan reported a heap-buffer-overflow reading past
+// the 16-byte box. Checked in both RC modes, and for leak growth, since the projection is a fresh
+// allocation the caller owns.
+#[test]
+fn test_recursive_array_element_returned_as_nullable_record() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+type Tree = { "value": Int32, "children": Tree[] }
+val firstChild = (tr: Tree): Tree | Null => if length(tr["children"]) == 0 then null else tr["children"][0]
+val childAt = (tr: Tree, i: Int32): Tree | Null => tr["children"][i]
+val t: Tree = { "value": 1, "children": [{ "value": 2, "children": [] }, { "value": 3, "children": [{ "value": 4, "children": [] }] }] }
+val c = firstChild(t)
+print(if c is Null then "none" else c["value"].toString())
+val c2 = childAt(t, 1)
+print(if c2 is Null then "none" else c2["value"].toString())
+val leaf: Tree = { "value": 9, "children": [] }
+print(if firstChild(leaf) is Null then "none" else "some")
+val g = childAt(t, 1)
+print(if g is Null then "none" else toString(length(g["children"])))
+val gc = if g is Null then null else firstChild(g)
+print(if gc is Null then "none" else gc["value"].toString())
+"#;
+    let expected = vec!["2", "3", "none", "1", "4"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+
+    // The issue's exact shape: the tree comes from `fromJson`, and the unguarded
+    // `tr["children"][0]` is returned as `Tree | Null`. Also under the exact ownership verifier
+    // (a main-module recursive `Tree` literal trips it independently of this fix).
+    let src = r#"import { print } from "std/io"
+type Tree = { "value": Int32, "children": Tree[] }
+val firstChild = (tr: Tree): Tree | Null => tr["children"][0]
+val r = Tree.fromJson({ "value": 1, "children": [{ "value": 2, "children": [{ "value": 7, "children": [] }] }] })
+if r is Tree then
+  val c = firstChild(r)
+  print(if c is Null then -1 else c["value"])
+  val g = if c is Null then null else firstChild(c)
+  print(if g is Null then -1 else g["value"])
+"#;
+    let expected = vec!["2", "7"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    assert_eq!(run_rc_exact(src), expected);
+
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ length }} from "std/array"
+type Tree = {{ "value": Int32, "children": Tree[] }}
+val firstChild = (tr: Tree): Tree | Null => if length(tr["children"]) == 0 then null else tr["children"][0]
+val kid = (tr: Tree): Tree => tr["children"][0]
+var t = 0
+range(0, {n}).for(i =>
+  val tr: Tree = {{ "value": i, "children": [{{ "value": i + 1, "children": [{{ "value": i + 2, "children": [] }}] }}] }}
+  val c = firstChild(tr)
+  t = t + (if c is Null then 0 else c["value"]) + kid(tr)["value"]
+)
+print(t + 1000000)
+"#
+        )
+    };
+    // (prints a value past the runtime's small-int string cache, so both legs have the same baseline)
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_elem_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_elem_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// #705 review: a recursive record's `Tree[]` field holding an array built by `map`/`filter` keeps the
+// combinator's pointer-backed (0xFD) sealed-array storage; only a literal / `fromJson` array is the
+// tagged (0xFF) form. The #569 unroll made `t["kids"][i]` a sealed-record read, and codegen read the
+// element with the raw tagged-slot accessor, treating a 0xFD struct pointer as a box (a segfault). The
+// read now goes through the elem_tag-dispatching accessor and projects whatever storage it finds.
+#[test]
+fn test_recursive_array_field_built_by_map_or_filter_reads_elements() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, reduce } from "std/iter"
+type Tree = { "v": Int32, "kids": Tree[] }
+val mk = (i: Int32): Tree => { "v": i, "kids": [] }
+val sum = (x: Tree): Int32 => x["v"] + x["kids"].reduce(0, (acc, k) => acc + sum(k))
+val firstKid = (x: Tree): Tree => x["kids"][0]
+val kidOrNull = (x: Tree, i: Int32): Tree | Null => x["kids"][i]
+val t: Tree = { "v": 1, "kids": range(0, 3).map(i => mk(i)) }
+print(t["kids"][1]["v"])
+val t2: Tree = { "v": 1, "kids": t["kids"].map(k => k) }
+print(t2["kids"][2]["v"])
+val t3: Tree = { "v": 1, "kids": t["kids"].filter(k => k["v"] > 0) }
+print(t3["kids"][1]["v"])
+val ks = range(0, 4).map(i => mk(i * 10))
+val t4: Tree = { "v": 1, "kids": ks }
+print(t4["kids"][3]["v"])
+val inner = (n: Int32): Int32 =>
+  val tt: Tree = { "v": 1, "kids": range(0, n).map(i => mk(i + 100)) }
+  tt["kids"][1]["v"]
+print(inner(3))
+print(toString(t["kids"][1]))
+val k = t["kids"][2]
+print(k["v"])
+print(firstKid(t3)["v"])
+val q = kidOrNull(t4, 2)
+print(if q is Null then -1 else q["v"])
+val deep: Tree = { "v": 1, "kids": range(0, 2).map(i => { "v": i, "kids": range(0, 2).map(j => mk(j + 7)) }) }
+print(sum(deep))
+print(deep["kids"][1]["kids"][1]["v"])
+print(sum(firstKid(firstKid(deep))))
+"#;
+    let expected = vec!["1", "2", "2", "30", "101", r#"{"v": 1, "kids": []}"#, "2", "1", "20", "32", "8", "7"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, map }} from "std/iter"
+type Tree = {{ "v": Int32, "kids": Tree[] }}
+val mk = (i: Int32): Tree => {{ "v": i, "kids": [] }}
+var s = 0
+range(0, {n}).for(i =>
+  val t: Tree = {{ "v": i, "kids": range(0, 3).map(j => mk(i + j)) }}
+  val k = t["kids"][1]
+  s = s + k["v"] + t["kids"][2]["v"]
+)
+print(s + 1000000)
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_map_kids_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_map_kids_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// #705 review: destructuring a sealed `Node` through an UNSEALED annotation
+// (`val { next }: { "v": Int32, "next": Node | Null, ... } = node`). The boxed-record-source routing
+// (#566) tested the annotation, so the sealed struct was read with the boxed `o["k"]` path (a debug
+// repr-oracle panic). It is gated on the VALUE's type now.
+#[test]
+fn test_annotated_destructure_of_sealed_record_with_nullable_self_field() {
+    let src = r#"import { print } from "std/io"
+type Node = { "v": Int32, "next": Node | Null, "s": String }
+val tail: Node = { "v": 2, "next": null, "s": "b" }
+val n: Node = { "v": 1, "next": tail, "s": "a" }
+val h = (x: Node): String =>
+  val { next, s }: { "v": Int32, "next": Node | Null, "s": String } = x
+  if next is Null then s else next["s"]
+print(h(n))
+print(h(tail))
+val { next }: { "v": Int32, "next": Node | Null, "s": String } = n
+print(if next is Null then "null" else next["s"])
+"#;
+    let expected = vec!["b", "b", "b"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}
+
+// #705 review: an ARRAY destructure of a recursive `Tree[]` field binds the element the way `xs[i]`
+// reads it (unrolled to the record body, #569), so a destructured element returned as `: Tree` is
+// projected rather than handing back the array's box. And the `Named | Null` type-argument unroll
+// (#566) routes `reverse`/`sortBy` over a `(N | Null)[]` self-reference field to the boxed fallback.
+#[test]
+fn test_recursive_record_array_destructure_and_nullable_elem_combinators() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+type Tree = { "v": Int32, "kids": Tree[] }
+val sum = (x: Tree): Int32 => x["v"] + x["kids"].reduce(0, (acc, k) => acc + sum(k))
+val firstDes = (x: Tree): Tree =>
+  val [k, ..._r] = x["kids"]
+  k
+val firstM = (x: Tree): Tree =>
+  match x["kids"]
+    has [k, ..._r] => k
+    else => x
+val secondM = (x: Tree): Tree =>
+  match x["kids"]
+    is [_, k] => k
+    else => x
+val t: Tree = { "v": 1, "kids": [{ "v": 2, "kids": [] }, { "v": 3, "kids": [{ "v": 4, "kids": [] }, { "v": 5, "kids": [] }] }] }
+val [a, b] = t["kids"]
+print(a["v"])
+print(sum(b))
+print(sum(firstDes(b)))
+print(firstDes(t)["v"])
+print(sum(firstM(t)))
+print(sum(secondM(t)))
+print(sum(firstM(secondM(t))))
+"#;
+    let expected = vec!["2", "12", "4", "2", "2", "12", "4"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { reverse, sortBy, length } from "std/array"
+type N = { "v": Int32, "ks": (N | Null)[] }
+val leaf = (i: Int32): N => { "v": i, "ks": [] }
+val n: N = { "v": 0, "ks": [leaf(3), null, leaf(1), leaf(2)] }
+val vOf = (x: N | Null): Int32 => if x is Null then -1 else x["v"]
+print(n["ks"].reverse().map(vOf))
+print(n["ks"].sortBy(vOf).map(vOf))
+val r = n["ks"].reverse()
+val r0 = r[0]
+print(if r0 is Null then "null" else toString(r0))
+print(length(n["ks"]))
+"#;
+    let expected = vec!["[2, 1, -1, 3]", "[-1, 1, 2, 3]", r#"{"v": 2, "ks": []}"#, "4"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+}
+
+// Stage 9 (ADR-126): `rc_insert` owns the result of a stream TERMINAL whose boxed `U | Error` outcome is
+// produced while the stream and the reducer closure are still live. `lin_stream_reduce` returns
+// `make_error_tagged`, the value its reducer returned, or -- for an empty stream -- the `init` accumulator it
+// consumed; never the stream's or the closure's box. Until the pass modelled that, the result counted as an
+// unmanaged borrowed read of its arguments, so the stream, the closure AND the outcome were all left to the
+// lowerer's hand-placed RC, which the flip no longer emits (12 exact-leaks in `stdlib/csv.test.lin`).
+#[test]
+fn test_stream_reduce_outcome_and_its_stream_are_owned_per_iteration() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, count, take, reduce }} from "std/iter"
+
+val joined = (k: Int32): String =>
+  val outcome = count(0).take(k).reduce("", (acc, x) => if acc == "" then "${{x}}" else "${{acc}}-${{x}}")
+  match outcome
+    is Error => "ERR"
+    else => outcome
+var t = 0
+range(0, {n}).for(i =>
+  t = t + (if joined(4) == "0-1-2-3" then 1 else 0)
+)
+print(t)
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("sreduce_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("sreduce_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// Stage 9 (ADR-126): the boxed union result of a stream intrinsic that only BORROWS its stream and closure
+// (`find` -> `T | Null | Error`, `some` / `every` -> `Boolean | Error`) is an owned +1 of the caller's: the
+// runtime returns `make_error_tagged`, a cached `lin_box_bool` static, null, or the item it pulled (owned +1).
+#[test]
+fn test_stream_find_and_some_union_results_are_owned_per_iteration() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, count, take, find, some, every }} from "std/iter"
+
+val probe = (k: Int32): String =>
+  val hit = count(0).take(k).find(x => x > 2)
+  val any = count(0).take(k).some(x => x > 1)
+  val all = count(0).take(k).every(x => x >= 0)
+  "${{hit}}/${{any}}/${{all}}"
+var t = 0
+range(0, {n}).for(i =>
+  t = t + (if probe(5) == "3/true/true" then 1 else 0)
+)
+print(t)
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("sfind_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("sfind_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// Stage 9 (ADR-126): a boxed union handed to a runtime FFI symbol audited to only READ it
+// (`rc_insert::RUNTIME_BORROWS_UNION_ARGS`): the `Decimal` / `BigInt` operators read their operands through
+// `borrow` and return a new box, and `sortBy`'s key comparison (`lin_array_elem_sort_cmp`) only reads the key
+// array. The operand classes are the pass's, with or without the lowerer's RC.
+#[test]
+fn test_union_arguments_of_audited_runtime_symbols_do_not_leak() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ sortBy }} from "std/array"
+import {{ decimal, add, mul, cmp, toString }} from "std/decimal"
+import {{ parseBigInt, add as badd, mul as bmul, cmp as bcmp, toString as btoString }} from "std/bignum"
+
+val money = (i: Int32): String =>
+  val a = decimal("1.25")
+  val b = decimal("2.50")
+  match a
+    is Error => "ERR"
+    else =>
+      match b
+        is Error => "ERR"
+        else => "${{toString(add(a, b))}}:${{cmp(mul(a, b), a)}}"
+
+val big = (i: Int32): String =>
+  val a = parseBigInt("123456789012345678901234567890")
+  val b = parseBigInt("987654321")
+  match a
+    is Error => "ERR"
+    else =>
+      match b
+        is Error => "ERR"
+        else => "${{bcmp(badd(a, b), a)}}:${{bcmp(bmul(a, b), a)}}"
+
+var t = 0
+range(0, {n}).for(i =>
+  val keyed = sortBy([{{ "k": "c${{i}}" }}, {{ "k": "a" }}, {{ "k": "b" }}], r => r["k"])
+  t = t + (if money(i) == "3.75:1" then 1 else 0) + (if big(i) == "1:1" then 1 else 0) + (if keyed[0]["k"] == "a" then 1 else 0)
+)
+print(t)
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("ffiunion_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("ffiunion_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// ADR-126 (stage 9, the flip): an imported module `val` is read through its `{key}_{name}__valref` wrapper,
+// which returns the module global BORROWED. `rc_insert` treated that `Return` as a consume, so a boxed union
+// global (a `Decimal` / `BigInt` constant, a `Weekday`) was left untaken ("cell read that is consumed") and a
+// plain one took a reference on every read that nothing released. Each is read here in consumed positions
+// (array and object elements, a returned `if` merge, a `var` accumulator): the live allocations must not grow
+// with the iteration count, in either mode.
+#[test]
+fn test_imported_union_vals_read_through_borrowed_wrappers_do_not_leak() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ length }} from "std/array"
+import {{ zero, one, add, toString }} from "std/decimal"
+import {{ zero as bzero, one as bone, add as badd, toString as btoString }} from "std/bignum"
+import {{ Weekday, Mon, Fri }} from "std/datetime"
+
+val pickD = (i: Int32): Decimal => if i % 2 == 0 then zero else one
+val pickB = (i: Int32): BigInt => if i % 2 == 0 then bzero else bone
+val day = (i: Int32): Weekday => if i % 2 == 0 then Mon else Fri
+
+var t = 0
+var keep: Decimal = zero
+range(0, {n}).for(i =>
+  val ds = [zero, one, pickD(i)]
+  val bs = {{ "z": bzero, "o": bone, "p": pickB(i) }}
+  keep = add(keep, one)
+  t = t + length(ds) + (if btoString(badd(bs["o"], pickB(i))) == "1" then 1 else 0) + (if day(i) == Fri then 1 else 0)
+)
+print(t)
+print(toString(zero))
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("valref_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("valref_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+/// #563: an array-pattern element over a recursive nullable record (`(T | Null)[]`) is unrolled one
+/// level (ADR-095) like `xs[0]` is, in a match, a `val`, a parameter and a parameter array pattern.
+/// The match bound a box as a raw record pointer (heap-buffer-overflow).
+#[test]
+fn test_array_pattern_elements_over_recursive_nullable_record_are_unrolled() {
+    let src = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+type T = { "v": Int32, "kids": (T | Null)[] }
+val f = (n: T) =>
+  match n
+    is { "kids": [k0, _] } => k0
+    else => null
+val g = (n: T) =>
+  val [a, _] = n["kids"]
+  a
+val h = ({ "kids": [b, _] }: T) => b
+val q = ([c, ...rest]: (T | Null)[]) => if rest.length() > 0 then c else null
+val show = (x: T | Null): String => if x == null then "nil" else "${x["v"]}"
+range(0, 2).for(i =>
+  val leaf: T = { "v": i, "kids": [] }
+  val n: T = { "v": 100, "kids": [leaf, null] }
+  print(show(f(n)))
+  print(show(g(n)))
+  print(show(h(n)))
+  print(show(q(n["kids"])))
+  print(show(if i % 2 == 0 then f(n) else leaf)))
+"#;
+    let expected = vec!["0", "0", "0", "0", "0", "1", "1", "1", "1", "1"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case_full(src, None, true, true, false) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #567: object patterns over a nullable sum (`Expr | Null`) bind their recursive children as raw
+/// sum nodes, as over a plain sum; the scrutinee was boxed and each child bound as a box read as a
+/// node (a non-exhaustive trap, a heap-buffer-overflow under ASan).
+#[test]
+fn test_object_patterns_over_nullable_sum_bind_raw_children() {
+    let src = r#"import { print } from "std/io"
+type Num = { "k": "num", "n": Int32 }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Expr = Num | Add
+type H = { "e": Expr | Null, "tag": Int32 }
+val ev = (e: Expr | Null): Int32 => match e
+  is Null => 0
+  is { "k": "num", "n": n } => n
+  is { "k": "add", "l": l, "r": r } => ev(l) + ev(r)
+val e: Expr | Null = { "k": "add", "l": { "k": "num", "n": 2 }, "r": { "k": "add", "l": { "k": "num", "n": 3 }, "r": { "k": "num", "n": 4 } } }
+print(ev(e))
+print(ev(null))
+val h: H = { "e": { "k": "add", "l": { "k": "num", "n": 5 }, "r": { "k": "num", "n": 1 } }, "tag": 0 }
+print(ev(h["e"]))
+"#;
+    let expected = vec!["9", "0", "6"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #573: destructuring a nullable record (`R | Null`) reads each field as `r["k"]` does (spec §7.1:
+/// a read through `Null` is `Null`): every bound field is `T | Null`, and all are null when the source
+/// is. It read the fields through the null pointer (memory corruption / a segfault).
+#[test]
+fn test_destructuring_a_null_nullable_record_binds_null_fields() {
+    let src = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type R = { "name": String, "v": Int32 }
+val get = (i: Int32): R | Null => if i % 2 == 1 then { "name": "x${i}", "v": i } else null
+val p = ({ "name": pn }: R | Null): String => pn ?? "pnull"
+range(0, 4).for(i =>
+  val r = get(i)
+  val { "name": nm, "v": v } = r
+  print("${nm ?? "null"} ${v ?? -1} ${p(r)}"))
+"#;
+    let expected = vec!["null -1 pnull", "x1 1 x1", "null -1 pnull", "x3 3 x3"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #571: an object pattern with no required field (`has {}`, or an `is { "f": f }` whose fields are
+/// all nullable and so irrefutable) still requires an object: it matched a `String` / a scalar.
+#[test]
+fn test_object_pattern_without_required_fields_does_not_match_non_objects() {
+    let src = r#"import { print } from "std/io"
+type H = { "e": String | Null, "tag": Int32 }
+val f = (o: H | String): String => match o
+  is { "e": e } => e ?? "nil"
+  else => "str"
+val g = (o: AnyVal): String => match o
+  has {} => "obj"
+  else => "other"
+print(f({ "e": "x", "tag": 1 }))
+print(f({ "e": null, "tag": 1 }))
+print(f("s"))
+print(g({ "a": 1 }))
+print(g("s"))
+print(g(3))
+"#;
+    assert_eq!(run(src), vec!["x", "nil", "str", "obj", "other", "other"]);
+}
+
+/// #565 review follow-ups: a field bound next to `...rest` over `AnyVal` / a union, `has` over `AnyVal`, `has` on
+/// typed heap fields of a boxed union (`R | Int32`, `P | Q`, `P | Q | Null`) and `has` on a nullable sum all read
+/// through the owned `scrut["k"]`: live allocations must not grow with the iteration count, in either RC mode.
+#[test]
+fn test_rest_and_has_field_reads_over_boxed_scrutinees_do_not_leak_per_iteration() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+import {{ keys }} from "std/object"
+import {{ length }} from "std/array"
+type U = {{ "a": Int32, "b": String, "c": Int32[] }} | String
+type P = {{ "k": "p", "a": String, "r": Int32[] }}
+type Q = {{ "k": "q", "b": String }}
+type Num = {{ "k": "num", "n": Int32 }}
+type Add = {{ "k": "add", "l": Expr, "r": Expr }}
+type Expr = Num | Add
+val r1 = (o: AnyVal): Int32 =>
+  val {{ "a": x, ...rest }} = o
+  rest.keys().length()
+val r2 = (o: U): Int32 =>
+  val {{ "a": x, ...rest }} = o
+  rest.keys().length()
+val r3 = (o: AnyVal): Int32 => match o
+  has {{ "a": x, ...rest }} => rest.keys().length()
+  else => -1
+val h1 = (o: AnyVal): Int32 => match o
+  has {{ "b": b }} => 1
+  else => 0
+val h2 = (x: {{ "a": String, "r": Int32[] }} | Int32): Int32 => match x
+  has {{ "a": s, "r": r }} => r.length()
+  else => 0
+val h3 = (x: P | Q): Int32 => match x
+  has {{ "a": s, "r": r }} => r.length()
+  has {{ "b": b }} => 1
+  else => 0
+val h4 = (x: P | Q | Null): Int32 => match x
+  is P => 1
+  has {{ "b": b }} => 2
+  else => 0
+val h5 = (e: Expr | Null): Int32 => match e
+  has {{ "n": n }} => n
+  has {{ "l": l }} => 1
+  else => 0
+var t = 0
+range(0, {n}).for(i =>
+  val o: AnyVal = {{ "a": i, "b": "s${{i}}", "c": [i] }}
+  val u: U = {{ "a": i, "b": "t${{i}}", "c": [i, i] }}
+  val e: Expr | Null = {{ "k": "add", "l": {{ "k": "num", "n": i }}, "r": {{ "k": "num", "n": 1 }} }}
+  t = t + r1(o) + r2(u) + r3(o) + h1(o) + h2({{ "a": "a${{i}}", "r": [i] }}) + h2(i)
+    + h3({{ "k": "p", "a": "p${{i}}", "r": [i] }}) + h3({{ "k": "q", "b": "q${{i}}" }}) + h4({{ "k": "q", "b": "h${{i}}" }}) + h4(null)
+    + h5(e) + h5(null))
+print(t)
+"#);
+    for (mode, envs) in [("default", &[][..]), ("lowerer_rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_has_{mode}_a"), envs),
+            live_allocs_with_leak_runtime_env(&prog(200), &format!("rest_has_{mode}_b"), envs),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+
+// ---- PR #615 review: the four regressions the #563/#567 pattern change introduced ----
+
+/// Run `src` in both RC modes (default, `LIN_LOWERER_RC=1`), checking its output plainly and, where the
+/// ASan runtime is built, under ASan with the leak detector (and the exact ownership verifier when `exact`).
+fn assert_pattern_review_both_modes(src: &str, expected: &[&str], exact: bool) {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        assert_eq!(run_env(src, env), expected, "{mode}");
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, exact, env) {
+            assert_eq!(out, expected, "{mode} (ASan)");
+        }
+    }
+}
+
+const PR615_EXPR: &str = r#"type Num = { "k": "num", "n": Int32 }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Expr = Num | Add
+val mk = (i: Int32): Expr => if i > 0 then { "k": "add", "l": { "k": "num", "n": i }, "r": { "k": "num", "n": 1 } } else { "k": "num", "n": 7 }
+"#;
+
+/// PR #615 review (1): destructuring a SUM-typed value (`val { .. } = e`, and the parameter form) reads each
+/// field as `e["k"]`, which dispatches on the node's variant. A fixed-offset `FieldGet` read garbage for the
+/// other variant (`null 2162784`) and leaked the node.
+#[test]
+fn test_pattern_destructure_sum_value_reads_by_variant() {
+    let src = format!(r#"import {{ print }} from "std/io"
+{PR615_EXPR}val show = (e: Expr) =>
+  val {{ "n": n, "k": k }} = e
+  print("${{k}} ${{n}}")
+val show2 = ({{ "k": k2, "n": n2 }}: Expr) => print("${{k2}} ${{n2}}")
+show(mk(1))
+show(mk(0))
+show2(mk(1))
+show2(mk(0))
+"#);
+    assert_pattern_review_both_modes(&src, &["add null", "num 7", "add null", "num 7"], true);
+}
+
+/// PR #615 review (2): a `...rest` arm in a match over a raw nullable sum (`Expr | Null`) materialises the node
+/// before `ObjectRest`, which otherwise read the raw `*SumNode` as a box (a misaligned-pointer panic).
+#[test]
+fn test_pattern_match_nullable_sum_object_rest_arm() {
+    let src = format!(r#"import {{ print }} from "std/io"
+import {{ keys }} from "std/object"
+import {{ length }} from "std/array"
+{PR615_EXPR}val f = (x: Expr | Null): Int32 => match x
+  is Null => 0
+  is {{ "k": "add", ...rest }} => rest.keys().length()
+  else => 1
+val g = (x: Expr | Null): Int32 => match x
+  is Null => 0
+  is {{ "k": "add", "l": {{ "k": "num", ...inner }} }} => inner.keys().length()
+  else => 1
+print(f(mk(1)))
+print(f(mk(0)))
+print(f(null))
+val h = (x: Expr): Int32 => match x
+  is {{ "k": "add", ...rest }} => rest.keys().length()
+  else => 1
+print(g(mk(1)))
+print(g(mk(0)))
+print(h(mk(1)))
+print(h(mk(0)))
+"#);
+    assert_pattern_review_both_modes(&src, &["2", "1", "0", "1", "1", "2", "1"], true);
+}
+
+/// PR #615 review (3): an array-pattern element over a recursive record's `(T | Null)[]` field, read off a
+/// boxed element, is projected by codegen into a raw nullable struct; its repr must say so (a Boxed repr
+/// released it with `lin_tagged_release`, a heap use-after-free of the element). Closure, top-level closure
+/// called twice, and a function parameter. ASan only: `LIN_VERIFY_RC=exact` reports a false leak for any
+/// sealed record put into a `(T | Null)[]` literal (no match needed; the leak-count runtime shows none).
+#[test]
+fn test_pattern_match_array_element_of_recursive_record_in_closure() {
+    let in_loop = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type T = { "v": Int32, "kids": (T | Null)[] }
+range(0, 3).for(i =>
+  val leaf: T = { "v": i, "kids": [] }
+  val n: T = { "v": 100, "kids": [leaf, null] }
+  val cl = () => match n
+    is { "kids": [k0, _] } => "${k0 == null}"
+    else => "x"
+  val g = (m: T) => match m
+    is { "kids": [_, k1] } => "${k1 == null}"
+    else => "x"
+  print("${cl()} ${g(n)}"))
+"#;
+    assert_pattern_review_both_modes(in_loop, &["false true", "false true", "false true"], false);
+    let top = r#"import { print } from "std/io"
+type T = { "v": Int32, "kids": (T | Null)[] }
+val leaf: T = { "v": 1, "kids": [] }
+val n: T = { "v": 100, "kids": [leaf, null] }
+val cl = () => match n
+  is { "kids": [k0, _] } => if k0 == null then "null" else "${k0["v"]}"
+  else => "x"
+print(cl())
+print(cl())
+"#;
+    assert_pattern_review_both_modes(top, &["1", "1"], false);
+}
+
+/// PR #615 review (4): `has {}` / `is {}` matches any object, a kept-packed sum node (`TAG_SUMNODE`) included,
+/// as `lin_value_has_field` treats it.
+#[test]
+fn test_pattern_has_empty_object_matches_sum_node() {
+    let src = format!(r#"import {{ print }} from "std/io"
+{PR615_EXPR}val e: Expr = {{ "k": "num", "n": 3 }}
+val m: AnyVal = {{ "x": e, "s": "str" }}
+val a = match m["x"]
+  has {{}} => "obj"
+  else => "other"
+val b = match m["x"]
+  is {{}} => "obj"
+  else => "other"
+val c = match m["s"]
+  has {{}} => "obj"
+  else => "other"
+print(a)
+print(b)
+print(c)
+"#);
+    assert_pattern_review_both_modes(&src, &["obj", "obj", "other"], true);
+}
+
+#[test]
+fn test_field_write_through_sum_typed_var_is_a_compile_error() {
+    let prelude = r#"type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+var a: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+"#;
+    let msg = "cannot assign to a field of a sum-typed value";
+    for body in [
+        "a[\"v\"] = 99\n",
+        "if a is Cons then\n  a[\"v\"] = 99\n",
+        "if a[\"k\"] == \"cons\" then\n  a[\"v\"] = 99\n",
+        "if a is Cons then\n  a[\"rest\"][\"k\"] = \"nil\"\n",
+    ] {
+        let err = run_expect_err(&format!("{prelude}{body}"));
+        assert!(err.contains(msg), "{body}: got: {err}");
+    }
+}
+
+#[test]
+fn test_rebuilding_a_sum_typed_var_still_works() {
+    let output = run(r#"import { print } from "std/io"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+var a: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+if a is Cons then
+  a = { "k": "cons", "v": 99, "rest": { "k": "nil" } }
+print(a["k"])
+"#);
+    assert_eq!(output, vec!["cons"]);
 }

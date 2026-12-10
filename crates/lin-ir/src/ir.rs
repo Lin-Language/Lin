@@ -647,6 +647,9 @@ pub enum Instruction {
 #[derive(Debug, Clone)]
 pub struct HasDesc {
     pub required_fields: Vec<String>,
+    /// An object pattern: the value must be an object even when no field is required (`has {}`, or
+    /// `is { "f": f }` over nullable fields only), so a `String` does not match it (#571).
+    pub require_object: bool,
 }
 
 /// Unary operators.

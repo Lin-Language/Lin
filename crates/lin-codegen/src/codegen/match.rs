@@ -5,7 +5,7 @@ use inkwell::{AddressSpace, IntPredicate};
 use lin_check::types::Type;
 use lin_ir::ir as lir;
 use super::Codegen;
-use lin_common::tags::{TAG_NULL, TAG_RECORD, TAG_MAP, TAG_FLOAT32, TAG_FLOAT64, TAG_BIGNUM, TAG_DECIMAL, TAG_TAR_ENTRY};
+use lin_common::tags::{TAG_NULL, TAG_RECORD, TAG_MAP, TAG_SUMNODE, TAG_FLOAT32, TAG_FLOAT64, TAG_BIGNUM, TAG_DECIMAL, TAG_TAR_ENTRY};
 
 impl<'ctx> Codegen<'ctx> {
     pub(crate) fn compile_ir_is_type(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> inkwell::values::IntValue<'ctx> {
@@ -257,6 +257,18 @@ impl<'ctx> Codegen<'ctx> {
         // creation that breaks SSA dominance when used inside match arms).
         let has_fn = self.get_or_declare_fn("lin_value_has_field",
             i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        // No required field (`has {}`, or an `is { "f": f }` whose every field is nullable and so
+        // irrefutable): the value must still be an object. An all-true fold matched any value, a
+        // `String` included (#571).
+        if pattern.require_object && pattern.required_fields.is_empty() {
+            let tag = self.builder.call(self.rt.get_tag, &[val.into()], "ir_has_tag").try_as_basic_value().unwrap_basic().into_int_value();
+            let eq_rec = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_RECORD as u64, false), "has_is_rec");
+            let eq_map = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_MAP as u64, false), "has_is_map");
+            // A kept-packed sum node is an object too, as `lin_value_has_field` treats it.
+            let eq_sum = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_SUMNODE as u64, false), "has_is_sum");
+            let rec_or_map = self.builder.or(eq_rec, eq_map, "has_is_rec_map");
+            return self.builder.or(rec_or_map, eq_sum, "has_is_obj");
+        }
         let mut all_present = bool_ty.const_int(1, false);
         for field in &pattern.required_fields {
             let key_str = self.compile_string_lit(field).into_pointer_value();
@@ -322,10 +334,13 @@ impl<'ctx> Codegen<'ctx> {
     ) -> BasicValueEnum<'ctx> {
         // A packed value coerced to `Null` is DISCARDED (a function whose body ends in an assignment
         // expression but is declared `: Null`, e.g. `set`): produce the null constant, never the
-        // materialisation (a fresh map the discard would leak).
+        // materialisation (a fresh map the discard would leak). A sum value held as a `*SumNode` is
+        // discarded the same way (#556): the source keeps its own Release.
         if matches!(to_ty, Type::Null)
             && !matches!(from_ty, Type::Null)
-            && (Self::sealed_fields(from_ty).is_some() || Self::sealed_array_elem(from_ty).is_some())
+            && (Self::sealed_fields(from_ty).is_some()
+                || Self::sealed_array_elem(from_ty).is_some()
+                || src_repr.sumnode_sum_ty().is_some())
         {
             return self.context.ptr_type(AddressSpace::default()).const_null().into();
         }
@@ -845,6 +860,21 @@ impl<'ctx> Codegen<'ctx> {
         // So this single call is correct for BOTH the cursor read (`parsed["node"]` boxed, the
         // interp keep-packed fast path) AND the match-arm narrowing alike — with no static asymmetry.
         return self.sumnode_project_from_boxed(val, from_ty, to_ty, llvm_fn);
+    }
+
+    /// A value stored into a slot (a module global, a `var` cell) whose type is a raw nullable record (`T | Null`,
+    /// `Named("T") | Null`) while the value itself is held BOXED (an element read out of a boxed `T[] | Null`,
+    /// `lin_array_get_tagged`): the slot is read back as the raw nullable pointer, so the box is projected into a fresh +1
+    /// record (or null) and the box, which the store consumes, is released (#613). Any other value is stored as it is.
+    pub(crate) fn slot_value_for_raw_nullable_record(&mut self, v: BasicValueEnum<'ctx>, value_repr: &lin_ir::repr::Repr, ty: &Type) -> BasicValueEnum<'ctx> {
+        let raw_nr = Self::nullable_sealed_record_type(ty).is_some() || Self::is_named_nullable_union(ty);
+        if !raw_nr || !matches!(value_repr, lin_ir::repr::Repr::Boxed(_)) || !v.is_pointer_value() {
+            return v;
+        }
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let Some(rec) = self.project_into_nullable_record(v, &Type::TypeVar(u32::MAX), ty, llvm_fn) else { return v };
+        self.builder.call(self.rt.tagged_release, &[v.into()], "");
+        rec
     }
 
     /// Project a non-sealed source (a raw unsealed `LinMap*`, or a boxed `TaggedVal*` Json/union

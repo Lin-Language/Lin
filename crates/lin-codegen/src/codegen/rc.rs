@@ -185,7 +185,8 @@ impl<'ctx> Codegen<'ctx> {
         // raw `*SumNode` (Repr::Packed(SumNode)) even though its static type is a `Union` — releasing
         // it via the type-dispatched `lin_tagged_release` (the Union arm) would mis-interpret the raw
         // node as a boxed TaggedVal and corrupt the heap. `emit_release_repr` routes a Packed(SumNode)
-        // to `lin_sumnode_release`, and defers to the type-based release for every non-Packed repr.
+        // to `lin_sumnode_release`, a Boxed nullable record to the tagged release, and defers to the type-based
+        // release otherwise.
         self.emit_release_repr(old.into(), ty, repr);
         self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
@@ -250,22 +251,19 @@ impl<'ctx> Codegen<'ctx> {
         // static type is a `Union` — the interp parser's `parseExprLoop`/`parseTermLoop` accumulators
         // carry `Ast` nodes through TCO. Routing through the static-type `emit_release` would free the
         // node as a boxed TaggedVal and corrupt the heap (the `lin_tagged_clone` UAF). `emit_release_repr`
-        // routes a Packed(SumNode) to `lin_sumnode_release` and defers to the type-based release otherwise.
+        // routes a Packed(SumNode) to `lin_sumnode_release`, a Boxed nullable record to the tagged release, and defers
+        // to the type-based release otherwise.
         self.emit_release_repr(slot_val.into(), ty, repr);
         self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
     }
 
-    /// Emit a release dispatched on the value's PHYSICAL representation (`func.repr`). PART C
-    /// (single-owner): when the pass proved a temp `Packed`, the release SHAPE is chosen from that
-    /// fact, not re-derived from the static `Type`. A `Packed` temp is constructed packed, so today's
-    /// type-dispatch already routes it to the packed releaser — making this override BYTE-IDENTICAL on
-    /// the current corpus (no Packed-repr temp is ever a non-sealed type). For any non-Packed repr the
-    /// dispatch defers verbatim to the existing static-type [`emit_release`], so the boxed/scalar paths
-    /// are unchanged. (The fuller `Boxed`-with-sealed-type divergence fix — releasing a boxed value
-    /// typed sealed with the boxed shape — is a BEHAVIOR change, deferred per the Part C byte-identical
-    /// gate; it is unreachable on the current corpus because sealed-typed temps that reach Release are
-    /// Packed.)
+    /// Emit a release dispatched on the value's PHYSICAL representation (`func.repr`), not re-derived from the
+    /// static `Type`. A `Packed` temp goes to its packed releaser (struct, sealed array, sum node, nullable
+    /// sum node, null-guarded nullable record). A `Boxed` temp whose type is a nullable sealed record (or a raw
+    /// `Named | Null`) is a `TaggedVal*` and gets the tagged release: the type-based path would treat it as the
+    /// raw nullable pointer (#575 review). Every other repr defers to the static-type [`emit_release`], whose
+    /// boxed releaser for the type is the right one.
     pub(crate) fn emit_release_repr(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, repr: &Repr) {
         if !val.is_pointer_value() { return; }
         match repr {

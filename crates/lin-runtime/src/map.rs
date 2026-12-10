@@ -727,11 +727,11 @@ unsafe fn hash_string_key(key: *const LinString) -> u64 {
     if key.is_null() {
         return 1;
     }
-    let h = (*key).hash;
+    let h = LinString::load_hash(key);
     if h != 0 {
         return h;
     }
-    (*key).get_or_init_hash()
+    LinString::get_or_init_hash(key)
 }
 
 /// Murmurhash3 finalizer (fmix64) for Int keys. Guarantees nonzero output.
@@ -766,8 +766,8 @@ unsafe fn string_key_eq(a: *const LinString, b: *const LinString) -> bool {
     if al != bl {
         return false;
     }
-    let ha = (*a).hash;
-    let hb = (*b).hash;
+    let ha = LinString::load_hash(a);
+    let hb = LinString::load_hash(b);
     if ha != 0 && hb != 0 && ha != hb {
         return false;
     }
@@ -1368,7 +1368,7 @@ pub unsafe extern "C" fn lin_map_set_bytes(
             // New key: materialise the LinString and insert.
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             // Store the cached hash so subsequent lin_map_get fast-paths can reuse it.
-            (*key_str).hash = khash;
+            LinString::store_hash(key_str, khash);
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             set_slot_key(slot_at((*map).slots, idx, stride), key_str as u64);
@@ -1397,7 +1397,7 @@ pub unsafe extern "C" fn lin_map_set_bytes(
     }
     // Table is full (should be unreachable after ensure_capacity), fall back to inserting.
     let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
-    (*key_str).hash = khash;
+    LinString::store_hash(key_str, khash);
     let key_lin = key_str as *mut LinString;
     lin_map_set(map, key_lin, val_ref);
     // lin_map_set inc_refs the key; the construction +1 from from_bytes is our temp — release it.
@@ -1448,7 +1448,7 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
         if c == CTRL_EMPTY {
             // New key: materialise the LinString, insert the slot.
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
-            (*key_str).hash = khash;
+            LinString::store_hash(key_str, khash);
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             let slot = slot_at((*map).slots, idx, stride);
@@ -1769,22 +1769,20 @@ pub unsafe extern "C-unwind" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -
     // Dense and SwissTable maps with same key_kind=DENSE are treated equally by content.
     // Mixed key-kinds (DENSE vs INT) should still compare equal if content matches.
     if (*a).len != (*b).len { return 0; }
+    if (*a).len > 0 && map_is_int_keyed(a) != map_is_int_keyed(b) { return 0; }
     // Dense path: iterate via order list, check each key in b.
     if (*a).key_kind == KEY_KIND_DENSE || (*b).key_kind == KEY_KIND_DENSE {
         // Walk a's entries, look up in b.
         let len = (*a).len as usize;
         if len == 0 { return 1; }
         if (*a).order.is_null() { return 1; }
-        let a_vk = (*a).value_kind;
         for i in 0..len {
             let key = *(*a).order.add(i);
-            // Get value from a.
-            let ap = dense_get(a, key);
+            let ap = lin_map_get_int(a, key as i64);
             if ap.is_null() { return 0; }
             let av = *ap;
             // Get value from b (supports both key_kind).
             let bval = lin_map_get_int(b, key as i64);
-            let _ = a_vk;
             if bval.is_null() { return 0; }
             let av_ptr = &av as *const TaggedVal as *const u8;
             if crate::tagged::lin_tagged_eq(av_ptr, bval as *const u8) == 0 {
@@ -2364,6 +2362,47 @@ mod tests {
             lin_map_release(a);
             lin_map_release(b);
             lin_map_release(c);
+        }
+    }
+
+    #[test]
+    fn map_eq_swiss_int_vs_dense() {
+        unsafe {
+            let swiss = lin_map_alloc(0, KEY_KIND_INT);
+            let dense = lin_map_alloc(0, KEY_KIND_DENSE);
+            for (k, v) in [(3i64, 10), (5, 20), (70, 30)] {
+                lin_map_set_int(swiss, k, &int_val(v));
+                lin_map_set_int(dense, k, &int_val(v));
+            }
+            assert_eq!((*swiss).key_kind, KEY_KIND_INT);
+            assert_eq!((*dense).key_kind, KEY_KIND_DENSE);
+            assert_eq!(lin_map_eq(swiss, dense), 1);
+            assert_eq!(lin_map_eq(dense, swiss), 1);
+            lin_map_set_int(dense, 5, &int_val(99));
+            assert_eq!(lin_map_eq(swiss, dense), 0);
+            assert_eq!(lin_map_eq(dense, swiss), 0);
+            lin_map_release(swiss);
+            lin_map_release(dense);
+
+            let neg = lin_map_alloc(0, KEY_KIND_INT);
+            let dense2 = lin_map_alloc(0, KEY_KIND_DENSE);
+            lin_map_set_int(neg, -1, &int_val(1));
+            lin_map_set_int(dense2, 1, &int_val(1));
+            assert_eq!(lin_map_eq(neg, dense2), 0);
+            assert_eq!(lin_map_eq(dense2, neg), 0);
+            lin_map_release(neg);
+            lin_map_release(dense2);
+
+            let sm = lin_map_alloc(0, KEY_KIND_STRING);
+            let d3 = lin_map_alloc(0, KEY_KIND_DENSE);
+            let k = str_key("x");
+            lin_map_set(sm, k, &int_val(1));
+            lin_string_release(k);
+            lin_map_set_int(d3, 1, &int_val(1));
+            assert_eq!(lin_map_eq(sm, d3), 0);
+            assert_eq!(lin_map_eq(d3, sm), 0);
+            lin_map_release(sm);
+            lin_map_release(d3);
         }
     }
 
