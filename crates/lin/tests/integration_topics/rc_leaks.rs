@@ -92,3 +92,57 @@ range(0, {n}).for(i =>
 )
 "#), "anyval_sum_proj");
 }
+
+const ANYVAL_SUM_READ_PRELUDE: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Cfg = { "host": String, "port": Int32 }
+type Ok = { "type": "success", "value": Cfg }
+type Bad = { "type": "failure", "error": String }
+type Res = Ok | Bad
+val mk = (raw: AnyVal): AnyVal => raw
+val check = (raw: AnyVal): Int32 => 0
+val tag = (r: Res): Int32 =>
+  match r
+    is Ok => 1
+    is Bad => 2
+val host = (r: Res): String =>
+  match r
+    is Ok => r["value"]["host"]
+    is Bad => r["error"]
+"#;
+
+#[test]
+fn test_anyval_sum_field_projection_is_readable_after_the_node_is_used_under_asan() {
+    // Reading the projected record after another use of the node would show an over-release as a
+    // use-after-free; the leak detector shows an under-release.
+    let construct = format!(r#"{ANYVAL_SUM_READ_PRELUDE}
+val load = (raw: AnyVal): Res =>
+  val cfg = mk(raw)
+  val n = check(cfg)
+  if n == 0 then
+    {{ "type": "success", "value": cfg }}
+  else
+    {{ "type": "failure", "error": "bad" }}
+range(0, 3).for(i =>
+  val r = load({{ "host": "h${{i}}", "port": i }})
+  val t = tag(r)
+  print("${{t}} ${{host(r)}} ${{r["value"]["port"] ?? 0}}")
+)
+"#);
+    let projector = format!(r#"{ANYVAL_SUM_READ_PRELUDE}
+val load = (raw: AnyVal): Res =>
+  val cfg = mk(raw)
+  {{ "type": "success", "value": cfg }}
+range(0, 3).for(i =>
+  val r = load({{ "host": "h${{i}}", "port": i }})
+  val t = tag(r)
+  print("${{t}} ${{host(r)}}")
+)
+"#);
+    if let Some(out) = run_asan_case(&construct, true, true) {
+        assert_eq!(out, vec!["1 h0 0", "1 h1 1", "1 h2 2"]);
+    }
+    if let Some(out) = run_asan_case(&projector, true, true) {
+        assert_eq!(out, vec!["1 h0", "1 h1", "1 h2"]);
+    }
+}
