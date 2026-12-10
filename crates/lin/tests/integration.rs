@@ -46589,6 +46589,11 @@ fn run_asan_case_lib(source: &str, lib: Option<&str>, asan: bool, leaks: bool) -
 
 /// [`run_asan_case_lib`] with the exact ownership verifier optional (`exact`).
 fn run_asan_case_full(source: &str, lib: Option<&str>, asan: bool, leaks: bool, exact: bool) -> Option<Vec<String>> {
+    run_asan_case_full_env(source, lib, asan, leaks, exact, &[])
+}
+
+/// [`run_asan_case_full`] with extra compiler environment (e.g. `LIN_LOWERER_RC=1`).
+fn run_asan_case_full_env(source: &str, lib: Option<&str>, asan: bool, leaks: bool, exact: bool, env: &[(&str, &str)]) -> Option<Vec<String>> {
     let ws = workspace_root();
     if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
         eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
@@ -46607,6 +46612,8 @@ fn run_asan_case_full(source: &str, lib: Option<&str>, asan: bool, leaks: bool, 
     if exact {
         cmd.env("LIN_VERIFY_RC", "exact");
     }
+    // each mode sets its own RC mode: an inherited `LIN_LOWERER_RC` must not leak into the default one
+    cmd.env_remove("LIN_LOWERER_RC").envs(env.iter().copied());
     if asan {
         // `lin_cmd()` points `LIN_RUNTIME_LIB` at the mimalloc runtime, which `lin build` prefers over the
         // ASan one: drop it so the ASan runtime (mimalloc-free, instrumented) is what gets linked.
@@ -53724,4 +53731,300 @@ print(toString(zero))
         };
         assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
     }
+}
+/// #563: an array-pattern element over a recursive nullable record (`(T | Null)[]`) is unrolled one
+/// level (ADR-095) like `xs[0]` is, in a match, a `val`, a parameter and a parameter array pattern.
+/// The match bound a box as a raw record pointer (heap-buffer-overflow).
+#[test]
+fn test_array_pattern_elements_over_recursive_nullable_record_are_unrolled() {
+    let src = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+type T = { "v": Int32, "kids": (T | Null)[] }
+val f = (n: T) =>
+  match n
+    is { "kids": [k0, _] } => k0
+    else => null
+val g = (n: T) =>
+  val [a, _] = n["kids"]
+  a
+val h = ({ "kids": [b, _] }: T) => b
+val q = ([c, ...rest]: (T | Null)[]) => if rest.length() > 0 then c else null
+val show = (x: T | Null): String => if x == null then "nil" else "${x["v"]}"
+range(0, 2).for(i =>
+  val leaf: T = { "v": i, "kids": [] }
+  val n: T = { "v": 100, "kids": [leaf, null] }
+  print(show(f(n)))
+  print(show(g(n)))
+  print(show(h(n)))
+  print(show(q(n["kids"])))
+  print(show(if i % 2 == 0 then f(n) else leaf)))
+"#;
+    let expected = vec!["0", "0", "0", "0", "0", "1", "1", "1", "1", "1"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case_full(src, None, true, true, false) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #567: object patterns over a nullable sum (`Expr | Null`) bind their recursive children as raw
+/// sum nodes, as over a plain sum; the scrutinee was boxed and each child bound as a box read as a
+/// node (a non-exhaustive trap, a heap-buffer-overflow under ASan).
+#[test]
+fn test_object_patterns_over_nullable_sum_bind_raw_children() {
+    let src = r#"import { print } from "std/io"
+type Num = { "k": "num", "n": Int32 }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Expr = Num | Add
+type H = { "e": Expr | Null, "tag": Int32 }
+val ev = (e: Expr | Null): Int32 => match e
+  is Null => 0
+  is { "k": "num", "n": n } => n
+  is { "k": "add", "l": l, "r": r } => ev(l) + ev(r)
+val e: Expr | Null = { "k": "add", "l": { "k": "num", "n": 2 }, "r": { "k": "add", "l": { "k": "num", "n": 3 }, "r": { "k": "num", "n": 4 } } }
+print(ev(e))
+print(ev(null))
+val h: H = { "e": { "k": "add", "l": { "k": "num", "n": 5 }, "r": { "k": "num", "n": 1 } }, "tag": 0 }
+print(ev(h["e"]))
+"#;
+    let expected = vec!["9", "0", "6"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #573: destructuring a nullable record (`R | Null`) reads each field as `r["k"]` does (spec §7.1:
+/// a read through `Null` is `Null`): every bound field is `T | Null`, and all are null when the source
+/// is. It read the fields through the null pointer (memory corruption / a segfault).
+#[test]
+fn test_destructuring_a_null_nullable_record_binds_null_fields() {
+    let src = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type R = { "name": String, "v": Int32 }
+val get = (i: Int32): R | Null => if i % 2 == 1 then { "name": "x${i}", "v": i } else null
+val p = ({ "name": pn }: R | Null): String => pn ?? "pnull"
+range(0, 4).for(i =>
+  val r = get(i)
+  val { "name": nm, "v": v } = r
+  print("${nm ?? "null"} ${v ?? -1} ${p(r)}"))
+"#;
+    let expected = vec!["null -1 pnull", "x1 1 x1", "null -1 pnull", "x3 3 x3"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #571: an object pattern with no required field (`has {}`, or an `is { "f": f }` whose fields are
+/// all nullable and so irrefutable) still requires an object: it matched a `String` / a scalar.
+#[test]
+fn test_object_pattern_without_required_fields_does_not_match_non_objects() {
+    let src = r#"import { print } from "std/io"
+type H = { "e": String | Null, "tag": Int32 }
+val f = (o: H | String): String => match o
+  is { "e": e } => e ?? "nil"
+  else => "str"
+val g = (o: AnyVal): String => match o
+  has {} => "obj"
+  else => "other"
+print(f({ "e": "x", "tag": 1 }))
+print(f({ "e": null, "tag": 1 }))
+print(f("s"))
+print(g({ "a": 1 }))
+print(g("s"))
+print(g(3))
+"#;
+    assert_eq!(run(src), vec!["x", "nil", "str", "obj", "other", "other"]);
+}
+
+/// #565 review follow-ups: a field bound next to `...rest` over `AnyVal` / a union, `has` over `AnyVal`, `has` on
+/// typed heap fields of a boxed union (`R | Int32`, `P | Q`, `P | Q | Null`) and `has` on a nullable sum all read
+/// through the owned `scrut["k"]`: live allocations must not grow with the iteration count, in either RC mode.
+#[test]
+fn test_rest_and_has_field_reads_over_boxed_scrutinees_do_not_leak_per_iteration() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+import {{ keys }} from "std/object"
+import {{ length }} from "std/array"
+type U = {{ "a": Int32, "b": String, "c": Int32[] }} | String
+type P = {{ "k": "p", "a": String, "r": Int32[] }}
+type Q = {{ "k": "q", "b": String }}
+type Num = {{ "k": "num", "n": Int32 }}
+type Add = {{ "k": "add", "l": Expr, "r": Expr }}
+type Expr = Num | Add
+val r1 = (o: AnyVal): Int32 =>
+  val {{ "a": x, ...rest }} = o
+  rest.keys().length()
+val r2 = (o: U): Int32 =>
+  val {{ "a": x, ...rest }} = o
+  rest.keys().length()
+val r3 = (o: AnyVal): Int32 => match o
+  has {{ "a": x, ...rest }} => rest.keys().length()
+  else => -1
+val h1 = (o: AnyVal): Int32 => match o
+  has {{ "b": b }} => 1
+  else => 0
+val h2 = (x: {{ "a": String, "r": Int32[] }} | Int32): Int32 => match x
+  has {{ "a": s, "r": r }} => r.length()
+  else => 0
+val h3 = (x: P | Q): Int32 => match x
+  has {{ "a": s, "r": r }} => r.length()
+  has {{ "b": b }} => 1
+  else => 0
+val h4 = (x: P | Q | Null): Int32 => match x
+  is P => 1
+  has {{ "b": b }} => 2
+  else => 0
+val h5 = (e: Expr | Null): Int32 => match e
+  has {{ "n": n }} => n
+  has {{ "l": l }} => 1
+  else => 0
+var t = 0
+range(0, {n}).for(i =>
+  val o: AnyVal = {{ "a": i, "b": "s${{i}}", "c": [i] }}
+  val u: U = {{ "a": i, "b": "t${{i}}", "c": [i, i] }}
+  val e: Expr | Null = {{ "k": "add", "l": {{ "k": "num", "n": i }}, "r": {{ "k": "num", "n": 1 }} }}
+  t = t + r1(o) + r2(u) + r3(o) + h1(o) + h2({{ "a": "a${{i}}", "r": [i] }}) + h2(i)
+    + h3({{ "k": "p", "a": "p${{i}}", "r": [i] }}) + h3({{ "k": "q", "b": "q${{i}}" }}) + h4({{ "k": "q", "b": "h${{i}}" }}) + h4(null)
+    + h5(e) + h5(null))
+print(t)
+"#);
+    for (mode, envs) in [("default", &[][..]), ("lowerer_rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_has_{mode}_a"), envs),
+            live_allocs_with_leak_runtime_env(&prog(200), &format!("rest_has_{mode}_b"), envs),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+
+// ---- PR #615 review: the four regressions the #563/#567 pattern change introduced ----
+
+/// Run `src` in both RC modes (default, `LIN_LOWERER_RC=1`), checking its output plainly and, where the
+/// ASan runtime is built, under ASan with the leak detector (and the exact ownership verifier when `exact`).
+fn assert_pattern_review_both_modes(src: &str, expected: &[&str], exact: bool) {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        assert_eq!(run_env(src, env), expected, "{mode}");
+        if let Some(out) = run_asan_case_full_env(src, None, true, true, exact, env) {
+            assert_eq!(out, expected, "{mode} (ASan)");
+        }
+    }
+}
+
+const PR615_EXPR: &str = r#"type Num = { "k": "num", "n": Int32 }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Expr = Num | Add
+val mk = (i: Int32): Expr => if i > 0 then { "k": "add", "l": { "k": "num", "n": i }, "r": { "k": "num", "n": 1 } } else { "k": "num", "n": 7 }
+"#;
+
+/// PR #615 review (1): destructuring a SUM-typed value (`val { .. } = e`, and the parameter form) reads each
+/// field as `e["k"]`, which dispatches on the node's variant. A fixed-offset `FieldGet` read garbage for the
+/// other variant (`null 2162784`) and leaked the node.
+#[test]
+fn test_pattern_destructure_sum_value_reads_by_variant() {
+    let src = format!(r#"import {{ print }} from "std/io"
+{PR615_EXPR}val show = (e: Expr) =>
+  val {{ "n": n, "k": k }} = e
+  print("${{k}} ${{n}}")
+val show2 = ({{ "k": k2, "n": n2 }}: Expr) => print("${{k2}} ${{n2}}")
+show(mk(1))
+show(mk(0))
+show2(mk(1))
+show2(mk(0))
+"#);
+    assert_pattern_review_both_modes(&src, &["add null", "num 7", "add null", "num 7"], true);
+}
+
+/// PR #615 review (2): a `...rest` arm in a match over a raw nullable sum (`Expr | Null`) materialises the node
+/// before `ObjectRest`, which otherwise read the raw `*SumNode` as a box (a misaligned-pointer panic).
+#[test]
+fn test_pattern_match_nullable_sum_object_rest_arm() {
+    let src = format!(r#"import {{ print }} from "std/io"
+import {{ keys }} from "std/object"
+import {{ length }} from "std/array"
+{PR615_EXPR}val f = (x: Expr | Null): Int32 => match x
+  is Null => 0
+  is {{ "k": "add", ...rest }} => rest.keys().length()
+  else => 1
+val g = (x: Expr | Null): Int32 => match x
+  is Null => 0
+  is {{ "k": "add", "l": {{ "k": "num", ...inner }} }} => inner.keys().length()
+  else => 1
+print(f(mk(1)))
+print(f(mk(0)))
+print(f(null))
+val h = (x: Expr): Int32 => match x
+  is {{ "k": "add", ...rest }} => rest.keys().length()
+  else => 1
+print(g(mk(1)))
+print(g(mk(0)))
+print(h(mk(1)))
+print(h(mk(0)))
+"#);
+    assert_pattern_review_both_modes(&src, &["2", "1", "0", "1", "1", "2", "1"], true);
+}
+
+/// PR #615 review (3): an array-pattern element over a recursive record's `(T | Null)[]` field, read off a
+/// boxed element, is projected by codegen into a raw nullable struct; its repr must say so (a Boxed repr
+/// released it with `lin_tagged_release`, a heap use-after-free of the element). Closure, top-level closure
+/// called twice, and a function parameter. ASan only: `LIN_VERIFY_RC=exact` reports a false leak for any
+/// sealed record put into a `(T | Null)[]` literal (no match needed; the leak-count runtime shows none).
+#[test]
+fn test_pattern_match_array_element_of_recursive_record_in_closure() {
+    let in_loop = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type T = { "v": Int32, "kids": (T | Null)[] }
+range(0, 3).for(i =>
+  val leaf: T = { "v": i, "kids": [] }
+  val n: T = { "v": 100, "kids": [leaf, null] }
+  val cl = () => match n
+    is { "kids": [k0, _] } => "${k0 == null}"
+    else => "x"
+  val g = (m: T) => match m
+    is { "kids": [_, k1] } => "${k1 == null}"
+    else => "x"
+  print("${cl()} ${g(n)}"))
+"#;
+    assert_pattern_review_both_modes(in_loop, &["false true", "false true", "false true"], false);
+    let top = r#"import { print } from "std/io"
+type T = { "v": Int32, "kids": (T | Null)[] }
+val leaf: T = { "v": 1, "kids": [] }
+val n: T = { "v": 100, "kids": [leaf, null] }
+val cl = () => match n
+  is { "kids": [k0, _] } => if k0 == null then "null" else "${k0["v"]}"
+  else => "x"
+print(cl())
+print(cl())
+"#;
+    assert_pattern_review_both_modes(top, &["1", "1"], false);
+}
+
+/// PR #615 review (4): `has {}` / `is {}` matches any object, a kept-packed sum node (`TAG_SUMNODE`) included,
+/// as `lin_value_has_field` treats it.
+#[test]
+fn test_pattern_has_empty_object_matches_sum_node() {
+    let src = format!(r#"import {{ print }} from "std/io"
+{PR615_EXPR}val e: Expr = {{ "k": "num", "n": 3 }}
+val m: AnyVal = {{ "x": e, "s": "str" }}
+val a = match m["x"]
+  has {{}} => "obj"
+  else => "other"
+val b = match m["x"]
+  is {{}} => "obj"
+  else => "other"
+val c = match m["s"]
+  has {{}} => "obj"
+  else => "other"
+print(a)
+print(b)
+print(c)
+"#);
+    assert_pattern_review_both_modes(&src, &["obj", "obj", "other"], true);
 }
