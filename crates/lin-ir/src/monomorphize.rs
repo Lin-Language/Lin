@@ -3079,17 +3079,18 @@ fn max_slot_expr(expr: &TypedExpr, m: &mut usize) {
 // Call rewriting
 // ---------------------------------------------------------------------------
 
-/// Inside a kept generic original, specialise the calls to generic functions whose argument and
-/// result types are fully concrete (`ident(5)` in `<T>(xs: T[]) => ident(5)`): they do not depend
-/// on the original's own type parameters, and the boxed callee would hand back a boxed value where
-/// the call is typed as a scalar. Calls that mention a type parameter stay as they are.
+/// Inside a kept generic original, specialise the calls to generic functions whose result type and
+/// whole argument subtrees (nested calls and lambda bodies included) are free of the original's type
+/// parameters (`ident(5)` in `<T>(xs: T[]) => ident(5)`): the boxed callee would hand back a boxed
+/// value where the call is typed as a scalar. Calls that depend on a type parameter stay as they are.
+/// The specialisations share keys with real instantiations of the same generic.
 fn specialise_concrete_calls_in_template(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     if let TypedExpr::Call { func, args, result_type, .. } = expr {
         if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
             let generic = state.generics.contains_key(slot) || state.aliases.contains_key(slot);
             if generic
                 && !mentions_generic_tv(result_type)
-                && args.iter().all(|a| !mentions_generic_tv(&a.ty()))
+                && !args.iter().any(expr_mentions_generic_tv)
             {
                 rewrite_expr(expr, state);
                 return;
