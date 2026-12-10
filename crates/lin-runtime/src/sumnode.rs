@@ -193,7 +193,7 @@ pub unsafe extern "C" fn lin_sumnode_get_field(node: *mut u8, key: *const crate:
 }
 
 /// The per-type projector (`LinMap* -> *SumNode`, +1) the variant table carries, or null.
-unsafe fn projector_of(node: *const u8) -> Option<unsafe extern "C" fn(*mut u8) -> *mut u8> {
+unsafe fn projector_of(node: *const u8) -> Option<unsafe extern "C-unwind" fn(*mut u8) -> *mut u8> {
     let desc = desc_of(node);
     if desc.is_null() {
         return None;
@@ -207,7 +207,7 @@ unsafe fn projector_of(node: *const u8) -> Option<unsafe extern "C" fn(*mut u8) 
     if f.is_null() {
         None
     } else {
-        Some(std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8) -> *mut u8>(f))
+        Some(std::mem::transmute::<*const u8, unsafe extern "C-unwind" fn(*mut u8) -> *mut u8>(f))
     }
 }
 
@@ -260,7 +260,7 @@ fn sumnode_write_fault(key_bytes: &[u8]) -> ! {
 /// heap value released, new one retained); anything else is rebuilt through the map form (see
 /// `set_field_by_rebuild`). A frozen node is shared across threads and is never written.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sumnode_set_field(node: *mut u8, key: *const crate::string::LinString, val: *const u8) {
+pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const crate::string::LinString, val: *const u8) {
     if node.is_null() || key.is_null() {
         return;
     }
