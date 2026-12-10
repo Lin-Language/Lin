@@ -694,7 +694,7 @@ impl<'ctx> Codegen<'ctx> {
                     // Treating it as one passed the node to `lin_freeze` as a box and returned it as a
                     // second owner, so the node was released twice. Seal the node graph in place
                     // (null-safe, idempotent) and return the original pointer.
-                    let sf = self.get_or_declare_fn("lin_sumnode_freeze", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                    let sf = self.get_or_declare_fn("lin_freeze_sumnode_root", self.context.void_type().fn_type(&[ptr_ty.into()], false));
                     self.builder.call(sf, &[v.into()], "");
                     v
                 } else if v.is_pointer_value()

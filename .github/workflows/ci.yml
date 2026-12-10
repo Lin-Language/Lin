@@ -317,6 +317,7 @@ jobs:
       - name: Run the integration suite with generated code instrumented (LIN_SANITIZE=address)
         env:
           LIN_SANITIZE: address
+          LIN_REQUIRE_ASAN_RUNTIME: "1"
           ASAN_OPTIONS: detect_leaks=0
         # Permanently skipped under ASan, because they don't apply:
         # - IR-shape tests assert on the exact emitted IR, which ASan instrumentation changes.
