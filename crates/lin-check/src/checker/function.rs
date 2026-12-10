@@ -403,8 +403,10 @@ impl Checker {
                 let mut typed_elements = Vec::new();
                 let mut nested: Vec<(usize, Pattern, Type)> = Vec::new();
                 for (i, elem) in elements.iter().enumerate() {
-                    // ADR-095: a recursive record's `Named | Null` element is unrolled one level, as `xs[0]` is (#563).
-                    let et = self.unroll_named_nullable_record(elem_ty_at(i));
+                    // Read like `xs[i]`: a recursive record's element is unrolled one level (ADR-095), a
+                    // `Named | Null` one (#563) and a bare `Named` one (#569); the rest slice below keeps
+                    // the array's element type.
+                    let et = self.unroll_named_record_elem(self.unroll_named_nullable_record(elem_ty_at(i)));
                     let slot = match elem {
                         Pattern::Ident(name, name_span) => {
                             self.check_shadowing(name, *name_span);
