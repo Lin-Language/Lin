@@ -1111,7 +1111,12 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                                 take(cx, &mut st, *t, block, sink, "a moved closure capture", false);
                             }
                         }
-                        _ => consume_if_heap(cx, &mut st, *t, block, sink, "a closure capture"),
+                        // Any other capture takes over a reference (`rc_insert` consumes it): a concrete heap
+                        // value, or a boxed union whole, shell and payload (the env's release frees the box).
+                        // The lowerer used to hand a union capture a `CloneBox` this model did not track.
+                        _ if is_heap(func, *t) => consume_if_heap(cx, &mut st, *t, block, sink, "a closure capture"),
+                        _ if is_tracked_temp(func, *t) => take(cx, &mut st, *t, block, sink, "a closure capture", false),
+                        _ => {}
                     }
                 }
                 define(cx, &mut st, *dst, Acct::Held(1), block, sink);

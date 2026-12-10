@@ -133,6 +133,7 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
         match lowered {
             Some(mut g) if !first.is_empty() => {
                 materialize_union_reads(&mut g);
+                crate::repr::mark_flat_nullable_fn(&mut g);
                 *f = g;
                 untaken.extend(run_fn(f, &mut stats, &arity, &writes));
             }

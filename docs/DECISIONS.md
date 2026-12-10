@@ -4047,6 +4047,32 @@ Same review: `fresh_box_merges` accepted any `Coerce` whose source was "not refc
 
 Tests: unit `an_untaken_class_keeps_the_lowerers_rc_through_the_strip`; integration `test_untaken_classes_keep_the_lowerers_rc` (a `match` over a union and a nullable record, a self-tail-recursive walk with a string accumulator and a module-level array literal, with `LIN_RC_INSERT_CLASSES=0/2/5` forcing all or some classes untaken: the same output, live allocations flat with the leak-count runtime, ASan with leak detection clean) and `test_untaken_classes_are_reported_by_function_and_type`. Before this change, `LIN_RC_INSERT_CLASSES=0` in the default mode left every value of a program unmanaged.
 
+**Addendum (stage 9 items 8-9, #723): the lowerer's RC is deleted; an untaken class is an internal compiler error.** The lowerer no longer emits any `Retain`, `Release`, `CloneBox`, `FreeBoxShell*` or `Release*IfDistinct`. A `debug_assert` in `FuncBuilder::emit` enforces this. The ownership registry that placed them is gone too: `scope_owned`, `scope_box_shells`, `borrowed_packed`, `escape_alias`, `register_owned`, the scope push/pop/keep machinery, `transfer_into_container`, `own_for_read` / `own_for_store`, `release_owned_for_tail_call`, `retain_borrowed_tail_args`, the per-site shell frees and the lowerer's ownership drift check (`ownership_drift_check`). Gone from `rc_insert` are `strip_lowerer_rc`, the #708 `untaken` fallback set, `warn_untaken` / `LIN_RC_UNTAKEN_WARN`, the `[rc-residual]` stats line, and the `LIN_LOWERER_RC` / `LIN_NO_LOWERER_RC` switches. Compiling a class the pass does not take now panics with "internal compiler error: the ownership pass (rc_insert) does not model N value(s)...". The message lists one line per class with the function, the value's type and the reason. Under `LIN_RC_INSERT_STATS=1` the pass counts these classes instead, and that is what `scripts/rc-untaken-check.sh` reads.
+
+Some of the pass's analysis had used the lowerer's RC as evidence. Five models replace it:
+
+(a) **`box_shell::returns_alias` follows calls only.** A returned parameter or phi incoming is CloneBoxed by the pass, so a function hands back its union argument only through a call or intrinsic result that forwards it.
+
+(b) **Union reads are materialised on demand.** A boxed union read out of a container (`Index`, `FieldGet`, sealed/boxed array field reads, `CellGet`, `GlobalValGet`) is a borrowed interior pointer. If a function's first analysis leaves a class untaken and the function has such reads, the pass re-runs it once with a `CloneBox` after each read (`materialize_union_reads`). This is the lowerer's old "own a union read" step. The first, trial run is silent.
+
+(c) **A flat `Scalar | Null` read points into nothing.** It is not a view of its container.
+
+(d) **`rc_exact` cell stores take the whole box.** A `MakeCell` init or `CellSet` of a boxed union takes the whole box.
+
+(e) **`rc_exact` does not count `Copy` / `Bind` as reads.** A dead `Copy` after a shell free is no longer a use-after-release.
+
+(f) **`rc_exact` closure captures take the whole box.** A non-`None` closure capture of a boxed union takes the whole box, as `rc_insert` consumes it. Before this, the lowerer handed the capture a `CloneBox` (RAPTOR's `create` capturing `date.weekday()`).
+
+(g) **A materialised `Scalar | Null` clone is held flat.** After `materialize_union_reads` the pass re-runs `repr::mark_flat_nullable_fn` on the function. A `CloneBox` of a tagged `Int32 | Null` field read is then the flat `{ i1, i64 }` that the lowerer's `CloneBox` got from `repr::run`. Without this, the clone kept the read's boxed repr and `record_nullable_fields` paid a `lin_unbox_int32` call per read.
+
+#723: `FreeBoxShell` of a `*SumNode` / `S | Null` value (`micro_sum_var_chain`'s `viaVar`) is a borrow. It was the "box shell" reason, the last two untaken classes in the build corpus.
+
+**Item 9: the TCO RC heuristic is deleted.** Codegen keeps a `tco_owns` flag only for the slots in `tco_exact_slots`. At a `TailCall` it skips a pass-through parameter. For any other owned slot it releases the old value if the loop owns it, stores the new value, and sets the flag to whether the argument is in `TailCall::fresh`. At loop exit it releases an owned slot (`emit_tco_release_owned` / `emit_tco_release_exit`). The entry-pointer and new-pointer alias guards are gone, along with `tco_def`, the non-exact-slot path and the lowerer's `fresh` bookkeeping. A slot outside `tco_exact_slots` is a scalar or an immortal value, since a heap class the pass does not take is now a compile error.
+
+The gate corpus is extended to every `benchmarks/*.lin`, the compare workloads, the RAPTOR bench entry points, each example project's `main.lin`, `docs-site/builder` and `docs-site/examples` (built with `--no-opt`), plus `docs-site/exercises/` under `lin test`. A program that fails to compile fails the gate. Over that corpus the gate counts 292505 classes, all taken (the stdlib/examples/tests/raptor part alone: the same zero).
+
+Tests: unit `an_untaken_class_is_an_internal_compiler_error_naming_function_type_and_reason`; integration `test_formerly_untaken_shapes_are_managed_by_the_pass_alone` (replacing #708's `LIN_LOWERER_RC` comparison). The `LIN_LOWERER_RC=1` legs of the integration tests are dropped.
+
 ## ADR-127: `sortBy` keys have their own total order; object keys are a compile-time error
 
 **Context.** `sortBy` sorts `[key, item]` pairs with `a[0] < b[0]` on boxed `AnyVal` keys, which lowers to `lin_tagged_cmp`. That function orders numbers and strings and compares any other same-kind pair by tag only, so every boolean, array or object key compared equal and `sortBy` silently returned its input unchanged. `lin_tagged_cmp` has one other job: it is what codegen calls for `<`/`<=`/`>`/`>=` when an operand is a boxed union/`AnyVal` value (`arith.rs`). The spec (§28.10) defines those operators only on numbers and strings.

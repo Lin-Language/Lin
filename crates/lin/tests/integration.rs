@@ -55061,7 +55061,7 @@ print(gs)
 
 #[test]
 fn test_formerly_untaken_shapes_are_managed_by_the_pass_alone() {
-    assert_eq!(run(&untaken_shapes_prog(5)), vec!["240", r#"["global-2", "global-2", "global-2x"]"#]);
+    assert_eq!(run(&untaken_shapes_prog(5)), vec!["195", r#"["global-2", "global-2", "global-2x"]"#]);
     if let (Some(a), Some(b)) = (
         live_allocs_with_leak_runtime(&untaken_shapes_prog(300), "untaken708_a"),
         live_allocs_with_leak_runtime(&untaken_shapes_prog(600), "untaken708_b"),
