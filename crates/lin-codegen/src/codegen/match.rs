@@ -1203,6 +1203,11 @@ impl<'ctx> Codegen<'ctx> {
             // before the caller's reference is dropped → UAF. Use `sealed_array_project_owned`, which
             // RETAINS in kp path, balancing the two scope-exit releases against the two decrements.
             // (Its rebuild path is unconditionally +1, so only the kp path's retain matters here.)
+            // A recursive record's `Array(Named)` field is the same value as the packed target:
+            // convert a tagged buffer in place so writes through the target stay visible (#710).
+            if lin_ir::repr::named_record_array_into_packed(from_ty, to_ty) {
+                return self.sealed_array_project_aliased(val, from_ty, to_ty, true);
+            }
             return self.sealed_array_project_owned(val, from_ty, to_ty, true);
         }
         if from_sealed_arr && !to_sealed_arr {

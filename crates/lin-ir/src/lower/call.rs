@@ -361,11 +361,15 @@ pub(crate) fn lower_call(
             };
             // A forward / recursive reference's signature may still name a `Named` alias where the
             // callee body was lowered with the resolved type (a recursive sum is a `*SumNode`
-            // param): convert args against the DECLARED param type (#163).
+            // param): convert args against the DECLARED param type (#163). Likewise a recursive
+            // record's `Tree[]` param, still `Array(Named)` in a self-reference, is a packed array
+            // in the body: an `Array(Named)` field read passed to it is converted (#710).
             if let Some(declared) = ctx.global_fn_params.get(slot) {
                 for (p, d) in param_tys.iter_mut().zip(declared.iter()) {
-                    if matches!(p, Type::Named(_))
-                        && (crate::repr::sum_type_eligible(d) || is_nullable_sum(d))
+                    let named_record_array = matches!(p, Type::Array(e) if matches!(e.as_ref(), Type::Named(_)));
+                    if (matches!(p, Type::Named(_))
+                        && (crate::repr::sum_type_eligible(d) || is_nullable_sum(d)))
+                        || (named_record_array && is_sealed_scalar_array(d))
                     {
                         *p = d.clone();
                     }

@@ -9,7 +9,7 @@ use super::types::{FieldSlot, PtrSlot};
 
 // IMMORTAL_RC sentinel — mirrors `lin_runtime::string::IMMORTAL_RC = 0x8000_0000`.
 // Kept in lockstep: any change to the runtime constant requires a matching change here.
-const IMMORTAL_RC: u32 = 0x8000_0000;
+pub(crate) const IMMORTAL_RC: u32 = 0x8000_0000;
 
 use lin_common::tags::MAX_DROP_DEPTH;
 
