@@ -420,6 +420,12 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
 /// fact now lives in the ownership authority alongside the intrinsic table it mirrors
 /// (`ArrayGet` ret `Borrow` for the plain get, fresh +1 for the `_tagged` variant), rather than being
 /// re-derived inline at the RC-insertion site.
+///
+/// A `Borrow` result from an integer-keyed map read points either into the map slot (MIXED values) or
+/// at a per-call-site stack slot that `lin_map_get_int_into` rebuilds a homogeneous scalar into. That
+/// slot is overwritten the next time the same site executes, so the borrowed pointer must not be
+/// consumed after its defining Index instruction runs again (it is read within the instruction
+/// sequence that follows the Index, never carried across a loop back-edge).
 pub fn index_result_convention(obj_ty: &Type, key_ty: &Type) -> Convention {
     if matches!(obj_ty, Type::Map { .. }) {
         return Borrow;

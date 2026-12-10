@@ -592,7 +592,7 @@ impl<'ctx> Codegen<'ctx> {
             // container, not a boxed TaggedVal), so its tag is NOT readable here — we rely on the
             // Json→Map coercion boundary (`compile_ir_coerce`) having already materialized any
             // object-shaped source into a real `LinMap`, so a `Type::Map` value is always a `LinMap`
-            // at runtime. Inline the first-probe hit path (FNV hash + slot check); fall back to the
+            // at runtime. Inline the first-probe hit path (cached hash_word + slot check); fall back to the
             // runtime `lin_map_get` for misses, collisions, and unusual value_kind states.
             let tagged = self.inline_map_get_str(container, key_str, "ir_mget");
             // UNBOXED SUM TYPE: a `{ String: Expr }` map value is stored MATERIALIZED as a boxed
@@ -2537,19 +2537,19 @@ impl<'ctx> Codegen<'ctx> {
         let tv_ty = self.context.struct_type(
             &[self.context.i8_type().array_type(8).into(), self.context.i64_type().into()], false);
         let out = self.entry_block_alloca(tv_ty, &format!("{label}_out"));
-        self.builder.call(self.rt.map_get_int, &[container.into(), i64_key.as_basic_value_enum().into(), out.into()], label)
+        self.builder.call(self.rt.map_get_int_into, &[container.into(), i64_key.as_basic_value_enum().into(), out.into()], label)
     }
 
     /// Inline the FAST (hit) path of `lin_map_get` for string-keyed maps.
     ///
-    /// Emits: FNV-1a hash of `key_str` → probe the FIRST slot → on exact hit return the
+    /// Emits: the cached `lin_common::hash::hash_word` of `key_str` → probe the FIRST slot → on exact hit return the
     /// borrowed interior `*const TaggedVal`; on miss (hash==0) return null; on any other
     /// case (collision, unknown value_kind) fall back to the real `lin_map_get` call.
     ///
     /// Exactly mirrors the runtime semantics:
     ///   - Empty slot marker: `slot_hash == 0`
     ///   - Hash: the cached `lin_common::hash::hash_word` of the key bytes (ASCII state in bits 55-56, never 0)
-    ///   - Key equality: `lin_string_eq`
+    ///   - Key equality: a literal key is compared inline (length, then bytes); any other key is pointer-equal or `lin_string_eq`
     ///   - Return: for VKIND_MIXED an interior pointer to the 16-byte `TaggedVal` in the slot;
     ///     for homogeneous an entry-block-alloca `TaggedVal` built from `(value_kind_u8, payload)`.
     ///
@@ -2650,7 +2650,7 @@ impl<'ctx> Codegen<'ctx> {
         let stride_v = self.builder.select(is_mixed, i64_ty.const_int(24, false), i64_ty.const_int(16, false), &format!("{label}_stride")).into_int_value();
 
         // LinString (STR-KEY layout): refcount@0, len@4, hash@8, data@16.
-        // Load the precomputed FNV-1a hash directly from key.hash (offset 8).
+        // Load the precomputed `hash_word` directly from key.hash (offset 8).
         // If the hash field is zero (uncached heap string not yet probed), fall back to the
         // runtime lin_map_get call which will compute+cache the hash via hash_string_key.
         // All compile-time string literals (rodata globals emitted by compile_string_lit) have
@@ -2726,7 +2726,7 @@ impl<'ctx> Codegen<'ctx> {
         let fb4_b = self.context.append_basic_block(llvm_fn, &format!("{label}_fb4"));
         self.builder.unconditional_branch(fb4_b);
 
-        // ── key_eq_b: h2 matched → load slot key and verify with lin_string_eq ─────────────────
+        // ── key_eq_b: h2 matched → load slot key and verify the key (inline for a literal, else pointer check then lin_string_eq) ─────────────────
         self.builder.position_at_end(key_eq_b);
         // slot_ptr = slots + slot_idx * stride  (SwissTable: key @ slot+0, value @ slot+8)
         let slot_off = self.builder.int_mul(slot_idx, stride_v, &format!("{label}_soff"));

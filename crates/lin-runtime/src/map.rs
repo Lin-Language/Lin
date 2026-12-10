@@ -94,6 +94,8 @@ const VKIND_MIXED: u32 = u32::MAX - 1;
 // Slot byte offsets (SwissTable layout — no hash in slot).
 const SLOT_KEY_OFF: usize = 0;
 pub const SLOT_VAL_OFF: usize = 8;
+/// Slot stride of a homogeneous (non-MIXED) map; the scalar set fast paths rely on it.
+const HOMO_STRIDE: usize = SLOT_VAL_OFF + 8;
 
 // Control-byte sentinels.
 const CTRL_EMPTY: u8 = 0x00;
@@ -282,7 +284,6 @@ unsafe fn slot_value_ptr(vk: u32, s: *mut u8) -> *const TaggedVal {
         })
     }
 }
-
 
 /// Visit the value of every occupied slot of a hash-table (non-dense) map in SLOT order, borrowed
 /// by value (16 bytes, no retain, no key lookup). Stops at the first `Err`. Slot order is NOT
@@ -747,9 +748,9 @@ unsafe fn hash_string_key(key: *const LinString) -> u64 {
 }
 
 /// Hash for Int keys: a folded 64x64->128 multiply plus one xor-shift (one `mul`, no dependent
-/// multiply chain). The low
-/// bits pick the slot and the top seven the control byte; both are well mixed for sequential,
-/// strided and clustered keys.
+/// multiply chain). The low bits pick the slot and the top seven the control byte; both are well
+/// mixed for sequential, strided and clustered keys. `0` is a possible output (no caller treats
+/// it specially: occupancy lives in the control bytes).
 #[inline(always)]
 fn int_key_hash(k: u64) -> u64 {
     let m = ((k ^ 0x9E37_79B9_7F4A_7C15) as u128).wrapping_mul(0xA076_1D64_78BD_642F_u128);
@@ -1143,6 +1144,7 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
         let vk = (*map).value_kind;
         let khash = LinString::load_hash(key);
         if vk == tag as u32 && khash != 0 && is_scalar_tag(tag) {
+            debug_assert_eq!(slot_stride(vk), HOMO_STRIDE);
             let h2 = h2_of(khash);
             let ctrl = (*map).ctrl;
             let base = (*map).slots;
@@ -1152,7 +1154,7 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
                 let c = *ctrl.add(idx);
                 if c == CTRL_EMPTY {
                     if !over_load((*map).len + 1, (*map).cap) && (*map).len < (*map).cap_order {
-                        let slot = slot_at(base, idx, SLOT_VAL_OFF + 8);
+                        let slot = slot_at(base, idx, HOMO_STRIDE);
                         *(*map).order.add((*map).len as usize) = key as u64;
                         *ctrl.add(idx) = h2;
                         lin_string_inc_ref(key);
@@ -1164,7 +1166,7 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
                     break;
                 }
                 if c == h2 {
-                    let slot = slot_at(base, idx, SLOT_VAL_OFF + 8);
+                    let slot = slot_at(base, idx, HOMO_STRIDE);
                     if string_key_eq(slot_key(slot) as *const LinString, key) {
                         *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
                         return;
@@ -1245,6 +1247,7 @@ pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const
         let tag = (*val).tag;
         let payload = (*val).payload;
         if (*map).value_kind == tag as u32 && is_scalar_tag(tag) {
+            debug_assert_eq!(slot_stride((*map).value_kind), HOMO_STRIDE);
             let key_bits = key as u64;
             let khash = int_key_hash(key_bits);
             let h2 = h2_of(khash);
@@ -1256,7 +1259,7 @@ pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const
                 let c = *ctrl.add(idx);
                 if c == CTRL_EMPTY {
                     if !over_load((*map).len + 1, (*map).cap) && (*map).len < (*map).cap_order {
-                        let slot = slot_at(base, idx, SLOT_VAL_OFF + 8);
+                        let slot = slot_at(base, idx, HOMO_STRIDE);
                         *(*map).order.add((*map).len as usize) = key_bits;
                         *ctrl.add(idx) = h2;
                         set_slot_key(slot, key_bits);
@@ -1267,7 +1270,7 @@ pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const
                     break;
                 }
                 if c == h2 {
-                    let slot = slot_at(base, idx, SLOT_VAL_OFF + 8);
+                    let slot = slot_at(base, idx, HOMO_STRIDE);
                     if slot_key(slot) == key_bits {
                         *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
                         return;
