@@ -2033,6 +2033,12 @@ pub(crate) fn clobbers(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool
     }
 }
 
+/// Whether `func` is a generated `{module_key}_{name}__valref` wrapper, whose `Return` hands back a BORROWED
+/// reference to its module global (see `lower::emit_global_val_wrappers`): the caller holds nothing to release.
+fn returns_borrowed(func: &LinFunction) -> bool {
+    func.name.as_deref().is_some_and(crate::lower::is_borrowed_val_wrapper)
+}
+
 fn successors(term: &Terminator) -> Vec<BlockId> {
     let v = match term {
         Terminator::Jump(b) => vec![*b],
@@ -2182,7 +2188,6 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     // tail argument is a CONSUME, except an argument that is just its own parameter passed through
     // unchanged (the slot keeps what it has); every consumed argument carries its own +1 and is marked
     // `fresh`, so the old value is always dropped.
-    let has_tail_call = func.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }));
     // ---- classes ----
     let mut uf = Uf { parent: HashMap::new() };
     for b in &func.blocks {
@@ -2285,7 +2290,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         }
     }
 
-    for (t, ty) in &func.params {
+    for (t, _) in &func.params {
         if let Some(c) = cls(*t) {
             classes[c].ndefs += 1;
             classes[c].def = Some(Def::Stable);
@@ -2440,7 +2445,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
         }
         match &b.terminator {
-            Terminator::Return(Some(t)) => consumed.extend(cls(*t)),
+            // a borrowed `__valref` wrapper hands its global back without a reference: not a consume
+            Terminator::Return(Some(t)) if !returns_borrowed(func) => consumed.extend(cls(*t)),
             Terminator::TailCall { args, .. } => consumed.extend(args.iter().filter_map(|a| cls(*a))),
             _ => {}
         }
@@ -2775,6 +2781,15 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
         };
         match &b.terminator {
+            // A borrowed `__valref` wrapper returns its module global with no reference for the caller (the caller's
+            // `Call` is `Def::Stable`, and `rc_exact` drops the token at this `Return`): a borrow, not a consume.
+            Terminator::Return(Some(t)) if returns_borrowed(func) => {
+                if let Some(c) = cls(*t) {
+                    if classes[c].ok() && !classes[c].immortal() && !te.borrow.iter().any(|(x, _)| *x == c) {
+                        te.borrow.push((c, *t));
+                    }
+                }
+            }
             Terminator::Return(Some(t)) => add(*t, &mut te),
             Terminator::TailCall { args, .. } => {
                 for (i, a) in args.iter().enumerate() {

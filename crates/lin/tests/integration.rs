@@ -53546,3 +53546,48 @@ print(t)
         assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
     }
 }
+
+// ADR-126 (stage 9, the flip): an imported module `val` is read through its `{key}_{name}__valref` wrapper,
+// which returns the module global BORROWED. `rc_insert` treated that `Return` as a consume, so a boxed union
+// global (a `Decimal` / `BigInt` constant, a `Weekday`) was left untaken ("cell read that is consumed") and a
+// plain one took a reference on every read that nothing released. Each is read here in consumed positions
+// (array and object elements, a returned `if` merge, a `var` accumulator): the live allocations must not grow
+// with the iteration count, in either mode.
+#[test]
+fn test_imported_union_vals_read_through_borrowed_wrappers_do_not_leak() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ length }} from "std/array"
+import {{ zero, one, add, toString }} from "std/decimal"
+import {{ zero as bzero, one as bone, add as badd, toString as btoString }} from "std/bignum"
+import {{ Weekday, Mon, Fri }} from "std/datetime"
+
+val pickD = (i: Int32): Decimal => if i % 2 == 0 then zero else one
+val pickB = (i: Int32): BigInt => if i % 2 == 0 then bzero else bone
+val day = (i: Int32): Weekday => if i % 2 == 0 then Mon else Fri
+
+var t = 0
+var keep: Decimal = zero
+range(0, {n}).for(i =>
+  val ds = [zero, one, pickD(i)]
+  val bs = {{ "z": bzero, "o": bone, "p": pickB(i) }}
+  keep = add(keep, one)
+  t = t + length(ds) + (if btoString(badd(bs["o"], pickB(i))) == "1" then 1 else 0) + (if day(i) == Fri then 1 else 0)
+)
+print(t)
+print(toString(zero))
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("valref_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("valref_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}

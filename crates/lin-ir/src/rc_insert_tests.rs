@@ -2244,3 +2244,28 @@ fn a_guarded_shell_free_against_a_merge_of_boxed_scalars_is_taken() {
     // the pass ends the alias box with its own shell free
     assert_eq!(count_of(&f, |i| matches!(i, Instruction::FreeBoxShell { val: Temp(2) })), 1, "{f:#?}");
 }
+
+/// A generated `{key}_{name}__valref` wrapper returns its module global BORROWED: the caller's `Call` is
+/// `Def::Stable` and holds nothing to release, so the `Return` is a borrow, not a consume. The pass takes the
+/// class (a boxed union read of a mutable module slot used to be "cell read that is consumed", left to a
+/// lowerer that placed no RC there anyway) and puts no RC on it: neither a retain for a plain read (which
+/// leaked a reference to the global on every importer read) nor a clone for a union one.
+#[test]
+fn a_borrowed_val_wrapper_returns_its_global_with_no_rc() {
+    for ty in [Type::Str, any_val(), Type::Opaque("Decimal".into(), vec![])] {
+        let name = "__rcins_test_g__valref";
+        crate::lower::register_borrowed_val_wrapper(name);
+        let read = Instruction::GlobalValGet { dst: Temp(0), slot: 7, ty: ty.clone(), immutable: false };
+        let mut f = func(vec![blk(0, vec![read], Terminator::Return(Some(Temp(0))))], vec![], vec![(Temp(0), ty.clone())], ty.clone());
+        f.name = Some(name.into());
+        let mut stats = Stats::default();
+        run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
+        assert_eq!((stats.classes, stats.taken), (1, 1), "{ty:?}: {:?}", stats.reasons);
+        assert_eq!(f.blocks[0].instructions.len(), 1, "{ty:?}: no RC around a borrowed return: {f:#?}");
+        assert_exact_clean(&f);
+    }
+    // the same plain read returned from an ordinary function is a consume: it takes its own reference
+    let read = Instruction::GlobalValGet { dst: Temp(0), slot: 7, ty: Type::Str, immutable: false };
+    let f = run_one(func(vec![blk(0, vec![read], Terminator::Return(Some(Temp(0))))], vec![], vec![(Temp(0), Type::Str)], Type::Str));
+    assert_eq!((count(&f, true), count(&f, false)), (1, 0), "an owned return retains: {f:#?}");
+}
