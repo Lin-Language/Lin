@@ -808,6 +808,8 @@ fn anon_result_from_params(e: &TypedExpr, params: &mut HashSet<usize>, s: &AnonS
 struct AnonRetCx<'a> {
     anon_fns: &'a HashMap<usize, AnonFn>,
     imports: &'a HashMap<String, TypedModule>,
+    generics: &'a HashMap<usize, GenericFn>,
+    aliases: &'a HashMap<usize, usize>,
     /// The slot space of the body being analysed: `None` for the importer, `Some(path)` for an
     /// imported function's (not yet re-homed) body.
     origin: Option<String>,
@@ -817,8 +819,18 @@ struct AnonRetCx<'a> {
 }
 
 impl<'a> AnonRetCx<'a> {
-    fn new(anon_fns: &'a HashMap<usize, AnonFn>, imports: &'a HashMap<String, TypedModule>) -> Self {
-        AnonRetCx { anon_fns, imports, origin: None, stack: Vec::new() }
+    fn new(state: &'a MonoState<'_>) -> Self {
+        AnonRetCx { anon_fns: &state.anon_fns, imports: state.imports, generics: &state.generics, aliases: &state.aliases, origin: None, stack: Vec::new() }
+    }
+
+    /// The generic function a call through `slot` names (directly or through a `val` alias), in
+    /// the importer's slot space only.
+    fn generic(&self, slot: usize) -> Option<&'a TypedExpr> {
+        if self.origin.is_some() {
+            return None;
+        }
+        let g = if self.generics.contains_key(&slot) { slot } else { *self.aliases.get(&slot)? };
+        self.generics.get(&g).map(|g| &g.func)
     }
 
     /// The anon-param function a call through `slot` names in the current slot space, and the slot
@@ -860,6 +872,17 @@ fn anon_call_result_packed(
     s: &AnonSubst,
     cx: &mut AnonRetCx<'_>,
 ) -> bool {
+    // A generic callee returning its type param `T` (`gen = <T>(x: T): T => x`) is specialised at
+    // its arguments' types: its result is the packed layout exactly when every `T` argument is
+    // param-derived and the call's substituted type is that layout.
+    if let Some(TypedExpr::Function { params: gparams, ret_type: Type::TypeVar(tv), .. }) = cx.generic(slot) {
+        let t_args: Vec<&TypedExpr> =
+            gparams.iter().zip(args.iter()).filter(|(p, _)| matches!(p.ty, Type::TypeVar(id) if id == *tv)).map(|(_, a)| a).collect();
+        let want = anon_key(&s.ty(result_type));
+        return !t_args.is_empty()
+            && t_args.iter().all(|a| anon_key(&anon_subst_ty(a, s)) == want)
+            && t_args.iter().all(|a| anon_result_from_params(a, params, s, cx));
+    }
     let Some((callee, callee_origin)) = cx.callee(slot) else { return false };
     let TypedExpr::Function { params: cparams, ret_type, body, .. } = callee else { return false };
     let layouts: Vec<(usize, Type)> = cparams
@@ -1286,13 +1309,13 @@ fn anon_layout_needs_spec(anon_param_ty: &Type, concrete_ty: &Type) -> bool {
 /// `{ "b", "a" }` returns the packed record with no conversion. Any other result (a new object
 /// built from the param, `{ ...o, "b": 1 }`) is returned at the declared type. The call site
 /// (`anon_spec_call`) and the materialised spec (the anon worklist drain) both use this.
-fn anon_spec_ret(fn_slot: usize, layouts: &[(usize, Type)], anon_fns: &HashMap<usize, AnonFn>, imports: &HashMap<String, TypedModule>) -> Type {
-    let Some(af) = anon_fns.get(&fn_slot) else { return Type::Null };
+fn anon_spec_ret(fn_slot: usize, layouts: &[(usize, Type)], state: &MonoState<'_>) -> Type {
+    let Some(af) = state.anon_fns.get(&fn_slot) else { return Type::Null };
     let func = &af.func;
     let TypedExpr::Function { params, ret_type, body, .. } = func else { return Type::Null };
     let s = AnonSubst::new(func, layouts, HashSet::new());
     let mut from: HashSet<usize> = layouts.iter().filter_map(|(i, _)| params.get(*i).map(|p| p.slot)).collect();
-    let mut cx = AnonRetCx::new(anon_fns, imports);
+    let mut cx = AnonRetCx::new(state);
     if af.origin.is_none() {
         cx.stack.push((None, anon_layout_key(fn_slot, &layouts.iter().map(|(i, t)| (*i, t)).collect::<Vec<_>>())));
     }
@@ -1764,7 +1787,7 @@ fn monomorphize_inner(
         let origin = state.anon_fns[&fn_slot].origin.clone();
         let mut func = state.anon_fns[&fn_slot].func.clone();
         let span = func.span();
-        let spec_ret = anon_spec_ret(fn_slot, &layouts, &state.anon_fns, state.imports);
+        let spec_ret = anon_spec_ret(fn_slot, &layouts, &state);
         // D3 cross-module: re-home the cloned body into the importing module's slot space, exactly
         // like generic specializations. Runs BEFORE the substitution, which tells module-level
         // callees and intrinsics apart by their importer slots, and before `rewrite_expr`, so nested
@@ -3733,7 +3756,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         }
                     }).collect();
                     let required = params.iter().filter(|p| p.default.is_none()).count();
-                    let spec_ret = anon_spec_ret(fn_slot, &layouts, &state.anon_fns, state.imports);
+                    let spec_ret = anon_spec_ret(fn_slot, &layouts, &state);
                     let spec_fn_ty = Type::Function {
                         params: spec_params,
                         ret: Box::new(spec_ret.clone()),

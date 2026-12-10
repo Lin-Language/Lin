@@ -56239,6 +56239,12 @@ print(toString(h4({ "c": 2.5, "b": 7, "a": "u" })))
 print(toString(pick({ "b": 8, "a": "v" }, false)))
 print(toString(pick({ "b": 8, "a": "v" }, true)))
 print(toString(h({ "b": 4 })))
+val gen = <T>(x: T): T => x
+val viaGen = (o: { "b": Int32 }) => gen(o)
+val gk = <T>(x: T, y: { "b": Int32 }): { "b": Int32 } => y
+val viaGk = (o: { "b": Int32 }) => gk(o, { "b": 2 })
+print(toString(viaGen({ "b": 3, "a": "w" })))
+print(toString(viaGk({ "b": 3, "a": "w" })))
 "#;
     let expected = vec![
         r#"{"b": 9}"#,
@@ -56249,6 +56255,8 @@ print(toString(h({ "b": 4 })))
         r#"{"b": 1}"#,
         r#"{"b": 8, "a": "v"}"#,
         r#"{"b": 9}"#,
+        r#"{"b": 3, "a": "w"}"#,
+        r#"{"b": 2}"#,
     ];
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
