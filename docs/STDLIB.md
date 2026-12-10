@@ -1673,6 +1673,8 @@ val product: (arr: Number[]) -> Number
 
 Returns the product of all elements in `arr`. Returns `1` for an empty array.
 
+Overloaded: `Int32[]`, `Int64[]` and `Float64[]` take a native typed fold (no boxing); every other element type (narrow integers, mixed literals, `AnyVal[]`) uses the generic `<T>(arr: T[]) -> T` fallback with the same results. Integer overflow wraps. Because `product` is overloaded, `replace product = ...` in a test is a compile error (a mock replaces one symbol, not the overload set).
+
 ```txt
 product([1, 2, 3, 4])      // 24
 val empty: Int32[] = []
@@ -1869,6 +1871,8 @@ val sum: (arr: Number[]) -> Number
 ```
 
 Returns the sum of all elements in `arr`. Returns `0` for an empty array.
+
+Overloaded: `Int32[]`, `Int64[]` and `Float64[]` take a native typed fold (no boxing); every other element type (narrow integers, mixed literals, `AnyVal[]`) uses the generic `<T>(arr: T[]) -> T` fallback with the same results. Integer overflow wraps. Because `sum` is overloaded, `replace sum = ...` in a test is a compile error (a mock replaces one symbol, not the overload set).
 
 ```txt
 sum([1, 2, 3, 4])      // 10

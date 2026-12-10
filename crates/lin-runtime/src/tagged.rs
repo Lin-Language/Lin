@@ -674,6 +674,17 @@ fn cmp_int_float(i: i128, f: f64) -> std::cmp::Ordering {
     }
 }
 
+/// Total order on two floats: NaN after every number (all NaNs equal), `-0.0 == 0.0`.
+fn sort_cmp_floats(x: f64, y: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (x.is_nan(), y.is_nan()) {
+        (true, true) => Equal,
+        (true, false) => Greater,
+        (false, true) => Less,
+        (false, false) => x.partial_cmp(&y).unwrap_or(Equal),
+    }
+}
+
 /// Exact total order on primitive numbers for `sortBy` keys: integers and floats compare by
 /// mathematical value with no lossy conversion (so `2^53 + 1` sorts after the float `2^53`), and
 /// NaN sorts after every other number (all NaNs equal). `-0.0` equals `0.0`.
@@ -681,12 +692,7 @@ unsafe fn sort_cmp_numbers(at: u8, ap: u64, bt: u8, bp: u64) -> std::cmp::Orderi
     use std::cmp::Ordering::*;
     match (sort_num(at, ap), sort_num(bt, bp)) {
         (SortNum::Int(x), SortNum::Int(y)) => x.cmp(&y),
-        (SortNum::Float(x), SortNum::Float(y)) => match (x.is_nan(), y.is_nan()) {
-            (true, true) => Equal,
-            (true, false) => Greater,
-            (false, true) => Less,
-            (false, false) => x.partial_cmp(&y).unwrap_or(Equal),
-        },
+        (SortNum::Float(x), SortNum::Float(y)) => sort_cmp_floats(x, y),
         (SortNum::Int(x), SortNum::Float(y)) => {
             if y.is_nan() { Less } else { cmp_int_float(x, y) }
         }
@@ -774,26 +780,27 @@ unsafe fn sort_perm_uniform_numeric(views: &[TaggedVal]) -> Option<Vec<u32>> {
     }
     match first {
         TAG_INT32 | TAG_INT64 => {
-            let mut keyed: Vec<(i64, u32)> = views
+            let mut keyed: Vec<(i128, u32)> = views
                 .iter()
                 .enumerate()
-                .map(|(i, v)| {
-                    let k = if first == TAG_INT32 { (v.payload as i32) as i64 } else { v.payload as i64 };
-                    (k, i as u32)
+                .map(|(i, v)| match sort_num(v.tag, v.payload) {
+                    SortNum::Int(k) => (k, i as u32),
+                    SortNum::Float(_) => unreachable!("integer tag decoded as float"),
                 })
                 .collect();
             keyed.sort_by_key(|&(k, _)| k);
             Some(keyed.into_iter().map(|(_, i)| i).collect())
         }
         TAG_FLOAT64 => {
-            let mut keyed: Vec<(f64, u32)> =
-                views.iter().enumerate().map(|(i, v)| (f64::from_bits(v.payload), i as u32)).collect();
-            keyed.sort_by(|a, b| match (a.0.is_nan(), b.0.is_nan()) {
-                (true, true) => std::cmp::Ordering::Equal,
-                (true, false) => std::cmp::Ordering::Greater,
-                (false, true) => std::cmp::Ordering::Less,
-                (false, false) => a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal),
-            });
+            let mut keyed: Vec<(f64, u32)> = views
+                .iter()
+                .enumerate()
+                .map(|(i, v)| match sort_num(v.tag, v.payload) {
+                    SortNum::Float(k) => (k, i as u32),
+                    SortNum::Int(_) => unreachable!("float tag decoded as integer"),
+                })
+                .collect();
+            keyed.sort_by(|a, b| sort_cmp_floats(a.0, b.0));
             Some(keyed.into_iter().map(|(_, i)| i).collect())
         }
         _ => None,

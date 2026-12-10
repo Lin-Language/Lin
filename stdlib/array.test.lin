@@ -784,6 +784,19 @@ val s = suite("std/array", [
     ]
   ),
 
+  test("sum and product of Int32 and Int64 arrays wrap on overflow", () =>
+    val small: Int32[] = [2147483647, 1]
+    val squares: Int32[] = [65536, 65536]
+    val wide: Int64[] = [9223372036854775807, 1]
+    val wideSquares: Int64[] = [4294967296, 4294967296]
+    [
+      expect(small.sum()).toBe(-2147483648),
+      expect(squares.product()).toBe(0),
+      expect(wide.sum()).toBe(-9223372036854775807 - 1),
+      expect(wideSquares.product()).toBe(0)
+    ]
+  ),
+
   test("min returns smallest value", () =>
     val result = [3, 1, 4, 1, 5].min()
     [

@@ -684,6 +684,23 @@ impl Checker {
                     ));
                 }
 
+                // A mock replaces one symbol, but an overloaded export is several (one per member), so
+                // a single `replace` cannot stand in for the set and would silently miss calls that
+                // resolve to a member (ADR-074).
+                if self
+                    .import_overloads
+                    .get(&(module_path.clone(), export_name.clone()))
+                    .is_some_and(|members| members.len() > 1)
+                {
+                    return Err(Diagnostic::error(
+                        *span,
+                        format!(
+                            "`replace {}` targets an overloaded function (`{}` has several overloads in `{}`), which cannot be mocked: calls resolving to a different overload would bypass the mock (ADR-046, ADR-074). Mock a non-overloaded function the code under test calls instead.",
+                            name, export_name, module_path
+                        ),
+                    ));
+                }
+
                 // The export's declared type (the contract the mock must satisfy).
                 let expected = self
                     .import_types
