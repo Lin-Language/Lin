@@ -283,21 +283,45 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// Wrap a capture-less named function as a closure value, attaching a default-argument
-    /// descriptor (closure offset 32) so an indirect under-arity call dispatches through the
-    /// descriptor to the right default-fill adapter, with the wrapped function's true Lin return
-    /// type so the boxed-ABI wrapper boxes a raw Str/Array/Object return correctly.
-    pub(crate) fn wrap_named_fn_as_closure_boxed_desc_ret(
+    /// Capture-less function value as an immortal constant closure: one read-only global per
+    /// (wrapper, descriptor), so building the value allocates nothing and retain/release are
+    /// no-ops (rc >= IMMORTAL_RC). `typed` is the signature id and typed entry of
+    /// `typed_closure_entry`, or `None` for sig 0.
+    pub(crate) fn wrap_named_fn_as_static_closure(
         &mut self,
         named_fn: FunctionValue<'ctx>,
         descriptor: Option<PointerValue<'ctx>>,
         lin_ret_ty: Option<&Type>,
         lin_param_tys: Option<&[Type]>,
+        typed: Option<(u32, PointerValue<'ctx>)>,
     ) -> BasicValueEnum<'ctx> {
         let wrapper_fn = self.boxed_abi_wrapper_ret(named_fn, lin_ret_ty, lin_param_tys);
-        let fn_ptr = wrapper_fn.as_global_value().as_pointer_value();
-        // No captures: capture-less closure with a null env, descriptor at offset 32.
-        self.make_closure_struct_desc(fn_ptr.into(), &[], descriptor)
+        let desc_name = descriptor.map(|d| d.get_name().to_string_lossy().into_owned()).unwrap_or_default();
+        let key = format!("__scls_{}_{}_{}", wrapper_fn.get_name().to_string_lossy(), desc_name, typed.map_or(0, |t| t.0));
+        if let Some(g) = self.module.get_global(&key) {
+            return g.as_pointer_value().into();
+        }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let (sig, typed_fn) = typed.unwrap_or((0, ptr_ty.const_null()));
+        let fields: [inkwell::values::BasicValueEnum<'ctx>; 8] = [
+            i32_ty.const_int(Self::SEALED_IMMORTAL_RC as u64, false).into(),
+            i32_ty.const_int(sig as u64, false).into(),
+            wrapper_fn.as_global_value().as_pointer_value().into(),
+            ptr_ty.const_null().into(),
+            i64_ty.const_zero().into(),
+            descriptor.unwrap_or_else(|| ptr_ty.const_null()).into(),
+            ptr_ty.const_null().into(),
+            typed_fn.into(),
+        ];
+        let tys: Vec<BasicTypeEnum<'ctx>> = fields.iter().map(|f| f.get_type()).collect();
+        let st = self.context.struct_type(&tys, false);
+        let g = self.module.add_global(st, None, &key);
+        g.set_initializer(&self.context.const_struct(&fields, false));
+        g.set_constant(true);
+        g.set_linkage(inkwell::module::Linkage::Internal);
+        g.as_pointer_value().into()
     }
 
     /// Value-input port of `build_partial_application` for the LinIR path: the partial

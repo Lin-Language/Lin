@@ -540,6 +540,9 @@ unsafe fn clone_closure(src: *const u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
+    if *(src as *const u32) >= IMMORTAL_RC {
+        return src as *mut u8;
+    }
     const CLOSURE_SIZE: usize = 56;
     let fresh = crate::memory::lin_alloc(CLOSURE_SIZE);
     // Copy the whole struct verbatim first (gets fn_ptr, env_size, both descriptors right), then
