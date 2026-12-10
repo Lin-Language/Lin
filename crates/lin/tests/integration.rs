@@ -10486,7 +10486,7 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     live_allocs_with_leak_runtime_env(source, tag, &[])
 }
 
-/// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_NO_LOWERER_RC=1`).
+/// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_LOWERER_RC=1`).
 fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<u64> {
     let ws = workspace_root();
     let rt = match std::env::var_os("LIN_FUZZ_LEAK_RUNTIME") {
@@ -10507,8 +10507,8 @@ fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .env("LIN_RUNTIME_LIB", &rt)
-        // each leg sets its own mode: an inherited `LIN_NO_LOWERER_RC` must not leak into the default leg
-        .env_remove("LIN_NO_LOWERER_RC")
+        // each leg sets its own mode: an inherited `LIN_LOWERER_RC` must not leak into the default leg
+        .env_remove("LIN_LOWERER_RC")
         .envs(env.iter().copied())
         .current_dir(&ws)
         .output()
@@ -52417,7 +52417,7 @@ range(0, {n}).for(i =>
 print(t)
 print(j)
 "#);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_max_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(400), &format!("rest_max_b_{mode}"), env),
@@ -52448,7 +52448,7 @@ range(0, {n}).for(i =>
 )
 print(t)
 "#);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("ilu_fg_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("ilu_fg_b_{mode}"), env),
@@ -52476,7 +52476,7 @@ range(0, {n}).for(i =>
 )
 print(t)
 "#);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("bnr_elem_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("bnr_elem_b_{mode}"), env),
@@ -52507,7 +52507,7 @@ range(0, 3).for(i =>
 "#;
     let expected = vec!["0s0", "0s0", "1s1", "1s1", "2s2", "2s2"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, expected);
     }
@@ -52532,7 +52532,7 @@ range(0, {n}).for(i =>
 print(t)
 "#);
     assert_eq!(run_rc_exact(&prog(3)), vec!["21"]);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("nr_fallback_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("nr_fallback_b_{mode}"), env),
@@ -52562,7 +52562,7 @@ print(t)
 print(it[1][3])
 "#);
     assert_eq!(run_rc_exact(&prog(3)), vec!["6", r#"{"4": {}}"#]);
-    for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("itree_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("itree_b_{mode}"), env),
@@ -52573,6 +52573,82 @@ print(it[1][3])
     }
 }
 
+// #578: an element read out of a boxed `R[] | Null` (`f(i)[0]`) or out of a union's array field (`g(i)["rs"][0]`) is a
+// fresh box typed `R | Null`. Narrowed into `R`, codegen projects a fresh struct (`sealed_project_from_hint`) and the
+// box keeps its own reference, but the type table calls the crossing the identity, so the box was never released
+// (`nullable_record_projection_is_fresh`). Live allocations must not grow, with or without the lowerer's RC.
+#[test]
+fn test_boxed_nullable_record_narrowed_to_record_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type R = {{ "name": String, "n": Int32 }}
+type Err = {{ "error": String }}
+type W = {{ "rs": R[] }}
+val f = (i: Int32): R[] | Null => if i % 3 == 0 then null else [{{ "name": "r${{i}}", "n": i }}]
+val g = (i: Int32): W | Err => if i % 3 == 0 then {{ "error": "e" }} else {{ "rs": [{{ "name": "g${{i}}", "n": i }}] }}
+var t = 0
+range(0, {n}).for(i =>
+  val r = f(i)[0]
+  val s = g(i)["rs"][0]
+  t = t + (if r == null then 0 else r["n"]) + (if s == null then 0 else s["n"])
+)
+print(t)
+"#);
+    assert_eq!(run_rc_exact(&prog(6)), vec!["24"]);
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("bnr_narrow_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("bnr_narrow_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// #613: a `Tree | Null` element read out of a boxed `Tree[]` (a fresh box) stored into a global `var` (r1: the slot is
+// read back as the raw nullable pointer, so the box is projected on the store), read through twice (r2), put into an
+// array literal twice and read back (r3: the slots copy the payload, the shell is freed) and narrowed by a match (q3).
+// The output and live allocations must not change with the iteration count, with or without the lowerer's RC.
+#[test]
+fn test_boxed_tree_element_reads_stored_nested_and_narrowed_do_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ fromJson }} from "std/json"
+type Tree = {{ "value": Int32, "children": Tree[] }}
+var last: Tree | Null = null
+var t = 0
+range(0, {n}).for(i =>
+  val tr = Tree.fromJson({{ "value": 1, "children": [{{ "value": i, "children": [{{ "value": 7, "children": [] }}] }}] }})
+  last = tr["children"][0]
+  val g = tr["children"][0]["children"][0]
+  val c = tr["children"][0]
+  val xs = [c, c]
+  val d = xs[1]
+  val c2 = tr["children"][0]
+  match c2
+    is Null => t = t + 0
+    else => t = t + c2["value"]
+  t = t + (if g == null then 0 else g["value"]) + (if d == null then 0 else d["value"])
+)
+print(t)
+print(last)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["27", r#"{"value": 2, "children": [{"value": 7, "children": []}]}"#]);
+    // Both counts are over the trip count at which the loop is unrolled: under it the program keeps a fixed ~65k
+    // allocations alive on purpose (a trivial `range(0, 10).for(i => t = t + i)` keeps the same ones), and the
+    // leak-count oracle only cancels what BOTH runs keep (see `leak_count.rs`), so straddling that point compares
+    // two different baselines. A per-iteration leak still shows: it would grow by 300 between these two.
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("tree613_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(600), &format!("tree613_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
 /// A boxed record array of more than 1M elements converts to a `P[]` without a capacity fault.
 #[test]
 fn test_large_boxed_record_array_converts_to_sealed() {
@@ -53478,4 +53554,174 @@ range(0, {n}).for(i =>
         return;
     };
     assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): boxed variant field leaks its sum operand");
+}
+
+// Stage 9 (ADR-126): `rc_insert` owns the result of a stream TERMINAL whose boxed `U | Error` outcome is
+// produced while the stream and the reducer closure are still live. `lin_stream_reduce` returns
+// `make_error_tagged`, the value its reducer returned, or -- for an empty stream -- the `init` accumulator it
+// consumed; never the stream's or the closure's box. Until the pass modelled that, the result counted as an
+// unmanaged borrowed read of its arguments, so the stream, the closure AND the outcome were all left to the
+// lowerer's hand-placed RC, which the flip no longer emits (12 exact-leaks in `stdlib/csv.test.lin`).
+#[test]
+fn test_stream_reduce_outcome_and_its_stream_are_owned_per_iteration() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, count, take, reduce }} from "std/iter"
+
+val joined = (k: Int32): String =>
+  val outcome = count(0).take(k).reduce("", (acc, x) => if acc == "" then "${{x}}" else "${{acc}}-${{x}}")
+  match outcome
+    is Error => "ERR"
+    else => outcome
+var t = 0
+range(0, {n}).for(i =>
+  t = t + (if joined(4) == "0-1-2-3" then 1 else 0)
+)
+print(t)
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("sreduce_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("sreduce_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// Stage 9 (ADR-126): the boxed union result of a stream intrinsic that only BORROWS its stream and closure
+// (`find` -> `T | Null | Error`, `some` / `every` -> `Boolean | Error`) is an owned +1 of the caller's: the
+// runtime returns `make_error_tagged`, a cached `lin_box_bool` static, null, or the item it pulled (owned +1).
+#[test]
+fn test_stream_find_and_some_union_results_are_owned_per_iteration() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, count, take, find, some, every }} from "std/iter"
+
+val probe = (k: Int32): String =>
+  val hit = count(0).take(k).find(x => x > 2)
+  val any = count(0).take(k).some(x => x > 1)
+  val all = count(0).take(k).every(x => x >= 0)
+  "${{hit}}/${{any}}/${{all}}"
+var t = 0
+range(0, {n}).for(i =>
+  t = t + (if probe(5) == "3/true/true" then 1 else 0)
+)
+print(t)
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("sfind_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("sfind_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// Stage 9 (ADR-126): a boxed union handed to a runtime FFI symbol audited to only READ it
+// (`rc_insert::RUNTIME_BORROWS_UNION_ARGS`): the `Decimal` / `BigInt` operators read their operands through
+// `borrow` and return a new box, and `sortBy`'s key comparison (`lin_array_elem_sort_cmp`) only reads the key
+// array. The operand classes are the pass's, with or without the lowerer's RC.
+#[test]
+fn test_union_arguments_of_audited_runtime_symbols_do_not_leak() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ sortBy }} from "std/array"
+import {{ decimal, add, mul, cmp, toString }} from "std/decimal"
+import {{ parseBigInt, add as badd, mul as bmul, cmp as bcmp, toString as btoString }} from "std/bignum"
+
+val money = (i: Int32): String =>
+  val a = decimal("1.25")
+  val b = decimal("2.50")
+  match a
+    is Error => "ERR"
+    else =>
+      match b
+        is Error => "ERR"
+        else => "${{toString(add(a, b))}}:${{cmp(mul(a, b), a)}}"
+
+val big = (i: Int32): String =>
+  val a = parseBigInt("123456789012345678901234567890")
+  val b = parseBigInt("987654321")
+  match a
+    is Error => "ERR"
+    else =>
+      match b
+        is Error => "ERR"
+        else => "${{bcmp(badd(a, b), a)}}:${{bcmp(bmul(a, b), a)}}"
+
+var t = 0
+range(0, {n}).for(i =>
+  val keyed = sortBy([{{ "k": "c${{i}}" }}, {{ "k": "a" }}, {{ "k": "b" }}], r => r["k"])
+  t = t + (if money(i) == "3.75:1" then 1 else 0) + (if big(i) == "1:1" then 1 else 0) + (if keyed[0]["k"] == "a" then 1 else 0)
+)
+print(t)
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("ffiunion_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("ffiunion_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// ADR-126 (stage 9, the flip): an imported module `val` is read through its `{key}_{name}__valref` wrapper,
+// which returns the module global BORROWED. `rc_insert` treated that `Return` as a consume, so a boxed union
+// global (a `Decimal` / `BigInt` constant, a `Weekday`) was left untaken ("cell read that is consumed") and a
+// plain one took a reference on every read that nothing released. Each is read here in consumed positions
+// (array and object elements, a returned `if` merge, a `var` accumulator): the live allocations must not grow
+// with the iteration count, in either mode.
+#[test]
+fn test_imported_union_vals_read_through_borrowed_wrappers_do_not_leak() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ length }} from "std/array"
+import {{ zero, one, add, toString }} from "std/decimal"
+import {{ zero as bzero, one as bone, add as badd, toString as btoString }} from "std/bignum"
+import {{ Weekday, Mon, Fri }} from "std/datetime"
+
+val pickD = (i: Int32): Decimal => if i % 2 == 0 then zero else one
+val pickB = (i: Int32): BigInt => if i % 2 == 0 then bzero else bone
+val day = (i: Int32): Weekday => if i % 2 == 0 then Mon else Fri
+
+var t = 0
+var keep: Decimal = zero
+range(0, {n}).for(i =>
+  val ds = [zero, one, pickD(i)]
+  val bs = {{ "z": bzero, "o": bone, "p": pickB(i) }}
+  keep = add(keep, one)
+  t = t + length(ds) + (if btoString(badd(bs["o"], pickB(i))) == "1" then 1 else 0) + (if day(i) == Fri then 1 else 0)
+)
+print(t)
+print(toString(zero))
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("valref_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(400), &format!("valref_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
 }
