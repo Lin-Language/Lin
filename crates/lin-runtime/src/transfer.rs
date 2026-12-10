@@ -553,6 +553,28 @@ unsafe fn clone_closure(src: *const u8) -> *mut u8 {
     fresh
 }
 
+/// Give `closure` a private deep copy of its captured env and release the old one, so sealing the
+/// env immortal afterwards cannot freeze data other owners still mutate. `false` (nothing changed)
+/// when the closure captures a `var` or another value that cannot be copied.
+pub(crate) unsafe fn privatize_closure_env(closure: *mut u8) -> bool {
+    if !closure_is_transferable(closure) {
+        return false;
+    }
+    let env = *(closure.add(16) as *const *mut u8);
+    let env_size = *(closure.add(24) as *const u64);
+    let desc = *(closure.add(40) as *const *const u8);
+    if env.is_null() || desc.is_null() {
+        return true;
+    }
+    let fresh = clone_env_with(env, desc, EnvMode::Nested);
+    *(closure.add(16) as *mut *mut u8) = fresh;
+    crate::memory::release_captures(env, desc);
+    if env_size > 0 {
+        std::alloc::dealloc(env, std::alloc::Layout::from_size_align_unchecked(env_size as usize, 8));
+    }
+    true
+}
+
 /// True if a captured closure value can be safely deep-copied for cross-thread transfer: its env
 /// (offset 16) is either null, or every capture in it is itself transferable (recursing into nested
 /// `CAP_CLOSURE` captures). A captured `var`-cell (lowered as `CAP_NONE`, a borrowed pointer) is

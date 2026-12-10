@@ -153,6 +153,10 @@ pub unsafe extern "C" fn lin_closure_release(ptr: *mut u8) {
         return;
     }
     let rc_ptr = ptr as *mut u32;
+    // A frozen or module-global closure is sealed immortal: releasing it is a no-op.
+    if *rc_ptr >= crate::string::IMMORTAL_RC {
+        return;
+    }
     // Zero refcount ⇒ double-release (ownership bug); the decrement below would wrap u32.
     // Debug/ASan-only guard, no release-build cost.
     debug_assert!(*rc_ptr > 0, "lin_closure_release: refcount underflow (double free)");
@@ -183,7 +187,7 @@ pub unsafe extern "C" fn lin_closure_release(ptr: *mut u8) {
 /// Kind codes mirror `lin_ir::ir::CaptureRelease::code()`:
 ///   0 None (scalar / borrowed var-cell pointer — skip), 1 Str, 2 Array, 3 Object,
 ///   4 Closure, 5 Tagged (boxed TaggedVal*).
-unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
+pub(crate) unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
     let count = *(cap_desc as *const u32) as usize;
     let kinds = cap_desc.add(std::mem::size_of::<u32>());
     for i in 0..count {

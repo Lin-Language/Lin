@@ -71,9 +71,9 @@ extern "C" fn freeze_stats_atexit() {
 }
 
 thread_local! {
-    /// Set while `lin_immortalize` walks a graph: a 0xFD pointer-backed array is sealed in place
-    /// instead of repacked to 0xFE, so the value stays mutable and keeps its layout, and closures
-    /// held in the graph are sealed too.
+    /// Set while sealing a module global (`lin_immortalize`) or a closure's captures: a 0xFD
+    /// pointer-backed array is sealed in place instead of repacked to 0xFE, so the value keeps its
+    /// layout, and (for a module global) closures held in the graph are sealed in place too.
     static KEEP_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -381,14 +381,15 @@ unsafe fn freeze_payload(tag: u8, payload: u64) {
         // exists to prevent). Recurse into its heap fields via the type's descriptor.
         TAG_RECORD => freeze_sealed(payload as *mut u8),
         TAG_SUMNODE => crate::sumnode::lin_sumnode_freeze(payload as *mut u8),
-        // A closure in a graph shared across threads must be sealed too: a thread reading it would
-        // otherwise retain/release a mortal count (a non-atomic race, or an underflow that frees it
-        // under the other readers). Its captures are sealed in place without repacking arrays, as
-        // for a module global, since the closure's env may be shared with live mutable owners.
+        // A closure in a graph shared across threads must be sealed too, or a reader would
+        // retain/release a mortal count non-atomically. A module global (`KEEP_LAYOUT`) seals its
+        // closures in place: it lives for the program and a captured `var` stays shared.
         TAG_FUNCTION if payload != 0 => {
-            let prev = KEEP_LAYOUT.with(|k| k.replace(true));
-            immortalize_closure(payload as *mut u8);
-            KEEP_LAYOUT.with(|k| k.set(prev));
+            if KEEP_LAYOUT.with(|k| k.get()) {
+                immortalize_closure(payload as *mut u8)
+            } else {
+                freeze_closure(payload as *mut u8)
+            }
         }
         _ => {} // scalars; opaque atomic handles (Shared/BigInt/Decimal) are already immortal-safe
     }
@@ -467,6 +468,23 @@ unsafe fn immortalize_word(ptr: *mut u8, kind: u8) {
         CAP_CLOSURE => immortalize_closure(ptr),
         _ => {}
     }
+}
+
+/// Seal a closure held in a graph being frozen. Its env is first replaced by a private deep copy, so
+/// the captured arrays, records and maps it seals are not ones another owner can still mutate; the
+/// copy keeps each array's layout since the closure body reads them at their static layout.
+unsafe fn freeze_closure(ptr: *mut u8) {
+    if *(ptr as *const u32) >= IMMORTAL_RC {
+        return;
+    }
+    if !crate::transfer::privatize_closure_env(ptr) {
+        crate::fault::runtime_fault(
+            "frozen(): a closure that captures a mutable variable or a moved resource cannot be frozen",
+        );
+    }
+    let prev = KEEP_LAYOUT.with(|k| k.replace(true));
+    immortalize_closure(ptr);
+    KEEP_LAYOUT.with(|k| k.set(prev));
 }
 
 /// Seal a closure and everything it captured.
