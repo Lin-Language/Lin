@@ -53680,6 +53680,311 @@ range(0, {n}).for(i =>
     assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): boxed variant field leaks its sum operand");
 }
 
+// #566: a generic whose type argument is a recursive record's own self-reference field
+// (`T = Node | Null`) — both the bracket read (`r["next"]`) and the destructured binding
+// (`{ next }`). Monomorphization left the binding as `Named("Node") | Null`, so the specialized
+// body read the field off its boxed (anon-layout) record parameter as a boxed union and handed the
+// box back where the caller expects the raw nullable `*sealed Node`. The binding is now unrolled one
+// level (ADR-095), and a nullable sealed-record field of a boxed record destructures through the
+// projecting `o["k"]` read instead of a borrowed `FieldGet`.
+#[test]
+fn test_generic_over_recursive_records_self_reference_field() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Node = { "v": Int32, "next": Node | Null, "s": String }
+val nextOf = <T>(r: { "v": Int32, "next": T, "s": String }): T => r["next"]
+val nextDes = <T>({ next }: { "v": Int32, "next": T, "s": String }): T => next
+val tail: Node = { "v": 2, "next": null, "s": "b" }
+val n: Node = { "v": 1, "next": tail, "s": "a" }
+print(toString(nextOf(n)))
+print(toString(nextDes(n)))
+val m = nextOf(n)
+print(if m is Null then "null" else m["s"])
+print(toString(nextDes(tail)))
+"#;
+    let expected = vec![r#"{"v": 2, "next": null, "s": "b"}"#, r#"{"v": 2, "next": null, "s": "b"}"#, "b", "null"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}
+
+// #569: a recursive record's ARRAY field (`type Tree = { "kids": Tree[] }`) keeps the
+// cycle-breaking `Array(Named("Tree"))`, so `xs[i]` typed the element as a bare `Named("Tree")`.
+// Flowing into a `Tree`-typed slot (a `: Tree` return) the array's `TaggedVal*` box was carried
+// through and then read as a sealed struct — silently wrong values (0) and, on a deeper read, a
+// heap-buffer-overflow. The element type is now unrolled at the read, so the box is projected.
+#[test]
+fn test_bare_named_recursive_array_element_is_projected_not_the_box() {
+    let src = r#"import { print } from "std/io"
+import { map, reduce } from "std/iter"
+type Tree = { "v": Int32, "kids": Tree[] }
+val sum = (x: Tree): Int32 => x["v"] + x["kids"].reduce(0, (acc, k) => acc + sum(k))
+val firstKid = (x: Tree): Tree => x["kids"][0]
+val kidAt = (x: Tree, i: Int32): Tree => x["kids"][i]
+val first = <T>(xs: T[]): T => xs[0]
+val t: Tree = { "v": 1, "kids": [{ "v": 2, "kids": [] }, { "v": 3, "kids": [{ "v": 4, "kids": [] }, { "v": 5, "kids": [] }] }] }
+print(sum(t))
+print(sum(firstKid(t["kids"][1])))
+print(firstKid(t)["v"])
+val k = t["kids"][1]
+print(k["kids"][1]["v"])
+print(first(t["kids"])["v"])
+val f: Tree = first(t["kids"])
+print(f["v"])
+print(kidAt(kidAt(t, 1), 1)["v"])
+print(k["kids"].map(kid => firstKid(t)["v"] + kid["v"]))
+print(firstKid(kidAt(t, 1))["kids"].reduce(0, (a, kid) => a + kid["v"]))
+"#;
+    let expected = vec!["15", "4", "2", "5", "2", "2", "5", "[6, 7]", "0"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+
+    // The issue's shape with the tree built by `fromJson`, also under the exact ownership verifier.
+    // (A main-module recursive `Tree` LITERAL trips the exact verifier independently of this fix,
+    // so the literal program above is not run under it.)
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+type Tree = { "v": Int32, "kids": Tree[] }
+val sum = (x: Tree): Int32 => x["v"] + x["kids"].reduce(0, (acc, k) => acc + sum(k))
+val firstKid = (x: Tree): Tree => x["kids"][0]
+val r = Tree.fromJson({ "v": 1, "kids": [{ "v": 2, "kids": [] }, { "v": 3, "kids": [{ "v": 4, "kids": [] }, { "v": 5, "kids": [] }] }] })
+if r is Tree then
+  print(sum(r))
+  print(sum(firstKid(r["kids"][1])))
+  print(firstKid(r["kids"][1])["v"])
+"#;
+    let expected = vec!["15", "4", "4"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}
+
+// #612: a function returning `Tree | Null` out of `tr["children"][0]` (the same bare-`Named`
+// recursive array element as #569, now flowing into a nullable-record return) handed the element's
+// box back as the raw nullable sealed pointer — ASan reported a heap-buffer-overflow reading past
+// the 16-byte box. Checked in both RC modes, and for leak growth, since the projection is a fresh
+// allocation the caller owns.
+#[test]
+fn test_recursive_array_element_returned_as_nullable_record() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+type Tree = { "value": Int32, "children": Tree[] }
+val firstChild = (tr: Tree): Tree | Null => if length(tr["children"]) == 0 then null else tr["children"][0]
+val childAt = (tr: Tree, i: Int32): Tree | Null => tr["children"][i]
+val t: Tree = { "value": 1, "children": [{ "value": 2, "children": [] }, { "value": 3, "children": [{ "value": 4, "children": [] }] }] }
+val c = firstChild(t)
+print(if c is Null then "none" else c["value"].toString())
+val c2 = childAt(t, 1)
+print(if c2 is Null then "none" else c2["value"].toString())
+val leaf: Tree = { "value": 9, "children": [] }
+print(if firstChild(leaf) is Null then "none" else "some")
+val g = childAt(t, 1)
+print(if g is Null then "none" else toString(length(g["children"])))
+val gc = if g is Null then null else firstChild(g)
+print(if gc is Null then "none" else gc["value"].toString())
+"#;
+    let expected = vec!["2", "3", "none", "1", "4"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+
+    // The issue's exact shape: the tree comes from `fromJson`, and the unguarded
+    // `tr["children"][0]` is returned as `Tree | Null`. Also under the exact ownership verifier
+    // (a main-module recursive `Tree` literal trips it independently of this fix).
+    let src = r#"import { print } from "std/io"
+type Tree = { "value": Int32, "children": Tree[] }
+val firstChild = (tr: Tree): Tree | Null => tr["children"][0]
+val r = Tree.fromJson({ "value": 1, "children": [{ "value": 2, "children": [{ "value": 7, "children": [] }] }] })
+if r is Tree then
+  val c = firstChild(r)
+  print(if c is Null then -1 else c["value"])
+  val g = if c is Null then null else firstChild(c)
+  print(if g is Null then -1 else g["value"])
+"#;
+    let expected = vec!["2", "7"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    assert_eq!(run_rc_exact(src), expected);
+
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ length }} from "std/array"
+type Tree = {{ "value": Int32, "children": Tree[] }}
+val firstChild = (tr: Tree): Tree | Null => if length(tr["children"]) == 0 then null else tr["children"][0]
+val kid = (tr: Tree): Tree => tr["children"][0]
+var t = 0
+range(0, {n}).for(i =>
+  val tr: Tree = {{ "value": i, "children": [{{ "value": i + 1, "children": [{{ "value": i + 2, "children": [] }}] }}] }}
+  val c = firstChild(tr)
+  t = t + (if c is Null then 0 else c["value"]) + kid(tr)["value"]
+)
+print(t + 1000000)
+"#
+        )
+    };
+    // (prints a value past the runtime's small-int string cache, so both legs have the same baseline)
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_elem_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_elem_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// #705 review: a recursive record's `Tree[]` field holding an array built by `map`/`filter` keeps the
+// combinator's pointer-backed (0xFD) sealed-array storage; only a literal / `fromJson` array is the
+// tagged (0xFF) form. The #569 unroll made `t["kids"][i]` a sealed-record read, and codegen read the
+// element with the raw tagged-slot accessor, treating a 0xFD struct pointer as a box (a segfault). The
+// read now goes through the elem_tag-dispatching accessor and projects whatever storage it finds.
+#[test]
+fn test_recursive_array_field_built_by_map_or_filter_reads_elements() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, reduce } from "std/iter"
+type Tree = { "v": Int32, "kids": Tree[] }
+val mk = (i: Int32): Tree => { "v": i, "kids": [] }
+val sum = (x: Tree): Int32 => x["v"] + x["kids"].reduce(0, (acc, k) => acc + sum(k))
+val firstKid = (x: Tree): Tree => x["kids"][0]
+val kidOrNull = (x: Tree, i: Int32): Tree | Null => x["kids"][i]
+val t: Tree = { "v": 1, "kids": range(0, 3).map(i => mk(i)) }
+print(t["kids"][1]["v"])
+val t2: Tree = { "v": 1, "kids": t["kids"].map(k => k) }
+print(t2["kids"][2]["v"])
+val t3: Tree = { "v": 1, "kids": t["kids"].filter(k => k["v"] > 0) }
+print(t3["kids"][1]["v"])
+val ks = range(0, 4).map(i => mk(i * 10))
+val t4: Tree = { "v": 1, "kids": ks }
+print(t4["kids"][3]["v"])
+val inner = (n: Int32): Int32 =>
+  val tt: Tree = { "v": 1, "kids": range(0, n).map(i => mk(i + 100)) }
+  tt["kids"][1]["v"]
+print(inner(3))
+print(toString(t["kids"][1]))
+val k = t["kids"][2]
+print(k["v"])
+print(firstKid(t3)["v"])
+val q = kidOrNull(t4, 2)
+print(if q is Null then -1 else q["v"])
+val deep: Tree = { "v": 1, "kids": range(0, 2).map(i => { "v": i, "kids": range(0, 2).map(j => mk(j + 7)) }) }
+print(sum(deep))
+print(deep["kids"][1]["kids"][1]["v"])
+print(sum(firstKid(firstKid(deep))))
+"#;
+    let expected = vec!["1", "2", "2", "30", "101", r#"{"v": 1, "kids": []}"#, "2", "1", "20", "32", "8", "7"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, map }} from "std/iter"
+type Tree = {{ "v": Int32, "kids": Tree[] }}
+val mk = (i: Int32): Tree => {{ "v": i, "kids": [] }}
+var s = 0
+range(0, {n}).for(i =>
+  val t: Tree = {{ "v": i, "kids": range(0, 3).map(j => mk(i + j)) }}
+  val k = t["kids"][1]
+  s = s + k["v"] + t["kids"][2]["v"]
+)
+print(s + 1000000)
+"#
+        )
+    };
+    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_map_kids_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_map_kids_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// #705 review: destructuring a sealed `Node` through an UNSEALED annotation
+// (`val { next }: { "v": Int32, "next": Node | Null, ... } = node`). The boxed-record-source routing
+// (#566) tested the annotation, so the sealed struct was read with the boxed `o["k"]` path (a debug
+// repr-oracle panic). It is gated on the VALUE's type now.
+#[test]
+fn test_annotated_destructure_of_sealed_record_with_nullable_self_field() {
+    let src = r#"import { print } from "std/io"
+type Node = { "v": Int32, "next": Node | Null, "s": String }
+val tail: Node = { "v": 2, "next": null, "s": "b" }
+val n: Node = { "v": 1, "next": tail, "s": "a" }
+val h = (x: Node): String =>
+  val { next, s }: { "v": Int32, "next": Node | Null, "s": String } = x
+  if next is Null then s else next["s"]
+print(h(n))
+print(h(tail))
+val { next }: { "v": Int32, "next": Node | Null, "s": String } = n
+print(if next is Null then "null" else next["s"])
+"#;
+    let expected = vec!["b", "b", "b"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}
+
+// #705 review: an ARRAY destructure of a recursive `Tree[]` field binds the element the way `xs[i]`
+// reads it (unrolled to the record body, #569), so a destructured element returned as `: Tree` is
+// projected rather than handing back the array's box. And the `Named | Null` type-argument unroll
+// (#566) routes `reverse`/`sortBy` over a `(N | Null)[]` self-reference field to the boxed fallback.
+#[test]
+fn test_recursive_record_array_destructure_and_nullable_elem_combinators() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+type Tree = { "v": Int32, "kids": Tree[] }
+val sum = (x: Tree): Int32 => x["v"] + x["kids"].reduce(0, (acc, k) => acc + sum(k))
+val firstDes = (x: Tree): Tree =>
+  val [k, ..._r] = x["kids"]
+  k
+val firstM = (x: Tree): Tree =>
+  match x["kids"]
+    has [k, ..._r] => k
+    else => x
+val secondM = (x: Tree): Tree =>
+  match x["kids"]
+    is [_, k] => k
+    else => x
+val t: Tree = { "v": 1, "kids": [{ "v": 2, "kids": [] }, { "v": 3, "kids": [{ "v": 4, "kids": [] }, { "v": 5, "kids": [] }] }] }
+val [a, b] = t["kids"]
+print(a["v"])
+print(sum(b))
+print(sum(firstDes(b)))
+print(firstDes(t)["v"])
+print(sum(firstM(t)))
+print(sum(secondM(t)))
+print(sum(firstM(secondM(t))))
+"#;
+    let expected = vec!["2", "12", "4", "2", "2", "12", "4"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { reverse, sortBy, length } from "std/array"
+type N = { "v": Int32, "ks": (N | Null)[] }
+val leaf = (i: Int32): N => { "v": i, "ks": [] }
+val n: N = { "v": 0, "ks": [leaf(3), null, leaf(1), leaf(2)] }
+val vOf = (x: N | Null): Int32 => if x is Null then -1 else x["v"]
+print(n["ks"].reverse().map(vOf))
+print(n["ks"].sortBy(vOf).map(vOf))
+val r = n["ks"].reverse()
+val r0 = r[0]
+print(if r0 is Null then "null" else toString(r0))
+print(length(n["ks"]))
+"#;
+    let expected = vec!["[2, 1, -1, 3]", "[-1, 1, 2, 3]", r#"{"v": 2, "ks": []}"#, "4"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
+}
+
 // Stage 9 (ADR-126): `rc_insert` owns the result of a stream TERMINAL whose boxed `U | Error` outcome is
 // produced while the stream and the reducer closure are still live. `lin_stream_reduce` returns
 // `make_error_tagged`, the value its reducer returned, or -- for an empty stream -- the `init` accumulator it
