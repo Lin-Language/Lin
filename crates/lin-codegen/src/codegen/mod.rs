@@ -3706,8 +3706,8 @@ impl<'ctx> Codegen<'ctx> {
                                 self.builder.store(glob.as_pointer_value(), v);
                                 // In a program that can spawn threads, a top-level `val` is a program-lifetime
                                 // global every thread can read: seal its graph so concurrent reads never touch
-                                // a mortal, non-atomic count. A once-guarded module seals again after its
-                                // initialiser (a no-op on an already-immortal graph).
+                                // a mortal, non-atomic count. A once-guarded module's initialiser seals the
+                                // same value right after this store, which is then a no-op.
                                 if *immutable && self.seal_globals && v.is_pointer_value() {
                                     let kind = lin_ir::lower::cell_content_kind(ty).code();
                                     if kind != 0 && kind != 6 {

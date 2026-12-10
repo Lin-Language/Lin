@@ -89,12 +89,19 @@ pub(crate) unsafe fn freeze_string(s: *mut LinString) {
     }
 }
 
+/// True when a node needs no sealing in the current mode. A value sealed because a global holds it
+/// (`GLOBAL_IMMORTAL_RC`) is still unfrozen: `frozen()` walks it again to make it immutable.
+#[inline]
+pub(crate) fn already_sealed(rc: u32) -> bool {
+    if KEEP_LAYOUT.with(|k| k.get()) { rc >= IMMORTAL_RC } else { rc == IMMORTAL_RC }
+}
+
 /// Recursively seal a `LinArray` and all its (tagged) elements immortal. Flat scalar arrays have
 /// no nested pointers, so only the header is sealed.
 /// For 0xFD pointer-backed sealed-record arrays: REPACK to 0xFE inline before sealing (see
 /// module-level doc for rationale and sequence).
 pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
-    if arr.is_null() || (*arr).refcount >= IMMORTAL_RC {
+    if arr.is_null() || already_sealed((*arr).refcount) {
         return; // null or already frozen (also breaks any accidental sharing/cycle)
     }
     // Repack 0xFD → 0xFE BEFORE setting IMMORTAL_RC: the repack modifies the array header
@@ -160,10 +167,10 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
             }
         }
         // Fall through: the elements' heap fields were frozen above; seal the array header.
-        (*arr).refcount = IMMORTAL_RC;
+        (*arr).refcount = seal_rc();
         return;
     }
-    (*arr).refcount = IMMORTAL_RC;
+    (*arr).refcount = seal_rc();
     if (*arr).elem_tag == 0xFF {
         let len = (*arr).len as usize;
         for i in 0..len {
@@ -320,10 +327,10 @@ unsafe fn freeze_slot(slot: crate::sealed::Slot) {
 
 /// Recursively seal a `LinMap` (string-keyed open object, TAG_MAP) immortal.
 pub(crate) unsafe fn freeze_map(map: *mut LinMap) {
-    if map.is_null() || (*map).refcount >= IMMORTAL_RC {
+    if map.is_null() || already_sealed((*map).refcount) {
         return;
     }
-    (*map).refcount = IMMORTAL_RC;
+    (*map).refcount = seal_rc();
     // Only a STRING-keyed map's `key_bits` is a `LinString*` to freeze. For an INT-keyed map
     // (`{ UInt32: … }` / `{ Int64: … }`, e.g. a GTFS `dates`/`days` calendar) `key_bits` is the raw
     // integer key — freezing it as a string pointer dereferences the integer and segfaults (a
@@ -393,15 +400,21 @@ unsafe fn freeze_payload(tag: u8, payload: u64) {
 /// `sealed::release_heap_fields`' descriptor walk but immortal-seals instead of releasing.
 /// (Kept here, not in sealed.rs, so the freeze walk and the drop walk don't share a file during the
 /// reset; the planned TagClass walker unification — docs/TODO.md B2 — will merge these.)
+/// The sentinel a sealed record or sum node receives: global-immortal (still writable) while a
+/// module global is being immortalised, frozen otherwise.
+pub(crate) fn seal_rc() -> u32 {
+    if KEEP_LAYOUT.with(|k| k.get()) { crate::string::GLOBAL_IMMORTAL_RC } else { IMMORTAL_RC }
+}
+
 pub(crate) unsafe fn freeze_sealed(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
     let rc = ptr as *mut u32;
-    if *rc >= IMMORTAL_RC {
+    if already_sealed(*rc) {
         return; // already frozen — also breaks any accidental sharing/cycle
     }
-    *rc = IMMORTAL_RC;
+    *rc = seal_rc();
     // heap_desc @ offset 8; NULL for a scalar-only record.
     let desc = *((ptr.add(8)) as *const *const u8);
     if desc.is_null() {

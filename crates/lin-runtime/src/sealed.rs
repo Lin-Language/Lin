@@ -1607,7 +1607,7 @@ pub unsafe extern "C-unwind" fn lin_record_set_field(sealed: *mut u8, key: *cons
 
 /// [`lin_record_set_field`] over an explicit NamedDesc (see [`record_get_field_found_desc`]).
 pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
-    if *(sealed as *const u32) >= crate::string::IMMORTAL_RC {
+    if *(sealed as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
     }
     let total = struct_size_from_named_desc(named_desc);

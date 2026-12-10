@@ -268,7 +268,7 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
     if node.is_null() || key.is_null() {
         return;
     }
-    if *(node as *const u32) >= crate::string::IMMORTAL_RC {
+    if *(node as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
     }
     let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
@@ -524,10 +524,10 @@ pub unsafe extern "C" fn lin_sumnode_freeze(ptr: *mut u8) {
         return;
     }
     let rc = ptr as *mut u32;
-    if *rc >= crate::string::IMMORTAL_RC {
+    if crate::frozen::already_sealed(*rc) {
         return; // already frozen — also breaks any accidental sharing/cycle
     }
-    *rc = crate::string::IMMORTAL_RC;
+    *rc = crate::frozen::seal_rc();
     for_each_variant_slot(ptr, desc_of(ptr), false, |slot| match slot {
         VariantSlot::Str(p) => {
             if !(*p).is_null() {

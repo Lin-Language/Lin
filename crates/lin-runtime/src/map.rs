@@ -1165,6 +1165,9 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
                         let slot = slot_at(base, idx, HOMO_STRIDE);
                         *(*map).order.add((*map).len as usize) = key as u64;
                         *ctrl.add(idx) = h2;
+                        if (*map).refcount >= IMMORTAL_RC {
+                            crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
+                        }
                         lin_string_inc_ref(key);
                         set_slot_key(slot, key as u64);
                         *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
@@ -1205,6 +1208,9 @@ unsafe fn lin_map_set_slow(map: *mut LinMap, key: *mut LinString, val: *const Ta
     let slot = slot_at((*map).slots, idx, stride);
     if *ctrl_byte == CTRL_EMPTY {
         // Fresh insert.
+        if (*map).refcount >= IMMORTAL_RC {
+            crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
+        }
         order_push(map, key as u64);
         *ctrl_byte = h2;
         lin_string_inc_ref(key);
@@ -1533,6 +1539,9 @@ pub unsafe extern "C" fn lin_map_set_bytes(
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             // Store the cached hash so subsequent lin_map_get fast-paths can reuse it.
             LinString::store_hash(key_str, khash);
+            if (*map).refcount >= IMMORTAL_RC {
+                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
+            }
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             set_slot_key(slot_at((*map).slots, idx, stride), key_str as u64);
@@ -1613,6 +1622,9 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
             // New key: materialise the LinString, insert the slot.
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             LinString::store_hash(key_str, khash);
+            if (*map).refcount >= IMMORTAL_RC {
+                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
+            }
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             let slot = slot_at((*map).slots, idx, stride);

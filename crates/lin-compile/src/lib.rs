@@ -332,8 +332,6 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         }
     }
     cg.set_uses_async(uses_async);
-    // Only these modules reach the runtime's thread spawners (`std/http` through `lin_serve`).
-    cg.set_seal_globals(imported_modules.keys().any(|k| matches!(k.as_str(), "std/async" | "std/event" | "std/http")));
 
     // Point coverage at the main module's source (canonical absolute path so llvm-cov can
     // locate the file when reporting).
@@ -442,6 +440,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
             let mods: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();
             lin_ir::box_shell::whole_program_alias_facts(&mods)
         };
+        cg.set_seal_globals(
+            staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).any(module_spawns_threads),
+        );
         for (path, ir) in staged {
             let imp_module = imported_modules.get(path).unwrap();
             let src = if opts.coverage { import_sources.get(path) } else { None };
@@ -2656,4 +2657,25 @@ some trailing note";
         assert!(lines.iter().any(|l| l.contains("error: linker command failed")));
         assert!(!lines.iter().any(|l| l.contains("warning")));
     }
+}
+
+/// True when the module calls a thread-spawning concurrency intrinsic.
+fn module_spawns_threads(m: &lin_ir::LinModule) -> bool {
+    use lin_ir::ir::{Instruction, Intrinsic};
+    m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).any(|i| {
+        matches!(
+            i,
+            Instruction::CallIntrinsic {
+                intrinsic: Intrinsic::Async
+                    | Intrinsic::Parallel
+                    | Intrinsic::Race
+                    | Intrinsic::Timeout
+                    | Intrinsic::Retry
+                    | Intrinsic::ThreadPool
+                    | Intrinsic::Worker
+                    | Intrinsic::Serve,
+                ..
+            }
+        )
+    })
 }

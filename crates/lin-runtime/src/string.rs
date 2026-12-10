@@ -45,6 +45,10 @@ pub struct LinString {
 /// address space), so a normal string can never be mistaken for immortal.
 pub const IMMORTAL_RC: u32 = 0x8000_0000;
 
+/// Refcount of a value sealed because a module global holds it. Inert to refcounting exactly like
+/// `IMMORTAL_RC`, but not frozen: a record or sum node carrying it stays writable.
+pub const GLOBAL_IMMORTAL_RC: u32 = IMMORTAL_RC + 1;
+
 /// A fast, non-cryptographic hasher for INTERNAL runtime caches keyed by unique pointers / small
 /// ints (the literal-intern cache, descriptor memos). The standard library's default hasher is
 /// SipHash — cryptographic-grade, there to defend a `HashMap` against adversarial key collisions —

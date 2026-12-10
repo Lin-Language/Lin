@@ -330,6 +330,10 @@ Implementation:
 
 **Consequence**: `async(() => counter = counter + 1)` where `counter` is a `var` produces a compile-time error with a help message suggesting snapshot capture. `async(() => message)` where `message` is a `val` is allowed.
 
+**Top-level `val` graphs are sealed in threaded programs.** A top-level `val` is read by every thread, and refcounts are non-atomic, so its graph is sealed immortal (`GLOBAL_IMMORTAL_RC`, distinct from the frozen `IMMORTAL_RC`: retain/release are no-ops, but records and sum nodes stay writable). Imported modules seal after their once-guarded initialiser; the entry module seals each `val` as it is stored, only when the program contains a thread-spawning intrinsic call. A value stored into a sealed map or array later (`registry[k] = v`, `items.push(v)`) is sealed on the way in, and so is a new string key. `frozen()` re-walks a global-sealed graph to make it immutable.
+
+**Consequence**: a sealed value is never freed. Overwriting a value in a sealed container leaks the displaced value: measured about 94 bytes per overwrite of an 8-element `Int32[]` (1,000,000 overwrites raised peak RSS from 6 MB to 100 MB). A per-request cache updated in a long-running server therefore grows without bound until atomic refcounts for global-sealed values exist. Mutating a shared aggregate from several threads is still unsynchronised.
+
 ## ADR-023: Optional `else` in `if` expressions — implicit `else null`
 
 **Decision**: The `else` branch of an `if` expression is optional. When omitted, the parser synthesizes `Expr::NullLit` at the `if` expression's span as the implicit else branch. The type checker then unions the then-branch type with `Null`, yielding `T | Null` as the expression's type.
