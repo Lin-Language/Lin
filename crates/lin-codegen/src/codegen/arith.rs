@@ -284,6 +284,7 @@ impl<'ctx> Codegen<'ctx> {
         lv: BasicValueEnum<'ctx>,
         rv: BasicValueEnum<'ctx>,
         ty: &Type,
+        rty: &Type,
         negate: bool,
     ) -> BasicValueEnum<'ctx> {
         let i64_ty = self.context.i64_type();
@@ -313,7 +314,10 @@ impl<'ctx> Codegen<'ctx> {
                 .unwrap_basic()
                 .into_int_value();
             self.builder.int_truncate(eq_i8, self.context.bool_type(), "meq_b")
-        } else if Self::sealed_array_elem(ty).is_some_and(|f| Self::record_eq_supported(f)) {
+        } else if Self::sealed_array_elem(ty).is_some_and(|f| {
+            Self::record_eq_supported(f)
+                && Self::sealed_array_elem(rty).is_some_and(|rf| Type::same_layout(f, rf))
+        }) {
             let fields = Self::sealed_array_elem(ty).unwrap().clone();
             let ef = self.get_or_build_record_array_eq(&fields);
             self.builder.call(ef, &[lv.into(), rv.into()], "saeq").try_as_basic_value().unwrap_basic().into_int_value()
@@ -692,7 +696,7 @@ impl<'ctx> Codegen<'ctx> {
         {
             let sum_of = |t: &Type| if Self::is_sum_type(t) { Some(t.clone()) } else { Self::nullable_sum_type(t) };
             if let (Some(ls), Some(rs)) = (sum_of(lty), sum_of(rty)) {
-                if ls == rs && Self::sum_eq_supported(&ls) {
+                if ls.layout_eq(&rs) && Self::sum_eq_supported(&ls) {
                     let i8_ty = self.context.i8_type();
                     let i64_ty = self.context.i64_type();
                     let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -921,8 +925,8 @@ impl<'ctx> Codegen<'ctx> {
             BinOp::Mul => self.compile_arith_op(lv, rv, lty, "mul"),
             BinOp::Div => self.compile_div(lv, rv, lty),
             BinOp::Mod => self.compile_mod(lv, rv, lty),
-            BinOp::Eq => self.compile_eq(lv, rv, lty, false),
-            BinOp::NotEq => self.compile_eq(lv, rv, lty, true),
+            BinOp::Eq => self.compile_eq(lv, rv, lty, rty, false),
+            BinOp::NotEq => self.compile_eq(lv, rv, lty, rty, true),
             BinOp::Lt => self.compile_cmp(lv, rv, lty, IntPredicate::SLT, IntPredicate::ULT, FloatPredicate::OLT),
             BinOp::LtEq => self.compile_cmp(lv, rv, lty, IntPredicate::SLE, IntPredicate::ULE, FloatPredicate::OLE),
             BinOp::Gt => self.compile_cmp(lv, rv, lty, IntPredicate::SGT, IntPredicate::UGT, FloatPredicate::OGT),

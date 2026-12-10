@@ -5,8 +5,9 @@ use inkwell::values::{BasicValueEnum, FunctionValue, IntValue, PointerValue};
 use inkwell::{AddressSpace, IntPredicate};
 use lin_check::types::Type;
 
-/// Recursion depth of a generated sum equality function before the remainder of the tree is
-/// compared through the runtime (materialising) path, bounding native stack use on a deep chain.
+/// Recursion depth of a generated sum equality function before a non-tail child is compared
+/// through the runtime (materialising) path. That path recurses natively without a bound of its
+/// own, so a very deep tree that is not a linear chain of last children can still exhaust the stack.
 const EQ_MAX_DEPTH: u64 = 64;
 
 /// How one slot of a record or sum variant is compared by a generated equality function.
@@ -97,11 +98,17 @@ impl<'ctx> Codegen<'ctx> {
         })
     }
 
-    fn eq_layout_hash(key: &str) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        key.hash(&mut h);
-        h.finish()
+    /// The generated equality function memoised under `key`, if any.
+    fn eq_fn_lookup(&self, key: &str) -> Option<FunctionValue<'ctx>> {
+        self.eq_fns.borrow().get(key).copied()
+    }
+
+    /// Declare an internal equality function named `<prefix>_<n>` and memoise it under `key`.
+    fn eq_fn_declare(&self, prefix: &str, key: String, fn_ty: inkwell::types::FunctionType<'ctx>) -> FunctionValue<'ctx> {
+        let n = self.eq_fns.borrow().len();
+        let func = self.module.add_function(&format!("{prefix}_{n}"), fn_ty, Some(inkwell::module::Linkage::Internal));
+        self.eq_fns.borrow_mut().insert(key, func);
+        func
     }
 
     fn emit_is_null(&mut self, p: BasicValueEnum<'ctx>) -> IntValue<'ctx> {
@@ -238,8 +245,8 @@ impl<'ctx> Codegen<'ctx> {
     /// Build (and memoize) `__eq_<layout>(a: ptr, b: ptr) -> i1`, field-wise equality of two packed
     /// records of the SAME layout. Scalar slots are compared first so a mismatch exits early.
     pub(crate) fn get_or_build_record_eq(&mut self, fields: &indexmap::IndexMap<String, Type>) -> FunctionValue<'ctx> {
-        let key = format!("__eq_{:x}", Self::eq_layout_hash(&format!("{:?}", fields)));
-        if let Some(f) = self.module.get_function(&key) {
+        let key = format!("rec:{:?}", fields);
+        if let Some(f) = self.eq_fn_lookup(&key) {
             return f;
         }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -248,7 +255,7 @@ impl<'ctx> Codegen<'ctx> {
         let i8_ty = self.context.i8_type();
         let saved_block = self.builder.get_insert_block();
         let saved_dbg = self.enter_helper_fn_dbg();
-        let func = self.module.add_function(&key, bool_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false), Some(inkwell::module::Linkage::Internal));
+        let func = self.eq_fn_declare("__eq", key, bool_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         let entry = self.context.append_basic_block(func, "entry");
         let fail_bb = self.context.append_basic_block(func, "fail");
         self.builder.position_at_end(fail_bb);
@@ -299,8 +306,8 @@ impl<'ctx> Codegen<'ctx> {
     /// slots are compared. A self-recursive child recurses to `EQ_MAX_DEPTH`, then the remainder is
     /// compared through the materialising runtime path.
     pub(crate) fn get_or_build_sum_eq(&mut self, sum_ty: &Type) -> FunctionValue<'ctx> {
-        let key = format!("__eqS_{:x}", Self::eq_layout_hash(&format!("{:?}", sum_ty.erase_lambda_sets())));
-        if let Some(f) = self.module.get_function(&key) {
+        let key = format!("sum:{:?}", sum_ty.erase_lambda_sets());
+        if let Some(f) = self.eq_fn_lookup(&key) {
             return f;
         }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -316,18 +323,21 @@ impl<'ctx> Codegen<'ctx> {
         };
         let saved_block = self.builder.get_insert_block();
         let saved_dbg = self.enter_helper_fn_dbg();
-        let func = self.module.add_function(
-            &key,
-            bool_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into()], false),
-            Some(inkwell::module::Linkage::Internal),
-        );
+        let func = self.eq_fn_declare("__eqS", key, bool_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into()], false));
         let entry = self.context.append_basic_block(func, "entry");
         let fail_bb = self.context.append_basic_block(func, "fail");
         self.builder.position_at_end(fail_bb);
         self.builder.r#return(Some(&bool_ty.const_zero()));
+        let head_bb = self.context.append_basic_block(func, "head");
         self.builder.position_at_end(entry);
-        let a: BasicValueEnum<'ctx> = func.get_nth_param(0).unwrap();
-        let b: BasicValueEnum<'ctx> = func.get_nth_param(1).unwrap();
+        self.builder.unconditional_branch(head_bb);
+        self.builder.position_at_end(head_bb);
+        let a_phi = self.builder.phi(ptr_ty, "eq_a");
+        let b_phi = self.builder.phi(ptr_ty, "eq_b");
+        a_phi.add_incoming(&[(&func.get_nth_param(0).unwrap().into_pointer_value(), entry)]);
+        b_phi.add_incoming(&[(&func.get_nth_param(1).unwrap().into_pointer_value(), entry)]);
+        let a: BasicValueEnum<'ctx> = a_phi.as_basic_value();
+        let b: BasicValueEnum<'ctx> = b_phi.as_basic_value();
         let depth = func.get_nth_param(2).unwrap().into_int_value();
         let ctx: SumEqCtx<'ctx> = Some((sum_ty.clone(), func, depth));
         let ta = self.sumnode_tag_load(a);
@@ -376,8 +386,9 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 };
                 if let (true, EqKind::SelfChild { nullable }) = (idx == last, &kind) {
-                    // The last self-child of a variant is compared in tail position, so a linear
-                    // chain runs in constant stack (LLVM turns the self tail call into a loop).
+                    // The last self-child of a variant is compared by jumping back to the entry
+                    // with the children as the new operands, so a linear chain runs in constant
+                    // stack at any optimisation level.
                     let call_bb = self.context.append_basic_block(func, "tail");
                     if *nullable {
                         let an = self.emit_is_null(av);
@@ -392,10 +403,9 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.unconditional_branch(call_bb);
                     }
                     self.builder.position_at_end(call_bb);
-                    let call = self.builder.call(func, &[av.into(), bv.into(), depth.into()], "eq_tail");
-                    call.set_tail_call(true);
-                    let r = call.try_as_basic_value().unwrap_basic();
-                    self.builder.r#return(Some(&r));
+                    a_phi.add_incoming(&[(&av.into_pointer_value(), call_bb)]);
+                    b_phi.add_incoming(&[(&bv.into_pointer_value(), call_bb)]);
+                    self.builder.unconditional_branch(head_bb);
                     ends_in_tail_call = true;
                     continue;
                 }
@@ -420,8 +430,8 @@ impl<'ctx> Codegen<'ctx> {
     /// equality function; any other representation (e.g. a frozen inline 0xFE array) is compared by
     /// `lin_array_eq`, which has the same identity and length rules.
     pub(crate) fn get_or_build_record_array_eq(&mut self, fields: &indexmap::IndexMap<String, Type>) -> FunctionValue<'ctx> {
-        let key = format!("__eqA_{:x}", Self::eq_layout_hash(&format!("{:?}", fields)));
-        if let Some(f) = self.module.get_function(&key) {
+        let key = format!("arr:{:?}", fields);
+        if let Some(f) = self.eq_fn_lookup(&key) {
             return f;
         }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -431,7 +441,7 @@ impl<'ctx> Codegen<'ctx> {
         let rec_eq = self.get_or_build_record_eq(fields);
         let saved_block = self.builder.get_insert_block();
         let saved_dbg = self.enter_helper_fn_dbg();
-        let func = self.module.add_function(&key, bool_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false), Some(inkwell::module::Linkage::Internal));
+        let func = self.eq_fn_declare("__eqA", key, bool_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         let entry = self.context.append_basic_block(func, "entry");
         let true_bb = self.context.append_basic_block(func, "true");
         let false_bb = self.context.append_basic_block(func, "false");

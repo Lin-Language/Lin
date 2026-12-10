@@ -54491,9 +54491,6 @@ print(a["k"])
 fn test_typed_equality_records_and_sums() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { push } from "std/array"
-import { range, for, reduce } from "std/iter"
-import { frozen } from "std/async"
 
 type Inner = { "s": String, "n": Int32 }
 type Rec = {
@@ -54587,8 +54584,6 @@ show("nullable sum null null", nullableExpr(false) == nullableExpr(false))
 show("nullable sum val null", nullableExpr(true) == nullableExpr(false))
 show("nullable sum val val", nullableExpr(true) == nullableExpr(true))
 show("nullable sum null lit", nullableExpr(false) == null)
-val chain = (n: Int64): Expr =>
-  range(0, n).reduce({ "k": "num", "v": 0 }, (acc: Expr, i: Int64): Expr => { "k": "neg", "e": acc })
 "#;
     assert_eq!(run(src), vec![
         "eq: true",
@@ -54719,7 +54714,7 @@ range(0, 4).for(i =>
 }
 
 /// A 200k-node linear sum chain compares equal in constant stack (the last self-child of a variant
-/// is compared in tail position), under a 1 MiB stack limit.
+/// is compared by a jump to the function entry), under a 1 MiB stack limit, optimised or not.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_typed_equality_deep_sum_chain_constant_stack() {
@@ -54738,28 +54733,28 @@ print(toString(a == chain(200000)))
 print(toString(a == chain(199999)))
 "#;
     fs::write(&src_path, src).unwrap();
-    let compile = lin_cmd()
-        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .env_remove("LIN_NO_OPT")
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    for no_opt in [false, true] {
+        let mut cmd = lin_cmd();
+        cmd.args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]);
+        if no_opt { cmd.env("LIN_NO_OPT", "1"); } else { cmd.env_remove("LIN_NO_OPT"); }
+        let compile = cmd.current_dir(&ws).output().expect("failed to invoke lin binary — run `cargo build -p lin` first");
+        assert!(compile.status.success(), "compilation failed: {}", String::from_utf8_lossy(&compile.stderr));
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -s 1024; exec \"$0\"")
+            .arg(&bin_path)
+            .output()
+            .expect("failed to run compiled binary");
+        assert!(
+            out.status.success(),
+            "runtime error (no_opt={no_opt}): {}\nstdout: {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true\nfalse");
+    }
     let _ = fs::remove_file(&src_path);
-    assert!(compile.status.success(), "compilation failed: {}", String::from_utf8_lossy(&compile.stderr));
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg("ulimit -s 1024; exec \"$0\"")
-        .arg(&bin_path)
-        .output()
-        .expect("failed to run compiled binary");
     let _ = fs::remove_file(&bin_path);
-    assert!(
-        out.status.success(),
-        "runtime error: {}\nstdout: {}",
-        String::from_utf8_lossy(&out.stderr),
-        String::from_utf8_lossy(&out.stdout)
-    );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true\nfalse");
 }
 
 /// The typed equality paths allocate nothing per comparison: total allocations of a program that
@@ -54819,4 +54814,31 @@ print(toString(hits))
     };
     let (Some(a), Some(b)) = (total(&prog(10), "teq_a"), total(&prog(1000), "teq_b")) else { return };
     assert_eq!(a, b, "allocations grew with the comparison count ({a} -> {b})");
+}
+
+/// Operands of the same shape but a different declaration order (so a different packed layout)
+/// compare by value: the typed paths are taken only for an identical layout.
+#[test]
+fn test_typed_equality_reordered_layouts_compare_by_value() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type A = { "k": "x", "a": Int64, "s": String } | { "k": "y" }
+type B = { "k": "x", "s": String, "a": Int64 } | { "k": "y" }
+val a: A = { "k": "x", "a": 7, "s": "hello" }
+val b: B = { "k": "x", "s": "hello", "a": 7 }
+val c: B = { "k": "x", "s": "hello", "a": 8 }
+print(toString(a == b))
+print(toString(a != b))
+print(toString(a == c))
+print(toString(b == a))
+type P = { "name": String, "x": Int64 }
+type W = { "x": Int64, "name": String }
+val ps: P[] = [{ "name": "a", "x": 1 }, { "name": "b", "x": 2 }]
+val ws: W[] = [{ "x": 1, "name": "a" }, { "x": 2, "name": "b" }]
+val ws2: W[] = [{ "x": 1, "name": "a" }, { "x": 3, "name": "b" }]
+print(toString(ps == ws))
+print(toString(ws == ps))
+print(toString(ps == ws2))
+"#;
+    assert_eq!(run(src), vec!["true", "false", "false", "true", "true", "true", "false"]);
 }
