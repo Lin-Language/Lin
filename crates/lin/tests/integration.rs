@@ -56214,3 +56214,107 @@ fn test_push_of_sum_node_matches_the_ownership_passs_accounting_under_asan() {
         }
     }
 }
+
+// #724 item 1: a call inside an anon-layout specialisation is param-derived only when it is
+// re-specialised at a param-derived layout and its own result is packed. `k(o, { "b": 9 })`
+// returns its unspecialised second param, a plain `{ "b": Int32 }`; it must not be returned as
+// the caller's `{ "b", "a" }` layout (which invented `"a": null`).
+#[test]
+fn test_anon_spec_call_result_packed_only_when_callee_returns_packed_param() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { keys } from "std/object"
+val k = (o: { "b": Int32 }, p: { "b": Int32 }) => p
+val h = (o: { "b": Int32 }) => k(o, { "b": 9 })
+val h3 = (o: { "b": Int32 }) => k(o, o)
+val idd = (o: { "b": Int32 }) => o
+val h4 = (o: { "b": Int32 }) => idd(o)
+val pick = (o: { "b": Int32 }, c: Boolean) => if c then idd(o) else k(o, { "b": 1 })
+val r = h({ "b": 5, "a": "s" })
+print(toString(r))
+print(toString(r == { "b": 9 }))
+print(toString(keys(r)))
+print(toString(h3({ "b": 6, "a": "t" })))
+print(toString(h4({ "c": 2.5, "b": 7, "a": "u" })))
+print(toString(pick({ "b": 8, "a": "v" }, false)))
+print(toString(pick({ "b": 8, "a": "v" }, true)))
+print(toString(h({ "b": 4 })))
+"#;
+    let expected = vec![
+        r#"{"b": 9}"#,
+        "true",
+        r#"["b"]"#,
+        r#"{"b": 6, "a": "t"}"#,
+        r#"{"c": 2.5, "b": 7, "a": "u"}"#,
+        r#"{"b": 1}"#,
+        r#"{"b": 8, "a": "v"}"#,
+        r#"{"b": 9}"#,
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}
+
+// #724 item 2 (#516 follow-up): closures created in an anon-layout specialisation that escape it
+// keep their declared signatures. Returned through a `val` alias, inside an array or record
+// literal, from an `if`, or passed to a function compiled at its declared signature, they took
+// or returned the packed layout where the consumer reads the open one (segfaults).
+const ANON_ESCAPING_CLOSURES_DECLS: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, range, for } from "std/iter"
+val app = (o: { "b": Int32 }, f: ({ "b": Int32 }) => { "b": Int32 }) => f(o)
+val run = (o: { "b": Int32 }) => app(o, x => x)
+val runAlias = (o: { "b": Int32 }) =>
+  val f = (x: { "b": Int32 }) => x
+  app(o, f)
+val mkVal = (o: { "b": Int32 }) =>
+  val g = () => [o]
+  g
+val mkArr = (o: { "b": Int32 }) => [() => [o]]
+val mkP = (o: { "b": Int32 }) => (x: { "b": Int32 }) => [o, x]
+val mkObj = (o: { "b": Int32 }) => { "f": () => [o], "n": 1 }
+val local = (o: { "b": Int32 }) =>
+  val g = () => o
+  g()["b"]
+val viaMap = (o: { "b": Int32 }) => [o].map(x => x["b"])
+val mkIf = (o: { "b": Int32 }, c: Boolean) =>
+  val g = () => [o]
+  val h = () => [o, o]
+  if c then g else h
+val w = { "b": 11, "a": "s" }
+val w3 = { "c": 2.5, "b": 13, "a": "t" }
+val n = { "b": 15 }
+"#;
+
+#[test]
+fn test_anon_spec_escaping_closures_keep_declared_signatures() {
+    let body = r#"range(0, 2).for(i =>
+  print(run(w)["b"])
+  print(runAlias(w3)["b"])
+  print(run(n)["b"])
+  print(app(w, x => x)["b"])
+  print(mkVal(w)()[0]["b"])
+  print(mkArr(w3)[0]()[0]["b"])
+  print(mkP(w)({ "b": 3 })[1]["b"])
+  print(mkP(w3)(n)[0]["b"])
+  print(mkObj(w)["f"]()[0]["b"])
+  print(local(w3))
+  print(viaMap(w)[0])
+  print(mkIf(w, true)()[0]["b"])
+  print(mkIf(w3, false)()[1]["b"])
+  print(toString(mkVal(w3)()[0]))
+)
+"#;
+    let src = format!("{ANON_ESCAPING_CLOSURES_DECLS}{body}");
+    let once = vec!["11", "13", "15", "11", "11", "13", "3", "13", "11", "13", "11", "11", "13", r#"{"c": 2.5, "b": 13, "a": "t"}"#];
+    let expected: Vec<&str> = once.iter().chain(once.iter()).copied().collect();
+    assert_eq!(run(&src), expected);
+    assert_eq!(run_rc_exact(&src), expected);
+    let prog = |k: u32| format!("{ANON_ESCAPING_CLOSURES_DECLS}var t = 0\nrange(0, {k}).for(i =>\n  t = t + run(w)[\"b\"] + mkVal(w)()[0][\"b\"] + mkArr(w3)[0]()[0][\"b\"] + mkP(w3)(n)[1][\"b\"] + mkObj(w)[\"f\"]()[0][\"b\"] + mkIf(w3, false)()[1][\"b\"]\n)\nprint(t + 1000000)\n");
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "anon_escape_a"),
+        live_allocs_with_leak_runtime(&prog(300), "anon_escape_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
+}

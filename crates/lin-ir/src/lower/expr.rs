@@ -2147,7 +2147,19 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::Index { object, key, result_type, .. } => {
-            let obj_ty = object.ty();
+            let mut obj_ty = object.ty();
+            // A bare `Named` recursive-record reference (an element narrowed off a `(N | Null)[]`
+            // field, `x => x is Null || x["s"] != "k2"`) is the record's raw struct pointer, the same
+            // representation as the record (`conv::boundary`): read it at the record's layout, not
+            // as a map (#714).
+            if let Type::Named(n) = &obj_ty {
+                if let Some(fields) = Type::named_record_fields(n) {
+                    let resolved = Type::Object { fields, sealed: true, name: Some(n.clone()) };
+                    if is_sealed_scalar_repr(&resolved) {
+                        obj_ty = resolved;
+                    }
+                }
+            }
             let key_ty = key.ty();
             // FUSED `arr[i]["field"]` over a sealed-record array (Stage 3): same constant-offset
             // scalar load as `arr[i].field`. `object` is an Index of the array; `key` is a literal.

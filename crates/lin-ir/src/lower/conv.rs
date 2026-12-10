@@ -312,6 +312,14 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
     if is_sealed_scalar_repr(from) && is_sealed_scalar_repr(to) && !from.layout_eq(to) {
         return Some(SealedRecordReproject);
     }
+    // A recursive record's own array field (`Array(Named("Tree"))`) into a packed `Tree[]`: the
+    // field's storage is not fixed by its type (a literal / `fromJson` builds a tagged 0xFF array, a
+    // combinator result keeps its pointer-backed 0xFD form), while a `Tree[]` slot is read as packed
+    // rows. Convert at the boundary: codegen's `sealed_array_project_owned` retains a buffer that is
+    // already packed and rebuilds a tagged one (#710).
+    if named_record_array(from).is_some_and(|n| matches!(Type::sealed_array_elem(to), Some(f) if Type::record_alias_has_layout(n, f))) {
+        return Some(SealedArrayBox);
+    }
     // The sealed-record ARRAY boundary: a packed sealed-scalar array vs a boxed-element array.
     if is_sealed_scalar_array(from) && param_elem_is_boxed_repr(to) {
         return Some(SealedArrayBox);
@@ -320,6 +328,17 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
         return Some(SealedArrayBox);
     }
     None
+}
+
+/// The record alias `n` of an `Array(Named(n))`.
+fn named_record_array(ty: &Type) -> Option<&str> {
+    match ty {
+        Type::Array(e) => match e.as_ref() {
+            Type::Named(n) => Some(n.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `from` (a sealed record) has exactly the field names, order and types of the record behind the

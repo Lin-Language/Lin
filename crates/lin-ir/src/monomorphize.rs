@@ -152,7 +152,19 @@ fn receiver_mutator_over_boxed_indexed_array(name: &str, args: &[TypedExpr]) -> 
     match args.first() {
         // The receiver must be a container index read. A plain local/param binding (`var arr: Pt[]`)
         // routes its own packed array correctly and MUST keep the packed fast path.
-        Some(TypedExpr::Index { result_type, .. }) => !is_packed_sealed_array(result_type),
+        // A recursive record's own array field (`t["kids"]`, `Array(Named("Tree"))`) is a field
+        // read too, and its storage is not packed either (#714).
+        Some(TypedExpr::Index { result_type, .. } | TypedExpr::FieldGet { result_type, .. }) => !is_packed_sealed_array(result_type),
+        _ => false,
+    }
+}
+
+/// `ty` names a recursive record through its cycle-breaking `Named` alias.
+fn mentions_named(ty: &Type) -> bool {
+    match ty {
+        Type::Named(_) => true,
+        Type::Array(t) => mentions_named(t),
+        Type::Union(ts) => ts.iter().any(mentions_named),
         _ => false,
     }
 }
@@ -3384,7 +3396,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // boxed array; a typed `Pt[]` local/param keeps its packed fast path untouched.
                     if receiver_mutator_over_boxed_indexed_array(&g_name(state, gslot), args) {
                         for v in subs.values_mut() {
-                            if mentions_sealed(v) {
+                            if mentions_sealed(v) || mentions_named(v) {
                                 *v = Type::TypeVar(u32::MAX);
                             }
                         }

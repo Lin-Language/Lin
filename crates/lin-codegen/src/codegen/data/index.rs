@@ -47,6 +47,20 @@ impl<'ctx> Codegen<'ctx> {
     /// The sealed-field map of a `T | Null` value's raw representation: the resolved fields for a
     /// resolved nullable sealed record, EMPTY for the self-recursive `Named | Null` form (whose
     /// layout is only known to the struct's own descriptor). `None` for any other type.
+    /// An array (or fixed array) container, also behind a nullable / union type whose only other
+    /// member is `Null` (`t["children"]` read off a `Tree | Error`, #713): its element reads go
+    /// through the same element-type arms.
+    pub(crate) fn array_like_container(ty: &Type) -> bool {
+        match ty {
+            Type::Array(_) | Type::FixedArray(_) => true,
+            Type::Union(ms) => {
+                ms.iter().any(|m| matches!(m, Type::Array(_)))
+                    && ms.iter().all(|m| matches!(m, Type::Array(_) | Type::Null))
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn nr_like_fields(ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
         if let Some(f) = Self::nullable_sealed_record_type(ty) {
             Some(f.clone())
@@ -673,7 +687,7 @@ impl<'ctx> Codegen<'ctx> {
             // `(T | Null)[]` element with a sealed-record `T` (ADR-095): the type-determined
             // representation of a `T | Null` value is a RAW struct pointer or null, never a
             // `TaggedVal*`. Read the owned element box and project it (fresh +1 struct / null).
-            if let (Some(fields), true) = (Self::nr_like_fields(result_ty), matches!(obj_ty, Type::Array(_) | Type::FixedArray(_))) {
+            if let (Some(fields), true) = (Self::nr_like_fields(result_ty), Self::array_like_container(obj_ty)) {
                 let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
                 let res = self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_nr").try_as_basic_value().unwrap_basic();
@@ -691,7 +705,7 @@ impl<'ctx> Codegen<'ctx> {
             // `LinArrayElem` slots and read a 0xFD struct pointer as a box (a segfault). Read the
             // element through the dispatching `lin_array_get_tagged` (an owned +1 box for every
             // elem_tag) and project it into a fresh +1 struct, as the `T | Null` arm above does.
-            if let (Some(fields), Type::Array(_)) = (Self::sealed_fields(result_ty), obj_ty) {
+            if let (Some(fields), true) = (Self::sealed_fields(result_ty), Self::array_like_container(obj_ty) && !matches!(obj_ty, Type::FixedArray(_))) {
                 let fields = fields.clone();
                 let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
