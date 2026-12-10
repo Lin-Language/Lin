@@ -958,6 +958,18 @@ impl<'ctx> Codegen<'ctx> {
         obj: BasicValueEnum<'ctx>,
         fields: &indexmap::IndexMap<String, Type>,
     ) -> BasicValueEnum<'ctx> {
+        self.sealed_materialize_to_map_opt(obj, fields, false)
+    }
+
+    /// As `sealed_materialize_to_map`; with `keep_sum_packed` a sum-typed field is stored as a
+    /// retained `TAG_SUMNODE` slot (O(1)) instead of being materialized to a nested map (O(depth)).
+    /// Only valid when the map is consumed by a sum projector, which reads such a slot zero-copy.
+    pub(crate) fn sealed_materialize_to_map_opt(
+        &mut self,
+        obj: BasicValueEnum<'ctx>,
+        fields: &indexmap::IndexMap<String, Type>,
+        keep_sum_packed: bool,
+    ) -> BasicValueEnum<'ctx> {
         let i32_ty = self.context.i32_type();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let new_map = self.builder.call(self.rt.map_alloc,
@@ -981,6 +993,13 @@ impl<'ctx> Codegen<'ctx> {
             }
             let is_heap = Self::field_slot(&fld_ty).is_heap();
             let v = self.sealed_field_get(obj, k, fields, &fld_ty);
+            if keep_sum_packed && Self::is_sum_type(&fld_ty) && v.is_pointer_value() {
+                let boxed = self.compile_ir_box_keep_sumnode(v);
+                let key_str = self.compile_string_lit(k).into_pointer_value();
+                self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), boxed.into()], "");
+                self.builder.call(free_box_shell, &[boxed.into()], "");
+                continue;
+            }
             // box_value(heap) wraps the BORROWED pointer (no retain); box_value(scalar) wraps the
             // scalar (cached/heap box). For a nested sealed field, box_value materializes it to its
             // own boxed LinMap (a fresh +1), which map_set then retains — handled below.

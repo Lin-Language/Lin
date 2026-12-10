@@ -843,7 +843,7 @@ impl<'ctx> Codegen<'ctx> {
         if Self::sealed_scalar_fields(from_ty).is_some() {
             if let Some(sf) = Self::sealed_scalar_fields(from_ty) {
                 let sf = sf.clone();
-                let obj = self.sealed_materialize_to_map(val, &sf);
+                let obj = self.sealed_materialize_to_map_opt(val, &sf, true);
                 let boxed = self.box_value(obj, &Type::object(sf));
                 let node = self.sumnode_project_from_boxed(boxed, &Type::TypeVar(u32::MAX), to_ty, llvm_fn);
                 // Release the transient boxed materialization (its inner object + shell).

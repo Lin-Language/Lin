@@ -54477,6 +54477,54 @@ if a is Cons then
 print(a["k"])
 "#);
     assert_eq!(output, vec!["cons"]);
+
+/// #692: a record literal assigned to a sum-typed `var` (or returned from an un-annotated `reduce`
+/// callback) was materialized to nested maps and re-projected every step, O(depth) per step. A
+/// 50000-deep chain built both ways must finish promptly, sum correctly and not leak.
+fn sum_chain_program(n: u32, tail: &str) -> String {
+    let head = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, reduce, while } from "std/iter"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+val sumList = (l: L): Int64 =>
+  var cur: L = l
+  var total: Int64 = 0
+  while(() =>
+    match cur
+      is Cons =>
+        total = total + cur["v"]
+        cur = cur["rest"]
+        true
+      is Nil => false
+  )
+  total
+val viaVar = (n: Int32): Int64 =>
+  var acc: L = { "k": "nil" }
+  range(0, n).for(i => acc = { "k": "cons", "v": i, "rest": acc })
+  sumList(acc)
+val viaReduce = (n: Int32): Int64 =>
+  val nil: L = { "k": "nil" }
+  sumList(range(0, n).reduce(nil, (a: L, i: Int32) => { "k": "cons", "v": i, "rest": a }))
+"##;
+    format!("{head}{}\n", tail.replace('N', &n.to_string()))
+}
+
+#[test]
+fn test_sum_chain_through_var_and_reduce_is_linear() {
+    let src = sum_chain_program(50000, "print(toString(viaVar(N)))\nprint(toString(viaReduce(N)))");
+    assert_eq!(run(&src), vec!["1249975000", "1249975000"]);
+}
+
+#[test]
+fn test_sum_chain_through_var_and_reduce_does_not_leak() {
+    let tail = "print(toString(viaVar(N) + viaReduce(N)))";
+    let small = live_allocs_with_leak_runtime(&sum_chain_program(500, tail), "sumchain_a");
+    let big = live_allocs_with_leak_runtime(&sum_chain_program(3000, tail), "sumchain_b");
+    if let (Some(a), Some(b)) = (small, big) {
+        assert_eq!(a, b, "live allocations grew with chain length: {a} -> {b}");
+    }
 }
 
 const PAPP_FIXTURE_PROG: &str = r#"import { print } from "std/io"
