@@ -575,7 +575,7 @@ unsafe fn sealed_packed_array_copy_range(src: *const LinArray, start: u64, end: 
 /// and retained, no per-element box or projection. Returns NULL when any element is not such a
 /// record (a map, a null, another layout) so the caller falls back to the element-wise rebuild.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_ptr_array_from_tagged_records(src: *const LinArray, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_from_tagged_records(src: *const LinArray, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
     use crate::tagged::{TaggedVal, TAG_RECORD};
     if src.is_null() || (*src).elem_tag != 0xFF {
         return std::ptr::null_mut();
