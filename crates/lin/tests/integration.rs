@@ -9371,12 +9371,15 @@ val run = (path: String): String =>
   match outcome
     is Error => "ERR"
     else => outcome
-print(run("/tmp/lin_csv_intern_leak.csv"))
+print(run("{CSV}"))
 "#;
     let require = std::env::var_os("LIN_REQUIRE_ASAN_RUNTIME").is_some();
     let asan_rt = workspace_root().join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a");
     assert!(!require || asan_rt.exists(), "LIN_REQUIRE_ASAN_RUNTIME is set but the ASan runtime is not built");
-    if let Some(output) = run_asan_case(src, true, true) {
+    let csv = workspace_root().join(format!("target/lin_csv_intern_leak_{}.csv", TEST_COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let result = run_asan_case(&src.replace("{CSV}", csv.to_str().unwrap()), true, true);
+    let _ = fs::remove_file(&csv);
+    if let Some(output) = result {
         assert_eq!(output, vec!["x1y1;x2y2;x1y3;"]);
     }
 }
