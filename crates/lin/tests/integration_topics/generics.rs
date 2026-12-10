@@ -1,0 +1,80 @@
+//! Generic functions across modules: re-homing, specialisation and boxed originals.
+
+#[allow(unused_imports)]
+use super::*;
+
+#[test]
+fn test_imported_generic_calls_generic_sibling_with_scalar_literal_args() {
+    let proj = TempProject::new("generic_literal_sibling", &[(
+        "lib.lin",
+        "val ident = <T>(x: T): T => x\n\
+         export val twice = <T>(x: T): Int32 => ident(5) + ident(7)\n\
+         export val label = <T>(xs: T[]): String => ident(\"n\")\n\
+         export val unused = <T>(xs: T[]): Float64 => ident(1.5)\n",
+    )]);
+    let main = format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ twice, label }} from "{}"
+print(toString(twice("a")))
+print(label([1, 2]))
+"#,
+        proj.path("lib")
+    );
+    assert_eq!(run(&main), vec!["12", "n"]);
+}
+
+#[test]
+fn test_imported_generic_template_leaves_calls_depending_on_type_params_alone() {
+    let proj = TempProject::new("generic_template_dependent_calls", &[(
+        "lib.lin",
+        "import { length } from \"std/array\"\n\
+         val ident = <T>(x: T): T => x\n\
+         val count = <T>(xs: T[]): Int32 => xs.length\n\
+         val apply = <R>(f: () => R): R => f()\n\
+         export val nested = <T>(xs: T[]): Int32 => ident(count(xs))\n\
+         export val viaLambda = <T>(xs: T[]): Int32 => apply(() => count(xs))\n",
+    )]);
+    let main = format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ nested, viaLambda }} from "{}"
+print(toString(nested(["a", "b", "c"])))
+print(toString(viaLambda([1, 2])))
+"#,
+        proj.path("lib")
+    );
+    assert_eq!(run(&main), vec!["3", "2"]);
+}
+
+#[test]
+fn test_main_module_boxed_original_specialises_calls_to_generic_siblings() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val ident = <T>(x: T): T => x
+val twice = <T>(xs: T[]): Int32 => ident(5) + ident(7)
+val label = <T>(xs: T[]): String => ident("n")
+print(toString(twice([1])))
+print(toString(twice(["a"])))
+print(toString(twice([1.5])))
+print(label([1]))
+print(label(["a"]))
+print(label([true]))
+"#;
+    let (_, out) = run_with_spec_budget(src, "1");
+    assert_eq!(out, vec!["12", "12", "12", "n", "n", "n"]);
+}
+
+#[test]
+fn test_kept_generic_original_specialisations_ignore_the_exhausted_budget() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val ident = <T>(x: T): T => x
+print(ident("s"))
+val f = <T>(xs: T[]): Int32 => ident(5)
+print(toString(f([1])))
+print(toString(f(["a"])))
+"#;
+    let (_, out) = run_with_spec_budget(src, "1");
+    assert_eq!(out, vec!["s", "5", "5"]);
+}

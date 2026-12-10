@@ -415,6 +415,7 @@ pub unsafe fn tagged_to_json(tv: *const u8) -> serde_json::Value {
             for i in 0..len as i64 {
                 let elem = crate::array::lin_array_get_tagged(arr, i);
                 vec.push(tagged_to_json(elem as *const u8));
+                if !elem.is_null() { crate::tagged::lin_tagged_release(elem as *mut u8); }
             }
             serde_json::Value::Array(vec)
         }
