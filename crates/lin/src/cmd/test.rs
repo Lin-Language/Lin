@@ -308,11 +308,17 @@ impl RunBinDirs {
             if dirs.contains_key(&bins) {
                 continue;
             }
-            let run_dir = bins.join(format!("{}-{:x}", std::process::id(), nonce));
-            let _ = std::fs::create_dir_all(&run_dir);
-            let lock = std::fs::File::create(run_dir.join(RUN_LOCK_FILE))
+            let name = format!("{}-{:x}", std::process::id(), nonce);
+            let run_dir = bins.join(&name);
+            // Built and locked under a dot-prefixed staging name the sweep ignores, then renamed into
+            // place: a concurrent run's sweep never sees the directory before its lock is held, when
+            // it would look finished and be deleted from under this run.
+            let staging = bins.join(format!(".{name}.staging"));
+            std::fs::create_dir_all(&staging).expect("failed to create the test run directory");
+            let lock = std::fs::File::create(staging.join(RUN_LOCK_FILE))
                 .expect("failed to create the test run lock file");
             lock.lock().expect("failed to lock the test run directory");
+            std::fs::rename(&staging, &run_dir).expect("failed to publish the test run directory");
             sweep_finished_runs(&bins);
             dirs.insert(bins, (run_dir, lock));
         }
@@ -342,6 +348,9 @@ fn sweep_finished_runs(bins: &Path) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
         if path.is_file() {
             if path.extension().is_some_and(|e| e == "bin") {
                 let _ = std::fs::remove_file(&path);
