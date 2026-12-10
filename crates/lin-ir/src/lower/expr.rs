@@ -468,7 +468,7 @@ pub(crate) fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
                 // A `(R | Null)[]` element read: codegen's array arm projects the element box into a raw
                 // nullable struct (`finish_owned_box_result`, #187), so `arr[i]["v"]` / `f(arr[i])` see a
                 // raw pointer, not a `TaggedVal` (the boxed Index path returned `null`).
-                || (matches!(container.ty(), Type::Array(_) | Type::FixedArray(_))
+                || (crate::repr::array_like_container(&container.ty())
                     && !matches!(key.as_ref(), TypedExpr::StringLit(..)))
                 // `(T | Null)["field"]` over a raw nullable receiver lowers to the null-guarded
                 // offset FieldGet below, whose merged result is itself a raw nullable pointer

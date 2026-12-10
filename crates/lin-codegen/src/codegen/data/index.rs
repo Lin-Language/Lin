@@ -47,18 +47,10 @@ impl<'ctx> Codegen<'ctx> {
     /// The sealed-field map of a `T | Null` value's raw representation: the resolved fields for a
     /// resolved nullable sealed record, EMPTY for the self-recursive `Named | Null` form (whose
     /// layout is only known to the struct's own descriptor). `None` for any other type.
-    /// An array (or fixed array) container, also behind a nullable / union type whose only other
-    /// member is `Null` (`t["children"]` read off a `Tree | Error`, #713): its element reads go
-    /// through the same element-type arms.
+    /// An array container, also behind a union whose only other member is `Null` (#713): its element
+    /// reads go through the same element-type arms (the predicate the repr seed shares).
     pub(crate) fn array_like_container(ty: &Type) -> bool {
-        match ty {
-            Type::Array(_) | Type::FixedArray(_) => true,
-            Type::Union(ms) => {
-                ms.iter().any(|m| matches!(m, Type::Array(_)))
-                    && ms.iter().all(|m| matches!(m, Type::Array(_) | Type::Null))
-            }
-            _ => false,
-        }
+        lin_ir::repr::array_like_container(ty)
     }
 
     pub(crate) fn nr_like_fields(ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
