@@ -179,6 +179,9 @@ pub struct Codegen<'ctx> {
     /// evaluated ~457M string literals/run (constant object keys in hot scan loops); this turns
     /// each into a constant pointer the optimiser can hoist and CSE. See `compile_string_lit`.
     str_literal_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
+    /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
+    /// compare against a constant operand.
+    str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
     /// VA.1 CPR return-flattening: the set of IR functions that return a simple scalar nullable
     /// union (`T | Null` where T is a scalar) via a flat `{ i1 is_null, i64 value }` LLVM struct
     /// instead of a heap-allocated `TaggedVal*`. Direct call sites unpack the struct in registers;
@@ -240,6 +243,7 @@ impl<'ctx> Codegen<'ctx> {
             current_dbg_loc: std::cell::Cell::new(None),
             nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
+            str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
@@ -1098,13 +1102,18 @@ impl<'ctx> Codegen<'ctx> {
     /// Create the `_ir_gv_{slot}` LLVM global backing a top-level `val`/`var` slot.
     ///
     /// These globals are inherently translation-unit-local: nothing references them by name
-    /// across modules. Cross-module reads of an exported `val` go through a `__val` wrapper
+    /// across modules. Cross-module reads of an exported `val` go through a `__valref` wrapper
     /// FUNCTION (lower.rs), and an imported `var` is only read inside its own module's exported
     /// functions — never by the importer directly. Even though all modules share one LLVM module
     /// (and `_ir_gv_{slot}` names aren't module-prefixed, so two modules can both define slot N),
     /// each `compile_module_from_ir` call keeps its OWN `ir_global_vals` handle map and accesses
     /// the global by handle; LLVM auto-disambiguates the colliding names. So the slots are private
     /// to the defining TU regardless of linkage.
+    ///
+    /// `immutable` applies to the main module's top-level `val`s only: a lazily initialised global
+    /// (an imported module's `val`/`var`, or an entry module an importer reads) is written inside its
+    /// once-guarded init function and is never marked immutable. An imported `val` bound to a literal
+    /// has no global at all (its wrappers return the constant, which LLVM folds into importers).
     ///
     /// `immutable` (a top-level `val`, single-store) → `Internal` linkage. Internal linkage lets
     /// LLVM GlobalOpt prove a single-store-of-a-constant global is itself constant and propagate
@@ -1133,8 +1142,9 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Compile a `LinModule` (produced by `lin_ir::lower_module` + `elide_rc`) to LLVM IR.
     /// This is the sole compilation backend (the legacy TypedAST path has been removed).
-    /// The reserved global slots of once-init "done" flags (`usize::MAX - 1 - id` for an entry-module
-    /// definition, `usize::MAX` for an import's var-init guard). Real slots are small indices.
+    /// The reserved global slots of once-init "done" flags (`usize::MAX - 1 - statement index`, one per
+    /// guarded top-level definition of any module). Real slots are small indices. The flag is stored
+    /// with release and loaded with acquire ordering.
     fn is_init_flag_slot(slot: usize) -> bool {
         slot > usize::MAX - (1 << 24)
     }
@@ -1357,6 +1367,67 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 }
             }
+            // A packed sum node coerced to its own boxed sum type solely to be an element of an array
+            // literal of that sum type is stored keep-packed (`TAG_SUMNODE`) instead of materialised to a
+            // `LinMap`: the box is consumed only by the `MakeArray` move and its shell free.
+            let kp_array_elem_coerce: std::collections::HashSet<lir::Temp> = {
+                let mut uses: StdMap<lir::Temp, usize> = StdMap::new();
+                let mut arr_elem_uses: StdMap<lir::Temp, usize> = StdMap::new();
+                let mut shell_frees: StdMap<lir::Temp, usize> = StdMap::new();
+                for blk in &func.blocks {
+                    for ins in &blk.instructions {
+                        for t in lin_ir::substr_map_fuse::temps_used(ins) {
+                            *uses.entry(t).or_insert(0) += 1;
+                        }
+                        match ins {
+                            Instruction::MakeArray { dst, elements, .. } => {
+                                if matches!(func.temp_types.get(dst), Some(Type::Array(_))) {
+                                    for e in elements { *arr_elem_uses.entry(*e).or_insert(0) += 1; }
+                                }
+                            }
+                            Instruction::FreeBoxShell { val } => { *shell_frees.entry(*val).or_insert(0) += 1; }
+                            _ => {}
+                        }
+                    }
+                    match &blk.terminator {
+                        lir::Terminator::Return(Some(t)) => { *uses.entry(*t).or_insert(0) += 1; }
+                        lir::Terminator::CondJump { cond, .. } => { *uses.entry(*cond).or_insert(0) += 1; }
+                        lir::Terminator::Switch { val, .. } => { *uses.entry(*val).or_insert(0) += 1; }
+                        lir::Terminator::TailCall { args, .. } => {
+                            for a in args { *uses.entry(*a).or_insert(0) += 1; }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut set = std::collections::HashSet::new();
+                for blk in &func.blocks {
+                    for ins in &blk.instructions {
+                        if let Instruction::MakeArray { dst, elements, .. } = ins {
+                            let Some(Type::Array(arr_elem)) = func.temp_types.get(dst) else { continue };
+                            for e in elements {
+                                let used = uses.get(e).copied().unwrap_or(0);
+                                if arr_elem_uses.get(e).copied() != Some(1)
+                                    || used != 1 + shell_frees.get(e).copied().unwrap_or(0)
+                                {
+                                    continue;
+                                }
+                                if let Some(Instruction::Coerce { src, from_ty, .. }) = blk.instructions.iter()
+                                    .find(|i| matches!(i, Instruction::Coerce { dst: d, .. } if d == e))
+                                {
+                                    if func.repr_of(*src).sumnode_sum_ty().is_some()
+                                        && func.repr_of(*e).sumnode_sum_ty().is_none()
+                                        && Self::is_sum_type(from_ty)
+                                        && Type::same_sum_tags(arr_elem, from_ty)
+                                    {
+                                        set.insert(*e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                set
+            };
             // Substring-key fusion (substr_map_fuse pass): for each fused slice temp, store
             // the (data_ptr, key_len_i32) LLVM values produced inline from the source string,
             // skipping the actual lin_string_byte_slice heap allocation.
@@ -2242,6 +2313,57 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                 }
                                 CallTarget::Named(name)
+                                    if name == "lin_string_char_code"
+                                        && arg_vals.len() == 2
+                                        && arg_vals[0].is_pointer_value()
+                                        && arg_vals[1].is_int_value()
+                                        && arg_vals[1].into_int_value().get_type().get_bit_width() == 32 =>
+                                {
+                                    // Open-code the ASCII fast path: when the cached hash word says
+                                    // the string is all ASCII (state bits, see lin_common::hash) and
+                                    // the index is in range, codepoint index == byte index. Anything
+                                    // else (negative or OOB index, non-ASCII, word not yet computed)
+                                    // goes to the runtime. The word is a plain load: the runtime only
+                                    // ever stores the same pure-function value with a relaxed atomic,
+                                    // so a racing read sees either 0 (slow path) or the final word.
+                                    let i8_ty = self.context.i8_type();
+                                    let i32_ty = self.context.i32_type();
+                                    let i64_ty = self.context.i64_type();
+                                    let sp = arg_vals[0].into_pointer_value();
+                                    let index = arg_vals[1].into_int_value();
+                                    let len_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(4, false)], "scc_len_p") };
+                                    let len = self.builder.load(i32_ty, len_p, "scc_len").into_int_value();
+                                    let word_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(8, false)], "scc_word_p") };
+                                    let word = self.builder.load(i64_ty, word_p, "scc_word").into_int_value();
+                                    let shifted = self.builder.right_shift(word, i64_ty.const_int(lin_common::hash::ASCII_STATE_SHIFT as u64, false), false, "scc_state_sh");
+                                    let state = self.builder.and(shifted, i64_ty.const_int(3, false), "scc_state");
+                                    let is_ascii = self.builder.int_compare(inkwell::IntPredicate::EQ, state, i64_ty.const_int(lin_common::hash::ASCII_STATE_ASCII, false), "scc_ascii");
+                                    let in_range = self.builder.int_compare(inkwell::IntPredicate::ULT, index, len, "scc_inrange");
+                                    let fast = self.builder.and(is_ascii, in_range, "scc_fast");
+                                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                                    let fast_b = self.context.append_basic_block(llvm_fn, "scc_fast");
+                                    let slow_b = self.context.append_basic_block(llvm_fn, "scc_slow");
+                                    let mrg = self.context.append_basic_block(llvm_fn, "scc_mrg");
+                                    self.builder.conditional_branch(fast, fast_b, slow_b);
+                                    self.builder.position_at_end(fast_b);
+                                    let idx64 = self.builder.int_z_extend_or_bit_cast(index, i64_ty, "scc_i64");
+                                    let data_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(16, false)], "scc_data") };
+                                    let byte_p = unsafe { self.builder.in_bounds_gep(i8_ty, data_p, &[idx64], "scc_byte_p") };
+                                    let byte = self.builder.load(i8_ty, byte_p, "scc_byte").into_int_value();
+                                    let byte_i32 = self.builder.int_z_extend(byte, i32_ty, "scc_zext");
+                                    self.builder.unconditional_branch(mrg);
+                                    self.builder.position_at_end(slow_b);
+                                    let f = self.get_or_declare_fn("lin_string_char_code",
+                                        i32_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false));
+                                    let slow_v = self.builder.call(f, &arg_vals, "scc_call").try_as_basic_value().unwrap_basic();
+                                    let slow_exit = self.builder.get_insert_block().unwrap();
+                                    self.builder.unconditional_branch(mrg);
+                                    self.builder.position_at_end(mrg);
+                                    let phi = self.builder.phi(i32_ty, "scc_phi");
+                                    phi.add_incoming(&[(&byte_i32, fast_b), (&slow_v, slow_exit)]);
+                                    phi.as_basic_value()
+                                }
+                                CallTarget::Named(name)
                                     if arg_vals.len() == 1
                                         && matches!(
                                             name.as_str(),
@@ -2371,7 +2493,8 @@ impl<'ctx> Codegen<'ctx> {
                                                 let (partials, partial_kinds): (Vec<BasicValueEnum>, Vec<u8>) = arg_vals
                                                     .iter()
                                                     .zip(arg_temps.iter())
-                                                    .map(|(a, a_temp)| {
+                                                    .enumerate()
+                                                    .map(|(ai, (a, a_temp))| {
                                                         let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
                                                         let repr = func.repr_of(*a_temp).clone();
                                                         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -2386,7 +2509,7 @@ impl<'ctx> Codegen<'ctx> {
                                                             };
                                                             return self.own_partial_arg(v, &arg_ty, &repr);
                                                         }
-                                                        let boxed = self.box_arg_for_closure_abi(*a, &arg_ty);
+                                                        let boxed = self.box_arg_for_closure_abi(*a, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
                                                         if !boxed.is_pointer_value() {
                                                             return (boxed, 0);
                                                         }
@@ -2459,9 +2582,9 @@ impl<'ctx> Codegen<'ctx> {
                                                 let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
                                                 let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
                                                 let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
-                                                for (av, a_temp) in arg_vals.iter().zip(args.iter()) {
+                                                for (ai, (av, a_temp)) in arg_vals.iter().zip(args.iter()).enumerate() {
                                                     let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                    let boxed = self.box_arg_for_closure_abi(*av, &arg_ty);
+                                                    let boxed = self.box_arg_for_closure_abi(*av, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
                                                     if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
                                                     else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
                                                     fn_param_types.push(ptr_ty.into());
@@ -2515,9 +2638,9 @@ impl<'ctx> Codegen<'ctx> {
                                             let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
                                             let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
                                             let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
-                                            for (av, a_temp) in arg_vals.iter().zip(args.iter()) {
+                                            for (ai, (av, a_temp)) in arg_vals.iter().zip(args.iter()).enumerate() {
                                                 let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                let boxed = self.box_arg_for_closure_abi(*av, &arg_ty);
+                                                let boxed = self.box_arg_for_closure_abi(*av, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
                                                 if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
                                             else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
                                                 fn_param_types.push(ptr_ty.into());
@@ -2727,12 +2850,12 @@ impl<'ctx> Codegen<'ctx> {
                                         }
                                     });
                                     if let Some(disc_val) = disc_val {
-                                        let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type)> = fields
+                                        let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)> = fields
                                             .iter()
                                             .filter_map(|(k, t)| {
                                                 temp_map.get(t).map(|v| {
                                                     let vty = func.temp_types.get(t).cloned().unwrap_or(Type::Null);
-                                                    (k.clone(), *v, vty)
+                                                    (k.clone(), *v, vty, Some(func.repr_of(*t).clone()))
                                                 })
                                             })
                                             .collect();
@@ -2907,7 +3030,7 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
                             let cap = i64_ty.const_int(elements.len().max(4) as u64, false);
                             // Sealed-record array: always 0xFD POINTER-BACKED --
-                            //   lin_sealed_ptr_array_alloc(cap, named_desc); each slot is an 8-byte
+                            //   lin_sealed_ptr_array_alloc_d(cap, named_desc, heap_desc); each slot is an 8-byte
                             //   struct pointer and lin_sealed_ptr_array_push retains the struct (+1).
                             //   Array and temp are independent owners; mutations to the original temp
                             //   are visible through arr[i] (reference semantics). (The runtime may
@@ -2922,13 +3045,7 @@ impl<'ctx> Codegen<'ctx> {
                             let arr_repr = func.repr_of(*dst);
                             let arr = if let Some(fields) = arr_repr.packed_sealed_array_layout() {
                                 let fields = fields.clone();
-                                let named_desc = self.sealed_named_descriptor(&fields);
-                                let alloc_fn = self.get_or_declare_fn(
-                                    "lin_sealed_ptr_array_alloc",
-                                    ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                                let arr_v = self.builder.call(alloc_fn,
-                                    &[cap.into(), named_desc.into()],
-                                    "ir_sptrr").try_as_basic_value().unwrap_basic();
+                                let arr_v = self.sealed_ptr_array_alloc(cap, &fields, "ir_sptrr");
                                 let push_fn = self.get_or_declare_fn(
                                     "lin_sealed_ptr_array_push",
                                     self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
@@ -2972,6 +3089,10 @@ impl<'ctx> Codegen<'ctx> {
                                 arr_v
                             } else {
                                 let arr_v = self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr").try_as_basic_value().unwrap_basic();
+                                let packed_sum_arr_elem: Option<Type> = match func.temp_types.get(dst) {
+                                    Some(Type::Array(e)) if Self::is_sum_type(e) => Some((**e).clone()),
+                                    _ => None,
+                                };
                                 let spread_fn = if !spreads.is_empty() {
                                     Some(self.get_or_declare_fn(
                                         "lin_array_spread_into",
@@ -2999,6 +3120,28 @@ impl<'ctx> Codegen<'ctx> {
                                         {
                                             // Raw sealed pointer (or null) into a union-typed slot (ADR-095).
                                             self.push_raw_nullable_record(arr_v, ev.into_pointer_value());
+                                        } else if let Some(sum_ty) = packed_sum_arr_elem.as_ref().filter(|_| {
+                                            ev.is_pointer_value()
+                                                && !kp_array_elem_coerce.contains(e_temp)
+                                                && er.sumnode_sum_ty().is_none()
+                                                && er.nullable_sumnode_sum_ty().is_none()
+                                        }) {
+                                            // A boxed element of a sum-typed array literal (a materialised
+                                            // map from an object literal, or a node already boxed): project
+                                            // it to a node ONCE here and store it keep-packed, so every later
+                                            // element read is a zero-copy unwrap instead of a re-projection.
+                                            // The array takes over the box's payload reference, so that
+                                            // reference is dropped once the node owns its own; the shell is
+                                            // still freed by the IR's `FreeBoxShell`.
+                                            let node = self.sumnode_project_from_boxed(ev, sum_ty, sum_ty, llvm_fn);
+                                            let kp_box = self.compile_ir_box_keep_sumnode(node);
+                                            self.push_tagged_val(arr_v, kp_box, elem_ty);
+                                            let free_box = self.get_or_declare_fn("lin_tagged_free_box",
+                                                void_ty.fn_type(&[ptr_ty.into()], false));
+                                            self.builder.call(free_box, &[kp_box.into()], "");
+                                            let rel_payload = self.get_or_declare_fn("lin_tagged_release_payload",
+                                                void_ty.fn_type(&[ptr_ty.into()], false));
+                                            self.builder.call(rel_payload, &[ev.into()], "");
                                         } else {
                                             self.tagged_array_push_value(arr_v, ev, elem_ty);
                                             // A boxed element whose static type is a raw nullable record (an element read
@@ -3648,6 +3791,12 @@ impl<'ctx> Codegen<'ctx> {
                                         temp_map.insert(*dst, ptr_ty.const_null().into());
                                         continue;
                                     }
+                                }
+                                if kp_array_elem_coerce.contains(dst) && sv.is_pointer_value() {
+                                    self.emit_rc_retain_inline(sv.into_pointer_value());
+                                    let boxed = self.compile_ir_box_keep_sumnode(sv);
+                                    temp_map.insert(*dst, boxed);
+                                    continue;
                                 }
                                 // The SOURCE operand's repr decides the sum-type coercion direction:
                                 // a SumNode source materializes/projects via the `sumnode_*` helpers,

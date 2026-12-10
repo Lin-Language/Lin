@@ -1,0 +1,12 @@
+// Micro: user-defined generic higher-order function called with a named top-level callback.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+val step = (v: Int64): Int64 => v * 3 % 1000003 + 1
+val applyN = <T>(f: (T) => T, n: Int32, x: T): T =>
+  var acc: T = x
+  range(0, n).for(i =>
+    acc = f(acc)
+  )
+  acc
+print(toString(applyN(step, 10000000, 7)))

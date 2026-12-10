@@ -1,0 +1,1 @@
+main: lin_array_length=1 lin_array_release=1 lin_box_int64=1 lin_box_str=1 lin_sealed_alloc=2 lin_sealed_drop_at_zero=2 lin_sealed_ptr_array_alloc_d=1 lin_sealed_ptr_array_get_ptr=2 lin_sealed_ptr_array_push=2 lin_string_release=1 lin_tagged_free_box=1 lin_tagged_release=1

@@ -81,6 +81,9 @@ pub struct Checker {
     /// imported name appears here it is registered as an overload set in the env, so the ordinary
     /// call-site overload resolution applies and each member lowers to its own `Named` target.
     pub import_overloads: std::collections::HashMap<(String, String), Vec<(Type, String)>>,
+    /// `(import path, export name)` of imported exports that are values rather than function
+    /// declarations (see `ImportSlot::is_value`).
+    pub import_value_exports: std::collections::HashSet<(String, String)>,
     /// Stdlib export index: export-name -> list of stdlib module paths that export it. Used to
     /// suggest the RIGHT module when an `import { x } from "m"` names an `x` that `m` doesn't
     /// export but some other stdlib module does (e.g. `gunzip` lives in `std/compress`).
@@ -271,6 +274,7 @@ impl Checker {
             expr_types_raw: Vec::new(),
             import_types: std::collections::HashMap::new(),
             import_overloads: std::collections::HashMap::new(),
+            import_value_exports: std::collections::HashSet::new(),
             stdlib_export_index: std::collections::HashMap::new(),
             import_type_decls: std::collections::HashMap::new(),
             fully_resolved_import_paths: std::collections::HashSet::new(),

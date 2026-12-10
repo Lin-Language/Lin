@@ -121,7 +121,7 @@ pub unsafe extern "C-unwind" fn lin_shared_with_lock(s: *const u8, f: *mut u8) -
     // Run the callback and the copy-out under the lock, catching a runtime fault so the guard is
     // dropped NORMALLY (a guard dropped while unwinding poisons the lock for every later caller),
     // then re-raise it to the surrounding async boundary.
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let outcome = crate::fault::catch_fault(|| {
         // Call f(env, inner); f may mutate `inner` in place.
         let call: unsafe extern "C-unwind" fn(*mut u8, *mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
         // Owns f's +1 result until it is released: if the copy-out below faults, the unwind drops
@@ -151,7 +151,7 @@ pub unsafe extern "C-unwind" fn lin_shared_with_lock(s: *const u8, f: *mut u8) -
         let copy = crate::transfer::lin_transfer_clone(result as *const u8);
         drop(guard_result);
         copy
-    }));
+    });
     drop(guard);
     match outcome {
         Ok(copy) => copy,

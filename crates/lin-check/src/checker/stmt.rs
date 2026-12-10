@@ -518,6 +518,7 @@ impl Checker {
                                 slot,
                                 ty,
                                 symbol: Some(symbol),
+                                is_value: false,
                             });
                         }
                         continue;
@@ -545,6 +546,7 @@ impl Checker {
                             slot,
                             ty,
                             symbol: None,
+                            is_value: false,
                         });
                         continue;
                     }
@@ -584,6 +586,7 @@ impl Checker {
                         slot,
                         ty,
                         symbol: None,
+                        is_value: self.import_value_exports.contains(&key),
                     });
                 }
                 Ok(TypedStmt::Import {
@@ -697,7 +700,8 @@ impl Checker {
                     None => self.infer_expr(value)?,
                 };
                 let ty = expected.unwrap_or_else(|| typed_value.ty());
-                let is_function = matches!(ty, Type::Function { .. });
+                let is_function = matches!(ty, Type::Function { .. })
+                    && !self.import_value_exports.contains(&(module_path.clone(), export_name.clone()));
 
                 let module_key: String = lin_common::mangle_module_key(&module_path);
                 let sym = format!("{}_{}", module_key, export_name);

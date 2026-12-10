@@ -1,0 +1,2 @@
+main: lin_alloc=1 lin_box_int64=1 lin_box_str=1 lin_closure_release=1 lin_int_to_string=2 lin_map_alloc=3 lin_map_get=2 lin_map_get_int=4 lin_map_release=3 lin_map_set=2 lin_map_set_int=3 lin_panic=11 lin_string_build_n=3 lin_string_eq=2 lin_string_release=8 lin_tagged_free_box=1 lin_tagged_release=1
+next: lin_panic=1
