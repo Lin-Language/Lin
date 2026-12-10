@@ -284,7 +284,7 @@ mod tests {
                 (*(*g as *const TaggedVal)).payload as *mut crate::array::LinArray
             };
             assert_eq!((*inner_arr).refcount, 1);
-            let mut closure = [0u8; 48];
+            let mut closure = [0u8; 56];
             *(closure.as_mut_ptr().add(8) as *mut usize) = forward_inner as usize;
             let out = lin_shared_with_lock(s, closure.as_mut_ptr());
             assert_eq!((*inner_arr).refcount, 1, "forwarded payload reference leaked");

@@ -524,8 +524,9 @@ fn is_cell_kind(k: u8) -> bool {
 }
 
 /// Deep-copy a captured closure value (`CAP_CLOSURE`) for cross-thread transfer. A closure is a
-/// 48-byte struct (`lin_closure_release` documents the layout): rc @0, fn_ptr @8, env_ptr @16,
-/// env_size @24, default_descriptor @32, capture_descriptor @40. We allocate a fresh struct with
+/// 56-byte struct (`lin_closure_release` documents the layout): rc @0, signature id @4, fn_ptr @8, env_ptr @16,
+/// env_size @24, default_descriptor @32, capture_descriptor @40, typed_fn @48 (the signature id and
+/// typed entry are copied verbatim with the rest). We allocate a fresh struct with
 /// refcount 1 (owned solely by the worker's env copy), copy the two code/descriptor pointers
 /// verbatim (they are static read-only globals / LLVM function pointers), and RECURSIVELY deep-copy
 /// the captured closure's own env via `transfer_clone_env` using ITS capture descriptor (offset 40)
@@ -539,7 +540,7 @@ unsafe fn clone_closure(src: *const u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
-    const CLOSURE_SIZE: usize = 48;
+    const CLOSURE_SIZE: usize = 56;
     let fresh = crate::memory::lin_alloc(CLOSURE_SIZE);
     // Copy the whole struct verbatim first (gets fn_ptr, env_size, both descriptors right), then
     // fix up the refcount and env pointer.

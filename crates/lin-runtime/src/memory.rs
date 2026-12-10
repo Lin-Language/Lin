@@ -130,14 +130,15 @@ pub unsafe extern "C" fn lin_cell_release(cell: *mut u8) {
 
 /// Release a closure struct.
 ///
-/// Closure layout (48 bytes, all fields written by codegen `make_closure_struct_desc_caps`):
+/// Closure layout (56 bytes, all fields written by codegen `alloc_closure` and its callers):
 ///   offset  0: u32  refcount
-///   offset  4: u32  _pad
+///   offset  4: u32  signature id of the typed entry (0 = none)
 ///   offset  8: ptr  fn_ptr   (LLVM function pointer)
 ///   offset 16: ptr  env_ptr  (heap env struct, or null for non-capturing)
 ///   offset 24: u64  env_size (byte-size of env allocation; 0 when env_ptr is null)
 ///   offset 32: ptr  default_descriptor (static global, or null; never freed here)
 ///   offset 40: ptr  capture_descriptor (static global, or null; never freed here)
+///   offset 48: ptr  typed_fn `(env, T...) -> R`, valid when the signature id is non-zero
 ///
 /// The env struct is `{ u64 size, cap0, cap1, ... }` — captures at byte offset `8 + i*8`.
 /// The capture descriptor (ADR-041) is `{ u32 count, u8 kinds[count] }`: when non-null, the
@@ -171,9 +172,9 @@ pub unsafe extern "C" fn lin_closure_release(ptr: *mut u8) {
             let env_layout = std::alloc::Layout::from_size_align_unchecked(env_size as usize, 8);
             std::alloc::dealloc(env_ptr, env_layout);
         }
-        // Free the closure struct itself (CLOSURE_SIZE = 48 bytes, align 8). Both descriptors
+        // Free the closure struct itself (CLOSURE_SIZE = 56 bytes, align 8). Both descriptors
         // (offsets 32, 40) are static globals and are not freed.
-        let cls_layout = std::alloc::Layout::from_size_align_unchecked(48, 8);
+        let cls_layout = std::alloc::Layout::from_size_align_unchecked(56, 8);
         std::alloc::dealloc(ptr, cls_layout);
     }
 }
@@ -280,4 +281,34 @@ pub extern "C" fn lin_rc_retain_count_cold() {
 pub unsafe extern "C" fn lin_alloc_free(ptr: *mut u8, size: usize) {
     let layout = std::alloc::Layout::from_size_align_unchecked(size, 8);
     std::alloc::dealloc(ptr, layout);
+}
+
+#[cfg(test)]
+mod closure_layout_tests {
+    /// Mirror of the closure struct codegen builds (`Codegen::CLOSURE_SIZE`); a drift here means the
+    /// release/clone paths and generated code disagree about the layout.
+    #[repr(C)]
+    struct Closure {
+        rc: u32,
+        sig: u32,
+        fn_ptr: *const u8,
+        env_ptr: *const u8,
+        env_size: u64,
+        default_desc: *const u8,
+        capture_desc: *const u8,
+        typed_fn: *const u8,
+    }
+
+    #[test]
+    fn closure_field_offsets_match_codegen() {
+        assert_eq!(std::mem::offset_of!(Closure, rc), 0);
+        assert_eq!(std::mem::offset_of!(Closure, sig), 4);
+        assert_eq!(std::mem::offset_of!(Closure, fn_ptr), 8);
+        assert_eq!(std::mem::offset_of!(Closure, env_ptr), 16);
+        assert_eq!(std::mem::offset_of!(Closure, env_size), 24);
+        assert_eq!(std::mem::offset_of!(Closure, default_desc), 32);
+        assert_eq!(std::mem::offset_of!(Closure, capture_desc), 40);
+        assert_eq!(std::mem::offset_of!(Closure, typed_fn), 48);
+        assert_eq!(std::mem::size_of::<Closure>(), 56);
+    }
 }

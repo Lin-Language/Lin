@@ -61,29 +61,51 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// Box `val` for a DYNAMIC container slot whose declared element/value type is `slot_ty` (a typed
-    /// map value). A packed record headed for a slot of the SAME record type (or its nullable form) is
-    /// boxed BY POINTER as `TAG_RECORD` (`lin_box_record`: a fresh +1, like the materialized map it
-    /// replaces), so the container holds the very record (reference semantics, #291) and reads it back
-    /// through the same-layout alias. Any other value (a record headed for a sum or an anonymous object
-    /// slot, which read it back as a map) keeps `box_value`.
+    /// The record behind a container slot type: the sealed record itself or the record of its nullable form
+    /// (`R | Null`, a self-recursive `Named | Null`); `None` for any other slot.
+    fn slot_record_fields(slot_ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
+        Self::sealed_fields(slot_ty).cloned().or_else(|| Self::nr_like_fields(slot_ty).filter(|f| !f.is_empty()))
+    }
+
     /// `val_ty` (a packed record) has EXACTLY the physical layout of the record behind `slot_ty` (the
-    /// record itself or its nullable form). Anything else (a wider record, a reordered one) must be
-    /// materialized: the slot is read back at the slot record's offsets.
+    /// record itself or its nullable form), so it can be boxed by pointer and read back through the
+    /// same-layout alias.
     pub(crate) fn same_slot_record_layout(val_ty: &Type, slot_ty: &Type) -> bool {
         let Some(vf) = Self::sealed_fields(val_ty) else { return false };
-        match Self::sealed_fields(slot_ty).cloned().or_else(|| Self::nr_like_fields(slot_ty).filter(|f| !f.is_empty())) {
+        match Self::slot_record_fields(slot_ty) {
             Some(sf) => Type::same_layout(vf, &sf),
             None => false,
         }
     }
 
+    /// Box `val` for a DYNAMIC container slot whose declared element/value type is `slot_ty` (a typed
+    /// map value), returning a box that owns its payload alone (a fresh +1 the caller releases).
+    /// - A packed record of the slot record's exact layout (the record or its nullable form) is boxed BY
+    ///   POINTER as `TAG_RECORD` (`lin_box_record`), so the container holds the very record (reference
+    ///   semantics, #291) and reads it back through the same-layout alias.
+    /// - A packed record of another layout (wider, or reordered) that has every slot field with an
+    ///   identical type is projected into the slot layout first (a fresh struct: sharing with the source
+    ///   is severed and the extra fields are dropped) and boxed by pointer the same way, so the read-back
+    ///   aliases the slot's record instead of re-projecting a struct per read. Only exact field types
+    ///   qualify; a record whose fields differ in type (a numeric widening, say) is not projected here.
+    /// - Any other value (a record headed for a sum or an anonymous object slot, which read it back as a
+    ///   map) keeps `box_value`.
     pub(crate) fn box_for_slot(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type, slot_ty: &Type) -> BasicValueEnum<'ctx> {
         if val.is_pointer_value()
             && Self::sealed_fields(val_ty).is_some()
             && Self::same_slot_record_layout(val_ty, slot_ty)
         {
             return self.builder.call(self.rt.box_record, &[val.into()], "box_slot_rec").try_as_basic_value().unwrap_basic();
+        }
+        if val.is_pointer_value() {
+            if let (Some(vf), Some(sf)) = (Self::sealed_scalar_fields(val_ty), Self::slot_record_fields(slot_ty)) {
+                if sf.iter().all(|(k, t)| vf.get(k) == Some(t)) {
+                    let projected = self.sealed_project_from(val, val_ty, &sf);
+                    let boxed = self.builder.call(self.rt.box_record, &[projected.into()], "box_slot_rec").try_as_basic_value().unwrap_basic();
+                    self.emit_sealed_release(projected, &sf);
+                    return boxed;
+                }
+            }
         }
         self.box_value(val, val_ty)
     }
@@ -738,6 +760,13 @@ impl<'ctx> Codegen<'ctx> {
             _ => false,
         };
         if !plain { return; }
+        // An unsealed object is unboxed by `lin_union_force_to_map`, which hands back a FRESH +1 map
+        // (it retains a `TAG_MAP` payload and builds a new map from a `TAG_RECORD` one): the box still
+        // owns its own payload reference, so release the whole box, not just its shell (#516).
+        if matches!(ret_ty, Type::Object { .. }) {
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            return;
+        }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let f = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
         self.builder.call(f, &[boxed.into()], "");
