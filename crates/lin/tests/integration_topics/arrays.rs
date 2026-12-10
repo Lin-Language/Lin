@@ -160,7 +160,9 @@ fn test_constant_scalar_table_read_by_index_is_a_shared_constant() {
     let _ = fs::remove_file(&src);
     let _ = fs::remove_file(&bin);
     let _ = fs::remove_file(&ll_path);
-    assert!(ll.matches("@__imm_arr_").count() >= 3, "each read-only table must be an immortal constant");
+    for (tag, what) in [(lin_common::tags::TAG_INT32, "Int32"), (lin_common::tags::TAG_FLOAT64, "Float64"), (lin_common::tags::TAG_UINT8, "UInt8")] {
+        assert!(ll.contains(&format!("@__imm_arr_{tag}_")), "the {what} table must be an immortal constant");
+    }
 }
 
 #[test]

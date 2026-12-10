@@ -36,14 +36,21 @@ impl<'ctx> Codegen<'ctx> {
                         let mut bytes = Vec::new();
                         let all_const = elements.iter().all(|e| match consts.get(e) {
                             Some(lir::Const::Int(v, ty)) if ty == elem_ty && !matches!(elem_ty, Type::Float32 | Type::Float64) => {
-                                let w = v.to_le_bytes();
-                                bytes.extend_from_slice(&w[..Self::flat_elem_bytes(elem_ty)]);
+                                match elem_ty {
+                                    Type::Int8 => bytes.extend_from_slice(&(*v as i8).to_ne_bytes()),
+                                    Type::UInt8 => bytes.extend_from_slice(&(*v as u8).to_ne_bytes()),
+                                    Type::Int16 => bytes.extend_from_slice(&(*v as i16).to_ne_bytes()),
+                                    Type::UInt16 => bytes.extend_from_slice(&(*v as u16).to_ne_bytes()),
+                                    Type::Int32 => bytes.extend_from_slice(&(*v as i32).to_ne_bytes()),
+                                    Type::UInt32 => bytes.extend_from_slice(&(*v as u32).to_ne_bytes()),
+                                    _ => bytes.extend_from_slice(&v.to_ne_bytes()),
+                                }
                                 true
                             }
                             Some(lir::Const::Float(v, ty)) if ty == elem_ty => {
                                 match elem_ty {
-                                    Type::Float32 => bytes.extend_from_slice(&(*v as f32).to_le_bytes()),
-                                    _ => bytes.extend_from_slice(&v.to_le_bytes()),
+                                    Type::Float32 => bytes.extend_from_slice(&(*v as f32).to_ne_bytes()),
+                                    _ => bytes.extend_from_slice(&v.to_ne_bytes()),
                                 }
                                 true
                             }
@@ -131,15 +138,14 @@ impl<'ctx> Codegen<'ctx> {
     /// (`IMMORTAL_RC`, `elem_tag`, len, cap, data pointer) plus a constant data buffer in rodata.
     /// Layout mirrors `lin_runtime::array::LinArray`. The empty array has null data.
     pub(crate) fn const_array_global(&self, elem_tag: u8, elem_bytes: usize, data: &[u8]) -> inkwell::values::PointerValue<'ctx> {
+        if let Some(&g) = self.const_array_globals.borrow().get(&(elem_tag, data.to_vec())) {
+            return g;
+        }
         let name = if data.is_empty() {
             format!("__imm_empty_arr_{elem_tag}")
         } else {
-            let h: u64 = data.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
-            format!("__imm_arr_{elem_tag}_{}_{h:016x}", data.len())
+            format!("__imm_arr_{elem_tag}_{}", self.const_array_globals.borrow().len())
         };
-        if let Some(g) = self.module.get_global(&name) {
-            return g.as_pointer_value();
-        }
         let i8_ty = self.context.i8_type();
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
@@ -178,7 +184,9 @@ impl<'ctx> Codegen<'ctx> {
         global.set_linkage(inkwell::module::Linkage::Internal);
         global.set_unnamed_addr(true);
         global.set_alignment(8);
-        global.as_pointer_value()
+        let ptr = global.as_pointer_value();
+        self.const_array_globals.borrow_mut().insert((elem_tag, data.to_vec()), ptr);
+        ptr
     }
 }
 
