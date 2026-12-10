@@ -55050,6 +55050,92 @@ print(c)
     assert_pattern_review_both_modes(&src, &["obj", "obj", "other"], true);
 }
 
+// #708: a class `rc_insert` leaves untaken keeps the lowerer's hand-placed RC instead of losing all of it (the flip
+// stripped every RC instruction off an untaken class, leaving the value unmanaged). `LIN_RC_INSERT_CLASSES=k` makes the
+// pass take only the first k classes of each function, so every other class of these shapes (a match over a union
+// and a nullable record, a self-tail-recursive walk with a string accumulator, a module-level array literal of a
+// string) is untaken. The output must not change and live allocations must not grow with the iteration count, in the
+// default mode, with any mix of taken and untaken classes.
+fn untaken_fallback_prog(n: u32) -> String {
+    format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ length }} from "std/array"
+type P = {{ "name": String, "tags": String[] }}
+type E = {{ "error": String }}
+type Node = {{ "l": Sum, "r": Sum, "v": Int32 }}
+type Leaf = {{ "leaf": Int32 }}
+type Sum = Node | Leaf
+val tags = (x: P | E | Null): String[] => match x
+  is Null => []
+  is E => [x["error"], "${{x["error"]}}!"]
+  is P => x["tags"]
+  else => []
+val build = (d: Int32): Sum => if d == 0 then {{ "leaf": 1 }} else {{ "l": build(d - 1), "r": build(d - 1), "v": d }}
+val walk = (a: Sum, acc: Int32): Int32 => match a
+  is Leaf => acc + a["leaf"]
+  else => walk(a["r"], walk(a["l"], acc))
+val join = (xs: String[], i: Int32, acc: String): String => if i >= length(xs) then acc else join(xs, i + 1, "${{acc}}${{xs[i]}}")
+val g = "global-${{length([1, 2])}}"
+val gs = [g, g, "${{g}}x"]
+var t = 0
+range(0, {n}).for(i =>
+  val p: P = {{ "name": "n${{i}}", "tags": ["a", "b${{i}}"] }}
+  val q: P | E = if i % 2 == 0 then p else {{ "error": "e${{i}}" }}
+  t = t + length(tags(p)) + length(tags({{ "error": "e${{i}}" }})) + length(tags(null)) + length(tags(q))
+  t = t + walk(build(2), 0) + length(join(tags(p), 0, "")) + length(join(gs, 0, "${{i}}"))
+)
+print(t)
+print(gs)
+"#)
+}
+
+#[test]
+fn test_untaken_classes_keep_the_lowerers_rc() {
+    let expected = run(&untaken_fallback_prog(5));
+    for k in ["0", "2", "5"] {
+        let env = [("LIN_RC_INSERT_CLASSES", k)];
+        assert_eq!(run_env(&untaken_fallback_prog(5), &env), expected, "LIN_RC_INSERT_CLASSES={k}");
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&untaken_fallback_prog(300), &format!("untaken708_a_{k}"), &env),
+            live_allocs_with_leak_runtime_env(&untaken_fallback_prog(600), &format!("untaken708_b_{k}"), &env),
+        ) else {
+            continue;
+        };
+        assert_eq!(a, b, "LIN_RC_INSERT_CLASSES={k}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+    if let Some(out) = run_asan_case_full_env(&untaken_fallback_prog(20), None, true, true, false, &[("LIN_RC_INSERT_CLASSES", "0")]) {
+        assert_eq!(out, run(&untaken_fallback_prog(20)));
+    }
+}
+
+/// #708: every untaken class is reported with its function, type and reason (`LIN_RC_UNTAKEN_WARN=1`), and nothing is
+/// reported for a program whose classes are all taken.
+#[test]
+fn test_untaken_classes_are_reported_by_function_and_type() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_untaken_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_untaken_{id}"));
+    fs::write(&src, untaken_fallback_prog(3)).unwrap();
+    let build = |env: &[(&str, &str)]| {
+        let out = lin_cmd()
+            .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .env("LIN_RC_UNTAKEN_WARN", "1")
+            .envs(env.iter().copied())
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains("[rc-untaken]")).map(str::to_string).collect::<Vec<_>>()
+    };
+    let none = build(&[]);
+    let forced = build(&[("LIN_RC_INSERT_CLASSES", "0")]);
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    assert!(none.is_empty(), "{none:?}");
+    assert!(forced.iter().any(|l| l.contains("function `walk`") && l.contains("(limit)")), "{forced:?}");
+}
+
 #[test]
 fn test_field_write_through_sum_typed_var_is_a_compile_error() {
     let prelude = r#"type Nil = { "k": "nil" }
