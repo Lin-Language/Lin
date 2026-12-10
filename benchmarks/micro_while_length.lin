@@ -1,0 +1,20 @@
+// Micro: tail-recursive sum guarded by `i >= length(a)` over a flat Int64 array.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+val build = (n: Int32): Int64[] =>
+  val xs: Int64[] = []
+  range(0, n).for(i => push(xs, i))
+  xs
+val sumRec = (a: Int64[], i: Int32, acc: Int64): Int64 =>
+  if i >= length(a) then
+    acc
+  else
+    sumRec(a, i + 1, acc + a[i])
+val xs = build(1000000)
+var total: Int64 = 0
+range(0, 300).for(r =>
+  total = total + sumRec(xs, 0, 0)
+)
+print(toString(total))

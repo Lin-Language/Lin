@@ -1,0 +1,19 @@
+import { print } from "std/io"
+import { for, range } from "std/iter"
+
+type Row = { "id": Int64, "name": String | Null, "w": Float64 | Null }
+
+val ss: String[] = ["alpha", "be"]
+val row: Row = {
+  "id": 1,
+  "name": null,
+  "w": null
+}
+var x: Float64 = 0.5
+
+range(0, 10000000).for(i =>
+  row["w"] = x
+  row["name"] = ss[i % 2]
+  x = x + 1.0
+)
+print(row["w"] ?? 0.0)

@@ -280,6 +280,29 @@ fn run_with_args(source: &str, prog_args: &[&str]) -> String {
     String::from_utf8_lossy(&run_out.stdout).trim().to_string()
 }
 
+#[path = "integration_topics/sums.rs"]
+mod sums;
+#[path = "integration_topics/workers.rs"]
+mod workers;
+#[path = "integration_topics/rc_leaks.rs"]
+mod rc_leaks;
+#[path = "integration_topics/closures.rs"]
+mod closures;
+#[path = "integration_topics/records.rs"]
+mod records;
+#[path = "integration_topics/arrays.rs"]
+mod arrays;
+#[path = "integration_topics/maps.rs"]
+mod maps;
+#[path = "integration_topics/strings.rs"]
+mod strings;
+#[path = "integration_topics/stdlib.rs"]
+mod stdlib;
+#[path = "integration_topics/checker.rs"]
+mod checker;
+#[path = "integration_topics/misc.rs"]
+mod misc;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Core language tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4579,6 +4602,61 @@ print(toString(length({ "a": 1, "b": 2 })))
 }
 
 #[test]
+fn test_array_length_inline_reloads_after_mutation() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+
+type P = { "a": Int64, "b": Int64 }
+type Box = { "xs": Int64[] }
+
+val grow = (a: Int64[]): Null =>
+  push(a, 99)
+  null
+
+val empty: Int64[] = []
+print(toString(length(empty)))
+
+val xs: Int64[] = []
+range(0, 5).for(i => push(xs, i))
+print(toString(length(xs)))
+
+val before = length(xs)
+grow(xs)
+val after = length(xs)
+print("${before} ${after}")
+
+val ys: Int64[] = []
+var n: Int64 = 0
+range(0, 3).for(i =>
+  push(ys, i)
+  n = n + length(ys)
+)
+print(toString(n))
+
+val ps: P[] = []
+push(ps, { "a": 1, "b": 2 })
+push(ps, { "a": 3, "b": 4 })
+print(toString(length(ps)))
+
+val mixed: AnyVal[] = [1, "two", 3.0]
+print(toString(length(mixed)))
+
+val bx: Box = { "xs": [7, 8, 9] }
+print(toString(length(bx["xs"])))
+
+val sumRec = (a: Int64[], i: Int32, acc: Int64): Int64 =>
+  if i >= length(a) then
+    acc
+  else
+    sumRec(a, i + 1, acc + a[i])
+print(toString(sumRec(xs, 0, 0)))
+"#);
+    assert_eq!(output, vec!["0", "5", "5 6", "6", "2", "3", "3", "109"]);
+}
+
+#[test]
 fn test_multiline_chain() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -8480,6 +8558,107 @@ print(toString(a(inc, 4)))
     assert!(specs <= 3, "mutual recursion minted {} callback specs", specs);
 }
 
+const TYPED_CLOSURE_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+val f1 = (x: Int64): Int64 => x * 3 + 1
+val f2 = (x: Int64): Int64 => x * 5 + 2
+val fs: ((Int64) => Int64)[] = [f1, f2]
+val h1 = (x: Float64): Float64 => x * 1.5
+val hs: ((Float64) => Float64)[] = [h1]
+val s1 = (s: String): String => "${s}!"
+val s2 = (s: String): Int32 => s.length()
+val ss: ((String) => String)[] = [s1]
+val ls: ((String) => Int32)[] = [s2]
+val widen = (x: Int32): Int32 => x + 1
+val wide: ((Int32) => Int64)[] = [widen]
+val b1 = (x: UInt8): Boolean => x > 3u8
+val bs: ((UInt8) => Boolean)[] = [b1]
+val mk = (k: Int64): (Int64) => Int64 => (x: Int64): Int64 => x + k
+val adders: ((Int64) => Int64)[] = [mk(10), mk(20)]
+type Box = { "run": (Int64) => Int64 }
+val bx: Box = { "run": mk(7) }
+val opaque = (g: Function, v: Int64): Int64 => g(v)
+var total: Int64 = 0
+range(0, 6).for(i =>
+  total = total + fs[i % 2](i) + adders[i % 2](i) + bx["run"](i)
+)
+print(toString(total))
+print(toString(hs[0](2.0)))
+print(ss[0]("hi"))
+print(toString(ls[0]("four")))
+print(toString(wide[0](41)))
+print(toString(bs[0](5u8)))
+print(toString(bs[0](2u8)))
+print(toString(opaque(f1, 4)))
+"#;
+
+#[test]
+fn test_typed_closure_entry_calls() {
+    // 0..6: fs/adders alternate; bx adds 7.
+    let out = run(TYPED_CLOSURE_SRC);
+    assert_eq!(out, vec!["234", "3.0", "hi!", "4", "42", "true", "false", "13"]);
+}
+
+#[test]
+fn test_typed_closure_entry_does_not_leak() {
+    // Live allocations must not grow with the number of calls (the program has a fixed one-off
+    // overhead independent of the loop count).
+    let few = live_allocs_with_leak_runtime(&TYPED_CLOSURE_SRC, "typed_closure_a");
+    let many = live_allocs_with_leak_runtime(&TYPED_CLOSURE_SRC.replace("range(0, 6)", "range(0, 600)"), "typed_closure_b");
+    if std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_some() {
+        assert!(few.is_some() && many.is_some(), "LIN_REQUIRE_LEAKCOUNT_RUNTIME is set but the leak-count runtime is not built");
+    }
+    if let (Some(few), Some(many)) = (few, many) {
+        assert_eq!(few, many, "typed closure calls leaked per call");
+    }
+}
+
+#[test]
+fn test_one_body_two_declared_signatures_get_distinct_typed_entries() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val inc = (x: Int32): Int32 => x + 1
+val a: ((Int32) => Int32)[] = [inc]
+val b: ((Int32) => Int64)[] = [inc]
+print(toString(a[0](41)))
+print(toString(b[0](41)))
+"#);
+    assert_eq!(out, vec!["42", "42"]);
+}
+
+#[test]
+fn test_typed_closure_string_returning_capturing_closure() {
+    let out = run(r#"import { print } from "std/io"
+val makeGreeter = (name: String) => () => "hi ${name}"
+val g0 = makeGreeter("alice")
+val g1 = makeGreeter("bob")
+print(g0())
+print(g1())
+"#);
+    assert_eq!(out, vec!["hi alice", "hi bob"]);
+}
+
+#[test]
+fn test_typed_closure_call_has_no_per_call_boxing_in_ir() {
+    let ir = build_ir(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+val f1 = (x: Int64): Int64 => x * 3 + 1
+val f2 = (x: Int64): Int64 => x * 5 + 2
+val fs: ((Int64) => Int64)[] = [f1, f2]
+var total: Int64 = 0
+range(0, 10).for(i =>
+  total = total + fs[i % 2](i)
+)
+print(total)
+"#);
+    let call = ir.find("%ir_typed_call").expect("a v1-signature closure call must have a typed arm");
+    let start = ir[..call].rfind("\ncls_typed").expect("typed arm label");
+    let end = start + ir[start..].find("br label %cls_merge").expect("typed arm end");
+    assert!(!ir[start..end].contains("lin_box_int64"), "the typed arm must not box its argument");
+}
+
 #[test]
 fn test_recursive_hof_lambda_chain_is_bounded() {
     let src = r#"import { print } from "std/io"
@@ -10493,6 +10672,11 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
 
 /// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_LOWERER_RC=1`).
 fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<u64> {
+    leak_counts_with_leak_runtime_env(source, tag, env).map(|(live, _)| live)
+}
+
+/// `(live_allocs, total_allocs)` of `source` run against the leak-count runtime, or `None` when it is not built.
+fn leak_counts_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<(u64, u64)> {
     let ws = workspace_root();
     let rt = match std::env::var_os("LIN_FUZZ_LEAK_RUNTIME") {
         Some(p) => PathBuf::from(p),
@@ -10523,13 +10707,16 @@ fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
     let out = Command::new(&bin).output().unwrap();
     let _ = fs::remove_file(&bin);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
-    let n = err
+    let line = err
         .lines()
         .find_map(|l| l.strip_prefix("LEAK_COUNT: live_allocs="))
-        .and_then(|r| r.split_whitespace().next())
-        .and_then(|n| n.parse().ok())
         .unwrap_or_else(|| panic!("no LEAK_COUNT line: {err}"));
-    Some(n)
+    let live = line.split_whitespace().next().and_then(|n| n.parse().ok());
+    let total = line.split("total_allocs=").nth(1).and_then(|n| n.trim().parse().ok());
+    match (live, total) {
+        (Some(l), Some(t)) => Some((l, t)),
+        _ => panic!("malformed LEAK_COUNT line: {err}"),
+    }
 }
 
 // #510: `make_response_object` stored a fresh empty `headers` map in the response with `lin_map_set`
@@ -40985,6 +41172,25 @@ print(toString(a[0]["rest"]["v"]))
     }
 }
 
+/// `sortBy` hands its key array to `lin_sort_perm` as a boxed union; the exact ownership verifier and
+/// ASan's leak detector must see that box released (the symbol is an audited borrower in `rc_insert`).
+#[test]
+fn test_sort_by_key_array_box_is_released() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { sortBy } from "std/array"
+type P = { "id": Int32, "name": String }
+val ps: P[] = [{ "id": 1, "name": "b" }, { "id": 2, "name": "a" }, { "id": 3, "name": "b" }]
+print(toString(ps.sortBy(p => p["name"]).map(p => p["id"])))
+print(toString([3, 1, 2].sortBy(x => x)))
+print(toString(["pear", "fig"].sortBy(s => s)))
+"##;
+    let src = src.replace("import { sortBy }", "import { map } from \"std/iter\"\nimport { sortBy }");
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["[2, 1, 3]", "[1, 2, 3]", "[\"fig\", \"pear\"]"]);
+    }
+}
+
 /// `hash`, `keys`, `merge`, `omit` and `mapValues` over sum-array elements viewed as `AnyVal` objects (#591).
 #[test]
 fn test_sum_array_elements_through_hash_keys_merge_omit_map_values() {
@@ -42364,6 +42570,36 @@ print(nullableKind(null))
 print(plain("error", null))
 "#);
     assert_eq!(output, vec!["14843393", "1", "3", "2", "none", "101"]);
+}
+
+#[test]
+fn test_inline_tagged_slot_stores_balance_and_overwrite() {
+    // Inline tagged-slot stores (#600): heap over scalar, scalar over heap, heap over heap,
+    // self-assignment and an immortal literal, repeated under a memory cap.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { toString } from "std/string"
+type Row = { "id": Int64, "name": String | Null, "w": Float64 | Null, "xs": Int32[] | Null }
+val ss: String[] = ["alpha", "be"]
+val row: Row = { "id": 1, "name": null, "w": null, "xs": null }
+var t = 0
+range(0, 600000).for(i =>
+  row["w"] = i * 0.5
+  row["name"] = ss[i % 2]
+  row["name"] = row["name"]
+  if row["name"] is String then row["name"] = row["name"]
+  if i % 3 == 0 then row["name"] = "lit"
+  if i % 5 == 0 then row["w"] = null
+  if i % 7 == 0 then row["name"] = null
+  row["xs"] = [i, i + 1]
+  t = t + (row["name"] ?? "").length + (row["xs"] ?? [0]).length
+)
+print(t)
+print(row["w"] ?? -1.0)
+print(row["name"])
+"#);
+    assert_eq!(output, vec!["2914282", "299999.5", "be"]);
 }
 
 #[test]
@@ -55254,6 +55490,486 @@ print(a["k"])
     assert_eq!(output, vec!["cons"]);
 }
 
+/// `==`/`!=` on records with heap, nested, nullable, array, map, tagged and float fields, on
+/// recursive sums, and through a different field order, a width-subtyped operand and an `AnyVal`
+/// operand. Expected values match the dynamic (materialising) comparison, including NaN.
+#[test]
+fn test_typed_equality_records_and_sums() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type Inner = { "s": String, "n": Int32 }
+type Rec = {
+  "name": String,
+  "inner": Inner,
+  "maybe": Inner | Null,
+  "xs": Int32[],
+  "m": { String: Int32 },
+  "opt": Int32 | Null,
+  "any": AnyVal,
+  "f": Float64
+}
+type Swapped = {
+  "f": Float64,
+  "any": AnyVal,
+  "opt": Int32 | Null,
+  "m": { String: Int32 },
+  "xs": Int32[],
+  "maybe": Inner | Null,
+  "inner": Inner,
+  "name": String
+}
+val inner = (s: String, n: Int32): Inner => { "s": s, "n": n }
+val mk = (name: String, i: Inner, mb: Inner | Null, xs: Int32[], opt: Int32 | Null, f: Float64): Rec => {
+  "name": name, "inner": i, "maybe": mb, "xs": xs, "m": { "a": 1 }, "opt": opt, "any": "x", "f": f
+}
+val show = (label: String, b: Boolean) => print("${label}: ${toString(b)}")
+val nan = 0.0 / 0.0
+
+val a = mk("n", inner("s", 1), null, [1, 2], null, 1.5)
+val b = mk("n", inner("s", 1), null, [1, 2], null, 1.5)
+show("eq", a == b)
+show("ne", a != b)
+show("diff name", a == mk("m", inner("s", 1), null, [1, 2], null, 1.5))
+show("diff nested", a == mk("n", inner("s", 2), null, [1, 2], null, 1.5))
+show("diff nested str", a == mk("n", inner("t", 1), null, [1, 2], null, 1.5))
+show("diff maybe", a == mk("n", inner("s", 1), inner("s", 1), [1, 2], null, 1.5))
+show("both maybe", mk("n", inner("s", 1), inner("q", 3), [1, 2], null, 1.5) == mk("n", inner("s", 1), inner("q", 3), [1, 2], null, 1.5))
+show("maybe differ", mk("n", inner("s", 1), inner("q", 3), [1, 2], null, 1.5) == mk("n", inner("s", 1), inner("q", 4), [1, 2], null, 1.5))
+show("diff arr", a == mk("n", inner("s", 1), null, [1, 3], null, 1.5))
+show("diff arr len", a == mk("n", inner("s", 1), null, [1], null, 1.5))
+show("diff opt", a == mk("n", inner("s", 1), null, [1, 2], 0, 1.5))
+show("opt both set", mk("n", inner("s", 1), null, [1, 2], 7, 1.5) == mk("n", inner("s", 1), null, [1, 2], 7, 1.5))
+show("diff float", a == mk("n", inner("s", 1), null, [1, 2], null, 2.5))
+show("nan self", mk("n", inner("s", 1), null, [1, 2], null, nan) == mk("n", inner("s", 1), null, [1, 2], null, nan))
+val nn = mk("n", inner("s", 1), null, [1, 2], null, nan)
+show("nan same value", nn == nn)
+show("nan ne", nn != nn)
+val c: Swapped = { "f": 1.5, "any": "x", "opt": null, "m": { "a": 1 }, "xs": [1, 2], "maybe": null, "inner": inner("s", 1), "name": "n" }
+show("swapped", a == c)
+show("swapped ne", a != c)
+
+type Pt = { "label": String, "x": Int64 }
+val p1: Pt = { "label": "a", "x": 1 }
+show("pt same ptr", p1 == p1)
+show("pt eq", p1 == { "label": "a", "x": 1 })
+show("pt ne", p1 == { "label": "a", "x": 2 })
+val widen = (o: { "label": String }): Boolean => o == { "label": "a" }
+show("open", widen(p1))
+val anyv: AnyVal = { "label": "a", "x": 1 }
+show("anyval", p1 == anyv)
+show("anyval rev", anyv == p1)
+
+type Num = { "k": "num", "v": Int64 }
+type Str = { "k": "str", "s": String }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Neg = { "k": "neg", "e": Expr | Null }
+type Expr = Num | Str | Add | Neg
+val n1: Expr = { "k": "num", "v": 1 }
+val n1b: Expr = { "k": "num", "v": 1 }
+val n2: Expr = { "k": "num", "v": 2 }
+val s1: Expr = { "k": "str", "s": "hi" }
+val s1b: Expr = { "k": "str", "s": "hi" }
+show("sum eq", n1 == n1b)
+show("sum ne value", n1 == n2)
+show("sum ne variant", n1 == s1)
+show("sum str eq", s1 == s1b)
+show("sum str ne", s1 == { "k": "str", "s": "ho" })
+val tree = (d: Int64, leaf: Int64): Expr =>
+  if d == 0 then { "k": "num", "v": leaf } else { "k": "add", "l": tree(d - 1, leaf), "r": tree(d - 1, leaf + 1) }
+show("tree eq", tree(6, 0) == tree(6, 0))
+show("tree ne", tree(6, 0) == tree(6, 1))
+val neg1: Expr = { "k": "neg", "e": null }
+val neg2: Expr = { "k": "neg", "e": null }
+val neg3: Expr = { "k": "neg", "e": n1 }
+show("nullable child both null", neg1 == neg2)
+show("nullable child one null", neg1 == neg3)
+show("nullable child eq", neg3 == { "k": "neg", "e": n1b })
+val nullableExpr = (flag: Boolean): Expr | Null => if flag then n1 else null
+show("nullable sum null null", nullableExpr(false) == nullableExpr(false))
+show("nullable sum val null", nullableExpr(true) == nullableExpr(false))
+show("nullable sum val val", nullableExpr(true) == nullableExpr(true))
+show("nullable sum null lit", nullableExpr(false) == null)
+"#;
+    assert_eq!(run(src), vec![
+        "eq: true",
+        "ne: false",
+        "diff name: false",
+        "diff nested: false",
+        "diff nested str: false",
+        "diff maybe: false",
+        "both maybe: true",
+        "maybe differ: false",
+        "diff arr: false",
+        "diff arr len: false",
+        "diff opt: false",
+        "opt both set: true",
+        "diff float: false",
+        "nan self: false",
+        "nan same value: false",
+        "nan ne: true",
+        "swapped: true",
+        "swapped ne: false",
+        "pt same ptr: true",
+        "pt eq: true",
+        "pt ne: false",
+        "open: false",
+        "anyval: true",
+        "anyval rev: true",
+        "sum eq: true",
+        "sum ne value: false",
+        "sum ne variant: false",
+        "sum str eq: true",
+        "sum str ne: false",
+        "tree eq: true",
+        "tree ne: false",
+        "nullable child both null: true",
+        "nullable child one null: false",
+        "nullable child eq: true",
+        "nullable sum null null: true",
+        "nullable sum val null: false",
+        "nullable sum val val: true",
+        "nullable sum null lit: true",
+    ]);
+}
+
+/// Typed equality over record arrays (live, frozen, scalar-only), `String | Null` against a
+/// literal, mixed-type unions, and sum values read out of an array.
+#[test]
+fn test_typed_equality_arrays_and_union_literals() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { range, for, reduce } from "std/iter"
+import { frozen } from "std/async"
+
+type P = { "name": String, "x": Int64 }
+type Q = { "x": Int64, "y": Int64 }
+val show = (label: String, b: Boolean) => print("${label}: ${toString(b)}")
+val mkArr = (n: Int64, last: Int64): P[] =>
+  range(0, n).reduce([], (acc: P[], i: Int64): P[] =>
+    push(acc, { "name": "n${i}", "x": if i == n - 1 then last else i })
+    acc
+  )
+val a1 = mkArr(5, 4)
+val a2 = mkArr(5, 4)
+val a3 = mkArr(5, 9)
+val a4 = mkArr(4, 3)
+show("arr eq", a1 == a2)
+show("arr ne", a1 != a2)
+show("arr last differs", a1 == a3)
+show("arr len differs", a1 == a4)
+show("arr self", a1 == a1)
+show("arr empty", mkArr(0, 0) == mkArr(0, 0))
+val f1 = frozen(mkArr(5, 4))
+show("frozen vs live", f1 == a1)
+show("live vs frozen", a1 == f1)
+show("frozen vs frozen", f1 == frozen(mkArr(5, 4)))
+show("frozen vs differs", f1 == a3)
+val qa: Q[] = [{ "x": 1, "y": 2 }, { "x": 3, "y": 4 }]
+val qb: Q[] = [{ "x": 1, "y": 2 }, { "x": 3, "y": 4 }]
+val qc: Q[] = [{ "x": 1, "y": 2 }, { "x": 3, "y": 5 }]
+show("scalar rec arr eq", qa == qb)
+show("scalar rec arr ne", qa == qc)
+
+val names: (String | Null)[] = [null, "a", "lit", "lit!", ""]
+range(0, 5).for(i =>
+  val s = names[i]
+  print("${toString(i)} ${toString(s == "lit")} ${toString(s != "lit")} ${toString("lit" == s)} ${toString(s == "")}")
+)
+val mixed: (String | Int32 | Null)[] = [null, "lit", 5, "x"]
+range(0, 4).for(i =>
+  val s = mixed[i]
+  print("m${toString(i)} ${toString(s == "lit")} ${toString(s == "x")}")
+)
+type R = { "kind": "r", "n": Int32 }
+type T = { "kind": "t", "s": String }
+type U = R | T
+val us: U[] = [{ "kind": "r", "n": 1 }, { "kind": "t", "s": "a" }, { "kind": "r", "n": 1 }, { "kind": "t", "s": "b" }]
+range(0, 4).for(i =>
+  print("u${toString(i)} ${toString(us[i] == us[0])} ${toString(us[i] == us[1])}")
+)
+"#;
+    assert_eq!(run(src), vec![
+        "arr eq: true",
+        "arr ne: false",
+        "arr last differs: false",
+        "arr len differs: false",
+        "arr self: true",
+        "arr empty: true",
+        "frozen vs live: true",
+        "live vs frozen: true",
+        "frozen vs frozen: true",
+        "frozen vs differs: false",
+        "scalar rec arr eq: true",
+        "scalar rec arr ne: false",
+        "0 false true false false",
+        "1 false true false false",
+        "2 true false true false",
+        "3 false true false false",
+        "4 false true false true",
+        "m0 false false",
+        "m1 true false",
+        "m2 false false",
+        "m3 false true",
+        "u0 true false",
+        "u1 false true",
+        "u2 true false",
+        "u3 false false",
+    ]);
+}
+
+/// A 200k-node linear sum chain compares equal in constant stack (the last self-child of a variant
+/// is compared by a jump to the function entry), under a 1 MiB stack limit, optimised or not.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_typed_equality_deep_sum_chain_constant_stack() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+type L = { "k": "leaf" } | { "k": "node", "next": L }
+val chain = (n: Int64): L =>
+  range(0, n).reduce({ "k": "leaf" }, (acc: L, i: Int64): L => { "k": "node", "next": acc })
+val a = chain(200000)
+print(toString(a == chain(200000)))
+print(toString(a == chain(199999)))
+"#;
+    fs::write(&src_path, src).unwrap();
+    for no_opt in [false, true] {
+        let mut cmd = lin_cmd();
+        cmd.args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()]);
+        if no_opt { cmd.env("LIN_NO_OPT", "1"); } else { cmd.env_remove("LIN_NO_OPT"); }
+        let compile = cmd.current_dir(&ws).output().expect("failed to invoke lin binary — run `cargo build -p lin` first");
+        assert!(compile.status.success(), "compilation failed: {}", String::from_utf8_lossy(&compile.stderr));
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("ulimit -s 1024; exec \"$0\"")
+            .arg(&bin_path)
+            .output()
+            .expect("failed to run compiled binary");
+        assert!(
+            out.status.success(),
+            "runtime error (no_opt={no_opt}): {}\nstdout: {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true\nfalse");
+    }
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&bin_path);
+}
+
+/// The typed equality paths allocate nothing per comparison: total allocations of a program that
+/// compares heap-field records, sums, record arrays and `String | Null` against a literal do not
+/// grow with the comparison count.
+#[test]
+fn test_typed_equality_does_not_allocate_per_comparison() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range }} from "std/iter"
+type P = {{ "name": String, "x": Int64 }}
+type Shape = {{ "kind": "circle", "r": Int64 }} | {{ "kind": "square", "side": Int64, "tag": String }}
+val p: P = {{ "name": "a", "x": 1 }}
+val q: P = {{ "name": "a", "x": 1 }}
+val ps: P[] = [p, q]
+val qs: P[] = [q, p]
+val c: Shape = {{ "kind": "square", "side": 2, "tag": "t" }}
+val d: Shape = {{ "kind": "square", "side": 2, "tag": "t" }}
+val s: String | Null = "lit"
+var hits: Int64 = 0
+range(0, {n}).for(i =>
+  hits = hits + (if p == q then 1 else 0)
+  hits = hits + (if c == d then 1 else 0)
+  hits = hits + (if ps == qs then 1 else 0)
+  hits = hits + (if s == "lit" then 1 else 0)
+)
+print(toString(hits))
+"#);
+    let total = |src: &str, tag: &str| -> Option<u64> {
+        let ws = workspace_root();
+        let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
+        if !rt.exists() {
+            eprintln!("skipped: leak-count runtime not built");
+            return None;
+        }
+        let src_path = ws.join(format!("target/lin_leak_{tag}.lin"));
+        let bin = ws.join(format!("target/lin_leak_{tag}"));
+        fs::write(&src_path, src).unwrap();
+        let compile = lin_cmd()
+            .args(["build", src_path.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .env("LIN_RUNTIME_LIB", &rt)
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin");
+        let _ = fs::remove_file(&src_path);
+        assert!(compile.status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+        let out = Command::new(&bin).output().unwrap();
+        let _ = fs::remove_file(&bin);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        let n = err
+            .lines()
+            .find_map(|l| l.split("total_allocs=").nth(1))
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no total_allocs in: {err}"));
+        Some(n)
+    };
+    let (Some(a), Some(b)) = (total(&prog(10), "teq_a"), total(&prog(1000), "teq_b")) else { return };
+    assert_eq!(a, b, "allocations grew with the comparison count ({a} -> {b})");
+}
+
+/// Operands of the same shape but a different declaration order (so a different packed layout)
+/// compare by value: the typed paths are taken only for an identical layout.
+#[test]
+fn test_typed_equality_reordered_layouts_compare_by_value() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type A = { "k": "x", "a": Int64, "s": String } | { "k": "y" }
+type B = { "k": "x", "s": String, "a": Int64 } | { "k": "y" }
+val a: A = { "k": "x", "a": 7, "s": "hello" }
+val b: B = { "k": "x", "s": "hello", "a": 7 }
+val c: B = { "k": "x", "s": "hello", "a": 8 }
+print(toString(a == b))
+print(toString(a != b))
+print(toString(a == c))
+print(toString(b == a))
+type P = { "name": String, "x": Int64 }
+type W = { "x": Int64, "name": String }
+val ps: P[] = [{ "name": "a", "x": 1 }, { "name": "b", "x": 2 }]
+val ws: W[] = [{ "x": 1, "name": "a" }, { "x": 2, "name": "b" }]
+val ws2: W[] = [{ "x": 1, "name": "a" }, { "x": 3, "name": "b" }]
+print(toString(ps == ws))
+print(toString(ws == ps))
+print(toString(ps == ws2))
+"#;
+    assert_eq!(run(src), vec!["true", "false", "false", "true", "true", "true", "false"]);
+}
+/// #692: a record literal assigned to a sum-typed `var` (or returned from an un-annotated `reduce`
+/// callback) was materialized to nested maps and re-projected every step, O(depth) per step. A
+/// 50000-deep chain built both ways must finish promptly, sum correctly and not leak.
+fn sum_chain_program(n: u32, tail: &str) -> String {
+    let head = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, reduce, while } from "std/iter"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+val sumList = (l: L): Int64 =>
+  var cur: L = l
+  var total: Int64 = 0
+  while(() =>
+    match cur
+      is Cons =>
+        total = total + cur["v"]
+        cur = cur["rest"]
+        true
+      is Nil => false
+  )
+  total
+val viaVar = (n: Int32): Int64 =>
+  var acc: L = { "k": "nil" }
+  range(0, n).for(i => acc = { "k": "cons", "v": i, "rest": acc })
+  sumList(acc)
+val viaReduce = (n: Int32): Int64 =>
+  val nil: L = { "k": "nil" }
+  sumList(range(0, n).reduce(nil, (a: L, i: Int32) => { "k": "cons", "v": i, "rest": a }))
+"##;
+    format!("{head}{}\n", tail.replace('N', &n.to_string()))
+}
+
+#[test]
+fn test_sum_chain_through_var_and_reduce_is_linear() {
+    let src = sum_chain_program(50000, "print(toString(viaVar(N)))\nprint(toString(viaReduce(N)))");
+    assert_eq!(run(&src), vec!["1249975000", "1249975000"]);
+}
+
+#[test]
+fn test_sum_chain_through_var_and_reduce_does_not_leak() {
+    let tail = "print(toString(viaVar(N) + viaReduce(N)))";
+    let small = leak_counts_with_leak_runtime_env(&sum_chain_program(500, tail), "sumchain_a", &[]);
+    let big = leak_counts_with_leak_runtime_env(&sum_chain_program(3000, tail), "sumchain_b", &[]);
+    let (Some((live_a, total_a)), Some((live_b, total_b))) = (small, big) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh); set LIN_REQUIRE_LEAKCOUNT_RUNTIME=1 to make this fatal");
+        return;
+    };
+    assert_eq!(live_a, live_b, "live allocations grew with chain length: {live_a} -> {live_b}");
+    // 6x the chain length: a linear build allocates about 6x as much, a per-step re-projection far more.
+    assert!(total_b < total_a * 12, "allocations grew superlinearly with chain length: {total_a} -> {total_b}");
+}
+
+/// #692 review: the chain's sum child is kept packed only into the sum's own recursive slot. A sum-typed
+/// value stored into a `AnyVal`-typed field of another sum's variant is materialized, so it
+/// prints, compares and narrows like any object.
+#[test]
+fn test_sealed_variant_into_sum_non_recursive_sum_field_is_materialized() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+type B = { "t": "x" }
+type AA = { "t": "w", "inner": AnyVal }
+type WW = AA | B
+val run = (): Null =>
+  val l: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+  var x: WW = { "t": "x" }
+  x = { "t": "w", "inner": l }
+  print(toString(x))
+  match x
+    is AA =>
+      print(toString(x["inner"]))
+      print(toString(x["inner"] == x["inner"]))
+    else => print("no")
+  null
+run()
+"##);
+    assert_eq!(
+        out,
+        vec![
+            r##"{"t": "w", "inner": {"k": "cons", "v": 1, "rest": {"k": "nil"}}}"##,
+            r##"{"k": "cons", "v": 1, "rest": {"k": "nil"}}"##,
+            "true",
+        ]
+    );
+}
+
+/// #692 review: a sum child assigned into a new node through a `var` is shared by reference, exactly like
+/// the same literal bound with `val` and like a nested record field (records are reference types).
+#[test]
+fn test_sum_child_through_var_is_shared_like_val_and_records() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+type H = { "l": L }
+type R = { "v": Int64 }
+type Box = { "r": R }
+val run = (): Null =>
+  val l: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+  val h: H = { "l": l }
+  var viaVar: L = { "k": "nil" }
+  viaVar = { "k": "cons", "v": 2, "rest": l }
+  val viaVal: L = { "k": "cons", "v": 2, "rest": l }
+  val any: AnyVal = h
+  any["l"]["v"] = 99
+  print(toString(h["l"]["v"]))
+  print(toString(viaVar["rest"]["v"]))
+  print(toString(viaVal["rest"]["v"]))
+  val r: R = { "v": 1 }
+  val bx: Box = { "r": r }
+  r["v"] = 99
+  print(toString(bx["r"]["v"]))
+  null
+run()
+"##);
+    assert_eq!(out, vec!["99", "99", "99", "99"]);
+}
+
 const PAPP_FIXTURE_PROG: &str = r#"import { print } from "std/io"
 import { expect, toBe, withFixture } from "std/test"
 type Conn = { "conn": Int32 }
@@ -55397,3 +56113,142 @@ print(k(-1.0))
     assert_eq!(out, vec!["3", "null", "3.0", "null"]);
 }
 
+
+fn map_wide_record_program(slot: &str, body: &str) -> String {
+    format!(
+        r#"import {{ print }} from "std/io"
+type Narrow = {{ "type": String }}
+val main = (s: String) =>
+  val jx: AnyVal = 0
+  val wide = {{ "type": s, "extra": 99, "blob": jx }}
+  var m: {{ String: {slot} }} = {{}}
+  m["key"] = wide
+  wide["type"] = "changed"
+{body}
+main("orig")
+"#
+    )
+}
+
+// A wider record stored into a typed map is projected into the map's value layout at the store: reads see
+// the narrow record, sharing with the source is severed, and the extra fields are gone. The build-and-run
+// check asserts the behaviour everywhere; under ASan with leak detection the repeated reads must also leave
+// no projected struct behind (the leak-count runtime does not see these allocations, so there is no
+// allocation-count check).
+#[test]
+fn test_map_store_of_wider_record_projects_once() {
+    let bare = map_wide_record_program(
+        "Narrow",
+        r#"  val a = m["key"]["type"]
+  val b = m["key"]["type"]
+  print("${a} ${b} ${m["key"]["extra"] ?? "none"}")"#,
+    );
+    let nullable = map_wide_record_program(
+        "Narrow | Null",
+        r#"  val r = m["key"]
+  val t = match r
+    is Null => "absent"
+    else => r["type"]
+  val u = match m["key"]
+    is Null => "absent"
+    else => "present"
+  print("${t} ${t} ${u}")"#,
+    );
+    for (src, expected) in [(&bare, "orig orig none"), (&nullable, "orig orig present")] {
+        assert_eq!(run(src), vec![expected], "{src}");
+        if let Some(output) = run_asan_case(src, true, true) {
+            assert_eq!(output, vec![expected], "{src}");
+        }
+    }
+}
+
+const SUM_PUSH_DECLS: &str = r#"import { print } from "std/io"
+import { map, filter } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val ev = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 0
+val num = (v: Int32): Ex => { "k": "num", "v": v }
+val add = (l: Ex | Null, r: Ex | Null): Ex => { "k": "add", "l": l, "r": r }
+"#;
+
+// A freshly built sum node pushed into an `Ex[]` result (the rebuilding `map` callback) is handed to the
+// array: the slot keeps its own reference and the caller's is consumed, so the node is freed with the array.
+#[test]
+fn test_push_of_fresh_sum_node_into_sum_array_under_asan() {
+    let src = format!(
+        r#"{SUM_PUSH_DECLS}val xs: Ex[] = [add(num(1), null), num(2), add(add(num(3), num(4)), null)]
+print(xs.map(x => add(x, null)))
+print(xs.map(x => add(x, null)).map(y => ev(y)))
+"#
+    );
+    if let Some(output) = run_asan_case_full(&src, None, true, true, false) {
+        assert_eq!(
+            output,
+            vec![
+                r#"[{"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 1}, "r": null}, "r": null}, {"k": "add", "l": {"k": "num", "v": 2}, "r": null}, {"k": "add", "l": {"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 3}, "r": {"k": "num", "v": 4}}, "r": null}, "r": null}]"#,
+                "[1, 2, 7]"
+            ]
+        );
+    }
+}
+
+#[test]
+fn test_push_of_fresh_sum_node_into_sum_array_does_not_leak_per_call() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ for, range }} from "std/iter"
+{SUM_PUSH_DECLS}val xs: Ex[] = [num(1), add(num(2), null)]
+var total = 0
+range(0, {n}).for(i =>
+  val ys = xs.map(x => add(x, null))
+  total = total + ev(ys[1])
+)
+print(total)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sumpush_a"),
+        live_allocs_with_leak_runtime(&prog(500), "sumpush_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): pushing a fresh sum node leaks it");
+}
+
+const SUM_PUSH_REBUILD_PROG: &str = r#"import { push } from "std/array"
+val rebuild = (xs: Ex[]): Ex[] =>
+  var out: Ex[] = []
+  push(out, add(xs[0], null))
+  push(out, num(7))
+  out
+val anyv = (e: Ex): AnyVal[] =>
+  var out: AnyVal[] = []
+  push(out, e)
+  push(out, add(e, null))
+  out
+val xs: Ex[] = [num(1), add(num(2), null)]
+print(rebuild(xs).map(y => ev(y)))
+print(anyv(num(5)))
+"#;
+
+// The push drops the caller's reference only when the ownership pass took the element's class. A function the pass
+// leaves to the lowerer (`LIN_RC_INSERT_SKIP`) keeps its scope-exit Release, so the push must not also release.
+// The `AnyVal[]` array stores a materialized copy, so a consumed node must be released there too.
+#[test]
+fn test_push_of_sum_node_matches_the_ownership_passs_accounting_under_asan() {
+    let src = format!("{SUM_PUSH_DECLS}{SUM_PUSH_REBUILD_PROG}");
+    let expected = vec![
+        "[1, 7]".to_string(),
+        r#"[{"k": "num", "v": 5}, {"k": "add", "l": {"k": "num", "v": 5}, "r": null}]"#.to_string(),
+    ];
+    for env in [&[][..], &[("LIN_RC_INSERT_SKIP", "push")][..], &[("LIN_RC_INSERT_SKIP", "rebuild")][..]] {
+        if let Some(output) = run_asan_case_full_env(&src, None, true, true, false, env) {
+            assert_eq!(output, expected, "env {env:?}");
+        }
+    }
+}

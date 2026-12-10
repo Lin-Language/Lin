@@ -1,0 +1,33 @@
+// Micro: a recursive sum-type chain built by assigning a record literal to a `var` of the sum type and
+// by returning an un-annotated literal from a `reduce` callback. Each step must stay O(1), not
+// re-project the existing chain (#692).
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, reduce, while } from "std/iter"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+val sumList = (l: L): Int64 =>
+  var cur: L = l
+  var total: Int64 = 0
+  while(() =>
+    match cur
+      is Cons =>
+        total = total + cur["v"]
+        cur = cur["rest"]
+        true
+      is Nil => false
+  )
+  total
+val viaVar = (n: Int32): Int64 =>
+  var acc: L = { "k": "nil" }
+  range(0, n).for(i => acc = { "k": "cons", "v": i, "rest": acc })
+  sumList(acc)
+val viaReduce = (n: Int32): Int64 =>
+  val nil: L = { "k": "nil" }
+  sumList(
+    range(0, n).reduce(nil, (a: L, i: Int32) => { "k": "cons", "v": i, "rest": a })
+  )
+var total: Int64 = 0
+range(0, 150).for(r => total = total + viaVar(20000) + viaReduce(20000))
+print(toString(total))

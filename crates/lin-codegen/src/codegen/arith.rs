@@ -284,6 +284,7 @@ impl<'ctx> Codegen<'ctx> {
         lv: BasicValueEnum<'ctx>,
         rv: BasicValueEnum<'ctx>,
         ty: &Type,
+        rty: &Type,
         negate: bool,
     ) -> BasicValueEnum<'ctx> {
         let i64_ty = self.context.i64_type();
@@ -313,6 +314,13 @@ impl<'ctx> Codegen<'ctx> {
                 .unwrap_basic()
                 .into_int_value();
             self.builder.int_truncate(eq_i8, self.context.bool_type(), "meq_b")
+        } else if Self::sealed_array_elem(ty).is_some_and(|f| {
+            Self::record_eq_supported(f)
+                && Self::sealed_array_elem(rty).is_some_and(|rf| Type::same_layout(f, rf))
+        }) {
+            let fields = Self::sealed_array_elem(ty).unwrap().clone();
+            let ef = self.get_or_build_record_array_eq(&fields);
+            self.builder.call(ef, &[lv.into(), rv.into()], "saeq").try_as_basic_value().unwrap_basic().into_int_value()
         } else if Self::sealed_array_elem(ty).is_some() {
             // Sealed-record array equality (Stage 3): materialize both to the tagged Object[] view
             // and compare structurally (deep, order-independent per element). Fail-safe; equality is
@@ -636,6 +644,16 @@ impl<'ctx> Codegen<'ctx> {
                     let eq = self.sealed_eq(lv, rv, &fields);
                     return if matches!(op, BinOp::NotEq) { self.builder.not(eq, "sealed_ne").into() } else { eq.into() };
                 }
+                // Same layout with heap fields: a generated per-layout equality function compares the
+                // slots in place (no materialised maps). Mixed or unsupported shapes fall through.
+                if l_sealed && r_sealed && lty.layout_eq(rty) && !all_scalar(lty) && lv.is_pointer_value() && rv.is_pointer_value() {
+                    let fields = Self::sealed_scalar_fields(lty).unwrap().clone();
+                    if Self::record_eq_supported(&fields) {
+                        let ef = self.get_or_build_record_eq(&fields);
+                        let eq = self.builder.call(ef, &[lv.into(), rv.into()], "rec_eq").try_as_basic_value().unwrap_basic().into_int_value();
+                        return if matches!(op, BinOp::NotEq) { self.builder.not(eq, "rec_ne").into() } else { eq.into() };
+                    }
+                }
                 // Same field set and types in a DIFFERENT layout (field order), all scalar: compare by name.
                 if l_sealed && r_sealed && lty == rty && all_scalar(lty) && all_scalar(rty)
                     && lv.is_pointer_value() && rv.is_pointer_value()
@@ -694,6 +712,54 @@ impl<'ctx> Codegen<'ctx> {
                 return if matches!(op, BinOp::NotEq) {
                     self.builder.not(is_null, "ir_nne").into()
                 } else { is_null.into() };
+            }
+        }
+        // Two boxed values of the SAME sum type: when both boxes hold a `TAG_SUMNODE` node, compare
+        // the nodes with the generated equality function; any other box content (a materialised map,
+        // null) goes through `lin_tagged_eq`.
+        if matches!(op, BinOp::Eq | BinOp::NotEq) && lv.is_pointer_value() && rv.is_pointer_value()
+            && Self::is_union_type(lty) && Self::is_union_type(rty)
+        {
+            let sum_of = |t: &Type| if Self::is_sum_type(t) { Some(t.clone()) } else { Self::nullable_sum_type(t) };
+            if let (Some(ls), Some(rs)) = (sum_of(lty), sum_of(rty)) {
+                if ls.layout_eq(&rs) && Self::sum_eq_supported(&ls) {
+                    let i8_ty = self.context.i8_type();
+                    let i64_ty = self.context.i64_type();
+                    let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                    let bool_ty = self.context.bool_type();
+                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    let lsafe = self.tagged_or_null_box(lv.into_pointer_value());
+                    let rsafe = self.tagged_or_null_box(rv.into_pointer_value());
+                    let ltag = self.builder.load(i8_ty, lsafe, "bse_ltag").into_int_value();
+                    let rtag = self.builder.load(i8_ty, rsafe, "bse_rtag").into_int_value();
+                    let sn = i8_ty.const_int(lin_common::tags::TAG_SUMNODE as u64, false);
+                    let lis = self.builder.int_compare(IntPredicate::EQ, ltag, sn, "bse_lsn");
+                    let ris = self.builder.int_compare(IntPredicate::EQ, rtag, sn, "bse_rsn");
+                    let both = self.builder.and(lis, ris, "bse_both");
+                    let fast_bb = self.context.append_basic_block(llvm_fn, "bse_fast");
+                    let slow_bb = self.context.append_basic_block(llvm_fn, "bse_slow");
+                    let join_bb = self.context.append_basic_block(llvm_fn, "bse_join");
+                    self.builder.conditional_branch(both, fast_bb, slow_bb);
+                    self.builder.position_at_end(fast_bb);
+                    let off8 = i64_ty.const_int(8, false);
+                    let lpp = unsafe { self.builder.gep(i8_ty, lsafe, &[off8], "bse_lpp") };
+                    let rpp = unsafe { self.builder.gep(i8_ty, rsafe, &[off8], "bse_rpp") };
+                    let ln = self.builder.load(ptr_ty, lpp, "bse_ln");
+                    let rn = self.builder.load(ptr_ty, rpp, "bse_rn");
+                    let fast = self.emit_sum_eq_call(&ls, ln, rn);
+                    let fast_end = self.builder.get_insert_block().unwrap();
+                    self.builder.unconditional_branch(join_bb);
+                    self.builder.position_at_end(slow_bb);
+                    let eq_fn = self.get_or_declare_fn("lin_tagged_eq", i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                    let slow = self.emit_u8_call_is_true(eq_fn, lv, rv, "bse_slow_eq");
+                    let slow_end = self.builder.get_insert_block().unwrap();
+                    self.builder.unconditional_branch(join_bb);
+                    self.builder.position_at_end(join_bb);
+                    let phi = self.builder.phi(bool_ty, "bse_res");
+                    phi.add_incoming(&[(&fast, fast_end), (&slow, slow_end)]);
+                    let eq = phi.as_basic_value().into_int_value();
+                    return if matches!(op, BinOp::NotEq) { self.builder.not(eq, "bse_ne").into() } else { eq.into() };
+                }
             }
         }
         // `boxed == "literal"` / `boxed != "literal"`: test the tag and compare the string payload
@@ -885,8 +951,8 @@ impl<'ctx> Codegen<'ctx> {
             BinOp::Mul => self.compile_arith_op(lv, rv, lty, "mul"),
             BinOp::Div => self.compile_div(lv, rv, lty),
             BinOp::Mod => self.compile_mod(lv, rv, lty),
-            BinOp::Eq => self.compile_eq(lv, rv, lty, false),
-            BinOp::NotEq => self.compile_eq(lv, rv, lty, true),
+            BinOp::Eq => self.compile_eq(lv, rv, lty, rty, false),
+            BinOp::NotEq => self.compile_eq(lv, rv, lty, rty, true),
             BinOp::Lt => self.compile_cmp(lv, rv, lty, IntPredicate::SLT, IntPredicate::ULT, FloatPredicate::OLT),
             BinOp::LtEq => self.compile_cmp(lv, rv, lty, IntPredicate::SLE, IntPredicate::ULE, FloatPredicate::OLE),
             BinOp::Gt => self.compile_cmp(lv, rv, lty, IntPredicate::SGT, IntPredicate::UGT, FloatPredicate::OGT),

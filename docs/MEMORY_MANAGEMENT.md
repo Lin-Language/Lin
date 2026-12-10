@@ -87,28 +87,29 @@ pub struct LinMap {
 
 `lin_map_release` at rc==0 releases all string keys (when `key_kind == KEY_KIND_STRING`) and all heap-typed values, then frees the `ctrl`, `slots`, and `order` allocations and the header.
 
-### Closure (48 bytes, `memory.rs`)
+### Closure (56 bytes, `memory.rs`)
 
 There is no named `LinClosure` Rust struct; the layout is written by codegen (`make_closure_struct_desc_caps`) and documented in `lin_closure_release`:
 
 ```
 Offset  Field               Type   Notes
 0       refcount            u32    bumped on retain, freed at 0
-4       _pad                u32    alignment
+4       signature id        u32    typed-entry signature (0 = none); see below
 8       fn_ptr              ptr    LLVM function: (env_ptr, args...) -> ret
 16      env_ptr             ptr    heap env struct, or null for non-capturing
 24      env_size            u64    byte-size of env allocation; 0 when env_ptr is null
 32      default_descriptor  ptr    static global (default-arg desc), or null; never freed here
 40      capture_descriptor  ptr    static global (capture desc, ADR-041), or null; never freed here
+48      typed_fn            ptr    (env_ptr, T...) -> R, valid when the signature id is non-zero
 ```
 
-All closures use this uniform 48-byte layout and the `fn_ptr(env_ptr, args...)` calling convention. The **env struct** is `{ u64 size @0, cap0 @8, cap1 @16, … }` — captured values sit at 8-byte slots starting at offset 8. The **capture descriptor** (a static global pointed to from closure offset 40) is `{ u32 count, u8 kinds[count] }` with one `CAP_*` byte per captured slot; when non-null, the closure *owns* one reference per owning capture, so `lin_closure_release` releases each before freeing the env and the 48-byte struct.
+All closures use this uniform 56-byte layout. `fn_ptr` is the boxed entry (`(env_ptr, boxed args...) -> boxed result`), which runtime callers use. A closure whose signature is over scalars and `String` also carries a typed entry at offset 48 and a signature id at offset 4 (a nibble encoding of return then parameter types, `Codegen::closure_sig_id`); a call site whose static function type has that signature compares the id and calls the typed entry with raw arguments, and any other closure takes the boxed entry. The **env struct** is `{ u64 size @0, cap0 @8, cap1 @16, … }` — captured values sit at 8-byte slots starting at offset 8. The **capture descriptor** (a static global pointed to from closure offset 40) is `{ u32 count, u8 kinds[count] }` with one `CAP_*` byte per captured slot; when non-null, the closure *owns* one reference per owning capture, so `lin_closure_release` releases each before freeing the env and the 56-byte struct.
 
 ### Sealed records and sum nodes
 
 Both are unboxed, descriptor-driven, refcount-first headers of **24 bytes** (`SEALED_HEADER` / `SUMNODE_HEADER`):
 
-- **Sealed record** (`sealed.rs`, `TAG_RECORD`): `[ u32 refcount | u32 size | u64 desc_ptr | inline fields… ]`. `desc_ptr` is a static, codegen-emitted field descriptor (a count plus `KIND_*` bytes: `KIND_STRING`/`KIND_ARRAY`/`KIND_SEALED`/`KIND_MAP`/`KIND_SUMNODE_FIELD`/`KIND_TAGGED`), or null for a scalar-only record. A `KIND_TAGGED` slot (stage 7, ADR-118) is NOT a pointer: it is a 16-byte inline `TaggedVal { tag, pad, payload }` (8-aligned) holding any `Scalar | Null`, `T | Null`, other union, `AnyVal`, function or opaque-handle field; the descriptor walk releases, retains, freezes and thread-transfers its payload by tag, and a zeroed slot is `TAG_NULL`, so a fresh record starts with every such field `null`. `lin_tagged_slot_read` hands out a fresh +1 box of a slot, `lin_tagged_slot_set` stores a borrowed box (retain new, release old). `lin_sealed_release(ptr, size)` walks the descriptor, releases each heap field, then frees; `lin_sealed_release_self(ptr)` reads `size` from the header first.
+- **Sealed record** (`sealed.rs`, `TAG_RECORD`): `[ u32 refcount | u32 size | u64 desc_ptr | inline fields… ]`. `desc_ptr` is a static, codegen-emitted field descriptor (a count plus `KIND_*` bytes: `KIND_STRING`/`KIND_ARRAY`/`KIND_SEALED`/`KIND_MAP`/`KIND_SUMNODE_FIELD`/`KIND_TAGGED`), or null for a scalar-only record. A `KIND_TAGGED` slot (stage 7, ADR-118) is NOT a pointer: it is a 16-byte inline `TaggedVal { tag, pad, payload }` (8-aligned) holding any `Scalar | Null`, `T | Null`, other union, `AnyVal`, function or opaque-handle field; the descriptor walk releases, retains, freezes and thread-transfers its payload by tag, and a zeroed slot is `TAG_NULL`, so a fresh record starts with every such field `null`. `lin_tagged_slot_read` hands out a fresh +1 box of a slot, `lin_tagged_slot_set` stores a borrowed box (retain new, release old); a concrete scalar, string, array or map is stored inline instead, releasing a heap old payload via `lin_tagged_payload_release`. `lin_sealed_release(ptr, size)` walks the descriptor, releases each heap field, then frees; `lin_sealed_release_self(ptr)` reads `size` from the header first.
 - **Sum node** (`sumnode.rs`, `TAG_SUMNODE`): `[ u32 refcount | u32 size | u64 desc_ptr | u32 tag | u32 _pad | inline payload… ]` — an inline discriminant `tag` at offset 16. `lin_sumnode_release(ptr, size)` / `lin_sumnode_release_self(ptr)` release the active variant's heap fields via the descriptor, then free.
 
 ### `TaggedVal` box (`tagged.rs`)
@@ -137,7 +138,7 @@ Some tags name opaque runtime handles, not ordinary RC graphs: `TAG_PROMISE` (16
 | `lin_string_release(s)` | Decrements; frees the single allocation at zero. |
 | `lin_array_release(arr)` | Decrements; at zero, **recursively releases** heap-typed elements (tags `TAG_STR`, `TAG_ARRAY`, `TAG_MAP`, `TAG_RECORD`, `TAG_SUMNODE`, `TAG_FUNCTION`), or descriptor-walks sealed layouts, then frees header + data. Flat scalar arrays skip recursion. |
 | `lin_map_release(map)` | Decrements; at zero, releases string keys and heap-typed values, then frees `ctrl`/`slots`/`order` + header. |
-| `lin_closure_release(ptr)` | Decrements; at zero, releases owning captures via the capture descriptor (offset 40), then frees the env (size at offset 24) and the 48-byte struct. |
+| `lin_closure_release(ptr)` | Decrements; at zero, releases owning captures via the capture descriptor (offset 40), then frees the env (size at offset 24) and the 56-byte struct. |
 | `lin_sealed_release{,_self}` / `lin_sumnode_release{,_self}` | Decrement; at zero, descriptor-walk the heap fields of the (active variant of the) record, then free. |
 | `lin_tagged_release(p)` | Releases the inner heap value by tag, then frees the 16-byte `TaggedVal` box. |
 
