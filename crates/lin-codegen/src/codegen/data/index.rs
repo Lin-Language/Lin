@@ -688,6 +688,10 @@ impl<'ctx> Codegen<'ctx> {
             // representation of a `T | Null` value is a RAW struct pointer or null, never a
             // `TaggedVal*`. Read the owned element box and project it (fresh +1 struct / null).
             if let (Some(fields), true) = (Self::nr_like_fields(result_ty), Self::array_like_container(obj_ty)) {
+                // The self-recursive `Named | Null` form: a literal stores the element as a record
+                // box, but `fromJson` stores a map. Project either at the record's layout when the
+                // alias resolves (#714).
+                let fields = if fields.is_empty() { Type::nullable_record_fields(result_ty).unwrap_or(fields) } else { fields };
                 let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
                 let res = self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_nr").try_as_basic_value().unwrap_basic();
