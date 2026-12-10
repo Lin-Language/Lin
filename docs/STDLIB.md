@@ -522,7 +522,7 @@ codePointAt("café", 3)   // 233   (é)
 codePointAt("hi", -1)    // 105   (i)
 ```
 
-`codePointAt` is codepoint-indexed and therefore **O(n)** per call — a loop indexing `0..length(s)` with it is O(n²). For fast byte/ASCII scanning use [`byteAt`](#byteAt), which is O(1).
+`codePointAt` is codepoint-indexed: O(1) per call on an all-ASCII string (the runtime caches the ASCII flag in the string header once repeated operations have scanned the string, so a loop over a long string is linear and a one-off lookup stays a cheap prefix scan), O(n) on strings with non-ASCII text — there a loop indexing `0..length(s)` is O(n²). [`byteAt`](#byteAt) is O(1) regardless and is the right tool for byte-level scanning.
 
 ---
 
@@ -1413,6 +1413,8 @@ val arrayAllocate: (n: Int32) -> AnyVal[]
 
 Returns a new array of length `n` with every element initialised to `null`. Useful as a
 pre-sized buffer to fill by index with [`set`](#set-array).
+
+The result is an `AnyVal[]`. Converting it to a typed array whose elements cannot be `null` (for example `Int32[]`) is a runtime error while any slot is still `null`, and converting it to a record array is a runtime error unless every slot holds a record; use [`arrayAllocateFilled`](#arrayAllocateFilled) to pre-size a buffer of such elements.
 
 ```txt
 val buf = arrayAllocate(3)   // [null, null, null]
