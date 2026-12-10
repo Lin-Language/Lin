@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+#[path = "common/leak_runtime.rs"]
+mod leak_runtime;
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
 }
@@ -57,6 +60,10 @@ fn build_and_run(name: &str, tag: &str, envs: &[(&str, &str)]) -> Result<String,
     fs::create_dir_all(bin.parent().unwrap()).unwrap();
     let mut cmd = Command::new(ws.join("target/debug/lin"));
     cmd.args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws);
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        // Resolves (and if stale rebuilds) the ASan runtime `lin build` will link; panics if it cannot.
+        let _ = leak_runtime::fresh_asan_runtime();
+    }
     if std::env::var_os("LIN_SANITIZE").is_none() && std::env::var_os("LIN_RUNTIME_LIB").is_none() {
         if let Some(rt) = stripped_runtime_lib() {
             cmd.env("LIN_RUNTIME_LIB", rt);

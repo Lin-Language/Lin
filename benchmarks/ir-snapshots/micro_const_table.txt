@@ -1,0 +1,3 @@
+daysIn: lin_array_release=1 lin_flat_array_oob=1
+globalDays: lin_flat_array_oob=1
+main: lin_array_release=1 lin_box_int64=1 lin_box_str=1 lin_closure_release=2 lin_flat_array_alloc_i32=1 lin_flat_array_push_i32=12 lin_panic=2 lin_string_release=1 lin_tagged_free_box=1 lin_tagged_release=1
