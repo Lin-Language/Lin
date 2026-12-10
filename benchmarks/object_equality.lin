@@ -16,7 +16,7 @@ import { print } from "std/io"
 import { toString } from "std/string"
 import { range, for } from "std/iter"
 
-val n = 400000
+val n = 100000000
 
 // A 24-field reference record (>= the 16-key hash-index threshold). Built once.
 val reference = {
@@ -85,5 +85,5 @@ range(0, n).for(i =>
 )
 
 // Expected matches = records where i % 5 != 0 = n - (n/5).
-// n = 400000, n/5 = 80000 exactly, so matches = 400000 - 80000 = 320000.
+// n = 100000000, n/5 = 20000000 exactly, so matches = 100000000 - 20000000 = 80000000.
 print("RESULT matches=${toString(matches)}")

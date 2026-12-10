@@ -1,0 +1,4 @@
+__multifile_kernel_h06a55666e968a2c7_mix: lin_array_release=1 lin_flat_array_oob=1 lin_panic=3 lin_sealed_drop_at_zero=3
+__multifile_params_h1ee68aab67f7f974_CONFIG__val: lin_sealed_alloc=1
+__multifile_params_h1ee68aab67f7f974_WEIGHTS__val: lin_flat_array_alloc_i64=1 lin_flat_array_push_i64=8
+main: lin_box_int64=2 lin_box_str=1 lin_panic=1 lin_sealed_drop_at_zero=1 lin_string_build_n=1 lin_string_release=5 lin_tagged_free_box=1 lin_tagged_release=2
