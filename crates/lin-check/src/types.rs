@@ -1004,6 +1004,17 @@ impl Type {
         let self_name = Type::sum_recursive_self_name(ty);
         let mut recs: Vec<&IndexMap<String, Type>> = Vec::with_capacity(variants.len());
         for v in variants {
+            // The built-in `Error` is a structural alias that may carry extra fields (a decode
+            // error's `"path"`), so it is never a packed sum variant, even though its `"type"` tag
+            // is a literal (ADR-144): `T | Error` over a tagged sum `T` stays a boxed union.
+            if let Type::Object { fields, .. } = v {
+                if fields.len() == 2
+                    && fields.get("type") == Some(&Type::StrLit("error".to_string()))
+                    && fields.get("message") == Some(&Type::Str)
+                {
+                    return None;
+                }
+            }
             match v {
                 Type::Object { fields, .. } if !fields.is_empty() => recs.push(fields),
                 _ => return None,

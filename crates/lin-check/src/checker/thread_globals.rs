@@ -205,7 +205,11 @@ impl Walk<'_> {
     /// functions), with the chain of functions it went through.
     fn find(&mut self, e: &TypedExpr, via: &mut Vec<String>) -> Option<(usize, Vec<String>)> {
         if let TypedExpr::LocalGet { slot, .. } | TypedExpr::LocalSet { slot, .. } = e {
-            if self.hazards.contains_key(slot) {
+            // A `val` read narrowed to a shareable type (`if re is Error then .. else isMatch(re, ..)`
+            // over a `Regex | Error` global) touches no shared refcount.
+            let narrowed_shareable = matches!(e, TypedExpr::LocalGet { ty, .. } if immutable_shareable(ty))
+                && self.hazards.get(slot).is_some_and(|h| !h.is_var);
+            if self.hazards.contains_key(slot) && !narrowed_shareable {
                 return Some((*slot, via.clone()));
             }
             if let Some((name, f)) = self.fns.get(slot) {
@@ -428,6 +432,12 @@ impl Checker {
                 other => push_thunk(other, &mut thunks),
             }
             for t in thunks {
+                // A module-level value passed as the argument (`parallel(tasks)`) is read on the
+                // calling thread and handed over by the runtime; only a named module function's body
+                // runs on the other thread.
+                if matches!(t, TypedExpr::LocalGet { slot, .. } if hazards.contains_key(slot)) {
+                    continue;
+                }
                 let mut walk = Walk {
                     hazards: &hazards,
                     fns: &fns,

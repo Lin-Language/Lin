@@ -3085,7 +3085,11 @@ impl Checker {
                 if omits_required {
                     return Ok(None);
                 }
-                Ok(Some(self.check_object_fields(fields, expected_fields, *sealed, span)?))
+                // An `Error` literal is built packed, as it was before its tag became the literal
+                // `"error"` (ADR-144): the undirected path it used to take sealed it, and every
+                // `Error` consumer already reads a packed or boxed record by its runtime tag.
+                let error_literal = !*sealed && *expected == crate::resolve::error_type();
+                Ok(Some(self.check_object_fields(fields, expected_fields, *sealed || error_literal, span)?))
             }
             // An object literal checked against a typed index-signature map `{ K: V }`
             // (ADR-055 + numeric-key extension): each literal value must be `V`; the result is

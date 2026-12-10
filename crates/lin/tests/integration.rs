@@ -9884,13 +9884,15 @@ print(toString(reply))
 fn test_worker_scalar_and_forwarded_replies_cross_without_leaks() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 import { for, range } from "std/iter"
 
-var total = 0
-val acc = worker((n: Int32): Int32 =>
-  total = total + n
-  total, () => null)
+val mkAcc = (): Worker<Int32, Int32> =>
+  var total = 0
+  worker((n: Int32): Int32 =>
+    total = total + n
+    total, () => null)
+val acc = mkAcc()
 val echo = worker((m: AnyVal): AnyVal => m, () => null)
 val flag = worker((n: Int32): Boolean => n > 100, () => null)
 val half = worker((n: Int32): Float64 => n * 0.5, () => null)
@@ -9964,13 +9966,15 @@ fn test_worker_stateful_var_capture() {
 import { toString } from "std/string"
 import { worker, request, close, Worker } from "std/async"
 
-var total = 0
-val acc = worker(
-  n =>
-    total = total + n
-    total,
-  () => print("final ${toString(total)}")
-)
+val mkAcc = (): Worker<Int32, Int32> =>
+  var total = 0
+  worker(
+    (n: Int32): Int32 =>
+      total = total + n
+      total,
+    () => print("final ${toString(total)}")
+  )
+val acc = mkAcc()
 print(toString(request(acc, 10)))
 print(toString(request(acc, 5)))
 print(toString(request(acc, 100)))
@@ -10539,16 +10543,18 @@ run()
 fn test_worker_message_fire_and_forget() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, message, close } from "std/async"
+import { worker, request, message, close, Worker } from "std/async"
 import { push, length } from "std/array"
 
-var log: Int32[] = []
-val w = worker(
-  n =>
-    push(log, n)
-    length(log),
-  () => null
-)
+val mk = (): Worker<Int32, Int32> =>
+  var log: Int32[] = []
+  worker(
+    (n: Int32): Int32 =>
+      push(log, n)
+      length(log),
+    () => null
+  )
+val w = mk()
 message(w, 1)
 message(w, 2)
 val count = request(w, 3)
@@ -10565,17 +10571,19 @@ fn test_worker_reply_is_independent_copy_of_worker_state() {
     // deep-copied on the worker side, so mutating it must not touch the worker's state.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 import { push, length } from "std/array"
 import { range, for } from "std/iter"
 
-var cache: Int32[] = []
-val w = worker(
-  (n: Int32): Int32[] =>
-    push(cache, n)
-    cache,
-  () => null
-)
+val mk = (): Worker<Int32, Int32[]> =>
+  var cache: Int32[] = []
+  worker(
+    (n: Int32): Int32[] =>
+      push(cache, n)
+      cache,
+    () => null
+  )
+val w = mk()
 range(0, 50).for(i =>
   val r = request(w, i)
   match r
@@ -12413,8 +12421,10 @@ fn test_async_fault_isolation_oob() {
     let output = run(r#"import { print } from "std/io"
 import { async, await } from "std/async"
 
-val arr = [1, 2, 3]
-val p = async(() => arr[99])
+val p = async(() =>
+  val arr = [1, 2, 3]
+  arr[99]
+)
 val r = await(p)
 print(r["type"])
 print("ok")
@@ -12429,8 +12439,8 @@ fn test_async_fault_flat_conversion_null_element() {
     let output = run(r#"import { print } from "std/io"
 import { async, await } from "std/async"
 
-val src: AnyVal = [1, null, 3]
 val p = async((): Int32 =>
+  val src: AnyVal = [1, null, 3]
   val xs: Int32[] = src
   xs[0]
 )
@@ -12446,8 +12456,8 @@ fn test_async_fault_flat_conversion_string_element() {
     let output = run(r#"import { print } from "std/io"
 import { async, await } from "std/async"
 
-val src: AnyVal = ["a", "b"]
 val p = async((): UInt8 =>
+  val src: AnyVal = ["a", "b"]
   val xs: UInt8[] = src
   xs[0]
 )
@@ -12463,8 +12473,8 @@ fn test_async_fault_float_into_flat_int_array() {
     let output = run(r#"import { print } from "std/io"
 import { async, await } from "std/async"
 
-val src: AnyVal = [1.5, 2.5]
 val p = async((): Int64 =>
+  val src: AnyVal = [1.5, 2.5]
   val xs: Int64[] = src
   xs[0]
 )
@@ -12481,8 +12491,8 @@ fn test_async_fault_flat_array_set_wrong_type() {
     let output = run(r#"import { print } from "std/io"
 import { async, await } from "std/async"
 
-val bad: AnyVal = "x"
 val p = async((): Int32 =>
+  val bad: AnyVal = "x"
   val xs: Int32[] = [1, 2, 3]
   val a: AnyVal = xs
   a[0] = bad
@@ -22658,9 +22668,11 @@ fn test_sealed_transferred_across_async_boundary() {
 import { print } from "std/io"
 import { async, await } from "std/async"
 type Point = { "x": Int32, "y": Int32 }
-val p: Point = { "x": 5, "y": 6 }
-val job = async(() => p["x"] + p["y"])
-print("${await(job)}")
+val go = (): String =>
+  val p: Point = { "x": 5, "y": 6 }
+  val job = async(() => p["x"] + p["y"])
+  "${await(job)}"
+print(go())
 "#);
     assert_eq!(out, vec!["11"]);
 }
@@ -22870,9 +22882,11 @@ fn test_sealed_heap_transferred_across_async() {
 import { print } from "std/io"
 import { async, await } from "std/async"
 type Msg = { "n": Int32, "text": String }
-val m: Msg = { "n": 3, "text": "hello" }
-val t = async((): String => "${m["n"]}:${m["text"]}")
-print(await(t))
+val go = (): String | Error =>
+  val m: Msg = { "n": 3, "text": "hello" }
+  val t = async((): String => "${m["n"]}:${m["text"]}")
+  await(t)
+print(go())
 "#);
     assert_eq!(out, vec!["3:hello"]);
 }
@@ -29823,9 +29837,10 @@ print(kids(add(null, null)))
 print(kids(neg(null)))
 val f = () => ev(t) + ev(lit)
 print(f())
-val p = async(() => ev(t))
+val spawnEv = (e: Ex) => async(() => ev(e))
+val p = spawnEv(t)
 print(await(p))
-val q = async(() => ev(neg(t)))
+val q = spawnEv(neg(t))
 print(await(q))
 val swap = (e: Ex): Ex => match e
   is Add => { "k": "add", "l": e["r"], "r": e["l"] }
@@ -30606,7 +30621,8 @@ match rt
 // closures and async
 val f = () => lines(a)
 print(f())
-val p = async(() => lines(a) + lines(b))
+val spawnLines = (x: Expr, y: Expr) => async(() => lines(x) + lines(y))
+val p = spawnLines(a, b)
 print(await(p))
 "#);
     assert_eq!(
@@ -30705,7 +30721,8 @@ match parsed
     print(tot(parsed))
 val f = () => tot(lit)
 print(f())
-val p = async(() => tot(lit) + tot(mk(4)))
+val spawnTot = (e: E) => async(() => tot(e) + tot(mk(4)))
+val p = spawnTot(lit)
 print(await(p))
 // deep chain, tail-recursive walk
 print(tot(mk(20000)))
@@ -30825,7 +30842,8 @@ val xs: Ex[] = [t, build(3), build(0)]
 print(xs.map(x => idOf(x)))
 val m: { String: Ex } = { "t": t }
 print(m["t"]["id"])
-val p = async(() => sumIds(t))
+val spawnIds = (e: Ex) => async(() => sumIds(e))
+val p = spawnIds(t)
 print(await(p))
 "#);
     assert_eq!(
@@ -54124,8 +54142,8 @@ import { arrayAllocateFilled } from "std/array"
 
 type P = { "a": Int64, "b": Int64 }
 val n = 0 - 5
-val fill: P = { "a": 1, "b": 2 }
-val p = async(() => arrayAllocateFilled(n, fill))
+val spawnFill = (f: P) => async(() => arrayAllocateFilled(n, f))
+val p = spawnFill({ "a": 1, "b": 2 })
 val r = await(p)
 print(r["type"])
 print("continued")
@@ -54142,8 +54160,8 @@ import { arrayAllocateFilled } from "std/array"
 
 type P = { "a": Int64, "b": Int64 }
 val n = 0 - 5
-val fill: P = { "a": 1, "b": 2 }
-val r = await(async(() => arrayAllocateFilled(n, fill)))
+val spawnFill = (f: P) => async(() => arrayAllocateFilled(n, f))
+val r = await(spawnFill({ "a": 1, "b": 2 }))
 print(r["message"])
 "#;
     let out = run(src);
@@ -54296,7 +54314,8 @@ val w1 = ws2[0](w0)
 print(toString(w1["z"]))
 
 val job = (a: P): Int64 => a["x"] * 2
-val th = async(() => job(p0))
+val spawnJob = (q: P) => async(() => job(q))
+val th = spawnJob(p0)
 print(toString(await(th)))
 
 val anyf = (a: AnyVal): Int64 => 1
@@ -56951,7 +56970,7 @@ val first = (t: Tree | Error): Tree | Null => t["children"][0]
 val second = (t: Tree | Error): Tree | Null => t["children"][1]
 val pick = (a: Tree | Null, b: Tree | Null): Tree | Null => if a is Null then b else a
 val apply = (g: (Tree | Null, Tree | Null) => Tree | Null, x: Tree | Null, y: Tree | Null): Tree | Null => g(x, y)
-val bad: Tree | Error = { "type": "e", "message": "m" }
+val bad: Tree | Error = { "type": "error", "message": "m" }
 "#;
 
 #[test]
