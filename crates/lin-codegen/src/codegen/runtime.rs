@@ -482,7 +482,7 @@ impl<'ctx> RuntimeFns<'ctx> {
         // lin_sumnode_alloc: alloc+zero, reads desc pointer only to store it → AllocatorNoRead
         let sumnode_alloc = decl("lin_sumnode_alloc", MemClass::AllocatorNoRead, module.add_function(
             "lin_sumnode_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into()], false), None));
-        let sumnode_release = decl("lin_sumnode_release", MemClass::RC, module.add_function(
+        let sumnode_release = decl("lin_sumnode_release", MemClass::Opaque, module.add_function(
             "lin_sumnode_release", void_type.fn_type(&[ptr_type.into(), i64_type.into()], false), None));
         // Typed index-signature map (ADR-055 + numeric-key).
         // lin_map_alloc(hint: i32, key_kind: i32) -> *LinMap — allocs header + order array
@@ -527,7 +527,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into(), i8_type.into(), ptr_type.into()], false), None));
 
         // lin_sealed_drop_at_zero(ptr, size: i64) -> void — heap-field walk + free after dec→0
-        let sealed_drop_at_zero = decl("lin_sealed_drop_at_zero", MemClass::RC, module.add_function(
+        let sealed_drop_at_zero = decl("lin_sealed_drop_at_zero", MemClass::Opaque, module.add_function(
             "lin_sealed_drop_at_zero",
             void_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
             None,
@@ -538,12 +538,12 @@ impl<'ctx> RuntimeFns<'ctx> {
             void_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
             None,
         ));
-        let sealed_release_deep = decl("lin_sealed_release_deep", MemClass::RC, module.add_function(
+        let sealed_release_deep = decl("lin_sealed_release_deep", MemClass::Opaque, module.add_function(
             "lin_sealed_release_deep",
             void_type.fn_type(&[ptr_type.into()], false),
             None,
         ));
-        let tagged_slot_release = decl("lin_tagged_slot_release", MemClass::RC, module.add_function(
+        let tagged_slot_release = decl("lin_tagged_slot_release", MemClass::Opaque, module.add_function(
             "lin_tagged_slot_release",
             void_type.fn_type(&[ptr_type.into()], false),
             None,
@@ -554,17 +554,17 @@ impl<'ctx> RuntimeFns<'ctx> {
             void_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
             None,
         ));
-        let sumnode_release_depth = decl("lin_sumnode_release_depth", MemClass::RC, module.add_function(
+        let sumnode_release_depth = decl("lin_sumnode_release_depth", MemClass::Opaque, module.add_function(
             "lin_sumnode_release_depth",
             void_type.fn_type(&[ptr_type.into(), i32_type.into()], false),
             None,
         ));
-        let sealed_release_depth = decl("lin_sealed_release_depth", MemClass::RC, module.add_function(
+        let sealed_release_depth = decl("lin_sealed_release_depth", MemClass::Opaque, module.add_function(
             "lin_sealed_release_depth",
             void_type.fn_type(&[ptr_type.into(), i32_type.into()], false),
             None,
         ));
-        let sumnode_release_deep = decl("lin_sumnode_release_deep", MemClass::RC, module.add_function(
+        let sumnode_release_deep = decl("lin_sumnode_release_deep", MemClass::Opaque, module.add_function(
             "lin_sumnode_release_deep",
             void_type.fn_type(&[ptr_type.into()], false),
             None,

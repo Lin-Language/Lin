@@ -395,12 +395,7 @@ impl<'ctx> Codegen<'ctx> {
         // function of the shape, so two identical sum types share one descriptor + materializer).
         let key: String = format!(
             "__sumdesc_{:x}_{}",
-            {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                Self::sum_layout_key(sum_ty).hash(&mut h);
-                h.finish()
-            },
+            Self::sum_layout_hash(sum_ty),
             words.iter().map(|w| w.get_zero_extended_constant().unwrap_or(0).to_string()).collect::<Vec<_>>().join("_")
         );
         if let Some(g) = self.module.get_global(&key) {
@@ -2378,10 +2373,10 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     pub(crate) fn sum_layout_hash(sum_ty: &Type) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        Self::sum_layout_key(sum_ty).hash(&mut h);
-        h.finish()
+        // FNV-1a: stable across toolchains, since the value is part of generated symbol names.
+        Self::sum_layout_key(sum_ty)
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
     }
 
     /// `lin_tagged_int_fits` kind code of an integer payload field type (`None` for any other type).

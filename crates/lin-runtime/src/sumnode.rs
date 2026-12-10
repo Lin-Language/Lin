@@ -608,7 +608,7 @@ pub unsafe extern "C" fn lin_sumnode_release_depth(ptr: *mut u8, depth: u32) {
         return;
     }
     let size = *((ptr as *const u32).add(1)) as usize;
-    if depth < MAX_DROP_DEPTH {
+    if depth <= MAX_DROP_DEPTH {
         release_rec(ptr, size, depth);
     } else {
         release_iter(ptr);
@@ -777,7 +777,7 @@ mod tests {
             *((node.add(SUMNODE_TAG_OFFSET)) as *mut u32) = 0;
             let map = crate::map::lin_map_alloc(4, 0);
             *((node.add(SUMNODE_HEADER)) as *mut *mut u8) = map as *mut u8;
-            let copy = crate::transfer::clone_sumnode_pub(node);
+            let copy = crate::transfer::clone_sumnode(node);
             let copied_map = *((copy.add(SUMNODE_HEADER)) as *const *mut u8);
             assert!(!copied_map.is_null() && copied_map != map as *mut u8, "the map is deep-cloned");
             lin_sumnode_release(node, size);

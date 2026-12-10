@@ -416,7 +416,7 @@ pub unsafe extern "C" fn lin_sealed_release_depth(ptr: *mut u8, depth: u32) {
     *rc -= 1;
     if *rc == 0 {
         let size = *((ptr as *const u32).add(1)) as usize;
-        if depth < crate::sumnode::MAX_DROP_DEPTH {
+        if depth <= crate::sumnode::MAX_DROP_DEPTH {
             drop_rec(ptr, size, depth);
         } else {
             release_deep(ptr, size);
