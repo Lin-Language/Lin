@@ -9,6 +9,22 @@ name: Package dry run
 on:
   pull_request:
     branches: [master]
+    # Only the inputs of packaging can break it, so PRs that touch none of them skip the two release
+    # builds (x64 + arm64). The same code is packaged on every master push by release.yml, so a
+    # regression anywhere else still surfaces there.
+    paths:
+      - .github/workflows/build-binaries.yml
+      - .github/workflows/package-dry-run.yml
+      - scripts/build-toolchain.sh
+      - scripts/verify-package.sh
+      - scripts/toolchain-NOTICE.txt
+      - editors/**
+      - install.sh
+      - Cargo.toml
+      - Cargo.lock
+      - crates/lin/Cargo.toml
+      - crates/lin-compile/src/toolchain.rs
+      - crates/lin-runtime/Cargo.toml
 
 permissions:
   contents: read
