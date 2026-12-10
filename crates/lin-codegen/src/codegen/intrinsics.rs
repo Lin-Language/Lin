@@ -186,7 +186,7 @@ impl<'ctx> Codegen<'ctx> {
                 let i64_ty = self.context.i64_type();
                 let arg_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
                 // Dispatch on the argument's STATIC type, mirroring the AST `lin_length`:
-                // string→lin_string_length, array→lin_array_length, object→lin_object_length,
+                // string→lin_string_length, array→inline header length load, object→lin_object_length,
                 // Json/union→lin_length_dyn (runtime tag dispatch). Calling lin_array_length on
                 // a boxed Json (TaggedVal*) would read garbage.
                 let raw_len = match &arg_ty {
@@ -235,11 +235,15 @@ impl<'ctx> Codegen<'ctx> {
                     let elem_ty = arg_tys.get(1).cloned().unwrap_or_else(|| Type::TypeVar(u32::MAX));
                     // A statically FLAT-scalar array (e.g. `val r: Int32[] = []` then `push(r, x)`):
                     // the `[]` literal allocated a FLAT buffer (lin_flat_array_alloc_*), so a tagged
-                    // push (`lin_array_push_tagged`) would corrupt it. Route through `lin_push_dyn`,
-                    // which reads the array's runtime `elem_tag` and coerces the boxed element into
-                    // the flat slot. Scalars carry no refcount, so no RC balancing is needed (the
-                    // boxed element shell is a fresh cached/heap box freed after the move). This is
-                    // the `[]`+push flat-representation consistency fix (ADR-044).
+                    // push (`lin_array_push_tagged`) would corrupt it. With a concrete scalar element
+                    // the fast path below stores inline, guarded by a non-null array and a matching
+                    // runtime `elem_tag`; a null array or a tag mismatch (a `[]` can still be a tagged
+                    // buffer) goes through `lin_push_dyn`, which reads the array's runtime `elem_tag`
+                    // and coerces the boxed element into the slot. Every other case (union or
+                    // dynamic arrays and elements) is routed to `lin_push_dyn` directly. Scalars carry
+                    // no refcount, so no RC balancing is needed (the boxed element shell is a fresh
+                    // cached/heap box freed after the move). This is the `[]`+push
+                    // flat-representation consistency fix (ADR-044).
                     //
                     // A SEALED-RECORD ARRAY: pointer-backed (0xFD). The element value arrives as a
                     // STANDALONE sealed-struct pointer (the monomorphized `push$<T>` body constructs
@@ -277,6 +281,73 @@ impl<'ctx> Codegen<'ctx> {
                         }
                     }
                     let arr_elem_flat = matches!(&arr_ty, Type::Array(e) if Self::is_flat_scalar(e));
+                    // A statically concrete flat-scalar array receiving a concrete scalar of the same
+                    // static element type (or another integer, width-converted): when the buffer is
+                    // flat with exactly that element tag, store inline with no box or dynamic
+                    // dispatch. Union-typed arrays and `AnyVal[]` (which may hold a flat buffer) are
+                    // excluded and keep `lin_push_dyn`.
+                    if let Type::Array(e) = &arr_ty {
+                        let e = (**e).clone();
+                        let direct = Self::is_flat_scalar(&e)
+                            && arr.is_pointer_value()
+                            && (elem.is_int_value() || elem.is_float_value())
+                            && Self::is_flat_scalar(&elem_ty)
+                            && ((elem_ty == e && elem.get_type() == self.llvm_type(&e))
+                                || (e.is_integer() && elem_ty.is_integer() && elem.is_int_value()));
+                        if direct {
+                            let val = if elem_ty == e {
+                                elem
+                            } else {
+                                let tgt = self.llvm_type(&e).into_int_type();
+                                let iv = elem.into_int_value();
+                                let (from, to) = (iv.get_type().get_bit_width(), tgt.get_bit_width());
+                                if from == to {
+                                    elem
+                                } else if to > from {
+                                    if elem_ty.is_signed() {
+                                        self.builder.int_s_extend(iv, tgt, "push_sext").into()
+                                    } else {
+                                        self.builder.int_z_extend(iv, tgt, "push_zext").into()
+                                    }
+                                } else {
+                                    self.builder.int_truncate(iv, tgt, "push_trunc").into()
+                                }
+                            };
+                            // A `[]` literal can still be a tagged buffer at runtime despite a flat static
+                            // type, so guard on the header's elem_tag and keep the dynamic path for that.
+                            // `lin_push_dyn` also tolerates a null array, so null goes there too.
+                            let i8_ty = self.context.i8_type();
+                            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                            let tag_b = self.context.append_basic_block(llvm_fn, "push_tagchk");
+                            let flat_b = self.context.append_basic_block(llvm_fn, "push_flat");
+                            let dyn_b = self.context.append_basic_block(llvm_fn, "push_dyn");
+                            let done_b = self.context.append_basic_block(llvm_fn, "push_done");
+                            let arr_int = self.builder.ptr_to_int(arr.into_pointer_value(), self.context.i64_type(), "push_arr_i");
+                            let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, arr_int, self.context.i64_type().const_zero(), "push_arr_null");
+                            self.builder.conditional_branch(is_null, dyn_b, tag_b);
+                            self.builder.position_at_end(tag_b);
+                            let tag_p = unsafe {
+                                self.builder.gep(i8_ty, arr.into_pointer_value(), &[self.context.i64_type().const_int(4, false)], "push_tag_p")
+                            };
+                            let tag = self.builder.load(i8_ty, tag_p, "push_tag").into_int_value();
+                            self.tbaa_tag_hdr(tag.into());
+                            let want = i8_ty.const_int(self.flat_elem_tag(&e) as u64, false);
+                            let is_flat = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, want, "push_is_flat");
+                            self.builder.conditional_branch(is_flat, flat_b, dyn_b);
+                            self.builder.position_at_end(flat_b);
+                            self.flat_array_push(arr, val, &e);
+                            self.builder.unconditional_branch(done_b);
+                            self.builder.position_at_end(dyn_b);
+                            let boxed = self.box_value(elem, &elem_ty);
+                            let push_dyn_fn = self.get_or_declare_fn("lin_push_dyn",
+                                self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                            self.builder.call(push_dyn_fn, &[arr.into(), boxed.into()], "");
+                            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                            self.builder.unconditional_branch(done_b);
+                            self.builder.position_at_end(done_b);
+                            return ptr_ty.const_null().into();
+                        }
+                    }
                     // A `Json[]` array (`Array(TypeVar(MAX))`, the Json/wildcard element) can hold a
                     // FLAT runtime array at runtime — a concrete `Int32[]` boxed into a `Json`-typed
                     // slot keeps its flat representation. A static tagged push would do a 16-byte
@@ -320,7 +391,27 @@ impl<'ctx> Codegen<'ctx> {
                                 || (nr_fields.is_some()
                                     && !matches!(elem_repr, Some(lin_ir::repr::Repr::Boxed(_)))));
                         let elem_is_fresh_box = !Self::is_union_type(&elem_ty) || Self::is_sum_type(&elem_ty) || elem_is_raw_nr;
-                        let elem_tagged = if elem_is_raw_nr {
+                        // A packed sum node is stored as a keep-packed `TAG_SUMNODE` box (O(1), shares the
+                        // node) instead of a materialised `LinMap`. `lin_push_dyn` retains the node for the
+                        // slot, so only the shell is reclaimed afterwards and the caller keeps its own
+                        // reference.
+                        let elem_is_kp_sum = Self::is_sum_type(&elem_ty)
+                            && !elem_is_raw_nr
+                            && elem.is_pointer_value()
+                            && matches!(&arr_ty, Type::Array(e) if Type::same_sum_tags(e, &elem_ty));
+                        // The temp is a raw `*SumNode` only when its repr says so; a boxed sum value
+                        // (a `TaggedVal*`) is projected to a node first.
+                        let elem_is_boxed_sum = elem_is_kp_sum
+                            && elem_repr.map_or(false, |r| r.sumnode_sum_ty().is_none());
+                        let mut projected_node = None;
+                        let elem_tagged = if elem_is_boxed_sum {
+                            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                            let node = self.sumnode_project_from_boxed(elem, &elem_ty, &elem_ty, llvm_fn);
+                            projected_node = Some(node);
+                            self.compile_ir_box_keep_sumnode(node)
+                        } else if elem_is_kp_sum {
+                            self.compile_ir_box_keep_sumnode(elem)
+                        } else if elem_is_raw_nr {
                             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                             self.box_nullable_record(elem.into_pointer_value(), llvm_fn)
                         } else if elem_is_fresh_box {
@@ -329,7 +420,17 @@ impl<'ctx> Codegen<'ctx> {
                         let push_dyn_fn = self.get_or_declare_fn("lin_push_dyn",
                             self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                         self.builder.call(push_dyn_fn, &[arr_raw.into(), elem_tagged.into()], "");
-                        if elem_is_fresh_box && elem_tagged.is_pointer_value() {
+                        if elem_is_kp_sum {
+                            let free_box = self.get_or_declare_fn("lin_tagged_free_box",
+                                self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                            self.builder.call(free_box, &[elem_tagged.into()], "");
+                            // The projection is a fresh +1 the slot's own retain does not consume.
+                            if let Some(node) = projected_node {
+                                let total = Self::sumnode_total_size(&elem_ty);
+                                self.builder.call(self.rt.sumnode_release,
+                                    &[node.into(), self.context.i64_type().const_int(total, false).into()], "");
+                            }
+                        } else if elem_is_fresh_box && elem_tagged.is_pointer_value() {
                             self.builder.call(self.rt.tagged_release, &[elem_tagged.into()], "");
                         }
                         // `box_nullable_record` retained the struct (+1) and `lin_push_dyn` retained it
@@ -354,11 +455,7 @@ impl<'ctx> Codegen<'ctx> {
                 // yields a 0xFF tagged array which mismatches the 0xFD read path and
                 // causes a garbage-pointer crash on field access (type_seed mismatch).
                 if let Some(fields) = Self::sealed_array_elem(ret_ty).map(|f| f.clone()) {
-                    let i64_ty = self.context.i64_type();
-                    let named_desc = self.sealed_named_descriptor(&fields);
-                    let alloc_fn = self.get_or_declare_fn("lin_sealed_ptr_array_alloc",
-                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                    return self.builder.call(alloc_fn, &[cap.into(), named_desc.into()], "ir_sarr_alloc").try_as_basic_value().unwrap_basic();
+                    return self.sealed_ptr_array_alloc(cap, &fields, "ir_sarr_alloc");
                 }
                 self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr_alloc").try_as_basic_value().unwrap_basic()
             }
@@ -614,7 +711,7 @@ impl<'ctx> Codegen<'ctx> {
                 let v_boxed = self.box_arg_for_runtime(v, &v_ty, raw_nr(0));
                 let f = self.get_or_declare_fn("lin_shared_new", ptr_ty.fn_type(&[ptr_ty.into()], false));
                 let r = self.builder.call(f, &[v_boxed.into()], "ir_shared_new").try_as_basic_value().unwrap_basic();
-                self.release_materialised_sum_box(v, v_boxed, &v_ty, raw_nr(0));
+                self.release_materialised_sum_box(v, v_boxed, &v_ty, raw_nr(0), arg_reprs.get(0));
                 r
             }
             // get(s) → lin_shared_get(s) → boxed snapshot (unboxed to the concrete result type).
@@ -654,7 +751,7 @@ impl<'ctx> Codegen<'ctx> {
                 let v_boxed = self.box_arg_for_runtime(v, &v_ty, raw_nr);
                 let f = self.get_or_declare_fn("lin_shared_set", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let r = self.builder.call(f, &[s.into(), v_boxed.into()], "ir_shared_set").try_as_basic_value().unwrap_basic();
-                self.release_materialised_sum_box(v, v_boxed, &v_ty, raw_nr);
+                self.release_materialised_sum_box(v, v_boxed, &v_ty, raw_nr, arg_reprs.get(1));
                 r
             }
             // withLock(s, f) → lin_shared_with_lock(s, fclosure) → boxed result (unboxed to ret).
@@ -698,7 +795,7 @@ impl<'ctx> Codegen<'ctx> {
                     // Treating it as one passed the node to `lin_freeze` as a box and returned it as a
                     // second owner, so the node was released twice. Seal the node graph in place
                     // (null-safe, idempotent) and return the original pointer.
-                    let sf = self.get_or_declare_fn("lin_sumnode_freeze", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                    let sf = self.get_or_declare_fn("lin_freeze_sumnode_root", self.context.void_type().fn_type(&[ptr_ty.into()], false));
                     self.builder.call(sf, &[v.into()], "");
                     v
                 } else if v.is_pointer_value()
@@ -778,7 +875,7 @@ impl<'ctx> Codegen<'ctx> {
                 let req_fn = self.get_or_declare_fn("lin_worker_request",
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let tagged = self.builder.call(req_fn, &[worker.into(), msg_ptr.into()], "ir_w_reply").try_as_basic_value().unwrap_basic();
-                self.release_materialised_sum_box(msg, msg_ptr, &msg_ty, msg_nr);
+                self.release_materialised_sum_box(msg, msg_ptr, &msg_ty, msg_nr, arg_reprs.get(1));
                 if Self::raw_union_repr_result(ret_ty) {
                     self.finish_owned_union_box(tagged, ret_ty)
                 } else if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
@@ -806,7 +903,7 @@ impl<'ctx> Codegen<'ctx> {
                 let msg_fn = self.get_or_declare_fn("lin_worker_message",
                     self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 self.builder.call(msg_fn, &[worker.into(), msg_ptr.into()], "");
-                self.release_materialised_sum_box(msg, msg_ptr, &msg_ty, msg_nr);
+                self.release_materialised_sum_box(msg, msg_ptr, &msg_ty, msg_nr, arg_reprs.get(1));
                 ptr_ty.const_null().into()
             }
             // w.close() → lin_worker_close(w) (void).
@@ -1113,7 +1210,7 @@ impl<'ctx> Codegen<'ctx> {
                 let fnv = self.get_or_declare_fn("lin_stream_intersperse", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let r = self.builder.call(fnv, &[s.into(), sep.into()], "ir_stream_intersperse").try_as_basic_value().unwrap_basic();
                 // The runtime clones its own reference to the separator: reclaim the box made here.
-                self.release_materialised_sum_box(sep_orig, sep, &sep_ty, sep_nr);
+                self.release_materialised_sum_box(sep_orig, sep, &sep_ty, sep_nr, arg_reprs.get(1));
                 r
             }
             // zipWith(stream, b, f): (stream, boxed b array, closure) → Stream. `b` is a value (box a
@@ -1132,7 +1229,7 @@ impl<'ctx> Codegen<'ctx> {
                 } else { func };
                 let fnv = self.get_or_declare_fn("lin_stream_zip_with", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
                 let r = self.builder.call(fnv, &[s.into(), b.into(), func.into()], "ir_stream_zip_with").try_as_basic_value().unwrap_basic();
-                self.release_materialised_sum_box(b_orig, b, &b_ty, b_nr);
+                self.release_materialised_sum_box(b_orig, b, &b_ty, b_nr, arg_reprs.get(1));
                 r
             }
             // count(start, step): (i64, i64) → infinite Stream<Int32>. No upstream, no value boxing.
@@ -1163,7 +1260,7 @@ impl<'ctx> Codegen<'ctx> {
                 } else { i64_ty.const_int((-1i64) as u64, true) };
                 let fnv = self.get_or_declare_fn("lin_stream_repeat", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
                 let r = self.builder.call(fnv, &[value.into(), n_i64.into()], "ir_stream_repeat").try_as_basic_value().unwrap_basic();
-                self.release_materialised_sum_box(value_orig, value, &value_ty, value_nr);
+                self.release_materialised_sum_box(value_orig, value, &value_ty, value_nr, arg_reprs.get(0));
                 r
             }
             // cycle(arr): (boxed array) → Stream<T>. Box a concrete array; pass a boxed Json through.
@@ -1175,7 +1272,7 @@ impl<'ctx> Codegen<'ctx> {
                 let arr = self.box_arg_for_runtime(arr, &arr_ty, arr_nr);
                 let fnv = self.get_or_declare_fn("lin_stream_cycle", ptr_ty.fn_type(&[ptr_ty.into()], false));
                 let r = self.builder.call(fnv, &[arr.into()], "ir_stream_cycle").try_as_basic_value().unwrap_basic();
-                self.release_materialised_sum_box(arr_orig, arr, &arr_ty, arr_nr);
+                self.release_materialised_sum_box(arr_orig, arr, &arr_ty, arr_nr, arg_reprs.get(0));
                 r
             }
             // object_set_dyn(obj, key, val) => Null. Phase 2: open objects are LinMap*.
@@ -1282,36 +1379,33 @@ impl<'ctx> Codegen<'ctx> {
             Intrinsic::ValueKey => {
                 if let Some(&v) = args.first() {
                     let arg_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
-                    let tagged = if Self::is_union_type(&arg_ty) && v.is_pointer_value() {
-                        v
-                    } else {
-                        self.box_value(v, &arg_ty)
-                    };
+                    let raw_nr = Self::arg_is_raw_nullable_record(arg_reprs, 0);
+                    let tagged = self.box_arg_for_runtime(v, &arg_ty, raw_nr);
                     let vk_fn = self.get_or_declare_fn("lin_value_key",
                         ptr_ty.fn_type(&[ptr_ty.into()], false));
-                    self.builder.call(vk_fn, &[tagged.into()], "ir_vkey").try_as_basic_value().unwrap_basic()
+                    let r = self.builder.call(vk_fn, &[tagged.into()], "ir_vkey").try_as_basic_value().unwrap_basic();
+                    self.release_materialised_sum_box(v, tagged, &arg_ty, raw_nr, arg_reprs.get(0));
+                    r
                 } else { ptr_ty.const_null().into() }
             }
             // lin_to_json(val) => String. The arg is declared Json, so it may already be a boxed
-            // TaggedVal* (union/Json) or a concrete value needing boxing. Box if concrete, then
-            // call the read-only recursive serializer. lin_to_json BORROWS its input (no RC
-            // balancing needed) and returns a fresh owned String.
+            // TaggedVal* (union/Json/TypeVar) or a concrete value needing boxing; a raw sum value or
+            // nullable record is boxed too. lin_to_json BORROWS its input and returns a fresh owned
+            // String, so the box made for the call is released afterwards.
             Intrinsic::ToJson => {
                 if let Some(&v) = args.first() {
                     let arg_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
-                    // Json/union/TypeVar values are already boxed TaggedVal* — pass through;
-                    // a concrete value (Int, Str, Array, Object, …) needs boxing first.
-                    let already_boxed = (Self::is_union_type(&arg_ty)
-                        || matches!(arg_ty, Type::TypeVar(_)))
-                        && v.is_pointer_value();
-                    let tagged = if already_boxed {
+                    let raw_nr = Self::arg_is_raw_nullable_record(arg_reprs, 0);
+                    let tagged = if matches!(arg_ty, Type::TypeVar(_)) && v.is_pointer_value() {
                         v
                     } else {
-                        self.box_value(v, &arg_ty)
+                        self.box_arg_for_runtime(v, &arg_ty, raw_nr)
                     };
                     let tj_fn = self.get_or_declare_fn("lin_to_json",
                         ptr_ty.fn_type(&[ptr_ty.into()], false));
-                    self.builder.call(tj_fn, &[tagged.into()], "ir_tojson").try_as_basic_value().unwrap_basic()
+                    let r = self.builder.call(tj_fn, &[tagged.into()], "ir_tojson").try_as_basic_value().unwrap_basic();
+                    self.release_materialised_sum_box(v, tagged, &arg_ty, raw_nr, arg_reprs.get(0));
+                    r
                 } else { ptr_ty.const_null().into() }
             }
             // lin_array_allocate(n) => T[]. When the result element type is a CONCRETE scalar
@@ -1352,10 +1446,7 @@ impl<'ctx> Codegen<'ctx> {
                 // type_seed(Array(SealedRecord)) = Packed(SealedPtrArray) → the consumer
                 // uses 0xFD load logic → garbage-pointer crash on first field read.
                 if let Some(fields) = Self::sealed_array_elem(ret_ty).map(|f| f.clone()) {
-                    let named_desc = self.sealed_named_descriptor(&fields);
-                    let alloc_fn = self.get_or_declare_fn("lin_sealed_ptr_array_alloc",
-                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                    return self.builder.call(alloc_fn, &[n_i64.into(), named_desc.into()], "ir_alloc_sarr").try_as_basic_value().unwrap_basic();
+                    return self.sealed_ptr_array_alloc(n_i64, &fields, "ir_alloc_sarr");
                 }
                 let alloc_fn = self.get_or_declare_fn("lin_array_alloc_null",
                     ptr_ty.fn_type(&[i64_ty.into()], false));
@@ -1370,19 +1461,13 @@ impl<'ctx> Codegen<'ctx> {
                 let fill_val = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 // Sealed element (Stage 1 pointer-backed): the fill value is a struct pointer.
                 // Allocate a 0xFD array and push the fill N times (retaining per push). This mirrors
-                // the array-literal path for sealed elements (lin_sealed_ptr_array_alloc + push).
+                // the array-literal path for sealed elements (lin_sealed_ptr_array_alloc_d + push).
                 // Without this special case, the `else` branch below creates a 0xFF tagged array and
                 // stores TAG_RECORD struct-pointer TaggedVals — but later ops (IndexSet, field reads)
                 // assume 0xFD repr → wrong element layout → crash at runtime.
                 if let Some(fill_fields) = arg_reprs.get(1).and_then(|r| r.packed_struct_fields()).filter(|_| Self::sealed_array_elem(ret_ty).is_some()) {
                     let fill_fields = fill_fields.clone();
-                    let named_desc = self.sealed_named_descriptor(&fill_fields);
-                    let alloc_fn = self.get_or_declare_fn(
-                        "lin_sealed_ptr_array_alloc",
-                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                    let arr = self.builder.call(alloc_fn,
-                        &[n_i64.into(), named_desc.into()], "ir_filsptr")
-                        .try_as_basic_value().unwrap_basic();
+                    let arr = self.sealed_ptr_array_alloc(n_i64, &fill_fields, "ir_filsptr");
                     let push_fn = self.get_or_declare_fn(
                         "lin_sealed_ptr_array_push",
                         self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));

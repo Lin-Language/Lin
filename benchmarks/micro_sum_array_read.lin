@@ -1,0 +1,27 @@
+// Micro: element read + match over a sum-typed array (keep-packed sum elements, issue #591).
+import { print } from "std/io"
+import { for, range, map } from "std/iter"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape =>
+  if i % 2 == 0 then
+    { "k": "c", "r": i * 1.0 }
+  else
+    {
+      "k": "r",
+      "w": i * 1.0,
+      "h": 2.0
+    }
+val shapes: Shape[] = range(0, 1000).map(mk)
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"] * s["r"] * 3.0
+    is Rect => s["w"] * s["h"]
+var total: Float64 = 0.0
+range(0, 10000).for(r =>
+  range(0, 1000).for(i =>
+    total = total + area(shapes[i])
+  )
+)
+print(total)

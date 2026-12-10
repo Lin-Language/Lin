@@ -199,7 +199,7 @@ unsafe fn make_filestat(
 /// (ADR-139) the call passes `FileStat`'s descriptors: on success the result is a boxed sealed
 /// `FileStat` (isSymlink always false here), on failure the error object.
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_stat(path: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_fs_stat(path: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
@@ -214,7 +214,7 @@ pub unsafe extern "C" fn lin_fs_stat(path: *const u8, named_desc: *const u8, hea
 /// Like `stat`, but does NOT follow a final symlink: reports metadata about the link itself
 /// (isSymlink=true when `path` is a symbolic link). Same ABI as `lin_fs_stat`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_lstat(path: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_fs_lstat(path: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
@@ -230,7 +230,7 @@ pub unsafe extern "C" fn lin_fs_lstat(path: *const u8, named_desc: *const u8, he
 
 /// List directory entries. Returns TaggedVal*(Array of Str) on success, TaggedVal*(Object error) on failure.
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_list_dir(path: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_fs_list_dir(path: *const u8) -> *mut u8 {
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 path"),
@@ -310,7 +310,7 @@ pub unsafe extern "C" fn lin_fs_rename(from: *const u8, to: *const u8) -> *mut u
 
 /// Read lines from file. Returns TaggedVal*(Array of Str) on success, TaggedVal*(Object error) on failure.
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_read_lines(path: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_fs_read_lines(path: *const u8) -> *mut u8 {
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 path"),
@@ -375,7 +375,7 @@ pub unsafe extern "C" fn lin_fs_rm(path: *const u8, recursive: i32) -> *mut u8 {
 /// List all files recursively under path. Returns TaggedVal*(Array of Str) on success, error on failure.
 /// Paths are relative to the given root directory.
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_list_dir_all(path: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_fs_list_dir_all(path: *const u8) -> *mut u8 {
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 path"),
@@ -443,7 +443,7 @@ pub unsafe extern "C" fn lin_fs_read_file_bytes(path: *const u8) -> *mut u8 {
 /// tolerated (each element read via lin_array_get_tagged).
 /// Returns null on success, error on failure.
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_write_file_bytes(path: *const u8, arr: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_fs_write_file_bytes(path: *const u8, arr: *const u8) -> *mut u8 {
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 path"),
@@ -541,7 +541,7 @@ pub unsafe extern "C" fn lin_fs_write_lines(path: *const u8, arr: *const u8) -> 
 /// No-match is an ordinary empty array (NOT an error); only a malformed pattern is an Error.
 /// I/O errors during iteration skip the offending entry, matching shell tolerance.
 #[no_mangle]
-pub unsafe extern "C" fn lin_fs_glob(pattern: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_fs_glob(pattern: *const u8) -> *mut u8 {
     let pat = match resolve_lin_str(pattern) {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 pattern"),

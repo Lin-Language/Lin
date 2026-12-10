@@ -436,20 +436,6 @@ pub(crate) fn lower_function_expr_with_id(
             });
         }
     }
-    // Imported-module top-level `var` init: if this is an exported entry point, run the
-    // module's once-guarded var initialiser before the body so any `var` it reads/mutates is
-    // already set up. `take()` ensures only this top-level body emits the call; nested
-    // closures lowered within it (which re-enter this function with the flag already cleared)
-    // do not re-run init.
-    if let Some(init_sym) = ctx.import_var_init_prologue.take() {
-        let dst = inner_builder.alloc_temp(Type::Null);
-        inner_builder.emit(Instruction::Call {
-            dst,
-            callee: CallTarget::Named(init_sym),
-            args: vec![],
-            ret_ty: Type::Null,
-        });
-    }
     // RETURN-position sealed-literal fast path (sealed-records Stage 1). When the body IS an object
     // LITERAL whose declared return type is a sealed scalar record, construct the packed struct
     // DIRECTLY (`try_lower_sealed_literal`) instead of lowering a boxed `lin_object_alloc` and then

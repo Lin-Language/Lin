@@ -55,7 +55,7 @@ unsafe fn ok_string(out: &str) -> *mut u8 {
 /// `data` may be a raw `LinMap*` or a `TaggedVal*(TAG_MAP)`; both are
 /// accepted and bridged to a `serde_json::Value::Object` via `tagged_to_json`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_template_render(
+pub unsafe extern "C-unwind" fn lin_template_render(
     template: *const LinString,
     data: *const u8,
 ) -> *mut u8 {
@@ -95,7 +95,7 @@ pub unsafe extern "C" fn lin_template_render(
 /// `lin_template_render`: `TAG_STR` on success, `{type:error,message}` on a missing
 /// file or a syntax/render error.
 #[no_mangle]
-pub unsafe extern "C" fn lin_template_render_path(
+pub unsafe extern "C-unwind" fn lin_template_render_path(
     path: *const u8,
     data: *const u8,
 ) -> *mut u8 {

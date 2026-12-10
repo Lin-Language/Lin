@@ -263,7 +263,7 @@ pub unsafe extern "C" fn lin_os_load_average() -> *mut u8 {
 /// Physical memory snapshot in bytes: `{ "total": Int64, "free": Int64 }`. Declared
 /// `=> MemInfo | Error`, so the call passes `MemInfo`'s descriptors (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_os_mem_info(named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_os_mem_info(named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     use sysinfo::{MemoryRefreshKind, System};
     let mut sys = System::new();
     sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());

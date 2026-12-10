@@ -1,0 +1,9 @@
+import { print } from "std/io"
+import { for, range } from "std/iter"
+import { TABLE, CFG, K } from "./multifile_val_read/consts"
+
+var total: Int64 = 0
+range(0, 10000000).for(i =>
+  total = total + TABLE[i % 4] + CFG["a"] + K
+)
+print(total)
