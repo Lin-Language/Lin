@@ -1,5 +1,5 @@
 use super::builder_ext::BuilderExt;
-use inkwell::types::{BasicMetadataTypeEnum, BasicTypeEnum};
+use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValueEnum, FunctionValue, PointerValue,
 };
@@ -9,11 +9,13 @@ use lin_check::types::Type;
 use super::Codegen;
 
 impl<'ctx> Codegen<'ctx> {
-    /// Byte size of every closure struct. Layout: rc@0, _pad@4, fn_ptr@8, env_ptr@16,
-    /// env_size@24, default-arg descriptor@32, capture descriptor@40 (ADR-041). All closures
+    /// Byte size of every closure struct. Layout: rc@0, signature id@4 (u32, 0 = no typed entry),
+    /// fn_ptr@8 (boxed entry), env_ptr@16, env_size@24, default-arg descriptor@32, capture
+    /// descriptor@40 (ADR-041), typed entry@48 (`(env, T...) -> R`, valid when the signature id is
+    /// non-zero). All closures
     /// are this fixed size so `lin_closure_release` frees them with one layout. MUST match the
     /// `CLOSURE_SIZE`/free size in `lin-runtime/src/memory.rs`.
-    pub(crate) const CLOSURE_SIZE: u64 = 48;
+    pub(crate) const CLOSURE_SIZE: u64 = 56;
 
     /// Wrap a named (top-level) LLVM function in a closure struct with a thin adapter.
     /// Named functions have signature `(T1, T2, ...) -> R` (no env_ptr).
@@ -604,7 +606,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(saved_block);
         self.leave_helper_fn_dbg(saved_dbg);
 
-        // Build the outer closure struct { rc, _pad, fn_ptr, env_ptr } (CLOSURE_SIZE bytes; the
+        // Build the outer closure struct { rc, sig, fn_ptr, env_ptr, ... } (CLOSURE_SIZE bytes; the
         // offset-32 default-arg descriptor is null: a partial application has no defaults; the offset-40
         // capture descriptor releases the inner closure and the supplied arguments).
         let cls_struct_ty = self.closure_struct_type();
@@ -633,12 +635,171 @@ impl<'ctx> Codegen<'ctx> {
         cls_ptr.into()
     }
 
-    /// Allocate one closure struct (`CLOSURE_SIZE` = 48 bytes). Layout: rc@0, _pad@4, fn@8,
-    /// env@16, env_size@24, default-arg descriptor@32, capture descriptor@40 (ADR-041). The
+    /// Allocate one closure struct (`CLOSURE_SIZE` = 56 bytes). Layout: rc@0, sig@4, fn@8,
+    /// env@16, env_size@24, default-arg descriptor@32, capture descriptor@40 (ADR-041),
+    /// typed_fn@48 (initialised null with sig 0; see `set_closure_typed_entry`). The
     /// single allocator for every closure so the size stays in one place.
     pub(crate) fn alloc_closure(&mut self) -> PointerValue<'ctx> {
         let size = self.context.i64_type().const_int(Self::CLOSURE_SIZE, false);
-        self.builder.call(self.rt.alloc, &[size.into()], "cls").try_as_basic_value().unwrap_basic().into_pointer_value()
+        let cls = self.builder.call(self.rt.alloc, &[size.into()], "cls").try_as_basic_value().unwrap_basic().into_pointer_value();
+        self.set_closure_typed_entry(cls, 0, self.context.ptr_type(AddressSpace::default()).const_null());
+        cls
+    }
+
+    /// Store the typed-entry signature id (offset 4) and pointer (offset 48). Id 0 means the closure
+    /// has no typed entry and every call goes through the boxed entry at offset 8.
+    pub(crate) fn set_closure_typed_entry(&mut self, cls: PointerValue<'ctx>, sig: u32, typed_fn: PointerValue<'ctx>) {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let sig_gep = unsafe { self.builder.gep(i8_ty, cls, &[i64_ty.const_int(4, false)], "cls_sig") };
+        self.builder.store(sig_gep, self.context.i32_type().const_int(sig as u64, false));
+        let fn_gep = unsafe { self.builder.gep(i8_ty, cls, &[i64_ty.const_int(48, false)], "cls_typed") };
+        self.builder.store(fn_gep, typed_fn);
+    }
+
+    /// Nibble code (1..=12) of a scalar/string type admitted to the typed closure entry (v1 set).
+    fn closure_sig_code(ty: &Type) -> Option<u32> {
+        Some(match ty {
+            Type::Int8 => 1,
+            Type::Int16 => 2,
+            Type::Int32 => 3,
+            Type::Int64 => 4,
+            Type::UInt8 => 5,
+            Type::UInt16 => 6,
+            Type::UInt32 => 7,
+            Type::UInt64 => 8,
+            Type::Float32 => 9,
+            Type::Float64 => 10,
+            Type::Bool => 11,
+            Type::Str | Type::StrLit(_) => 12,
+            _ => return None,
+        })
+    }
+
+    /// Signature id of a closure type over the v1 set, or `None` when any parameter or the return
+    /// type falls outside it (or there are more than six parameters). The id is a nibble encoding of
+    /// the return type followed by the parameter types, so it is non-zero, collision-free and the
+    /// same in every module of a program.
+    pub(crate) fn closure_sig_id(params: &[Type], ret: &Type) -> Option<u32> {
+        if params.len() > 6 {
+            return None;
+        }
+        let mut id = Self::closure_sig_code(ret)?;
+        for p in params {
+            id = (id << 4) | Self::closure_sig_code(p)?;
+        }
+        Some(id)
+    }
+
+    pub(crate) fn typed_closure_fn_type(&self, params: &[Type], ret: &Type) -> inkwell::types::FunctionType<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let mut tys: Vec<BasicMetadataTypeEnum<'ctx>> = vec![ptr_ty.into()];
+        tys.extend(params.iter().map(|t| self.llvm_param_type(t)));
+        self.llvm_type(ret).fn_type(&tys, false)
+    }
+
+    /// The typed entry `(env, T...) -> R` of a closure whose body is `body_fn`, for the declared
+    /// signature `params -> ret`:
+    ///   * a capturing closure whose body already has the typed signature: the body itself;
+    ///   * a capturing closure whose body returns a boxed `TaggedVal*` (anonymous functions use the
+    ///     boxed-return ABI): a thin wrapper that unboxes the result;
+    ///   * a capture-less named function: a thin forwarder that drops the env.
+    /// `None` when the signature is outside the v1 set or the body's lowered signature is none of
+    /// these.
+    pub(crate) fn typed_closure_entry(
+        &mut self,
+        body_fn: FunctionValue<'ctx>,
+        has_env: bool,
+        params: &[Type],
+        ret: &Type,
+        body_params: &[Type],
+        body_ret: &Type,
+    ) -> Option<(u32, PointerValue<'ctx>)> {
+        let id = Self::closure_sig_id(params, ret)?;
+        let norm = |t: &Type| if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() };
+        // Types that lower to the same LLVM integer (Int32/UInt32, ...) must match exactly: the
+        // boxed wrapper converts by Lin type, so a signedness mismatch has to stay on that path.
+        if params.len() != body_params.len() || params.iter().zip(body_params).any(|(d, b)| norm(d) != norm(b)) {
+            return None;
+        }
+        let body_returns_boxed = matches!(body_ret, Type::TypeVar(u32::MAX));
+        if !body_returns_boxed && norm(body_ret) != norm(ret) {
+            return None;
+        }
+        let typed_ty = self.typed_closure_fn_type(params, ret);
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let plain_tys: Vec<BasicMetadataTypeEnum<'ctx>> = params.iter().map(|t| self.llvm_param_type(t)).collect();
+        let (unbox_result, prefix) = if has_env {
+            if !body_returns_boxed && body_fn.get_type() == typed_ty {
+                return Some((id, body_fn.as_global_value().as_pointer_value()));
+            }
+            let mut boxed_tys: Vec<BasicMetadataTypeEnum<'ctx>> = vec![ptr_ty.into()];
+            boxed_tys.extend(plain_tys.iter().cloned());
+            if !body_returns_boxed || body_fn.get_type() != ptr_ty.fn_type(&boxed_tys, false) {
+                return None;
+            }
+            (true, "__cls_typedu_")
+        } else {
+            if body_returns_boxed || body_fn.get_type() != self.llvm_type(ret).fn_type(&plain_tys, false) {
+                return None;
+            }
+            (false, "__cls_typed_")
+        };
+        let name = format!("{}{}_{}", prefix, id, body_fn.get_name().to_str().ok()?);
+        if let Some(existing) = self.module.get_function(&name) {
+            return Some((id, existing.as_global_value().as_pointer_value()));
+        }
+        let wf = self.module.add_function(&name, typed_ty, Some(inkwell::module::Linkage::Internal));
+        self.mark_user_fn_nounwind(wf);
+        self.add_fn_attrs(wf, &["alwaysinline"]);
+        let saved_block = self.builder.get_insert_block();
+        let saved_dbg = self.enter_helper_fn_dbg();
+        let entry = self.context.append_basic_block(wf, "entry");
+        self.builder.position_at_end(entry);
+        let first = if has_env { 0 } else { 1 };
+        let fwd: Vec<BasicMetadataValueEnum> = (first..=params.len())
+            .map(|i| wf.get_nth_param(i as u32).unwrap().into())
+            .collect();
+        let call = self.builder.call(body_fn, &fwd, "tfwd");
+        let rv = call.try_as_basic_value().unwrap_basic();
+        let out = if unbox_result {
+            let r = self.unbox_tagged_val_to_type(rv, ret);
+            self.free_indirect_ret_shell(rv, ret);
+            r
+        } else {
+            rv
+        };
+        self.builder.r#return(Some(&out));
+        if let Some(sb) = saved_block {
+            self.builder.position_at_end(sb);
+        }
+        self.leave_helper_fn_dbg(saved_dbg);
+        Some((id, wf.as_global_value().as_pointer_value()))
+    }
+
+    /// Signature id the call site of a closure value of static type `callee_ty` would expect, when
+    /// the call can use the typed entry: every argument already has exactly the declared parameter
+    /// type and the result type matches the declared return.
+    /// LLVM type of a call argument value.
+    pub(crate) fn metadata_value_type(v: &BasicMetadataValueEnum<'ctx>) -> Option<BasicTypeEnum<'ctx>> {
+        Some(match v {
+            BasicMetadataValueEnum::IntValue(x) => x.get_type().into(),
+            BasicMetadataValueEnum::FloatValue(x) => x.get_type().into(),
+            BasicMetadataValueEnum::PointerValue(x) => x.get_type().into(),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn typed_call_sig(&self, callee_ty: &Type, arg_tys: &[Type], ret_ty: &Type) -> Option<u32> {
+        let Type::Function { params, ret, opaque: false, .. } = callee_ty else { return None };
+        if params.len() != arg_tys.len() {
+            return None;
+        }
+        let norm = |t: &Type| if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() };
+        if norm(ret) != norm(ret_ty) || params.iter().zip(arg_tys).any(|(p, a)| norm(p) != norm(a)) {
+            return None;
+        }
+        Self::closure_sig_id(params, ret)
     }
 
     /// Store the capture-descriptor pointer at closure offset 40 (`lin_closure_release` reads it
@@ -650,10 +811,10 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.store(gep, desc);
     }
 
-    /// Make a closure struct {i32 rc=1, i32 _pad, fn_ptr, env_ptr} with optional captured env,
+    /// Make a closure struct {i32 rc=1, i32 sig, fn_ptr, env_ptr, ...} with optional captured env,
     /// also storing a default-argument descriptor pointer at closure offset 32 (null when
-    /// `descriptor` is None). The closure is allocated at 40 bytes so the descriptor slot is
-    /// always present; `lin_closure_release` frees 40 bytes to match.
+    /// `descriptor` is None). The closure is allocated at `CLOSURE_SIZE` (56) bytes so the descriptor
+    /// and typed-entry slots are always present; `lin_closure_release` frees 56 bytes to match.
     pub(crate) fn make_closure_struct_desc(
         &mut self,
         fn_ptr: BasicValueEnum<'ctx>,
@@ -679,7 +840,7 @@ impl<'ctx> Codegen<'ctx> {
     ) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i64_ty = self.context.i64_type();
-        // 48-byte closure (CLOSURE_SIZE): 32-byte header + env_size@24 + default-arg
+        // 56-byte closure (CLOSURE_SIZE): 32-byte header + env_size@24 + default-arg
         // descriptor@32 + CAPTURE descriptor@40 (ADR-041). The capture descriptor records each
         // owning capture's release kind; `lin_closure_release` walks it to release captures.
         let cls_mem = self.alloc_closure();
