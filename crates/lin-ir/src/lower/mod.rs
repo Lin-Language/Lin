@@ -380,6 +380,9 @@ fn emit_global_val_wrappers(module: &TypedModule, mk: &str, ctx: &mut LowerCtx) 
                 for suffix in [BORROWED_VAL_SUFFIX, "__val"] {
                     let fid = ctx.alloc_func_id();
                     let sym = format!("{}_{}{}", mk, name, suffix);
+                    if suffix == BORROWED_VAL_SUFFIX {
+                        register_borrowed_val_wrapper(&sym);
+                    }
                     let mut wb = FuncBuilder::new(fid, Some(sym), vec![], false, ty.clone(), ctx.intrinsics.clone());
                     wb.push_scope();
                     let t = lower_expr(value, &mut wb, ctx);
@@ -397,6 +400,9 @@ fn emit_global_val_wrappers(module: &TypedModule, mk: &str, ctx: &mut LowerCtx) 
             for borrowed in [true, false] {
                 let fid = ctx.alloc_func_id();
                 let sym = format!("{}_{}{}", mk, name, if borrowed { BORROWED_VAL_SUFFIX } else { "__val" });
+                if borrowed {
+                    register_borrowed_val_wrapper(&sym);
+                }
                 let mut wb = FuncBuilder::new(fid, Some(sym), vec![], false, ty.clone(), ctx.intrinsics.clone());
                 wb.push_scope();
                 let t = if borrowed {
@@ -422,12 +428,33 @@ fn emit_global_val_wrappers(module: &TypedModule, mk: &str, ctx: &mut LowerCtx) 
 }
 
 /// Symbol suffix of the generated wrapper that returns a BORROWED reference to a module's `val`
-/// (see `emit_global_val_wrappers`). The ownership passes and verifiers recognise a call to or a
-/// definition of such a wrapper by `is_borrowed_val_wrapper`, the single place the convention lives.
+/// (see `emit_global_val_wrappers`).
 pub(crate) const BORROWED_VAL_SUFFIX: &str = "__valref";
 
+static BORROWED_VAL_WRAPPERS: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+/// Record a generated borrowed-read wrapper symbol (`{module_key}_{name}__valref` of a known exported
+/// `val`), at its definition and at every importer's binding to it, so the ownership passes can tell
+/// it from a user function that merely ends in the same suffix.
+pub(crate) fn register_borrowed_val_wrapper(sym: &str) {
+    BORROWED_VAL_WRAPPERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(sym.to_string());
+}
+
+/// True for a symbol registered as a generated borrowed-read wrapper. The ownership passes and
+/// verifiers recognise a call to or a definition of one through this, the single place the
+/// convention lives.
 pub(crate) fn is_borrowed_val_wrapper(sym: &str) -> bool {
     sym.ends_with(BORROWED_VAL_SUFFIX)
+        && BORROWED_VAL_WRAPPERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.contains(sym))
 }
 
 /// A `val` bound directly to a scalar or string literal: a compile-time constant needing no storage.
@@ -491,7 +518,10 @@ fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, bound: &
     ib.switch_to(cycle);
     let name = match stmt {
         TypedStmt::Val { name: Some(n), .. } | TypedStmt::Var { name: Some(n), .. } => n.clone(),
-        TypedStmt::Destructure { fields, .. } => fields.first().map(|(n, _, _)| n.clone()).unwrap_or_else(|| "(destructured binding)".to_string()),
+        TypedStmt::Destructure { fields, .. } if !fields.is_empty() => {
+            fields.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+        }
+        TypedStmt::Destructure { .. } => "(destructured binding)".to_string(),
         TypedStmt::ArrayDestructure { .. } => "(destructured binding)".to_string(),
         _ => String::new(),
     };
@@ -765,6 +795,7 @@ pub fn lower_import_module_with_imports(
                 if let (true, Some(n)) = (is_literal_val(value, ty), name) {
                     ctx.literal_val_slots.insert(*slot);
                     let wrapper = format!("{}_{}{}", module_key, n, BORROWED_VAL_SUFFIX);
+                    register_borrowed_val_wrapper(&wrapper);
                     ctx.import_val_slots.insert(*slot, (wrapper, ty.clone()));
                     ctx.import_val_borrowed.insert(*slot);
                     continue;

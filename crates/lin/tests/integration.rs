@@ -5012,6 +5012,29 @@ print(toString(ps.map(p => await(p))))
 }
 
 #[test]
+fn test_closures_inside_imported_aggregate_vals_called_from_four_tasks() {
+    let proj = TempProject::new("closure_in_aggregate", &[(
+        "lib.lin",
+        "import { length } from \"std/array\"\n\
+         import { toString } from \"std/string\"\n\
+         export type Api = { \"f\": (Int64) => Int64 }\n\
+         export val makeProbe = (s: String): ((Int64) => Int64) => (n: Int64): Int64 => [s, s].length() + n\n\
+         export val handlers: ((Int64) => Int64)[] = [makeProbe(toString(12345)), makeProbe(toString(678))]\n\
+         export val api: Api = { \"f\": makeProbe(toString(99)) }\n",
+    )]);
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ async, await }} from "std/async"
+import {{ map, range, reduce }} from "std/iter"
+import {{ toString }} from "std/string"
+import {{ handlers, api }} from "{}"
+val work = (): Int64 => range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 => acc + handlers[0](0) + handlers[1](0) + api["f"](0))
+val ps = [async(work), async(work), async(work), async(work)]
+print(toString(ps.map(p => await(p))))
+"#, proj.path("lib"));
+    assert_eq!(run(&main), vec!["[1200000, 1200000, 1200000, 1200000]"]);
+}
+
+#[test]
 fn test_cyclic_closure_value_initialisation_across_modules_is_a_compile_error() {
     let proj = TempProject::new("closure_value_cycle", &[
         ("a.lin", "import { bAdd } from \"./b\"\n\

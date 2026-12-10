@@ -40,7 +40,7 @@
 //! 0xFD arrays were repacked — used by the POC benchmark to confirm the repack fired.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::tagged::{TaggedVal, TAG_STR, TAG_ARRAY, TAG_MAP, TAG_RECORD, TAG_SUMNODE};
+use crate::tagged::{TaggedVal, TAG_STR, TAG_ARRAY, TAG_MAP, TAG_RECORD, TAG_SUMNODE, TAG_FUNCTION};
 use crate::string::{LinString, IMMORTAL_RC};
 use crate::array::{LinArray, LinArrayElem, SEALED_PTR_ARRAY_TAG, SEALED_ARRAY_TAG};
 use crate::map::LinMap;
@@ -72,7 +72,8 @@ extern "C" fn freeze_stats_atexit() {
 
 thread_local! {
     /// Set while `lin_immortalize` walks a graph: a 0xFD pointer-backed array is sealed in place
-    /// instead of repacked to 0xFE, so the value stays mutable and keeps its layout.
+    /// instead of repacked to 0xFE, so the value stays mutable and keeps its layout, and closures
+    /// held in the graph are sealed too.
     static KEEP_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -380,6 +381,9 @@ unsafe fn freeze_payload(tag: u8, payload: u64) {
         // exists to prevent). Recurse into its heap fields via the type's descriptor.
         TAG_RECORD => freeze_sealed(payload as *mut u8),
         TAG_SUMNODE => crate::sumnode::lin_sumnode_freeze(payload as *mut u8),
+        // A closure held inside a frozen graph stays as it is (`frozen()` is unchanged); a module
+        // global being made immortal seals it, since several threads may call it concurrently.
+        TAG_FUNCTION if KEEP_LAYOUT.with(|k| k.get()) && payload != 0 => immortalize_closure(payload as *mut u8),
         _ => {} // scalars; opaque atomic handles (Shared/BigInt/Decimal) are already immortal-safe
     }
 }
@@ -454,25 +458,28 @@ unsafe fn immortalize_word(ptr: *mut u8, kind: u8) {
         CAP_TAGGED => {
             lin_freeze(ptr);
         }
-        CAP_CLOSURE => {
-            let rc = ptr as *mut u32;
-            if *rc >= IMMORTAL_RC {
-                return;
-            }
-            *rc = IMMORTAL_RC;
-            let env = *(ptr.add(16) as *const *const u8);
-            let desc = *(ptr.add(40) as *const *const u8);
-            if env.is_null() || desc.is_null() {
-                return;
-            }
-            let count = *(desc as *const u32) as usize;
-            for i in 0..count {
-                let k = *desc.add(4 + i);
-                let word = *(env.add(8 + 8 * i) as *const u64);
-                immortalize_word(word as *mut u8, k);
-            }
-        }
+        CAP_CLOSURE => immortalize_closure(ptr),
         _ => {}
+    }
+}
+
+/// Seal a closure and everything it captured.
+unsafe fn immortalize_closure(ptr: *mut u8) {
+    let rc = ptr as *mut u32;
+    if *rc >= IMMORTAL_RC {
+        return;
+    }
+    *rc = IMMORTAL_RC;
+    let env = *(ptr.add(16) as *const *const u8);
+    let desc = *(ptr.add(40) as *const *const u8);
+    if env.is_null() || desc.is_null() {
+        return;
+    }
+    let count = *(desc as *const u32) as usize;
+    for i in 0..count {
+        let k = *desc.add(4 + i);
+        let word = *(env.add(8 + 8 * i) as *const u64);
+        immortalize_word(word as *mut u8, k);
     }
 }
 
