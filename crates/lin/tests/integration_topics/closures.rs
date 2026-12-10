@@ -46,6 +46,63 @@ run()
     }
 }
 
+const STATIC_CLOSURE_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { length } from "std/array"
+import { async, await, frozen } from "std/async"
+val inc = (x: Int64): Int64 => x + 1
+val dbl = (x: Int64): Int64 => x * 2
+type Op = { "name": String, "run": (Int64) => Int64 }
+val ops: Op[] = [{ "name": "inc", "run": inc }, { "name": "dbl", "run": dbl }]
+var total: Int64 = 0
+range(0, 1000).for(i =>
+  val f: (Int64) => Int64 = if i % 2 == 0 then inc else dbl
+  total = total + f(i)
+)
+print(toString(total))
+print(toString(inc == inc))
+print(toString(inc == dbl))
+print(toString(ops[0]["run"](5)))
+val p = async(() => ops[1]["run"](21))
+print(toString(await(p)))
+val fz = frozen(ops)
+print(toString(fz[0]["run"](1) + fz[1]["run"](1)))
+print(toString([1, 2, 3].map(inc)))
+print(toString(toString(inc).length() > 0))
+"#;
+
+#[test]
+fn test_static_closure_survives_release_transfer_freeze_equality_and_to_string() {
+    let out = run(STATIC_CLOSURE_SRC);
+    assert_eq!(out, vec!["750000", "true", "false", "6", "42", "4", "[2, 3, 4]", "true"]);
+}
+
+#[test]
+fn test_static_closure_is_a_constant_not_an_allocation() {
+    let ir = build_ir(STATIC_CLOSURE_SRC);
+    assert!(ir.contains("@__scls_"), "capture-less function values should be static closure constants");
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+val inc = (x: Int64): Int64 => x + 1
+val dbl = (x: Int64): Int64 => x * 2
+var total: Int64 = 0
+range(0, 600).for(i =>
+  val f: (Int64) => Int64 = if i % 2 == 0 then inc else dbl
+  val g: (Int64) => Int64 = inc
+  total = total + f(i) + g(i)
+)
+print(toString(total))
+"#;
+    let few = leak_counts_with_leak_runtime_env(src, "static_closure_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&src.replace("range(0, 600)", "range(0, 1200)"), "static_closure_b", &[]);
+    if let (Some((live_a, total_a)), Some((live_b, total_b))) = (few, many) {
+        assert_eq!(live_a, live_b, "function values leaked per use");
+        assert!(total_b <= total_a + 100, "function values allocated per use: {total_a} vs {total_b}");
+    }
+}
+
 #[test]
 fn test_frozen_closure_capturing_a_var_is_rejected() {
     let err = run_expect_err(
@@ -57,4 +114,116 @@ bump()
 "#,
     );
     assert!(err.contains("captures mutable variable 'n'"), "{err}");
+}
+
+#[test]
+fn test_anonymous_closure_scalar_return_is_unboxed() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+import { for, range } from "std/iter"
+val mk = (k: Int64): (Int64) => Int64 => (x: Int64): Int64 =>
+  if x > 100 then x - k else x + k
+val mkf = (k: Float64): (Float64) => Float64 => (x: Float64): Float64 => x * k
+val mkb = (k: Int32): (Int32) => Boolean => (x: Int32): Boolean => x > k
+val mku = (k: UInt8): (UInt8) => UInt8 => (x: UInt8): UInt8 => x + k
+val widen = (k: Int32): (Int32) => Int64 => (x: Int32): Int32 => x + k
+val opaque = (g: Function, v: Int64): Int64 => g(v)
+val a = mk(5)
+print(toString(a(1)))
+print(toString(a(200)))
+print(toString(mkf(1.5)(4.0)))
+print(toString(mkb(3)(4)))
+print(toString(mkb(3)(2)))
+print(toString(mku(250u8)(3u8)))
+print(toString(widen(1)(41)))
+print(toString(opaque(a, 7)))
+print(toString(await(async(() => a(10)))))
+var acc: Int64 = 0
+range(0, 600).for(i => acc = acc + a(i))
+print(toString(acc))
+"#;
+    assert_eq!(run(src), vec!["6", "195", "6.0", "true", "false", "253", "42", "12", "15", "177710"]);
+    let few = leak_counts_with_leak_runtime_env(src, "unboxed_ret_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&src.replace("range(0, 600)", "range(0, 1200)"), "unboxed_ret_b", &[]);
+    if let (Some((live_a, total_a)), Some((live_b, total_b))) = (few, many) {
+        assert_eq!(live_a, live_b, "closure calls leaked per call");
+        assert!(total_b <= total_a + 100, "closure calls allocated per call: {total_a} vs {total_b}");
+    }
+}
+
+#[test]
+fn test_anonymous_closure_scalar_return_has_no_result_box_in_ir() {
+    let ir = build_ir(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+val mk = (k: Int64): (Int64) => Int64 => (x: Int64): Int64 => (x + k) % 1000003i64
+val fs: ((Int64) => Int64)[] = [mk(1), mk(2)]
+var total: Int64 = 0
+range(0, 10).for(i => total = total + fs[i % 2](i))
+print(toString(total))
+"#);
+    assert!(!ir.contains("__cls_typedu_"), "typed entry should be the body itself");
+}
+
+#[test]
+fn test_capturing_closure_and_env_share_one_allocation() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { async, await } from "std/async"
+val mk = (k: Int64): (Int64) => Int64 => (x: Int64): Int64 => x + k
+val mkNamed = (tag: String, k: Int64): (Int64) => String => (x: Int64): String => "${tag}${toString(x + k)}"
+val nest = (f: (Int64) => Int64, k: Int64): (Int64) => Int64 => (x: Int64): Int64 => f(x) * k
+var total: Int64 = 0
+range(0, 600).for(i =>
+  val f = mk(i)
+  total = total + f(1)
+)
+print(toString(total))
+val g = nest(mk(3), 2)
+print(toString(g(4)))
+print(mkNamed("t", 5)(6))
+val n = mkNamed("w", 1)
+print(await(async(() => g(10))))
+print(await(async(() => n(1))))
+"#;
+    assert_eq!(run(src), vec!["180300", "14", "t11", "26", "w2"]);
+    let few = leak_counts_with_leak_runtime_env(src, "inline_env_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&src.replace("range(0, 600)", "range(0, 1200)"), "inline_env_b", &[]);
+    if let (Some((live_a, total_a)), Some((live_b, total_b))) = (few, many) {
+        assert_eq!(live_a, live_b, "closures leaked per creation");
+        assert!(total_b - total_a <= 700, "a closure and its env took more than one allocation: {total_a} vs {total_b}");
+    }
+}
+
+#[test]
+fn test_six_capture_closure_cloned_through_async_and_partial_application_release_cleanly() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { async, await } from "std/async"
+val mk6 = (a: Int64, b: Int64, c: Int64, d: String, e: Int64, f: Int64): (Int64) => String =>
+  (x: Int64): String => "${d}${toString(x + a + b + c + e + f)}"
+val add6 = (a: Int64, b: Int64, c: Int64, d: Int64, e: Int64, f: Int64): Int64 => a + b + c + d + e + f
+val g = mk6(1, 2, 3, "s", 4, 5)
+val p = add6(1, 2, 3, 4, 5,)
+var total: Int64 = 0
+range(0, 40).for(i =>
+  val h = mk6(i, 2, 3, "t", 4, 5)
+  val r = await(async(() => h(i)))
+  val q = await(async(() => g(i)))
+  total = total + p(i)
+  print("${r} ${q}")
+)
+print(toString(total))
+"#;
+    let out = run(src);
+    assert_eq!(out.len(), 41);
+    assert_eq!(out[0], "t14 s15");
+    let few = leak_counts_with_leak_runtime_env(src, "six_cap_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&src.replace("range(0, 40)", "range(0, 80)"), "six_cap_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "six-capture closures leaked per use");
+    }
 }

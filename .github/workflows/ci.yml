@@ -503,7 +503,8 @@ jobs:
             --skip test_range_for_fusion_no_tagged_array \
             --skip test_scalar_match_literal_union_result_uses_native_compare \
             --skip test_sealed_stack_tco_loop_ir_has_no_rc_or_heap_alloc \
-            --skip test_string_interpolation_parts_alloca_only_in_entry_block
+            --skip test_string_interpolation_parts_alloca_only_in_entry_block \
+            --skip test_record_allocation_dead_after_inlining_is_deleted
 
       - name: Run stdlib + example suites with generated code instrumented
         env:
