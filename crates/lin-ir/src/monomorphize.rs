@@ -3091,20 +3091,57 @@ fn max_slot_expr(expr: &TypedExpr, m: &mut usize) {
 /// parameters (`ident(5)` in `<T>(xs: T[]) => ident(5)`): the boxed callee would hand back a boxed
 /// value where the call is typed as a scalar. Calls that depend on a type parameter stay as they are.
 /// The specialisations share keys with real instantiations of the same generic.
+/// Like [`expr_mentions_generic_tv`], but a call to a named function is judged on its own result type
+/// and arguments: the callee's declared type (generic for a call to a generic function, even once it
+/// is specialised) says nothing about whether this call depends on the enclosing original's type
+/// parameters.
+fn depends_on_type_params(expr: &TypedExpr, state: &MonoState<'_>) -> bool {
+    if let TypedExpr::Call { func, args, result_type, .. } = expr {
+        if let TypedExpr::LocalGet { .. } = func.as_ref() {
+            return mentions_generic_tv(result_type) || args.iter().any(|a| depends_on_type_params(a, state));
+        }
+    }
+    if mentions_generic_tv(&expr.ty()) {
+        return true;
+    }
+    if let TypedExpr::Function { params, ret_type, .. } = expr {
+        if params.iter().any(|p| mentions_generic_tv(&p.ty)) || mentions_generic_tv(ret_type) {
+            return true;
+        }
+    }
+    if let TypedExpr::Block { stmts, .. } = expr {
+        let declared = stmts.iter().any(|st| match st {
+            TypedStmt::Val { ty, .. } | TypedStmt::Var { ty, .. } => mentions_generic_tv(ty),
+            _ => false,
+        });
+        if declared {
+            return true;
+        }
+    }
+    let mut found = false;
+    for_each_child(expr, &mut |c| {
+        if !found {
+            found = depends_on_type_params(c, state);
+        }
+    });
+    found
+}
+
 fn specialise_concrete_calls_in_template(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
+    // Children first: a specialised inner call no longer names a generic callee, so the enclosing call
+    // of a fused chain (`range(..).map(..).reduce(..)`) can then be judged on its arguments alone.
+    for_each_child_mut(expr, &mut |c| specialise_concrete_calls_in_template(c, state));
     if let TypedExpr::Call { func, args, result_type, .. } = expr {
         if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
             let generic = state.generics.contains_key(slot) || state.aliases.contains_key(slot);
             if generic
                 && !mentions_generic_tv(result_type)
-                && !args.iter().any(expr_mentions_generic_tv)
+                && !args.iter().any(|a| depends_on_type_params(a, state))
             {
                 rewrite_expr(expr, state);
-                return;
             }
         }
     }
-    for_each_child_mut(expr, &mut |c| specialise_concrete_calls_in_template(c, state));
 }
 
 /// Specialise concrete calls in every this-module generic original that the fixpoint kept (still
