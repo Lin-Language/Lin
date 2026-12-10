@@ -351,7 +351,7 @@ static FROZEN_ROOTS: std::sync::Mutex<std::collections::BTreeSet<usize>> =
 pub(crate) unsafe fn freeze_root(tag: u8, payload: u64) {
     #[cfg(feature = "lsan-roots")]
     {
-        let heap = matches!(tag, TAG_STR | TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE) && payload != 0;
+        let heap = matches!(tag, TAG_STR | TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE | TAG_FUNCTION) && payload != 0;
         let was_mortal = heap && *(payload as *const u32) < IMMORTAL_RC;
         freeze_payload(tag, payload);
         if was_mortal {
