@@ -52,23 +52,26 @@ pub fn stamp_matches(archive: &Path, want: &str) -> bool {
 
 /// The default archive path, rebuilt first if it exists but is stale. `None` when it is not built
 /// (callers skip, or fail under `LIN_REQUIRE_LEAKCOUNT_RUNTIME`). Panics with a clear message when a
-/// stale archive cannot be rebuilt.
+/// stale archive cannot be rebuilt; the outcome is cached, so later callers fail fast.
 pub fn fresh_default_runtime() -> Option<PathBuf> {
-    static RESULT: OnceLock<Option<PathBuf>> = OnceLock::new();
-    RESULT.get_or_init(ensure_fresh).clone()
+    static RESULT: OnceLock<Result<Option<PathBuf>, String>> = OnceLock::new();
+    match RESULT.get_or_init(ensure_fresh) {
+        Ok(p) => p.clone(),
+        Err(msg) => panic!("{msg}"),
+    }
 }
 
-fn ensure_fresh() -> Option<PathBuf> {
+fn ensure_fresh() -> Result<Option<PathBuf>, String> {
     let ws = root();
     let archive = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
     if !archive.exists() {
-        return None;
+        return Ok(None);
     }
     let Some(want) = current_stamp(&ws) else {
-        return Some(archive);
+        return Ok(Some(archive));
     };
     if stamp_matches(&archive, &want) {
-        return Some(archive);
+        return Ok(Some(archive));
     }
     // Serialise the rebuild across threads and test binaries; re-check after taking the lock.
     let lock = fs::OpenOptions::new()
@@ -76,21 +79,25 @@ fn ensure_fresh() -> Option<PathBuf> {
         .truncate(false)
         .write(true)
         .open(ws.join("target/leakcount-runtime/.rebuild.lock"))
-        .expect("open leak-count rebuild lock");
-    lock.lock().expect("lock leak-count rebuild");
+        .map_err(|e| format!("open leak-count rebuild lock: {e}"))?;
+    lock.lock()
+        .map_err(|e| format!("lock leak-count rebuild: {e}"))?;
+    let want = current_stamp(&ws).unwrap_or(want);
     if !stamp_matches(&archive, &want) {
         eprintln!("leak-count runtime is stale; rebuilding (scripts/build-leakcount-runtime.sh)");
+        let _ = fs::remove_file(stamp_path(&archive));
         let ok = Command::new("sh")
             .arg(script(&ws))
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        assert!(
-            ok && stamp_matches(&archive, &want),
-            "leak-count runtime is stale; run scripts/build-leakcount-runtime.sh"
-        );
+        if !(ok && stamp_matches(&archive, &want)) {
+            return Err(
+                "leak-count runtime is stale; run scripts/build-leakcount-runtime.sh".into(),
+            );
+        }
     }
-    Some(archive)
+    Ok(Some(archive))
 }
 
 #[test]
@@ -109,6 +116,12 @@ fn leak_runtime_stamp_mismatch_is_detected() {
         "mismatched stamp must be detected"
     );
     fs::remove_dir_all(&dir).unwrap();
-    let s = current_stamp(&root()).expect("build-leakcount-runtime.sh --stamp");
-    assert_eq!(s.len(), 64);
+    // Needs sha256sum or shasum; skip the script check where neither exists.
+    let have_sha = ["sha256sum", "shasum"]
+        .iter()
+        .any(|c| Command::new(c).arg("--version").output().is_ok());
+    if have_sha {
+        let s = current_stamp(&root()).expect("build-leakcount-runtime.sh --stamp");
+        assert_eq!(s.len(), 64);
+    }
 }
