@@ -1664,6 +1664,15 @@ impl<'ctx> Codegen<'ctx> {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
 
+                if self.seal_globals
+                    && func.id == lir::FuncId(0)
+                    && self.ir_anon_prefix.is_empty()
+                    && block.id == func.blocks[0].id
+                {
+                    let enable_fn = self.get_or_declare_fn("lin_enable_store_sealing", void_ty.fn_type(&[], false));
+                    self.builder.build_call(enable_fn, &[], "").unwrap();
+                }
+
                 // Coverage: increment this block's counter on entry.
                 if let (Some(profc), Some(&k)) = (profc, block_counter.get(&block.id)) {
                     let counter_arr_ty = i64_ty.array_type(block_counter.len() as u32);

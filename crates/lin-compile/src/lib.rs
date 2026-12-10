@@ -2661,21 +2661,8 @@ some trailing note";
 
 /// True when the module calls a thread-spawning concurrency intrinsic.
 fn module_spawns_threads(m: &lin_ir::LinModule) -> bool {
-    use lin_ir::ir::{Instruction, Intrinsic};
+    use lin_ir::ir::Instruction;
     m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).any(|i| {
-        matches!(
-            i,
-            Instruction::CallIntrinsic {
-                intrinsic: Intrinsic::Async
-                    | Intrinsic::Parallel
-                    | Intrinsic::Race
-                    | Intrinsic::Timeout
-                    | Intrinsic::Retry
-                    | Intrinsic::ThreadPool
-                    | Intrinsic::Worker
-                    | Intrinsic::Serve,
-                ..
-            }
-        )
+        matches!(i, Instruction::CallIntrinsic { intrinsic, .. } if intrinsic.spawns_threads())
     })
 }

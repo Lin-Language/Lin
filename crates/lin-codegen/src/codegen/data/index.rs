@@ -2061,6 +2061,19 @@ impl<'ctx> Codegen<'ctx> {
         };
         let raw_nr = val_repr.nullable_record_fields().is_some();
         self.store_field_slot(p, &fld_ty, value, val_ty, SlotStore { owned: false, replace_old: true, raw_nullable_record: raw_nr });
+        if self.seal_globals && value.is_pointer_value() {
+            let kind = lin_ir::lower::cell_content_kind(val_ty).code();
+            if kind != 0 && kind != 6 {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let i8_ty = self.context.i8_type();
+                let seal_fn = self.get_or_declare_fn(
+                    "lin_seal_stored",
+                    self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), i8_ty.into()], false),
+                );
+                let kind_v = i8_ty.const_int(kind as u64, false);
+                self.builder.call(seal_fn, &[base.into(), value.into(), kind_v.into()], "");
+            }
+        }
     }
 
     /// FUSED `arr[idx].field` over a SEALED-RECORD ARRAY: a single constant-offset scalar load from

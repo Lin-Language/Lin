@@ -97,6 +97,92 @@ fn test_object_pushed_into_an_imported_container_stays_writable_through_its_own_
     assert_eq!(run(&src), vec!["z", "z", "z"]);
 }
 
+#[test]
+fn test_value_written_into_a_global_record_field_survives_concurrent_reads() {
+    let src = format!(
+        r#"{STORE_READ_IMPORTS}type K = "a" | "b"
+type P = {{ "a": String[], "b": String[] }}
+val p: P = {{ "a": ["x"], "b": ["y"] }}
+val k: K = "b"
+p["a"] = ["s", "t"]
+p[k] = ["u", "v"]
+val work = (): Int64 =>
+  range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 =>
+    val a = p["a"]
+    val b = p["b"]
+    val keep = [a, b, a, b]
+    acc + keep.length()
+  )
+val ps = [async(work), async(work), async(work), async(work)]
+print(toString(ps.map(q => await(q))))
+print(toString(p))
+"#
+    );
+    assert_eq!(run(&src), vec!["[800000, 800000, 800000, 800000]", "{\"a\": [\"s\", \"t\"], \"b\": [\"u\", \"v\"]}"]);
+}
+
+#[test]
+fn test_record_pushed_into_a_global_record_array_survives_concurrent_reads() {
+    let src = format!(
+        r#"{STORE_READ_IMPORTS}type R = {{ "name": String, "tags": String[] }}
+val rs: R[] = []
+rs.push({{ "name": "a", "tags": ["x", "y"] }})
+rs.push({{ "name": "b", "tags": ["z"] }})
+val work = (): Int64 =>
+  range(0, 100000).reduce(0, (acc: Int64, i: Int32): Int64 =>
+    val r = rs[i % 2]
+    val keep = [r["tags"], r["tags"]]
+    acc + keep.length()
+  )
+val ps = [async(work), async(work), async(work), async(work)]
+print(toString(ps.map(q => await(q))))
+print(toString(rs[1]))
+"#
+    );
+    assert_eq!(run(&src), vec!["[200000, 200000, 200000, 200000]", "{\"name\": \"b\", \"tags\": [\"z\"]}"]);
+}
+
+#[test]
+fn test_worker_message_from_a_global_array_is_a_private_copy() {
+    let out = run(r#"import { print } from "std/io"
+import { worker, request, close } from "std/async"
+import { length, push } from "std/array"
+import { toString } from "std/string"
+val data: Int32[] = [1, 2, 3]
+val w = worker((n: Int32[]): Int32 =>
+  n.push(9)
+  length(n), () => null)
+print(toString(request(w, data)))
+print(toString(length(data)))
+close(w)
+"#);
+    assert_eq!(out, vec!["4", "3"]);
+}
+
+#[test]
+fn test_stores_into_an_imported_container_are_not_sealed_in_a_single_threaded_program() {
+    let proj = TempProject::new(
+        "single_threaded_stores",
+        &[("lib.lin", "export val cache: { String: Int32[] } = {}\n")],
+    );
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ range, for }} from "std/iter"
+import {{ cache }} from "{}"
+range(0, {n}).for(i => cache["k"] = [i, i, i, i])
+"#,
+            proj.path("lib")
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(50), "single_thread_store_a"),
+        live_allocs_with_leak_runtime(&prog(400), "single_thread_store_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "overwritten values must be freed in a program that never spawns a thread ({a} -> {b})");
+}
+
 fn store_read_expected() -> Vec<&'static str> {
     vec!["[800000, 800000, 800000, 800000]", "[\"a\", \"b\"]", "[[\"x\", \"y\"]]"]
 }

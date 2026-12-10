@@ -33,6 +33,23 @@ pub enum Const {
     Str(String),
 }
 
+impl Intrinsic {
+    /// True for the intrinsics that start another OS thread running Lin code.
+    pub fn spawns_threads(&self) -> bool {
+        matches!(
+            self,
+            Intrinsic::Async
+                | Intrinsic::Parallel
+                | Intrinsic::Race
+                | Intrinsic::Timeout
+                | Intrinsic::Retry
+                | Intrinsic::ThreadPool
+                | Intrinsic::Worker
+                | Intrinsic::Serve
+        )
+    }
+}
+
 /// Known runtime operations that map 1:1 to lin-runtime functions.
 // Note: not `Eq` — `FromJson(Box<Type>)` carries a `Type`, which is only `PartialEq`.
 #[derive(Debug, Clone, PartialEq)]

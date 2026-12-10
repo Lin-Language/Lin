@@ -1605,11 +1605,21 @@ pub unsafe extern "C-unwind" fn lin_record_set_field(sealed: *mut u8, key: *cons
     record_set_field_desc(sealed, named_desc, key_bytes, val);
 }
 
+/// A value written into a record sealed because a global holds it is sealed too: every thread can
+/// reach the record, so the value must not carry a plain refcount.
+pub(crate) unsafe fn seal_stored_into_global_record(rec: *const u8, val: *const u8) {
+    if *(rec as *const u32) > crate::string::IMMORTAL_RC && !val.is_null() {
+        let tv = val as *const crate::tagged::TaggedVal;
+        crate::frozen::immortalize_stored((*tv).tag, (*tv).payload);
+    }
+}
+
 /// [`lin_record_set_field`] over an explicit NamedDesc (see [`record_get_field_found_desc`]).
 pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
     if *(sealed as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
     }
+    seal_stored_into_global_record(sealed, val);
     let total = struct_size_from_named_desc(named_desc);
     // The kind of the target row (and its slot offset) decides how to store.
     let mut target: Option<(u32, u32)> = None;
