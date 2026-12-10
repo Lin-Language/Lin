@@ -261,6 +261,10 @@ pub(crate) unsafe fn response_to_map(tv: *const TaggedVal) -> Option<(*const Lin
             });
             Some((map as *const LinMap, true))
         }
+        crate::tagged::TAG_SUMNODE => {
+            let map = crate::sumnode::lin_sumnode_materialize((*tv).payload as *mut u8) as *const LinMap;
+            if map.is_null() { None } else { Some((map, true)) }
+        }
         _ => None,
     }
 }

@@ -1701,6 +1701,7 @@ pub unsafe extern "C" fn lin_keys_any(p: *const u8) -> *mut crate::array::LinArr
             });
             arr
         }
+        crate::tagged::TAG_SUMNODE => crate::tagged::lin_tagged_keys(p),
         _ => crate::array::lin_array_alloc(0),
     }
 }

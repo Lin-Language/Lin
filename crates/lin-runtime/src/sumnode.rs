@@ -61,9 +61,11 @@ pub const KIND_SUMNODE: u32 = crate::sealed::KIND_MAP;
 
 /// Byte offset of the heap-field drop table within a SumDesc. The descriptor begins with an 8-byte
 /// MATERIALIZER fn-ptr (`*SumNode -> *LinObject`, the keep-packed-through-record-fields boundary
-/// materializer); the `[u32 variant_count | VariantDesc*]` drop table follows. Kept in lockstep with
-/// `Codegen::sumnode_descriptor` (which emits `{ ptr matfn, [N x i32] table }`).
-pub const SUMDESC_TABLE_OFFSET: usize = 8;
+/// materializer) and an 8-byte pointer to the per-variant field-table array (one `NamedDesc*` per
+/// variant, null where a variant has none); the `[u32 variant_count | VariantDesc*]` drop table
+/// follows. Kept in lockstep with `Codegen::sumnode_descriptor` (which emits
+/// `{ ptr matfn, ptr variant_fields, [N x i32] table }`).
+pub const SUMDESC_TABLE_OFFSET: usize = 16;
 
 /// The materializer function pointer signature: `*SumNode -> *LinMap` (the per-type
 /// `lin_summat_<key>` codegen emits). Used to materialize a kept-packed `TAG_SUMNODE` slot that
@@ -89,6 +91,190 @@ pub unsafe extern "C" fn lin_sumnode_materialize(node: *mut u8) -> *mut u8 {
     let matfn_slot = desc as *const SumMatFn;
     let matfn = *matfn_slot;
     matfn(node)
+}
+
+/// Zero-copy read of a keep-packed sum element: when `arr` is a tagged array whose slot `idx`
+/// (negative counts from the end) holds a `TAG_SUMNODE` node of descriptor `want_desc`, return the
+/// node retained (+1); otherwise null, and the caller takes the general read path (which also owns
+/// the out-of-bounds fault). Allocates nothing.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_get_sumnode(
+    arr: *const crate::array::LinArray,
+    idx: i64,
+    want_desc: *const u8,
+) -> *mut u8 {
+    if arr.is_null() || (*arr).elem_tag != 0xFF {
+        return std::ptr::null_mut();
+    }
+    let len = (*arr).len as i64;
+    let i = if idx < 0 { len + idx } else { idx };
+    if i < 0 || i >= len {
+        return std::ptr::null_mut();
+    }
+    let slot = (*arr).data.add(i as usize);
+    if (*slot).tag != crate::tagged::TAG_SUMNODE {
+        return std::ptr::null_mut();
+    }
+    let node = (*slot).payload as *mut u8;
+    if node.is_null() || desc_of(node) != want_desc {
+        return std::ptr::null_mut();
+    }
+    crate::memory::lin_rc_retain(node as *mut u32);
+    node
+}
+
+/// The NamedDesc of `node`'s current variant payload (the descriptor-driven field table the SumDesc
+/// points at, second word), or null when that variant has none (a recursive child field, say).
+unsafe fn variant_named_desc(node: *const u8) -> *const u8 {
+    let desc = desc_of(node);
+    if desc.is_null() {
+        return std::ptr::null();
+    }
+    let vtab = *(desc.add(8) as *const *const *const u8);
+    if vtab.is_null() {
+        return std::ptr::null();
+    }
+    *vtab.add(1 + tag_of(node) as usize)
+}
+
+/// The discriminant key and the current variant's discriminant value (both immortal strings), from
+/// the variant table.
+unsafe fn discriminant_of(node: *const u8) -> Option<(*mut crate::string::LinString, *mut crate::string::LinString)> {
+    let desc = desc_of(node);
+    if desc.is_null() {
+        return None;
+    }
+    let vtab = *(desc.add(8) as *const *const *const u8);
+    if vtab.is_null() {
+        return None;
+    }
+    let n = *(desc.add(SUMDESC_TABLE_OFFSET) as *const u32) as usize;
+    let tag = tag_of(node) as usize;
+    if tag >= n {
+        return None;
+    }
+    Some((*vtab as *mut crate::string::LinString, *vtab.add(1 + n + tag) as *mut crate::string::LinString))
+}
+
+/// Read one payload field of a sum node by name, as an OWNED +1 box (null for a null field). A key
+/// that is not a payload field (the discriminant, an absent key) takes the materialising path.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_get_field(node: *mut u8, key: *const crate::string::LinString) -> *mut u8 {
+    if node.is_null() || key.is_null() {
+        return std::ptr::null_mut();
+    }
+    let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
+    if let Some((dk, dv)) = discriminant_of(node) {
+        if std::slice::from_raw_parts((*dk).data.as_ptr(), (*dk).len as usize) == key_bytes {
+            return crate::tagged::lin_box_str(dv as *mut u8);
+        }
+    }
+    let nd = variant_named_desc(node);
+    if let Some((offset, nkind, nested)) = crate::sealed::record_find_field(nd, key_bytes) {
+        if nkind == lin_common::tags::NKIND_SUMNODE {
+            // A sum-typed child is returned keep-packed and shared, so a write through it reaches the
+            // child node itself rather than a throwaway copy.
+            let child = *(node.add(offset as usize) as *const *mut u8);
+            if child.is_null() {
+                return std::ptr::null_mut();
+            }
+            crate::memory::lin_rc_retain(child as *mut u32);
+            return crate::tagged::lin_box_sumnode(child);
+        }
+        return crate::sealed::box_field_value(node, offset, nkind, nested);
+    }
+    let m = lin_sumnode_materialize(node) as *mut crate::map::LinMap;
+    if m.is_null() {
+        return std::ptr::null_mut();
+    }
+    let r = crate::tagged::lin_tagged_clone(crate::map::lin_map_get(m, key) as *const u8);
+    crate::map::lin_map_release(m);
+    r
+}
+
+/// The per-type projector (`LinMap* -> *SumNode`, +1) the variant table carries, or null.
+unsafe fn projector_of(node: *const u8) -> Option<unsafe extern "C" fn(*mut u8) -> *mut u8> {
+    let desc = desc_of(node);
+    if desc.is_null() {
+        return None;
+    }
+    let vtab = *(desc.add(8) as *const *const *const u8);
+    if vtab.is_null() {
+        return None;
+    }
+    let n = *(desc.add(SUMDESC_TABLE_OFFSET) as *const u32) as usize;
+    let f = *vtab.add(1 + 2 * n);
+    if f.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute::<*const u8, unsafe extern "C" fn(*mut u8) -> *mut u8>(f))
+    }
+}
+
+/// Write a field that has no in-place slot writer (the discriminant, a sum-typed child, a field the
+/// variant table does not describe) by rebuilding the node: materialise it to a map, set the key,
+/// project the map back to a node, and move the result over `node`. A write that leaves the value
+/// outside its sum type (an unknown key, a discriminant with the wrong payload) faults, as does any
+/// value the projector rejects.
+unsafe fn set_field_by_rebuild(node: *mut u8, key: *const crate::string::LinString, val: *const u8, key_bytes: &[u8]) {
+    let (Some(project), true) = (projector_of(node), !desc_of(node).is_null()) else {
+        sumnode_write_fault(key_bytes);
+    };
+    let m = lin_sumnode_materialize(node) as *mut crate::map::LinMap;
+    if m.is_null() || crate::map::lin_map_has(m, key) == 0 {
+        if !m.is_null() {
+            crate::map::lin_map_release(m);
+        }
+        sumnode_write_fault(key_bytes);
+    }
+    if val.is_null() {
+        let null_tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
+        crate::map::lin_map_set(m, key as *mut crate::string::LinString, &null_tv);
+    } else {
+        crate::map::lin_map_set(m, key as *mut crate::string::LinString, val as *const crate::tagged::TaggedVal);
+    }
+    let rebuilt = project(m as *mut u8);
+    crate::map::lin_map_release(m);
+    if rebuilt.is_null() {
+        sumnode_write_fault(key_bytes);
+    }
+    let size = *((node as *const u32).add(1)) as usize;
+    // Drop the old payload's references (children included), then take over the rebuilt node's bytes.
+    release_heap_fields(node, |c| {
+        let csize = *((c as *const u32).add(1)) as usize;
+        lin_sumnode_release(c, csize);
+    });
+    std::ptr::copy_nonoverlapping(rebuilt.add(8), node.add(8), size.max(SUMNODE_HEADER) - 8);
+    dealloc(rebuilt, Layout::from_size_align_unchecked(size.max(SUMNODE_HEADER), 8));
+}
+
+#[cold]
+fn sumnode_write_fault(key_bytes: &[u8]) -> ! {
+    let mut m = String::from("Runtime error: cannot assign the field `");
+    m.push_str(&String::from_utf8_lossy(key_bytes));
+    m.push_str("` of a sum value: the result would not be a value of the sum type");
+    crate::fault::runtime_fault(&m)
+}
+
+/// Write one field of a sum node by name. A payload field with a table row is written in place (old
+/// heap value released, new one retained); anything else is rebuilt through the map form (see
+/// `set_field_by_rebuild`). A frozen node is shared across threads and is never written.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_set_field(node: *mut u8, key: *const crate::string::LinString, val: *const u8) {
+    if node.is_null() || key.is_null() {
+        return;
+    }
+    if *(node as *const u32) >= crate::string::IMMORTAL_RC {
+        crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
+    }
+    let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
+    let nd = variant_named_desc(node);
+    match crate::sealed::record_find_field(nd, key_bytes) {
+        Some((_, nkind, _)) if nkind != lin_common::tags::NKIND_SUMNODE => {
+            crate::sealed::record_set_field_desc(node, nd, key_bytes, val);
+        }
+        _ => set_field_by_rebuild(node, key, val, key_bytes),
+    }
 }
 
 /// Read the descriptor pointer from a sum node's header (offset 8). Null = no heap fields anywhere.
@@ -187,8 +373,9 @@ pub enum VariantSlot {
 /// its tag; `desc` is the node's `SumDesc`, null = no heap fields). `reverse` walks the entries last to
 /// first (the drop order). An out-of-range tag or an unknown kind indexes nothing.
 ///
-/// SumDesc layout (keep-packed-through-record-fields extension): an 8-byte materializer fn-ptr
-/// PRECEDES the heap-field table, so `variant_count` and the VariantDesc blocks start at byte offset 8
+/// SumDesc layout (keep-packed-through-record-fields extension): an 8-byte materializer fn-ptr and an
+/// 8-byte variant field-table ptr PRECEDE the heap-field table, so `variant_count` and the VariantDesc
+/// blocks start at byte offset 16
 /// (`SUMDESC_TABLE_OFFSET`). Each VariantDesc is a variable-length `[u32 heap_count | {u32 off, u32 kind}*]`,
 /// so the walk skips forward to the target variant.
 #[inline]
@@ -446,17 +633,18 @@ mod tests {
         // parent's drop walk must recurse into the child (releasing it) before freeing the parent.
         // Build a SumDesc with ONE variant (tag 0) whose single heap field is a KIND_SUMNODE child at
         // payload offset 24 (the first payload slot). Lay it out exactly as codegen emits (keep-packed
-        // -through-record-fields extension): an 8-byte MATERIALIZER fn-ptr PRECEDES the drop table, so
-        // the table (variant_count + VariantDesc) starts at `SUMDESC_TABLE_OFFSET` (8). This test
+        // -through-record-fields extension): a MATERIALIZER fn-ptr and a per-variant field-table ptr PRECEDE the drop table, so
+        // the table (variant_count + VariantDesc) starts at `SUMDESC_TABLE_OFFSET` (16). This test
         // exercises only the drop walk, so the fn-ptr is null (never invoked here).
-        //   SumDesc = [ u64 matfn_ptr=0 | u32 variant_count=1 | VariantDesc ]
+        //   SumDesc = [ u64 matfn_ptr=0 | u64 variant_fields=0 | u32 variant_count=1 | VariantDesc ]
         //   VariantDesc = [ u32 heap_count=1 | { u32 offset=24, u32 kind=KIND_SUMNODE } ]
         #[repr(C)]
         struct TestDesc {
             matfn: *const u8,
+            variant_fields: *const u8,
             table: [u32; 4],
         }
-        let desc = TestDesc { matfn: std::ptr::null(), table: [1, 1, 24, KIND_SUMNODE] };
+        let desc = TestDesc { matfn: std::ptr::null(), variant_fields: std::ptr::null(), table: [1, 1, 24, KIND_SUMNODE] };
         let desc_ptr = &desc as *const TestDesc as *const u8;
         let size = SUMNODE_HEADER + 8; // header + one pointer slot
         unsafe {

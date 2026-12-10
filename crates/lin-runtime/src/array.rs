@@ -1107,7 +1107,7 @@ fn flat_set_value_name(tag: u8) -> &'static str {
         TAG_FLOAT64 => "Float64",
         TAG_STR => "String",
         TAG_ARRAY => "Array",
-        TAG_MAP | TAG_RECORD => "Object",
+        TAG_MAP | TAG_RECORD | TAG_SUMNODE => "Object",
         _ => "value",
     }
 }

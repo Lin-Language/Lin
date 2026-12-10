@@ -39856,6 +39856,618 @@ print(toString(r))
     );
 }
 
+/// A `Shape[]` built by literal, `push`, `map`, `filter`, `reverse`, `slice` and `fromJson` stores its sum elements keep-packed; every read-back (match, `==`, toString, JSON, spread) gives the same result as the materialised form (#591).
+#[test]
+fn test_sum_array_keep_packed_stores_read_back_identically() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map, filter } from "std/iter"
+import { push, length, sort, slice, reverse } from "std/array"
+import { fromJson, toJson } from "std/json"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape => if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"] * s["r"] * 3.0
+    is Rect => s["w"] * s["h"]
+val lit: Shape[] = [mk(0), mk(1), mk(2)]
+print(toString(lit))
+val pushed: Shape[] = []
+range(0, 4).for(i => push(pushed, mk(i)))
+print(toString(pushed))
+print(toString(lit == [mk(0), mk(1), mk(2)]))
+print(toString(pushed[1] == mk(1)))
+val mapped = range(0, 5).map(mk)
+print(toString(mapped.map(area)))
+val f = pushed.filter(s => area(s) > 3.0)
+print(toString(f))
+print(toString(reverse(pushed)))
+print(toString(slice(pushed, 1, 3)))
+print(toJson(pushed))
+val js0 = fromJson(Shape[], pushed)
+val js: Shape[] = if js0 is Error then [] else js0
+print(toString(js.map(area)))
+print(toString(js == pushed))
+val unf = [mk(7), mk(8)].map(s => s)
+print(toString(unf))
+val s0 = pushed[0]
+print(toString(area(s0)))
+val any: AnyVal = pushed[2]
+print(toString(any))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[{"k": "c", "r": 0.0}, {"k": "r", "w": 1.0, "h": 2.0}, {"k": "c", "r": 2.0}]"##,
+            r##"[{"k": "c", "r": 0.0}, {"k": "r", "w": 1.0, "h": 2.0}, {"k": "c", "r": 2.0}, {"k": "r", "w": 3.0, "h": 2.0}]"##,
+            r##"true"##,
+            r##"true"##,
+            r##"[0.0, 2.0, 12.0, 6.0, 48.0]"##,
+            r##"[{"k": "c", "r": 2.0}, {"k": "r", "w": 3.0, "h": 2.0}]"##,
+            r##"[{"k": "r", "w": 3.0, "h": 2.0}, {"k": "c", "r": 2.0}, {"k": "r", "w": 1.0, "h": 2.0}, {"k": "c", "r": 0.0}]"##,
+            r##"[{"k": "r", "w": 1.0, "h": 2.0}, {"k": "c", "r": 2.0}]"##,
+            r##"[{"k":"c","r":0.0},{"k":"r","w":1.0,"h":2.0},{"k":"c","r":2.0},{"k":"r","w":3.0,"h":2.0}]"##,
+            r##"[0.0, 2.0, 12.0, 6.0]"##,
+            r##"true"##,
+            r##"[{"k": "r", "w": 7.0, "h": 2.0}, {"k": "c", "r": 8.0}]"##,
+            r##"0.0"##,
+            r##"{"k": "c", "r": 2.0}"##,
+            ]
+        );
+    }
+}
+
+/// A keep-packed sum element read through an `AnyVal` view (string index, object pattern, destructuring, `keys`) behaves like a materialised map (#591).
+#[test]
+fn test_sum_array_elements_read_through_dynamic_views() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push, length } from "std/array"
+import { keys } from "std/object"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape => if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
+val pushed: Shape[] = []
+range(0, 4).for(i => push(pushed, mk(i)))
+val f1 = (a: AnyVal): String => toString(a[1]["k"])
+print(f1(pushed))
+val f2 = (a: AnyVal): String => toString(a[1]["k"])
+print(f2(pushed))
+val f3 = (a: AnyVal): String => toString(keys(a[1]))
+print(f3(pushed))
+val f4 = (a: AnyVal): String =>
+  match a[3]
+    is { "k": "r", "w": w } => "rect ${toString(w)}"
+    else => "other"
+print(f4(pushed))
+val f5 = (a: AnyVal): String =>
+  match a[3]
+    is Rect => "rect"
+    else => "other"
+print(f5(pushed))
+val f6 = (a: AnyVal): String =>
+  val { k } = a[2]
+  toString(k)
+print(f6(pushed))
+val f7 = <T>(a: T[]): T => a[2]
+print(toString(f7(pushed)))
+print(toString(f7(pushed)["k"]))
+val g = pushed.map((s: AnyVal) => s["k"])
+print(toString(g))
+val h = pushed.map(s => s["k"])
+print(toString(h))
+val j = { "x": pushed }
+print(toString(j["x"][1]["h"]))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"r"##,
+            r##"r"##,
+            r##"["k", "w", "h"]"##,
+            r##"rect 3.0"##,
+            r##"rect"##,
+            r##"c"##,
+            r##"{"k": "c", "r": 2.0}"##,
+            r##"c"##,
+            r##"["c", "r", "c", "r"]"##,
+            r##"["c", "r", "c", "r"]"##,
+            r##"2.0"##,
+            ]
+        );
+    }
+}
+
+/// Object-literal and `push`ed elements of a sum-typed array read back correctly (#591).
+#[test]
+fn test_sum_array_object_literal_elements_are_projected_once() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push, length } from "std/array"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val shapes: Shape[] = []
+push(shapes, { "k": "c", "r": 1.5 })
+push(shapes, { "k": "r", "w": 2.0, "h": 3.0 })
+val c: Circle = { "k": "c", "r": 4.0 }
+push(shapes, c)
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"] * s["r"] * 3.0
+    is Rect => s["w"] * s["h"]
+print(toString(shapes.map(area)))
+print(toString(shapes))
+val lit: Shape[] = [{ "k": "c", "r": 1.0 }, c, { "k": "r", "w": 1.0, "h": 5.0 }]
+print(toString(lit.map(area)))
+val big: Shape[] = []
+range(0, 30).for(i =>
+  push(big, if i % 3 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 1.0 })
+)
+print(toString(big.map(area)))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[6.75, 6.0, 48.0]"##,
+            r##"[{"k": "c", "r": 1.5}, {"k": "r", "w": 2.0, "h": 3.0}, {"k": "c", "r": 4.0}]"##,
+            r##"[3.0, 48.0, 5.0]"##,
+            r##"[0.0, 1.0, 2.0, 27.0, 4.0, 5.0, 108.0, 7.0, 8.0, 243.0, 10.0, 11.0, 432.0, 13.0, 14.0, 675.0, 16.0, 17.0, 972.0, 19.0, 20.0, 1323.0, 22.0, 23.0, 1728.0, 25.0, 26.0, 2187.0, 28.0, 29.0]"##,
+            ]
+        );
+    }
+}
+
+/// Writing a scalar field of a sum-array element through an `AnyVal` view updates the element (#591).
+#[test]
+fn test_sum_array_element_field_write_through_anyval_view_is_visible() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape => if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
+val pushed: Shape[] = []
+push(pushed, mk(1))
+val a: AnyVal = pushed
+a[0]["w"] = 9.0
+print(toString(pushed[0]))
+print(toString(a[0]))
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"]
+    is Rect => s["w"] * s["h"]
+print(toString(area(pushed[0])))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"{"k": "r", "w": 9.0, "h": 2.0}"##,
+            r##"{"k": "r", "w": 9.0, "h": 2.0}"##,
+            r##"18.0"##,
+            ]
+        );
+    }
+}
+
+/// String, array, nested-record and scalar field writes through an `AnyVal` view of a sum array are visible to typed reads (#591).
+#[test]
+fn test_sum_array_element_string_array_record_field_writes() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Pt = { "x": Int32, "y": Int32 }
+type Named = { "k": "n", "name": String, "tags": String[], "at": Pt, "n": Int64 }
+type Plain = { "k": "p", "v": Float64 }
+type Item = Named | Plain
+val a: Item[] = []
+val mkn = (s: String): Item => { "k": "n", "name": s, "tags": ["a", "b"], "at": { "x": 1, "y": 2 }, "n": 5i64 }
+push(a, mkn("first-${toString(1)}"))
+push(a, { "k": "p", "v": 1.5 })
+val v: AnyVal = a
+v[0]["name"] = "renamed-${toString(2)}"
+v[0]["n"] = 77i64
+v[0]["at"] = { "x": 10, "y": 20 }
+v[0]["tags"] = ["z"]
+v[1]["v"] = 2.5
+print(toString(a))
+val nm = (i: Item): String =>
+  match i
+    is Named => "${i["name"]}/${toString(i["at"]["x"])}/${toString(i["n"])}/${toString(i["tags"])}"
+    is Plain => toString(i["v"])
+print(nm(a[0]))
+print(nm(a[1]))
+print(toString(v[0]["name"]))
+print(toString(v[0]["at"]["y"]))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[{"k": "n", "name": "renamed-2", "tags": ["z"], "at": {"x": 10, "y": 20}, "n": 77}, {"k": "p", "v": 2.5}]"##,
+            r##"renamed-2/10/77/["z"]"##,
+            r##"2.5"##,
+            r##"renamed-2"##,
+            r##"20"##,
+            ]
+        );
+    }
+}
+
+/// `push` of a sum value that arrives boxed (read from a typed map, narrowed from `AnyVal`) into a sum array (#591).
+#[test]
+fn test_push_of_optional_and_narrowed_sum_values_into_sum_array() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push } from "std/array"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"]
+    is Rect => s["w"] * s["h"]
+val m: { String: Shape } = { "a": { "k": "c", "r": 2.0 }, "b": { "k": "r", "w": 2.0, "h": 4.0 } }
+val out: Shape[] = []
+val a = m["a"]
+if a is Null then print("none") else push(out, a)
+val b = m["b"]
+match b
+  is Null => print("none")
+  else => push(out, b)
+push(out, a)
+val cl = (x: Shape): Null =>
+  push(out, x)
+  null
+if b is Null then print("none") else cl(b)
+val any: AnyVal = m
+val c = any["a"]
+if c is Shape then push(out, c) else print("not")
+print(toString(out.map(area)))
+print(toString(out))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[2.0, 8.0, 2.0, 8.0, 2.0]"##,
+            r##"[{"k": "c", "r": 2.0}, {"k": "r", "w": 2.0, "h": 4.0}, {"k": "c", "r": 2.0}, {"k": "r", "w": 2.0, "h": 4.0}, {"k": "c", "r": 2.0}]"##,
+            ]
+        );
+    }
+}
+
+/// A recursive-child sum variant (`cons` holding a `rest: L`) is written by name through an `AnyVal`
+/// view of a sum array and read back typed (#591).
+#[test]
+fn test_sum_array_recursive_variant_field_write_through_anyval_view() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type L = { "k": "nil" } | { "k": "cons", "v": Int32, "rest": L }
+val build = (n: Int32): L => if n == 0 then { "k": "nil" } else { "k": "cons", "v": n, "rest": build(n - 1) }
+val xs: L[] = []
+push(xs, build(2))
+push(xs, build(0))
+val a: AnyVal = xs
+a[0]["v"] = 42
+print(toString(xs))
+print(toString(a[0]["v"]))
+val sum = (l: L): Int32 =>
+  match l
+    is { "k": "cons", "v": v, "rest": r } => v + sum(r)
+    else => 0
+print(toString(sum(xs[0])))
+print(toString(a[0]["rest"]["v"]))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[{"k": "cons", "v": 42, "rest": {"k": "cons", "v": 1, "rest": {"k": "nil"}}}, {"k": "nil"}]"##,
+            r##"42"##,
+            r##"43"##,
+            r##"1"##,
+            ]
+        );
+    }
+}
+
+/// `hash`, `keys`, `merge`, `omit` and `mapValues` over sum-array elements viewed as `AnyVal` objects (#591).
+#[test]
+fn test_sum_array_elements_through_hash_keys_merge_omit_map_values() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push, length } from "std/array"
+import { merge, omit, mapValues, keys } from "std/object"
+import { hash } from "std/encoding"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape => if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
+val a: Shape[] = []
+val b: Shape[] = []
+range(0, 4).for(i =>
+  push(a, mk(i))
+  push(b, mk(i))
+)
+print(toString(hash(a) == hash(b)))
+print(toString(hash(a[1]) == hash(b[1])))
+print(toString(hash(a[1]) == hash(b[2])))
+val v: AnyVal = a
+val e0: { String: AnyVal } = v[1]
+print(toString(keys(e0)))
+val m = merge(e0, { "extra": 1 })
+print(toString(m))
+print(toString(omit(e0, ["k"])))
+print(toString(mapValues(e0, x => toString(x))))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"true"##,
+            r##"true"##,
+            r##"true"##,
+            r##"["k", "w", "h"]"##,
+            r##"{"k": "r", "w": 1.0, "h": 2.0, "extra": 1}"##,
+            r##"{"w": 1.0, "h": 2.0}"##,
+            r##"{"k": "r", "w": "1.0", "h": "2.0"}"##,
+            ]
+        );
+    }
+}
+
+/// Nested writes through a sum child reach the shared node; a variant with an undescribable field still writes its other fields; an int-literal-union field does not overlap the next field (#591).
+#[test]
+fn test_sum_array_nested_writes_nullable_fields_and_int_literal_layout() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Tree = { "k": "leaf", "n": Int32 } | { "k": "node", "n": Int32, "left": Tree, "right": Tree }
+val leaf = (n: Int32): Tree => { "k": "leaf", "n": n }
+val ts: Tree[] = []
+push(ts, { "k": "node", "n": 1, "left": leaf(2), "right": leaf(3) })
+val v: AnyVal = ts
+v[0]["left"]["n"] = 9
+v[0]["n"] = 7
+print(toString(ts))
+val total = (t: Tree): Int32 =>
+  match t
+    is { "k": "node", "n": n, "left": l, "right": r } => n + total(l) + total(r)
+    is { "k": "leaf", "n": n } => n
+print(toString(total(ts[0])))
+print(toString(v[0]["left"]["n"]))
+
+type B = { "k": "b", "v": Int32 }
+type Mid = { "k": "x", "x": Int32, "next": B | Null } | { "k": "y", "y": Int32 }
+val ms: Mid[] = []
+push(ms, { "k": "x", "x": 1, "next": null })
+push(ms, { "k": "y", "y": 2 })
+val mv: AnyVal = ms
+mv[0]["x"] = 5
+print(toString(ms))
+val rd = (m: Mid): Int32 =>
+  match m
+    is { "k": "x", "x": x } => x
+    is { "k": "y", "y": y } => y
+print(toString(rd(ms[0])))
+
+type Lv = { "k": "a", "lvl": 1 | 2, "ok": Boolean } | { "k": "z" }
+val ls: Lv[] = []
+push(ls, { "k": "a", "lvl": 1, "ok": true })
+val lv: AnyVal = ls
+lv[0]["lvl"] = 2
+print(toString(ls))
+val rl = (l: Lv): String =>
+  match l
+    is { "k": "a", "lvl": n, "ok": ok } => "${toString(n)}/${toString(ok)}"
+    else => "z"
+print(rl(ls[0]))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[{"k": "node", "n": 7, "left": {"k": "leaf", "n": 9}, "right": {"k": "leaf", "n": 3}}]"##,
+            r##"19"##,
+            r##"9"##,
+            r##"[{"k": "x", "x": 5, "next": null}, {"k": "y", "y": 2}]"##,
+            r##"5"##,
+            r##"[{"k": "a", "lvl": 2, "ok": true}]"##,
+            r##"2/true"##,
+            ]
+        );
+    }
+}
+
+/// AnyVal-view writes (payload field, same-value discriminant, nullable record field, sum child, nested child field) give the same result whether the sum element is packed or decoded from `fromJson` (#591).
+#[test]
+fn test_sum_element_writes_match_between_packed_and_decoded_storage() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { fromJson } from "std/json"
+type B = { "v": Int32, "nxt": B | Null }
+type T = { "k": "leaf", "n": Int32 } | { "k": "node", "n": Int32, "next": B | Null, "left": T }
+val seed: AnyVal = [{ "k": "node", "n": 1, "next": { "v": 1, "nxt": null }, "left": { "k": "leaf", "n": 2 } }]
+val packed: T[] = []
+push(packed, { "k": "node", "n": 1, "next": { "v": 1, "nxt": null }, "left": { "k": "leaf", "n": 2 } })
+val dec = fromJson(T[], seed)
+val decoded: T[] = if dec is Error then [] else dec
+val write = (xs: AnyVal): Null =>
+  xs[0]["n"] = 5
+  xs[0]["k"] = "node"
+  xs[0]["next"] = { "v": 7, "nxt": null }
+  xs[0]["left"] = { "k": "leaf", "n": 9 }
+  xs[0]["left"]["n"] = 10
+  null
+write(packed)
+write(decoded)
+print(toString(packed))
+print(toString(decoded))
+print(toString(packed == decoded))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[{"k": "node", "n": 5, "next": {"v": 7, "nxt": null}, "left": {"k": "leaf", "n": 10}}]"##,
+            r##"[{"k": "node", "n": 5, "next": {"v": 7, "nxt": null}, "left": {"k": "leaf", "n": 10}}]"##,
+            r##"true"##,
+            ]
+        );
+    }
+}
+
+/// A write through a sum field of a record, and through a sum-array element, reaches the shared child node (#591).
+#[test]
+fn test_nested_sum_write_through_record_parent_and_array_element() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Tree = { "k": "leaf", "n": Int32 } | { "k": "node", "n": Int32, "left": Tree, "right": Tree }
+type Holder = { "t": Tree, "id": Int32 }
+val h: Holder = { "t": { "k": "node", "n": 1, "left": { "k": "leaf", "n": 2 }, "right": { "k": "leaf", "n": 3 } }, "id": 7 }
+val a: AnyVal = h
+a["t"]["n"] = 9
+a["t"]["left"]["n"] = 20
+print(toString(h))
+val ts: Tree[] = []
+push(ts, { "k": "node", "n": 1, "left": { "k": "leaf", "n": 2 }, "right": { "k": "leaf", "n": 3 } })
+val v: AnyVal = ts
+v[0]["k"] = "node"
+v[0]["left"] = { "k": "leaf", "n": 5 }
+print(toString(ts))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"{"t": {"k": "node", "n": 9, "left": {"k": "leaf", "n": 20}, "right": {"k": "leaf", "n": 3}}, "id": 7}"##,
+            r##"[{"k": "node", "n": 1, "left": {"k": "leaf", "n": 5}, "right": {"k": "leaf", "n": 3}}]"##,
+            ]
+        );
+    }
+}
+
+/// Adding a key to a sum element is refused with a sum-specific message (#591).
+#[test]
+fn test_sum_element_write_that_leaves_the_sum_type_faults() {
+    let err = run_expecting_fault(r##"import { print } from "std/io"
+import { push } from "std/array"
+type C = { "k": "c", "r": Int32 }
+type R = { "k": "r", "w": Int32 }
+type S = C | R
+val xs: S[] = []
+push(xs, { "k": "c", "r": 1 })
+val v: AnyVal = xs
+v[0]["zzz"] = 5
+print("after")
+"##);
+    assert!(err.contains("of a sum value"), "unexpected fault: {err}");
+}
+
+/// A field write into a frozen sum element faults instead of mutating shared memory (#591).
+#[test]
+fn test_write_to_a_frozen_sum_element_faults() {
+    let err = run_expecting_fault(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { frozen } from "std/async"
+type C = { "k": "c", "r": Int32 }
+type R = { "k": "r", "w": Int32 }
+type S = C | R
+val xs: S[] = []
+push(xs, { "k": "c", "r": 1 })
+val f = frozen(xs)
+val v: AnyVal = f
+print("before")
+v[0]["r"] = 5
+print("after")
+"##);
+    assert!(err.contains("frozen value"), "unexpected fault: {err}");
+}
+
+/// A dynamic field write into a frozen record faults (#591).
+#[test]
+fn test_write_to_a_frozen_record_faults() {
+    let err = run_expecting_fault(r##"import { print } from "std/io"
+import { frozen } from "std/async"
+type P = { "x": Int32, "y": Int32 }
+val p = frozen({ "x": 1, "y": 2 })
+val v: AnyVal = p
+v["x"] = 5
+print("after")
+"##);
+    assert!(err.contains("frozen value"), "unexpected fault: {err}");
+}
+
+/// The keep-packed read path is taken for a sum whose element is built through a differently spelled
+/// (inline) return type: reading 20k elements allocates nothing per read (#591).
+#[test]
+fn test_sum_array_reads_allocate_nothing_per_element() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { push } from "std/array"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val mk = (i: Int32): { "k": "c", "r": Float64 } | { "k": "r", "w": Float64, "h": Float64 } =>
+  if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
+val shapes: Shape[] = []
+range(0, 1000).for(i => push(shapes, mk(i)))
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"] * s["r"]
+    is Rect => s["w"] * s["h"]
+var total = 0.0
+range(0, 20).for(r =>
+  range(0, 1000).for(i => total = total + area(shapes[i]))
+)
+print(toString(total))
+"##;
+    let ws = workspace_root();
+    let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
+    if !rt.exists() {
+        eprintln!("skipped: leak-count runtime not built");
+        return;
+    }
+    let srcp = ws.join("target/lin_leak_sumread.lin");
+    let bin = ws.join("target/lin_leak_sumread");
+    fs::write(&srcp, src).unwrap();
+    let compile = lin_cmd()
+        .args(["build", srcp.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_RUNTIME_LIB", &rt)
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&srcp);
+    assert!(compile.status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let total: u64 = err
+        .lines()
+        .find_map(|l| l.split("total_allocs=").nth(1))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no LEAK_COUNT line: {err}"));
+    assert!(total < 5000, "20k sum-array reads allocated {total} times");
+}
+
 /// #217 review: a sum-variant literal whose discriminant is not a string literal falls back to the
 /// generic path; its field expressions must be evaluated exactly once.
 #[test]

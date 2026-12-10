@@ -891,7 +891,7 @@ impl<'ctx> Codegen<'ctx> {
     /// `Union([Named(n), Null])` where `n` names a registered sum/union alias: an 8-byte nullable
     /// pointer slot inside a sum node (ADR-100 nullable child). Outside a sum node such a slot is NOT a
     /// sealed-record pointer (#224), which is why `field_slot` no longer claims it.
-    fn is_nullable_sum_alias_ref(fty: &Type) -> bool {
+    pub(crate) fn is_nullable_sum_alias_ref(fty: &Type) -> bool {
         let Type::Union(ms) = fty else { return false };
         let mut named = false;
         for m in ms {
@@ -916,6 +916,8 @@ impl<'ctx> Codegen<'ctx> {
             8
         } else if Self::field_slot(fty).is_heap() && !Self::is_sum_scalar_field(fty) {
             8 // heap field (String/Array/nested-sealed): owned heap pointer slot (Stage 3)
+        } else if fty.is_pure_int_lit_union() || matches!(fty, Type::IntLit(_)) {
+            4 // stored as i32, like a sealed record field; `bit_width()` is None for a union
         } else {
             fty.bit_width().map(|b| (b as u64) / 8).unwrap_or(1).max(1)
         }

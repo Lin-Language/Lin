@@ -1361,6 +1361,67 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 }
             }
+            // A packed sum node coerced to its own boxed sum type solely to be an element of an array
+            // literal of that sum type is stored keep-packed (`TAG_SUMNODE`) instead of materialised to a
+            // `LinMap`: the box is consumed only by the `MakeArray` move and its shell free.
+            let kp_array_elem_coerce: std::collections::HashSet<lir::Temp> = {
+                let mut uses: StdMap<lir::Temp, usize> = StdMap::new();
+                let mut arr_elem_uses: StdMap<lir::Temp, usize> = StdMap::new();
+                let mut shell_frees: StdMap<lir::Temp, usize> = StdMap::new();
+                for blk in &func.blocks {
+                    for ins in &blk.instructions {
+                        for t in lin_ir::substr_map_fuse::temps_used(ins) {
+                            *uses.entry(t).or_insert(0) += 1;
+                        }
+                        match ins {
+                            Instruction::MakeArray { dst, elements, .. } => {
+                                if matches!(func.temp_types.get(dst), Some(Type::Array(_))) {
+                                    for e in elements { *arr_elem_uses.entry(*e).or_insert(0) += 1; }
+                                }
+                            }
+                            Instruction::FreeBoxShell { val } => { *shell_frees.entry(*val).or_insert(0) += 1; }
+                            _ => {}
+                        }
+                    }
+                    match &blk.terminator {
+                        lir::Terminator::Return(Some(t)) => { *uses.entry(*t).or_insert(0) += 1; }
+                        lir::Terminator::CondJump { cond, .. } => { *uses.entry(*cond).or_insert(0) += 1; }
+                        lir::Terminator::Switch { val, .. } => { *uses.entry(*val).or_insert(0) += 1; }
+                        lir::Terminator::TailCall { args, .. } => {
+                            for a in args { *uses.entry(*a).or_insert(0) += 1; }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut set = std::collections::HashSet::new();
+                for blk in &func.blocks {
+                    for ins in &blk.instructions {
+                        if let Instruction::MakeArray { dst, elements, .. } = ins {
+                            let Some(Type::Array(arr_elem)) = func.temp_types.get(dst) else { continue };
+                            for e in elements {
+                                let used = uses.get(e).copied().unwrap_or(0);
+                                if arr_elem_uses.get(e).copied() != Some(1)
+                                    || used != 1 + shell_frees.get(e).copied().unwrap_or(0)
+                                {
+                                    continue;
+                                }
+                                if let Some(Instruction::Coerce { src, from_ty, .. }) = blk.instructions.iter()
+                                    .find(|i| matches!(i, Instruction::Coerce { dst: d, .. } if d == e))
+                                {
+                                    if func.repr_of(*src).sumnode_sum_ty().is_some()
+                                        && func.repr_of(*e).sumnode_sum_ty().is_none()
+                                        && Self::is_sum_type(from_ty)
+                                        && Type::same_sum_tags(arr_elem, from_ty)
+                                    {
+                                        set.insert(*e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                set
+            };
             // Substring-key fusion (substr_map_fuse pass): for each fused slice temp, store
             // the (data_ptr, key_len_i32) LLVM values produced inline from the source string,
             // skipping the actual lin_string_byte_slice heap allocation.
@@ -2971,6 +3032,10 @@ impl<'ctx> Codegen<'ctx> {
                                 arr_v
                             } else {
                                 let arr_v = self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr").try_as_basic_value().unwrap_basic();
+                                let packed_sum_arr_elem: Option<Type> = match func.temp_types.get(dst) {
+                                    Some(Type::Array(e)) if Self::is_sum_type(e) => Some((**e).clone()),
+                                    _ => None,
+                                };
                                 let spread_fn = if !spreads.is_empty() {
                                     Some(self.get_or_declare_fn(
                                         "lin_array_spread_into",
@@ -2997,6 +3062,28 @@ impl<'ctx> Codegen<'ctx> {
                                         {
                                             // Raw sealed pointer (or null) into a union-typed slot (ADR-095).
                                             self.push_raw_nullable_record(arr_v, ev.into_pointer_value());
+                                        } else if let Some(sum_ty) = packed_sum_arr_elem.as_ref().filter(|_| {
+                                            ev.is_pointer_value()
+                                                && !kp_array_elem_coerce.contains(e_temp)
+                                                && er.sumnode_sum_ty().is_none()
+                                                && er.nullable_sumnode_sum_ty().is_none()
+                                        }) {
+                                            // A boxed element of a sum-typed array literal (a materialised
+                                            // map from an object literal, or a node already boxed): project
+                                            // it to a node ONCE here and store it keep-packed, so every later
+                                            // element read is a zero-copy unwrap instead of a re-projection.
+                                            // The array takes over the box's payload reference, so that
+                                            // reference is dropped once the node owns its own; the shell is
+                                            // still freed by the IR's `FreeBoxShell`.
+                                            let node = self.sumnode_project_from_boxed(ev, sum_ty, sum_ty, llvm_fn);
+                                            let kp_box = self.compile_ir_box_keep_sumnode(node);
+                                            self.push_tagged_val(arr_v, kp_box, elem_ty);
+                                            let free_box = self.get_or_declare_fn("lin_tagged_free_box",
+                                                void_ty.fn_type(&[ptr_ty.into()], false));
+                                            self.builder.call(free_box, &[kp_box.into()], "");
+                                            let rel_payload = self.get_or_declare_fn("lin_tagged_release_payload",
+                                                void_ty.fn_type(&[ptr_ty.into()], false));
+                                            self.builder.call(rel_payload, &[ev.into()], "");
                                         } else {
                                             self.tagged_array_push_value(arr_v, ev, elem_ty);
                                         }
@@ -3612,6 +3699,12 @@ impl<'ctx> Codegen<'ctx> {
                                         temp_map.insert(*dst, ptr_ty.const_null().into());
                                         continue;
                                     }
+                                }
+                                if kp_array_elem_coerce.contains(dst) && sv.is_pointer_value() {
+                                    self.emit_rc_retain_inline(sv.into_pointer_value());
+                                    let boxed = self.compile_ir_box_keep_sumnode(sv);
+                                    temp_map.insert(*dst, boxed);
+                                    continue;
                                 }
                                 // The SOURCE operand's repr decides the sum-type coercion direction:
                                 // a SumNode source materializes/projects via the `sumnode_*` helpers,

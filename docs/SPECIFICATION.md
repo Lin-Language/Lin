@@ -800,6 +800,12 @@ nullable field reads as `null`. Arrays *of* records (`Person[]`)
 are pointer-backed (each element a shared sealed pointer), so `push` shares rather
 than copies. Records have **reference semantics** — `val b = a` makes `b` and `a`
 the same record, and mutation through a parameter is visible to all aliases.
+A value of an eligible sum type (a discriminated union such as `Circle | Rect`) stored in an
+array is shared the same way: `push(shapes, s)` stores `s` itself, not a copy, so a field
+written through another view of the element (an `AnyVal` view of the array, say) is visible
+through `s` and every other holder. Sum values are otherwise read through `match`; the write
+form exists only for such dynamic views, and only a variant's payload fields can be written
+(not the discriminant, and not a recursive sum-typed field).
 
 **Anonymous and un-annotated records are packed too (ADR-121).** The inferred type of a
 record literal (`val r = { "id": 1, "name": "x" }`) and an anonymous record annotation

@@ -220,6 +220,84 @@ impl<'ctx> Codegen<'ctx> {
         global.as_pointer_value()
     }
 
+    /// The NamedDesc of one sum variant's payload, with each row at the field's offset INSIDE THE NODE
+    /// (`sumnode_field_offset`), read by `lin_sumnode_get_field` / `lin_sumnode_set_field`. A recursive
+    /// or nullable sum child is an 8-byte `*SumNode` slot (`NKIND_SUMNODE`: readable, not writable by
+    /// name). A field with no named-descriptor kind has no row.
+    fn sumnode_variant_field_table(
+        &mut self,
+        payload: &indexmap::IndexMap<String, Type>,
+        self_name: Option<&str>,
+    ) -> Option<inkwell::values::PointerValue<'ctx>> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i16_ty = self.context.i16_type();
+        let i32_ty = self.context.i32_type();
+        let mut rows: Vec<(String, u64, u32, inkwell::values::PointerValue<'ctx>)> = Vec::new();
+        for (k, fty) in payload.iter() {
+            let is_sum_child = self_name.is_some_and(|n| Self::is_sum_recursive_child(fty, n))
+                || matches!(fty, Type::Named(n) if Type::is_sum_alias_name(n))
+                || Type::nullable_sum(fty).is_some()
+                || Self::is_nullable_sum_alias_ref(fty);
+            // A field with no named kind is left out of the table: the runtime reads it through the
+            // materialised map and refuses to write it, without affecting the variant's other fields.
+            let Some(kind) = (if is_sum_child { Some(Self::NKIND_SUMNODE) } else { Self::sealed_named_field_kind(fty) }) else {
+                continue;
+            };
+            let nested = if kind == Self::NKIND_SEALED {
+                let Some(nf) = Self::sealed_fields(fty).or_else(|| Self::nullable_sealed_record_type(fty)).cloned() else {
+                    continue;
+                };
+                self.sealed_named_descriptor(&nf)
+            } else {
+                ptr_ty.const_null()
+            };
+            rows.push((k.clone(), Self::sumnode_field_offset(payload, k), kind, nested));
+        }
+        if rows.is_empty() {
+            return None;
+        }
+        let key = format!(
+            "__sumvariantfields_{}",
+            rows.iter().map(|(k, o, n, p)| format!("{}@{}#{}~{:?}", k, o, n, p.get_name())).collect::<Vec<_>>().join("__")
+        );
+        if let Some(g) = self.module.get_global(&key) {
+            return Some(g.as_pointer_value());
+        }
+        let mut members: Vec<inkwell::values::BasicValueEnum<'ctx>> = Vec::new();
+        let mut member_tys: Vec<inkwell::types::BasicTypeEnum<'ctx>> = Vec::new();
+        members.push(i32_ty.const_int(rows.len() as u64, false).into());
+        member_tys.push(i32_ty.into());
+        members.push(i32_ty.const_int(0, false).into());
+        member_tys.push(i32_ty.into());
+        for (k, off, nkind, nested) in &rows {
+            members.push(i32_ty.const_int(*off, false).into());
+            member_tys.push(i32_ty.into());
+            members.push(i32_ty.const_int(*nkind as u64, false).into());
+            member_tys.push(i32_ty.into());
+            members.push((*nested).into());
+            member_tys.push(ptr_ty.into());
+            members.push(i16_ty.const_int(k.len() as u64, false).into());
+            member_tys.push(i16_ty.into());
+            let bytes: Vec<inkwell::values::IntValue<'ctx>> = k.bytes().map(|b| i8_ty.const_int(b as u64, false)).collect();
+            let name_arr = i8_ty.const_array(&bytes);
+            member_tys.push(name_arr.get_type().into());
+            members.push(name_arr.into());
+            let pad_len = (8 - ((18 + k.len()) % 8)) % 8;
+            if pad_len > 0 {
+                let pad_arr = i8_ty.const_array(&(0..pad_len).map(|_| i8_ty.const_int(0, false)).collect::<Vec<_>>());
+                member_tys.push(pad_arr.get_type().into());
+                members.push(pad_arr.into());
+            }
+        }
+        let desc_ty = self.context.struct_type(&member_tys, true);
+        let global = self.module.add_global(desc_ty, None, &key);
+        global.set_initializer(&self.context.const_struct(&members, true));
+        global.set_constant(true);
+        global.set_alignment(8);
+        Some(global.as_pointer_value())
+    }
+
     /// Emit (and cache) the static `SumDesc` global for a sum type and return a pointer to it (NULL
     /// pointer constant when NO variant has a heap/recursive field — a Stage-1 scalar-only sum type,
     /// whose drop is a pure refcount decrement + free). The descriptor is the variant-indexed
@@ -288,10 +366,10 @@ impl<'ctx> Codegen<'ctx> {
         // `lin_summat_<key>`), so the runtime can materialize a kept-packed `TAG_SUMNODE` slot that
         // escaped a record field into the type-erased dynamic domain (toString/eq/json — where codegen
         // has lost the sum type). The heap-field drop table follows, its `variant_count` now read at
-        // BYTE OFFSET 8 (after the ptr). The descriptor is ALWAYS emitted (non-null) — even a
+        // BYTE OFFSET 16 (after the two ptrs). The descriptor is ALWAYS emitted (non-null) — even a
         // scalar-only sum type needs the materializer ptr; its heap-field table is just all-empty
         // (every per-variant heap_count = 0), so the drop walk is still a no-op for it.
-        //   SumDesc = [ u64 matfn_ptr | u32 variant_count | VariantDesc * variant_count ]
+        //   SumDesc = [ u64 matfn_ptr | u64 variant_fields_ptr | u32 variant_count | VariantDesc * variant_count ]
         //   VariantDesc = [ u32 heap_field_count | { u32 byte_offset, u32 kind } * heap_field_count ]
         // Build the trailing i32 table.
         let mut words: Vec<inkwell::values::IntValue<'ctx>> = Vec::new();
@@ -318,17 +396,60 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(g) = self.module.get_global(&key) {
             return g.as_pointer_value();
         }
-        // Build the materializer fn-ptr FIRST (it positions the builder elsewhere; the descriptor is a
-        // const global so insertion point does not matter, but the materializer must exist).
+        // The global is declared before its pieces are built: the materializer / field tables can
+        // reach this descriptor again (a recursive sum), and the cache lookup above must find it.
+        let arr_ty = i32_ty.array_type(words.len() as u32);
+        let struct_ty = self.context.struct_type(&[ptr_ty.into(), ptr_ty.into(), arr_ty.into()], false);
+        let global = self.module.add_global(struct_ty, None, &key);
+        global.set_constant(true);
+        // Build the materializer fn-ptr (it positions the builder elsewhere; the descriptor is a const
+        // global so insertion point does not matter, but the materializer must exist).
         let matfn = self.get_or_build_sumnode_materializer(sum_ty);
         let matfn_ptr = matfn.as_global_value().as_pointer_value();
-        let arr_ty = i32_ty.array_type(words.len() as u32);
-        let struct_ty = self.context.struct_type(&[ptr_ty.into(), arr_ty.into()], false);
+        // Per-variant payload field tables (a sealed NamedDesc whose offsets are the node's own
+        // payload offsets), read by the runtime to get / set a payload field by name. A variant whose
+        // payload cannot be described that way gets a null entry and the runtime falls back.
+        let mut vfields: Vec<inkwell::values::PointerValue<'ctx>> = Vec::with_capacity(variants.len());
+        for v in variants {
+            let mut entry = ptr_ty.const_null();
+            if let Type::Object { fields, .. } = v {
+                let payload = Self::sumnode_variant_payload_fields(fields, &disc_key);
+                if !payload.is_empty() {
+                    if let Some(t) = self.sumnode_variant_field_table(&payload, self_name.as_deref()) {
+                        entry = t;
+                    }
+                }
+            }
+            vfields.push(entry);
+        }
+        // The table also names the discriminant (it is not a payload field, so no NamedDesc row has
+        // it): `[disc_key | NamedDesc * N | disc_value * N | projector]`, the names immortal string literals.
+        let mut vtab_entries: Vec<inkwell::values::PointerValue<'ctx>> = Vec::with_capacity(1 + 2 * variants.len());
+        vtab_entries.push(self.compile_string_lit(&disc_key).into_pointer_value());
+        vtab_entries.extend(vfields.iter().copied());
+        for v in variants.iter() {
+            let val = match v {
+                Type::Object { fields, .. } => match fields.get(&disc_key) {
+                    Some(Type::StrLit(s)) => s.clone(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+            vtab_entries.push(self.compile_string_lit(&val).into_pointer_value());
+        }
+        // The projector rebuilds a node from a map: the runtime's fallback for a by-name write that has
+        // no in-place slot writer.
+        let projector = self.get_or_build_sumnode_projector(sum_ty);
+        vtab_entries.push(projector.as_global_value().as_pointer_value());
+        let vfields = vtab_entries;
+        let vtab_arr_ty = ptr_ty.array_type(vfields.len() as u32);
+        let vtab_init = ptr_ty.const_array(&vfields);
+        let vtab = self.module.add_global(vtab_arr_ty, None, &format!("{}_vf", key));
+        vtab.set_initializer(&vtab_init);
+        vtab.set_constant(true);
         let arr = i32_ty.const_array(&words);
-        let init = struct_ty.const_named_struct(&[matfn_ptr.into(), arr.into()]);
-        let global = self.module.add_global(struct_ty, None, &key);
+        let init = struct_ty.const_named_struct(&[matfn_ptr.into(), vtab.as_pointer_value().into(), arr.into()]);
         global.set_initializer(&init);
-        global.set_constant(true);
         global.as_pointer_value()
     }
 

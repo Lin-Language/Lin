@@ -320,7 +320,27 @@ impl<'ctx> Codegen<'ctx> {
                                 || (nr_fields.is_some()
                                     && !matches!(elem_repr, Some(lin_ir::repr::Repr::Boxed(_)))));
                         let elem_is_fresh_box = !Self::is_union_type(&elem_ty) || Self::is_sum_type(&elem_ty) || elem_is_raw_nr;
-                        let elem_tagged = if elem_is_raw_nr {
+                        // A packed sum node is stored as a keep-packed `TAG_SUMNODE` box (O(1), shares the
+                        // node) instead of a materialised `LinMap`. `lin_push_dyn` retains the node for the
+                        // slot, so only the shell is reclaimed afterwards and the caller keeps its own
+                        // reference.
+                        let elem_is_kp_sum = Self::is_sum_type(&elem_ty)
+                            && !elem_is_raw_nr
+                            && elem.is_pointer_value()
+                            && matches!(&arr_ty, Type::Array(e) if Type::same_sum_tags(e, &elem_ty));
+                        // The temp is a raw `*SumNode` only when its repr says so; a boxed sum value
+                        // (a `TaggedVal*`) is projected to a node first.
+                        let elem_is_boxed_sum = elem_is_kp_sum
+                            && elem_repr.map_or(false, |r| r.sumnode_sum_ty().is_none());
+                        let mut projected_node = None;
+                        let elem_tagged = if elem_is_boxed_sum {
+                            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                            let node = self.sumnode_project_from_boxed(elem, &elem_ty, &elem_ty, llvm_fn);
+                            projected_node = Some(node);
+                            self.compile_ir_box_keep_sumnode(node)
+                        } else if elem_is_kp_sum {
+                            self.compile_ir_box_keep_sumnode(elem)
+                        } else if elem_is_raw_nr {
                             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                             self.box_nullable_record(elem.into_pointer_value(), llvm_fn)
                         } else if elem_is_fresh_box {
@@ -329,7 +349,17 @@ impl<'ctx> Codegen<'ctx> {
                         let push_dyn_fn = self.get_or_declare_fn("lin_push_dyn",
                             self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                         self.builder.call(push_dyn_fn, &[arr_raw.into(), elem_tagged.into()], "");
-                        if elem_is_fresh_box && elem_tagged.is_pointer_value() {
+                        if elem_is_kp_sum {
+                            let free_box = self.get_or_declare_fn("lin_tagged_free_box",
+                                self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                            self.builder.call(free_box, &[elem_tagged.into()], "");
+                            // The projection is a fresh +1 the slot's own retain does not consume.
+                            if let Some(node) = projected_node {
+                                let total = Self::sumnode_total_size(&elem_ty);
+                                self.builder.call(self.rt.sumnode_release,
+                                    &[node.into(), self.context.i64_type().const_int(total, false).into()], "");
+                            }
+                        } else if elem_is_fresh_box && elem_tagged.is_pointer_value() {
                             self.builder.call(self.rt.tagged_release, &[elem_tagged.into()], "");
                         }
                         // `box_nullable_record` retained the struct (+1) and `lin_push_dyn` retained it

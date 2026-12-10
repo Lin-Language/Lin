@@ -1,4 +1,4 @@
 async$Int32: lin_async_spawn=1 lin_box_promise=1
 await$Int32: lin_await_promise=1 lin_unbox_promise=1
 main: lin_alloc=3 lin_box_int32=1 lin_box_str=1 lin_closure_release=3 lin_string_release=1 lin_tagged_free_box=1 lin_tagged_release=1
-roundTrip: lin_alloc=2 lin_box_str=1 lin_closure_release=1 lin_get_tag=1 lin_map_get=1 lin_panic=1 lin_record_get_field=1 lin_string_eq=1 lin_tagged_clone=1 lin_tagged_eq=1 lin_tagged_free_box=1 lin_tagged_release=4 lin_unbox_int32=1 lin_unbox_ptr=2 lin_value_has_field=2
+roundTrip: lin_alloc=2 lin_box_str=1 lin_closure_release=1 lin_get_tag=1 lin_map_get=1 lin_panic=1 lin_record_get_field=1 lin_string_eq=1 lin_sumnode_get_field=1 lin_tagged_clone=1 lin_tagged_eq=1 lin_tagged_free_box=1 lin_tagged_release=4 lin_unbox_int32=1 lin_unbox_ptr=2 lin_value_has_field=2

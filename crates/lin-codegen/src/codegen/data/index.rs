@@ -1,7 +1,7 @@
 use super::super::builder_ext::BuilderExt;
 use inkwell::values::BasicValueEnum;
 use inkwell::{AddressSpace, IntPredicate};
-use lin_common::tags::{TAG_ARRAY, TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_UINT64};
+use lin_common::tags::{TAG_ARRAY, TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_SUMNODE, TAG_UINT64};
 use lin_check::types::Type;
 use super::super::Codegen;
 use super::super::types::SlotStore;
@@ -383,7 +383,9 @@ impl<'ctx> Codegen<'ctx> {
             let key_raw = self.builder.call(self.rt.unbox_ptr, &[key.into()], "ir_idxk_str").try_as_basic_value().unwrap_basic();
             let obj_tag = self.builder.call(self.rt.get_tag, &[obj.into()], "ir_idx_otag").try_as_basic_value().unwrap_basic().into_int_value();
             let is_map = self.builder.int_compare(IntPredicate::EQ, obj_tag, i8t.const_int(TAG_MAP as u64, false), "ir_idx_ismap");
-            let is_rec = self.builder.int_compare(IntPredicate::EQ, obj_tag, i8t.const_int(TAG_RECORD as u64, false), "ir_idx_isrec");
+            let is_rec_only = self.builder.int_compare(IntPredicate::EQ, obj_tag, i8t.const_int(TAG_RECORD as u64, false), "ir_idx_isrec");
+            let is_sum = self.builder.int_compare(IntPredicate::EQ, obj_tag, i8t.const_int(TAG_SUMNODE as u64, false), "ir_idx_issum");
+            let is_rec = self.builder.or(is_rec_only, is_sum, "ir_idx_isrecsum");
             let mget_b = self.context.append_basic_block(llvm_fn, "ir_idx_mget");
             let chk_rec_b = self.context.append_basic_block(llvm_fn, "ir_idx_chkrec");
             let rec_b = self.context.append_basic_block(llvm_fn, "ir_idx_recget");
@@ -402,8 +404,7 @@ impl<'ctx> Codegen<'ctx> {
             // Sealed record (TAG_RECORD) boxed in the AnyVal: descriptor-driven field read, returns an
             // OWNED +1 box (or null).
             self.builder.position_at_end(rec_b);
-            let rec_get_fn = self.get_or_declare_fn("lin_record_get_field", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-            let rec_res = self.builder.call(rec_get_fn, &[container.into(), key_raw.into()], "ir_idx_recget").try_as_basic_value().unwrap_basic();
+            let rec_res = self.emit_record_or_sumnode_get_field(obj_tag, container, key_raw);
             let rec_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(omrg);
             self.builder.position_at_end(onull_b);
@@ -638,6 +639,22 @@ impl<'ctx> Codegen<'ctx> {
             // it back and PROJECT into a fresh SumNode so the consumer sees the packed repr the type
             // implies (the result is genuinely a SumNode — repr-consistent for verify).
             if Self::is_sum_type(result_ty) {
+                // Fast path: a keep-packed slot of this exact sum type is returned retained with no
+                // box allocation; anything else (materialised map, other layout, out of bounds) takes the
+                // general read below.
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let want_desc = self.sumnode_descriptor(result_ty);
+                let fast_fn = self.get_or_declare_fn("lin_array_get_sumnode",
+                    ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into(), ptr_ty.into()], false));
+                let fast = self.builder.call(fast_fn, &[container.into(), idx.into(), want_desc.into()], "ir_aget_kp")
+                    .try_as_basic_value().unwrap_basic();
+                let fast_bb = self.builder.get_insert_block().unwrap();
+                let fast_i = self.builder.ptr_to_int(fast.into_pointer_value(), self.context.i64_type(), "ir_aget_kp_i");
+                let hit = self.builder.int_compare(IntPredicate::NE, fast_i, self.context.i64_type().const_zero(), "ir_aget_kp_hit");
+                let slow_bb = self.context.append_basic_block(llvm_fn, "ir_aget_slow");
+                let merge_bb = self.context.append_basic_block(llvm_fn, "ir_aget_merge");
+                self.builder.conditional_branch(hit, merge_bb, slow_bb);
+                self.builder.position_at_end(slow_bb);
                 let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
                 let tagged = self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_sum").try_as_basic_value().unwrap_basic();
@@ -646,7 +663,12 @@ impl<'ctx> Codegen<'ctx> {
                 // `lin_array_get_tagged` returned a FRESH +1 box; the projection is an independent
                 // +1 node (a retained kept-packed node or a rebuilt one), so drop the box.
                 self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
-                return node;
+                let slow_end = self.builder.get_insert_block().unwrap();
+                self.builder.unconditional_branch(merge_bb);
+                self.builder.position_at_end(merge_bb);
+                let phi = self.builder.phi(ptr_ty, "ir_aget_sum_phi");
+                phi.add_incoming(&[(&fast, fast_bb), (&node, slow_end)]);
+                return phi.as_basic_value();
             }
             // `(T | Null)[]` element with a sealed-record `T` (ADR-095): the type-determined
             // representation of a `T | Null` value is a RAW struct pointer or null, never a
@@ -839,8 +861,11 @@ impl<'ctx> Codegen<'ctx> {
             let i8t = self.context.i8_type();
             let is_map = self.builder.int_compare(
                 IntPredicate::EQ, obj_tag, i8t.const_int(TAG_MAP as u64, false), "ir_idx_is_map");
-            let is_record = self.builder.int_compare(
+            let is_record_only = self.builder.int_compare(
                 IntPredicate::EQ, obj_tag, i8t.const_int(TAG_RECORD as u64, false), "ir_idx_is_rec");
+            let is_sumnode = self.builder.int_compare(
+                IntPredicate::EQ, obj_tag, i8t.const_int(TAG_SUMNODE as u64, false), "ir_idx_is_sum");
+            let is_record = self.builder.or(is_record_only, is_sumnode, "ir_idx_is_recsum");
             let map_b = self.context.append_basic_block(llvm_fn, "ir_idx_map");
             let chk_rec = self.context.append_basic_block(llvm_fn, "ir_idx_chk_rec");
             let rec_b = self.context.append_basic_block(llvm_fn, "ir_idx_rec");
@@ -906,9 +931,7 @@ impl<'ctx> Codegen<'ctx> {
             // Stage 6a: TAG_RECORD arm — call lin_record_get_field, get owned box, unbox, release.
             self.builder.position_at_end(rec_b);
             let sealed_ptr = self.builder.call(self.rt.unbox_ptr, &[obj.into()], "ir_rec_sptr").try_as_basic_value().unwrap_basic();
-            let rec_get_fn = self.get_or_declare_fn("lin_record_get_field",
-                ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-            let rec_box = self.builder.call(rec_get_fn, &[sealed_ptr.into(), key_str.into()], "ir_recget").try_as_basic_value().unwrap_basic();
+            let rec_box = self.emit_record_or_sumnode_get_field(obj_tag, sealed_ptr, key_str);
             // rec_box is null (field not found) or an owned +1 TaggedVal*.
             //
             // TWO ownership paths depending on result_ty:
@@ -1606,6 +1629,39 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(owned_set, &[arr.into(), idx.into(), boxed.into()], "");
     }
 
+    /// Owned `+1` box of field `key` of a boxed `TAG_RECORD` or `TAG_SUMNODE` value `obj` (`tag` is its
+    /// runtime tag, `payload` the unboxed struct / node pointer): the descriptor-driven reader that
+    /// matches the representation.
+    fn emit_record_or_sumnode_get_field(
+        &mut self,
+        tag: inkwell::values::IntValue<'ctx>,
+        payload: BasicValueEnum<'ctx>,
+        key: BasicValueEnum<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let is_sum = self.builder.int_compare(
+            IntPredicate::EQ, tag, self.context.i8_type().const_int(TAG_SUMNODE as u64, false), "rsg_is_sum");
+        let sum_b = self.context.append_basic_block(llvm_fn, "rsg_sum");
+        let rec_b = self.context.append_basic_block(llvm_fn, "rsg_rec");
+        let mrg = self.context.append_basic_block(llvm_fn, "rsg_mrg");
+        self.builder.conditional_branch(is_sum, sum_b, rec_b);
+        self.builder.position_at_end(sum_b);
+        let sum_fn = self.get_or_declare_fn("lin_sumnode_get_field", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let sum_res = self.builder.call(sum_fn, &[payload.into(), key.into()], "rsg_sumget").try_as_basic_value().unwrap_basic();
+        let sum_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(mrg);
+        self.builder.position_at_end(rec_b);
+        let rec_fn = self.get_or_declare_fn("lin_record_get_field", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let rec_res = self.builder.call(rec_fn, &[payload.into(), key.into()], "rsg_recget").try_as_basic_value().unwrap_basic();
+        let rec_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(mrg);
+        self.builder.position_at_end(mrg);
+        let phi = self.builder.phi(ptr_ty, "rsg_phi");
+        phi.add_incoming(&[(&sum_res, sum_exit), (&rec_res, rec_exit)]);
+        phi.as_basic_value()
+    }
+
     /// Store `value` into the packed record `obj` through a RUNTIME key (`lin_record_set_field`): the
     /// value is boxed BY REPR for the call (the runtime retains what it keeps; the box is reclaimed
     /// here): a raw nullable record / `S | Null` / sum node is boxed from its raw pointer, a packed
@@ -1613,6 +1669,21 @@ impl<'ctx> Codegen<'ctx> {
     /// keep-packed, a boxed union as is.
     pub(crate) fn emit_record_set_by_name(
         &mut self,
+        obj: BasicValueEnum<'ctx>,
+        key_str: BasicValueEnum<'ctx>,
+        value: BasicValueEnum<'ctx>,
+        val_ty: &Type,
+        val_repr: &lin_ir::repr::Repr,
+    ) {
+        self.emit_payload_set_by_name("lin_record_set_field", obj, key_str, value, val_ty, val_repr);
+    }
+
+    /// By-name field write through the runtime setter `setter` (`lin_record_set_field` for a sealed
+    /// record, `lin_sumnode_set_field` for a sum node): boxes `value` for the slot and drops the
+    /// transient box afterwards.
+    pub(crate) fn emit_payload_set_by_name(
+        &mut self,
+        setter: &str,
         obj: BasicValueEnum<'ctx>,
         key_str: BasicValueEnum<'ctx>,
         value: BasicValueEnum<'ctx>,
@@ -1642,7 +1713,7 @@ impl<'ctx> Codegen<'ctx> {
         let materialised = Self::sealed_array_elem(val_ty).is_some() || Self::is_sum_type(val_ty);
         (b, if materialised { Rel::All } else { Rel::Shell })
     };
-    let f = self.get_or_declare_fn("lin_record_set_field",
+    let f = self.get_or_declare_fn(setter,
         self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
     self.builder.call(f, &[obj.into(), key_str.into(), val_tagged.into()], "");
     if val_tagged.is_pointer_value() {
@@ -1720,6 +1791,15 @@ impl<'ctx> Codegen<'ctx> {
         self.emit_record_set_by_name(container, key_str, value, val_ty, &lin_ir::repr::Repr::boxed_opaque());
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(skip_b);
+        // A keep-packed sum node (TAG_SUMNODE): the write goes by name into the node's payload.
+        let is_sum = self.builder.int_compare(IntPredicate::EQ, tag, i8t.const_int(TAG_SUMNODE as u64, false), "set_is_sum");
+        let sum_b = self.context.append_basic_block(llvm_fn, "set_sum");
+        let none_b = self.context.append_basic_block(llvm_fn, "set_none");
+        self.builder.conditional_branch(is_sum, sum_b, none_b);
+        self.builder.position_at_end(sum_b);
+        self.emit_payload_set_by_name("lin_sumnode_set_field", container, key_str, value, val_ty, &lin_ir::repr::Repr::boxed_opaque());
+        self.builder.unconditional_branch(mrg);
+        self.builder.position_at_end(none_b);
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(mrg);
     }

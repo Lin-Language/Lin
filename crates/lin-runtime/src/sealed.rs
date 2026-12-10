@@ -474,13 +474,10 @@ pub use lin_common::tags::{
 /// pointer relocations. Hence the returned next-offset is rounded UP to the next multiple of 8.
 #[inline]
 unsafe fn read_named_field(base: *const u8, cur: usize) -> (u32, u32, *const u8, &'static str, usize) {
-    let offset = u32::from_le_bytes([*base.add(cur), *base.add(cur + 1), *base.add(cur + 2), *base.add(cur + 3)]);
-    let nkind = u32::from_le_bytes([*base.add(cur + 4), *base.add(cur + 5), *base.add(cur + 6), *base.add(cur + 7)]);
-    let nested = usize::from_le_bytes([
-        *base.add(cur + 8), *base.add(cur + 9), *base.add(cur + 10), *base.add(cur + 11),
-        *base.add(cur + 12), *base.add(cur + 13), *base.add(cur + 14), *base.add(cur + 15),
-    ]) as *const u8;
-    let name_len = u16::from_le_bytes([*base.add(cur + 16), *base.add(cur + 17)]) as usize;
+    let offset = (base.add(cur) as *const u32).read_unaligned();
+    let nkind = (base.add(cur + 4) as *const u32).read_unaligned();
+    let nested = (base.add(cur + 8) as *const usize).read_unaligned() as *const u8;
+    let name_len = (base.add(cur + 16) as *const u16).read_unaligned() as usize;
     let name_off = cur + 18;
     let name = std::str::from_utf8_unchecked(std::slice::from_raw_parts(base.add(name_off), name_len));
     let next = (name_off + name_len + 7) & !7; // round the row stride up to a multiple of 8
@@ -1160,11 +1157,11 @@ pub(crate) unsafe fn box_field_value(
             crate::tagged::lin_box_record(p)
         }
         Some(NKind::SumNode) => {
+            // Shared, not copied: a write through the returned child reaches the child node itself.
             let p = *(slot as *const *mut u8);
             if p.is_null() { return std::ptr::null_mut(); }
-            let sum_map = crate::sumnode::lin_sumnode_materialize(p);
-            if sum_map.is_null() { return std::ptr::null_mut(); }
-            alloc_tagged(TAG_MAP, sum_map as u64)
+            crate::memory::lin_rc_retain(p as *mut u32);
+            crate::tagged::lin_box_sumnode(p)
         }
         Some(NKind::Tagged) => lin_tagged_slot_read(slot),
         None => std::ptr::null_mut(),
@@ -1315,6 +1312,25 @@ pub(crate) unsafe fn record_walk_fields(
     }
 }
 
+/// The `(offset, nkind, nested)` row of the field named `key` in a NamedDesc, stopping at the first match.
+pub(crate) unsafe fn record_find_field(named_desc: *const u8, key: &[u8]) -> Option<(u32, u32, *const u8)> {
+    if named_desc.is_null() {
+        return None;
+    }
+    let field_count = u32::from_le_bytes([
+        *named_desc, *named_desc.add(1), *named_desc.add(2), *named_desc.add(3),
+    ]) as usize;
+    let mut cur = 8usize;
+    for _ in 0..field_count {
+        let (offset, nkind, nested, name, next) = read_named_field(named_desc, cur);
+        if name.as_bytes() == key {
+            return Some((offset, nkind, nested));
+        }
+        cur = next;
+    }
+    None
+}
+
 /// Unboxed scalar read: look up one field by name in a TAG_RECORD sealed struct and return its
 /// value as a raw i64 (zero-extended for unsigned integers; reinterpreted bits for Float64/Float32).
 /// Returns 0 for missing/null fields. No heap allocation — faster than `lin_record_get_field` +
@@ -1455,19 +1471,19 @@ pub unsafe fn record_get_field_found(sealed: *const u8, key_bytes: &[u8]) -> (bo
         return (false, std::ptr::null_mut());
     }
     let named_desc = *((sealed.add(16)) as *const *const u8);
-    if named_desc.is_null() {
+    record_get_field_found_desc(sealed, named_desc, key_bytes)
+}
+
+/// [`record_get_field_found`] over an explicit NamedDesc, for a base pointer that does not carry its
+/// descriptor at offset 16 (a sum node, whose variant descriptor is found through its `SumDesc`).
+pub unsafe fn record_get_field_found_desc(sealed: *const u8, named_desc: *const u8, key_bytes: &[u8]) -> (bool, *mut u8) {
+    if sealed.is_null() || named_desc.is_null() {
         return (false, std::ptr::null_mut());
     }
-    let mut result: *mut u8 = std::ptr::null_mut();
-    let mut found = false;
-    record_walk_fields(named_desc, |name, offset, nkind, nested| {
-        if found || name != key_bytes {
-            return;
-        }
-        found = true;
-        result = box_field_value(sealed, offset, nkind, nested);
-    });
-    (found, result)
+    match record_find_field(named_desc, key_bytes) {
+        Some((offset, nkind, nested)) => (true, box_field_value(sealed, offset, nkind, nested)),
+        None => (false, std::ptr::null_mut()),
+    }
 }
 
 /// Panic when the value written through a runtime key is not of the target field's kind (it would be
@@ -1518,6 +1534,14 @@ pub unsafe extern "C" fn lin_record_set_field(sealed: *mut u8, key: *const crate
         return;
     }
     let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
+    record_set_field_desc(sealed, named_desc, key_bytes, val);
+}
+
+/// [`lin_record_set_field`] over an explicit NamedDesc (see [`record_get_field_found_desc`]).
+pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
+    if *(sealed as *const u32) >= crate::string::IMMORTAL_RC {
+        crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
+    }
     let total = struct_size_from_named_desc(named_desc);
     // The kind of the target row (and its slot offset) decides how to store.
     let mut target: Option<(u32, u32)> = None;

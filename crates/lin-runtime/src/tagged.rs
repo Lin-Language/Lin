@@ -301,13 +301,7 @@ pub unsafe extern "C" fn lin_union_get_field(tv: *const u8, key: *const crate::s
             crate::sealed::lin_record_get_field(sealed, key)
         }
         // A keep-packed sum node escaping into dynamic code: materialize, then read as a map.
-        TAG_SUMNODE => {
-            let m = crate::map::dynamic_to_map(tv as *const TaggedVal);
-            let borrowed = crate::map::lin_map_get(m, key);
-            let r = lin_tagged_clone(borrowed as *const u8);
-            crate::map::lin_map_release(m);
-            r
-        }
+        TAG_SUMNODE => crate::sumnode::lin_sumnode_get_field(payload as *mut u8, key),
         _ => std::ptr::null_mut(),
     }
 }
@@ -883,6 +877,16 @@ pub unsafe extern "C" fn lin_tagged_free_box(p: *mut u8) {
         return;
     }
     std::alloc::dealloc(p, std::alloc::Layout::new::<TaggedVal>());
+}
+
+/// Release the heap payload a box owns (one reference), leaving the 16-byte shell allocated for the
+/// caller's own `lin_tagged_free_box`. Null-safe.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_release_payload(p: *const u8) {
+    if p.is_null() {
+        return;
+    }
+    release_tagged_payload_pub(&*(p as *const TaggedVal));
 }
 
 /// Free the `TaggedVal*` box shell of `p`, but ONLY if `p` is a DIFFERENT pointer than `other`.
@@ -1562,6 +1566,13 @@ pub unsafe extern "C-unwind" fn lin_union_get_int(tv: *const u8, idx: i64) -> *m
             let s = idx.to_string();
             let key = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
             let r = crate::sealed::lin_record_get_field(sealed, key);
+            crate::string::lin_string_release(key);
+            r
+        }
+        TAG_SUMNODE => {
+            let s = idx.to_string();
+            let key = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+            let r = crate::sumnode::lin_sumnode_get_field(payload as *mut u8, key);
             crate::string::lin_string_release(key);
             r
         }
