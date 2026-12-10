@@ -280,6 +280,29 @@ fn run_with_args(source: &str, prog_args: &[&str]) -> String {
     String::from_utf8_lossy(&run_out.stdout).trim().to_string()
 }
 
+#[path = "integration_topics/sums.rs"]
+mod sums;
+#[path = "integration_topics/workers.rs"]
+mod workers;
+#[path = "integration_topics/rc_leaks.rs"]
+mod rc_leaks;
+#[path = "integration_topics/closures.rs"]
+mod closures;
+#[path = "integration_topics/records.rs"]
+mod records;
+#[path = "integration_topics/arrays.rs"]
+mod arrays;
+#[path = "integration_topics/maps.rs"]
+mod maps;
+#[path = "integration_topics/strings.rs"]
+mod strings;
+#[path = "integration_topics/stdlib.rs"]
+mod stdlib;
+#[path = "integration_topics/checker.rs"]
+mod checker;
+#[path = "integration_topics/misc.rs"]
+mod misc;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Core language tests
 // ─────────────────────────────────────────────────────────────────────────────
