@@ -303,6 +303,8 @@ mod strings;
 mod stdlib;
 #[path = "integration_topics/checker.rs"]
 mod checker;
+#[path = "integration_topics/generics.rs"]
+mod generics;
 #[path = "integration_topics/misc.rs"]
 mod misc;
 
