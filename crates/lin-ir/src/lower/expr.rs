@@ -2887,7 +2887,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             builder.emit(Instruction::HasPattern {
                 dst,
                 val: val_temp,
-                pattern: HasDesc { required_fields },
+                pattern: HasDesc { required_fields, require_object: matches!(pattern, TypedPattern::Object { .. }) },
             });
             free_transient_test_box(raw, val_temp, &val_ty, builder);
             dst
