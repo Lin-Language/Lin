@@ -12,7 +12,14 @@ val qs: P[] = []
 val ss: S[] = []
 val ts: S[] = []
 val mkShape = (v: Int64): Shape =>
-  if v % 2 == 0 then { "kind": "circle", "r": v } else { "kind": "square", "side": v, "tag": "sq" }
+  if v % 2 == 0 then
+    { "kind": "circle", "r": v }
+  else
+    {
+      "kind": "square",
+      "side": v,
+      "tag": "sq"
+    }
 range(0, 100).for(i =>
   val v: Int64 = i
   push(ps, { "name": "n${i}", "x": v })
@@ -20,7 +27,13 @@ range(0, 100).for(i =>
   push(ss, { "a": v, "b": 1 })
   push(ts, { "a": v, "b": 1 })
 )
-val names: (String | Null)[] = [null, "a", "b", "lit", "lit"]
+val names: (String | Null)[] = [
+  null,
+  "a",
+  "b",
+  "lit",
+  "lit"
+]
 
 var hits: Int64 = 0
 range(0, 200).for(r =>
