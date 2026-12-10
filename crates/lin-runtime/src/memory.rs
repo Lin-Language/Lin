@@ -35,7 +35,7 @@ pub extern "C" fn lin_rc_count_print() {
         let release = RC_RELEASE_COUNT.load(Ordering::Relaxed);
         let sretain = SEALED_RETAIN_COUNT.load(Ordering::Relaxed);
         let srelease = SEALED_RELEASE_COUNT.load(Ordering::Relaxed);
-        eprintln!("RC_COUNT: retain={retain} release={release} sealed_retain={sretain} sealed_release={srelease}");
+        eprintln!("RC_COUNT: retain={retain} release={release} sealed_retain={sretain} sealed_release={srelease} (runtime-walked drops only; generated per-type drops are not counted)");
     }
 }
 

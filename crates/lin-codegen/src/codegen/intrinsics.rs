@@ -447,9 +447,7 @@ impl<'ctx> Codegen<'ctx> {
                             self.builder.call(free_box, &[elem_tagged.into()], "");
                             // The projection is a fresh +1 the slot's own retain does not consume.
                             if let Some(node) = projected_node {
-                                let total = Self::sumnode_total_size(&elem_ty);
-                                self.builder.call(self.rt.sumnode_release,
-                                    &[node.into(), self.context.i64_type().const_int(total, false).into()], "");
+                                self.emit_sumnode_release_inline(node.into_pointer_value(), &elem_ty);
                             }
                         } else if elem_is_fresh_box && elem_tagged.is_pointer_value() {
                             self.builder.call(self.rt.tagged_release, &[elem_tagged.into()], "");

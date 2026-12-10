@@ -33,6 +33,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[path = "common/leak_runtime.rs"]
+mod leak_runtime;
+
 static FILE_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn workspace_root() -> PathBuf {
@@ -387,7 +390,8 @@ struct Ran {
 fn leak_runtime() -> Option<PathBuf> {
     let p = match std::env::var_os("LIN_FUZZ_LEAK_RUNTIME") {
         Some(p) => PathBuf::from(p),
-        None => workspace_root().join("target/leakcount-runtime/debug/liblin_runtime.a"),
+        None => leak_runtime::fresh_default_runtime()
+            .unwrap_or_else(|| workspace_root().join("target/leakcount-runtime/debug/liblin_runtime.a")),
     };
     if p.exists() {
         return Some(p);
