@@ -1217,6 +1217,8 @@ val h = [1, 2] == [2, 1]                    // false
 
 Function, iterator, and module equality are not defined.
 
+A `NaN` field is never equal to anything, including itself: a record holding `NaN` is unequal to an identical copy and to itself. An array compared with itself is equal (identity short-circuit), so an array holding `NaN` equals itself but not a copy.
+
 Numeric equality across families: numbers compare by mathematical value after coercion to the wider type (see §21). `1 == 1.0` is true; `"1" == 1` is false because they are different runtime kinds.
 
 Equality across unrelated kinds. Values of different runtime kinds are never equal, and comparing them is **not** a compile-time error: `==` is `false` and `!=` is `true`. The kinds are `Null`, `Boolean`, number (every `Int*`/`UInt*`/`Float*`, compared by value across widths), `String`, array and object. In particular `null` equals only `null` (`null == 0` and `null == 0.0` are false), and a `Boolean` never equals a number (`true == 1` is false). This holds whether the operands' static types are known (`Null`, `Boolean`, `String`, `Int32`, ...) or hidden behind a union or `AnyVal`.
