@@ -418,7 +418,7 @@ fn init_guard_id(module_key: &str, stmt_index: usize) -> u64 {
 }
 
 /// Emit the once-guarded init function for one top-level definition (#298): `if done return;
-/// r = lin_entry_begin(id); if r == 2 fault; if r == 0 return; <definition>; make the bound values
+/// r = lin_entry_begin(id); if r == 2 or r == 3 fault; if r == 0 return; <definition>; make the bound values
 /// immortal; done = true; lin_entry_end(id)`. `lin_entry_begin` (runtime, `entry_once.rs`) makes the
 /// definition run exactly once across threads: the same thread re-entering it while it runs is
 /// reading the definition during its own initialisation (a runtime fault), another thread waits
@@ -435,6 +435,8 @@ fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, bound: &
     let mut ib = FuncBuilder::new(fid, Some(sym.to_string()), vec![], false, Type::Null, ctx.intrinsics.clone());
     let begin = ib.alloc_block("entry_init_begin");
     let cycle = ib.alloc_block("entry_init_cycle");
+    let not_reentered = ib.alloc_block("entry_init_not_reentered");
+    let poisoned_blk = ib.alloc_block("entry_init_poisoned");
     let check = ib.alloc_block("entry_init_check");
     let do_init = ib.alloc_block("entry_init_do");
     let done = ib.alloc_block("entry_init_done");
@@ -448,17 +450,25 @@ fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, bound: &
     let two = ib.const_temp(Const::Int(2, Type::Int32));
     let reentered = ib.alloc_temp(Type::Bool);
     ib.emit(Instruction::Binary { dst: reentered, op: BinOp::Eq, lhs: go, rhs: two, operand_ty: Type::Int32, ty: Type::Bool });
-    ib.terminate(Terminator::CondJump { cond: reentered, then_block: cycle, else_block: check });
+    ib.terminate(Terminator::CondJump { cond: reentered, then_block: cycle, else_block: not_reentered });
+    ib.switch_to(not_reentered);
+    let three = ib.const_temp(Const::Int(3, Type::Int32));
+    let poisoned = ib.alloc_temp(Type::Bool);
+    ib.emit(Instruction::Binary { dst: poisoned, op: BinOp::Eq, lhs: go, rhs: three, operand_ty: Type::Int32, ty: Type::Bool });
+    ib.terminate(Terminator::CondJump { cond: poisoned, then_block: poisoned_blk, else_block: check });
     ib.switch_to(cycle);
     let name = match stmt {
         TypedStmt::Val { name: Some(n), .. } | TypedStmt::Var { name: Some(n), .. } => n.clone(),
         TypedStmt::Destructure { fields, .. } => fields.first().map(|(n, _, _)| n.clone()).unwrap_or_default(),
         _ => String::new(),
     };
-    let msg = ib.const_temp(Const::Str(format!("value `{}` read during its own initialisation", name)));
-    let fault_dst = ib.alloc_temp(Type::Null);
-    ib.emit(Instruction::Call { dst: fault_dst, callee: CallTarget::Named("lin_type_fault".to_string()), args: vec![msg], ret_ty: Type::Null });
-    ib.terminate(Terminator::Unreachable);
+    for (blk, text) in [(cycle, "read during its own initialisation"), (poisoned_blk, "is unavailable: its initialiser faulted")] {
+        ib.switch_to(blk);
+        let msg = ib.const_temp(Const::Str(format!("value `{}` {}", name, text)));
+        let fault_dst = ib.alloc_temp(Type::Null);
+        ib.emit(Instruction::Call { dst: fault_dst, callee: CallTarget::Named("lin_type_fault".to_string()), args: vec![msg], ret_ty: Type::Null });
+        ib.terminate(Terminator::Unreachable);
+    }
     ib.switch_to(check);
     let zero = ib.const_temp(Const::Int(0, Type::Int32));
     let run = ib.alloc_temp(Type::Bool);

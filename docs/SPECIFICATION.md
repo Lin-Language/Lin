@@ -2366,6 +2366,8 @@ Imports are resolved **eagerly at compile time**: the entry-point module and all
 
 A cyclic **value** initialisation is still a compile-time error: a top-level `val`/`var` whose initialiser reads an imported *value* (not a function) from a module that imports it back would recurse forever during module init, and is reported as `circular import detected: a <-> b (a top-level value initializer reads an imported VALUE …)`. Binding or calling a peer *function* is fine — function symbols are resolved by name, not recomputed at init.
 
+A top-level `val` is initialised once, on first read, and a definition that is read while it is being initialised (``value `x` read during its own initialisation``) is a runtime fault. If an initialiser faults inside an `async` task, the value is poisoned: every later read, from any thread, faults with ``value `x` is unavailable: its initialiser faulted`` (an `Error` at the `await`), rather than waiting. An initialiser must not wait for another thread that reads the same value (`await` on an `async` task that reads it): that thread waits for the initialiser and the program deadlocks; the compiler does not detect this.
+
 ### 22.6 Naming Conventions
 
 Standard-library functions use lower camel case (`substring`, `indexOf`, `toUpper`, `parseInt32`); built-in and named types use `CamelCase`.

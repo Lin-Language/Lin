@@ -4946,6 +4946,27 @@ print(toString(x))
 }
 
 #[test]
+fn test_imported_val_whose_initialiser_faults_errors_every_reader_without_hanging() {
+    let proj = TempProject::new("val_faulting_init", &[(
+        "lib.lin",
+        "export val pick = (n: Int64): Int64 => [1, 2][n]\n\
+         export val boom: Int64 = pick(5)\n",
+    )]);
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ async, await }} from "std/async"
+import {{ boom }} from "{}"
+val a = async(() => boom)
+val b = async(() => boom)
+val ra = await(a)
+val rb = await(b)
+print(if ra is Error then "error" else "value")
+print(if rb is Error then "error" else "value")
+"#, proj.path("lib"));
+    let out = run_with_timeout(&main, "val_faulting_init", 20);
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec!["error", "error"]);
+}
+
+#[test]
 fn test_imported_aggregate_vals_stay_mutable_and_survive_thread_refcount_hammering() {
     let proj = TempProject::new("val_hammer", &[(
         "lib.lin",

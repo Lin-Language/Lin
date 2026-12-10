@@ -79,10 +79,14 @@ where
 
     // Suppress the default panic hook's backtrace spam for *fault* panics while still
     // letting genuine bugs print. We only quiet our own FaultPanic payload.
+    let inits_before = crate::entry_once::running_depth();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _guard = DepthGuard::enter();
         f()
     }));
+    if result.is_err() {
+        crate::entry_once::poison_from(inits_before);
+    }
 
     match result {
         Ok(v) => Ok(v),
