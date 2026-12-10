@@ -1,0 +1,21 @@
+// Benchmark: hot loops that live in an imported module and read imported `val`s — a shape
+// the single-file benchmarks cannot see (cross-module calls, lazily initialised module-level
+// globals, an imported record type and array). `run` loops inside `multifile/kernel.lin`; the
+// second loop is in this file and calls the imported `mix` each iteration and reads the
+// imported `CONFIG`/`MOD` directly.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { run, mix } from "./multifile/kernel"
+import { MOD, CONFIG } from "./multifile/params"
+
+val N = 15000000
+
+val inModule = run(N, 1i64)
+
+var viaImporter = 0i64
+range(0, N).for(i =>
+  viaImporter = (mix(viaImporter, i) + CONFIG["limit"]) % MOD
+)
+
+print("${toString(inModule)} ${toString(viaImporter)}")

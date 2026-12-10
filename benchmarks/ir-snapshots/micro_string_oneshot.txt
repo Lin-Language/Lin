@@ -1,0 +1,1 @@
+main: lin_box_int32=2 lin_box_str=4 lin_string_release=6 lin_tagged_free_box=4 lin_tagged_release=2

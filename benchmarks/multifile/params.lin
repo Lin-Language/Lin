@@ -1,0 +1,20 @@
+// Constants and a typed record shared across modules: the imported `val`s read by the hot
+// loops in `kernel.lin` and `multifile_hotloop.lin`.
+export type Config = { "bias": Int64, "scale": Int64, "limit": Int32 }
+
+export val MOD = 1000003i64
+export val CONFIG: Config = {
+  "bias": 12345i64,
+  "scale": 31i64,
+  "limit": 64
+}
+export val WEIGHTS: Int64[] = [
+  3,
+  5,
+  7,
+  11,
+  13,
+  17,
+  19,
+  23
+]

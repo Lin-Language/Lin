@@ -4,14 +4,14 @@
 // line "RESULT=<int>".
 //
 // RESULT = stretchCheck + (sum of all iteration checks) + longLivedCheck.
-// Parameters (identical across all languages): MIN_DEPTH=4, MAX_DEPTH=16.
+// Parameters (identical across all languages): MIN_DEPTH=4, MAX_DEPTH=19.
 package main
 
 import "fmt"
 
 const (
 	minDepth = 4
-	maxDepthC = 16
+	maxDepthC = 19
 )
 
 type Tree struct {

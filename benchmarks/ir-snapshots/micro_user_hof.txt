@@ -1,0 +1,2 @@
+main: lin_alloc=2 lin_box_int64=1 lin_box_str=1 lin_closure_release=2 lin_string_release=1 lin_tagged_free_box=1 lin_tagged_release=1
+step: lin_panic=1

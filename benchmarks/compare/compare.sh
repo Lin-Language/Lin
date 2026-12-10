@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # compare.sh — cross-language benchmark comparison runner.
 #
-# Compiles/runs ten identical workloads (dijkstra, interp, parallel, recursion,
-# pipeline, records, nbody, knucleotide, binarytrees, revcomp) across Lin, Rust,
+# Compiles/runs sixteen identical workloads (dijkstra, interp, parallel, recursion,
+# pipeline, records, nbody, knucleotide, binarytrees, revcomp, closures, optres,
+# bytecode, analytics, csvparse, hashjoin; async_io is excluded: latency-bound) across Lin, Rust,
 # Go, Python and Node.js, then prints a single table of min wall-clock ms
 # (lower = faster). Each implementation prints
 # exactly one stdout line "RESULT=<int>"; the runner uses that to verify every
@@ -17,7 +18,7 @@
 #   benchmarks/compare/compare.sh recursion        # only matching workloads
 #   RUNS=10 benchmarks/compare/compare.sh          # more samples (default 5)
 #   LABEL=baseline benchmarks/compare/compare.sh   # tag the results file
-#   LANGS="lin rs py" benchmarks/compare/compare.sh  # restrict languages
+#   LANGS="lin rs py" benchmarks/compare/compare.sh  # choose languages (py is opt-in, default is lin rs go js)
 #   USE_HYPERFINE=1 benchmarks/compare/compare.sh  # use hyperfine if present
 #   FAST_BUILD=1 benchmarks/compare/compare.sh     # skip the runtime rebuild
 set -euo pipefail
@@ -27,7 +28,7 @@ cd "$(dirname "$0")/../.."
 RUNS="${RUNS:-2}"
 FILTER="${1:-}"
 LABEL="${LABEL:-$(git rev-parse --short HEAD 2>/dev/null || echo local)}"
-LANGS="${LANGS:-lin rs go py js}"
+LANGS="${LANGS:-lin rs go js}"
 # Normalize friendly language aliases to the internal keys (lin rs go py js).
 _normlangs=""
 for _l in $LANGS; do
@@ -45,7 +46,7 @@ trap 'rm -rf "$TMPDIR"' EXIT
 mkdir -p "$OUTDIR"
 
 # The fixed workload order (also the row order in the table). Filtered by $1.
-ALL_WORKLOADS=(dijkstra interp parallel recursion pipeline records nbody knucleotide binarytrees revcomp)
+ALL_WORKLOADS=(dijkstra interp parallel recursion pipeline records nbody knucleotide binarytrees revcomp closures optres bytecode analytics csvparse hashjoin)
 # The fixed language/column order, regardless of LANGS filtering — absent or
 # unselected columns render as "--".
 ALL_LANGS=(lin rs go py js)

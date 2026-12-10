@@ -267,18 +267,17 @@ impl<'ctx> Codegen<'ctx> {
                     let size = self.context.i64_type().const_int(total, false);
                     self.builder.call(self.rt.sumnode_release, &[rv.into(), size.into()], "");
                     b
-                } else if Self::is_union_type(&lin_ty) { rv } else {
-                    let boxed_rv = self.box_value(rv, &lin_ty);
-                    // A SEALED-record return is an owned +1 packed struct that `box_value`
-                    // MATERIALIZES into a fresh boxed map (a copy): the original struct is
-                    // otherwise orphaned (#201).
-                    if rv.is_pointer_value() {
-                        if let Some(f) = Self::sealed_scalar_fields(&lin_ty) {
-                            let f = f.clone();
-                            self.emit_sealed_release(rv, &f);
-                        }
-                    }
+                } else if Self::is_union_type(&lin_ty) { rv } else if let (Some(f), true) = (Self::sealed_scalar_fields(&lin_ty), rv.is_pointer_value()) {
+                    // A SEALED-record return is an owned +1 packed struct. Box it by pointer
+                    // (`TAG_RECORD` retains the struct) and drop the body's +1, so the box holds the
+                    // one reference; the caller reads it back through the same-descriptor alias and
+                    // releases the box.
+                    let f = f.clone();
+                    let boxed_rv = self.builder.call(self.rt.box_record, &[rv.into()], "box_ret_rec").try_as_basic_value().unwrap_basic();
+                    self.emit_sealed_release(rv, &f);
                     boxed_rv
+                } else {
+                    self.box_value(rv, &lin_ty)
                 }
                 }
             }

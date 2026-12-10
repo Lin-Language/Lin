@@ -45,7 +45,7 @@ static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 
 fn with_registry<R>(f: impl FnOnce(&mut HashMap<i64, ProcEntry>) -> R) -> R {
     // Recover from a poisoned lock instead of `.unwrap()`-panicking: these registry ops run
-    // from `extern "C"` functions, where unwinding is UB / process abort. Poisoning only means a
+    // from runtime entry points that must not unwind on a poisoned lock. Poisoning only means a
     // prior thread panicked while holding the guard (plausible: spawned children are managed
     // across worker/async paths). The HashMap itself stays consistent, so we take the inner guard
     // and carry on.
@@ -136,7 +136,7 @@ unsafe fn run_to_completion(mut cmd: Command, named_desc: *const u8, heap_desc: 
 /// Runs `command` with `args`, waits, and returns its status + captured stdout/stderr. The call
 /// passes `ExecResult`'s descriptors (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_process_exec(
+pub unsafe extern "C-unwind" fn lin_process_exec(
     command: *const u8,
     args: *const u8,
     named_desc: *const u8,
@@ -155,7 +155,7 @@ pub unsafe extern "C" fn lin_process_exec(
 /// shell: (command: String) => ExecResult | Error.
 /// Runs `command` through `/bin/sh -c` (POSIX), capturing stdout/stderr. Same ABI as `exec`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_process_shell(command: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_process_shell(command: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     if command.is_null() {
         return make_error_tagged("shell: null command");
     }

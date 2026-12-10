@@ -5,4 +5,4 @@
 set -e
 cd "$(dirname "$0")/.."
 RUSTFLAGS="-Zsanitizer=address" cargo +nightly build -p lin-runtime \
-  --no-default-features --target x86_64-unknown-linux-gnu --target-dir target/asan-runtime
+  --no-default-features --features lsan-roots --target x86_64-unknown-linux-gnu --target-dir target/asan-runtime
