@@ -2111,3 +2111,75 @@ fn a_named_closure_value_is_owned() {
     assert!(f.rc_taken.contains(&Temp(0)), "{f:#?}");
     assert_eq!((count(&f, true), count(&f, false)), (0, 1), "{f:#?}");
 }
+
+/// `minBy` / `maxBy` over a heap element type: the `for` body's `Int32 | Null` result is a merge of a boxed key and
+/// the null box, and the element box's shell is freed against it (`FreeBoxShellIfDistinct`). Neither box can be the
+/// other, so the free is unconditional: the guard is stripped, the element box's class is taken as an alias box with
+/// the pass's own shell free, and the merge is only read.
+#[test]
+fn a_guarded_shell_free_against_a_merge_of_boxed_scalars_is_taken() {
+    let u = any_val();
+    let nullable = Type::Union(vec![Type::Int32, Type::Null]);
+    let mut f = func(
+        vec![
+            blk(
+                0,
+                vec![
+                    // the element read, boxed for the callback
+                    index0(1, 0, 9, Type::Str),
+                    Instruction::Coerce { dst: Temp(2), src: Temp(1), from_ty: Type::Str, to_ty: u.clone() },
+                    Instruction::Const { dst: Temp(3), val: Const::Int(1, Type::Int32) },
+                ],
+                Terminator::CondJump { cond: Temp(8), then_block: BlockId(1), else_block: BlockId(2) },
+            ),
+            // the key box
+            blk(
+                1,
+                vec![Instruction::Coerce { dst: Temp(4), src: Temp(3), from_ty: Type::Int32, to_ty: nullable.clone() }],
+                Terminator::Jump(BlockId(3)),
+            ),
+            // the null box
+            blk(
+                2,
+                vec![
+                    Instruction::Const { dst: Temp(5), val: Const::Null },
+                    Instruction::Coerce { dst: Temp(6), src: Temp(5), from_ty: Type::Null, to_ty: nullable.clone() },
+                ],
+                Terminator::Jump(BlockId(3)),
+            ),
+            blk(
+                3,
+                vec![
+                    Instruction::Phi { dst: Temp(7), ty: nullable.clone(), incomings: vec![(Temp(4), BlockId(1)), (Temp(6), BlockId(2))] },
+                    Instruction::FreeBoxShellIfDistinct { val: Temp(2), other: Temp(7) },
+                    Instruction::Release { val: Temp(7), ty: nullable.clone() },
+                ],
+                Terminator::Return(None),
+            ),
+        ],
+        vec![(Temp(0), Type::Array(Type::Str.into())), (Temp(8), Type::Bool)],
+        vec![
+            (Temp(1), Type::Str),
+            (Temp(2), u.clone()),
+            (Temp(3), Type::Int32),
+            (Temp(4), nullable.clone()),
+            (Temp(5), Type::Null),
+            (Temp(6), nullable.clone()),
+            (Temp(7), nullable.clone()),
+            (Temp(9), Type::Int64),
+        ],
+        Type::Null,
+    );
+    f.repr = vec![crate::repr::Repr::boxed_opaque(); 12];
+    f.repr[3] = crate::repr::Repr::FlatScalar(crate::repr::ScalarTy::I32);
+    f.repr[9] = crate::repr::Repr::FlatScalar(crate::repr::ScalarTy::I64);
+    let (f, stats) = run_stats(f);
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::FreeBoxShellIfDistinct { .. })), 0, "{f:#?}");
+    assert!(!stats.reasons.contains_key("if-distinct"), "{:?}", stats.reasons);
+    // the element box, the element itself, its container and the merge are all taken
+    for t in [0, 1, 2, 7] {
+        assert!(f.rc_taken.contains(&Temp(t)), "t{t} not taken: {:?} {f:#?}", stats.reasons);
+    }
+    // the pass ends the alias box with its own shell free
+    assert_eq!(count_of(&f, |i| matches!(i, Instruction::FreeBoxShell { val: Temp(2) })), 1, "{f:#?}");
+}
