@@ -857,9 +857,8 @@ impl<'a> AnonRetCx<'a> {
                 else {
                     return None;
                 };
-                let defs = module.statements.iter().filter(|s| matches!(s, TypedStmt::Val { name: Some(n), .. } if n == name)).count();
                 let anon = params.iter().any(|p| is_anon_struct_param(&p.ty)) && !params.iter().any(|p| mentions_generic_tv(&p.ty));
-                (defs == 1 && anon).then(|| (func, Some(path.clone())))
+                anon.then(|| (func, Some(path.clone())))
             }
         }
     }
@@ -2052,7 +2051,10 @@ enum OriginRef {
     /// module. `path` is the module that actually DEFINES the symbol (the origin module itself for
     /// a local sibling, or the origin's own import source for an import-of-import — the symbol lives
     /// under THAT module's mangled prefix, never the intermediate importer's).
-    Sibling { path: String, name: String, ty: Type, is_value: bool },
+    ///
+    /// `symbol` is the exact mangled symbol of one member of an overload set (ADR-074); `None` for
+    /// an ordinary export, whose symbol derives from `name`.
+    Sibling { path: String, name: String, ty: Type, is_value: bool, symbol: Option<String> },
     /// A foreign (FFI) binding `name` with type `ty`. Re-declared as a ForeignImport so the raw
     /// symbol resolves.
     Foreign(String, Type),
@@ -2091,11 +2093,22 @@ fn classify_origin_slot(
                 }
                 // Otherwise: a real sibling, resolved through a Named symbol under the origin's
                 // mangled prefix (`{key}_{name}` for fns, `{key}_{name}__valref` for non-fn vals).
+                let overloaded = origin
+                    .statements
+                    .iter()
+                    .filter(|s| matches!(s, TypedStmt::Val { name: Some(n), .. } if n == name))
+                    .count()
+                    > 1;
+                let symbol = match value {
+                    TypedExpr::Function { name: Some(f), .. } if overloaded => Some(f.clone()),
+                    _ => None,
+                };
                 return Some(OriginRef::Sibling {
                     path: origin_path.to_string(),
                     name: name.clone(),
                     ty: ty.clone(),
                     is_value: !matches!(value, TypedExpr::Function { .. }),
+                    symbol,
                 });
             }
             TypedStmt::ForeignImport { bindings, .. } => {
@@ -2147,6 +2160,7 @@ fn classify_origin_slot(
                             name: b.name.clone(),
                             ty: b.ty.clone(),
                             is_value: b.is_value,
+                            symbol: b.symbol.clone(),
                         });
                     }
                 }
@@ -2481,13 +2495,13 @@ fn rehome_free_slot(
             state.rehomed_intrinsics.insert(fresh, name);
             Some(fresh)
         }
-        OriginRef::Sibling { path, name, ty, is_value } => {
-            let fresh = rehome_import_binding(&path, &name, ty, false, is_value, state)?;
-            register_rehomed_anon_fn(fresh, &path, &name, state);
+        OriginRef::Sibling { path, name, ty, is_value, symbol } => {
+            let fresh = rehome_import_binding(&path, &name, ty, false, is_value, symbol.clone(), state)?;
+            register_rehomed_anon_fn(fresh, &path, &name, symbol.as_deref(), state);
             Some(fresh)
         }
         OriginRef::Foreign(name, ty) => {
-            rehome_import_binding(origin_path, &name, ty, true, false, state)
+            rehome_import_binding(origin_path, &name, ty, true, false, None, state)
         }
     }
 }
@@ -2500,7 +2514,7 @@ fn rehome_free_slot(
 /// read as a packed record (#507 review). (A GENERIC sibling is registered by
 /// `rehome_import_binding` itself.) Replaced exports and overloaded names keep their plain call,
 /// as generic siblings do.
-fn register_rehomed_anon_fn(slot: usize, path: &str, name: &str, state: &mut MonoState<'_>) {
+fn register_rehomed_anon_fn(slot: usize, path: &str, name: &str, symbol: Option<&str>, state: &mut MonoState<'_>) {
     if state.anon_fns.contains_key(&slot) || state.generics.contains_key(&slot) {
         return;
     }
@@ -2509,10 +2523,10 @@ fn register_rehomed_anon_fn(slot: usize, path: &str, name: &str, state: &mut Mon
     }
     let Some(module) = state.imports.get(path) else { return };
     let defs = module.statements.iter().filter(|s| matches!(s, TypedStmt::Val { name: Some(n), .. } if n == name)).count();
-    if defs != 1 {
+    if defs != 1 && symbol.is_none() {
         return;
     }
-    let Some(func) = find_exported_fn(module, name, None) else { return };
+    let Some(func) = find_exported_fn(module, name, symbol) else { return };
     let TypedExpr::Function { params, .. } = &func else { return };
     if params.iter().any(|p| mentions_generic_tv(&p.ty)) || !params.iter().any(|p| is_anon_struct_param(&p.ty)) {
         return;
@@ -2524,19 +2538,18 @@ fn register_rehomed_anon_fn(slot: usize, path: &str, name: &str, state: &mut Mon
     state.anon_fns.insert(slot, AnonFn { name: name.to_string(), func, origin: Some(path.to_string()) });
 }
 
-/// The body of `module`'s top-level generic function `name`, unless the name is overloaded
-/// (ADR-074): a by-name lookup could then select the wrong member (re-homing an overloaded
-/// sibling is not supported at all yet, #668).
-fn generic_sibling_fn(module: &TypedModule, name: &str) -> Option<TypedExpr> {
+/// The body of `module`'s top-level generic function `name`. An overloaded name (ADR-074) is
+/// selected by the member's exact `symbol`; without one a by-name lookup could pick the wrong member.
+fn generic_sibling_fn(module: &TypedModule, name: &str, symbol: Option<&str>) -> Option<TypedExpr> {
     let defs = module
         .statements
         .iter()
         .filter(|s| matches!(s, TypedStmt::Val { name: Some(n), .. } if n == name))
         .count();
-    if defs != 1 {
+    if defs != 1 && symbol.is_none() {
         return None;
     }
-    let func = find_exported_fn(module, name, None)?;
+    let func = find_exported_fn(module, name, symbol)?;
     match &func {
         TypedExpr::Function { params, .. } if params.iter().any(|p| mentions_generic_tv(&p.ty)) => Some(func),
         _ => None,
@@ -2551,29 +2564,36 @@ fn rehome_import_binding(
     ty: Type,
     foreign: bool,
     is_value: bool,
+    symbol: Option<String>,
     state: &mut MonoState<'_>,
 ) -> Option<usize> {
-    let key = (origin_path.to_string(), name.to_string());
+    let key = (origin_path.to_string(), symbol.clone().unwrap_or_else(|| name.to_string()));
     if let Some(&s) = state.rehome_binding_cache.get(&key) {
         return Some(s);
     }
     // A re-homed reference to a sibling that is itself generic must stay a generic call in the
     // importer so the fixpoint specialises it at this body's concrete types; left as a plain
     // Named call it would run the boxed original against unboxed arguments. Trusted stdlib
-    // siblings, replaced exports and overloaded names keep their boxed call.
+    // siblings and replaced exports keep their boxed call.
     let generic_sibling = if foreign
         || origin_path.starts_with("std/")
         || state.replaced.get(origin_path).is_some_and(|s| s.contains(name))
     {
         None
     } else {
-        state.imports.get(origin_path).and_then(|m| generic_sibling_fn(m, name))
+        state.imports.get(origin_path).and_then(|m| generic_sibling_fn(m, name, symbol.as_deref()))
     };
     if generic_sibling.is_some() {
         let existing = state
             .generics
             .iter()
-            .filter(|(_, g)| g.name == name && g.origin.as_deref() == Some(origin_path))
+            .filter(|(_, g)| {
+                g.name == name
+                    && g.origin.as_deref() == Some(origin_path)
+                    && symbol.as_deref().is_none_or(|sym| {
+                        matches!(&g.func, TypedExpr::Function { name: Some(f), .. } if f == sym)
+                    })
+            })
             .map(|(&slot, _)| slot)
             .min();
         if let Some(slot) = existing {
@@ -2603,7 +2623,7 @@ fn rehome_import_binding(
     } else {
         state.rehomed_imports.push(TypedStmt::Import {
             path: origin_path.to_string(),
-            bindings: vec![ImportSlot { name: name.to_string(), slot: fresh, ty, symbol: None, is_value }],
+            bindings: vec![ImportSlot { name: name.to_string(), slot: fresh, ty, symbol, is_value }],
             span,
         });
     }
