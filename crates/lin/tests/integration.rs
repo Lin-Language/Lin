@@ -10489,8 +10489,15 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
 /// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_NO_LOWERER_RC=1`).
 fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<u64> {
     let ws = workspace_root();
-    let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
+    let rt = match std::env::var_os("LIN_FUZZ_LEAK_RUNTIME") {
+        Some(p) => PathBuf::from(p),
+        None => ws.join("target/leakcount-runtime/debug/liblin_runtime.a"),
+    };
     if !rt.exists() {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none_or(|v| v != "1"),
+            "leak-count runtime not built (scripts/build-leakcount-runtime.sh) but LIN_REQUIRE_LEAKCOUNT_RUNTIME is set"
+        );
         eprintln!("skipped: leak-count runtime not built");
         return None;
     }
@@ -10991,7 +10998,7 @@ fn assert_no_per_call_leak(prog: impl Fn(u32) -> String, tag: &str) {
     let b = live_allocs_with_leak_runtime(&prog(240), &format!("{tag}_b"));
     let (Some(a), Some(b)) = (a, b) else {
         assert!(
-            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none(),
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none_or(|v| v != "1"),
             "leak-count runtime not built (scripts/build-leakcount-runtime.sh)"
         );
         return;
