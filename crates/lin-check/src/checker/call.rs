@@ -1061,19 +1061,10 @@ impl Checker {
                 // bind (so a literal's Int32/Never default never clobbers a concrete binding — it
                 // only supplies a binding when the TypeVar is otherwise unconstrained, e.g.
                 // `push(emptyAcc, 1)` with no width evidence elsewhere).
-                let mut literal_seeds: Vec<(usize, u32)> = Vec::new();
                 for (i, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
                     if matches!(arg, Expr::IntLit(_, None, _)) {
                         if let Type::TypeVar(id) = param_ty {
                             if *id != u32::MAX && !subs.contains_key(id) {
-                                // A seed literal whose variable a callback signature shares with
-                                // a `Number` var (`xs.reduce(0, (a, b) => a + b)` over
-                                // `xs: Number[]`: `U` meets `T = Number` in `(U, T, Int32) => U`) is
-                                // a candidate for adopting that var; whether it does is decided
-                                // from the callback's inferred body below.
-                                if self.number_var_merged_with(*id, params, &subs).is_some() {
-                                    literal_seeds.push((i, *id));
-                                }
                                 if let Some(typed) = &partially_typed[i] {
                                     self.collect_and_save_subs(param_ty, &typed.ty(), &mut subs);
                                 }
@@ -1134,13 +1125,6 @@ impl Checker {
                 // Re-apply substitutions before each arg so earlier lambda results inform later ones.
                 let mut typed_args = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
-                    // Taken before the arg's first check so a seed-adoption retry (below) starts
-                    // from the same state, not on top of the first attempt's records.
-                    let pre_snap = (!literal_seeds.is_empty() && partially_typed[i].is_none())
-                        .then(|| self.checker_state_snapshot());
-                    // The callback's index-check flags, kept so a seed-adoption retry re-checks the
-                    // callback with the same flags as its first check.
-                    let mut cb_flags: Option<Vec<bool>> = None;
                     let typed = match partially_typed[i].take() {
                         Some(t) => t,
                         None => {
@@ -1186,7 +1170,6 @@ impl Checker {
                                                 _ => true,
                                             })
                                             .collect();
-                                        cb_flags = Some(flags.clone());
                                         self.callback_declared_concrete = Some(flags);
                                     }
                                     let r = self.check_expr(arg, &expected);
@@ -1217,62 +1200,6 @@ impl Checker {
                             }
                         }
                     };
-                    // A seed literal (above) adopts a `Number` var only when this callback really
-                    // merges the accumulator with it: typed with the literal's `Int32`, its body
-                    // came out as the `Number` var (`a + b`), not as `Int32` (`n + 1` in a count).
-                    // Then the seed takes the var and the callback is re-checked against it, so the
-                    // fold runs at each instantiation's type (#525 re-review N2).
-                    let mut typed = typed;
-                    if let (TypedExpr::Function { body, .. }, Type::Function { .. }) = (&typed, &params[i]) {
-                        let body_nv = match body.ty() {
-                            Type::TypeVar(n) if self.numeric_tvs.contains(&n) => Some(n),
-                            _ => None,
-                        };
-                        let mut ids = Vec::new();
-                        super::collect_type_var_ids(&params[i], &mut ids);
-                        let seeds: Vec<(usize, u32)> =
-                            literal_seeds.iter().copied().filter(|(_, id)| ids.contains(id)).collect();
-                        if let (Some(n), false, Some(pre)) = (body_nv, seeds.is_empty(), pre_snap.as_ref()) {
-                            let nv = Type::TypeVar(n);
-                            let mut trial = subs.clone();
-                            for (_, id) in &seeds {
-                                trial.insert(*id, nv.clone());
-                            }
-                            let expected = apply_type_subs(&params[i], &trial);
-                            self.restore_checker_state(pre.clone());
-                            self.callback_declared_concrete = cb_flags.clone();
-                            let retried = self.check_expr(arg, &expected);
-                            self.callback_declared_concrete = None;
-                            match retried {
-                                Ok(re) => {
-                                    typed = re;
-                                    subs = trial;
-                                    for (j, _) in &seeds {
-                                        let slot = if *j < typed_args.len() { typed_args.get_mut(*j) } else { partially_typed.get_mut(*j).and_then(|o| o.as_mut()) };
-                                        if let Some(TypedExpr::IntLit(_, t, _)) = slot {
-                                            *t = nv.clone();
-                                        }
-                                    }
-                                    literal_seeds.retain(|(j, _)| !seeds.iter().any(|(k, _)| k == j));
-                                }
-                                Err(_) => {
-                                    // Redo the original check from the clean state.
-                                    self.restore_checker_state(pre.clone());
-                                    let orig = apply_type_subs(&params[i], &subs);
-                                    self.callback_declared_concrete = cb_flags.clone();
-                                    let redone = self.check_expr(arg, &orig);
-                                    self.callback_declared_concrete = None;
-                                    typed = match redone {
-                                        Ok(t) => t,
-                                        Err(_) => {
-                                            self.restore_checker_state(pre.clone());
-                                            self.infer_expr(arg)?
-                                        }
-                                    };
-                                }
-                            }
-                        }
-                    }
                     // Collect substitutions from function args too (e.g. lambda return types).
                     // A bare integer literal flowing into a TypeVar param must NOT clobber a binding
                     // already established for that TypeVar (its Int32 default would override a
@@ -2521,33 +2448,4 @@ fn is_definitely_stream(ty: &Type) -> bool {
 /// source intrinsic unions onto a `Stream`. Compared structurally against `resolve::error_type()`.
 fn is_error_shape(ty: &Type) -> bool {
     ty == &crate::resolve::error_type()
-}
-
-impl Checker {
-    /// The `Number` var that type variable `id` is merged with by a callback parameter of the same
-    /// call: a function-typed parameter that mentions `id` and another variable already bound to
-    /// a `Number` var (`(U, T, Int32) => U` with `T = Number`). `None` when there is none.
-    fn number_var_merged_with(&self, id: u32, params: &[Type], subs: &std::collections::HashMap<u32, Type>) -> Option<Type> {
-        for p in params {
-            if !matches!(p, Type::Function { .. }) {
-                continue;
-            }
-            let mut found = Vec::new();
-            super::collect_type_var_ids(p, &mut found);
-            if !found.contains(&id) {
-                continue;
-            }
-            for other in found {
-                if other == id {
-                    continue;
-                }
-                if let Some(Type::TypeVar(n)) = subs.get(&other) {
-                    if self.numeric_tvs.contains(n) {
-                        return Some(Type::TypeVar(*n));
-                    }
-                }
-            }
-        }
-        None
-    }
 }

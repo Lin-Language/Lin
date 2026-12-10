@@ -283,7 +283,8 @@ impl Checker {
         // arithmetic, bitwise or shift operator: the body must be valid for EVERY instantiation,
         // and `x + 1` is not valid for `T = String`. A `Number` bound (`numeric_tvs`) is what
         // licenses arithmetic. `==`/`!=` and the orderings (`<` …, which the stdlib's generic
-        // `sort` relies on) are defined over every runtime value.
+        // `sort` relies on) are defined over every runtime value. `&&`/`||` are rejected too: they
+        // need Boolean operands, and a `T` is not one for every instantiation.
         if !matches!(op, BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq) {
             for ty in [&left_ty, &right_ty] {
                 if self.is_unbounded_rigid(ty) {

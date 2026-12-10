@@ -2030,23 +2030,6 @@ fn rehome_import_binding(
             bindings: vec![ImportSlot { name: name.to_string(), slot: fresh, ty, symbol: None, is_value }],
             span,
         });
-        // A re-homed body's call to a GENERIC sibling (`g`'s `f(x)` when both are exported from
-        // an imported module) is specialised like a direct cross-module generic call, so its
-        // body is substituted and verified (#525 re-review B1). Left as a plain binding, the
-        // call went through the boxed original, which read a `Float64` argument as an integer
-        // and was never checked: `g(2.5)` printed `0`.
-        if let Some(func) = state.imports.get(origin_path).and_then(|m| find_exported_fn(m, name, None)) {
-            let generic = matches!(&func, TypedExpr::Function { params, .. } if params.iter().any(|p| mentions_generic_tv(&p.ty)));
-            if generic {
-                if state.replaced.get(origin_path).is_some_and(|r| r.contains(name)) {
-                    state.force_boxed.insert(fresh);
-                }
-                state.generics.insert(
-                    fresh,
-                    GenericFn { name: name.to_string(), func, origin: Some(origin_path.to_string()) },
-                );
-            }
-        }
     }
     Some(fresh)
 }
@@ -4315,6 +4298,121 @@ fn subst_pattern(pat: &mut TypedPattern, subs: &HashMap<u32, Type>) {
     }
 }
 
+/// Which direct children of a node are integer literals that adopted a `Number` var at check time
+/// (`if n > 0 then n else 300`, `acc + 1`). The checker types them with the var so the generic body
+/// checks; once the var is instantiated they must type exactly as the equivalent concrete program
+/// does (#525 round 7):
+/// - a branch literal is a plain `Int32` literal, and the `if`/`match` result is the concrete
+///   branch join (`UInt8` with `Int32` is `Int32`, `Int64` with `Int32` is `Int64`, a float wins);
+/// - an operand literal takes the other operand's integer type (spec §21), and stays `Int32` next
+///   to a float.
+///
+/// When the concrete join is not a single numeric type (`UInt32` with `Int32` is a union, which a
+/// specialisation cannot re-box), the literal keeps the instantiated type and the verifier checks
+/// that it fits.
+enum AdoptedLits {
+    None,
+    Branches(Vec<bool>),
+    Operands(bool, bool),
+}
+
+fn is_adopted_lit(e: &TypedExpr) -> bool {
+    matches!(e, TypedExpr::IntLit(_, Type::TypeVar(id), _) if *id != u32::MAX)
+}
+
+/// Re-type a (substituted) integer literal to `ty`: a float type makes it a float constant.
+fn retype_lit(e: &mut TypedExpr, ty: &Type) {
+    let (v, span) = match e {
+        TypedExpr::IntLit(v, _, s) => (*v, *s),
+        TypedExpr::FloatLit(f, _, s) => (*f as i64, *s),
+        _ => return,
+    };
+    *e = if ty.is_float() { TypedExpr::FloatLit(v as f64, ty.clone(), span) } else { TypedExpr::IntLit(v, ty.clone(), span) };
+}
+
+/// The concrete branch join of numeric types, as the checker's `join_branch_types` computes it for
+/// numerics: the side the other is assignable to. `None` when neither is (the checker forms a union).
+fn concrete_numeric_join(tys: &[Type]) -> Option<Type> {
+    let mut acc: Option<Type> = None;
+    for t in tys {
+        if matches!(t, Type::Never) {
+            continue;
+        }
+        if !t.is_numeric() {
+            return None;
+        }
+        acc = Some(match acc {
+            None => t.clone(),
+            Some(a) if a == *t => a,
+            Some(a) if lin_check::compat::is_compatible_env(&a, t, None, false, &mut 0) => t.clone(),
+            Some(a) if lin_check::compat::is_compatible_env(t, &a, None, false, &mut 0) => a,
+            Some(_) => return None,
+        });
+    }
+    acc
+}
+
+impl AdoptedLits {
+    fn of(e: &TypedExpr) -> Self {
+        match e {
+            TypedExpr::If { then_br, else_br, result_type: Type::TypeVar(_), .. }
+                if is_adopted_lit(then_br) || is_adopted_lit(else_br) =>
+            {
+                AdoptedLits::Branches(vec![is_adopted_lit(then_br), is_adopted_lit(else_br)])
+            }
+            TypedExpr::Match { arms, result_type: Type::TypeVar(_), .. } if arms.iter().any(|a| is_adopted_lit(&a.body)) => {
+                AdoptedLits::Branches(arms.iter().map(|a| is_adopted_lit(&a.body)).collect())
+            }
+            TypedExpr::BinaryOp { left, right, .. } if is_adopted_lit(left) || is_adopted_lit(right) => {
+                AdoptedLits::Operands(is_adopted_lit(left), is_adopted_lit(right))
+            }
+            _ => AdoptedLits::None,
+        }
+    }
+
+    fn retype_concretely(&self, e: &mut TypedExpr) {
+        match (self, e) {
+            (AdoptedLits::Branches(flags), TypedExpr::If { then_br, else_br, result_type, .. }) => {
+                let mut brs: [&mut TypedExpr; 2] = [&mut **then_br, &mut **else_br];
+                Self::join_branches(flags, &mut brs, result_type);
+            }
+            (AdoptedLits::Branches(flags), TypedExpr::Match { arms, result_type, .. }) => {
+                let mut brs: Vec<&mut TypedExpr> = arms.iter_mut().map(|a| &mut a.body).collect();
+                Self::join_branches(flags, &mut brs, result_type);
+            }
+            (AdoptedLits::Operands(l, r), TypedExpr::BinaryOp { left, right, .. }) => {
+                let (lt, rt) = (left.ty(), right.ty());
+                for (is_lit, lit, other) in [(*l, &mut **left, rt), (*r, &mut **right, lt)] {
+                    if !is_lit {
+                        continue;
+                    }
+                    if other.is_integer() {
+                        retype_lit(lit, &other);
+                    } else if other.is_float() {
+                        retype_lit(lit, &Type::Int32);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn join_branches(flags: &[bool], brs: &mut [&mut TypedExpr], result_type: &mut Type) {
+        if !result_type.is_numeric() {
+            return;
+        }
+        let tys: Vec<Type> = brs.iter().zip(flags).map(|(b, &lit)| if lit { Type::Int32 } else { b.ty() }).collect();
+        if let Some(j) = concrete_numeric_join(&tys) {
+            for (b, &lit) in brs.iter_mut().zip(flags) {
+                if lit {
+                    retype_lit(b, &Type::Int32);
+                }
+            }
+            *result_type = j;
+        }
+    }
+}
+
 /// ADR-096: re-widen `v` against the (concrete) declared `target`: an integer target recomputes
 /// integer arithmetic in it; a record/array literal is descended so each field/element is widened
 /// against its declared field/element type.
@@ -4346,6 +4444,9 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // return is instead re-synced from the body by the `Number` fix further down.
     let ret_was_generic = matches!(expr, TypedExpr::Function { ret_type: Type::TypeVar(_), .. });
     let set_was_generic = matches!(expr, TypedExpr::LocalSet { ty: Type::TypeVar(_), .. });
+    // Direct children that are literals which adopted a `Number` var at check time (#525). After
+    // substitution they are re-typed exactly as the equivalent concrete program types them (below).
+    let adopted = AdoptedLits::of(expr);
     match expr {
         TypedExpr::IntLit(v, ty, span) => {
             let adopted = matches!(ty, Type::TypeVar(id) if *id != u32::MAX);
@@ -4501,6 +4602,8 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             }
         }
     }
+
+    adopted.retype_concretely(expr);
 
     // ADR-014 (reversed) mixed-family fix: a `Number` arithmetic op's result type was recorded by
     // the checker as ONE of its bounded operand vars (e.g. `a + b` with `a: TypeVar(9001)`,

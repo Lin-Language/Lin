@@ -80,8 +80,7 @@ impl Checker {
             None => {
                 // Anonymous generic lambda: allocate fresh quantified ids now.
                 for tp in type_params {
-                    let id = self.next_generic_tv;
-                    self.next_generic_tv += 1;
+                    let id = self.fresh_generic_tv();
                     guard.saved.push((tp.clone(), self.env.type_decls.get(tp).cloned()));
                     self.env.define_type(tp.clone(), Vec::new(), Type::TypeVar(id));
                     guard.rigid.push((id, tp.clone()));
@@ -258,8 +257,7 @@ impl Checker {
         use lin_parse::ast::TypeExpr;
         match type_ann {
             TypeExpr::Named(name, _) if name == "Number" => {
-                let id = self.next_generic_tv;
-                self.next_generic_tv += 1;
+                let id = self.fresh_generic_tv();
                 self.numeric_tvs.insert(id);
                 Ok(Type::TypeVar(id))
             }

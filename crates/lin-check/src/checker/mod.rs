@@ -284,6 +284,21 @@ impl Checker {
         }
     }
 
+    /// A fresh quantified type-parameter id from this module's range. A module's range holds 65536
+    /// ids; running past it would alias the next module's range, so it is a hard error.
+    pub(crate) fn fresh_generic_tv(&mut self) -> u32 {
+        let id = self.next_generic_tv;
+        if self.generic_tv_base != 0 {
+            assert!(
+                id < self.generic_tv_base + 65536,
+                "module `{}` declares more than 65536 generic type parameters",
+                self.module_tag
+            );
+        }
+        self.next_generic_tv += 1;
+        id
+    }
+
     /// The range base `set_module_tag_avoiding` picks for `tag` (0: tag-less, the legacy 9001 range).
     pub fn pick_generic_tv_base(tag: &str, taken: &std::collections::HashSet<u32>) -> u32 {
         const BUCKETS: u32 = 64_999;
@@ -1203,8 +1218,7 @@ impl Checker {
                             let mut assign = Vec::new();
                             let mut scratch = self.env.clone();
                             for tp in type_params {
-                                let id = self.next_generic_tv;
-                                self.next_generic_tv += 1;
+                                let id = self.fresh_generic_tv();
                                 assign.push((tp.clone(), id));
                                 scratch.define_type(tp.clone(), Vec::new(), Type::TypeVar(id));
                             }

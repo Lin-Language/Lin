@@ -51658,6 +51658,76 @@ print("Int32 ${k(int32a)} ${k(int32z)} ${h(int32a, false)} ${h(int32a, true)} ${
     assert_eq!(run(src), expected);
 }
 
+/// #525 round 7: a generic `Number` body instantiated at a type computes exactly what the
+/// equivalent concrete program computes. A literal that adopted the `Number` var at check time is
+/// re-typed after substitution as concrete typing types it: a branch literal is a plain `Int32`
+/// joined with the other branches (`if n > 0 then n else 300` at `UInt8` is an `Int32` 300), an
+/// operand literal takes the other operand's integer type, and a `reduce` seed stays `Int32`
+/// (`sum` over `UInt8` [200, 100] is 300, not a wrapped 44).
+#[test]
+fn test_generic_number_literals_type_as_the_concrete_program() {
+    // (shape, source with `N` for the parameter type, call lines with `V` for a value type)
+    let shapes: &[(&str, &str, &[&str])] = &[
+        ("ifdecl", "val f_ifdecl = (n: N): Int32 => if n > 0 then n else 300", &["0", "4"]),
+        ("ifundecl", "val f_ifundecl = (n: N) => if n > 0 then n else 300", &["0", "4"]),
+        ("ifsmall", "val f_ifsmall = (n: N) => if n > 0 then n else 0", &["0", "4"]),
+        ("rec", "val f_rec = (n: N): { \"a\": Int32, \"b\": Int32 } => { \"a\": n, \"b\": if n > 0 then n else 999 }", &["0", "4"]),
+        ("recarg", "val take = (o: { \"b\": Int32 }): Int32 => o[\"b\"]\nval f_recarg = (n: N): Int32 => take({ \"b\": if n > 0 then n else 999 })", &["0", "4"]),
+        ("annot", "val f_annot = (x: N): Int32 =>\n  val d: Int32 = if x > 0 then x else 300\n  d", &["0", "4"]),
+        ("under", "val f_under = (n: N): Int32 =>\n  val total: Int32 = (if n > 3 then n else 1000) + 1\n  total", &["0", "4"]),
+        ("plus1", "val f_plus1 = (n: N) => n + 1", &["4", "100"]),
+        ("matchlit", "val f_matchlit = (n: N) => match n > 0\n  is true => n\n  else => 300", &["0", "4"]),
+        ("reduce", "val f_reduce = (xs: N[]) => xs.reduce(0, (a, b, i) => a + b)", &[]),
+    ];
+    // Shapes the concrete program rejects at Float32 (an implicit narrowing into Int32, or an
+    // Int32 accumulator meeting Float32 elements). The generic specialisation must reject them too.
+    let float32_rejects = ["ifdecl", "rec", "recarg", "annot", "under", "reduce"];
+    for t in ["UInt8", "Int8", "Int16", "Float32"] {
+        let program = |param: &str| {
+            let mut src = String::from("import { print } from \"std/io\"\nimport { reduce } from \"std/iter\"\n");
+            let mut k = 0;
+            for (name, def, vals) in shapes {
+                if t == "Float32" && float32_rejects.contains(name) {
+                    continue;
+                }
+                let elem = if param == "Number" { "Number" } else { t };
+                src.push_str(&def.replace("N[]", &format!("{elem}[]")).replace("(n: N)", &format!("(n: {param})")).replace("(x: N)", &format!("(x: {param})")));
+                src.push('\n');
+                if *name == "reduce" {
+                    let (a, b) = if t == "Int8" { (100, 100) } else { (200, 100) };
+                    src.push_str(&format!("val xs{k}: {t}[] = [{a}, {b}]\nprint(f_reduce(xs{k}))\n"));
+                    k += 1;
+                }
+                for v in vals.iter() {
+                    src.push_str(&format!("val v{k}: {t} = {v}\nprint(\"{name} ${{f_{name}(v{k})}}\")\n"));
+                    k += 1;
+                }
+            }
+            src
+        };
+        let concrete = run(&program(t));
+        let generic = run(&program("Number"));
+        assert_eq!(generic, concrete, "generic vs concrete at {t}");
+        if t == "UInt8" {
+            assert!(concrete.contains(&"ifundecl 300".to_string()), "{concrete:?}");
+            assert!(concrete.contains(&"300".to_string()), "reduce over UInt8: {concrete:?}");
+        }
+    }
+    for name in float32_rejects {
+        let (_, def, vals) = shapes.iter().find(|(n, _, _)| *n == name).unwrap();
+        let mut src = String::from("import { print } from \"std/io\"\nimport { reduce } from \"std/iter\"\n");
+        src.push_str(&def.replace("N[]", "Number[]").replace("(n: N)", "(n: Number)").replace("(x: N)", "(x: Number)"));
+        src.push('\n');
+        if name == "reduce" {
+            src.push_str("val xs: Float32[] = [2.5, 1.5]\nprint(f_reduce(xs))\n");
+        } else {
+            src.push_str(&format!("val v: Float32 = {}\nprint(f_{name}(v))\n", vals[0]));
+        }
+        let err = run_expect_err(&src);
+        assert!(err.contains("This call instantiates"), "{name} at Float32: {err}");
+    }
+}
+
 /// #525 review round 5: polymorphic recursion is recognised by the callee's BINDING, so a
 /// self-call from inside a lambda in the body qualifies, while a parameter or nested function
 /// that only shares the enclosing function's name does not get the outer `T` suspended.
@@ -51914,8 +51984,10 @@ fn test_imported_generic_calling_sibling_generic_is_verified() {
     assert_eq!(ok, vec!["-7", "200", "3", "201"]);
 }
 
-/// #525 re-review N2: an integer literal merging with a `Number` (an `if`/`match` branch, a
-/// `reduce` seed) adopts the instantiated type, so `Int64`/`Float64` instantiations do not narrow.
+/// #525: a branch literal next to a `Number` value joins as the concrete program's `Int32` literal
+/// does, so `Int64`/`Float64` instantiations do not narrow (`Int64` with `Int32` is `Int64`, a float
+/// wins). An `Int32` reduce seed over `Int64`/`Float64` elements is rejected, as the concrete
+/// `reduce` is (round 7: the seed no longer adopts the element type).
 #[test]
 fn test_generic_number_literal_branches_and_seeds_adopt_the_instantiation() {
     let src = r#"import { print } from "std/io"
@@ -51925,44 +51997,48 @@ val sign = (x: Number): Number => match x
   is 0 => 0
   else => x
 val sum = (xs: Number[]): Number => xs.reduce(0, (a, b, i) => a + b)
-val product = (xs: Number[]): Number => xs.reduce(1, (a, b, i) => a * b)
 val big: Int64 = 5000000000
-val bigs: Int64[] = [5000000000, 1]
 print(pos(big))
 print(pos(2.5))
 print(pos(-3))
 print(sign(big))
-print(sum([1.5, 2.25]))
-print(sum(bigs))
 print(sum([1, 2, 3]))
-print(product([1.5, 2.0]))
 "#;
-    assert_eq!(run(src), vec!["5000000000", "2.5", "0", "5000000000", "3.75", "5000000001", "6", "3.0"]);
+    assert_eq!(run(src), vec!["5000000000", "2.5", "0", "5000000000", "6"]);
+    for call in ["sum([1.5, 2.25])", "sum(bigs)"] {
+        let err = run_expect_err(&format!(
+            "import {{ print }} from \"std/io\"\nimport {{ reduce }} from \"std/iter\"\nval sum = (xs: Number[]): Number => xs.reduce(0, (a, b, i) => a + b)\nval bigs: Int64[] = [5000000000, 1]\nprint({call})\n"
+        ));
+        assert!(err.contains("an implicit narrowing"), "{call}: {err}");
+    }
 }
 
-/// #525 final review: a literal that adopted the instantiated `Number` type must fit it; it used
-/// to wrap silently (`300` at `UInt8` printed `44`).
+/// #525: an operand literal that adopted the instantiated `Number` type must fit it, as
+/// `u8 + 300` must for a concrete `UInt8` (it used to wrap silently: `300` at `UInt8` printed
+/// `44`). A branch literal and a `reduce` seed stay `Int32`, as in the concrete program (round 7),
+/// so they no longer have to fit the instantiation.
 #[test]
 fn test_generic_number_adopted_literal_out_of_range_is_rejected() {
-    let cases: &[(&str, &str)] = &[
-        (
-            "val f = (x: Number): Number => if x > 0 then x else 300\nval u: UInt8 = 1\nprint(f(u))\n",
-            "the literal 300 does not fit in UInt8",
-        ),
-        (
-            "val s = (xs: Number[]): Number => xs.reduce(300, (a, b, k) => a + b)\nval u: UInt8[] = [1, 2]\nprint(s(u))\n",
-            "the literal 300 does not fit in UInt8",
-        ),
-        (
-            "val f = (x: Number): Number => match x\n  is 0 => 1000\n  else => x\nval i: Int8 = 3\nprint(f(i))\n",
-            "the literal 1000 does not fit in Int8",
-        ),
-    ];
-    for (body, msg) in cases {
-        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nimport {{ reduce }} from \"std/iter\"\n{body}"));
-        assert!(err.contains(msg), "expected {msg:?} for:\n{body}\ngot:\n{err}");
-        assert!(err.contains("std/number"), "expected a cast hint:\n{err}");
-    }
+    let err = run_expect_err(
+        "import { print } from \"std/io\"\nval f = (x: Number) => x + 300\nval u: UInt8 = 1\nprint(f(u))\n",
+    );
+    assert!(err.contains("the literal 300 does not fit in UInt8"), "got:\n{err}");
+    assert!(err.contains("std/number"), "expected a cast hint:\n{err}");
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val f = (x: Number): Number => if x > 0 then x else 300
+val s = (xs: Number[]): Number => xs.reduce(300, (a, b, k) => a + b)
+val m = (x: Number): Number => match x
+  is 0 => 1000
+  else => x
+val u: UInt8 = 0
+val us: UInt8[] = [1, 2]
+val i: Int8 = 0
+print(f(u))
+print(s(us))
+print(m(i))
+"#;
+    assert_eq!(run(src), vec!["300", "303", "1000"]);
 }
 
 /// #525 review round 4: the post-mono verifier must accept every body the checker accepted.
@@ -51982,23 +52058,18 @@ print(run3([1], { "verbose": true }))
     assert_eq!(run(src), vec!["0", "0", "1"]);
 }
 
-/// #525 review round 4: a reduce seed literal only adopts the element's `Number` type when the
-/// callback actually mixes the accumulator with the element. A counter stays an integer.
+/// #525 review round 4: a counter seed stays an integer, as in the concrete program.
 #[test]
 fn test_generic_number_reduce_counter_seed_keeps_its_own_type() {
     let src = r#"import { print } from "std/io"
 import { reduce } from "std/iter"
 val countPos = (xs: Number[]) => xs.reduce(0, (n, x, k) => if x > 0 then n + 1 else n)
-val sum = (xs: Number[]): Number => xs.reduce(0, (a, b, k) => a + b)
 val one: UInt8 = 1
 val a: UInt8[] = [one, one, one]
 print(countPos(a))
 print(countPos([1.5, -2.0, 3.0]))
-print(sum([1.5, 2.25]))
-val bigs: Int64[] = [5000000000, 1]
-print(sum(bigs))
 "#;
-    assert_eq!(run(src), vec!["3", "2", "3.75", "5000000001"]);
+    assert_eq!(run(src), vec!["3", "2"]);
 }
 
 /// #525 re-review: an unsuffixed literal operand next to a `Number` value adopts its var, so
@@ -52007,7 +52078,9 @@ print(sum(bigs))
 /// indexed operand, a literal on the left, a call argument and a shift, at several types.
 #[test]
 fn test_generic_number_literal_operand_adopts_the_instantiation() {
-    for (ty, int) in [("UInt8", true), ("Int8", true), ("UInt16", true), ("Int16", true), ("UInt32", true), ("UInt64", true), ("Float32", false)] {
+    // Not Float32: the concrete `acc = acc + 1` on a `Float32` is `Float64` into `Float32`, a
+    // narrowing the concrete checker rejects, and the specialisation rejects it the same way.
+    for (ty, int) in [("UInt8", true), ("Int8", true), ("UInt16", true), ("Int16", true), ("UInt32", true), ("UInt64", true)] {
         let shift = if int { "val shl = (n: Number) =>\n  var acc = n\n  acc = acc << 1\n  acc\n" } else { "" };
         let shift_call = if int { "print(shl(x))\n" } else { "" };
         let src = format!(
@@ -52047,6 +52120,10 @@ print(viaCall(x))
         let want: Vec<&str> = if int { vec!["4", "6", "2", "4", "4", "4", "6"] } else { vec!["4.0", "6.0", "2.0", "4.0", "4.0", "4.0"] };
         assert_eq!(run(&src), want, "at {ty}");
     }
+    let err = run_expect_err(
+        "import { print } from \"std/io\"\nval inc = (n: Number) =>\n  var acc = n\n  acc = acc + 1\n  acc\nval f: Float32 = 3.0\nprint(inc(f))\n",
+    );
+    assert!(err.contains("has type Float64, expected Float32"), "got:\n{err}");
 }
 
 /// #525 re-review: the adopted literal keeps the instantiated type's wraparound, as the same
