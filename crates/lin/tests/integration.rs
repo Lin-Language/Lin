@@ -10690,6 +10690,7 @@ fn leak_counts_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .env("LIN_RUNTIME_LIB", &rt)
         // each leg sets its own mode: an inherited `LIN_LOWERER_RC` must not leak into the default leg
+        .env_remove("LIN_NO_OPT")
         .env_remove("LIN_LOWERER_RC")
         .envs(env.iter().copied())
         .current_dir(&ws)
@@ -23572,7 +23573,7 @@ val p = make(11, 22)
 print("${p["x"]} ${p["y"]}")
 "#);
     assert!(
-        ir.contains("@lin_sealed_alloc"),
+        ir.contains("call ptr @lin_obj_alloc("),
         "a RETURNED sealed record must remain heap-allocated:\n{ir}"
     );
 }
@@ -26090,8 +26091,8 @@ main()
     );
     // And no heap allocation of the element struct (lin_sealed_alloc) either.
     assert!(
-        !main_ir.contains("lin_sealed_alloc"),
-        "expected no lin_sealed_alloc in @main (view-only bind should bypass materialization):\n{main_ir}"
+        !main_ir.contains("lin_obj_alloc") && !main_ir.contains("lin_sealed_alloc"),
+        "expected no lin_obj_alloc / lin_sealed_alloc in @main (view-only bind should bypass materialization):\n{main_ir}"
     );
 }
 
@@ -30467,7 +30468,7 @@ print(sumN(build(3)))
     let start = ir.lines().take(start).map(|l| l.len() + 1).sum::<usize>();
     let body = &ir[start..];
     let body = &body[..body.find("\n}\n").unwrap()];
-    assert!(ir.contains("call ptr @lin_sumnode_alloc("), "nullable-child sum must be a SumNode");
+    assert!(sums::has_sumnode_alloc(&ir), "nullable-child sum must be a SumNode");
     assert!(!body.contains("lin_map_get") && !body.contains("lin_object_get") && !body.contains("lin_summat"),
         "the walk must read children off the node, not a boxed map:\n{body}");
     let ir2 = build_ir(r#"import { print } from "std/io"
@@ -30478,7 +30479,7 @@ val e1: E = { "k": "b", "c": { "k": "b", "c": null, "n": 1 }, "n": 2 }
 print(e1)
 "#);
     // Stage 3 (ADR-101): the variant's own `B | Null` is a nullable RECORD slot, so the sum is a SumNode.
-    assert!(ir2.contains("call ptr @lin_sumnode_alloc("), "a variant's own nullable alias is a nullable record slot");
+    assert!(sums::has_sumnode_alloc(&ir2), "a variant's own nullable alias is a nullable record slot");
 }
 
 #[test]
@@ -30511,7 +30512,7 @@ export val total = (d: Int32): Int64 => sumN(build(d))
             .expect("failed to invoke lin");
         assert!(b.status.success(), "build {round} failed: {}", String::from_utf8_lossy(&b.stderr));
         let ll = fs::read_to_string(dir.join("mainbin.ll")).unwrap_or_default();
-        assert!(ll.contains("call ptr @lin_sumnode_alloc("), "round {round}: the imported sum must stay unboxed");
+        assert!(sums::has_sumnode_alloc(&ll), "round {round}: the imported sum must stay unboxed");
         let out = std::process::Command::new(&bin).output().expect("run");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "8", "round {round}");
     }
@@ -30969,7 +30970,7 @@ val ids = (e: Expr | Null): Int64 =>
     here + ids(e["l"])
 print(lines(mk(3)) + ids(mk(3)))
 "#);
-    assert!(ir.contains("call ptr @lin_sumnode_alloc("), "a sum with a nullable record field must be a SumNode");
+    assert!(sums::has_sumnode_alloc(&ir), "a sum with a nullable record field must be a SumNode");
     for f in ["lines", "ids"] {
         let body = fn_body(&ir, f);
         assert!(!body.contains("lin_map_get") && !body.contains("lin_object_get") && !body.contains("lin_summat"),
@@ -30988,7 +30989,7 @@ val tot = (e: E): Int64 => match e
 val e1: E = { "k": "b", "c": { "k": "b", "c": null, "n": 1 }, "n": 2 }
 print(tot(e1))
 "#);
-    assert!(ir2.contains("call ptr @lin_sumnode_alloc("), "a variant's own nullable alias keeps the sum a SumNode");
+    assert!(sums::has_sumnode_alloc(&ir2), "a variant's own nullable alias keeps the sum a SumNode");
     let body = fn_body(&ir2, "tot");
     assert!(!body.contains("lin_map_get") && !body.contains("lin_summat"), "tot must read the child slot:\n{body}");
 }
@@ -31024,7 +31025,7 @@ export val total = (n: Int64): Int64 => match mk(n)
             .expect("failed to invoke lin");
         assert!(b.status.success(), "build {round} failed: {}", String::from_utf8_lossy(&b.stderr));
         let ll = fs::read_to_string(dir.join("mainbin.ll")).unwrap_or_default();
-        assert!(ll.contains("call ptr @lin_sumnode_alloc("), "round {round}: the imported sum must stay unboxed");
+        assert!(sums::has_sumnode_alloc(&ll), "round {round}: the imported sum must stay unboxed");
         let out = std::process::Command::new(&bin).output().expect("run");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "21", "round {round}");
     }
@@ -53818,7 +53819,8 @@ print("done")
 fn test_rest_anyval_union_store_and_generic_max_min_do_not_leak_per_iteration() {
     let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
 import {{ range, for }} from "std/iter"
-import {{ max, min }} from "std/array"
+import {{ max, min, length }} from "std/array"
+import {{ toString }} from "std/string"
 
 // (`...others` alone: a field bound next to it, `{{ "a": x, ...others }}`, is a borrowed union read of its own that
 // the lowerer does not release either, a separate leak)
@@ -53828,6 +53830,7 @@ val rest = (o: AnyVal): AnyVal =>
 val mk = (b: Boolean): String | Int32 => if b then "a payload string long enough to be heap allocated" else 5
 var j: AnyVal = [1, "x"]
 var t = 0
+val warm = toString(length(j))
 range(0, {n}).for(i =>
   val r = rest({{ "a": i, "b": "kept", "c": [i] }})
   j[0] = mk(true)
@@ -54340,6 +54343,7 @@ val fs: ((P) => Int64)[] = [sum, dbl, bump]
 val rs: ((P) => P)[] = [ident, mk, getcap]
 val gs: ((N) => String)[] = [nm]
 val ps: ((Int64, P) => Int64)[] = [add3]
+val warm = toString(length(gs))
 var acc: Int64 = 0
 range(0, {n}).for(i =>
   val q: P = {{ "x": i, "y": 2 }}
