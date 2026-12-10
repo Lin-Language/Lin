@@ -679,12 +679,14 @@ pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 
     }
 }
 
-/// `sortBy` key comparison of elements `i` and `j` of the boxed key array `keys` (std/array), with no
-/// per-comparison allocation. Same order as `lin_tagged_sort_cmp`; `keys` is only read. Faults on an
-/// out-of-range index and on a packed record-element key array, which has no key order (object keys
-/// are rejected at the `sortBy` call site; reaching one here must not silently compare equal).
+/// `sortBy` permutation (std/array, via a `lin-runtime` FFI import): the stable ascending order of the
+/// indices `0..keys.len()` by `keys[i]`, as a fresh flat `Int32[]`. Orders with `lin_tagged_sort_cmp`
+/// (ADR-127) over borrowed views of the keys, so there is no closure call or allocation per comparison.
+/// `keys` is only read. Faults on a non-array operand and on a packed record-element key array, which
+/// has no key order (object keys are rejected at the `sortBy` call site; reaching one here must not
+/// silently compare equal).
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_array_elem_sort_cmp(keys: *const u8, i: i32, j: i32) -> i32 {
+pub unsafe extern "C" fn lin_sort_perm(keys: *const u8) -> *mut crate::array::LinArray {
     let tv = keys as *const TaggedVal;
     if tv.is_null() || (*tv).tag != TAG_ARRAY {
         crate::fault::runtime_fault("sortBy: key array is not an array");
@@ -697,13 +699,21 @@ pub unsafe extern "C-unwind" fn lin_array_elem_sort_cmp(keys: *const u8, i: i32,
     if et == crate::array::SEALED_ARRAY_TAG || et == crate::array::SEALED_PTR_ARRAY_TAG {
         crate::fault::runtime_fault("sortBy: record keys cannot be ordered");
     }
-    let len = (*arr).len as i64;
-    if i < 0 || j < 0 || i as i64 >= len || j as i64 >= len {
-        crate::fault::runtime_fault("sortBy: key index out of bounds");
+    let n = (*arr).len as usize;
+    let views: Vec<TaggedVal> = (0..n).map(|i| sort_elem(arr, i)).collect();
+    let mut order: Vec<u32> = (0..n as u32).collect();
+    order.sort_by(|&a, &b| {
+        let c = lin_tagged_sort_cmp(
+            &views[a as usize] as *const TaggedVal as *const u8,
+            &views[b as usize] as *const TaggedVal as *const u8,
+        );
+        c.cmp(&0)
+    });
+    let out = crate::array::lin_flat_array_alloc_i32(n.max(1) as u64);
+    for i in order {
+        crate::array::lin_flat_array_push_i32(out, i as i32);
     }
-    let a = sort_elem(arr, i as usize);
-    let b = sort_elem(arr, j as usize);
-    lin_tagged_sort_cmp(&a as *const TaggedVal as *const u8, &b as *const TaggedVal as *const u8)
+    out
 }
 
 pub(crate) unsafe fn tagged_as_f64(tag: u8, payload: u64) -> f64 {
