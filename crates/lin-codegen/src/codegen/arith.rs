@@ -235,6 +235,39 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value().into_int_value()
     }
 
+    /// `lin_tagged_eq(boxed, box_str(lit))` without boxing: a null or non-string box is unequal, a
+    /// string box compares its payload with the literal inline.
+    pub(crate) fn emit_tagged_eq_str_literal(
+        &mut self,
+        boxed: inkwell::values::PointerValue<'ctx>,
+        lit: inkwell::values::PointerValue<'ctx>,
+        bytes: &[u8],
+    ) -> inkwell::values::IntValue<'ctx> {
+        let ctx = self.context;
+        let bool_ty = ctx.bool_type();
+        let i8_ty = ctx.i8_type();
+        let i64_ty = ctx.i64_type();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let entry_bb = self.builder.get_insert_block().unwrap();
+        let str_bb = ctx.append_basic_block(llvm_fn, "teql_str");
+        let done_bb = ctx.append_basic_block(llvm_fn, "teql_done");
+        let safe = self.tagged_or_null_box(boxed);
+        let tag = self.builder.load(i8_ty, safe, "teql_tag").into_int_value();
+        let is_str = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, tag, i8_ty.const_int(lin_common::tags::TAG_STR as u64, false), "teql_isstr");
+        self.builder.conditional_branch(is_str, str_bb, done_bb);
+        self.builder.position_at_end(str_bb);
+        let payload_p = unsafe { self.builder.gep(i8_ty, safe, &[i64_ty.const_int(8, false)], "teql_pp") };
+        let sp = self.builder.load(lit.get_type(), payload_p, "teql_sp").into_pointer_value();
+        let eq = self.emit_string_eq_literal(sp, lit, bytes);
+        let end_bb = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done_bb);
+        self.builder.position_at_end(done_bb);
+        let phi = self.builder.phi(bool_ty, "teql_res");
+        phi.add_incoming(&[(&bool_ty.const_zero(), entry_bb), (&eq, end_bb)]);
+        phi.as_basic_value().into_int_value()
+    }
+
     pub(crate) fn compile_eq(
         &mut self,
         lv: BasicValueEnum<'ctx>,
@@ -624,6 +657,28 @@ impl<'ctx> Codegen<'ctx> {
                 return if matches!(op, BinOp::NotEq) {
                     self.builder.not(is_null, "ir_nne").into()
                 } else { is_null.into() };
+            }
+        }
+        // `boxed == "literal"` / `boxed != "literal"`: test the tag and compare the string payload
+        // inline; the literal is never boxed and `lin_tagged_eq` is not called.
+        if matches!(op, BinOp::Eq | BinOp::NotEq) {
+            let lit_of = |this: &Self, v: BasicValueEnum<'ctx>, ty: &Type| {
+                (ty.is_string_ish() && v.is_pointer_value())
+                    .then(|| this.str_literal_contents.borrow().get(&v.into_pointer_value()).cloned())
+                    .flatten()
+            };
+            let pair = if Self::is_union_type(lty) && lv.is_pointer_value() {
+                lit_of(self, rv, rty).map(|b| (lv.into_pointer_value(), rv.into_pointer_value(), b))
+            } else if Self::is_union_type(rty) && rv.is_pointer_value() {
+                lit_of(self, lv, lty).map(|b| (rv.into_pointer_value(), lv.into_pointer_value(), b))
+            } else {
+                None
+            };
+            if let Some((boxed, lit, bytes)) = pair {
+                let eq = self.emit_tagged_eq_str_literal(boxed, lit, bytes.as_bytes());
+                return if matches!(op, BinOp::NotEq) {
+                    self.builder.not(eq, "ir_tlne").into()
+                } else { eq.into() };
             }
         }
         // Equality / ordering where EITHER operand is a boxed union (Json/TypeVar). These

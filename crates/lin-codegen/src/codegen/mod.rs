@@ -1428,6 +1428,52 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 set
             };
+            // A string literal boxed only to be compared (`Coerce` of a literal to a union whose sole
+            // uses are `==`/`!=` operands and `FreeBoxShell`) is never materialised: the compare is
+            // done inline against the literal (`emit_tagged_eq_str_literal`) and the shell free is a
+            // no-op (`temp_map` has no entry for it). Maps boxed temp -> (literal temp, bytes).
+            let mut lit_box_cmp: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
+            {
+                let mut str_consts: StdMap<lir::Temp, String> = StdMap::new();
+                let mut cands: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
+                for blk in &func.blocks {
+                    for ins in &blk.instructions {
+                        match ins {
+                            Instruction::Const { dst, val: Const::Str(s) } => { str_consts.insert(*dst, s.clone()); }
+                            Instruction::Coerce { dst, src, from_ty, to_ty } if from_ty.is_string_ish() && Self::is_union_type(to_ty) => {
+                                if let Some(bytes) = str_consts.get(src) {
+                                    cands.insert(*dst, (*src, bytes.clone()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !cands.is_empty() {
+                    for blk in &func.blocks {
+                        for ins in &blk.instructions {
+                            if matches!(ins, Instruction::FreeBoxShell { .. }) {
+                                continue;
+                            }
+                            if let Instruction::Binary { op: lin_parse::ast::BinOp::Eq | lin_parse::ast::BinOp::NotEq, lhs, rhs, .. } = ins {
+                                if cands.contains_key(lhs) && cands.contains_key(rhs) {
+                                    cands.remove(lhs);
+                                    cands.remove(rhs);
+                                }
+                                continue;
+                            }
+                            let (uses, _) = lin_ir::liveness::instr_use_def(ins);
+                            for u in uses {
+                                cands.remove(&u);
+                            }
+                        }
+                        for u in lin_ir::liveness::terminator_uses(&blk.terminator) {
+                            cands.remove(&u);
+                        }
+                    }
+                    lit_box_cmp = cands;
+                }
+            }
             // Substring-key fusion (substr_map_fuse pass): for each fused slice temp, store
             // the (data_ptr, key_len_i32) LLVM values produced inline from the source string,
             // skipping the actual lin_string_byte_slice heap allocation.
@@ -1657,6 +1703,28 @@ impl<'ctx> Codegen<'ctx> {
                             pending_phis.push((phi, incomings.clone()));
                         }
                         Instruction::Binary { dst, op, lhs, rhs, operand_ty, ty } => {
+                            if matches!(op, lin_parse::ast::BinOp::Eq | lin_parse::ast::BinOp::NotEq) {
+                                let lit = lit_box_cmp.get(rhs).map(|l| (*lhs, l)).or_else(|| lit_box_cmp.get(lhs).map(|l| (*rhs, l)));
+                                if let Some((other, (lit_t, bytes))) = lit {
+                                    let ov = *temp_map.get(&other).unwrap_or_else(|| panic!("Binary: undefined operand temp {other:?}"));
+                                    let lit_v = *temp_map.get(lit_t).unwrap_or_else(|| panic!("Binary: undefined literal temp {lit_t:?}"));
+                                    if ov.is_pointer_value() && lit_v.is_pointer_value() && func.temp_types.get(&other).is_some_and(|t| Self::is_union_type(t))
+                                        && !func.repr_of(other).is_flat_nullable()
+                                        && !func.repr_of(other).is_packed()
+                                        && func.repr_of(other).nullable_record_fields().is_none()
+                                        && func.repr_of(other).nullable_sumnode_sum_ty().is_none()
+                                        && func.repr_of(other).sumnode_sum_ty().is_none()
+                                    {
+                                        let eq = self.emit_tagged_eq_str_literal(ov.into_pointer_value(), lit_v.into_pointer_value(), bytes.as_bytes());
+                                        let res = if matches!(op, lin_parse::ast::BinOp::NotEq) { self.builder.not(eq, "ir_tlne") } else { eq };
+                                        temp_map.insert(*dst, res.into());
+                                        continue;
+                                    }
+                                    let boxed = self.box_value(lit_v, &Type::Str);
+                                    let box_t = if lit_box_cmp.contains_key(rhs) { *rhs } else { *lhs };
+                                    temp_map.insert(box_t, boxed);
+                                }
+                            }
                             // A missing operand temp means malformed IR (an undefined SSA temp) —
                             // the old null-pointer fallback silently miscompiled to garbage
                             // arithmetic. Fail loudly with the offending temp instead.
@@ -3716,6 +3784,7 @@ impl<'ctx> Codegen<'ctx> {
                                 temp_map.insert(*dst, result.into());
                             }
                         }
+                        Instruction::Coerce { dst, .. } if lit_box_cmp.contains_key(dst) => {}
                         Instruction::Coerce { dst, src, from_ty, to_ty } => {
                             if let Some(&sv) = temp_map.get(src) {
                                 // VA.1 CPR: intercept coercions involving flat-union values.

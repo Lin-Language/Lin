@@ -1,0 +1,19 @@
+import { print } from "std/io"
+import { for, range } from "std/iter"
+
+val mk = (x: Int64): Int64 | Error =>
+  if x % 7 == 0 then { "type": "error", "message": "bad" } else x
+
+val addOne = (v: Int64 | Error): Int64 | Error =>
+  match v
+    is Error => v
+    else => v + 1
+
+var n = 0i64
+range(0, 3000000).for(i =>
+  val r = addOne(mk(i))
+  match r
+    is Error => n = n + 1
+    else => n = n + 2
+)
+print(n)

@@ -41968,6 +41968,55 @@ print(t)
 }
 
 #[test]
+fn test_literal_discriminant_patterns_match_without_boxing_the_literal() {
+    // #677: `is Error` / `is { "type": "lit" }` compare the field against the literal inline.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString } from "std/string"
+type Ok = { "type": "ok", "value": Int64 }
+type Fail = { "type": "fail", "code": Int64 }
+val mk = (x: Int64): Int64 | Error =>
+  if x % 7 == 0 then { "type": "error", "message": "bad" } else x
+val addOne = (v: Int64 | Error): Int64 | Error =>
+  match v
+    is Error => v
+    else => v + 1
+val kind = (r: Ok | Fail): String =>
+  match r
+    is { "type": "ok" } => "ok"
+    is { "type": "fail" } => "fail"
+val any = (v: AnyVal): String =>
+  match v
+    is { "type": "error" } => "error"
+    is { "type": "ok" } => "ok"
+    else => "other"
+var n = 0i64
+var k = 0
+range(0, 300000).for(i =>
+  val r = addOne(mk(i))
+  match r
+    is Error => n = n + 1
+    else => n = n + 2
+  val o: Ok | Fail = if i % 2 == 0 then { "type": "ok", "value": i } else { "type": "fail", "code": i }
+  if kind(o) == "ok" then k = k + 1
+)
+print(n)
+print(k)
+print(any({ "type": "error", "message": "m" }))
+print(any({ "type": "ok" }))
+print(any({ "type": "okay" }))
+print(any({ "type": 5 }))
+print(any({ "kind": "error" }))
+print(any({ "type": null }))
+print(any(null))
+print(any("error"))
+print(any(7))
+print(any([1, 2]))
+"#);
+    assert_eq!(output, vec!["557142", "150000", "error", "ok", "other", "other", "other", "other", "other", "other", "other", "other"]);
+}
+
+#[test]
 fn test_reverse_sort_of_record_array_does_not_leak() {
     // Issue #240: `reverse`/`sort` on `{..}[]` leaked the per-element box shell of the generic
     // `arr.for(item => ..)` body (an un-substituted `T` lambda param bound to a borrowed object).
