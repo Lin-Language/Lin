@@ -1,0 +1,97 @@
+// bytecode.lin — sum-type dispatch over an array: a small stack-machine VM whose
+// program is an array of a tagged union of instruction records, matched once per
+// executed instruction.
+//
+// The program is a counted loop: `acc = (acc + i*i + 7) mod 1000003` for i = N down to
+// 1, using 2 locals, an operand stack, arithmetic, loads/stores and a conditional
+// back-jump. 15 instructions execute per iteration. Prints exactly one stdout line
+// "RESULT=<int>".
+//
+// RESULT = acc * 1000000007 + steps, where `steps` counts every executed
+// instruction (4 setup + 15*N loop + 1 halt). Parameters (identical across all
+// languages): N=1500000.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { set, arrayAllocateFilled } from "std/array"
+import { while } from "std/iter"
+
+val N = 1500000i64
+
+type Push = { "op": "push", "arg": Int64 }
+type Load = { "op": "load", "slot": Int32 }
+type Store = { "op": "store", "slot": Int32 }
+type Add = { "op": "add" }
+type Sub = { "op": "sub" }
+type Mul = { "op": "mul" }
+type ModC = { "op": "mod", "arg": Int64 }
+type Jnz = { "op": "jnz", "target": Int32 }
+type Halt = { "op": "halt" }
+type Ins = Push | Load | Store | Add | Sub | Mul | ModC | Jnz | Halt
+
+val program: Ins[] = [
+  { "op": "push", "arg": N },
+  { "op": "store", "slot": 0 },
+  { "op": "push", "arg": 0i64 },
+  { "op": "store", "slot": 1 },
+  { "op": "load", "slot": 1 },
+  { "op": "load", "slot": 0 },
+  { "op": "load", "slot": 0 },
+  { "op": "mul" },
+  { "op": "add" },
+  { "op": "push", "arg": 7i64 },
+  { "op": "add" },
+  { "op": "mod", "arg": 1000003i64 },
+  { "op": "store", "slot": 1 },
+  { "op": "load", "slot": 0 },
+  { "op": "push", "arg": 1i64 },
+  { "op": "sub" },
+  { "op": "store", "slot": 0 },
+  { "op": "load", "slot": 0 },
+  { "op": "jnz", "target": 4 },
+  { "op": "halt" }
+]
+
+val stack: Int64[] = arrayAllocateFilled(16, 0i64)
+val locals: Int64[] = arrayAllocateFilled(4, 0i64)
+var pc = 0
+var sp = 0
+var steps = 0i64
+var running = true
+
+while(() =>
+  if running then
+    val ins = program[pc]
+    pc = pc + 1
+    steps = steps + 1i64
+    match ins
+      is Push =>
+        set(stack, sp, ins["arg"])
+        sp = sp + 1
+      is Load =>
+        set(stack, sp, locals[ins["slot"]])
+        sp = sp + 1
+      is Store =>
+        sp = sp - 1
+        set(locals, ins["slot"], stack[sp])
+      is Add =>
+        sp = sp - 1
+        set(stack, sp - 1, stack[sp - 1] + stack[sp])
+      is Sub =>
+        sp = sp - 1
+        set(stack, sp - 1, stack[sp - 1] - stack[sp])
+      is Mul =>
+        sp = sp - 1
+        set(stack, sp - 1, stack[sp - 1] * stack[sp])
+      is ModC => set(stack, sp - 1, stack[sp - 1] % ins["arg"])
+      is Jnz =>
+        sp = sp - 1
+        if stack[sp] > 0i64 then
+          pc = ins["target"]
+      is Halt => running = false
+    true
+  else
+    false
+)
+
+val result = locals[1] * 1000000007i64 + steps
+print("RESULT=${toString(result)}")

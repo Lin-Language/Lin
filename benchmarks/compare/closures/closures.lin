@@ -1,0 +1,58 @@
+// closures.lin — closure-heavy event pipeline: capturing closures built by factory
+// functions, stored in typed records inside an array, folded over by a user-defined
+// higher-order function, and composed into a single nested closure.
+//
+// Each event is a Park-Miller MINSTD draw (state = state*16807 mod 2147483647,
+// seed 7; every intermediate < 2^53). Every event is pushed through the handler list
+// twice: once by `applyAll` (a fold over the handler records) and once through
+// `chain`, the closure built by composing the handlers in reverse order. Prints
+// exactly one stdout line "RESULT=<int>".
+//
+// RESULT = sum over events of (applyAll(x) + chain(x)), in 64 bits.
+// Parameters (identical across all languages): EVENTS=1500000, HANDLERS=16,
+// M=1000003.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { for, range, reduce } from "std/iter"
+
+val EVENTS = 1500000
+val HANDLERS = 16
+val M = 1000003i64
+
+type Handler = { "kind": Int32, "run": (Int64) => Int64 }
+
+val makeHandler = (kind: Int32, k: Int64): Handler =>
+  if kind == 0 then
+    { "kind": kind, "run": (x: Int64): Int64 => (x + k) % M }
+  else if kind == 1 then
+    { "kind": kind, "run": (x: Int64): Int64 => x * (k + 1i64) % M }
+  else if kind == 2 then
+    {
+      "kind": kind,
+      "run": (x: Int64): Int64 => if x % 2i64 == 0i64 then x / 2i64 else (3i64 * x + k) % M
+    }
+  else
+    { "kind": kind, "run": (x: Int64): Int64 => (x * x + k) % M }
+
+val applyAll = (handlers: Handler[], x: Int64): Int64 =>
+  handlers.reduce(x, (acc, h) => h["run"](acc))
+
+val compose = (f: (Int64) => Int64, g: (Int64) => Int64): (Int64) => Int64 =>
+  (x: Int64): Int64 => f(g(x))
+
+val handlers: Handler[] = []
+range(0, HANDLERS).for(i => push(handlers, makeHandler(i % 4, i + 1)))
+
+val identity = (x: Int64): Int64 => x
+val chain = handlers.reduce(identity, (acc, h) => compose(acc, h["run"]))
+
+var state = 7i64
+var total = 0i64
+range(0, EVENTS).for(_ =>
+  state = (state * 16807i64) % 2147483647i64
+  val x = state % M
+  total = total + applyAll(handlers, x) + chain(x)
+)
+
+print("RESULT=${toString(total)}")

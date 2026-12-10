@@ -1,0 +1,67 @@
+// optres.lin — optional and result values in a hot loop: `Int64 | Null` and
+// `Int64 | Error` returned from small functions, passed through a second function
+// and matched on every iteration.
+//
+// Each event x is a Park-Miller MINSTD draw (state = state*16807 mod 2147483647,
+// seed 99) reduced mod 1000003. Per event:
+//   - `halve` (x if even, else Null) is applied twice, the second time only on a
+//     non-null first result; the final value is either summed or counted as a miss;
+//   - `divide(x, x mod 7)` returns an Error when the divisor is 0, the result is
+//     passed through `addOne` (which forwards an Error unchanged) and then either
+//     summed or counted as an error.
+// The Error is one shared preallocated value in every language. Prints exactly one
+// stdout line "RESULT=<int>".
+//
+// RESULT = sumA + sumB + misses*1000003 + errs*1000000007.
+// Parameters (identical across all languages): EVENTS=20000000, M=1000003.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+import { for, range } from "std/iter"
+
+val EVENTS = 20000000
+val M = 1000003i64
+
+val DIV_ZERO = error("division by zero")
+
+val halve = (x: Int64): Int64 | Null =>
+  if x % 2i64 == 0i64 then
+    x / 2i64
+  else
+    null
+
+val divide = (a: Int64, b: Int64): Int64 | Error =>
+  if b == 0i64 then
+    DIV_ZERO
+  else
+    a / b
+
+val addOne = (v: Int64 | Error): Int64 | Error =>
+  match v
+    is Error => v
+    else => v + 1i64
+
+var state = 99i64
+var sumA = 0i64
+var sumB = 0i64
+var misses = 0i64
+var errs = 0i64
+
+range(0, EVENTS).for(_ =>
+  state = (state * 16807i64) % 2147483647i64
+  val x = state % M
+  val first = halve(x)
+  val second = match first
+    is Int64 => halve(first)
+    else => null
+  match second
+    is Int64 => sumA = sumA + second
+    else => misses = misses + 1i64
+  val r = addOne(divide(x, x % 7i64))
+  match r
+    is Error => errs = errs + 1i64
+    else => sumB = sumB + r
+)
+
+val result = sumA + sumB + misses * 1000003i64 + errs * 1000000007i64
+print("RESULT=${toString(result)}")
