@@ -111,3 +111,142 @@ close(sizer)
 "#;
     assert_eq!(run(src), vec!["0", "2", "0"]);
 }
+
+const CONST_TABLE_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+val daysIn = (m: Int32): Int32 =>
+  val table = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  table[m]
+
+val scale = (i: Int32): Float64 =>
+  val t: Float64[] = [0.5, 1.5, 2.25]
+  t[i % 3]
+
+val small = (i: Int32): UInt8 =>
+  val t: UInt8[] = [7, 200, 255]
+  t[i % 3]
+
+var sum: Int64 = 0
+var fsum: Float64 = 0.0
+var bsum: Int64 = 0
+range(0, 3000).for(i =>
+  sum = sum + daysIn(i % 12)
+  fsum = fsum + scale(i)
+  bsum = bsum + small(i)
+)
+print(toString(sum))
+print(toString(fsum))
+print(toString(bsum))
+"#;
+
+#[test]
+fn test_constant_scalar_table_read_by_index_is_a_shared_constant() {
+    assert_eq!(run(CONST_TABLE_SRC), vec!["91250", "4250.0", "462000"]);
+    let ws = workspace_root();
+    let src = ws.join("target/lin_const_table.lin");
+    let bin = ws.join("target/lin_const_table");
+    let ll_path = ws.join("target/lin_const_table.ll");
+    fs::write(&src, CONST_TABLE_SRC).unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ll = fs::read_to_string(&ll_path).unwrap();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_file(&ll_path);
+    assert!(ll.matches("@__imm_arr_").count() >= 3, "each read-only table must be an immortal constant");
+}
+
+#[test]
+fn test_constant_scalar_table_allocates_nothing_per_call() {
+    let few = CONST_TABLE_SRC.replace("range(0, 3000)", "range(0, 30)");
+    let many = CONST_TABLE_SRC.replace("range(0, 3000)", "range(0, 1000)");
+    let (Some((_, t_few)), Some((_, t_many))) = (
+        leak_counts_with_leak_runtime_env(&few, "const_table_few", &[]),
+        leak_counts_with_leak_runtime_env(&many, "const_table_many", &[]),
+    ) else {
+        return;
+    };
+    assert!(t_many <= t_few + 4, "calls must not allocate: {t_few} vs {t_many}");
+}
+
+#[test]
+fn test_constant_scalar_table_that_is_written_stays_a_fresh_array() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+
+val grown = (): Int32 =>
+  val t = [1, 2, 3]
+  push(t, 4)
+  t.length()
+
+val setFirst = (): Int32 =>
+  val t = [10, 20, 30]
+  t[0] = t[0] + 5
+  t[0]
+
+val aliased = (): Int32 =>
+  val t = [1, 2, 3]
+  val u = t
+  u[2] = 99
+  t[2]
+
+val bump = (xs: Int32[]): Int32 =>
+  xs[1] = xs[1] + 1
+  xs[1]
+
+val viaCall = (): Int32 =>
+  val t = [5, 6, 7]
+  bump(t)
+
+print(toString(grown()))
+print(toString(grown()))
+print(toString(setFirst()))
+print(toString(setFirst()))
+print(toString(aliased()))
+print(toString(aliased()))
+print(toString(viaCall()))
+print(toString(viaCall()))
+"#;
+    assert_eq!(run(src), vec!["4", "4", "15", "15", "99", "99", "7", "7"]);
+}
+
+#[test]
+fn test_constant_scalar_table_out_of_bounds_index_still_faults() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val pick = (i: Int32): Int32 =>
+  val t = [1, 2, 3]
+  t[i]
+
+print(toString(pick(1)))
+print(toString(pick(3)))
+"#;
+    let err = run_expect_err(src);
+    assert!(err.to_lowercase().contains("index") || err.to_lowercase().contains("bounds"), "{err}");
+}
+
+#[test]
+fn test_constant_scalar_table_escaping_to_a_worker_stays_a_heap_array() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+
+val total = worker((xs: Int32[]): Int32 => xs[0] + xs[1] + xs[2], () => null)
+val go = (): Int32 | Error =>
+  val t = [1, 2, 3]
+  request(total, t)
+print(toString(go()))
+print(toString(go()))
+close(total)
+"#;
+    assert_eq!(run(src), vec!["6", "6"]);
+}
