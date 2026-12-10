@@ -82,6 +82,7 @@ jobs:
       - name: Restore cargo cache
         id: cache_bs
         if: runner.os == 'Linux'
+        continue-on-error: true
         uses: useblacksmith/cache/restore@v5
         with:
           path: |
@@ -113,6 +114,7 @@ jobs:
       # cancelled by the next push long before their tests finish.
       - name: Save cargo cache
         if: runner.os == 'Linux' && github.ref == 'refs/heads/master' && steps.cache_bs.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: useblacksmith/cache/save@v5
         with:
           path: |
@@ -274,6 +276,7 @@ jobs:
 
       - name: Restore cargo cache
         id: cache
+        continue-on-error: true
         uses: useblacksmith/cache/restore@v5
         with:
           path: |
@@ -292,6 +295,7 @@ jobs:
       # cancelled by the next push long before their tests finish.
       - name: Save cargo cache
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: useblacksmith/cache/save@v5
         with:
           path: |
@@ -378,6 +382,7 @@ jobs:
 
       - name: Restore cargo cache
         id: cache
+        continue-on-error: true
         uses: useblacksmith/cache/restore@v5
         with:
           path: |
@@ -408,6 +413,7 @@ jobs:
       # cancelled by the next push long before their tests finish.
       - name: Save cargo cache
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: useblacksmith/cache/save@v5
         with:
           path: |
@@ -502,6 +508,7 @@ jobs:
 
       - name: Restore cargo cache
         id: cache
+        continue-on-error: true
         uses: useblacksmith/cache/restore@v5
         with:
           path: |
@@ -539,6 +546,7 @@ jobs:
       # cancelled by the next push long before their tests finish.
       - name: Save cargo cache
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: useblacksmith/cache/save@v5
         with:
           path: |
