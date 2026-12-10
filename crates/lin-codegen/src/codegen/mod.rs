@@ -1489,6 +1489,7 @@ impl<'ctx> Codegen<'ctx> {
             // the (data_ptr, key_len_i32) LLVM values produced inline from the source string,
             // skipping the actual lin_string_byte_slice heap allocation.
             let mut slice_byte_map: StdMap<lir::Temp, (BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>)> = StdMap::new();
+            let interp_scalar = intrinsics::interp_scalar_parts(func);
             // Get-set fusion (getset_map_fuse pass): for each fused Index, stores the raw slot
             // pointer and `is_new` alloca produced by the upsert call at Index-emit time.
             // Used at IndexSet-emit time to write the new value directly into the already-located slot.
@@ -2828,6 +2829,23 @@ impl<'ctx> Codegen<'ctx> {
                             temp_map.insert(*dst, result);
                         }
                         Instruction::CallIntrinsic { dst, intrinsic, args, ret_ty } => {
+                            if matches!(intrinsic, lir::Intrinsic::ToString) && interp_scalar.contains_key(dst) {
+                                continue;
+                            }
+                            if matches!(intrinsic, lir::Intrinsic::StringBuildN) && args.iter().any(|a| interp_scalar.contains_key(a)) {
+                                let parts: Option<Vec<(BasicValueEnum<'ctx>, Option<&Type>)>> = args
+                                    .iter()
+                                    .map(|a| match interp_scalar.get(a) {
+                                        Some(src) => temp_map.get(src).map(|v| (*v, func.temp_types.get(src))),
+                                        None => temp_map.get(a).map(|v| (*v, None)),
+                                    })
+                                    .collect();
+                                if let Some(parts) = parts {
+                                    let result = self.compile_string_build_typed(&parts);
+                                    temp_map.insert(*dst, result);
+                                    continue;
+                                }
+                            }
                             // Recover each argument's static type so intrinsics can
                             // dispatch correctly (e.g. ToString of Str vs tagged ptr).
                             let arg_tys: Vec<Type> = args
