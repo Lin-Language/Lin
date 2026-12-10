@@ -280,7 +280,7 @@ pub(crate) fn is_heap_ty(ty: &Type) -> bool {
 /// struct (the `go(n-1, {"x": n})` self-tail-call accumulator case). Fires ONLY for the UNRESOLVED
 /// Named param form (`Union([Named("T"), Null])`), where codegen's `nr_proj` cannot resolve the
 /// sealed fields and would otherwise box the object as TAG_MAP into a NullableRecord slot — the
-/// ADR-082 follow-up UAF. The result is a fully-owned packed struct (`register_owned`), NOT a
+/// ADR-082 follow-up UAF. The result is a fully-owned packed struct (a fresh +1), NOT a
 /// borrowed-inner box shell, so `arg_box_is_caller_owned_shell` must EXCLUDE it (kept in lockstep
 /// with the projection guard in `lower_coerce_arg`).
 pub(crate) fn arg_projects_unsealed_into_nullable_record(arg_ty: &Type, param_ty: &Type) -> bool {
@@ -577,7 +577,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // called `go` whose param type still names the alias). There `nr_proj` calls
         // `sealed_fields(Named("T"))` → None → falls through to `lin_box_map`, storing a BOXED
         // TaggedVal into a slot whose repr is NullableRecord (a raw packed-struct pointer). The slot's
-        // RC release (`emit_tco_release_old` / `_final`) then calls `lin_sealed_release` on that boxed
+        // release then calls `lin_sealed_release` on that boxed
         // map → reads the TaggedVal's tag byte as a refcount header, corrupting/freeing the box: a
         // use-after-free (garbage at shallow depth, segfault deep — ADR-082 follow-up).
         //
@@ -585,7 +585,6 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // union built from the arg's own sealable fields (`T = {x: Int32}` and the arg IS `{x: Int32}`,
         // so the sealed layout is identical). Codegen then takes the SAME reverse `nr_proj` path the
         // nested case uses, producing the packed struct the slot's NullableRecord release expects.
-        // Register owned so the call-arg scope (or the TCO back-edge release-old) reclaims its +1.
         if arg_projects_unsealed_into_nullable_record(arg_ty, param_ty) {
             if let Type::Object { fields, .. } = arg_ty {
                 let inner = Type::Object { fields: fields.clone(), sealed: true, name: None };
@@ -605,59 +604,11 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     if is_union_ty(param_ty) != is_union_ty(arg_ty) {
         let dst = builder.alloc_temp(param_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
-        // UNBOX (union arg → concrete param). Two sub-cases, split on whether the unboxed value is a
-        // HEAP pointer or a SCALAR:
-        //
-        //  - HEAP payload (`param_ty` is rc): `dst` aliases the SOURCE box's inner heap payload
-        //    (e.g. `concat(b,b)` returns a boxed array, unboxed to the `UInt8[]` param). The inner
-        //    pointer now lives in the param slot, so if this arg flows into a self-tail-call
-        //    (`doubleUp(concat(b,b), n)`), `release_owned_for_tail_call` must NOT release the box —
-        //    that would free the very array threaded into the slot (a double-free). Record the alias
-        //    so the box is treated as kept (its shell is left to the dead-block release, the
-        //    pre-existing accepted per-tail-call shell leak).
-        //
-        //  - SCALAR payload (`param_ty` is e.g. Int32): the unbox reads the scalar OUT of the box;
-        //    the box's inner is NOT threaded into the slot, so the box `arg` is genuinely orphaned
-        //    after the Coerce. Recording an escape-alias here would (wrongly) make
-        //    `release_owned_for_tail_call` treat it as kept, leaking one 16-byte `TaggedVal` per loop
-        //    iteration (calc `parseTermLoop`/`parseExprLoop`, csv `scanRows`). So DON'T alias: leave
-        //    `arg` as a plain owned temp and let `release_owned_for_tail_call`'s non-arg live-block
-        //    release reclaim it before the back-edge (leg1 FINDINGS §2).
-        // (both the UNBOX heap/scalar split below and the WIDEN sealed-record exception further down
-        // are now decided by the single ownership authority `escape_alias_convention`, which encodes
-        // exactly this `is_union_ty`/`is_rc_type`/`is_sealed_scalar_repr` predicate — see its doc.)
-        // WIDEN (concrete heap arg → union param): the Coerce `box_object`/`box_array`/… wraps the
-        // inner WITHOUT bumping its rc — the box `dst` ALIASES `arg`'s inner heap payload. The source
-        // `arg` stays registered owned in scope (its +1 is released at scope exit). For a normal call
-        // that is correct (the box is a transient borrow consumed by the callee; the accepted
-        // per-call shell residual is unchanged). But when this arg flows into a SELF-TAIL-CALL whose
-        // param is the union (`scanRouteAt(…, trip, …)` re-threading a `match x is T => x` narrowed
-        // `Trip` into the `Trip | Null` tail param), the box `dst` becomes the new param-slot value
-        // and must SURVIVE the back-edge — yet `release_owned_for_tail_call` would release `arg`'s +1
-        // (the box is not itself a kept arg unless aliased), freeing the inner while it is still
-        // threaded into the slot AND still owned by a durable container (`tripsByRoute` + a
-        // `kConnections` Conn) → double-free. Record the alias so the keep-set treats `arg` as kept
-        // whenever the box `dst` is a kept tail-call arg (symmetric to the unbox alias above): the
-        // inner survives into the slot, exactly as the source-box does in the unbox direction. No RC
-        // accounting changes for non-tail calls (the alias is only consulted by the tail-call keep
-        // expansion).
-        //
-        // EXCEPTION — a SEALED scalar record arg: the Coerce is NOT a cheap pointer-wrap. It runs
-        // `sealed_materialize_to_object` → `box_object`, building a FRESH, INDEPENDENT `LinObject`
-        // (it RETAINS the struct's heap fields into the new object), so the box `dst` does NOT alias
-        // `arg`'s inner — `arg` (the source packed struct) is a genuine orphan once the box is built.
-        // Recording the escape-alias here would mark that orphan as KEPT across the back-edge, so
-        // `release_owned_for_tail_call` never releases it → the whole sealed struct (and the `id`
-        // String / `stops` array it owns) leaks every iteration: the `scanRouteAt(…, mk(pi), …)`
-        // tail-recursive `Trip | Null` threading leak (ASan-confirmed scaling, the RAPTOR RANGE-phase
-        // RSS growth). The materialized box `dst` is the tail-call arg; the back-edge keeps it and
-        // the TCO release-old reclaims it (its retained heap fields too). So DON'T alias for a sealed
-        // arg — let the source struct be released before the back-edge. (Non-sealed heap args keep
-        // the alias: their box genuinely shares the inner pointer threaded into the slot.)
-        // [Both the UNBOX and this WIDEN decision are made by the single `escape_alias_convention`
-        // call above — the predicate it evaluates is exactly the union of these two conditions.]
-        // A boxed union arg into a `T | Null` sealed-record param is PROJECTED into a fresh +1
-        // struct (#123 family): reclaim it with the call's arg scope.
+        // UNBOX (union arg → concrete param) aliases a heap payload's inner or reads a scalar out of the box;
+        // WIDEN (concrete arg → union param) wraps the inner without a retain, except a sealed record, which is
+        // materialized into a fresh object, and a boxed union into a `T | Null` sealed-record param, which is
+        // projected into a fresh struct. `rc_insert` owns all of it, including the self-tail-call case where the
+        // result becomes the next iteration's parameter (`conv_def` / `box_shell`).
         return dst;
     }
     // A tuple or a flat scalar array of a different element type flowing into a flat numeric array
@@ -964,9 +915,8 @@ pub(crate) fn try_lower_boxed_array_field(
     });
     // The borrowed field read becomes an owned value (snapshot semantics), exactly like the generic
     // FieldGet/Index path: a union/Json field is relocated into a fresh owned box; a concrete heap
-    // field is retained; a scalar needs nothing. This is the owning-read trichotomy — route it
-    // through `own_for_read` (→ the ownership authority `owning_strategy`) instead of re-deriving the
-    // union/rc/scalar split inline.
+    // field is retained; a scalar needs nothing (the owning-read trichotomy, `owning_strategy`;
+    // `rc_insert` adds the clone or retain).
     Some(dst)
 }
 

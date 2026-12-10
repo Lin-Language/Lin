@@ -834,7 +834,7 @@ impl<'ctx> Codegen<'ctx> {
     /// `TaggedVal(TAG_SUMNODE)` — O(1), no `lin_summat` materialize. The DISTINCT tag is what makes
     /// this sound: the slot's release routes to `lin_sumnode_release_self` (the node's own size), not
     /// `lin_map_release`. Borrows the inner (shell is +1); the slot's owning reference comes from
-    /// the IR `transfer_into_container`. The read-back twin is `compile_ir_unbox_keep_sumnode`, which
+    /// the store's consume in `rc_insert`. The read-back twin is `compile_ir_unbox_keep_sumnode`, which
     /// tag-checks before unwrapping — so a slot that was instead MATERIALIZED (TAG_MAP, the
     /// fallback / cross-thread / boundary path) reads back correctly too (runtime-tag dispatch removes
     /// the store/read static asymmetry entirely).

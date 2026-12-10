@@ -351,8 +351,8 @@ impl<'ctx> Codegen<'ctx> {
     ///     covers union values), leaking 16 bytes per store.
     ///   - a UNION value is already a heap box: pass it straight through to be consumed; a
     ///     fresh source box's orphaned shell is freed by the `FreeBoxShell` the IR emits.
-    /// The slot's owning reference is supplied by the IR `transfer_into_container` emitted in
-    /// `IndexSet`/`ArraySetDyn` lowering. Shared by `compile_ir_index_set` and `ArraySetDyn`.
+    /// The slot's owning reference is the one `rc_insert` hands over at the store (a consume of the
+    /// value's class). Shared by `compile_ir_index_set` and `ArraySetDyn`.
     /// Store a scalar into a flat unboxed array slot, INLINED.
     ///
     /// The symmetric write twin of `flat_array_get`: the generic `emit_array_set` always boxes the

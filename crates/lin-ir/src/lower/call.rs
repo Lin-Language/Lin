@@ -98,7 +98,7 @@ fn widen_narrowed_sum_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &Func
 ///      the captured-cell safe-context (`safe_callback_depth`, a counter so nested combinator
 ///      callbacks stay safe) so a closure lowered there keeps its captured cells freeable.
 ///   2. Capture the RAW (pre-coercion) temp when the argument is a fresh-alloc heap literal
-///      boxed into a Json/union parameter — the temp `register_owned` tracks — so `lower_call`
+///      boxed into a Json/union parameter — the fresh temp — so `lower_call`
 ///      can transfer its ownership on escape (see `escape_alias`). Returns `None` otherwise.
 /// The two are mutually exclusive in practice (the combinator-callback path lowers a closure,
 /// which is never a boxed fresh heap literal), but composing them keeps the call site uniform.
@@ -412,30 +412,8 @@ pub(crate) fn lower_call(
             // path (which jumps to the current function's entry expecting all parameters).
             if is_tail && !is_default_fill {
                 // A tail call has no "after" block in which to free arg-box shells; the box is
-                // consumed by the jump and BECOMES the next iteration's param-slot value.
-                //
-                // OWNERSHIP FIX (the `Trip|Null` tail-recursive-param UAF): a CALLER-OWNED-SHELL
-                // box arg (`arg_box_is_caller_owned_shell`: a concrete heap value boxed into a
-                // union/Json param, e.g. a `match`-narrowed `Trip` threaded back into the `Trip |
-                // Null` param) wraps an inner heap pointer it does NOT own — the inner is owned by
-                // the SOURCE temp (the narrowed unbox+retain), which `release_owned_for_tail_call`
-                // releases below. In a NON-tail call the box shell is freed after the call and the
-                // source release balances it. But in a TAIL call the box LIVES ON in the param
-                // slot, so releasing the source frees the box's inner out from under the slot — the
-                // next iteration's read (and codegen's release-old) then touches freed memory
-                // (ASan: heap-use-after-free in `lin_rc_retain` inside the recursive callee). So
-                // the threaded box must take its OWN inner reference: retain it here so the +1 the
-                // source held TRANSFERS into the box (source release nets it to zero; the slot now
-                // owns a genuine +1, freed by the eventual release-old / teardown). For a union box
-                // `Retain` lowers to `lin_tagged_retain` (bumps the inner payload's rc, tag-aware).
-                //
-                // Release every per-iteration owned temp the body allocated (projections, clones,
-                // string literals) on THIS live block before the diverging jump — otherwise their
-                // scope-exit releases land in the unreachable `tco_post` chain and leak once per
-                // iteration (the dominant RAPTOR scanBack leak). A transferring arg keeps its
-                // single +1 (it moves into the param slot); a PASS-THROUGH param arg (threaded
-                // unchanged) is fully released — its value is the same borrowed pointer the caller
-                // owns and codegen's release-old skips it.
+                // consumed by the jump and BECOMES the next iteration's param-slot value. `rc_insert`
+                // owns the RC on both sides of the back-edge (`box_shell` for a caller-owned shell).
                 let fresh = Vec::new();
                 builder.terminate(Terminator::TailCall { args: lowered_args.clone(), fresh });
                 // Dead block to keep IR valid.
@@ -516,10 +494,8 @@ pub(crate) fn lower_call(
         .collect();
 
     if is_tail {
-        // Release per-iteration body-owned temps on the live block before the diverging jump
-        // (see release_owned_for_tail_call); their scope-exit releases would otherwise land in
-        // the unreachable post block and leak each iteration. A transferring arg keeps its +1
-        // (moves into the param slot); a pass-through param arg is fully released.
+        // `rc_insert` releases the per-iteration temps on the live block before the jump; an
+        // owned arg's +1 moves into the param slot.
         let fresh = Vec::new();
         builder.terminate(Terminator::TailCall { args: lowered_args.clone(), fresh });
         let post = builder.alloc_block("tco_post");

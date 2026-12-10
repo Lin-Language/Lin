@@ -1378,8 +1378,7 @@ print(toString(total))
 
 // Regression (dynamic-arith union result released): a `Binary` op whose RESULT type is a union
 // (`AnyVal`) — the dynamic `lin_tagged_arith` path, or bitwise-on-union — produces a FRESHLY boxed
-// `TaggedVal*` (+1). The lowerer now `register_owned`s it so scope exit (or the move/escape
-// machinery) reclaims it; previously its consumers (a cell store, a return) each `CloneBox`'d a
+// `TaggedVal*` (+1). `rc_insert` defines it owned so scope exit (or a move) reclaims it; previously its consumers (a cell store, a return) each `CloneBox`'d a
 // fresh +1 and the original arith-result box was orphaned (the residual after the operand-box
 // leak-#4b fix — `acc = acc + x` with a `AnyVal` `acc` leaked one box/iteration). The accumulator
 // must still compute correctly; an over-eager free would corrupt or crash it.
@@ -1462,8 +1461,7 @@ print(toString(total))
 // only BORROWS; (b) the final accumulator, which the container `set` RETAINS internally (so the
 // interp string's own +1 was never reclaimed). The fix makes `ToString` UNIFORMLY return an owned
 // (+1) string (the codegen Str arm now retains, matching the fresh numeric/json arms), then
-// `lower_string_interp` releases each per-part temp after the concat and `register_owned`s the
-// final result — so transient uses release at scope exit while moves (val binding / return /
+// each per-part temp is released after the concat and the final result is owned — so transient uses release at scope exit while moves (val binding / return /
 // stored VALUE) transfer the single +1 through the existing escape machinery. A wrong (over-eager)
 // free of a key the map still holds would be a use-after-free corrupting the map / crashing; ASan
 // (the stdlib+examples leg) guards the no-leak / no-double-free halves. This test guards that
@@ -13974,7 +13972,7 @@ print(toString(f(5)))
 // Reading a PACKED sealed-record array through a `AnyVal` view, then unboxing a scalar field out of
 // the dynamic index read, used to leak ~104 B/call (a LINEAR per-call leak, exit 0, no UAF):
 //   (1) `val j: AnyVal = ps` materialized a fresh tagged `Object[]` view of the packed `P[]` but the
-//       binding-coercion ALSO `unregister_owned`'d the source sealed array (assuming the box took
+//       binding-coercion ALSO dropped the source sealed array's ownership (assuming the box took
 //       its +1), orphaning the packed array's header + element buffer (~88 B/call).
 //   (2) the function-body return path KEPT the raw pre-coercion box (`raw_ret`) unconditionally,
 //       which is correct only for a concrete→union SHELL-box (the box wraps `raw_ret`); for the
@@ -14905,9 +14903,9 @@ main()
 #[test]
 fn test_rc_balance_tail_call_else_branch_array_release() {
     // Regression for the tail-call/else-branch RC under-release the RC verifier caught in the RAPTOR
-    // searchDay recursion. `release_owned_for_tail_call` deduped non-arg owned temps to a SINGLE
+    // searchDay recursion. The former lowerer's tail-call release deduped non-arg owned temps to a SINGLE
     // Release, but a concrete-rc `Array` from a call accrues genuine multi-retains — the call's +1
-    // (the `val` binding) PLUS an `own_for_read` Retain when read (`results.length()` in the
+    // (the `val` binding) PLUS an owning-read Retain when read (`results.length()` in the
     // condition). On a tail-call (recursive) else branch the dedup released only one, leaking the
     // surplus each recursion (the `Return` then-branch released per-registration). Fix: concrete-rc
     // arrays release per-registration like sealed records / Strings.
@@ -17818,8 +17816,8 @@ print(classify({ "kind": "z" }))
 #[test]
 fn test_discarded_map_result_in_loop_correct() {
     // Regression for the AnyVal call-result leak: a `map` call returns a `AnyVal` (boxed `TaggedVal*`)
-    // that is bound to a per-iteration `val m` and DISCARDED. `register_owned`'s old `is_rc_type`
-    // gate excluded unions, so the owned box (and its inner array) was never released — a per-
+    // that is bound to a per-iteration `val m` and DISCARDED. The former lowerer's owned-registration
+    // `is_rc_type` gate excluded unions, so the owned box (and its inner array) was never released — a per-
     // iteration leak. The fix registers union import-fn call results so scope exit tag-releases
     // them. Correctness gate: over 20000 iterations, summing the lengths must stay exact and the
     // process must not abort (a wrong release would double-free the map result). 20000 * 3 = 60000.
@@ -23429,7 +23427,7 @@ fn test_tco_typed_record_array_param_no_per_iteration_leak() {
     // threaded UNCHANGED through a TAIL-recursive parameter and grown via `push` must not leak a
     // reference per iteration. The concrete-rc param read takes a `Retain`-in-place on every use
     // (the `push` receiver AND the tail-call arg), and the matching scope-exit releases land in the
-    // dead `tco_post` block — so without `release_owned_for_tail_call` releasing every read-retain
+    // dead `tco_post` block — so without releasing every read-retain on the live back-edge block
     // of a PASS-THROUGH param, the array (header + element buffer + ~20 element records) leaked
     // once per outer `build()` call (~2800 B/call; 8.4 MB at n=3000). A `AnyVal[]` tail-param is fine
     // (no read-retain) and a non-tail typed array is fine (scope-exit release runs) — the leak fired
@@ -23469,8 +23467,8 @@ fn test_sealed_record_union_tail_param_no_per_iteration_leak() {
     // exercised by the second function) and passes it as the union arg, which codegen MATERIALIZES
     // into a boxed object. The per-iteration `cur` source packed struct must be released on the live
     // back-edge — it accrues TWO genuine owned references (the alloc/projection +1 AND
-    // `coerce_and_own_store`'s `own_for_store` retain at the `val` binding +1), and the prior
-    // one-per-temp dedup in `release_owned_for_tail_call` released it ONCE, leaking the surplus
+    // the owning-store retain at the `val` binding +1), and the former lowerer's
+    // one-per-temp tail-call dedup released it ONCE, leaking the surplus
     // packed struct (+ its heap "id" string) every tail iteration. Releasing sealed-record temps
     // per registration balances it. (The `match trip is Trip => trip["dep"]` arm-narrowing
     // projection — a fresh `sealed_project_from` struct — also leaked every base-case read until the
@@ -25599,7 +25597,7 @@ print(applyFn([10, 20, 30], (x: Int32) => x * 2))
 // pass-through and the `if new != null then scan(.., new, ..)` arms both re-box a match-narrowed
 // concrete record into the `T | Null` union for the tail call; the resulting box must OWN its inner
 // (the threaded slot keeps it across the back-edge), so the caller-owned-shell box arg is retained
-// before `release_owned_for_tail_call` releases its source temp. Without the retain the box's inner
+// before its source temp is released. Without the retain the box's inner
 // is freed out from under the next iteration (ASan: heap-use-after-free in lin_rc_retain inside the
 // recursive callee). This is the RAPTOR `scanRouteAt`/`Trip | Null` shape. Output 190000 verified
 // against the equivalent non-recursive evaluation and ASan-clean (leaks-on + leaks-off).
@@ -26097,8 +26095,8 @@ main()
 // `String` and a sealed-`ST[]` field) threaded through a self-tail-recursive parameter slot, with a
 // FRESH record built each iteration, must release the PRIOR slot value before the back-edge
 // overwrites it. `Codegen::tco_param_needs_release` formerly carved out ALL sealed records
-// (`sealed_fields(ty).is_none()`), gating off both the back-edge `emit_tco_release_old` and the
-// loop-exit `emit_tco_release_final` — so each iteration overwrote the slot with a fresh packed
+// (`sealed_fields(ty).is_none()`), gating off both the back-edge release of the old value and the
+// loop-exit release — so each iteration overwrote the slot with a fresh packed
 // struct and leaked the old struct + its heap fields (linear scaling: ASan-measured ~367 B/iter on
 // this shape, going CONSTANT after the fix). The carve-out is now narrowed to PURELY-scalar sealed
 // records (stack-resident, RC-suppressed); a heap-bearing sealed record participates in TCO param
@@ -33452,15 +33450,15 @@ print(out["value"])
 }
 
 // Regression: `coerce_if_branch` concrete-concrete arm returned `owned=false` unconditionally,
-// so a narrowed-union LocalGet in an `if` branch (emits Coerce+Retain+register_owned in branch
-// scope) was never `register_owned`'d in the parent scope — the kept Retain was orphaned, leaking
+// so a narrowed-union LocalGet in an `if` branch (emitted Coerce+Retain, owned in the branch
+// scope) was never owned in the parent scope — the kept Retain was orphaned, leaking
 // +1 per branch-taken iteration. At extreme iteration counts (u32 wrap) this causes a premature
 // free → UAF. Fix: return `owned=is_rc_type(result_type)` so RC types register the phi result in
 // the enclosing scope, balancing the branch Retain via the normal scope-exit Release.
 //
 // This test exercises the exact `String | Null` narrowed-LocalGet path that triggered the leak:
 // `val current: String | Null = acc[key]` → then-branch reads `current` narrowed to String
-// (Coerce+Retain+register_owned) and uses it as the `if` result. In a hot loop the +1 orphan
+// (Coerce+Retain) and uses it as the `if` result. In a hot loop the +1 orphan
 // accumulates; output is correct regardless (the leak just inflates the refcount — objects are
 // never freed), so this test guards behavioral correctness while the coerce.rs fix guards the
 // actual leak. Verified: LIN_VERIFY_RC=strict clean before AND after the fix (the static verifier
@@ -56610,4 +56608,51 @@ fn test_push_of_sum_node_matches_the_ownership_passs_accounting_under_asan() {
     if let Some(output) = run_asan_case_full_env(&src, None, true, true, false, &[]) {
         assert_eq!(output, expected);
     }
+}
+
+/// PR #726 review: a value `rc_insert` does not model is an internal compiler error that fails ONLY the file it is in
+/// (a `CompileError`, not a panic): `lin build` exits 1 with the function, type and reason, and `lin test` over a
+/// directory still runs and reports the other files. (`LIN_RC_INSERT_FORCE_UNTAKEN` makes every class of the matching
+/// functions unmodelled, which stands in for a real gap in the tables.)
+#[test]
+fn test_an_untaken_ownership_class_fails_only_its_own_file() {
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = Dir(std::env::temp_dir().join(format!("lin_untaken_ice_{}_{}", std::process::id(), id)));
+    fs::create_dir_all(&dir.0).unwrap();
+    let case = |name: &str| {
+        format!(
+            "import {{ expect, toBe, test, suite, run }} from \"std/test\"\n\
+             val {name} = (s: String): String => \"<${{s}}>\"\n\
+             val s = suite(\"{name}\", [\n  test(\"wraps\", () => [expect({name}(\"a\")).toBe(\"<a>\")])\n])\nrun(s)\n"
+        )
+    };
+    fs::write(dir.0.join("good.test.lin"), case("goodWrap")).unwrap();
+    fs::write(dir.0.join("bad.test.lin"), case("badWrap")).unwrap();
+    let build = lin_cmd()
+        .env("LIN_RC_INSERT_FORCE_UNTAKEN", "badWrap")
+        .args(["build", dir.0.join("bad.test.lin").to_str().unwrap(), "-o", dir.0.join("bad").to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&build.stderr);
+    assert_eq!(build.status.code(), Some(1), "an ICE is a compile error, not a panic:\n{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    assert!(err.contains("internal compiler error") && err.contains("function `badWrap`") && err.contains("forced by LIN_RC_INSERT_FORCE_UNTAKEN"), "{err}");
+    let test = lin_cmd()
+        .env("LIN_RC_INSERT_FORCE_UNTAKEN", "badWrap")
+        .args(["test", dir.0.to_str().unwrap()])
+        .current_dir(workspace_root())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let all = format!("{}{}", String::from_utf8_lossy(&test.stdout), String::from_utf8_lossy(&test.stderr));
+    assert_ne!(test.status.code(), Some(101), "`lin test` must not die on one file's ICE:\n{all}");
+    assert!(!test.status.success(), "the bad file fails the run:\n{all}");
+    assert!(all.contains("PASS") && all.contains("good.test.lin") && all.contains("FAIL (compile)") && all.contains("function `badWrap`"), "the good file still runs and the bad one is reported:\n{all}");
 }

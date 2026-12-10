@@ -745,7 +745,7 @@ pub(crate) fn flat_scalar_array_repr_differs(from: &Type, to: &Type) -> bool {
 /// `fromJson` decode (ADR-031). Lower the Json value, box it to the tagged representation if
 /// concrete, then emit `CallIntrinsic { FromJson(target) }`. The runtime borrows the input and
 /// returns either the SAME pointer retained (+1) on success or a fresh `Error` object — so the
-/// result is unconditionally +1 owned (register_owned), and the input keeps its own ownership
+/// result is unconditionally +1 owned, and the input keeps its own ownership
 /// (released later by normal liveness). `result_type` is `T | Error` (a boxed union), so the
 /// result temp is treated as a union box.
 pub(crate) fn lower_from_json(
@@ -4761,8 +4761,7 @@ pub(crate) fn lower_entries_inline(
     // RC contract:
     //   - key_box and val_box are owned (RC=1 each) from lin_map_raw_key_at/value_at.
     //   - We bind them directly into the pair-element slots (NOT registered owned in body scope).
-    //   - The inlined body's LocalGet of an RC-typed slot emits Retain + register_owned, so
-    //     any RC read inside the body increments RC and scope-exit releases it.
+    //   - `rc_insert` gives any RC read inside the inlined body its own reference and releases it.
     //   - After the body we release key_box and val_box explicitly (RC->0->freed).
     if let Some((arr_slot, elem0_slot, elem0_ty, elem1_slot, elem1_ty, actual_body)) =
         try_extract_pair_destructure_body(&lam_params, &lam_body)

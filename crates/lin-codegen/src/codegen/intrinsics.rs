@@ -39,7 +39,7 @@ impl<'ctx> Codegen<'ctx> {
             // ALWAYS returns an OWNED (+1) string. The numeric/bool/null/Array/Object arms below
             // allocate a FRESH string (already +1); the Str arm would otherwise hand back the input
             // BORROWED (+0), so RETAIN it here to match. This lets the IR treat the `ToString`
-            // result uniformly (`lower_intrinsic_call` already `register_owned`s it, and
+            // result uniformly (`rc_insert` defines it owned, and
             // `lower_string_interp` releases each per-part temp after the concat). Without the
             // retain, the IR-level release of the (assumed-owned) result would over-decrement a
             // borrowed string → use-after-free. `lin_rc_retain` is immortal-safe (interned literals
@@ -360,9 +360,8 @@ impl<'ctx> Codegen<'ctx> {
                     let arr_elem_dynamic = matches!(&arr_ty, Type::Array(e) if Self::is_union_type(e));
                     // A UNION/Json element pushed into a CONCRETE heap `T[]` (e.g. a `Json`-typed
                     // loop element flowing into a `String[]` accumulator — flatMap's inner
-                    // `inner.for(x => push(result, x))`). The lin-ir `transfer_into_container`
-                    // ownership accounting assumes `Push` RETAINS a union element's inner (it skips
-                    // the balancing retain for a union arg), so the move push (`lin_array_push_tagged`,
+                    // `inner.for(x => push(result, x))`). `rc_insert` models `Push` of a union
+                    // element as a borrow (it RETAINS the element's inner, `union_use`), so the move push (`lin_array_push_tagged`,
                     // no retain) would leave the result holding a borrowed inner that the source frees
                     // → UAF. Route through the retaining `lin_push_dyn` to honour that contract. The
                     // element is already a boxed TaggedVal (union), so no fresh box / extra release.

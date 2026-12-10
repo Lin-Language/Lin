@@ -2271,7 +2271,8 @@ fn a_borrowed_val_wrapper_returns_its_global_with_no_rc() {
 }
 
 /// Stage 9 item 8: the pass is the only source of RC, so a class it cannot take is reported by function, type and
-/// reason, and `rc_insert::run` turns it into an internal compiler error rather than leaving the value unmanaged.
+/// reason, and `rc_insert::run` hands it to the driver as an internal compiler error (`Stats::untaken`) rather than leaving
+/// the value unmanaged silently.
 #[test]
 fn an_untaken_class_is_an_internal_compiler_error_naming_function_type_and_reason() {
     let mut t = temps(2, arr());
@@ -2286,11 +2287,9 @@ fn an_untaken_class_is_an_internal_compiler_error_naming_function_type_and_reaso
     assert_eq!(stats.reasons.get("not single-def"), Some(&1), "{:?}", stats.reasons);
     assert_eq!(untaken.len(), 1, "{untaken:?}");
     assert!(untaken[0].contains("function `walk`") && untaken[0].contains("(not single-def)"), "{untaken:?}");
-    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
-        crate::rc_insert::run(&mut m, &HashMap::new(), true);
-    }))
-    .expect_err("an untaken class must be an internal compiler error");
-    let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+    let stats = crate::rc_insert::run(&mut m, &HashMap::new(), true);
+    assert_eq!(stats.untaken.len(), 1, "an untaken class must be reported to the driver: {:?}", stats.untaken);
+    let msg = crate::rc_insert::untaken_error(&stats.untaken);
     assert!(msg.starts_with("internal compiler error") && msg.contains("function `walk`") && msg.contains("(not single-def)"), "{msg}");
 }

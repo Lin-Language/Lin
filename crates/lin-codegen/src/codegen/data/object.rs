@@ -1813,9 +1813,9 @@ impl<'ctx> Codegen<'ctx> {
             );
             if is_recursive {
                 // A recursive child is an owned `*SumNode` slot: the node owns +1 of the child. The
-                // lowerer TRANSFERS the child's existing +1 into the node (it `unregister_owned`s a
-                // fresh-alloc child literal, or `Retain`s a borrowed child) — exactly the
-                // `transfer_into_container` discipline — so codegen must NOT add another retain here
+                // child's existing +1 moves into the node (`rc_insert` consumes the child's class: the last
+                // use of a fresh literal moves it, a borrowed child is retained first), so codegen must NOT
+                // add another retain here
                 // (that would double-count the child, never balanced by the single drop-walk release).
                 self.builder.store(p, *val);
             } else if Self::field_slot(&fld_ty).heap_kind() == Some(Self::KIND_SUMNODE_FIELD) {

@@ -1017,8 +1017,8 @@ impl<'ctx> Codegen<'ctx> {
     ///
     /// Otherwise (a heap value `T`, or a union/Json value): identical ownership contract to
     /// `emit_object_set` — a concrete heap value is freshly heap-boxed and the box shell released
-    /// after the set (net zero on the inner; the slot's reference comes from the IR
-    /// `transfer_into_container`), a union value (already a `TaggedVal*`) passes straight through.
+    /// after the set (net zero on the inner; the slot's reference is the one `rc_insert` hands over at
+    /// the store), a union value (already a `TaggedVal*`) passes straight through.
     pub(crate) fn emit_map_set(&mut self, map_ptr: BasicValueEnum<'ctx>, key_ptr: BasicValueEnum<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type, elem_ty: &Type, val_repr: &lin_ir::repr::Repr) {
         // KEEP-PACKED: when the value is a PACKED sealed array / sealed record (proven by the pass:
         // `val_repr` is `Packed(L)`), store it into the map slot by WRAPPING the still-packed pointer
@@ -1074,15 +1074,13 @@ impl<'ctx> Codegen<'ctx> {
             // the index-cap underflow crash / silent corruption). Bare records fall through to the
             // GENERAL path below: `box_value` MATERIALIZES the sealed struct to a fresh boxed
             // `LinMap` (`sealed_materialize_to_map`), the slot owns the fresh box, and the
-            // source struct stays owned by its scope — the IndexSet lowering's
-            // `set_sealed_elem_into_tagged` carve-out already skips `transfer_into_container` for
-            // exactly this materialize contract (same as the sealed-elem-into-tagged-array store).
+            // source struct stays owned by its class — `rc_insert` treats this store as a borrow of the
+            // source (`index_set_source_stays_owned`) for exactly this materialize contract (same as the sealed-elem-into-tagged-array store).
             if packed_arr {
                 // keep-packed store: wrap the still-packed pointer (O(1) — `lin_box_array`
                 // stores the pointer verbatim, NO inner retain, NO `sealed_array_to_tagged` copy).
-                // OWNERSHIP: the slot's single owning reference is supplied by the IR
-                // `transfer_into_container` retain emitted in `IndexSet` lowering (identical to the
-                // materialize path's contract). `lin_map_set` ALSO retains the inner into the slot, so
+                // OWNERSHIP: the slot's single owning reference is the one `rc_insert` hands over at
+                // the `IndexSet` (a consume of the array's class). `lin_map_set` ALSO retains the inner into the slot, so
                 // that DUPLICATE retain is undone by releasing the inner when we free the shell
                 // (`lin_tagged_release` = drop inner + free shell). Net codegen effect on the inner is
                 // ZERO (retain then release), leaving exactly the IR transfer's +1 as the slot's
@@ -1616,7 +1614,7 @@ impl<'ctx> Codegen<'ctx> {
     /// - union value: `lin_tagged_clone` (a new shell, retaining the inner) — the source box stays
     ///   with its owner, so the IR takes no container-insert reference for it;
     /// - sealed-record value: materialised to a fresh map (the source struct stays owned);
-    /// - other concrete value: boxed, MOVING the +1 the IR took (`transfer_into_container`).
+    /// - other concrete value: boxed, MOVING the +1 `rc_insert` hands over at the store.
     pub(crate) fn emit_array_set_owned_box(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type) {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i64_ty = self.context.i64_type();

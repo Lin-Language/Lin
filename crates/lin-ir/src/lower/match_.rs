@@ -1590,7 +1590,7 @@ pub(crate) fn lower_typed_pattern_bindings(
                 // container that later releases it) over-decrements the shared payload while the
                 // union's true owner still holds it — a use-after-free. Mirror the global narrowed
                 // read at lower.rs ~2891: retain the inner in place + register owned so it is freed
-                // at scope exit. (`own_for_read` is a no-op for scalars, so the `is n: Int32` case is
+                // at scope exit. (An owning read is a no-op for scalars, so the `is n: Int32` case is
                 // unaffected.)
                 // A boxed union narrowed to a `T | Null` sealed record is a FRESH +1 projection
                 // (`nr_proj`), like `narrowed_to_sealed`: own it without a further retain (#137).

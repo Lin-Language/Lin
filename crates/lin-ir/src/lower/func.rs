@@ -432,7 +432,7 @@ pub(crate) fn lower_function_expr_with_id(
     // keeps `raw_ret` (the box) on the assumption it backs the return value, but the actual return
     // value is the FRESH sealed struct the Coerce materialized, so the box (+ its String field[s])
     // leaked on EVERY call. The fast path produces the sealed struct as `raw_ret` itself (already
-    // `register_owned`'d), so there is no box, no return-coercion, and no leak. Only fires when the
+    // a fresh +1), so there is no box, no return-coercion, and no leak. Only fires when the
     // effective return target IS the sealed record: anonymous closures use the boxed (TypeVar) ABI
     // and so fall through to the boxed path (where the boxed-object result is correct). The
     // `effective_ret` here MUST match the one recomputed below (same inputs, all known pre-body).
@@ -729,7 +729,7 @@ pub(crate) fn lower_function_expr_with_id(
     // the cell allocation. Done at the single function-scope exit (this block, before the
     // scope-release Releases and the Return) — never inside the loop that uses it. Skipped when
     // the block already diverged (dead code). A cell pointer is never the return value (returns
-    // come from CellGet copies, which `own_for_read` clones/retains independently), but we still
+    // come from CellGet copies, which `rc_insert` clones/retains independently), but we still
     // exclude ret_temp/raw_ret defensively. A cell a surviving closure captured is refcounted
     // (`CaptureRelease::Cell`), so this only drops the creator's reference.
     if !inner_builder.is_current_block_terminated() {
@@ -782,8 +782,8 @@ pub(crate) fn lower_function_expr_with_id(
     //   - a union/Json value is CLONED (`CloneBox` → `lin_tagged_clone`) so the env owns its OWN
     //     `TaggedVal*` box (never an alias of a borrowed caller box, whose free would double-free
     //     the shared box); `lin_closure_release` frees that owned box.
-    // Scalars need no ownership. This is the established store-side discipline (see `own_for_store`
-    // / `transfer_into_container`), applied to the closure env.
+    // Scalars need no ownership. This is the store-side discipline of `rc_insert`, applied to the
+    // closure env.
     let mut capture_temps: Vec<Temp> = Vec::with_capacity(captures.len());
     let mut capture_kinds: Vec<CaptureRelease> = Vec::with_capacity(captures.len());
     for cap in captures {

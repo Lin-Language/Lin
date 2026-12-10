@@ -201,6 +201,9 @@ pub struct Codegen<'ctx> {
     /// Per exported symbol of the already-compiled import modules: may its result alias one of its arguments?
     /// (`lin_ir::box_shell`). Absent means unknown.
     pub import_ret_alias: HashMap<String, bool>,
+    /// Ownership classes `rc_insert` left unmodelled in the imports finished so far (`Stats::untaken`): the driver
+    /// fails the compilation on any (`lin_ir::rc_insert::untaken_error`).
+    pub rc_untaken: Vec<String>,
 }
 
 impl<'ctx> Codegen<'ctx> {
@@ -251,6 +254,7 @@ impl<'ctx> Codegen<'ctx> {
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
             import_ret_alias: HashMap::new(),
+            rc_untaken: Vec::new(),
         }
     }
 
@@ -534,7 +538,8 @@ impl<'ctx> Codegen<'ctx> {
         // Pass the import conventions: an import can call functions from other imports (e.g. route_scanner calls
         // timetable.departureTime). Every import was lowered in `lower_import_ir` (which extends
         // `self.import_named_convs`) before any module is finished, so they are all present.
-        lin_ir::rc_insert::run(&mut ir_module, &self.import_ret_alias, true);
+        let rc = lin_ir::rc_insert::run(&mut ir_module, &self.import_ret_alias, true);
+        self.rc_untaken.extend(rc.untaken);
         lin_ir::rc_elide::elide_rc(&mut ir_module, &self.import_named_convs);
         // Sealed-records Stage 4: stack-allocate non-escaping all-scalar sealed records and suppress
         // their Retain/Release emission (imports get the same analysis as the main module).

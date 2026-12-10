@@ -250,7 +250,7 @@ pub unsafe extern "C" fn lin_box_sumnode(p: *mut u8) -> *mut u8 {
 ///     coercion — codegen `match.rs`), where the SOURCE struct stays a live owner in its own scope and
 ///     the box is an ADDITIONAL independent owner → it must take its own +1.
 ///   * `lin_box_sumnode` is called only on the keep-packed MOVE-into-a-container path
-///     (`compile_ir_box_keep_sumnode`), where the IR's `transfer_into_container` MOVES the single +1
+///     (`compile_ir_box_keep_sumnode`), where `rc_insert`'s consume at the store MOVES the single +1
 ///     into the slot and suppresses the source release → the box must NOT add a second +1.
 /// (The keep-packed record-into-container MOVE goes through `lin_box_map`/`lin_box_array`, not this
 /// function — see `compile_ir_box_keep_packed` — so `lin_box_record` never participates in a move.)

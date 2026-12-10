@@ -88,8 +88,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
     let conv = match intr {
         // ---- Pure reads of a heap value, returning a scalar / borrowed interior ----
         // lin_object_get(obj, key) -> *TaggedVal: reads `obj`, returns a BORROWED pointer INTO the
-        // container (not a fresh +1 — this is exactly why the lowerer must clone before it escapes;
-        // see `own_for_read`). Both operands are read-only. CONFIDENT.
+        // container (not a fresh +1 — this is exactly why `rc_insert` clones it before it escapes).
+        // Both operands are read-only. CONFIDENT.
         ObjectGet => IntrinsicConv::new(vec![Borrow, Borrow], Borrow),
         // lin_object_has(obj, key) -> bool: read-only membership test. CONFIDENT.
         ObjectHas => IntrinsicConv::new(vec![Borrow, Borrow], Own),
@@ -365,7 +365,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // ownership of the running accumulator, releasing the previous one each step and on error
         // (stream.rs:2013 "the caller hands us an owned +1 ref … we own the running accumulator").
         // So init = Own (CONSUMED). s Borrow; retain_closure(f) → Borrow. Fresh boxed U|Error out (Own).
-        // NOTE: the lowerer does NOT `unregister_owned` the init temp — it relies on init being a fresh
+        // NOTE: nothing hands the init temp's reference over explicitly — this relies on init being a fresh
         // transient box (a scalar boxed by codegen, or a fresh-alloc) so there is no scope-registered
         // owner to double-free. See FINDINGS: a NON-fresh heap init (e.g. an owned `var` passed to
         // reduce) would be released by BOTH the runtime and the caller's scope. CONFIDENT on the
@@ -467,8 +467,7 @@ pub fn index_result_convention(obj_ty: &Type, key_ty: &Type) -> Convention {
 }
 
 /// How codegen takes an INDEPENDENT owning reference to a value of a given slot/cell type — the
-/// single decision the lowerer's owning-read (`own_for_read`) and owning-store (`own_for_store`)
-/// model needs, and which today each re-derives inline from the type shape. A `var` cell / module
+/// single decision an owning read or owning store of a slot needs. A `var` cell / module
 /// global / scope-exit register owns ONE reference to its value; producing that reference depends
 /// only on the value's repr kind:
 ///
@@ -481,11 +480,8 @@ pub fn index_result_convention(obj_ty: &Type, key_ty: &Type) -> Convention {
 /// - `Trivial` — a scalar (`Int`/`Bool`/`Float`/`Null`/sum-node/…): no heap reference exists, so
 ///   owning is a no-op and the value is used unchanged.
 ///
-/// Relocated verbatim (same `is_union_ty` / `is_rc_type` trichotomy, in the same priority order)
-/// from the inline classification in `own_for_read` / `own_for_store` in `lower.rs`, so the
-/// "how do I own a value of this type" fact lives in the ownership authority instead of being
-/// re-derived at each RC-insertion site. The lowerer reads this and emits the matching op, so the
-/// produced IR — and therefore the RC — is byte-identical.
+/// The `is_union_ty` / `is_rc_type` trichotomy, so the "how do I own a value of this type" fact lives
+/// in the ownership authority instead of being re-derived at each site that needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwningStrategy {
     /// Boxed union/Json value: own via `CloneBox`.
@@ -496,9 +492,8 @@ pub enum OwningStrategy {
     Trivial,
 }
 
-/// THE authority for `OwningStrategy` — see the enum doc. Mirrors `lower::own_for_read` /
-/// `lower::own_for_store`: union check FIRST (the two type sets are disjoint, so priority is not
-/// load-bearing, but it is preserved verbatim), then concrete-rc, else trivial.
+/// THE authority for `OwningStrategy` — see the enum doc. Union check FIRST (the two type sets are
+/// disjoint, so priority is not load-bearing), then concrete-rc, else trivial.
 pub fn owning_strategy(ty: &Type) -> OwningStrategy {
     if is_union_owning_ty(ty) {
         OwningStrategy::Clone
@@ -634,7 +629,7 @@ fn infer_fn(func: &mut LinFunction) {
     func.param_conventions = convs;
 
     // Return convention: today's lowering always normalizes an escaping result to an owned +1
-    // (interior pointers are cloned via `own_for_read`/`CloneBox` before they escape; fresh allocs
+    // (`rc_insert` clones interior pointers with `CloneBox` before they escape; fresh allocs
     // are +1). So the honest inference is `Own` for every function — and that is also the
     // conservative default that keeps behaviour unchanged. We KEEP it Own and document (FINDINGS)
     // that genuine borrow-returns do not arise in the current IR because the lowerer pre-clones.
@@ -880,9 +875,8 @@ fn verify_fn(func: &LinFunction, out: &mut Vec<Violation>) {
     // (`b2e6d35`, `9a1a735`): the lowerer emitted the only release of a per-iteration allocation
     // into the dead `tco_post` continuation after a diverging TailCall, so it never ran → leak.
     //
-    // CRUCIAL refinement: post-fix, the lowerer STILL pops scopes into the dead post block (those
-    // releases are now harmless DUPLICATES because `release_owned_for_tail_call` emits the real
-    // release on the LIVE back-edge block first). A naive "any RC in a dead block" check would flag
+    // CRUCIAL refinement: a release can still land in the dead post block as a harmless DUPLICATE of
+    // the real release on the LIVE back-edge block. A naive "any RC in a dead block" check would flag
     // every tail-recursive function. So we only flag a dead-block release whose temp has NO
     // reachable release — exactly the unbalanced-allocation leak, not the harmless duplicate.
     // A Retain in a dead block is pure dead code (never runs ⇒ never over-retains) and is ignored.
@@ -908,12 +902,11 @@ fn verify_fn(func: &LinFunction, out: &mut Vec<Violation>) {
     // A temp passed as a self-`TailCall` argument has its ownership TRANSFERRED into the next
     // iteration's parameter slot. Codegen's TCO release-old machinery (the `tco_owns` alias-compare)
     // frees the PRIOR slot value before the back-edge store, and the final iteration's value is
-    // freed at teardown — so there is intentionally NO reachable `Release` instruction for it, and
-    // the lowerer's scope-exit Release lands (harmlessly) in the dead `tco_post` block. Treating a
+    // freed at teardown — so there is intentionally NO reachable `Release` instruction for it. Treating a
     // tail-call arg as "released via slot transfer" is what makes Check 1 precise: without this it
     // false-positives on EVERY tail-recursive function that threads an owned value (e.g. RAPTOR's
     // `scanBack` lastFound, `scanRounds` markedStops). These are NOT leaks; the transfer + release-old
-    // balances them. See `lower::release_owned_for_tail_call`.
+    // balances them.
     for block in &func.blocks {
         if let Terminator::TailCall { args, .. } = &block.terminator {
             for a in args {

@@ -76,19 +76,34 @@ pub struct Stats {
     pub union_taken: usize,
     /// `LIN_BOX_AUDIT=1`: how the boxes made by `Coerce` are ended (kind | the categories of their uses).
     pub boxes: BTreeMap<String, usize>,
+    /// The classes the pass does not model, one line each (function, type, reason). Non-empty means the module has
+    /// values with no reference counting at all: the driver must fail the compilation ([`untaken_error`]).
+    pub untaken: Vec<String>,
+}
+
+/// The internal-compiler-error text for the classes `run` left untaken (`Stats::untaken`).
+pub fn untaken_error(untaken: &[String]) -> String {
+    format!(
+        "internal compiler error: the ownership pass (rc_insert) does not model {} value(s), which would be left with no reference counting:\n{}\nPlease report this at https://github.com/Lin-Language/Lin/issues with the program that triggers it.",
+        untaken.len(),
+        untaken.join("\n")
+    )
 }
 
 /// Debug knobs, read once. `LIN_RC_INSERT_ONLY=<substr>` / `_SKIP=<substr>` restrict the pass to functions
 /// whose name (or `fn#<id>`) matches, which bisects a miscompile to a function; `_CLASSES=<k>` takes only
 /// the first k classes of each selected function (by temp order), which bisects it to a class;
 /// `_DUMP=<substr>` prints the selected functions after the pass; `_STATS=1` prints what was taken and
-/// why the rest were not.
+/// why the rest were not (diagnostics only: an untaken class still fails the compilation).
+/// `_FORCE_UNTAKEN=<substr>` treats every class of the matching functions as unmodelled, which is how the tests
+/// exercise the internal-compiler-error path without a real gap in the tables.
 struct Knobs {
     only: Option<String>,
     skip: Option<String>,
     classes: Option<usize>,
     dump: Option<String>,
     stats: bool,
+    force_untaken: Option<String>,
 }
 
 fn knobs() -> &'static Knobs {
@@ -99,6 +114,7 @@ fn knobs() -> &'static Knobs {
         classes: std::env::var("LIN_RC_INSERT_CLASSES").ok().and_then(|v| v.parse().ok()),
         dump: std::env::var("LIN_RC_INSERT_DUMP").ok(),
         stats: std::env::var_os("LIN_RC_INSERT_STATS").is_some(),
+        force_untaken: std::env::var("LIN_RC_INSERT_FORCE_UNTAKEN").ok(),
     })
 }
 
@@ -126,7 +142,7 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
         // `CloneBox` after each, `materialize_union_reads`), which is the shape the pass models, and is analysed again
         // from the lowered IR.
         // A boxed union read out of a mutable module slot or a cell is a view of the variable's own box, which any
-        // assignment of the variable frees: it always gets its own `CloneBox` (as the lowerer's `own_for_read` did), and
+        // assignment of the variable frees: it always gets its own `CloneBox`, and
         // `rc_elide` removes the clones that nothing assigning the variable can reach.
         // (a borrowed `__valref` wrapper hands its global back without a reference: its read is the result, not a view)
         if !returns_borrowed(f) && materialize_union_reads(f, true) {
@@ -166,16 +182,10 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
         }
     }
     // The pass is the only source of RC (ADR-126, stage 9 item 8): a class it does not model has no RC at all, so
-    // it is an internal compiler error, not a silent leak or use after free. (`scripts/rc-untaken-check.sh` keeps the
-    // repository's corpus at zero of them.) Classes cut off by the `LIN_RC_INSERT_CLASSES` bisecting knob are not
-    // reported: leaving them unmanaged is what the knob is for.
-    if !untaken.is_empty() && !k.stats {
-        panic!(
-            "internal compiler error: the ownership pass (rc_insert) does not model {} value(s), which would be left with no reference counting:\n{}\nPlease report this at https://github.com/Lin-Language/Lin/issues with the program that triggers it.",
-            untaken.len(),
-            untaken.join("\n")
-        );
-    }
+    // the driver fails the compilation with an internal compiler error (`Stats::untaken`, `untaken_error`), not a
+    // silent leak or use after free, whatever the knobs (`LIN_RC_INSERT_STATS` only adds the stats line below first).
+    // (`scripts/rc-untaken-check.sh` keeps the repository's corpus at zero of them.) Classes cut off by the
+    // `LIN_RC_INSERT_CLASSES` bisecting knob are not reported: leaving them unmanaged is what the knob is for.
     if box_audit_on() {
         for (k, n) in &stats.boxes {
             eprintln!("[box-audit] {n:6} {k}");
@@ -187,6 +197,7 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             stats.classes, stats.taken, stats.union_classes, stats.union_taken, stats.retains, stats.releases, stats.stripped, stats.reasons
         );
     }
+    stats.untaken = untaken;
     stats
 }
 
@@ -795,8 +806,7 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
         (Unbox, Borrowed) => None,
         (AnonObjectProject | SealedRecordReproject | FlatArrayRestride | NestedArrayReproject, Fresh) if managed_ty(from) => Some(Def::Owned),
         // A packed record of a DIFFERENT layout into a `T | Null` slot is re-projected into a fresh struct
-        // (the sealed-source half of `NullableRecordProject`; a boxed source is the lowerer's, via
-        // `register_nr_projection`).
+        // (the sealed-source half of `NullableRecordProject`; a boxed source is the arm below).
         (NullableRecordProject, Fresh) if crate::lower::is_sealed_scalar_repr(from) => Some(Def::Owned),
         // A nullable record of one layout into a nullable record of another is re-projected into a fresh
         // struct (or stays null), never the source pointer (#490).
@@ -809,7 +819,7 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
         // unwraps) and only reads its source. Gated on the source's repr the way codegen picks its executor: a same-layout
         // packed struct into a nullable record, or a sum carried as is, is the SAME pointer (`conv::repr_projection_is_fresh`)
         // (`NamedNullableBox` out of a box: a boxed value projected into the raw `Named("T") | Null` record pointer, the
-        // projection the lowerer's deleted `register_nr_projection` registered as owned)
+        // projection is a fresh +1 like the others)
         (SealedRecordBox | NullableRecordProject | NamedNullableBox | SumReproject, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
         // a nullable sum projected out of an unsealed object / a boxed value / a node of another layout (`conv_nullable_sum_target`)
         (NullableSumConv, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
@@ -2583,6 +2593,11 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             if i >= k {
                 mark(c, "limit");
             }
+        }
+    }
+    if knobs().force_untaken.as_ref().is_some_and(|w| func.name.as_deref().unwrap_or("").contains(w.as_str())) {
+        for c in classes.iter_mut() {
+            mark(c, "forced by LIN_RC_INSERT_FORCE_UNTAKEN");
         }
     }
     // (diagnostics only) the reason each class was ineligible on its own, before propagation

@@ -691,10 +691,9 @@ fn lower_index_get_or_create(
     });
     // RC: a CONCRETE-value map store (`emit_map_set` general path) is RC-NEUTRAL on the inner — it
     // boxes the pointer, `lin_map_set` retains it, then the transient box is released (retain +1 then
-    // release -1 net zero). So the slot's owning reference must come from an explicit IR `Retain`
-    // here, exactly as the generic `IndexSet` lowering's `transfer_into_container` does for a stored
-    // value. Retain `fresh` (rc 1 → 2): one reference for the parent slot, one kept for the merge
-    // value (moved into the union box below).
+    // release -1 net zero). So the slot's owning reference is the one `rc_insert` hands over at the
+    // `IndexSet` (a consume of `fresh`'s class), as for any stored value; `fresh` stays live for the
+    // merge value (moved into the union box below), so the pass retains it first.
     // Store it back into parent[key] (re-using the SAME borrowed parent temp and a fresh key temp).
     let store_key = lower_expr(key, builder, ctx);
     builder.emit(Instruction::IndexSet {
@@ -1012,9 +1011,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // Narrow the loaded box to the requested concrete type. Unboxing (Coerce)
                     // does not add a reference, so the narrowed concrete value aliases the
                     // box's inner payload. Owning read at the CONCRETE representation: retain
-                    // the inner in place + register, so it survives a later global reassignment
-                    // (release-old) and is freed at scope exit. (`own_for_read` with the
-                    // concrete `ty` retains in place — not a box clone.)
+                    // the inner in place, so it survives a later global reassignment
+                    // (release-old) and is freed at scope exit (`rc_insert` adds the retain —
+                    // not a box clone).
                     let d = builder.alloc_temp(ty.clone());
                     builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: gty.clone(), to_ty: ty.clone() });
                     return d;
@@ -1804,7 +1803,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // `coerce_to_slot_type`'s Coerce — `compile_ir_coerce` builds a FRESH `LinObject`,
                     // retaining the struct's HEAP FIELDS into it, and leaves the source struct fully
                     // INDEPENDENT (its pointer never enters the array; the array owns the fresh box).
-                    // So the container-insert ownership rule must NOT fire: a `transfer_into_container`
+                    // So the container-insert ownership rule must NOT fire: a container-insert
                     // Retain on the source struct has no balancing release (the array releases the
                     // fresh box, never the struct), so it leaks the whole struct — and with it the
                     // `id` String / `stops` array it recursively owns — every iteration (the
@@ -1814,8 +1813,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // across the insertion boundary. The original `t` keeps its own +1 (released at
                     // scope exit). The fresh projected copy (RC=1 from codegen) is transferred
                     // directly into the array — NO additional retain is needed (it's a Move).
-                    // This replaces the element before `transfer_into_container`, which we skip for
-                    // the original `t` (it's not going into the array).
+                    // This replaces the element before the container insert, which the original `t`
+                    // does not take part in (it's not going into the array).
                     let (t, ety, d3b_projected) = if anon_object_slot_repr_differs(&ety, &elem_ty) {
                         let proj = builder.alloc_temp(elem_ty.clone());
                         builder.emit(Instruction::Coerce {
@@ -1826,7 +1825,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         });
                         // `proj` is fresh (RC=1); the array's MakeArray takes sole ownership.
                         // Do NOT register for scope-exit (it's transferred into the array).
-                        // Do NOT call transfer_into_container (d3b_projected skips it below).
+                        // No container-insert retain (d3b_projected skips it below).
                         (proj, elem_ty.clone(), true)
                     } else {
                         (t, ety, false)
@@ -1861,8 +1860,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             && !crate::repr::sum_type_eligible(&elem_ty)
                             && !is_nullable_sum(&elem_ty)
                             && !matches!(elem_ty, Type::Named(_)));
-                    // D3b-projected element is already fresh (RC=1) — skip the retain/transfer that
-                    // `transfer_into_container` would emit; the MakeArray takes sole ownership as-is.
+                    // D3b-projected element is already fresh (RC=1) — no container-insert retain;
+                    // the MakeArray takes sole ownership as-is.
                     // A FRESH opaque-handle element (`Promise`/`Shared`/`Stream`/`Opaque` call result) is
                     // MOVED into the array: the push raw-copies its 16-byte box and the array owns the
                     // inner reference, so the now-unregistered SOURCE shell is an orphan — reclaim it
@@ -1993,7 +1992,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // Heap-field SumNode Stage 3: an RC heap field (String/Array) in a heap-field SumNode
                 // can be read directly with a Retain (same discipline as sealed record heap field reads).
                 // Detect: the scrutinee's stored sum type is now sum-eligible (gate widened), AND the
-                // result type is an RC heap type (String/Array). We emit FieldGet then Retain+register_owned.
+                // result type is an RC heap type (String/Array). We emit FieldGet; `rc_insert` adds the Retain.
                 let heap_field_in_sumnode = is_rc_type(result_type)
                     && !recursive_child
                     && {
@@ -2419,9 +2418,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // Index case above for the full rationale. A union/Json field is an INTERIOR
             // `*TaggedVal` into the (movable) container storage, so relocate it into a fresh
             // owned box (`CloneBox` → `lin_tagged_clone`); a concrete heap field is a stable
-            // pointer, dup it (retain + register owned); a scalar needs nothing. This is exactly
-            // the owning-read trichotomy — route it through `own_for_read` (→ the ownership
-            // authority `owning_strategy`) rather than re-deriving the union/rc/scalar split here.
+            // pointer, dup it (retain); a scalar needs nothing (the owning-read trichotomy,
+            // `owning_strategy`; `rc_insert` adds the clone or retain).
             dst
         }
 
@@ -2719,8 +2717,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // generic path, `FieldSet` does NOT transfer/consume the source (codegen
                         // retains its own field reference and releases the old), so `val_temp` is
                         // still the scope-owned value `lower_expr` produced — return it directly as
-                        // the (already independently-owned) result. Adding another `own_for_read`
-                        // here would leave an unbalanced +1 (a per-write leak).
+                        // the result (`rc_insert` borrows it for the store).
                         return val_temp;
                     }
                 }
@@ -2847,9 +2844,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // LinObject from the sealed struct (retaining its heap fields into the new object) and
             // stores THAT — it does NOT store the source struct pointer. So the source must STAY
             // OWNED (released at scope exit, dropping its heap fields, balancing the materialization's
-            // per-field retains). A `transfer_into_container` Retain here would add a reference the
+            // per-field retains). A container-insert Retain here would add a reference the
             // array never holds → a per-set leak of the source struct (ASan-confirmed once the
-            // materialization crash was fixed). Skip the transfer for this case too.
+            // materialization crash was fixed); `rc_insert` borrows the source for this store.
             // Unlike the read path (which is positive-only since ADR-XXX), writes preserve
             // negative-index wrap semantics: `arr[-1] = x` stores to the last element.
             // Only set nonneg when the key is a provably-nonneg range IV — never unconditionally.
@@ -2865,13 +2862,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 proven_inbounds: false,
             });
             // The assignment EXPRESSION evaluates to the assigned value (spec §8 / §27 rule 8).
-            // The container now owns ONE reference to the value (supplied by `transfer_into_container`
-            // / the runtime store). The result must be an INDEPENDENTLY-owned value so a consuming
-            // caller (block tail, `if` merge, `return`) can release it without touching the
-            // container's distinct reference — exactly the `LocalSet` model. `own_for_read` retains
-            // (concrete rc) / clones the box (union) / is a no-op (scalar) and registers the result
-            // for scope-exit release. Done BEFORE `FreeBoxShell` so a union clone reads the box
-            // before its orphaned shell is reclaimed.
+            // The container now owns ONE reference to the value (handed over by `rc_insert` at the
+            // store, or taken by the runtime store). The result is the same temp: `rc_insert` keeps it
+            // live past the store and gives a consuming caller (block tail, `if` merge, `return`) its
+            // own reference, distinct from the container's — exactly the `LocalSet` model.
             let result = if sum_slot_store {
                 orig_val.0
             } else {

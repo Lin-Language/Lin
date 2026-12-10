@@ -5,8 +5,8 @@ use super::*;
 // NullableRecord ownership via `is_nullable_sealed_record` / `needs_owning` guards that fire
 // BEFORE any `is_rc_type` call site is reached (the `narrowed_from_nullable` branches).
 // Adding NullableRecord here would double-retain nullable-record reads → double-free.
-// Sum types are also excluded: a SumNode IS refcounted but ownership is tracked via
-// construction-site `register_owned` + the runtime KIND_SUMNODE drop walk, not here.
+// Sum types are also excluded: a SumNode IS refcounted but `rc_insert` gives it a class of its own
+// (`managed_ty`) and the runtime KIND_SUMNODE drop walk frees its children, not here.
 pub(crate) fn is_rc_type(ty: &Type) -> bool {
     lin_check::classify::classify(ty).is_plain_rc()
 }
@@ -161,7 +161,7 @@ pub(crate) fn param_elem_needs_materialize(param_ty: &Type) -> bool {
 
 /// True when a concrete (non-sum, non-`Named`) argument flowing into a Stage-eligible SUM param is
 /// PROJECTED into a fresh `*SumNode` by `lower_coerce_arg`'s sum-coercion arm (which emits a `Coerce`
-/// boxed→sum and `register_owned`s the result). MUST mirror that trigger exactly. The projected node
+/// boxed→sum, whose result `rc_insert` defines owned). MUST mirror that trigger exactly. The projected node
 /// is a FULLY-OWNED +1 `*SumNode` released by the owning model's scope-exit `lin_sumnode_release` —
 /// it is NOT a borrowed-inner `TaggedVal*` shell, so it must be EXCLUDED from the
 /// `arg_box_is_caller_owned_shell` / `arg_box_is_caller_owned_scalar_shell` classification. Without
@@ -225,7 +225,7 @@ pub(crate) fn needs_owning(ty: &Type) -> bool {
 
 /// Borrowed lowering of an `Index`/`FieldGet` BASE — the array/object container is only read
 /// through (one element/field extracted), never stored, so it needs no owning reference. This
-/// skips the `own_for_read` Retain+scope-release that `lower_expr` of a `LocalGet` would emit
+/// skips the Retain+release pair an owning read of a `LocalGet` would get
 /// for a CONCRETE-RC container (Array/FixedArray/Object), eliminating a retain/release PAIR per
 /// element read — the dominant cost of tight index loops over a module-`var`/captured array
 /// (e.g. a linear-scan PQ: `pqDist[j] < pqDist[best]` was 2 retain + 2 release per element).

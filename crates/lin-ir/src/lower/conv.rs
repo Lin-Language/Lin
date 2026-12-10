@@ -68,9 +68,8 @@ pub enum ConvKind {
     Unbox,
 }
 
-/// What the RESULT of a conversion owns, in the lowerer's reference-counting terms. This is the
-/// fact the lowerer's per-site registrations (`coerce_to_slot_type_owning_bind`, `coerce_if_branch`,
-/// `register_nr_projection`, ...) each re-decide; here it is stated once per row.
+/// What the RESULT of a conversion owns, in reference-counting terms, stated once per row (`rc_insert`'s
+/// `conv_def` reads it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ownership {
     /// An unboxed scalar / no reference involved.

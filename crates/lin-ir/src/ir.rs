@@ -886,7 +886,7 @@ impl LinModule {
 ///
 /// This is the single authority shared by `lower`, `rc_elide`, and `ownership_verify`.
 /// Sum types (`sum_type_eligible`) are intentionally excluded: a SumNode's ownership is
-/// tracked via construction-site `register_owned` + runtime KIND_SUMNODE drop walk, not
+/// a class of `rc_insert`'s of its own (`managed_ty`) + the runtime KIND_SUMNODE drop walk, not
 /// via this predicate (adding them would double-retain match scrutinees and leak the tree).
 pub fn is_concrete_rc_ty(ty: &Type) -> bool {
     lin_check::classify::classify(ty).is_concrete_rc()

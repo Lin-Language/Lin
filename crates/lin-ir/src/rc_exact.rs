@@ -775,8 +775,7 @@ pub(crate) fn array_open_object_elem_read(obj_ty: &Type, result_ty: &Type) -> bo
 
 /// An OPEN-object read out of a record's TAGGED slot (`r["x"]` over `{ "x": { "b": Int32 } }` with an unsealed `x`):
 /// codegen unboxes the slot through `lin_union_force_to_map` (`tagged_slot_read_as` → `unbox_tagged_val_to_type`),
-/// a FRESH +1 map, exactly like [`array_open_object_elem_read`]. The lowerer registers it owned
-/// (`own_tagged_field_read`), `rc_insert` defines it owned and the exact model holds it.
+/// a FRESH +1 map, exactly like [`array_open_object_elem_read`]. `rc_insert` defines it owned and the exact model holds it.
 pub(crate) fn tagged_open_object_field_read(obj_ty: &Type, field: &str, result_ty: &Type) -> bool {
     matches!(obj_ty, Type::Object { fields, .. } if fields.get(field).is_some_and(|t| t.is_sealed_tagged_field()))
         && open_object_result(result_ty)
