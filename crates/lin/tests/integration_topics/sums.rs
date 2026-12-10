@@ -3,6 +3,12 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// True when `ir` allocates a sum node: the raw `lin_obj_alloc` call whose
+/// result is named `%sumnode*` (sealed records share the allocator but name theirs `%sealed_obj*`).
+pub(crate) fn has_sumnode_alloc(ir: &str) -> bool {
+    ir.lines().any(|l| l.trim_start().starts_with("%sumnode") && l.contains("ptr @lin_obj_alloc("))
+}
+
 /// #682: an int-literal-union field has a 4-byte slot, so a following smaller field does not overlap it and a literal-union field last in the largest variant stays inside the node.
 #[test]
 fn test_sum_variant_int_literal_union_field_does_not_overlap_neighbours() {
