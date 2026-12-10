@@ -18,7 +18,7 @@ import foreign "lin-runtime"
   val lin_map_get_or_insert_array: (AnyVal, String) => AnyVal
   val lin_array_unique: (AnyVal) => AnyVal
   val lin_tagged_sort_cmp: (AnyVal, AnyVal) => Int32
-  val lin_sort_perm: (AnyVal) => Int32[]
+  val lin_sort_perm: (AnyVal[]) => Int32[]
 
 // Iterable combinators moved to std/iter (Stage 1 of the std/iter unification). The array-shaped
 // functions below that need them internally (reverse/partition/zip/unique/chunk/sort/scan/groupBy/
@@ -301,8 +301,7 @@ export val sort = <T>(arr: T[], cmp: (T, T) => Int32): T[] =>
 export val sortBy = <T, K>(arr: T[], keyFn: (T) => K): T[] =>
   val keys: K[] = []
   arr.for(item => push(keys, keyFn(item)))
-  val keyBox: AnyVal = keys
-  val order: Int32[] = lin_sort_perm(keyBox)
+  val order: Int32[] = lin_sort_perm(keys)
   val out: T[] = []
   order.for(i => push(out, arr[i]))
   out

@@ -682,18 +682,14 @@ pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 
 /// `sortBy` permutation (std/array, via a `lin-runtime` FFI import): the stable ascending order of the
 /// indices `0..keys.len()` by `keys[i]`, as a fresh flat `Int32[]`. Orders with `lin_tagged_sort_cmp`
 /// (ADR-127) over borrowed views of the keys, so there is no closure call or allocation per comparison.
-/// `keys` is only read. Faults on a non-array operand and on a packed record-element key array, which
-/// has no key order (object keys are rejected at the `sortBy` call site; reaching one here must not
+/// `keys` is the raw key array (the stdlib declares the parameter as `AnyVal[]`, so the caller creates no
+/// union box that it would have to release); it is only read. Faults on a null array and on a packed
+/// record-element key array, which has no key order (object keys are rejected at the `sortBy` call site; reaching one here must not
 /// silently compare equal).
 // `extern "C-unwind"`: `runtime_fault` panics inside an async boundary and must unwind through this
 // frame to the boundary's catch_unwind (see `lin_tagged_arith`).
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_sort_perm(keys: *const u8) -> *mut crate::array::LinArray {
-    let tv = keys as *const TaggedVal;
-    if tv.is_null() || (*tv).tag != TAG_ARRAY {
-        crate::fault::runtime_fault("sortBy: key array is not an array");
-    }
-    let arr = (*tv).payload as *const crate::array::LinArray;
+pub unsafe extern "C-unwind" fn lin_sort_perm(arr: *const crate::array::LinArray) -> *mut crate::array::LinArray {
     if arr.is_null() {
         crate::fault::runtime_fault("sortBy: key array is null");
     }
@@ -1822,7 +1818,7 @@ mod sort_order_tests {
                 lin_box_float64(f64::NAN),
             ];
             let keys = tagged_arr(&elems);
-            let perm = lin_sort_perm(keys);
+            let perm = lin_sort_perm((*(keys as *const TaggedVal)).payload as *const crate::array::LinArray);
             let got: Vec<i32> = (0..(*perm).len as usize)
                 .map(|i| *((*perm).data as *const i32).add(i))
                 .collect();
