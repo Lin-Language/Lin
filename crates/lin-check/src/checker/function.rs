@@ -672,6 +672,7 @@ impl Checker {
         let self_slot: Option<usize> = fn_name
             .and_then(|n| self.env.lookup(n).map(|info| info.slot))
             .filter(|&s| self.forward_declared.contains(&s));
+        let _number_scope = crate::compat::NumberVarScope::enter(&typed_params.iter().map(|p| &p.ty).collect::<Vec<_>>());
         if let Some(s) = self_slot {
             self.current_fn_self_slots.push((s, type_param_guard.rigid.iter().map(|(id, _)| *id).collect()));
         }
@@ -1049,7 +1050,8 @@ impl Checker {
             } else if i < expected_params.len()
                 && (!matches!(expected_params[i], Type::TypeVar(_))
                     || matches!(expected_params[i], Type::TypeVar(n)
-                        if crate::compat::is_rigid_type_param(n) || self.numeric_tvs.contains(&n)))
+                        if crate::compat::is_rigid_type_param(n)
+                            || (self.numeric_tvs.contains(&n) && crate::compat::type_var_in_scope(n))))
             {
                 // A rigid type parameter of the enclosing generic body (#508) is a known type too:
                 // the untyped `x` of `xs.map(x => f(x))` over `xs: T[]` IS a `T`. So is a `Number`
@@ -1189,6 +1191,7 @@ impl Checker {
         let self_slot: Option<usize> = fn_name
             .and_then(|n| self.env.lookup(n).map(|info| info.slot))
             .filter(|&s| self.forward_declared.contains(&s));
+        let _number_scope = crate::compat::NumberVarScope::enter(&typed_params.iter().map(|p| &p.ty).collect::<Vec<_>>());
         if let Some(s) = self_slot {
             self.current_fn_self_slots.push((s, type_param_guard.rigid.iter().map(|(id, _)| *id).collect()));
         }

@@ -1160,6 +1160,65 @@ impl Drop for RigidSuspend {
 
 /// Every rigid type parameter mentioned in `t` (#525 re-review: the ids a polymorphically
 /// recursive call re-instantiates).
+thread_local! {
+    /// `Number` vars of the parameters of the functions whose bodies are being checked
+    /// (`NumberVarScope`).
+    static SCOPE_NUMBER_VARS: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII scope marking the `Number` vars of a function's parameters as known while its body is
+/// checked: an untyped lambda parameter hinted with one (`xs.reduce(0, (a, b, i) => a + b)` over
+/// `xs: Number[]`) takes it. A callee's own unbound `Number` var (`apply(3, y => y * 2)` with
+/// `g: (Number) => Number`) is not in scope, so the lambda's parameter stays free for the call to
+/// bind, as before #525.
+pub(crate) struct NumberVarScope {
+    mark: usize,
+}
+
+impl NumberVarScope {
+    pub(crate) fn enter(tys: &[&Type]) -> Self {
+        fn collect(t: &Type, out: &mut Vec<u32>) {
+            match t {
+                Type::TypeVar(id) => out.push(*id),
+                Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => collect(e, out),
+                Type::FixedArray(es) | Type::Union(es) | Type::Opaque(_, es) => es.iter().for_each(|e| collect(e, out)),
+                Type::Map { key, value, .. } => {
+                    collect(key, out);
+                    collect(value, out);
+                }
+                Type::Object { fields, .. } => fields.values().for_each(|f| collect(f, out)),
+                Type::Function { params, ret, .. } => {
+                    params.iter().for_each(|pp| collect(pp, out));
+                    collect(ret, out);
+                }
+                _ => {}
+            }
+        }
+        let mut ids = Vec::new();
+        for t in tys {
+            collect(t, &mut ids);
+        }
+        let mark = SCOPE_NUMBER_VARS.with(|r| {
+            let mut r = r.borrow_mut();
+            let mark = r.len();
+            r.extend(ids);
+            mark
+        });
+        NumberVarScope { mark }
+    }
+}
+
+impl Drop for NumberVarScope {
+    fn drop(&mut self) {
+        SCOPE_NUMBER_VARS.with(|r| r.borrow_mut().truncate(self.mark));
+    }
+}
+
+/// True when `id` appears in the parameters of a function whose body is being checked.
+pub(crate) fn type_var_in_scope(id: u32) -> bool {
+    SCOPE_NUMBER_VARS.with(|r| r.borrow().contains(&id))
+}
+
 pub(crate) fn rigid_ids_in(t: &Type, out: &mut Vec<u32>) {
     match t {
         Type::TypeVar(id) => {

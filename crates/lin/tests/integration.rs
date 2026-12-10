@@ -52027,10 +52027,13 @@ fn test_generic_specialisation_verifier_rejects_ill_typed_instantiation() {
     // `Number` is not rigid in the checker (ADR-096 widens a `Number` into a concrete integer
     // target), so a `Float64` instantiation flowing into an integer is caught here.
     let cases: &[(&str, &str, &str)] = &[
+        // The branches join to `Float64` at `Int32` (as the concrete `(x: Int32)` body does),
+        // which does not flow into the declared `Int32`. With a bare `Number` return, the
+        // function returns that `Float64` instead (asserted below).
         (
-            "val f = (x: Number): Number => if x > 0 then 1.5 else x\nprint(f(2.5))\nprint(f(5))\n",
+            "val f = (x: Number): Int32 => if x > 0 then 1.5 else x\nprint(f(5))\n",
             "This call instantiates `f` with type arguments [Int32]",
-            "a branch has type Float64, expected Int32",
+            "the function body has type Float64, expected Int32",
         ),
         (
             "val f = (x: Number): Int32 => x\nprint(f(2))\nprint(f(2.5))\n",
@@ -52048,7 +52051,10 @@ fn test_generic_specialisation_verifier_rejects_ill_typed_instantiation() {
         let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nimport {{ reduce }} from \"std/iter\"\n{body}"));
         assert!(err.contains(at), "expected {at:?} for:\n{body}\ngot:\n{err}");
         assert!(err.contains(what), "expected {what:?} for:\n{body}\ngot:\n{err}");
-    }
+    }    assert_eq!(
+        run("import { print } from \"std/io\"\nval f = (x: Number): Number => if x > 0 then 1.5 else x\nprint(f(2.5))\nprint(f(5))\n"),
+        vec!["1.5", "1.5"]
+    );
 }
 
 /// #525 review: spec §21 holds for instantiated `Number` code. A value only flows into a slot it
@@ -52412,6 +52418,77 @@ print(toString(sh(d)))
 print(toString(sum(ds)))
 "#;
     assert_eq!(run(src), vec!["14", "15", "28", "3"]);
+}
+
+/// #525 round 8: a callback for a `Number` callee parameter, outside any generic body, keeps a
+/// free parameter for the call to bind (`y` is not the callee's unbound `Number` var).
+#[test]
+fn test_generic_number_callback_param_is_bound_by_the_call() {
+    let src = r#"import { print } from "std/io"
+val apply = (x: Number, g: (Number) => Number) => g(x)
+print(apply(3, y => y * 2))
+print(apply(2.5, y => y * 2))
+val b: Int64 = 9000000000
+print(apply(b, y => y + 1))
+"#;
+    assert_eq!(run(src), vec!["6", "5.0", "9000000001"]);
+}
+
+/// #525 round 8: a negative literal at `UInt64` is rejected, as concretely, instead of wrapping
+/// to `18446744073709551615`; so is a branch whose concrete join with `UInt64` is a union.
+#[test]
+fn test_generic_number_negative_literal_at_uint64_is_rejected() {
+    for body in ["n + -1", "n - -1", "if n > 0 then n else -1"] {
+        let err = run_expect_err(&format!(
+            "import {{ print }} from \"std/io\"\nval f = (n: Number) => {body}\nval u: UInt64 = 4\nprint(f(u))\n"
+        ));
+        assert!(err.contains("This call instantiates"), "{body}: {err}");
+    }
+}
+
+/// #525 round 8: a branch join whose concrete type is a union (`UInt32` with `Int32`) is typed as
+/// the union where the concrete program would use it: arithmetic on it is rejected, while
+/// returning or printing it gives the union's value.
+#[test]
+fn test_generic_number_union_join_is_rejected_in_arithmetic() {
+    let err = run_expect_err(
+        "import { print } from \"std/io\"\nval f = (n: Number) => (if n > 3 then n else 1000) + 1\nval u: UInt32 = 4294967295\nprint(f(u))\n",
+    );
+    assert!(err.contains("UInt32 | Int32"), "got:\n{err}");
+    let src = r#"import { print } from "std/io"
+val f = (n: Number) => if n > 3 then n else 1000
+val g = (n: Number) => if n > 10 then n else if n > 0 then 1 else 500
+val u: UInt32 = 4294967295
+val z: UInt32 = 0
+print(f(u))
+print(f(z))
+print(g(u))
+print(g(z))
+"#;
+    assert_eq!(run(src), vec!["4294967295", "1000", "4294967295", "500"]);
+}
+
+/// #525 round 8: a generic calling a generic whose re-joined return differs from its parameter
+/// type (`h` at `UInt8` returns the `Int32` join) is retyped after the callee's spec exists, so
+/// `h(n) + 1` computes in `Int32` (it was an LLVM return-type mismatch). A bare `Number` return is
+/// the body's type, as an un-annotated return is. A record field re-joins the same way.
+#[test]
+fn test_generic_number_nested_call_follows_the_callee_return() {
+    let src = r#"import { print } from "std/io"
+val h = (n: Number): Number => if n > 0 then n else 0
+val f = (n: Number) => h(n) + 1
+val r = (n: Number) => { "b": if n > 0 then n else 9 }
+val a: UInt8 = 255
+val b: Int8 = 127
+val c: Int16 = 32767
+val d: Int64 = 9000000000
+print(f(a))
+print(f(b))
+print(f(c))
+print(f(d))
+print(r(a))
+"#;
+    assert_eq!(run(src), vec!["256", "128", "32768", "9000000001", "{\"b\": 255}"]);
 }
 
 /// #525 re-review: a direct self-recursive call re-instantiates the generic's own type parameters

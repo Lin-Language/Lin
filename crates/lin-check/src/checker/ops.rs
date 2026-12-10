@@ -2,7 +2,7 @@ use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{BinOp, Expr, UnaryOp};
 
 use super::Checker;
-use super::helpers::{check_int_literal_fits, integer_range};
+use super::helpers::integer_range;
 use crate::typed_ir::*;
 use crate::types::Type;
 use crate::widen::widen_numeric;
@@ -102,15 +102,6 @@ impl Checker {
 
     fn widen_go(t: TypedExpr, target: &Type) -> TypedExpr {
         match t {
-            // A literal (e.g. one that adopted a `Number` var, `if n > 0 then n else 300`) is
-            // simply retyped to the target when its value fits it, so it is never first
-            // materialised at the narrower instantiated type (where `300` at `UInt8` would wrap)
-            // and then coerced (#525 round 6).
-            TypedExpr::IntLit(v, ty, s)
-                if ty.is_integer() && target.is_integer() && check_int_literal_fits(v, target, s).is_ok() =>
-            {
-                TypedExpr::IntLit(v, target.clone(), s)
-            }
             TypedExpr::Block { stmts, expr, span, .. } => {
                 let e = Self::widen_go(*expr, target);
                 TypedExpr::Block { stmts, ty: e.ty(), expr: Box::new(e), span }

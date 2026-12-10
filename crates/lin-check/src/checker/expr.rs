@@ -234,6 +234,12 @@ impl Checker {
                 check_int_literal_fits(*v, expected, *span)?;
                 return Ok(TypedExpr::IntLit(*v, expected.clone(), *span));
             }
+            // Against a `Number` var the literal takes the var, as it takes a concrete expected
+            // integer type: each instantiation types it at its own width (a float constant at a
+            // float), and the post-mono verifier rejects a value that does not fit (#525).
+            if self.is_number_var(expected) {
+                return Ok(TypedExpr::IntLit(*v, expected.clone(), *span));
+            }
             // Integer-literal singleton refinement (mirrors ADR-034 for StrLit). A bare integer
             // literal narrows to `IntLit(n)` when the expected type is exactly `IntLit(n)` with the
             // same value, or when it is a closed union of `IntLit` values containing `n`.
@@ -509,7 +515,7 @@ impl Checker {
                 .flat_union_members(expected)
                 .iter()
                 .any(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_)));
-            if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
+            if (self.pushes_into_branches(expected) || array_literal_tails(expected, expr))
                 && array_branches_pushable(expected, expr)
                 && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target || literal_target)
             {
@@ -577,7 +583,7 @@ impl Checker {
         // arm declared `: R` was inferred independently, unioned into `Json | {concrete}`, and
         // that union rejected against `R`). Each arm is now checked against `R` directly.
         if let Expr::Match { scrutinee, arms, span, .. } = expr {
-            if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
+            if (self.pushes_into_branches(expected) || array_literal_tails(expected, expr))
                 && array_branches_pushable(expected, expr)
             {
                 return self.check_match(scrutinee, arms, expected, *span);
@@ -600,7 +606,7 @@ impl Checker {
         // affected (they still go through `infer_expr`, preserving their existing inference).
         // An expected array type whose block tails are all array literals also pushes
         // (`array_literal_tails`).
-        let block_push = expected_pushes_into_branches(expected)
+        let block_push = self.pushes_into_branches(expected)
             || array_literal_tails(expected, expr)
             || matches!((expected, final_expr_of_block(expr)), (Type::FixedArray(_), Some(Expr::Array(..))));
         if let (Expr::Block(stmts, final_expr, span, _), true) = (expr, block_push) {
@@ -1988,9 +1994,7 @@ impl Checker {
         let then_lset = top_level_lambda_set(&then_ty);
         let else_lset = top_level_lambda_set(&else_ty);
         let any_opaque = then_ty.is_opaque_function() || else_ty.is_opaque_function();
-        let mut typed_then = typed_then;
-        let mut typed_else = typed_else;
-        if let Some(nv) = self.adopt_number_var(&mut [(then_branch, &mut typed_then), (else_branch, &mut typed_else)]) {
+        if let Some(nv) = self.number_var_join(&[then_ty.clone(), else_ty.clone()]) {
             return Ok(TypedExpr::If {
                 cond: Box::new(typed_cond),
                 then_br: Box::new(typed_then),
@@ -2012,40 +2016,40 @@ impl Checker {
         })
     }
 
-    /// Branches merging a `Number` var with bare integer literals (`if x > 0 then x else 0`): the
-    /// literals adopt the var, as a literal checked against a `Number` already does, so the merge
-    /// is the var and each instantiation computes at its own type (#525 re-review N2). Without it
-    /// the join picked the literal's `Int32` and an `Int64`/`Float64` instantiation narrowed.
-    /// Returns the var when every non-literal branch has that one `Number` var type (at least one
-    /// does) and every other branch is an unsuffixed integer literal, retyping those literals.
-    /// The post-mono verifier rejects a literal that does not fit an instantiation.
-    pub(crate) fn adopt_number_var(&self, branches: &mut [(&Expr, &mut TypedExpr)]) -> Option<Type> {
+    /// The type of `if`/`match` branches that merge a `Number` var with concretely typed numbers
+    /// (`if n > 0 then n else 300`): the var, standing for "the join at the instantiation". The
+    /// concrete branches keep their own types (the literal stays `Int32`), and once the var is
+    /// instantiated the monomorphizer re-joins the branches exactly as the checker joins them in
+    /// the equivalent concrete program (#525): `UInt8` with `Int32` is `Int32`, `Int64` with
+    /// `Int32` is `Int64`, a float wins. Joining at check time picked the literal's `Int32`, so an
+    /// `Int64` or `Float64` instantiation was truncated. `None` unless every branch is that one
+    /// `Number` var, a concrete number or `Never`, with at least one var and one concrete number.
+    /// Whether `t` is a `Number` var (a numeric type parameter).
+    pub(crate) fn is_number_var(&self, t: &Type) -> bool {
+        matches!(t, Type::TypeVar(id) if self.numeric_tvs.contains(id))
+    }
+
+    /// `expected_pushes_into_branches`, plus a `Number` var: as with a concrete non-default
+    /// width, the branches of an `if`/`match` (and a block's tail) checked against a declared
+    /// `Number` return or a `Number` slot take it, so their literals type at the instantiation
+    /// as they do in the equivalent concrete program (#525).
+    pub(crate) fn pushes_into_branches(&self, expected: &Type) -> bool {
+        expected_pushes_into_branches(expected) || self.is_number_var(expected)
+    }
+
+    pub(crate) fn number_var_join(&self, tys: &[Type]) -> Option<Type> {
         let mut var: Option<u32> = None;
-        let mut has_literal = false;
-        for (src, typed) in branches.iter() {
-            let is_lit = matches!(src, Expr::IntLit(_, None, _)) && matches!(typed, TypedExpr::IntLit(..));
-            if is_lit {
-                has_literal = true;
-                continue;
-            }
-            match typed.ty() {
-                Type::TypeVar(id) if self.numeric_tvs.contains(&id) && var.is_none_or(|v| v == id) => var = Some(id),
+        let mut has_concrete = false;
+        for t in tys {
+            match t {
+                Type::TypeVar(id) if self.numeric_tvs.contains(id) && var.is_none_or(|v| v == *id) => var = Some(*id),
                 Type::Never => {}
+                t if t.is_numeric() && !t.contains_type_var() => has_concrete = true,
                 _ => return None,
             }
         }
         let id = var?;
-        if !has_literal {
-            return None;
-        }
-        for (src, typed) in branches.iter_mut() {
-            if matches!(src, Expr::IntLit(_, None, _)) {
-                if let TypedExpr::IntLit(_, t, _) = &mut **typed {
-                    *t = Type::TypeVar(id);
-                }
-            }
-        }
-        Some(Type::TypeVar(id))
+        has_concrete.then_some(Type::TypeVar(id))
     }
 
     /// Resolve the static type of an `if`/`else` expression given the independently-inferred types
@@ -2514,12 +2518,7 @@ impl Checker {
             typed_arms.push(typed_arm);
         }
         self.consumed_streams = consumed_union;
-        let adopted = {
-            let mut pairs: Vec<(&Expr, &mut TypedExpr)> =
-                arms.iter().zip(typed_arms.iter_mut()).map(|(a, t)| (&a.body, &mut t.body)).collect();
-            self.adopt_number_var(&mut pairs)
-        };
-        let result_type = if let Some(nv) = adopted {
+        let result_type = if let Some(nv) = self.number_var_join(&arm_types) {
             nv
         } else if arm_types.is_empty() { Type::Never } else { unify_types(&drop_empty_array_arms(&arm_types)) };
         // Path-11: a function-typed match (arms returning distinct lambdas) carries the JOIN of the

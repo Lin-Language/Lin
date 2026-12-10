@@ -200,7 +200,10 @@ impl Verifier<'_> {
             TypedStmt::Val { value, ty, annotated, span, .. } | TypedStmt::Var { value, ty, annotated, span, .. } => {
                 self.expr(value);
                 if *annotated {
-                    self.flows_from(Some(value), &value.ty(), ty, *span, "the bound value");
+                    match crate::monomorphize::union_join_of(value) {
+                        Some(u) => self.flows(&u, ty, *span, "the bound value"),
+                        None => self.flows_from(Some(value), &value.ty(), ty, *span, "the bound value"),
+                    }
                 }
             }
             TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => self.expr(value),
@@ -214,12 +217,20 @@ impl Verifier<'_> {
             return;
         }
         match e {
-            // A literal that adopted a `Number` var (ADR-141, `if x > 0 then x else 300`) has the
-            // instantiated type itself, so no slot check sees it: it must fit that type, or it
-            // would silently wrap (`300` at `UInt8` is `44`).
+            // A literal typed by a `Number` var (an operand `x + 300`, a branch of a declared
+            // `Number` slot) has the instantiated type itself, so no slot check sees it: it must
+            // fit that type, as it must in the concrete program, or it would silently wrap (`300`
+            // at `UInt8` is `44`, `-1` at `UInt64` is `18446744073709551615`).
             TypedExpr::IntLit(v, ty, span) => {
-                // (A `UInt64` literal above `Int64::MAX` is stored as its bit pattern in the `i64`.)
-                if ty.is_integer() && !matches!(ty, Type::UInt64) && !int_literal_fits(*v, ty) {
+                // A `UInt64` literal above `Int64::MAX` is stored as its bit pattern in the `i64`,
+                // so a negative value is only known not to fit for a literal that was written
+                // against a `Number` var (an unsuffixed literal fits `Int32`).
+                let fits = if matches!(ty, Type::UInt64) {
+                    *v >= 0 || !self.generic_site(*span)
+                } else {
+                    int_literal_fits(*v, ty)
+                };
+                if ty.is_integer() && !fits {
                     self.fail_with(
                         *span,
                         format!("the literal {v} does not fit in {ty}"),
@@ -251,8 +262,12 @@ impl Verifier<'_> {
                 };
                 if let Some(ok) = check {
                     let what = format!("operator `{sym}`");
-                    self.operand(&left.ty(), ok, *span, &what);
-                    self.operand(&right.ty(), ok, *span, &what);
+                    // An `if`/`match` whose concrete join is a union (`UInt32` with `Int32`) is
+                    // checked as that union, as the concrete program types it.
+                    let lt = crate::monomorphize::union_join_of(left).unwrap_or_else(|| left.ty());
+                    let rt = crate::monomorphize::union_join_of(right).unwrap_or_else(|| right.ty());
+                    self.operand(&lt, ok, *span, &what);
+                    self.operand(&rt, ok, *span, &what);
                 }
                 // An ordering is defined on numbers and strings only (spec §28.10). The checker lets
                 // two values of one type parameter be ordered (`sort`/`min` over `T[]`), so an
@@ -327,7 +342,11 @@ impl Verifier<'_> {
                             }
                             for (i, (a, p)) in args.iter().zip(params.iter()).enumerate() {
                                 let p = crate::monomorphize::subst_type(p, &subs);
-                                self.flows_from(Some(a), &a.ty(), &p, a.span(), &format!("argument {}", i + 1));
+                                let what = format!("argument {}", i + 1);
+                                match crate::monomorphize::union_join_of(a) {
+                                    Some(u) => self.flows(&u, &p, a.span(), &what),
+                                    None => self.flows_from(Some(a), &a.ty(), &p, a.span(), &what),
+                                }
                             }
                         }
                     }
@@ -440,7 +459,7 @@ impl Verifier<'_> {
 }
 
 /// True when integer literal `v` is representable in numeric type `t`.
-fn int_literal_fits(v: i64, t: &Type) -> bool {
+pub(crate) fn int_literal_fits(v: i64, t: &Type) -> bool {
     let (Some(w), true) = (t.bit_width(), t.is_integer()) else { return false };
     if t.is_signed() {
         w >= 64 || (v >= -(1i64 << (w - 1)) && v < (1i64 << (w - 1)))
