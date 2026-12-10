@@ -10,7 +10,10 @@
 # `rc_insert` does not model shows up here as a non-zero count, named by its reason.
 #
 # Usage: scripts/rc-untaken-check.sh [path/to/lin]        (default target/debug/lin)
-#   RC_UNTAKEN_PATHS=...   `lin test` paths to measure (default: the corpus CI runs with LIN_VERIFY_RC)
+#   RC_UNTAKEN_PATHS=...     `lin test` paths to measure (default: the corpus CI runs with LIN_VERIFY_RC,
+#                            plus docs-site/exercises/)
+#   RC_UNTAKEN_PROGRAMS=...  programs to `lin build` (default: benchmarks/, the compare workloads, each example
+#                            project's main.lin and the docs-site programs; set it empty to skip)
 #   RC_UNTAKEN_BUDGET=n    allow up to n untaken classes (for bisecting locally; CI leaves it at 0)
 # Find the offenders with `LIN_RC_UNTAKEN_WARN=1 lin test <path>` (one `[rc-untaken]` line per class,
 # with its function, type and reason) or `LIN_RC_INSERT_WHY=bad` (`[rc-bad]` lines for every untaken
@@ -19,12 +22,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 LIN=${1:-target/debug/lin}
-paths=${RC_UNTAKEN_PATHS:-"stdlib/ examples/ $(ls -d crates/lin/tests/*/ | tr '\n' ' ') benchmarks/compare/raptor/lin-manually-typed"}
+paths=${RC_UNTAKEN_PATHS:-"stdlib/ examples/ $(ls -d crates/lin/tests/*/ | tr '\n' ' ') benchmarks/compare/raptor/lin-manually-typed docs-site/exercises/"}
+# Programs with no test file of their own are BUILT (rc_insert runs before LLVM, so `--no-opt` changes nothing it
+# sees): every benchmark, the compare workloads, each example project's entry point and the docs-site programs.
+progs=${RC_UNTAKEN_PROGRAMS-"$(ls benchmarks/*.lin benchmarks/compare/*/*.lin benchmarks/compare/raptor/lin-manually-typed/src/bench*.lin examples/*/main.lin docs-site/builder/main.lin docs-site/builder/gen-stdlib.lin docs-site/examples/*.lin 2>/dev/null | tr '\n' ' ')"}
 log=$(mktemp)
-trap 'rm -f "$log"' EXIT
+out=$(mktemp -d)
+trap 'rm -rf "$log" "$out"' EXIT
 # A failing test is not this gate's business: the stats lines are printed by every compilation.
 # shellcheck disable=SC2086
 LIN_RC_INSERT_STATS=1 "$LIN" test $paths --timeout 300 < /dev/null > "$log" 2>&1 || true
+for p in $progs; do
+  # a program that fails to build is counted the way `lin test` reports a compile failure
+  LIN_RC_INSERT_STATS=1 "$LIN" build --no-opt "$p" -o "$out/bin" < /dev/null >> "$log" 2>&1 || echo "FAIL (compile) $p" >> "$log"
+done
 python3 -I - "$log" "${RC_UNTAKEN_BUDGET:-0}" <<'EOF'
 import collections, re, sys
 log, budget = sys.argv[1], int(sys.argv[2])

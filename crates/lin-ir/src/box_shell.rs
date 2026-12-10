@@ -282,7 +282,33 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
             break;
         }
     }
-    f.blocks.iter().any(|b| matches!(&b.terminator, Terminator::Return(Some(t)) if set.contains(t)))
+    // What `rc_insert` (the only source of RC) does at a `Return`: it consumes the returned class, and a class the function
+    // does not own (a parameter and its aliases) is `CloneBox`ed first, as is every non-owned incoming of a phi. So a
+    // parameter, or a phi of one, comes back as a NEW box; the caller's shell can only come back through a call or
+    // intrinsic that forwards its argument (`via_call`: such a result and its `Copy` / `Bind` / shell-to-shell `Coerce`
+    // aliases).
+    let mut via_call: HashSet<Temp> = HashSet::new();
+    loop {
+        let before = via_call.len();
+        for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            match i {
+                Instruction::Call { dst, .. } | Instruction::CallIntrinsic { dst, .. } if set.contains(dst) => {
+                    via_call.insert(*dst);
+                }
+                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } if via_call.contains(src) => {
+                    via_call.insert(*dst);
+                }
+                Instruction::Coerce { dst, src, from_ty, to_ty } if via_call.contains(src) && can_be_shell(from_ty) && can_be_shell(to_ty) => {
+                    via_call.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+        if via_call.len() == before {
+            break;
+        }
+    }
+    f.blocks.iter().any(|b| matches!(&b.terminator, Terminator::Return(Some(t)) if via_call.contains(t)))
 }
 
 /// The return-alias facts of a WHOLE program (every module, imports and entry), by symbol name, with

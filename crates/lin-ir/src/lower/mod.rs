@@ -1312,6 +1312,17 @@ impl FuncBuilder {
     }
 
     fn emit(&mut self, mut instr: Instruction) {
+        // EXPERIMENT (stage 9 item 8): the lowerer emits no RC.
+        match instr {
+            Instruction::Retain { .. }
+            | Instruction::Release { .. }
+            | Instruction::FreeBoxShell { .. }
+            | Instruction::FreeBoxShellIfDistinct { .. }
+            | Instruction::ReleaseIfDistinct { .. }
+            | Instruction::ReleaseRawIfDistinct { .. } => return,
+            Instruction::CloneBox { dst, src, .. } => instr = Instruction::Copy { dst, src },
+            _ => {}
+        }
         // ADR-099 boundary: an intrinsic / dynamic type test dispatches on its operands' boxed
         // (`TaggedVal*`) form, but a `S | Null` operand is a raw nullable `*SumNode`. Box it (a fresh
         // +1 materialized map, or the null box) for the duration of the scope.

@@ -1003,6 +1003,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             | Instruction::Retain { .. } => {}
             // A conversion to `Null` never looks inside its source (the value is the constant null).
             Instruction::Coerce { to_ty: Type::Null, .. } => {}
+            // A `Copy` / `Bind` only names the same pointer again (one class): it touches no memory, and a use of the
+            // new name is checked where it happens. (A dead copy can follow the class's end: `rc_insert` ends a class
+            // after its last real use.)
+            Instruction::Copy { .. } | Instruction::Bind { .. } => {}
             other => {
                 let (uses, _) = instr_use_def(other);
                 for u in uses {
@@ -1087,8 +1091,17 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 }
                 define(cx, &mut st, *dst, Acct::Held(1), block, sink);
             }
-            Instruction::MakeCell { init, .. } => consume_if_heap(cx, &mut st, *init, block, sink, "a cell init"),
-            Instruction::CellSet { value, .. } => consume_if_heap(cx, &mut st, *value, block, sink, "a cell store"),
+            // A cell takes over the value it is given; a boxed union whole, shell and payload (codegen stores the box
+            // pointer and releases the old box on the next store and at `FreeCell`), like a module slot below. (The
+            // lowerer used to hand a union cell a `CloneBox` this model did not track; `rc_insert` consumes the value.)
+            Instruction::MakeCell { init: t, .. } | Instruction::CellSet { value: t, .. } => {
+                let what = if matches!(instr, Instruction::MakeCell { .. }) { "a cell init" } else { "a cell store" };
+                if is_heap(func, *t) {
+                    consume_if_heap(cx, &mut st, *t, block, sink, what);
+                } else if is_tracked_temp(func, *t) {
+                    take(cx, &mut st, *t, block, sink, what, false);
+                }
+            }
             // A write into a PACKED record retains the new field value and releases the old one
             // (codegen `FieldSet`), so the source stays owned and is released at scope exit; only the
             // map-backed setter takes the reference over.
