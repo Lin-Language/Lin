@@ -12,14 +12,30 @@ import { Route, StopTimeEntry, Timetable } from "./timetable"
 val running: Service = {
   "startDate": 20180101,
   "endDate": 20991231,
-  "days": { 0: true, 1: true, 2: true, 3: true, 4: true, 5: true, 6: true },
+  "days": {
+    0: true,
+    1: true,
+    2: true,
+    3: true,
+    4: true,
+    5: true,
+    6: true
+  },
   "dates": {}
 }
 
 val notRunning: Service = {
   "startDate": 20180101,
   "endDate": 20991231,
-  "days": { 0: true, 1: true, 2: true, 3: true, 4: true, 5: false, 6: true },
+  "days": {
+    0: true,
+    1: true,
+    2: true,
+    3: true,
+    4: true,
+    5: false,
+    6: true
+  },
   "dates": {}
 }
 
@@ -29,7 +45,15 @@ val trip = (id: String, dep: UInt32, svc: Service): Trip =>
     "tripId": id,
     "serviceId": "1",
     "service": svc,
-    "stopTimes": [{ "stop": "A", "arrivalTime": dep, "departureTime": dep, "pickUp": true, "dropOff": true }]
+    "stopTimes": [
+      {
+        "stop": "A",
+        "arrivalTime": dep,
+        "departureTime": dep,
+        "pickUp": true,
+        "dropOff": true
+      }
+    ]
   }
 
 val friday: DayOfWeek = 5
@@ -40,7 +64,13 @@ val makeTimetable = (trips: Trip[]): Timetable =>
   val numStops: UInt32 = 1u32
   val numTrips = trips.length().toUInt32()
   val tripsBase: UInt32 = 0u32
-  val route: Route = { "stopTimesBase": 0u32, "routeStopsBase": 0u32, "tripsBase": tripsBase, "numStops": numStops, "numTrips": numTrips }
+  val route: Route = {
+    "stopTimesBase": 0u32,
+    "routeStopsBase": 0u32,
+    "tripsBase": tripsBase,
+    "numStops": numStops,
+    "numTrips": numTrips
+  }
   val st: StopTimeEntry[] = []
   // One service slot per trip (no dedup): this fixture reuses serviceId "1" across distinct
   // service calendars, so per-trip slots keep them distinct.
@@ -78,7 +108,11 @@ val factory1 = makeRouteScannerFactory(1)
 
 val s = suite("raptor/route-scanner", [
   test("returns the earliest reachable trip", () =>
-    val trips = [trip("t1000", 1000, running), trip("t1100", 1100, running), trip("t1200", 1200, running)]
+    val trips = [
+      trip("t1000", 1000, running),
+      trip("t1100", 1100, running),
+      trip("t1200", 1200, running)
+    ]
     val tt = makeTimetable(trips)
     val sc = factory1(20180615, friday)
     val idx = getTrip(sc, tt, routeId0, 0, 1000)
@@ -88,7 +122,11 @@ val s = suite("raptor/route-scanner", [
   ),
 
   test("skips trips that depart before the requested time", () =>
-    val trips = [trip("t1000", 1000, running), trip("t1100", 1100, running), trip("t1200", 1200, running)]
+    val trips = [
+      trip("t1000", 1000, running),
+      trip("t1100", 1100, running),
+      trip("t1200", 1200, running)
+    ]
     val tt = makeTimetable(trips)
     val sc = factory1(20180615, friday)
     val idx = getTrip(sc, tt, routeId0, 0, 1150)
@@ -98,7 +136,10 @@ val s = suite("raptor/route-scanner", [
   ),
 
   test("returns -1 when no trip is reachable", () =>
-    val trips = [trip("t1000", 1000, running), trip("t1200", 1200, running)]
+    val trips = [
+      trip("t1000", 1000, running),
+      trip("t1200", 1200, running)
+    ]
     val tt = makeTimetable(trips)
     val sc = factory1(20180615, friday)
     [
@@ -107,7 +148,10 @@ val s = suite("raptor/route-scanner", [
   ),
 
   test("skips a service that is not running that day", () =>
-    val trips = [trip("t1000", 1000, notRunning), trip("t1100", 1100, running)]
+    val trips = [
+      trip("t1000", 1000, notRunning),
+      trip("t1100", 1100, running)
+    ]
     val tt = makeTimetable(trips)
     val sc = factory1(20180615, friday)
     val idx = getTrip(sc, tt, routeId0, 0, 1000)

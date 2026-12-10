@@ -14,7 +14,7 @@ pub use lin_codegen::PgoMode;
 use lin_lex::Lexer;
 use lin_parse::ast::{Module, Stmt};
 use lin_parse::Parser;
-use lin_ir::{lower_module_with_imports, rc_elide};
+use lin_ir::rc_elide;
 
 mod toolchain;
 pub use toolchain::{run_embedded_lld, LLD_SUBCOMMAND, RUNTIME_STAMP, STAMP_SUBCOMMAND};
@@ -129,6 +129,9 @@ struct CheckedFrontEnd {
     imported_modules: HashMap<String, TypedModule>,
     import_order: Vec<String>,
     import_sources: HashMap<String, (String, String)>,
+    /// The entry module's own canonical key (`./main`): the key a dependency's `import ".../main"`
+    /// resolves to when it imports the entry back (#298).
+    entry_key: String,
     /// Non-error diagnostics (warnings) produced while checking the main module.
     warnings: Vec<lin_common::Diagnostic>,
 }
@@ -153,10 +156,15 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
-    let base_dir = source_path.parent().unwrap_or(Path::new(".")).to_path_buf();
+    // A bare filename (`lin build main.lin`) has an empty parent; use `.` so module keys stay
+    // root-relative (and so deterministic) instead of absolute.
+    let base_dir = match source_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
 
     // 2. Lex + Parse
-    let ast_module = parse_source(&source).map_err(CompileError::TypeCheck)?;
+    let mut ast_module = parse_source(&source).map_err(CompileError::TypeCheck)?;
 
     // 3a. Pre-resolve imports so we know real export types before checking the main module.
     // `import_order` preserves DFS insertion order so codegen registers dependencies first.
@@ -164,12 +172,21 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     let mut import_order: Vec<String> = Vec::new();
     // import_sources holds (abs_source_path, source_text) for user-defined (non-stdlib) imports only.
     let mut import_sources: HashMap<String, (String, String)> = HashMap::new();
-    pre_resolve_imports_from_ast(&ast_module, &base_dir, source_path, &mut imported_modules, &mut import_order, &mut import_sources)?;
+    pre_resolve_imports_from_ast(&mut ast_module, &base_dir, source_path, &mut imported_modules, &mut import_order, &mut import_sources)?;
 
+    // The entry module's tag: its canonical path relative to its own directory (the project root).
+    let main_tag = tag_of(
+        &source_path.canonicalize().unwrap_or_else(|_| source_path.to_path_buf()).to_string_lossy(),
+        &base_dir,
+    );
+    let entry_key = {
+        let identity = module_identity_of_file(source_path);
+        module_key("<entry>", &identity, &base_dir)
+    };
     // 3b. Type check main module with pre-resolved import types.
     // `check_warnings` carries non-error diagnostics (e.g. the streams must-use WARNING); the
     // callers (`check()` / `compile()`) render them — `check_front_end` only collects.
-    let (typed_module, check_warnings) = check_module_with_imports(&ast_module, &imported_modules, false)
+    let (typed_module, check_warnings) = check_module_with_imports(&ast_module, &imported_modules, false, &main_tag)
         .map_err(CompileError::TypeCheck)?;
 
     // Path-11 Leg 2, Stage 1 — shadow lambda-set statistics (env-gated; zero cost when off).
@@ -186,6 +203,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
         imported_modules,
         import_order,
         import_sources,
+        entry_key,
         warnings: check_warnings,
     })
 }
@@ -250,6 +268,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         imported_modules,
         import_order,
         import_sources,
+        entry_key,
         warnings,
     } = check_front_end(&opts.source_path)?;
 
@@ -340,11 +359,23 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
     // resolution works correctly (dependencies must be registered before dependents). Each
     // imported module is lowered and compiled through the same LinIR pipeline as the main
     // module (compile_import_from_ir).
+    // #298: a dependency that imports the ENTRY module back (a supported cycle) resolves it to
+    // `entry_key`. The entry is compiled once, as the main module, under the import-style symbols
+    // those importers call; compiling it again here as an ordinary import would duplicate its
+    // init and give it a second set of globals.
+    let entry_imported_back = import_order.contains(&entry_key);
+    // Phase 1: lower every import (ownership conventions + representation inference). Whether an indirect call can
+    // hand back its union argument depends on every function of the program (a callback is compiled after the stdlib
+    // combinator that calls it), so the return-alias facts are computed over all modules before any pass that uses
+    // them runs (phase 2).
+    let mut staged: Vec<(&String, lin_ir::LinModule)> = Vec::new();
     for path in &import_order {
+        if entry_imported_back && *path == entry_key {
+            continue;
+        }
         let imp_module = imported_modules.get(path).unwrap();
-        let src = if opts.coverage { import_sources.get(path) } else { None };
         let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
-        cg.compile_import_from_ir(path, imp_module, src, &imported_modules, replaced, &replaced_by_path);
+        staged.push((path, cg.lower_import_ir(path, imp_module, &imported_modules, replaced, &replaced_by_path)));
     }
 
     // Compile the main module through LinIR.
@@ -358,7 +389,12 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
                 }
             }
         }
-        let (mut ir_module, mono_diags) = lower_module_with_imports(&typed_module, &imported_modules, &replaced_by_path);
+        let (mut ir_module, mono_diags) = lin_ir::lower_entry_module_with_imports(
+            &typed_module,
+            &imported_modules,
+            &replaced_by_path,
+            if entry_imported_back { Some(entry_key.as_str()) } else { None },
+        );
         // Monomorphization diagnostics: errors (e.g. an uninferrable type parameter) abort the
         // build; warnings (e.g. specialization-budget overflow → boxed fallback) are rendered but
         // do not stop compilation, since the fallback still produces a correct program.
@@ -368,11 +404,20 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         for w in &warnings {
             w.render(&opts.source_path.to_string_lossy(), &source);
         }
+        // Stage-1 drift gate (docs/COMPILER.md): compare the frozen pre-classify predicates with the
+        // live `classify`-based ones over every type in the lowered module. The type registries are
+        // thread-local, so this has to run here, in-process, right after lowering.
+        if std::env::var_os("LIN_CONV_TRACE").is_some() {
+            for line in lin_ir::conv_coerce_report(&ir_module) {
+                eprintln!("{line}");
+            }
+        }
         if !errors.is_empty() {
             return Err(CompileError::TypeCheck(errors));
         }
-        // Representation-inference pass (repr.rs) — runs after monomorphize+lower, immediately
-        // before rc_elide so RC sees representation-stable IR. STAGE 3: stores the per-temp repr
+        // Representation-inference pass (repr.rs) — runs after monomorphize+lower and before every
+        // ownership pass (box-shell resolution, rc_insert, rc_elide), so RC sees representation-stable
+        // IR; the flat-nullable decision follows it directly. STAGE 3: stores the per-temp repr
         // table on each `func.repr` for codegen to consume at every packed-vs-boxed DECIDE / ASSUME
         // site; in debug builds also asserts the Stage-2 oracle (new analysis == old type
         // predicates) + the soundness verifier.
@@ -387,9 +432,23 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         if std::env::var("LIN_OWNERSHIP_SHADOW").is_ok() {
             emit_ownership_shadow_report(&ir_module, &opts.source_path.to_string_lossy());
         }
-        // 0xFE inline gate: must run BEFORE repr::run so repr seeding sees the updated inline flags.
-        lin_ir::escape::analyze_array_inline(&mut ir_module);
         lin_ir::repr::run(&mut ir_module);
+        // Representation is settled before ownership, by one authority: which `Scalar | Null` temps are held flat
+        // is decided here, and every later pass (shell-free resolution, insertion, elision) reads it.
+        lin_ir::repr::mark_flat_nullable(&mut ir_module);
+        // Phase 2: with the whole program lowered, compute the return-alias facts once and finish every module.
+        cg.import_ret_alias = {
+            let mods: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();
+            lin_ir::box_shell::whole_program_alias_facts(&mods)
+        };
+        for (path, ir) in staged {
+            let imp_module = imported_modules.get(path).unwrap();
+            let src = if opts.coverage { import_sources.get(path) } else { None };
+            let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
+            cg.finish_import_from_ir(path, ir, imp_module, src, replaced);
+        }
+        lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &cg.import_ret_alias, true);
+        lin_ir::rc_insert::run(&mut ir_module, &cg.import_ret_alias, true);
         rc_elide::elide_rc(&mut ir_module, &cg.import_named_convs);
         // Sealed-records Stage 4: mark non-escaping all-scalar sealed-record constructions for
         // stack allocation AND suppress their Retain/Release emission (see lin_ir::escape). Runs
@@ -417,11 +476,13 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         lin_ir::bounds_elide::elide_bounds(&mut ir_module);
         lin_ir::substr_map_fuse::run(&mut ir_module);
         lin_ir::getset_map_fuse::run(&mut ir_module);
-        lin_ir::repr::mark_flat_nullable(&mut ir_module);
+        // (the flat proof made before ownership still holds after every pass)
+        lin_ir::repr::assert_flat_nullable(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,
         // OFF by default so it can never affect a normal build. Runs on the FINAL lowered IR (after
         // RC insertion + rc_elide + escape stack-alloc) and reports per-path leak / over-release /
         // use-after-release imbalances to stderr. Never mutates `ir_module`.
+        lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         lin_ir::rc_verify::verify_if_enabled(&ir_module, &opts.source_path.to_string_lossy());
         cg.compile_module_from_ir(&ir_module);
     }
@@ -558,7 +619,11 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
 // v12 (perf/nullable-sum-child-slots, ADR-100): `TypedModule` gained `sum_aliases`.
 // v13: `sum_aliases` holds (name, expanded union) for this module's own aliases only.
 // v14 (ADR-101): `sum_aliases` also holds this module's sealed RECORD aliases (name, record).
-const CACHE_FORMAT_VERSION: u32 = 14;
+// v15 (simplification stage 3): `Type::Named` carries a module-qualified declaration id
+// (`Name@<tag>`); `TypedModule`/`ModuleSignature` gained `module_tag`, `TypedModule` gained `decls`.
+// v16 (ADR-137): `Type::Opaque` gained type arguments (`Opaque(String, Vec<Type>)`), shifting its
+// bincode payload.
+const CACHE_FORMAT_VERSION: u32 = 16;
 
 /// Hash of the compiler sources that affect typed output, computed by `build.rs`.
 const COMPILER_FINGERPRINT: &str = env!("LIN_COMPILER_FINGERPRINT");
@@ -601,12 +666,14 @@ fn cache_key_salt() -> String {
 /// byte-identical source but a changed import signature produce DIFFERENT keys, so a dependent is
 /// never served a `.typed` that was checked against an older version of its imports (the core
 /// stale-cache bug). `import_content_hashes` are sorted so the key is independent of import order.
-fn compute_cache_key(source: &str, import_content_hashes: &[String]) -> String {
+fn compute_cache_key(source: &str, tag: &str, import_content_hashes: &[String]) -> String {
     use sha2::{Sha256, Digest};
     let mut sorted: Vec<&String> = import_content_hashes.iter().collect();
     sorted.sort();
     let mut hasher = Sha256::new();
     hasher.update(cache_key_salt().as_bytes());
+    hasher.update(b"\0tag\0");
+    hasher.update(tag.as_bytes());
     hasher.update(b"\0src\0");
     hasher.update(source.as_bytes());
     hasher.update(b"\0imports\0");
@@ -725,6 +792,18 @@ fn parse_source(source: &str) -> Result<Module, Vec<lin_common::Diagnostic>> {
     Ok(module)
 }
 
+/// The identity tag of a module: a hash of its RESOLVED IDENTITY, i.e. its path relative to the
+/// project root (the entry module's directory; `std/...` for the embedded stdlib), see
+/// `Type::module_tag_for`. Every `type` declaration the module makes gets the id `Name@<tag>`
+/// (`Type::decl_id`), so same-named types from different modules can never be confused
+/// (simplification stage 3). Deliberately NOT a hash of the source text: two modules with identical
+/// text but different resolved imports live at different paths, and a comment edit must not move
+/// every declaration id (and so every dependent's cache key). The tag is also folded into the
+/// module's cache key, so a cached typed module is only reused under the tag it was checked with.
+fn tag_of(identity: &str, root: &Path) -> String {
+    Type::module_tag_for(&Type::rel_module_path(identity, root))
+}
+
 /// Build an import_types map from already-typed imported modules, then type-check `ast_module`.
 /// Uses `ModuleSignature` for each import — only needs the public name→type map, not the full IR.
 /// On success returns the `TypedModule` together with the checker's non-error diagnostics
@@ -733,12 +812,19 @@ fn check_module_with_imports(
     ast_module: &Module,
     imported_modules: &HashMap<String, TypedModule>,
     lenient_json: bool,
+    tag: &str,
 ) -> Result<(TypedModule, Vec<lin_common::Diagnostic>), Vec<lin_common::Diagnostic>> {
     let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
     let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
+    let mut import_module_tags: HashMap<String, String> = HashMap::new();
+    let mut import_value_exports: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for (path, imp_module) in imported_modules {
         let sig = ModuleSignature::from_module(imp_module);
+        for name in &sig.value_exports {
+            import_value_exports.insert((path.clone(), name.clone()));
+        }
+        import_module_tags.insert(path.clone(), sig.module_tag.clone());
         for (name, ty) in sig.exports {
             import_type_map.insert((path.clone(), name), ty);
         }
@@ -753,8 +839,12 @@ fn check_module_with_imports(
         }
     }
     let mut checker = Checker::new();
+    checker.module_tag = tag.to_string();
+    checker.import_module_tags = import_module_tags;
+    checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
+    checker.import_value_exports = import_value_exports;
     checker.stdlib_export_index = build_stdlib_export_index();
     checker.import_type_decls = import_type_decls;
     // Every import here is a fully-resolved `TypedModule`, so unknown-export validation is safe.
@@ -789,14 +879,23 @@ fn check_module_with_seeded_imports(
     imported_modules: &HashMap<String, TypedModule>,
     seeded: &HashMap<(String, String), Type>,
     seeded_types: &HashMap<(String, String), (Vec<String>, Type)>,
+    seeded_values: &std::collections::HashSet<(String, String)>,
+    peer_tags: &HashMap<String, String>,
     lenient_json: bool,
+    tag: &str,
 ) -> Result<(TypedModule, Vec<lin_common::Diagnostic>), Vec<lin_common::Diagnostic>> {
     let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
     let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
+    let mut import_module_tags: HashMap<String, String> = peer_tags.clone();
+    let mut import_value_exports: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // Already-resolved (acyclic) imports first.
     for (path, imp_module) in imported_modules {
         let sig = ModuleSignature::from_module(imp_module);
+        for name in &sig.value_exports {
+            import_value_exports.insert((path.clone(), name.clone()));
+        }
+        import_module_tags.insert(path.clone(), sig.module_tag.clone());
         for (name, ty) in sig.exports {
             import_type_map.insert((path.clone(), name), ty);
         }
@@ -810,6 +909,7 @@ fn check_module_with_seeded_imports(
             );
         }
     }
+    import_value_exports.extend(seeded_values.iter().cloned());
     // Provisional peer signatures from within the SCC override/augment the map (a peer is not in
     // `imported_modules` yet, so this is the only source of its type).
     for ((path, name), ty) in seeded {
@@ -822,8 +922,12 @@ fn check_module_with_seeded_imports(
         import_type_decls.insert((path.clone(), name.clone()), decl.clone());
     }
     let mut checker = Checker::new();
+    checker.module_tag = tag.to_string();
+    checker.import_module_tags = import_module_tags;
+    checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
+    checker.import_value_exports = import_value_exports;
     checker.stdlib_export_index = build_stdlib_export_index();
     checker.import_type_decls = import_type_decls;
     // Only the acyclic deps (`imported_modules`) are fully resolved. The seeded SCC peers carry
@@ -948,6 +1052,11 @@ fn closest_stdlib_module(import_path: &str, max_dist: usize) -> Option<String> {
     .map(|s| s.to_string())
 }
 
+/// The identity of a module given its own file path (the entry module).
+fn module_identity_of_file(file: &Path) -> String {
+    file.canonicalize().unwrap_or_else(|_| file.to_path_buf()).to_string_lossy().to_string()
+}
+
 /// A module's stable identity for cycle detection. Stdlib paths (`std/...`) are already
 /// canonical; user modules are keyed by their canonicalised absolute file path so that two
 /// different spellings of the same file (`../a` vs `a`) map to one identity.
@@ -963,12 +1072,25 @@ fn module_identity(path: &str, base_dir: &Path) -> String {
         .to_string()
 }
 
+/// The canonical, importer-independent key of a module: `std/...` as is; a user module as its path
+/// relative to the project root (the entry module's directory), `.lin` stripped and `./`-prefixed
+/// (`./a/leaf`, `../shared/x`). Deterministic across checkouts, unique per file.
+fn module_key(path: &str, identity: &str, root: &Path) -> String {
+    if stdlib_source(path).is_some() {
+        return path.to_string();
+    }
+    let rel = Type::rel_module_path(identity, root);
+    let rel = rel.strip_suffix(".lin").unwrap_or(&rel);
+    if rel.starts_with("..") { rel.to_string() } else { format!("./{}", rel) }
+}
+
 /// A loaded-but-not-yet-checked import module, keyed in `ImportGraph` by its stable identity.
 struct LoadedModule {
-    /// Every import-path string this module was reached by, in first-seen order. Codegen mangles
-    /// an imported symbol from the importer's path string, so each distinct spelling needs its own
-    /// compiled copy (the registration loop emits one `cache`/`order` entry per path string).
-    paths: Vec<String>,
+    /// The module's canonical key (`module_key`): what every importer's `Stmt::Import::path` is
+    /// rewritten to, so the type/`cache`/`order` tables, codegen symbol names and `replace`
+    /// bookkeeping all key on module identity, never on the importer's spelling (#296). One compiled
+    /// copy per module regardless of how many spellings reach it.
+    key: String,
     ast: Module,
     src_text: String,
     /// Directory imports inside this module resolve relative to.
@@ -976,6 +1098,8 @@ struct LoadedModule {
     /// `Some(abs_path)` for user (non-stdlib) modules; `None` for the embedded stdlib.
     abs_path: Option<String>,
     is_stdlib: bool,
+    /// This module's identity tag (`tag_of`): path relative to the project root, not source text.
+    tag: String,
     /// Identities of the modules this module imports (graph adjacency).
     deps: Vec<String>,
 }
@@ -984,6 +1108,8 @@ struct LoadedModule {
 /// (keyed by stable identity). SCC analysis runs over this graph so genuine cycles can be
 /// type-checked together instead of being rejected outright.
 struct ImportGraph {
+    /// The project root module tags are relative to (the entry module's directory).
+    root: PathBuf,
     /// identity -> loaded module.
     modules: HashMap<String, LoadedModule>,
     /// Insertion order of identities (first-seen DFS order), used to keep SCC processing and the
@@ -995,28 +1121,29 @@ struct ImportGraph {
 /// module once keyed by identity. Records adjacency (and every path string each module is reached
 /// by) without type-checking anything yet.
 fn build_import_graph(
-    ast_module: &Module,
+    ast_module: &mut Module,
     base_dir: &Path,
     current_file: &str,
     graph: &mut ImportGraph,
 ) -> Result<Vec<String>, CompileError> {
     let mut deps = Vec::new();
-    for stmt in &ast_module.statements {
+    for stmt in &mut ast_module.statements {
         let Stmt::Import { path, span, .. } = stmt else { continue };
         let identity = module_identity(path, base_dir);
         deps.push(identity.clone());
+        // Rewrite the importer's spelling to the module's canonical key (#296): from here on the
+        // path string IS the module identity, so `./leaf` reached from two directories can never
+        // be conflated by the checker, the cache or codegen.
+        let key = module_key(path, &identity, &graph.root);
+        let spelling = std::mem::replace(path, key.clone());
+        let path = &spelling;
+        let span = &*span;
 
-        if let Some(existing) = graph.modules.get_mut(&identity) {
-            // Already loaded — just record this additional path spelling (so it gets its own
-            // compiled copy + mangled symbols, matching the per-path-string registration the
-            // non-cyclic resolver has always produced for absolute-vs-relative spellings).
-            if !existing.paths.contains(path) {
-                existing.paths.push(path.clone());
-            }
+        if graph.modules.contains_key(&identity) {
             continue;
         }
 
-        let (ast, src_text, imported_base, abs_path, is_stdlib) =
+        let (mut ast, src_text, imported_base, abs_path, is_stdlib) =
             if let Some(src) = stdlib_source(path.as_str()) {
                 // Stdlib sources are embedded strings (not on disk), so we leave parse-error
                 // diagnostics untagged (file: None). The renderer will fall back to the entry
@@ -1054,28 +1181,32 @@ fn build_import_graph(
                     let abs = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
                     CompileError::TypeCheck(tag_diagnostics(diags, Some(&abs.to_string_lossy())))
                 })?;
-                let imported_base = file_path.parent().unwrap_or(base_dir).to_path_buf();
+                // Resolve the module's own imports from where the file REALLY lives, so a module
+                // reached through a symlink sees its real neighbours, whichever path found it first.
                 let abs = file_path.canonicalize().unwrap_or(file_path);
+                let imported_base = abs.parent().unwrap_or(base_dir).to_path_buf();
                 (ast, src, imported_base, Some(abs.to_string_lossy().to_string()), false)
             };
 
         // Insert a placeholder before recursing so a cycle back to this identity finds it
         // (and does not reload it). `deps` is filled in after the recursive load returns.
         graph.modules.insert(identity.clone(), LoadedModule {
-            paths: vec![path.clone()],
-            ast: ast.clone(),
+            key: key.clone(),
+            ast: Module { statements: Vec::new(), span: ast.span },
             src_text,
             base_dir: imported_base.clone(),
             abs_path: abs_path.clone(),
             is_stdlib,
+            tag: tag_of(&identity, &graph.root),
             deps: Vec::new(),
         });
         graph.order.push(identity.clone());
 
         let child_file = abs_path.as_deref().unwrap_or("<stdlib>");
-        let child_deps = build_import_graph(&ast, &imported_base, child_file, graph)?;
+        let child_deps = build_import_graph(&mut ast, &imported_base, child_file, graph)?;
         if let Some(m) = graph.modules.get_mut(&identity) {
             m.deps = child_deps;
+            m.ast = ast;
         }
     }
     Ok(deps)
@@ -1232,14 +1363,14 @@ fn walk_stmt_exprs(stmt: &Stmt, f: &mut impl FnMut(&lin_parse::ast::Expr)) {
 /// no userland annotations required (function-reference cycles). Genuine value-init cycles are
 /// still rejected with a clean diagnostic.
 fn pre_resolve_imports_from_ast(
-    ast_module: &Module,
+    ast_module: &mut Module,
     base_dir: &Path,
     _entry_path: &Path,
     cache: &mut HashMap<String, TypedModule>,
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
 ) -> Result<(), CompileError> {
-    let mut graph = ImportGraph { modules: HashMap::new(), order: Vec::new() };
+    let mut graph = ImportGraph { root: base_dir.to_path_buf(), modules: HashMap::new(), order: Vec::new() };
     build_import_graph(ast_module, base_dir, &_entry_path.display().to_string(), &mut graph)?;
     let sccs = tarjan_sccs(&graph);
 
@@ -1276,7 +1407,7 @@ fn module_cache_key(m: &LoadedModule, dep_hashes: &HashMap<String, String>) -> S
         .iter()
         .filter_map(|dep| dep_hashes.get(dep).cloned())
         .collect();
-    compute_cache_key(&m.src_text, &import_hashes)
+    compute_cache_key(&m.src_text, &m.tag, &import_hashes)
 }
 
 /// Resolve one acyclic module: consult the `.lin-cache`, else type-check it against the already
@@ -1303,13 +1434,16 @@ fn resolve_singleton(
         lin_check::types::Type::restore_sum_aliases(&cached.sum_aliases);
         let sig = load_signature(&key, &m.base_dir)
             .unwrap_or_else(|| ModuleSignature::from_module(&cached));
+        // Likewise the opaque-type display registry: a cached module never re-resolves its `type Name = opaque`
+        // declarations, so register the ids its signature mentions (#466).
+        sig.register_opaque_ids();
         save_signature(&key, &sig, &m.base_dir);
         dep_hashes.insert(identity.to_string(), sig.content_hash());
         register_resolved(m, cached, cache, order, import_sources);
         return Ok(());
     }
 
-    let (typed, _warnings) = check_module_with_imports(&m.ast, cache, m.is_stdlib)
+    let (typed, _warnings) = check_module_with_imports(&m.ast, cache, m.is_stdlib, &m.tag)
         .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
     let sig = ModuleSignature::from_module(&typed);
     save_cache(&key, &typed, &m.base_dir);
@@ -1330,16 +1464,15 @@ fn register_resolved(
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
 ) {
-    for path in &m.paths {
-        if cache.contains_key(path) {
-            continue;
-        }
-        if let Some(ap) = &m.abs_path {
-            import_sources.entry(path.clone()).or_insert((ap.clone(), m.src_text.clone()));
-        }
-        order.push(path.clone());
-        cache.insert(path.clone(), typed.clone());
+    let path = &m.key;
+    if cache.contains_key(path) {
+        return;
     }
+    if let Some(ap) = &m.abs_path {
+        import_sources.entry(path.clone()).or_insert((ap.clone(), m.src_text.clone()));
+    }
+    order.push(path.clone());
+    cache.insert(path.clone(), typed);
 }
 
 /// Emit the SHADOW-MODE ownership report (Path-10/11 Leg 1) to stderr. Report-only: it never
@@ -1443,11 +1576,25 @@ fn check_scc(
             acyclic_type_decls.insert((path.clone(), name), decl);
         }
     }
+    // path-string -> module tag for every SCC peer (and each acyclic import), so a peer's imported
+    // type keeps the declaring module's identity.
+    let mut peer_tags: HashMap<String, String> = HashMap::new();
+    for m in &members {
+        peer_tags.insert(m.key.clone(), m.tag.clone());
+    }
+    let mut acyclic_tags: HashMap<String, String> = HashMap::new();
+    for (path, imp_module) in cache.iter() {
+        acyclic_tags.insert(path.clone(), imp_module.module_tag.clone());
+    }
     let mut provisional_types: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
     for _pass in 0..members.len().max(1) {
         let before = provisional_types.clone();
         for m in &members {
             let mut checker = Checker::new();
+            checker.module_tag = m.tag.clone();
+            checker.seed_foreign_decls(cache.values().flat_map(|t| t.decls.iter()));
+            checker.import_module_tags = acyclic_tags.clone();
+            checker.import_module_tags.extend(peer_tags.clone());
             // Acyclic imported type aliases first; provisional SCC-peer aliases override them.
             checker.import_type_decls = acyclic_type_decls.clone();
             checker.import_type_decls.extend(provisional_types.clone());
@@ -1455,9 +1602,7 @@ fn check_scc(
             checker.allow_intrinsics =
                 m.is_stdlib || std::env::var_os("LIN_ALLOW_INTRINSICS").is_some();
             for (name, decl) in checker.collect_exported_type_decls(&m.ast) {
-                for p in &m.paths {
-                    provisional_types.insert((p.clone(), name.clone()), decl.clone());
-                }
+                provisional_types.insert((m.key.clone(), name.clone()), decl.clone());
             }
         }
         // Settle once a pass neither adds a binding nor refines an existing one (an alias that
@@ -1474,17 +1619,20 @@ fn check_scc(
     // signatures accurate — a function whose parameter is a peer record must advertise that record
     // (its concrete representation) so callers box/seal the argument consistently with the callee.
     let mut provisional: HashMap<(String, String), Type> = HashMap::new();
+    let mut provisional_values: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let no_values: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for m in &members {
         let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, m.is_stdlib)
+            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &no_values, &peer_tags, m.is_stdlib, &m.tag)
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
         let sig = ModuleSignature::from_module(&typed);
+        for name in &sig.value_exports {
+            provisional_values.insert((m.key.clone(), name.clone()));
+        }
         for (name, ty) in sig.exports {
             // Seed under every path string this member is reached by, so a peer importing it by
             // any spelling finds the provisional type.
-            for p in &m.paths {
-                provisional.insert((p.clone(), name.clone()), ty.clone());
-            }
+            provisional.insert((m.key.clone(), name), ty);
         }
     }
 
@@ -1496,15 +1644,14 @@ fn check_scc(
         let mut peer_value_imports: std::collections::HashSet<String> = std::collections::HashSet::new();
         for stmt in &m.ast.statements {
             if let Stmt::Import { bindings, path, .. } = stmt {
-                let dep_identity = module_identity(path, &m.base_dir);
-                if !scc.iter().any(|s| s == &dep_identity) {
+                // `path` is the canonical key; an SCC peer is a member carrying that key.
+                if !members.iter().any(|mm| &mm.key == path) {
                     continue;
                 }
                 for b in bindings {
-                    let is_value = matches!(
-                        provisional.get(&(path.clone(), b.name.clone())),
-                        Some(t) if !matches!(t, Type::Function { .. })
-                    );
+                    let key = (path.clone(), b.name.clone());
+                    let is_value = provisional_values.contains(&key)
+                        || matches!(provisional.get(&key), Some(t) if !matches!(t, Type::Function { .. }));
                     if is_value {
                         peer_value_imports.insert(b.alias.clone().unwrap_or_else(|| b.name.clone()));
                     }
@@ -1539,7 +1686,7 @@ fn check_scc(
     // import-type map, so cross-module references resolve to concrete types.
     for (identity, m) in scc.iter().zip(members.iter()) {
         let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, m.is_stdlib)
+            check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, &provisional_values, &peer_tags, m.is_stdlib, &m.tag)
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
         let sig = ModuleSignature::from_module(&typed);
         // Cyclic members are always freshly checked (their type depends on peers), so their `.typed`
@@ -1803,7 +1950,7 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     }
 
     // Find the lin-runtime static library.
-    let runtime_lib = find_runtime_lib();
+    let runtime_lib = find_runtime_lib()?;
 
     // The default link driver is the system `cc` (typically gcc). For coverage or PGO-GEN we
     // instead drive the link through clang, because the LLVM profile runtime
@@ -2195,7 +2342,87 @@ fn coverage_link_driver() -> String {
     "clang".to_string()
 }
 
-fn find_runtime_lib() -> Option<PathBuf> {
+/// Relative location of the ASan-instrumented runtime built by `scripts/build-asan-runtime.sh`.
+const ASAN_RUNTIME_REL: &str =
+    "target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a";
+
+/// Locate the ASan runtime for `LIN_SANITIZE=address`, or fail naming every path tried. Never falls
+/// back to the uninstrumented archive: that would silently link mimalloc and hide use-after-frees.
+fn find_asan_runtime_lib() -> Result<PathBuf, CompileError> {
+    let mut tried: Vec<PathBuf> = Vec::new();
+    // Explicit override. If set it must exist (a typo must not silently pick another archive).
+    if let Ok(p) = std::env::var("LIN_ASAN_RUNTIME_LIB") {
+        let path = PathBuf::from(&p);
+        if path.exists() {
+            return Ok(path);
+        }
+        return Err(CompileError::Link(format!(
+            "LIN_SANITIZE=address: LIN_ASAN_RUNTIME_LIB={} does not exist. Build the ASan runtime with scripts/build-asan-runtime.sh",
+            p
+        )));
+    }
+    let mut bases = vec![PathBuf::from(".")];
+    // Relative to the running executable: <repo>/target/<profile>/lin -> <repo>.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            bases.push(root.to_path_buf());
+        }
+    }
+    if let Ok(m) = std::env::var("CARGO_MANIFEST_DIR") {
+        let m = PathBuf::from(m);
+        bases.push(m.clone());
+        if let Some(p) = m.parent() {
+            bases.push(p.to_path_buf());
+        }
+        if let Some(p) = m.parent().and_then(|p| p.parent()) {
+            bases.push(p.to_path_buf());
+        }
+    }
+    for b in bases {
+        let p = b.join(ASAN_RUNTIME_REL);
+        if p.exists() {
+            return Ok(p);
+        }
+        tried.push(p);
+    }
+    let list = tried
+        .iter()
+        .map(|p| format!("  {}", p.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(CompileError::Link(format!(
+        "LIN_SANITIZE=address needs the ASan-instrumented runtime, but it was not found. Tried:\n{}\n\
+Run scripts/build-asan-runtime.sh from the Lin repo (or set LIN_ASAN_RUNTIME_LIB to its liblin_runtime.a)",
+        list
+    )))
+}
+
+fn find_runtime_lib() -> Result<Option<PathBuf>, CompileError> {
+    // 0a. LIN_SANITIZE=address: an explicit LIN_RUNTIME_LIB still wins (deliberate choice, e.g. the
+    //     leak-count runtime); if it is set but missing that is an error. Otherwise the ASan runtime
+    //     is required: its absence is an error, never a silent fall-through to the uninstrumented
+    //     archive.
+    if sanitize_address_enabled() {
+        if let Ok(p) = std::env::var("LIN_RUNTIME_LIB") {
+            let path = PathBuf::from(&p);
+            if path.exists() {
+                return Ok(Some(path));
+            }
+            return Err(CompileError::Link(format!(
+                "LIN_SANITIZE=address: LIN_RUNTIME_LIB={} does not exist",
+                p
+            )));
+        }
+        return find_asan_runtime_lib().map(Some);
+    }
+    Ok(find_runtime_lib_default())
+}
+
+fn find_runtime_lib_default() -> Option<PathBuf> {
     // 0. Explicit override via LIN_RUNTIME_LIB. The integration-test harness sets this to a
     //    debug-stripped COPY of liblin_runtime.a: the suite links hundreds of tiny programs and
     //    each link is dominated by pulling the ~250MB DWARF-laden archive through the linker, so a
@@ -2205,25 +2432,6 @@ fn find_runtime_lib() -> Option<PathBuf> {
         let path = PathBuf::from(p);
         if path.exists() {
             return Some(path);
-        }
-    }
-
-    // 0b. LIN_SANITIZE=address: the ASan-instrumented, mimalloc-free runtime built by
-    //     `scripts/build-asan-runtime.sh` (never fall back to the uninstrumented archive silently).
-    if sanitize_address_enabled() {
-        let rel = "target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a";
-        let mut bases = vec![PathBuf::from(".")];
-        if let Ok(m) = std::env::var("CARGO_MANIFEST_DIR") {
-            let m = PathBuf::from(m);
-            bases.push(m.clone());
-            if let Some(p) = m.parent() { bases.push(p.to_path_buf()); }
-            if let Some(p) = m.parent().and_then(|p| p.parent()) { bases.push(p.to_path_buf()); }
-        }
-        for b in bases {
-            let p = b.join(rel);
-            if p.exists() {
-                return Some(p);
-            }
         }
     }
 

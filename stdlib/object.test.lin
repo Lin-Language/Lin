@@ -1,10 +1,14 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { toString } from "std/string"
-import { keys, values, entries, fromEntries, merge, pick, omit, mapValues, isEmpty, get } from "std/object"
+import { keys, values, entries, fromEntries, invert, merge, pick, omit, mapValues, isEmpty, get } from "std/object"
 import { length } from "std/array"
 import { range, for } from "std/iter"
 import { error, isOk, isError, isNull, unwrapOr } from "std/object"
-import { filter } from "std/iter"
+import { filter, map } from "std/iter"
+
+// A generic body passing `isError` by name: `isError` stays a plain (non-generic) function so this
+// compiles (ADR-134).
+val countErrors = <T>(xs: T[]): Int32 => xs.filter(isError).length()
 
 val s = suite("std/object", [
   test("keys returns object keys", () =>
@@ -52,6 +56,18 @@ val s = suite("std/object", [
     [
       expect(count).toBe(2),
       expect(firstKey).toBe("a")
+    ]
+  ),
+
+  test("entries with a callback discards a non-null callback result", () =>
+    val obj = { "a": 1, "b": 2 }
+    var total = 0
+    obj.entries(pair =>
+      total = total + pair[1]
+      "seen ${pair[0]}"
+    )
+    [
+      expect(total).toBe(3)
     ]
   ),
 
@@ -227,6 +243,79 @@ val s = suite("std/object", [
     ]
   ),
 
+  test("invert swaps an integer-keyed map with string values", () =>
+    val inv = { 0: "r", 1: "o" }.invert()
+    val r: Int32 = inv["r"] ?? -1
+    [
+      expect(inv.keys().length()).toBe(2),
+      expect(r).toBe(0),
+      expect(inv["o"]).toBe(1),
+      expect(inv["x"]).toBe(null)
+    ]
+  ),
+
+  test("invert swaps a string-keyed map with integer values", () =>
+    val ages: { String: Int32 } = { "ann": 30, "bob": 41 }
+    val inv = ages.invert()
+    val name: String = inv[30] ?? ""
+    [
+      expect(name).toBe("ann"),
+      expect(inv[41]).toBe("bob"),
+      expect(inv[7]).toBe(null)
+    ]
+  ),
+
+  test("invert keeps a narrow integer value type as the key type", () =>
+    var m: { String: UInt8 } = {}
+    m["a"] = 3
+    m["b"] = 200
+    val inv: { UInt8: String } = m.invert()
+    [
+      expect(inv[3]).toBe("a"),
+      expect(inv[200]).toBe("b")
+    ]
+  ),
+
+  test("invert with duplicate values keeps one key per value", () =>
+    val m: { String: Int32 } = {
+      "a": 1,
+      "b": 2,
+      "c": 1
+    }
+    val inv = m.invert()
+    val one = inv[1] ?? ""
+    [
+      expect(inv.keys().length()).toBe(2),
+      expect(one == "a" || one == "c").toBe(true),
+      expect(inv[2]).toBe("b")
+    ]
+  ),
+
+  test("invert of an empty map is empty", () =>
+    val m: { String: String } = {}
+    [expect(m.invert().keys().length()).toBe(0)]
+  ),
+
+  test("invert twice round-trips an integer-keyed map", () =>
+    val m = {
+      0: "r",
+      1: "o",
+      2: "w"
+    }
+    val back = m.invert().invert()
+    [
+      expect(back.keys().length()).toBe(3),
+      expect(back[0]).toBe("r"),
+      expect(back[2]).toBe("w"),
+      expect(back == m).toBe(true)
+    ]
+  ),
+
+  test("invert twice round-trips a string-keyed map", () =>
+    val m: { String: String } = { "x": "1", "y": "2" }
+    [expect(m.invert().invert() == m).toBe(true)]
+  ),
+
   test("merge combines two objects", () =>
     val a: { String: Int32 } = { "a": 1, "b": 2 }
     val b: { String: Int32 } = { "c": 3 }
@@ -363,7 +452,7 @@ val s = suite("std/object", [
   ),
 
   test("isEmpty returns true for empty object", () => [
-    expect(isEmpty({  })).toBe(true)
+    expect(isEmpty({})).toBe(true)
   ]),
 
   test("isEmpty returns true for empty array", () => [
@@ -687,6 +776,40 @@ val resultSuite = suite("std/object", [
     expect(isNull(error("x"))).toBe(false)
   ]),
 
+  // The predicates are generic (`<T>(x: T)`), so they must also work as plain function values.
+  test("isError / isOk / isNull as filter callbacks over a T | Error array", () =>
+    val xs: (Int32 | Error)[] = [
+      1,
+      error("a"),
+      2,
+      error("b")
+    ]
+    [
+      expect(length(xs.filter(isError))).toBe(2),
+      expect(length(xs.filter(isOk))).toBe(2)
+    ]
+  ),
+
+  test("isNull as a filter callback over a T | Null array", () =>
+    val xs: (String | Null)[] = [
+      "a",
+      null,
+      "b",
+      null,
+      null
+    ]
+    [expect(length(xs.filter(isNull))).toBe(3)]
+  ),
+
+  test("isEmpty as a filter callback over strings and arrays", () =>
+    val ss = ["", "a", "", "bc"]
+    val aa: Int32[][] = [[], [1], [], [2, 3]]
+    [
+      expect(length(ss.filter(isEmpty))).toBe(2),
+      expect(length(aa.filter(isEmpty))).toBe(2)
+    ]
+  ),
+
   // ── unwrapOr over T | Error ──────────────────────────────────────────────
   test("unwrapOr passes the success value through (T | Error)", () =>
     val a: Int32 = unwrapOr(parsePort("80"), 1234)
@@ -738,6 +861,29 @@ val resultSuite = suite("std/object", [
     ]
     val errs = xs.filter(isError)
     [expect(errs.length()).toBe(1)]
+  ),
+
+  test("isError works as a callback inside a generic body (stays a plain function value)", () =>
+    val results: (Int32 | Error)[] = [
+      1,
+      error("x"),
+      3,
+      error("y")
+    ]
+    [
+      expect(countErrors(results)).toBe(2)
+    ]
+  ),
+
+  test("isOk / isNull / isError work as combinator callbacks over typed arrays", () =>
+    val maybe: (String | Null)[] = ["a", null, "b", null]
+    val results: (Int32 | Error)[] = [1, error("x"), 3]
+    [
+      expect(maybe.filter(isNull).length()).toBe(2),
+      expect(results.filter(isOk).length()).toBe(2),
+      expect(results.filter(isError).length()).toBe(1),
+      expect(maybe.map(isNull).toString()).toBe("[false, true, false, true]")
+    ]
   )
 ])
 

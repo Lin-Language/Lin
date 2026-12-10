@@ -1,0 +1,24 @@
+t1 {"k": "add", "l": {"k": "num", "v": 1}, "r": {"k": "num", "v": 1}} 2
+t2 [{"x": 50, "tag": "a"}, {"x": 50, "tag": "a"}, {"x": 2, "tag": null}, {"x": 2, "tag": null}] [{"x": 50, "tag": "a"}, {"x": 2, "tag": null}]
+t3 {"x": 5, "name": "five"} [{"x": 5, "name": "five"}, {"x": 5, "name": "five"}]
+t3 [{"x": 5, "name": "five"}, {"x": 5, "name": "five"}]
+t4 {"a": {"x": 77, "name": "a"}, "b": {"x": 77, "name": "a"}}
+t5 [{"x": 1, "tag": "t1"}, {"x": 2, "tag": null}, {"x": 3, "tag": "t3"}] []
+t6 {"x": 3, "name": "ab"}
+t6 [{"x": 1, "name": "a"}, {"x": 9, "name": "b"}]
+t1 {"k": "add", "l": {"k": "num", "v": 1}, "r": {"k": "num", "v": 1}} 2
+t2 [{"x": 50, "tag": "a"}, {"x": 50, "tag": "a"}, {"x": 2, "tag": null}, {"x": 2, "tag": null}] [{"x": 50, "tag": "a"}, {"x": 2, "tag": null}]
+t3 {"x": 5, "name": "five"} [{"x": 5, "name": "five"}, {"x": 5, "name": "five"}]
+t3 [{"x": 5, "name": "five"}, {"x": 5, "name": "five"}]
+t4 {"a": {"x": 77, "name": "a"}, "b": {"x": 77, "name": "a"}}
+t5 [{"x": 1, "tag": "t1"}, {"x": 2, "tag": null}, {"x": 3, "tag": "t3"}] []
+t6 {"x": 3, "name": "ab"}
+t6 [{"x": 1, "name": "a"}, {"x": 9, "name": "b"}]
+t1 {"k": "add", "l": {"k": "num", "v": 1}, "r": {"k": "num", "v": 1}} 2
+t2 [{"x": 50, "tag": "a"}, {"x": 50, "tag": "a"}, {"x": 2, "tag": null}, {"x": 2, "tag": null}] [{"x": 50, "tag": "a"}, {"x": 2, "tag": null}]
+t3 {"x": 5, "name": "five"} [{"x": 5, "name": "five"}, {"x": 5, "name": "five"}]
+t3 [{"x": 5, "name": "five"}, {"x": 5, "name": "five"}]
+t4 {"a": {"x": 77, "name": "a"}, "b": {"x": 77, "name": "a"}}
+t5 [{"x": 1, "tag": "t1"}, {"x": 2, "tag": null}, {"x": 3, "tag": "t3"}] []
+t6 {"x": 3, "name": "ab"}
+t6 [{"x": 1, "name": "a"}, {"x": 9, "name": "b"}]

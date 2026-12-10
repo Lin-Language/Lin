@@ -15,6 +15,7 @@ fn type_is_concrete(ty: &Type) -> bool {
         Type::Union(vs) => vs.iter().all(type_is_concrete),
         Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner)
         | Type::Promise(inner) | Type::Shared(inner) => type_is_concrete(inner),
+        Type::Opaque(_, args) => args.iter().all(type_is_concrete),
         Type::FixedArray(elems) => elems.iter().all(type_is_concrete),
         Type::Map { key, value, .. } => type_is_concrete(key) && type_is_concrete(value),
         Type::Object { fields, .. } => fields.values().all(type_is_concrete),
@@ -90,6 +91,40 @@ pub(crate) fn widen_narrowed_sum_local(a: &TypedExpr, builder: &FuncBuilder) -> 
     Some(w)
 }
 
+/// ADR-128: a raw `String` / `Int32` slot read at a literal union it was flow-narrowed to
+/// (`if c is StopId then c` with `c: String` and `StopId = "r" | "o"`). A literal union is a boxed
+/// union while its base type is unboxed, so the narrowed read must box (`Box` in the conversion
+/// table). Only literal unions (optionally with `Null`) qualify, so no other read changes.
+pub(crate) fn literal_union_narrowing(stored: &Type, want: &Type) -> bool {
+    let Type::Union(ms) = want else { return false };
+    let base_ok = |m: &Type| match m {
+        Type::StrLit(_) => matches!(stored, Type::Str | Type::StrLit(_)),
+        Type::IntLit(_) => matches!(stored, Type::Int32 | Type::IntLit(_)),
+        Type::Null => true,
+        _ => false,
+    };
+    ms.iter().any(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_)))
+        && ms.iter().all(base_ok)
+        && is_union_ty(want)
+        && type_repr_differs(stored, want)
+}
+
+/// Box the narrowed read (see `literal_union_narrowing`). A string box aliases its payload and
+/// takes over the payload's reference, so the read first takes its own reference to the string
+/// (the slot keeps its own), which the box then owns; the box is registered owned for scope-exit
+/// release. Same shape as binding a `String` into a `String | Null` slot. A boxed `Int32` is a
+/// fresh shell too (only small integers come from the immortal cache), so the box is registered
+/// owned for a scalar source as well, or every narrowed read of a large integer leaks its shell.
+pub(crate) fn box_literal_narrowed_read(t: Temp, stored: &Type, want: &Type, builder: &mut FuncBuilder) -> Temp {
+    if is_rc_type(stored) {
+        builder.emit(Instruction::Retain { val: t, ty: stored.clone() });
+    }
+    let d = builder.alloc_temp(want.clone());
+    builder.emit(Instruction::Coerce { dst: d, src: t, from_ty: stored.clone(), to_ty: want.clone() });
+    builder.register_owned(d, want.clone());
+    d
+}
+
 pub(crate) fn own_ns_narrowed(d: Temp, stored: &Type, want: &Type, builder: &mut FuncBuilder) -> Temp {
     if matches!(want, Type::Null) {
         return d;
@@ -101,6 +136,24 @@ pub(crate) fn own_ns_narrowed(d: Temp, stored: &Type, want: &Type, builder: &mut
         builder.register_owned(d, want.clone());
     }
     d
+}
+
+/// Ownership of the result of reading a TAGGED record slot (stage 7 / D2), mirroring what codegen's
+/// `tagged_slot_read_as` hands back: a projection into a packed form (record, record array, sum,
+/// nullable sum, nullable record) is a FRESH +1 registered as is; anything else is a borrowed read
+/// (a boxed union interior, an unboxed string/array/closure) that takes the owning read its type
+/// implies (`CloneBox` / `Retain` / nothing).
+pub(crate) fn own_tagged_field_read(dst: Temp, result_type: &Type, builder: &mut FuncBuilder) -> Temp {
+    let fresh = crate::repr::sum_type_eligible(result_type)
+        || is_nullable_sum(result_type)
+        || is_nullable_sealed_record(result_type)
+        || is_sealed_scalar_repr(result_type)
+        || is_sealed_scalar_array(result_type);
+    if fresh {
+        builder.register_owned(dst, result_type.clone());
+        return dst;
+    }
+    own_for_read(dst, result_type, builder)
 }
 
 /// The receiver expression and its physical sum type for an un-narrowed sum field read
@@ -402,6 +455,14 @@ pub(crate) fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
         TypedExpr::Call { .. } | TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. } => true,
         TypedExpr::Index { object: container, key, .. } => {
             matches!(container.ty(), Type::Map { .. })
+                // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`): codegen's tag-dispatch union read
+                // projects the field into a raw nullable struct (#384), so a chained `person["addr"]["street"]` takes the
+                // null-guarded offset path rather than reading the raw pointer as a `TaggedVal`.
+                || crate::repr::union_nullable_record_read(&container.ty(), &key.ty(), &expr.ty())
+                // A string-keyed read of an OPEN (unsealed) record field whose type is `R | Null` (a generic wrapper `{ "v": T }`
+                // instantiated with `P | Null`): codegen's concrete open-object arm projects the slot into a raw nullable struct
+                // (#371), so a chained `w["v"]["x"]` takes the null-guarded offset path and is not registered a second time as a box.
+                || (matches!(container.ty(), Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(&key.ty()))
                 // A `(R | Null)[]` element read: codegen's array arm projects the element box into a raw
                 // nullable struct (`finish_owned_box_result`, #187), so `arr[i]["v"]` / `f(arr[i])` see a
                 // raw pointer, not a `TaggedVal` (the boxed Index path returned `null`).
@@ -960,7 +1021,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             builder.const_temp(Const::Null)
         }
 
-        TypedExpr::LocalGet { slot, ty, .. } => {
+        TypedExpr::LocalGet { slot, ty, span } => {
             // PATH-1: a packed-array element VIEW slot read as a WHOLE value (not a `p["field"]`
             // const-offset read, which `try_lower_packed_elem_field` already intercepts upstream).
             // Materialize a fresh +1 sealed struct from the recorded `(array, index)` — the same
@@ -986,9 +1047,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // top-level immutable `val` can use the local-temp fast path below.)
             if ctx.global_var_slots.contains(slot) {
                 let gty = ctx.global_val_slots.get(slot).cloned().unwrap_or_else(|| ty.clone());
+                ensure_entry_init(*slot, builder, ctx);
                 let dst = builder.alloc_temp(gty.clone());
                 // Top-level `var` read: mutable global, never foldable (`immutable: false`).
                 builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty.clone(), immutable: false });
+                if literal_union_narrowing(&gty, ty) {
+                    return box_literal_narrowed_read(dst, &gty, ty, builder);
+                }
                 // The global holds the var's declared representation; narrow to the requested
                 // concrete type if this use wants one (e.g. a Json global read as Int32).
                 let narrowed = is_union_ty(&gty) && !is_union_ty(ty);
@@ -1032,6 +1097,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 if let Some(&cell) = builder.slots.get(slot) {
                     let dst = builder.alloc_temp(cell_ty.clone());
                     builder.emit(Instruction::CellGet { dst, cell, ty: cell_ty.clone() });
+                    if literal_union_narrowing(&cell_ty, ty) {
+                        return box_literal_narrowed_read(dst, &cell_ty, ty, builder);
+                    }
                     // The cell holds the var's DECLARED representation; if this use wants a
                     // narrower concrete type (e.g. a captured `var x: UInt32 | Null` read as
                     // UInt32 after a null-check), unbox it — mirroring the global-var and local-slot
@@ -1062,7 +1130,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // borrowed-unbox of a heap payload aliases the box's inner and must be
                         // retained. A scalar (non-rc) narrowing needs neither. (Same distinctions
                         // as the local-slot branch below.)
-                        if narrowed && is_sealed_scalar_repr(ty) {
+                        if narrowed && (is_sealed_scalar_repr(ty) || is_sealed_scalar_array(ty) || matches!(ty, Type::Object { .. })) {
                             builder.register_owned(d, ty.clone());
                         } else if narrowed_from_nullable {
                             builder.emit(Instruction::Retain { val: d, ty: ty.clone() });
@@ -1085,6 +1153,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // If the slot holds a boxed (Json/union) value but this use wants a concrete
                 // type — e.g. a Json param narrowed to String inside a match arm — unbox it.
                 let stored_ty = builder.temp_types.get(&t).cloned().unwrap_or_else(|| ty.clone());
+                // ADR-128: a raw `String`/`Int32` slot read at a literal UNION it was narrowed to
+                // (`c is StopId`, `StopId = "r" | "o"`): the union is boxed, so box the value.
+                if literal_union_narrowing(&stored_ty, ty) {
+                    return box_literal_narrowed_read(t, &stored_ty, ty, builder);
+                }
                 let narrowed = is_union_ty(&stored_ty) && !is_union_ty(ty);
                 let stored_ty_for_proj = stored_ty.clone();
                 // Stage 3 NullableRecord: a `T | Null` slot read at type `T` (the non-null
@@ -1104,7 +1177,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // never balances (only one scope-exit release runs), leaking the struct every read —
                 // the `match trip is Trip => trip["dep"]` arm-narrowing leak (ASan-confirmed, both
                 // recursive and non-recursive).
-                let narrowed_to_sealed = narrowed && is_sealed_scalar_repr(ty);
+                // A union narrowed to a sealed-record ARRAY is likewise a fresh +1 projection
+                // (`sealed_array_project_owned`: a retained keep-packed buffer or a rebuilt array).
+                // An unsealed `Object` target is `lin_to_map`ped (a fresh +1 map; conv table: Unbox -> Fresh).
+                let narrowed_to_sealed = narrowed
+                    && (is_sealed_scalar_repr(ty) || is_sealed_scalar_array(ty) || matches!(ty, Type::Object { .. }));
                 // ADR-099: a `S | Null` slot read at a narrower type (`S`, a variant record, `Null`),
                 // or a `*SumNode` slot read at `S | Null`.
                 if (is_nullable_sum(&stored_ty) || is_nullable_sum(ty)) && &stored_ty != ty {
@@ -1160,6 +1237,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 t
             } else if let Some((sym, _)) = ctx.import_fn_slots.get(slot).cloned() {
+                if ctx.runtime_record_ret_slots.contains_key(slot) {
+                    super::runtime_ffi::reject_indirect_use(&sym, "used as a value", *span);
+                }
                 // An imported top-level function (or FFI symbol) referenced as a VALUE rather
                 // than called — e.g. passed as a `Function`-typed argument like
                 // `router.serve(3000)` (desugared to `serve(router, 3000)`) or `arr.map(imported)`.
@@ -1186,6 +1266,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     args: vec![],
                     ret_ty: val_ty.clone(),
                 });
+                if ctx.import_val_borrowed.contains(slot) {
+                    // Borrowed from the entry's global: take a reference only where this read needs
+                    // one (retain-on-escape; `rc_elide` drops it for a borrowing consumer).
+                    return own_for_read(dst, &val_ty, builder);
+                }
                 if is_rc_type(&val_ty) {
                     builder.register_owned(dst, val_ty);
                 }
@@ -1195,11 +1280,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // closure) — load it from its module global. Owning read: take an
                 // independently-owned copy (concrete rc: retain; union: clone the box) and
                 // register for scope-exit release.
+                ensure_entry_init(*slot, builder, ctx);
                 let dst = builder.alloc_temp(gty.clone());
                 // Reached only when the slot is in global_val_slots but NOT global_var_slots
                 // (the var branch above returns first), i.e. a top-level immutable `val` read
                 // from inside a closure. Foldable: `immutable: true`.
                 builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty.clone(), immutable: !ctx.lazy_global_init });
+                if literal_union_narrowing(&gty, ty) {
+                    return box_literal_narrowed_read(dst, &gty, ty, builder);
+                }
                 own_for_read(dst, &gty, builder)
             } else if let Some(&fid) = ctx.global_fn_slots.get(slot) {
                 // A top-level NAMED function referenced as a VALUE (not in call position):
@@ -1279,7 +1368,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // `own_for_read` clones the box (union) / retains (concrete rc) and registers it
                     // for scope-exit release.
                     if needs_owning(&cell_ty) {
+                        let was_owned = builder.is_owned_in_scope(v);
                         let result = own_for_read(v, &cell_ty, builder);
+                        if result == v && was_owned && is_rc_type(&cell_ty) {
+                            builder.double_registered.insert(v);
+                        }
                         // Free the transient coercion box shell AFTER both clones read it (freeing
                         // earlier would be a use-after-free of the shell). A fresh box implies a
                         // union slot, so this only runs on the owning path. `result` is a distinct
@@ -1320,6 +1413,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // `TaggedVal*` shell — NOT an alias of the producer's/return's shell. (The old
                 // code used `Retain`, which shared the shell: a discarding caller releasing the
                 // assignment result then freed the global's shell → use-after-free.)
+                ensure_entry_init(*slot, builder, ctx);
                 let stored = own_for_store(v, &gty, builder);
                 // A LocalSet to a module-global slot is a `var` REASSIGNMENT (an immutable
                 // `val` is single-store and never reaches LocalSet). Mutable → `immutable: false`.
@@ -1580,8 +1674,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             dst
         }
 
-        TypedExpr::Call { func, args, result_type, is_tail, partial, .. } => {
-            lower_call(func, args, result_type, *is_tail, *partial, builder, ctx)
+        TypedExpr::Call { func, args, result_type, is_tail, partial, span, .. } => {
+            lower_call(func, args, result_type, *is_tail, *partial, *span, builder, ctx)
         }
 
         TypedExpr::If { cond, then_br, else_br, result_type, .. } => {
@@ -1599,8 +1693,33 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         TypedExpr::Block { stmts, expr, .. } => {
             let outer_slots = builder.slots.clone();
             builder.push_scope();
+            let cells_before = builder.created_cells.len();
+            let block_start = builder.current_block;
             let view_slots = lower_block_stmts(stmts, Some(expr), builder, ctx);
             let result = lower_expr(expr, builder, ctx);
+            // A `var` cell created in this block's START block (a branch of an `if`/`match`, not the
+            // function entry) is dead at the block's end, but the function-exit `FreeCell` cannot
+            // reach it: the branch block does not dominate the merge/exit block, so it was left
+            // leaking (#356: `sort`'s `var i` captured by the `.for` callback, in the `else` arm).
+            // The start block dominates the block end, so free it here. Cells are refcounted: this
+            // only drops the CREATOR's reference. A closure that outlives the block took its own
+            // (`lower_function_expr` records `CaptureRelease::Cell` unless the closure is a
+            // synchronous combinator callback), so `if b then (var n = 0; () => n) else ...` is
+            // sound. Entry-block cells stay with the function-exit pass. A function containing a
+            // self tail call is skipped: its blocks re-run and a free after the `TailCall` would sit
+            // in a dead block (the same exclusion `block_dominates_exit_acyclic` makes).
+            let has_tail_call = builder.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }));
+            if block_start != BlockId(0) && !has_tail_call && !builder.is_current_block_terminated() {
+                let to_free: Vec<(Temp, Type)> = builder.created_cells[cells_before..]
+                    .iter()
+                    .filter(|(c, _, blk)| *blk == block_start && *c != result)
+                    .map(|(c, ty, _)| (*c, ty.clone()))
+                    .collect();
+                for (cell, ty) in to_free {
+                    builder.created_cells.retain(|(c, _, _)| *c != cell);
+                    builder.emit(Instruction::FreeCell { cell, ty, stack: false });
+                }
+            }
             // Remove packed-elem-view entries NOW (after block_expr is lowered) so sibling/outer
             // blocks don't mis-resolve them. They must stay live through block_expr lowering so
             // that field reads on those slots can go through try_lower_packed_elem_field.
@@ -1698,10 +1817,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         };
                         let t = coerce_tuple_field_to_flat(t, &vty, target, builder);
                         if is_sealed_scalar_repr(&vty) {
-                            let to = Type::object(match &vty {
-                                Type::Object { fields, .. } => fields.clone(),
-                                _ => unreachable!(),
-                            });
+                            // A typed MAP value slot is a dynamic `TaggedVal`: box the record by pointer
+                            // (`TAG_RECORD`, a fresh +1) so the map holds the SAME record (#291). Any other
+                            // boxed object keeps the materialized-map form (an anonymous record field is
+                            // read back as an unsealed object, which needs a `LinMap`).
+                            let to = if matches!(ty, Type::Map { value, .. } if matches!((crate::repr::sealed_fields(value), crate::repr::sealed_fields(&vty)), (Some(a), Some(b)) if Type::same_layout(a, b))) {
+                                Type::TypeVar(u32::MAX)
+                            } else {
+                                Type::object(match &vty {
+                                    Type::Object { fields, .. } => fields.clone(),
+                                    _ => unreachable!(),
+                                })
+                            };
                             let dst = builder.alloc_temp(to.clone());
                             builder.emit(Instruction::Coerce {
                                 dst, src: t, from_ty: vty.clone(), to_ty: to.clone(),
@@ -1940,7 +2067,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // MOVED into the array: the push raw-copies its 16-byte box and the array owns the
                     // inner reference, so the now-unregistered SOURCE shell is an orphan — reclaim it
                     // (shell-only) after the array is built, or it leaks one box per element (#170).
-                    let fresh_handle_shell = matches!(ety, Type::Promise(_) | Type::Shared(_) | Type::Stream(_) | Type::Opaque(_))
+                    let fresh_handle_shell = matches!(ety, Type::Promise(_) | Type::Shared(_) | Type::Stream(_) | Type::Opaque(..))
                         && is_union_ty(&elem_ty)
                         && expr_is_fresh_alloc(e);
                     if fresh_handle_shell {
@@ -1972,6 +2099,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     {
                         fresh_box_shells.push(boxed);
                     }
+                    // A FRESH boxed-union element (a call result) is likewise MOVED in by the raw copy:
+                    // the array owns the payload now, and the source box is an unregistered orphan shell
+                    // (one leaked per element of `[mk(), mk()]: AnyVal[]`; found by the exact ownership
+                    // verifier, the test-suite `[toBe(..), ..]` shape).
+                    if boxed == t
+                        && !fresh_handle_shell
+                        && expr_is_fresh_alloc(e)
+                        && is_tagged_box_ty(&ety)
+                        && is_tagged_box_ty(&elem_ty)
+                    {
+                        fresh_box_shells.push(t);
+                    }
                     boxed
                 })
                 .collect();
@@ -1993,8 +2132,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 elements: lowered,
                 spreads: lowered_spreads,
                 elem_ty,
-                inline: false,    // escape.rs sets true for non-escaping sealed elements
-                columnar: false,  // escape.rs sets true when inline=true AND all-scalar fields
             });
             // Reclaim the freshly-boxed element shells now that their 16 bytes are copied into the
             // array (the inner payload's ownership stays with the array's copy / the raw value's
@@ -2128,7 +2265,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // expression is a {String:T} Map index (lin_map_get → raw ptr) or a local variable/
             // parameter with NullableRecord type (type-seeded Packed(NullableRecord)). A general
             // lin_object_get on an unsealed Object returns a TaggedVal* (boxed union), NOT a raw
-            // pointer — that case must fall through to the existing lin_map_get path.
+            // pointer — that case must fall through to the existing lin_map_get path. (Exception, #371: an unsealed
+            // Object FIELD whose type is `R | Null` is projected by codegen into the raw nullable struct, so a read of it
+            // IS a raw pointer; `is_raw_nullable_ptr_expr` knows.)
             //
             // The union tag-dispatch in compile_ir_index reads the first byte as a tag — but for
             // a raw NullableRecord pointer the first byte is the sealed struct's refcount, NOT a
@@ -2247,8 +2386,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let _ = lower_expr(object, builder, ctx);
                         return builder.const_temp(Const::Null);
                     }
-                    let obj_temp = lower_expr(object, builder, ctx);
+                    // An entry-module `val` record (#298) is borrowed through its wrapper: this read
+                    // only goes through it and the entry's global outlives the read.
+                    let obj_temp = match object.as_ref() {
+                        TypedExpr::LocalGet { slot, .. } if ctx.import_val_borrowed.contains(slot) => {
+                            lower_container_base_borrowed(object, builder, ctx)
+                                .unwrap_or_else(|| lower_expr(object, builder, ctx))
+                        }
+                        _ => lower_expr(object, builder, ctx),
+                    };
                     let dst = builder.alloc_temp(result_type.clone());
+                    let field_is_tagged = matches!(&obj_ty, Type::Object { fields, .. }
+                        if fields.get(name).is_some_and(|t| t.is_sealed_tagged_field()));
                     builder.emit(Instruction::FieldGet {
                         dst,
                         object: obj_temp,
@@ -2256,6 +2405,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         obj_ty,
                         result_ty: result_type.clone(),
                     });
+                    // Stage 7 / D2: a TAGGED slot read is a BORROWED interior `TaggedVal*` (or a value
+                    // unboxed out of it), exactly like a `lin_map_get` of the same field was: take
+                    // the owning read the type implies (CloneBox / Retain / nothing).
+                    if field_is_tagged {
+                        return own_tagged_field_read(dst, result_type, builder);
+                    }
                     if is_rc_type(result_type) {
                         builder.emit(Instruction::Retain { val: dst, ty: result_type.clone() });
                         builder.register_owned(dst, result_type.clone());
@@ -2305,6 +2460,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let obj_ty_is_sealed = is_sealed_scalar_repr(&obj_ty);
             let recv_is_map = index_receiver_is_map(&obj_ty);
             let obj_ty_for_nr = obj_ty.clone();
+            let key_ty_for_open = key_ty.clone();
             // Whether codegen's array path (`lin_array_get_tagged`) produces a FRESH +1 box for
             // this index — if so, the union relocation below must NOT clone it again (that leaks
             // the original box, once per evaluation). Read the ownership fact from the ownership
@@ -2316,7 +2472,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // (it retains the borrowed map interior and the record arm's box-owned field), so the
             // result is registered owned WITHOUT the usual extra retain.
             let union_str_key_owned = is_union_ty(&obj_ty)
-                && matches!(key_ty, Type::Str | Type::StrLit(_))
+                && crate::rc_exact::open_object_key_ty(&key_ty)
                 && !obj_ty_is_sealed;
             // #224: a `(T | Null)["field"]` whose receiver is a BOXED value (a union / sum read such as
             // `e["meta"]`, not a raw nullable struct pointer — those took the `nr_fld_*` offset path
@@ -2328,7 +2484,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 && matches!(key.as_ref(), TypedExpr::StringLit(..))
                 && matches!(key_ty, Type::Str | Type::StrLit(_))
                 && !is_raw_nullable_ptr_expr(object);
-            let result_is_fresh_owned = boxed_nr_recv || matches!(
+            let result_is_fresh_owned = boxed_nr_recv
+                || crate::rc_exact::open_object_sealed_read(&obj_ty, &key_ty, result_type)
+                || matches!(
                 crate::ownership_verify::index_result_convention(&obj_ty, &key_ty),
                 crate::ir::Convention::Own
             );
@@ -2444,9 +2602,21 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // A `(T | Null)[]` read is the same: codegen's array arm reads the owned element box and
             // PROJECTS it to the raw nullable struct (`finish_owned_box_result`), a fresh +1 (#187).
             let recv_is_array = matches!(&obj_ty_for_nr, Type::Array(_) | Type::FixedArray(_));
-            if (is_nullable_sealed_record(result_type) && (recv_is_map || recv_is_array))
+            let recv_is_open_obj = matches!(&obj_ty_for_nr, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(&key_ty_for_open);
+            // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`) is the same: the tag-dispatch union
+            // read projects the field into a fresh +1 raw nullable struct on every arm (#384).
+            let recv_is_union_str = crate::repr::union_nullable_record_read(&obj_ty_for_nr, &key_ty_for_open, result_type);
+            if (is_nullable_sealed_record(result_type) && (recv_is_map || recv_is_array || recv_is_open_obj || recv_is_union_str))
                 || (recv_is_array && crate::repr::is_named_nullable_union(result_type))
             {
+                builder.register_owned(dst, result_type.clone());
+                return dst;
+            }
+            // #338: an inner PACKED sealed-record array read out of a string-keyed MAP receiver (`m[k]` over
+            // `{ String: Rec[] }`, exactly the codegen Map arm; other receivers keep the retain) is a FRESH +1 from codegen (`compile_ir_unbox_keep_packed` retains the slot's buffer;
+            // `read_sealed_array_slot_owned` retains or rebuilds): the generic retain below was a second reference
+            // that nothing released, leaking the array once per read (`m[k].push(x)` in RAPTOR's gtfs loader).
+            if is_sealed_scalar_array(result_type) && matches!(&obj_ty_for_nr, Type::Map { key: mk, .. } if mk.is_string_ish()) {
                 builder.register_owned(dst, result_type.clone());
                 return dst;
             }
@@ -2476,10 +2646,19 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 return t;
             }
             let obj_ty = object.ty();
+            let obj_ty_for_tagged = obj_ty.clone();
             let boxed_sarr_read = matches!(&obj_ty, Type::Object { .. })
                 && Type::sealed_fields(&obj_ty).is_none()
                 && Type::sealed_array_elem(result_type).is_some();
-            let obj_temp = lower_expr(object, builder, ctx);
+            // A field read of an entry-module `val` record (#298) borrows the record: it only reads
+            // through it, and the entry's global outlives the read.
+            let obj_temp = match object.as_ref() {
+                TypedExpr::LocalGet { slot, .. } if ctx.import_val_borrowed.contains(slot) => {
+                    lower_container_base_borrowed(object, builder, ctx)
+                        .unwrap_or_else(|| lower_expr(object, builder, ctx))
+                }
+                _ => lower_expr(object, builder, ctx),
+            };
             let dst = builder.alloc_temp(result_type.clone());
             builder.emit(Instruction::FieldGet {
                 dst,
@@ -2492,6 +2671,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // Same +1 contract as the Index read (#265): codegen returns an owned packed array.
                 builder.register_owned(dst, result_type.clone());
                 return dst;
+            }
+            // Stage 7 / D2: a read of a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...).
+            if matches!(&obj_ty_for_tagged, Type::Object { fields, .. }
+                if fields.get(field.as_str()).is_some_and(|t| t.is_sealed_tagged_field()))
+            {
+                return own_tagged_field_read(dst, result_type, builder);
             }
             // Projection has VALUE (snapshot) semantics — materialize an owned value. See the
             // Index case above for the full rationale. A union/Json field is an INTERIOR
@@ -2518,8 +2703,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // not just tag checks, so we never elide them here).
             // A `TypeCheckDeep` against a map type IS elidable when the static type already is that
             // map type (`m is F` with `m: F`): the value conforms by construction, so don't walk it.
+            // A literal pattern (`x is "r"`) tests a VALUE, which no static type proves (ADR-128).
             let elidable = match pattern {
-                TypedPattern::Object { .. } | TypedPattern::Array { .. } => false,
+                TypedPattern::Object { .. } | TypedPattern::Array { .. } | TypedPattern::Literal(_) => false,
                 TypedPattern::TypeCheckDeep(t, _, _) => matches!(t, Type::Map { .. }),
                 _ => true,
             };
@@ -2547,8 +2733,73 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     return dst;
                 }
             }
-            // The tag check needs a boxed TaggedVal*; box a concrete value first.
-            let val_temp = box_to_json(raw, &val_ty, builder);
+            let sum_raw = crate::repr::sum_type_eligible(&val_ty);
+            // `is <Named>` (TypeCheckDeep): the SAME runtime test as a `match ... is R =>` arm, via
+            // `lower_match_pattern` (#488). A raw `SumNode` scrutinee (a sum-eligible record union) is
+            // not a `TaggedVal*` even though its type is a union: the arm test reads the discriminator
+            // off the raw node, and only a schema walk needs a boxed copy, which is materialised here
+            // and handed over through `sum_scrut_box` exactly as `lower_match` does for the whole match.
+            // Reading the raw node as a box made `x is R` answer false where the arm matched.
+            if let TypedPattern::TypeCheckDeep(target, named_defs, _) = pattern {
+                let (scrut, sum_box) = if sum_raw {
+                    let needs_box = super::match_::sum_deep_test_needs_box(&val_ty, target, named_defs)
+                        && !builder.sum_scrut_box.contains_key(&raw);
+                    let sum_box = needs_box.then(|| {
+                        let json = Type::TypeVar(u32::MAX);
+                        let boxed = builder.alloc_temp(json.clone());
+                        builder.emit(Instruction::Coerce { dst: boxed, src: raw, from_ty: val_ty.clone(), to_ty: json });
+                        builder.sum_scrut_box.insert(raw, boxed);
+                        boxed
+                    });
+                    (raw, sum_box)
+                } else {
+                    (box_to_json(raw, &val_ty, builder), None)
+                };
+                let test = super::match_::lower_match_pattern(
+                    &TypedMatchPattern::Is(pattern.clone()),
+                    scrut,
+                    &val_ty,
+                    &TypedExpr::NullLit(lin_common::Span::dummy()),
+                    builder,
+                    ctx,
+                );
+                let r = match test {
+                    PatternTest::Cond(t) => t,
+                    PatternTest::Always => builder.const_temp(Const::Bool(true)),
+                };
+                if let Some(boxed) = sum_box {
+                    builder.sum_scrut_box.remove(&raw);
+                    free_transient_test_box(raw, boxed, &val_ty, builder);
+                } else {
+                    free_transient_test_box(raw, scrut, &val_ty, builder);
+                }
+                return r;
+            }
+            // A raw `SumNode` is always a record, so a test no record can pass is answered statically
+            // (no box per test, #491 review): an array pattern, a scalar literal, or a type with no
+            // record-shaped member (`is Null`, `is String`, a literal type).
+            if sum_raw {
+                let never_a_record = match pattern {
+                    TypedPattern::Array { .. } => true,
+                    TypedPattern::Literal(e) => !super::match_::could_hold_record(&e.ty()),
+                    TypedPattern::TypeCheck(ty, _) => !super::match_::could_hold_record(ty),
+                    _ => false,
+                };
+                if never_a_record {
+                    return builder.const_temp(Const::Bool(false));
+                }
+            }
+            // Every other test needs a boxed TaggedVal*; box a concrete value first. A raw `SumNode`
+            // is materialised (as `Has` does): `box_to_json` would forward the raw node unchanged. An
+            // object pattern takes the raw node: `lower_object_pattern_test` materialises it itself.
+            let val_temp = if sum_raw && !matches!(pattern, TypedPattern::Object { .. }) {
+                let json = Type::TypeVar(u32::MAX);
+                let boxed = builder.alloc_temp(json.clone());
+                builder.emit(Instruction::Coerce { dst: boxed, src: raw, from_ty: val_ty.clone(), to_ty: json });
+                boxed
+            } else {
+                box_to_json(raw, &val_ty, builder)
+            };
             // An object pattern (`is { .. }`, and the desugared `is Error`) is a structural
             // shape + value-constraint check, NOT a bare tag check. `pattern_type_check` maps
             // an object pattern to `Type::Never` (tag 0xFF) which would never match — route it
@@ -2556,41 +2807,44 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // the same path match-arm `is { .. }` uses.
             if let TypedPattern::Array { elements, rest, .. } = pattern {
                 // `x is [1, y]`: shape + element sub-tests, as the match-arm path does.
-                return match lower_array_pattern_test(elements, rest.is_some(), val_temp, builder, ctx) {
+                let r = match lower_array_pattern_test(elements, rest.is_some(), val_temp, builder, ctx) {
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
+                free_transient_test_box(raw, val_temp, &val_ty, builder);
+                return r;
             }
             if matches!(pattern, TypedPattern::Object { .. }) {
-                return match lower_object_pattern_test(pattern, val_temp, false, builder, ctx) {
+                let r = match lower_object_pattern_test(pattern, val_temp, false, builder, ctx) {
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
+                free_transient_test_box(raw, val_temp, &val_ty, builder);
+                return r;
             }
-            // `is <Named>` resolving to a non-empty object shape (e.g. a user object-type alias
-            // like `Person`): a bare tag check (or the mere field-presence the earlier rule folded
-            // into ADR-036 checked) matches objects
-            // with the WRONG field types, which is unsound — the arm then narrows the binding and
-            // a subsequent field access operates on the wrong runtime type. Deep-validate field
-            // types recursively via the `fromJson` structural walker (ADR-036). `MatchesSchema`
-            // borrows the boxed value and reads a static descriptor — no ownership change, so the
-            // `val_temp` boxing is the same one the former HasPattern path used.
-            if let TypedPattern::TypeCheckDeep(target, named_defs, _) = pattern {
-                // FAST PATH (same soundness rule as the match-arm case): a closed
-                // concrete union scrutinee guarantees the value conforms to exactly
-                // one variant, so a cheap discriminator selects V without the
-                // recursive `MatchesSchema` re-validation. Falls back otherwise.
-                if let Some(disc) = union_discriminator(&val_ty, target, named_defs) {
-                    return emit_discriminator(&disc, val_temp, &val_ty, builder);
-                }
-                let dst = builder.alloc_temp(Type::Bool);
-                builder.emit(Instruction::MatchesSchema {
-                    dst,
-                    val: val_temp,
-                    target: target.clone(),
-                    named_defs: named_defs.clone(),
-                });
-                return dst;
+            // A literal pattern or a literal type (`x is "r"`, `x is StopId` with
+            // `StopId = "r" | "o"`) compares by VALUE (ADR-128) — see `lower_literal_type_test`.
+            let literal_test = match pattern {
+                TypedPattern::Literal(_) => Some(super::match_::lower_match_pattern(
+                    &TypedMatchPattern::Is(pattern.clone()),
+                    val_temp,
+                    &Type::TypeVar(u32::MAX),
+                    &TypedExpr::NullLit(lin_common::Span::dummy()),
+                    builder,
+                    ctx,
+                )),
+                TypedPattern::TypeCheck(ty, _) => super::match_::lower_literal_type_test(
+                    ty, val_temp, &Type::TypeVar(u32::MAX), builder, ctx,
+                ),
+                _ => None,
+            };
+            if let Some(test) = literal_test {
+                let r = match test {
+                    PatternTest::Cond(t) => t,
+                    PatternTest::Always => builder.const_temp(Const::Bool(true)),
+                };
+                free_transient_test_box(raw, val_temp, &val_ty, builder);
+                return r;
             }
             let dst = builder.alloc_temp(Type::Bool);
             let (check_ty, _span) = pattern_type_check(pattern);
@@ -2599,6 +2853,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 val: val_temp,
                 ty: check_ty,
             });
+            free_transient_test_box(raw, val_temp, &val_ty, builder);
             dst
         }
 
@@ -2620,10 +2875,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 box_to_json(raw, &val_ty, builder)
             };
             if let TypedPattern::Array { elements, rest, .. } = pattern {
-                return match lower_array_pattern_test(elements, rest.is_some(), val_temp, builder, ctx) {
+                let r = match lower_array_pattern_test(elements, rest.is_some(), val_temp, builder, ctx) {
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
+                free_transient_test_box(raw, val_temp, &val_ty, builder);
+                return r;
             }
             let dst = builder.alloc_temp(Type::Bool);
             let required_fields = pattern_required_fields(pattern);
@@ -2632,6 +2889,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 val: val_temp,
                 pattern: HasDesc { required_fields },
             });
+            free_transient_test_box(raw, val_temp, &val_ty, builder);
             dst
         }
 
@@ -2666,7 +2924,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // (§6.1); we fall through to the generic path which the codegen handles (object branch),
             // but a sealed record can never carry an extra field, so this is effectively a no-op
             // write — still safer to route present fields here and leave the rest to the fallback.
-            if is_sealed_scalar_repr(obj_ty) {
+            let boxed_elem_write = is_boxed_elem_write(object, key, obj_ty);
+            if !boxed_elem_write && is_sealed_scalar_repr(obj_ty) {
                 if let TypedExpr::StringLit(name, _, _) = key.as_ref() {
                     let present = matches!(obj_ty,
                         Type::Object { fields, .. } if fields.contains_key(name));
@@ -2749,7 +3008,21 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // codegen routes the leaf set off this type, so adopt the vivify-returned one when it fires.
             let mut obj_ty = obj_ty.clone();
             let (obj_temp, key_temp, val_temp) =
-                if lower_container_base_borrowed_check(object, ctx) {
+                if boxed_elem_write {
+                    // `rows[i]["f"] = v` (or a nested `rows[i]["pt"]["x"] = v`) over a BOXED `Object[]` of
+                    // records (one that is not array-packable): the element is a shared dynamic record, so
+                    // the write goes to THAT element (reference semantics, like a packed array's aliased
+                    // element) instead of to a projected copy that is then dropped. The key and the value
+                    // are lowered first; the element chain is read last as an owned `AnyVal` box and set
+                    // through the dynamic path, which dispatches on the element's tag (`TAG_MAP` and
+                    // `TAG_RECORD` both write in place).
+                    let key_temp = lower_expr(key, builder, ctx);
+                    let val_temp = lower_expr(value, builder, ctx);
+                    let elem = lower_boxed_elem_chain(object, builder, ctx)
+                        .expect("is_boxed_elem_write guarantees a lowerable chain");
+                    obj_ty = Type::TypeVar(u32::MAX);
+                    (elem, key_temp, val_temp)
+                } else if lower_container_base_borrowed_check(object, ctx) {
                     let key_temp = lower_expr(key, builder, ctx);
                     let val_temp = lower_expr(value, builder, ctx);
                     let obj_temp = lower_container_base_borrowed(object, builder, ctx)
@@ -2852,17 +3125,22 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // per-field retains). A `transfer_into_container` Retain here would add a reference the
             // array never holds → a per-set leak of the source struct (ASan-confirmed once the
             // materialization crash was fixed). Skip the transfer for this case too.
-            let set_sealed_elem_into_tagged = is_sealed_scalar_repr(&val_ty)
-                && !is_sealed_scalar_array(&obj_ty);
+            let set_sealed_elem_into_tagged = is_sealed_scalar_repr(&val_ty) && !is_sealed_scalar_array(&obj_ty);
+            let source_stays_owned = index_set_source_stays_owned(&obj_ty, &val_ty);
             // A raw nullable sealed record (`Z | Null`) stored into a DYNAMIC slot (AnyVal[] / AnyVal
             // container / tuple / open object) is boxed by codegen into a fresh TAG_RECORD box that
             // carries the SLOT's own struct reference (and whether the slot keeps it — tagged move vs
             // flat / sealed copy / out-of-range — is only known at runtime). So no container-insert
             // reference is taken on the source struct: it stays owned by its temp (released at scope
             // exit), and codegen's box fully accounts for the slot (#130).
-            let nr_into_dynamic_slot = (is_nullable_sealed_record(&val_ty) || crate::repr::is_named_nullable_union(&val_ty))
-                && index_set_dynamic_container(&obj_ty);
-            if !is_sealed_scalar_array(&obj_ty) && !set_sealed_elem_into_tagged && !nr_into_dynamic_slot && !sum_slot_store {
+            let nr_into_dynamic_slot = source_stays_owned && !set_sealed_elem_into_tagged;
+            // A PACKED RECORD written through a runtime key (`lin_record_set_field`, which retains the new
+            // value itself) or through an absent literal key (a no-op: a record cannot gain a field)
+            // takes no container-insert reference: the source stays owned by its scope.
+            let packed_record_receiver = is_sealed_scalar_repr(&obj_ty);
+            if !is_sealed_scalar_array(&obj_ty) && !set_sealed_elem_into_tagged && !nr_into_dynamic_slot && !sum_slot_store
+                && !packed_record_receiver
+            {
                 builder.transfer_into_container(val_temp, value, op_consumes_union);
             }
             let free_shell = sum_slot_store
@@ -2910,6 +3188,94 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
 
 use crate::repr::index_receiver_is_map;
 
+/// True for the element chain `rows[i]` / `rows[i]["pt"]` / ... over a BOXED `Object[]` of a sealed record
+/// (an array that is not array-packable): every step is an `Index` whose base is either that array or
+/// a sealed record read by a literal field name that is itself such a chain.
+fn is_boxed_elem_chain(e: &TypedExpr) -> bool {
+    let TypedExpr::Index { object: base, key, .. } = e else { return false };
+    let bt = base.ty();
+    if let Type::Array(el) = &bt {
+        return is_sealed_scalar_repr(el) && !is_sealed_scalar_array(&bt);
+    }
+    if is_sealed_scalar_repr(&bt) {
+        if let (TypedExpr::StringLit(n, _, _), Type::Object { fields, .. }) = (key.as_ref(), &bt) {
+            return fields.contains_key(n.as_str()) && is_boxed_elem_chain(base);
+        }
+    }
+    false
+}
+
+/// `chain["f"] = v` where `chain` is a boxed-array element chain (`is_boxed_elem_chain`) and `"f"` is a
+/// declared field of the record it yields.
+fn is_boxed_elem_write(object: &TypedExpr, key: &TypedExpr, obj_ty: &Type) -> bool {
+    let TypedExpr::StringLit(name, _, _) = key else { return false };
+    let Type::Object { fields, .. } = obj_ty else { return false };
+    is_sealed_scalar_repr(obj_ty) && fields.contains_key(name.as_str()) && is_boxed_elem_chain(object)
+}
+
+/// Lower a boxed-array element chain to an OWNED `AnyVal` box that SHARES the element's record:
+/// the element read is a tagged-array get (a retained box over the same map / record), a field step is a
+/// dynamic string-key get on that box. Writing through the box therefore writes the array's element.
+fn lower_boxed_elem_chain(e: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
+    let TypedExpr::Index { object: base, key, .. } = e else { return None };
+    let any = Type::TypeVar(u32::MAX);
+    let bt = base.ty();
+    if let Type::Array(_) = &bt {
+        let (array_temp, idx_temp) = if lower_container_base_borrowed_check(base, ctx) {
+            let i = lower_expr(key, builder, ctx);
+            let a = lower_container_base_borrowed(base, builder, ctx).unwrap_or_else(|| lower_expr(base, builder, ctx));
+            (a, i)
+        } else {
+            let a = lower_expr(base, builder, ctx);
+            let i = lower_expr(key, builder, ctx);
+            (a, i)
+        };
+        let elem = builder.alloc_temp(any.clone());
+        builder.emit(Instruction::Index {
+            dst: elem,
+            object: array_temp,
+            key: idx_temp,
+            obj_ty: Type::Array(Box::new(any.clone())),
+            key_ty: key.ty(),
+            result_ty: any.clone(),
+            nonneg: false,
+            proven_inbounds: false,
+        });
+        builder.register_owned(elem, any);
+        return Some(elem);
+    }
+    let parent = lower_boxed_elem_chain(base, builder, ctx)?;
+    let key_temp = lower_expr(key, builder, ctx);
+    let child = builder.alloc_temp(any.clone());
+    builder.emit(Instruction::Index {
+        dst: child,
+        object: parent,
+        key: key_temp,
+        obj_ty: any.clone(),
+        key_ty: key.ty(),
+        result_ty: any.clone(),
+        nonneg: false,
+        proven_inbounds: false,
+    });
+    builder.register_owned(child, any);
+    Some(child)
+}
+
+/// Whether an `IndexSet` of `val_ty` into `obj_ty` leaves the SOURCE value owned by its scope: codegen copies or
+/// materialises the value into a box that carries the slot's own reference, so no container-insert reference is
+/// taken and the instruction does not consume the value. The ONE predicate behind the lowering's carve-outs, the
+/// exact verifier and the insertion pass (#338).
+///  - `set_sealed_elem_into_tagged`: a packed record into a boxed (map / object / tagged-array) slot is
+///    materialised into a fresh box;
+///  - `nr_into_dynamic_slot`: a raw nullable sealed record into a dynamic slot is boxed by codegen.
+/// (The third carve-out, `sum_slot_store`, rewrites the stored value into a fresh box that the array MOVES in, so
+/// the IR's `IndexSet` already consumes its own temp: nothing to share there.)
+pub(crate) fn index_set_source_stays_owned(obj_ty: &Type, val_ty: &Type) -> bool {
+    (is_sealed_scalar_repr(val_ty) && !is_sealed_scalar_array(obj_ty))
+        || ((is_nullable_sealed_record(val_ty) || crate::repr::is_named_nullable_union(val_ty))
+            && index_set_dynamic_container(obj_ty))
+}
+
 /// True when an index-set destination container stores BOXED (`TaggedVal`) slots, so a raw nullable
 /// sealed record stored into it is boxed by codegen (mirrors `dyn_container` in codegen's
 /// `compile_ir_index_set`). A typed `(T | Null)[]` / `{ K: T | Null }` slot holds the raw pointer.
@@ -2929,4 +3295,36 @@ pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
         Type::Union(vs) => vs.iter().filter(|v| !matches!(v, Type::Null)).any(index_set_dynamic_container),
         _ => false,
     }
+}
+
+/// The box a type/shape test (`is` / `has`) made to inspect a concrete value (`box_to_json`, or the
+/// sum -> Json materialisation) is transient: the test only reads it. A plain `Box` aliases the
+/// payload the source temp still owns, so only the 16-byte shell goes; a conversion that built an
+/// independent value (a packed record or sum materialised to an object) owns what it made, so the
+/// box is released in full. It leaked one box per `x is T` over a concrete `x` (found by the exact
+/// ownership verifier).
+pub(crate) fn free_transient_test_box(raw: Temp, val_temp: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
+    if val_temp == raw {
+        return;
+    }
+    match crate::lower::plan(val_ty, &Type::TypeVar(u32::MAX)) {
+        // `lin_box_record` RETAINS the packed record it boxes, so that box owns a reference of its own
+        // and is released in full even though the conversion is classed `Box`.
+        Some(crate::lower::ConvKind::Box) if !is_sealed_scalar_repr(val_ty) => {
+            builder.emit(Instruction::FreeBoxShell { val: val_temp })
+        }
+        Some(_) => builder.emit(Instruction::Release { val: val_temp, ty: Type::TypeVar(u32::MAX) }),
+        None => {}
+    }
+}
+
+/// A type whose value really is a heap `TaggedVal*` box: a `Union` or a `TypeVar` that is not a
+/// `*SumNode` (sum), a raw nullable record/sum or a named-nullable. A `Named` alias is NOT one: it
+/// is a raw pointer (a sealed record or a sum node) and freeing it as a box frees the live value.
+fn is_tagged_box_ty(ty: &Type) -> bool {
+    matches!(ty, Type::Union(_) | Type::TypeVar(_))
+        && !crate::repr::sum_type_eligible(ty)
+        && !is_nullable_sum(ty)
+        && !is_nullable_sealed_record(ty)
+        && !crate::repr::is_named_nullable_union(ty)
 }

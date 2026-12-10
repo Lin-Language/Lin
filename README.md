@@ -65,6 +65,25 @@ directory, and put that directory on your `$PATH`.
 lin --version
 ```
 
+**Update**
+```bash
+lin update             # switch to the newest stable release
+lin version 1.2.1      # switch to an exact release (1.2.1 or v1.2.1)
+lin version            # print the installed version
+```
+
+`lin update` (an alias for `lin version latest`) replaces the whole install the
+running `lin` belongs to (`lin`, `lin-lsp`, `liblin_runtime.a` and `toolchain/`),
+checks the new binary runs before swapping it in, and keeps the old install if
+anything fails. "Latest" means the newest *stable* release, the same one
+`install.sh` installs by default, never the rolling bleeding-edge prerelease.
+If the install directory needs root (the default `/usr/local/lib/lin`), run
+`sudo lin update`. The `lin` bundled with the VS Code extension updates with the
+extension, so `lin update` refuses to touch it. If you are already on the
+requested version it does nothing; add `--force` to reinstall anyway (e.g. to
+move from the rolling prerelease, which reports the same version, to the stable
+release).
+
 ---
 
 ## VS Code Extension

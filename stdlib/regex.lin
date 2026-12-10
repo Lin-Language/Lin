@@ -4,8 +4,8 @@
 // against any string. All offsets exposed here are codepoint offsets, since Lin strings are
 // codepoint-aware.
 //
-// A `Regex` is a program-lifetime handle: a compiled pattern is never freed, which makes it
-// freely shareable. Treat it as an opaque value.
+// A `Regex` is an opaque, refcounted handle: it is freed once nothing refers to it, and it can be
+// shared freely, including with workers.
 //
 // The only fault case in the module is an invalid pattern, which surfaces as an `Error` value
 // from `compile`. Everything downstream of a successfully compiled `Regex` is total: it returns
@@ -14,15 +14,15 @@
 // A single match. `groups` is the array of positional capture groups: participating groups are
 // `String`, and non-participating positional holes are `Null`, so `m["groups"][1]` indexes it
 // directly. `named` is an object of named capture groups; an absent named group reads as `Null`.
-export type Match = { "text": String, "start": Int32, "end": Int32, "groups": AnyVal, "named": AnyVal }
+export type Match = { "text": String, "start": Int32, "end": Int32, "groups": (String | Null)[], "named": { String: String } }
 
 import foreign "lin-runtime"
   val lin_regex_compile: (String) => Regex | Error
   val lin_regex_is_match: (Regex, String) => Boolean
-  val lin_regex_find: (Regex, String) => AnyVal
-  val lin_regex_find_all: (Regex, String) => AnyVal
+  val lin_regex_find: (Regex, String) => Match | Null
+  val lin_regex_find_all: (Regex, String) => Match[]
   val lin_regex_replace: (Regex, String, String, Boolean) => String
-  val lin_regex_split: (Regex, String) => AnyVal
+  val lin_regex_split: (Regex, String) => String[]
 // Compile a pattern into a reusable Regex handle. This is the only fault case in the module.
 // @param pattern  the RE2 source pattern.
 // @returns the compiled Regex, or an Error (detect with `is Error`) if the pattern is not valid

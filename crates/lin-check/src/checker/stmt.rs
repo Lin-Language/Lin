@@ -163,7 +163,17 @@ impl Checker {
                                 "a generic function literal cannot be bound to a concrete function type annotation",
                             ).with_help("drop the annotation (the generic function infers its own type) or make the literal non-generic".to_string()));
                         }
-                        self.infer_function(type_params, params, return_type, body, *span, Some(name), sig.as_ref().map(|(p, r)| (p.as_slice(), r)))?
+                        let typed = self.infer_function(type_params, params, return_type, body, *span, Some(name), sig.as_ref().map(|(p, r)| (p.as_slice(), r)))?;
+                        // A function literal must not widen to `AnyVal` (as a named function must not: `compat`'s
+                        // Function -> AnyVal rule): called back through the `AnyVal` its arguments are never checked
+                        // against the signature (#468, #473).
+                        if expected.as_ref().is_some_and(|t| t.is_any_val()) && matches!(typed.ty(), Type::Function { .. }) {
+                            return Err(Diagnostic::error(
+                                value.span(),
+                                format!("Expected type AnyVal, got {}", typed.ty()),
+                            ).with_help("annotate the binding with the function type, or drop the annotation".to_string()));
+                        }
+                        typed
                     }
                     _ => {
                         if let Some(ref hint_ty) = alloc_hint_elem {
@@ -242,6 +252,9 @@ impl Checker {
                             } else if let Some(t) = self.string_map_field_ty(&ty) {
                                 t
                             } else { Type::TypeVar(u32::MAX) };
+                            // ADR-095: a recursive record's `Named | Null` field is unrolled one level
+                            // at the read, exactly as `n["next"]` is (#538).
+                            let field_ty = self.unroll_named_nullable_record(field_ty);
                             let slot = match &f.pattern {
                                 lin_parse::ast::Pattern::Ident(name, name_span) => {
                                     self.check_shadowing(name, *name_span);
@@ -457,9 +470,10 @@ impl Checker {
                 // `Named(param)`); `resolve_named_cycle` then leaves it as `Named(param)` via the
                 // same cycle guard used for the alias's own self-references. Without this, a bare
                 // `T` in the body resolves as `Unknown type 'T'` and the body is never stored.
-                let resolved = self.resolve_type_decl_body(params, body)?;
+                let resolved = self.resolve_type_decl_body(name, params, body)?;
+                let id = Type::decl_id(name, &self.module_tag);
                 self.env
-                    .define_type(name.clone(), params.clone(), resolved);
+                    .define_type_with_id(name.clone(), id, params.clone(), resolved);
                 // Type declarations produce no runtime code
                 Ok(TypedStmt::Expr(TypedExpr::NullLit(Span::dummy())))
             }
@@ -496,11 +510,15 @@ impl Checker {
                             if reads_object {
                                 self.object_map_reader_slots.insert(slot);
                             }
+                            if is_sort_key_checked(path, &binding.name) {
+                                self.sort_key_slots.insert(slot);
+                            }
                             import_slots.push(ImportSlot {
                                 name: binding.name.clone(),
                                 slot,
                                 ty,
                                 symbol: Some(symbol),
+                                is_value: false,
                             });
                         }
                         continue;
@@ -528,6 +546,7 @@ impl Checker {
                             slot,
                             ty,
                             symbol: None,
+                            is_value: false,
                         });
                         continue;
                     }
@@ -553,6 +572,9 @@ impl Checker {
                     if is_object_map_reader(path, &binding.name) {
                         self.object_map_reader_slots.insert(slot);
                     }
+                    if is_sort_key_checked(path, &binding.name) {
+                        self.sort_key_slots.insert(slot);
+                    }
                     // Record this binding's origin so a later `replace <local_name> = ...`
                     // (ADR-046) can resolve the imported export it targets.
                     self.import_origins.insert(
@@ -564,6 +586,7 @@ impl Checker {
                         slot,
                         ty,
                         symbol: None,
+                        is_value: self.import_value_exports.contains(&key),
                     });
                 }
                 Ok(TypedStmt::Import {
@@ -677,9 +700,10 @@ impl Checker {
                     None => self.infer_expr(value)?,
                 };
                 let ty = expected.unwrap_or_else(|| typed_value.ty());
-                let is_function = matches!(ty, Type::Function { .. });
+                let is_function = matches!(ty, Type::Function { .. })
+                    && !self.import_value_exports.contains(&(module_path.clone(), export_name.clone()));
 
-                let module_key: String = module_path.replace(['/', '-'], "_");
+                let module_key: String = lin_common::mangle_module_key(&module_path);
                 let sym = format!("{}_{}", module_key, export_name);
 
                 self.replacements.push(crate::typed_ir::Replacement {
@@ -718,6 +742,11 @@ impl Checker {
             }
         }
     }
+}
+
+/// std/array's keyed sort, whose key function's return type must be orderable (ADR-127).
+fn is_sort_key_checked(path: &str, export: &str) -> bool {
+    path == "std/array" && export == "sortBy"
 }
 
 /// std/object's read-only introspection wrappers, which alone accept a record / `AnyVal` object

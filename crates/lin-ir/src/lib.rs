@@ -1,4 +1,5 @@
 pub mod bounds_elide;
+pub mod box_shell;
 pub mod box_unbox_elide;
 pub mod carry;
 pub mod escape;
@@ -8,6 +9,10 @@ pub mod liveness;
 pub mod monomorphize;
 pub mod ownership_verify;
 pub mod rc_elide;
+pub mod rc_exact;
+pub mod rc_insert;
+#[cfg(test)]
+mod rc_insert_tests;
 pub mod rc_verify;
 pub mod redundant_read;
 pub mod repr;
@@ -17,7 +22,9 @@ pub mod getset_map_fuse;
 
 pub use ir::*;
 pub use lower::{
-    lower_import_module, lower_import_module_with_imports, lower_module, lower_module_with_imports,
+    coerce_report as conv_coerce_report, repr_conversions as conv_repr_conversions, nullable_record_target_is_identity as conv_nullable_record_target_is_identity, ReprConv, contains_sealed as conv_contains_sealed, convert as conv_convert, plan as conv_plan, map_narrowing_is_bare_unbox as conv_map_narrowing_is_bare_unbox, ConvKind,
+    ConvPlan, Ownership,
+    lower_import_module, lower_import_module_with_imports, lower_entry_module_with_imports, lower_module, lower_module_with_imports,
     mangle_module_key,
 };
 pub use monomorphize::{

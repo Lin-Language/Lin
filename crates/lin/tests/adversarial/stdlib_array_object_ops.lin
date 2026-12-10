@@ -1,0 +1,80 @@
+import { print, args } from "std/io"
+import { toString, split, join } from "std/string"
+import { push, length, sort, sortBy, slice, reverse, partition, zip, unique, chunk, compact, scan, append, prepend, at, indexOf, min, max, sum, set, findIndex, insertSorted, dedupBy } from "std/array"
+import { map, filter, reduce, range, for, flatMap, take, drop, takeWhile, dropWhile, flatten, sliding, pairwise, zipWith, intersperse, dedup, find, some, every, findMap } from "std/iter"
+import { keys, values, entries, merge, pick, omit, mapValues, get } from "std/object"
+
+type P = { "x": Int32, "name": String }
+type N = { "x": Int32, "tag": String | Null }
+
+val t = (): Null =>
+  val ps: P[] = [
+    { "x": 3, "name": "c" },
+    { "x": 1, "name": "a" },
+    { "x": 2, "name": "b" },
+    { "x": 1, "name": "a2" }
+  ]
+  print("sortBy ${toString(sortBy(ps, p => p["x"]))}")
+  print("sortBy name ${toString(sortBy(ps, p => p["name"]))}")
+  print("partition ${toString(partition(ps, (p, i) => p["x"] > 1))}")
+  print("zip ${toString(zip(ps, [1, 2, 3]))}")
+  print("chunk ${toString(chunk(ps, 3))}")
+  print("scan ${toString(scan(ps, 0, (a, p) => a + p["x"]))}")
+  print("append ${toString(append(ps, { "x": 9, "name": "z" }))} ${length(ps)}")
+  print("prepend ${toString(prepend(ps, { "x": 9, "name": "z" }))} ${length(ps)}")
+  print(
+    "at ${toString(at(ps, -1))} ${toString(at(ps, 10))} ${toString(at(ps, -10, "d"))}"
+  )
+  print("reverse ${toString(reverse(ps))} ${toString(ps)}")
+  print(
+    "slice ${toString(slice(ps, 1, 3))} ${toString(slice(ps, 2))} ${toString(slice(ps, 4))}"
+  )
+  print(
+    "take ${toString(take(ps, 2))} ${toString(drop(ps, 3))} ${toString(drop(ps, 9))} ${toString(take(ps, 0))}"
+  )
+  print(
+    "tw ${toString(takeWhile(ps, p => p["x"] > 1))} ${toString(dropWhile(ps, p => p["x"] > 1))}"
+  )
+  print("sliding ${toString(sliding(ps, 3))}")
+  print("pairwise ${toString(pairwise([1, 2, 3, 4]))} ${toString(pairwise([1]))}")
+  print("sliding big ${toString(sliding([1, 2], 5))}")
+  print("zipWith ${toString(zipWith(ps, [10, 20], (p, n) => p["x"] + n))}")
+  print(
+    "intersperse ${toString(intersperse([1, 2, 3], 0))} ${toString(intersperse([1], 0))} ${toString(intersperse([], 0))}"
+  )
+  print(
+    "dedup ${toString(dedup([1, 1, 2, 2, 1]))} ${toString(unique([3, 1, 3, 2, 1]))}"
+  )
+  print("flatten ${toString(flatten([[1], [], [2, 3]]))}")
+  print(
+    "find ${toString(find(ps, p => p["x"] == 2))} ${toString(find(ps, p => p["x"] == 7))}"
+  )
+  print(
+    "some ${some(ps, p => p["x"] == 2)} ${every(ps, p => p["x"] > 1)} ${some([], x => true)} ${every([], x => false)}"
+  )
+  print(
+    "findMap ${toString(findMap(ps, p => if p["x"] == 2 then p["name"] else null))}"
+  )
+  print("compact ${toString(compact([1, null, 2, null]))}")
+  print("min/max ${min([3, 1, 2])} ${max([3, 1, 2])} ${sum([1, 2, 3])}")
+  print("insertSorted ${toString(insertSorted([1, 3, 5], 4, (a, b) => a - b))}")
+  print("dedupBy ${toString(dedupBy(ps, p => p["x"]))}")
+  print(
+    "findIndex ${findIndex(ps, p => p["x"] == 2)} ${findIndex(ps, p => p["x"] == 8)} ${indexOf([1, 2, 3], 3)} ${indexOf([1, 2, 3], 3, 5)}"
+  )
+  val o: { String: P } = { "a": ps[0], "b": ps[1] }
+  val m1: { String: Int32 } = { "a": 1, "b": 2 }
+  val m2: { String: Int32 } = { "b": 3, "c": 4 }
+  print("merge ${toString(merge(m1, m2))}")
+  print("pick ${toString(pick(m1, ["a", "z"]))} ${toString(omit(m1, ["a", "z"]))}")
+  print("mapValues ${toString(mapValues(o, p => p["x"] * 2))}")
+  print(
+    "get ${toString(get(o, "a"))} ${toString(get(o, "q"))} ${toString(get(o, "q", 5))}"
+  )
+  print(
+    "split ${toString(split("a,b,,c", ","))} ${toString(split("", ","))} ${toString(split("abc", ""))} ${toString(split(",", ","))}"
+  )
+  print("join ${join(["a", "b"], "-")} ${join([], "-")} ${join(["x"], "-")}")
+  null
+
+t()

@@ -1,7 +1,7 @@
 # Lin cross-language comparison suite
 
 A self-contained suite that compares **Lin** against **Go, Rust, Python and
-Node.js** on eleven identical workloads, and prints a single table of min
+Node.js** on seventeen identical workloads, and prints a single table of min
 wall-clock milliseconds (lower = faster).
 
 The first seven (`dijkstra`…`async_io`) are macro/realistic + concurrency
@@ -10,6 +10,13 @@ ports of the classic numeric/string/hash/allocation micro-benchmarks that every
 standard cross-language suite (Computer Language Benchmarks Game, Are-We-Fast-Yet,
 kostya) treats as table stakes, added so the set covers the float, string,
 hash-map and GC/refcount axes the original seven did not.
+The last six (`closures`, `optres`, `bytecode`, `analytics`, `csvparse`, `hashjoin`)
+are code shapes the classic set does not exercise: closures stored in records and
+composed, optional/error values in a hot loop, tagged-union dispatch over an array,
+non-fused record-array combinators, string splitting/indexing/building, and
+integer- plus string-keyed map read-modify-write. A JSON round-trip workload is not
+included because Rust has no JSON in its standard library and the suite uses no
+third-party packages.
 
 This is **indicative, not authoritative**. It measures whole-process wall-clock
 on one machine — it is *not* a definitive cross-language ranking. See
@@ -33,7 +40,10 @@ factored out.
 Lin and Rust binaries are built once per run and timed; Go is built with
 `go build`; Python and Node run their scripts directly.
 
-## The eleven workloads
+## The seventeen workloads
+
+`compare.sh` runs sixteen of them: `async_io` is latency-bound (see below) and is not in
+`ALL_WORKLOADS`; run it directly if wanted.
 
 Every implementation prints **exactly one** stdout line `RESULT=<int>` (all
 other logging goes to stderr); the runner uses that value as a correctness gate
@@ -42,22 +52,32 @@ all languages and are the single source of truth:
 
 | Workload   | What it exercises | Fixed parameters | Pinned `RESULT` |
 |------------|-------------------|------------------|-----------------|
-| `dijkstra` | In-code graph generation + linear-scan-PQ shortest path (pure algorithm, no file I/O) | N=30000 nodes, ~249k edges, source `n0`, target `n29999` | `236325976` |
-| `interp`   | Expression interpreter: tokenize → recursive-descent parse → tree-walk eval | REPS=10000 over 8 fixed exprs | `10460000` |
-| `parallel` | CPU-bound fan-out across threads/processes | START=27, ITERS=300000000, CHUNKS=8 | `2173714077200` |
-| `recursion`| Recursive call overhead (`fib`) + iterative loop (`sumTo`) | FIB_N=42, SUM_N=50000000 | `269164297900400072` |
-| `pipeline` | Eager `map`/`filter`/`reduce`, materializing each stage | N=20000000 | `133333326666666` |
-| `records`  | Record-access-bound: thread one struct through field-read + reconstruct cycles (constant-offset struct-layout field access) | N=50000000, MOD=2147483647 | `1298599827` |
+| `dijkstra` | In-code graph generation + linear-scan-PQ shortest path (pure algorithm, no file I/O) | N=90000 nodes, ~750k edges, source `n0`, target `n89999` | `216225834` |
+| `interp`   | Expression interpreter: tokenize → recursive-descent parse → tree-walk eval | REPS=300000 over 8 fixed exprs | `313800000` |
+| `parallel` | CPU-bound fan-out across threads/processes | START=27, ITERS=1200000000, CHUNKS=8 | `8694857295656` |
+| `recursion`| Recursive call overhead (`fib`) + iterative loop (`sumTo`) | FIB_N=44, SUM_N=50000000 | `702658737934861131` |
+| `pipeline` | Eager `map`/`filter`/`reduce`, materializing each stage | N=20000000, REPS=40 | `5333343466666692` |
+| `records`  | Record-access-bound: thread one struct through field-read + reconstruct cycles (constant-offset struct-layout field access) | N=400000000, MOD=2147483647 | `140736894` |
 | `async_io` | I/O-bound bounded concurrency (latency/overlap, not runtime speed) | TASKS=200, SLEEP_MS=50, CONCURRENCY=50 | `40000` |
-| `nbody`    | Floating-point numerics: symplectic n-body integrator (Float64 mul/add + sqrt over body pairs) | N=5000000 steps, dt=0.01, 5 bodies | `-171605325` |
-| `knucleotide` | String-keyed hash-map throughput + per-window substring allocation (k-mer frequency count) | N=4000000 bases, K=8 | `248211949` |
-| `binarytrees` | Allocation / refcount-vs-GC churn: bottom-up allocate + traverse + reclaim many 2-pointer nodes | MIN_DEPTH=4, MAX_DEPTH=16 | `14985902` |
-| `revcomp`  | Byte-buffer throughput: generate + reverse-complement + checksum a large contiguous buffer | N=20000000 bases | `452296230` |
+| `nbody`    | Floating-point numerics: symplectic n-body integrator (Float64 mul/add + sqrt over body pairs) | N=30000000 steps, dt=0.01, 5 bodies | `-171649496` |
+| `knucleotide` | String-keyed hash-map throughput + per-window substring allocation (k-mer frequency count) | N=40000000 bases, K=8 | `24453572421` |
+| `binarytrees` | Allocation / refcount-vs-GC churn: bottom-up allocate + traverse + reclaim many 2-pointer nodes | MIN_DEPTH=4, MAX_DEPTH=19 | `136664414` |
+| `revcomp`  | Byte-buffer throughput: generate + reverse-complement + checksum a large contiguous buffer | N=100000000 bases | `933549858` |
+| `closures` | Closure-heavy: capturing closures from factory functions stored in typed records in an array, folded by a user-defined higher-order fn and composed into one nested closure | EVENTS=1500000, HANDLERS=16, M=1000003 | `1437877387671` |
+| `optres`   | `T \| Null` / `T \| Error` values returned, forwarded through a second function and matched on every iteration of a hot loop | EVENTS=20000000, M=1000003 | `2875234197523097` |
+| `bytecode` | Sum-type dispatch over an array: a stack-machine VM whose program is an array of a tagged union of instruction records, matched per executed instruction | N=1500000 loop iterations (22.5M instructions) | `499949025999648` |
+| `analytics`| Record-array data processing with the non-fused combinators: `partition`, `sortBy`, `slice`, `groupBy`, `minBy` | ROWS=60000, ROUNDS=30, TOP=500 | `876708459` |
+| `csvparse` | String processing: build a CSV with interpolation + `join`, `split` lines and fields, parse ints, `charCode` scan, build output strings | ROWS=20000, ROUNDS=300 | `79133736` |
+| `hashjoin` | Hash-map heavy: join an event stream against a customer table with an integer-keyed map and string-keyed read-modify-write totals | CUSTOMERS=60000, EVENTS=32000000 | `40288022443` |
 
-Workload sizes are chosen so each runs long enough that fixed overhead (process
-start, thread spawn) is a small fraction and the cross-language ratio is stable —
-a workload that finishes in ~10-20ms hides the real per-operation gap behind
-startup cost (see the scaling notes in `## Caveats`).
+Workload sizes are chosen so the Lin build runs roughly 1-2 s (on the reference
+development machine), so fixed overhead (process start, thread spawn) is a small
+fraction and a 10% change is measurable — a workload that finishes in ~10-100ms
+hides the real per-operation gap behind startup and noise (see the scaling notes in
+`## Caveats`). Python versions are kept in step with the same constants but are
+not run at these sizes (they take minutes). Peak memory per process stays under ~1 GB
+(`revcomp` N=100M is ~0.8 GB in Lin). The slowest compiled/JIT leg is Node on
+`parallel` (~17 s), then `records` (BigInt, N=400M, ~8.5 s).
 
 Per-workload checksum definitions:
 
@@ -67,26 +87,29 @@ Per-workload checksum definitions:
   Park-Miller MINSTD generator (`state = state*16807 mod 2147483647`, seed 1234; every
   intermediate `< 2^53`, so it is bit-identical across i64/int64/Python-int/JS Number),
   so every language builds the identical graph in memory and the timed region is the
-  algorithm itself — not file I/O or parsing. For N=30000 → `236325976`.
+  algorithm itself — not file I/O or parsing. For N=90000 → `216225834`.
 - **interp**: a faithful port of `examples/calc/` — a tokenizer → recursive-descent
   parser (`expr = term (('+'|'-') term)*`, standard precedence) → tree-walking
-  evaluator, run over 8 fixed integer expressions REPS=10000 times. Every
+  evaluator, run over 8 fixed integer expressions REPS=300000 times. Every
   expression evaluates successfully (no div-by-zero) and uses truncating integer
   division, so the result is deterministic. `RESULT` = sum of all evaluated values
-  = (14+20+10+24+21+10+31+916) × 10000 = `10460000`. This is a second *generalized*
+  = (14+20+10+24+21+10+31+916) × 300000 = `313800000`. This is a second *generalized*
   workload (like dijkstra): unlike the micro-benchmarks below it stresses
   per-iteration allocation (token arrays + AST nodes), string scanning, recursion,
   and tagged-union dispatch — representative of real interpreter/parser code.
-- **parallel**: sum of the 8 chunk results. Each chunk runs `walk(27, 300000000)`,
+- **parallel**: sum of the 8 chunk results. Each chunk runs `walk(27, 1200000000)`,
   a Collatz-style integer walk (`next = 27 if start==1 else start/2 if even else
-  3*start+1`) accumulating `steps + start` in 64-bit. One chunk = `271714259650`,
-  ×8 = `2173714077200`.
-- **recursion**: `fib(42) * 1000000007 + sumTo(50000000)`. `fib(42)=267914296`,
-  `sumTo(50000000)=1250000025000000` → `269164297900400072`.
+  3*start+1`) accumulating `steps + start` in 64-bit. One chunk = `1086857161957`,
+  ×8 = `8694857295656`.
+- **recursion**: `fib(44) * 1000000007 + sumTo(50000000)`. `fib(44)=701408733`,
+  `sumTo(50000000)=1250000025000000` → `702658737934861131`.
 - **pipeline**: `range(0,N).map(x=>x*2).filter(x=>x%3==0).reduce(0,+)` for
-  N=20000000 → `133333326666666`.
+  N=20000000 per repetition, repeated for REPS=40 repetitions where repetition `r`
+  pipelines `range(r, r+N)` (so no two repetitions are identical); `RESULT` is the sum
+  over all repetitions → `5333343466666692`. (The `r=0` repetition alone is the
+  original `133333326666666`.)
 - **records**: a single 6-field struct `State{a..f}` (all Int64) initialised `1..6`,
-  threaded through N=50000000 read-all-6 / reconstruct-all-6 cycles via a bounded
+  threaded through N=400000000 read-all-6 / reconstruct-all-6 cycles via a bounded
   LCG-style mix kept in `[0, MOD)` (`MOD=2147483647`), then `RESULT = (a+b+c+d+e+f) % MOD`.
   Because every value stays under 2^31 the per-iteration math is bit-identical across
   i64/int64/Python-int and JS **BigInt** (the transient pre-mod product
@@ -95,16 +118,16 @@ Per-workload checksum definitions:
   the named all-scalar `type State` is laid out as a packed heap struct, so each field
   read is a constant-offset load instead of a boxed string-keyed `lin_object_get` hash
   lookup. (Measured Lin-to-Lin: the same code typed `State: Json` ran ~4× slower.) →
-  `1298599827`.
+  `140736894`.
 - **async_io**: `sum_{i=0..199}(i*2+1) = 200*200 = 40000`. NOTE: this workload is
   latency-bound — every language pins to the `ceil(TASKS/CONCURRENCY)*SLEEP_MS`
   sleep floor, so it tests concurrency *overlap*, not runtime speed (see the source
   comment in `async_io.lin`).
 - **nbody**: the Computer Language Benchmarks Game "n-body" — a symplectic-integrator
-  simulation of the Sun + four Jovian planets, N=5000000 timesteps of `dt=0.01` over
+  simulation of the Sun + four Jovian planets, N=30000000 timesteps of `dt=0.01` over
   all 10 body-pairs, in Float64. This is the suite's only **float-dominant** workload
   (the axis CLBG/Are-We-Fast-Yet/kostya all lead with). `RESULT = trunc(energy * 1e9)`
-  after the run → `-171605325`. **FP determinism:** every product is bound to a local
+  after the run → `-171649496`. **FP determinism:** every product is bound to a local
   *before* any add/subtract, so no backend contracts a multiply-add into an FMA (which
   would change the last bit); all five run the identical f64 op sequence in the same
   pair order, so the (non-associative) energy sum is bit-identical and the truncated
@@ -113,42 +136,83 @@ Per-workload checksum definitions:
   overhead.
 - **knucleotide**: a k-mer frequency count — a deterministic Park-Miller MINSTD
   generator (`state = state*16807 mod 2147483647`, seed 42; every intermediate < 2^53
-  so it is bit-identical across i64/int64/Python-int/JS Number) builds an N=4000000-base
+  so it is bit-identical across i64/int64/Python-int/JS Number) builds an N=40000000-base
   ACGT sequence; a sliding K=8 window is counted into a string-keyed map. This exercises
   the **string-keyed hash + per-window substring** path — the counterpart to `records`,
   which deliberately measures the sealed-struct const-offset *fast* path; knucleotide
   measures the `lin_map_get`-style hashing path `records` avoids. `RESULT = (sum over
-  keys of count²) + (distinct key count)` (order-independent) → `248211949`.
+  keys of count²) + (distinct key count)` (order-independent) → `24453572421`.
 - **binarytrees**: the Computer Language Benchmarks Game "binary-trees" — bottom-up
   allocate many short-lived 2-pointer tree nodes, traverse each to a node-count
-  checksum, and reclaim them, for even depths `MIN_DEPTH=4..MAX_DEPTH=16`. There is
+  checksum, and reclaim them, for even depths `MIN_DEPTH=4..MAX_DEPTH=19`. There is
   almost no arithmetic: the workload **is** allocate + traverse + reclaim, so it measures
   Lin's reference-counting allocator against Go's and Node's tracing GCs (a node is a
   named record with two optional children). `RESULT = stretchCheck + (sum of all
   iteration checks) + longLivedCheck` (the long-lived tree is referenced after the churn
-  loop so it stays alive across it) → `14985902`.
+  loop so it stays alive across it) → `136664414`.
 - **revcomp**: a checksum form of the Computer Language Benchmarks Game
-  "reverse-complement" — the same Park-Miller generator fills an N=20000000-base ACGT
+  "reverse-complement" — the same Park-Miller generator fills an N=100000000-base ACGT
   buffer; it is reverse-complemented (`A<->T`, `C<->G`, read back-to-front) into a second
   buffer; then a rolling checksum `h = (h*31 + code) mod 1000000007` is folded over the
   result (`h < 1e9` keeps `h*31 < 2^53`, so it is bit-identical across all languages).
   This is large contiguous-buffer **allocate + write-pass + read-pass** — a memory-
   bandwidth / flat-array workload distinct from `binarytrees`' small-object churn
-  (Lin uses flat scalar `Int32[]` buffers, its strong path) → `452296230`.
+  (Lin uses flat scalar `Int32[]` buffers, its strong path) → `933549858`.
+- **closures**: EVENTS=1500000 Park-Miller draws (seed 7, `x = state mod 1000003`) are
+  each pushed through 16 handler closures twice: once by a user-defined `applyAll`
+  that folds over an array of `{ kind, run }` records, once through a single closure
+  built by composing the handlers in reverse order. Handlers are made by a factory
+  (`kind = i mod 4`, `k = i+1`): `(x+k)%M`, `(x*(k+1))%M`, `x/2 if even else (3x+k)%M`,
+  `(x*x+k)%M`. `RESULT` = sum of `applyAll(x) + chain(x)` → `1437877387671`.
+  Exercises closure creation/capture, indirect calls through record fields, and
+  closures returning closures.
+- **optres**: EVENTS=20000000 draws (seed 99, `x = state mod 1000003`). `halve(x)`
+  returns `x/2` or `Null`, and is applied again to a non-null result; `divide(x, x mod
+  7)` returns an `Error` when the divisor is 0, flows through `addOne` (which forwards
+  an `Error`), and is matched. The error is one shared preallocated value in every
+  language (a static `&str` in Rust, a sentinel `error` in Go, a constant object in
+  JS), so the workload measures the optional/result representation and `match`, not
+  error allocation. `RESULT = sumA + sumB + misses*1000003 + errs*1000000007` →
+  `2875234197523097` (< 2^53, so exact in JS).
+- **bytecode**: a stack-machine VM over an array of a 9-way tagged union of
+  instruction records (`push`/`load`/`store`/`add`/`sub`/`mul`/`mod`/`jnz`/`halt`),
+  dispatched per executed instruction. The program loops N=1500000 times computing
+  `acc = (acc + i*i + 7) mod 1000003`; 15 instructions execute per iteration.
+  `RESULT = acc*1000000007 + steps` → `499949025999648`. Rust uses an `enum`, Go an
+  interface with a type switch, JS/Python objects/dicts tagged by `op`.
+- **analytics**: a ROWS=60000 table of `{ id, region, qty, price, score }` rows
+  (seed 2024). Each of ROUNDS=30 rounds with threshold `t = (round*7) mod 100`:
+  `partition` by `score >= t`; `sortBy (price*100000 + id)` and take the first
+  TOP=500 (the key is unique, so every language's sort agrees); `groupBy region` over
+  the rest, folding each group to `count*31 + cheapest price` (`minBy`); and `minBy
+  (qty*100000 + id)` over the passing rows. Rows are shared references through every
+  stage (pointers in Go, `&Row` in Rust). `RESULT` = sum over rounds → `876708459`.
+- **csvparse**: ROUNDS=300 rounds, each building ROWS=20000 lines
+  `"<i>,item<a>,<b>,<c>"` (seed 31, carried across rounds) with interpolation, joining
+  them with a newline, splitting back into lines and fields, parsing the integers,
+  hashing the name field with a `charCode`/byte loop (`h = (h*31 + c) mod 1e9+7`) and
+  building an output string `"<name>:<qty*price>"` per line. `RESULT` = the running
+  `total` → `79133736`. ASCII only, so byte and code-point lengths agree.
+- **hashjoin**: an integer-keyed customer map (`id = i*5+1 -> region`, CUSTOMERS=60000)
+  joined against EVENTS=32000000 draws (seed 5, `id = state mod 300000`, `amount =
+  (state/1000) mod 1000`). A hit does a string-keyed read-modify-write
+  (`totals["c<id>"] += amount`); a miss increments an integer-keyed counter
+  (`id mod 1024`). `RESULT` folds both maps in a fixed order → `40288022443`.
 
 ## How to run
 
 ```bash
-benchmarks/compare/compare.sh                    # all workloads, all languages
+benchmarks/compare/compare.sh                    # all workloads; lin rs go js (python is opt-in)
 benchmarks/compare/compare.sh recursion          # only workloads matching "recursion"
 RUNS=10 benchmarks/compare/compare.sh            # more samples (default 5)
 LABEL=mybox benchmarks/compare/compare.sh        # tag the results file (default: git short sha)
-LANGS="lin rs py" benchmarks/compare/compare.sh  # restrict languages
+LANGS="lin rs go py js" benchmarks/compare/compare.sh  # include python (very slow at these sizes)
 USE_HYPERFINE=1 benchmarks/compare/compare.sh    # use hyperfine if installed (auto = if present)
 FAST_BUILD=1 benchmarks/compare/compare.sh       # skip the forced lin-runtime rebuild
 ```
 
-`LANGS` accepts both the short keys and friendly aliases:
+`LANGS` defaults to `lin rs go js`: the Python versions take minutes per workload at
+the deepened sizes (and use several GB on `revcomp`), so they are opt-in. `LANGS` accepts both the short keys and friendly aliases:
 `lin`, `rs`/`rust`, `go`/`golang`, `py`/`python`, `js`/`node`/`nodejs`.
 
 Results are written to `benchmarks/compare/results/<LABEL>.txt` and echoed to
@@ -262,7 +326,8 @@ it and pass `USE_HYPERFINE=1`.
   call cost) but 7× at FIB_N=42; parallel at ITERS=30M showed 1.5× (thread-spawn
   bound) but 15× at 300M; dijkstra showed 67× at N=1000 but the ratio *grew* with N
   (super-quadratic Lin cost), settling the choice of N=4000. When adding or
-  resizing a workload, target ~150-600ms so the ratio is stable and meaningful.
+  resizing a workload, target roughly 1-2 s for Lin (and no compiled/JIT language over
+  ~20 s) so a 10% change is measurable above startup and scheduler noise.
   (`async_io` is the exception — it is latency-bound by `sleep`, so no size makes
   it reflect runtime speed; it stays as an overlap-correctness check.)
 
@@ -275,12 +340,12 @@ Park-Miller MINSTD LCG, `state = state*16807 mod 2147483647`, seed `1234` (every
 intermediate stays `< 2^53`, so the sequence — and therefore the graph and the
 checksum — is bit-identical across Lin/Go/Rust i64, Python int, and JS Number).
 
-Graph shape (N=30000 nodes `n0..n29999`): for each node `i`, a forward edge to each
+Graph shape (N=90000 nodes `n0..n89999`): for each node `i`, a forward edge to each
 of `i+1 .. i+8` that is in range (weight `nxt%100 + 1`), which guarantees `n0`
-reaches `n29999`; then with probability ~0.3 (`nxt%10 < 3`) one extra forward
+reaches `n89999`; then with probability ~0.3 (`nxt%10 < 3`) one extra forward
 "skip" edge to a random `j` in `(i, N)` (weight `nxt%100 + 1`). The order of `nxt()`
 calls is the single source of truth and is identical in every implementation
-(`benchmarks/compare/dijkstra/dijkstra.{lin,py,js,go,rs}`); ~249k edges total.
+(`benchmarks/compare/dijkstra/dijkstra.{lin,py,js,go,rs}`); ~750k edges total.
 
 ## Relationship to the Lin-only harness
 

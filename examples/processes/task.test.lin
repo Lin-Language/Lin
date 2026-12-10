@@ -1,6 +1,6 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { runTask, runAll } from "./task"
-import { exec } from "std/process"
+import { exec, ExecResult } from "std/process"
 import { length } from "std/array"
 
 // Unit tests for runTask/runAll. `exec` is mocked so the classification
@@ -13,7 +13,7 @@ import { length } from "std/array"
 // so the runAll check below asserts the DELTA across its own call, not an absolute.)
 var execCount = 0
 
-replace exec = (command: String, args: String[]): AnyVal =>
+replace exec = (command: String, args: String[]): ExecResult | Error =>
   execCount = execCount + 1
   if command == "ok" then
     {

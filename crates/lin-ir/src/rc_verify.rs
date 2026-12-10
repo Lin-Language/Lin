@@ -36,7 +36,7 @@
 //!     marks the value escaped — from then on it is *accounted for* and never leak-flagged. (This is
 //!     intentionally broad: a real leak that also escapes is missed, but a legitimate move is never
 //!     mis-flagged.)
-//!   - Stack-allocated records (`MakeObject { stack: true }` / `MakeArray { inline / columnar }`) are
+//!   - Stack-allocated records (`MakeObject { stack: true }`) are
 //!     NOT owning heap producers — the `escape` pass proved them non-escaping and suppressed their
 //!     RC, so they carry no heap +1 to balance and are skipped.
 //!   - At a CFG **merge**, a value is treated as accounted (escaped) only if it agrees on EVERY
@@ -116,6 +116,11 @@ pub fn verify_if_enabled(module: &LinModule, where_: &str) {
         Ok(v) if v != "0" => v,
         _ => return,
     };
+    // `exact` / `exact-report`: the exact ownership verifier (`rc_exact`), in addition to this one.
+    if mode == "exact" || mode == "exact-report" {
+        crate::rc_exact::report(module, where_, mode == "exact");
+    }
+    let mode = if mode.starts_with("exact") { "1".to_string() } else { mode };
     let violations = verify_module(module);
     if violations.is_empty() {
         // Quiet on success: a clean module prints nothing, so a CI log only ever shows real
@@ -179,7 +184,7 @@ fn owning_producer_def(instr: &Instruction) -> Option<Temp> {
     use Instruction::*;
     match instr {
         MakeObject { dst, stack: false, .. } => Some(*dst),
-        MakeArray { dst, inline: false, columnar: false, .. } => Some(*dst),
+        MakeArray { dst, .. } => Some(*dst),
         MakeClosure { dst, .. } | CloneBox { dst, .. } | Box { dst, .. } => Some(*dst),
         // A direct/indirect/named call is an unambiguous fresh +1 ONLY when its result is a CONCRETE
         // refcounted heap value (`Str`/`Array`/`Object`/`Map`/`Iterator`/`Function`/nullable-record).
@@ -192,7 +197,12 @@ fn owning_producer_def(instr: &Instruction) -> Option<Temp> {
         //     (it is conservatively assumed accounted-for by that machinery). This drops the
         //     boxed-comparator-result noise (`f(x) < pivot` whose `f` returns `TypeVar`) while keeping
         //     the high-signal concrete-heap leaks (a returned `String`/`Array`/`Object` never freed).
-        Call { dst, ret_ty, .. } if is_concrete_rc_ty(ret_ty) => Some(*dst),
+        // `{key}_{name}__valref` returns a BORROWED reference to a module global: nothing to release.
+        Call { dst, ret_ty, callee, .. }
+            if is_concrete_rc_ty(ret_ty) && !matches!(callee, CallTarget::Named(n) if crate::lower::is_borrowed_val_wrapper(n)) =>
+        {
+            Some(*dst)
+        }
         CallIntrinsic { dst, intrinsic, ret_ty, .. }
             if intrinsic_conventions(intrinsic).map(|c| c.ret) == Some(Convention::Own)
                 && intrinsic_ret_is_heap(intrinsic)
@@ -705,6 +715,13 @@ mod tests {
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
+            consumed_global_slots: Vec::new(),
+            alias_boxes: Default::default(),
+            ret_may_alias: false,
+            rc_taken: Default::default(),
         }
     }
 
@@ -729,8 +746,6 @@ mod tests {
             elements: vec![],
             spreads: vec![],
             elem_ty: Type::Int32,
-            inline: false,
-            columnar: false,
         }
     }
 

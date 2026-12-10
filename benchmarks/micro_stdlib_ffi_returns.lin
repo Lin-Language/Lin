@@ -1,0 +1,20 @@
+// Micro: stdlib FFI results with a fixed shape (digest / random bytes / incremental hasher / regex
+// split). These used to come back as boxed AnyVal values and are now typed raw arrays.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+import { sha256, hmacSha256, randomBytes, newHasher, update, digest } from "std/crypto"
+import { compile, split } from "std/regex"
+import { utf8Bytes } from "std/encoding"
+
+val data = utf8Bytes("the quick brown fox jumps over the lazy dog")
+val re = compile("\\s+")
+var total = 0
+range(0, 200000).for(i =>
+  total = total + length(sha256(data)) + length(hmacSha256(data, data)) + length(randomBytes(8))
+  val h = newHasher("sha256")
+  if h is Error then null else total = total + length(digest(update(h, data)))
+  if re is Error then null else total = total + length(split(re, "a b  c\td"))
+)
+print(toString(total))

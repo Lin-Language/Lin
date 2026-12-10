@@ -304,6 +304,7 @@ Narrow a Float64 to a Float32.
 
 ```lin
 val toUInt8 = (v: UInt64): UInt8
+val toUInt8 = (v: Int64): UInt8
 ```
 
 Integer narrowing casts. Each truncates its input to the target width with two's-complement
@@ -330,72 +331,41 @@ toUInt8(0x1FF)   // 255   (unsigned source)
 toUInt8(300)     // 44    (signed source)
 ```
 
-#### `toUInt8`
-
-```lin
-val toUInt8 = (v: Int64): UInt8
-```
-
-
 #### `toInt8`
 
 ```lin
 val toInt8 = (v: UInt64): Int8
-```
-
-Truncate `v` to an Int8 (low 8 bits, signed).
-
-#### `toInt8`
-
-```lin
 val toInt8 = (v: Int64): Int8
 ```
 
+Truncate `v` to an Int8 (low 8 bits, signed).
 
 #### `toUInt16`
 
 ```lin
 val toUInt16 = (v: UInt64): UInt16
-```
-
-Truncate `v` to a UInt16 (low 16 bits).
-
-#### `toUInt16`
-
-```lin
 val toUInt16 = (v: Int64): UInt16
 ```
 
+Truncate `v` to a UInt16 (low 16 bits).
 
 #### `toInt16`
 
 ```lin
 val toInt16 = (v: UInt64): Int16
-```
-
-Truncate `v` to an Int16 (low 16 bits, signed).
-
-#### `toInt16`
-
-```lin
 val toInt16 = (v: Int64): Int16
 ```
 
+Truncate `v` to an Int16 (low 16 bits, signed).
 
 #### `toUInt32`
 
 ```lin
 val toUInt32 = (v: UInt64): UInt32
-```
-
-Truncate `v` to a UInt32 (low 32 bits).
-
-#### `toUInt32`
-
-```lin
 val toUInt32 = (v: Int64): UInt32
 ```
 
+Truncate `v` to a UInt32 (low 32 bits).
 
 #### `toInt64`
 
@@ -410,17 +380,11 @@ Reinterpret `v` as a signed Int64 (same bit pattern).
 
 ```lin
 val toUInt64 = (v: UInt64): UInt64
+val toUInt64 = (v: Int64): UInt64
 ```
 
 Keep `v` as a UInt64: identity for an unsigned source, or the signed→unsigned bit-reinterpret
 (deliberately not an implicit coercion) for a signed `Int64` source.
-
-#### `toUInt64`
-
-```lin
-val toUInt64 = (v: Int64): UInt64
-```
-
 
 #### `isInt32`
 

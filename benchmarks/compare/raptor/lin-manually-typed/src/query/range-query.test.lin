@@ -8,11 +8,16 @@ import { createRangeQuery, plan } from "./range-query"
 import { getResults } from "../results/journey-factory"
 import { ResultsFactory } from "../results/results-factory"
 import { createMultipleCriteriaFilter } from "../results/filter/journey-filter"
+import { Date } from "std/datetime"
 import { Trip } from "../gtfs/gtfs"
 import { Journey } from "../results/journey"
 import { length } from "std/array"
 
-val testDate = { "year": 2018, "month": 10, "day": 16 }
+val testDate: Date = {
+  "year": 2018,
+  "month": 10,
+  "day": 16
+}
 
 val runRange = (trips: Trip[]): Journey[] =>
   val raptor = create(trips, {}, {}, null)
@@ -26,14 +31,44 @@ val runRange = (trips: Trip[]): Journey[] =>
 val s = suite("RangeQuery", [
   test("performs profile queries — returns all non-dominated journeys across the day", () =>
     val trips = [
-      t([st("A", null, 1000u32), st("B", 1030u32, 1035u32), st("C", 1100u32, null)]),
-      t([st("A", null, 1100u32), st("B", 1130u32, 1135u32), st("C", 1200u32, null)]),
-      t([st("A", null, 1200u32), st("B", 1230u32, 1235u32), st("C", 1300u32, null)])
+      t([
+        st("A", null, 1000u32),
+        st("B", 1030u32, 1035u32),
+        st("C", 1100u32, null)
+      ]),
+      t([
+        st("A", null, 1100u32),
+        st("B", 1130u32, 1135u32),
+        st("C", 1200u32, null)
+      ]),
+      t([
+        st("A", null, 1200u32),
+        st("B", 1230u32, 1235u32),
+        st("C", 1300u32, null)
+      ])
     ]
     val result = runRange(trips)
-    val j1 = j([[st("A", null, 1000u32), st("B", 1030u32, 1035u32), st("C", 1100u32, null)]])
-    val j2 = j([[st("A", null, 1100u32), st("B", 1130u32, 1135u32), st("C", 1200u32, null)]])
-    val j3 = j([[st("A", null, 1200u32), st("B", 1230u32, 1235u32), st("C", 1300u32, null)]])
+    val j1 = j([
+      [
+        st("A", null, 1000u32),
+        st("B", 1030u32, 1035u32),
+        st("C", 1100u32, null)
+      ]
+    ])
+    val j2 = j([
+      [
+        st("A", null, 1100u32),
+        st("B", 1130u32, 1135u32),
+        st("C", 1200u32, null)
+      ]
+    ])
+    val j3 = j([
+      [
+        st("A", null, 1200u32),
+        st("B", 1230u32, 1235u32),
+        st("C", 1300u32, null)
+      ]
+    ])
     [
       expect(result.length()).toBe(3),
       expect(result).toSatisfy(r => journeysEq(r, [j1, j2, j3]))
@@ -52,13 +87,31 @@ val s = suite("RangeQuery", [
   // filter the identical copy is dominated and removed. Net result: 2 non-dominated journeys.
   test("each pass is independent — both direct and connection are returned", () =>
     val trips = [
-      t([st("A", null, 1359u32), st("C", 1501u32, null)]),
-      t([st("A", null, 1400u32), st("B", 1430u32, null)]),
-      t([st("B", null, 1430u32), st("C", 1500u32, null)])
+      t([
+        st("A", null, 1359u32),
+        st("C", 1501u32, null)
+      ]),
+      t([
+        st("A", null, 1400u32),
+        st("B", 1430u32, null)
+      ]),
+      t([
+        st("B", null, 1430u32),
+        st("C", 1500u32, null)
+      ])
     ]
     val result = runRange(trips)
     val direct = j([[st("A", null, 1359u32), st("C", 1501u32, null)]])
-    val change = j([[st("A", null, 1400u32), st("B", 1430u32, null)], [st("B", null, 1430u32), st("C", 1500u32, null)]])
+    val change = j([
+      [
+        st("A", null, 1400u32),
+        st("B", 1430u32, null)
+      ],
+      [
+        st("B", null, 1430u32),
+        st("C", 1500u32, null)
+      ]
+    ])
     // The Lin range query applies the MultipleCriteriaFilter after accumulating all passes:
     // direct (1359 dep, 1501 arr, 1 leg) and change (1400 dep, 1500 arr, 2 legs) are incomparable
     // so both are kept; any duplicate copy of change from a later pass is dominated and dropped.

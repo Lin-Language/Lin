@@ -74,6 +74,60 @@ pub unsafe extern "C" fn lin_cell_free(ptr: *mut u8, size: usize) {
     std::alloc::dealloc(ptr, layout);
 }
 
+/// Refcounted captured-`var` heap cells (#290 `capvar`, simplification stage 6).
+///
+/// A heap cell is `[u32 rc | u32 size | u64 kind | value...]`; the pointer handed to compiled
+/// code points at the VALUE, 16 bytes into the allocation, so `CellGet`/`CellSet` are unchanged.
+/// `kind` is the cell's content kind (a `CaptureRelease` code, derived from the variable's type by
+/// `lin_ir::cell_content_kind`): it says how the value is released when the last reference goes and
+/// how it is deep-copied when a worker takes a private copy (#403), so both always agree.
+/// The creating function owns one reference (released by `FreeCell` at its scope exit) and every
+/// closure env that captures the cell owns another (`CaptureRelease::Cell`, taken when the
+/// closure is built, dropped by `lin_closure_release`). Whoever drops the last reference releases
+/// the value and frees the allocation, so a cell captured by a closure that outlives its creator
+/// is neither leaked nor freed early.
+#[no_mangle]
+pub unsafe extern "C" fn lin_cell_alloc(size: usize, kind: usize) -> *mut u8 {
+    let total = 16 + size;
+    let base = lin_alloc(total);
+    *(base as *mut u32) = 1;
+    *(base.add(4) as *mut u32) = total as u32;
+    *(base.add(8) as *mut u64) = kind as u64;
+    base.add(16)
+}
+
+/// The content kind of a heap cell (see `lin_cell_alloc`).
+pub unsafe fn lin_cell_kind(cell: *mut u8) -> u8 {
+    *(cell.sub(16).add(8) as *const u64) as u8
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_cell_retain(cell: *mut u8) {
+    if !cell.is_null() {
+        *(cell.sub(16) as *mut u32) += 1;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_cell_release(cell: *mut u8) {
+    if cell.is_null() {
+        return;
+    }
+    let base = cell.sub(16);
+    let rc = base as *mut u32;
+    *rc -= 1;
+    if *rc == 0 {
+        let kind = *(base.add(8) as *const u64) as u8;
+        // A scalar cell (kind 0) may be narrower than a word: read the value only when it owns one.
+        if kind != crate::transfer::CAP_NONE {
+            crate::transfer::release_word(kind, *(cell as *const u64));
+        }
+        let total = *(base.add(4) as *const u32) as usize;
+        let layout = std::alloc::Layout::from_size_align_unchecked(total, 8);
+        std::alloc::dealloc(base, layout);
+    }
+}
+
 /// Release a closure struct.
 ///
 /// Closure layout (48 bytes, all fields written by codegen `make_closure_struct_desc_caps`):
@@ -89,7 +143,8 @@ pub unsafe extern "C" fn lin_cell_free(ptr: *mut u8, size: usize) {
 /// The capture descriptor (ADR-041) is `{ u32 count, u8 kinds[count] }`: when non-null, the
 /// closure OWNS one reference per owning capture, so each is released here before the env is
 /// freed (mirroring `lin_array_release`/`lin_object_release` recursive element release). A null
-/// capture descriptor means borrow-only captures (partial applications) — nothing to release.
+/// capture descriptor means there are no owning captures (a capture-less closure); a partial
+/// application always carries one, because it owns the arguments it was given.
 /// Both descriptors are static read-only globals and are never freed.
 #[no_mangle]
 pub unsafe extern "C" fn lin_closure_release(ptr: *mut u8) {
@@ -145,13 +200,13 @@ unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
             7 => crate::sealed::lin_sealed_release_self(word),
             // 8 SumNode: a captured `S | Null` (raw nullable `*SumNode`, ADR-099) — null-safe.
             8 => crate::sumnode::lin_sumnode_release_self(word),
-            // 6 Move: a MOVED resource (Stream) was HANDED OFF to a worker — the LOCAL closure
-            // must NOT release it (the worker's `release_env_copy` owns + releases it). Falls to
-            // the no-op arm deliberately. (If a moved-capture closure is ever torn down WITHOUT a
-            // handoff — e.g. an inline-fallback spawn — see the note in async_rt: the inline path
-            // does not use a deep env copy, so the move degenerates to the source owning it; that
-            // is handled there, not here.)
-            _ => {} // 0: scalar or borrowed cell pointer (or 6 Move: handed off) — nothing to release
+            // >= CAP_CELL_BASE: the env's reference on a shared captured-`var` cell (the cell's own
+            // content kind, not this byte, decides how its value is dropped).
+            k if k >= crate::transfer::CAP_CELL_BASE => lin_cell_release(word),
+            // 6 Move: a captured Stream the closure owns one reference to. A thread copy of the env
+            // retains its own reference (nothing is stolen from this slot), so this always releases.
+            6 => crate::tagged::lin_tagged_release(word),
+            _ => {} // 0: scalar or borrowed cell pointer — nothing to release
         }
     }
 }

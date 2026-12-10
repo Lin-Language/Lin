@@ -49,21 +49,12 @@ pub enum Layout {
     /// A sealed scalar/heap-field record laid out as a packed `[u32 rc | u32 size | desc | fields…]`
     /// struct (the `Codegen::sealed_fields` representation).
     PackedStruct { fields: IndexMap<String, Type> },
-    /// A sealed-record-element `LinArray`. Two sub-layouts:
-    ///   - `inline == true`  (0xFE): contiguous, header-less buffer — elements are VALUE copies;
-    ///     `push` does NOT preserve aliases (`push(arr,t); t.x=5` is NOT visible through `arr[i]`).
-    ///   - `inline == false` (0xFD): pointer-backed — each slot is an 8-byte struct pointer;
-    ///     `push` retains the struct, so mutations via the original reference ARE visible.
-    PackedSealedArray { elem_layout: IndexMap<String, Type>, inline: bool },
-    /// A columnar record array (tag `0xFC`). Each field has its own contiguous column buffer;
-    /// `arr[i].field` is a two-pointer-load + GEP + load (col_ptrs[col_idx][i]). Only set when
-    /// `MakeArray.columnar == true` AND `MakeArray.inline == true` AND all fields are flat scalars.
-    /// The physical header reuses `LinArray` with `elem_tag = 0xFC`:
-    ///   `data @ 24` → col_ptrs (*mut *mut u8)
-    ///   `elem_stride @ 32` → n_fields
-    ///   `elem_desc @ 40`   → col_meta (*const ColMeta)
-    ///   `elem_named_desc @ 48` → NamedDesc (same as 0xFE)
-    ColumnarArray { elem_layout: IndexMap<String, Type> },
+    /// A sealed-record-element `LinArray` (0xFD): pointer-backed — each slot is an 8-byte struct
+    /// pointer; `push` retains the struct, so mutations via the original reference ARE visible.
+    /// (The runtime can produce a contiguous 0xFE buffer in `frozen()`, thread transfer and
+    /// detached projection copies; compiled code never knows statically that an array is 0xFE
+    /// and every read dispatches on the runtime `elem_tag`.)
+    PackedSealedArray { elem_layout: IndexMap<String, Type> },
     /// An unboxed tagged sum-type value (`lin_runtime::sumnode` — unboxed-sumtype Stage 1): a pointer
     /// to a heap `SumNode` `[u32 rc | u32 size | u64 desc | u32 tag | u32 pad | max-variant payload]`.
     /// The layout key is the WHOLE sum type's field shape: the discriminant key plus the ordered
@@ -163,9 +154,8 @@ impl Repr {
         }
     }
 
-    /// `Some(elem_layout)` iff this repr is a packed sealed array (either 0xFE inline or 0xFD
-    /// pointer-backed) — codegen's gate for the sealed-array read/write/push path. Use
-    /// `is_inline_sealed_array()` to distinguish 0xFE from 0xFD when the push function matters.
+    /// `Some(elem_layout)` iff this repr is a packed sealed array (0xFD pointer-backed) —
+    /// codegen's gate for the sealed-array read/write/push path.
     pub fn packed_sealed_array_layout(&self) -> Option<&IndexMap<String, Type>> {
         match self {
             Repr::Packed(Layout::PackedSealedArray { elem_layout, .. }) => Some(elem_layout),
@@ -173,33 +163,13 @@ impl Repr {
         }
     }
 
-    /// True iff this repr is a packed sealed array in the INLINE 0xFE representation — contiguous
-    /// value-copy buffer. Codegen uses `lin_sealed_array_alloc` + `push_struct_retaining` for these.
-    pub fn is_inline_sealed_array(&self) -> bool {
-        matches!(self, Repr::Packed(Layout::PackedSealedArray { inline: true, .. }))
-    }
-
     /// True iff this repr is a packed value of EITHER kind (struct or sealed array).
     pub fn is_packed(&self) -> bool {
         matches!(self, Repr::Packed(_))
     }
 
-    /// `Some(elem_layout)` iff this repr is a columnar record array (`Layout::ColumnarArray`) —
-    /// codegen's gate for the `lin_columnar_array_alloc` + two-pointer-load field-read path.
-    pub fn columnar_array_layout(&self) -> Option<&IndexMap<String, Type>> {
-        match self {
-            Repr::Packed(Layout::ColumnarArray { elem_layout }) => Some(elem_layout),
-            _ => None,
-        }
-    }
-
-    /// True iff this repr is a columnar array (`Layout::ColumnarArray`).
-    pub fn is_columnar_array(&self) -> bool {
-        matches!(self, Repr::Packed(Layout::ColumnarArray { .. }))
-    }
-
     /// True iff this repr is ANY packed layout — a raw heap pointer whose offset-0 u32 is its OWN
-    /// refcount (PackedStruct / PackedSealedArray / ColumnarArray / SumNode / NullableRecord), as
+    /// refcount (PackedStruct / PackedSealedArray / SumNode / NullableRecord), as
     /// opposed to a `TaggedVal*` box. The retain/clone of such a value is `lin_rc_retain` (bump
     /// offset 0), NEVER `lin_tagged_retain` (which would read offset 0 as a TAG byte and offset 8 as
     /// an inner payload pointer — type-confusion + UAF). Used by codegen's Retain dispatch so a
@@ -281,19 +251,7 @@ fn join(a: &Repr, b: &Repr) -> Repr {
             if l1 == l2 {
                 Packed(l1.clone())
             } else {
-                // ColumnarArray vs PackedSealedArray with same elem_layout: both are sealed arrays
-                // with the same fields; the columnar variant wins (it is the more specialised repr).
-                // This can fire on TailCall back-edges where the param is ColumnarArray but the arg
-                // at a non-literal-construction call site seeded as PackedSealedArray.
-                match (l1, l2) {
-                    (Layout::ColumnarArray { elem_layout: e1 }, Layout::PackedSealedArray { elem_layout: e2, .. }) if e1 == e2 => {
-                        Packed(Layout::ColumnarArray { elem_layout: e1.clone() })
-                    }
-                    (Layout::PackedSealedArray { elem_layout: e1, .. }, Layout::ColumnarArray { elem_layout: e2 }) if e1 == e2 => {
-                        Packed(Layout::ColumnarArray { elem_layout: e2.clone() })
-                    }
-                    _ => Repr::boxed_opaque()
-                }
+                Repr::boxed_opaque()
             }
         }
         (FlatScalar(s1), FlatScalar(s2)) => {
@@ -386,21 +344,7 @@ pub fn nullable_sealed_record(ty: &Type) -> Option<&IndexMap<String, Type>> {
 /// By construction, Named("T")|Null in a sealed record field IS a nullable sealed pointer; we
 /// accept it eagerly here (mirrors `is_nullable_record_param` in `lower/rc.rs`).
 pub(crate) fn is_named_nullable_union(ty: &Type) -> bool {
-    let Type::Union(members) = ty else { return false };
-    if Type::sum_type_eligible(ty) { return false; }
-    let mut has_named = false;
-    for m in members {
-        match m {
-            Type::Null => {}
-            // #224: `Named(sum) | Null` names a SUM, not a sealed record — it is never a raw `*sealed`.
-            Type::Named(n) => {
-                if Type::is_sum_alias_name(n) { return false; }
-                has_named = true;
-            }
-            _ => return false,
-        }
-    }
-    has_named
+    lin_check::classify::is_named_nullable_union(ty)
 }
 
 /// THE sealed-record-ARRAY gate. Delegates to `Type::sealed_array_elem`.
@@ -444,16 +388,16 @@ fn type_seed(ty: &Type) -> Repr {
     // `Named("T")` is the cycle-breaking opaque ref. By construction this IS a nullable sealed
     // pointer (the outer sealed Object seals only when all fields pass `is_sealed_heap_field`, which
     // accepts Named-alias nullables). Use empty fields since the physical value is a raw *sealed_T
-    // pointer; callers that need the actual fields (field access) must handle Named separately.
+    // pointer. Its fields are resolved from the alias registry (`Type::nullable_record_fields`, the
+    // resolver `conv::boundary` and codegen use, so a same-layout crossing is an identity carry, #511);
+    // an unresolvable alias keeps empty fields and callers needing them must handle Named separately.
     if is_named_nullable_union(ty) {
-        return Repr::Packed(Layout::NullableRecord { fields: IndexMap::new() });
+        let fields = Type::nullable_record_fields(ty).unwrap_or_default();
+        return Repr::Packed(Layout::NullableRecord { fields });
     }
     if let Some(elem_fields) = sealed_array_elem(ty) {
-        // Type-seed: inline flag unknown statically; default to false (0xFD pointer-backed).
-        // The MakeArray DECIDE site overrides this with the correct inline flag from the instruction.
         return Repr::Packed(Layout::PackedSealedArray {
             elem_layout: elem_fields.clone(),
-            inline: false,
         });
     }
     if let Some(fields) = sealed_fields(ty) {
@@ -497,9 +441,6 @@ fn make_object_repr(ty: &Type, fields: &[(String, Temp)], spreads: &[Temp]) -> R
 /// `sealed_array_elem(Array(elem)).is_some()`, otherwise a heap `LinArray` pointer (a flat-scalar
 /// buffer when the element is a flat scalar, a boxed `Object[]` otherwise).
 ///
-/// `inline` mirrors `MakeArray.inline`: `true` = 0xFE contiguous value-copy buffer,
-/// `false` = 0xFD pointer-backed (default; escape.rs promotes to `true` when safe).
-///
 /// NOTE: a flat-scalar ARRAY is NOT `Repr::FlatScalar` — that variant is the single-unboxed-scalar
 /// PRIMITIVE (a loop counter, a field value), not a contiguous buffer. The flat-array path is the
 /// pre-existing `lin_flat_array_*` representation, orthogonal to the sealed packed-vs-boxed decision
@@ -507,22 +448,12 @@ fn make_object_repr(ty: &Type, fields: &[(String, Temp)], spreads: &[Temp]) -> R
 /// (nothing asserts a more specific repr on an array temp — assume sites dispatch on the array TYPE,
 /// not its repr). Conflating it with `FlatScalar` was an analysis bug the Stage-2 oracle surfaced on
 /// `Float64[]` literals in stdlib (`nextPair`/`applyKey`).
-fn make_array_repr(elem_ty: &Type, inline: bool, columnar: bool) -> Repr {
+fn make_array_repr(elem_ty: &Type) -> Repr {
     // Reconstruct the Array(elem) view the codegen predicate gates on.
     let arr_ty = Type::Array(Box::new(elem_ty.clone()));
     if let Some(elem_fields) = sealed_array_elem(&arr_ty) {
-        // Columnar gate: inline=true AND all fields are flat scalars (no heap fields).
-        // `columnar=true` is only set by escape.rs when ALL conditions hold; the guard here
-        // is defence-in-depth (fail safe to PackedSealedArray if somehow columnar=true but
-        // fields have heap fields).
-        if columnar && inline && elem_fields.values().all(|f| f.is_flat_scalar() || matches!(f, Type::Bool)) {
-            return Repr::Packed(Layout::ColumnarArray {
-                elem_layout: elem_fields.clone(),
-            });
-        }
         return Repr::Packed(Layout::PackedSealedArray {
             elem_layout: elem_fields.clone(),
-            inline,
         });
     }
     Repr::boxed_opaque()
@@ -532,15 +463,77 @@ fn make_array_repr(elem_ty: &Type, inline: bool, columnar: bool) -> Repr {
 // The analysis
 // ---------------------------------------------------------------------------
 
+/// Two type-determined seeds that name the SAME physical pointer under different reprs (a packed
+/// record vs its nullable form, a `*SumNode` vs its nullable form). Such an edge must not be
+/// unified into one carry class: each side keeps its own repr and codegen needs no conversion.
+fn seeds_same_pointer(a: &Repr, b: &Repr) -> bool {
+    match (a, b) {
+        (Repr::Packed(Layout::PackedStruct { fields: f1 }),
+         Repr::Packed(Layout::NullableRecord { fields: f2 })) => f1 == f2 || f2.is_empty(),
+        (Repr::Packed(Layout::NullableRecord { fields: f1 }),
+         Repr::Packed(Layout::PackedStruct { fields: f2 })) => f1 == f2 || f1.is_empty(),
+        // Two NullableRecord reprs: compatible if either has empty fields (Named alias).
+        (Repr::Packed(Layout::NullableRecord { fields: f1 }),
+         Repr::Packed(Layout::NullableRecord { fields: f2 })) => f1 == f2 || f1.is_empty() || f2.is_empty(),
+        // ADR-099: a `*SumNode` arg into a `S | Null` param is the same pointer.
+        (Repr::Packed(Layout::SumNode { sum_ty: s1 }),
+         Repr::Packed(Layout::NullableSumNode { sum_ty: s2 })) => Type::same_sum_tags(s1, s2),
+        (Repr::Packed(Layout::NullableSumNode { sum_ty: s1 }),
+         Repr::Packed(Layout::SumNode { sum_ty: s2 })) => Type::same_sum_tags(s1, s2),
+        _ => false,
+    }
+}
+
+/// The sealed-record shape a type is seeded with, without building a `Repr`: `(nullable, fields)`
+/// for a full-field `P | Null` (NullableRecord) or a sealed `P` (PackedStruct). The Named-alias
+/// nullable form (`Tree | Null`, empty fields) is deliberately NOT a shape: it cannot be checked
+/// against a packed record's fields here.
+fn record_shape(ty: &Type) -> Option<(bool, &IndexMap<String, Type>)> {
+    if let Some(f) = nullable_sealed_record(ty) {
+        return Some((true, f));
+    }
+    sealed_fields(ty).map(|f| (false, f))
+}
+
+/// `true` iff a carry edge between temps `a` and `b` joins a packed record `P` with its nullable form
+/// `P | Null` (in EITHER direction) over the very same fields — the same pointer under two reprs
+/// (PackedStruct vs NullableRecord). Such an edge must not be a carry edge: unifying would widen the
+/// packed producer's `MakeObject` to NullableRecord (#367), or narrow a nullable value to a packed
+/// one. Each side keeps its own repr; codegen needs no conversion (both are the raw pointer).
+fn record_edge_split(func: &LinFunction, a: Temp, b: Temp) -> bool {
+    let (Some(ta), Some(tb)) = (func.temp_types.get(&a), func.temp_types.get(&b)) else { return false };
+    match (record_shape(ta), record_shape(tb)) {
+        (Some((na, fa)), Some((nb, fb))) => na != nb && Type::same_layout(fa, fb),
+        _ => false,
+    }
+}
+
 /// Compute the per-temp representation table for one function. Single-pass union-find over carry
 /// classes (shared `carry.rs`), seed each temp at its definite producer / param / type, fold per
 /// class via the lattice join, then write the class repr back to every member.
 ///
 /// Indexed by `Temp.0`; `result[t]` is the repr of temp `t`.
 pub fn analyze(func: &LinFunction) -> Vec<Repr> {
+    analyze_detailed(func).result
+}
+
+/// The analysis' intermediate products, kept so the declared-repr checker and the drift report can
+/// compare what each producer DECLARED with what the carry-class join RESOLVED.
+pub struct Analysis {
+    /// Per temp: the repr its defining instruction / param declares by itself (`Unknown` for a pure
+    /// carry def: `Phi`/`Copy`/`Bind`/carry `Coerce`, which takes its carry class's repr).
+    pub declared: Vec<Repr>,
+    /// Per temp: the carry-class root (temps in one class share one resolved repr).
+    pub class_root: Vec<u32>,
+    /// Per temp: the final repr (what `analyze` returns).
+    pub result: Vec<Repr>,
+}
+
+/// [`analyze`] with its intermediate products.
+pub fn analyze_detailed(func: &LinFunction) -> Analysis {
     let n = func.temp_count as usize;
     if n == 0 {
-        return Vec::new();
+        return Analysis { declared: Vec::new(), class_root: Vec::new(), result: Vec::new() };
     }
 
     // STEP 1 — build carry classes (representation-preserving edges only).
@@ -560,6 +553,27 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
         }
     };
     let mut split_sum_defs: Vec<Temp> = Vec::new();
+    // Candidate packed/nullable record edges (see `record_edge_split`), decided after seeding.
+    let mut pending_record_edges: Vec<(Temp, Temp)> = Vec::new();
+    // Defs that are pure carries (never a producer): Phi / Copy / Bind / carry Coerce.
+    let mut carry_defs: HashSet<Temp> = HashSet::new();
+    for block in &func.blocks {
+        for instr in &block.instructions {
+            match instr {
+                Instruction::Phi { dst, .. } | Instruction::Copy { dst, .. } | Instruction::Bind { dst, .. } => {
+                    carry_defs.insert(*dst);
+                }
+                Instruction::Coerce { dst, from_ty, to_ty, .. } if carry::coerce_is_carry(from_ty, to_ty) => {
+                    carry_defs.insert(*dst);
+                }
+                // A `null` constant is a valid nullable-record value, not a boxed producer.
+                Instruction::Const { dst, val: Const::Null } => {
+                    carry_defs.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+    }
     for block in &func.blocks {
         for instr in &block.instructions {
             match instr {
@@ -573,6 +587,30 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
                             uf.union(*dst, *t);
                         }
                     }
+                }
+                // A packed `P` flowing into a `P | Null` phi (or the reverse) — typically the narrowed
+                // arm of `if v == null then v else ...`, which reuses the packed `val` temp while the
+                // other arm Coerces it — is the same pointer under two reprs (see `record_edge_split`).
+                // Whether to leave such an edge out of the class is decided after seeding (STEP 2b), once the
+                // packed side's ACTUAL repr is known: a `MakeObject` with a spread or a missing field is
+                // boxed, not packed.
+                Instruction::Phi { dst, incomings, .. }
+                    if incomings.iter().any(|(t, _)| record_edge_split(func, *dst, *t)) =>
+                {
+                    for (t, _) in incomings {
+                        if record_edge_split(func, *dst, *t) {
+                            pending_record_edges.push((*dst, *t));
+                        } else {
+                            uf.union(*dst, *t);
+                        }
+                    }
+                }
+                // The same for a `Copy`/`Bind` between the two forms, so the packed producer is not
+                // pulled back into the nullable class one hop away.
+                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. }
+                    if record_edge_split(func, *dst, *src) =>
+                {
+                    pending_record_edges.push((*dst, *src));
                 }
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } if ns_vs_sum(*dst, *src) => {
                     split_sum_defs.push(*dst);
@@ -590,25 +628,11 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
             // In these cases we intentionally BREAK the carry edge; the TCO back-edge store in
             // codegen handles the identity coerce transparently (both are raw `ptr` in LLVM).
             for (i, a) in args.iter().enumerate() {
-                if let Some((p, param_ty)) = func.params.get(i) {
+                if let Some((p, param_ty)) = func.user_params().get(i) {
                     let arg_ty = func.temp_types.get(a);
                     let arg_seed = arg_ty.map(type_seed).unwrap_or(Repr::boxed_opaque());
                     let param_seed = type_seed(param_ty);
-                    let repr_compat = match (&arg_seed, &param_seed) {
-                        (Repr::Packed(Layout::PackedStruct { fields: f1 }),
-                         Repr::Packed(Layout::NullableRecord { fields: f2 })) => f1 == f2 || f2.is_empty(),
-                        (Repr::Packed(Layout::NullableRecord { fields: f1 }),
-                         Repr::Packed(Layout::PackedStruct { fields: f2 })) => f1 == f2 || f1.is_empty(),
-                        // Two NullableRecord reprs: compatible if either has empty fields (Named alias).
-                        (Repr::Packed(Layout::NullableRecord { fields: f1 }),
-                         Repr::Packed(Layout::NullableRecord { fields: f2 })) => f1 == f2 || f1.is_empty() || f2.is_empty(),
-                        // ADR-099: a `*SumNode` arg into a `S | Null` param is the same pointer.
-                        (Repr::Packed(Layout::SumNode { sum_ty: s1 }),
-                         Repr::Packed(Layout::NullableSumNode { sum_ty: s2 })) => Type::same_sum_tags(s1, s2),
-                        (Repr::Packed(Layout::NullableSumNode { sum_ty: s1 }),
-                         Repr::Packed(Layout::SumNode { sum_ty: s2 })) => Type::same_sum_tags(s1, s2),
-                        _ => false,
-                    };
+                    let repr_compat = seeds_same_pointer(&arg_seed, &param_seed);
                     if !repr_compat {
                         uf.union(*a, *p);
                     }
@@ -639,6 +663,80 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
             seeds[t.0 as usize] = Repr::Packed(Layout::SumNode { sum_ty: ty });
         }
     }
+    // STEP 2b — decide the candidate packed/nullable record edges. The rule is deliberately strict:
+    // an edge is split (left out of the carry class) only when BOTH sides are confirmed after
+    // seeding — the packed side's class resolves to PackedStruct, and the nullable side's class
+    // resolves to a NullableRecord of the same layout, or is wholly unseeded with only pure carry
+    // defs (incl. `null`), so it will be type-seeded NullableRecord. Anything else unifies, as it
+    // did before: a boxed producer on either side must never meet a raw pointer without a conversion.
+    let mut split_record_defs: Vec<Temp> = Vec::new();
+    if !pending_record_edges.is_empty() {
+        let mut class_seed: HashMap<u32, Repr> = HashMap::new();
+        let mut bad_roots: HashSet<u32> = HashSet::new();
+        for t in 0..func.temp_count {
+            let root = uf.find_raw(t);
+            if !matches!(seeds[t as usize], Repr::Unknown) {
+                let e = class_seed.entry(root).or_insert(Repr::Unknown);
+                *e = join(e, &seeds[t as usize]);
+            } else if !carry_defs.contains(&Temp(t)) {
+                bad_roots.insert(root);
+            }
+        }
+        let mut to_union: Vec<(Temp, Temp)> = Vec::new();
+        for &(a, b) in &pending_record_edges {
+            let a_packed = func.temp_types.get(&a).and_then(record_shape).is_some_and(|(nullable, _)| !nullable);
+            let (packed_side, null_side) = if a_packed { (a, b) } else { (b, a) };
+            let (pr, nr) = (uf.find_raw(packed_side.0), uf.find_raw(null_side.0));
+            let packed_ok = matches!(class_seed.get(&pr), Some(Repr::Packed(Layout::PackedStruct { .. })));
+            let null_ok = match class_seed.get(&nr) {
+                Some(Repr::Packed(Layout::NullableRecord { fields })) => func
+                    .temp_types
+                    .get(&packed_side)
+                    .and_then(record_shape)
+                    .is_some_and(|(_, pf)| Type::same_layout(fields, pf)),
+                Some(_) => false,
+                None => !bad_roots.contains(&nr),
+            };
+            if packed_ok && null_ok {
+                split_record_defs.push(null_side);
+            } else {
+                to_union.push((a, b));
+            }
+        }
+        for (a, b) in to_union {
+            uf.union(a, b);
+        }
+    }
+    // A def whose record edge was split off may be left with no seeded class member (`match u is Null
+    // => u else => u`: both arms are the one packed temp): its repr is then its type's. Only when
+    // every OTHER member of its class is a pure carry def, though: an unseeded non-carry member (a
+    // union-receiver `Index` returning `Addr | Null`, a call) is a boxed producer that must not be
+    // pulled into NullableRecord. A class that already has a seeded member keeps that one — seeding
+    // the def too could disagree with it and trip the declared-vs-resolved check.
+    if !split_record_defs.is_empty() {
+        let mut seeded_roots: HashSet<u32> = HashSet::new();
+        let mut bad_roots: HashSet<u32> = HashSet::new();
+        for t in 0..func.temp_count {
+            let root = uf.find_raw(t);
+            if !matches!(seeds[t as usize], Repr::Unknown) {
+                seeded_roots.insert(root);
+            } else if !carry_defs.contains(&Temp(t)) {
+                bad_roots.insert(root);
+            }
+        }
+        for t in split_record_defs {
+            let root = uf.find_raw(t.0);
+            if matches!(seeds[t.0 as usize], Repr::Unknown)
+                && !seeded_roots.contains(&root)
+                && !bad_roots.contains(&root)
+            {
+                if let Some(ty) = func.temp_types.get(&t) {
+                    seeds[t.0 as usize] = type_seed(ty);
+                    seeded_roots.insert(root);
+                }
+            }
+        }
+    }
     // ADR-099: a `S | Null` value's representation is TYPE-DETERMINED. Seed the unseeded carry defs
     // (a `Phi` / `Copy` / `Bind` typed `S | Null`) too, so a class whose only seeded members are a
     // non-null `*SumNode` (an `if b then e else null` merge) is still a NullableSumNode — never a
@@ -650,6 +748,8 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
             }
         }
     }
+
+    let declared = seeds.clone();
 
     // STEP 3 — fold per-temp seeds into per-class reprs via the lattice join.
     let mut class_repr: HashMap<u32, Repr> = HashMap::new();
@@ -672,7 +772,8 @@ pub fn analyze(func: &LinFunction) -> Vec<Repr> {
             result[t as usize] = r.clone();
         }
     }
-    result
+    let class_root = (0..func.temp_count).map(|t| uf.find_raw(t)).collect();
+    Analysis { declared, class_root, result }
 }
 
 /// Seed the local repr of the temp(s) defined by one instruction (STEP 2). Only DEFINITE producers
@@ -691,8 +792,8 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
         Instruction::MakeObject { dst, ty, fields, spreads, .. } => {
             set(seeds, *dst, make_object_repr(ty, fields, spreads));
         }
-        Instruction::MakeArray { dst, elem_ty, inline, columnar, .. } => {
-            set(seeds, *dst, make_array_repr(elem_ty, *inline, *columnar));
+        Instruction::MakeArray { dst, elem_ty, .. } => {
+            set(seeds, *dst, make_array_repr(elem_ty));
         }
         // A whole sealed-record element read by Index yields a PACKED struct REGARDLESS of whether
         // the array is packed: a packed sealed array goes through `sealed_array_materialize_elem`
@@ -700,7 +801,7 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
         // `unbox_tagged_val_to_type` whose sealed-target arm PROJECTS the boxed LinObject into a
         // fresh packed struct (boxing.rs:365 -> sealed_project_from). So the discriminator is the
         // RESULT type, not the array repr. A flat element is FlatScalar.
-        Instruction::Index { dst, obj_ty, result_ty, .. } => {
+        Instruction::Index { dst, obj_ty, key_ty, result_ty, .. } => {
             if sum_type_eligible(result_ty) {
                 // UNBOXED SUM TYPE (Stage 3): an `obj[k]` / `arr[i]` whose RESULT is a sum type is
                 // PROJECTED back into a fresh `*SumNode` by codegen — both the array arm
@@ -726,11 +827,16 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // object index (NestedPerson|Error → Addr|Null) keeps Boxed(Opaque) repr.
                 // A `(T | Null)[]` element read is projected to the raw nullable struct too
                 // (codegen's array arm, #187), so it is a NullableRecord as well.
-                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
+                // A string-keyed read of an OPEN (unsealed) record field (a generic wrapper `{ "v": T }` with `T = P | Null`) is
+                // projected the same way (the concrete open-object arm of `compile_ir_index`).
+                // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`) is projected the same way
+                // (codegen's tag-dispatch union read finishes with the raw nullable struct, #384), so it is a
+                // NullableRecord too — never a boxed value that a packed record could meet at a phi unconverted.
+                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_nullable_record_read(obj_ty, key_ty, result_ty) {
                     set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
                 }
             } else if is_named_nullable_union(result_ty) && matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
-                set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: IndexMap::new() }));
+                set(seeds, *dst, type_seed(result_ty));
             } else if let Some(f) = sealed_fields(result_ty) {
                 set(seeds, *dst, Repr::Packed(Layout::PackedStruct { fields: f.clone() }));
             } else if let Some(elem_fields) = sealed_array_elem(result_ty) {
@@ -743,7 +849,6 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // the downstream SealedArrayFieldGet oracle check → debug panic, release UAF.
                 set(seeds, *dst, Repr::Packed(Layout::PackedSealedArray {
                     elem_layout: elem_fields.clone(),
-                    inline: false, // arrays read from containers are always pointer-backed (0xFD)
                 }));
             } else if let Some(s) = ScalarTy::from_type(result_ty) {
                 // Flat element read (only when the array is genuinely flat — but the result type
@@ -780,8 +885,8 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
             } else if is_named_nullable_union(result_ty) {
                 // Named-alias nullable (self-recursive): `Named("Tree") | Null`. Physically a raw
-                // nullable `*sealed_T` pointer. Use empty fields (same as type_seed for this form).
-                set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: IndexMap::new() }));
+                // nullable `*sealed_T` pointer, seeded as type_seed does (resolved fields, #511).
+                set(seeds, *dst, type_seed(result_ty));
             } else if let Some(elem_fields) = sealed_array_elem(result_ty) {
                 // A nested sealed-record-ARRAY field (KIND_ARRAY) is stored as an 8-byte owned pointer
                 // to a packed `0xFE` element buffer; `sealed_field_get` loads that pointer and the
@@ -792,7 +897,6 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // RAPTOR Trip{stopTimes:StopTime[]} shape). Mirrors `type_seed`'s array arm.
                 set(seeds, *dst, Repr::Packed(Layout::PackedSealedArray {
                     elem_layout: elem_fields.clone(),
-                    inline: false, // nested arrays read from struct fields are always pointer-backed (0xFD)
                 }));
             } else if let Some(f) = sealed_fields(result_ty) {
                 set(seeds, *dst, Repr::Packed(Layout::PackedStruct { fields: f.clone() }));
@@ -839,7 +943,13 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
         // STEP 1 and dst inherits the class.
         Instruction::Coerce { dst, to_ty, from_ty, .. } => {
             if !carry::coerce_is_carry(from_ty, to_ty) {
-                set(seeds, *dst, type_seed(to_ty));
+                // A `S | Null` sum read at the narrowed type `Null` (a `match p is Null => p` arm) lowers to the
+                // RAW null pointer (`conv_nullable_sum_source`), not a boxed `Null`: it is physically a
+                // NullableSumNode, so it can merge with the `S | Null` arms of the result phi (#470).
+                match (to_ty, nullable_sum(from_ty)) {
+                    (Type::Null, Some(sum_ty)) => set(seeds, *dst, Repr::Packed(Layout::NullableSumNode { sum_ty })),
+                    _ => set(seeds, *dst, type_seed(to_ty)),
+                }
             }
         }
         // Box / Unbox: explicit representation changes. Box → Boxed; Unbox → the unboxed type repr.
@@ -887,11 +997,6 @@ fn is_boxed(repr: &Repr) -> bool {
 /// Is `repr` a Packed sealed array whose element layout is `elem_fields`?
 fn is_packed_sealed_array(repr: &Repr, elem_fields: &IndexMap<String, Type>) -> bool {
     matches!(repr, Repr::Packed(Layout::PackedSealedArray { elem_layout, .. }) if elem_layout == elem_fields)
-}
-
-/// Is `repr` a Packed columnar array whose element layout is `elem_fields`?
-fn is_packed_columnar_array(repr: &Repr, elem_fields: &IndexMap<String, Type>) -> bool {
-    matches!(repr, Repr::Packed(Layout::ColumnarArray { elem_layout }) if elem_layout == elem_fields)
 }
 
 /// Is `repr` a SumNode for sum type `sum_ty`?
@@ -953,14 +1058,13 @@ pub fn oracle_check(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
                 // the flat-vs-boxed-Object[] distinction is the orthogonal pre-existing flat-array
                 // path (assume sites dispatch on the array TYPE), so the oracle only asserts the
                 // sealed-array case is Packed and the non-sealed case is NOT Packed.
-                Instruction::MakeArray { dst, elem_ty, inline, columnar, .. } => {
-                    let expected = make_array_repr(elem_ty, *inline, *columnar);
+                Instruction::MakeArray { dst, elem_ty, .. } => {
+                    let expected = make_array_repr(elem_ty);
                     let r = &repr[dst.0 as usize];
                     match &expected {
-                        Repr::Packed(Layout::PackedSealedArray { elem_layout, .. })
-                        | Repr::Packed(Layout::ColumnarArray { elem_layout, .. }) => {
-                            if !is_packed_sealed_array(r, elem_layout) && !is_packed_columnar_array(r, elem_layout) {
-                                report(&mut bad, "MakeArray(packed)", *dst, "Packed(sealed array or columnar)", r);
+                        Repr::Packed(Layout::PackedSealedArray { elem_layout, .. }) => {
+                            if !is_packed_sealed_array(r, elem_layout) {
+                                report(&mut bad, "MakeArray(packed)", *dst, "Packed(sealed array)", r);
                             }
                         }
                         _ => {
@@ -1029,18 +1133,17 @@ pub fn oracle_check(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
                         }
                     }
                 }
-                // ASSUME: SealedArrayFieldGet — array is read as a packed sealed array (0xFE/0xFD)
-                // OR a columnar array (0xFC). Accept both.
+                // ASSUME: SealedArrayFieldGet — array is read as a packed sealed array.
                 Instruction::SealedArrayFieldGet { array, arr_ty, .. } => {
                     let r = &repr[array.0 as usize];
                     match sealed_array_elem(arr_ty) {
                         Some(ef) => {
-                            if !is_packed_sealed_array(r, ef) && !is_packed_columnar_array(r, ef) {
-                                report(&mut bad, "SealedArrayFieldGet(array packed)", *array, "Packed(sealed array or columnar)", r);
+                            if !is_packed_sealed_array(r, ef) {
+                                report(&mut bad, "SealedArrayFieldGet(array packed)", *array, "Packed(sealed array)", r);
                             }
                         }
                         None => {
-                            if r.packed_sealed_array_layout().is_some() || r.is_columnar_array() {
+                            if r.packed_sealed_array_layout().is_some() {
                                 report(&mut bad, "SealedArrayFieldGet(array NOT predicate-packed)", *array, "non-Packed-array", r);
                             }
                         }
@@ -1234,10 +1337,7 @@ pub fn verify(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
                 }
                 Instruction::SealedArrayFieldGet { array, arr_ty, .. } => {
                     if let Some(ef) = sealed_array_elem(arr_ty) {
-                        // Accept both PackedSealedArray (0xFE/0xFD) and ColumnarArray (0xFC).
-                        if !is_packed_sealed_array(&repr[array.0 as usize], ef)
-                            && !is_packed_columnar_array(&repr[array.0 as usize], ef)
-                        {
+                        if !is_packed_sealed_array(&repr[array.0 as usize], ef) {
                             bad.push(format!(
                                 "{fname}: SealedArrayFieldGet(array packed) on t{} — old predicate says Packed(sealed array), repr says {:?}",
                                 array.0, repr[array.0 as usize]
@@ -1326,7 +1426,22 @@ pub fn verify(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
 /// so RC sees representation-stable IR.
 pub fn run(module: &mut LinModule) {
     for func in &mut module.functions {
-        let repr = analyze(func);
+        let analysis = analyze_detailed(func);
+        if std::env::var_os("LIN_REPR_DRIFT").is_some() {
+            for line in drift_report(func, &analysis) {
+                eprintln!("LIN_REPR_DRIFT {line} fn={}", func.name.as_deref().unwrap_or("?"));
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            let declared = declared_violations(func, &analysis);
+            debug_assert!(
+                declared.is_empty(),
+                "repr DECLARED-vs-RESOLVED violation(s) (a producer's declared repr was changed by the carry-class join):\n{}",
+                declared.join("\n")
+            );
+        }
+        let repr = analysis.result;
         #[cfg(debug_assertions)]
         {
             let disagreements = oracle_check(func, &repr);
@@ -1552,8 +1667,18 @@ pub fn flat_nullable_temps(func: &LinFunction) -> HashSet<Temp> {
     flat
 }
 
-/// Marks every provably-flat `Scalar | Null` temp as `Repr::FlatNullable`. Runs after every other
-/// IR pass so no later pass sees or invalidates the proof. Codegen holds a temp as a `{ i1, i64 }`
+/// The flat proof [`mark_flat_nullable`] made still holds: every `FlatNullable` temp only meets flat-aware
+/// definitions and uses. Run at the end of the pipeline, after every pass that rewrites the IR. A temp a later
+/// pass removed outright (no definition and no use left, e.g. a box/unbox pair cancelled to a `Copy`) keeps its
+/// stale `FlatNullable` entry, which nothing reads, so it is not a violation.
+pub fn assert_flat_nullable(module: &LinModule) {
+    let violations: Vec<String> = module.functions.iter().flat_map(|f| verify_flat_nullable_in(f, true)).collect();
+    assert!(violations.is_empty(), "flat-nullable proof broken by a later pass:\n{}", violations.join("\n"));
+}
+
+/// Marks every provably-flat `Scalar | Null` temp as `Repr::FlatNullable`. Runs right after `repr::run`,
+/// before any ownership pass (box-shell resolution, `rc_insert`, `rc_elide`), so representation is settled
+/// before ownership; [`assert_flat_nullable`] re-checks the proof at the end of the pipeline. Codegen holds a temp as a `{ i1, i64 }`
 /// aggregate iff `func.repr_of(t)` is `FlatNullable`; every other `Scalar | Null` temp is a boxed
 /// `TaggedVal*`, produced once at its definition.
 pub fn mark_flat_nullable(module: &mut LinModule) {
@@ -1578,23 +1703,63 @@ pub fn mark_flat_nullable(module: &mut LinModule) {
     }
 }
 
+/// The first instruction or terminator of `func` that is not flat-aware for the flat temp `t` (for the report).
+fn flat_offender(func: &LinFunction, flat: &HashSet<Temp>, t: Temp) -> String {
+    for block in &func.blocks {
+        for instr in &block.instructions {
+            let mut out = Vec::new();
+            flat_violations(func, instr, flat, &mut out);
+            if out.contains(&t) {
+                return format!("{instr:?}");
+            }
+        }
+        let mut out = Vec::new();
+        flat_terminator_violations(func, &block.terminator, flat, &mut out);
+        if out.contains(&t) {
+            return format!("{:?}", block.terminator);
+        }
+    }
+    "?".into()
+}
+
+/// Every temp an instruction or terminator of `func` defines or uses, plus its parameters.
+fn mentioned_temps(func: &LinFunction) -> HashSet<Temp> {
+    let mut out: HashSet<Temp> = func.params.iter().map(|(t, _)| *t).collect();
+    for block in &func.blocks {
+        for instr in &block.instructions {
+            let (uses, defs) = crate::liveness::instr_use_def(instr);
+            out.extend(uses.into_iter().chain(defs));
+        }
+        out.extend(crate::liveness::terminator_uses(&block.terminator));
+    }
+    out
+}
+
 /// Re-checks the flat-nullable invariant against the stored repr table: every `FlatNullable` temp
 /// is a defined, non-parameter `Scalar | Null` temp and every definition and use of it is flat-aware.
 pub fn verify_flat_nullable(func: &LinFunction) -> Vec<String> {
+    verify_flat_nullable_in(func, false)
+}
+
+fn verify_flat_nullable_in(func: &LinFunction, skip_removed: bool) -> Vec<String> {
     let fname = func.name.clone().unwrap_or_else(|| format!("fn#{}", func.id.0));
     let flat: HashSet<Temp> = (0..func.temp_count)
         .map(Temp)
         .filter(|t| func.repr_of(*t).is_flat_nullable())
         .collect();
     let candidates = flat_candidates(func);
+    let mentioned: HashSet<Temp> = if skip_removed { mentioned_temps(func) } else { HashSet::new() };
     let mut bad = Vec::new();
     for t in &flat {
-        if !candidates.contains(t) {
+        if !candidates.contains(t) && !(skip_removed && !mentioned.contains(t)) {
             bad.push(format!("{fname}: t{} is FlatNullable but is a parameter, undefined, or not Scalar | Null", t.0));
         }
     }
-    for t in flat_set_violations(func, &flat) {
-        bad.push(format!("{fname}: t{} is FlatNullable but has a definition or use that is not flat-aware", t.0));
+    let violating: HashSet<Temp> = flat_set_violations(func, &flat).into_iter().collect();
+    for t in violating {
+        // a boxed temp is reported too when it meets a flat one in a `Copy` / `Phi` / `CloneBox`
+        let what = if flat.contains(&t) { "is FlatNullable but has a definition or use that is not flat-aware" } else { "is boxed but is joined to a FlatNullable temp" };
+        bad.push(format!("{fname}: t{} {what}: {}", t.0, flat_offender(func, &flat, t)));
     }
     bad
 }
@@ -1644,7 +1809,287 @@ mod tests {
             coverage_origin: None,
             substr_fuse: HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
+            consumed_global_slots: Vec::new(),
+            alias_boxes: Default::default(),
+            ret_may_alias: false,
+            rc_taken: Default::default(),
         }
+    }
+
+    /// A self-tail-call in a CLOSURE: params are `[env, n]` but the call's args are `[n']`. The arg
+    /// must be unified with `n` (user param 0), not with the env pointer (stage 4 finding: the carry
+    /// edges were off by one for closures, so a scalar counter was joined with the boxed env).
+    fn closure_tail_loop(is_closure: bool) -> LinFunction {
+        let mut f = func_of(
+            vec![Instruction::Const { dst: Temp(2), val: Const::Int(1, Type::Int32) }],
+            None,
+            3,
+            if is_closure {
+                vec![(Temp(0), Type::Null), (Temp(1), Type::Int32)]
+            } else {
+                vec![(Temp(1), Type::Int32)]
+            },
+        );
+        f.is_closure = is_closure;
+        f.temp_types.insert(Temp(2), Type::Int32);
+        f.blocks[0].terminator = Terminator::TailCall { args: vec![Temp(2)], fresh: vec![] };
+        f
+    }
+
+    #[test]
+    fn closure_tail_call_args_map_to_user_params_not_the_env() {
+        for is_closure in [false, true] {
+            let f = closure_tail_loop(is_closure);
+            let a = analyze_detailed(&f);
+            assert_eq!(a.result[1], Repr::FlatScalar(ScalarTy::I32), "counter param, closure={is_closure}");
+            assert_eq!(a.result[2], Repr::FlatScalar(ScalarTy::I32), "tail arg, closure={is_closure}");
+            if is_closure {
+                assert_ne!(a.class_root[0], a.class_root[2], "env pointer must not join the counter's class");
+            }
+            assert!(declared_violations(&f, &a).is_empty());
+        }
+    }
+
+    // ---- #367: a packed record meeting its nullable form across a carry edge ----
+
+    fn rec_pn() -> (Type, Type) {
+        let p = sealed(pt_fields());
+        (p.clone(), Type::Union(vec![p, Type::Null]))
+    }
+
+    /// The one predicate codegen, repr and the lowerer share (#384): `Type::Union` receivers (incl. map unions), non-numeric
+    /// keys, a `P | Null` result — and nothing else (a generic/Named receiver stays boxed, a numeric key is another arm).
+    #[test]
+    fn union_nullable_record_read_scope() {
+        let (p, pn) = rec_pn();
+        let u = Type::Union(vec![p.clone(), Type::Str]);
+        let map_union = Type::Union(vec![Type::Map { key: Box::new(Type::Str), value: Box::new(pn.clone()), name: None }, Type::Null]);
+        let lit_keys = Type::Union(vec![Type::StrLit("a".into()), Type::StrLit("b".into())]);
+        assert!(union_nullable_record_read(&u, &Type::Str, &pn));
+        assert!(union_nullable_record_read(&map_union, &Type::Str, &pn));
+        assert!(union_nullable_record_read(&u, &lit_keys, &pn));
+        assert!(union_nullable_record_read(&u, &Type::TypeVar(u32::MAX), &pn));
+        assert!(!union_nullable_record_read(&u, &Type::Int32, &pn), "numeric key is another arm");
+        assert!(!union_nullable_record_read(&Type::TypeVar(7), &Type::Str, &pn), "non-Union boxed receiver");
+        assert!(!union_nullable_record_read(&u, &Type::Str, &p), "result must be P | Null");
+    }
+
+    /// Temps 0, 1: Int32 constants; temp 2: the packed `MakeObject` of `p`.
+    fn packed_prologue(p: &Type) -> Vec<Instruction> {
+        vec![
+            Instruction::Const { dst: Temp(0), val: Const::Int(1, Type::Int32) },
+            Instruction::Const { dst: Temp(1), val: Const::Int(2, Type::Int32) },
+            Instruction::MakeObject {
+                dst: Temp(2),
+                fields: vec![("x".into(), Temp(0)), ("y".into(), Temp(1))],
+                spreads: vec![],
+                computed_fields: vec![],
+                order: vec![],
+                ty: p.clone(),
+                stack: false,
+            },
+        ]
+    }
+
+    fn with_types(mut f: LinFunction, types: &[(u32, Type)]) -> LinFunction {
+        for (t, ty) in types {
+            f.temp_types.insert(Temp(*t), ty.clone());
+        }
+        f
+    }
+
+    fn assert_packed_and_nullable(f: &LinFunction, packed: u32, nullable: u32) {
+        let a = analyze_detailed(f);
+        assert!(declared_violations(f, &a).is_empty(), "{:?}", declared_violations(f, &a));
+        assert!(matches!(a.result[packed as usize], Repr::Packed(Layout::PackedStruct { .. })), "{:?}", a.result);
+        assert!(matches!(a.result[nullable as usize], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
+    }
+
+    /// `match u is Null => u else => u`: BOTH incomings of the nullable phi are the one packed temp.
+    #[test]
+    fn nullable_phi_over_the_same_packed_temp_keeps_both_reprs() {
+        let (p, pn) = rec_pn();
+        let mut instrs = packed_prologue(&p);
+        instrs.push(Instruction::Phi { dst: Temp(3), ty: pn.clone(), incomings: vec![(Temp(2), BlockId(0)), (Temp(2), BlockId(1))] });
+        let f = with_types(func_of(instrs, Some(Temp(3)), 4, vec![]), &[(0, Type::Int32), (1, Type::Int32), (2, p), (3, pn)]);
+        assert_packed_and_nullable(&f, 2, 3);
+    }
+
+    /// `if v == null then v else v`: the packed temp on one arm, its `Coerce` to the nullable form
+    /// on the other.
+    #[test]
+    fn nullable_phi_over_packed_and_its_coerce_keeps_both_reprs() {
+        let (p, pn) = rec_pn();
+        let mut instrs = packed_prologue(&p);
+        instrs.push(Instruction::Coerce { dst: Temp(3), src: Temp(2), from_ty: p.clone(), to_ty: pn.clone() });
+        instrs.push(Instruction::Phi { dst: Temp(4), ty: pn.clone(), incomings: vec![(Temp(2), BlockId(0)), (Temp(3), BlockId(1))] });
+        let f = with_types(func_of(instrs, Some(Temp(4)), 5, vec![]), &[(0, Type::Int32), (1, Type::Int32), (2, p), (3, pn.clone()), (4, pn)]);
+        assert_packed_and_nullable(&f, 2, 4);
+    }
+
+    /// The reverse direction: a `P | Null` incoming (an uncoerced narrowed arm) into a phi typed `P`.
+    #[test]
+    fn packed_phi_over_a_nullable_incoming_keeps_both_reprs() {
+        let (p, pn) = rec_pn();
+        let mut instrs = packed_prologue(&p);
+        instrs.push(Instruction::Phi { dst: Temp(4), ty: p.clone(), incomings: vec![(Temp(3), BlockId(0)), (Temp(2), BlockId(1))] });
+        let f = with_types(
+            func_of(instrs, Some(Temp(4)), 5, vec![(Temp(3), pn)]),
+            &[(0, Type::Int32), (1, Type::Int32), (2, p.clone()), (4, p)],
+        );
+        assert_packed_and_nullable(&f, 4, 3);
+        let a = analyze_detailed(&f);
+        assert!(matches!(a.result[2], Repr::Packed(Layout::PackedStruct { .. })));
+    }
+
+    /// A `Copy`/`Bind` between the two forms must not pull the `MakeObject` into the nullable class.
+    #[test]
+    fn copy_and_bind_between_packed_and_nullable_keep_both_reprs() {
+        let (p, pn) = rec_pn();
+        for bind in [false, true] {
+            let mut instrs = packed_prologue(&p);
+            instrs.push(if bind {
+                Instruction::Bind { dst: Temp(3), src: Temp(2), ty: pn.clone() }
+            } else {
+                Instruction::Copy { dst: Temp(3), src: Temp(2) }
+            });
+            let f = with_types(func_of(instrs, Some(Temp(3)), 4, vec![]), &[(0, Type::Int32), (1, Type::Int32), (2, p.clone()), (3, pn.clone())]);
+            assert_packed_and_nullable(&f, 2, 3);
+        }
+    }
+
+    /// A nullable side whose class is seeded with an EMPTY-field (Named-alias) NullableRecord cannot be
+    /// confirmed to share the packed record's layout, so the edge is not split (unified, as before).
+    #[test]
+    fn split_phi_is_not_seeded_when_its_class_already_has_a_seed() {
+        let (p, pn) = rec_pn();
+        let named_nullable = Type::Union(vec![Type::Named("Tree".into()), Type::Null]);
+        let mut instrs = packed_prologue(&p);
+        instrs.push(Instruction::Phi { dst: Temp(4), ty: pn, incomings: vec![(Temp(2), BlockId(0)), (Temp(3), BlockId(1))] });
+        let f = with_types(
+            func_of(instrs, Some(Temp(4)), 5, vec![(Temp(3), named_nullable)]),
+            &[(0, Type::Int32), (1, Type::Int32), (2, p), (4, rec_pn().1)],
+        );
+        let a = analyze_detailed(&f);
+        assert_eq!(a.class_root[2], a.class_root[4], "not split: unified as before");
+    }
+
+    /// The Named-alias nullable form (empty fields) is not provably the same layout as an arbitrary
+    /// packed record, so it is NOT split off: it keeps its previous carry behaviour.
+    #[test]
+    fn record_edge_split_ignores_the_named_alias_form_and_different_fields() {
+        let (p, pn) = rec_pn();
+        let named_nullable = Type::Union(vec![Type::Named("Tree".into()), Type::Null]);
+        let mut other = IndexMap::new();
+        other.insert("z".to_string(), Type::Int32);
+        let q = sealed(other);
+        let mut f = func_of(vec![], None, 4, vec![]);
+        for (t, ty) in [(0u32, p), (1, pn), (2, named_nullable), (3, q)] {
+            f.temp_types.insert(Temp(t), ty);
+        }
+        assert!(record_edge_split(&f, Temp(0), Temp(1)));
+        assert!(record_edge_split(&f, Temp(1), Temp(0)));
+        assert!(!record_edge_split(&f, Temp(0), Temp(2)), "named alias is unverifiable");
+        assert!(!record_edge_split(&f, Temp(1), Temp(3)), "different fields");
+        assert!(!record_edge_split(&f, Temp(0), Temp(0)), "same form");
+    }
+
+    /// A `P`-typed `MakeObject` that is NOT packed (a missing field here, as a spread would be) is
+    /// boxed: its edge to the nullable form must keep the old unified behaviour, never become a raw
+    /// NullableRecord read of a boxed object.
+    #[test]
+    fn boxed_make_object_is_not_split_from_its_nullable_phi() {
+        let (p, pn) = rec_pn();
+        let instrs = vec![
+            Instruction::Const { dst: Temp(0), val: Const::Int(1, Type::Int32) },
+            Instruction::MakeObject {
+                dst: Temp(1),
+                fields: vec![("x".into(), Temp(0))], // `y` missing -> boxed object
+                spreads: vec![],
+                computed_fields: vec![],
+                order: vec![],
+                ty: p.clone(),
+                stack: false,
+            },
+            Instruction::Phi { dst: Temp(2), ty: pn.clone(), incomings: vec![(Temp(1), BlockId(0)), (Temp(1), BlockId(1))] },
+        ];
+        let f = with_types(func_of(instrs, Some(Temp(2)), 3, vec![]), &[(0, Type::Int32), (1, p), (2, pn)]);
+        let a = analyze_detailed(&f);
+        assert!(matches!(a.declared[1], Repr::Boxed(_)), "{:?}", a.declared);
+        assert_eq!(a.result[1], a.result[2], "boxed producer and phi stay one class");
+        assert!(!matches!(a.result[2], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
+    }
+
+    /// An unseeded non-carry member (a union-receiver `Index` returning `P | Null`, boxed) must not be
+    /// pulled into NullableRecord by type-seeding a split phi.
+    #[test]
+    fn split_phi_is_not_type_seeded_over_a_boxed_producer() {
+        let (p, pn) = rec_pn();
+        let mut instrs = packed_prologue(&p);
+        instrs.push(Instruction::Const { dst: Temp(3), val: Const::Str("addr".into()) });
+        instrs.push(Instruction::Index {
+            dst: Temp(5),
+            object: Temp(4),
+            key: Temp(3),
+            obj_ty: Type::TypeVar(7),
+            key_ty: Type::Str,
+            result_ty: pn.clone(),
+            nonneg: false,
+            proven_inbounds: false,
+        });
+        instrs.push(Instruction::Phi { dst: Temp(6), ty: pn.clone(), incomings: vec![(Temp(2), BlockId(0)), (Temp(5), BlockId(1))] });
+        let f = with_types(
+            func_of(instrs, Some(Temp(6)), 7, vec![(Temp(4), Type::TypeVar(7))]),
+            &[(0, Type::Int32), (1, Type::Int32), (2, p), (3, Type::Str), (5, pn.clone()), (6, pn)],
+        );
+        let a = analyze_detailed(&f);
+        assert!(declared_violations(&f, &a).is_empty(), "{:?}", declared_violations(&f, &a));
+        assert!(!matches!(a.result[6], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
+        assert!(!matches!(a.result[5], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
+    }
+
+    /// Reverse direction with a BOXED nullable side (a boxed read returning `P | Null`):
+    /// the packed-typed phi must unify with it, never split.
+    #[test]
+    fn packed_phi_over_a_boxed_nullable_producer_is_not_split() {
+        let (p, pn) = rec_pn();
+        let mut instrs = packed_prologue(&p);
+        instrs.push(Instruction::Const { dst: Temp(3), val: Const::Str("addr".into()) });
+        instrs.push(Instruction::Index {
+            dst: Temp(5), object: Temp(4), key: Temp(3),
+            obj_ty: Type::TypeVar(7), key_ty: Type::Str,
+            result_ty: pn.clone(), nonneg: false, proven_inbounds: false,
+        });
+        instrs.push(Instruction::Phi { dst: Temp(6), ty: p.clone(), incomings: vec![(Temp(5), BlockId(0)), (Temp(2), BlockId(1))] });
+        let f = with_types(
+            func_of(instrs, Some(Temp(6)), 7, vec![(Temp(4), Type::TypeVar(7))]),
+            &[(0, Type::Int32), (1, Type::Int32), (2, p.clone()), (3, Type::Str), (5, pn), (6, p)],
+        );
+        let a = analyze_detailed(&f);
+        assert_eq!(a.class_root[5], a.class_root[6], "boxed nullable and packed phi stay one class");
+        assert_eq!(a.class_root[2], a.class_root[6]);
+    }
+
+    #[test]
+    fn declared_violation_is_reported_when_the_join_overrides_a_producer() {
+        // Two producers declaring different reprs in one carry class (a phi over a scalar and a
+        // boxed value): the join demotes the scalar, which the checker must report.
+        let mut f = func_of(
+            vec![
+                Instruction::Const { dst: Temp(0), val: Const::Int(1, Type::Int32) },
+                Instruction::Phi { dst: Temp(2), incomings: vec![(Temp(0), BlockId(0)), (Temp(1), BlockId(0))], ty: Type::Int32 },
+            ],
+            Some(Temp(2)),
+            3,
+            vec![(Temp(1), Type::Union(vec![Type::Int32, Type::Null]))],
+        );
+        f.temp_types.insert(Temp(0), Type::Int32);
+        f.temp_types.insert(Temp(2), Type::Int32);
+        let a = analyze_detailed(&f);
+        assert!(!declared_violations(&f, &a).is_empty(), "{:?}", a.result);
     }
 
     #[test]
@@ -1924,7 +2369,7 @@ mod tests {
         let instrs = vec![
             Instruction::Const { dst: Temp(0), val: Const::Float(1.0, Type::Float64) },
             Instruction::Const { dst: Temp(1), val: Const::Float(2.0, Type::Float64) },
-            Instruction::MakeArray { dst: Temp(2), elements: vec![Temp(0), Temp(1)], spreads: vec![], elem_ty: Type::Float64, inline: false, columnar: false },
+            Instruction::MakeArray { dst: Temp(2), elements: vec![Temp(0), Temp(1)], spreads: vec![], elem_ty: Type::Float64 },
         ];
         let f = func_of(instrs, Some(Temp(2)), 3, vec![]);
         let repr = analyze(&f);
@@ -2240,6 +2685,34 @@ mod tests {
         f.repr[0] = Repr::FlatNullable { scalar: Type::Int32 };
         assert_eq!(verify_flat_nullable(&f).len(), 1);
     }
+
+    #[test]
+    fn end_of_pipeline_check_ignores_a_removed_temp_but_not_a_dangling_use() {
+        let types = [(0, int_or_null()), (1, Type::Int32)];
+        let coerce = Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: int_or_null(), to_ty: Type::Int32 };
+        let mut f = flat_fn(vec![flat_call(0), coerce.clone()], Some(Temp(1)), &types, Type::Int32);
+        assert_eq!(mark(&mut f), HashSet::from([Temp(0)]));
+        // A later pass removes the temp outright: its stale FlatNullable entry is unread.
+        let mut removed = f.clone();
+        removed.blocks[0].instructions.clear();
+        removed.blocks[0].terminator = Terminator::Return(None);
+        assert_eq!(verify_flat_nullable(&removed).len(), 1);
+        assert!(verify_flat_nullable_in(&removed, true).is_empty());
+        // A pass that drops the definition but keeps a use still breaks the proof.
+        let mut dangling = f.clone();
+        dangling.blocks[0].instructions = vec![coerce];
+        assert_eq!(verify_flat_nullable_in(&dangling, true).len(), 1);
+    }
+}
+
+/// The ONE predicate for a read that codegen's tag-dispatch union arm hands back as a raw nullable record: a `Type::Union`
+/// receiver (maps, records, `Null` — including `{ String: P | Null } | Null`), a non-numeric key (a string, a literal union
+/// or `AnyVal`, `rc_exact::open_object_key_ty`) and a `P | Null` result. Codegen's projection gate, the repr seed, the
+/// lowerer's owned registration and `is_raw_nullable_ptr_expr` all use it, so they cannot disagree (#384).
+pub fn union_nullable_record_read(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
+    matches!(obj_ty, Type::Union(_))
+        && crate::rc_exact::open_object_key_ty(key_ty)
+        && nullable_sealed_record(result_ty).is_some()
 }
 
 /// True when an `Index` receiver of this static type is a typed `{ K: V }` map, or a union made only
@@ -2255,4 +2728,104 @@ pub fn index_receiver_is_map(ty: &Type) -> bool {
         }
         _ => false,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Declared-repr drift report (simplification stage 4)
+// ---------------------------------------------------------------------------
+
+fn repr_kind(r: &Repr) -> String {
+    match r {
+        Repr::Unknown => "Unknown".into(),
+        Repr::Packed(Layout::PackedStruct { .. }) => "PackedStruct".into(),
+        Repr::Packed(Layout::PackedSealedArray { .. }) => "PackedSealedArray".into(),
+        Repr::Packed(Layout::SumNode { .. }) => "SumNode".into(),
+        Repr::Packed(Layout::NullableRecord { .. }) => "NullableRecord".into(),
+        Repr::Packed(Layout::NullableSumNode { .. }) => "NullableSumNode".into(),
+        Repr::Boxed(_) => "Boxed".into(),
+        Repr::FlatScalar(s) => format!("FlatScalar({:?})", s),
+        Repr::FlatNullable { .. } => "FlatNullable".into(),
+        Repr::Bottom => "Bottom".into(),
+    }
+}
+
+fn instr_kind(i: &Instruction) -> String {
+    let d = format!("{:?}", i);
+    d.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("?").to_string()
+}
+
+/// One line per temp whose resolved repr is not explained by "its producer declared it":
+///   `overridden <Producer> declared=<K> resolved=<K>` : a producer's declaration was changed by the
+///   carry-class join;
+///   `typed <Producer> type_seed=<K> resolved=<K>` : the temp's static-type repr differs from the
+///   resolved one (the flow-sensitive cases of the plan, section 2.2).
+pub fn drift_report(func: &LinFunction, a: &Analysis) -> Vec<String> {
+    let mut producer: HashMap<Temp, String> = HashMap::new();
+    for (p, _) in &func.params {
+        producer.insert(*p, "Param".to_string());
+    }
+    for b in &func.blocks {
+        for i in &b.instructions {
+            let (_u, defs) = crate::liveness::instr_use_def(i);
+            for d in defs {
+                producer.insert(d, instr_kind(i));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for t in 0..func.temp_count as usize {
+        let temp = Temp(t as u32);
+        let who = producer.get(&temp).cloned().unwrap_or_else(|| "?".to_string());
+        let (dec, res) = (&a.declared[t], &a.result[t]);
+        if !matches!(dec, Repr::Unknown) && dec != res {
+            let members: Vec<String> = (0..func.temp_count as usize)
+                .filter(|m| a.class_root[*m] == a.class_root[t])
+                .map(|m| {
+                    format!(
+                        "t{}:{}:{}",
+                        m,
+                        producer.get(&Temp(m as u32)).map(|s| s.as_str()).unwrap_or("?"),
+                        repr_kind(&a.declared[m])
+                    )
+                })
+                .collect();
+            out.push(format!(
+                "overridden {who} declared={} resolved={} class=[{}]",
+                repr_kind(dec),
+                repr_kind(res),
+                members.join(" ")
+            ));
+        }
+        if let Some(ty) = func.temp_types.get(&temp) {
+            let ts = type_seed(ty);
+            if &ts != res {
+                out.push(format!("typed {who} type_seed={} resolved={}", repr_kind(&ts), repr_kind(res)));
+            }
+        }
+    }
+    out
+}
+
+/// The declared-repr checker (simplification stage 4). A temp's repr is DECLARED by its producer
+/// (`Analysis::declared`: an instruction's result, a param's type) or, for a pure carry def, inherited
+/// from its carry class. The carry-class join may only FILL IN inherited temps; it must never change
+/// what a producer declared. Every temp whose resolved repr differs from its (non-`Unknown`) declared
+/// repr is returned. (A class mixing unboxed scalars of different widths used to be exempt; the
+/// lowerer now emits an explicit numeric `Coerce` where such values merge, #299.)
+pub fn declared_violations(func: &LinFunction, a: &Analysis) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in 0..func.temp_count as usize {
+        let (dec, res) = (&a.declared[t], &a.result[t]);
+        if matches!(dec, Repr::Unknown) || dec == res {
+            continue;
+        }
+        out.push(format!(
+            "fn {}: t{} declared {} but resolved {}",
+            func.name.as_deref().unwrap_or("?"),
+            t,
+            repr_kind(dec),
+            repr_kind(res)
+        ));
+    }
+    out
 }

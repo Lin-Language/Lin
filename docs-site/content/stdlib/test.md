@@ -39,10 +39,79 @@ Three environment variables (all set by `lin test`, none meant to be set by hand
 
 ## Reference
 
+#### `Pass`
+
+```lin
+type Pass = { "type": "pass" }
+```
+
+A passing assertion.
+
+#### `Fail`
+
+```lin
+type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+```
+
+A failing assertion: a `message`, plus the raw `expected`/`actual` pair for comparison matchers. A
+matcher with no pair to show (a custom matcher, `toSatisfy`) sets both to `null`; the reporter
+treats `null` the same as absent. The pair is `AnyVal` because it holds whatever values the test compared.
+
+#### `Assertion`
+
+```lin
+type Assertion = Pass | Fail
+```
+
+The result of a single matcher: a `Pass` or a `Fail`. A custom matcher takes an `Asserter` and
+returns an `Assertion`. Test bodies are typed `() => Assertion[]`: an array is required (containers
+are invariant in their element type, so the body must produce an `Assertion[]` literal or value),
+written as `[ expect(...).toBe(...), ... ]`.
+
+#### `Asserter`
+
+```lin
+type Asserter = { "value": AnyVal }
+```
+
+The value under test, wrapped by `expect` for a matcher to inspect.
+
+#### `TestPass`
+
+```lin
+type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+```
+
+A test that passed: its name and elapsed milliseconds.
+
+#### `TestFail`
+
+```lin
+type TestFail = { "type": "fail", "name": String, "failures": Assertion[], "ms": Int64 }
+```
+
+A test that failed: its name, the failing assertions, and elapsed milliseconds.
+
+#### `TestSkip`
+
+```lin
+type TestSkip = { "type": "skip", "name": String }
+```
+
+A test skipped by `--filter-test`; it counts as neither pass nor fail.
+
+#### `TestResult`
+
+```lin
+type TestResult = TestPass | TestFail | TestSkip
+```
+
+The outcome of one `test`, as grouped by `suite` and printed by `report`.
+
 #### `expect`
 
 ```lin
-val expect = (value: AnyVal): AnyVal
+val expect = (value: AnyVal): Asserter
 ```
 
 Begin an assertion by wrapping `value` in an asserter for a matcher to inspect.
@@ -53,7 +122,7 @@ Begin an assertion by wrapping `value` in an asserter for a matcher to inspect.
 #### `toBe`
 
 ```lin
-val toBe = (asserter: AnyVal, expected: AnyVal): AnyVal
+val toBe = (asserter: Asserter, expected: AnyVal): Assertion
 ```
 
 Assert the asserter's value equals `expected` (structural `==`).
@@ -76,7 +145,7 @@ expect("hi".toUpper()).toBe("HI")
 #### `toBeNull`
 
 ```lin
-val toBeNull = (asserter: AnyVal): AnyVal
+val toBeNull = (asserter: Asserter): Assertion
 ```
 
 Assert the asserter's value is `null`.
@@ -86,7 +155,7 @@ Assert the asserter's value is `null`.
 #### `toSatisfy`
 
 ```lin
-val toSatisfy = (asserter: AnyVal, pred: Function): AnyVal
+val toSatisfy = (asserter: Asserter, pred: Function): Assertion
 ```
 
 Assert the asserter's value satisfies a predicate.
@@ -97,7 +166,7 @@ Assert the asserter's value satisfies a predicate.
 #### `toSucceed`
 
 ```lin
-val toSucceed = (asserter: AnyVal): AnyVal
+val toSucceed = (asserter: Asserter): Assertion
 ```
 
 Assert the asserter's value is a success result (`{ "type": "success" }`).
@@ -107,7 +176,7 @@ Assert the asserter's value is a success result (`{ "type": "success" }`).
 #### `toFail`
 
 ```lin
-val toFail = (asserter: AnyVal): AnyVal
+val toFail = (asserter: Asserter): Assertion
 ```
 
 Assert the asserter's value is a failure result (`{ "type": "failure" }`).
@@ -117,7 +186,7 @@ Assert the asserter's value is a failure result (`{ "type": "failure" }`).
 #### `toFailWith`
 
 ```lin
-val toFailWith = (asserter: AnyVal, message: String): AnyVal
+val toFailWith = (asserter: Asserter, message: String): Assertion
 ```
 
 Assert the asserter's value is a failure result whose `error` equals `message`.
@@ -129,7 +198,7 @@ Assert the asserter's value is a failure result whose `error` equals `message`.
 #### `test`
 
 ```lin
-val test = (name: String, body: () => AnyVal[]): AnyVal
+val test = (name: String, body: () => Assertion[]): TestResult
 ```
 
 Define a test: eagerly run its body and store the result alongside the name.
@@ -143,7 +212,7 @@ Define a test: eagerly run its body and store the result alongside the name.
 #### `withFixture`
 
 ```lin
-val withFixture = (setup: () => AnyVal, teardown: (AnyVal) => Null, name: String, body: (AnyVal) => AnyVal[]): AnyVal
+val withFixture = <F>(setup: () => F, teardown: (F) => Null, name: String, body: (F) => Assertion[]): TestResult
 ```
 
 Run a test with per-test setup/teardown and dependency injection: build a fixture, inject it into
@@ -160,7 +229,7 @@ beforeEach/afterEach; compose via partial application into a per-fixture helper,
 #### `Suite`
 
 ```lin
-type Suite = { "name": String, "tests": AnyVal[] }
+type Suite = { "name": String, "tests": TestResult[] }
 ```
 
 A named group of test result records, as built by `suite`.
@@ -168,7 +237,7 @@ A named group of test result records, as built by `suite`.
 #### `suite`
 
 ```lin
-val suite = (name: String, tests: AnyVal[]): Suite
+val suite = (name: String, tests: TestResult[]): Suite
 ```
 
 Group test results into a named suite for `report`/`run`.

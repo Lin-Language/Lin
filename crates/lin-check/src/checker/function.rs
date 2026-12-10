@@ -8,6 +8,23 @@ use crate::typed_ir::*;
 use crate::types::Type;
 use crate::env::TypeDecl;
 
+/// Whether a lambda body's tail can yield a bare string/int literal that needs an expected
+/// literal type to keep it (ADR-128): a literal, an `if`/`match` (a branch may be one), a block
+/// ending in one, an array literal holding one, or the fallback of `??`. Anything else infers the
+/// same type either way, so the speculative check against the expected return is skipped.
+fn literal_tail_candidate(body: &Expr) -> bool {
+    match body {
+        Expr::StringLit(..) | Expr::IntLit(..) | Expr::If { .. } | Expr::Match { .. } => true,
+        Expr::Block(_, tail, _, _) => literal_tail_candidate(tail),
+        Expr::Coalesce { right, .. } => literal_tail_candidate(right),
+        Expr::Array(elems, _, _) => elems.iter().any(|e| match e {
+            lin_parse::ast::ArrayElement::Expr(e) => literal_tail_candidate(e),
+            lin_parse::ast::ArrayElement::Spread(_) => false,
+        }),
+        _ => false,
+    }
+}
+
 /// Records the `type_decls` entries that `bind_type_params` shadowed, so they can be restored
 /// (`unbind_type_params`) once a generic function body is checked. Keeps type-param names from
 /// leaking past the function and prevents a nested generic's params from clobbering the outer's.
@@ -33,13 +50,23 @@ impl Checker {
         &mut self,
         type_params: &[String],
         fn_name: Option<&str>,
+        fn_span: Span,
     ) -> TypeParamGuard {
         let mut guard = TypeParamGuard::default();
         if type_params.is_empty() {
             return guard;
         }
-        // Prefer the forward-declared assignment for this binding name.
-        let recorded = fn_name.and_then(|n| self.generic_fn_params.get(n).cloned());
+        // Prefer the forward-declared assignment for this binding name — the one recorded for THIS
+        // function literal (by span), so each member of a generic overload set keeps its own ids.
+        // No entry for this span means the literal was not forward-declared: mint fresh ids rather
+        // than borrow another same-named function's (which would cross-wire their type params).
+        let recorded = fn_name.and_then(|n| {
+            self.generic_fn_params
+                .get(n)?
+                .iter()
+                .find(|(sp, _)| *sp == fn_span)
+                .map(|(_, assign)| assign.clone())
+        });
         match recorded {
             Some(assign) => {
                 for (name, id) in assign {
@@ -232,7 +259,7 @@ impl Checker {
             }
             TypeExpr::Function(params, ret, _) => {
                 let param_types: Result<Vec<Type>, String> =
-                    params.iter().map(|p| self.resolve_type_with_number_in(p, env)).collect();
+                    params.iter().map(|p| self.resolve_type_with_number_in(p, env).map(Type::open_param)).collect();
                 let ret_type = self.resolve_type_with_number_in(ret, env)?;
                 Ok(Type::func(param_types?, ret_type))
             }
@@ -241,8 +268,8 @@ impl Checker {
                 for (key, te) in fields {
                     resolved.insert(key.clone(), self.resolve_type_with_number_in(te, env)?);
                 }
-                // Inline (anonymous) object annotation → UNSEALED.
-                Ok(Type::object(resolved))
+                // Inline (anonymous) object annotation → packed (stage 7 / D2, decision 2).
+                Ok(Type::object_sealing(resolved))
             }
             // Generic constructors (`Iterator<Number>`, alias applications, …) and all other leaves
             // resolve through the standard path. A `Number` nested inside a generic type ARGUMENT is
@@ -323,6 +350,9 @@ impl Checker {
                         // AnyVal is the correct static type for a field destructured from a dynamic record.
                         Type::TypeVar(u32::MAX)
                     };
+                    // ADR-095: a recursive record's `Named | Null` field is unrolled one level at the
+                    // read, exactly as `n["next"]` is (#538).
+                    let field_ty = self.unroll_named_nullable_record(field_ty);
                     let fslot = match &f.pattern {
                         Pattern::Ident(fname, name_span) => {
                             self.check_shadowing(fname, *name_span);
@@ -453,7 +483,7 @@ impl Checker {
         // mint fresh ids on the fly. These TypeVars live in the ≥9000 range and so are never
         // globally solved — each call site instantiates them locally (Phase 0 monomorphization).
         // The guard is restored after the body so the param names don't leak (hygiene).
-        let type_param_guard = self.bind_type_params(type_params, fn_name);
+        let type_param_guard = self.bind_type_params(type_params, fn_name, span);
 
         let mut typed_params = Vec::new();
         // Destructuring stmts for params with non-Ident patterns (e.g. `{ name, age }: Json`).
@@ -471,7 +501,7 @@ impl Checker {
                 let lit_ty = match sig_param {
                     // A bare `Number` param under a numeric annotated param simply takes it.
                     Some(p) if Self::is_bare_number(type_ann) && p.is_numeric() => p.clone(),
-                    _ => self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?,
+                    _ => self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?.open_param(),
                 };
                 if let Some(p) = sig_param {
                     if &lit_ty != p {
@@ -719,6 +749,7 @@ impl Checker {
                                 ret: Box::new(promoted_ret.clone()),
                                 required,
                                 lset,
+                                opaque: false,
                             });
                         }
                     }
@@ -732,7 +763,7 @@ impl Checker {
         if let (Some(name), None) = (fn_name, &declared_ret) {
             if let Some(binding) = self.env.lookup(name) {
                 if self.forward_declared.contains(&binding.slot) {
-                    if let Type::Function { params, ret, required, lset } = binding.ty.clone() {
+                    if let Type::Function { params, ret, required, lset, opaque } = binding.ty.clone() {
                         let promoted_params: Vec<Type> = params.iter()
                             .zip(typed_params.iter())
                             .map(|(old, tp)| {
@@ -748,13 +779,24 @@ impl Checker {
                             ret,
                             required,
                             lset,
+                            opaque,
                         });
                     }
                 }
             }
         }
         let typed_body_raw = match &declared_ret {
-            Some(declared) if super::expr::expected_pushes_into_branches(declared) => {
+            Some(declared)
+                if super::expr::expected_pushes_into_branches(declared)
+                    || super::expr::array_literal_tails(declared, body) =>
+            {
+                checked_against_declared = true;
+                self.check_expr(body, declared)?
+            }
+            // A declared `AnyVal[]` return with an array-literal body: the literal is FRESH, so it adopts the
+            // `AnyVal` element type instead of being inferred (`Int32[]`) and compared (containers are
+            // invariant in their element type, simplification stage 7 / decision 4).
+            Some(declared @ Type::Array(elem)) if elem.is_any_val() && Self::body_tail_is_array_literal(body) => {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
             }
@@ -951,7 +993,7 @@ impl Checker {
         self.env.push_scope();
 
         // Bind generic type params (see `infer_function` for rationale).
-        let type_param_guard = self.bind_type_params(type_params, fn_name);
+        let type_param_guard = self.bind_type_params(type_params, fn_name, span);
 
         let mut typed_params = Vec::new();
         let mut param_destr_stmts: Vec<TypedStmt> = Vec::new();
@@ -975,7 +1017,7 @@ impl Checker {
                 {
                     expected_params[i].clone()
                 } else {
-                    self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?
+                    self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?.open_param()
                 }
             } else if i < expected_params.len() && !matches!(expected_params[i], Type::TypeVar(_)) {
                 expected_params[i].clone()
@@ -1172,7 +1214,10 @@ impl Checker {
             None
         };
         let typed_body_raw = match &declared_ret {
-            Some(declared) if super::expr::expected_pushes_into_branches(declared) => {
+            Some(declared)
+                if super::expr::expected_pushes_into_branches(declared)
+                    || super::expr::array_literal_tails(declared, body) =>
+            {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
             }
@@ -1242,6 +1287,13 @@ impl Checker {
             None if Self::expected_ret_drives_body(expected_ret) => {
                 self.check_expr(body, expected_ret)?
             }
+            // A concrete expected array return and a body made only of array literals: each literal
+            // adopts the expected element type (`call(() => [])` against `() => Int32[]`).
+            None if !expected_ret.contains_type_var()
+                && super::expr::array_literal_tails(expected_ret, body) =>
+            {
+                self.check_expr(body, expected_ret)?
+            }
             // No written return, but the callback's return type is the SAME generic slot as one of
             // its parameters (`reduce`: `(acc: U, x) => U`) and the user ANNOTATED that parameter
             // with a map type. The annotation fixes that slot, so the body's expected return is the
@@ -1268,6 +1320,25 @@ impl Checker {
             None if acc_ret_hint.is_some() => {
                 let hint = acc_ret_hint.as_ref().unwrap();
                 self.check_expr(body, hint)?
+            }
+            // A concrete expected return that mentions a LITERAL type (`StopId | Null` seeded
+            // from `val xs: (StopId | Null)[] = arr.map(c => …)`, ADR-128): check the body against
+            // it so a bare literal in a branch keeps its literal type instead of widening to
+            // `String`. Speculative, like the record case above, and only tried when the body's
+            // tail can produce a bare literal (`literal_tail_candidate`), so a nest of lambdas
+            // whose check fails is not re-checked once per level (2^depth).
+            None if !expected_ret.contains_type_var()
+                && super::expr::type_mentions_literal(expected_ret)
+                && literal_tail_candidate(body) =>
+            {
+                let snap = self.checker_state_snapshot();
+                match self.check_expr(body, expected_ret) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        self.restore_checker_state(snap);
+                        self.infer_expr(body)?
+                    }
+                }
             }
             _ => self.infer_expr(body)?,
         };

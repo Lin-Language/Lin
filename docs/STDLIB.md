@@ -101,7 +101,7 @@ below show the array/iterator (eager) form; the per-function reference notes the
 | [`find`](#find-iter) | `<T>(T[], (T) -> Boolean) -> T \| Null` | First matching element, or null |
 | [`flatMap`](#flatMap-iter) | `(AnyVal[], (AnyVal) -> AnyVal[]) -> AnyVal[]` | Map then flatten one level |
 | [`flatten`](#flatten-iter) | `<T>(T[][]) -> T[]` | Flatten one level of nesting |
-| [`for`](#for-iter) | `(Iterable, (AnyVal) -> AnyVal) -> Null` | Iterate over array, iterator, or stream |
+| [`for`](#for-iter) | `<T, U>(Iterable<T>, (T, Int32) -> U) -> Null` | Iterate over array, iterator, or stream |
 | [`iter`](#iter) | `(() -> S, (S) -> Boolean, (S) -> S, (S) -> T) -> Iterator` | Build a custom iterator |
 | [`iterOf`](#iterOf) | `(AnyVal[]) -> Iterator` | Iterator over an array (element type erased into the iterator) |
 | [`map`](#map-iter) | `<T, U>(T[], (T) -> U) -> U[]` | Transform each element |
@@ -143,8 +143,8 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`scan`](#scan) | `<T, U>(T[], U, (U, T) -> U) -> U[]` | Reduce returning all intermediate values |
 | [`set`](#set-array) | `<T>(T[], Int32, T) -> Null` | Set an element by index in place |
 | [`slice`](#slice) | `<T>(T[], Int32, Int32 = length(arr)) -> T[]` | Sub-buffer copy; preserves element type; `end` optional, negatives count from end |
-| [`sort`](#sort) | `<T>(T[], (T, T) -> Int32) -> T[]` | Return sorted copy using comparator |
-| [`sortBy`](#sortBy) | `<T, K>(T[], (T) -> K) -> T[]` | Return sorted copy using key extractor |
+| [`sort`](#sort) | `<T>(T[], (T, T) -> Int32) -> T[]` | Sorted copy via a comparator of two elements (descending, multi-key, custom) |
+| [`sortBy`](#sortBy) | `<T, K>(T[], (T) -> K) -> T[]` | Sorted copy, ascending by a key function of one element (number/string/boolean/array key) |
 | [`sum`](#sum) | `(Number[]) -> Number` | Sum all elements |
 | [`unique`](#unique) | `<T>(T[]) -> T[]` | Remove duplicate elements (deep equality) |
 | [`zip`](#zip) | `<A, B>(A[], B[]) -> [A, B][]` | Pair elements by index |
@@ -211,6 +211,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`entries`](#entries) | `<K, V>({ K: V }) -> [K, V][]` | Array of `[key, value]` pairs in their native types (tag-aware: object or typed map) |
 | [`fromEntries`](#fromEntries) | `<K, V>([K, V][]) -> { K: V }` | Build a typed map from key-value pairs |
 | [`get`](#get) | `<T, D>({ String: T }, String, D = null) -> T \| D` | Value at key, or the default (`null` if omitted) when absent — the keyed convenience for the built-in `m[k] ?? default` (`??`, SPECIFICATION.md §8.3) |
+| [`invert`](#invert) | `<K>({ K: String }) -> { String: K }` (+ one overload per integer value type) | Swap keys and values; values must be a valid key type (`String` or an integer) |
 | [`isEmpty`](#isEmpty) | `(AnyVal) -> Boolean` | True if object, array, or string is empty |
 | [`keys`](#keys) | `<K, V>({ K: V }) -> K[]` | Array of object keys in their native key type (tag-aware: object or typed map) |
 | [`mapValues`](#mapValues) | `<V,W>({ String: V }, (V) -> W) -> { String: W }` | Transform all values, keeping keys |
@@ -226,7 +227,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`parse`](#parse-yaml) | `(String) -> AnyVal \| Error` | Parse one YAML document |
 | [`parseAll`](#parseAll) | `(String) -> AnyVal[] \| Error` | Parse a `---`-separated multi-document stream |
 | [`stringify`](#stringify-yaml) | `(AnyVal) -> String` | Serialise a value to block-style YAML |
-| [`stringifyAll`](#stringifyAll) | `(AnyVal[]) -> String` | Serialise values to a `---`-separated YAML stream |
+| [`stringifyAll`](#stringifyAll) | `(T[]) -> String` | Serialise values to a `---`-separated YAML stream |
 
 **std/jq**
 
@@ -302,8 +303,8 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`badRequest`](#badRequest) | `(String) -> HttpResponse` | Build a 400 response with a message |
 | [`json`](#json-helper) | `(Int32, AnyVal) -> HttpResponse` | Build a JSON response |
 | [`notFound`](#notFound) | `HttpResponse` | 404 response value |
-| [`parseBody`](#parseBody) | `(HttpRequest) -> AnyVal \| Error` | Parse the request body as JSON |
-| [`matchPath`](#matchPath) | `(String, String) -> { ...String } \| Null` | Match a path against a pattern, returning captured params |
+| [`parseBody`](#parseBody) | `({ "body": String }) -> AnyVal \| Error` | Parse the request body as JSON |
+| [`matchPath`](#matchPath) | `(String, String) -> PathParams \| Null` | Match a path against a pattern, returning captured params |
 | [`redirect`](#redirect) | `(String) -> HttpResponse` | Build a 302 redirect response |
 | [`serve`](#serve) | `((HttpRequest) -> HttpResponse, Int32) -> Null` | Start a sequential HTTP server |
 | [`text`](#text-helper) | `(Int32, String) -> HttpResponse` | Build a plain-text response |
@@ -314,21 +315,21 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | --- | --- | --- |
 | [`async`](#async) | `<T>(() -> T) -> Promise<T>` | Run a thunk asynchronously |
 | [`await`](#await) | `<T>(Promise<T>) -> T \| Error` | Block until a promise resolves; result must handle `Error` |
-| [`close`](#close) | `(Worker) -> Null` | Shut down a worker |
+| [`close`](#close) | `<Msg, Reply>(Worker<Msg, Reply>) -> Null` | Shut down a worker |
 | [`frozen`](#frozen) | `<T>(T) -> T` | Deep-freeze a value into lock-free shared read-only state |
 | [`get`](#shared--get--set--withlock) | `<T>(Shared<T>) -> T` | Read a snapshot copy out of a `Shared` |
-| [`message`](#message) | `(Worker, Msg) -> Null` | Send a fire-and-forget message to a worker |
-| [`parallel`](#parallel) | `((() -> T)[]) -> T[]` | Run an array of thunks concurrently, collect results |
+| [`message`](#message) | `<Msg, Reply>(Worker<Msg, Reply>, Msg) -> Null` | Send a fire-and-forget message to a worker |
+| [`parallel`](#parallel) | `<T>((Promise<T> \| (() -> T))[]) -> (T \| Error)[]` | Run an array of thunks and/or promises concurrently, collect results |
 | [`poolAsync`](#poolAsync) | `<T>(ThreadPool, () -> T) -> Promise<T>` | Enqueue a thunk on a thread pool |
 | [`race`](#race) | `<T>(Promise<T>[]) -> Promise<T>` | Resolve with the first promise to complete |
-| [`request`](#request) | `(Worker, Msg) -> Reply` | Send a request to a worker and wait for reply |
+| [`request`](#request) | `<Msg, Reply>(Worker<Msg, Reply>, Msg) -> Reply \| Error` | Send a request to a worker and wait for reply |
 | [`retry`](#retry) | `<T>(() -> T, Int32) -> Promise<T>` | Retry a thunk up to n times on failure |
 | [`set`](#shared--get--set--withlock) | `<T>(Shared<T>, T) -> Null` | Replace a `Shared`'s value |
 | [`shared`](#shared--get--set--withlock) | `<T>(T) -> Shared<T>` | Create opt-in shared mutable state |
 | [`threadPool`](#threadPool) | `(Int32) -> ThreadPool` | Create a thread pool with n workers |
 | [`timeout`](#timeout) | `<T>(Promise<T>, Int32) -> Promise<T>` | Add a millisecond timeout to a promise |
 | [`withLock`](#shared--get--set--withlock) | `<T, R>(Shared<T>, (T) -> R) -> R` | Atomic read-modify-write on a `Shared` |
-| [`worker`](#worker) | `((Msg) -> Reply, () -> Null) -> Worker` | Create a background worker |
+| [`worker`](#worker) | `<Msg, Reply>((Msg) -> Reply, () -> Null) -> Worker<Msg, Reply>` | Create a background worker |
 
 **std/event**
 
@@ -336,11 +337,11 @@ Generic over the event payload type `T`. Exported types: `Listener<T> = (T) -> N
 
 | Function | Signature | Summary |
 | --- | --- | --- |
-| [`emitter`](#emitter) | `<T, S>((T, S) -> S, S, T) -> Emitter` | Spawn an async worker that folds each `T` into state `S` |
-| [`send`](#send) | `<T>(Emitter, T) -> Null` | Fire-and-forget a value to the emitter |
-| [`request`](#request-event) | `<T, S>(Emitter, T) -> S \| Error` | Synchronously fold a value, returning the new state |
-| [`drain`](#drain-event) | `<T, S>(Emitter, T) -> S \| Error` | Flush the queue, returning the accumulated state |
-| [`stop`](#stop) | `(Emitter) -> Null` | Shut the emitter's worker down |
+| [`emitter`](#emitter) | `<T, S>((T, S) -> S, S, T) -> Emitter<T, S>` | Spawn an async worker that folds each `T` into state `S` |
+| [`send`](#send) | `<T, S>(Emitter<T, S>, T) -> Null` | Fire-and-forget a value to the emitter |
+| [`request`](#request-event) | `<T, S>(Emitter<T, S>, T) -> S \| Error` | Synchronously fold a value, returning the new state |
+| [`drain`](#drain-event) | `<T, S>(Emitter<T, S>, T) -> S \| Error` | Flush the queue, returning the accumulated state |
+| [`stop`](#stop) | `<T, S>(Emitter<T, S>) -> Null` | Shut the emitter's worker down |
 | [`bus`](#bus) | `<T>(Listener<T>) -> Bus<T>` | A synchronous bus seeded with its first listener |
 | [`on`](#on) | `<T>(Bus<T>, Listener<T>) -> Sub` | Register a listener; returns a subscription handle |
 | [`once`](#once) | `<T>(Bus<T>, Listener<T>) -> Sub` | Register a listener that fires at most once |
@@ -352,7 +353,7 @@ Generic over the event payload type `T`. Exported types: `Listener<T> = (T) -> N
 
 | Function | Signature | Summary |
 | --- | --- | --- |
-| [`environ`](#environ) | `() -> { ...String }` | All environment variables as an object |
+| [`environ`](#environ) | `() -> Environ` | All environment variables, as a `{ String: String }` map |
 | [`getEnv`](#getEnv) | `(String) -> String \| Null` | Value of an environment variable, or Null |
 | [`setEnv`](#setEnv) | `(String, String) -> Null` | Set an environment variable for the current process |
 | [`unsetEnv`](#unsetEnv) | `(String) -> Null` | Unset an environment variable |
@@ -415,8 +416,8 @@ incrementally (constant memory) and threads decode errors in-band like every oth
 | --- | --- | --- |
 | [`expect`](#expect) | `(AnyVal) -> Asserter` | Begin an assertion chain |
 | [`run`](#run-test) | `(Suite) -> Null` or `(Suite[]) -> Null` | Execute one or more suites, print results, exit non-zero on failure |
-| [`suite`](#suite) | `(String, Test[]) -> Suite` | Group tests under a name |
-| [`test`](#test) | `(String, () -> Assertion[]) -> Test` | Declare a single test case |
+| [`suite`](#suite) | `(String, TestResult[]) -> Suite` | Group tests under a name |
+| [`test`](#test) | `(String, () -> Assertion[]) -> TestResult` | Declare a single test case |
 
 **std/time**
 
@@ -521,7 +522,7 @@ codePointAt("café", 3)   // 233   (é)
 codePointAt("hi", -1)    // 105   (i)
 ```
 
-`codePointAt` is codepoint-indexed and therefore **O(n)** per call — a loop indexing `0..length(s)` with it is O(n²). For fast byte/ASCII scanning use [`byteAt`](#byteAt), which is O(1).
+`codePointAt` is codepoint-indexed: O(1) per call on an all-ASCII string (the runtime caches the ASCII flag in the string header once repeated operations have scanned the string, so a loop over a long string is linear and a one-off lookup stays a cheap prefix scan), O(n) on strings with non-ASCII text — there a loop indexing `0..length(s)` is O(n²). [`byteAt`](#byteAt) is O(1) regardless and is the right tool for byte-level scanning.
 
 ---
 
@@ -705,7 +706,7 @@ lines("")            // [""]
 val padEnd: (s: String, width: Int32, pad: String = " ") -> String
 ```
 
-Returns `s` padded on the right with repetitions of `pad` until the total codepoint length reaches `width`. If `s` is already at least `width` codepoints long, returns `s` unchanged. `pad` is optional and defaults to a single space `" "`.
+Returns `s` padded on the right with repetitions of `pad` until the total codepoint length reaches `width`. If `s` is already at least `width` codepoints long, or `pad` is empty, returns `s` unchanged. `pad` is optional and defaults to a single space `" "`.
 
 ```txt
 padEnd("hi", 5, ".")    // "hi..."
@@ -722,7 +723,7 @@ padEnd("hi", 4)          // "hi  "
 val padStart: (s: String, width: Int32, pad: String = " ") -> String
 ```
 
-Returns `s` padded on the left with repetitions of `pad` until the total codepoint length reaches `width`. If `s` is already at least `width` codepoints long, returns `s` unchanged. `pad` is optional and defaults to a single space `" "`.
+Returns `s` padded on the left with repetitions of `pad` until the total codepoint length reaches `width`. If `s` is already at least `width` codepoints long, or `pad` is empty, returns `s` unchanged. `pad` is optional and defaults to a single space `" "`.
 
 ```txt
 padStart("42", 5, "0")    // "00042"
@@ -787,9 +788,13 @@ val split: (s: String, delimiter: String) -> String[]
 
 Splits `s` at each occurrence of `delimiter` and returns the resulting parts as an array.
 
+An empty `delimiter` splits `s` into its individual Unicode code points (never a partial UTF-8 sequence), with no leading or trailing empty strings; `split("", "")` returns `[]`.
+
 ```txt
 split("a,b,c", ",")   // ["a", "b", "c"]
 split("hello", "x")   // ["hello"]
+split("abc", "")      // ["a", "b", "c"]
+split("hé👍", "")     // ["h", "é", "👍"]
 ```
 
 ---
@@ -1072,7 +1077,7 @@ val n = readStream("nums.txt")
 ### for (iter) {#for-iter}
 
 ```txt
-val for: (src: AnyVal[] | Iterator | Stream, f: (AnyVal[, i: Int32]) -> AnyVal) -> Null | (Null | Error)
+val for: <T, U>(src: T[] | Iterator | Stream, f: (T[, i: Int32]) -> U) -> Null | (Null | Error)
 ```
 
 Iterates over each element, calling `f` (its return value is discarded). `f` optionally receives the
@@ -1409,6 +1414,8 @@ val arrayAllocate: (n: Int32) -> AnyVal[]
 Returns a new array of length `n` with every element initialised to `null`. Useful as a
 pre-sized buffer to fill by index with [`set`](#set-array).
 
+The result is an `AnyVal[]`. Converting it to a typed array whose elements cannot be `null` (for example `Int32[]`) is a runtime error while any slot is still `null`, and converting it to a record array is a runtime error unless every slot holds a record; use [`arrayAllocateFilled`](#arrayAllocateFilled) to pre-size a buffer of such elements.
+
 ```txt
 val buf = arrayAllocate(3)   // [null, null, null]
 set(buf, 0, "a")
@@ -1586,7 +1593,7 @@ max([42])                   // 42
 val maxBy: <T>(arr: T[], f: (T) -> Number) -> T
 ```
 
-Returns the element of `arr` for which `f` produces the largest value. The array must be non-empty. Generic over the element type `T`: `f` is checked against the element type, and the result is a bare `T`.
+Returns the element of `arr` for which `f` produces the largest value. The array must be non-empty. `f` is a key function like [`sortBy`](#sortBy)'s, but must return a number. Generic over the element type `T`: `f` is checked against the element type, and the result is a bare `T`.
 
 ```txt
 [{ "name": "Alice", "age": 30 }, { "name": "Bob", "age": 25 }]
@@ -1617,7 +1624,7 @@ min([42])                   // 42
 val minBy: <T>(arr: T[], f: (T) -> Number) -> T
 ```
 
-Returns the element of `arr` for which `f` produces the smallest value. The array must be non-empty. Generic over the element type `T`: `f` is checked against the element type, and the result is a bare `T`.
+Returns the element of `arr` for which `f` produces the smallest value. The array must be non-empty. `f` is a key function like [`sortBy`](#sortBy)'s, but must return a number. Generic over the element type `T`: `f` is checked against the element type, and the result is a bare `T`.
 
 ```txt
 [{ "name": "Alice", "age": 30 }, { "name": "Bob", "age": 25 }]
@@ -1760,16 +1767,45 @@ Returns a copy of the elements in the half-open range `[start, end)`. `end` is o
 val sort: <T>(arr: T[], compare: (T, T) -> Int32) -> T[]
 ```
 
-Returns a new array with elements sorted according to `compare`. The comparator must return a negative number if the first argument should come first, a positive number if the second should come first, and `0` if they are equal. Does not modify `arr`. Generic over the element type `T`: the comparator is checked against the array's element type (a mistyped comparator is a compile error), and the result is a `T[]` that preserves the element type. The sort is **stable** (equal elements keep their input order).
+Sorts with a **comparator** — a function of **two** elements that says which comes first. (Compare [`sortBy`](#sortBy), which takes a **key function** of **one** element.) The comparator must return a negative number if the first argument should come first, a positive number if the second should come first, and `0` if they are equal. Does not modify `arr`. Generic over the element type `T`: the comparator is checked against the array's element type (a mistyped comparator is a compile error), and the result is a `T[]` that preserves the element type. The sort is **stable** (equal elements keep their input order) and O(n log n); the comparator is called O(n log n) times.
+
+Use `sort` when `sortBy` can't express the order: **descending** strings, fields sorted in **mixed directions**, or any custom ordering. To sort ascending by one field, or by several fields ascending with a tuple key, `sortBy` is shorter.
 
 ```txt
 [3, 1, 4, 1, 5].sort((a, b) => a - b)   // [1, 1, 3, 4, 5]
-[3, 1, 4, 1, 5].sort((a, b) => b - a)   // [5, 4, 3, 1, 1]
+[3, 1, 4, 1, 5].sort((a, b) => b - a)   // [5, 4, 3, 1, 1]  (descending: swap a and b)
 
 [{ "n": 3 }, { "n": 1 }, { "n": 2 }]
   .sort((a, b) => a["n"] - b["n"])
 // [{ "n": 1 }, { "n": 2 }, { "n": 3 }]
 ```
+
+Strings can't be subtracted, so compare them with `<`/`>`. A multi-key comparator checks each field in turn and falls through to the next one on a tie:
+
+```txt
+val people = [
+  { "name": "Cara", "last": "Smith", "age": 30 },
+  { "name": "Ann", "last": "Jones", "age": 25 },
+  { "name": "Bob", "last": "Smith", "age": 25 },
+  { "name": "Dan", "last": "Jones", "age": 30 }
+]
+
+// last name A→Z, then oldest first
+people.sort((a, b) =>
+  if a["last"] < b["last"] then -1
+  else if a["last"] > b["last"] then 1
+  else b["age"] - a["age"]
+)
+// Dan Jones (30), Ann Jones (25), Cara Smith (30), Bob Smith (25)
+
+// last name Z→A (descending strings)
+people.sort((a, b) =>
+  if a["last"] > b["last"] then -1 else if a["last"] < b["last"] then 1 else 0
+)
+// Cara, Bob (Smith), Ann, Dan (Jones): ties keep input order
+```
+
+See also: [`sortBy`](#sortBy).
 
 ---
 
@@ -1779,7 +1815,29 @@ Returns a new array with elements sorted according to `compare`. The comparator 
 val sortBy: <T, K>(arr: T[], f: (T) -> K) -> T[]
 ```
 
-Returns a new array sorted in ascending order by the key extracted by `f`. Keys are compared using Lin's natural ordering (numbers numerically, strings lexicographically). Does not modify `arr`. Generic over the element type `T` and the key type `K`: `f` is checked against the element type and its key type `K` is inferred, while the result is a `T[]` that preserves the element type. `K` may be any comparable type (e.g. `Int32`, `Float64`, `String`).
+Sorts **ascending** by a **key function** — a function of **one** element that returns the value to sort on. (Compare [`sort`](#sort), which takes a **comparator** of **two** elements.) Each key is computed **once per element** (the pairs are sorted, then unpacked), not on every comparison, so an expensive key costs n calls rather than O(n log n). The sort is **stable** (elements with equal keys keep their input order). Does not modify `arr`. Generic over the element type `T` and the key type `K`: `f` is checked against the element type and `K` is inferred, while the result is a `T[]` that preserves the element type.
+
+Use `sortBy` for "sort by a field". The same task both ways:
+
+```txt
+people.sortBy(p => p["age"])                   // key function: one element
+people.sort((a, b) => a["age"] - b["age"])     // comparator: two elements
+// both: Ann (25), Bob (25), Cara (30), Dan (30)
+```
+
+**Supported keys.** Keys are compared with Lin's natural ordering:
+
+- **Numbers** (`Int32`, `Int64`, `Float64`, …) compare numerically; integers and floats mix exactly by value (an `Int64` of `2^53 + 1` sorts after the float `2^53`). `BigInt` and `Decimal` keys compare by value with others of their own kind.
+- **Strings** compare byte by byte, so uppercase sorts before lowercase (`"Z"` before `"a"`) and digit strings sort as text (`"10"` before `"9"`).
+- **Booleans**: `false` sorts before `true`.
+- **Arrays** compare **lexicographically**: element by element with these same rules, the first difference deciding; an array that is a prefix of a longer one sorts first (`[]` < `[1]` < `[1, 0]` < `[2]`). So a **tuple key** like `p => [p["last"], p["first"]]` sorts by several fields.
+- **Objects** have no ordering. An object key, or an array of objects, is a **compile-time error**: `sortBy key must be a number, string, boolean or array; got { "age": Int32 }`. Return one of the object's fields instead, or use `sort`. A union key is accepted when any member is orderable, so a `T | Error` key such as `s => parse(s, "%Y")` compiles. The check applies to direct calls of the imported `sortBy`. An `AnyVal` key, a call through an alias (`val sb = sortBy`) or a namespace import, or a generic wrapper around `sortBy` is not checked when compiling; an object key that reaches the sort that way compares equal to every other object, so those elements keep their input order.
+- Keys of different kinds (e.g. an `AnyVal` key that is sometimes a number and sometimes a string) order `null` < booleans < numbers < `BigInt`s < `Decimal`s < strings < arrays < objects. Prefer a single key type.
+- A `NaN` key sorts after every other number (all `NaN`s are equal), so the order is well defined.
+
+**Descending.** `sortBy` is ascending only. For numeric keys, negate the key: `people.sortBy(p => -p["age"])` (stable, so equal ages keep input order). For strings or anything else, use `sort` with the arguments swapped. Appending `.reverse()` also gives descending order, but it puts ties in reverse input order too, so the result is no longer stable.
+
+**Multiple keys.** Return a tuple (an array) of the keys, most significant first: `people.sortBy(p => [p["last"], p["name"]])` sorts by last name, then first name. To sort one field ascending and another descending, negate the numeric one inside the tuple (`p => [p["last"], -p["age"]]`) or use a `sort` comparator (see [`sort`](#sort)).
 
 ```txt
 ["banana", "apple", "cherry"].sortBy(s => s)
@@ -1788,7 +1846,19 @@ Returns a new array sorted in ascending order by the key extracted by `f`. Keys 
 [{ "name": "Bob", "age": 25 }, { "name": "Alice", "age": 30 }]
   .sortBy(p => p["name"])
 // [{ "name": "Alice", "age": 30 }, { "name": "Bob", "age": 25 }]
+
+people.sortBy(p => -p["age"])
+// Cara (30), Dan (30), Ann (25), Bob (25)
+
+people.sortBy(p => [p["last"], p["name"]])
+// Ann Jones, Dan Jones, Bob Smith, Cara Smith
+
+[{ "name": "Ann", "active": true }, { "name": "Bob", "active": false }]
+  .sortBy(p => p["active"])
+// Bob (false) first, then Ann (true)
 ```
+
+See also: [`sort`](#sort), [`minBy`](#minBy) / [`maxBy`](#maxBy) (same key-function style, numeric keys only).
 
 ---
 
@@ -2536,7 +2606,7 @@ trunc(3.0)    // 3.0
 Import:
 
 ```txt
-import { keys, values, entries, fromEntries, get, merge, pick, omit, mapValues, isEmpty } from "std/object"
+import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty } from "std/object"
 ```
 
 > **Typed maps (`{ String: T }`).** Two groups of `std/object` ops relate to the typed
@@ -2567,7 +2637,7 @@ import { keys, values, entries, fromEntries, get, merge, pick, omit, mapValues, 
 
 ```txt
 val entries: <K, V>(obj: { K: V }) -> [K, V][]
-val entries: <K, V>(obj: { K: V }, f: ([K, V]) -> AnyVal) -> Null
+val entries: <K, V, R>(obj: { K: V }, f: ([K, V]) -> R) -> Null
 ```
 
 Returns an array of `[key, value]` pairs, both halves in their **native** types: a `{ String: Int32 }` map gives `[String, Int32][]`, and an integer-keyed map gives integer keys — a `{ UInt8: Float64 }` map gives `[UInt8, Float64][]`, so `e[0][0] + 1` and `m[e[0][0]]` work directly. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of any key type (hash order). A plain record or an `AnyVal` object gives `[String, AnyVal][]` (a record's field types are heterogeneous in general). A null-valued entry is kept (`[k, null]`). A non-object argument is a compile error. See ADR-090.
@@ -2594,6 +2664,37 @@ Builds a typed map from an array of `[key, value]` pairs. This is the inverse of
 fromEntries([["a", 1], ["b", 2]])   // { "a": 1, "b": 2 }
 
 entries(obj).map(([k, v]) => [k, v * 2]).fromEntries()   // double all values
+```
+
+---
+
+### invert
+
+```txt
+val invert: <K>(obj: { K: String }) -> { String: K }
+val invert: <K>(obj: { K: Int8 }) -> { Int8: K }
+val invert: <K>(obj: { K: Int16 }) -> { Int16: K }
+val invert: <K>(obj: { K: Int32 }) -> { Int32: K }
+val invert: <K>(obj: { K: Int64 }) -> { Int64: K }
+val invert: <K>(obj: { K: UInt8 }) -> { UInt8: K }
+val invert: <K>(obj: { K: UInt16 }) -> { UInt16: K }
+val invert: <K>(obj: { K: UInt32 }) -> { UInt32: K }
+val invert: <K>(obj: { K: UInt64 }) -> { UInt64: K }
+```
+
+Swaps the keys and values of a typed map: each value becomes a key that maps back to its original key. A map key can only be a `String` or an integer type (SPECIFICATION.md §5.1.1), so `invert` is an overload set over the **value** type, one overload per valid key type. Inverting a map whose values are anything else (`{ String: Int32[] }`, `{ String: Float64 }`, `{ String: Boolean }`, …) is a compile-time error (`no matching overload`), not a runtime one. Both halves keep their native types, so integer keys come back as integers and `m.invert().invert()` rebuilds `m` when its values are distinct.
+
+**Duplicate values:** when several keys share a value, the key visited last in the map's (hash) key order wins, so don't rely on which key survives. Pass a typed map, not a plain record or an `AnyVal` value (annotate the binding, e.g. `{ String: Int32 }`).
+
+```txt
+{ 0: "r", 1: "o" }.invert()               // { "r": 0, "o": 1 } : { String: Int32 }
+{ 0: "r", 1: "o" }.invert().invert()      // { 0: "r", 1: "o" }  (round-trip)
+
+val ages: { String: Int32 } = { "ann": 30, "bob": 41 }
+ages.invert()                             // { 30: "ann", 41: "bob" } : { Int32: String }
+
+val tags: { String: Int32[] } = { "a": [1] }
+tags.invert()                             // compile error: no matching overload
 ```
 
 ---
@@ -2836,8 +2937,11 @@ integer tag. The decode `Error` object is not a map. When `T` is `AnyVal` the pe
 skipped and the test stays O(1) structural. `m is M` with `m` statically of type `M` is folded to
 `true` at compile time.
 
-Array, fixed-array, and union targets must be named via a `type` alias (the receiver must be a
-bare type name): `type IntArr = Int32[]; IntArr.fromJson([1, 2, 3])`.
+An array target can be written inline as the receiver or first argument: `Int32[].fromJson([1, 2])`,
+`StopId[].fromJson(xs)`, `(Int32 | Null)[].fromJson(v)`, `fromJson(StopId[][], v)`. Its element
+may be a type name, a literal, `Null`, or a `|`/`&` combination of those in parentheses.
+Fixed-array, generic and bare union targets must be named via a `type` alias:
+`type Pair = [String, Int32]; Pair.fromJson(["a", 1])`.
 
 A `AnyVal` value cannot be assigned to a concrete structured object without decoding — `fromJson`
 (or `is`/`has` narrowing) is the sound conversion.
@@ -3122,7 +3226,7 @@ print(stringify({ "name": "web", "ports": [80, 443] }))
 ### stringifyAll
 
 ```txt
-val stringifyAll: (values: AnyVal[]) -> String
+val stringifyAll: <T>(values: T[]) -> String
 ```
 
 Serialises an array of AnyVal values to a multi-document YAML stream, each document preceded by a `---` separator. The result round-trips through `parseAll`.
@@ -3693,13 +3797,13 @@ type HttpResponse = {
 }
 
 type HttpOptions = {
-  "method":  String,
-  "headers": { String: String },
-  "body":    String
+  "method":  String | Null,
+  "headers": { String: String } | {} | Null,
+  "body":    String | Null
 }
 ```
 
-`HttpOptions` fields are all optional — omitted fields use defaults (`"GET"`, empty headers, empty body).
+`HttpOptions` fields are all optional — omitted fields use defaults (`"GET"`, empty headers, empty body). `headers` takes a `{ String: String }` map or a header record such as `{ "Content-Type": "application/json" }`, so an options record bound to a `val` first also fits.
 
 ---
 
@@ -3743,7 +3847,13 @@ match users
 val fetchWith: (url: String, options: HttpOptions) -> HttpResponse | Error
 ```
 
-Sends a request using the method, headers, and body in `options`.
+Sends a request using the method, headers, and body in `options`. Every field is optional (defaults: `GET`, no extra headers, no body). Each `headers` entry is sent as a request header. Strings are sent unchanged and must be visible ASCII (spaces and tabs allowed). Numbers and booleans are converted with `toString`, and a `null` value omits that header. `Content-Length`, `Transfer-Encoding` and `Host` are set by the client and can't be overridden. These return an `Error` without sending the request:
+
+- a `method` that isn't an HTTP token;
+- a structured header value (an array or object);
+- a header value with control or non-ASCII characters (the message doesn't echo the value);
+- a malformed header name or one of the reserved names;
+- two header names that differ only in case.
 
 ```txt
 val resp = fetchWith("https://api.example.com/items", {
@@ -3859,7 +3969,7 @@ badRequest("missing required field: name")
 ### matchPath
 
 ```txt
-val matchPath: (path: String, pattern: String) -> { ...String } | Null
+val matchPath: (path: String, pattern: String) -> PathParams | Null   // PathParams = { String: String }
 ```
 
 Matches `path` against `pattern`. Pattern segments beginning with `:` are named captures. Returns an object of captured parameters on match, or `Null`. The path is the first argument so the function chains naturally off a request path.
@@ -3879,7 +3989,7 @@ req["path"].matchPath("/users/:id")
 ### parseBody
 
 ```txt
-val parseBody: (req: HttpRequest) -> AnyVal | Error
+val parseBody: (req: { "body": String }) -> AnyVal | Error   // an HttpRequest, or any record with a String body
 ```
 
 Parses `req["body"]` as JSON.
@@ -4466,7 +4576,7 @@ One rule: drain or read the body before pulling the next `TarEntry` from the par
 ### untar
 
 ```txt
-val untar: (Stream<UInt8[]>, body: (TarHeader, Stream<UInt8[]>) -> AnyVal) -> Null | Error
+val untar: <R>(Stream<UInt8[]>, body: (TarHeader, Stream<UInt8[]>) -> R) -> Null | Error
 ```
 
 The terminal driver: drives the whole archive on the calling thread, calling `body(meta, data)`
@@ -4645,7 +4755,7 @@ primitives return live promise handles, not values.
 ### close
 
 ```txt
-val close: (w: Worker) -> Null
+val close: <Msg, Reply>(w: Worker<Msg, Reply>) -> Null
 ```
 
 Shuts down worker `w`, calling its `onClose` function and terminating its thread.
@@ -4655,7 +4765,7 @@ Shuts down worker `w`, calling its `onClose` function and terminating its thread
 ### message
 
 ```txt
-val message: (w: Worker, msg: Msg) -> Null
+val message: <Msg, Reply>(w: Worker<Msg, Reply>, msg: Msg) -> Null
 ```
 
 Sends `msg` to worker `w` without waiting for a reply (fire-and-forget).
@@ -4665,10 +4775,10 @@ Sends `msg` to worker `w` without waiting for a reply (fire-and-forget).
 ### parallel
 
 ```txt
-val parallel: ((() -> T)[]) -> T[]
+val parallel: <T>((Promise<T> | (() -> T))[]) -> (T | Error)[]
 ```
 
-Runs an array of zero-argument thunks concurrently and returns an array of their results in the same order. Blocks until all thunks complete.
+Runs an array of zero-argument thunks (and/or already-spawned promises, which may be mixed in) concurrently and returns an array of their results in the same order. Blocks until all complete. A task that faulted yields an `Error` in its slot, so match on `Error` before using a result.
 
 ```txt
 val results = parallel([
@@ -4693,7 +4803,7 @@ Returns a promise that resolves with the value of the first promise in the array
 ### request
 
 ```txt
-val request: (w: Worker, msg: Msg) -> Reply
+val request: <Msg, Reply>(w: Worker<Msg, Reply>, msg: Msg) -> Reply | Error
 ```
 
 Sends `msg` to worker `w` and blocks until the handler returns a reply.
@@ -4719,6 +4829,8 @@ val threadPool: (Int32) -> ThreadPool
 Creates a bounded thread pool with `n` worker threads draining a shared task queue. Submit
 work with `pool.poolAsync(thunk)` (see below). The pool bounds concurrency: at most `n` thunks
 run at once; excess work queues until a worker frees up.
+
+The pool handle is reference-counted. When its last reference is dropped the pool shuts down without blocking: the workers finish the tasks already queued and exit, and promises already returned still resolve. If the program ends first, workers that are still running are cut off like any other thread.
 
 ```txt
 val pool = threadPool(8)
@@ -4829,19 +4941,34 @@ val routes = parallel(
 ### worker
 
 ```txt
-val worker: (handler: (Msg) -> Reply, onClose: () -> Null) -> Worker
+val worker: <Msg, Reply>(handler: (Msg) -> Reply, onClose: () -> Null) -> Worker<Msg, Reply>
 ```
 
 Creates a background worker thread. `handler` is called for each message received via `request` or `message`. `onClose` is called when the worker is shut down via `close`.
 
 ```txt
 val w = worker(
-  msg => msg * 2,
+  (msg: Int32): Int32 => msg * 2,
   () => null
 )
-val result = request(w, 21)   // 42
+val result = request(w, 21)   // 42 (typed Int32 | Error)
 close(w)
 ```
+
+The handle's type is `Worker<Msg, Reply>`, taken from the handler. Lin infers `Msg` and `Reply` from
+an annotated handler parameter (above), or from an annotated binding, which lets the handler stay a
+bare lambda:
+
+```txt
+val w: Worker<Int32, Int32> = worker(n => n + 1, () => null)
+```
+
+With neither (`val w = worker(n => n + 1, () => null)`) `Msg` cannot be inferred, and the
+`worker(...)` call is rejected with a message suggesting one of the two forms.
+
+The worker gets its own deep copy of everything `handler` and `onClose` capture (`val`s and `var` cells), made when `worker` is called and released by `close`. The creating thread and the worker never share captured state afterwards: a `var` the handler mutates is invisible to the creator, and the creator's later changes are invisible to the worker; the two sides communicate only through messages. `handler` and `onClose` share one private copy of a `var` they both capture. A capture that cannot cross a thread boundary (a function value that closes over a `var`, a `Stream` composed with a closure) makes `worker(...)` fail with a runtime error naming the problem. The worker handle is reference counted: when the last reference is dropped without `close`, the worker is closed for you (its `onClose` runs and its thread winds down in the background, without blocking) and its private state is freed. That background shutdown is not waited for: if the program ends first, `onClose` may not run, so call `close` when it must. A worker that holds its own handle (it received it in a message) is never released by that last reference and so is never closed implicitly; close it explicitly. `close` may be called from several threads at once.
+
+Messages and replies are deep-copied between threads. A `Stream` over a plain source (`readStream`, a socket, a process pipe, stdin) is shared, not copied, so both sides may hold it; so is a simple stateless adapter over one (`lines`, `chunks`, `take`, `drop`, codecs, `concat`, `manifest`, csv rows, write sinks). Any other `Stream` (composed with `map`/`filter`/`flatMap`/..., or `sliding`, `dedup`, csv records, tar readers, `files`) cannot cross: `request` returns an `Error`, a worker reply that cannot cross reaches the requester as an `Error`, and `await`/`race`/`timeout`/`parallel` yield an `Error`; `message` (which has no result) faults. A refused transfer leaves nothing copied or retained. Compose the pipeline on the receiving thread.
 
 ---
 
@@ -4869,7 +4996,7 @@ propagate its parameter back to a generic consumer. So **annotate the bus bindin
 `val b: Bus<Int32> = bus(firstListener)` — and every other call resolves `T` from that binding or a
 value argument. The async layer takes a representative `sample: T` argument on `emitter`/`drain`
 purely to pin `T` (a worker handler cannot otherwise recover it); the worker handle itself is the
-one opaque value (a `Worker`, erased to `AnyVal` — that is the runtime handle, never your
+one opaque value (an `Emitter`, a nominal handle type that does not widen to `AnyVal` — that is the runtime handle, never your
 payload).
 
 The module exports the types `Listener<T>` (`= (T) => Null`), `Bus<T>`, and `Sub`.
@@ -4885,13 +5012,17 @@ literal directly, `val b: Bus<Int32> = { "entries": [], "nextId": 0 }`.
 ### emitter
 
 ```txt
-val emitter: <T, S>(reduce: (T, S) -> S, initial: S, sample: T) -> Emitter
+val emitter: <T, S>(reduce: (T, S) -> S, initial: S, sample: T) -> Emitter<T, S>
 ```
 
 Spawns a subscriber worker that owns state `S` (seeded `initial`) and folds each delivered `T` into it
 via `reduce`, on the worker thread. `sample: T` is a representative payload that pins `T` for the
-internal transfer envelope; it is never delivered to `reduce`. The returned handle is opaque (a
-`Worker`, erased to `AnyVal` — the runtime handle, never a payload).
+internal transfer envelope; it is never delivered to `reduce`. The returned handle is opaque (an
+`Emitter`, a nominal handle that does not widen to `AnyVal` — the runtime handle, never a payload).
+
+The worker runs on a private deep copy of whatever `reduce` captures. A reducer that closes over a
+`var` (directly, or through a function value that does) cannot be copied, so `emitter(...)` fails at
+creation with a "captured state" error. Keep state in `initial` / `S`, not in a captured `var`.
 
 ```txt
 val sink = emitter((x: Int32, sum: Int32) => sum + x, 0, 0)   // T=Int32, S=Int32
@@ -4900,7 +5031,7 @@ val sink = emitter((x: Int32, sum: Int32) => sum + x, 0, 0)   // T=Int32, S=Int3
 ### send
 
 ```txt
-val send: <T>(e: Emitter, value: T) -> Null
+val send: <T, S>(e: Emitter<T, S>, value: T) -> Null
 ```
 
 Fire-and-forget: enqueue `value` and return immediately. No backpressure.
@@ -4908,7 +5039,7 @@ Fire-and-forget: enqueue `value` and return immediately. No backpressure.
 ### request (event) {#request-event}
 
 ```txt
-val request: <T, S>(e: Emitter, value: T) -> S | Error
+val request: <T, S>(e: Emitter<T, S>, value: T) -> S | Error
 ```
 
 Synchronous: enqueue `value`, block until the reducer folds it, and return the resulting state.
@@ -4917,7 +5048,7 @@ Gives natural backpressure (the producer waits).
 ### drain (event) {#drain-event}
 
 ```txt
-val drain: <T, S>(e: Emitter, sample: T) -> S | Error
+val drain: <T, S>(e: Emitter<T, S>, sample: T) -> S | Error
 ```
 
 Flush: block until the queue is fully processed and return the accumulated state. Served only after
@@ -4933,7 +5064,7 @@ stop(sink)
 ### stop
 
 ```txt
-val stop: (e: Emitter) -> Null
+val stop: <T, S>(e: Emitter<T, S>) -> Null
 ```
 
 Shut the emitter's worker down (drain in-flight, run onClose, join). After `stop`, sending to it is
@@ -5022,10 +5153,10 @@ import { getEnv, environ } from "std/env"
 ### environ
 
 ```txt
-val environ: () -> { ...String }
+val environ: () -> Environ   // Environ = { String: String }
 ```
 
-Returns an object containing all environment variables as string key-value pairs.
+Returns every environment variable as a `{ String: String }` map from name to value. Reading a missing name gives `null`.
 
 ```txt
 val env = environ()
@@ -5212,16 +5343,20 @@ test("sorts ascending", () =>
 ### Types
 
 ```txt
-type Assertion = { "type": "pass" } | { "type": "fail", "message": String }
+type Pass = { "type": "pass" }
+type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
+type Assertion = Pass | Fail          // `expected`/`actual` are null when the matcher has no pair
+type Asserter = { "value": AnyVal }   // what `expect(value)` returns
 
-type Test = {
-  "name": String,
-  "run": () -> Assertion[]
-}
+// The result of one `test` (what `suite` groups and `report` prints)
+type TestPass = { "type": "pass", "name": String, "ms": Int64 }
+type TestFail = { "type": "fail", "name": String, "failures": Assertion[], "ms": Int64 }
+type TestSkip = { "type": "skip", "name": String }
+type TestResult = TestPass | TestFail | TestSkip
 
 type Suite = {
   "name": String,
-  "tests": Test[]
+  "tests": TestResult[]
 }
 ```
 
@@ -5230,10 +5365,10 @@ type Suite = {
 ### suite
 
 ```txt
-val suite: (name: String, tests: Test[]) -> Suite
+val suite: (name: String, tests: TestResult[]) -> Suite
 ```
 
-Groups a list of `Test` values under a name.
+Groups a list of `TestResult` values under a name.
 
 ```txt
 val myTests = suite("math", [
@@ -5246,7 +5381,7 @@ val myTests = suite("math", [
 ### test
 
 ```txt
-val test: (name: String, body: () -> Assertion[]) -> Test
+val test: (name: String, body: () -> Assertion[]) -> TestResult
 ```
 
 Declares a single test case. All assertions in the body are evaluated before the test is marked failed.
@@ -5330,12 +5465,12 @@ Passes when `value` has shape `{ "type": "failure", "error": e }` and `e == mess
 ### withFixture
 
 ```txt
-val withFixture: (
-  setup: () -> AnyVal,
-  teardown: (AnyVal) -> Null,
+val withFixture: <F>(
+  setup: () -> F,
+  teardown: (F) -> Null,
   name: String,
-  body: (AnyVal) -> Assertion[]
-) -> Test
+  body: (F) -> Assertion[]
+) -> TestResult
 ```
 
 Per-test setup/teardown with dependency injection. Builds a fixture with `setup`,

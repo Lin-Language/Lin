@@ -2,6 +2,7 @@ use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{Expr, Module, Stmt};
 
 use crate::compat::is_compatible_env;
+use helpers::collect_type_subs;
 use crate::env::TypeEnv;
 use crate::resolve::{expand_named_body, resolve_type_spanned};
 use crate::typed_ir::*;
@@ -11,10 +12,29 @@ mod call;
 mod expr;
 mod function;
 mod helpers;
+pub use helpers::weak_anyval_bind;
 mod intrinsics;
 mod ops;
 mod pattern;
 mod stmt;
+
+/// Transient checker state captured by `checker_state_snapshot` and rolled back by
+/// `restore_checker_state` when a speculative check is DISCARDED.
+pub(crate) struct CheckerSnapshot {
+    function_scope_depths: usize,
+    capture_frames: Vec<std::collections::HashSet<usize>>,
+    scope_depth: usize,
+    current_function: Option<String>,
+    in_tail_position: bool,
+    param_def_span_types: usize,
+    handle_calls: usize,
+    diagnostics: usize,
+    expr_type_records: usize,
+    span_type_map: usize,
+    solved_log: usize,
+    consumed_streams: std::collections::HashSet<usize>,
+    index_narrowings: Vec<crate::checker::expr::IndexNarrow>,
+}
 
 pub struct Checker {
     env: TypeEnv,
@@ -22,6 +42,9 @@ pub struct Checker {
     current_function: Option<String>,
     /// True when compiling an expression that is in tail position of current_function.
     in_tail_position: bool,
+    /// Set while checking an object/array literal against the dynamic top type (`AnyVal`): such a
+    /// literal is wire-shaped data, so it stays a string-keyed map (decision 2 packs typed records only).
+    pub(crate) dynamic_literal: bool,
     intrinsic_slots: std::collections::HashMap<usize, String>,
     /// Set of slots that were forward-declared and should reuse their slot on binding.
     forward_declared: std::collections::HashSet<usize>,
@@ -58,6 +81,9 @@ pub struct Checker {
     /// imported name appears here it is registered as an overload set in the env, so the ordinary
     /// call-site overload resolution applies and each member lowers to its own `Named` target.
     pub import_overloads: std::collections::HashMap<(String, String), Vec<(Type, String)>>,
+    /// `(import path, export name)` of imported exports that are values rather than function
+    /// declarations (see `ImportSlot::is_value`).
+    pub import_value_exports: std::collections::HashSet<(String, String)>,
     /// Stdlib export index: export-name -> list of stdlib module paths that export it. Used to
     /// suggest the RIGHT module when an `import { x } from "m"` names an `x` that `m` doesn't
     /// export but some other stdlib module does (e.g. `gunzip` lives in `std/compress`).
@@ -74,6 +100,8 @@ pub struct Checker {
     /// Global accumulator of TypeVar solutions discovered during inference.
     /// Populated by every call to collect_type_subs. Used by the zonking pass.
     solved_type_vars: std::collections::HashMap<u32, Type>,
+    /// Insertion order of `solved_type_vars` keys (it is insert-only), for speculative rollback.
+    solved_type_var_log: Vec<u32>,
     /// TypeVar IDs from imported module signatures. These are generic "any" slots
     /// that must never be solved to a concrete type in this module's zonking pass.
     protected_type_vars: std::collections::HashSet<u32>,
@@ -106,7 +134,10 @@ pub struct Checker {
     /// inference) and the body's parameter types agree. The ids live in the ≥9000 range so they
     /// behave like intrinsic generic slots: never globally solved, instantiated per call site via
     /// a local subs map (`collect_and_save_subs` skips ≥9000).
-    generic_fn_params: std::collections::HashMap<String, Vec<(String, u32)>>,
+    /// Each entry is keyed by the function literal's span as well as the name, so the members of
+    /// a generic OVERLOAD set (several `val f = <K>(...)` in one scope, ADR-074) each keep their
+    /// own ids instead of all binding the last member's.
+    generic_fn_params: std::collections::HashMap<String, Vec<(Span, Vec<(String, u32)>)>>,
     /// Next free quantified-generic TypeVar id (≥9000, above the intrinsic slot 9000).
     next_generic_tv: u32,
     /// Quantified-generic TypeVar ids carrying a NUMERIC bound (ADR-014, reversed). A `Number`
@@ -134,18 +165,25 @@ pub struct Checker {
     /// record / `AnyVal` object into a generic `{ K: V }` param (ADR-090) — a shadowing local of
     /// the same name has a different slot.
     pub(crate) object_map_reader_slots: std::collections::HashSet<usize>,
+    /// Env slots of the import bindings of std/array's `sortBy`. A call through one of these
+    /// slots has its key function's return type checked for orderability (ADR-127): an object
+    /// key would silently compare equal at runtime, so it is a compile-time error.
+    pub(crate) sort_key_slots: std::collections::HashSet<usize>,
     /// Collected `replace` overrides (ADR-046), threaded into `TypedModule::replacements`.
     replacements: Vec<crate::typed_ir::Replacement>,
     /// Sum aliases this module's own type decls registered (persisted as `TypedModule.sum_aliases`).
     own_sum_aliases: Vec<(String, Type)>,
-    /// Names of this module's own `type` decls that ALSO name a type reachable through an import
-    /// (#211). Type names carry no module scope, so exhaustiveness must not equate a `Named(n)` with
-    /// a same-named record for these (see `exhaustiveness::types_overlap`).
-    ambiguous_type_names: std::collections::HashSet<String>,
-    /// Local alias -> original exported name for `import { Orig as Alias }` type imports. The
-    /// imported body refers to itself as `Named(Orig)`, which must not be resolved through THIS
-    /// module's env when a local type is also called `Orig` (#268).
-    pub(crate) import_type_origins: std::collections::HashMap<String, String>,
+    /// This module's identity tag (hash of its source). Every `type` declaration it makes gets the
+    /// module-qualified id `Name@<tag>`, which is what `Type::Named` cycle references carry
+    /// (simplification stage 3). Empty for tag-less checkers (unit tests, the LSP): ids are then
+    /// bare names, i.e. the pre-stage-3 behaviour.
+    pub module_tag: String,
+    /// Import path -> the tag of the module that path resolved to, so an imported type's id
+    /// (`Name@<tag>`) can be rebuilt on the importing side.
+    pub import_module_tags: std::collections::HashMap<String, String>,
+    /// `(id, params, resolved body)` of every `type` declaration THIS module made, persisted in
+    /// `TypedModule.decls` so a cache hit re-registers them (stage 3).
+    own_decls: Vec<(String, Vec<String>, Type)>,
     /// `(std/iter export, call span)` for every call of a stream-only-redirected combinator on a
     /// definite-Stream receiver; checked against `replacements` at module end (#89).
     stream_only_calls: Vec<(String, Span)>,
@@ -158,6 +196,11 @@ pub struct Checker {
     /// directly at its name span for LSP inlay hints, including UNUSED unannotated params (which
     /// `infer_ident` never records, since only USES populate `span_type_map`). Metadata-only.
     param_def_span_types: Vec<(Span, Type)>,
+    /// (call span, result type) of every call whose result is a parameterised opaque handle
+    /// (`worker(...)` → `Worker<Msg, Reply>`, ADR-137) with a type-variable argument. Re-checked
+    /// after inference finishes: an argument still unsolved then (`val w = worker(n => n + 1, ...)`)
+    /// can never be specialised, so it is reported AT the call rather than at a later `request`.
+    handle_calls: Vec<HandleCall>,
     /// Definition-site (`name_span`, inferred `Type`) entry for every simple `val`/`var` binding.
     /// Pushed in `check_stmt` once the binding's final type is known (after `typed_value.ty()`
     /// and any annotation reconciliation). At end of `check_module` each `Type` is zonked and
@@ -218,6 +261,7 @@ impl Checker {
             diagnostics: Vec::new(),
             current_function: None,
             in_tail_position: false,
+            dynamic_literal: false,
             intrinsic_slots: std::collections::HashMap::new(),
             forward_declared: std::collections::HashSet::new(),
             trailing_stmts: Vec::new(),
@@ -230,10 +274,12 @@ impl Checker {
             expr_types_raw: Vec::new(),
             import_types: std::collections::HashMap::new(),
             import_overloads: std::collections::HashMap::new(),
+            import_value_exports: std::collections::HashSet::new(),
             stdlib_export_index: std::collections::HashMap::new(),
             import_type_decls: std::collections::HashMap::new(),
             fully_resolved_import_paths: std::collections::HashSet::new(),
             solved_type_vars: std::collections::HashMap::new(),
+            solved_type_var_log: Vec::new(),
             protected_type_vars: std::collections::HashSet::new(),
             mutable_global_slots: std::collections::HashMap::new(),
             callback_declared_concrete: None,
@@ -248,12 +294,15 @@ impl Checker {
             array_alloc_elem_hint: None,
             import_origins: std::collections::HashMap::new(),
             object_map_reader_slots: std::collections::HashSet::new(),
+            sort_key_slots: std::collections::HashSet::new(),
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
-            ambiguous_type_names: std::collections::HashSet::new(),
-            import_type_origins: std::collections::HashMap::new(),
+            module_tag: String::new(),
+            import_module_tags: std::collections::HashMap::new(),
+            own_decls: Vec::new(),
             stream_only_calls: Vec::new(),
             param_def_span_types: Vec::new(),
+            handle_calls: Vec::new(),
             binding_def_span_types: Vec::new(),
             next_lambda_id: 1,
             index_narrowings: Vec::new(),
@@ -317,44 +366,6 @@ impl Checker {
         }
     }
 
-    /// #211: record which of this module's own `type` names collide with a type name reachable
-    /// through an import (an imported binding's type, or an imported `type` decl).
-    fn compute_ambiguous_type_names(&mut self, module: &Module) {
-        fn collect(t: &Type, out: &mut std::collections::HashSet<String>) {
-            match t {
-                Type::Named(n) => { out.insert(n.clone()); }
-                Type::Object { fields, name, .. } => {
-                    if let Some(n) = name { out.insert(n.clone()); }
-                    fields.values().for_each(|f| collect(f, out));
-                }
-                Type::Map { key, value, name } => {
-                    if let Some(n) = name { out.insert(n.clone()); }
-                    collect(key, out);
-                    collect(value, out);
-                }
-                Type::Union(ms) | Type::FixedArray(ms) => ms.iter().for_each(|m| collect(m, out)),
-                Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => collect(e, out),
-                Type::Function { params, ret, .. } => {
-                    params.iter().for_each(|p| collect(p, out));
-                    collect(ret, out);
-                }
-                _ => {}
-            }
-        }
-        let mut foreign = std::collections::HashSet::new();
-        for t in self.import_types.values() {
-            collect(t, &mut foreign);
-        }
-        for ((_, n), (_, body)) in &self.import_type_decls {
-            foreign.insert(n.clone());
-            collect(body, &mut foreign);
-        }
-        self.ambiguous_type_names = module.statements.iter().filter_map(|s| match s {
-            Stmt::TypeDecl { name, .. } if foreign.contains(name) => Some(name.clone()),
-            _ => None,
-        }).collect();
-    }
-
     /// Mint a fresh syntactic-lambda identity (Path-11 lambda sets). Ids start at 1; 0 is reserved
     /// for "unassigned" (cache-default / synthesized functions), which `ty()` maps to `Top`.
     pub(crate) fn next_lambda_id(&mut self) -> u32 {
@@ -370,7 +381,6 @@ impl Checker {
         // brought in by `import { Foo } from "m"` resolves in type annotations below. Must
         // run before forward_declare_* (whose signatures may annotate with imported types).
         self.register_imported_types(module);
-        self.compute_ambiguous_type_names(module);
 
         // Pre-scan: forward-declare all top-level type aliases as Named placeholders
         // so that recursive types (type Tree = { ..., children: Tree[] }) can be resolved.
@@ -445,6 +455,8 @@ impl Checker {
             self.expr_types_raw.push((span, full_span, zonked));
         }
 
+        self.report_uninferred_handle_calls();
+
         if self.diagnostics.iter().any(|d| d.severity == lin_common::Severity::Error) {
             Err(self.diagnostics.clone())
         } else {
@@ -475,12 +487,13 @@ impl Checker {
                         self.env.lookup_type(name).and_then(|decl| {
                             let mut visiting = std::collections::HashSet::new();
                             visiting.insert(name.clone());
+                            visiting.insert(self.env.canonical_type_key(name));
                             expand_named_body(&decl.body.clone(), &self.env, &mut visiting).ok()
                         })
                     } else {
                         // Generic: fall back to the TypeExpr re-resolution path (generic params must
                         // be bound into a scratch env, which `resolve_type_decl_body` handles).
-                        self.resolve_type_decl_body(params, body).ok()
+                        self.resolve_type_decl_body(name, params, body).ok()
                     };
                     if let Some(resolved) = resolved {
                         exported_types.insert(name.clone(), (params.clone(), resolved));
@@ -495,6 +508,9 @@ impl Checker {
                 replacements: self.replacements.clone(),
                 spec_origins: std::collections::HashMap::new(),
                 sum_aliases: std::mem::take(&mut self.own_sum_aliases),
+                module_tag: self.module_tag.clone(),
+                decls: self.collect_own_decls(module),
+                lenient_json: self.lenient_json,
             };
             // Zonking pass: replace solved TypeVar nodes with their concrete types.
             let subs = self.solved_type_vars.clone();
@@ -521,6 +537,106 @@ impl Checker {
         }
     }
 
+    /// Record a call whose result is a parameterised opaque handle with a type-variable argument
+    /// (see `handle_calls`), together with the type variables of the callee's own declared result
+    /// type. Only in user code: the trusted stdlib wraps `worker` generically.
+    pub(crate) fn note_handle_call(&mut self, call: &TypedExpr) {
+        let TypedExpr::Call { func, args, result_type, span, .. } = call else { return };
+        if self.lenient_json || !matches!(result_type, Type::Opaque(_, args) if args.iter().any(Type::contains_type_var)) {
+            return;
+        }
+        let Type::Function { params, ret, .. } = func.ty() else { return };
+        let mut callee_tvs = Vec::new();
+        collect_type_var_ids(&ret, &mut callee_tvs);
+        callee_tvs.retain(|id| *id != u32::MAX);
+        if !callee_tvs.is_empty() {
+            self.handle_calls.push(HandleCall {
+                span: *span,
+                result: result_type.clone(),
+                callee_tvs,
+                params,
+                args: args.iter().map(|a| a.ty()).collect(),
+            });
+        }
+    }
+
+    /// Report each `handle_calls` entry whose handle, once the module is checked, still carries
+    /// one of the CALLEE's own quantified type parameters: nothing at the call bound it (an
+    /// unannotated handler such as `worker(n => n + 1, ...)` leaves `Reply` unbound), and a
+    /// quantified parameter is never solved later, so no `request`/`message`/`close` on the handle
+    /// could be specialised. Saying so here points at the `worker(...)` call instead of a later
+    /// use. (A fresh inference variable left in the handle is fine: each use's own arguments pin it.)
+    fn report_uninferred_handle_calls(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        for HandleCall { span, result, callee_tvs, params, args: arg_tys } in std::mem::take(&mut self.handle_calls) {
+            if !seen.insert((span.start, span.end)) {
+                continue;
+            }
+            let zonked = crate::zonk::zonk_type(&result, &self.solved_type_vars);
+            let Type::Opaque(id, args) = &zonked else { continue };
+            let mut left = Vec::new();
+            args.iter().for_each(|a| collect_type_var_ids(a, &mut left));
+            left.retain(|tv| callee_tvs.contains(tv));
+            if left.is_empty() {
+                continue;
+            }
+            // The monomorphizer re-binds the callee's parameters from the final argument types
+            // (a handler whose reply type the checker left open may still have a concrete typed
+            // body). Only a parameter that binds to nothing concrete even then is uninferable.
+            let mut subs = std::collections::HashMap::new();
+            for (p, a) in params.iter().zip(arg_tys.iter()) {
+                collect_type_subs(p, &crate::zonk::zonk_type(a, &self.solved_type_vars), &mut subs);
+            }
+            let pinned = |tv: &u32| {
+                subs.get(tv).is_some_and(|t| {
+                    let mut ids = Vec::new();
+                    collect_type_var_ids(t, &mut ids);
+                    !ids.iter().any(|i| callee_tvs.contains(i))
+                        && !matches!(t, Type::TypeVar(i) if *i != u32::MAX)
+                })
+            };
+            if left.iter().all(pinned) {
+                continue;
+            }
+            let name = Type::decl_display_name(id);
+            let hint = if name == "Worker" {
+                "annotate the handler's parameter (`worker((n: Int32): Int32 => n + 1, ...)`) or the binding (`val w: Worker<Int32, Int32> = worker(n => n + 1, ...)`)".to_string()
+            } else {
+                format!("annotate the callback's parameters, or the binding with its full `{name}<...>` type")
+            };
+            self.diagnostics.push(
+                Diagnostic::error(span, format!("cannot infer the type arguments of this `{name}` handle from its arguments"))
+                    .with_help(hint),
+            );
+        }
+    }
+
+    /// Declarations made by other modules (`TypedModule.decls`), made reachable by id.
+    pub fn seed_foreign_decls<'a>(&mut self, decls: impl IntoIterator<Item = &'a (String, Vec<String>, Type)>) {
+        for (id, params, body) in decls {
+            self.env.define_foreign_decl(id, params, body);
+        }
+    }
+
+    /// `(id, params, resolved body)` of every `type` declaration of `module`, read from the final
+    /// env, so a cache hit can re-register them (`TypedModule.decls`). Empty for a tag-less checker.
+    fn collect_own_decls(&self, module: &Module) -> Vec<(String, Vec<String>, Type)> {
+        if self.module_tag.is_empty() {
+            return Vec::new();
+        }
+        module
+            .statements
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::TypeDecl { name, .. } => {
+                    let id = Type::decl_id(name, &self.module_tag);
+                    self.env.lookup_type(name).map(|d| (id, d.params.clone(), d.body.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Register every non-generic top-level sum alias of `module` in the sum-alias registry
     /// (`Type::register_sum_alias`) once all type decls are resolved, so the sum gate sees them
     /// before any value is checked or lowered — not only once an annotation names the alias.
@@ -528,19 +644,22 @@ impl Checker {
     fn register_module_sum_aliases(&mut self, module: &Module) {
         // ADR-101: sealed RECORD aliases first — a sum whose variant record refers to its own
         // alias (`B | Null`) is only eligible once `B` is known to be a record.
+        // Registry entries are keyed by the declaration's module-qualified id (stage 3).
         for stmt in &module.statements {
             if let Stmt::TypeDecl { name, params, .. } = stmt {
                 if !params.is_empty() {
                     continue;
                 }
+                let id = Type::decl_id(name, &self.module_tag);
                 if let Some(decl) = self.env.lookup_type(name) {
                     let mut visiting = std::collections::HashSet::new();
                     visiting.insert(name.clone());
+                    visiting.insert(id.clone());
                     if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
-                        if Type::register_record_alias(name, &expanded)
-                            && !self.own_sum_aliases.iter().any(|(n, _)| n == name)
+                        if Type::register_record_alias(&id, &expanded)
+                            && !self.own_sum_aliases.iter().any(|(n, _)| *n == id)
                         {
-                            self.own_sum_aliases.push((name.clone(), expanded));
+                            self.own_sum_aliases.push((id.clone(), expanded));
                         }
                     }
                 }
@@ -551,18 +670,20 @@ impl Checker {
                 if !params.is_empty() {
                     continue;
                 }
+                let id = Type::decl_id(name, &self.module_tag);
                 if let Some(decl) = self.env.lookup_type(name) {
                     let mut visiting = std::collections::HashSet::new();
                     visiting.insert(name.clone());
+                    visiting.insert(id.clone());
                     if let Ok(expanded) = expand_named_body(&decl.body.clone(), &self.env, &mut visiting) {
-                        if Type::register_sum_alias(name, &expanded) {
-                            if !self.own_sum_aliases.iter().any(|(n, _)| n == name) {
-                                self.own_sum_aliases.push((name.clone(), expanded));
+                        if Type::register_sum_alias(&id, &expanded) {
+                            if !self.own_sum_aliases.iter().any(|(n, _)| *n == id) {
+                                self.own_sum_aliases.push((id.clone(), expanded));
                             }
-                        } else if Type::register_union_alias(name, &expanded) {
-                            // #224: a union that is NOT an eligible sum still makes `Named(name) | Null` a
+                        } else if Type::register_union_alias(&id, &expanded) {
+                            // #224: a union that is NOT an eligible sum still makes `Named(id) | Null` a
                             // union slot (not a sealed-record pointer); persist it for cached loads.
-                            let key = format!("{}{}", crate::types::UNION_ALIAS_PREFIX, name);
+                            let key = format!("{}{}", crate::types::UNION_ALIAS_PREFIX, id);
                             if !self.own_sum_aliases.iter().any(|(n, _)| *n == key) {
                                 self.own_sum_aliases.push((key, expanded));
                             }
@@ -594,8 +715,9 @@ impl Checker {
         // best-effort harvest; a genuinely-undefined alias simply won't appear in the result.
         for stmt in &module.statements {
             if let Stmt::TypeDecl { name, params, body, .. } = stmt {
-                if let Ok(resolved) = self.resolve_type_decl_body(params, body) {
-                    self.env.define_type(name.clone(), params.clone(), resolved);
+                if let Ok(resolved) = self.resolve_type_decl_body(name, params, body) {
+                    let id = Type::decl_id(name, &self.module_tag);
+                    self.env.define_type_with_id(name.clone(), id, params.clone(), resolved);
                 }
             }
         }
@@ -610,10 +732,11 @@ impl Checker {
                     self.env.lookup_type(name).and_then(|decl| {
                         let mut visiting = std::collections::HashSet::new();
                         visiting.insert(name.clone());
+                            visiting.insert(self.env.canonical_type_key(name));
                         expand_named_body(&decl.body.clone(), &self.env, &mut visiting).ok()
                     })
                 } else {
-                    self.resolve_type_decl_body(params, body).ok()
+                    self.resolve_type_decl_body(name, params, body).ok()
                 };
                 if let Some(resolved) = resolved {
                     exported_types.insert(name.clone(), (params.clone(), resolved));
@@ -635,41 +758,86 @@ impl Checker {
     /// phantom capture set (which would give a top-level function a spurious closure env and break
     /// its call ABI). Restore only ever TRUNCATES (never grows) — a clean attempt leaves the lengths
     /// unchanged, so this is a no-op on the success path.
-    pub(crate) fn checker_state_snapshot(&self) -> (usize, usize, usize, Option<String>, bool, usize, usize, usize) {
-        (
-            self.function_scope_depths.len(),
-            self.capture_stack.len(),
-            self.env.scope_depth(),
-            self.current_function.clone(),
-            self.in_tail_position,
-            // Drop any param def-site entries pushed by the discarded speculative attempt, so a
-            // failed hint can't leave a wrongly-typed parameter entry in `span_type_map` — only
-            // the kept attempt's params are recorded.
-            self.param_def_span_types.len(),
-            // Drop any shadow-error diagnostics pushed during a discarded speculative check.
-            // The `reported_shadow_spans` dedup set is intentionally NOT rolled back — keeping
-            // a site marked as "reported" prevents a re-checked site from emitting the diagnostic
-            // a second time on the committed path, but rolling it back would allow double-reporting.
-            self.diagnostics.len(),
-            // Drop expression-type records from the discarded attempt (LSP metadata).
-            self.expr_type_records.len(),
-        )
+    pub(crate) fn checker_state_snapshot(&self) -> CheckerSnapshot {
+        CheckerSnapshot {
+            function_scope_depths: self.function_scope_depths.len(),
+            // The capture KEYS of every open frame: a discarded attempt can record captures into
+            // enclosing frames (an inner function reading an outer local), which must not outlive it.
+            capture_frames: self.capture_stack.iter().map(|f| f.keys().copied().collect()).collect(),
+            scope_depth: self.env.scope_depth(),
+            current_function: self.current_function.clone(),
+            in_tail_position: self.in_tail_position,
+            // Drop param def-site entries pushed by the discarded attempt, so a failed hint can't
+            // leave a wrongly-typed parameter entry — only the kept attempt's params are recorded.
+            param_def_span_types: self.param_def_span_types.len(),
+            handle_calls: self.handle_calls.len(),
+            // Drop shadow-error diagnostics pushed by a discarded check. `reported_shadow_spans` is
+            // intentionally NOT rolled back: keeping a site marked reported prevents a double report.
+            diagnostics: self.diagnostics.len(),
+            // Drop expression-type / span-type records from the discarded attempt (LSP metadata).
+            expr_type_records: self.expr_type_records.len(),
+            span_type_map: self.span_type_map.len(),
+            // Type-variable bindings made by a discarded generic attempt (insert-only log).
+            solved_log: self.solved_type_var_log.len(),
+            // A discarded attempt may have CONSUMED a Stream; the retry re-infers the same argument,
+            // so the consumption must be rolled back or a single use is counted twice.
+            consumed_streams: self.consumed_streams.clone(),
+            // An attempt containing a call CLEARS the caller's index-place narrowings
+            // (`clear_index_narrowings_after_call`); restore them so the retry sees `m[k]` narrowed.
+            index_narrowings: self.index_narrowings.clone(),
+        }
     }
 
-    pub(crate) fn restore_checker_state(&mut self, snap: (usize, usize, usize, Option<String>, bool, usize, usize, usize)) {
-        let (fsd_len, cap_len, scope_len, cur_fn, tail, param_types_len, diag_len, expr_types_len) = snap;
-        self.function_scope_depths.truncate(fsd_len);
-        self.capture_stack.truncate(cap_len);
-        self.env.truncate_scopes(scope_len);
-        self.current_function = cur_fn;
-        self.in_tail_position = tail;
-        self.param_def_span_types.truncate(param_types_len);
-        self.diagnostics.truncate(diag_len);
-        self.expr_type_records.truncate(expr_types_len);
+    pub(crate) fn restore_checker_state(&mut self, snap: CheckerSnapshot) {
+        self.function_scope_depths.truncate(snap.function_scope_depths);
+        self.capture_stack.truncate(snap.capture_frames.len());
+        for (frame, keep) in self.capture_stack.iter_mut().zip(&snap.capture_frames) {
+            frame.retain(|k, _| keep.contains(k));
+        }
+        self.env.truncate_scopes(snap.scope_depth);
+        self.current_function = snap.current_function;
+        self.in_tail_position = snap.in_tail_position;
+        self.param_def_span_types.truncate(snap.param_def_span_types);
+        self.handle_calls.truncate(snap.handle_calls);
+        self.diagnostics.truncate(snap.diagnostics);
+        self.expr_type_records.truncate(snap.expr_type_records);
+        self.span_type_map.truncate(snap.span_type_map);
+        while self.solved_type_var_log.len() > snap.solved_log {
+            if let Some(id) = self.solved_type_var_log.pop() {
+                self.solved_type_vars.remove(&id);
+            }
+        }
+        self.consumed_streams = snap.consumed_streams;
+        self.index_narrowings = snap.index_narrowings;
+    }
+
+    /// Bind type variable `id` (first binding wins) and log it so a discarded speculative attempt
+    /// can undo it.
+    pub(crate) fn record_solved(&mut self, id: u32, ty: Type) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.solved_type_vars.entry(id) {
+            e.insert(ty);
+            self.solved_type_var_log.push(id);
+        }
     }
 
     pub(crate) fn types_compatible(&self, value: &Type, target: &Type) -> bool {
         is_compatible_env(value, target, Some(&self.env), self.lenient_json, &mut 0)
+    }
+
+    /// `types_compatible` for the value of EXPRESSION `expr`: a record literal without a spread is
+    /// exact, so a field it omits may fill an optional target field (ADR-138). A spread copies an
+    /// arbitrary, possibly widened, value's fields, so a spreading literal is not exact.
+    pub(crate) fn expr_types_compatible(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
+        if Self::is_exact_record_literal(expr) {
+            crate::compat::is_compatible_record_literal(value, target, Some(&self.env), self.lenient_json)
+        } else {
+            self.types_compatible(value, target)
+        }
+    }
+
+    /// A record literal with no `...spread` field: every field it has is written out.
+    pub(crate) fn is_exact_record_literal(expr: &Expr) -> bool {
+        matches!(expr, Expr::Object(fs, _, _) if !fs.iter().any(|f| matches!(f, lin_parse::ast::ObjectField::Spread(_))))
     }
 
     /// Argument compatibility for a (non-dot) function call. Identical to `types_compatible`
@@ -694,7 +862,10 @@ impl Checker {
             {
                 self.types_compatible(v1, v2)
             }
-            (Expr::Object(fs, _, _), Type::Object { fields: vf, .. }, Type::Object { fields: tf, .. }) if !fs.is_empty() => {
+            // A record literal (empty or not) is exact, so an omitted field is absent (ADR-138).
+            (Expr::Object(fs, _, _), Type::Object { fields: vf, .. }, Type::Object { fields: tf, .. })
+                if !fs.iter().any(|f| matches!(f, lin_parse::ast::ObjectField::Spread(_))) =>
+            {
                 // A fresh record literal is never aliased, so record-field numeric invariance
                 // (ADR-104) does not apply to its own numeric fields (nor to nested fresh literals);
                 // each field is otherwise checked as usual.
@@ -714,30 +885,36 @@ impl Checker {
                 })
             }
             (Expr::Array(..) | Expr::Object(..), _, Type::Union(vs)) => {
-                self.arg_compatible(value, target) || vs.iter().any(|v| self.fresh_arg_compatible(expr, value, v))
+                let whole = if Self::is_exact_record_literal(expr) {
+                    crate::compat::is_compatible_record_literal(value, target, Some(&self.env), self.lenient_json)
+                } else {
+                    self.arg_compatible(value, target)
+                };
+                whole || vs.iter().any(|v| self.fresh_arg_compatible(expr, value, v))
             }
             _ => self.arg_compatible(value, target),
         }
     }
 
     pub(crate) fn arg_compatible(&self, value: &Type, target: &Type) -> bool {
-        if let (Type::Iterator(v_elem), Type::Array(t_elem)) = (value, target) {
-            if self.types_compatible(v_elem, t_elem) {
-                return true;
-            }
-        }
-        self.types_compatible(value, target)
+        crate::compat::arg_compatible_env(value, target, Some(&self.env), self.lenient_json)
     }
 
     /// Render a drill-down breakdown of why `value` is not assignable to `target`, as an indented
     /// tree to append to a mismatch diagnostic message. Returns None when there is no useful
     /// structural breakdown (caller appends nothing).
     pub(crate) fn explain_mismatch(&self, value: &Type, target: &Type) -> Option<String> {
+        self.explain_mismatch_from(value, target, false)
+    }
+
+    /// `explain_mismatch`, for a value that may be a record literal (`exact_literal`, ADR-138).
+    pub(crate) fn explain_mismatch_from(&self, value: &Type, target: &Type, exact_literal: bool) -> Option<String> {
         let reasons = crate::compat::explain_incompatibility(
             value,
             target,
             Some(&self.env),
             self.lenient_json,
+            exact_literal,
         );
         if reasons.is_empty() {
             return None;
@@ -759,7 +936,7 @@ impl Checker {
         match ty {
             Type::TypeVar(id) => { out.insert(*id); }
             Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => Self::collect_typevar_ids(t, out),
-            Type::FixedArray(ts) => { for t in ts { Self::collect_typevar_ids(t, out); } }
+            Type::FixedArray(ts) | Type::Opaque(_, ts) => { for t in ts { Self::collect_typevar_ids(t, out); } }
             Type::Union(ts) => { for t in ts { Self::collect_typevar_ids(t, out); } }
             Type::Function { params, ret, .. } => {
                 for p in params { Self::collect_typevar_ids(p, out); }
@@ -806,10 +983,15 @@ impl Checker {
                     let key = (path.clone(), binding.name.clone());
                     if let Some((params, body)) = self.import_type_decls.get(&key).cloned() {
                         let local_name = binding.alias.as_ref().unwrap_or(&binding.name);
-                        if local_name != &binding.name && params.is_empty() {
-                            self.import_type_origins.insert(local_name.clone(), binding.name.clone());
+                        // The declaring module's id for this type, so `Named` references inside the
+                        // imported body resolve to THAT declaration, never to a same-named local one.
+                        match self.import_module_tags.get(path) {
+                            Some(tag) if !tag.is_empty() => {
+                                let id = Type::decl_id(&binding.name, tag);
+                                self.env.define_type_with_id(local_name.clone(), id, params, body);
+                            }
+                            _ => self.env.define_type(local_name.clone(), params, body),
                         }
-                        self.env.define_type(local_name.clone(), params, body);
                     } else if !self.fully_resolved_import_paths.contains(path) {
                         // Cyclic-import Phase 1 (ADR-083): the peer module that exports this name is
                         // still mid-resolution, so its `type` decls are not seeded yet. If this name
@@ -839,9 +1021,32 @@ impl Checker {
     /// (`check_module`) that repairs forward references to later-declared sibling types.
     fn resolve_type_decl_body(
         &self,
+        name: &str,
         params: &[String],
         body: &lin_parse::ast::TypeExpr,
     ) -> Result<Type, Diagnostic> {
+        // `type Name = opaque` declares a NOMINAL OPAQUE HANDLE type (ADR-132): a distinct
+        // runtime-backed type whose only operations are the stdlib functions that take or return
+        // it. Only the trusted stdlib may declare one (it is how `std/async` names its `Worker` /
+        // `ThreadPool`, `std/event` its `Emitter`); identity is the declaration id, so two modules
+        // declaring the same name stay distinct.
+        if let lin_parse::ast::TypeExpr::Named(n, span) = body {
+            // A type actually named `opaque` that is in scope wins (it is an ordinary alias).
+            if n == "opaque" && self.env.lookup_type("opaque").is_none() {
+                if !self.allow_intrinsics {
+                    return Err(Diagnostic::error(
+                        *span,
+                        "`opaque` types can only be declared by the standard library".to_string(),
+                    ));
+                }
+                let id = Type::decl_id(name, &self.module_tag);
+                Type::register_opaque_id(&id);
+                // A parameterised handle (`type Worker<Msg, Reply> = opaque`) keeps each declared param as
+                // a `Named(param)` argument; `substitute` replaces them at each use-site (ADR-137).
+                let args = params.iter().map(|p| Type::Named(p.clone())).collect();
+                return Ok(Type::Opaque(id, args));
+            }
+        }
         let map_resolve_err = |(s, e, help): (Span, String, Option<String>)| {
             let d = Diagnostic::error(s, e);
             if let Some(h) = help { d.with_help(h) } else { d }
@@ -867,10 +1072,12 @@ impl Checker {
                 // will be resolved when check_stmt processes TypeDecl.
                 // Using Named(name) as the placeholder means self-references in the body
                 // will be detected by the cycle guard in resolve.rs and left as Named(name).
-                self.env.define_type(
+                let id = Type::decl_id(name, &self.module_tag);
+                self.env.define_type_with_id(
                     name.clone(),
+                    id.clone(),
                     params.clone(),
-                    Type::Named(name.clone()),
+                    Type::Named(id),
                 );
                 // Store the raw AST body so error messages can show the source-level shape
                 // of this type before check_stmt has had a chance to resolve it.
@@ -886,7 +1093,7 @@ impl Checker {
     pub(crate) fn forward_declare_functions_in(&mut self, stmts: &[lin_parse::ast::Stmt]) {
         for stmt in stmts {
             if let Stmt::Val { pattern, value, type_ann, .. } = stmt {
-                if let Expr::Function { type_params, params, return_type, .. } = value {
+                if let Expr::Function { type_params, params, return_type, span: fn_span, .. } = value {
                     let name_and_span = match pattern {
                         lin_parse::ast::Pattern::Ident(n, sp) => Some((n.clone(), *sp)),
                         _ => None,
@@ -906,13 +1113,20 @@ impl Checker {
                             (scratch, assign)
                         };
                         if !param_assign.is_empty() {
-                            self.generic_fn_params.insert(name.clone(), param_assign);
+                            // Re-declaring the same literal (a block checked again) replaces its
+                            // entry rather than piling up duplicates.
+                            let decls = self.generic_fn_params.entry(name.clone()).or_default();
+                            match decls.iter_mut().find(|(sp, _)| sp == fn_span) {
+                                Some(entry) => entry.1 = param_assign,
+                                None => decls.push((*fn_span, param_assign)),
+                            }
                         }
                         let mut param_types: Vec<Type> = Vec::with_capacity(params.len());
                         for p in params {
                             let ty = match &p.type_ann {
                                 Some(t) => self
                                     .resolve_type_with_number_in(t, &env_for_resolve)
+                                    .map(Type::open_param)
                                     .unwrap_or(Type::TypeVar(self.env.next_slot() as u32)),
                                 None => Type::TypeVar(self.env.next_slot() as u32),
                             };
@@ -930,6 +1144,7 @@ impl Checker {
                             ret: Box::new(ret_type),
                             required,
                             lset: crate::types::LambdaSet::Top,
+                            opaque: false,
                         };
                         // ADR-094: a `val` binding annotated with a (non-opaque) function type is
                         // typed by that ANNOTATION everywhere — callers, self-recursive calls inside
@@ -947,6 +1162,7 @@ impl Checker {
                                             ret: ar,
                                             required: areq,
                                             lset: crate::types::LambdaSet::Top,
+                                            opaque: false,
                                         };
                                     }
                                 }
@@ -998,3 +1214,77 @@ pub(crate) fn fn_annotation_is_opaque(ann: &lin_parse::ast::TypeExpr, params: &[
         && matches!(params[0], Type::TypeVar(n) if n == u32::MAX)
         && matches!(ret, Type::TypeVar(n) if *n == u32::MAX)
 }
+
+/// A call whose result is a parameterised opaque handle, recorded for `report_uninferred_handle_calls`.
+struct HandleCall {
+    span: Span,
+    result: Type,
+    /// Type variables of the callee's declared result type (its quantified parameters).
+    callee_tvs: Vec<u32>,
+    /// The callee's declared parameter types and the call's argument types, to re-bind them.
+    params: Vec<Type>,
+    args: Vec<Type>,
+}
+
+/// Every `TypeVar` id inside `ty` (the Json marker included; callers compare against known ids).
+fn collect_type_var_ids(ty: &Type, out: &mut Vec<u32>) {
+    match ty {
+        Type::TypeVar(id) => out.push(*id),
+        Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => collect_type_var_ids(t, out),
+        Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().for_each(|t| collect_type_var_ids(t, out)),
+        Type::Object { fields, .. } => fields.values().for_each(|t| collect_type_var_ids(t, out)),
+        Type::Map { key, value, .. } => {
+            collect_type_var_ids(key, out);
+            collect_type_var_ids(value, out);
+        }
+        Type::Function { params, ret, .. } => {
+            params.iter().for_each(|t| collect_type_var_ids(t, out));
+            collect_type_var_ids(ret, out);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::checker::expr::{IndexKey, IndexNarrow, PlacePath};
+    use crate::typed_ir::Capture;
+
+    /// A discarded speculative attempt must leave NO trace: the caller's index-place narrowings
+    /// (cleared by any call inside the attempt), type-variable bindings, span-type records,
+    /// captures added to enclosing frames, and consumed streams are all rolled back.
+    #[test]
+    fn restore_rolls_back_all_speculative_state() {
+        let mut c = Checker::new();
+        let path = PlacePath::Index(Box::new(PlacePath::Root("m".into())), IndexKey::StrLit("a".into()));
+        c.index_narrowings.push(IndexNarrow { path, ty: Type::Int32 });
+        c.capture_stack.push(std::collections::HashMap::new());
+        c.record_solved(1, Type::Int32);
+        c.span_type_map.push((Span::new(0, 0, 0), "T".into(), None));
+        c.consumed_streams.insert(7);
+
+        let snap = c.checker_state_snapshot();
+
+        // The discarded attempt.
+        c.index_narrowings.clear();
+        c.record_solved(2, Type::Bool);
+        c.record_solved(1, Type::Bool); // already bound: first binding wins, not logged
+        c.span_type_map.push((Span::new(0, 0, 0), "U".into(), None));
+        c.consumed_streams.insert(8);
+        c.capture_stack[0].insert(
+            3,
+            Capture { name: "x".into(), outer_slot: 3, is_mutable: false, ty: Type::Int32 },
+        );
+
+        c.restore_checker_state(snap);
+
+        assert_eq!(c.index_narrowings.len(), 1, "index narrowing restored");
+        assert_eq!(c.solved_type_vars.get(&1), Some(&Type::Int32));
+        assert!(!c.solved_type_vars.contains_key(&2), "discarded binding removed");
+        assert_eq!(c.span_type_map.len(), 1);
+        assert!(c.capture_stack[0].is_empty(), "capture added by the discarded attempt dropped");
+        assert!(c.consumed_streams.contains(&7) && !c.consumed_streams.contains(&8));
+    }
+}
+

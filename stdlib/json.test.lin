@@ -169,7 +169,7 @@ val s = suite("std/json", [
   test("toJson empty array and object", () =>
     [
       expect(toJson([])).toBe("[]"),
-      expect(toJson({  })).toBe("{}")
+      expect(toJson({})).toBe("{}")
     ]
   ),
 

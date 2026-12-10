@@ -1,56 +1,143 @@
 /// HTTP fetch intrinsics for compiled Lin programs.
-use crate::fs::{make_string, resolve_lin_str};
-use crate::map::{lin_map_alloc, lin_map_set};
+use crate::fs::resolve_lin_str;
+use crate::map::lin_map_alloc;
 use crate::string::lin_string_release;
-use crate::tagged::{TAG_INT32, TAG_STR, TAG_MAP, alloc_tagged};
+use crate::tagged::{TAG_INT32, TAG_STR};
 use crate::tagged::TaggedVal;
 
-unsafe fn map_set_str(map: *mut crate::map::LinMap, key: &str, val: &str) {
-    let k = make_string(key);
-    let v = make_string(val);
-    let mut tv: TaggedVal = std::mem::zeroed();
-    tv.tag = TAG_STR;
-    tv.payload = v as u64;
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-    lin_string_release(v);
-}
-
-unsafe fn make_response_object(status: u16, body: &str) -> *mut u8 {
-    let map = lin_map_alloc(4, 0);
-
-    // status field (Int32)
-    let k = make_string("status");
-    let mut tv: TaggedVal = std::mem::zeroed();
-    tv.tag = TAG_INT32;
-    tv.payload = status as i32 as i64 as u64;
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-
-    // headers field (empty LinMap — typed as { String: String })
-    let headers_map = lin_map_alloc(1, 0);
-    let k = make_string("headers");
-    let mut tv: TaggedVal = std::mem::zeroed();
-    tv.tag = TAG_MAP;
-    tv.payload = headers_map as u64;
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
-
-    // body field (Str)
-    map_set_str(map, "body", body);
-
-    alloc_tagged(TAG_MAP, map as u64)
+/// An `HttpResponse | Error` success value (ADR-139): `{ status, headers, body }` in the caller's
+/// sealed `HttpResponse` layout, boxed as `TAG_RECORD`. `headers` is an empty `{ String: String }`.
+unsafe fn make_response_object(status: u16, body: &str, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+    use crate::sealed::fv;
+    let fields = [
+        ("status", fv::int32(status as i32)),
+        ("headers", fv::map(lin_map_alloc(1, 0))),
+        ("body", fv::str(body)),
+    ];
+    crate::sealed::boxed_record_from_fields(&fields, named_desc, heap_desc)
 }
 
 unsafe fn make_error_object(msg: &str) -> *mut u8 {
     crate::fs::make_error_tagged(msg)
 }
 
-/// HTTP GET fetch. url is a LinString* or TaggedVal*(Str).
-/// Returns a TaggedVal*(Object) with { status: Int32, headers: Object, body: Str }.
-/// On network error returns { type: "error", message: Str }.
+/// True for an RFC 9110 `token` (one or more `tchar`s): the grammar of both header field names
+/// and request methods.
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Headers the HTTP client owns. They frame the message (`Content-Length`, `Transfer-Encoding`) or
+/// route it (`Host`). Letting a caller set them would allow request smuggling, for example a short
+/// `Content-Length` that leaves the rest of the body on the wire as a second request. It would also
+/// allow redirecting the request, or sending two conflicting `Host` lines.
+const RESERVED_HEADERS: [&str; 3] = ["content-length", "transfer-encoding", "host"];
+
+/// Render one header value. Strings are sent as-is, and numbers and booleans are converted the
+/// way `toString` would. A `null` value means "no header" (`Ok(None)`). Any other value (an array,
+/// a map, a record) is rejected rather than being silently dropped or stringified as JSON.
+unsafe fn header_value_string(name: &str, v: *const TaggedVal) -> Result<Option<String>, String> {
+    use crate::tagged::{TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT64, TAG_NULL, TAG_UINT64};
+    if v.is_null() || (*v).tag == TAG_NULL {
+        return Ok(None);
+    }
+    let value = match (*v).tag {
+        TAG_STR => {
+            let s = (*v).payload as *const crate::string::LinString;
+            String::from_utf8_lossy(std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize)).into_owned()
+        }
+        TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64 | TAG_BOOL => {
+            let ls = crate::string::lin_tagged_to_string(v);
+            let s = (*ls).as_str().to_string();
+            lin_string_release(ls);
+            s
+        }
+        _ => return Err(format!("header \"{name}\" must be a String")),
+    };
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(format!("header \"{name}\" contains a line break or NUL"));
+    }
+    // Only visible ASCII, space and tab are allowed. The message never echoes the value, which may
+    // be a secret such as an `Authorization` token.
+    if !value.bytes().all(|b| b == b' ' || b == b'\t' || (0x21..=0x7e).contains(&b)) {
+        return Err(format!("header \"{name}\" must contain only visible ASCII characters"));
+    }
+    Ok(Some(value))
+}
+
+/// Read `options.headers` into `(name, value)` pairs, in insertion order. `options` and `headers`
+/// may each be an open map (TAG_MAP) or a sealed record (TAG_RECORD): `HttpOptions` is a typed
+/// record, and a header record literal such as `{ "Content-Type": "application/json" }` stays a
+/// record. A missing or `null` `headers` sends no extra headers.
+unsafe fn opts_headers(opts: *const TaggedVal) -> Result<Vec<(String, String)>, String> {
+    use crate::map::{lin_map_get, lin_map_get_bytes, lin_map_release, LinMap, KEY_KIND_STRING};
+    use crate::tagged::TAG_NULL;
+    let Some((omap, omap_owned)) = crate::server::response_to_map(opts) else {
+        return Ok(Vec::new());
+    };
+    let htv = lin_map_get_bytes(omap, b"headers".as_ptr(), 7);
+    let result = if htv.is_null() || (*htv).tag == TAG_NULL {
+        Ok(Vec::new())
+    } else {
+        match crate::server::response_to_map(htv) {
+            None => Err("options.headers must be a { String: String } map".to_string()),
+            Some((hmap, hmap_owned)) => {
+                let mut out = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                let mut err = None;
+                if (*hmap).len > 0 && (*hmap).key_kind != KEY_KIND_STRING {
+                    err = Some("options.headers must be a { String: String } map".to_string());
+                } else if !(*hmap).order.is_null() {
+                    for i in 0..(*hmap).len as usize {
+                        let key = *(*hmap).order.add(i) as *const crate::string::LinString;
+                        if key.is_null() {
+                            continue;
+                        }
+                        let name = String::from_utf8_lossy(std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize)).into_owned();
+                        if !is_http_token(&name) {
+                            err = Some(format!("invalid header name \"{name}\""));
+                            break;
+                        }
+                        let lower = name.to_ascii_lowercase();
+                        if RESERVED_HEADERS.contains(&lower.as_str()) {
+                            err = Some(format!("header \"{name}\" is set by the HTTP client and cannot be overridden"));
+                            break;
+                        }
+                        if !seen.insert(lower) {
+                            err = Some(format!("duplicate header \"{name}\" (header names are case-insensitive)"));
+                            break;
+                        }
+                        match header_value_string(&name, lin_map_get(hmap, key)) {
+                            Ok(Some(v)) => out.push((name, v)),
+                            Ok(None) => {}
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if hmap_owned {
+                    lin_map_release(hmap as *mut LinMap);
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(out),
+                }
+            }
+        }
+    };
+    if omap_owned {
+        lin_map_release(omap as *mut LinMap);
+    }
+    result
+}
+
+/// HTTP GET fetch. url is a LinString* or TaggedVal*(Str). Declared `=> HttpResponse | Error`, so
+/// (ADR-139) the call passes `HttpResponse`'s descriptors; the result is a boxed sealed
+/// `{ status, headers, body }`, or `{ type: "error", message }` on a network error.
 #[no_mangle]
-pub unsafe extern "C" fn lin_http_fetch(url: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_http_fetch(url: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let url_str = match resolve_lin_str(url) {
         Some(s) => s,
         None => return make_error_object("invalid URL"),
@@ -59,21 +146,29 @@ pub unsafe extern "C" fn lin_http_fetch(url: *const u8) -> *mut u8 {
         Ok(resp) => {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
-            make_response_object(status, &body)
+            make_response_object(status, &body, named_desc, heap_desc)
         }
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
-            make_response_object(code, &body)
+            make_response_object(code, &body, named_desc, heap_desc)
         }
         Err(e) => make_error_object(&e.to_string()),
     }
 }
 
 /// HTTP fetch with options. url is LinString* or TaggedVal*(Str).
-/// opts is a TaggedVal*(Object) with optional fields: method (Str), body (Str), headers (Object).
-/// Returns same as lin_http_fetch.
+/// opts is a TaggedVal*(Object) with optional fields: method (Str), body (Str), headers (a
+/// `{ String: String }` map or header record; see `opts_headers`). Returns same as lin_http_fetch,
+/// or an error object for an invalid method or header (non-scalar value, bad name, a reserved or
+/// duplicate header, or a value with anything but visible ASCII, space and tab). Same result ABI as
+/// `lin_http_fetch` (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_http_fetch_with(url: *const u8, opts: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_http_fetch_with(
+    url: *const u8,
+    opts: *const u8,
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut u8 {
     let url_str = match resolve_lin_str(url) {
         Some(s) => s,
         None => return make_error_object("invalid URL"),
@@ -103,8 +198,18 @@ pub unsafe extern "C" fn lin_http_fetch_with(url: *const u8, opts: *const u8) ->
             TAG_RECORD => {
                 let sealed = (*tv).payload as *const u8;
                 if sealed.is_null() { return std::ptr::null_mut(); }
-                let k = crate::string::lin_string_literal(key_bytes.as_ptr(), key_bytes.len() as u32);
-                let boxed = crate::sealed::lin_record_get_field(sealed, k);
+                let boxed = crate::sealed::record_get_field_bytes(sealed, key_bytes);
+                if boxed.is_null() { return std::ptr::null_mut(); }
+                if (*(boxed as *const TaggedVal)).tag != TAG_STR {
+                    crate::tagged::lin_tagged_release(boxed);
+                    return std::ptr::null_mut();
+                }
+                boxed
+            }
+            crate::tagged::TAG_SUMNODE => {
+                let key = crate::string::lin_string_from_bytes(key_bytes.as_ptr(), key_bytes.len() as u32);
+                let boxed = crate::sumnode::lin_sumnode_get_field((*tv).payload as *mut u8, key);
+                crate::string::lin_string_release(key);
                 if boxed.is_null() { return std::ptr::null_mut(); }
                 if (*(boxed as *const TaggedVal)).tag != TAG_STR {
                     crate::tagged::lin_tagged_release(boxed);
@@ -130,6 +235,11 @@ pub unsafe extern "C" fn lin_http_fetch_with(url: *const u8, opts: *const u8) ->
             s
         }
     };
+    // The method is written into the request line verbatim, so anything other than a token (a
+    // space, CR/LF) could inject a different request line or extra headers.
+    if !is_http_token(&method) {
+        return make_error_object("invalid HTTP method: it must be a token such as GET or POST");
+    }
 
     let body_str: Option<String> = {
         let boxed = opts_get_str_field(opts_tv, b"body");
@@ -144,7 +254,15 @@ pub unsafe extern "C" fn lin_http_fetch_with(url: *const u8, opts: *const u8) ->
         }
     };
 
-    let req = ureq::request(&method, &url_str);
+    let headers = match opts_headers(opts_tv) {
+        Ok(h) => h,
+        Err(e) => return make_error_object(&e),
+    };
+
+    let mut req = ureq::request(&method, &url_str);
+    for (name, value) in &headers {
+        req = req.set(name, value);
+    }
     let result = if let Some(b) = body_str {
         req.send_string(&b)
     } else {
@@ -155,11 +273,11 @@ pub unsafe extern "C" fn lin_http_fetch_with(url: *const u8, opts: *const u8) ->
         Ok(resp) => {
             let status = resp.status();
             let body = resp.into_string().unwrap_or_default();
-            make_response_object(status, &body)
+            make_response_object(status, &body, named_desc, heap_desc)
         }
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
-            make_response_object(code, &body)
+            make_response_object(code, &body, named_desc, heap_desc)
         }
         Err(e) => make_error_object(&e.to_string()),
     }

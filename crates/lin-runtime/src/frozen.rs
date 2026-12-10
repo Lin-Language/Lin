@@ -40,7 +40,7 @@
 //! 0xFD arrays were repacked — used by the POC benchmark to confirm the repack fired.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::tagged::{TaggedVal, TAG_STR, TAG_ARRAY, TAG_MAP, TAG_RECORD, TAG_SUMNODE};
+use crate::tagged::{TaggedVal, TAG_STR, TAG_ARRAY, TAG_MAP, TAG_RECORD, TAG_SUMNODE, TAG_FUNCTION};
 use crate::string::{LinString, IMMORTAL_RC};
 use crate::array::{LinArray, LinArrayElem, SEALED_PTR_ARRAY_TAG, SEALED_ARRAY_TAG};
 use crate::map::LinMap;
@@ -68,6 +68,13 @@ extern "C" fn freeze_stats_atexit() {
         let freed = FREEZE_FREED_SHELLS.load(Ordering::Relaxed);
         eprintln!("FREEZE_STATS: repacked_0xfd_arrays={repacked} freed_struct_shells={freed}");
     }
+}
+
+thread_local! {
+    /// Set while `lin_immortalize` walks a graph: a 0xFD pointer-backed array is sealed in place
+    /// instead of repacked to 0xFE, so the value stays mutable and keeps its layout, and closures
+    /// held in the graph are sealed too.
+    static KEEP_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Recursively seal a `LinString` immortal (idempotent). `pub(crate)` so the sum-node freeze walk
@@ -141,7 +148,7 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
                 break;
             }
         }
-        if exclusive {
+        if exclusive && !KEEP_LAYOUT.with(|k| k.get()) {
             repack_ptr_array_to_inline(arr);
         } else {
             // Freeze each element shell in place (immortalize + recurse heap fields); keep 0xFD layout.
@@ -286,24 +293,27 @@ unsafe fn freeze_sealed_payload(payload: *mut u8, desc: *const u8) {
         return;
     }
     use crate::sealed::SEALED_HEADER;
-    let count = *(desc as *const u32);
-    let entries = desc.add(4);
-    for i in 0..count as usize {
-        let ent = entries.add(i * 8);
-        let offset = *(ent as *const u32) as usize;
-        let kind = *((ent.add(4)) as *const u32);
-        // Payload-relative: descriptor stores struct-relative offsets, subtract SEALED_HEADER.
-        let field_ptr = *(payload.add(offset - SEALED_HEADER) as *const *mut u8);
-        if field_ptr.is_null() {
-            continue;
-        }
-        match kind {
-            crate::sealed::KIND_STRING => freeze_string(field_ptr as *mut LinString),
-            crate::sealed::KIND_ARRAY => freeze_array(field_ptr as *mut LinArray),
-            crate::sealed::KIND_SEALED => freeze_sealed(field_ptr),
-            crate::sealed::KIND_MAP => freeze_map(field_ptr as *mut LinMap),
-            crate::sealed::KIND_SUMNODE_FIELD => crate::sumnode::lin_sumnode_freeze(field_ptr),
-            _ => {}
+    crate::sealed::for_each_slot(payload, desc, SEALED_HEADER, |s| freeze_slot(s));
+}
+
+/// Freeze what one decoded descriptor slot holds (shared by the struct and payload walks).
+#[inline]
+unsafe fn freeze_slot(slot: crate::sealed::Slot) {
+    use crate::sealed::{PtrKind, Slot};
+    match slot {
+        Slot::Tagged(tv) => freeze_payload((*tv).tag, (*tv).payload),
+        Slot::Ptr(kind, p) => {
+            let field_ptr = *p;
+            if field_ptr.is_null() {
+                return;
+            }
+            match kind {
+                PtrKind::Str => freeze_string(field_ptr as *mut LinString),
+                PtrKind::Array => freeze_array(field_ptr as *mut LinArray),
+                PtrKind::Sealed => freeze_sealed(field_ptr),
+                PtrKind::Map => freeze_map(field_ptr as *mut LinMap),
+                PtrKind::SumNode => crate::sumnode::lin_sumnode_freeze(field_ptr),
+            }
         }
     }
 }
@@ -328,6 +338,36 @@ pub(crate) unsafe fn freeze_map(map: *mut LinMap) {
     });
 }
 
+/// Frozen graphs are immortal and never freed, so once the caller drops its reference nothing points at
+/// them. The `lsan-roots` build (the ASan runtime) records each root in a static so LeakSanitizer sees
+/// deliberately program-lifetime data as reachable; the normal runtime takes no lock.
+#[cfg(feature = "lsan-roots")]
+static FROZEN_ROOTS: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Seal the graph rooted at one tagged payload. Under `lsan-roots` a root that this call turned from
+/// mortal to immortal is also recorded; roots that were already immortal (rodata literals, repeated
+/// freezes, saturated stack-promoted records) are not.
+pub(crate) unsafe fn freeze_root(tag: u8, payload: u64) {
+    #[cfg(feature = "lsan-roots")]
+    {
+        let heap = matches!(tag, TAG_STR | TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE) && payload != 0;
+        let was_mortal = heap && *(payload as *const u32) < IMMORTAL_RC;
+        freeze_payload(tag, payload);
+        if was_mortal {
+            FROZEN_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(payload as usize);
+        }
+    }
+    #[cfg(not(feature = "lsan-roots"))]
+    freeze_payload(tag, payload);
+}
+
+/// `frozen(v)` on a raw `*SumNode` (a union type that is not a boxed `TaggedVal`).
+#[no_mangle]
+pub unsafe extern "C" fn lin_freeze_sumnode_root(ptr: *mut u8) {
+    freeze_root(TAG_SUMNODE, ptr as u64);
+}
+
 /// Seal one tagged payload by kind.
 unsafe fn freeze_payload(tag: u8, payload: u64) {
     match tag {
@@ -341,6 +381,9 @@ unsafe fn freeze_payload(tag: u8, payload: u64) {
         // exists to prevent). Recurse into its heap fields via the type's descriptor.
         TAG_RECORD => freeze_sealed(payload as *mut u8),
         TAG_SUMNODE => crate::sumnode::lin_sumnode_freeze(payload as *mut u8),
+        // A closure held inside a frozen graph stays as it is (`frozen()` is unchanged); a module
+        // global being made immortal seals it, since several threads may call it concurrently.
+        TAG_FUNCTION if KEEP_LAYOUT.with(|k| k.get()) && payload != 0 => immortalize_closure(payload as *mut u8),
         _ => {} // scalars; opaque atomic handles (Shared/BigInt/Decimal) are already immortal-safe
     }
 }
@@ -364,29 +407,13 @@ pub(crate) unsafe fn freeze_sealed(ptr: *mut u8) {
     if desc.is_null() {
         return;
     }
-    let count = *(desc as *const u32);
-    let entries = desc.add(4); // each entry = { u32 offset, u32 kind }
-    for i in 0..count as usize {
-        let ent = entries.add(i * 8);
-        let offset = *(ent as *const u32) as usize;
-        let kind = *((ent.add(4)) as *const u32);
-        let payload = *(ptr.add(offset) as *const *mut u8);
-        if payload.is_null() {
-            continue;
-        }
-        match kind {
-            crate::sealed::KIND_STRING => freeze_string(payload as *mut LinString),
-            crate::sealed::KIND_ARRAY => freeze_array(payload as *mut LinArray),
-            crate::sealed::KIND_SEALED => freeze_sealed(payload),
-            crate::sealed::KIND_MAP => freeze_map(payload as *mut LinMap),
-            crate::sealed::KIND_SUMNODE_FIELD => crate::sumnode::lin_sumnode_freeze(payload),
-            _ => {}
-        }
-    }
+    crate::sealed::for_each_slot(ptr, desc, 0, |s| freeze_slot(s));
 }
 
 /// `frozen(v)` — deep, transitive immortal+immutable seal of the graph rooted at boxed `v`
-/// (a `TaggedVal*`). Returns `v` unchanged (now frozen): the value keeps its ordinary type, so
+/// (a `TaggedVal*`). Returns `v` itself (now frozen) from this runtime function; the compiled
+/// `frozen()` intrinsic hands the caller a `lin_tagged_clone` of the box instead (a box is not
+/// refcounted, so one shell must not have two owners; #281). The value keeps its ordinary type, so
 /// readers use it through the plain type. `v` must be transferable/acyclic (same rule as
 /// `shared`). Idempotent and safe to call on an already-frozen graph.
 #[no_mangle]
@@ -395,10 +422,65 @@ pub unsafe extern "C" fn lin_freeze(v: *mut u8) -> *mut u8 {
         return v;
     }
     let tv = &*(v as *const TaggedVal);
-    freeze_payload(tv.tag, tv.payload);
+    freeze_root(tv.tag, tv.payload);
     // The box shell itself: if it's a heap-allocated TaggedVal (not a cached scalar box), leave
-    // it as the caller's owned box — the INNER graph is what's frozen and shared. Return as-is.
+    // it as the caller's owned box — the INNER graph is what's frozen and shared. Return as-is (the
+    // codegen caller clones the box when it needs an independently-owned result).
     v
+}
+
+/// Make the graph rooted at a module global immortal: refcounts saturate so retain/release from any
+/// thread are no-ops and the program-lifetime value is never freed under a racing non-atomic
+/// count. `kind` is the `transfer::CAP_*` code of the value's type. Unlike `lin_freeze` this never
+/// repacks, so a mutable record or array keeps its layout and later mutations stay visible.
+#[no_mangle]
+pub unsafe extern "C" fn lin_immortalize(ptr: *mut u8, kind: u8) {
+    let prev = KEEP_LAYOUT.with(|k| k.replace(true));
+    immortalize_word(ptr, kind);
+    KEEP_LAYOUT.with(|k| k.set(prev));
+}
+
+/// Immortalise one value of `transfer::CAP_*` kind `kind`. A closure also seals the values it
+/// captured (its env, per the capture descriptor at offset 40: `{u32 count, u8 kinds[]}` over env
+/// words at `8 + 8*i`), so concurrent calls never touch a mortal count. A captured `var` cell is
+/// shared mutable state and is left alone.
+unsafe fn immortalize_word(ptr: *mut u8, kind: u8) {
+    use crate::transfer::{CAP_ARRAY, CAP_CLOSURE, CAP_OBJECT, CAP_SEALED, CAP_STR, CAP_SUMNODE, CAP_TAGGED};
+    if ptr.is_null() {
+        return;
+    }
+    match kind {
+        CAP_STR => freeze_string(ptr as *mut LinString),
+        CAP_ARRAY => freeze_array(ptr as *mut LinArray),
+        CAP_OBJECT => freeze_map(ptr as *mut LinMap),
+        CAP_SEALED => freeze_sealed(ptr),
+        CAP_SUMNODE => crate::sumnode::lin_sumnode_freeze(ptr),
+        CAP_TAGGED => {
+            lin_freeze(ptr);
+        }
+        CAP_CLOSURE => immortalize_closure(ptr),
+        _ => {}
+    }
+}
+
+/// Seal a closure and everything it captured.
+unsafe fn immortalize_closure(ptr: *mut u8) {
+    let rc = ptr as *mut u32;
+    if *rc >= IMMORTAL_RC {
+        return;
+    }
+    *rc = IMMORTAL_RC;
+    let env = *(ptr.add(16) as *const *const u8);
+    let desc = *(ptr.add(40) as *const *const u8);
+    if env.is_null() || desc.is_null() {
+        return;
+    }
+    let count = *(desc as *const u32) as usize;
+    for i in 0..count {
+        let k = *desc.add(4 + i);
+        let word = *(env.add(8 + 8 * i) as *const u64);
+        immortalize_word(word as *mut u8, k);
+    }
 }
 
 #[cfg(test)]
@@ -412,7 +494,7 @@ mod tests {
 
     /// Build a NamedDesc for a scalar record P { x: Int32, y: Int32 }.
     /// Struct layout (24-byte SEALED_HEADER): x@24 (i32), y@28 (i32). Stride = 8 bytes.
-    fn scalar_named_desc() -> Vec<u8> {
+    fn scalar_named_desc() -> &'static [u8] {
         let mut b = Vec::new();
         b.extend_from_slice(&2u32.to_le_bytes()); // field count
         b.extend_from_slice(&0u32.to_le_bytes()); // header pad
@@ -426,12 +508,14 @@ mod tests {
             let pad = (8 - (row_len % 8)) % 8;
             b.extend(std::iter::repeat(0u8).take(pad));
         }
-        b
+        // Leaked: field names are interned by (ptr, len) and must outlive the program (see
+        // `lin_string_literal`), as production descriptors (rodata / leaked JSON blobs) do.
+        Box::leak(b.into_boxed_slice())
     }
 
     /// Build a NamedDesc for a heap-field record R { name: String, n: Int32 }.
     /// Struct layout (24-byte SEALED_HEADER): name@24 (8-byte ptr), n@32 (i32). Stride = 16 bytes.
-    fn heap_named_desc() -> Vec<u8> {
+    fn heap_named_desc() -> &'static [u8] {
         let mut b = Vec::new();
         b.extend_from_slice(&2u32.to_le_bytes()); // field count
         b.extend_from_slice(&0u32.to_le_bytes()); // header pad
@@ -445,7 +529,9 @@ mod tests {
             let pad = (8 - (row_len % 8)) % 8;
             b.extend(std::iter::repeat(0u8).take(pad));
         }
-        b
+        // Leaked: field names are interned by (ptr, len) and must outlive the program (see
+        // `lin_string_literal`), as production descriptors (rodata / leaked JSON blobs) do.
+        Box::leak(b.into_boxed_slice())
     }
 
     /// Build a heap-only descriptor for R { name: String } (one heap field: name@24, KIND_STRING).

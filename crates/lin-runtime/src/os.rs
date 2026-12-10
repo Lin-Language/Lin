@@ -13,11 +13,9 @@
 //! contract: each returns a fresh `+1` box, with every inner string/value owned by the container
 //! so a single `lin_tagged_release` frees the whole graph (verified ASan-clean).
 
-use crate::array::{lin_array_alloc, lin_array_push_tagged};
+use crate::array::{lin_flat_array_alloc_f64, lin_flat_array_push_f64};
 use crate::fs::{make_error_tagged, make_string};
-use crate::map::{LinMap, lin_map_alloc, lin_map_set};
-use crate::string::lin_string_release;
-use crate::tagged::{alloc_tagged, TaggedVal, TAG_ARRAY, TAG_FLOAT64, TAG_INT64, TAG_MAP, TAG_STR};
+use crate::tagged::{alloc_tagged, TAG_ARRAY, TAG_INT64, TAG_STR};
 
 /// A fresh owned raw `LinString*` (the ABI for a `() => String` intrinsic — codegen reads the
 /// result as a bare LinString, NOT a boxed TaggedVal; cf. `lin_process_cwd`).
@@ -242,19 +240,17 @@ pub unsafe extern "C" fn lin_os_uptime() -> *mut u8 {
     alloc_tagged(TAG_INT64, secs as i64 as u64)
 }
 
-/// System load average over 1/5/15 minutes as a fresh 3-element Float64 array. Unix-only;
-/// returns an Error on platforms without a load-average concept (Windows). `[Float64;3] | Error`.
+/// System load average over 1/5/15 minutes as a fresh flat 3-element `Float64[]` (boxed in a
+/// `TAG_ARRAY`, like every `Float64[] | Error` return). Unix-only; returns an Error on platforms
+/// without a load-average concept (Windows).
 #[no_mangle]
 pub unsafe extern "C" fn lin_os_load_average() -> *mut u8 {
     #[cfg(unix)]
     {
         let la = sysinfo::System::load_average();
-        let arr = lin_array_alloc(3);
+        let arr = lin_flat_array_alloc_f64(3);
         for v in [la.one, la.five, la.fifteen] {
-            let boxed = alloc_tagged(TAG_FLOAT64, (v as f64).to_bits());
-            // lin_array_push_tagged TRANSFERS ownership of the inner heap value into the array
-            // slot (no retain): the array becomes the sole owner of each float box.
-            lin_array_push_tagged(arr, boxed);
+            lin_flat_array_push_f64(arr, v);
         }
         alloc_tagged(TAG_ARRAY, arr as u64)
     }
@@ -264,9 +260,10 @@ pub unsafe extern "C" fn lin_os_load_average() -> *mut u8 {
     }
 }
 
-/// Physical memory snapshot in bytes: `{ "total": Int64, "free": Int64 }`. `MemInfo | Error`.
+/// Physical memory snapshot in bytes: `{ "total": Int64, "free": Int64 }`. Declared
+/// `=> MemInfo | Error`, so the call passes `MemInfo`'s descriptors (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_os_mem_info() -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_os_mem_info(named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     use sysinfo::{MemoryRefreshKind, System};
     let mut sys = System::new();
     sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
@@ -275,17 +272,7 @@ pub unsafe extern "C" fn lin_os_mem_info() -> *mut u8 {
     if total == 0 {
         return make_error_tagged("memInfo: cannot read system memory");
     }
-    let map = lin_map_alloc(4, 0);
-    map_set_int64(map, "total", total as i64);
-    map_set_int64(map, "free", free as i64);
-    alloc_tagged(TAG_MAP, map as u64)
-}
-
-unsafe fn map_set_int64(map: *mut LinMap, key: &str, val: i64) {
-    let k = make_string(key);
-    let mut tv: TaggedVal = std::mem::zeroed();
-    tv.tag = TAG_INT64;
-    tv.payload = val as u64;
-    lin_map_set(map, k, &tv);
-    lin_string_release(k);
+    use crate::sealed::fv;
+    let fields = [("total", fv::int64(total as i64)), ("free", fv::int64(free as i64))];
+    crate::sealed::boxed_record_from_fields(&fields, named_desc, heap_desc)
 }

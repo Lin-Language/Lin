@@ -1,9 +1,37 @@
 import { expect, toBe, test, suite, run } from "std/test"
-import { toString, trim, trimStart, trimEnd, toUpper, toLower, substring, indexOf, lastIndexOf, isBlank, contains, startsWith, endsWith, split, join, replace, replaceAll, repeat, at, lines, codePointAt, fromCodePoints, padStart, padEnd, byteAt, charCode, lengthBytes, substringBytes } from "std/string"
+import { toString, trim, trimStart, trimEnd, toUpper, toLower, substring, indexOf, lastIndexOf, isBlank, contains, startsWith, endsWith, split, join, replace, replaceAll, repeat, at, lines, codePointAt, fromCodePoints, padStart, padEnd, byteAt, charCode, lengthBytes, substringBytes, fromUtf8 } from "std/string"
 import { map, range, for } from "std/iter"
 import { length, push } from "std/array"
 
+val utf8Len = (r: String | Error): Int32 =>
+  match r
+    is Error => -1
+    else => lengthBytes(r)
+
+val utf8Upper = (r: String | Error): String =>
+  match r
+    is Error => "ERR"
+    else => toUpper(r)
+
 val s = suite("std/string", [
+  // ── fromUtf8: String | Error read back at its declared type ──
+  test("fromUtf8 returns a real String for valid UTF-8 and an Error for invalid bytes", () =>
+    val good: UInt8[] = [
+      104,
+      105,
+      226,
+      130,
+      172
+    ]
+    val bad: UInt8[] = [255, 254, 253]
+    [
+      expect(utf8Len(fromUtf8(good))).toBe(5),
+      expect(utf8Upper(fromUtf8(good))).toBe("HI€"),
+      expect(utf8Len(fromUtf8(bad))).toBe(-1),
+      expect(utf8Upper(fromUtf8(bad))).toBe("ERR")
+    ]
+  ),
+
   test("interpolation of typed containers matches toString", () =>
     val m: { String: Int32 } = { "a": 1, "b": 2 }
     val ms: { String: String } = { "a": "x" }
@@ -154,6 +182,28 @@ val s = suite("std/string", [
     ]
   ),
 
+  test("split on empty delimiter yields code points", () => [
+    expect("roygbv".split("")).toBe(["r", "o", "y", "g", "b", "v"])
+  ]),
+
+  test("split empty string on empty delimiter is empty", () => [
+    expect("".split("").length()).toBe(0)
+  ]),
+
+  test("split on empty delimiter keeps multi-byte code points whole", () =>
+    val parts = "héllo👍".split("")
+    [
+      expect(parts.length()).toBe(6),
+      expect(parts[1]).toBe("é"),
+      expect(parts[5]).toBe("👍"),
+      expect(parts.join("")).toBe("héllo👍")
+    ]
+  ),
+
+  test("split on non-empty delimiter keeps edge empties", () => [
+    expect(",a,,b,".split(",")).toBe(["", "a", "", "b", ""])
+  ]),
+
   test("split result iterates as strings (not null)", () =>
     // Regression: split elements were tagged TAG_NULL, so generic map/for read them as null.
     val wrapped = "a,b,c"
@@ -261,6 +311,19 @@ val s = suite("std/string", [
 
   test("charCode negative index out of range returns -1", () => [
     expect("hi".charCode(-3)).toBe(-1)
+  ]),
+
+  test("charCode / at on mixed ASCII and multi-byte strings", () => [
+    expect("aé!".charCode(0)).toBe(97),
+    expect("aé!".charCode(1)).toBe(233),
+    expect("aé!".charCode(2)).toBe(33),
+    expect("aé!".charCode(-1)).toBe(33),
+    expect("aé!".charCode(3)).toBe(-1),
+    expect("aé!".at(0)).toBe("a"),
+    expect("aé!".at(1)).toBe("é"),
+    expect("aé!".at(-1)).toBe("!"),
+    expect("abc".at(3)).toBe(""),
+    expect("abc".at(-4)).toBe("")
   ]),
 
   test("byteAt returns the UTF-8 byte at index", () => [
@@ -385,6 +448,11 @@ val s = suite("std/string", [
     expect("5".padStart(3)).toBe("  5")
   ]),
 
+  test("padStart and padEnd with an empty pad return the input unchanged", () => [
+    expect("a".padStart(3, "")).toBe("a"),
+    expect("a".padEnd(3, "")).toBe("a")
+  ]),
+
   test("padEnd pads right with character", () => [
     expect("hi".padEnd(5, ".")).toBe("hi...")
   ]),
@@ -413,6 +481,55 @@ val s = suite("std/string", [
     [
       expect(viaToString).toBe("a,b,c"),
       expect(joined).toBe("a,b,c")
+    ]
+  ),
+
+  test("charCode / at / length / slice on a long built ASCII string", () =>
+    val s = repeat("abcdefghij", 10)
+    [
+      expect(s.charCode(0)).toBe(97),
+      expect(s.charCode(57)).toBe(104),
+      expect(s.charCode(99)).toBe(106),
+      expect(s.charCode(100)).toBe(-1),
+      expect(s.charCode(-1)).toBe(106),
+      expect(s.charCode(-100)).toBe(97),
+      expect(s.charCode(-101)).toBe(-1),
+      expect(s.at(57)).toBe("h"),
+      expect(s.at(100)).toBe(""),
+      expect(s.at(-1)).toBe("j"),
+      expect(length(s)).toBe(100),
+      expect(s.substring(95, 100)).toBe("fghij"),
+      expect(s.substring(-5, 100)).toBe("fghij")
+    ]
+  ),
+
+  test("charCode / at / length / slice on a long mixed string", () =>
+    val s = "${repeat("abcdefghij", 5)}é${repeat("klmnopqrst", 5)}"
+    [
+      expect(s.charCode(49)).toBe(106),
+      expect(s.charCode(50)).toBe(233),
+      expect(s.charCode(51)).toBe(107),
+      expect(s.charCode(101)).toBe(-1),
+      expect(s.charCode(-1)).toBe(116),
+      expect(s.at(50)).toBe("é"),
+      expect(s.at(60)).toBe("t"),
+      expect(length(s)).toBe(101),
+      expect(lengthBytes(s)).toBe(102),
+      expect(s.substring(48, 53)).toBe("ijékl"),
+      expect(s.indexOf("k")).toBe(51)
+    ]
+  ),
+
+  test("a literal key and a built equal key address the same map entry", () =>
+    val m: { String: Int32 } = { "alpha": 1, "beta": 2 }
+    val built = ["al", "pha"].join("")
+    val builtMixed = "${"caf"}é"
+    val m2: { String: Int32 } = { "café": 3 }
+    [
+      expect(m[built]).toBe(1),
+      expect(m2[builtMixed]).toBe(3),
+      expect(length(built)).toBe(5),
+      expect(length(builtMixed)).toBe(4)
     ]
   )
 ])

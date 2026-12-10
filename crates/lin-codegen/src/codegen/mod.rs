@@ -166,12 +166,22 @@ pub struct Codegen<'ctx> {
     /// module's source path is known (`init_debug_info`). Owns the `DebugInfoBuilder`/`DICompileUnit`
     /// and the per-function `DISubprogram` scopes used to attach `DILocation`s.
     debug_info: Option<DebugInfoState<'ctx>>,
+    /// The `DILocation` last installed on the builder via `set_dbg_loc`/`unset_dbg_loc` (None when
+    /// cleared). Tracked here because inkwell 0.9's `Builder::get_current_debug_location` wraps the
+    /// wrong LLVM object (a `MetadataAsValue`), yielding an invalid `!{}` location when re-set.
+    current_dbg_loc: std::cell::Cell<Option<inkwell::debug_info::DILocation<'ctx>>>,
+    /// Set while the body of a cycle-safe deep re-projection worker is emitted (#501): see
+    /// `NrrpCtx` in `match.rs`.
+    nrrp_ctx: Option<r#match::NrrpCtx<'ctx>>,
     /// Content-keyed cache of compile-time-constant `LinString` globals (one immortal `LinString`
     /// in rodata per distinct literal). A string literal becomes a POINTER to its global — no
     /// runtime `lin_string_literal` call, no intern-cache hash, no per-occurrence work. RAPTOR
     /// evaluated ~457M string literals/run (constant object keys in hot scan loops); this turns
     /// each into a constant pointer the optimiser can hoist and CSE. See `compile_string_lit`.
     str_literal_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
+    /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
+    /// compare against a constant operand.
+    str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
     /// VA.1 CPR return-flattening: the set of IR functions that return a simple scalar nullable
     /// union (`T | Null` where T is a scalar) via a flat `{ i1 is_null, i64 value }` LLVM struct
     /// instead of a heap-allocated `TaggedVal*`. Direct call sites unpack the struct in registers;
@@ -186,6 +196,9 @@ pub struct Codegen<'ctx> {
     /// `elide_rc` for the main module so Named calls to imported functions are recognized as
     /// non-interference when all touched parameters have Borrow/Inout convention.
     pub import_named_convs: HashMap<String, Vec<lin_ir::ir::Convention>>,
+    /// Per exported symbol of the already-compiled import modules: may its result alias one of its arguments?
+    /// (`lin_ir::box_shell`). Absent means unknown.
+    pub import_ret_alias: HashMap<String, bool>,
 }
 
 impl<'ctx> Codegen<'ctx> {
@@ -227,10 +240,14 @@ impl<'ctx> Codegen<'ctx> {
             cov_import_file_idx: HashMap::new(),
             debug,
             debug_info: None,
+            current_dbg_loc: std::cell::Cell::new(None),
+            nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
+            str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
+            import_ret_alias: HashMap::new(),
         }
     }
 
@@ -316,6 +333,46 @@ impl<'ctx> Codegen<'ctx> {
     /// so `nounwind` would be unsound on any reachable function — and we can't cheaply prove a
     /// given function is unreachable from a thunk, so we conservatively drop it program-wide.
     /// The common non-async program keeps the attribute (and its optimisation value).
+    /// Under `--debug`, make `func_id`'s fallback `DILocation` (its subprogram line) the current
+    /// location, or clear it when the function has no subprogram.
+    fn set_fallback_debug_location(&self, func_id: lir::FuncId) {
+        if let Some(di) = &self.debug_info {
+            match di.fallback_location(self.context, func_id) {
+                Some(loc) => self.set_dbg_loc(loc),
+                None => self.unset_dbg_loc(),
+            }
+        }
+    }
+
+    fn set_dbg_loc(&self, loc: inkwell::debug_info::DILocation<'ctx>) {
+        self.builder.set_current_debug_location(loc);
+        self.current_dbg_loc.set(Some(loc));
+    }
+
+    fn unset_dbg_loc(&self) {
+        self.builder.unset_current_debug_location();
+        self.current_dbg_loc.set(None);
+    }
+
+    /// Entering a helper/wrapper/adapter function body emitted on demand while another function is
+    /// being compiled: save and clear the current `DILocation` so the helper (which has no
+    /// subprogram of its own) doesn't inherit the caller's subprogram. Pair with
+    /// `leave_helper_fn_dbg` once the builder is back in the caller.
+    pub(crate) fn enter_helper_fn_dbg(&self) -> Option<inkwell::debug_info::DILocation<'ctx>> {
+        if self.debug_info.is_none() {
+            return None;
+        }
+        let saved = self.current_dbg_loc.get();
+        self.unset_dbg_loc();
+        saved
+    }
+
+    pub(crate) fn leave_helper_fn_dbg(&self, saved: Option<inkwell::debug_info::DILocation<'ctx>>) {
+        if let Some(loc) = saved {
+            self.set_dbg_loc(loc);
+        }
+    }
+
     pub(crate) fn mark_user_fn_nounwind(&self, f: FunctionValue<'ctx>) {
         if !self.uses_async {
             self.add_fn_attrs(f, &["nounwind"]);
@@ -402,17 +459,16 @@ impl<'ctx> Codegen<'ctx> {
     /// LLVM functions in `imported_fns` / `imported_val_wrappers` so the importing module's
     /// IR resolves them by mangled symbol name. This removes the IR path's dependency on the
     /// AST `compile_function_body` / `compile_expr` for imports.
-    pub fn compile_import_from_ir(
+    pub fn lower_import_ir(
         &mut self,
         path: &str,
         module: &TypedModule,
-        src: Option<&(String, String)>,
         imports: &HashMap<String, TypedModule>,
         // ADR-046: export names of THIS module that a test `replace` overrides. Their bodies are
         // not emitted here; the main module supplies the canonical symbol instead.
         replaced_exports: &std::collections::HashSet<String>,
         all_replaced: &HashMap<String, std::collections::HashSet<String>>,
-    ) {
+    ) -> lir::LinModule {
         // Merge the imported module's intrinsic slot map (same as register_import) so the
         // importer's lowering still recognises re-exported intrinsics.
         for (slot, name) in &module.intrinsics {
@@ -425,6 +481,11 @@ impl<'ctx> Codegen<'ctx> {
         // type-erased call that crashes a concrete use site.
         let mut ir_module =
             lin_ir::lower_import_module_with_imports(module, &module_key, imports, replaced_exports, all_replaced);
+        if std::env::var_os("LIN_CONV_TRACE").is_some() {
+            for line in lin_ir::conv_coerce_report(&ir_module) {
+                eprintln!("{line}");
+            }
+        }
         // Ownership conventions (Path-10/11 Leg 1) — SHADOW MODE for imported/stdlib modules too,
         // so the corpus run covers std/* and example imports. Inference is pure data; the verifier
         // (gated by LIN_OWNERSHIP_SHADOW) is report-only. Neither changes codegen output.
@@ -447,11 +508,30 @@ impl<'ctx> Codegen<'ctx> {
         // shape as the main module. Stores the per-temp repr table on each `func.repr` for codegen
         // to consume at DECIDE / ASSUME sites, and (debug builds) asserts the oracle + verifier.
         lin_ir::repr::run(&mut ir_module);
-        // Pass the accumulated import conventions: an import can call functions from other
-        // already-compiled imports (e.g. route_scanner calls timetable.departureTime).
-        // By this point `self.import_named_convs` already contains all previously compiled
-        // imports' conventions (they are extended above, before this call). The compilation
-        // order follows the import graph, so dependencies are compiled before dependents.
+        // representation before ownership: the flat `Scalar | Null` temps are fixed here (see the main module)
+        lin_ir::repr::mark_flat_nullable(&mut ir_module);
+        ir_module
+    }
+
+    /// The rest of an import's pipeline (shell-free resolution, ownership insertion, RC elision, escape analysis,
+    /// codegen), run once EVERY module of the program is lowered and `self.import_ret_alias` has been set to the whole
+    /// program's return-alias facts (`box_shell::whole_program_alias_facts`); the passes therefore run with
+    /// `closed_world = true`.
+    pub fn finish_import_from_ir(
+        &mut self,
+        path: &str,
+        mut ir_module: lir::LinModule,
+        module: &TypedModule,
+        src: Option<&(String, String)>,
+        replaced_exports: &std::collections::HashSet<String>,
+    ) {
+        let module_key = lin_ir::mangle_module_key(path);
+        // After `repr::run`: the rewrite needs to know which temps are `TaggedVal` boxes.
+        lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &self.import_ret_alias, true);
+        // Pass the import conventions: an import can call functions from other imports (e.g. route_scanner calls
+        // timetable.departureTime). Every import was lowered in `lower_import_ir` (which extends
+        // `self.import_named_convs`) before any module is finished, so they are all present.
+        lin_ir::rc_insert::run(&mut ir_module, &self.import_ret_alias, true);
         lin_ir::rc_elide::elide_rc(&mut ir_module, &self.import_named_convs);
         // Sealed-records Stage 4: stack-allocate non-escaping all-scalar sealed records and suppress
         // their Retain/Release emission (imports get the same analysis as the main module).
@@ -459,7 +539,8 @@ impl<'ctx> Codegen<'ctx> {
         // Stack-allocate non-escaping `var` cells (entry-block alloca instead of lin_alloc) so
         // mem2reg/LICM/bounds_elide are not defeated by an opaque heap pointer in hot loops.
         lin_ir::escape::analyze_cells(&mut ir_module);
-        lin_ir::repr::mark_flat_nullable(&mut ir_module);
+        lin_ir::repr::assert_flat_nullable(&ir_module);
+        lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,
         // OFF by default. Runs over each IMPORTED module's final lowered IR too (so the corpus run
         // covers std/* + example imports). Never mutates the IR.
@@ -592,12 +673,15 @@ impl<'ctx> Codegen<'ctx> {
                 let argv0 = CString::new("lin").unwrap();
                 let flag = CString::new(format!("--pgo-test-profile-file={}", path)).unwrap();
                 let argv: [*const std::os::raw::c_char; 2] = [argv0.as_ptr(), flag.as_ptr()];
-                unsafe {
-                    llvm_sys::support::LLVMParseCommandLineOptions(
-                        2,
-                        argv.as_ptr(),
-                        std::ptr::null(),
-                    );
+                {
+                    let _guard = LLVM_OPTIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    unsafe {
+                        llvm_sys::support::LLVMParseCommandLineOptions(
+                            2,
+                            argv.as_ptr(),
+                            std::ptr::null(),
+                        );
+                    }
                 }
                 format!("pgo-instr-use,default<O2>{IRCE_SUFFIX}")
             }
@@ -628,6 +712,7 @@ impl<'ctx> Codegen<'ctx> {
             )
             .ok_or("Failed to create target machine")?;
 
+        set_layout_options();
         machine
             .write_to_file(&self.module, FileType::Object, output_path)
             .map_err(|e| e.to_string())
@@ -1017,13 +1102,18 @@ impl<'ctx> Codegen<'ctx> {
     /// Create the `_ir_gv_{slot}` LLVM global backing a top-level `val`/`var` slot.
     ///
     /// These globals are inherently translation-unit-local: nothing references them by name
-    /// across modules. Cross-module reads of an exported `val` go through a `__val` wrapper
+    /// across modules. Cross-module reads of an exported `val` go through a `__valref` wrapper
     /// FUNCTION (lower.rs), and an imported `var` is only read inside its own module's exported
     /// functions — never by the importer directly. Even though all modules share one LLVM module
     /// (and `_ir_gv_{slot}` names aren't module-prefixed, so two modules can both define slot N),
     /// each `compile_module_from_ir` call keeps its OWN `ir_global_vals` handle map and accesses
     /// the global by handle; LLVM auto-disambiguates the colliding names. So the slots are private
     /// to the defining TU regardless of linkage.
+    ///
+    /// `immutable` applies to the main module's top-level `val`s only: a lazily initialised global
+    /// (an imported module's `val`/`var`, or an entry module an importer reads) is written inside its
+    /// once-guarded init function and is never marked immutable. An imported `val` bound to a literal
+    /// has no global at all (its wrappers return the constant, which LLVM folds into importers).
     ///
     /// `immutable` (a top-level `val`, single-store) → `Internal` linkage. Internal linkage lets
     /// LLVM GlobalOpt prove a single-store-of-a-constant global is itself constant and propagate
@@ -1052,6 +1142,13 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Compile a `LinModule` (produced by `lin_ir::lower_module` + `elide_rc`) to LLVM IR.
     /// This is the sole compilation backend (the legacy TypedAST path has been removed).
+    /// The reserved global slots of once-init "done" flags (`usize::MAX - 1 - statement index`, one per
+    /// guarded top-level definition of any module). Real slots are small indices. The flag is stored
+    /// with release and loaded with acquire ordering.
+    fn is_init_flag_slot(slot: usize) -> bool {
+        slot > usize::MAX - (1 << 24)
+    }
+
     pub fn compile_module_from_ir(&mut self, module: &lir::LinModule) {
         use lir::{Instruction, Const, CallTarget, Terminator};
         for f in &module.functions {
@@ -1233,6 +1330,11 @@ impl<'ctx> Codegen<'ctx> {
         // ---- Pass 2: compile each function body ----
         for func in &module.functions {
             let llvm_fn = ir_fn_to_llvm[&func.id];
+            // Rather than leave it unset, install a function-level fallback location (the
+            // subprogram's line) before ANY instruction of this function is emitted (incl. the TCO
+            // entry allocas): calls to the inlinable `alwaysinline` `lin_get_tag`/`lin_unbox_*`
+            // definitions must carry a `!dbg` when the caller has a subprogram.
+            self.set_fallback_debug_location(func.id);
             // VA.1 CPR: true when this function was declared with a flat `{ i1, i64 }` return type.
             let is_flat_union_fn = self.flat_union_return_fns.contains(&func.id);
 
@@ -1246,6 +1348,86 @@ impl<'ctx> Codegen<'ctx> {
 
             // Map Temp → LLVM value (populated as we emit instructions)
             let mut temp_map: StdMap<lir::Temp, BasicValueEnum<'ctx>> = StdMap::new();
+            // Plain-`SumNode` temps defined by a `Coerce` that BUILDS a fresh node (its source is not
+            // already a sum node: a record/map projected into the sum) versus an identity `Coerce` (the
+            // source is a sum node / nullable sum node, so the result is the SAME pointer). Only the
+            // former carries a +1 of its own that a `FreeBoxShell` of the temp may drop (#426).
+            let mut fresh_sum_coerce: std::collections::HashSet<lir::Temp> = std::collections::HashSet::new();
+            let mut identity_sum_coerce: std::collections::HashSet<lir::Temp> = std::collections::HashSet::new();
+            for blk in &func.blocks {
+                for ins in &blk.instructions {
+                    if let Instruction::Coerce { dst, src, .. } = ins {
+                        if func.repr_of(*dst).sumnode_sum_ty().is_some() {
+                            if func.repr_of(*src).sumnode_sum_ty().is_some() || func.repr_of(*src).nullable_sumnode_sum_ty().is_some() {
+                                identity_sum_coerce.insert(*dst);
+                            } else {
+                                fresh_sum_coerce.insert(*dst);
+                            }
+                        }
+                    }
+                }
+            }
+            // A packed sum node coerced to its own boxed sum type solely to be an element of an array
+            // literal of that sum type is stored keep-packed (`TAG_SUMNODE`) instead of materialised to a
+            // `LinMap`: the box is consumed only by the `MakeArray` move and its shell free.
+            let kp_array_elem_coerce: std::collections::HashSet<lir::Temp> = {
+                let mut uses: StdMap<lir::Temp, usize> = StdMap::new();
+                let mut arr_elem_uses: StdMap<lir::Temp, usize> = StdMap::new();
+                let mut shell_frees: StdMap<lir::Temp, usize> = StdMap::new();
+                for blk in &func.blocks {
+                    for ins in &blk.instructions {
+                        for t in lin_ir::substr_map_fuse::temps_used(ins) {
+                            *uses.entry(t).or_insert(0) += 1;
+                        }
+                        match ins {
+                            Instruction::MakeArray { dst, elements, .. } => {
+                                if matches!(func.temp_types.get(dst), Some(Type::Array(_))) {
+                                    for e in elements { *arr_elem_uses.entry(*e).or_insert(0) += 1; }
+                                }
+                            }
+                            Instruction::FreeBoxShell { val } => { *shell_frees.entry(*val).or_insert(0) += 1; }
+                            _ => {}
+                        }
+                    }
+                    match &blk.terminator {
+                        lir::Terminator::Return(Some(t)) => { *uses.entry(*t).or_insert(0) += 1; }
+                        lir::Terminator::CondJump { cond, .. } => { *uses.entry(*cond).or_insert(0) += 1; }
+                        lir::Terminator::Switch { val, .. } => { *uses.entry(*val).or_insert(0) += 1; }
+                        lir::Terminator::TailCall { args, .. } => {
+                            for a in args { *uses.entry(*a).or_insert(0) += 1; }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut set = std::collections::HashSet::new();
+                for blk in &func.blocks {
+                    for ins in &blk.instructions {
+                        if let Instruction::MakeArray { dst, elements, .. } = ins {
+                            let Some(Type::Array(arr_elem)) = func.temp_types.get(dst) else { continue };
+                            for e in elements {
+                                let used = uses.get(e).copied().unwrap_or(0);
+                                if arr_elem_uses.get(e).copied() != Some(1)
+                                    || used != 1 + shell_frees.get(e).copied().unwrap_or(0)
+                                {
+                                    continue;
+                                }
+                                if let Some(Instruction::Coerce { src, from_ty, .. }) = blk.instructions.iter()
+                                    .find(|i| matches!(i, Instruction::Coerce { dst: d, .. } if d == e))
+                                {
+                                    if func.repr_of(*src).sumnode_sum_ty().is_some()
+                                        && func.repr_of(*e).sumnode_sum_ty().is_none()
+                                        && Self::is_sum_type(from_ty)
+                                        && Type::same_sum_tags(arr_elem, from_ty)
+                                    {
+                                        set.insert(*e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                set
+            };
             // Substring-key fusion (substr_map_fuse pass): for each fused slice temp, store
             // the (data_ptr, key_len_i32) LLVM values produced inline from the source string,
             // skipping the actual lin_string_byte_slice heap allocation.
@@ -1273,6 +1455,9 @@ impl<'ctx> Codegen<'ctx> {
             // a back-edge are loop-owned and must be released before the next overwrite. We start
             // each flag at 0 (entry value = borrowed) and set it to 1 after the first back-edge store.
             let mut tco_owns: Vec<Option<PointerValue<'ctx>>> = Vec::new();
+            // Per owned param: the slot's current value arrived as a `fresh` argument (its own +1, #337), so the
+            // entry-pointer guard does not apply to it.
+            let mut tco_def: Vec<Option<PointerValue<'ctx>>> = Vec::new();
             if has_tail_call {
                 // Emit allocas + initial stores in a dedicated entry block that branches to
                 // the first IR block (which becomes the loop header).
@@ -1295,8 +1480,12 @@ impl<'ctx> Codegen<'ctx> {
                         let owns = self.builder.alloca(bool_ty, "tco_owns");
                         self.builder.store(owns, bool_ty.const_zero());
                         tco_owns.push(Some(owns));
+                        let def = self.builder.alloca(bool_ty, "tco_def");
+                        self.builder.store(def, bool_ty.const_zero());
+                        tco_def.push(Some(def));
                     } else {
                         tco_owns.push(None);
+                        tco_def.push(None);
                     }
                 }
                 if let Some(first_ir_bb) = func.blocks.first().and_then(|b| ir_block_to_llvm.get(&b.id)) {
@@ -1395,6 +1584,9 @@ impl<'ctx> Codegen<'ctx> {
             }
 
             // Compile each block
+            // Re-apply the fallback: a prologue path above may have cleared the location, and the
+            // first block's calls to the inlinable helpers need a `!dbg`.
+            self.set_fallback_debug_location(func.id);
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -1424,7 +1616,7 @@ impl<'ctx> Codegen<'ctx> {
                     if let Some(di) = &self.debug_info {
                         if let Some(Some(span)) = block.instr_spans.get(instr_idx) {
                             if let Some(loc) = di.location_for(self.context, func.id, span.start) {
-                                self.builder.set_current_debug_location(loc);
+                                self.set_dbg_loc(loc);
                             }
                         }
                     }
@@ -1670,7 +1862,7 @@ impl<'ctx> Codegen<'ctx> {
                                     // corrupt the header). Read the proven repr.
                                     if func.repr_of(*val).is_packed_pointer() {
                                         // ANY packed repr (PackedStruct / PackedSealedArray /
-                                        // ColumnarArray / SumNode / NullableRecord) is a RAW heap
+                                        // SumNode / NullableRecord) is a RAW heap
                                         // pointer whose offset-0 u32 is its own refcount — bump it
                                         // inline (null-guarded). This MUST take priority over the
                                         // `is_union_type(ty)` arm below: a packed value (e.g. a
@@ -1712,6 +1904,13 @@ impl<'ctx> Codegen<'ctx> {
                                     temp_map.insert(*dst, v);
                                     continue;
                                 }
+                                // A boxed source into a flat destination: the flat value is a copy of the box's tag
+                                // and scalar payload, so no clone is needed (and nothing is owned).
+                                if let (lin_ir::repr::Repr::FlatNullable { scalar }, true) = (func.repr_of(*dst), v.is_pointer_value()) {
+                                    let flat = self.borrowed_tagged_to_flat_union(v.into_pointer_value(), &scalar);
+                                    temp_map.insert(*dst, flat);
+                                    continue;
+                                }
                                 // UNBOXED SUM TYPE: a SumNode value (repr Packed(SumNode)) is NOT a
                                 // boxed TaggedVal — an "owning read" of one bumps the SumNode's own
                                 // refcount (offset-0 u32, via lin_rc_retain) and keeps the SAME
@@ -1747,8 +1946,8 @@ impl<'ctx> Codegen<'ctx> {
                                     temp_map.insert(*dst, phi.as_basic_value());
                                     continue;
                                 }
-                                // ANY OTHER packed repr (PackedStruct / PackedSealedArray /
-                                // ColumnarArray) is a NON-NULL raw heap pointer with an offset-0
+                                // ANY OTHER packed repr (PackedStruct / PackedSealedArray)
+                                // is a NON-NULL raw heap pointer with an offset-0
                                 // refcount: an owning read is a plain lin_rc_retain forwarding the
                                 // SAME pointer. Must precede the `is_union_type(ty)` arm — a packed
                                 // value carrying a union STATIC type (e.g. a `Trip` PackedStruct
@@ -1799,6 +1998,28 @@ impl<'ctx> Codegen<'ctx> {
                                     {
                                         continue;
                                     }
+                                    // A plain unboxed `*SumNode` has no shell either: the node IS the
+                                    // value (`lin_tagged_free_box` would dealloc it as a 16-byte
+                                    // TaggedVal while a CloneBox of it, sharing the pointer, still
+                                    // holds it — #426). The shell-free's "I am done with this temp"
+                                    // is the temp's own +1 reference, which only exists when a `Coerce`
+                                    // projected a FRESH node; an identity coerce (same pointer as its
+                                    // sum source) owns nothing, so the free is a no-op there.
+                                    if let Some(sum_ty) = func.repr_of(*val).sumnode_sum_ty().cloned() {
+                                        debug_assert!(
+                                            fresh_sum_coerce.contains(val) || identity_sum_coerce.contains(val),
+                                            "FreeBoxShell of a SumNode temp t{} not defined by a Coerce", val.0
+                                        );
+                                        if fresh_sum_coerce.contains(val) {
+                                            let total = Self::sumnode_total_size(&sum_ty);
+                                            self.builder.call(
+                                                self.rt.sumnode_release,
+                                                &[v.into(), i64_ty.const_int(total, false).into()],
+                                                "",
+                                            );
+                                        }
+                                        continue;
+                                    }
                                     let free_fn = self.get_or_declare_fn(
                                         "lin_tagged_free_box",
                                         self.context.void_type().fn_type(&[ptr_ty.into()], false),
@@ -1810,6 +2031,43 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::FreeBoxShellIfDistinct { val, other } => {
                             if let Some(&v) = temp_map.get(val) {
                                 if v.is_pointer_value() {
+                                    // Not boxed: a nullable record / nullable sum has no shell (no-op), and
+                                    // a plain `*SumNode` is released (the temp's own +1) only when it is a
+                                    // fresh projection AND distinct from `other` (a callee may hand the
+                                    // very node back) — never freed as a 16-byte TaggedVal (#426).
+                                    if func.repr_of(*val).nullable_record_fields().is_some()
+                                        || func.repr_of(*val).nullable_sumnode_sum_ty().is_some()
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(sum_ty) = func.repr_of(*val).sumnode_sum_ty().cloned() {
+                                        debug_assert!(
+                                            fresh_sum_coerce.contains(val) || identity_sum_coerce.contains(val),
+                                            "FreeBoxShellIfDistinct of a SumNode temp t{} not defined by a Coerce", val.0
+                                        );
+                                        if fresh_sum_coerce.contains(val) {
+                                            let total = Self::sumnode_total_size(&sum_ty);
+                                            let size_arg = i64_ty.const_int(total, false);
+                                            match temp_map.get(other) {
+                                                Some(&o) if o.is_pointer_value() => {
+                                                    let pa = self.builder.ptr_to_int(v.into_pointer_value(), i64_ty, "sn_sh_a");
+                                                    let pb = self.builder.ptr_to_int(o.into_pointer_value(), i64_ty, "sn_sh_b");
+                                                    let distinct = self.builder.int_compare(inkwell::IntPredicate::NE, pa, pb, "sn_sh_ne");
+                                                    let rel_bb = self.context.append_basic_block(llvm_fn, "sn_sh_rel");
+                                                    let cont_bb = self.context.append_basic_block(llvm_fn, "sn_sh_cont");
+                                                    self.builder.conditional_branch(distinct, rel_bb, cont_bb);
+                                                    self.builder.position_at_end(rel_bb);
+                                                    self.builder.call(self.rt.sumnode_release, &[v.into(), size_arg.into()], "");
+                                                    self.builder.unconditional_branch(cont_bb);
+                                                    self.builder.position_at_end(cont_bb);
+                                                }
+                                                _ => {
+                                                    self.builder.call(self.rt.sumnode_release, &[v.into(), size_arg.into()], "");
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     match temp_map.get(other) {
                                         // `other` is also a pointer: the call result may ALIAS this
                                         // shell (a callee returning its borrowed Json param), so guard.
@@ -1961,6 +2219,9 @@ impl<'ctx> Codegen<'ctx> {
                             // non-flat-union Direct or any Named/Indirect call) expects a boxed ptr.
                             // Flat-union functions have concrete-typed params (not union), so they are
                             // not affected here.
+                            // the temps whose value exists, in step with `arg_vals` (a missing temp must not shift the
+                            // temp / type / repr looked up for every later argument)
+                            let arg_temps: Vec<lin_ir::Temp> = args.iter().copied().filter(|a| temp_map.contains_key(a)).collect();
                             let arg_vals: Vec<BasicMetadataValueEnum> = args
                                 .iter()
                                 .filter_map(|a| temp_map.get(a).copied())
@@ -1978,7 +2239,16 @@ impl<'ctx> Codegen<'ctx> {
                                             BasicMetadataValueEnum::PointerValue(v) => (*v).into(),
                                             _ => s.context.ptr_type(AddressSpace::default()).const_null().into(),
                                         }).collect();
-                                        return Some(s.build_partial_application_values(callee_fn, &vals, remaining, final_ret));
+                                        // the partial closure owns the arguments it was given
+                                        let (vals, kinds): (Vec<BasicValueEnum>, Vec<u8>) = vals
+                                            .into_iter()
+                                            .zip(arg_temps.iter())
+                                            .map(|(v, a)| {
+                                                let aty = func.temp_types.get(a).cloned().unwrap_or(Type::Null);
+                                                s.own_partial_arg(v, &aty, &func.repr_of(*a).clone())
+                                            })
+                                            .unzip();
+                                        return Some(s.build_partial_application_values(callee_fn, &vals, &kinds, remaining, final_ret));
                                     }
                                 }
                                 None
@@ -2041,6 +2311,57 @@ impl<'ctx> Codegen<'ctx> {
                                             self.context.i32_type().fn_type(&[ptr_ty.into(), self.context.i32_type().into()], false));
                                         self.builder.call(f, &arg_vals, "call_n").try_as_basic_value().unwrap_basic()
                                     }
+                                }
+                                CallTarget::Named(name)
+                                    if name == "lin_string_char_code"
+                                        && arg_vals.len() == 2
+                                        && arg_vals[0].is_pointer_value()
+                                        && arg_vals[1].is_int_value()
+                                        && arg_vals[1].into_int_value().get_type().get_bit_width() == 32 =>
+                                {
+                                    // Open-code the ASCII fast path: when the cached hash word says
+                                    // the string is all ASCII (state bits, see lin_common::hash) and
+                                    // the index is in range, codepoint index == byte index. Anything
+                                    // else (negative or OOB index, non-ASCII, word not yet computed)
+                                    // goes to the runtime. The word is a plain load: the runtime only
+                                    // ever stores the same pure-function value with a relaxed atomic,
+                                    // so a racing read sees either 0 (slow path) or the final word.
+                                    let i8_ty = self.context.i8_type();
+                                    let i32_ty = self.context.i32_type();
+                                    let i64_ty = self.context.i64_type();
+                                    let sp = arg_vals[0].into_pointer_value();
+                                    let index = arg_vals[1].into_int_value();
+                                    let len_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(4, false)], "scc_len_p") };
+                                    let len = self.builder.load(i32_ty, len_p, "scc_len").into_int_value();
+                                    let word_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(8, false)], "scc_word_p") };
+                                    let word = self.builder.load(i64_ty, word_p, "scc_word").into_int_value();
+                                    let shifted = self.builder.right_shift(word, i64_ty.const_int(lin_common::hash::ASCII_STATE_SHIFT as u64, false), false, "scc_state_sh");
+                                    let state = self.builder.and(shifted, i64_ty.const_int(3, false), "scc_state");
+                                    let is_ascii = self.builder.int_compare(inkwell::IntPredicate::EQ, state, i64_ty.const_int(lin_common::hash::ASCII_STATE_ASCII, false), "scc_ascii");
+                                    let in_range = self.builder.int_compare(inkwell::IntPredicate::ULT, index, len, "scc_inrange");
+                                    let fast = self.builder.and(is_ascii, in_range, "scc_fast");
+                                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                                    let fast_b = self.context.append_basic_block(llvm_fn, "scc_fast");
+                                    let slow_b = self.context.append_basic_block(llvm_fn, "scc_slow");
+                                    let mrg = self.context.append_basic_block(llvm_fn, "scc_mrg");
+                                    self.builder.conditional_branch(fast, fast_b, slow_b);
+                                    self.builder.position_at_end(fast_b);
+                                    let idx64 = self.builder.int_z_extend_or_bit_cast(index, i64_ty, "scc_i64");
+                                    let data_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(16, false)], "scc_data") };
+                                    let byte_p = unsafe { self.builder.in_bounds_gep(i8_ty, data_p, &[idx64], "scc_byte_p") };
+                                    let byte = self.builder.load(i8_ty, byte_p, "scc_byte").into_int_value();
+                                    let byte_i32 = self.builder.int_z_extend(byte, i32_ty, "scc_zext");
+                                    self.builder.unconditional_branch(mrg);
+                                    self.builder.position_at_end(slow_b);
+                                    let f = self.get_or_declare_fn("lin_string_char_code",
+                                        i32_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false));
+                                    let slow_v = self.builder.call(f, &arg_vals, "scc_call").try_as_basic_value().unwrap_basic();
+                                    let slow_exit = self.builder.get_insert_block().unwrap();
+                                    self.builder.unconditional_branch(mrg);
+                                    self.builder.position_at_end(mrg);
+                                    let phi = self.builder.phi(i32_ty, "scc_phi");
+                                    phi.add_incoming(&[(&byte_i32, fast_b), (&slow_v, slow_exit)]);
+                                    phi.as_basic_value()
                                 }
                                 CallTarget::Named(name)
                                     if arg_vals.len() == 1
@@ -2169,16 +2490,50 @@ impl<'ctx> Codegen<'ctx> {
                                                 // the inner closure under the uniform all-ptr boxed
                                                 // ABI (the inner closure's stored fn_ptr is itself a
                                                 // boxed-ABI wrapper expecting boxed args).
-                                                let partials: Vec<BasicValueEnum> = arg_vals
+                                                let (partials, partial_kinds): (Vec<BasicValueEnum>, Vec<u8>) = arg_vals
                                                     .iter()
-                                                    .zip(args.iter())
-                                                    .map(|(a, a_temp)| {
+                                                    .zip(arg_temps.iter())
+                                                    .enumerate()
+                                                    .map(|(ai, (a, a_temp))| {
                                                         let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                        self.box_arg_for_closure_abi(*a, &arg_ty)
+                                                        let repr = func.repr_of(*a_temp).clone();
+                                                        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                                                        // a union held as a RAW packed pointer (a sum node, a nullable record / sum) is
+                                                        // not a `TaggedVal*`: own it as it is, by its representation
+                                                        if matches!(repr, lin_ir::repr::Repr::Packed(_)) && Self::is_union_type(&arg_ty) {
+                                                            let v: BasicValueEnum = match *a {
+                                                                BasicMetadataValueEnum::PointerValue(v) => v.into(),
+                                                                BasicMetadataValueEnum::IntValue(v) => v.into(),
+                                                                BasicMetadataValueEnum::FloatValue(v) => v.into(),
+                                                                _ => ptr_ty.const_null().into(),
+                                                            };
+                                                            return self.own_partial_arg(v, &arg_ty, &repr);
+                                                        }
+                                                        let boxed = self.box_arg_for_closure_abi(*a, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
+                                                        if !boxed.is_pointer_value() {
+                                                            return (boxed, 0);
+                                                        }
+                                                        if Self::is_union_type(&arg_ty) {
+                                                            // a borrowed union box: the closure owns its own copy
+                                                            // (`lin_tagged_clone`: a new shell and a retained payload)
+                                                            let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                                                            let c = self.builder.call(clone_fn, &[boxed.into()], "papp_own").try_as_basic_value().unwrap_basic();
+                                                            return (c, 5);
+                                                        }
+                                                        // `box_arg_for_closure_abi` made a FRESH shell, stored as it is. Boxing a string /
+                                                        // array / map / closure / unsealed record takes no reference to the payload, so
+                                                        // take the one the closure releases with the box.
+                                                        let borrows_payload = matches!(&arg_ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Map { .. } | Type::Function { .. })
+                                                            || (matches!(&arg_ty, Type::Object { .. }) && Self::sealed_scalar_fields(&arg_ty).is_none());
+                                                        if borrows_payload {
+                                                            let retain_fn = self.get_or_declare_fn("lin_tagged_retain", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                                                            self.builder.call(retain_fn, &[boxed.into()], "");
+                                                        }
+                                                        (boxed, 5)
                                                     })
-                                                    .collect();
+                                                    .unzip();
                                                 let r = self.build_closure_partial_application_values(
-                                                    cls_ptr.into_pointer_value(), &partials, remaining);
+                                                    cls_ptr.into_pointer_value(), &partials, &partial_kinds, remaining);
                                                 temp_map.insert(*dst, r);
                                                 continue;
                                               }
@@ -2199,7 +2554,11 @@ impl<'ctx> Codegen<'ctx> {
                                                 Type::Function { required, .. } => *required,
                                                 _ => args.len(),
                                             };
-                                            if args.len() < callee_total && args.len() >= callee_required {
+                                            // The bare `Function` annotation never default-fills: its
+                                            // params/required are placeholders, and the closure's
+                                            // descriptor is null for a function without defaults.
+                                            let callee_opaque = matches!(&callee_ty, Type::Function { opaque: true, .. });
+                                            if !callee_opaque && args.len() < callee_total && args.len() >= callee_required {
                                                 let desc_gep = unsafe { self.builder.gep(
                                                     self.context.i8_type(), cls_ptr_v,
                                                     &[i64_ty.const_int(32, false)], "ir_desc_p"
@@ -2223,9 +2582,9 @@ impl<'ctx> Codegen<'ctx> {
                                                 let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
                                                 let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
                                                 let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
-                                                for (av, a_temp) in arg_vals.iter().zip(args.iter()) {
+                                                for (ai, (av, a_temp)) in arg_vals.iter().zip(args.iter()).enumerate() {
                                                     let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                    let boxed = self.box_arg_for_closure_abi(*av, &arg_ty);
+                                                    let boxed = self.box_arg_for_closure_abi(*av, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
                                                     if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
                                                     else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
                                                     fn_param_types.push(ptr_ty.into());
@@ -2279,9 +2638,9 @@ impl<'ctx> Codegen<'ctx> {
                                             let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
                                             let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
                                             let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
-                                            for (av, a_temp) in arg_vals.iter().zip(args.iter()) {
+                                            for (ai, (av, a_temp)) in arg_vals.iter().zip(args.iter()).enumerate() {
                                                 let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                let boxed = self.box_arg_for_closure_abi(*av, &arg_ty);
+                                                let boxed = self.box_arg_for_closure_abi(*av, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
                                                 if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
                                             else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
                                                 fn_param_types.push(ptr_ty.into());
@@ -2491,12 +2850,12 @@ impl<'ctx> Codegen<'ctx> {
                                         }
                                     });
                                     if let Some(disc_val) = disc_val {
-                                        let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type)> = fields
+                                        let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)> = fields
                                             .iter()
                                             .filter_map(|(k, t)| {
                                                 temp_map.get(t).map(|v| {
                                                     let vty = func.temp_types.get(t).cloned().unwrap_or(Type::Null);
-                                                    (k.clone(), *v, vty)
+                                                    (k.clone(), *v, vty, Some(func.repr_of(*t).clone()))
                                                 })
                                             })
                                             .collect();
@@ -2513,6 +2872,18 @@ impl<'ctx> Codegen<'ctx> {
                                     let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = fields.iter().filter_map(|(k, t)| {
                                         temp_map.get(t).map(|v| {
                                             let vty = func.temp_types.get(t).cloned().unwrap_or(Type::Null);
+                                            // Stage 7 / D2: a RAW nullable sealed record bound for a tagged slot
+                                            // is boxed fresh here (its repr is only known at this site); the
+                                            // owned box is then released after the slot copied it.
+                                            let tagged_slot = sf.get(k).is_some_and(|t| Self::field_slot(t).is_tagged());
+                                            if tagged_slot
+                                                && v.is_pointer_value()
+                                                && Self::nullable_sealed_record_type(&vty).is_some()
+                                                && func.repr_of(*t).nullable_record_fields().is_some()
+                                            {
+                                                let boxed = self.box_value_repr(*v, &vty, true);
+                                                return (k.clone(), boxed, sf.get(k).cloned().unwrap_or(Type::TypeVar(u32::MAX)), true);
+                                            }
                                             (k.clone(), *v, vty, false)
                                         })
                                     }).collect();
@@ -2656,106 +3027,34 @@ impl<'ctx> Codegen<'ctx> {
                             let _ = ty;
                             temp_map.insert(*dst, obj_ptr.into());
                         }
-                        Instruction::MakeArray { dst, elements, spreads, elem_ty, inline, columnar: _ } => {
+                        Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
                             let cap = i64_ty.const_int(elements.len().max(4) as u64, false);
-                            // Sealed-record array: three layouts selected by escape analysis.
+                            // Sealed-record array: always 0xFD POINTER-BACKED --
+                            //   lin_sealed_ptr_array_alloc_d(cap, named_desc, heap_desc); each slot is an 8-byte
+                            //   struct pointer and lin_sealed_ptr_array_push retains the struct (+1).
+                            //   Array and temp are independent owners; mutations to the original temp
+                            //   are visible through arr[i] (reference semantics). (The runtime may
+                            //   later repack such an array to a contiguous 0xFE buffer, but only
+                            //   inside `frozen()`.)
                             //
-                            // 0xFC COLUMNAR (`columnar == true`, `inline == true`, all-scalar fields):
-                            //   lin_columnar_array_alloc(cap, n_fields, col_meta, named_desc) — one
-                            //   contiguous column buffer per field. Elements are scatter-pushed via
-                            //   lin_columnar_push_from_sealed; source struct is released at scope exit.
-                            //   All fields are scalars (Phase-1 gate), so no heap-field retain is needed.
-                            //
-                            // 0xFE INLINE (`inline == true`, escape-proven non-aliasing elements):
-                            //   lin_sealed_array_alloc(cap, stride, desc, named_desc) — contiguous
-                            //   value-copy buffer. Each element is byte-copied via
-                            //   lin_sealed_array_push_struct_retaining; source struct is released at
-                            //   scope exit. Heap fields are retained (+1) by push_struct_retaining;
-                            //   scope-exit release on the source struct drops the header only (RC→0 →
-                            //   free struct, but heap fields were already +1'd by push → they survive
-                            //   at rc=1 owned by the array slot). RC is balanced.
-                            //
-                            // 0xFD POINTER-BACKED (`inline == false`, default):
-                            //   lin_sealed_ptr_array_alloc(cap, named_desc) — each slot is an 8-byte
-                            //   struct pointer. lin_sealed_ptr_array_push retains the struct pointer
-                            //   (+1). Array and temp are independent owners; mutations to the original
-                            //   temp are visible through arr[i] (reference semantics).
-                            //
-                            // STAGE 3: the packed-sealed-array decision comes from `func.repr` (the
-                            // pass's `make_array_repr` already applied the `sealed_array_elem` gate —
-                            // sealed element with all-packable fields). The flat-scalar-vs-boxed split
-                            // below is the ORTHOGONAL pre-existing flat-array path (assume sites dispatch
+                            // The packed-sealed-array decision comes from `func.repr` (the pass's
+                            // `make_array_repr` already applied the `sealed_array_elem` gate: sealed
+                            // element with all-packable fields). The flat-scalar-vs-boxed split below
+                            // is the ORTHOGONAL pre-existing flat-array path (assume sites dispatch
                             // on the array TYPE), which repr does not own, so it stays type-driven.
                             let arr_repr = func.repr_of(*dst);
-                            let arr = if arr_repr.is_columnar_array() {
-                                // 0xFC columnar path: scatter each element's fields into column buffers.
-                                let fields = arr_repr.columnar_array_layout().unwrap().clone();
-                                let n_fields = fields.len() as u64;
-                                let col_meta = self.columnar_col_meta_descriptor(&fields);
-                                let named_desc = self.sealed_named_descriptor(&fields);
-                                let n_fields_v = i64_ty.const_int(n_fields, false);
-                                let alloc_fn = self.get_or_declare_fn(
-                                    "lin_columnar_array_alloc",
-                                    ptr_ty.fn_type(&[i64_ty.into(), i64_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
-                                let arr_v = self.builder.call(alloc_fn,
-                                    &[cap.into(), n_fields_v.into(), col_meta.into(), named_desc.into()],
-                                    "ir_colarr").try_as_basic_value().unwrap_basic();
-                                // Emit field_offsets static for lin_columnar_push_from_sealed.
-                                // field_offsets[i] = sealed_field_layout(fields, field_i) for each field.
-                                let field_offsets = self.columnar_field_offsets_global(&fields);
+                            let arr = if let Some(fields) = arr_repr.packed_sealed_array_layout() {
+                                let fields = fields.clone();
+                                let arr_v = self.sealed_ptr_array_alloc(cap, &fields, "ir_sptrr");
                                 let push_fn = self.get_or_declare_fn(
-                                    "lin_columnar_push_from_sealed",
-                                    self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+                                    "lin_sealed_ptr_array_push",
+                                    self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                                 for e_temp in elements {
                                     if let Some(&ev) = temp_map.get(e_temp) {
-                                        self.builder.call(push_fn, &[arr_v.into(), ev.into(), field_offsets.into()], "");
+                                        self.builder.call(push_fn, &[arr_v.into(), ev.into()], "");
                                     }
                                 }
                                 arr_v
-                            } else if let Some(fields) = arr_repr.packed_sealed_array_layout() {
-                                let fields = fields.clone();
-                                let named_desc = self.sealed_named_descriptor(&fields);
-                                if *inline {
-                                    // 0xFE inline path: contiguous value-copy buffer.
-                                    let total = Self::sealed_struct_size(&fields);
-                                    let stride = total - Self::SEALED_HEADER;
-                                    let stride_v = i64_ty.const_int(stride, false);
-                                    // heap_desc: NULL for scalar-only; non-null for heap-field records.
-                                    // `sealed_descriptor` already returns null when there are no heap fields.
-                                    let heap_desc = self.sealed_descriptor(&fields);
-                                    let alloc_fn = self.get_or_declare_fn(
-                                        "lin_sealed_array_alloc",
-                                        ptr_ty.fn_type(&[i64_ty.into(), i64_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
-                                    let arr_v = self.builder.call(alloc_fn,
-                                        &[cap.into(), stride_v.into(), heap_desc.into(), named_desc.into()],
-                                        "ir_sarr").try_as_basic_value().unwrap_basic();
-                                    let push_fn = self.get_or_declare_fn(
-                                        "lin_sealed_array_push_struct_retaining",
-                                        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                                    for e_temp in elements {
-                                        if let Some(&ev) = temp_map.get(e_temp) {
-                                            self.builder.call(push_fn, &[arr_v.into(), ev.into()], "");
-                                        }
-                                    }
-                                    arr_v
-                                } else {
-                                    // 0xFD pointer-backed path (default): retain struct pointer on push.
-                                    let alloc_fn = self.get_or_declare_fn(
-                                        "lin_sealed_ptr_array_alloc",
-                                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                                    let arr_v = self.builder.call(alloc_fn,
-                                        &[cap.into(), named_desc.into()],
-                                        "ir_sptrr").try_as_basic_value().unwrap_basic();
-                                    let push_fn = self.get_or_declare_fn(
-                                        "lin_sealed_ptr_array_push",
-                                        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                                    for e_temp in elements {
-                                        if let Some(&ev) = temp_map.get(e_temp) {
-                                            self.builder.call(push_fn, &[arr_v.into(), ev.into()], "");
-                                        }
-                                    }
-                                    arr_v
-                                }
                             } else if Self::is_flat_scalar(elem_ty) {
                                 let suffix = Self::flat_suffix(elem_ty);
                                 let alloc_fn = self.get_or_declare_fn(
@@ -2790,6 +3089,10 @@ impl<'ctx> Codegen<'ctx> {
                                 arr_v
                             } else {
                                 let arr_v = self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr").try_as_basic_value().unwrap_basic();
+                                let packed_sum_arr_elem: Option<Type> = match func.temp_types.get(dst) {
+                                    Some(Type::Array(e)) if Self::is_sum_type(e) => Some((**e).clone()),
+                                    _ => None,
+                                };
                                 let spread_fn = if !spreads.is_empty() {
                                     Some(self.get_or_declare_fn(
                                         "lin_array_spread_into",
@@ -2816,6 +3119,28 @@ impl<'ctx> Codegen<'ctx> {
                                         {
                                             // Raw sealed pointer (or null) into a union-typed slot (ADR-095).
                                             self.push_raw_nullable_record(arr_v, ev.into_pointer_value());
+                                        } else if let Some(sum_ty) = packed_sum_arr_elem.as_ref().filter(|_| {
+                                            ev.is_pointer_value()
+                                                && !kp_array_elem_coerce.contains(e_temp)
+                                                && er.sumnode_sum_ty().is_none()
+                                                && er.nullable_sumnode_sum_ty().is_none()
+                                        }) {
+                                            // A boxed element of a sum-typed array literal (a materialised
+                                            // map from an object literal, or a node already boxed): project
+                                            // it to a node ONCE here and store it keep-packed, so every later
+                                            // element read is a zero-copy unwrap instead of a re-projection.
+                                            // The array takes over the box's payload reference, so that
+                                            // reference is dropped once the node owns its own; the shell is
+                                            // still freed by the IR's `FreeBoxShell`.
+                                            let node = self.sumnode_project_from_boxed(ev, sum_ty, sum_ty, llvm_fn);
+                                            let kp_box = self.compile_ir_box_keep_sumnode(node);
+                                            self.push_tagged_val(arr_v, kp_box, elem_ty);
+                                            let free_box = self.get_or_declare_fn("lin_tagged_free_box",
+                                                void_ty.fn_type(&[ptr_ty.into()], false));
+                                            self.builder.call(free_box, &[kp_box.into()], "");
+                                            let rel_payload = self.get_or_declare_fn("lin_tagged_release_payload",
+                                                void_ty.fn_type(&[ptr_ty.into()], false));
+                                            self.builder.call(rel_payload, &[ev.into()], "");
                                         } else {
                                             self.tagged_array_push_value(arr_v, ev, elem_ty);
                                         }
@@ -2878,10 +3203,16 @@ impl<'ctx> Codegen<'ctx> {
                                     let wrapper_fn = self.boxed_abi_wrapper_full(
                                         callee_fn, ret.as_ref(), arg_tys.as_deref(), true);
                                     let fn_ptr = wrapper_fn.as_global_value().as_pointer_value();
-                                    let capture_vals: Vec<BasicValueEnum> = captures
+                                    // Keep each capture paired with ITS release kind: a capture whose temp
+                                    // was never materialised is dropped together with its kind, so the
+                                    // env slots and the descriptor can never go out of step (a shifted
+                                    // kind would `lin_cell_retain` a non-cell).
+                                    debug_assert_eq!(captures.len(), capture_kinds.len());
+                                    let (capture_vals, kinds): (Vec<BasicValueEnum>, Vec<u8>) = captures
                                         .iter()
-                                        .filter_map(|c| temp_map.get(c).copied())
-                                        .collect();
+                                        .zip(capture_kinds.iter())
+                                        .filter_map(|(c, k)| temp_map.get(c).copied().map(|v| (v, k.code())))
+                                        .unzip();
                                     // Per-capture release kinds (ADR-041 owning captures). The env
                                     // OWNS one reference per owning capture, so the capture
                                     // descriptor is ALWAYS emitted: `lin_closure_release` walks it
@@ -2889,7 +3220,6 @@ impl<'ctx> Codegen<'ctx> {
                                     // reuses the same encoding (CaptureRelease::code). The lowerer
                                     // already computed these in lockstep with the retain/CloneBox it
                                     // emitted, so codegen does not re-derive from temp types.
-                                    let kinds: Vec<u8> = capture_kinds.iter().map(|k| k.code()).collect();
                                     self.make_closure_struct_desc_caps(
                                         fn_ptr.into(), &capture_vals, descriptor,
                                         Some(&kinds),
@@ -2993,7 +3323,8 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::FieldSet { object, field, value, obj_ty, val_ty } => {
                             if let (Some(&obj_v), Some(&val_v)) = (temp_map.get(object), temp_map.get(value)) {
                                 let obj_repr = func.repr_of(*object);
-                                self.compile_ir_field_set(obj_v, field, val_v, obj_ty, val_ty, &obj_repr);
+                                let val_repr = func.repr_of(*value);
+                                self.compile_ir_field_set(obj_v, field, val_v, obj_ty, val_ty, &obj_repr, &val_repr);
                             }
                         }
                         Instruction::SealedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {
@@ -3022,8 +3353,20 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::ObjectRest { dst, src, src_ty, exclude } => {
                             if let Some(&src_v) = temp_map.get(src) {
                                 // Unbox a boxed Json/union object to the raw LinMap*.
-                                let src_obj = if Self::is_union_type(src_ty) && src_v.is_pointer_value() {
-                                    self.builder.call(self.rt.unbox_ptr, &[src_v.into()], "orest_unbox").try_as_basic_value().unwrap_basic()
+                                // A PACKED record source is a sealed struct, not a LinMap: materialize it to a
+                                // transient map first (released after the copy) — `lin_map_copy_except` would
+                                // otherwise read the struct as a map header.
+                                let packed_fields = Self::sealed_fields(src_ty).cloned();
+                                let mat_src = match (&packed_fields, src_v.is_pointer_value()) {
+                                    (Some(f), true) => Some(self.sealed_materialize_to_map(src_v, f)),
+                                    _ => None,
+                                };
+                                // A boxed source may hold a packed `TAG_RECORD` (stage 7 / D2): force a +1 map.
+                                let forced_src = Self::is_union_type(src_ty) && src_v.is_pointer_value() && mat_src.is_none();
+                                let src_obj = if let Some(m) = mat_src {
+                                    m
+                                } else if forced_src {
+                                    self.builder.call(self.rt.map_force, &[src_v.into()], "orest_force").try_as_basic_value().unwrap_basic()
                                 } else { src_v };
                                 // Phase 2: open objects are LinMap* now.
                                 let i32_zero_rest = i32_ty.const_int(0, false);
@@ -3045,6 +3388,9 @@ impl<'ctx> Codegen<'ctx> {
                                 let keys_ptr = self.builder.pointer_cast(keys_arr, ptr_ty, "orest_kps");
                                 self.builder.call(exclude_fn,
                                     &[rest_obj.into(), src_obj.into(), keys_ptr.into(), i32_ty.const_int(n_exc as u64, false).into()], "");
+                                if mat_src.is_some() || forced_src {
+                                    self.builder.call(self.rt.map_release, &[src_obj.into()], "");
+                                }
                                 let boxed = self.builder.call(self.rt.box_map, &[rest_obj.into()], "orest_boxed_map").try_as_basic_value().unwrap_basic();
                                 temp_map.insert(*dst, boxed);
                             }
@@ -3066,6 +3412,35 @@ impl<'ctx> Codegen<'ctx> {
                                 };
                                 temp_map.insert(*dst, result);
                             }
+                        }
+                        Instruction::GlobalValSet { slot, value, ty: _, immutable: _ }
+                            if Self::is_init_flag_slot(*slot) && temp_map.contains_key(value) =>
+                        {
+                            // A once-init "done" flag (entry module / lazy import init, #298): a release
+                            // store, so a thread that observes it set also observes the definition's
+                            // stores (arm64 does not order them otherwise). Stored as an i8.
+                            let v = temp_map[value].into_int_value();
+                            let i8t = self.context.i8_type();
+                            let glob = *ir_global_vals.entry(*slot).or_insert_with(|| {
+                                Self::add_module_global(&self.module, i8t.into(), *slot, false, self.debug)
+                            });
+                            let ext = self.builder.build_int_z_extend(v, i8t, "flag_ext").unwrap();
+                            let st = self.builder.build_store(glob.as_pointer_value(), ext).unwrap();
+                            st.set_atomic_ordering(inkwell::AtomicOrdering::Release).unwrap();
+                            st.set_alignment(1).unwrap();
+                        }
+                        Instruction::GlobalValGet { dst, slot, ty: _, immutable: _ } if Self::is_init_flag_slot(*slot) => {
+                            // Acquire load of the once-init "done" flag (pairs with the release store).
+                            let i8t = self.context.i8_type();
+                            let glob = *ir_global_vals.entry(*slot).or_insert_with(|| {
+                                Self::add_module_global(&self.module, i8t.into(), *slot, false, self.debug)
+                            });
+                            let ld = self.builder.build_load(i8t, glob.as_pointer_value(), "flag_ld").unwrap();
+                            let ldi = ld.as_instruction_value().expect("load is an instruction");
+                            ldi.set_atomic_ordering(inkwell::AtomicOrdering::Acquire).unwrap();
+                            ldi.set_alignment(1).unwrap();
+                            let b = self.builder.build_int_truncate(ld.into_int_value(), self.context.bool_type(), "flag_b").unwrap();
+                            temp_map.insert(*dst, b.into());
                         }
                         Instruction::GlobalValSet { slot, value, ty, immutable } => {
                             if let Some(&v) = temp_map.get(value) {
@@ -3130,9 +3505,20 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                     slot
                                 } else {
+                                    // Refcounted heap cell (`lin_cell_alloc`): rc 1 for the
+                                    // creator, content kind in the header for the last owner.
                                     let size = llvm_ty.size_of().unwrap();
                                     let size_i64 = self.builder.int_z_extend_or_bit_cast(size, i64_ty, "cell_sz");
-                                    self.builder.call(self.rt.alloc, &[size_i64.into()], "ir_cell").try_as_basic_value().unwrap_basic().into_pointer_value()
+                                    // The content kind is the SAME `lin_ir::cell_content_kind` the closure
+                                    // capture descriptor records: the runtime releases the value on the
+                                    // last drop, and deep-copies it for a worker, off this one byte.
+                                    let kind = lin_ir::lower::cell_content_kind(ty).code();
+                                    let kind_v = i64_ty.const_int(kind as u64, false);
+                                    let alloc_fn = self.get_or_declare_fn(
+                                        "lin_cell_alloc",
+                                        ptr_ty.fn_type(&[i64_ty.into(), i64_ty.into()], false),
+                                    );
+                                    self.builder.call(alloc_fn, &[size_i64.into(), kind_v.into()], "ir_cell").try_as_basic_value().unwrap_basic().into_pointer_value()
                                 };
                                 self.builder.store(cell, v);
                                 temp_map.insert(*dst, cell.into());
@@ -3176,33 +3562,26 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::FreeCell { cell, ty, stack } => {
                             if let Some(&c) = temp_map.get(cell) {
                                 if c.is_pointer_value() {
-                                    // Release the cell's CURRENT owned value, then free the cell
-                                    // allocation. Mirrors CellSet's release-old (the cell holds
-                                    // exactly one independent reference to its current value), but
-                                    // there is no new value to store — this is the cell's final
-                                    // teardown at the creating function's scope exit. Only emitted
-                                    // for provably-non-escaping cells (lowerer escape analysis), so
-                                    // no surviving closure can read the cell after this.
-                                    let llvm_ty = self.llvm_type(ty);
-                                    if Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty) {
-                                        let old = self.builder
-                                            .load(llvm_ty, c.into_pointer_value(), "ir_cell_final");
-                                        self.emit_release(old, ty);
-                                    }
-                                    // A stack (alloca) cell has no heap allocation — the
-                                    // contents-release above is still required (the cell owned one
-                                    // reference to its value), but there is nothing to `lin_cell_free`.
-                                    // The alloca is reclaimed automatically when the frame returns.
-                                    if !*stack {
-                                        // Free the raw cell allocation (no refcount header). Size
-                                        // matches MakeCell's `lin_alloc(size_of ty)`.
-                                        let size = llvm_ty.size_of().unwrap();
-                                        let size_i64 = self.builder.int_z_extend_or_bit_cast(size, i64_ty, "cell_free_sz");
-                                        let free_fn = self.get_or_declare_fn(
-                                            "lin_cell_free",
-                                            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into()], false),
+                                    if *stack {
+                                        // A stack (alloca) cell is unshared: release its current
+                                        // value (the cell owned one reference to it); the alloca
+                                        // itself is reclaimed with the frame.
+                                        let llvm_ty = self.llvm_type(ty);
+                                        if Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty) {
+                                            let old = self.builder
+                                                .load(llvm_ty, c.into_pointer_value(), "ir_cell_final");
+                                            self.emit_release(old, ty);
+                                        }
+                                    } else {
+                                        // Heap cells are refcounted: drop the creating function's
+                                        // reference. The last owner (this function, or a closure
+                                        // env that captured the cell) runs the value's drop glue
+                                        // and frees the allocation.
+                                        let rel_fn = self.get_or_declare_fn(
+                                            "lin_cell_release",
+                                            self.context.void_type().fn_type(&[ptr_ty.into()], false),
                                         );
-                                        self.builder.call(free_fn, &[c.into_pointer_value().into(), size_i64.into()], "");
+                                        self.builder.call(rel_fn, &[c.into_pointer_value().into()], "");
                                     }
                                 }
                             }
@@ -3378,12 +3757,45 @@ impl<'ctx> Codegen<'ctx> {
                                         continue;
                                     }
                                 }
+                                if kp_array_elem_coerce.contains(dst) && sv.is_pointer_value() {
+                                    self.emit_rc_retain_inline(sv.into_pointer_value());
+                                    let boxed = self.compile_ir_box_keep_sumnode(sv);
+                                    temp_map.insert(*dst, boxed);
+                                    continue;
+                                }
                                 // The SOURCE operand's repr decides the sum-type coercion direction:
                                 // a SumNode source materializes/projects via the `sumnode_*` helpers,
                                 // not the boxed `sealed_project_from`/`box` path (which would read a
                                 // SumNode pointer as a TaggedVal → UAF). Threaded for the call ABI.
+                                // The conversion table (lin_ir::conv) decides WHAT this crossing is. The
+                                // pure scalar kinds are executed straight from it; every other kind still
+                                // runs the repr-aware cascade below (migrated kind by kind).
+                                let conv = lin_ir::conv_convert(from_ty, to_ty);
+                                if let Some(p) = conv {
+                                    if matches!(p.kind, lin_ir::ConvKind::NumCast | lin_ir::ConvKind::IntResize) {
+                                        let result = self.compile_numeric_convert(sv, from_ty, to_ty);
+                                        temp_map.insert(*dst, result);
+                                        continue;
+                                    }
+                                }
                                 let src_repr = func.repr_of(*src);
                                 let result = self.compile_ir_coerce_with_repr(sv, from_ty, to_ty, &src_repr, llvm_fn);
+                                // Checker: a crossing the table calls the identity must not change the
+                                // value. `LIN_CONV_TRACE=1` lists the cases where the cascade does more
+                                // than the table says (hidden conversions the table does not name yet).
+                                // (`Named -> sealed record` is exempt: whether codegen projects a fresh struct
+                                // or forwards the raw pointer depends on the source temp's repr, which a
+                                // type-only table cannot state.)
+                                let repr_dependent = matches!(from_ty, lin_check::types::Type::Named(_))
+                                    && Self::sealed_scalar_fields(to_ty).is_some();
+                                if conv.is_none() && result != sv && !repr_dependent {
+                                    if std::env::var_os("LIN_CONV_DRIFT").is_some() {
+                                        panic!("LIN_CONV_DRIFT: codegen converted {from_ty:?} -> {to_ty:?}, which the conversion table calls an identity");
+                                    }
+                                    if std::env::var_os("LIN_CONV_TRACE").is_some() {
+                                        eprintln!("LIN_CONV_CG identity-but-changed {:?} -> {:?}", from_ty, to_ty);
+                                    }
+                                }
                                 // `Named` -> sealed record: the lowerer registers `dst` OWNED (a boxed
                                 // source is PROJECTED into a fresh +1 struct). When the source was
                                 // already the raw sealed pointer (a `T | Null` slot's NullableRecord
@@ -3457,8 +3869,8 @@ impl<'ctx> Codegen<'ctx> {
                                     // debug location so they don't inherit a stale `!dbg` scoped to a
                                     // prior instruction (which the LLVM verifier rejects as pointing at
                                     // the wrong subprogram). The dbg.declare carries its own location.
-                                    let saved_loc = self.builder.get_current_debug_location();
-                                    self.builder.unset_current_debug_location();
+                                    let saved_loc = self.current_dbg_loc.get();
+                                    self.unset_dbg_loc();
                                     // Place the home alloca at the TOP of the function entry block (not
                                     // in the current — possibly loop — block), so it is allocated once.
                                     let entry_bb = llvm_fn.get_first_basic_block().unwrap();
@@ -3471,7 +3883,7 @@ impl<'ctx> Codegen<'ctx> {
                                     self.builder.position_at_end(cur_block);
                                     self.builder.store(home, v);
                                     if let Some(loc) = saved_loc {
-                                        self.builder.set_current_debug_location(loc);
+                                        self.set_dbg_loc(loc);
                                     }
                                     self.debug_info.as_mut().unwrap().declare_local(
                                         self.context,
@@ -3523,7 +3935,11 @@ impl<'ctx> Codegen<'ctx> {
                                     let slot_val = self.builder.load(llvm_ty, *slot, "tco_fslot");
                                     if slot_val.is_pointer_value() {
                                         let repr = func.repr_of(*_t).clone();
-                                        self.emit_tco_release_final(llvm_fn, *owns, slot_val.into_pointer_value(), &tco_entry_ptrs, ty, &repr);
+                                        // an EXACT slot (rc_insert) owns exactly when its flag is set: a loop-owned
+                                        // value may legitimately equal a borrowed entry pointer (a swap), so no guard
+                                        let exact = i.checked_sub(if func.is_closure { 1 } else { 0 }).is_some_and(|u| func.tco_exact_slots.contains(&u));
+                                        let entries: &[inkwell::values::PointerValue<'ctx>] = if exact { &[] } else { &tco_entry_ptrs };
+                                        self.emit_tco_release_final(llvm_fn, *owns, tco_def.get(i).copied().flatten(), slot_val.into_pointer_value(), entries, ty, &repr);
                                     }
                                 }
                             }
@@ -3560,7 +3976,11 @@ impl<'ctx> Codegen<'ctx> {
                                     let slot_val = self.builder.load(llvm_ty, *slot, "tco_fslot");
                                     if slot_val.is_pointer_value() {
                                         let repr = func.repr_of(*_t).clone();
-                                        self.emit_tco_release_final(llvm_fn, *owns, slot_val.into_pointer_value(), &tco_entry_ptrs, ty, &repr);
+                                        // an EXACT slot (rc_insert) owns exactly when its flag is set: a loop-owned
+                                        // value may legitimately equal a borrowed entry pointer (a swap), so no guard
+                                        let exact = i.checked_sub(if func.is_closure { 1 } else { 0 }).is_some_and(|u| func.tco_exact_slots.contains(&u));
+                                        let entries: &[inkwell::values::PointerValue<'ctx>] = if exact { &[] } else { &tco_entry_ptrs };
+                                        self.emit_tco_release_final(llvm_fn, *owns, tco_def.get(i).copied().flatten(), slot_val.into_pointer_value(), entries, ty, &repr);
                                     }
                                 }
                             }
@@ -3629,7 +4049,7 @@ impl<'ctx> Codegen<'ctx> {
                         let new_ptrs: Vec<inkwell::values::PointerValue<'ctx>> = new_vals
                             .iter()
                             .enumerate()
-                            .filter(|(i, _)| !fresh.contains(i))
+                            .filter(|(i, _)| !fresh.contains(i) && !func.tco_exact_slots.contains(i))
                             .map(|(_, v)| v)
                             .filter_map(|v| v.and_then(|v| if v.is_pointer_value() { Some(v.into_pointer_value()) } else { None }))
                             .collect();
@@ -3651,13 +4071,33 @@ impl<'ctx> Codegen<'ctx> {
                         // Only release when this slot's value was stored by a prior tail iteration
                         // (`tco_owns[pi]` is true) — never the borrowed entry param — AND the old
                         // pointer differs from every new arg value being stored this iteration.
+                        // An EXACT slot (rc_insert, `tco_exact_slots`) follows the pass's protocol: its own parameter
+                        // passed through is untouched; anything else drops the slot's loop-owned old value
+                        // unconditionally (a `fresh` argument carries its own +1, so aliasing is not a reason to skip).
+                        let exact = |i: usize| func.tco_exact_slots.contains(&i);
+                        let pass_through = |i: usize| exact(i) && args[i] == func.params[i + env_offset].0;
+                        // #337: a heuristic (non-exact) slot flags itself loop-owned after ANY back-edge store, including
+                        // one that merely moved a BORROWED entry value into it (a swap/rotation, or a pass-through next
+                        // to a replaced slot). Releasing that value on a later back-edge frees the caller's array, so the
+                        // release also skips every entry pointer, unless the slot's value arrived as a `fresh` argument
+                        // (its own +1; the `tco_def` flag), which may legitimately equal an entry pointer.
+                        let entry_ptr_list: Vec<inkwell::values::PointerValue<'ctx>> = (0..func.params.len())
+                            .filter_map(|i| llvm_fn.get_nth_param(i as u32))
+                            .filter(|p| p.is_pointer_value())
+                            .map(|p| p.into_pointer_value())
+                            .collect();
                         for i in 0..new_vals.len() {
                             let pi = i + env_offset;
+                            if pass_through(i) {
+                                continue;
+                            }
                             if let (Some(old), Some(Some(owns))) = (old_vals[i], tco_owns.get(pi)) {
                                 if old.is_pointer_value() {
                                     let (t, ty) = &func.params[pi];
                                     let repr = func.repr_of(*t).clone();
-                                    self.emit_tco_release_old(llvm_fn, *owns, old.into_pointer_value(), &new_ptrs, ty, &repr);
+                                    let guard: &[inkwell::values::PointerValue<'ctx>] = if exact(i) { &[] } else { &new_ptrs };
+                                    let entry_guard: &[inkwell::values::PointerValue<'ctx>] = if exact(i) { &[] } else { &entry_ptr_list };
+                                    self.emit_tco_release_old(llvm_fn, *owns, tco_def.get(pi).copied().flatten(), old.into_pointer_value(), guard, entry_guard, ty, &repr);
                                 }
                             }
                         }
@@ -3666,11 +4106,19 @@ impl<'ctx> Codegen<'ctx> {
                         let bool_ty = self.context.bool_type();
                         for (i, &v) in new_vals.iter().enumerate() {
                             let pi = i + env_offset;
+                            if pass_through(i) {
+                                continue;
+                            }
                             if let (Some(v), Some(slot)) = (v, param_allocs.get(pi)) {
                                 self.builder.store(*slot, v);
                             }
                             if let Some(Some(owns)) = tco_owns.get(pi) {
-                                self.builder.store(*owns, bool_ty.const_int(1, false));
+                                // an exact slot is loop-owned only when it was handed a `fresh` +1
+                                let owned = !exact(i) || fresh.contains(&i);
+                                self.builder.store(*owns, bool_ty.const_int(owned as u64, false));
+                                if let Some(Some(def)) = tco_def.get(pi) {
+                                    self.builder.store(*def, bool_ty.const_int(fresh.contains(&i) as u64, false));
+                                }
                             }
                         }
                         if let Some(first_ir_bb) = func.blocks.first().and_then(|b| ir_block_to_llvm.get(&b.id)) {
@@ -3741,6 +4189,10 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
         }
+        // Don't leak the last function's `DILocation` into whatever the builder emits next.
+        if self.debug_info.is_some() {
+            self.unset_dbg_loc();
+        }
     }
 }
 
@@ -3766,3 +4218,48 @@ fn type_mentions_typevar(ty: &Type) -> bool {
         _ => false,
     }
 }
+
+/// Align every emitted function to 64 bytes (and raise the `.text` section alignment to match) so
+/// the program's performance does not depend on where the linker places its code relative to the
+/// runtime archive (issue #321). Without it a hot inner loop lands at an arbitrary 16-byte offset
+/// inside a 64-byte fetch line, and ANY change to code laid out before it (a runtime edit, an
+/// unrelated function) moves it: `compare/dijkstra` swung 0.17 s to 0.24 s on identical generated
+/// code. `--align-loops` does not help here (the loop was already fall-through-aligned inside
+/// the function); function alignment pins the whole function's position. `--align-all-nofallthru-blocks=6` additionally puts blocks reached only by a jump (loop headers after a `jmp`) on a 64-byte line, so a loop's position no longer depends on how much code precedes it inside its function (dijkstra `step`, #346 investigation). Override or disable with
+/// `LIN_LAYOUT_FLAGS` (whitespace-separated LLVM options, e.g. `--align-all-functions=4`).
+fn set_layout_options() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let argv0 = CString::new("lin").unwrap();
+        let default = "--align-all-functions=6 --align-all-nofallthru-blocks=6";
+        let raw = std::env::var("LIN_LAYOUT_FLAGS").unwrap_or_else(|_| default.to_string());
+        // Only codegen options are supported. `-help`/`-version`/`-print-*` make LLVM's option
+        // parser call exit(0), so refuse them (and fall back to the default).
+        let bad = |t: &str| {
+            let n = t.trim_start_matches('-');
+            n.starts_with("help") || n.starts_with("version") || n.starts_with("print-")
+        };
+        let raw = if raw.split_whitespace().any(bad) {
+            eprintln!("warning: LIN_LAYOUT_FLAGS ignored: help/version/print-* options are not supported");
+            default.to_string()
+        } else {
+            raw
+        };
+        let args: Vec<CString> = raw.split_whitespace().map(|s| CString::new(s).unwrap()).collect();
+        let mut argv: Vec<*const std::os::raw::c_char> = vec![argv0.as_ptr()];
+        argv.extend(args.iter().map(|a| a.as_ptr()));
+        let _guard = LLVM_OPTIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            llvm_sys::support::LLVMParseCommandLineOptions(
+                argv.len() as i32,
+                argv.as_ptr(),
+                std::ptr::null(),
+            );
+        }
+    });
+}
+
+/// LLVM's `cl::ParseCommandLineOptions` mutates process-global state and is not thread-safe;
+/// every caller (PGO-use, layout options) takes this lock.
+static LLVM_OPTIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -84,6 +84,7 @@ impl<'ctx> Codegen<'ctx> {
         self.mark_user_fn_nounwind(wf);
         self.add_fn_attrs(wf, &["alwaysinline"]);
         let saved_block = self.builder.get_insert_block();
+        let saved_dbg = self.enter_helper_fn_dbg();
         let entry = self.context.append_basic_block(wf, "entry");
         self.builder.position_at_end(entry);
         // Forwarded args to the concrete body. For a closure body, pass the env (wrapper param 0)
@@ -133,6 +134,23 @@ impl<'ctx> Codegen<'ctx> {
                 projected_nr_args.push((proj, fields));
                 fwd_args.push(proj.into());
                 continue;
+            }
+            // A `Never`-typed param (e.g. the element param of a callback over an empty `[]`
+            // literal, whose element type has no binding) is lowered as an `i8` placeholder
+            // (types.rs), but `unbox_value` passes the boxed `ptr` through for `Never` — an invalid
+            // `ptr`-for-`i8` call that only an optimising build happens to erase (#350). A `Never`
+            // value can never exist, so this wrapper is unreachable in a correct program: make the
+            // whole wrapper body an abort with a message rather than forwarding a made-up value.
+            if matches!(lin_ty, Type::Never) {
+                let msg = self.compile_string_lit("internal error: callback invoked with a value of type Never (its element type was never inferred)");
+                let zero_i32 = self.context.i32_type().const_zero();
+                self.builder.call(self.rt.panic, &[msg.into(), zero_i32.into(), zero_i32.into()], "");
+                self.builder.unreachable();
+                if let Some(sb) = saved_block {
+                    self.builder.position_at_end(sb);
+                }
+                self.leave_helper_fn_dbg(saved_dbg);
+                return wf;
             }
             let unboxed = self.unbox_value(boxed_arg, &lin_ty);
             // A sum-typed arg is projected into a FRESH `*SumNode` the wrapper owns; the body only
@@ -226,18 +244,40 @@ impl<'ctx> Codegen<'ctx> {
                     let b = self.box_nullable_record(rv.into_pointer_value(), wf_llvm);
                     self.emit_raw_nullable_record_release(rv.into_pointer_value(), &fields);
                     b
-                } else if Self::is_union_type(&lin_ty) { rv } else {
-                    let boxed_rv = self.box_value(rv, &lin_ty);
-                    // A SEALED-record return is an owned +1 packed struct that `box_value`
-                    // MATERIALIZES into a fresh boxed map (a copy): the original struct is
-                    // otherwise orphaned (#201).
-                    if rv.is_pointer_value() {
-                        if let Some(f) = Self::sealed_scalar_fields(&lin_ty) {
-                            let f = f.clone();
-                            self.emit_sealed_release(rv, &f);
-                        }
-                    }
+                } else if Self::is_sum_type(&lin_ty) && rv.is_pointer_value() {
+                    // A sum-typed return is an owned `*SumNode`, NOT a `TaggedVal*`: materialize it
+                    // to a boxed map for the boxed-ABI caller and drop the body's +1 on the node.
+                    // (Passing the raw node through as "already boxed" only worked while the body
+                    // happened to return a box, #302.)
+                    let wf_llvm = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    let obj = self.sumnode_materialize_to_object(rv, &lin_ty, wf_llvm);
+                    let b = self.box_map_of(obj);
+                    let total = Self::sumnode_total_size(&lin_ty);
+                    let size = self.context.i64_type().const_int(total, false);
+                    self.builder.call(self.rt.sumnode_release, &[rv.into(), size.into()], "");
+                    b
+                } else if let (Some(sum_ty), true) = (Self::nullable_sum_type(&lin_ty), rv.is_pointer_value()) {
+                    // ADR-099: an `S | Null` return is an owned raw nullable `*SumNode`: box it (a
+                    // fresh materialised map, or a null box) and drop the body's +1 on the node. The
+                    // generic `box_value` path below only borrows it, which leaked the node per call
+                    // (#407). `lin_sumnode_release` is null-safe.
+                    let wf_llvm = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    let b = self.box_nullable_sumnode(rv.into_pointer_value(), &sum_ty, wf_llvm);
+                    let total = Self::sumnode_total_size(&sum_ty);
+                    let size = self.context.i64_type().const_int(total, false);
+                    self.builder.call(self.rt.sumnode_release, &[rv.into(), size.into()], "");
+                    b
+                } else if Self::is_union_type(&lin_ty) { rv } else if let (Some(f), true) = (Self::sealed_scalar_fields(&lin_ty), rv.is_pointer_value()) {
+                    // A SEALED-record return is an owned +1 packed struct. Box it by pointer
+                    // (`TAG_RECORD` retains the struct) and drop the body's +1, so the box holds the
+                    // one reference; the caller reads it back through the same-descriptor alias and
+                    // releases the box.
+                    let f = f.clone();
+                    let boxed_rv = self.builder.call(self.rt.box_record, &[rv.into()], "box_ret_rec").try_as_basic_value().unwrap_basic();
+                    self.emit_sealed_release(rv, &f);
                     boxed_rv
+                } else {
+                    self.box_value(rv, &lin_ty)
                 }
                 }
             }
@@ -247,6 +287,7 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(sb) = saved_block {
             self.builder.position_at_end(sb);
         }
+        self.leave_helper_fn_dbg(saved_dbg);
         wf
     }
 
@@ -271,22 +312,104 @@ impl<'ctx> Codegen<'ctx> {
     /// arguments arrive as already-compiled LLVM values rather than TypedExprs. Builds a
     /// closure {wrapper_fn, env} capturing the partials; the wrapper loads them and calls
     /// `llvm_fn` with partials ++ remaining params.
+    /// A partial application's closure OWNS the arguments it was given: they must outlive the call that built it
+    /// (the caller releases its own references after the call, and the callee only borrows). Takes the closure's
+    /// reference to `v` (a retain, or a fresh box for a union) and returns the value to store with the capture-release
+    /// kind (`CaptureRelease::code`) `lin_closure_release` uses to drop it. A scalar needs neither.
+    pub(crate) fn own_partial_arg(&mut self, v: BasicValueEnum<'ctx>, ty: &Type, repr: &lin_ir::repr::Repr) -> (BasicValueEnum<'ctx>, u8) {
+        use lin_ir::repr::{Layout, Repr};
+        if !v.is_pointer_value() {
+            return (v, 0);
+        }
+        let ptr = v.into_pointer_value();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        if let Repr::Packed(layout) = repr {
+            let kind = match layout {
+                Layout::SumNode { .. } | Layout::NullableSumNode { .. } => 8,
+                Layout::PackedStruct { .. } | Layout::NullableRecord { .. } => 7,
+                _ => 2,
+            };
+            self.emit_rc_retain_inline(ptr);
+            return (v, kind);
+        }
+        if Self::is_union_type(ty) {
+            let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+            let c = self.builder.call(clone_fn, &[ptr.into()], "papp_own").try_as_basic_value().unwrap_basic();
+            return (c, 5);
+        }
+        let kind = match ty {
+            Type::Str | Type::StrLit(_) => 1,
+            Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) => 2,
+            Type::Map { .. } | Type::Object { .. } => 3,
+            Type::Function { .. } => 4,
+            _ => 0,
+        };
+        if kind != 0 {
+            self.emit_rc_retain_inline(ptr);
+        }
+        (v, kind)
+    }
+
+    /// Widen a captured value to an 8-byte env slot (`lin_closure_release` addresses capture `i` at env offset
+    /// `8 + 8 * i`): a pointer or an `i64`.
+    fn to_env_slot(&mut self, v: BasicValueEnum<'ctx>) -> BasicValueEnum<'ctx> {
+        let i64_ty = self.context.i64_type();
+        match v {
+            BasicValueEnum::PointerValue(_) => v,
+            BasicValueEnum::IntValue(iv) => self.builder.int_z_extend_or_bit_cast(iv, i64_ty, "papp_slot").into(),
+            BasicValueEnum::FloatValue(fv) => {
+                let bits = if fv.get_type() == self.context.f32_type() {
+                    let b = self.builder.bit_cast(fv, self.context.i32_type(), "papp_f32").into_int_value();
+                    self.builder.int_z_extend_or_bit_cast(b, i64_ty, "papp_slot")
+                } else {
+                    self.builder.bit_cast(fv, i64_ty, "papp_f64").into_int_value()
+                };
+                bits.into()
+            }
+            _ => self.context.ptr_type(AddressSpace::default()).const_null().into(),
+        }
+    }
+
+    /// Inverse of [`to_env_slot`]: `slot` (a pointer or an `i64`) back to the captured value's type `ty`.
+    fn from_env_slot(&mut self, slot: BasicValueEnum<'ctx>, ty: BasicTypeEnum<'ctx>) -> BasicValueEnum<'ctx> {
+        match (slot, ty) {
+            (BasicValueEnum::IntValue(iv), BasicTypeEnum::IntType(t)) => self.builder.int_truncate_or_bit_cast(iv, t, "papp_unslot").into(),
+            (BasicValueEnum::IntValue(iv), BasicTypeEnum::FloatType(t)) => {
+                if t == self.context.f32_type() {
+                    let b = self.builder.int_truncate_or_bit_cast(iv, self.context.i32_type(), "papp_unslot");
+                    self.builder.bit_cast(b, t, "papp_unf32")
+                } else {
+                    self.builder.bit_cast(iv, t, "papp_unf64")
+                }
+            }
+            _ => slot,
+        }
+    }
+
     pub(crate) fn build_partial_application_values(
         &mut self,
         llvm_fn: FunctionValue<'ctx>,
         compiled_partials: &[BasicValueEnum<'ctx>],
+        kinds: &[u8],
         remaining_params: &[Type],
         final_ret: &Type,
     ) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
 
-        let env_field_types: Vec<BasicTypeEnum> = compiled_partials.iter().map(|v| v.get_type()).collect();
+        // Env `{ u64 size, slot0, slot1, ... }`, every slot 8 bytes: the closure owns its captures and
+        // `lin_closure_release` walks them at offset `8 + 8 * i` (the layout of every other closure env).
+        let partial_types: Vec<BasicTypeEnum> = compiled_partials.iter().map(|v| v.get_type()).collect();
+        let slots: Vec<BasicValueEnum> = compiled_partials.iter().map(|v| self.to_env_slot(*v)).collect();
+        let mut env_field_types: Vec<BasicTypeEnum> = vec![i64_ty.into()];
+        env_field_types.extend(slots.iter().map(|v| v.get_type()));
         let env_struct_ty = self.context.struct_type(&env_field_types, false);
-        let env_size = env_struct_ty.size_of().unwrap();
-        let env_size_i64 = self.builder.int_z_extend_or_bit_cast(env_size, self.context.i64_type(), "papp_env_sz");
+        let env_size_i64 = i64_ty.const_int(8 + 8 * slots.len() as u64, false);
         let env_ptr = self.builder.call(self.rt.alloc, &[env_size_i64.into()], "papp_env").try_as_basic_value().unwrap_basic().into_pointer_value();
-        for (i, val) in compiled_partials.iter().enumerate() {
-            let field = self.builder.struct_gep(env_struct_ty, env_ptr, i as u32, "papp_f");
+        let hdr = self.builder.struct_gep(env_struct_ty, env_ptr, 0, "papp_hdr");
+        self.builder.store(hdr, env_size_i64);
+        for (i, val) in slots.iter().enumerate() {
+            let field = self.builder.struct_gep(env_struct_ty, env_ptr, (i + 1) as u32, "papp_f");
             self.builder.store(field, *val);
         }
 
@@ -329,17 +452,21 @@ impl<'ctx> Codegen<'ctx> {
             self.context.i8_type(), cls_ptr, &[self.context.i64_type().const_int(32, false)], "papp_desc_f"
         ) };
         self.builder.store(desc_gep, ptr_ty.const_null());
-        self.store_capture_descriptor(cls_ptr, ptr_ty.const_null());
+        let capdesc = if kinds.is_empty() { ptr_ty.const_null() } else { self.emit_capture_descriptor(kinds) };
+        self.store_capture_descriptor(cls_ptr, capdesc);
 
         let current_block = self.builder.get_insert_block().unwrap();
+        let saved_dbg = self.enter_helper_fn_dbg();
         {
             let entry = self.context.append_basic_block(wrapper_fn, "entry");
             self.builder.position_at_end(entry);
             let env_arg = wrapper_fn.get_nth_param(0).unwrap().into_pointer_value();
             let mut call_args: Vec<BasicMetadataValueEnum> = Vec::new();
-            for (i, field_ty) in env_field_types.iter().enumerate() {
-                let fp = self.builder.struct_gep(env_struct_ty, env_arg, i as u32, "papp_load_f");
-                let v = self.builder.load(*field_ty, fp, "papp_v");
+            for (i, field_ty) in partial_types.iter().enumerate() {
+                let fp = self.builder.struct_gep(env_struct_ty, env_arg, (i + 1) as u32, "papp_load_f");
+                let slot_ty = env_field_types[i + 1];
+                let slot = self.builder.load(slot_ty, fp, "papp_slot_v");
+                let v = self.from_env_slot(slot, *field_ty);
                 call_args.push(v.into());
             }
             for (i, rp) in remaining_params.iter().enumerate() {
@@ -356,7 +483,7 @@ impl<'ctx> Codegen<'ctx> {
                 .enumerate()
                 .filter_map(|(i, rp)| {
                     let sum_ty = if Self::is_sum_type(rp) { Some(rp.clone()) } else { Self::nullable_sum_type(rp) }?;
-                    let v = call_args.get(env_field_types.len() + i)?;
+                    let v = call_args.get(partial_types.len() + i)?;
                     let bv: BasicValueEnum<'ctx> = (*v).try_into().ok()?;
                     bv.is_pointer_value().then_some((bv, sum_ty))
                 })
@@ -368,7 +495,7 @@ impl<'ctx> Codegen<'ctx> {
                 .enumerate()
                 .filter_map(|(i, rp)| {
                     let f = Self::sealed_scalar_fields(rp)?;
-                    let v = call_args.get(env_field_types.len() + i)?;
+                    let v = call_args.get(partial_types.len() + i)?;
                     let bv: BasicValueEnum<'ctx> = (*v).try_into().ok()?;
                     bv.is_pointer_value().then(|| (bv, f.clone()))
                 })
@@ -400,6 +527,7 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         self.builder.position_at_end(current_block);
+        self.leave_helper_fn_dbg(saved_dbg);
         cls_ptr.into()
     }
 
@@ -412,26 +540,28 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         closure_ptr: PointerValue<'ctx>,
         partial_args: &[BasicValueEnum<'ctx>],
+        arg_kinds: &[u8],
         remaining_params: &[Type],
     ) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
         let arg_types: Vec<BasicTypeEnum> = partial_args.iter().map(|v| v.get_type()).collect();
 
-        // Env struct: { ptr (inner closure), arg0, arg1, ... }.
-        let mut env_field_types: Vec<BasicTypeEnum> = vec![ptr_ty.into()];
+        // Env struct `{ u64 size, ptr (inner closure), arg0, arg1, ... }`, every slot 8 bytes. The env OWNS the inner
+        // closure (retained here) and every supplied argument (each already owned, see the caller), so `lin_closure_release` drops them through the capture descriptor.
+        let mut env_field_types: Vec<BasicTypeEnum> = vec![i64_ty.into(), ptr_ty.into()];
         env_field_types.extend_from_slice(&arg_types);
         let env_struct_ty = self.context.struct_type(&env_field_types, false);
-        let env_size = env_struct_ty.size_of().unwrap();
-        let env_size_i64 = self.builder.int_z_extend_or_bit_cast(env_size, self.context.i64_type(), "papp_env_sz");
+        let env_size_i64 = i64_ty.const_int(8 + 8 * (1 + partial_args.len()) as u64, false);
         let env_ptr2 = self.builder.call(self.rt.alloc, &[env_size_i64.into()], "papp_env")
             .try_as_basic_value().unwrap_basic().into_pointer_value();
-        let cls_field = self.builder.struct_gep(env_struct_ty, env_ptr2, 0, "papp_cls_f");
+        let hdr = self.builder.struct_gep(env_struct_ty, env_ptr2, 0, "papp_hdr");
+        self.builder.store(hdr, env_size_i64);
+        self.emit_rc_retain_inline(closure_ptr);
+        let cls_field = self.builder.struct_gep(env_struct_ty, env_ptr2, 1, "papp_cls_f");
         self.builder.store(cls_field, closure_ptr);
-        // The env borrows the inner closure (does not retain it), mirroring the AST path's
-        // build_closure_call. The inner closure is a longer-lived binding (a top-level val
-        // stored to a module global, retained there), so the borrow stays valid.
         for (i, val) in partial_args.iter().enumerate() {
-            let f = self.builder.struct_gep(env_struct_ty, env_ptr2, (i + 1) as u32, "papp_f");
+            let f = self.builder.struct_gep(env_struct_ty, env_ptr2, (i + 2) as u32, "papp_f");
             self.builder.store(f, *val);
         }
 
@@ -450,11 +580,12 @@ impl<'ctx> Codegen<'ctx> {
         self.add_fn_attrs(wrapper_fn, &["alwaysinline"]);
 
         let saved_block = self.builder.get_insert_block().unwrap();
+        let saved_dbg = self.enter_helper_fn_dbg();
         let wrapper_entry = self.context.append_basic_block(wrapper_fn, "entry");
         self.builder.position_at_end(wrapper_entry);
 
         let w_env_ptr = wrapper_fn.get_nth_param(0).unwrap().into_pointer_value();
-        let cls_fp = self.builder.struct_gep(env_struct_ty, w_env_ptr, 0, "wcls_p");
+        let cls_fp = self.builder.struct_gep(env_struct_ty, w_env_ptr, 1, "wcls_p");
         let inner_cls_ptr = self.builder.load(ptr_ty, cls_fp, "inner_cls").into_pointer_value();
 
         // Load the inner closure's fn_ptr / env_ptr.
@@ -468,7 +599,7 @@ impl<'ctx> Codegen<'ctx> {
         let mut call_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
         let mut call_args: Vec<BasicMetadataValueEnum> = vec![inner_env_ptr.into()];
         for (i, ty) in arg_types.iter().enumerate() {
-            let fp = self.builder.struct_gep(env_struct_ty, w_env_ptr, (i + 1) as u32, "warg_p");
+            let fp = self.builder.struct_gep(env_struct_ty, w_env_ptr, (i + 2) as u32, "warg_p");
             let v = self.builder.load(*ty, fp, "warg");
             call_param_types.push((*ty).into());
             call_args.push(v.into());
@@ -485,10 +616,11 @@ impl<'ctx> Codegen<'ctx> {
         let inner_result = inner_call.try_as_basic_value().unwrap_basic();
         self.builder.r#return(Some(&inner_result));
         self.builder.position_at_end(saved_block);
+        self.leave_helper_fn_dbg(saved_dbg);
 
         // Build the outer closure struct { rc, _pad, fn_ptr, env_ptr } (CLOSURE_SIZE bytes; the
-        // offset-32 default-arg descriptor and offset-40 capture descriptor are both null here —
-        // a partial application has no defaults and uses borrow semantics for its captures).
+        // offset-32 default-arg descriptor is null: a partial application has no defaults; the offset-40
+        // capture descriptor releases the inner closure and the supplied arguments).
         let cls_struct_ty = self.closure_struct_type();
         let cls_ptr = self.alloc_closure();
         let rc_field = self.builder.struct_gep(cls_struct_ty, cls_ptr, 0, "papp_cls_rc");
@@ -508,7 +640,10 @@ impl<'ctx> Codegen<'ctx> {
             self.context.i8_type(), cls_ptr, &[self.context.i64_type().const_int(32, false)], "papp_desc_f"
         ) };
         self.builder.store(desc_gep, ptr_ty.const_null());
-        self.store_capture_descriptor(cls_ptr, ptr_ty.const_null());
+        let mut kinds: Vec<u8> = vec![4]; // the inner closure
+        kinds.extend_from_slice(arg_kinds); // per argument: an owned boxed `TaggedVal*`, or an owned raw packed pointer
+        let capdesc = self.emit_capture_descriptor(&kinds);
+        self.store_capture_descriptor(cls_ptr, capdesc);
         cls_ptr.into()
     }
 
@@ -604,6 +739,19 @@ impl<'ctx> Codegen<'ctx> {
                     &format!("ir_cap{}", i)
                 ) };
                 self.builder.store(cap_gep, cap);
+            }
+            // The env owns a reference on every shared `var` cell it captures (kind >= 16 =
+            // `CaptureRelease::Cell`); `lin_closure_release` drops it.
+            if let Some(kinds) = capture_kinds {
+                for (i, &cap) in captures.iter().enumerate() {
+                    if kinds.get(i).is_some_and(|&k| k >= 16) {
+                        let retain = self.get_or_declare_fn(
+                            "lin_cell_retain",
+                            self.context.void_type().fn_type(&[ptr_ty.into()], false),
+                        );
+                        self.builder.call(retain, &[cap.into()], "");
+                    }
+                }
             }
             let ep_f = self.builder.struct_gep(cls_ty, cls_mem, 3, "ir_ep");
             self.builder.store(ep_f, env_mem);

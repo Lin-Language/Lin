@@ -1,0 +1,50 @@
+import { print } from "std/io"
+import { map } from "std/iter"
+
+// A `var` declared in an if-arm and captured by a closure that outlives the arm: the arm frees only
+// the creator's reference to the (refcounted) cell, so the closures keep working. Run under ASan.
+val mk = (b: Boolean): () => Int32 =>
+  if b then
+    var n = 0
+    () =>
+      n = n + 1
+      n
+  else
+    () => 0
+
+// Closures nested inside a synchronous combinator callback, escaping through the result array.
+val mk2 = (b: Boolean): (() => Int32)[] =>
+  if b then
+    var n = 10
+    [1, 2].map(x =>
+      () =>
+        n = n + x
+        n
+    )
+  else
+    []
+
+// Read-only capture by the nested closures.
+val mk3 = (b: Boolean): (() => Int32)[] =>
+  if b then
+    var n = 5
+    [1, 2].map(x => () => n)
+  else
+    []
+
+// An arm that ends in a self tail call while holding a captured var.
+val walk = (i: Int32, acc: Int32): Int32 =>
+  if i == 0 then
+    acc
+  else
+    var n = i
+    val g = () => n
+    walk(i - 1, acc + g())
+
+val f = mk(true)
+print("${f()} ${f()} ${f()}")
+val gs = mk2(true)
+print("${gs[0]()} ${gs[1]()} ${gs[0]()}")
+val hs = mk3(true)
+print("${hs[0]()} ${hs[1]()}")
+print("${walk(4, 0)}")

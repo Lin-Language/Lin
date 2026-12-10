@@ -456,7 +456,6 @@ pub(crate) fn inline_lambda_body_tracking_elem_boxes(
             .filter(|(c, _, blk)| {
                 // Only free cells created in the block we started the inline in — dominance.
                 *blk == body_start_block
-                    && !builder.escaping_cells.contains(c)
                     && *c != raw
             })
             .map(|(c, ty, _)| (*c, ty.clone()))
@@ -880,185 +879,12 @@ pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type,
     }
 }
 
-/// True when two types have a different runtime representation such that a value of one
-/// must be coerced (boxed/unboxed) to be used as the other. Specifically: one is a
-/// union/Json (TaggedVal*) and the other is a concrete type.
-/// True iff `ty` is a `Scalar | Null` union that codegen represents as a flat `{ i1, i64 }` value
-/// rather than a boxed `TaggedVal*`.
-fn is_flat_union_scalar_nullable(ty: &Type) -> bool {
-    crate::repr::flat_nullable_scalar(ty).is_some()
-}
-
+/// True when crossing from `from` to `to` changes the runtime representation across the box / project
+/// / re-layout boundary (see `conv::boundary` for the named rows). `None` there = identity.
 pub(crate) fn type_repr_differs(from: &Type, to: &Type) -> bool {
-    // ADR-099 NullableSumNode: `S | Null` is a raw nullable `*SumNode`. Between it and `S` (or
-    // another `S | Null`) with the SAME tag assignment, `Null`, or the recursive `Named` alias, the
-    // pointer carries unchanged. Anything else (a boxed union / Json, a variant record, a sum with a
-    // different tag layout) is a real conversion (box / project).
-    if is_nullable_sum(from) || is_nullable_sum(to) {
-        if matches!(from, Type::Null | Type::Named(_)) || matches!(to, Type::Null | Type::Named(_)) {
-            return false;
-        }
-        return !Type::same_sum_tags(from, to);
-    }
-    // A sealed scalar record flowing into (or out of) a `Named` type reference: same physical
-    // representation (an opaque struct ptr), no conversion. `Named` is treated as union-ish by
-    // `is_union_ty` (recursive types are boxed), which would otherwise box/materialize the sealed
-    // struct here — see the matching guard + rationale in `lower_coerce_arg`. For Stage 1 a
-    // `Named` that a sealed value is compatible with resolves to that sealed Object.
-    if (is_sealed_scalar_repr(from) && matches!(to, Type::Named(_)))
-        || (is_sealed_scalar_repr(to) && matches!(from, Type::Named(_)))
-    {
-        return false;
-    }
-    // UNBOXED SUM TYPE (unboxed-sumtype Stage 1): a value whose type is a Stage-1-eligible sum type
-    // is physically a `SumNode*` (the seed). Crossing into a NON-sum slot (Json wildcard, a
-    // differently-shaped union, an unsealed object, a concrete variant record) is a representation
-    // change — the codegen Coerce materializes/projects the node. The reverse (a Json/boxed/variant
-    // source into a sum slot) is likewise a change. When BOTH sides are the SAME sum type there is no
-    // change (the SumNode pointer carries verbatim — `from == to` short-circuits via the equal-type
-    // checks the callers already do; here we only fire on a genuine mismatch).
-    // A sum value flowing into (or out of) a `Named` type reference is the SELF-RECURSIVE-call case
-    // (the callee reads the SAME `Named` param consistently as a SumNode — its body's match/FieldGet
-    // resolve `Named` to the sum Union). Same physical representation (a SumNode pointer), no
-    // conversion — mirrors the sealed-scalar-record `Named` pass-through guard above. Without this,
-    // `eligible(sum)=true != eligible(Named)=false` would wrongly materialize the node at the
-    // recursive call (the recursive sum-param crash).
-    if (crate::repr::sum_type_eligible(from) && matches!(to, Type::Named(_)))
-        || (crate::repr::sum_type_eligible(to) && matches!(from, Type::Named(_)))
-    {
-        return false;
-    }
-    if crate::repr::sum_type_eligible(from) != crate::repr::sum_type_eligible(to) {
-        return true;
-    }
-    // Two sums with DIFFERENT node layouts (a sub-union `B | C` of `A | B | C`: variant tags are
-    // positional) — a `*SumNode` of one is not a `*SumNode` of the other: re-project (#163).
-    if crate::repr::sum_type_eligible(from) && !Type::same_sum_tags(from, to) {
-        return true;
-    }
-    // Stage 3: NullableRecord boundary. A nullable sealed ptr (`T | Null`) and a sealed struct
-    // (`T`) or Null have the SAME physical layout on the nullable side (raw ptr). The boundary
-    // only fires when one side is NullableRecord and the other is some BOXED/union type (e.g.
-    // a bare `Union` that is NOT a nullable sealed record). sealed → NullableRecord and
-    // Null → NullableRecord are IDENTITY (no coerce needed); NullableRecord → union/Json IS a
-    // change (needs boxing via the null-guarded TAG_RECORD path).
-    // Mirror: `is_nullable_sealed_record` is excluded from `is_union_ty`, so the union arm below
-    // does NOT fire for `T | Null`. We only need to coerce when NullableRecord meets a boxed slot.
-    //
-    // IMPORTANT: return false EARLY for the identity cases (sealed↔NullableRecord and Null↔NullableRecord).
-    // Without an early return the sealed-mismatch check below (is_sealed_scalar_repr(from) !=
-    // is_sealed_scalar_repr(to)) would fire for `Trip → Trip|Null` and wrongly emit a coerce.
-    if is_nullable_sealed_record(from) || is_nullable_sealed_record(to) {
-        // One side is NullableRecord. Determine whether a coerce is needed.
-        if is_nullable_sealed_record(from) && !is_nullable_sealed_record(to) {
-            // NullableRecord → sealed T (identity) or Null (identity): no coerce.
-            if is_sealed_scalar_repr(to) || matches!(to, Type::Null) {
-                return false;
-            }
-            // NullableRecord → Json/union/boxed: box with null-guard.
-            return true;
-        }
-        if !is_nullable_sealed_record(from) && is_nullable_sealed_record(to) {
-            // sealed T → NullableRecord (identity) or Null → NullableRecord (identity): no coerce.
-            if is_sealed_scalar_repr(from) || matches!(from, Type::Null) {
-                return false;
-            }
-            // Json/union/boxed → NullableRecord: project.
-            return true;
-        }
-        // Both NullableRecord. Same layout: same repr, no coerce. DIFFERENT record layouts
-        // (`{v,s} | Null` -> `{s} | Null`, width subtyping): the raw pointer cannot be reinterpreted
-        // (field offsets differ) — re-project into the destination layout.
-        return crate::repr::nullable_sealed_record(from) != crate::repr::nullable_sealed_record(to);
-    }
-    // Named-alias NullableRecord boundary: `Union([Named("T"), Null])` where `Named("T")` is the
-    // cycle-breaking opaque ref for a self-recursive sealed record type. Physically this IS a raw
-    // nullable sealed-struct pointer — same physical representation as the resolved NullableRecord
-    // and as the sealed struct itself. `is_union_ty` returns true for any `Union`, so without this
-    // guard the union arm below would fire for `Tree → Union([Named("Tree"),Null])` and wrap the
-    // sealed struct in a boxed map — a UAF/segfault on field access or RC.
-    //   sealed(T) → Named-alias-nullable : identity (same ptr)
-    //   Null       → Named-alias-nullable : identity (null ptr)
-    //   Named-alias-nullable → Named-alias-nullable : identity
-    //   Named-alias-nullable → sealed(T) : identity
-    //   Named-alias-nullable → Null      : identity
-    //   Named-alias-nullable → union/Json/boxed : needs coerce (box with null-guard)
-    //   boxed/union → Named-alias-nullable       : needs coerce (project/materialize)
-    if crate::repr::is_named_nullable_union(from) || crate::repr::is_named_nullable_union(to) {
-        let from_nan = crate::repr::is_named_nullable_union(from);
-        let to_nan = crate::repr::is_named_nullable_union(to);
-        if from_nan && !to_nan {
-            // Named-alias-nullable → sealed T or Null: identity.
-            if is_sealed_scalar_repr(to) || matches!(to, Type::Null) { return false; }
-            if is_nullable_sealed_record(to) { return false; }
-            // → union/boxed: coerce.
-            return true;
-        }
-        if !from_nan && to_nan {
-            // sealed T → Named-alias-nullable: identity.
-            if is_sealed_scalar_repr(from) || matches!(from, Type::Null) { return false; }
-            if is_nullable_sealed_record(from) { return false; }
-            // boxed/union → Named-alias-nullable: coerce.
-            return true;
-        }
-        // Both Named-alias-nullable: same repr.
-        return false;
-    }
-    // FLAT-UNION scalar-nullable boundary (VA.1 CPR). A `Scalar | Null` union is passed/returned BY
-    // VALUE as a flat `{ i1, i64 }` struct, NOT a boxed `TaggedVal*`. So it has a DIFFERENT physical
-    // repr from a boxed union / Json / `TypeVar` wildcard (a heap ptr). Both are `is_union_ty`, so the
-    // union arm below MISSES this (true != true → false). Without a Coerce here, a `.for`/combinator
-    // callback whose inferred `UInt32 | Null` body flows into the AnyVal callback ABI returned the raw
-    // `{ i1, i64 }` into a `ptr` signature — an LLVM "return type does not match" verify failure (the
-    // RAPTOR `addTransfer` callback). Codegen's Coerce boxes the flat union to a `TaggedVal*` (or
-    // unboxes on the reverse edge). A flat union meeting a CONCRETE scalar/heap type is already caught
-    // by the union arm (`is_union_ty` differs), so this only adds the flat-vs-boxed-union case.
-    if is_flat_union_scalar_nullable(from) != is_flat_union_scalar_nullable(to) {
-        return true;
-    }
-    // The union/Json box boundary.
-    if is_union_ty(from) != is_union_ty(to) {
-        return true;
-    }
-    // The sealed scalar-record boundary (sealed-records Stage 1). A sealed scalar struct and a
-    // boxed `LinObject` (an unsealed object literal, or — via the union arm above already — a
-    // Json value) are physically DIFFERENT representations even though `Type`'s PartialEq treats
-    // them as structurally equal (it ignores `sealed`). So whenever exactly one side is a sealed
-    // scalar record, a `Coerce` must be inserted: codegen's `compile_ir_coerce` then PROJECTS a
-    // boxed source into a fresh sealed struct (Object→sealed) or MATERIALIZES a sealed struct into
-    // a boxed LinObject (sealed→Object). When BOTH sides are the same sealed scalar record there
-    // is no repr difference (no coercion). (sealed↔union is already covered by the union arm.)
-    if is_sealed_scalar_repr(from) != is_sealed_scalar_repr(to) {
-        return true;
-    }
-    // Both sealed scalar records but a DIFFERENT field layout (e.g. a wider sealed type projected
-    // to a narrower one): their physical layouts differ, so re-project. `Type` PartialEq compares
-    // the field maps, so `from != to` here means a different shape.
-    if is_sealed_scalar_repr(from) && is_sealed_scalar_repr(to) && from != to {
-        return true;
-    }
-    // The sealed-record ARRAY boundary (sealed-records Stage 3). A packed sealed-scalar array
-    // (`Pt[]`, elem_tag 0xFE contiguous unboxed buffer) and a BOXED array of the same shape (an
-    // `Object[]` of boxed `LinObject`s — e.g. a combinator result `pts.map(p => { ... })` whose
-    // lambda returns an UNSEALED object literal) are physically DIFFERENT representations, even
-    // though their `Type`s compare equal (PartialEq ignores `sealed`). Without a `Coerce` here, a
-    // boxed `Object[]` bound to a `Pt[]`-annotated slot is read by downstream packed-dispatched ops
-    // (index / `.for` / field read) as a contiguous struct buffer → garbage (the `7 7` mis-read).
-    // Codegen's `compile_ir_coerce` already PROJECTS a boxed array into a fresh packed buffer
-    // (`sealed_array_project_owned`) / MATERIALIZES a packed array to a tagged `Object[]`
-    // (`sealed_array_to_tagged`) for exactly this Coerce — this arm just makes the lowerer emit it.
-    // Gate: exactly one side is a packed sealed-scalar array AND the other is a BOXED-element array
-    // (unsealed Object / Json / union / TypeVar / Map element). Mirrors `param_elem_is_boxed_repr`
-    // (the function-ARGUMENT boundary's trigger) so a `Named`-element array (a self-recursive alias
-    // the callee reads as the SAME packed struct) and same-shape packed↔packed arrays pass through
-    // unchanged — and matches codegen's `sealed_array_elem(_).is_some()` XOR gate EXACTLY.
-    if is_sealed_scalar_array(from) && param_elem_is_boxed_repr(to) {
-        return true;
-    }
-    if param_elem_is_boxed_repr(from) && is_sealed_scalar_array(to) {
-        return true;
-    }
-    false
+    let got = super::conv::boundary(from, to);
+    super::conv::trace_query("boundary", got);
+    got.is_some()
 }
 
 /// True when two CONCRETE numeric types have a different unboxed machine representation, so a
@@ -1072,15 +898,9 @@ pub(crate) fn type_repr_differs(from: &Type, to: &Type) -> bool {
 /// the emitted IR. Reusing the existing `Coerce` instruction lets codegen's `compile_ir_coerce`
 /// emit the proper int→float / float-width conversion at the push site.
 pub(crate) fn scalar_numeric_repr_differs(from: &Type, to: &Type) -> bool {
-    if !from.is_numeric() || !to.is_numeric() {
-        return false;
-    }
-    // Int vs float: representation differs. Float vs float: differs only across widths
-    // (Float32 vs Float64). Int vs int width changes are handled separately by
-    // `int_width_repr_differs` (this predicate stays focused on the int↔float / float-width
-    // boundary, since a flat-int array's element type matches its members and must NOT be
-    // re-strided here).
-    from.is_float() != to.is_float() || (from.is_float() && to.is_float() && from != to)
+    let got = super::conv::numeric(from, to);
+    super::conv::trace_query("numeric", got);
+    got.is_some()
 }
 
 /// True when `from` and `to` are BOTH integers of DIFFERENT bit width, so a value of `from`
@@ -1099,9 +919,9 @@ pub(crate) fn scalar_numeric_repr_differs(from: &Type, to: &Type) -> bool {
 /// `compile_ir_coerce` picks the extension by the SOURCE type's signedness (sext for signed,
 /// zext for unsigned) — so a `UInt8` 0xFF widens to 255, a signed `Int8` -1 to -1.
 pub(crate) fn int_width_repr_differs(from: &Type, to: &Type) -> bool {
-    from.is_integer()
-        && to.is_integer()
-        && from.bit_width() != to.bit_width()
+    let got = super::conv::int_width(from, to);
+    super::conv::trace_query("int_width", got);
+    got.is_some()
 }
 
 /// True when `from` and `to` are FLAT scalar arrays with DIFFERENT element types, so a value of one
@@ -1114,17 +934,9 @@ pub(crate) fn int_width_repr_differs(from: &Type, to: &Type) -> bool {
 /// the converted buffer (`flat_array_widen`). This is the whole-array analogue of
 /// `scalar_numeric_repr_differs` (the mixed-numeric array LITERAL element case).
 pub(crate) fn flat_scalar_array_repr_differs(from: &Type, to: &Type) -> bool {
-    if let (Type::FixedArray(_), Type::Array(te)) = (from, to) {
-        return te.is_flat_scalar();
-    }
-    // AnyVal -> flat scalar array: `lin_array_as_flat` yields a fresh +1 array (#154).
-    if let (true, Type::Array(te)) = (from.is_any_val(), to) {
-        return te.is_flat_scalar();
-    }
-    if let (Type::Array(fe), Type::Array(te)) = (from, to) {
-        return fe.is_flat_scalar() && te.is_flat_scalar() && fe != te;
-    }
-    false
+    let got = super::conv::flat_array(from, to);
+    super::conv::trace_query("flat_array", got);
+    got.is_some()
 }
 
 /// Box a value to Json (TaggedVal*) if it is a concrete (non-union) type.
@@ -1156,6 +968,21 @@ pub(crate) fn lower_from_json(
         ret_ty: result_type.clone(),
     });
     builder.register_owned(dst, result_type.clone());
+    // The runtime only borrows its input, so a box made here for a concrete value is the lowerer's to
+    // reclaim (it leaked one box per decode of a literal: found by the exact ownership verifier). A
+    // plain `Box` aliases the payload the source value still owns, so only the shell goes; a
+    // conversion that builds an independent value (a sealed record materialised to an object, ...) owns
+    // what it made, so the box is released in full.
+    if boxed != value_temp {
+        match crate::lower::plan(&value.ty(), &Type::TypeVar(u32::MAX)) {
+            // `lin_box_record` RETAINS the packed record it boxes: release that box in full.
+            Some(crate::lower::ConvKind::Box) if !is_sealed_scalar_repr(&value.ty()) => {
+                builder.emit(Instruction::FreeBoxShell { val: boxed })
+            }
+            Some(_) => builder.emit(Instruction::Release { val: boxed, ty: Type::TypeVar(u32::MAX) }),
+            None => {}
+        }
+    }
     dst
 }
 
@@ -1293,13 +1120,20 @@ pub(crate) fn lower_iter(args: &[TypedExpr], result_type: &Type, builder: &mut F
     builder.emit(Instruction::CallIntrinsic {
         dst: push_dst, intrinsic: Intrinsic::Push, args: vec![out, cur], ret_ty: Type::Null,
     });
+    // `Push` retains the payload, so the box `current` returned (an owned +1) is still the loop's.
+    builder.emit(Instruction::Release { val: cur, ty: json.clone() });
     // state_next = next(state)
     builder.emit(Instruction::Call {
         dst: state_next, callee: CallTarget::Indirect(next), args: vec![state], ret_ty: json.clone(),
     });
+    // Each state box is an owned +1 (a call result): drop the old one once its successor exists,
+    // unless `next` handed the same box back.
+    builder.emit(Instruction::ReleaseIfDistinct { val: state, other: state_next });
     builder.terminate(Terminator::Jump(header));
 
     builder.switch_to(exit);
+    // The final state (the `cond` that ended the loop saw it) is released here.
+    builder.emit(Instruction::Release { val: state, ty: json.clone() });
     out
 }
 
@@ -2064,6 +1898,9 @@ fn bare_fn_call_target(
         return Some((CallTarget::Direct(fid), params));
     }
     if let Some((sym, param_tys)) = ctx.import_fn_slots.get(slot) {
+        if ctx.runtime_record_ret_slots.contains_key(slot) {
+            crate::lower::runtime_ffi::reject_indirect_use(sym, "passed as a callback", expr.span());
+        }
         let ptys = if param_tys.is_empty() { params } else { param_tys.clone() };
         return Some((CallTarget::Named(sym.clone()), ptys));
     }
@@ -2334,11 +2171,11 @@ pub(crate) fn lower_range_for(
     // Bounds (and optional step) drive a native i32 counter; coerce to Int32 (mirrors `lower_range`).
     let start_raw = lower_expr(start_e, builder, ctx);
     let end_raw = lower_expr(end_e, builder, ctx);
-    let start = coerce_to_slot_type(start_raw, &start_e.ty(), &Type::Int32, builder);
-    let end = coerce_to_slot_type(end_raw, &end_e.ty(), &Type::Int32, builder);
+    let start = coerce_scalar_exact(start_raw, &start_e.ty(), &Type::Int32, builder);
+    let end = coerce_scalar_exact(end_raw, &end_e.ty(), &Type::Int32, builder);
     let step = step_e.map(|se| {
         let step_raw = lower_expr(se, builder, ctx);
-        coerce_to_slot_type(step_raw, &se.ty(), &Type::Int32, builder)
+        coerce_scalar_exact(step_raw, &se.ty(), &Type::Int32, builder)
     });
 
     let elem_ty = Type::Int32;
@@ -3634,6 +3471,40 @@ pub(crate) fn free_combinator_sealed_elem(elem: Temp, _iterable_ty: &Type, elem_
     }
 }
 
+/// A moved `map` result whose box RETAINS (`lin_box_record`: a sealed record, `R | Null`, the independent
+/// copy of an `S | Null`) leaves the result's own reference with the loop after the push (the push released
+/// only the box's). An identity-ish body (`x => x`) returns the element's owning read, which is such a +1;
+/// a body returning a BORROWED child (a packed field read) has none to give up.
+pub(crate) fn release_pushed_retaining_result(mapped: Temp, mapped_ty: &Type, fresh: bool, builder: &mut FuncBuilder) {
+    // A fresh nullable-sum result is already released by `release_pushed_sum_result`.
+    if (is_sealed_scalar_repr(mapped_ty) || is_nullable_sealed_record(mapped_ty) || (is_nullable_sum(mapped_ty) && !fresh))
+        && !builder.borrowed_packed.contains(&mapped)
+    {
+        builder.emit(Instruction::Release { val: mapped, ty: mapped_ty.clone() });
+    }
+}
+
+/// A `map` callback that returns a boxed union / `AnyVal` hands the loop a fresh +1 box. The push into
+/// the output array (`lin_push_dyn`) RETAINS the payload and keeps its own reference, so the box the
+/// callback returned is still owned by the loop and must be released in full (payload reference and
+/// shell), else every element leaks one box. Found by the exact ownership verifier (`rc_exact`: an
+/// owned `Index` result pushed and never released). Not for the element itself (released by the
+/// element-box reclaim), a value some scope still owns, a value that is not provably a fresh +1 box (a
+/// borrowed parameter, a capture, a merge: releasing those is an over-release), or a flat output.
+pub(crate) fn release_pushed_union_result(mapped: Temp, mapped_ty: &Type, elem: Temp, flat_out: bool, builder: &mut FuncBuilder) {
+    if !flat_out
+        && mapped != elem
+        && is_union_ty(mapped_ty)
+        && !crate::repr::sum_type_eligible(mapped_ty)
+        && !is_nullable_sum(mapped_ty)
+        && !is_nullable_sealed_record(mapped_ty)
+        && !builder.is_owned_in_scope(mapped)
+        && builder.defines_owned_union_box(mapped)
+    {
+        builder.emit(Instruction::Release { val: mapped, ty: mapped_ty.clone() });
+    }
+}
+
 /// A `map` result value that is a FRESH (+1) `*SumNode` / `S | Null` (a call or literal in the
 /// callback) is never moved into the output array: `push_output` stores a MATERIALIZED copy, so
 /// the node is released here (it leaked one tree per `map(x => build(x))` element). `fresh` says
@@ -3901,6 +3772,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                 target.clone(), &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &cb_ret, b);
             push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
             release_pushed_sum_result(mapped, &cb_ret, elem, true, b);
+            release_pushed_union_result(mapped, &cb_ret, elem, flat.is_some(), b);
             free_combinator_elem_box_full(elem, &elem_ty, b);
             free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         });
@@ -3929,6 +3801,9 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                 let (mapped, mapped_ty) = inline_lambda_body_packed_view(
                     &lam_params, &lam_body, array, i, &static_elem, idx, b, c);
                 push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
+                // A tagged field read (`x => x["named"]`, a union) is a fresh +1 box the retaining push
+                // left with the loop: give it up (stage 7).
+                release_pushed_union_result(mapped, &mapped_ty, array, flat.is_some(), b);
             });
             return out;
         }
@@ -3940,7 +3815,9 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                 inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
             // `mapped` is the lambda's freshly-owned result (+1) — MOVE it into the result array.
             push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
+            release_pushed_retaining_result(mapped, &mapped_ty, expr_is_fresh_alloc(&lam_body), b);
             release_pushed_sum_result(mapped, &mapped_ty, elem, expr_is_fresh_alloc(&lam_body), b);
+            release_pushed_union_result(mapped, &mapped_ty, elem, flat.is_some(), b);
             free_combinator_elem_box_full(elem, &elem_ty, b);
             // A PACKED sealed-array source materialized a fresh +1 element struct; the body read a
             // copy out of it (scalar field / re-boxed object), so release it or it leaks per element.
@@ -3958,6 +3835,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         // `mapped` is the callback's freshly-owned result (+1) — MOVE it into the result array.
         push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
         release_pushed_sum_result(mapped, &cb_ret, elem, true, b);
+        release_pushed_union_result(mapped, &cb_ret, elem, flat.is_some(), b);
         // The bridged `R | Null` result is a fresh +1 raw struct (`call_body_closure`); the push boxed
         // it into its OWN reference, so give this one up (null-safe).
         if is_nullable_sealed_record(&cb_ret) {
@@ -4478,6 +4356,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             let elem_param_only_fields = lam_params.get(1)
                 .map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false);
             let idx = narrow_loop_index(i, builder);
+            let mut elem_box_to_free: Option<Temp> = None;
             let (acc_next_raw, acc_next_ty) = if is_sealed_scalar_array(&iterable_ty) && elem_param_only_fields {
                 let static_elem = iter_elem_type(&iterable_ty);
                 builder.push_scope();
@@ -4512,9 +4391,30 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                 // A PACKED sealed-array source materialized a fresh +1 element struct; the reducer read
                 // a copy out of it into the scalar accumulator, so release it or it leaks per iteration.
                 free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, builder);
+                // A union/Json element read (`lin_array_get_tagged`) is a fresh +1 box the body only
+                // borrowed (an owning read of it clones): it is released AFTER the body result has
+                // been unboxed (a body that returns the element itself hands that very box on), or
+                // every element leaks a box (`max`/`min` over a generic `T[]`; found by the exact
+                // ownership verifier).
+                elem_box_to_free = Some(elem);
                 r
             };
             let acc_next = coerce_arg_to_param_repr(acc_next_raw, &acc_next_ty, &acc_ty, builder);
+            // The body result arrived boxed and was unboxed to the scalar accumulator: when it is a
+            // fresh box distinct from the element, the box it came in is garbage now (the scalar lives
+            // on in `acc_next`), so reclaim its shell every iteration. The element box (which a body
+            // that returns the element verbatim aliases) is released once, here, after the unbox.
+            if is_union_ty(&acc_next_ty)
+                && acc_next_raw != acc_next
+                && is_inline_scalar(&acc_ty)
+                && Some(acc_next_raw) != elem_box_to_free
+                && builder.defines_owned_union_box(acc_next_raw)
+            {
+                builder.emit(Instruction::FreeBoxShell { val: acc_next_raw });
+            }
+            if let Some(elem) = elem_box_to_free {
+                free_combinator_elem_box_full(elem, &elem_ty, builder);
+            }
             let one = builder.const_temp(Const::Int(1, Type::Int64));
             builder.emit(Instruction::Binary {
                 dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64,
@@ -4567,8 +4467,12 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // from the enclosing scope so the scope-exit Release does NOT double-free it. The phi
             // carries exactly one +1: either the final accumulator is released by the caller
             // (function scope exit), or by `ReleaseRawIfDistinct` each non-identity iteration.
-            builder.unregister_owned(init);
-            if init != init_raw { builder.unregister_owned(init_raw); }
+            // Only the MOST RECENT registration: a read of a `val` slot (`xs.reduce(v0, ..)`) retains
+            // and registers a second +1 on the same temp, and that one is what moves into the
+            // phi. Dropping every registration also dropped the binding's own, leaking the value
+            // once per call (#290, `reduce` over a record init).
+            builder.unregister_owned_once(init);
+            if init != init_raw { builder.unregister_owned_once(init_raw); }
 
             let len = emit_iterable_len(iterable, &iterable_ty, builder);
             let zero = builder.const_temp(Const::Int(0, Type::Int64));
@@ -4634,7 +4538,10 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                 // The body result was a boxed (union/AnyVal) value unboxed back to `acc_ty`: only the
                 // 16-byte box SHELL is garbage now (the inner pointer lives on as `acc_next`), so
                 // reclaim it or every iteration leaks a shell.
-                if is_union_ty(&acc_next_ty) && acc_next_raw != acc_next {
+                // A body returning the element itself aliases the element box, which
+                // `free_combinator_elem_box_full` above already released in full: freeing its shell
+                // again would be a double free (same guard as the scalar path).
+                if is_union_ty(&acc_next_ty) && acc_next_raw != acc_next && acc_next_raw != elem {
                     builder.emit(Instruction::FreeBoxShell { val: acc_next_raw });
                 }
             }
@@ -4747,7 +4654,8 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         // a union init may alias a borrowed local, and a freshly boxed concrete init shares its
         // inner payload with the raw value that its own scope still releases.
         let boxed = box_to_json(init_raw, &init_ty, builder);
-        if is_sealed_scalar_repr(&init_ty) {
+        if is_sealed_scalar_repr(&init_ty) || is_nullable_sealed_record(&init_ty) || is_nullable_sum(&init_ty) {
+            // (A nullable record is boxed the same way, `lin_box_record` on the non-null arm.)
             // Boxing a sealed record (`lin_box_record`) RETAINS the struct, so the fresh box already
             // owns an independent +1 on it: take the box as the phi's owned accumulator. Cloning it
             // and freeing only the shell (below) would strand the box's retain — one leaked sealed
@@ -4874,7 +4782,16 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         // back a +1-owned array (a retained alias or a converted copy).
         // Must match codegen `is_flat_scalar` (which excludes Bool).
         let flat_scalar_array = matches!(result_type, Type::Array(e) if is_inline_scalar(e) && !matches!(**e, Type::Bool));
-        if is_sealed_scalar_repr(result_type) || flat_scalar_array {
+        // A sealed-record ARRAY result is likewise projected (`sealed_array_project_owned`: a
+        // retained keep-packed buffer or a rebuilt array, always a fresh +1) out of the box; it fell
+        // through every branch below, so neither the projection nor the phi's box was released
+        // (#290, `P[]` via `reduce`).
+        if is_sealed_scalar_repr(result_type) || flat_scalar_array || is_sealed_scalar_array(result_type) {
+            builder.register_owned(out, result_type.clone());
+            builder.emit(Instruction::Release { val: acc, ty: json });
+        } else if is_nullable_sealed_record(result_type) || is_nullable_sum(result_type) {
+            // `R | Null` / `S | Null`: the coerce projects the box into a raw nullable pointer (a
+            // fresh +1 struct/node, or null); the phi-owned box is still live. Neither was released.
             builder.register_owned(out, result_type.clone());
             builder.emit(Instruction::Release { val: acc, ty: json });
         } else if crate::repr::sum_type_eligible(result_type) {
@@ -4900,7 +4817,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
 /// CAPTURE-LESS literal comparator → an inline, STABLE, bottom-up merge sort with the comparator body
 /// spliced directly into the single comparison site (no per-comparison box/unbox/closure indirection).
 /// Routed here from monomorphize's `try_inline_scalar_sort`; every other `sort` (capturing/stored
-/// comparator, non-inlinable element, the `Json` `_sortJ` path) keeps the generic boxed merge-sort.
+/// comparator, non-inlinable element, `sortBy`'s `AnyVal` pair array) keeps the generic boxed merge-sort.
 ///
 /// Semantics are byte-identical to the pure-Lin `stdlib/array.lin` sort: a bottom-up merge of runs of
 /// doubling width, taking the LEFT run first on a tie (`cmp(a,b) <= 0`) → STABLE. We ping-pong by
@@ -4911,6 +4828,14 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
 /// For sealed-record elements: sealed-ptr buffers (`ArrayAllocateFilled` seeded from `arr[0]`,
 /// then overwritten element-by-element via `IndexSet`; merge and copy-back use `Index`/`IndexSet`
 /// which call `lin_sealed_ptr_array_set` — retain-before-release, RC-safe even when src == dst).
+/// Release the fresh +1 a packed-record-array `Index` read hands back (the sealed-record sort path
+/// reads elements with raw `Index` instructions, so nothing registered them for scope-exit release).
+fn release_sealed_elem_read(t: Temp, elem_ty: &Type, builder: &mut FuncBuilder) {
+    if is_sealed_scalar_repr(elem_ty) {
+        builder.emit(Instruction::Release { val: t, ty: elem_ty.clone() });
+    }
+}
+
 pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let arr_ty = args[0].ty();
     // Element type — from the array's static element type.
@@ -5037,6 +4962,9 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
             args: vec![n_i32, fill], ret_ty: result_type.clone(),
         });
         builder.register_owned(work, result_type.clone());
+        // The seed read (`arr[0]`, a fresh +1; or the null placeholder, a no-op release) was retained
+        // into every slot by the allocation: drop its own reference.
+        release_sealed_elem_read(fill, &elem_ty, builder);
 
         // COPY-IN: out[i] = arr[i] and work[i] = arr[i] for i in 0..n.
         // IndexSet retains arr[i] and releases the fill value previously at that slot.
@@ -5063,6 +4991,8 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
             });
             builder.emit(Instruction::IndexSet { object: out, key: i, value: elem, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
             builder.emit(Instruction::IndexSet { object: work, key: i, value: elem, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
+            // The packed-array `Index` read is a fresh +1 (both slots took their own reference).
+            release_sealed_elem_read(elem, &elem_ty, builder);
             builder.emit(Instruction::Binary { dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
             builder.terminate(Terminator::Jump(header));
             builder.switch_to(exit);
@@ -5157,6 +5087,9 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let (cmp_raw, cmp_ty) = inline_lambda_body(&lam_params, &lam_body, &[(a_val, elem_ty.clone()), (b_val, elem_ty.clone())], builder, ctx);
     // The comparator returns an Int32 cmp value; coerce a boxed/widened result to a concrete Int32.
     let cmp_i32 = coerce_arg_to_param_repr(cmp_raw, &cmp_ty, &Type::Int32, builder);
+    // The two element reads are fresh +1 (the comparator only borrowed them).
+    release_sealed_elem_read(a_val, &elem_ty, builder);
+    release_sealed_elem_read(b_val, &elem_ty, builder);
     let zero32 = builder.const_temp(Const::Int(0, Type::Int32));
     let take_left = builder.alloc_temp(Type::Bool);
     builder.emit(Instruction::Binary { dst: take_left, op: BinOp::LtEq, lhs: cmp_i32, rhs: zero32, operand_ty: Type::Int32, ty: Type::Bool });
@@ -5167,6 +5100,7 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let lv = builder.alloc_temp(elem_ty.clone());
     builder.emit(Instruction::Index { dst: lv, object: out, key: mi, obj_ty: result_type.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
     builder.emit(Instruction::IndexSet { object: work, key: mk, value: lv, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
+    release_sealed_elem_read(lv, &elem_ty, builder);
     let mi_inc = builder.alloc_temp(Type::Int64);
     builder.emit(Instruction::Binary { dst: mi_inc, op: BinOp::Add, lhs: mi, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
     builder.terminate(Terminator::Jump(m_advance));
@@ -5177,6 +5111,7 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let rv = builder.alloc_temp(elem_ty.clone());
     builder.emit(Instruction::Index { dst: rv, object: out, key: mj, obj_ty: result_type.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
     builder.emit(Instruction::IndexSet { object: work, key: mk, value: rv, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
+    release_sealed_elem_read(rv, &elem_ty, builder);
     let mj_inc = builder.alloc_temp(Type::Int64);
     builder.emit(Instruction::Binary { dst: mj_inc, op: BinOp::Add, lhs: mj, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
     builder.terminate(Terminator::Jump(m_advance));
@@ -5217,6 +5152,7 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         let wv = builder.alloc_temp(elem_ty.clone());
         builder.emit(Instruction::Index { dst: wv, object: work, key: i, obj_ty: result_type.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
         builder.emit(Instruction::IndexSet { object: out, key: i, value: wv, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
+        release_sealed_elem_read(wv, &elem_ty, builder);
         builder.emit(Instruction::Binary { dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
         builder.terminate(Terminator::Jump(header));
         builder.switch_to(exit);
@@ -5350,7 +5286,8 @@ fn stmt_uses_slot(slot: usize, stmt: &TypedStmt) -> bool {
 //   for i in 0..len:
 //       key_box = lin_map_raw_key_at(map, i)   // owned TaggedVal* (+1)
 //       val_box = lin_map_raw_value_at(map, i)  // owned TaggedVal* (+1)
-//       pair    = [key_box, val_box]             // pair array; MakeArray MOVES key+val in
+//       pair    = [key_box, val_box]             // pair array; MakeArray MOVES the key/val PAYLOADS in
+//       FreeBoxShell(key_box); FreeBoxShell(val_box)   // the 16-byte box shells stay with us: free them
 //       body result = inline f(pair)             // lambda body runs inline, no closure alloc
 //       Release(result)                          // discard body result
 //       Release(pair as TypeVar(MAX))            // pair release walks + releases key/val inside
@@ -5359,7 +5296,7 @@ fn stmt_uses_slot(slot: usize, stmt: &TypedStmt) -> bool {
 // RC contract:
 //   - `lin_map_raw_key_at` / `lin_map_raw_value_at` return fresh OWNED TaggedVal* boxes (+1).
 //   - `MakeArray` copies tag+payload into the array slots via `lin_array_push_tagged` (no retain);
-//     ownership moves into the array. Do NOT release key_box/val_box separately.
+//     the payload moves into the array: free only the two box SHELLS (`FreeBoxShell`), never release them.
 //   - `Coerce(pair, Array(TypeVar(MAX)) → TypeVar(MAX))` → `lin_box_array(pair)` → `pair_box`
 //     (TaggedVal*(TAG_ARRAY) shell, no extra retain on pair's refcount).
 //   - `Release(pair_box, TypeVar(MAX))` → `lin_tagged_release(pair_box)` → TAG_ARRAY →
@@ -5434,8 +5371,12 @@ pub(crate) fn lower_entries_inline(
         let pair = builder.alloc_temp(pair_ty.clone());
         builder.emit(Instruction::MakeArray {
             dst: pair, elements: vec![key_box, val_box], spreads: vec![],
-            elem_ty: json.clone(), inline: false, columnar: false,
+            elem_ty: json.clone(),
         });
+        // `MakeArray` copies each box's tag+payload into the pair (the payload reference moves in);
+        // the 16-byte `lin_map_raw_*_at` shells stay with us: reclaim them.
+        builder.emit(Instruction::FreeBoxShell { val: key_box });
+        builder.emit(Instruction::FreeBoxShell { val: val_box });
         let pair_box = builder.alloc_temp(json.clone());
         builder.emit(Instruction::Coerce {
             dst: pair_box, src: pair, from_ty: pair_ty, to_ty: json.clone(),
@@ -5572,8 +5513,9 @@ pub(crate) fn lower_entries_inline(
 
     // STANDARD PATH: build the pair array and pass it to the callback.
     // pair = [key_box, val_box] — MakeArray emits lin_array_alloc + lin_array_push_tagged for each
-    // element. MakeArray MOVES ownership: the elements' payloads transfer into the array slots
-    // (no retain); do NOT release key_box/val_box separately.
+    // element. MakeArray MOVES the elements' PAYLOADS into the array slots (no retain), so
+    // key_box/val_box must not be released (that would drop the moved payload): only their
+    // 16-byte shells are still ours, and are freed with `FreeBoxShell` right after the pair is built.
     let pair_ty = Type::Array(Box::new(json.clone()));
     let pair = builder.alloc_temp(pair_ty.clone());
     builder.emit(Instruction::MakeArray {
@@ -5581,9 +5523,10 @@ pub(crate) fn lower_entries_inline(
         elements: vec![key_box, val_box],
         spreads: vec![],
         elem_ty: json.clone(),
-        inline: false,
-        columnar: false,
     });
+    // The pair took each box's payload (it moved in); only the 16-byte shells are still ours.
+    builder.emit(Instruction::FreeBoxShell { val: key_box });
+    builder.emit(Instruction::FreeBoxShell { val: val_box });
 
     // Box pair (LinArray*) into a TaggedVal* shell so inline_lambda_body can pass it to the
     // lambda param as AnyVal (TypeVar(MAX)) without a second boxing coerce happening inside

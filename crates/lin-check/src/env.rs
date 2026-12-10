@@ -48,6 +48,11 @@ pub struct OverloadAlt {
 pub struct TypeDecl {
     pub params: Vec<String>,
     pub body: Type,
+    /// The declaration's module-qualified identity (`Name@<module-tag>`), the payload every
+    /// `Type::Named` cycle reference to this declaration carries. `None` for declarations that are
+    /// not module-scoped (generic-parameter placeholders, tag-less checkers such as unit tests and
+    /// the LSP), whose identity is just their bare name.
+    pub id: Option<String>,
 }
 
 impl Default for TypeEnv {
@@ -266,11 +271,44 @@ impl TypeEnv {
     }
 
     pub fn define_type(&mut self, name: String, params: Vec<String>, body: Type) {
-        self.type_decls.insert(name, TypeDecl { params, body });
+        self.type_decls.insert(name, TypeDecl { params, body, id: None });
+    }
+
+    /// Define a module-scoped declaration: visible under its local name AND under its unique id
+    /// (the payload of `Named` references to it). `local_name` may be an import alias
+    /// (`import { Node as LNode }`); the id is the declaring module's.
+    pub fn define_type_with_id(&mut self, local_name: String, id: String, params: Vec<String>, body: Type) {
+        let decl = TypeDecl { params, body, id: Some(id.clone()) };
+        if local_name != id {
+            self.type_decls.insert(local_name, decl.clone());
+        }
+        self.type_decls.insert(id, decl);
+    }
+
+    /// Make a declaration made by ANOTHER module reachable by its id only (no local name): a
+    /// `Named(id)` reference can reach this module through a re-export or an imported function's
+    /// signature without the declaring module being imported by name. Never overwrites a
+    /// declaration the module already has under that id.
+    pub fn define_foreign_decl(&mut self, id: &str, params: &[String], body: &Type) {
+        if !self.type_decls.contains_key(id) {
+            self.type_decls.insert(
+                id.to_string(),
+                TypeDecl { params: params.to_vec(), body: body.clone(), id: Some(id.to_string()) },
+            );
+        }
     }
 
     pub fn lookup_type(&self, name: &str) -> Option<&TypeDecl> {
         self.type_decls.get(name)
+    }
+
+    /// The identity a `Named` reference to `name` must carry: the declaration's id, or the bare
+    /// name for declarations without one (generic params, tag-less checkers).
+    pub fn canonical_type_key(&self, name: &str) -> String {
+        match self.lookup_type(name) {
+            Some(TypeDecl { id: Some(id), .. }) => id.clone(),
+            _ => name.to_string(),
+        }
     }
 
     pub fn fresh_type_var(&mut self) -> Type {
@@ -316,5 +354,35 @@ fn fn_param_types(ty: &Type) -> Vec<Type> {
     match ty {
         Type::Function { params, .. } => params.clone(),
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod decl_scope_tests {
+    use super::*;
+
+    /// #295 review (2): declarations live in the env that defined them (or were seeded into), not in
+    /// a process-wide table. A long-lived process (the LSP) therefore frees them with the env, and
+    /// one analysis can never see another's.
+    #[test]
+    fn declarations_are_scoped_to_their_env() {
+        let mut a = TypeEnv::new();
+        a.define_type_with_id("Node".into(), "Node@abc".into(), Vec::new(), Type::Int32);
+        assert!(a.lookup_type("Node").is_some());
+        assert!(a.lookup_type("Node@abc").is_some());
+        assert_eq!(a.canonical_type_key("Node"), "Node@abc");
+        let b = TypeEnv::new();
+        assert!(b.lookup_type("Node@abc").is_none());
+        assert!(b.lookup_type("Node").is_none());
+    }
+
+    #[test]
+    fn foreign_decls_are_reachable_by_id_only_and_never_overwrite() {
+        let mut env = TypeEnv::new();
+        env.define_foreign_decl("T@1", &[], &Type::Int32);
+        assert!(env.lookup_type("T@1").is_some());
+        assert!(env.lookup_type("T").is_none());
+        env.define_foreign_decl("T@1", &[], &Type::Str);
+        assert!(matches!(env.lookup_type("T@1").unwrap().body, Type::Int32));
     }
 }

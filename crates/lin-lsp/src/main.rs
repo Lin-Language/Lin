@@ -367,372 +367,8 @@ impl LanguageServer for Backend {
             Some(s) => s,
             None => return Ok(None),
         };
-        let base_dir = file_dir(uri);
-        let analysis = analyse_cached(&source, base_dir.as_deref());
-        let offset = position_to_offset(&source, pos);
-
-        // Import-path completion: inside a `from "…"` / `import foreign "…"` string, complete
-        // module paths (stdlib ids + sibling `.lin` files) and short-circuit the rest.
-        if let Some(typed) = import_string_prefix(&source, offset) {
-            let base_dir = file_dir(uri);
-            let items = import_path_completions(&typed, base_dir.as_deref());
-            return Ok(Some(CompletionResponse::Array(items)));
-        }
-
-        // Suppress completion inside a NORMAL string literal or a line comment. Import strings were
-        // already handled above (they have their own path-completion), so any string we detect here
-        // is an ordinary string where identifier/keyword completion would be noise. We return an
-        // empty list rather than `None` so the client doesn't fall back to its own word-based list.
-        if in_string_or_comment(&source, offset) {
-            return Ok(Some(CompletionResponse::Array(Vec::new())));
-        }
-
-        let prefix = word_before(&source, offset);
-
-        // Detect whether cursor is in a dot-completion context and resolve the receiver's type
-        // category (e.g. "array", "string", "object") AND, when the receiver type-checked, its
-        // PRECISE cleaned type-string — used by the type-accurate `first_param_accepts` dot gate.
-        let (in_dot_context, mut receiver_category, mut receiver_precise) =
-            dot_receiver_category(
-                &source,
-                offset,
-                &analysis.module,
-                &analysis.span_type_map,
-                &analysis.expr_types,
-            );
-        // The receiver's callee name when it is itself a call (`expect(x)` -> `expect`,
-        // `expect(x).toBe(1)` -> `toBe`) — used to keep std/test matchers off non-asserters.
-        let receiver_node = if in_dot_context {
-            dot_receiver_node(&analysis.module, &source, offset)
-        } else {
-            None
-        };
-        let mut receiver_canonical: Option<String> =
-            receiver_node.as_ref().and_then(|n| receiver_strict_name(&analysis, n));
-        let receiver_callee: Option<String> = receiver_node.as_ref().and_then(callee_name);
-        // std/test dot candidates are only offered in a test context — see `std_test_dot_allowed`.
-        let in_test_context = is_runnable_test_file(uri)
-            || analysis.imported_names.iter().any(|i| i.module == "std/test");
-
-        // A half-typed member access (`xs.len`, `(a / b).to`) does not type-check, and a statement
-        // that fails to check contributes NOTHING to `span_type_map` — including the receiver's own
-        // type. That is the state the file is in for essentially every completion request, so
-        // without this the receiver type was almost never known and the dot gate fell open, offering
-        // the whole candidate set regardless of the receiver. Retry against a REPAIRED copy of the
-        // source with the incomplete `.member` deleted, which restores a checkable statement.
-        // Offsets before the dot are unchanged by the deletion, so the receiver lookup is unaffected.
-        if in_dot_context && receiver_precise.is_none() {
-            if let Some((ty, canon)) = repaired_receiver(&source, offset, base_dir.as_deref()) {
-                receiver_category = Some(type_to_category(&ty).to_string());
-                receiver_precise = Some(clean_type_string(&ty));
-                receiver_canonical = canon;
-            }
-        }
-
-        // TUPLE-ARGS receiver (`(a, b).f`): Lin spreads the N elements over the candidate's leading N
-        // params (`f(a, b, ...)`, spec §1310). `receiver_elems` is `Some` only when EVERY element
-        // type is recoverable (else we degrade to the single-receiver gate). `dot_receiver_arity` is
-        // how many leading params the receiver fills: N for a typed tuple, else 1 for an ordinary
-        // single receiver (used for the smart-paren args-to-fill = arity − arity_filled rule).
-        let receiver_elems: Option<Vec<String>> = if in_dot_context {
-            dot_receiver_elem_types(&source, offset, &analysis.module, &analysis.span_type_map)
-        } else {
-            None
-        };
-        let dot_receiver_arity = receiver_elems.as_ref().map(|e| e.len()).unwrap_or(1);
-
-        // Smart-parens inputs: does the client support snippet inserts, and is the char immediately
-        // after the cursor already a `(` (the user is editing an existing call — don't double the
-        // parens)? `next_char_is_paren` checks the very next source char at the cursor offset.
         let snippet_support = self.snippet_support.load(Ordering::Relaxed);
-        let next_char_is_paren = source[offset..].chars().next() == Some('(');
-
-        let mut items: Vec<CompletionItem> = Vec::new();
-
-        // Classify the cursor's position so each completion source is offered only where it makes
-        // sense (the user's report: bindings in expression position, no `import`/`from`/`as` there,
-        // types only in type-annotation position). Dot context is its own path (handled below).
-        let ctx = classify_completion_context(&analysis.module, &source, offset);
-
-        // Binding-NAME position (`val ▮` / `var ▮`): the user is typing a fresh name — there is
-        // nothing to complete. Return an empty list (not `None`, so the client doesn't fall back to
-        // its own word list), gating off EVERY source below (bindings/keywords/types/imports). A dot
-        // context can't co-occur with this (a `val name` line has no receiver), so this is safe.
-        if ctx == CompletionContext::BindingName {
-            return Ok(Some(CompletionResponse::Array(Vec::new())));
-        }
-
-        // In dot context only show applicable stdlib functions — no keywords/types/bindings.
-        if !in_dot_context {
-            // 1. In-scope bindings — offered in Expression / StatementStart, NOT in a type position.
-            //    Two sources, deduped by name: (a) referenced bindings with an inferred type from
-            //    `span_type_map`, and (b) ALL binders structurally in lexical scope at the cursor
-            //    (so a defined-but-unreferenced lambda param like `item` is offered — the report's
-            //    core fix). (a) is preferred for its richer inferred type detail.
-            if matches!(ctx, CompletionContext::Expression | CompletionContext::StatementStart) {
-                let mut seen: HashSet<String> = HashSet::new();
-                // (a) referenced bindings (rich inferred type).
-                for (_, ty_str, def_span) in &analysis.span_type_map {
-                    if let Some(ds) = def_span {
-                        // `.get` (not raw index) so a stale/multi-byte-misaligned def_span can't panic.
-                        let name = source.get(ds.start as usize..ds.end as usize).unwrap_or("");
-                        if name.is_empty() || !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
-                            continue;
-                        }
-                        if !name.starts_with(prefix) || !seen.insert(name.to_string()) {
-                            continue;
-                        }
-                        let kind = if ty_str.contains("=>") {
-                            CompletionItemKind::FUNCTION
-                        } else {
-                            CompletionItemKind::VARIABLE
-                        };
-                        let mut ci = CompletionItem {
-                            label: name.to_string(),
-                            kind: Some(kind),
-                            detail: Some(clean_type_string(ty_str)),
-                            // Stash a resolve key so `completion_resolve` can fill the doc
-                            // (lazily, for the selected item only) from this file's own decl.
-                            data: completion_resolve_data(uri, name),
-                            ..Default::default()
-                        };
-                        // Plain (non-dot) call: a function-typed binding inserts `name()` with the
-                        // cursor placed by its full arity.
-                        apply_function_parens(&mut ci, ty_str, 0, snippet_support, next_char_is_paren);
-                        items.push(ci);
-                    }
-                }
-                // (b) structural scope binders (covers unreferenced names absent from span_type_map).
-                for b in collect_scope_bindings(&analysis.module, offset) {
-                    if b.name.is_empty() || !b.name.starts_with(prefix) || !seen.insert(b.name.clone()) {
-                        continue;
-                    }
-                    // Prefer the inferred type recorded for this binder's def_span (if it WAS used
-                    // somewhere); else fall back to its AST annotation; else offer with no detail.
-                    let detail = b
-                        .def_span
-                        .and_then(|ds| {
-                            analysis
-                                .span_type_map
-                                .iter()
-                                .find(|(_, _, d)| *d == Some(ds))
-                                .map(|(_, ty, _)| clean_type_string(ty))
-                        })
-                        .or(b.annotated_ty.clone());
-                    let kind = if b.is_function {
-                        CompletionItemKind::FUNCTION
-                    } else {
-                        CompletionItemKind::VARIABLE
-                    };
-                    let mut ci = CompletionItem {
-                        label: b.name.clone(),
-                        kind: Some(kind),
-                        detail: detail.clone(),
-                        data: completion_resolve_data(uri, &b.name),
-                        ..Default::default()
-                    };
-                    // Plain (non-dot) call. Only function-typed binders get parens — drive arity off
-                    // the binder's type-string (its inferred/annotated detail).
-                    if let Some(sig) = detail.as_deref() {
-                        apply_function_parens(&mut ci, sig, 0, snippet_support, next_char_is_paren);
-                    }
-                    items.push(ci);
-                }
-            }
-
-            // 2. Keywords, gated by context (the report: NO `import`/`from`/`as`/`export` in an
-            //    expression). Selection delegated to `keywords_for_context` so it's unit-testable.
-            for kw in keywords_for_context(ctx) {
-                if kw.starts_with(prefix) {
-                    items.push(CompletionItem {
-                        label: kw.to_string(),
-                        kind: Some(CompletionItemKind::KEYWORD),
-                        ..Default::default()
-                    });
-                }
-            }
-
-            // 3. Types — built-ins + user-defined `type` names + in-scope generic params. Offered
-            //    ONLY in a type-annotation position (`val x: ▮`, param/return types, `type T = ▮`).
-            if ctx == CompletionContext::TypeAnnotation {
-                let builtin_types = [
-                    "String", "Boolean", "Null", "Number", "Json", "Error",
-                    "Int8", "Int16", "Int32", "Int64",
-                    "UInt8", "UInt16", "UInt32", "UInt64",
-                    "Float32", "Float64",
-                    "Iterator", "Iterable", "Function",
-                ];
-                let mut seen_types: HashSet<String> = HashSet::new();
-                for ty in builtin_types {
-                    if ty.starts_with(prefix) && seen_types.insert(ty.to_string()) {
-                        items.push(CompletionItem {
-                            label: ty.to_string(),
-                            kind: Some(CompletionItemKind::CLASS),
-                            ..Default::default()
-                        });
-                    }
-                }
-                // User-defined type names + generic type params in scope.
-                for ty in collect_type_names(&analysis.module, offset) {
-                    if ty.starts_with(prefix) && seen_types.insert(ty.clone()) {
-                        items.push(CompletionItem {
-                            label: ty.clone(),
-                            kind: Some(CompletionItemKind::CLASS),
-                            ..Default::default()
-                        });
-                    }
-                }
-            }
-        }
-
-        // 4. Imported symbols — derived from THIS file's `import` statements (never a hardcoded
-        // list). In dot context, filter to functions whose first parameter matches the receiver
-        // category; otherwise offer every imported name. Keywords/types/bindings are suppressed in
-        // dot context (handled above). Imported VALUES are not offered in a TypeAnnotation position
-        // (a type is expected there, not a value), but the dot-context path is unconditional.
-        let filter_cat = if in_dot_context {
-            Some(receiver_category.as_deref().unwrap_or("any"))
-        } else {
-            None
-        };
-        let suppress_imports_for_type = !in_dot_context && ctx == CompletionContext::TypeAnnotation;
-        for imp in &analysis.imported_names {
-            if suppress_imports_for_type {
-                break;
-            }
-            if !imp.name.starts_with(prefix) {
-                continue;
-            }
-            // Dot-context filtering: only show items applicable to the receiver type, via the SHARED
-            // `dot_first_param_gate`. When the receiver's PRECISE type is known, the gate requires it
-            // to be assignable to the candidate's first parameter (`first_param_accepts`); otherwise
-            // it falls back to the coarse receiver category. Receiver-polymorphic combinators
-            // (`map`/`filter`/`for`, first param `T[] | Iterator | Stream` / generic) stay offered on
-            // every receiver — the whole point of `xs.map(...)`.
-            if in_dot_context
-                && imp.module == "std/test"
-                && !std_test_dot_allowed(&imp.name, true, receiver_callee.as_deref())
-            {
-                continue;
-            }
-            if let Some(cat) = filter_cat {
-                // SHARED gate over the candidate's full cleaned signature: a tuple receiver matches
-                // its N elements against the leading N params (`dot_candidate_gate`); a single
-                // receiver falls back to the first-param check. A value (no signature) is kept under
-                // the single path (can't prove inapplicable) but dropped under a tuple receiver.
-                let cleaned = imp.ty.as_deref().map(clean_type_string);
-                let applies = match cleaned.as_deref() {
-                    Some(sig) => dot_candidate_gate(
-                        cat,
-                        receiver_precise.as_deref(),
-                        receiver_elems.as_deref(),
-                        sig,
-                    ),
-                    // No type info: a tuple receiver has nothing to match against → drop; a single
-                    // receiver keeps it (mirrors the prior `first_param = None` keep behaviour).
-                    None => receiver_elems.is_none(),
-                };
-                if !applies {
-                    continue;
-                }
-            }
-            let kind = match imp.ty.as_deref() {
-                Some(t) if t.contains("=>") => CompletionItemKind::FUNCTION,
-                _ => CompletionItemKind::VALUE,
-            };
-            let mut ci = CompletionItem {
-                label: imp.name.clone(),
-                kind: Some(kind),
-                detail: imp.ty.as_deref().map(clean_type_string),
-                // Fallback documentation (the source module) shown until — and if — `completion_resolve`
-                // upgrades it to the symbol's rendered doc comment. The resolve key is the importing
-                // file + the local name, so the resolver walks the SAME cross-file path as hover.
-                documentation: Some(Documentation::String(format!("from {}", imp.module))),
-                data: completion_resolve_data(uri, &imp.name),
-                ..Default::default()
-            };
-            // Smart-parens for an imported FUNCTION. Dot context uses the receiver-fills-first-param
-            // arity rule (arity − 1); plain expression position uses the full arity.
-            if let Some(sig) = imp.ty.as_deref() {
-                // Dot context: the receiver fills `dot_receiver_arity` leading params (N for a tuple,
-                // 1 for a single receiver); plain expression position fills none (arity 0).
-                let receiver_arity = if in_dot_context { dot_receiver_arity } else { 0 };
-                apply_function_parens(&mut ci, sig, receiver_arity, snippet_support, next_char_is_paren);
-            }
-            items.push(ci);
-        }
-
-        // 5. UNIMPORTED stdlib combinators/methods in dot-context (FIX B). In addition to the
-        // already-imported symbols above, offer applicable stdlib exports the file hasn't imported
-        // yet — so `xs.map`/`xs.for`/`xs.filter` complete and inserting one ALSO adds its import.
-        // Gated by `dot_item_applies` against the receiver category (so a `.` doesn't dump the whole
-        // stdlib), deduped against names already offered (imported symbols + earlier candidates), and
-        // resolved lazily: the import `additionalTextEdits` + doc are filled in `completion_resolve`
-        // from the `{ module, name }` stash, keeping the offered list cheap.
-        if in_dot_context {
-            let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
-            items.extend(filter_std_test_dot_items(
-                stdlib_dot_completion_items_with(
-                    STDLIB_DOT_CANDIDATES.iter(),
-                    receiver_category.as_deref().unwrap_or("any"),
-                    receiver_precise.as_deref(),
-                    receiver_canonical.as_deref(),
-                    receiver_elems.as_deref(),
-                    prefix,
-                    &already,
-                    uri,
-                    snippet_support,
-                    next_char_is_paren,
-                ),
-                in_test_context,
-                receiver_callee.as_deref(),
-            ));
-        }
-
-        // 5b. UNIMPORTED stdlib exports in IDENTIFIER position. The dot path above only fires after
-        // a `.`, so before this a stdlib name the file hadn't imported yet (`toInt32`) completed to
-        // nothing. Requires a typed prefix — see `stdlib_identifier_completion_items`.
-        if !in_dot_context
-            && matches!(ctx, CompletionContext::Expression | CompletionContext::StatementStart)
-        {
-            let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
-            items.extend(stdlib_identifier_completion_items(
-                STDLIB_ALL_CANDIDATES.iter(),
-                prefix,
-                &already,
-                uri,
-                snippet_support,
-                next_char_is_paren,
-            ));
-        }
-
-        // 6. UNIMPORTED USERLAND exports (cross-file). Like the stdlib path above, but sourced from
-        // the WorkspaceIndex's user files (NOT this file, NOT stdlib). Offered in BOTH dot context
-        // (gated by the shared first-param gate against the receiver) and identifier position (gated
-        // by the typed prefix). Deduped against everything already offered + this file's existing
-        // imports. The import edit + doc are attached lazily in `completion_resolve` from the
-        // `{ module, name }` stash, where `module` is the importing-file-relative specifier.
-        if ctx != CompletionContext::TypeAnnotation {
-            let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
-            let index = WORKSPACE_INDEX.read().unwrap_or_else(|e| e.into_inner());
-            items.extend(userland_completion_items(
-                &index,
-                uri,
-                base_dir.as_deref(),
-                receiver_category.as_deref().unwrap_or("any"),
-                receiver_precise.as_deref(),
-                receiver_elems.as_deref(),
-                in_dot_context,
-                prefix,
-                &already,
-                snippet_support,
-                next_char_is_paren,
-            ));
-        }
-
-        items.dedup_by(|a, b| a.label == b.label && a.detail == b.detail);
-
-        Ok(Some(CompletionResponse::Array(items)))
+        Ok(Some(CompletionResponse::Array(completion_items(&source, uri, pos, snippet_support))))
     }
 
     /// Lazily fill a completion item's `documentation` with the symbol's rendered doc comment, for
@@ -761,7 +397,7 @@ impl LanguageServer for Backend {
         let candidate_module = parse_completion_resolve_module(item.data.as_ref());
         let candidate_owner = parse_completion_resolve_owner(item.data.as_ref());
         let doc = if let Some(module) = candidate_module.as_deref() {
-            if let Some(edit) = auto_import_edit(&source, &name, module) {
+            if let Some(edit) = candidate_import_edit(&source, &item) {
                 item.additional_text_edits = Some(vec![edit]);
             }
             let index = WORKSPACE_INDEX.read().unwrap_or_else(|e| e.into_inner());
@@ -1450,7 +1086,10 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
         .unwrap_or_else(|| PathBuf::from("."));
 
     let mut visiting: HashSet<String> = HashSet::new();
-    pre_resolve_imports(&module, &effective_base, &mut imported, &mut visiting);
+    // Check a copy whose import paths are rewritten to canonical module keys (#296); `module`
+    // keeps the user's spellings for navigation/completion.
+    let mut keyed_module = module.clone();
+    pre_resolve_imports(&mut keyed_module, &effective_base, &mut imported, &mut visiting);
 
     let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
@@ -1481,13 +1120,20 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     }
 
     let mut checker = Checker::new();
+    // Same identity model as lin-compile: the analysed buffer gets its own tag (it has no path
+    // here, and every real module's tag is a hash of a `.lin` path, so this cannot collide) and
+    // every import's tag/declarations are registered, so same-named types from different modules
+    // are distinguished exactly as `lin check` distinguishes them (#211, #268).
+    checker.module_tag = Type::module_tag_for("<buffer>");
+    checker.import_module_tags = imported.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
+    checker.seed_foreign_decls(imported.values().flat_map(|m| m.decls.iter()));
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
     checker.import_type_decls = import_type_decls;
     // Record every expression's type so dot completion can type any receiver (`f(x).▮`).
     checker.record_expr_types = true;
 
-    let typed = match checker.check_module(&module) {
+    let typed = match checker.check_module(&keyed_module) {
         Ok(typed) => Some(typed),
         Err(check_diags) => {
             diags.extend(check_diags.iter().map(|d| lsp_diagnostic(source, d)));
@@ -1504,10 +1150,11 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     // surface as the completion label.
     let imported_names: Vec<ImportedName> = collect_import_names(&module)
         .into_iter()
-        .map(|(local, export, module)| {
+        .zip(collect_import_names(&keyed_module))
+        .map(|((local, export, module), (_, _, key))| {
             let ty = checker
                 .import_types
-                .get(&(module.clone(), export))
+                .get(&(key, export))
                 .map(|t| t.to_string());
             ImportedName { name: local, module, ty }
         })
@@ -1685,7 +1332,7 @@ fn source_hash(src: &str) -> u64 {
 /// own stale entry; a module's typed result also depends on its dependencies, which the hash does
 /// NOT cover, so `invalidate_user_module_cache` drops every non-stdlib entry whenever any document
 /// changes. Stdlib entries are built from `&'static` sources and never need invalidating.
-static MODULE_CACHE: std::sync::LazyLock<RwLock<HashMap<(String, u64), Arc<TypedModule>>>> =
+static MODULE_CACHE: std::sync::LazyLock<RwLock<HashMap<(String, u64, String), Arc<TypedModule>>>> =
     std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Drop the cached analyses invalidated by an edit to `changed_id` (a canonical module id).
@@ -1731,7 +1378,7 @@ fn invalidate_dependents_of(changed_id: &str) {
     MODULE_CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|(identity, _), _| !affected.contains(identity));
+        .retain(|(identity, _, _), _| !affected.contains(identity));
     EXPORT_TYPE_CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -1779,9 +1426,34 @@ fn analyse_cached(source: &str, base_dir: Option<&Path>) -> Arc<Analysis> {
     analysis
 }
 
+/// The canonical, importer-independent key of a module, mirroring `lin_compile::module_key`:
+/// `std/...` as is; a user module as its path relative to the project root, `.lin` stripped and
+/// `./`-prefixed. `pre_resolve_imports` rewrites every import path in the AST it resolves to this
+/// key, so same-spelled imports from different directories (#296) never share a cache slot.
+fn module_key(spelling: &str, identity: &str, root: &Path) -> String {
+    if stdlib_source(spelling).is_some() {
+        return spelling.to_string();
+    }
+    let rel = Type::rel_module_path(identity, root);
+    let rel = rel.strip_suffix(".lin").unwrap_or(&rel);
+    if rel.starts_with("..") { rel.to_string() } else { format!("./{}", rel) }
+}
+
 fn pre_resolve_imports(
-    ast_module: &lin_parse::ast::Module,
+    ast_module: &mut lin_parse::ast::Module,
     base_dir: &Path,
+    cache: &mut HashMap<String, Arc<TypedModule>>,
+    visiting: &mut HashSet<String>,
+) {
+    // The project root module identity tags are relative to: the directory the analysis starts
+    // from, exactly as lin-compile uses the entry module's directory.
+    pre_resolve_imports_in(ast_module, base_dir, base_dir, cache, visiting)
+}
+
+fn pre_resolve_imports_in(
+    ast_module: &mut lin_parse::ast::Module,
+    base_dir: &Path,
+    root: &Path,
     cache: &mut HashMap<String, Arc<TypedModule>>,
     // Identities of modules currently being resolved or already resolved. Guards
     // against infinite recursion on cyclic import graphs (a now-supported language
@@ -1790,23 +1462,30 @@ fn pre_resolve_imports(
     // seed-and-recheck for accurate cross-cycle types.
     visiting: &mut HashSet<String>,
 ) {
-    for stmt in &ast_module.statements {
+    for stmt in &mut ast_module.statements {
         if let Stmt::Import { path, .. } = stmt {
+            let identity = module_identity(path.as_str(), base_dir);
+            // Rewrite the spelling to the canonical module key (see `module_key`); `spelling` is
+            // what to resolve on disk, `path` (now the key) is what every table is keyed by.
+            let key_path = module_key(path, &identity, root);
+            let spelling = std::mem::replace(path, key_path);
             if cache.contains_key(path.as_str()) {
                 continue;
             }
-            let identity = module_identity(path.as_str(), base_dir);
             // Already resolved or currently on the resolution stack: skip to break cycles.
             if !visiting.insert(identity.clone()) {
                 continue;
             }
-            let (src, child_base) = if let Some(src) = stdlib_source(path.as_str()) {
+            let (src, child_base) = if let Some(src) = stdlib_source(spelling.as_str()) {
                 (src.to_string(), base_dir.to_path_buf())
             } else {
-                let file_path = base_dir.join(format!("{}.lin", path));
+                let file_path = base_dir.join(format!("{}.lin", spelling));
                 match std::fs::read_to_string(&file_path) {
                     Ok(src) => {
-                        let child = file_path.parent().unwrap_or(base_dir).to_path_buf();
+                        // Real location (symlinks resolved), so the module's own imports resolve
+                        // from its true directory.
+                        let real = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
+                        let child = real.parent().unwrap_or(base_dir).to_path_buf();
                         (src, child)
                     }
                     Err(_) => continue,
@@ -1816,7 +1495,11 @@ fn pre_resolve_imports(
             // Cache hit: reuse the already-checked module and skip its subtree entirely. Its own
             // imports don't need resolving — the only reason to descend was to seed the checker
             // for THIS module, and it is already checked.
-            let key = (identity, source_hash(&src));
+            // Declaration identity (stage 3): same tag model as lin-compile (`Type::module_tag_for` of
+            // the module's path relative to the project root), so editor diagnostics agree with
+            // `lin check` about same-named types from different modules.
+            let tag = Type::module_tag_for(&Type::rel_module_path(&identity, root));
+            let key = (identity, source_hash(&src), tag.clone());
             if let Some(hit) = MODULE_CACHE
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1827,14 +1510,14 @@ fn pre_resolve_imports(
                 continue;
             }
 
-            let ast_mod = {
+            let mut ast_mod = {
                 let mut lexer = lin_lex::Lexer::new(&src, 0);
                 let tokens = lexer.tokenize();
                 let mut parser = lin_parse::Parser::new(tokens).with_source(&src);
                 parser.parse_module()
             };
 
-            pre_resolve_imports(&ast_mod, &child_base, cache, visiting);
+            pre_resolve_imports_in(&mut ast_mod, &child_base, root, cache, visiting);
 
             let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
             let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> =
@@ -1851,11 +1534,14 @@ fn pre_resolve_imports(
             }
 
             let mut checker = Checker::new();
+            checker.module_tag = tag;
+            checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
+            checker.seed_foreign_decls(cache.values().flat_map(|m| m.decls.iter()));
             checker.import_types = import_type_map;
             checker.import_type_decls = import_type_decls;
             // Trusted stdlib modules legitimately reference `lin_*` intrinsics (ADR-060); allow
             // them here so resolving an imported `std/...` dependency doesn't spuriously error.
-            let is_stdlib = stdlib_source(path.as_str()).is_some();
+            let is_stdlib = stdlib_source(spelling.as_str()).is_some();
             checker.lenient_json = is_stdlib;
             checker.allow_intrinsics = is_stdlib;
             if let Ok(typed) = checker.check_module(&ast_mod) {
@@ -3742,14 +3428,14 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     let mut lexer = lin_lex::Lexer::new(src, 0);
     let tokens = lexer.tokenize();
     let mut parser = lin_parse::Parser::new(tokens).with_source(src);
-    let ast = parser.parse_module();
+    let mut ast = parser.parse_module();
 
     // Resolve the module's own imports (e.g. std/iter -> intrinsics) so it type-checks. stdlib ids
     // are absolute, so the base dir is unused for resolution.
     let base = PathBuf::from(".");
     let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
     let mut visiting: HashSet<String> = HashSet::new();
-    pre_resolve_imports(&ast, &base, &mut cache, &mut visiting);
+    pre_resolve_imports(&mut ast, &base, &mut cache, &mut visiting);
 
     let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
     for (dep_path, dep_module) in cache.iter() {
@@ -3765,6 +3451,10 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     let exported = ast_exported_names(&ast);
 
     let mut checker = Checker::new();
+    // Same declaration identity as lin-compile (a stdlib module's tag is the hash of its `std/...`
+    // path), so same-named types from different modules stay distinct (ADR-132).
+    checker.module_tag = Type::module_tag_for(module_id);
+    checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
     checker.import_types = import_type_map;
     // Trusted stdlib: it legitimately references `lin_*` intrinsics and forwards Json (ADR-060).
     checker.lenient_json = true;
@@ -3778,89 +3468,161 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     }
 }
 
-/// True when `offset` sits inside a string literal or a `//` line comment, so identifier/keyword
-/// completion should be suppressed there. Line-scoped + lightweight (no full lex): we scan the
-/// current line from its start up to the cursor, tracking string state (honouring `\"` escapes) and
-/// the `//` comment marker.
-///
-/// Lin string literals are single-line, so a line-local scan is sufficient and robust against a
-/// partial/unparseable buffer mid-edit. Import strings are handled separately (their own
-/// path-completion runs BEFORE this check), so a string detected here is always an ordinary string.
-/// `${...}` interpolation: the cursor inside a `${ ... }` IS code position, so we treat an open `${`
-/// as leaving the string (completion stays enabled inside the interpolation hole).
-fn in_string_or_comment(source: &str, offset: usize) -> bool {
-    // `offset` is a char offset; convert to a byte index for the `&str` slices below.
-    let offset = char_offset_to_byte(source, offset);
-    let line_start = source[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let line = &source[line_start..offset];
+/// What the source text is at a cursor, per `lexical_context_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LexicalContext {
+    /// Code position (including inside a `${ … }` interpolation hole).
+    Code,
+    /// Inside a `//` line comment.
+    Comment,
+    /// Inside the body of a string literal whose opening `"` is at this BYTE index.
+    String { open_byte: usize },
+}
 
-    let mut in_str = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_str {
-            match c {
-                // `\X` escapes the next char (e.g. `\"` does not close the string).
-                '\\' => {
-                    chars.next();
-                }
-                // `${` opens an interpolation hole — code position resumes until the matching `}`.
-                '$' if chars.peek() == Some(&'{') => {
-                    chars.next(); // consume `{`
-                    // Skip to the closing `}` (interpolations don't nest deeply in practice); if it
-                    // isn't closed before the cursor, the cursor is inside the code hole → not a string.
-                    let mut closed = false;
-                    for ic in chars.by_ref() {
-                        if ic == '}' {
-                            closed = true;
-                            break;
-                        }
-                    }
-                    if !closed {
-                        return false; // cursor is inside the `${ … }` code hole.
-                    }
-                    // Otherwise we consumed the hole and are back in the string body.
-                }
-                '"' => in_str = false,
-                _ => {}
-            }
-            continue;
-        }
-        match c {
-            '"' => in_str = true,
-            // `//` begins a line comment — everything to the cursor (and EOL) is comment.
-            '/' if chars.peek() == Some(&'/') => return true,
-            _ => {}
+/// Classify the cursor at char `offset` as code / line comment / string body by scanning the
+/// WHOLE document from its start, mirroring the lexer (`lin_lex::Lexer::lex_string` /
+/// `lex_inner_token`): string literals may span lines, `\X` escapes the next char, `${` opens a
+/// code hole closed by the matching `}` (holes may themselves contain strings and braces), and `//`
+/// in top-level code starts a comment that runs to the end of the line. Inside a `${ … }` hole the
+/// lexer never skips comments (`lex_inner_token` lexes `//` as two `Slash` tokens), so neither do we.
+///
+/// A whole-document scan is required: scanning only from the start of the cursor's line misreads
+/// every line that BEGINS inside a multi-line string (its closing `"` looks like an opening one), so
+/// the code after such a string — e.g. the `.ma▮` in `["a\nb", "c"].ma▮` — was classified as string
+/// and completion returned nothing.
+///
+/// A string that is NEVER closed anywhere in the document (the usual mid-edit state: a `"` just
+/// typed) is taken to end at the end of its opening line — the old line-local behaviour — and the
+/// scan resumes from there, so one stray quote doesn't disable completion for the rest of the file.
+/// Strings that ARE closed later keep their multi-line extent.
+///
+/// When the cursor sits strictly INSIDE a multi-char delimiter (`$▮{`, `/▮/`, `\▮"`), the delimiter
+/// hasn't been typed yet as far as the cursor is concerned: the context is the one before it.
+fn lexical_context_at(source: &str, offset: usize) -> LexicalContext {
+    // A frame per open string / interpolation hole; empty stack = top-level code.
+    enum Frame {
+        Str(usize),
+        /// A `${ … }` hole and the depth of `{` opened inside it (so `${ {a: 1} }` closes right).
+        Hole(usize),
+    }
+    fn context(stack: &[Frame]) -> LexicalContext {
+        match stack.last() {
+            Some(Frame::Str(open_byte)) => LexicalContext::String { open_byte: *open_byte },
+            _ => LexicalContext::Code,
         }
     }
-    in_str
+    let end = char_offset_to_byte(source, offset).min(source.len());
+    let bytes = source.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
+    // The context at the cursor, (re)recorded each time the scan passes it.
+    let mut at_cursor = LexicalContext::Code;
+    let mut i = 0;
+    // Every delimiter here is ASCII, so a byte walk is UTF-8 safe (continuation bytes never match).
+    loop {
+        if i == end {
+            at_cursor = context(&stack);
+        }
+        if i >= bytes.len() {
+            // EOF. An unclosed string (the bottom frame is always a string: holes only open inside
+            // one) ends at the end of its opening line; resume as code AFTER that newline (a cursor
+            // at the line end stays in the string). Each restart lands past the previous one, so
+            // this terminates.
+            let Some(Frame::Str(open)) = stack.first() else { break };
+            let Some(nl) = source[*open..].find('\n').map(|n| open + n) else { break };
+            stack.clear();
+            i = nl + 1;
+            continue;
+        }
+        let b = bytes[i];
+        // Length of the delimiter token starting at `i` (1 unless matched below).
+        let mut len = 1;
+        let before = context(&stack);
+        match stack.last_mut() {
+            Some(Frame::Str(_)) => match b {
+                b'\\' => len = 2, // `\X`: the escaped char never closes or opens anything
+                b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                    stack.push(Frame::Hole(0));
+                    len = 2;
+                }
+                b'"' => {
+                    stack.pop();
+                }
+                _ => {}
+            },
+            top => match b {
+                b'"' => stack.push(Frame::Str(i)),
+                b'/' if top.is_none() && bytes.get(i + 1) == Some(&b'/') => {
+                    let nl = source[i..].find('\n').map_or(source.len(), |n| i + n);
+                    // The cursor after the `//` (up to and including the line end) is in the comment.
+                    if (i + 2..=nl).contains(&end) {
+                        at_cursor = LexicalContext::Comment;
+                    } else if i < end && end < i + 2 {
+                        at_cursor = before;
+                    }
+                    // Consume the newline too, so the top-of-loop record can't overwrite `Comment`
+                    // for a cursor at the line end. A comment at EOF ends the scan: only top-level
+                    // code (empty stack) has comments, so there is no unclosed string to bound.
+                    if nl >= bytes.len() {
+                        break;
+                    }
+                    i = nl + 1;
+                    continue;
+                }
+                b'{' => {
+                    if let Some(Frame::Hole(depth)) = top {
+                        *depth += 1;
+                    }
+                }
+                b'}' => match top {
+                    Some(Frame::Hole(0)) => {
+                        stack.pop();
+                    }
+                    Some(Frame::Hole(depth)) => *depth -= 1,
+                    _ => {}
+                },
+                _ => {}
+            },
+        }
+        // The cursor strictly inside a two-char delimiter sees the context before it.
+        if i < end && end < i + len {
+            at_cursor = before;
+        }
+        i = (i + len).min(bytes.len());
+    }
+    at_cursor
+}
+
+/// True when `offset` sits inside a string literal or a `//` line comment, so identifier/keyword
+/// completion should be suppressed there (see `lexical_context_at`; multi-line strings are
+/// handled). Import strings are handled separately (their own path-completion runs BEFORE this
+/// check), so a string detected here is always an ordinary string. The cursor inside a `${ … }`
+/// interpolation hole IS code position (completion stays enabled there).
+fn in_string_or_comment(source: &str, offset: usize) -> bool {
+    lexical_context_at(source, offset) != LexicalContext::Code
 }
 
 /// Detect whether `offset` sits inside the quoted path of an `import` statement and, if
-/// so, return the path text already typed up to the cursor. Conservative + line-scoped:
-/// matches `... from "<typed>` and `import foreign "<typed>` on the cursor's line, with
-/// the cursor positioned after the opening quote and before any closing quote.
-///
-/// LIMITATION: detection is single-line and textual (no multi-line import strings, which
-/// the grammar doesn't produce anyway). Returns `None` outside an import-string context.
+/// so, return the path text already typed up to the cursor: the cursor must be inside a string
+/// (per the document-wide `lexical_context_at`, so a line that merely begins inside an ordinary
+/// multi-line string can't pose as one) whose opening quote follows `from` / `import foreign` on
+/// the same line. Returns `None` outside an import-string context.
 fn import_string_prefix(source: &str, offset: usize) -> Option<String> {
-    // `offset` is a char offset; convert to a byte index for the `&str` slices below.
+    let LexicalContext::String { open_byte } = lexical_context_at(source, offset) else {
+        return None;
+    };
     let offset = char_offset_to_byte(source, offset);
-    // Start of the current line.
-    let line_start = source[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let line = &source[line_start..offset];
-    // Find the opening quote we're inside: the last `"` on the line before the cursor.
-    let quote = line.rfind('"')?;
-    let before_quote = line[..quote].trim_end();
+    let line_start = source[..open_byte].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let before_quote = source[line_start..open_byte].trim_end();
     // Only an import context: `... from` or `import foreign`.
     let is_from = before_quote.ends_with("from");
     let is_foreign = before_quote.ends_with("import foreign") || before_quote.ends_with("foreign");
     if !(is_from || is_foreign) {
         return None;
     }
-    // The text between the opening quote and the cursor is what's been typed so far.
-    let typed = &line[quote + 1..];
-    // If the user already closed the string before the cursor, we're not inside it.
-    if typed.contains('"') {
+    // The text between the opening quote and the cursor is what's been typed so far. A module
+    // path never spans lines.
+    let typed = &source[open_byte + 1..offset];
+    if typed.contains('\n') {
         return None;
     }
     Some(typed.to_string())
@@ -3990,7 +3752,10 @@ fn occurrences_at(
 fn document_symbols(source: &str, module: &lin_parse::ast::Module) -> Vec<DocumentSymbol> {
     let mut symbols = Vec::new();
     for stmt in &module.statements {
-        let (name, name_span, kind) = match stmt {
+        // `extent_end`: where the declaration's text ends (value / type body). Statement spans
+        // cover only the leading keyword, so the symbol range is widened to include the name and
+        // body — otherwise the name's selection range could never be contained in it.
+        let (name, name_span, kind, extent_end) = match stmt {
             Stmt::Val { pattern, value, span: _, .. } => {
                 let Some((name, name_span)) = pattern_ident(pattern) else { continue };
                 let kind = if matches!(value, lin_parse::ast::Expr::Function { .. }) {
@@ -3998,17 +3763,29 @@ fn document_symbols(source: &str, module: &lin_parse::ast::Module) -> Vec<Docume
                 } else {
                     SymbolKind::VARIABLE
                 };
-                (name, name_span, kind)
+                (name, name_span, kind, value.full_span().end)
             }
-            Stmt::Var { name, name_span, .. } => {
-                (name.clone(), *name_span, SymbolKind::VARIABLE)
+            Stmt::Var { name, name_span, value, .. } => {
+                (name.clone(), *name_span, SymbolKind::VARIABLE, value.full_span().end)
             }
-            Stmt::TypeDecl { name, span, .. } => {
-                (name.clone(), *span, SymbolKind::CLASS)
+            Stmt::TypeDecl { name, name_span, body, .. } => {
+                (name.clone(), *name_span, SymbolKind::CLASS, body.span().end)
             }
             _ => continue,
         };
-        let range = span_to_range(source, stmt.span());
+        // Parser error recovery leaves an empty name on half-typed declarations (`var `,
+        // `type = …`). The LSP spec requires a non-empty name and VS Code's `DocumentSymbol`
+        // constructor throws on one, failing the whole outline request.
+        if is_blank_name(&name) {
+            continue;
+        }
+        let stmt_span = stmt.span();
+        let full = lin_common::Span::new(
+            stmt_span.file_id,
+            stmt_span.start,
+            stmt_span.end.max(name_span.end).max(extent_end),
+        );
+        let range = span_to_range(source, full);
         let selection_range = span_to_range(source, name_span);
         #[allow(deprecated)]
         symbols.push(DocumentSymbol {
@@ -4019,9 +3796,7 @@ fn document_symbols(source: &str, module: &lin_parse::ast::Module) -> Vec<Docume
             deprecated: None,
             range,
             // The selection range must be contained within `range`; clamp defensively.
-            selection_range: if name_span.start >= stmt.span().start
-                && name_span.end <= stmt.span().end
-            {
+            selection_range: if name_span.start >= full.start && name_span.end <= full.end {
                 selection_range
             } else {
                 range
@@ -4030,6 +3805,399 @@ fn document_symbols(source: &str, module: &lin_parse::ast::Module) -> Vec<Docume
         });
     }
     symbols
+}
+
+/// The `completion` handler's item list for `source` at `pos`. Every path of
+/// `raw_completion_items` (import-path, early-empty, full) is filtered here: VS Code rejects a
+/// blank `CompletionItem.label`, and recovered nameless decls (`type = …`) produce one.
+fn completion_items(source: &str, uri: &Url, pos: Position, snippet_support: bool) -> Vec<CompletionItem> {
+    let mut items = raw_completion_items(source, uri, pos, snippet_support);
+    drop_unnamed_completions(&mut items);
+    items
+}
+
+/// Unfiltered completion list (the handler body, lifted out of the async trait method). Callers
+/// go through `completion_items`, which drops blank labels.
+fn raw_completion_items(source: &str, uri: &Url, pos: Position, snippet_support: bool) -> Vec<CompletionItem> {
+    let source = source.to_string();
+    let base_dir = file_dir(uri);
+    let analysis = analyse_cached(&source, base_dir.as_deref());
+    let offset = position_to_offset(&source, pos);
+
+    // Import-path completion: inside a `from "…"` / `import foreign "…"` string, complete
+    // module paths (stdlib ids + sibling `.lin` files) and short-circuit the rest.
+    if let Some(typed) = import_string_prefix(&source, offset) {
+        let base_dir = file_dir(uri);
+        let items = import_path_completions(&typed, base_dir.as_deref());
+        return items;
+    }
+
+    // Suppress completion inside a NORMAL string literal or a line comment. Import strings were
+    // already handled above (they have their own path-completion), so any string we detect here
+    // is an ordinary string where identifier/keyword completion would be noise. We return an
+    // empty list rather than `None` so the client doesn't fall back to its own word-based list.
+    if in_string_or_comment(&source, offset) {
+        return Vec::new();
+    }
+
+    let prefix = word_before(&source, offset);
+
+    // Detect whether cursor is in a dot-completion context and resolve the receiver's type
+    // category (e.g. "array", "string", "object") AND, when the receiver type-checked, its
+    // PRECISE cleaned type-string — used by the type-accurate `first_param_accepts` dot gate.
+    let (in_dot_context, mut receiver_category, mut receiver_precise) =
+        dot_receiver_category(
+            &source,
+            offset,
+            &analysis.module,
+            &analysis.span_type_map,
+            &analysis.expr_types,
+        );
+    // The receiver's callee name when it is itself a call (`expect(x)` -> `expect`,
+    // `expect(x).toBe(1)` -> `toBe`) — used to keep std/test matchers off non-asserters.
+    let receiver_node = if in_dot_context {
+        dot_receiver_node(&analysis.module, &source, offset)
+    } else {
+        None
+    };
+    let mut receiver_canonical: Option<String> =
+        receiver_node.as_ref().and_then(|n| receiver_strict_name(&analysis, n));
+    let receiver_callee: Option<String> = receiver_node.as_ref().and_then(callee_name);
+    // std/test dot candidates are only offered in a test context — see `std_test_dot_allowed`.
+    let in_test_context = is_runnable_test_file(uri)
+        || analysis.imported_names.iter().any(|i| i.module == "std/test");
+
+    // A half-typed member access (`xs.len`, `(a / b).to`) does not type-check, and a statement
+    // that fails to check contributes NOTHING to `span_type_map` — including the receiver's own
+    // type. That is the state the file is in for essentially every completion request, so
+    // without this the receiver type was almost never known and the dot gate fell open, offering
+    // the whole candidate set regardless of the receiver. Retry against a REPAIRED copy of the
+    // source with the incomplete `.member` deleted, which restores a checkable statement.
+    // Offsets before the dot are unchanged by the deletion, so the receiver lookup is unaffected.
+    if in_dot_context && receiver_precise.is_none() {
+        if let Some((ty, canon)) = repaired_receiver(&source, offset, base_dir.as_deref()) {
+            receiver_category = Some(type_to_category(&ty).to_string());
+            receiver_precise = Some(clean_type_string(&ty));
+            receiver_canonical = canon;
+        }
+    }
+
+    // TUPLE-ARGS receiver (`(a, b).f`): Lin spreads the N elements over the candidate's leading N
+    // params (`f(a, b, ...)`, spec §1310). `receiver_elems` is `Some` only when EVERY element
+    // type is recoverable (else we degrade to the single-receiver gate). `dot_receiver_arity` is
+    // how many leading params the receiver fills: N for a typed tuple, else 1 for an ordinary
+    // single receiver (used for the smart-paren args-to-fill = arity − arity_filled rule).
+    let receiver_elems: Option<Vec<String>> = if in_dot_context {
+        dot_receiver_elem_types(&source, offset, &analysis.module, &analysis.span_type_map)
+    } else {
+        None
+    };
+    let dot_receiver_arity = receiver_elems.as_ref().map(|e| e.len()).unwrap_or(1);
+
+    // Smart-parens inputs: does the client support snippet inserts, and is the char immediately
+    // after the cursor already a `(` (the user is editing an existing call — don't double the
+    // parens)? `next_char_is_paren` checks the very next source char at the cursor offset.
+    let next_char_is_paren = source[offset..].chars().next() == Some('(');
+
+    let mut items: Vec<CompletionItem> = Vec::new();
+
+    // Classify the cursor's position so each completion source is offered only where it makes
+    // sense (the user's report: bindings in expression position, no `import`/`from`/`as` there,
+    // types only in type-annotation position). Dot context is its own path (handled below).
+    let ctx = classify_completion_context(&analysis.module, &source, offset);
+
+    // Binding-NAME position (`val ▮` / `var ▮`): the user is typing a fresh name — there is
+    // nothing to complete. Return an empty list (not `None`, so the client doesn't fall back to
+    // its own word list), gating off EVERY source below (bindings/keywords/types/imports). A dot
+    // context can't co-occur with this (a `val name` line has no receiver), so this is safe.
+    if ctx == CompletionContext::BindingName {
+        return Vec::new();
+    }
+
+    // In dot context only show applicable stdlib functions — no keywords/types/bindings.
+    if !in_dot_context {
+        // 1. In-scope bindings — offered in Expression / StatementStart, NOT in a type position.
+        //    Two sources, deduped by name: (a) referenced bindings with an inferred type from
+        //    `span_type_map`, and (b) ALL binders structurally in lexical scope at the cursor
+        //    (so a defined-but-unreferenced lambda param like `item` is offered — the report's
+        //    core fix). (a) is preferred for its richer inferred type detail.
+        if matches!(ctx, CompletionContext::Expression | CompletionContext::StatementStart) {
+            let mut seen: HashSet<String> = HashSet::new();
+            // (a) referenced bindings (rich inferred type).
+            for (_, ty_str, def_span) in &analysis.span_type_map {
+                if let Some(ds) = def_span {
+                    // `.get` (not raw index) so a stale/multi-byte-misaligned def_span can't panic.
+                    let name = source.get(ds.start as usize..ds.end as usize).unwrap_or("");
+                    if name.is_empty() || !name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                        continue;
+                    }
+                    if !name.starts_with(prefix) || !seen.insert(name.to_string()) {
+                        continue;
+                    }
+                    let kind = if ty_str.contains("=>") {
+                        CompletionItemKind::FUNCTION
+                    } else {
+                        CompletionItemKind::VARIABLE
+                    };
+                    let mut ci = CompletionItem {
+                        label: name.to_string(),
+                        kind: Some(kind),
+                        detail: Some(clean_type_string(ty_str)),
+                        // Stash a resolve key so `completion_resolve` can fill the doc
+                        // (lazily, for the selected item only) from this file's own decl.
+                        data: completion_resolve_data(uri, name),
+                        ..Default::default()
+                    };
+                    // Plain (non-dot) call: a function-typed binding inserts `name()` with the
+                    // cursor placed by its full arity.
+                    apply_function_parens(&mut ci, ty_str, 0, snippet_support, next_char_is_paren);
+                    items.push(ci);
+                }
+            }
+            // (b) structural scope binders (covers unreferenced names absent from span_type_map).
+            for b in collect_scope_bindings(&analysis.module, offset) {
+                if b.name.is_empty() || !b.name.starts_with(prefix) || !seen.insert(b.name.clone()) {
+                    continue;
+                }
+                // Prefer the inferred type recorded for this binder's def_span (if it WAS used
+                // somewhere); else fall back to its AST annotation; else offer with no detail.
+                let detail = b
+                    .def_span
+                    .and_then(|ds| {
+                        analysis
+                            .span_type_map
+                            .iter()
+                            .find(|(_, _, d)| *d == Some(ds))
+                            .map(|(_, ty, _)| clean_type_string(ty))
+                    })
+                    .or(b.annotated_ty.clone());
+                let kind = if b.is_function {
+                    CompletionItemKind::FUNCTION
+                } else {
+                    CompletionItemKind::VARIABLE
+                };
+                let mut ci = CompletionItem {
+                    label: b.name.clone(),
+                    kind: Some(kind),
+                    detail: detail.clone(),
+                    data: completion_resolve_data(uri, &b.name),
+                    ..Default::default()
+                };
+                // Plain (non-dot) call. Only function-typed binders get parens — drive arity off
+                // the binder's type-string (its inferred/annotated detail).
+                if let Some(sig) = detail.as_deref() {
+                    apply_function_parens(&mut ci, sig, 0, snippet_support, next_char_is_paren);
+                }
+                items.push(ci);
+            }
+        }
+
+        // 2. Keywords, gated by context (the report: NO `import`/`from`/`as`/`export` in an
+        //    expression). Selection delegated to `keywords_for_context` so it's unit-testable.
+        for kw in keywords_for_context(ctx) {
+            if kw.starts_with(prefix) {
+                items.push(CompletionItem {
+                    label: kw.to_string(),
+                    kind: Some(CompletionItemKind::KEYWORD),
+                    ..Default::default()
+                });
+            }
+        }
+
+        // 3. Types — built-ins + user-defined `type` names + in-scope generic params. Offered
+        //    ONLY in a type-annotation position (`val x: ▮`, param/return types, `type T = ▮`).
+        if ctx == CompletionContext::TypeAnnotation {
+            let builtin_types = [
+                "String", "Boolean", "Null", "Number", "Json", "Error",
+                "Int8", "Int16", "Int32", "Int64",
+                "UInt8", "UInt16", "UInt32", "UInt64",
+                "Float32", "Float64",
+                "Iterator", "Iterable", "Function",
+            ];
+            let mut seen_types: HashSet<String> = HashSet::new();
+            for ty in builtin_types {
+                if ty.starts_with(prefix) && seen_types.insert(ty.to_string()) {
+                    items.push(CompletionItem {
+                        label: ty.to_string(),
+                        kind: Some(CompletionItemKind::CLASS),
+                        ..Default::default()
+                    });
+                }
+            }
+            // User-defined type names + generic type params in scope.
+            for ty in collect_type_names(&analysis.module, offset) {
+                if ty.starts_with(prefix) && seen_types.insert(ty.clone()) {
+                    items.push(CompletionItem {
+                        label: ty.clone(),
+                        kind: Some(CompletionItemKind::CLASS),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. Imported symbols — derived from THIS file's `import` statements (never a hardcoded
+    // list). In dot context, filter to functions whose first parameter matches the receiver
+    // category; otherwise offer every imported name. Keywords/types/bindings are suppressed in
+    // dot context (handled above). Imported VALUES are not offered in a TypeAnnotation position
+    // (a type is expected there, not a value), but the dot-context path is unconditional.
+    let filter_cat = if in_dot_context {
+        Some(receiver_category.as_deref().unwrap_or("any"))
+    } else {
+        None
+    };
+    let suppress_imports_for_type = !in_dot_context && ctx == CompletionContext::TypeAnnotation;
+    for imp in &analysis.imported_names {
+        if suppress_imports_for_type {
+            break;
+        }
+        if !imp.name.starts_with(prefix) {
+            continue;
+        }
+        // Dot-context filtering: only show items applicable to the receiver type, via the SHARED
+        // `dot_first_param_gate`. When the receiver's PRECISE type is known, the gate requires it
+        // to be assignable to the candidate's first parameter (`first_param_accepts`); otherwise
+        // it falls back to the coarse receiver category. Receiver-polymorphic combinators
+        // (`map`/`filter`/`for`, first param `T[] | Iterator | Stream` / generic) stay offered on
+        // every receiver — the whole point of `xs.map(...)`.
+        if in_dot_context
+            && imp.module == "std/test"
+            && !std_test_dot_allowed(&imp.name, true, receiver_callee.as_deref())
+        {
+            continue;
+        }
+        if let Some(cat) = filter_cat {
+            // SHARED gate over the candidate's full cleaned signature: a tuple receiver matches
+            // its N elements against the leading N params (`dot_candidate_gate`); a single
+            // receiver falls back to the first-param check. A value (no signature) is kept under
+            // the single path (can't prove inapplicable) but dropped under a tuple receiver.
+            let cleaned = imp.ty.as_deref().map(clean_type_string);
+            let applies = match cleaned.as_deref() {
+                Some(sig) => dot_candidate_gate(
+                    cat,
+                    receiver_precise.as_deref(),
+                    receiver_elems.as_deref(),
+                    sig,
+                ),
+                // No type info: a tuple receiver has nothing to match against → drop; a single
+                // receiver keeps it (mirrors the prior `first_param = None` keep behaviour).
+                None => receiver_elems.is_none(),
+            };
+            if !applies {
+                continue;
+            }
+        }
+        let kind = match imp.ty.as_deref() {
+            Some(t) if t.contains("=>") => CompletionItemKind::FUNCTION,
+            _ => CompletionItemKind::VALUE,
+        };
+        let mut ci = CompletionItem {
+            label: imp.name.clone(),
+            kind: Some(kind),
+            detail: imp.ty.as_deref().map(clean_type_string),
+            // Fallback documentation (the source module) shown until — and if — `completion_resolve`
+            // upgrades it to the symbol's rendered doc comment. The resolve key is the importing
+            // file + the local name, so the resolver walks the SAME cross-file path as hover.
+            documentation: Some(Documentation::String(format!("from {}", imp.module))),
+            data: completion_resolve_data(uri, &imp.name),
+            ..Default::default()
+        };
+        // Smart-parens for an imported FUNCTION. Dot context uses the receiver-fills-first-param
+        // arity rule (arity − 1); plain expression position uses the full arity.
+        if let Some(sig) = imp.ty.as_deref() {
+            // Dot context: the receiver fills `dot_receiver_arity` leading params (N for a tuple,
+            // 1 for a single receiver); plain expression position fills none (arity 0).
+            let receiver_arity = if in_dot_context { dot_receiver_arity } else { 0 };
+            apply_function_parens(&mut ci, sig, receiver_arity, snippet_support, next_char_is_paren);
+        }
+        items.push(ci);
+    }
+
+    // 5. UNIMPORTED stdlib combinators/methods in dot-context (FIX B). In addition to the
+    // already-imported symbols above, offer applicable stdlib exports the file hasn't imported
+    // yet — so `xs.map`/`xs.for`/`xs.filter` complete and inserting one ALSO adds its import.
+    // Gated by `dot_item_applies` against the receiver category (so a `.` doesn't dump the whole
+    // stdlib), deduped against names already offered (imported symbols + earlier candidates), and
+    // resolved lazily: the import `additionalTextEdits` + doc are filled in `completion_resolve`
+    // from the `{ module, name }` stash, keeping the offered list cheap.
+    if in_dot_context {
+        let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
+        items.extend(filter_std_test_dot_items(
+            stdlib_dot_completion_items_with(
+                STDLIB_DOT_CANDIDATES.iter(),
+                receiver_category.as_deref().unwrap_or("any"),
+                receiver_precise.as_deref(),
+                receiver_canonical.as_deref(),
+                receiver_elems.as_deref(),
+                prefix,
+                &already,
+                uri,
+                snippet_support,
+                next_char_is_paren,
+            ),
+            in_test_context,
+            receiver_callee.as_deref(),
+        ));
+    }
+
+    // 5b. UNIMPORTED stdlib exports in IDENTIFIER position. The dot path above only fires after
+    // a `.`, so before this a stdlib name the file hadn't imported yet (`toInt32`) completed to
+    // nothing. Requires a typed prefix — see `stdlib_identifier_completion_items`.
+    if !in_dot_context
+        && matches!(ctx, CompletionContext::Expression | CompletionContext::StatementStart)
+    {
+        let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
+        items.extend(stdlib_identifier_completion_items(
+            STDLIB_ALL_CANDIDATES.iter(),
+            prefix,
+            &already,
+            uri,
+            snippet_support,
+            next_char_is_paren,
+        ));
+    }
+
+    // 6. UNIMPORTED USERLAND exports (cross-file). Like the stdlib path above, but sourced from
+    // the WorkspaceIndex's user files (NOT this file, NOT stdlib). Offered in BOTH dot context
+    // (gated by the shared first-param gate against the receiver) and identifier position (gated
+    // by the typed prefix). Deduped against everything already offered + this file's existing
+    // imports. The import edit + doc are attached lazily in `completion_resolve` from the
+    // `{ module, name }` stash, where `module` is the importing-file-relative specifier.
+    if ctx != CompletionContext::TypeAnnotation {
+        let already: HashSet<String> = items.iter().map(|i| i.label.clone()).collect();
+        let index = WORKSPACE_INDEX.read().unwrap_or_else(|e| e.into_inner());
+        items.extend(userland_completion_items(
+            &index,
+            uri,
+            base_dir.as_deref(),
+            receiver_category.as_deref().unwrap_or("any"),
+            receiver_precise.as_deref(),
+            receiver_elems.as_deref(),
+            in_dot_context,
+            prefix,
+            &already,
+            snippet_support,
+            next_char_is_paren,
+        ));
+    }
+
+    items.dedup_by(|a, b| a.label == b.label && a.detail == b.detail);
+
+
+    items
+}
+
+/// True when `name` is unusable as a client-visible symbol/item name: parser error recovery
+/// produces empty names for half-typed declarations, and VS Code rejects falsy names.
+fn is_blank_name(name: &str) -> bool {
+    name.trim().is_empty()
+}
+
+/// Drop completion items whose label is blank (e.g. a recovered `type = …` with no name):
+/// VS Code requires a non-empty `CompletionItem.label`.
+fn drop_unnamed_completions(items: &mut Vec<CompletionItem>) {
+    items.retain(|i| !is_blank_name(&i.label));
 }
 
 /// Extract the bound name + its span from a `val` pattern when it's a simple identifier binding.
@@ -5699,6 +5867,16 @@ fn parse_completion_resolve_data(data: Option<&serde_json::Value>) -> Option<(Ur
 /// resolve path is taken instead).
 fn parse_completion_resolve_module(data: Option<&serde_json::Value>) -> Option<String> {
     data?.get("module")?.as_str().map(|s| s.to_string())
+}
+
+/// The import edit `completion_resolve` attaches to an unimported candidate `item` (one whose
+/// `data` carries the import `module`), computed against the document `source` by the same
+/// `auto_import_edit` the auto-import code action uses. `None` for non-candidate items or when the
+/// name is already imported.
+fn candidate_import_edit(source: &str, item: &CompletionItem) -> Option<TextEdit> {
+    let (_, name) = parse_completion_resolve_data(item.data.as_ref())?;
+    let module = parse_completion_resolve_module(item.data.as_ref())?;
+    auto_import_edit(source, &name, &module)
 }
 
 // ── signature help ─────────────────────────────────────────────────────────────
@@ -7708,7 +7886,9 @@ impl WorkspaceIndex {
         let mut out = Vec::new();
         for (mod_id, file) in &self.files {
             for (name, span) in &file.exports {
-                if fuzzy_match(query, name) {
+                // A half-typed `export type = …` recovers with an empty name; a
+                // `SymbolInformation` must have a non-empty one.
+                if !is_blank_name(name) && fuzzy_match(query, name) {
                     out.push((mod_id.clone(), name.clone(), *span));
                 }
             }
@@ -8488,6 +8668,7 @@ mod tests {
             ret: Box::new(Type::Array(Box::new(Type::TypeVar(9004)))),
             required: 2,
             lset: lin_check::types::LambdaSet::Top,
+            opaque: false,
         };
         assert_eq!(clean_type_string(&ty.to_string()), "(T, U) => T[]");
     }
@@ -9110,6 +9291,65 @@ export val thingCount = 7
         assert_eq!(files, vec![dir.join("src/main.lin")]);
     }
 
+    /// #295 review (3): the LSP uses the same declaration-identity model as `lin check`, so an
+    /// aliased import of a recursive sum next to a same-named local recursive type (#268) is
+    /// analysed exactly (`is LNode` + `is Node` is exhaustive), and covering only one of the two
+    /// is still reported. Without a module tag the editor would disagree with the compiler.
+    #[test]
+    fn analyse_distinguishes_same_named_types_from_different_modules() {
+        let dir = std::env::temp_dir().join(format!("lin_lsp_declid_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("lib.lin"),
+            "export type Node = { \"kind\": \"leaf\", \"v\": Int32 } | { \"kind\": \"pair\", \"l\": Node, \"r\": Node }\n",
+        )
+        .unwrap();
+        let both = "import { Node as LNode } from \"./lib\"\n\
+                    type Node = { \"name\": String, \"kids\": Node[] }\n\
+                    val d1 = (x: LNode | Node): String =>\n  match x\n    is LNode => \"ln\"\n    is Node => \"n\"\n";
+        let one = "import { Node as LNode } from \"./lib\"\n\
+                   type Node = { \"name\": String, \"kids\": Node[] }\n\
+                   val d1 = (x: LNode | Node): String =>\n  match x\n    is LNode => \"ln\"\n";
+        let a_both = analyse(both, Some(&dir));
+        let a_one = analyse(one, Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !a_both.diagnostics.iter().any(|d| d.message.contains("non-exhaustive")),
+            "{:?}",
+            a_both.diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+        assert!(
+            a_one.diagnostics.iter().any(|d| d.message.contains("non-exhaustive")),
+            "{:?}",
+            a_one.diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+        assert!(!a_one.diagnostics.iter().any(|d| d.message.contains('@')));
+    }
+
+    /// #211 in the editor: a LOCAL recursive `Node` does not cover a different IMPORTED recursive
+    /// `Node` (they merely share a name), and the LSP says so like `lin check` does.
+    #[test]
+    fn analyse_local_recursive_type_does_not_cover_same_named_import() {
+        let dir = std::env::temp_dir().join(format!("lin_lsp_declid211_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.lin"),
+            "type Node = { \"v\": Int32, \"next\": Node | Null }\nexport val first = (): Node => { \"v\": 1, \"next\": null }\n",
+        )
+        .unwrap();
+        let src = "import { print } from \"std/io\"\nimport { first } from \"./a\"\n\
+                   type Node = { \"s\": String, \"next\": Node | Null }\n\
+                   val nx = first()[\"next\"]\n\
+                   match nx\n  is Null => print(\"none\")\n  is Node => print(\"node\")\n";
+        let a = analyse(src, Some(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        let msgs: Vec<&String> = a.diagnostics.iter().map(|d| &d.message).collect();
+        assert!(msgs.iter().any(|m| m.contains("non-exhaustive match")), "{msgs:?}");
+        assert!(!msgs.iter().any(|m| m.contains('@')), "{msgs:?}");
+    }
+
     /// Cyclic import graph (A imports B, B imports A) must terminate, not
     /// stack-overflow. Cyclic imports are a supported language feature; the LSP
     /// previously recursed unconditionally and crashed the server on open/edit.
@@ -9121,11 +9361,11 @@ export val thingCount = 7
         std::fs::write(dir.join("a.lin"), "import { fromB } from \"b\"\nval fromA = 1\n").unwrap();
         std::fs::write(dir.join("b.lin"), "import { fromA } from \"a\"\nval fromB = 2\n").unwrap();
 
-        let entry = parse("import { fromA } from \"a\"\n");
+        let mut entry = parse("import { fromA } from \"a\"\n");
         let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
         let mut visiting: HashSet<String> = HashSet::new();
         // The assertion is simply that this call returns (does not overflow the stack).
-        pre_resolve_imports(&entry, &dir, &mut cache, &mut visiting);
+        pre_resolve_imports(&mut entry, &dir, &mut cache, &mut visiting);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9137,12 +9377,39 @@ export val thingCount = 7
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("leaf.lin"), "val leafVal = 42\n").unwrap();
 
-        let entry = parse("import { leafVal } from \"leaf\"\n");
+        let mut entry = parse("import { leafVal } from \"leaf\"\n");
         let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
         let mut visiting: HashSet<String> = HashSet::new();
-        pre_resolve_imports(&entry, &dir, &mut cache, &mut visiting);
+        pre_resolve_imports(&mut entry, &dir, &mut cache, &mut visiting);
 
-        assert!(cache.contains_key("leaf"), "acyclic import should resolve: {:?}", cache.keys().collect::<Vec<_>>());
+        assert!(cache.contains_key("./leaf"), "acyclic import should resolve: {:?}", cache.keys().collect::<Vec<_>>());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #296: the same import spelling reached from two directories is two modules, not one.
+    #[test]
+    fn same_spelled_imports_from_different_directories_stay_distinct() {
+        let dir = std::env::temp_dir().join(format!("lin_lsp_same_spelling_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        std::fs::write(dir.join("a/leaf.lin"), "export val v = (): Int32 => 1\n").unwrap();
+        std::fs::write(dir.join("b/leaf.lin"), "export val v = (): String => \"s\"\n").unwrap();
+        let mid = "import { v } from \"./leaf\"\nexport val get = () => v()\n";
+        std::fs::write(dir.join("a/mid.lin"), mid).unwrap();
+        std::fs::write(dir.join("b/mid.lin"), mid).unwrap();
+
+        let mut entry = parse("import { get as ga } from \"./a/mid\"\nimport { get as gb } from \"./b/mid\"\n");
+        let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
+        let mut visiting: HashSet<String> = HashSet::new();
+        pre_resolve_imports(&mut entry, &dir, &mut cache, &mut visiting);
+
+        for k in ["./a/leaf", "./b/leaf", "./a/mid", "./b/mid"] {
+            assert!(cache.contains_key(k), "{k} missing: {:?}", cache.keys().collect::<Vec<_>>());
+        }
+        let ret = |k: &str| extract_exports(cache[k].as_ref()).into_iter().find(|(n, _)| n == "get").unwrap().1.to_string();
+        assert_ne!(ret("./a/mid"), ret("./b/mid"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9192,15 +9459,15 @@ export val thingCount = 7
         )
         .unwrap();
 
-        let entry = parse("import { makeId } from \"b\"\n");
+        let mut entry = parse("import { makeId } from \"b\"\n");
         let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
         let mut visiting: HashSet<String> = HashSet::new();
-        pre_resolve_imports(&entry, &dir, &mut cache, &mut visiting);
+        pre_resolve_imports(&mut entry, &dir, &mut cache, &mut visiting);
 
         // `b` checked successfully only if its `Id` annotation resolved (otherwise the
         // checker errors and `b` is never inserted into the cache).
         assert!(
-            cache.contains_key("b"),
+            cache.contains_key("./b"),
             "module `b` using a transitively-imported type must check: {:?}",
             cache.keys().collect::<Vec<_>>()
         );
@@ -10805,6 +11072,91 @@ export val thingCount = 7
     }
 
     #[test]
+    /// Half-typed declarations recover with an empty name (`var `, `type = …`); VS Code's
+    /// `DocumentSymbol` throws "name must not be falsy" on one, failing the whole outline. They
+    /// must be skipped while the well-formed declarations around them are still reported.
+    fn document_symbols_skip_declarations_with_empty_names() {
+        let broken = [
+            "val ",
+            "val = 1",
+            "val : Int32 = 1",
+            "var ",
+            "var = 1",
+            "var : Int32 = 1",
+            "var 1 = 2",
+            "type ",
+            "type = Int32",
+            "type <T> = T",
+            "type 1 = Int32",
+            "export type = Int32",
+        ];
+        for b in broken {
+            // Alone (incomplete line at EOF), after a good decl, and sandwiched between two.
+            for src in [
+                b.to_string(),
+                format!("val before = 1\n{}", b),
+                format!("val before = 1\n{}\nval after = 2\n", b),
+            ] {
+                let module = parse(&src);
+                let syms = document_symbols(&src, &module);
+                for s in &syms {
+                    assert!(!s.name.trim().is_empty(), "empty symbol name for {:?}: {:?}", src, syms);
+                }
+                if src.contains("before") {
+                    assert!(syms.iter().any(|s| s.name == "before"), "lost `before` in {:?}", src);
+                }
+            }
+        }
+        // Well-formed declarations in the same file as broken ones are all reported. (Recovery
+        // after a nameless `var ` may swallow the following line, so the broken ones trail.)
+        let src = "val answer = 42\ntype Point = { x: Int32 }\nvar counter = 0\ntype = Int32\nvar \n";
+        let module = parse(src);
+        let names: Vec<String> = document_symbols(src, &module).into_iter().map(|s| s.name).collect();
+        for want in ["answer", "Point", "counter"] {
+            assert!(names.iter().any(|n| n == want), "missing {} in {:?}", want, names);
+        }
+        assert!(names.iter().all(|n| !n.trim().is_empty()), "{:?}", names);
+    }
+
+    /// A recovered `export type = …` must not surface as an empty-named workspace symbol.
+    #[test]
+    fn workspace_symbols_skip_empty_names() {
+        let a = "export type = Int32\nexport val good = 1\nexport var = 2\n";
+        let index = index_from(&[("/ws/a.lin", a)]);
+        let names: Vec<String> = index.workspace_symbols("").into_iter().map(|(_, n, _)| n).collect();
+        assert!(names.iter().any(|n| n == "good"), "{:?}", names);
+        assert!(names.iter().all(|n| !n.trim().is_empty()), "{:?}", names);
+    }
+
+    /// A recovered `type = …` contributes an empty type name to type-position completion;
+    /// the handler's item list (`completion_items`) must drop it (VS Code rejects blank labels).
+    #[test]
+    fn completions_drop_blank_labels() {
+        let src = "type = Int32\ntype Point = { x: Int32 }\nval v: ";
+        let pos = Position { line: 2, character: 7 }; // after `val v: ` — a type position
+        let uri = Url::parse("file:///tmp/blank_label_completion.lin").unwrap();
+        // Precondition: the unfiltered list really carries the blank label, so the test bites.
+        let raw = raw_completion_items(src, &uri, pos, false);
+        assert!(raw.iter().any(|i| i.label.is_empty()), "fixture no longer yields a blank label");
+        let items = completion_items(src, &uri, pos, false);
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"Point"), "{:?}", labels);
+        assert!(labels.iter().all(|l| !l.trim().is_empty()), "{:?}", labels);
+    }
+
+    /// The outline selection range of a `type` is its name, contained within the symbol range.
+    #[test]
+    fn document_symbols_type_selection_is_the_name() {
+        let src = "type Point = { x: Int32 }\n";
+        let module = parse(src);
+        let syms = document_symbols(src, &module);
+        let p = syms.iter().find(|s| s.name == "Point").expect("Point symbol");
+        assert_eq!(p.selection_range.start, Position { line: 0, character: 5 });
+        assert_eq!(p.selection_range.end, Position { line: 0, character: 10 });
+        assert!(p.range.start <= p.selection_range.start && p.selection_range.end <= p.range.end);
+    }
+
+    #[test]
     fn document_symbols_lists_top_level_declarations() {
         let src = "import { print } from \"std/io\"\n\
                    val answer = 42\n\
@@ -11244,6 +11596,147 @@ export val thingCount = 7
         // A `//` INSIDE a string is not a comment.
         let src = "val s = \"http://ex";
         assert!(in_string_or_comment(src, src.len()), "// inside a string is string, not comment");
+    }
+
+    /// String literals may span lines, so the string/comment state at the cursor depends on the
+    /// whole document, not just the cursor's line (which may begin inside a string).
+    #[test]
+    fn in_string_or_comment_handles_multi_line_strings() {
+        // Code after a multi-line string's closing quote, on a line that begins inside it.
+        let src = "val xs = [\"a\nb\", \"c\"].ma";
+        assert!(!in_string_or_comment(src, src.len()), "after the closed multi-line strings is code");
+        // Still inside a string opened on an earlier line (and closed later).
+        let src = "val s = \"first\nsecond lin more\"\n";
+        let cur = src.find(" more").unwrap();
+        assert!(in_string_or_comment(src, cur), "inside a string opened on a previous line");
+        // A `"` inside a `${ … }` hole opens a NESTED string, it doesn't close the outer one.
+        let src = "val s = \"a ${f(\"}\")} b\n x = 1\"";
+        let cur = src.find(" = 1").unwrap();
+        assert!(in_string_or_comment(src, cur), "a nested hole string doesn't close the outer one");
+        // A `{ … }` object inside a hole doesn't close the hole early.
+        let src = "val s = \"a ${ {k: 1}.k } b\" + x";
+        assert!(!in_string_or_comment(src, src.len()), "after the string closes is code");
+        // A comment on an earlier line ends at its newline; a `"` inside it opens nothing.
+        let src = "// say \"hi\nval x = ba";
+        assert!(!in_string_or_comment(src, src.len()), "a comment ends at its newline");
+        // `//` inside an earlier multi-line string is not a comment.
+        let src = "val s = \"http://a\nb\"\nval x = ba";
+        assert!(!in_string_or_comment(src, src.len()), "// inside a string is not a comment");
+    }
+
+    /// A string never closed anywhere in the document ends at the end of its opening line, so a
+    /// stray `"` doesn't switch completion off for the rest of the file; a string closed later keeps
+    /// its multi-line extent.
+    #[test]
+    fn in_string_or_comment_bounds_unclosed_strings_to_their_line() {
+        let src = "val s = \"abc\nval y = 1\nval z = ba";
+        assert!(!in_string_or_comment(src, src.len()), "code after an unclosed string's line");
+        let cur = src.find("bc").unwrap();
+        assert!(in_string_or_comment(src, cur), "still inside the unclosed string on its own line");
+        // Being typed at EOF: the unclosed string runs to the cursor.
+        let src = "val x = 1\nval s = \"hel";
+        assert!(in_string_or_comment(src, src.len()), "typing an unclosed string at EOF");
+        // The cursor at the end of the unclosed string's own line is still in the string.
+        let src = "val s = \"abc\nval z = ba";
+        assert!(in_string_or_comment(src, src.find('\n').unwrap()), "line end of an unclosed string");
+        // An odd third quote: the first two pair up (as in the lexer), only the third is unclosed.
+        let src = "val a = \"x\nb\"\nval c = \"y\nval d = ba";
+        assert!(in_string_or_comment(src, src.find("\nb").unwrap() + 1), "inside the closed pair");
+        assert!(!in_string_or_comment(src, src.len()), "after the unclosed third quote's line");
+        // A closed multi-line string still spans lines (the cursor on line 2 is inside it).
+        let src = "val s = \"abc\nval y = 1\"\nval z = ba";
+        assert!(in_string_or_comment(src, src.find("y = 1").unwrap()), "closed later: multi-line");
+        assert!(!in_string_or_comment(src, src.len()), "after the closed multi-line string is code");
+    }
+
+    /// The cursor strictly inside a two-char delimiter sees the context BEFORE it: the delimiter
+    /// isn't complete on the cursor's left, so it must not be read past the cursor.
+    #[test]
+    fn in_string_or_comment_lookahead_stops_at_cursor() {
+        // Between `$` and `{` of an interpolation: still string body.
+        let src = "val s = \"cost ${x}\"";
+        let cur = src.find("{x}").unwrap();
+        assert!(in_string_or_comment(src, cur), "`$▮{{` is string, not an interpolation hole");
+        // Between the two slashes of `//`: still code.
+        let src = "val b = a // c";
+        let cur = src.find("// c").unwrap() + 1;
+        assert!(!in_string_or_comment(src, cur), "`/▮/` is code, not a comment");
+        // ...and after both slashes / at the line end it IS a comment.
+        assert!(in_string_or_comment(src, cur + 1));
+        let src = "val b = a // c\nval d = 1";
+        assert!(in_string_or_comment(src, src.find('\n').unwrap()), "comment line end is comment");
+        // Between `\` and the escaped `"`: still string.
+        let src = "val s = \"a\\\" b\"";
+        let cur = src.find("\\\"").unwrap() + 1;
+        assert!(in_string_or_comment(src, cur));
+    }
+
+    /// The lexer never skips comments inside a `${ … }` hole (`lex_inner_token` lexes `//` as two
+    /// `Slash` tokens), so a `}` after `//` in a hole still closes it.
+    #[test]
+    fn in_string_or_comment_no_comments_inside_interpolation_holes() {
+        let src = "val s = \"${a //}\" + 1\nval x = ba";
+        assert!(!in_string_or_comment(src, src.len()), "the hole and string close; code follows");
+        assert!(!in_string_or_comment(src, src.find(" + 1").unwrap()), "after the string is code");
+        let cur = src.find("//}").unwrap() + 2;
+        assert!(!in_string_or_comment(src, cur), "`//` inside a hole is code, not a comment");
+    }
+
+    /// A line that BEGINS inside an ordinary multi-line string must not pose as an import path just
+    /// because its text before a quote ends in `from`.
+    #[test]
+    fn import_string_prefix_ignores_multi_line_string_bodies() {
+        // The cursor is in code, after the string `"text\nfrom "` closes.
+        let src = "val s = \"text\nfrom \"std";
+        assert!(import_string_prefix(src, src.len()).is_none());
+        // A real import path on a later line is still detected after a multi-line string.
+        let src = "val s = \"a\nb\"\nimport { x } from \"std/ar";
+        assert_eq!(import_string_prefix(src, src.len()).as_deref(), Some("std/ar"));
+    }
+
+    /// Dot-completion after `.ma` through the real handler: `map` is offered (from std/iter, not yet
+    /// imported) and resolving it yields the `import { map } from "std/iter"` edit.
+    fn assert_dot_ma_offers_map(src: &str) {
+        let cursor = src.find(".ma(").expect("fixture has `.ma(`") + ".ma".len();
+        let pos = offset_to_position(src, cursor);
+        let uri = Url::parse("file:///tmp/multi_line_receiver.lin").unwrap();
+        let items = completion_items(src, &uri, pos, false);
+        let map = items
+            .iter()
+            .find(|i| i.label == "map")
+            .unwrap_or_else(|| panic!("`map` not offered after `.ma`; got {:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>()));
+        let edit = candidate_import_edit(src, map).expect("resolving `map` should attach an import edit");
+        assert!(
+            edit.new_text.contains("import { map } from \"std/iter\""),
+            "expected a std/iter import edit, got: {:?}",
+            edit.new_text
+        );
+    }
+
+    #[test]
+    fn dot_completion_receiver_array_with_multi_line_string() {
+        assert_dot_ma_offers_map("import { print } from \"std/io\"\nprint([\"a\nb\", \"c\"].ma(x => x))\n");
+    }
+
+    #[test]
+    fn dot_completion_receiver_multi_line_array_literal() {
+        assert_dot_ma_offers_map("import { print } from \"std/io\"\nprint([\n  1,\n  2\n].ma(x => x))\n");
+    }
+
+    #[test]
+    fn dot_completion_receiver_multi_line_call_result() {
+        assert_dot_ma_offers_map(
+            "import { print } from \"std/io\"\nval pair = (a: Int32, b: Int32) => [a, b]\nprint(pair(\n  1,\n  2\n).ma(x => x))\n",
+        );
+    }
+
+    /// The reported shape: a test suite whose array receiver holds multi-line strings.
+    #[test]
+    fn dot_completion_receiver_multi_line_strings_in_test_suite() {
+        assert_dot_ma_offers_map(
+            "import { suite, test, expect } from \"std/test\"\nval main = (s: String) => 1\n\
+             suite(\"day 3\", [\n  test(\"finds distance\", () => [\n\"#...#\n.....\n#...#\",\n\".#..#\n.#..#\"].ma(input => expect(main(input)).toBe(1))\n)\n]).run()\n",
+        );
     }
 
     // SCOPE-AWARENESS (FIX 4b) is intentionally NOT implemented: the completion handler still offers
@@ -11997,7 +12490,7 @@ export val thingCount = 7
     fn std_test_run_is_gated_structurally_on_suite() {
         let has_run = |recv_decls: &str, recv_expr: &str| -> (bool, bool) {
             let src = format!(
-                "import {{ suite }} from \"std/test\"\n{recv_decls}\n{recv_expr}.\n"
+                "import {{ suite, TestResult }} from \"std/test\"\n{recv_decls}\n{recv_expr}.\n"
             );
             let items = stdlib_dot_items_at(&src, &format!("{recv_expr}."));
             let l = labels(&items);
@@ -12013,7 +12506,7 @@ export val thingCount = 7
         // User alias of the same shape.
         assert_eq!(
             has_run(
-                "type MySuite = { \"name\": String, \"tests\": AnyVal[] }\nval s: MySuite = { \"name\": \"x\", \"tests\": [] }",
+                "type MySuite = { \"name\": String, \"tests\": TestResult[] }\nval s: MySuite = { \"name\": \"x\", \"tests\": [] }",
                 "s"
             ),
             (true, true)
@@ -12053,7 +12546,7 @@ export val thingCount = 7
         assert_eq!(parse_completion_resolve_module(run.data.as_ref()).as_deref(), Some("std/test"));
     }
 
-    /// std/test candidates are receiver-STRICT: matchers only on an `AnyVal` asserter, runners only
+    /// std/test candidates are receiver-STRICT: matchers only on an `Asserter`, runners only
     /// on a `Suite`, and nothing from std/test on ordinary String / array receivers (where the
     /// `AnyVal`-first-param wildcard would otherwise dump every matcher).
     #[test]
@@ -12075,11 +12568,16 @@ export val thingCount = 7
             .map(|i| i.label)
             .collect()
         };
-        let on_anyval = offered("any", Some("AnyVal"));
+        let on_asserter = offered("any", Some("Asserter"));
         for name in ["toBe", "toBeNull", "toFail", "toSucceed"] {
-            assert!(on_anyval.iter().any(|n| n == name), "{name} on AnyVal: {:?}", on_anyval);
+            assert!(on_asserter.iter().any(|n| n == name), "{name} on Asserter: {:?}", on_asserter);
         }
         for name in ["run", "report", "test", "suite"] {
+            assert!(!on_asserter.iter().any(|n| n == name), "{name} on Asserter: {:?}", on_asserter);
+        }
+        // An `AnyVal` receiver is no longer an asserter: the matchers' first param is `Asserter`.
+        let on_anyval = offered("any", Some("AnyVal"));
+        for name in ["toBe", "toBeNull", "toFail", "toSucceed", "run", "report"] {
             assert!(!on_anyval.iter().any(|n| n == name), "{name} on AnyVal: {:?}", on_anyval);
         }
         let on_suite = offered("any", Some("Suite"));
@@ -12112,7 +12610,7 @@ export val thingCount = 7
                 stdlib_dot_completion_items(
                     STDLIB_DOT_CANDIDATES.iter(),
                     "any",
-                    Some("AnyVal"),
+                    Some("Asserter"),
                     None,
                     "",
                     &HashSet::new(),
@@ -12137,6 +12635,8 @@ export val thingCount = 7
     #[test]
     fn strict_param_accepts_requires_a_specific_fit() {
         assert!(strict_param_accepts("AnyVal", "AnyVal"));
+        assert!(strict_param_accepts("Asserter", "Asserter"));
+        assert!(!strict_param_accepts("AnyVal", "Asserter"));
         assert!(strict_param_accepts("T", "AnyVal"));
         assert!(!strict_param_accepts("T", "Suite"));
         assert!(!strict_param_accepts("String", "AnyVal"));

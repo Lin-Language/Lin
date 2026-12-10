@@ -29,9 +29,34 @@ pub struct ModuleSignature {
     /// for names with ≥2 exported function definitions; absent (empty) for ordinary single exports.
     #[serde(default)]
     pub overloads: HashMap<String, Vec<OverloadExport>>,
+    /// The module's identity tag (see `TypedModule::module_tag`): importers rebuild the declaration
+    /// id of an imported type as `Name@<tag>`.
+    #[serde(default)]
+    pub module_tag: String,
+    /// Exported names bound by a top-level `val` whose value is not a function literal (a value,
+    /// possibly of function type). Importers read these through the module global rather than
+    /// calling a function symbol.
+    #[serde(default)]
+    pub value_exports: std::collections::BTreeSet<String>,
 }
 
 impl ModuleSignature {
+    /// Register the opaque type ids this signature mentions with the diagnostic display registry (see
+    /// `Type::register_opaque_ids_in`, #466).
+    pub fn register_opaque_ids(&self) {
+        for t in self.exports.values() {
+            t.register_opaque_ids_in();
+        }
+        for (_, body) in self.type_exports.values() {
+            body.register_opaque_ids_in();
+        }
+        for members in self.overloads.values() {
+            for m in members {
+                m.ty.register_opaque_ids_in();
+            }
+        }
+    }
+
     /// Extract the signature from a fully type-checked module.
     pub fn from_module(module: &TypedModule) -> Self {
         let mut exports = HashMap::new();
@@ -39,11 +64,17 @@ impl ModuleSignature {
         // emitted symbol lives in the Val's `TypedExpr::Function.name` (ADR-074); the source name is
         // `TypedStmt::Val.name`.
         let mut grouped: HashMap<String, Vec<OverloadExport>> = HashMap::new();
+        let mut value_exports = std::collections::BTreeSet::new();
         for stmt in &module.statements {
             if let TypedStmt::Val { name: Some(n), ty, value, .. } = stmt {
                 exports.insert(n.clone(), ty.clone());
                 // Only FUNCTION definitions form overload sets (matching the env's rule). A repeated
                 // non-function name is ordinary shadowing — last wins, recorded only in `exports`.
+                if !matches!(value, TypedExpr::Function { .. }) {
+                    value_exports.insert(n.clone());
+                } else {
+                    value_exports.remove(n);
+                }
                 if let TypedExpr::Function { name, .. } = value {
                     let symbol = name.clone().unwrap_or_else(|| n.clone());
                     grouped
@@ -60,7 +91,7 @@ impl ModuleSignature {
         for (name, members) in &overloads {
             exports.insert(name.clone(), members[0].ty.clone());
         }
-        Self { exports, type_exports: module.exported_types.clone(), overloads }
+        Self { exports, type_exports: module.exported_types.clone(), overloads, module_tag: module.module_tag.clone(), value_exports }
     }
 
     /// Serialize to bytes (for caching).

@@ -99,11 +99,11 @@ fn resolve_type_inner(
                     }
                 }
             }
-            Ok(Type::object(merged))
+            Ok(Type::object_sealing(merged))
         }
         TypeExpr::Function(params, ret, _span) => {
             let param_types: Result<Vec<Type>, (Span, String, Option<String>)> =
-                params.iter().map(|p| resolve_type_inner(p, env, visiting)).collect();
+                params.iter().map(|p| resolve_type_inner(p, env, visiting).map(Type::open_param)).collect();
             let ret_type = resolve_type_inner(ret, env, visiting)?;
             // Type annotations cannot express default arguments, so every declared
             // parameter is required.
@@ -118,7 +118,7 @@ fn resolve_type_inner(
                 let ty = resolve_type_inner(type_expr, env, visiting)?;
                 resolved.insert(key.clone(), ty);
             }
-            Ok(Type::object(resolved))
+            Ok(Type::object_sealing(resolved))
         }
         TypeExpr::IndexSig(key, value, span) => {
             // `{ K: V }` — index-signature form. The key type-expr (which may be a type alias) is
@@ -185,13 +185,13 @@ fn resolve_type_inner(
                 for k in int_keys {
                     fields.insert(k.to_string(), val_ty.clone());
                 }
-                Ok(Type::object(fields))
+                Ok(Type::object_sealing(fields))
             } else if let Some(literals) = closed_string_literal_set(&key_ty) {
                 let mut fields = IndexMap::new();
                 for k in literals {
                     fields.insert(k, val_ty.clone());
                 }
-                Ok(Type::object(fields))
+                Ok(Type::object_sealing(fields))
             } else if matches!(&key_ty, Type::TypeVar(id) if (9001..u32::MAX).contains(id)) {
                 // A QUANTIFIED GENERIC key type-parameter `<K>` in `{ K: V }`. This is NOT spellable
                 // as a free inference var — only a function's own type parameter resolves into this
@@ -311,7 +311,7 @@ fn resolve_utility_operator(
                     Type::flatten_union(vec![v.clone(), Type::Null]),
                 );
             }
-            Ok(Type::object(out))
+            Ok(Type::object_sealing(out))
         }
         "Required" => {
             expect_arity(1)?;
@@ -320,7 +320,7 @@ fn resolve_utility_operator(
             for (k, v) in fields {
                 out.insert(k.clone(), strip_null(v));
             }
-            Ok(Type::object(out))
+            Ok(Type::object_sealing(out))
         }
         "Pick" => {
             expect_arity(2)?;
@@ -338,7 +338,7 @@ fn resolve_utility_operator(
                     out.insert(k.clone(), v.clone());
                 }
             }
-            Ok(Type::object(out))
+            Ok(Type::object_sealing(out))
         }
         "Omit" => {
             expect_arity(2)?;
@@ -351,7 +351,7 @@ fn resolve_utility_operator(
                     out.insert(k.clone(), v.clone());
                 }
             }
-            Ok(Type::object(out))
+            Ok(Type::object_sealing(out))
         }
         "NonNullable" => {
             expect_arity(1)?;
@@ -399,7 +399,7 @@ fn resolve_utility_operator(
                 for k in literals {
                     fields.insert(k, val_ty.clone());
                 }
-                Ok(Type::object(fields))
+                Ok(Type::object_sealing(fields))
             } else {
                 Err((
                     span,
@@ -612,10 +612,7 @@ fn resolve_named_cycle(
         "Error" => Ok(error_type()),
         // Function is an opaque type annotation — any arity is acceptable.
         // Params and ret use TypeVar(u32::MAX) so compat check treats it as accepting any function.
-        "Function" => Ok(Type::func(
-            vec![Type::TypeVar(u32::MAX)],
-            Type::TypeVar(u32::MAX),
-        )),
+        "Function" => Ok(Type::opaque_function()),
         // Iterator without type argument: use Json wildcard element type
         "Iterator" => Ok(Type::Iterator(Box::new(any_val_type()))),
         // Shared without a type argument: Shared<Json>. The opaque shared-mutable-state box
@@ -637,30 +634,35 @@ fn resolve_named_cycle(
         //   "TarEntry"  — TAG_TAR_ENTRY: generation-stamped archive entry; non-transferable.
         //   "BigInt"    — TAG_BIGNUM: arbitrary-precision integer; refcounted Rust box.
         //   "Decimal"   — TAG_DECIMAL: exact base-10 fixed-point; refcounted Rust box.
-        //   "Regex"     — program-lifetime immortal compiled pattern (leaked *regex::Regex boxed
-        //                 as TAG_INT64); freely shareable across threads; RC is a no-op.
-        "TarEntry" | "BigInt" | "Decimal" | "Regex" => Ok(Type::Opaque(name.to_string())),
+        //   "Regex"     — TAG_HANDLE (kind 3): compiled pattern, atomically refcounted, shared
+        //                 across threads by an atomic +1 (#518).
+        "TarEntry" | "BigInt" | "Decimal" | "Regex" => Ok(Type::Opaque(name.to_string(), vec![])),
         _ => {
-            // Cycle detected: return Named(name) as an opaque reference instead of expanding.
-            if visiting.contains(name) {
-                return Ok(Type::Named(name.to_string()));
+            // The identity a `Named` reference to this declaration carries: its module-qualified
+            // id (`Node@<tag>`), or the bare name for declarations without one.
+            let key = env.canonical_type_key(name);
+            // Cycle detected: return Named(key) as an opaque reference instead of expanding.
+            if visiting.contains(name) || visiting.contains(&key) {
+                return Ok(Type::Named(key));
             }
             if let Some(decl) = env.lookup_type(name) {
                 if decl.params.is_empty() {
                     visiting.insert(name.to_string());
+                    visiting.insert(key.clone());
                     let expanded = expand_named_body(&decl.body.clone(), env, visiting)?;
                     visiting.remove(name);
-                    // ADR-099 / #163: remember which discriminants the alias `name` really has, so
-                    // a sub-union that still carries `Named(name)` children is not taken for it.
+                    visiting.remove(&key);
+                    // ADR-099 / #163: remember which discriminants the alias really has, so
+                    // a sub-union that still carries `Named(key)` children is not taken for it.
                     if visiting.is_empty() {
-                        let _ = Type::register_record_alias(name, &expanded);
-                        let _ = Type::register_sum_alias(name, &expanded);
+                        let _ = Type::register_record_alias(&key, &expanded);
+                        let _ = Type::register_sum_alias(&key, &expanded);
                     }
-                    Ok(expanded.with_type_name(name))
+                    Ok(expanded.with_type_name(&key))
                 } else {
                     Err(format!(
                         "Type '{}' requires {} type argument(s)",
-                        name,
+                        Type::decl_display_name(name),
                         decl.params.len()
                     ))
                 }
@@ -675,7 +677,7 @@ fn resolve_named_cycle(
                      with a concrete numeric family such as `Int32` or `Float64`."
                     .to_string())
             } else {
-                Err(format!("Unknown type '{}'", name))
+                Err(format!("Unknown type '{}'", Type::decl_display_name(name)))
             }
         }
     }
@@ -709,15 +711,17 @@ pub(crate) fn expand_named_body(
             }
             Ok(Type::sealed_object(out))
         }
-        Type::Function { params, ret, required, lset } => Ok(Type::Function {
+        Type::Function { params, ret, required, lset, opaque } => Ok(Type::Function {
             params: params.iter().map(|p| expand_named_body(p, env, visiting)).collect::<Result<_, _>>()?,
             ret: Box::new(expand_named_body(ret, env, visiting)?),
             required: *required,
             lset: lset.clone(),
+            opaque: *opaque,
         }),
         Type::Iterator(inner) => Ok(Type::Iterator(Box::new(expand_named_body(inner, env, visiting)?))),
         Type::Stream(inner) => Ok(Type::Stream(Box::new(expand_named_body(inner, env, visiting)?))),
         Type::Promise(inner) => Ok(Type::Promise(Box::new(expand_named_body(inner, env, visiting)?))),
+        Type::Opaque(n, oargs) => Ok(Type::Opaque(n.clone(), oargs.iter().map(|a| expand_named_body(a, env, visiting)).collect::<Result<_, _>>()?)),
         // Preserve any DISPLAY-ONLY alias name already attached to a nested map (e.g. `Arrivals`
         // appearing as the value type of `type ByChanges = { UInt8: Arrivals }`): unfolding the
         // OUTER alias must not erase the INNER alias's name, or it reverts to the expanded form.
@@ -762,7 +766,7 @@ fn resolve_generic(
                 if decl.params.len() != args.len() {
                     return Err(format!(
                         "Type '{}' expects {} argument(s), got {}",
-                        name,
+                        Type::decl_display_name(name),
                         decl.params.len(),
                         args.len()
                     ));
@@ -772,7 +776,7 @@ fn resolve_generic(
                 let substituted = substitute(&body, &params, args, env, visiting)?;
                 Ok(substituted)
             } else {
-                Err(format!("Unknown generic type '{}'", name))
+                Err(format!("Unknown generic type '{}'", Type::decl_display_name(name)))
             }
         }
     }
@@ -819,6 +823,7 @@ fn substitute(
             ret,
             required,
             lset,
+            opaque,
         } => Ok(Type::Function {
             params: fn_params
                 .iter()
@@ -827,10 +832,12 @@ fn substitute(
             ret: Box::new(substitute(ret, params, args, env, visiting)?),
             required: *required,
             lset: lset.clone(),
+            opaque: *opaque,
         }),
         Type::Iterator(inner) => Ok(Type::Iterator(Box::new(substitute(inner, params, args, env, visiting)?))),
         Type::Stream(inner) => Ok(Type::Stream(Box::new(substitute(inner, params, args, env, visiting)?))),
         Type::Promise(inner) => Ok(Type::Promise(Box::new(substitute(inner, params, args, env, visiting)?))),
+        Type::Opaque(n, oargs) => Ok(Type::Opaque(n.clone(), oargs.iter().map(|a| substitute(a, params, args, env, visiting)).collect::<Result<_, _>>()?)),
         Type::Map { key, value, name } => Ok(Type::Map { key: Box::new(substitute(key, params, args, env, visiting)?), value: Box::new(substitute(value, params, args, env, visiting)?), name: name.clone() }),
         _ => Ok(ty.clone()),
     }
@@ -887,14 +894,16 @@ mod sealed_marker_tests {
     }
 
     #[test]
-    fn anonymous_object_literal_is_unsealed() {
-        // An inline `{ "x": Int32 }` annotation is an anonymous structural type → UNSEALED.
+    fn anonymous_object_literal_is_sealed() {
+        // An inline `{ "x": Int32 }` annotation is a packed record (ADR-121); only a function parameter
+        // position stays structural (`Type::open_param`).
         let mut obj_fields = Vec::new();
         obj_fields.push(("x".to_string(), TypeExpr::Named("Int32".to_string(), Span::dummy())));
         let te = TypeExpr::Object(obj_fields, Span::dummy());
         let env = TypeEnv::new();
         let resolved = resolve_type(&te, &env).expect("anon object resolves");
-        assert_eq!(sealed_of(&resolved), Some(false), "anonymous literal must be UNSEALED");
+        assert_eq!(sealed_of(&resolved), Some(true), "anonymous record type must be SEALED");
+        assert_eq!(sealed_of(&resolved.clone().open_param()), Some(false), "a parameter position stays structural");
     }
 
     #[test]
@@ -917,9 +926,8 @@ mod sealed_marker_tests {
     }
 
     #[test]
-    fn intersection_merges_record_fields_unsealed() {
-        // `{ "a": Int32 } & { "b": Int32 }` resolves to a Type::Object with BOTH fields, UNSEALED
-        // (sealing happens only on the named-annotation path via expand_named_body).
+    fn intersection_merges_record_fields_sealed() {
+        // `{ "a": Int32 } & { "b": Int32 }` resolves to a Type::Object with BOTH fields, SEALED (ADR-121).
         let te = TypeExpr::Intersection(
             vec![obj_te(&[("a", "Int32")]), obj_te(&[("b", "Int32")])],
             Span::dummy(),
@@ -929,7 +937,7 @@ mod sealed_marker_tests {
         match &resolved {
             Type::Object { fields, sealed, .. } => {
                 assert!(fields.contains_key("a") && fields.contains_key("b"));
-                assert_eq!(*sealed, false, "inline intersection must be UNSEALED");
+                assert_eq!(*sealed, true, "inline intersection is a packed record");
             }
             other => panic!("expected Object, got {:?}", other),
         }

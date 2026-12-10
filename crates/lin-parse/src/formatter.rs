@@ -33,6 +33,21 @@ struct CommentCtx {
     trailing: HashMap<u32, Comment>,
     /// Own-line comments dangling after the last anchor (EOF), emitted at the end.
     dangling: Vec<Comment>,
+    /// Comments inside a multi-line `type X = { ... }` object body, claimed per field (#288),
+    /// keyed by the body's opening-`{` offset. Type fields carry no spans of their own, so these
+    /// are placed by scanning the source rather than via anchors.
+    type_fields: HashMap<u32, TypeFieldComments>,
+}
+
+/// Comments of a `type` object body, indexed by field.
+#[derive(Default)]
+struct TypeFieldComments {
+    /// Own-line comments above each field.
+    leading: Vec<Vec<Comment>>,
+    /// Same-line comment after each field.
+    trailing: Vec<Option<Comment>>,
+    /// Own-line comments after the last field, before the closing `}`.
+    tail: Vec<Comment>,
 }
 
 thread_local! {
@@ -42,6 +57,11 @@ thread_local! {
     /// nested literal is also multiline (Rule 4, fully-recursive JSON). A top-level
     /// literal decides inline-vs-multiline by its own fit; once it goes multiline its
     /// descendants inherit the force flag.
+    /// Start offsets of object-literal field anchors of the current module (#288). A path that
+    /// renders an expression via `fmt_inline` must skip inlining when such a field carries a
+    /// comment, since the inline form has nowhere to put it.
+    static FIELD_ANCHORS: RefCell<std::collections::HashSet<u32>> =
+        RefCell::new(std::collections::HashSet::new());
     static FORCE_ML: RefCell<bool> = const { RefCell::new(false) };
     /// The current module's source line starts (char offsets), installed for the duration
     /// of a `format_module` call so the free-function formatters can compute the source
@@ -495,10 +515,13 @@ impl Formatter {
         // Build the comment attachment for this module and install it on the thread-local
         // for the duration of the format, then clear it (so a comment-free Formatter::new()
         // call doesn't see stale state from a previous run).
-        let ctx = build_comment_ctx(&self.comments, &self.line_starts, module);
-        CTX.with(|c| *c.borrow_mut() = ctx);
+        // The source is installed first: anchor collection asks whether an object literal spans
+        // several source lines.
         LINE_STARTS.with(|c| *c.borrow_mut() = self.line_starts.clone());
         SOURCE_CHARS.with(|c| *c.borrow_mut() = self.source_chars.clone());
+        FIELD_ANCHORS.with(|a| a.borrow_mut().clear());
+        let ctx = build_comment_ctx(&self.comments, &self.line_starts, &self.source_chars, module);
+        CTX.with(|c| *c.borrow_mut() = ctx);
         // Hoist targets: last-arg lambda array/object bodies of statement-level calls. For
         // these the Rule 5a `=> [` collapse wins over the author-newline rule (Rule B).
         let hoist_bodies = build_hoist_redirects(module).collapse_bodies;
@@ -734,8 +757,22 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
                 collect_anchors_expr(it, out);
             }
         }
-        Expr::Object(fields, _, _) => {
+        Expr::Object(fields, span, _) => {
+            // Each field of an AUTHOR-MULTILINE object is a comment anchor (like an array element)
+            // so a comment inside it stays next to the field it describes (#288). An object the
+            // author wrote on one line may render inline, which has no place for a field comment
+            // (it would be dropped), so its fields stay un-anchored (comments hoist to the
+            // enclosing anchor as before).
+            let multiline = fields
+                .last()
+                .map(|l| source_span_multiline(span.start, object_field_extent(l).1))
+                .unwrap_or(false);
             for f in fields {
+                if multiline {
+                    let (start, end, single) = object_field_extent(f);
+                    FIELD_ANCHORS.with(|a| a.borrow_mut().insert(start));
+                    out.push(Anchor { start, end, trailing_ok: single });
+                }
                 match f {
                     ObjectField::Pair(k, v) => {
                         collect_anchors_expr(k, out);
@@ -754,6 +791,65 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
             }
         }
         _ => {}
+    }
+}
+
+/// True when some multi-line object literal inside `expr` has a field carrying a comment. Such an
+/// expression cannot render via `fmt_inline` (the comment would be dropped).
+fn expr_has_field_comment(expr: &Expr) -> bool {
+    // `expr_extent`'s right edge is unreliable for calls/lambdas, so take the deepest child end.
+    fn deep_end(e: &Expr) -> u32 {
+        let own = expr_extent(e).1;
+        let kids: Vec<u32> = match e {
+            Expr::Call { func, args, .. } => std::iter::once(&**func).chain(args.iter()).map(deep_end).collect(),
+            Expr::DotCall { receiver, args, .. } => std::iter::once(&**receiver)
+                .chain(args.iter().flatten())
+                .map(deep_end)
+                .collect(),
+            Expr::Function { body, .. } => vec![deep_end(body)],
+            Expr::Block(stmts, tail, _, _) => {
+                let mut v = vec![deep_end(tail)];
+                for st in stmts {
+                    if let Stmt::Val { value, .. } | Stmt::Var { value, .. } = st {
+                        v.push(deep_end(value));
+                    }
+                }
+                v
+            }
+            Expr::If { condition, then_branch, else_branch, .. } => {
+                vec![deep_end(condition), deep_end(then_branch), deep_end(else_branch)]
+            }
+            Expr::Array(items, _, _) => items.iter().map(|i| deep_end(i.inner_expr())).collect(),
+            Expr::Object(fields, _, _) => fields
+                .iter()
+                .map(|f| match f {
+                    ObjectField::Pair(_, v) => deep_end(v),
+                    ObjectField::Spread(x) => deep_end(x),
+                })
+                .collect(),
+            Expr::BinaryOp { left, right, .. } | Expr::Coalesce { left, right, .. } => {
+                vec![deep_end(left), deep_end(right)]
+            }
+            _ => Vec::new(),
+        };
+        kids.into_iter().fold(own, u32::max)
+    }
+    let start = expr_extent(expr).0;
+    let end = deep_end(expr);
+    FIELD_ANCHORS.with(|a| {
+        a.borrow().iter().any(|&p| p >= start && p < end && anchor_has_comment(p))
+    })
+}
+
+/// Source extent of an object-literal field (key start .. value end) and whether it renders on a
+/// single line (so a trailing comment can sit after it stably).
+fn object_field_extent(f: &ObjectField) -> (u32, u32, bool) {
+    match f {
+        ObjectField::Pair(k, v) => (expr_extent(k).0, expr_extent(v).1, renders_single_line(v)),
+        ObjectField::Spread(e) => {
+            let (s, en) = expr_extent(e);
+            (s, en, renders_single_line(e))
+        }
     }
 }
 
@@ -835,11 +931,14 @@ fn collect_hoist_redirects(expr: &Expr, anchor_start: u32, collapse: bool, res: 
 }
 
 /// Compute leading/trailing/dangling attachment for `comments` against the module's anchors.
-fn build_comment_ctx(comments: &[Comment], line_starts: &[usize], module: &Module) -> CommentCtx {
+fn build_comment_ctx(comments: &[Comment], line_starts: &[usize], source: &[char], module: &Module) -> CommentCtx {
     let mut ctx = CommentCtx::default();
     if comments.is_empty() {
         return ctx;
     }
+    let claimed = claim_type_object_comments(&mut ctx, comments, source, module);
+    let comments: Vec<Comment> = comments.iter().filter(|c| !claimed.contains(&c.span.start)).cloned().collect();
+    let comments = &comments[..];
     let anchors = collect_anchors(module);
     let redirects = build_hoist_redirects(module).redirects;
 
@@ -899,6 +998,131 @@ fn build_comment_ctx(comments: &[Comment], line_starts: &[usize], module: &Modul
         }
     }
     ctx
+}
+
+/// Scan a `{ ... }` type body at `open` (a `{` char offset). Returns the offset of each field's
+/// first char (depth 1), the offset of the closing `}`, and the offsets of the `//` comments seen
+/// at depth 1 (comments nested deeper are not supported by the per-field placement).
+fn scan_type_object(source: &[char], open: usize) -> Option<(Vec<usize>, usize, Vec<usize>)> {
+    if source.get(open) != Some(&'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut starts = Vec::new();
+    let mut comments = Vec::new();
+    let mut want_field = false;
+    // `<`/`>` depth of generic arguments at field level: the comma in `Map<A, B>` is not a field
+    // separator. The `>` of `=>` is not a closer.
+    let mut angle = 0usize;
+    let mut i = open;
+    while i < source.len() {
+        let c = source[i];
+        if c == '/' && source.get(i + 1) == Some(&'/') {
+            if depth == 1 {
+                comments.push(i);
+            }
+            while i < source.len() && source[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if want_field && depth == 1 && c != '}' {
+            starts.push(i);
+            want_field = false;
+        }
+        match c {
+            '"' => {
+                i += 1;
+                while i < source.len() && source[i] != '"' {
+                    if source[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            '{' | '[' | '(' => {
+                depth += 1;
+                if depth == 1 {
+                    want_field = true;
+                }
+            }
+            '}' | ']' | ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some((starts, i, comments));
+                }
+            }
+            '<' if depth == 1 => angle += 1,
+            '>' if depth == 1 && i > 0 && source[i - 1] != '=' => angle = angle.saturating_sub(1),
+            ',' if depth == 1 && angle == 0 => want_field = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Claim the comments that sit inside a top-level `type X = { "a": T, ... }` body and assign each
+/// to the field it belongs to (#288). Returns the claimed comments' span starts so the generic
+/// anchor pass skips them. A body is left to the generic pass (old behaviour) when its comments
+/// can't be placed unambiguously (nested braces/brackets carrying a comment, field count mismatch).
+fn claim_type_object_comments(
+    ctx: &mut CommentCtx,
+    comments: &[Comment],
+    source: &[char],
+    module: &Module,
+) -> std::collections::HashSet<u32> {
+    let mut claimed = std::collections::HashSet::new();
+    for stmt in &module.statements {
+        let Stmt::TypeDecl { body: TypeExpr::Object(fields, span), .. } = stmt else { continue };
+        if fields.is_empty() {
+            continue;
+        }
+        let open = span.start as usize;
+        let Some((starts, close, depth1)) = scan_type_object(source, open) else { continue };
+        if starts.len() != fields.len() {
+            continue;
+        }
+        let inside: Vec<&Comment> = comments
+            .iter()
+            .filter(|c| (c.span.start as usize) > open && (c.span.start as usize) < close)
+            .collect();
+        if inside.is_empty() || inside.iter().any(|c| !depth1.contains(&(c.span.start as usize))) {
+            continue;
+        }
+        let mut tf = TypeFieldComments {
+            leading: vec![Vec::new(); fields.len()],
+            trailing: vec![None; fields.len()],
+            tail: Vec::new(),
+        };
+        for c in inside {
+            let pos = c.span.start as usize;
+            let next = starts.iter().position(|&s| s > pos);
+            if c.own_line {
+                match next {
+                    Some(i) => tf.leading[i].push(c.clone()),
+                    None => tf.tail.push(c.clone()),
+                }
+            } else {
+                // Same-line comment: belongs to the field whose code precedes it.
+                match starts.iter().rposition(|&s| s < pos) {
+                    Some(i) if tf.trailing[i].is_none() => tf.trailing[i] = Some(c.clone()),
+                    // A second same-line comment: above the next field, or (last field) in the
+                    // tail, never above its own field.
+                    Some(i) if i + 1 < fields.len() => tf.leading[i + 1].push(c.clone()),
+                    Some(_) => tf.tail.push(c.clone()),
+                    None => tf.leading[0].push(c.clone()),
+                }
+            }
+            claimed.insert(c.span.start);
+        }
+        ctx.type_fields.insert(span.start, tf);
+    }
+    claimed
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -1040,14 +1264,33 @@ fn fmt_binop_operand(operand: &Expr, parent: &BinOp, is_right: bool, render: imp
     s
 }
 
-/// Format an operand of a construct that binds TIGHTER than `??` (unary `!`/`~`, and the left side
-/// of an `is`/`has` test, both parsed at postfix/shift level). `??` is the loosest binary rung, so a
-/// `Coalesce` here can only have come from a parenthesised source, and the parens are load-bearing:
-/// `(a ?? b) is X` reparses as `a ?? (b is X)`, `!(a ?? b)` as `(!a) ?? b`, if they are dropped.
-/// Wrap a `Coalesce` operand to preserve the parse.
-fn fmt_tighter_than_coalesce_operand(operand: &Expr, render: impl Fn(&Expr) -> String) -> String {
+/// Render the operand of a prefix `!`/`~`. A prefix operator binds tighter than every binary
+/// operator and than `is`/`has`, so any operand that is not itself a postfix-level primary (or
+/// another prefix operator) must keep its parentheses: `!(a == b)` and `!(r is T)` must not become
+/// the meaning-changing `!a == b` / `!r is T`.
+fn fmt_unary_operand(operand: &Expr, render: impl Fn(&Expr) -> String) -> String {
     let s = render(operand);
-    if matches!(operand, Expr::Coalesce { .. }) {
+    if needs_postfix_parens(operand) && !matches!(operand, Expr::UnaryOp { .. }) {
+        format!("({})", s)
+    } else {
+        s
+    }
+}
+
+/// Render the left operand of `is`/`has`. The parser reads that operand at the shift rung
+/// (`parse_is_has_expr` -> `parse_shift_expr`), so a shift/additive/multiplicative operator or a
+/// prefix operator needs no parentheses (`a + 1 is Int32` is `(a + 1) is Int32`), while anything that
+/// binds looser does: a comparison, equality, bitwise or logical operator, `??`, a nested `is`/`has`,
+/// and the block-like forms. Dropping them changed the parse (`(a == 2) is Boolean` became
+/// `a == 2 is Boolean`, i.e. `a == (2 is Boolean)`).
+fn fmt_is_has_operand(operand: &Expr, render: impl Fn(&Expr) -> String) -> String {
+    let s = render(operand);
+    let needs = match operand {
+        Expr::BinaryOp { op, .. } => binop_prec(op) < binop_prec(&BinOp::Shl),
+        Expr::UnaryOp { .. } => false,
+        other => needs_postfix_parens(other),
+    };
+    if needs {
         format!("({})", s)
     } else {
         s
@@ -1369,6 +1612,10 @@ fn escape_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            // Any other control character has no short escape in spec 2.5.1: write `\u{HH}` so it
+            // survives a reformat instead of landing raw in the source.
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\u{{{:X}}}", c as u32)),
             '$' if i + 1 < chars.len() && chars[i + 1] == '{' => {
                 // Escape ${ to prevent it being interpreted as string interpolation.
                 out.push_str("\\$");
@@ -1437,7 +1684,7 @@ pub fn fmt_type(ty: &TypeExpr) -> String {
                 .iter()
                 .map(|(k, v)| format!("\"{}\": {}", k, fmt_type(v)))
                 .collect();
-            format!("{{ {} }}", fs.join(", "))
+            if fs.is_empty() { "{}".to_string() } else { format!("{{ {} }}", fs.join(", ")) }
         }
         TypeExpr::IndexSig(key, value, _) => format!("{{ {}: {} }}", fmt_type(key), fmt_type(value)),
         TypeExpr::StringLit(s, _) => format!("\"{}\"", s),
@@ -1484,7 +1731,7 @@ fn fmt_pattern(pat: &Pattern) -> String {
             if let Some(r) = rest {
                 parts.push(format!("...{}", r));
             }
-            format!("{{ {} }}", parts.join(", "))
+            if parts.is_empty() { "{}".to_string() } else { format!("{{ {} }}", parts.join(", ")) }
         }
         Pattern::Array(pats, rest, _) => {
             let mut parts: Vec<String> = pats.iter().map(fmt_pattern).collect();
@@ -1564,7 +1811,8 @@ fn is_atomic(expr: &Expr) -> bool {
         | Expr::BoolLit(..)
         | Expr::NullLit(..)
         | Expr::Ident(..)
-        | Expr::StringInterp(..) => true,
+        | Expr::StringInterp(..)
+        | Expr::TypeRef(..) => true,
         Expr::BinaryOp { left, right, .. } => is_atomic(left) && is_atomic(right),
         Expr::Coalesce { left, right, .. } => is_atomic(left) && is_atomic(right),
         Expr::UnaryOp { operand, .. } => is_atomic(operand),
@@ -1607,6 +1855,7 @@ fn fmt_inline(expr: &Expr) -> String {
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::NullLit(_) => "null".to_string(),
         Expr::Ident(name, _) => name.clone(),
+        Expr::TypeRef(ty, _, _) => fmt_type(ty),
         Expr::StringInterp(parts, _) => fmt_interp(parts),
         Expr::UnaryOp { op: UnaryOp::Neg, operand, .. } => fmt_negation(operand, fmt_inline),
         Expr::BinaryOp { left, op, right, .. } => {
@@ -1625,7 +1874,7 @@ fn fmt_inline(expr: &Expr) -> String {
             )
         }
         Expr::UnaryOp { op, operand, .. } => {
-            format!("{}{}", unaryop_symbol(op), fmt_tighter_than_coalesce_operand(operand, fmt_inline))
+            format!("{}{}", unaryop_symbol(op), fmt_unary_operand(operand, fmt_inline))
         }
         Expr::Call { func, args, partial, .. } => {
             let fs = fmt_postfix_base(func, fmt_inline);
@@ -1654,6 +1903,7 @@ fn fmt_inline(expr: &Expr) -> String {
             }).collect();
             format!("[{}]", ss.join(", "))
         }
+        Expr::Object(fields, _, _) if fields.is_empty() => "{}".to_string(),
         Expr::Object(fields, _, _) => {
             let fs: Vec<String> = fields
                 .iter()
@@ -1665,10 +1915,10 @@ fn fmt_inline(expr: &Expr) -> String {
             format!("{{ {} }}", fs.join(", "))
         }
         Expr::Is { expr, pattern, .. } => {
-            format!("{} is {}", fmt_tighter_than_coalesce_operand(expr, fmt_inline), fmt_pattern(pattern))
+            format!("{} is {}", fmt_is_has_operand(expr, fmt_inline), fmt_pattern(pattern))
         }
         Expr::Has { expr, pattern, .. } => {
-            format!("{} has {}", fmt_tighter_than_coalesce_operand(expr, fmt_inline), fmt_pattern(pattern))
+            format!("{} has {}", fmt_is_has_operand(expr, fmt_inline), fmt_pattern(pattern))
         }
         Expr::Assign { target, value, .. } => format!("{} = {}", target, fmt_inline(value)),
         Expr::IndexAssign { object, key, value, .. } => {
@@ -1780,21 +2030,20 @@ fn fmt_interp(parts: &[StringPart]) -> String {
     let mut out = String::from('"');
     for p in parts {
         match p {
-            StringPart::Literal(s) => {
-                for ch in s.chars() {
-                    match ch {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        _ => out.push(ch),
+            StringPart::Literal(s) => out.push_str(&escape_string(s)),
+            StringPart::Expr(e) => {
+                // Inner expression uses fmt_expr at no particular indent. An interpolation must
+                // stay on one source line (the lexer does not continue a `${ ... }` across a
+                // newline), so when the width/author-driven layout would break a literal inside
+                // it (an array of more than 4 atoms, say) fall back to the single-line rendering.
+                let mut inner = fmt_expr(e, false, "");
+                if inner.contains('\n') {
+                    let inline = fmt_inline(e);
+                    if !inline.contains('\n') {
+                        inner = inline;
                     }
                 }
-            }
-            StringPart::Expr(e) => {
-                // Inner expression uses fmt_expr at no particular indent.
-                out.push_str(&format!("${{{}}}", fmt_expr(e, false, "")));
+                out.push_str(&format!("${{{}}}", inner));
             }
         }
     }
@@ -1825,6 +2074,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::NullLit(_) => "null".to_string(),
         Expr::Ident(name, _) => name.clone(),
+        Expr::TypeRef(ty, _, _) => fmt_type(ty),
         Expr::StringInterp(parts, _) => fmt_interp(parts),
 
         Expr::UnaryOp { op: UnaryOp::Neg, operand, .. } => fmt_negation(operand, |e| fmt_expr(e, false, ind)),
@@ -1846,7 +2096,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
             )
         }
         Expr::UnaryOp { op, operand, .. } => {
-            format!("{}{}", unaryop_symbol(op), fmt_tighter_than_coalesce_operand(operand, |e| fmt_expr(e, false, ind)))
+            format!("{}{}", unaryop_symbol(op), fmt_unary_operand(operand, |e| fmt_expr(e, false, ind)))
         }
         Expr::Assign { target, value, .. } => {
             format!("{} = {}", target, fmt_expr(value, false, ind))
@@ -1864,10 +2114,10 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
             format!("{}[{}]", base, fmt_expr(key, false, ind))
         }
         Expr::Is { expr, pattern, .. } => {
-            format!("{} is {}", fmt_tighter_than_coalesce_operand(expr, |e| fmt_expr(e, false, ind)), fmt_pattern(pattern))
+            format!("{} is {}", fmt_is_has_operand(expr, |e| fmt_expr(e, false, ind)), fmt_pattern(pattern))
         }
         Expr::Has { expr, pattern, .. } => {
-            format!("{} has {}", fmt_tighter_than_coalesce_operand(expr, |e| fmt_expr(e, false, ind)), fmt_pattern(pattern))
+            format!("{} has {}", fmt_is_has_operand(expr, |e| fmt_expr(e, false, ind)), fmt_pattern(pattern))
         }
         Expr::TupleArgs(args, _) => {
             let ss: Vec<String> = args.iter().map(|a| fmt_expr(a, false, ind)).collect();
@@ -1987,29 +2237,52 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
                 .map(|end| source_span_multiline(span.start, end))
                 .unwrap_or(false);
             let hard_break = take_hard_break_literal();
-            if all_atomic && fields.len() <= 2 && !author_ml && !hard_break && (!force_ml() || source_available()) {
+            // A field carrying a comment forces the multi-line layout (the inline form has no
+            // place for it) — #288.
+            let any_field_comment = fields.iter().any(|f| anchor_has_comment(object_field_extent(f).0));
+            if all_atomic && fields.len() <= 2 && !author_ml && !hard_break && !any_field_comment
+                && (!force_ml() || source_available())
+            {
                 let inline = fmt_inline(expr);
                 if inline.len() + ind.len() <= 80 {
                     return inline;
                 }
             }
             // No trailing comma (Rule 3); contents forced multiline (Rule 4).
+            let last = fields.len() - 1;
             let field_strs: Vec<String> = with_force_ml(true, || {
                 fields
                     .iter()
-                    .map(|f| match f {
-                        ObjectField::Pair(k, v) => {
-                            let ks = fmt_expr(k, false, &child_ind);
-                            let vs = fmt_expr(v, false, &child_ind);
-                            format!("{}{}: {}", child_ind, ks, vs)
+                    .enumerate()
+                    .map(|(idx, f)| {
+                        let start = object_field_extent(f).0;
+                        let body = match f {
+                            ObjectField::Pair(k, v) => {
+                                let ks = fmt_expr(k, false, &child_ind);
+                                let vs = fmt_expr(v, false, &child_ind);
+                                format!("{}{}: {}", child_ind, ks, vs)
+                            }
+                            ObjectField::Spread(e) => {
+                                format!("{}...{}", child_ind, fmt_expr(e, false, &child_ind))
+                            }
+                        };
+                        // Leading own-line comments sit above the field; a trailing comment
+                        // follows the field's comma on the same line.
+                        let mut out = take_leading(start, &child_ind);
+                        out.push_str(&body);
+                        if idx != last {
+                            out.push(',');
                         }
-                        ObjectField::Spread(e) => {
-                            format!("{}...{}", child_ind, fmt_expr(e, false, &child_ind))
+                        let trailing = trailing_text(start);
+                        if !trailing.is_empty() {
+                            out.push(' ');
+                            out.push_str(&trailing);
                         }
+                        out
                     })
                     .collect()
             });
-            format!("{{\n{}\n{}}}", field_strs.join(",\n"), ind)
+            format!("{{\n{}\n{}}}", field_strs.join("\n"), ind)
         }
 
         // ── Function ──────────────────────────────────────────────────────────
@@ -2047,6 +2320,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
                 && is_atomic(then_branch)
                 && is_atomic(else_branch)
                 && !if_has_branch_comment(expr)
+                && !expr_has_field_comment(expr)
             {
                 let t = fmt_inline(then_branch);
                 let inline = if omit_else {
@@ -2246,7 +2520,9 @@ fn fmt_param(p: &Param) -> String {
         pat
     };
     if let Some(d) = &p.default {
-        s = format!("{} = {}", s, fmt_inline(d));
+        // A default holding a commented object field renders block-style so the comment survives.
+        let d = if expr_has_field_comment(d) { fmt_expr(d, false, "") } else { fmt_inline(d) };
+        s = format!("{} = {}", s, d);
     }
     s
 }
@@ -2596,7 +2872,7 @@ fn fmt_stmt(stmt: &Stmt, ind: &str) -> String {
 
         Stmt::TypeDecl { name, params, body, exported, .. } => {
             let pfx = if *exported { "export " } else { "" };
-            let ty = fmt_type(body);
+            let ty = fmt_type_decl_body(body, ind);
             if params.is_empty() {
                 format!("{}{}type {} = {}", ind, pfx, name, ty)
             } else {
@@ -2614,6 +2890,38 @@ fn fmt_stmt(stmt: &Stmt, ind: &str) -> String {
             fmt_binding_rhs(&header, value, ind)
         }
     }
+}
+
+/// A `type` body. An object body whose fields carry comments renders one field per line with each
+/// comment next to its field (#288); everything else is the plain single-line `fmt_type`.
+fn fmt_type_decl_body(body: &TypeExpr, ind: &str) -> String {
+    let TypeExpr::Object(fields, span) = body else { return fmt_type(body) };
+    CTX.with(|c| {
+        let c = c.borrow();
+        let Some(tf) = c.type_fields.get(&span.start) else { return fmt_type(body) };
+        let child = format!("{}  ", ind);
+        let mut out = String::from("{\n");
+        for (i, (k, v)) in fields.iter().enumerate() {
+            for cm in &tf.leading[i] {
+                out.push_str(&format!("{}{}\n", child, cm.text));
+            }
+            out.push_str(&format!("{}\"{}\": {}", child, k, fmt_type(v)));
+            if i + 1 != fields.len() {
+                out.push(',');
+            }
+            if let Some(cm) = &tf.trailing[i] {
+                out.push(' ');
+                out.push_str(&cm.text);
+            }
+            out.push('\n');
+        }
+        for cm in &tf.tail {
+            out.push_str(&format!("{}{}\n", child, cm.text));
+        }
+        out.push_str(ind);
+        out.push('}');
+        out
+    })
 }
 
 // ── call argument lists ─────────────────────────────────────────────────────────
@@ -2781,7 +3089,9 @@ fn fmt_chain(expr: &Expr, ind: &str) -> String {
 
     // Don't take the inline path if a lambda arg has an author-newline body (Rule B): the
     // inline form would collapse it. Route through the per-link rendering instead.
-    if chain.len() <= CHAIN_INLINE_MAX && !author_multiline && !has_author_newline_lambda(expr) {
+    if chain.len() <= CHAIN_INLINE_MAX && !author_multiline && !has_author_newline_lambda(expr)
+        && !expr_has_field_comment(expr)
+    {
         let inline = fmt_inline(expr);
         // Only use inline if it truly fits on one line (no newlines and fits in budget).
         if !inline.contains('\n') && inline.len() + ind.len() <= 120 {
@@ -2879,6 +3189,50 @@ mod tests {
         }
     }
 
+    /// A prefix `!`/`~` keeps the parentheses around a binary / `is` / `has` / `??` operand:
+    /// dropping them changed the parse (`!(a == 2)` became `!a == 2`, `!(r is T)` became `!r is T`).
+    #[test]
+    fn unary_operand_keeps_parens() {
+        let cases = [
+            ("val b = !(a == 2)\n", "!(a == 2)"),
+            ("val b = !(r is T)\n", "!(r is T)"),
+            ("val b = !(r has \"x\")\n", "!(r has \"x\")"),
+            ("val b = !(p && q)\n", "!(p && q)"),
+            ("val b = ~(x + 1)\n", "~(x + 1)"),
+            ("val b = !(x ?? false)\n", "!(x ?? false)"),
+            ("val b = !!p\n", "!!p"),
+            ("val b = !xs[0]\n", "!xs[0]"),
+        ];
+        for (src, want) in cases {
+            let out = format(src);
+            assert!(out.contains(want), "expected {want:?} in {out:?}");
+            assert_eq!(format(&out), out, "formatter not idempotent for {src:?}");
+        }
+    }
+
+    /// The left operand of `is`/`has` keeps its parentheses when it binds looser than the shift
+    /// rung the parser reads it at, and drops them when the parse is the same without.
+    #[test]
+    fn is_has_operand_keeps_needed_parens() {
+        let cases = [
+            ("val b = (a == 2) is Boolean\n", "(a == 2) is Boolean"),
+            ("val b = (a < 1) has \"x\"\n", "(a < 1) has \"x\""),
+            ("val b = (p && q) is Boolean\n", "(p && q) is Boolean"),
+            ("val b = (x ?? 1) is Int32\n", "(x ?? 1) is Int32"),
+            ("val b = (x is T) is Boolean\n", "(x is T) is Boolean"),
+            ("val b = (a + 1) is Int32\n", "a + 1 is Int32"),
+            ("val b = (a << 1) is Int32\n", "a << 1 is Int32"),
+            ("val b = (!p) is Boolean\n", "!p is Boolean"),
+            ("val b = xs[0] is Int32\n", "xs[0] is Int32"),
+        ];
+        for (src, want) in cases {
+            let out = format(src);
+            assert!(out.contains(want), "expected {want:?} in {out:?}");
+            assert!(parses_clean(&out), "output did not re-parse: {out:?}");
+            assert_eq!(format(&out), out, "formatter not idempotent for {src:?}");
+        }
+    }
+
     /// A bare param with a return-type annotation (`x: Ret => body`) is invalid everywhere,
     /// so the formatter must never emit it — it must parenthesise the param.
     #[test]
@@ -2957,5 +3311,41 @@ mod tests {
             assert_eq!(out, src, "formatter changed {src:?}");
             assert_eq!(out, format(&out), "formatter not idempotent for {src:?}");
         }
+    }
+    /// An array literal of more than four atoms is laid out one element per line; inside a
+    /// `${ ... }` that produced a newline the lexer cannot continue across (the formatted file no
+    /// longer compiled, and a second pass corrupted it further). An interpolation stays on one line.
+    #[test]
+    fn interpolated_long_array_stays_on_one_line() {
+        let src = "val s = \"a ${toString([1, 2, 3, 4, 5])} b ${f([1, 1, 2, 2, 1], [3, 1, 3, 2, 1])}\"\n";
+        let out = format(src);
+        assert_eq!(out.trim_end().lines().count(), 1, "interpolation was broken across lines:\n{out}");
+        // `format` asserts the re-parse is free of diagnostics, including those of the `${ }` parts.
+        assert_eq!(out, format(&out), "formatter not idempotent:\n{out}");
+    }
+
+    /// An escaped `\${` in a literal part must stay escaped, or the reformatted program interpolates.
+    #[test]
+    fn interpolation_keeps_escaped_dollar_brace() {
+        let src = "val s = \"\\${a} ${b}\"\n";
+        let out = format(src);
+        assert_eq!(out, src, "formatter changed the escape:\n{out}");
+    }
+
+    /// An empty object inside an interpolation prints as `{}`, not `{  }`.
+    #[test]
+    fn interpolated_empty_object_is_compact() {
+        let src = "val s = \"a ${f({})} b\"\n";
+        assert_eq!(format(src), src);
+    }
+    /// Control characters in a string literal are re-escaped (`\0`, `\u{1}`, ...) rather than written
+    /// raw into the source, and an empty object type / pattern prints as `{}`.
+    #[test]
+    fn control_characters_are_escaped_and_empty_objects_compact() {
+        let src = "val s = \"a\\0b\\u{1}c\\u{7F}d\"\n";
+        let out = format(src);
+        assert_eq!(out, src, "control characters were not re-escaped:\n{out:?}");
+        let src2 = "val f = (x: {}) => 1\nval {} = f({})\n";
+        assert_eq!(format(src2), src2);
     }
 }

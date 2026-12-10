@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { toString } from "std/string"
 import { length } from "std/array"
-import { json, text, redirect, notFound, badRequest, parseBody, matchPath, fetch, fetchWith, fetchJson, postJson, serve } from "std/http"
+import { json, text, redirect, notFound, badRequest, parseBody, matchPath, fetch, fetchWith, fetchJson, postJson, serve, HttpRequest, HttpOptions } from "std/http"
 import { parse, build, join, withQuery, withPath } from "std/http"
 
 // std/http response-builder and path-matching helpers are pure and fully
@@ -17,6 +17,20 @@ val fetchWithRef = fetchWith
 val fetchJsonRef = fetchJson
 val postJsonRef = postJson
 val serveRef = serve
+
+// `fetchWith` options: a record bound to a `val` first (its headers infer as a record, not a map),
+// a partial record, and an explicit headers map all fit `HttpOptions`. The thunks are type-checked
+// but never called (no network).
+val boundOpts = {
+  "method": "POST",
+  "headers": { "Content-Type": "application/json" },
+  "body": "{}"
+}
+val headerMap: { String: String } = { "Accept": "text/plain" }
+val fetchBound = () => fetchWith("http://localhost/x", boundOpts)
+val fetchPartial = () => fetchWith("http://localhost/x", { "method": "DELETE" })
+val fetchMapHeaders = () => fetchWith("http://localhost/x", { "headers": headerMap })
+val optSummary = (o: HttpOptions): String => "${o["method"] ?? "GET"} ${o["body"] ?? "-"}"
 
 val s = suite("std/http", [
   test("json helper sets status and content-type", () =>
@@ -53,7 +67,7 @@ val s = suite("std/http", [
   ),
 
   test("parseBody parses JSON body", () =>
-    val req = {
+    val req: HttpRequest = {
       "method": "POST",
       "path": "/",
       "query": "",
@@ -131,8 +145,31 @@ val s = suite("std/http", [
     expect(fetchWithRef != null).toBe(true),
     expect(fetchJsonRef != null).toBe(true),
     expect(postJsonRef != null).toBe(true),
-    expect(serveRef != null).toBe(true)
-  ])
+    expect(serveRef != null).toBe(true),
+    expect(fetchBound != null).toBe(true),
+    expect(fetchPartial != null).toBe(true),
+    expect(fetchMapHeaders != null).toBe(true)
+  ]),
+
+  test("HttpOptions accepts a bound record, a partial record and empty options", () => [
+    expect(optSummary(boundOpts)).toBe("POST {}"),
+    expect(optSummary({ "method": "DELETE" })).toBe("DELETE -"),
+    expect(optSummary({})).toBe("GET -")
+  ]),
+
+  test("parseBody accepts an un-annotated request literal", () =>
+    val req = {
+      "method": "POST",
+      "path": "/",
+      "query": "",
+      "headers": {},
+      "body": "{\"x\": 1}"
+    }
+    val body = parseBody(req)
+    [
+      expect(toString(body["x"])).toBe("1")
+    ]
+  )
 ])
 
 // Helper: build directly from a parse result, narrowing the Url | Error union. On the Error arm

@@ -98,8 +98,9 @@ type AvailMap = HashMap<(Temp, ReadKey, ResultRepr), AvailRead>;
 /// pointer types).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum ResultRepr {
-    Union,    // TaggedVal* / boxed union / AnyVal
-    Concrete, // raw concrete pointer (Array*, String*, Object*) or scalar
+    Union,        // TaggedVal* / boxed union / AnyVal
+    Concrete,     // raw concrete pointer (Array*, String*, Object*) or scalar
+    FlatNullable, // a `Scalar | Null` held as a flat `{ i1, i64 }` (`repr::mark_flat_nullable`)
 }
 
 fn run_fn(func: &mut LinFunction) {
@@ -138,12 +139,25 @@ fn run_fn(func: &mut LinFunction) {
         let mut gvget_canon: HashMap<usize, Temp> = HashMap::new();
 
         for (ii, instr) in block.instructions.iter().enumerate() {
+            // Any call may run arbitrary code (a callee, a stored closure, an import) that assigns a mutable
+            // module slot / cell or mutates a shared map / record in place, so every cached read (of the
+            // slot itself or of anything loaded from it) is stale after it. Only an intrinsic that cannot
+            // run code or mutate (`rc_insert::clobbers`) keeps them. CSE therefore pays off between calls.
+            let kills_reads = match instr {
+                Instruction::Call { .. } | Instruction::CellSet { .. } => true,
+                Instruction::CallIntrinsic { intrinsic, .. } => intrinsic_may_mutate(intrinsic) || crate::rc_insert::clobbers(&func.temp_types, instr),
+                _ => false,
+            };
+            if kills_reads {
+                avail.clear();
+                gvget_canon.clear();
+            }
             match instr {
                 Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, .. } => {
                     let obj_root = alias_root(*object, &alias_map);
                     let read_key = classify_key(*key, key_ty, &func.temp_types, &str_consts);
-                    if let Some(read_key) = read_key.filter(|_| !is_fresh_sealed_dynamic_read(obj_ty, key_ty) && read_owns_via_retain(&block.instructions, ii, *dst, result_ty)) {
-                        let repr = result_repr(result_ty);
+                    if let Some(read_key) = read_key.filter(|_| !crate::rc_exact::index_result_fresh(obj_ty, key_ty, result_ty) && read_owns_via_retain(&block.instructions, ii, *dst, result_ty)) {
+                        let repr = result_repr(func, *dst, result_ty);
                         let map_key = (obj_root, read_key.clone(), repr);
                         if let Some(avail_read) = avail.get(&map_key) {
                             // Redundant read: schedule replacement.
@@ -204,7 +218,7 @@ fn run_fn(func: &mut LinFunction) {
                     }
                     let obj_root = alias_root(*object, &alias_map);
                     let read_key = ReadKey::Field(field.clone());
-                    let repr = result_repr(result_ty);
+                    let repr = result_repr(func, *dst, result_ty);
                     let map_key = (obj_root, read_key.clone(), repr);
                     if !read_owns_via_retain(&block.instructions, ii, *dst, result_ty) {
                         // Fresh-owned projection (see `read_owns_via_retain`): never share.
@@ -239,10 +253,13 @@ fn run_fn(func: &mut LinFunction) {
                     }
                 }
                 Instruction::Coerce { dst, src, .. } => {
-                    // A coerce may change representation; conservatively NOT an alias.
-                    // The dst is a new distinct value (no carry for CSE purposes).
+                    // A coerce may change representation; conservatively NOT an alias for CSE.
+                    // But a packed record boxed into `AnyVal` / a keep-packed union, or cast through the
+                    // identity Coerce into `R | Null`, IS the same struct as `src`: a write through `dst`
+                    // is a write to `src`. So `src` ESCAPES here and a later write through any other
+                    // alias evicts its cached reads.
+                    escaped.insert(alias_root(*src, &alias_map));
                     alias_map.insert(*dst, *dst);
-                    let _ = src;
                 }
                 Instruction::Phi { dst, incomings, .. } => {
                     // Cross-block merges: treat as opaque (not an alias within the block).
@@ -250,8 +267,37 @@ fn run_fn(func: &mut LinFunction) {
                     let _ = incomings;
                 }
 
+                // A value stored into a freshly built record / array is reachable through that container
+                // from now on (`{ "f": orig }` then `w["f"]` is `orig` itself, since packed records are
+                // stored by pointer): it ESCAPES, so a later write through any other alias evicts its
+                // cached reads.
+                Instruction::MakeObject { dst, fields, spreads, computed_fields, .. } => {
+                    for (_, v) in fields {
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    for v in spreads {
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    for (k, v) in computed_fields {
+                        escaped.insert(alias_root(*k, &alias_map));
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    alias_map.insert(*dst, *dst);
+                }
+                Instruction::MakeArray { dst, elements, spreads, .. } => {
+                    for v in elements {
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    for (_, v) in spreads {
+                        escaped.insert(alias_root(*v, &alias_map));
+                    }
+                    alias_map.insert(*dst, *dst);
+                }
+
                 // FieldSet: invalidate available reads on the object (and its aliases).
-                Instruction::FieldSet { object, .. } => {
+                Instruction::FieldSet { object, value, .. } => {
+                    // The stored value is reachable through `object` from now on.
+                    escaped.insert(alias_root(*value, &alias_map));
                     let obj_root = alias_root(*object, &alias_map);
                     // Also invalidate reads on any temp that was loaded from the SAME container slot
                     // as `object` — they are aliases of `object` through the container path.
@@ -259,7 +305,9 @@ fn run_fn(func: &mut LinFunction) {
                 }
 
                 // IndexSet: invalidate available reads on the object (and its aliases).
-                Instruction::IndexSet { object, .. } => {
+                Instruction::IndexSet { object, value, .. } => {
+                    // The stored value is reachable through `object` from now on.
+                    escaped.insert(alias_root(*value, &alias_map));
                     let obj_root = alias_root(*object, &alias_map);
                     // Also invalidate reads on any temp that was loaded from the SAME container slot
                     // as `object` — they are aliases of `object` through the container path.
@@ -411,18 +459,6 @@ fn classify_key(key: Temp, key_ty: &lin_check::types::Type, temp_types: &HashMap
     Some(ReadKey::TempKey(key))
 }
 
-/// Classify the result type of an Index/FieldGet into a coarse representation.
-/// Two reads are only CSE candidates when their reprs match, because different reprs
-/// imply different codegen paths (e.g. lin_unbox_ptr vs. lin_tagged_clone).
-/// A sealed record indexed by a NON-LITERAL key: codegen materializes the record, clones the
-/// looked-up slot into a FRESH +1 box (`lin_tagged_clone`) and registers it owned with NO follow-up
-/// `CloneBox`/`Retain` (lower/expr.rs, `obj_ty_is_sealed && is_union_ty(result_type)`), although
-/// `index_result_convention` still says Borrow. Sharing two such reads would double-free.
-fn is_fresh_sealed_dynamic_read(obj_ty: &lin_check::types::Type, key_ty: &lin_check::types::Type) -> bool {
-    use lin_check::types::Type;
-    matches!(obj_ty, Type::Object { sealed: true, .. }) && !matches!(key_ty, Type::StrLit(_))
-}
-
 /// A redundant read is replaced by a bare `Copy` of the first result, relying on the lowerer's
 /// follow-up `CloneBox` / `Retain` of the second read's `dst` to take the second owning reference.
 /// That only holds when such an instruction actually follows the read. A read whose result is a
@@ -459,8 +495,16 @@ fn read_owns_via_retain(
     )
 }
 
-fn result_repr(ty: &lin_check::types::Type) -> ResultRepr {
+/// Classify the result type of an Index/FieldGet into a coarse representation.
+/// Two reads are only CSE candidates when their reprs match, because different reprs
+/// imply different codegen paths (e.g. lin_unbox_ptr vs. lin_tagged_clone).
+/// A flat read and a boxed read of the same slot are different values (a `Copy` must join two temps of one
+/// representation), so the flat-nullable decision, made before this pass, is part of the key.
+fn result_repr(func: &LinFunction, dst: Temp, ty: &lin_check::types::Type) -> ResultRepr {
     use lin_check::types::Type;
+    if func.repr_of(dst).is_flat_nullable() {
+        return ResultRepr::FlatNullable;
+    }
     match ty {
         Type::Union(_) | Type::TypeVar(_) => ResultRepr::Union,
         _ => ResultRepr::Concrete,

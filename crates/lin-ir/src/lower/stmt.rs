@@ -99,7 +99,10 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 // A `val` binding is single-store and never reassigned, so the global is
                 // immutable: mark it foldable (`immutable: true`).
                 if ctx.global_val_slots.contains_key(slot) {
-                    builder.emit(Instruction::GlobalValSet { slot: *slot, value: t, ty: ty.clone(), immutable: true });
+                    // An entry-module init function releases its scope temps, so the global owns its
+                    // own reference there (`lazy_global_init`), exactly as for an imported `var`.
+                    let gv = if ctx.lazy_global_init { own_for_store(t, ty, builder) } else { t };
+                    builder.emit(Instruction::GlobalValSet { slot: *slot, value: gv, ty: ty.clone(), immutable: !ctx.lazy_global_init });
                 }
             }
         }
@@ -175,7 +178,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             // (non-function exports), matching the AST path's `compile_stmt` Import logic.
             let module_key = mangle_module_key(path);
             for b in bindings {
-                if let Type::Function { params, .. } = &b.ty {
+                if let (false, Type::Function { params, .. }) = (b.is_value, &b.ty) {
                     // ADR-074: an imported overload member carries the exporting module's exact
                     // mangled function name in `symbol`; use it so the target matches the emitted
                     // `{module_key}_{Function.name}`. Ordinary imports use the plain export name.
@@ -194,19 +197,34 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                             ctx.safe_combinator_slots.insert(b.slot, idx);
                         }
                     }
-                } else {
+                } else if ctx.replaced_syms.contains(&format!("{}_{}", module_key, b.name)) {
                     let wrapper = format!("{}_{}__val", module_key, b.name);
                     ctx.import_val_slots.insert(b.slot, (wrapper, b.ty.clone()));
+                } else {
+                    // A top-level `val` is one program-lifetime module global of its exporter,
+                    // initialised once; read it through the borrowed wrapper (no retain, no release,
+                    // no copy) like a closure reads a global of its own module.
+                    let wrapper = format!("{}_{}{}", module_key, b.name, super::BORROWED_VAL_SUFFIX);
+                    super::register_borrowed_val_wrapper(&wrapper);
+                    ctx.import_val_slots.insert(b.slot, (wrapper, b.ty.clone()));
+                    ctx.import_val_borrowed.insert(b.slot);
                 }
             }
         }
-        TypedStmt::ForeignImport { bindings, .. } => {
+        TypedStmt::ForeignImport { path, bindings, span } => {
             // Foreign (FFI) functions are declared as external LLVM symbols under their
             // own unmangled name; resolve valid function bindings to a `Named` target.
             for b in bindings {
-                if let Type::Function { params, .. } = &b.ty {
+                if let Type::Function { params, ret, .. } = &b.ty {
                     if b.valid {
                         ctx.import_fn_slots.insert(b.slot, (b.name.clone(), params.clone()));
+                        if path == "lin-runtime" {
+                            let rec = super::runtime_ffi::record_return_target(ret);
+                            super::runtime_ffi::check_runtime_decl(&b.name, params.len(), rec.is_some(), *span);
+                            if let Some(rec) = rec {
+                                ctx.runtime_record_ret_slots.insert(b.slot, rec);
+                            }
+                        }
                     }
                 }
             }
@@ -233,8 +251,12 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 }
                 _ => false,
             };
+            // #554: a boxed (AnyVal / union) source is read by codegen's tag-dispatch union read,
+            // which hands back a fresh +1 box: lower it as the `o["k"]` it is, so the result is owned
+            // (a `FieldGet` is a borrowed read, and the box leaked once per destructure).
+            let is_boxed = is_union_ty(obj_ty);
             for (field_name, binding_slot, field_ty) in fields {
-                if is_map {
+                if is_map || is_boxed {
                     let idx = TypedExpr::Index {
                         object: Box::new(TypedExpr::LocalGet {
                             slot: *obj_slot,
@@ -316,6 +338,18 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 nonneg: false,
                 proven_inbounds: false,
                 });
+                // A union-typed element read out of an array / tuple is a fresh +1 box
+                // (`index_result_convention`): the binding owns it. It leaked one box per
+                // destructure (found by the exact ownership verifier).
+                if is_union_ty(field_ty)
+                    && crate::ownership_verify::index_result_convention(&arr_obj_ty, &Type::Int64) == Convention::Own
+                {
+                    builder.register_owned(dst, field_ty.clone());
+                } else if is_sealed_scalar_repr(field_ty) && crate::rc_exact::index_result_fresh(&arr_obj_ty, &Type::Int64, field_ty) {
+                    // a sealed-record element of a boxed array / tuple is projected into a fresh +1 struct by codegen: the
+                    // binding owns it (#368: `([a, b]: [P, P]) =>` leaked both records)
+                    builder.register_owned(dst, field_ty.clone());
+                }
                 builder.slots.insert(*binding_slot, dst);
                 publish_destructured_global(*binding_slot, dst, field_ty, builder, ctx);
             }

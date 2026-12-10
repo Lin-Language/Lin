@@ -152,6 +152,14 @@ pub enum Type {
         /// regardless so stale bincode is rejected rather than mis-decoded.
         #[serde(default = "LambdaSet::top")]
         lset: LambdaSet,
+        /// True ONLY for the bare `Function` annotation ("any function, any arity"; see
+        /// `Type::opaque_function`). An explicit marker, NOT inferred from the signature shape: a
+        /// written `(a: AnyVal) => AnyVal` — even one with a defaulted param — has the same
+        /// `params`/`ret` but a definite arity that call sites enforce (#347). Invisible to equality
+        /// (like `lset`, so `Function == (AnyVal) => AnyVal` and unions/generics keep deduping
+        /// exactly as before); shown by `Display` as `Function`.
+        #[serde(default)]
+        opaque: bool,
     },
     Iterator(Box<Type>),
     /// `Shared<T>` — opt-in shared *mutable* state (ADR-029). An opaque box over `T`; the ONLY
@@ -187,7 +195,7 @@ pub enum Type {
     ///     (shares a live cursor into the parent byte stream).
     ///
     /// Spellable in source as the bare name (e.g. `TarEntry`); see `resolve.rs` for the registry.
-    Opaque(String),
+    Opaque(String, Vec<Type>),
     TypeVar(u32),
     Never,
     /// A named type alias reference (used for recursive types that cannot be eagerly expanded).
@@ -242,7 +250,7 @@ impl PartialEq for Type {
             (Shared(a), Shared(b)) => a == b,
             (Stream(a), Stream(b)) => a == b,
             (Promise(a), Promise(b)) => a == b,
-            (Opaque(a), Opaque(b)) => a == b,
+            (Opaque(a, xa), Opaque(b, xb)) => a == b && xa == xb,
             (TypeVar(a), TypeVar(b)) => a == b,
             (Named(a), Named(b)) => a == b,
             _ => false,
@@ -257,8 +265,35 @@ impl Type {
         Type::Object { fields, sealed: false, name: None }
     }
 
-    /// Construct a SEALED object type — used ONLY when unfolding a named record-type declaration
-    /// in `resolve.rs`. Inert in Stage 0.5 (codegen ignores it).
+    /// An anonymous record type (an inline `{ "f": T }` annotation or an inferred literal type):
+    /// SEALED (a packed struct) whenever every field has a slot kind (stage 7 / D2, decision 2),
+    /// otherwise the legacy unsealed map form.
+    pub fn object_sealing(fields: IndexMap<String, Type>) -> Type {
+        // A field that mentions a generic parameter or a `Named` cycle-breaker keeps the legacy form: a
+        // generic body is sealed by `substitute` once its parameters are concrete, and a `Named` child's
+        // physical form is decided from the resolved record, which this literal cannot know.
+        if !fields.is_empty()
+            && fields.values().all(|f| f.is_sealed_field() && !f.mentions_generic_or_named())
+        {
+            Type::sealed_object(fields)
+        } else {
+            Type::object(fields)
+        }
+    }
+
+    /// A parameter annotation spelled as an anonymous record `(o: { "x": Int32 })` is a STRUCTURAL
+    /// (open) type, specialised per concrete argument layout so a wider record is shared, not copied
+    /// (D3a, `monomorphize::is_anon_struct_param`). It therefore stays UNSEALED at the top level even
+    /// though every other anonymous record type is packed. Named records are untouched.
+    pub fn open_param(self) -> Type {
+        match self {
+            Type::Object { fields, sealed: true, name: None } => Type::Object { fields, sealed: false, name: None },
+            other => other,
+        }
+    }
+
+    /// Construct a SEALED (packed) object type: the unfolding of a named record-type declaration in
+    /// `resolve.rs`, and (via `object_sealing`) an anonymous record type.
     pub fn sealed_object(fields: IndexMap<String, Type>) -> Type {
         Type::Object { fields, sealed: true, name: None }
     }
@@ -276,9 +311,27 @@ impl Type {
     /// Construct a function type with no default arguments (`required == params.len()`).
     /// The lambda set defaults to `Top` (unknown inhabitants) — populated lazily by the checker
     /// for actual lambda values.
+    /// The bare `Function` annotation: "any function, any arity". Same shape as a written
+    /// `(a: AnyVal) => AnyVal` (so equality/compat are unchanged) but carrying the explicit
+    /// `opaque` marker, which is what call sites key on to skip the arity check (#347).
+    pub fn opaque_function() -> Type {
+        Type::Function {
+            params: vec![Type::TypeVar(u32::MAX)],
+            ret: Box::new(Type::TypeVar(u32::MAX)),
+            required: 1,
+            lset: LambdaSet::Top,
+            opaque: true,
+        }
+    }
+
+    /// True for the type built by [`Type::opaque_function`] (the marker, not the shape).
+    pub fn is_opaque_function(&self) -> bool {
+        matches!(self, Type::Function { opaque: true, .. })
+    }
+
     pub fn func(params: Vec<Type>, ret: Type) -> Type {
         let required = params.len();
-        Type::Function { params, ret: Box::new(ret), required, lset: LambdaSet::Top }
+        Type::Function { params, ret: Box::new(ret), required, lset: LambdaSet::Top, opaque: false }
     }
 
     /// For a SELF-recursive named map alias (`type Tree = { String: Tree }`, or with a wrapped
@@ -316,6 +369,7 @@ impl Type {
             Type::Stream(t) => Type::Stream(Box::new(t.erase_lambda_sets())),
             Type::Shared(t) => Type::Shared(Box::new(t.erase_lambda_sets())),
             Type::Promise(t) => Type::Promise(Box::new(t.erase_lambda_sets())),
+            Type::Opaque(n, args) => Type::Opaque(n.clone(), args.iter().map(|t| t.erase_lambda_sets()).collect()),
             Type::Map { key, value, .. } => Type::Map { key: Box::new(key.erase_lambda_sets()), value: Box::new(value.erase_lambda_sets()), name: None },
             Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(|t| t.erase_lambda_sets()).collect()),
             Type::Union(ts) => Type::Union(ts.iter().map(|t| t.erase_lambda_sets()).collect()),
@@ -329,6 +383,7 @@ impl Type {
                 ret: Box::new(ret.erase_lambda_sets()),
                 required: *required,
                 lset: LambdaSet::Top,
+                opaque: false, // not part of a mono key: `Function` and `(AnyVal) => AnyVal` must not fork duplicate specs
             },
             other => other.clone(),
         }
@@ -452,6 +507,15 @@ impl Type {
             || self.is_string_ish()
             || matches!(self, Type::Array(_) | Type::FixedArray(_))
             || matches!(self, Type::Map { .. })
+            // Stage 7 / D2: a TAGGED field (16-byte inline `TaggedVal` slot) packs into an array
+            // row like any other slot: the row descriptor records it as `KIND_TAGGED`, and every
+            // descriptor walk (release, retain, freeze, transfer, boxed read) handles it by tag.
+            || self.is_sealed_tagged_field()
+            // An integer-literal union (`1 | 2 | 3`) is a 4-byte i32 slot (`NKIND_INT32`) like `Int32`.
+            || self.is_pure_int_lit_union()
+            // A sum-typed field is an 8-byte `*SumNode` pointer slot (`KIND_SUMNODE_FIELD`), released,
+            // retained, frozen and transferred by every descriptor walk.
+            || Type::sum_type_eligible(self)
             || matches!(self, Type::Object { fields, sealed: true, .. }
                 if !fields.is_empty() && fields.values().all(|f| f.is_sealed_array_field_packable()))
             // ADR-095: a nullable-record field (`R | Null`, resolved or a self-recursive `Named`) is an
@@ -515,7 +579,7 @@ impl Type {
         match self {
             Type::TypeVar(_) => true,
             Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner) | Type::Shared(inner) | Type::Promise(inner) => inner.contains_type_var(),
-            Type::FixedArray(elems) => elems.iter().any(|t| t.contains_type_var()),
+            Type::FixedArray(elems) | Type::Opaque(_, elems) => elems.iter().any(|t| t.contains_type_var()),
             Type::Union(variants) => variants.iter().any(|t| t.contains_type_var()),
             Type::Object { fields, .. } => fields.values().any(|t| t.contains_type_var()),
             Type::Map { key, value, .. } => key.contains_type_var() || value.contains_type_var(),
@@ -566,6 +630,19 @@ impl Type {
         None
     }
 
+    /// Order-preserving set insert for `flatten_union`. When an equal member is already present and
+    /// both are function types, OR their `opaque` marker (`PartialEq` ignores it) so the result does
+    /// not depend on member order: the bare `Function` annotation (any arity) wins.
+    fn push_union_member(flat: &mut Vec<Type>, m: Type) {
+        if let Some(existing) = flat.iter_mut().find(|e| **e == m) {
+            if let (Type::Function { opaque: eo, .. }, Type::Function { opaque: mo, .. }) = (existing, &m) {
+                *eo = *eo || *mo;
+            }
+        } else {
+            flat.push(m);
+        }
+    }
+
     pub fn flatten_union(types: Vec<Type>) -> Type {
         let mut flat: Vec<Type> = Vec::new();
         for t in types {
@@ -578,16 +655,10 @@ impl Type {
                     // consecutive-only `Vec::dedup()` would leave that duplicate in place and leak
                     // malformed types like `Null | Null` into diagnostics.
                     for m in inner {
-                        if !flat.contains(&m) {
-                            flat.push(m);
-                        }
+                        Self::push_union_member(&mut flat, m);
                     }
                 }
-                other => {
-                    if !flat.contains(&other) {
-                        flat.push(other);
-                    }
-                }
+                other => Self::push_union_member(&mut flat, other),
             }
         }
         if flat.len() == 1 {
@@ -689,9 +760,127 @@ impl Type {
         result
     }
 
-    /// True when `ty` is a permissible field of a sealed record: scalar or eligible heap field.
+    /// True when `ty` is a permissible field of a sealed record: a scalar, an eligible pointer
+    /// field, or (stage 7 / D2, total sealing) a TAGGED field (see `is_sealed_tagged_field`).
     pub fn is_sealed_field(&self) -> bool {
+        self.is_sealed_field_legacy() || self.is_sealed_tagged_field()
+    }
+
+    /// The pre-D2 sealed-field gate: scalar or pointer-class field only. The sum-node variant gate
+    /// and the sealed-ARRAY gate keep using this one: a `SumNode` payload and a packed-array row
+    /// have no tagged-slot support (they are not part of stage 7's scope).
+    pub fn is_sealed_field_legacy(&self) -> bool {
         self.is_sealed_scalar_field() || self.is_sealed_heap_field()
+    }
+
+    /// True when a field of type `self` that is NOT a scalar / pointer-class field is stored in a
+    /// sealed record as a 16-byte INLINE `TaggedVal` slot (stage 7 / D2). Covers every type that is a
+    /// boxed `TaggedVal*` or a refcounted handle when it is a local: `Scalar | Null`, `String | Null`,
+    /// `T[] | Null`, heterogeneous unions, `AnyVal`, function types, `Shared`/`Stream`/
+    /// `Promise`/`Opaque` handles, `Null`, and an anonymous (unsealed) nested record, which stays a
+    /// `LinMap` held in the slot as `TAG_MAP`. Excluded: anything that mentions a generic type
+    /// variable (an erased generic body must read the same layout the specialised caller wrote, and
+    /// the monomorphizer sees concrete field types only after specialisation) and anything that
+    /// mentions a `Named` cycle-breaker (its physical form is decided from the resolved record, which
+    /// the slot cannot know).
+    pub fn is_sealed_tagged_field(&self) -> bool {
+        if self.is_sealed_field_legacy() {
+            return false;
+        }
+        if self.mentions_generic_or_named() {
+            return false;
+        }
+        matches!(
+            self,
+            Type::Union(_)
+                | Type::TypeVar(u32::MAX)
+                | Type::Function { .. }
+                | Type::Shared(_)
+                | Type::Stream(_)
+                | Type::Promise(_)
+                | Type::Opaque(..)
+                | Type::Null
+                | Type::Object { .. }
+        )
+    }
+
+    /// True when `self` mentions a generic `TypeVar` (any index except the `AnyVal` marker
+    /// `u32::MAX`) or a `Named` cycle-breaker, anywhere in its structure.
+    pub fn mentions_generic_or_named(&self) -> bool {
+        match self {
+            Type::TypeVar(n) => *n != u32::MAX,
+            Type::Named(_) => true,
+            Type::Array(inner)
+            | Type::Iterator(inner)
+            | Type::Stream(inner)
+            | Type::Shared(inner)
+            | Type::Promise(inner) => inner.mentions_generic_or_named(),
+            Type::FixedArray(elems) | Type::Union(elems) | Type::Opaque(_, elems) => elems.iter().any(|t| t.mentions_generic_or_named()),
+            Type::Object { fields, .. } => fields.values().any(|t| t.mentions_generic_or_named()),
+            Type::Map { key, value, .. } => key.mentions_generic_or_named() || value.mentions_generic_or_named(),
+            Type::Function { params, ret, .. } => {
+                params.iter().any(|t| t.mentions_generic_or_named()) || ret.mentions_generic_or_named()
+            }
+            _ => false,
+        }
+    }
+
+    /// True when two record field lists have the SAME PHYSICAL LAYOUT: same names in the same order,
+    /// and per field the same slot representation (`layout_eq`). `Type ==` is not enough: it ignores
+    /// the `sealed` flag (a sealed nested record is an 8-byte pointer slot, an unsealed one a 16-byte
+    /// tagged slot) and `IndexMap ==` ignores field order.
+    pub fn same_layout(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
+        a.len() == b.len() && a.iter().zip(b.iter()).all(|((ka, ta), (kb, tb))| ka == kb && ta.layout_eq(tb))
+    }
+
+    /// Structural equality that also respects physical layout: a nested object that is packed on one
+    /// side and not on the other, or whose packed fields differ in order, is NOT equal.
+    pub fn layout_eq(&self, other: &Type) -> bool {
+        match (self, other) {
+            (Type::Object { fields: fa, .. }, Type::Object { fields: fb, .. }) => {
+                let (pa, pb) = (Type::sealed_fields(self).is_some(), Type::sealed_fields(other).is_some());
+                if pa != pb {
+                    return false;
+                }
+                if pa { Type::same_layout(fa, fb) } else { self == other }
+            }
+            (Type::Array(a), Type::Array(b))
+            | (Type::Iterator(a), Type::Iterator(b))
+            | (Type::Shared(a), Type::Shared(b))
+            | (Type::Stream(a), Type::Stream(b))
+            | (Type::Promise(a), Type::Promise(b)) => a.layout_eq(b),
+            (Type::Map { key: ka, value: va, .. }, Type::Map { key: kb, value: vb, .. }) => ka == kb && va.layout_eq(vb),
+            (Type::Union(a), Type::Union(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.layout_eq(y)),
+            (Type::FixedArray(a), Type::FixedArray(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.layout_eq(y)),
+            _ => self == other,
+        }
+    }
+
+    /// KEEP-PACKED-INTO-UNION gate: `true` iff a SEALED record stored into a slot of this union is
+    /// boxed BY POINTER (`lin_box_record`, TAG_RECORD) instead of being materialised to a map. Every
+    /// object-shaped member must be a sealed record and nothing else may need a raw-`LinMap` read-back.
+    /// Shared by codegen (the boxing decision) and the escape analysis (a record boxed by pointer
+    /// escapes with the box), so the two can never disagree.
+    pub fn union_keep_packed_record_safe(&self) -> bool {
+        let variants = match self {
+            Type::Union(vs) => vs,
+            _ => return false,
+        };
+        if Type::sum_type_eligible(self) {
+            return false;
+        }
+        for v in variants {
+            match v {
+                Type::Object { .. } if Type::sealed_fields(v).is_some() => {}
+                Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+                | Type::Float32 | Type::Float64 | Type::IntLit(_)
+                | Type::Str | Type::StrLit(_) | Type::Null
+                | Type::Array(_) | Type::FixedArray(_) => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// THE sealed-record gate. `Some(fields)` iff `ty` is a `Type::Object { sealed: true }` whose
@@ -871,7 +1060,7 @@ impl Type {
                         }
                         continue;
                     }
-                    if !fty.is_sealed_field() && !is_recursive_child {
+                    if !fty.is_sealed_field_legacy() && !is_recursive_child {
                         return None;
                     }
                 }
@@ -942,6 +1131,26 @@ impl Type {
     /// True iff a sealed record alias `name` was registered with exactly the fields `variant`
     /// has (ordered names and types) — i.e. `Named(name)` inside that variant names the variant's
     /// own record (ADR-101). Layout-keyed, never a bare-name lookup.
+    /// The record fields behind a raw nullable-record type: the inline `{..} | Null` form, or the
+    /// self-recursive `Named(n) | Null` form when `n` is a registered sealed record alias with one
+    /// layout (`register_record_alias`; restored for cached modules). The ONE resolver codegen and the
+    /// lowering passes share, so a `Named | Null` crossing is classified the same way on both sides
+    /// (#495).
+    pub fn nullable_record_fields(ty: &Type) -> Option<IndexMap<String, Type>> {
+        if let Some(f) = Type::nullable_sealed_record(ty) {
+            return Some(f.clone());
+        }
+        if !crate::classify::is_named_nullable_union(ty) {
+            return None;
+        }
+        let Type::Union(ms) = ty else { return None };
+        let n = ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n) } else { None })?;
+        RECORD_ALIASES.with(|m| match m.borrow().get(n.as_str()).map(|v| v.as_slice()) {
+            Some([only]) => Some(only.clone()),
+            _ => None,
+        })
+    }
+
     pub fn record_alias_is_variant(name: &str, variant: &IndexMap<String, Type>) -> bool {
         RECORD_ALIASES.with(|m| {
             m.borrow().get(name).is_some_and(|v| v.iter().any(|f| Type::same_record_fields(f, variant)))
@@ -1042,11 +1251,96 @@ impl Type {
             Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => {
                 Type::mentions_named(t, name)
             }
-            Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(|t| Type::mentions_named(t, name)),
+            Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(|t| Type::mentions_named(t, name)),
             Type::Object { fields, .. } => fields.values().any(|t| Type::mentions_named(t, name)),
             Type::Map { key, value, .. } => Type::mentions_named(key, name) || Type::mentions_named(value, name),
             _ => false,
         }
+    }
+
+    /// The module-qualified identity of a `type` declaration (`Name@<module-tag>`): what a
+    /// `Type::Named` cycle reference carries so two same-named types from different modules can
+    /// never be confused. An empty `tag` (tag-less checkers: unit tests, the LSP) yields the bare name.
+    pub fn decl_id(name: &str, tag: &str) -> String {
+        if tag.is_empty() { name.to_string() } else { format!("{name}@{tag}") }
+    }
+
+    /// The identity tag of a module, from its RESOLVED identity (stage 3): `rel_path` is the
+    /// module's path relative to the project root (`std/io` for the embedded stdlib), `/`-separated.
+    /// A function of where the module is, not of its text, so comment edits do not move declaration
+    /// ids, two modules with identical source at different paths never collide, and the result is
+    /// the same on every machine and in every build of the same tree.
+    pub fn module_tag_for(rel_path: &str) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(rel_path.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// `identity` (a canonical absolute path, or a stdlib `std/...` path) relative to `root`, using
+    /// `..` segments when it is outside; `/`-separated so it is platform independent.
+    pub fn rel_module_path(identity: &str, root: &std::path::Path) -> String {
+        if identity.starts_with("std/") || !std::path::Path::new(identity).is_absolute() {
+            return identity.to_string();
+        }
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let target: Vec<_> = std::path::Path::new(identity).components().collect();
+        let base: Vec<_> = root.components().collect();
+        let common = target.iter().zip(base.iter()).take_while(|(a, b)| a == b).count();
+        let mut parts: Vec<String> = Vec::new();
+        for _ in common..base.len() {
+            parts.push("..".to_string());
+        }
+        for c in &target[common..] {
+            parts.push(c.as_os_str().to_string_lossy().to_string());
+        }
+        parts.join("/")
+    }
+
+    /// Record a declared opaque type id (`Name@<tag>`) so `Display` can qualify it when another
+    /// opaque type with the same source name (from a different module) is also in play.
+    pub fn register_opaque_id(id: &str) {
+        OPAQUE_IDS.with(|m| {
+            m.borrow_mut().entry(Type::decl_display_name(id).to_string()).or_default().insert(id.to_string());
+        });
+    }
+
+    /// Register every opaque type id reachable inside `self` (see [`Type::register_opaque_id`]). A module loaded from
+    /// `.lin-cache` never re-resolves its `type Name = opaque` declarations, so the display registry would otherwise miss
+    /// its opaque ids and a diagnostic mixing it with a freshly checked same-named opaque type would print "Handle vs
+    /// Handle" (#466).
+    pub fn register_opaque_ids_in(&self) {
+        match self {
+            Type::Opaque(id, args) => {
+                Type::register_opaque_id(id);
+                args.iter().for_each(|t| t.register_opaque_ids_in());
+            }
+            Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner) | Type::Shared(inner) | Type::Promise(inner) => {
+                inner.register_opaque_ids_in()
+            }
+            Type::FixedArray(elems) | Type::Union(elems) => elems.iter().for_each(|t| t.register_opaque_ids_in()),
+            Type::Object { fields, .. } => fields.values().for_each(|t| t.register_opaque_ids_in()),
+            Type::Map { key, value, .. } => {
+                key.register_opaque_ids_in();
+                value.register_opaque_ids_in();
+            }
+            Type::Function { params, ret, .. } => {
+                params.iter().for_each(|t| t.register_opaque_ids_in());
+                ret.register_opaque_ids_in();
+            }
+            _ => {}
+        }
+    }
+
+    /// How an opaque type prints: the bare name, or `Name@<tag>` when two distinct opaque types
+    /// share that name (so a diagnostic never says "Handle vs Handle").
+    fn opaque_display(id: &str) -> String {
+        let name = Type::decl_display_name(id);
+        let ambiguous = OPAQUE_IDS.with(|m| m.borrow().get(name).is_some_and(|s| s.len() > 1));
+        if ambiguous { id.to_string() } else { name.to_string() }
+    }
+
+    /// The source-level name of a declaration id (`Node@1a2b` -> `Node`), for diagnostics.
+    pub fn decl_display_name(id: &str) -> &str {
+        id.split_once('@').map_or(id, |(n, _)| n)
     }
 
     /// True iff a `Named(name) | Null` slot names a UNION (a sum or other multi-variant union), not a
@@ -1058,6 +1352,7 @@ impl Type {
     /// reading stands). A non-recursive same-named record (`std/datetime`'s `Duration`) can never
     /// produce `Named("Duration")`, so it neither matches nor conflicts.
     pub fn is_sum_alias_name(name: &str) -> bool {
+        // (`name` is a declaration id; see `decl_id`.)
         let union_hit = UNION_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| !v.is_empty()))
             || SUM_ALIASES.with(|m| {
                 m.borrow().get(name).is_some_and(|v| v.iter().any(|(_, u)| Type::mentions_named(u, name)))
@@ -1214,6 +1509,7 @@ impl Type {
         SUM_ALIASES.with(|m| m.borrow_mut().clear());
         UNION_ALIASES.with(|m| m.borrow_mut().clear());
         RECORD_ALIASES.with(|m| m.borrow_mut().clear());
+        OPAQUE_IDS.with(|m| m.borrow_mut().clear());
     }
 
     /// The ordered discriminant values of an eligible sum `S` itself.
@@ -1276,6 +1572,9 @@ impl Type {
 }
 
 thread_local! {
+    /// Declared opaque type ids grouped by source name (see `Type::register_opaque_id`).
+    static OPAQUE_IDS: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> =
+        RefCell::new(std::collections::HashMap::new());
     /// Resolved sum-type aliases (`type Ex = Num | Neg | Add`) → their discriminant lists, filled by
     /// the resolver and read by the sum gate (#163, ADR-099 item 8).
     /// A name maps to every discriminant list registered under it (two modules may each define
@@ -1296,6 +1595,14 @@ thread_local! {
 /// Prefix marking a `TypedModule.sum_aliases` entry that records a union alias (no sum gate).
 pub const UNION_ALIAS_PREFIX: &str = "union:";
 
+impl Type {
+    /// Whether this type must be parenthesised as the operand of a postfix `[]` when displayed:
+    /// a union (`(A | B)[]`) or a non-opaque function type (`((Int32) => Int32)[]`).
+    fn needs_parens_in_postfix(&self) -> bool {
+        matches!(self, Type::Union(_) | Type::Function { opaque: false, .. })
+    }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1314,6 +1621,10 @@ impl fmt::Display for Type {
             Type::Str => write!(f, "String"),
             Type::StrLit(s) => write!(f, "\"{}\"", s),
             Type::IntLit(n) => write!(f, "{}", n),
+            // The postfix `[]` binds tighter than `|` and `=>`, so a union / function element must
+            // be parenthesised: `(Int32 | Null)[]`, not `Int32 | Null[]` (which reads as
+            // `Int32 | (Null[])`). Mirrors the source formatter's `fmt_type`.
+            Type::Array(inner) if inner.needs_parens_in_postfix() => write!(f, "({})[]", inner),
             Type::Array(inner) => write!(f, "{}[]", inner),
             Type::FixedArray(types) => {
                 write!(f, "[")?;
@@ -1327,7 +1638,7 @@ impl fmt::Display for Type {
             }
             Type::Object { fields, name, .. } => {
                 if let Some(n) = name {
-                    return write!(f, "{}", n);
+                    return write!(f, "{}", Type::decl_display_name(n));
                 }
                 if fields.is_empty() {
                     // An empty object type (e.g. the `{}` arm of an index-map param union
@@ -1349,10 +1660,17 @@ impl fmt::Display for Type {
                     if i > 0 {
                         write!(f, " | ")?;
                     }
-                    write!(f, "{}", t)?;
+                    // A function member is parenthesised, or its return would absorb the
+                    // following members: `((Int32) => Int32) | Null`.
+                    if matches!(t, Type::Function { opaque: false, .. }) {
+                        write!(f, "({})", t)?;
+                    } else {
+                        write!(f, "{}", t)?;
+                    }
                 }
                 Ok(())
             }
+            Type::Function { opaque: true, .. } => write!(f, "Function"),
             Type::Function { params, ret, required, .. } => {
                 write!(f, "(")?;
                 for (i, p) in params.iter().enumerate() {
@@ -1370,7 +1688,7 @@ impl fmt::Display for Type {
             }
             Type::Map { key, value, name, .. } => {
                 if let Some(n) = name {
-                    return write!(f, "{}", n);
+                    return write!(f, "{}", Type::decl_display_name(n));
                 }
                 write!(f, "{{ {}: {} }}", key, value)
             }
@@ -1378,7 +1696,18 @@ impl fmt::Display for Type {
             Type::Shared(inner) => write!(f, "Shared<{}>", inner),
             Type::Stream(inner) => write!(f, "Stream<{}>", inner),
             Type::Promise(inner) => write!(f, "Promise<{}>", inner),
-            Type::Opaque(name) => write!(f, "{}", name),
+            Type::Opaque(name, args) => {
+                write!(f, "{}", Type::opaque_display(name))?;
+                if !args.is_empty() {
+                    write!(f, "<")?;
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 { write!(f, ", ")?; }
+                        write!(f, "{}", a)?;
+                    }
+                    write!(f, ">")?;
+                }
+                Ok(())
+            }
             // `TypeVar(u32::MAX)` is the dynamic `AnyVal` marker — render it as `AnyVal` (the former
             // `Json`; reset §2.5), not a raw id. Other ids are unresolved generic/inference variables;
             // they render as `?T<id>` so the LSP's `clean_type_string` can assign distinct positional
@@ -1386,8 +1715,55 @@ impl fmt::Display for Type {
             Type::TypeVar(id) if *id == u32::MAX => write!(f, "AnyVal"),
             Type::TypeVar(id) => write!(f, "?T{}", id),
             Type::Never => write!(f, "Never"),
-            Type::Named(name) => write!(f, "{}", name),
+            Type::Named(name) => write!(f, "{}", Type::decl_display_name(name)),
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::Type;
+    use indexmap::IndexMap;
+
+    fn rec(fields: &[(&str, Type)], sealed: bool) -> Type {
+        let mut m = IndexMap::new();
+        for (k, t) in fields {
+            m.insert(k.to_string(), t.clone());
+        }
+        Type::Object { fields: m, sealed, name: None }
+    }
+
+    fn fields(t: &Type) -> &IndexMap<String, Type> {
+        match t {
+            Type::Object { fields, .. } => fields,
+            _ => unreachable!(),
+        }
+    }
+
+    /// #314 review: `Type ==` ignores the `sealed` flag and `IndexMap ==` ignores order, but a packed
+    /// nested record is an 8-byte pointer slot and an unsealed one a 16-byte tagged slot, and field
+    /// order is the layout.
+    #[test]
+    fn layout_equality_respects_sealedness_and_order() {
+        let inner_sealed = rec(&[("a", Type::Int32)], true);
+        let inner_open = rec(&[("a", Type::Int32)], false);
+        assert_eq!(inner_sealed, inner_open, "Type == ignores the sealed flag");
+        assert!(!inner_sealed.layout_eq(&inner_open));
+        let outer_a = rec(&[("n", inner_sealed.clone()), ("t", Type::Str)], true);
+        let outer_b = rec(&[("n", inner_open), ("t", Type::Str)], true);
+        assert!(!Type::same_layout(fields(&outer_a), fields(&outer_b)));
+        assert!(Type::same_layout(fields(&outer_a), fields(&outer_a.clone())));
+        let xy = rec(&[("x", Type::Int32), ("y", Type::Str)], true);
+        let yx = rec(&[("y", Type::Str), ("x", Type::Int32)], true);
+        assert!(!Type::same_layout(fields(&xy), fields(&yx)), "field order is part of the layout");
+    }
+
+    /// ADR-118: an `Iterator` is a raw array pointer, not a boxed value, so it is not a tagged field.
+    #[test]
+    fn iterator_is_not_a_tagged_field() {
+        assert!(!Type::Iterator(Box::new(Type::Int32)).is_sealed_tagged_field());
+        assert!(Type::Union(vec![Type::Int32, Type::Null]).is_sealed_tagged_field());
+        assert!(Type::TypeVar(u32::MAX).is_sealed_tagged_field());
     }
 }
 
@@ -1405,5 +1781,65 @@ mod map_key_tests {
         assert!(!Type::Int32.is_unsigned_map_key());
         assert!(!Type::IntLit(3).is_unsigned_map_key());
         assert!(!Type::Union(vec![]).is_unsigned_map_key());
+    }
+}
+
+#[cfg(test)]
+mod module_tag_tests {
+    use super::Type;
+    use std::path::Path;
+
+    #[test]
+    fn module_tag_depends_on_resolved_path_not_text() {
+        // Identical paths -> identical tag, whatever the source text is (the tag never sees it).
+        assert_eq!(Type::module_tag_for("a/types.lin"), Type::module_tag_for("a/types.lin"));
+        // Identical text at two different paths -> different tags.
+        assert_ne!(Type::module_tag_for("a/types.lin"), Type::module_tag_for("b/types.lin"));
+        assert_eq!(Type::module_tag_for("std/io").len(), 12);
+    }
+
+    #[test]
+    fn rel_module_path_is_root_relative_and_machine_independent() {
+        let root = Path::new("/home/alice/proj");
+        let other = Path::new("/srv/ci/work/proj");
+        assert_eq!(Type::rel_module_path("/home/alice/proj/a/types.lin", root), "a/types.lin");
+        // Same tree under a different checkout location: same relative path, same tag.
+        assert_eq!(Type::rel_module_path("/srv/ci/work/proj/a/types.lin", other), "a/types.lin");
+        assert_eq!(
+            Type::module_tag_for(&Type::rel_module_path("/home/alice/proj/a/types.lin", root)),
+            Type::module_tag_for(&Type::rel_module_path("/srv/ci/work/proj/a/types.lin", other)),
+        );
+        // Outside the root: `..` segments, still relative.
+        assert_eq!(Type::rel_module_path("/home/alice/shared/x.lin", root), "../shared/x.lin");
+        // The embedded stdlib is already canonical.
+        assert_eq!(Type::rel_module_path("std/io", root), "std/io");
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::{LambdaSet, Type};
+
+    fn func(params: Vec<Type>, ret: Type) -> Type {
+        let required = params.len();
+        Type::Function { params, ret: Box::new(ret), required, lset: LambdaSet::Top, opaque: false }
+    }
+
+    /// `[]` binds tighter than `|` and `=>`: union / function elements are parenthesised, and a
+    /// function member of a union is parenthesised so its return does not absorb later members.
+    #[test]
+    fn display_parenthesises_by_precedence() {
+        let int_or_null = Type::Union(vec![Type::Int32, Type::Null]);
+        assert_eq!(Type::Array(Box::new(int_or_null.clone())).to_string(), "(Int32 | Null)[]");
+        assert_eq!(Type::Array(Box::new(Type::Array(Box::new(int_or_null)))).to_string(), "(Int32 | Null)[][]");
+        assert_eq!(Type::Union(vec![Type::Int32, Type::Array(Box::new(Type::Str))]).to_string(), "Int32 | String[]");
+        let f = func(vec![Type::Int32], Type::Int32);
+        assert_eq!(Type::Array(Box::new(f.clone())).to_string(), "((Int32) => Int32)[]");
+        assert_eq!(Type::Union(vec![f, Type::Null]).to_string(), "((Int32) => Int32) | Null");
+        assert_eq!(
+            func(vec![Type::Int32], Type::Union(vec![Type::Str, Type::Null])).to_string(),
+            "(Int32) => String | Null"
+        );
+        assert_eq!(Type::Array(Box::new(Type::Str)).to_string(), "String[]");
     }
 }

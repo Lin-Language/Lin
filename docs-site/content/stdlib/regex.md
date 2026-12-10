@@ -6,8 +6,8 @@ Compile a pattern once into an opaque `Regex` handle, then match, search, replac
 against any string. All offsets exposed here are codepoint offsets, since Lin strings are
 codepoint-aware.
 
-A `Regex` is a program-lifetime handle: a compiled pattern is never freed, which makes it
-freely shareable. Treat it as an opaque value.
+A `Regex` is an opaque, refcounted handle: it is freed once nothing refers to it, and it can be
+shared freely, including with workers.
 
 The only fault case in the module is an invalid pattern, which surfaces as an `Error` value
 from `compile`. Everything downstream of a successfully compiled `Regex` is total: it returns
@@ -18,7 +18,7 @@ Null, a Boolean, or an array, and never an Error.
 #### `Match`
 
 ```lin
-type Match = { "text": String, "start": Int32, "end": Int32, "groups": AnyVal, "named": AnyVal }
+type Match = { "text": String, "start": Int32, "end": Int32, "groups": (String | Null)[], "named": { String: String } }
 ```
 
 A single match. `groups` is the array of positional capture groups: participating groups are

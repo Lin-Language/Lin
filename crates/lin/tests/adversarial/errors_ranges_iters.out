@@ -1,0 +1,7 @@
+div 10 {"type": "error", "message": "div0"} 0
+stable ["a", "z", "c", "b"]
+iter [2, 3, 4]
+concat [1, 2, 3]
+while 12
+range [0, 3, 6, 9] [5, 3, 1] [] []
+reduce 10

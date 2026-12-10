@@ -6,8 +6,8 @@ const os = require("os");
 const cp = require("child_process");
 const {
   workspace, window, commands, Range, Uri, env,
-  tests, TestRunRequest, TestRunProfileKind, TestMessage, Position,
-  FileCoverage, StatementCoverage, CancellationTokenSource,
+  tests, TestRunProfileKind, TestMessage, Position,
+  FileCoverage, StatementCoverage,
   tasks, Task, ShellExecution, ShellQuoting, TaskScope,
   debug, extensions, MarkdownString, ConfigurationTarget,
 } = require("vscode");
@@ -365,6 +365,11 @@ function discoverFileStructure(text) {
 
   const seenSuiteNames = new Set();
   const seenTestNames = new Set();
+  // Tests whose call hasn't closed yet; each closes (gets its endLine) once the depth drops
+  // below the depth its `test(` opened at — the same approximation suites use.
+  let openTests = [];
+  const seenTestEntries = [];
+  const lineEnd = (n) => lines[n].replace(/\r$/, "").length;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -396,7 +401,9 @@ function discoverFileStructure(text) {
     for (const { name, col } of discoverLine(line)) {
       if (seenTestNames.has(name)) continue;
       seenTestNames.add(name);
-      const entry = { name, line: i, col };
+      const entry = { name, line: i, col, endLine: i, endCol: lineEnd(i), openDepth: depth + 1 };
+      openTests.push(entry);
+      seenTestEntries.push(entry);
       // Assign to innermost open suite, if any.
       if (suiteStack.length > 0) {
         suiteStack[suiteStack.length - 1].tests.push(entry);
@@ -409,16 +416,34 @@ function discoverFileStructure(text) {
     const { open, close } = countDeltas(line);
     depth += open - close;
 
+    // Close tests whose call ended on this line; record where, so the item's range spans the
+    // whole `test(...)` call (Run Test at Cursor, Ctrl+; C, works anywhere inside it).
+    openTests = openTests.filter((t) => {
+      if (depth >= t.openDepth) return true;
+      t.endLine = i;
+      t.endCol = lineEnd(i);
+      return false;
+    });
+
     // Pop suites whose openDepth is now above the current depth (the suite's `[...]` closed).
     while (suiteStack.length > 0 && depth < suiteStack[suiteStack.length - 1].openDepth) {
-      suites.push(suiteStack.pop());
+      const done = suiteStack.pop();
+      done.endLine = i;
+      done.endCol = lineEnd(i);
+      suites.push(done);
     }
   }
 
-  // Flush any still-open suites (unclosed file).
+  // Flush any still-open suites/tests (unclosed file): they run to the end of the text.
+  const last = lines.length - 1;
+  for (const t of openTests) { t.endLine = last; t.endCol = lineEnd(last); }
   while (suiteStack.length > 0) {
-    suites.push(suiteStack.pop());
+    const done = suiteStack.pop();
+    done.endLine = last;
+    done.endCol = lineEnd(last);
+    suites.push(done);
   }
+  for (const t of seenTestEntries) delete t.openDepth;
 
   // Sort suites by their source line for deterministic order.
   suites.sort((a, b) => a.line - b.line);
@@ -426,9 +451,46 @@ function discoverFileStructure(text) {
   return { suites, looseTests };
 }
 
+// Test names per file path that we created on demand (see findOrCreateTestItem) rather than
+// discovered from the text; refreshFileTests re-attaches them. A name is forgotten when discovery
+// finds it statically, or when a complete run of its whole file reports no such test.
+const onDemandTests = new Map();
+
+// After a run that executed whole files (whole project, or a file item itself was requested),
+// forget on-demand names those files no longer report — the test was renamed or removed. Only
+// files that actually ran (emitted per-test records) are pruned, so a compile error never wipes
+// anything.
+function pruneOnDemandTests(controller, request, reportedNames, ranFiles) {
+  const include = request.include && request.include.length > 0 ? request.include : undefined;
+  const wholeFiles = include
+    ? new Set(include.filter((it) => !it.parent).map((it) => it.uri.fsPath))
+    : undefined;
+  for (const [file, names] of onDemandTests) {
+    if (wholeFiles ? !wholeFiles.has(file) : false) continue;
+    if (!ranFiles.has(file)) continue;
+    const seen = reportedNames.get(file) || new Set();
+    const fileItem = controller.items.get(file);
+    for (const name of [...names]) {
+      if (seen.has(name)) continue;
+      names.delete(name);
+      const item = fileItem && findDescendantById(fileItem, testItemId(file, name));
+      if (item && item.parent) { noteTestTreeChange(); item.parent.children.delete(item.id); }
+    }
+  }
+}
+
+// A declaration's range: from its `test(`/`suite(` keyword to the end of the line its call closes.
+function declRange(decl) {
+  const startCol = decl.col >= 0 ? decl.col : 0;
+  const endLine = typeof decl.endLine === "number" ? decl.endLine : decl.line;
+  const endCol = typeof decl.endCol === "number" ? decl.endCol : startCol + decl.name.length;
+  return new Range(new Position(decl.line, startCol), new Position(endLine, endCol));
+}
+
 // (Re)build a file's child TestItems from its current text. Groups tests by suite when
 // suite() calls are present; tests not inside any suite remain direct file children.
 function refreshFileTests(controller, fileItem, text) {
+  noteTestTreeChange();
   fileItem.children.replace([]);
   const { suites, looseTests } = discoverFileStructure(text);
 
@@ -436,18 +498,11 @@ function refreshFileTests(controller, fileItem, text) {
     const suiteId = testItemId(fileItem.uri.fsPath, "suite::" + suite.name);
     const suiteItem = controller.createTestItem(suiteId, suite.name, fileItem.uri);
     suiteItem.canResolveChildren = false;
-    suiteItem.range = new Range(
-      new Position(suite.line, suite.col >= 0 ? suite.col : 0),
-      new Position(suite.line, (suite.col >= 0 ? suite.col : 0) + suite.name.length)
-    );
+    suiteItem.range = declRange(suite);
     for (const t of suite.tests) {
       const testId = testItemId(fileItem.uri.fsPath, t.name);
       const testItem = controller.createTestItem(testId, t.name, fileItem.uri);
-      const startCol = t.col >= 0 ? t.col : 0;
-      testItem.range = new Range(
-        new Position(t.line, startCol),
-        new Position(t.line, startCol + t.name.length)
-      );
+      testItem.range = declRange(t);
       suiteItem.children.add(testItem);
     }
     fileItem.children.add(suiteItem);
@@ -456,24 +511,148 @@ function refreshFileTests(controller, fileItem, text) {
   for (const t of looseTests) {
     const testId = testItemId(fileItem.uri.fsPath, t.name);
     const testItem = controller.createTestItem(testId, t.name, fileItem.uri);
-    const startCol = t.col >= 0 ? t.col : 0;
-    testItem.range = new Range(
-      new Position(t.line, startCol),
-      new Position(t.line, startCol + t.name.length)
-    );
+    testItem.range = declRange(t);
     fileItem.children.add(testItem);
   }
+
+  // Re-attach on-demand items (names static discovery can't see — interpolated `test("case
+  // ${n}")` names reported at run time, CodeLens/suite members never found in the text). Without
+  // this a save would drop them, and "Rerun Last Run" would replay ids that no longer exist —
+  // which the test service silently ignores. A name discovery now finds is static again.
+  const onDemand = onDemandTests.get(fileItem.uri.fsPath);
+  if (onDemand) {
+    for (const name of [...onDemand]) {
+      const id = testItemId(fileItem.uri.fsPath, name);
+      if (findDescendantById(fileItem, id)) {
+        onDemand.delete(name);
+      } else {
+        fileItem.children.add(controller.createTestItem(id, name, fileItem.uri));
+      }
+    }
+  }
+  // The children now come from the file's text, so there is nothing left to resolve lazily.
+  // Leaving it resolvable would let a later Test Explorer expansion (or the test service's
+  // `expandAndGetTestById` when it starts a run) re-run the resolve handler and wipe any
+  // on-demand children `findOrCreateTestItem` added (e.g. a dynamically-named test). Edits
+  // still refresh via the file watcher / onDidOpenTextDocument.
+  fileItem.canResolveChildren = false;
 }
 
 function getOrCreateFileItem(controller, uri) {
   const id = uri.fsPath;
   let item = controller.items.get(id);
   if (!item) {
+    noteTestTreeChange();
     item = controller.createTestItem(id, path.basename(uri.fsPath), uri);
     item.canResolveChildren = true;
     controller.items.add(item);
   }
   return item;
+}
+
+// --- Starting runs through VS Code's test service ------------------------------
+//
+// Runs started from our own commands (CodeLenses, palette, beaker button) go through the
+// built-in `vscode.runTestsById` command instead of calling the run handler directly. Only a
+// run the test service starts is recorded with its target ids, so only those can be repeated by
+// "Test: Rerun Last Run" (Ctrl+; L), show up in Test Results history with a working rerun, and
+// get Stop wired to the handler's cancellation token. (A run the extension creates itself via
+// `createTestRun` without a profile is recorded with no targets, so a rerun of it is a no-op —
+// the bug this replaces.) `vscode.runTestsById(group, ...ids)` has been registered by the
+// workbench since well before our `engines.vscode` floor (1.88); it resolves each id through the
+// main-thread test collection and runs it with the group's default profile, exactly as a gutter
+// click does.
+
+// `TestRunProfileBitset.Run` — the workbench-internal profile-group bitset `vscode.runTestsById`
+// takes (Run = 1 << 1, Debug = 1 << 2, Coverage = 1 << 3).
+const TEST_GROUP_RUN = 1 << 1;
+
+// The workbench addresses a TestItem by its full path from the controller root, joined with NUL
+// (`TestId` in vs/workbench/contrib/testing/common/testId.ts): `lin\0<file>\0<suite>\0<test>`.
+// The bare controller id addresses the root, i.e. every test the controller has.
+function workbenchTestId(controllerId, item) {
+  const parts = [];
+  for (let it = item; it; it = it.parent) parts.push(it.id);
+  parts.push(controllerId);
+  return parts.reverse().join("\0");
+}
+
+// The extension host batches TestItem changes and ships them to the workbench on a 200ms
+// debounce. An item created (or re-created by a refresh) just before `vscode.runTestsById` would
+// not exist on the workbench side yet, and the service would silently drop it from the run. We
+// note every tree mutation and, before requesting a run, wait out the debounce if one happened
+// recently. The extension host is single-threaded and RPC messages are ordered, so once the
+// flush has been sent the workbench applies it before it sees our command.
+const TEST_TREE_SYNC_MS = 250;
+let lastTestTreeChange = 0;
+function noteTestTreeChange() {
+  lastTestTreeChange = Date.now();
+}
+function testTreeSyncDelay(now = Date.now()) {
+  return Math.max(0, lastTestTreeChange + TEST_TREE_SYNC_MS - now);
+}
+
+// Called with each run request as a run session starts (see runTestSession).
+const sessionStartListeners = new Set();
+
+// Does a run handler's request cover exactly the ids we asked the service for?
+function requestMatches(request, controllerId, ids) {
+  const include = request.include && request.include.length > 0 ? request.include : undefined;
+  if (!include) return ids.length === 1 && ids[0] === controllerId;
+  const got = include.map((it) => workbenchTestId(controllerId, it)).sort();
+  const want = [...ids].sort();
+  return got.length === want.length && got.every((id, i) => id === want[i]);
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Ask the test service to run `items` (undefined = everything the controller has) with the
+// default Run profile. Resolves once the run completes; errors are surfaced, never thrown.
+//
+// The service resolves to nothing and runs nothing when it can't find the ids (e.g. a tree
+// update hadn't reached it yet despite the sync wait). We notice that — our run handler never
+// saw a matching request by the time the command returned — and retry once after another sync
+// interval, then warn instead of silently doing nothing.
+async function runTestsViaService(controllerId, items) {
+  const ids = items ? items.map((it) => workbenchTestId(controllerId, it)) : [controllerId];
+  if (ids.length === 0) return;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const delay = attempt === 0 ? testTreeSyncDelay() : TEST_TREE_SYNC_MS;
+    if (delay > 0) await sleep(delay);
+    let started = false;
+    const listener = (request) => {
+      if (requestMatches(request, controllerId, ids)) started = true;
+    };
+    sessionStartListeners.add(listener);
+    try {
+      await commands.executeCommand("vscode.runTestsById", TEST_GROUP_RUN, ...ids);
+    } catch (err) {
+      window.showErrorMessage(`Lin: failed to start the test run: ${err && err.message ? err.message : err}`);
+      return;
+    } finally {
+      sessionStartListeners.delete(listener);
+    }
+    if (started) return;
+  }
+  window.showWarningMessage(
+    "Lin: VS Code did not start the test run (the tests may not be visible to the Testing view yet). Try again."
+  );
+}
+
+// Resolve a file item's children from its text if nothing has yet (a file item starts out
+// lazily resolvable), so a run that targets one of its tests finds the statically-discovered item
+// instead of materialising a duplicate.
+async function ensureFileResolved(controller, fileItem) {
+  if (fileItem.canResolveChildren) await resolveFileChildren(controller, fileItem);
+}
+
+// Identifies "the same run" for supersede-on-restart: the profile kind plus the exact set of
+// requested items (or `*` for a whole-project run).
+function runScopeKey(request, kind) {
+  const include = request.include && request.include.length > 0
+    ? request.include.map((it) => workbenchTestId("", it)).sort().join("\n")
+    : "*";
+  return `${kind}|${include}`;
 }
 
 const DISCOVERY_SKIP_DIRS = new Set(["node_modules", "target"]);
@@ -507,6 +686,34 @@ async function findTestFiles(root) {
   }
   await walk(root, 0);
   return out;
+}
+
+// The `*.test.lin` files `lin test <dir>` runs, selected exactly as the CLI does
+// (`collect_test_files` in crates/lin/src/cmd/test.rs): every entry under `dir`, recursively,
+// including dot-dirs, node_modules and target, following symlinks (the CLI uses `is_dir()`), with
+// no depth/dir caps, sorted. The one difference: we don't descend into a directory that is
+// already one of the current path's ancestors (by real path), so a symlink cycle ends instead of
+// recursing forever as the CLI would. Test-Explorer discovery (findTestFiles) stays more
+// conservative — this only runs when the beaker is pressed.
+async function collectLinTestFiles(dir) {
+  const out = [];
+  async function walk(d, ancestors) {
+    let real;
+    try { real = await fs.promises.realpath(d); } catch (_) { return; }
+    if (ancestors.has(real)) return;
+    const chain = new Set(ancestors).add(real);
+    let entries;
+    try { entries = await fs.promises.readdir(d); } catch (_) { return; }
+    for (const name of entries) {
+      const full = path.join(d, name);
+      let st;
+      try { st = await fs.promises.stat(full); } catch (_) { continue; }
+      if (st.isDirectory()) await walk(full, chain);
+      else if (name.endsWith(".test.lin")) out.push(full);
+    }
+  }
+  await walk(dir, new Set());
+  return out.sort();
 }
 
 async function discoverAllTestFiles(controller) {
@@ -625,8 +832,11 @@ function findOrCreateTestItem(controller, file, name) {
   const id = testItemId(file, name);
   let child = findDescendantById(fileItem, id);
   if (!child) {
+    noteTestTreeChange();
     child = controller.createTestItem(id, name, fileUri);
     fileItem.children.add(child);
+    if (!onDemandTests.has(file)) onDemandTests.set(file, new Set());
+    onDemandTests.get(file).add(name);
   }
   return child;
 }
@@ -741,7 +951,7 @@ function setupTestController(context, linBin) {
     const item = controller.items.get(uri.fsPath);
     if (item) resolveFileChildren(controller, item);
   });
-  watcher.onDidDelete((uri) => controller.items.delete(uri.fsPath));
+  watcher.onDidDelete((uri) => { noteTestTreeChange(); controller.items.delete(uri.fsPath); });
   context.subscriptions.push(
     workspace.onDidOpenTextDocument((doc) => {
       if (doc.uri.fsPath.endsWith(".test.lin")) {
@@ -754,13 +964,38 @@ function setupTestController(context, linBin) {
   // Kick off initial discovery (don't block activation on it).
   discoverAllTestFiles(controller);
 
+  // In-flight sessions by `runScopeKey`. Starting the same scope again (re-clicking a CodeLens,
+  // Ctrl+; L while the previous run is still going, …) supersedes the earlier run: its `lin test`
+  // child is killed so two runs never race to report the same items. VS Code's test service would
+  // otherwise happily run both side by side. Stop in the UI cancels via the run's own token.
+  const activeSessions = new Map();
+  context.subscriptions.push({
+    dispose() {
+      for (const cancel of activeSessions.values()) cancel();
+      activeSessions.clear();
+    },
+  });
+
   // Shared run/coverage session. Spawns `lin test ... --reporter json` (plus coverage flags
   // when `opts.coverage` is set), streams NDJSON, and maps records onto TestItems. On close, if
   // a coverage lcov file was requested, parses it and attaches coverage to the TestRun.
-  const runTestSession = (request, token, opts, onDone) => {
+  const runTestSession = (request, token, opts) => {
     opts = opts || {};
+    const scopeKey = runScopeKey(request, opts.coverage ? "coverage" : "run");
+    const prior = activeSessions.get(scopeKey);
+    if (prior) prior();
     const run = controller.createTestRun(request);
+    // Tell anyone waiting for this request (runTestsViaService) that the run really started.
+    for (const listener of [...sessionStartListeners]) listener(request);
     const targetFiles = collectTargetFiles(controller, request);
+    // Items given a final state, so a cancelled run can mark only the rest as skipped.
+    const settled = new Set();
+    const result = {
+      passed: (item, ...rest) => { settled.add(item); run.passed(item, ...rest); },
+      failed: (item, ...rest) => { settled.add(item); run.failed(item, ...rest); },
+      errored: (item, ...rest) => { settled.add(item); run.errored(item, ...rest); },
+    };
+    const enqueuedItems = [];
 
     // Mark requested items enqueued so the UI shows them as pending.
     const requested = [];
@@ -773,6 +1008,7 @@ function setupTestController(context, linBin) {
     // (file → suite → test) show as pending too.
     function enqueueRecursive(it) {
       run.enqueued(it);
+      enqueuedItems.push(it);
       it.children.forEach((c) => enqueueRecursive(c));
     }
     for (const it of requested) {
@@ -799,13 +1035,29 @@ function setupTestController(context, linBin) {
     let firstFailName = null;
     let hasOutput = false;
 
-    // End the run exactly once and notify the caller (palette runs use this to dispose their
-    // CancellationTokenSource). Guarded so multiple termination paths (spawn error, child error,
+    // End the run exactly once. Guarded so multiple termination paths (spawn error, child error,
     // normal close) don't double-end.
     let finished = false;
+    // Set when the run is stopped (UI Stop / superseded by a re-run of the same scope). From then
+    // on nothing more is reported: the run is ended right away with its unfinished items skipped,
+    // and records the dying child still flushes are ignored (no "passed" after "skipped"), as is
+    // the "no tests ran" diagnostic.
+    let cancelled = false;
+    let child;
+    const cancel = (reason) => {
+      if (cancelled || finished) return;
+      cancelled = true;
+      if (child) { try { child.kill(); } catch (_) { /* already gone */ } }
+      for (const it of enqueuedItems) if (!settled.has(it)) run.skipped(it);
+      run.appendOutput(`${reason || "Run cancelled."}\r\n`);
+      finish();
+    };
+    const supersede = () => cancel("Superseded by a new run of the same tests.");
+    activeSessions.set(scopeKey, supersede);
     const finish = () => {
       if (finished) return;
       finished = true;
+      if (activeSessions.get(scopeKey) === supersede) activeSessions.delete(scopeKey);
       run.end();
       // Feature E-1: status-bar summary.
       if (passCount + failCount > 0) {
@@ -822,10 +1074,8 @@ function setupTestController(context, linBin) {
       if (hasOutput) {
         try { commands.executeCommand("testing.showMostRecentOutput"); } catch (_) { /* best-effort */ }
       }
-      if (typeof onDone === "function") onDone();
     };
 
-    let child;
     try {
       child = cp.spawn(linBin, args, { cwd: wsRoot });
     } catch (err) {
@@ -839,9 +1089,9 @@ function setupTestController(context, linBin) {
       finish();
     });
 
-    token.onCancellationRequested(() => {
-      try { child.kill(); } catch (_) { /* already gone */ }
-    });
+    const stop = () => cancel("Run cancelled.");
+    if (token.isCancellationRequested) stop();
+    token.onCancellationRequested(stop);
 
     let buffer = "";
     let warnedSchema = false;
@@ -853,7 +1103,10 @@ function setupTestController(context, linBin) {
     // before printing any record produces none — the `file` fallback below turns that into a
     // visible failure rather than an empty run.
     const filesWithTestRecords = new Set();
+    // Test names each file reported, for pruning stale on-demand items after a whole-file run.
+    const reportedNames = new Map();
     const handleRecord = (rec) => {
+      if (cancelled) return;
       if (rec.event === "meta") {
         if (typeof rec.schema === "number" && rec.schema > SUPPORTED_SCHEMA && !warnedSchema) {
           warnedSchema = true;
@@ -872,6 +1125,8 @@ function setupTestController(context, linBin) {
       } else if (rec.event === "test") {
         const item = findOrCreateTestItem(controller, rec.file, rec.name);
         filesWithTestRecords.add(rec.file);
+        if (!reportedNames.has(rec.file)) reportedNames.set(rec.file, new Set());
+        reportedNames.get(rec.file).add(rec.name);
         run.started(item);
         const durationMs = typeof rec.durationMs === "number" ? rec.durationMs : undefined;
         // Always record a per-test summary line in the output tab (pass AND fail) so the run
@@ -883,7 +1138,7 @@ function setupTestController(context, linBin) {
         hasOutput = true;
         if (rec.status === "pass") {
           passCount++;
-          run.passed(item, durationMs);
+          result.passed(item, durationMs);
         } else {
           failCount++;
           if (!firstFailName) firstFailName = rec.name;
@@ -905,7 +1160,7 @@ function setupTestController(context, linBin) {
               tm.actualOutput = ea.actual;
             }
           }
-          run.failed(item, tm, durationMs);
+          result.failed(item, tm, durationMs);
         }
       } else if (rec.event === "file") {
         if (!fileRecordNeedsReporting(rec.status, filesWithTestRecords.has(rec.file))) return;
@@ -925,8 +1180,8 @@ function setupTestController(context, linBin) {
         );
         // Mark the file item and ALL its descendants (suite groups → tests) as errored so
         // the failure is visible even when no per-test records were produced.
-        run.errored(fileItem, tm);
-        const erroredAll = (it) => it.children.forEach((c) => { run.errored(c, tm); erroredAll(c); });
+        result.errored(fileItem, tm);
+        const erroredAll = (it) => it.children.forEach((c) => { result.errored(c, tm); erroredAll(c); });
         erroredAll(fileItem);
       }
     };
@@ -958,22 +1213,25 @@ function setupTestController(context, linBin) {
       // run has no result to show — a zero exit means it declined to run anything (no *.test.lin
       // matched the target), a non-zero one means it died before it could report. Both used to
       // end as a silent, empty run; say which it was instead.
-      if (!hasOutput && !token.isCancellationRequested) {
+      if (!hasOutput && !cancelled) {
         const detail = stderrBuffer.trim()
           || `\`lin test\` exited with code ${code} without reporting any test results.`;
         hasOutput = true;
         run.appendOutput(detail.replace(/\r?\n/g, "\r\n") + "\r\n");
         window.showErrorMessage(`Lin: no tests ran — ${detail.split("\n")[0]}`);
       }
+      if (!cancelled) {
+        pruneOnDemandTests(controller, request, reportedNames, filesWithTestRecords);
+      }
       if (lcovFile) {
-        attachLcovCoverage(run, lcovFile);
+        if (!cancelled) attachLcovCoverage(run, lcovFile);
         try { fs.unlinkSync(lcovFile); } catch (_) { /* best effort */ }
       }
       finish();
     });
   };
 
-  const runHandler = (request, token, onDone) => runTestSession(request, token, { coverage: false }, onDone);
+  const runHandler = (request, token) => runTestSession(request, token, { coverage: false });
   const coverageHandler = (request, token) => runTestSession(request, token, { coverage: true });
 
   controller.createRunProfile("Run", TestRunProfileKind.Run, runHandler, true);
@@ -988,8 +1246,7 @@ function setupTestController(context, linBin) {
     // lcov line numbers are 1-based; VSCode Positions are 0-based.
     return lines.map((l) => new StatementCoverage(l.hits, new Position(Math.max(0, l.line - 1), 0)));
   };
-  // Expose the handler so the palette commands can drive a run directly.
-  return { controller, runHandler };
+  return controller;
 }
 
 // --- Task provider ------------------------------------------------------------
@@ -1656,57 +1913,14 @@ function activate(context) {
   // below all route to the LSP's single formatter (auto-registered by the language
   // client). We deliberately register no formatter here to avoid a duplicate.
 
-  // Test Explorer integration. Returns the controller + its run handler so the
-  // palette commands below can trigger runs through it.
-  const { controller: testController, runHandler: runTests } = setupTestController(context, linBin);
-
-  // Palette-initiated runs (gutter runs get a real token from the Testing UI's Stop button, but
-  // palette commands construct their own request). We give each a real CancellationTokenSource so
-  // the run handler's `token.onCancellationRequested(() => child.kill())` can actually fire.
-  // Re-invoking the same command cancels the previous in-flight run for that scope (so a re-run
-  // supersedes it), and we dispose the source when the run completes to free resources.
-  const activeCts = new Map();
-  const runWithFreshToken = (scopeKey, request) => {
-    const prior = activeCts.get(scopeKey);
-    if (prior) {
-      prior.cancel();
-      prior.dispose();
-    }
-    const cts = new CancellationTokenSource();
-    activeCts.set(scopeKey, cts);
-    // Cancel + dispose once this run finishes, so the source doesn't linger and a later Stop on a
-    // stale source is a no-op.
-    cts.token.onCancellationRequested(() => {
-      if (activeCts.get(scopeKey) === cts) activeCts.delete(scopeKey);
-    });
-    runTests(request, cts.token, () => {
-      if (activeCts.get(scopeKey) === cts) {
-        activeCts.delete(scopeKey);
-        cts.dispose();
-      }
-    });
-  };
-  context.subscriptions.push({
-    dispose() {
-      for (const cts of activeCts.values()) {
-        cts.cancel();
-        cts.dispose();
-      }
-      activeCts.clear();
-    },
-  });
+  // Test Explorer integration, plus the commands (palette, CodeLenses, beaker button) that start
+  // runs through VS Code's test service.
+  const testController = setupTestController(context, linBin);
+  registerTestCommands(context, testController);
 
   context.subscriptions.push(
     commands.registerCommand("lin.build", () => runLinCommand("build")),
     commands.registerCommand("lin.run",   () => runLinCommand("run")),
-    commands.registerCommand("lin.test",  () => {
-      const editor = window.activeTextEditor;
-      if (!editor) { window.showWarningMessage("Lin: No active file."); return; }
-      const dir = path.dirname(editor.document.uri.fsPath);
-      const terminal = window.createTerminal("Lin Test");
-      terminal.show(true);
-      terminal.sendText(`${shellQuote(linBin)} test ${shellQuote(dir)}`);
-    }),
     // Route through the provider above so it behaves identically to Format Document.
     commands.registerCommand("lin.format", () => {
       const editor = window.activeTextEditor;
@@ -1721,69 +1935,106 @@ function activate(context) {
       commands.executeCommand("editor.action.formatDocument");
     }),
     commands.registerCommand("lin.installOnPath", () => installOnPath(context)),
-    // Palette entry points that drive the TestController (discoverability beyond
-    // the Testing view's gutter icons). They construct a TestRunRequest and run
-    // it through the same handler the gutter "Run" profile uses.
-    commands.registerCommand("lin.testFile", async () => {
-      const editor = window.activeTextEditor;
-      if (!editor || !editor.document.uri.fsPath.endsWith(".test.lin")) {
+  );
+}
+
+// Commands that start test runs. Every one of them resolves/creates the TestItems it targets and
+// then asks VS Code's test service to run exactly those (`runTestsViaService`), so the run goes
+// through the default "Run" profile like a gutter click: it lands in Test Results history,
+// "Test: Rerun Last Run" (Ctrl+; L) repeats it, and Stop cancels it. Each returns the run's
+// promise (handy for tests; VS Code ignores it).
+function registerTestCommands(context, controller) {
+  const reveal = (item) => {
+    try {
+      Promise.resolve(commands.executeCommand("vscode.revealTestInExplorer", item)).catch(() => {});
+    } catch (_) { /* best-effort */ }
+  };
+
+  // The `.lin` file a command applies to: the explorer/editor-title resource it was invoked on,
+  // else the active editor's document.
+  const targetLinFile = (resource) => {
+    if (resource && resource.fsPath) return resource;
+    const editor = window.activeTextEditor;
+    return editor ? editor.document.uri : undefined;
+  };
+
+  const runFile = async (uri) => {
+    const fileItem = getOrCreateFileItem(controller, uri);
+    await resolveFileChildren(controller, fileItem);
+    return runTestsViaService(controller.id, [fileItem]);
+  };
+
+  context.subscriptions.push(
+    // Beaker button / "Lin: Test" (editor title, editor + explorer context menus — shown on any
+    // .lin file). On a `.test.lin` file it runs that file, the obvious match for a button on the
+    // file you're looking at (and the same as Ctrl+; F). On any other `.lin` file it keeps the
+    // command's original meaning — the tests `lin test <dir>` would run for that file's
+    // directory (collectLinTestFiles mirrors its selection) — e.g. from a `main.lin` next to
+    // its tests.
+    commands.registerCommand("lin.test", async (resource) => {
+      const uri = targetLinFile(resource);
+      if (!uri || !uri.fsPath.endsWith(".lin")) {
+        window.showWarningMessage("Lin: No active .lin file.");
+        return;
+      }
+      if (uri.fsPath.endsWith(".test.lin")) return runFile(uri);
+      const dir = path.dirname(uri.fsPath);
+      const files = await collectLinTestFiles(dir);
+      if (files.length === 0) {
+        window.showWarningMessage(`Lin: No .test.lin files under ${dir}.`);
+        return;
+      }
+      const items = files.map((f) => getOrCreateFileItem(controller, Uri.file(f)));
+      // Resolve each file's tests first so results land in the suite-grouped tree (and a later
+      // expand can't re-resolve the file and wipe them).
+      for (const item of items) await ensureFileResolved(controller, item);
+      return runTestsViaService(controller.id, items);
+    }),
+    commands.registerCommand("lin.testFile", async (resource) => {
+      const uri = targetLinFile(resource);
+      if (!uri || !uri.fsPath.endsWith(".test.lin")) {
         window.showWarningMessage("Lin: Active file is not a .test.lin file.");
         return;
       }
-      const fileItem = getOrCreateFileItem(testController, editor.document.uri);
-      await resolveFileChildren(testController, fileItem);
-      runWithFreshToken(`file:${editor.document.uri.fsPath}`, new TestRunRequest([fileItem]));
+      return runFile(uri);
     }),
-    commands.registerCommand("lin.testProject", () => {
-      runWithFreshToken("project", new TestRunRequest());
-    }),
-    // CodeLens-driven single-test run. The LSP emits CodeLenses with this fixed
-    // command id and argument order: [documentUri: string, testName: string].
-    // We run only that test by constructing a TestRunRequest for the matching
-    // child TestItem (created if it wasn't statically discovered), which the run
-    // handler narrows via `--filter-test "<name>"`.
-    commands.registerCommand("lin.runTest", (documentUri, testName) => {
+    // The controller root: every Lin test (and `lin test <workspace>` picks up files discovery
+    // missed). Not `testing.runAll`, which would run other extensions' tests too.
+    commands.registerCommand("lin.testProject", () => runTestsViaService(controller.id, undefined)),
+    // CodeLens-driven single-test run. The LSP emits CodeLenses with this fixed command id and
+    // argument order: [documentUri: string, testName: string]. We run exactly that TestItem (by
+    // id — not whatever is under the cursor), creating it if it wasn't statically discovered
+    // (e.g. an interpolated name); the run handler narrows it via `--filter-test "<name>"`.
+    commands.registerCommand("lin.runTest", async (documentUri, testName) => {
       if (typeof documentUri !== "string" || typeof testName !== "string") {
         window.showWarningMessage("Lin: Run Test invoked without a document/test name.");
         return;
       }
       const fsPath = Uri.parse(documentUri).fsPath;
-      const child = findOrCreateTestItem(testController, fsPath, testName);
-      // Feature E-3: best-effort reveal in the Test Explorer.
-      try { commands.executeCommand("vscode.revealTestInExplorer", child); } catch (_) { /* best-effort */ }
-      runWithFreshToken(`runTest:${fsPath}::${testName}`, new TestRunRequest([child]));
+      await ensureFileResolved(controller, getOrCreateFileItem(controller, Uri.file(fsPath)));
+      const child = findOrCreateTestItem(controller, fsPath, testName);
+      reveal(child);
+      return runTestsViaService(controller.id, [child]);
     }),
-    // CodeLens-driven suite run. The LSP emits CodeLenses with command id `lin.runSuite`
-    // and argument order: [documentUri: string, suiteName: string, memberNames: string[]].
-    // We resolve the suite item if already discovered; otherwise materialise each member
-    // test item directly (which still emits correct `--filter-test` args via collectLeafLabels).
-    commands.registerCommand("lin.runSuite", (documentUri, suiteName, memberNames) => {
+    // CodeLens-driven suite run. The LSP emits CodeLenses with command id `lin.runSuite` and
+    // argument order: [documentUri: string, suiteName: string, memberNames: string[]]. We run the
+    // statically-discovered suite item if present; otherwise each member test item (materialised
+    // on demand), which still narrows correctly via `--filter-test` per leaf.
+    commands.registerCommand("lin.runSuite", async (documentUri, suiteName, memberNames) => {
       if (typeof documentUri !== "string" || typeof suiteName !== "string" || !Array.isArray(memberNames)) {
         window.showWarningMessage("Lin: Run Suite invoked with invalid arguments.");
         return;
       }
       const fsPath = Uri.parse(documentUri).fsPath;
-      const fileUri = Uri.file(fsPath);
-      const fileItem = getOrCreateFileItem(testController, fileUri);
-
-      // Prefer the statically-discovered suite item if present.
-      const suiteId = testItemId(fsPath, "suite::" + suiteName);
-      const suiteItem = fileItem.children.get(suiteId);
-
-      let itemsToRun;
-      if (suiteItem) {
-        itemsToRun = [suiteItem];
-        // Feature E-3: reveal suite item.
-        try { commands.executeCommand("vscode.revealTestInExplorer", suiteItem); } catch (_) { /* best-effort */ }
-      } else {
-        // Suite not yet in the tree — materialise each member test directly.
-        itemsToRun = memberNames.map((name) => findOrCreateTestItem(testController, fsPath, name));
-        if (itemsToRun.length > 0) {
-          try { commands.executeCommand("vscode.revealTestInExplorer", itemsToRun[0]); } catch (_) { /* best-effort */ }
-        }
-      }
+      const fileItem = getOrCreateFileItem(controller, Uri.file(fsPath));
+      await ensureFileResolved(controller, fileItem);
+      const suiteItem = fileItem.children.get(testItemId(fsPath, "suite::" + suiteName));
+      const itemsToRun = suiteItem
+        ? [suiteItem]
+        : memberNames.map((name) => findOrCreateTestItem(controller, fsPath, name));
       if (itemsToRun.length === 0) return;
-      runWithFreshToken(`runSuite:${fsPath}::${suiteName}`, new TestRunRequest(itemsToRun));
+      reveal(itemsToRun[0]);
+      return runTestsViaService(controller.id, itemsToRun);
     }),
   );
 }
@@ -1803,5 +2054,6 @@ module.exports = {
     inlayHintTooltipMarkdown, pickSettingScope, nextInlayHintsEnabled, scopeField, decorateInlayHint,
     provideInlayHintsMiddleware, writeSetting, undoSetting, readSetting, rememberLinEditor, linConfigScope, forgetStaleLinEditor, getPlatformDir, findOnPath,
     INLAY_SETTINGS, INLAY_HIDE_CMDS, INLAY_TOGGLE_CMDS, INLAY_TOOLTIP_TRUSTED_COMMANDS,
-    discoverLine, unescapeLinString, stripLineComment, isInsideString, firstStringArg, discoverFileStructure, findDescendantById, fileRecordNeedsReporting, findTestFiles },
+    discoverLine, unescapeLinString, stripLineComment, isInsideString, firstStringArg, discoverFileStructure, findDescendantById, fileRecordNeedsReporting, findTestFiles, collectLinTestFiles,
+    setupTestController, registerTestCommands, workbenchTestId, runScopeKey, testTreeSyncDelay, TEST_GROUP_RUN },
 };

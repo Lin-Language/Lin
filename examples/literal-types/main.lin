@@ -1,0 +1,10 @@
+import { print } from "std/io"
+import { map } from "std/iter"
+import { toStop, stopsOf, stopsOfFlat, next, decode } from "./stops"
+
+print(stopsOf("roygbx"))
+print(stopsOfFlat("roygbx"))
+print(toStop("x"))
+print(stopsOf("rgb").map(next))
+print(decode(["r", "o"]))
+print(decode(["r", "x"]) is Error)

@@ -189,13 +189,10 @@ val isOrderedItem = (line: String): Boolean =>
   else
     val head = substring(line, 0, dot)
     var allDigits = true
-    var i = 0
     head
       .split("")
       .for(ch =>
-        if ch != "" && contains("0123456789", ch) == false then
-          allDigits = false
-        i = i + 1
+        if contains("0123456789", ch) == false then allDigits = false
       )
     allDigits
 
@@ -215,7 +212,7 @@ val isTableSeparator = (line: String): Boolean =>
     t
       .split("")
       .for(ch =>
-        if ch != "" && contains("-:| ", ch) == false then ok = false
+        if contains("-:| ", ch) == false then ok = false
       )
     contains(t, "-") && ok
 
@@ -225,11 +222,11 @@ val isTableSeparator = (line: String): Boolean =>
 // is a LITERAL pipe, not a cell separator: protect it with a sentinel before
 // splitting, then restore it (as a bare `|`) inside each cell.
 val tableCells = (line: String): String[] =>
-  val guarded = replaceAll(trim(line), "\\|", "PIPE")
+  val guarded = replaceAll(trim(line), "\\|", "\u{1}PIPE\u{1}")
   val raw = guarded.split("|")
   val inner = raw.slice(1, raw.length() - 1)
   var cells: String[] = []
-  inner.for(cell => cells = cells.append(replaceAll(trim(cell), "PIPE", "|")))
+  inner.for(cell => cells = cells.append(replaceAll(trim(cell), "\u{1}PIPE\u{1}", "|")))
   cells
 
 // The parser threads an immutable state record through one call per line. A record

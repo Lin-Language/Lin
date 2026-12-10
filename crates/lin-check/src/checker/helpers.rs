@@ -121,13 +121,9 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         (Type::TypeVar(id), t) => {
             if !occurs_in(*id, t, subs) {
                 // A second binding for the same variable that WIDENS the first (`Int32` then
-                // `Int32 | Null`) keeps the wider type, so the checker agrees with the
-                // monomorphizer (`widen_binding` in lin-ir). Otherwise last-wins as before.
-                let next = match subs.get(id) {
-                    Some(prev) if union_contains(t, prev) => t.clone(),
-                    Some(prev) if union_contains(prev, t) => prev.clone(),
-                    _ => t.clone(),
-                };
+                // `Int32 | Null`) keeps the wider type; otherwise last-wins. The rule is shared with lin-ir's
+                // `collect_subs` (compat::rebind_type_var) so the two passes cannot drift.
+                let next = crate::compat::rebind_type_var(subs.get(id), t);
                 subs.insert(*id, next);
             }
         }
@@ -150,6 +146,13 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         (Type::Array(pt), Type::TypeVar(id)) if *id == u32::MAX => {
             collect_type_subs(pt, &Type::TypeVar(u32::MAX), subs)
         }
+        // An UNSOLVED inference variable (id below the generic range, e.g. the result of indexing an
+        // `AnyVal` container) holds a boxed dynamic value at runtime exactly like `AnyVal`: bind the
+        // element hole to the wildcard too, so a sibling record argument does not pin `T` to a packed
+        // record layout and force a copying `AnyVal -> Rec[]` view of the array.
+        (Type::Array(pt), Type::TypeVar(id)) if *id < 9000 && matches!(**pt, Type::TypeVar(p) if p >= 9000 && p != u32::MAX) => {
+            collect_type_subs(pt, &Type::TypeVar(u32::MAX), subs)
+        }
         (Type::Iterator(pt), Type::TypeVar(id)) if *id == u32::MAX => {
             collect_type_subs(pt, &Type::TypeVar(u32::MAX), subs)
         }
@@ -168,6 +171,9 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         (Type::Shared(pt), Type::Shared(at)) => collect_type_subs(pt, at, subs),
         (Type::Stream(pt), Type::Stream(at)) => collect_type_subs(pt, at, subs),
         (Type::Promise(pt), Type::Promise(at)) => collect_type_subs(pt, at, subs),
+        (Type::Opaque(pn, pa), Type::Opaque(an, aa)) if pn == an => {
+            for (p, a) in pa.iter().zip(aa.iter()) { collect_type_subs(p, a, subs); }
+        }
         // Index-signature map unification (`{ String: T }` vs `{ String: UInt32 }`): bind the
         // value type parameter element-wise. Needed for expected-result-type-driven inference of a
         // return-only generic whose `T` lives in a map value — `fromEntries<T>(…): { String: T }`
@@ -212,15 +218,15 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         }
         (Type::Union(pts), actual) => {
             // `T | Null` against an `X | Null` actual: the shared `Null` arm cancels, so the bare
-            // variable binds `X`, not the whole `X | Null` (#195).
+            // variable binds `X`, not the whole `X | Null` (#195). Generalised (ADR-129): every
+            // CONCRETE pattern member (one mentioning no type variable) that is also an actual
+            // member cancels — `T | Error` vs `Int32 | Error` binds `T = Int32`, `T | String` vs
+            // `Int32 | String` binds `T = Int32`. Mirrors lin-ir's `collect_subs` leftover rule.
             let stripped: Option<Type> = match actual {
-                Type::Union(ats)
-                    if pts.iter().any(|p| matches!(p, Type::Null))
-                        && ats.iter().any(|a| matches!(a, Type::Null)) =>
-                {
-                    let rest: Vec<Type> =
-                        ats.iter().filter(|a| !matches!(a, Type::Null)).cloned().collect();
-                    if rest.is_empty() { None } else { Some(Type::flatten_union(rest)) }
+                Type::Union(ats) => {
+                    let cancels = |a: &Type| pts.iter().any(|p| !p.contains_type_var() && p == a);
+                    let rest: Vec<Type> = ats.iter().filter(|a| !cancels(a)).cloned().collect();
+                    if rest.is_empty() || rest.len() == ats.len() { None } else { Some(Type::flatten_union(rest)) }
                 }
                 _ => None,
             };
@@ -252,11 +258,28 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
     }
 }
 
-/// True when `wide` is exactly `narrow | Null` (the only widening both binding passes agree on).
-pub(crate) fn union_contains(wide: &Type, narrow: &Type) -> bool {
-    matches!(wide, Type::Union(ms) if ms.len() == 2
-        && ms.iter().any(|m| matches!(m, Type::Null))
-        && ms.iter().any(|m| m == narrow))
+/// A bare `AnyVal` argument against a generic tuple `[String, T]` param (ADR-133; a function param
+/// `(T) => U` is not handled: since #474 a function cannot be widened to `AnyVal`, so a bare `AnyVal`
+/// never holds a callable and that shape is unreachable from user code): bind every type parameter inside the pattern that is NOT already bound to the
+/// `AnyVal` wildcard. This is deliberately a separate, LAST pass that never overrides an existing
+/// binding: a concrete sibling argument (`twiceT(5, anyvalTuple)`) pins `T` first, whatever the argument
+/// order, so the checker and the monomorphizer (which runs the same pass, `weak_anyval_bind`) always
+/// agree on `T` and the call keeps rejecting an argument that conflicts with it.
+pub fn weak_anyval_bind(pattern: &Type, actual: &Type, subs: &mut std::collections::HashMap<u32, Type>) {
+    if !matches!(actual, Type::TypeVar(id) if *id == u32::MAX) {
+        return;
+    }
+    let any = Type::TypeVar(u32::MAX);
+    let mut fresh = std::collections::HashMap::new();
+    match pattern {
+        Type::FixedArray(ps) => {
+            for p in ps { collect_type_subs(p, &any, &mut fresh); }
+        }
+        _ => return,
+    }
+    for (id, ty) in fresh {
+        subs.entry(id).or_insert(ty);
+    }
 }
 
 /// True for a QUANTIFIED generic type parameter (`TypeVar` in the ≥9001 range, excluding the
@@ -298,7 +321,7 @@ pub(crate) fn occurs_in(id: u32, ty: &Type, subs: &std::collections::HashMap<u32
             | Type::Shared(t)
             | Type::Stream(t)
             | Type::Promise(t) => go(id, t, subs, seen),
-            Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(|t| go(id, t, subs, seen)),
+            Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(|t| go(id, t, subs, seen)),
             Type::Map { key, value, .. } => {
                 go(id, key, subs, seen) || go(id, value, subs, seen)
             }
@@ -322,6 +345,7 @@ pub(crate) fn apply_type_subs(ty: &Type, subs: &std::collections::HashMap<u32, T
         Type::Shared(t) => Type::Shared(Box::new(apply_type_subs(t, subs))),
         Type::Stream(t) => Type::Stream(Box::new(apply_type_subs(t, subs))),
         Type::Promise(t) => Type::Promise(Box::new(apply_type_subs(t, subs))),
+        Type::Opaque(n, args) => Type::Opaque(n.clone(), args.iter().map(|a| apply_type_subs(a, subs)).collect()),
         Type::Map { key, value, .. } => Type::Map { key: Box::new(apply_type_subs(key, subs)), value: Box::new(apply_type_subs(value, subs)), name: None },
         // Substituting a union's members can DUPLICATE or collapse it: `<T, D>(…): T | D` with
         // `T = D` (e.g. `at(ints, i, 0)` over `Int32[]`, both members `Int32`) naively becomes the
@@ -331,11 +355,12 @@ pub(crate) fn apply_type_subs(ty: &Type, subs: &std::collections::HashMap<u32, T
         Type::Union(ts) => {
             Type::flatten_union(ts.iter().map(|t| apply_type_subs(t, subs)).collect())
         }
-        Type::Function { params, ret, required, lset } => Type::Function {
+        Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(|p| apply_type_subs(p, subs)).collect(),
             ret: Box::new(apply_type_subs(ret, subs)),
             required: *required,
             lset: lset.clone(),
+            opaque: *opaque,
         },
         // Record/object fields can hold type parameters (`type Box<T> = { value: T }`,
         // `type Result<T,E> = { value: T } | { error: E }`). Without recursing here, a
@@ -383,7 +408,7 @@ pub(crate) fn integer_range(ty: &Type) -> Option<(i128, i128)> {
 pub(crate) fn is_definitely_non_transferable(ty: &Type) -> bool {
     match ty {
         Type::Function { .. } | Type::Iterator(_) | Type::Stream(_) | Type::Never => true,
-        Type::Opaque(n) if n == "TarEntry" => true,
+        Type::Opaque(n, _) if n == "TarEntry" => true,
         Type::Array(inner) => is_definitely_non_transferable(inner),
         Type::Union(ts) => ts.iter().any(is_definitely_non_transferable),
         _ => false,
@@ -462,7 +487,7 @@ pub(crate) fn is_legal_ffi_type(ty: &Type) -> bool {
 fn is_non_transferable_capture_ty(ty: &Type) -> bool {
     match ty {
         Type::Iterator(_) => true,
-        Type::Opaque(n) if n == "TarEntry" => true,
+        Type::Opaque(n, _) if n == "TarEntry" => true,
         Type::Array(inner) => is_non_transferable_capture_ty(inner),
         Type::Union(ts) => ts.iter().any(is_non_transferable_capture_ty),
         _ => false,
@@ -641,4 +666,42 @@ pub(crate) fn unify_types(types: &[Type]) -> Type {
     }
 
     Type::flatten_union(types.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn bind(pattern: &Type, actual: &Type) -> Option<Type> {
+        let mut subs = HashMap::new();
+        collect_type_subs(pattern, actual, &mut subs);
+        subs.get(&9001).cloned()
+    }
+
+    /// ADR-129: concrete pattern members shared with the actual union cancel before `T` binds.
+    #[test]
+    fn union_pattern_cancels_shared_concrete_members() {
+        let t = Type::TypeVar(9001);
+        let u = |ms: Vec<Type>| Type::Union(ms);
+        assert_eq!(bind(&u(vec![t.clone(), Type::Null]), &u(vec![Type::Int32, Type::Null])), Some(Type::Int32));
+        assert_eq!(bind(&u(vec![t.clone(), Type::Str]), &u(vec![Type::Int32, Type::Str])), Some(Type::Int32));
+        let err = crate::resolve::error_type();
+        assert_eq!(bind(&u(vec![t.clone(), err.clone()]), &u(vec![Type::Bool, err])), Some(Type::Bool));
+        // Several members left over: `T` takes all of them.
+        assert_eq!(
+            bind(&u(vec![t.clone(), Type::Null]), &u(vec![Type::Int32, Type::Str, Type::Null])),
+            Some(u(vec![Type::Int32, Type::Str]))
+        );
+        // Nested in an array (`compact`'s `(T | Null)[]`).
+        assert_eq!(
+            bind(
+                &Type::Array(Box::new(u(vec![t.clone(), Type::Null]))),
+                &Type::Array(Box::new(u(vec![Type::Int32, Type::Null])))
+            ),
+            Some(Type::Int32)
+        );
+        // Nothing shared: `T` binds the whole actual.
+        assert_eq!(bind(&u(vec![t, Type::Null]), &u(vec![Type::Int32, Type::Str])), Some(u(vec![Type::Int32, Type::Str])));
+    }
 }

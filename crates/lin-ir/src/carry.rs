@@ -86,7 +86,7 @@ impl UnionFind {
 /// Extracted verbatim from `escape::coerce_is_carry`. Mirrors the same all-scalar sealed-record gate
 /// (`escape::is_stack_eligible_type`) so the carry definition is identical to the historical one.
 pub fn coerce_is_carry(from_ty: &Type, to_ty: &Type) -> bool {
-    is_stack_eligible_type(from_ty) && is_stack_eligible_type(to_ty) && from_ty == to_ty
+    is_stack_eligible_type(from_ty) && is_stack_eligible_type(to_ty) && from_ty.layout_eq(to_ty)
 }
 
 /// True iff `ty` is a sealed record whose fields are ALL unboxed scalars (Int*/UInt*/Float*/Bool).

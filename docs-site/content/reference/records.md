@@ -100,7 +100,26 @@ key-lookup per access.
 Representation is **type-determined**, not inferred: a value statically typed as
 a sealed record is *always* the packed form. Scalars (numeric / `Boolean`) inline
 at their natural offset; heap fields (`String`, an array, a map, or a nested
-sealed record) are 8-byte owned pointer slots.
+sealed record) are 8-byte owned pointer slots; every other field type
+(`String | Null`, `Int32 | Null`, `T[] | Null`, a function, `AnyVal`, ...) is a
+16-byte tagged slot stored inline. There is no field type that makes a named
+record fall back to a hash map: reading `person["nickname"]` of a
+`String | Null` field is a constant-offset load like any other.
+
+A packed record prints, serialises and compares its fields in **declaration
+order**, and a nullable field you left out of a literal reads as `null` (and
+prints as `null`).
+
+**Anonymous records are packed too.** A literal you never annotated
+(`val r = { "id": 1, "name": "x" }`) and an inline record type (`{ "x": Int32 }`,
+`{ "f": Point }`, `{ "x": Int32 }[]`) are packed structs of their fields, with the same
+reference semantics as a named record. Three forms are unchanged: an anonymous
+**parameter** type (`(o: { "x": Int32 }) => ...`) is structural, so a wider record is
+shared with the callee rather than copied; a literal written where `AnyVal` is expected
+(wire data) stays a string-keyed map; and a literal with a spread is a map. Like a named
+record, a packed record has a **fixed set of fields**: `o["new"] = v` for a field it does
+not have, or a write through a runtime key (`o[k] = v`), is a compile error. For a dictionary
+that grows, annotate it as a map: `val counts: { String: Int32 } = { "a": 0 }`.
 
 ### Records have reference semantics
 
@@ -189,6 +208,30 @@ val greet = (x: Named): String => "Hello ${x["name"]}"
 // Works — the argument has at least a compatible "name" field.
 greet({ "name": "Alice", "age": 30 })
 ```
+
+### Storing a record in a generic wrapper copies it
+
+A record stored into an anonymous **generic** record, such as the `{ "v": T }` returned by
+`<T>(x: T): { "v": T }`, is stored as a **copy**, and reading it back through the wrapper
+copies it again. This is the same rule as the lossy projection above (a value whose layout is
+not exactly the target slot's is copied), applied to a slot whose type is still a type
+parameter. A write therefore never crosses the wrapper, in either direction:
+
+```lin
+type P = { "x": Int32 }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+
+val a: P = { "x": 1 }
+val w = wrap(a)
+a["x"] = 7
+// w["v"]["x"] is still 1: the wrapper holds a snapshot of a
+w["v"]["x"] = 9
+// ...and this write changes neither a nor w
+```
+
+When you need the shared reference, give the field a concrete type
+(`val c: { "v": P } = { "v": a }` stores the same record, so a write to `a` is visible through
+`c["v"]`), or copy deliberately and treat the wrapper as a snapshot.
 
 The reverse does not hold: a value missing a required field is not assignable to a
 type that demands it. Recall the projection rule above — flowing a wider value

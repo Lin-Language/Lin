@@ -4,6 +4,10 @@ import { indexOf, reverse, push, length, partition, zip, unique, chunk, compact,
 import { map, filter, reduce, find, some, every, flatMap, concat, range, for, take, drop, takeWhile, dropWhile, flatten, iterOf } from "std/iter"
 
 type UniqueRec = { "name": String, "score": Int32 }
+type SortPerson = { "first": String, "last": String, "active": Boolean, "scores": Int32[] }
+
+val sortKeyOrError = (s: String): Int32 | Error =>
+  if s == "bad" then { "type": "Bad", "message": "bad" } else length(s)
 
 val s = suite("std/array", [
   test("length of array", () => [
@@ -724,6 +728,87 @@ val s = suite("std/array", [
     val result = [{ "n": 3 }, { "n": 1 }, { "n": 2 }].maxBy(x => x["n"])
     [
       expect(result["n"]).toBe(3)
+    ]
+  ),
+
+  test("minBy and maxBy keep the first element on a key tie", () =>
+    val rows = [
+      { "id": 1, "k": 5 },
+      { "id": 2, "k": 2 },
+      { "id": 3, "k": 2 },
+      { "id": 4, "k": 5 }
+    ]
+    [
+      expect(rows.minBy(r => r["k"])["id"]).toBe(2),
+      expect(rows.maxBy(r => r["k"])["id"]).toBe(1)
+    ]
+  ),
+
+  test("minBy and maxBy on a single element and over scalar and String elements", () =>
+    val one: Int32[] = [7]
+    val words = ["pear", "fig", "apple"]
+    [
+      expect(one.minBy(x => x)).toBe(7),
+      expect(one.maxBy(x => x)).toBe(7),
+      expect([3, -4, 2].minBy(x => x)).toBe(-4),
+      expect([3, -4, 2].maxBy(x => 0 - x)).toBe(-4),
+      expect([2.5, -1.5, 0.5].minBy(x => x)).toBe(-1.5),
+      expect(words.minBy(w => length(w))).toBe("fig"),
+      expect(words.maxBy(w => length(w))).toBe("apple")
+    ]
+  ),
+
+  test("sortBy is stable, and handles empty and single-element arrays", () =>
+    val rows = [
+      { "id": 1, "k": 2 },
+      { "id": 2, "k": 1 },
+      { "id": 3, "k": 2 },
+      { "id": 4, "k": 1 }
+    ]
+    val empty: Int32[] = []
+    [
+      expect(rows.sortBy(r => r["k"]).map(r => r["id"]).toString()).toBe("[2, 4, 1, 3]"),
+      expect(empty.sortBy(x => x).toString()).toBe("[]"),
+      expect([9].sortBy(x => x).toString()).toBe("[9]")
+    ]
+  ),
+
+  test("minBy and maxBy evaluate the key function once per element", () =>
+    var calls = 0
+    val xs = [4, 2, 9, 2]
+    val lo = xs.minBy(x =>
+      calls = calls + 1
+      x
+    )
+    val afterMin = calls
+    val hi = xs.maxBy(x =>
+      calls = calls + 1
+      x
+    )
+    [
+      expect(lo).toBe(2),
+      expect(hi).toBe(9),
+      expect(afterMin).toBe(4),
+      expect(calls).toBe(8)
+    ]
+  ),
+
+  test("sortBy orders tuple, flat-array, String, Float64 and narrow-int keys", () =>
+    val pairs: [String, Int32][] = [["b", 2], ["a", 9], ["b", 1]]
+    val lists: Int32[][] = [[2, 1], [1, 9], [2]]
+    val names = ["pear", "fig", "apple", "fig"]
+    val nan = 0.0 / 0.0
+    val floats = [2.5, nan, -1.5, 0.5]
+    val bytes: UInt8[] = [200, 3, 90]
+    val sortedFloats = floats.sortBy(f => f)
+    [
+      expect(pairs.sortBy(p => p).toString()).toBe("[[\"a\", 9], [\"b\", 1], [\"b\", 2]]"),
+      expect(lists.sortBy(l => l).toString()).toBe("[[1, 9], [2], [2, 1]]"),
+      expect(names.sortBy(n => n).toString()).toBe("[\"apple\", \"fig\", \"fig\", \"pear\"]"),
+      expect(sortedFloats[0]).toBe(-1.5),
+      expect(sortedFloats[2]).toBe(2.5),
+      expect(sortedFloats[3] == sortedFloats[3]).toBe(false),
+      expect(bytes.sortBy(b => b).toString()).toBe("[3, 90, 200]")
     ]
   ),
 
@@ -1661,6 +1746,53 @@ val s = suite("std/array", [
     expect([7].dedupBy(x => x).toString()).toBe("[[7]]")
   ]),
 
+  // --- sortBy / dedupBy over several key types (the AnyVal pair array and `K | Null` run key) ---
+  test("sortBy orders by Int32, Float64 and String keys", () =>
+    val ints: Int32[] = [3, 1, 2]
+    val floats: Float64[] = [2.5, 0.5, 1.5]
+    val words: String[] = ["pear", "fig", "apple"]
+    [
+      expect(ints.sortBy(x => x).toString()).toBe("[1, 2, 3]"),
+      expect(floats.sortBy(x => x).toString()).toBe("[0.5, 1.5, 2.5]"),
+      expect(words.sortBy(w => w).toString()).toBe("[\"apple\", \"fig\", \"pear\"]"),
+      expect(words.sortBy(w => length(w)).toString()).toBe("[\"fig\", \"pear\", \"apple\"]")
+    ]
+  ),
+
+  test("sortBy orders by a nullable key (null first) and a record field", () =>
+    val maybe: (Int32 | Null)[] = [3, null, 1]
+    val recs = [{ "n": "b", "k": 2 }, { "n": "a", "k": 3 }, { "n": "c", "k": 1 }]
+    [
+      expect(maybe.sortBy(x => x).toString()).toBe("[null, 1, 3]"),
+      expect(recs.sortBy(r => r["k"]).map(r => r["n"]).toString()).toBe("[\"c\", \"b\", \"a\"]")
+    ]
+  ),
+
+  test("dedupBy groups runs by Float64, String, nullable and record-field keys", () =>
+    val floats: Float64[] = [1.5, 1.5, 2.5, 1.5]
+    val words: String[] = [
+      "a",
+      "a",
+      "b",
+      "b",
+      "a"
+    ]
+    val maybe: (Int32 | Null)[] = [
+      null,
+      null,
+      1,
+      1,
+      null
+    ]
+    val recs = [{ "k": 1, "v": "x" }, { "k": 1, "v": "y" }, { "k": 2, "v": "z" }]
+    [
+      expect(floats.dedupBy(x => x).toString()).toBe("[[1.5, 1.5], [2.5], [1.5]]"),
+      expect(words.dedupBy(w => w).toString()).toBe("[[\"a\", \"a\"], [\"b\", \"b\"], [\"a\"]]"),
+      expect(maybe.dedupBy(x => x).toString()).toBe("[[null, null], [1, 1], [null]]"),
+      expect(length(recs.dedupBy(r => r["k"]))).toBe(2)
+    ]
+  ),
+
   test("dedupBy keys by a derived value", () => [
     expect([1, 3, 2, 5].dedupBy(x => x % 2).toString()).toBe("[[1, 3], [2], [5]]")
   ]),
@@ -1703,6 +1835,202 @@ val s = suite("std/array", [
     val result = ["pear", "apple", "fig", "banana"].sortBy(w => w)
     [
       expect(result.toString()).toBe("[\"apple\", \"banana\", \"fig\", \"pear\"]")
+    ]
+  ),
+
+  // --- sortBy over boolean / array / tuple keys (ADR-127) ---
+  test("sortBy a Boolean key puts false before true, stable within each", () =>
+    val people: SortPerson[] = [
+      {
+        "first": "A",
+        "last": "X",
+        "active": true,
+        "scores": []
+      },
+      {
+        "first": "B",
+        "last": "X",
+        "active": false,
+        "scores": []
+      },
+      {
+        "first": "C",
+        "last": "X",
+        "active": true,
+        "scores": []
+      },
+      {
+        "first": "D",
+        "last": "X",
+        "active": false,
+        "scores": []
+      }
+    ]
+    val sorted = people.sortBy(p => p["active"])
+    [
+      expect(sorted.map(p => p["first"]).toString()).toBe("[\"B\", \"D\", \"A\", \"C\"]")
+    ]
+  ),
+
+  test("sortBy Boolean values directly", () =>
+    val result = [true, false, true, false].sortBy(b => b)
+    [
+      expect(result.toString()).toBe("[false, false, true, true]")
+    ]
+  ),
+
+  test("sortBy an Int32[] key is lexicographic, prefix and empty first", () =>
+    val people: SortPerson[] = [
+      {
+        "first": "a",
+        "last": "",
+        "active": true,
+        "scores": [2]
+      },
+      {
+        "first": "b",
+        "last": "",
+        "active": true,
+        "scores": [1, 5]
+      },
+      {
+        "first": "c",
+        "last": "",
+        "active": true,
+        "scores": []
+      },
+      {
+        "first": "d",
+        "last": "",
+        "active": true,
+        "scores": [1]
+      },
+      {
+        "first": "e",
+        "last": "",
+        "active": true,
+        "scores": [1, 5, 0]
+      },
+      {
+        "first": "f",
+        "last": "",
+        "active": true,
+        "scores": [1, 4, 9]
+      }
+    ]
+    val sorted = people.sortBy(p => p["scores"])
+    [
+      expect(sorted.map(p => p["first"]).toString()).toBe("[\"c\", \"d\", \"f\", \"b\", \"e\", \"a\"]")
+    ]
+  ),
+
+  test("sortBy a String[] key", () =>
+    val result = [["b", "a"], ["a", "z"], ["a"], ["a", "b"]].sortBy(k => k)
+    [
+      expect(result.toString()).toBe("[[\"a\"], [\"a\", \"b\"], [\"a\", \"z\"], [\"b\", \"a\"]]")
+    ]
+  ),
+
+  test("sortBy a tuple key sorts by several fields", () =>
+    val people: SortPerson[] = [
+      {
+        "first": "Zed",
+        "last": "Smith",
+        "active": true,
+        "scores": []
+      },
+      {
+        "first": "Ann",
+        "last": "Jones",
+        "active": true,
+        "scores": []
+      },
+      {
+        "first": "Bob",
+        "last": "Smith",
+        "active": true,
+        "scores": []
+      },
+      {
+        "first": "Ann",
+        "last": "Smith",
+        "active": true,
+        "scores": []
+      }
+    ]
+    val sorted = people.sortBy(p => [p["last"], p["first"]])
+    [
+      expect(sorted.map(p => "${p["first"]} ${p["last"]}").toString()).toBe("[\"Ann Jones\", \"Ann Smith\", \"Bob Smith\", \"Zed Smith\"]")
+    ]
+  ),
+
+  test("sortBy a mixed tuple key: Boolean then Int32 descending via negation", () =>
+    val rows = [
+      { "on": true, "n": 1 },
+      { "on": false, "n": 2 },
+      { "on": true, "n": 3 },
+      { "on": false, "n": 4 }
+    ]
+    val sorted = rows.sortBy(r => [r["on"], -r["n"]])
+    [
+      expect(sorted.map(r => r["n"]).toString()).toBe("[4, 2, 3, 1]")
+    ]
+  ),
+
+  test("sortBy AnyVal keys orders booleans and arrays", () =>
+    val rows: AnyVal = [{ "k": [2, 1] }, { "k": [1] }, { "k": [] }, { "k": [2] }]
+    val sorted = sortBy(rows, r => r["k"])
+    val flags: AnyVal = [{ "k": true }, { "k": false }, { "k": null }]
+    val sortedFlags = sortBy(flags, r => r["k"])
+    [
+      expect(sorted.map(r => r["k"]).toString()).toBe("[[], [1], [2], [2, 1]]"),
+      expect(sortedFlags.map(r => r["k"]).toString()).toBe("[null, false, true]")
+    ]
+  ),
+
+  test("sortBy AnyVal object keys compare equal and keep input order", () =>
+    val rows: AnyVal = [
+      { "k": { "a": 2 }, "i": 0 },
+      { "k": { "a": 1 }, "i": 1 },
+      { "k": { "a": 0 }, "i": 2 }
+    ]
+    val sorted = sortBy(rows, r => r["k"])
+    [
+      expect(sorted.map(r => r["i"]).toString()).toBe("[0, 1, 2]")
+    ]
+  ),
+
+  test("sortBy accepts a `T | Error` key and orders its numbers", () =>
+    val result = ["ccc", "a", "bb"].sortBy(sortKeyOrError)
+    [
+      expect(result.toString()).toBe("[\"a\", \"bb\", \"ccc\"]")
+    ]
+  ),
+
+  test("sortBy puts NaN keys after every other number", () =>
+    val nan = 0.0 / 0.0
+    val result = [2.0, nan, -1.0, 1.0].sortBy(x => x)
+    [
+      expect(result[0]).toBe(-1.0),
+      expect(result[1]).toBe(1.0),
+      expect(result[2]).toBe(2.0),
+      expect(result[3] == result[3]).toBe(false)
+    ]
+  ),
+
+  test("sortBy compares Int64 and Float64 keys exactly beyond 2^53", () =>
+    val big: Int64 = 9007199254740993
+    val rows: AnyVal = [{ "k": big, "i": 0 }, { "k": 9007199254740992.0, "i": 1 }]
+    val sorted = sortBy(rows, r => r["k"])
+    [
+      expect(sorted.map(r => r["i"]).toString()).toBe("[1, 0]")
+    ]
+  ),
+
+  test("sort with a comparator still sorts descending", () =>
+    val result = [3, 1, 2].sort((a, b) => b - a)
+    [
+      expect(result.toString()).toBe("[3, 2, 1]")
     ]
   ),
 
@@ -1764,6 +2092,93 @@ val s = suite("std/array", [
       expect(length(runs[2])).toBe(1),
       expect(runs[0][1]["n"]).toBe(2),
       expect(runs[2][0]["n"]).toBe(4)
+    ]
+  ),
+
+  test("push onto statically flat scalar arrays stores inline across growth", () =>
+    val a: Int64[] = []
+    val b: Int8[] = []
+    val c: UInt32[] = []
+    val d: Float64[] = []
+    val n: Int32 = 100
+    range(0, n).for(i =>
+      val v: Int64 = i
+      push(a, v)
+      val bv: Int8 = 99
+      val cv: UInt32 = 50
+      push(b, bv)
+      push(c, cv)
+      push(d, 0.5)
+    )
+    [
+      expect(length(a)).toBe(100),
+      expect(a[99]).toBe(99),
+      expect(sum(a)).toBe(4950),
+      expect(length(b)).toBe(100),
+      expect(b[99]).toBe(99),
+      expect(c[50]).toBe(50),
+      expect(d[7]).toBe(0.5)
+    ]
+  ),
+
+  test("push onto an empty literal returned from a flat-typed function", () =>
+    val make = (): Int32[] => []
+    val a = make()
+    val one: Int32 = 1
+    range(0, 20).for(i => push(a, one))
+    [expect(length(a)).toBe(20)]
+  ),
+
+  test("push of signed and unsigned narrower integers widens with the right extension", () =>
+    val a: Int64[] = []
+    val b: UInt64[] = []
+    val c: Int64[] = []
+    val s8: Int8 = -3
+    val s32: Int32 = -5
+    val u32: UInt32 = 4000000000
+    val u8: UInt8 = 200
+    push(a, s8)
+    push(a, s32)
+    push(b, u32)
+    push(c, u32)
+    push(c, u8)
+    [
+      expect(a[0]).toBe(-3),
+      expect(a[1]).toBe(-5),
+      expect(b[0]).toBe(4000000000),
+      expect(c[0]).toBe(4000000000),
+      expect(c[1]).toBe(200)
+    ]
+  ),
+
+  test("push of a narrower integer onto a tagged buffer returned as Int64[] keeps its values", () =>
+    val make = (): Int64[] => []
+    val t = make()
+    val i32v: Int32 = 7
+    val i32n: Int32 = -5
+    val u32: UInt32 = 4000000000
+    push(t, i32v)
+    push(t, i32n)
+    push(t, u32)
+    push(t, 9)
+    [
+      expect(length(t)).toBe(4),
+      expect(t == [7, -5, 4000000000, 9]).toBe(true),
+      expect(t[0]).toBe(7),
+      expect(t[1]).toBe(-5),
+      expect(t[2]).toBe(4000000000),
+      expect(sum(t)).toBe(4000000011),
+      expect(toString(t)).toBe("[7, -5, 4000000000, 9]")
+    ]
+  ),
+
+  test("push of a narrower integer widens into the flat array", () =>
+    val a: Int64[] = []
+    push(a, -7)
+    push(a, 3)
+    [
+      expect(a[0]).toBe(-7),
+      expect(a[1]).toBe(3)
     ]
   )
 ])

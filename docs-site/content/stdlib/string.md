@@ -244,15 +244,23 @@ endsWith("hello", "llo")   // true
 val split = (s: String, delimiter: String): String[]
 ```
 
-Split `s` into parts on each occurrence of `delimiter`.
+Split `s` into parts on each occurrence of `delimiter`. An empty `delimiter` splits `s` into
+its individual Unicode code points, with no leading or trailing empty strings (so
+`split("", "")` is `[]`).
 - **`s`** — the string to split.
-- **`delimiter`** — the separator to split on.
+- **`delimiter`** — the separator to split on; `""` splits into code points.
 - **Returns** the array of pieces between delimiters.
 
 **Example:**
 
 ```lin
 split("a,b,c", ",")   // ["a", "b", "c"]
+```
+
+**Example:**
+
+```lin
+split("abc", "")   // ["a", "b", "c"]
 ```
 
 #### `join`
@@ -363,7 +371,7 @@ val charCode = (s: String, index: Int32): Int32
 
 Get the numeric Unicode code point at character index `index` (alias of `codePointAt`). A negative
 index counts from the end codepoint-wise (`-1` is the last codepoint); an out-of-range index returns
--1. Codepoint-indexed and therefore O(n) per call — for fast byte/ASCII scanning use `byteAt`.
+-1. O(1) once the string is known to be all ASCII (the runtime caches that in the string header after repeated scanning), O(n) otherwise — `byteAt` is always O(1) and byte-indexed.
 - **`s`** — the source string.
 - **`index`** — the character (code-point) index; negative counts from the end.
 - **Returns** the code point value at `index`, or -1 if out of range.
@@ -387,8 +395,8 @@ val byteAt = (s: String, index: Int32): Int32
 ```
 
 Get the UTF-8 byte at byte-index `index` in O(1). Use this for fast byte/ASCII
-scanning: a loop over `0..length(s)` with `byteAt` is O(n), whereas the same loop with
-`charCode` (code-point indexed) is O(n²). For ASCII text the two agree.
+scanning: a loop over `0..length(s)` with `byteAt` is O(n) for any text, whereas the same loop
+with `charCode` (code-point indexed) is O(n²) on non-ASCII text. For ASCII text the two agree.
 - **`s`** — the source string.
 - **`index`** — the byte index.
 - **Returns** the byte value at `index`, or -1 if out of range.
@@ -499,7 +507,7 @@ Left-pad `s` with `pad` until it is at least `width` characters wide.
 - **`s`** — the string to pad.
 - **`width`** — the minimum target width.
 - **`pad`** — the padding string repeated on the left (default a single space).
-- **Returns** `s` padded on the left, or `s` unchanged if it is already at least `width` wide.
+- **Returns** `s` padded on the left, or `s` unchanged if it is already at least `width` wide (or `pad` is empty).
 
 **Example:**
 
@@ -523,7 +531,7 @@ Right-pad `s` with `pad` until it is at least `width` characters wide.
 - **`s`** — the string to pad.
 - **`width`** — the minimum target width.
 - **`pad`** — the padding string repeated on the right (default a single space).
-- **Returns** `s` padded on the right, or `s` unchanged if it is already at least `width` wide.
+- **Returns** `s` padded on the right, or `s` unchanged if it is already at least `width` wide (or `pad` is empty).
 
 **Example:**
 

@@ -1,0 +1,28 @@
+import { expect, toBe, test, suite, run } from "std/test"
+import { toStop, stopsOf, stopsOfFlat, next, decode } from "./stops"
+import { map } from "std/iter"
+import { join } from "std/string"
+
+val s = suite("literal-types", [
+  test("keeps only the characters that are stops", () =>
+    [
+      expect(stopsOf("roygbx").join(",")).toBe("r,o,y,g,b"),
+      expect(stopsOfFlat("xvx").join(",")).toBe("v")
+    ]
+  ),
+
+  test("a non-stop character is null", () => [expect(toStop("x") is Null).toBe(true)]),
+
+  test("next walks the loop", () => [
+    expect(stopsOf("rv").map(next).join(",")).toBe("o,r")
+  ]),
+
+  test("decodes an array of stops and rejects a non-stop", () =>
+    [
+      expect(decode(["g"]) is Error).toBe(false),
+      expect(decode(["q"]) is Error).toBe(true)
+    ]
+  )
+])
+
+run([s])

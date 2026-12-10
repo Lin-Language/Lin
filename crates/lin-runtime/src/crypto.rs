@@ -4,8 +4,9 @@
 //!
 //! These primitives cannot be written in Lin (block-compression rotates, OS entropy pool); the
 //! whole module lowers here. Buffer arguments and results are the runtime's packed `UInt8[]`
-//! representation (a flat `LinArray` with `elem_tag == TAG_UINT8`), declared `Json` on the foreign
-//! side and annotated `UInt8[]` in the Lin wrapper. `=> String` returns are a bare `LinString*`
+//! representation (a flat `LinArray` with `elem_tag == TAG_UINT8`), declared `UInt8[]` on the
+//! foreign side: a `=> UInt8[]` result is the bare `LinArray*`, not a boxed `TaggedVal(Array)`
+//! (see `make_byte_buf`). `=> String` returns are a bare `LinString*`
 //! (cf. `lin_process_cwd`), NOT a boxed `TaggedVal(Str)`. Errors use the canonical
 //! `{ "type":"error", "message":... }` tagged object.
 //!
@@ -15,10 +16,10 @@
 //! handing a raw pointer across the FFI boundary and reuses the proven, ASan-clean registry
 //! pattern (no `Box::into_raw`/`from_raw` lifetime hazards).
 
-use crate::array::{lin_array_length, lin_flat_array_alloc_u8, lin_flat_array_push_u8, LinArray};
+use crate::array::{lin_array_length, lin_flat_array_alloc_u8, LinArray};
 use crate::fs::{make_error_tagged, make_string, resolve_lin_str};
 use crate::tagged::{
-    alloc_tagged, lin_box_int64, TaggedVal, TAG_ARRAY, TAG_INT8, TAG_UINT8,
+    lin_box_int64, TaggedVal, TAG_ARRAY, TAG_INT8, TAG_UINT8,
 };
 
 use std::collections::HashMap;
@@ -82,13 +83,16 @@ unsafe fn read_byte_buf(arr: *const u8) -> Vec<u8> {
     bytes
 }
 
-/// Build an owned `TaggedVal*(Array)` packed `UInt8[]` from a byte slice.
+/// Build an owned raw packed `UInt8[]` (`LinArray*`) from a byte slice, for a `=> UInt8[]` foreign
+/// return: codegen expects the bare array pointer, not a boxed `TaggedVal(Array)` (cf.
+/// `lin_string_utf8_bytes`).
 unsafe fn make_byte_buf(bytes: &[u8]) -> *mut u8 {
-    let arr = lin_flat_array_alloc_u8(bytes.len().max(4) as u64);
-    for b in bytes {
-        lin_flat_array_push_u8(arr, *b);
+    let arr = lin_flat_array_alloc_u8(bytes.len() as u64);
+    if !bytes.is_empty() {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*arr).data as *mut u8, bytes.len());
     }
-    alloc_tagged(TAG_ARRAY, arr as u64)
+    (*arr).len = bytes.len() as u64;
+    arr as *mut u8
 }
 
 /// Build an owned raw `LinString*` for a `=> String` foreign return (codegen expects the bare
@@ -106,25 +110,25 @@ unsafe fn make_str_raw(s: &str) -> *mut u8 {
 // hexDecode / utf8Bytes — they are NOT runtime intrinsics, to avoid duplicating that plumbing here.
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_sha256(data: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_crypto_sha256(data: *const u8) -> *mut u8 {
     let d = Sha256::digest(read_byte_buf(data));
     make_byte_buf(&d)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_sha512(data: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_crypto_sha512(data: *const u8) -> *mut u8 {
     let d = Sha512::digest(read_byte_buf(data));
     make_byte_buf(&d)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_sha1(data: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_crypto_sha1(data: *const u8) -> *mut u8 {
     let d = Sha1::digest(read_byte_buf(data));
     make_byte_buf(&d)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_md5(data: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_crypto_md5(data: *const u8) -> *mut u8 {
     let d = Md5::digest(read_byte_buf(data));
     make_byte_buf(&d)
 }
@@ -134,7 +138,7 @@ pub unsafe extern "C" fn lin_crypto_md5(data: *const u8) -> *mut u8 {
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_hmac_sha256(key: *const u8, msg: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_crypto_hmac_sha256(key: *const u8, msg: *const u8) -> *mut u8 {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&read_byte_buf(key))
         .expect("HMAC accepts any key length");
     mac.update(&read_byte_buf(msg));
@@ -174,7 +178,7 @@ pub unsafe extern "C" fn lin_crypto_uuid_v7() -> *mut u8 {
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_ct_eq(a: *const u8, b: *const u8) -> u8 {
+pub unsafe extern "C-unwind" fn lin_crypto_ct_eq(a: *const u8, b: *const u8) -> u8 {
     let av = read_byte_buf(a);
     let bv = read_byte_buf(b);
     // Differing lengths are not secret in these protocols → return false immediately.
@@ -255,7 +259,7 @@ pub unsafe extern "C" fn lin_crypto_hasher_new(algorithm: *const u8) -> *mut u8 
 /// update(handle, data) -> handle. Feeds bytes into the running digest; a finalised/unknown
 /// handle is a no-op (digest already consumed the state).
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_hasher_update(handle: i64, data: *const u8) -> i64 {
+pub unsafe extern "C-unwind" fn lin_crypto_hasher_update(handle: i64, data: *const u8) -> i64 {
     let bytes = read_byte_buf(data);
     if let Some(state) = registry().lock().unwrap().get_mut(&handle) {
         state.update(&bytes);

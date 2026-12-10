@@ -1,6 +1,6 @@
 use crate::string::{LinString, lin_string_from_bytes, lin_string_release};
 use crate::map::{lin_map_alloc, lin_map_set};
-use crate::tagged::{TaggedVal, TAG_STR, TAG_MAP, alloc_tagged};
+use crate::tagged::{TaggedVal, TAG_STR, alloc_tagged};
 
 unsafe fn make_lin_string(s: &str) -> *mut LinString {
     lin_string_from_bytes(s.as_ptr(), s.len() as u32)
@@ -45,7 +45,8 @@ pub unsafe extern "C" fn lin_env_unset(name: *const LinString) {
     }
 }
 
-/// Return all environment variables as a TaggedVal*(LinMap) (key→string value, { String: String }).
+/// Return all environment variables as a raw `LinMap*` (+1; key→string value), the representation of
+/// the typed `{ String: String }` return std/env declares (no box, no decode).
 #[no_mangle]
 pub unsafe extern "C" fn lin_env_environ() -> *mut u8 {
     let vars: Vec<(String, String)> = std::env::vars().collect();
@@ -61,5 +62,5 @@ pub unsafe extern "C" fn lin_env_environ() -> *mut u8 {
         lin_string_release(k);
         lin_string_release(v);
     }
-    alloc_tagged(TAG_MAP, map as u64)
+    map as *mut u8
 }

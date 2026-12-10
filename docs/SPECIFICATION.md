@@ -455,8 +455,8 @@ Several names that appear in prose and in conceptual signatures are **not** reso
 | --- | --- | --- |
 | `Number` | conceptual union over numeric families; not resolvable | `AnyVal`, or a concrete family (`Int32`, `Float64`, …) |
 | `Iterable<T>` | conceptual ("arrays and iterators"); not resolvable | `Iterator<T>`, or `AnyVal[]` for arrays |
-| `ThreadPool` | opaque runtime value, erased to `AnyVal`; not a nominal type | annotate as `AnyVal` (see §24.5) |
-| `Worker<Msg, Reply>` | opaque runtime value, erased to `AnyVal`; not a nominal type | annotate as `AnyVal` (see §24.6) |
+| `ThreadPool` | nominal opaque handle type from `std/async`; does not convert to `AnyVal` | `ThreadPool` (see §24.5) |
+| `Worker<Msg, Reply>` | the nominal opaque `Worker` from `std/async`, parameterised by the handler's message and reply types (invariant; bare `Worker` is an error; does not convert to `AnyVal`) | `Worker<String, Int32>` (see §24.6) |
 
 `Unknown` and `Never` are not built-in types.
 
@@ -686,6 +686,8 @@ Generic type application also uses angle brackets.
 type ParseInt32Result = Result<Int32, String>
 ```
 
+**Inferring a type parameter inside a union.** When a parameter's type is a union of a type variable and concrete members (`T | Null`, `T | Error`, `(T | Null)[]`) and the argument is a union, the concrete members the two share cancel first and the variable binds the rest (ADR-129): `compact<T>(arr: (T | Null)[]): T[]` applied to an `(Int32 | Null)[]` binds `T = Int32`, and `<T>(x: T | String): T` applied to an `Int32 | String` binds `T = Int32`. With nothing shared, the variable binds the whole argument type.
+
 ### 5.7 Type Expression Precedence
 
 Type-expression operators bind in this order, tightest first:
@@ -699,17 +701,20 @@ Type-expression operators bind in this order, tightest first:
 6. T | U               (union)
 ```
 
-So `Int32 | String[]` parses as `Int32 | (String[])`, `(Int32) => String[]` parses as `(Int32) => (String[])`, and `A & B | C` parses as `(A & B) | C` (`&` binds tighter than `|`). `keyof` takes a postfix-type operand, so `keyof T[]` parses as `keyof (T[])`. Parenthesise to disambiguate where the surface reading is unclear.
+So `Int32 | String[]` parses as `Int32 | (String[])`, `(Int32) => String[]` parses as `(Int32) => (String[])`, and `A & B | C` parses as `(A & B) | C` (`&` binds tighter than `|`). `keyof` takes a postfix-type operand, so `keyof T[]` parses as `keyof (T[])`. Parenthesise to disambiguate where the surface reading is unclear. Diagnostics print types with the same rules (`(Int32 | Null)[]`, `((Int32) => Int32) | Null`).
+
+**Array types in expression position.** An expression followed by an empty `[]` is never an index (an index needs a key), so when the expression spells a type — a type name, a literal, `null`, an earlier `T[]`, or a parenthesised `|` / `&` combination of those — it is read as that array type: `StopId[]`, `Int32[][]`, `(Int32 | Null)[]`, `("a" | "b")[]`. The only place such a type expression is valid is as the target of `fromJson` (`StopId[].fromJson(v)`, `fromJson(StopId[], v)`; `std/json`); anywhere else it is a compile error. Fixed-array, generic and bare union targets still need a `type` alias.
 
 ### 5.8 Variance
 
-Generic types are **covariant** in their parameters where they appear in producer position (return type, array element, container content), and **contravariant** in consumer position (function arguments).
+Generic types are **covariant** in their parameters where they appear in producer position (return type, iterators), and **contravariant** in consumer position (function arguments). Mutable containers (arrays and maps) are the exception: they are invariant in their element type.
 
 Concretely:
 
-- `Person[]` is assignable to `AnyVal[]`.
-- **Arrays and maps are invariant in their numeric element/value type** (ADR-102). They are mutable, so `UInt8[]` is NOT assignable to `Int32[]`, and `{ String: UInt8 }` is NOT assignable to `{ String: Int32 }`: the receiver could write `1000` through the wider view and leave the narrow container holding an out-of-range value. Widen with an explicit copy (`.map(...)`, `fromEntries`) or change the declared type. Fresh literals are unaffected (`val xs: Int32[] = [1, 2]` checks the literal against the expected type; nothing is aliased). Passing an `Int32[]` to `AnyVal` is still allowed. - **Record fields are likewise invariant in their numeric type** (ADR-104), at any depth (nested records, records inside arrays/maps, union members). `{ "x": UInt8 }` is NOT assignable to `{ "x": Int32 }`, since writing `1000` through the wider alias would leave the narrow field out of range. Width subtyping on extra fields is unchanged (`{ "x": Int32, "y": String }` is assignable to `{ "x": Int32 }`), as are fresh literals checked against an expected type. Convert explicitly (build a new record with `toInt32(...)`) or change the declared type.
+- **Arrays and maps are invariant in their element/value type** (simplification stage 7). `Person[]` is NOT assignable to `AnyVal[]`, and `{ String: Person }` is NOT assignable to `{ String: AnyVal }`: a typed container is never viewed in place at another element type. The WHOLE container may still be passed where `AnyVal` is expected (`val x: AnyVal = people`), a fresh literal adopts the expected element type (`val xs: AnyVal[] = [1, "a"]`), and code that accepts any array is written generically (`<T>(xs: T[])`).
+- **Arrays and maps are invariant in their numeric element/value type** (ADR-102). They are mutable, so `UInt8[]` is NOT assignable to `Int32[]`, and `{ String: UInt8 }` is NOT assignable to `{ String: Int32 }`: the receiver could write `1000` through the wider view and leave the narrow container holding an out-of-range value. Widen with an explicit copy (`.map(...)`, `fromEntries`) or change the declared type. Fresh literals are unaffected (`val xs: Int32[] = [1, 2]` checks the literal against the expected type; nothing is aliased). Passing an `Int32[]` to `AnyVal` (the whole value) is still allowed. - **Record fields are likewise invariant in their numeric type** (ADR-104), at any depth (nested records, records inside arrays/maps, union members). `{ "x": UInt8 }` is NOT assignable to `{ "x": Int32 }`, since writing `1000` through the wider alias would leave the narrow field out of range. Width subtyping on extra fields is unchanged (`{ "x": Int32, "y": String }` is assignable to `{ "x": Int32 }`), as are fresh literals checked against an expected type. Convert explicitly (build a new record with `toInt32(...)`) or change the declared type.
 - `Iterator<Person>` is assignable to `Iterator<AnyVal>`.
+- **Narrowing an `AnyVal` to a flat-array parameter** (`Int32[]`, `UInt8[]`, `Float64[]`, ...) aliases the original array only when its runtime element representation already matches the parameter. Otherwise (for example a parsed `[1, 2, 3]`, or an array of another numeric kind) the callee receives a **converted copy**, so its mutations (`push`, element stores, filling a buffer) do not propagate to the caller (ADR-117). To mutate a shared array, type it at its source, or use an `AnyVal[]` or generic `<T>` parameter, which alias.
 - `(Person) => Int32` is assignable to `(Bob) => Int32` for any `Bob` compatible with `Person`.
 - A function returning `Person` is assignable to one returning `AnyVal`.
 
@@ -750,6 +755,23 @@ val greeting = greet({
 
 This compatibility relationship is the same as `has` — see §11.
 
+A field the value's type does not list may be omitted when the target field's type includes `Null`
+(it reads as `null`), but only when the value is known to have no such field: a record literal
+(`{}` or `{ "b": 1 }`), or a sealed record (§5.9.1, a named record type or a literal-typed `val`),
+which holds exactly its type's fields. A literal with a `...spread` is not exact (it copies an
+arbitrary value's fields), and neither is an `AnyVal` value (a decoded value, a destructuring
+`...rest`): an `AnyVal` reaches a record with a concretely typed optional field only through a
+decode (`fromJson`). An *open* record type (an anonymous record parameter
+annotation `(o: { "b": Int32 })`, an unsealed annotation such as `{}`) may be a widened view of a
+wider value, so it cannot fill a missing optional field (ADR-138):
+
+```txt
+val f = (m: { "a": Int32 | Null }): Int32 => m["a"] ?? 0
+f({})                       // OK: the literal has no "a"
+val e: {} = { "a": "hello" }
+f(e)                        // compile error: e may still carry an "a" of another type
+```
+
 #### 5.9.1 Sealed named records and lossy projection
 
 A **named** record type (`type T = { … }`) is *sealed*: a value whose static
@@ -764,12 +786,46 @@ is a sealed record `T` is **always** a flat packed struct — there is no boxed
 shadow and no per-occurrence packed-vs-boxed choice. Every field is at a constant
 offset: scalars (numeric/`Boolean`) inline at their natural offset, and heap fields
 — `String`, an array, a `{ String: T }` map, or a nested sealed record — each as an
-8-byte owned pointer slot with per-field retain/release. Field access is always a
-constant-offset load, never an association-list lookup; the only overhead over an
-all-scalar record is the owned-pointer refcounting. Arrays *of* records (`Person[]`)
+8-byte owned pointer slot with per-field retain/release. Every other field type —
+`Scalar | Null`, `String | Null`, `T[] | Null`, any other union, `AnyVal`, a function
+type, an opaque handle — is a **tagged slot**: a 16-byte inline `{ tag, payload }` value
+(zero is `Null`) that is retained and released by its tag. So **every** named record is a
+packed struct: there is no map fallback for a record with a nullable, function or
+`AnyVal` field, and field access is always a constant-offset load, never an
+association-list or hash lookup; the only overhead over an all-scalar record is the
+reference counting of its heap fields. (A field typed with a generic type parameter keeps
+the generic record boxed until the function is specialised.) A packed record always
+prints, serialises and compares its declared fields in declaration order, and an omitted
+nullable field reads as `null`. Arrays *of* records (`Person[]`)
 are pointer-backed (each element a shared sealed pointer), so `push` shares rather
 than copies. Records have **reference semantics** — `val b = a` makes `b` and `a`
 the same record, and mutation through a parameter is visible to all aliases.
+A value of an eligible sum type (a discriminated union such as `Circle | Rect`) stored in an
+array is shared the same way: `push(shapes, s)` stores `s` itself, not a copy, so a field
+written through another view of the element (an `AnyVal` view of the array, say) is visible
+through `s` and every other holder. Sum values are otherwise read through `match`; the write
+form exists only for such dynamic views, and only a variant's payload fields can be written
+(not the discriminant, and not a recursive sum-typed field).
+
+**Anonymous and un-annotated records are packed too (ADR-121).** The inferred type of a
+record literal (`val r = { "id": 1, "name": "x" }`) and an anonymous record annotation
+(`{ "x": Int32 }`, `{ "f": P }`, `{ "x": Int32 }[]`) are packed structs of their field list, with
+the same reference semantics as a named record (so a record stored into an anonymous
+record field is the same record when read back). Three forms keep the old behaviour: an
+anonymous **function parameter** type is *structural* (a wider record is shared with the
+callee, not copied), a literal written where `AnyVal` is expected is wire-shaped data (a
+string-keyed map), and a literal with a spread. Like a named record, a packed record
+has a **fixed set of fields**, and the compiler enforces it:
+
+- writing a field the record does not have is a compile error (`p["zzz"] = 1`);
+- writing through a runtime key (`r[k] = v` with a non-literal `k`) is a compile error, unless the key's type is a closed set of string literals that are all fields (`type K = "a" | "b"`);
+- both apply equally to an anonymous record parameter (`(o: { "x": Int32 }) => o["y"] = 1` is an error);
+- both messages suggest annotating the value as a map, which is the dictionary type:
+  `val counts: { String: Int32 } = { "a": 0 }`, after which `counts[w] = 1` works.
+
+Nothing is ever dropped silently: if a runtime-key write reaches a packed record anyway (a
+generic body specialised to a record), it stores into the named field, and faults at run time
+if the field does not exist or the value is not of the field's type.
 
 When a record value flows into a slot whose static type is the dynamic top type
 `AnyVal` or a union, it is not materialized into a string-keyed object — it is
@@ -782,7 +838,8 @@ The two are reconciled by a **non-mutating projection** at the boundary: when a
 wider value (one with extra fields, or an `AnyVal` value) flows into a slot of named
 type `T` — a parameter, a `val`/`var` with a `T` annotation, a return typed `T`,
 or an element of a `T[]` — it is **copied** into a fresh sealed value containing
-only `T`'s fields. Extra fields are dropped **from the copy**; the original value
+only `T`'s fields. (A value that already has exactly `T`'s layout is not copied: it is
+the same record, so a write through the result is visible through the original.) Extra fields are dropped **from the copy**; the original value
 is unchanged and keeps its extra fields in its own scope.
 
 ```txt
@@ -797,11 +854,59 @@ wide["age"]                                  // still 99 — `wide` is untouched
 `T.fromJson(json)` projects the same way: it validates and keeps exactly `T`'s
 fields, dropping unknown keys.
 
+**Recursive records are projected deeply (ADR-140, #501).** When a value of a recursive record
+type flows into a slot of another recursive record type whose layout differs (the same fields in
+another order, or fewer fields), the copy goes all the way down: every record reached through a
+field whose layout differs is copied too, so the whole structure has the target layout. The copy
+stops wherever the layouts already agree, and from there it **shares** the original records.
+So a value can come out partly shared:
+
+```txt
+type Node  = { "next": Node | Null,  "name": String, "v": Int32 }
+type Node2 = { "next": Node2 | Null, "name": String, "v": Int32 }   // Node's layout, another name
+type NodeR = { "name": String, "next": NodeR | Null, "v": Int32 }   // Node's fields, reordered
+
+val c: Node | Null = r2   // r2: Node2 — the head record is copied (its type name differs), and
+                          // its `next` chain is shared, so `c["next"]["v"] = 9` is visible
+                          // through r2["next"]
+val d: Node | Null = rr   // rr: NodeR — every node is copied; nothing is shared with rr
+```
+
+A record built with a `var` can point back at itself (`a["next"] = a`). Projecting it preserves the
+cycle: each record is copied once, and a field that points back at an already-copied record points
+at its copy. A long list is projected in a loop along its recursive field, so its length is not
+limited by the stack.
+
 **Consequence — the one idiom this changes.** A named record type can no longer be
 used as an *open carrier* that smuggles extra fields through to a later consumer:
 once a value is typed as a named record, its extra fields are gone. Code that must
 preserve arbitrary extra keys (a heterogeneous bag, a pass-through envelope) should
 type the value `AnyVal`, not a named record type.
+
+**A record stored in an anonymous generic record is copied (ADR-131, #372).** The rule above
+(a value whose layout is not exactly the target slot's is copied) also applies when a record is
+stored into a generic record whose field is a type parameter, such as `{ "v": T }` returned by
+`<T>(x: T): { "v": T }`. While `T` is a parameter that record is not a packed struct, so once
+`T` is bound to a record type `P` the value is stored as a **copy** of the argument and a read
+back through the wrapper (`w["v"]`) is a copy again. Mutations therefore do not cross the
+wrapper in either direction: a write to the original is not visible through the wrapper, a write
+to a value read back from the wrapper (`val b: P = w["v"]; b["x"] = 9`, or `w["v"]["x"] = 9`)
+is visible neither through the original nor through the wrapper. To keep a shared reference, use
+a record type that names the field's type (`{ "v": P }`, or a named `type Box = { "v": P }`),
+which does store the same record, or copy explicitly and treat the wrapper as a snapshot.
+
+```txt
+type P = { "x": Int32 }
+val wrap = <T>(x: T): { "v": T } => { "v": x }
+
+val a: P = { "x": 1 }
+val w = wrap(a)            // w["v"] is a COPY of a
+a["x"] = 7
+w["v"]["x"]                // 1 -- not 7
+val c: { "v": P } = { "v": a }
+a["x"] = 8
+c["v"]["x"]                // 8 -- a concrete field type stores the same record
+```
 
 ### 5.10 Utility Types and Type Operators
 
@@ -1184,7 +1289,7 @@ The inner `if`'s `else` is at the same indent as the `if` itself; the outer `mat
 - For a string-keyed map type `M = { String: T }`, `value is M` is true if `value` is an object with string keys (not the decode `Error` object) and **every value** conforms to `T` (same validator and number policy as `fromJson`, `std/json`, #148). Because `is` converts nothing, a numeric value must already carry the target representation: a float-valued map requires float-tagged values (an integer value is not a `Float64`), an integer-valued map requires integer values. `fromJson` is the converting form. With `T = AnyVal` there is nothing to check per value and the test is a cheap structural one. A union member that is such a map is checked the same way.
 - For an integer-keyed map type `M = { Int32: T }` (any integer key family), `value is M` is true only if `value` is an int-keyed map whose keys are of that kind and every value conforms to `T`. A string-keyed object such as `{ "x": 2 }` is not an `M`. This is the same descriptor-based check `fromJson`/`validate` use, and it is constant-folded when the static type already is `M`.
 - For a primitive type, `value is T` is true only if the runtime value has that exact type.
-- For a literal, `value is "Dave"` is true only if the value equals the literal.
+- For a literal, `value is "Dave"` is true only if the value equals the literal. The same holds for a literal **type** or a union of literal types (`type StopId = "r" | "o"`): `value is StopId` is true only if the value equals one of the literals — a literal type has no runtime tag of its own, so this is a value comparison, not a tag check (ADR-128).
 
 The difference between `is T` and `has T` (§11.2) for an object type is therefore precisely whether field *types* are validated: `is` checks presence **and** type; `has` checks presence only. Both permit extra fields.
 
@@ -1406,6 +1511,25 @@ Narrowing carries into:
 - the matched arm of a `match`,
 - nested blocks within either,
 - the right-hand side of a `&&` whose left-hand side is a narrowing test (e.g. `if input is String && input.length() > 0 ...`).
+
+A test against a **literal type** narrows a wider value to the literal(s) (ADR-128). With `type StopId = "r" | "o" | "y"` and `c: String` (or `String | X`), `c is StopId` narrows `c` to `StopId` in the matched branch/arm, and `c is "r"` (`if` or a `match` arm) narrows it to `"r"`. The other branch keeps the original type — a `String` that is not `"r"` is still a `String` — unless the value was itself a literal union, in which case it narrows to the remaining members:
+
+```txt
+type StopId = "r" | "o" | "y"
+
+val toStop = (c: String): StopId | Null =>
+  match c
+    is StopId => c        // c: StopId
+    else => null          // c: String
+
+val next = (s: StopId): StopId =>
+  if s is "r" then "o"    // s: "r"
+  else s                  // s: "o" | "y"
+```
+
+The same applies to integer-literal types over an `Int32` value (`n is 3`, `n is Port` with `type Port = 80 | 443`). The runtime test compares the value (§11.1).
+
+A literal is checked against the **expected type** wherever one is known — a declared return, an annotation, an argument, and through `if`/`else` branches, `match` arms, block tails and callback bodies — so a literal in a branch keeps its literal type: `(c: String): StopId | Null => if c == "r" then "r" else null` type-checks, and a literal that is not a member (`"x"`) is a type error.
 
 A null test on an **index read** narrows a re-read of the same index place: `if m[k] != null then m[k] …` (and `m[k] ?? d`) reads `m[k]` as `T` rather than `T | Null` in the guarded branch. The place may be **compound** — an identifier root followed by any number of stable index steps (string-literal or simple-identifier keys), e.g. `service["dates"][date]` — so `if service["dates"][date] != null then service["dates"][date]` narrows the inner map read. The narrowing is invalidated if any identifier the place mentions (its root or a key variable) is reassigned, or a write lands through the same root.
 
@@ -2242,11 +2366,13 @@ resolves to `myDir/anotherDir/aFile.lin`, located relative to the importing file
 
 ### 22.5 Import Resolution and Initialisation
 
-Imports are resolved **eagerly at compile time**: the entry-point module and all of its transitive imports are parsed and type-checked before code generation. Each imported module is type-checked once and cached by source hash (`.lin-cache/`), and a separate signature file records just its exported name→type map so dependents can verify their usage without re-checking the full module. Module-level `val`/`var` initialise in dependency order at program start.
+Imports are resolved **eagerly at compile time**: the entry-point module and all of its transitive imports are parsed and type-checked before code generation. Each imported module is type-checked once and cached by source hash (`.lin-cache/`), and a separate signature file records just its exported name→type map so dependents can verify their usage without re-checking the full module. A module-level `val`/`var` is evaluated at most once per program. A `val`/`var` of an imported module is evaluated lazily at its first read, in whatever order readers reach it; the entry module's definitions run eagerly in statement order at program start (an initialiser's side effects run once however often, and from however many threads, it is read); every importer shares the one value.
 
 **Import cycles are supported for function references.** Resolution loads the whole import graph up front and decomposes it into strongly-connected components; the members of a true cycle are type-checked together (a two-pass seed-and-recheck), so mutually-recursive functions across the import boundary compile **as written**, with no extra annotations. A diamond — the same module reached by two independent import paths — is not a cycle and is resolved once.
 
 A cyclic **value** initialisation is still a compile-time error: a top-level `val`/`var` whose initialiser reads an imported *value* (not a function) from a module that imports it back would recurse forever during module init, and is reported as `circular import detected: a <-> b (a top-level value initializer reads an imported VALUE …)`. Binding or calling a peer *function* is fine — function symbols are resolved by name, not recomputed at init.
+
+A top-level `val` is initialised once, on first read, and a definition that is read while it is being initialised (``value `x` read during its own initialisation``) is a runtime fault. If an initialiser faults inside an `async` task, the value is poisoned: every later read, from any thread, faults with ``value `x` is unavailable: its initialiser faulted`` (an `Error` at the `await`), rather than waiting. An initialiser must not wait for another thread that reads the same value (`await` on an `async` task that reads it): that thread waits for the initialiser and the program deadlocks; the compiler does not detect this.
 
 ### 22.6 Naming Conventions
 
@@ -2326,13 +2452,13 @@ Closures capture bindings from their defining scope. Mutable bindings are captur
 
 Concurrency in Lin follows the same pattern as iteration: opaque runtime values constructed with built-in functions, consumed by built-in functions. No new syntax is introduced. Functions do not carry an "async" colour — whether a function runs synchronously or on a separate thread is decided at the call site, not in the function's definition.
 
-The concurrency runtime values — promises, thread pools, and workers — are **opaque** handles. `Promise<T>` is a first-class, resolvable opaque type (like `Shared<T>` and `Stream<T>`): `async` returns `Promise<T>`, `await` consumes it, and the checker tracks the payload `T` through the combinators (`race`/`timeout`/`retry`/`poolAsync`). It does not widen to `AnyVal`. `ThreadPool` and `Worker<Msg, Reply>` remain conceptual notations that are not resolvable annotation names — where you must annotate one, use `AnyVal`.
+The concurrency runtime values — promises, thread pools, and workers — are **opaque** handles. `Promise<T>` is a first-class, resolvable opaque type (like `Shared<T>` and `Stream<T>`): `async` returns `Promise<T>`, `await` consumes it, and the checker tracks the payload `T` through the combinators (`race`/`timeout`/`retry`/`poolAsync`). It does not widen to `AnyVal`. `ThreadPool` and `Worker` are likewise nominal opaque handle types, exported by `std/async` (and `Emitter`, an alias of `Worker`, by `std/event`), so they can be named in annotations. They are declared in the standard library with `type Name = opaque`: an opaque type has no structure, is equal only to itself (two `opaque` declarations are distinct even with the same shape), may take type parameters (`type Worker<Msg, Reply> = opaque`; ADR-137: the arguments are compared nominally and invariantly, and a bare `Worker` without them is an error), does not widen to or from `AnyVal`, and can only be declared by the trusted stdlib (user code declaring one is a compile error). The only operations on a handle are the stdlib functions that take or return it (`request`, `message`, `close`, `poolAsync`, …).
 
 ### 24.2 Promises
 
 A promise (`Promise<T>`) represents a value of type `T` being computed on another OS thread. At runtime it is an opaque handle.
 
-`T` must be a **transferable** type: JSON-compatible values (`String`, `Boolean`, `Null`, all numeric types, `T[]`, and object types whose fields are transferable). Functions, iterators, workers, thread pools, and promises are not transferable. Attempting to spawn a thunk that returns a non-transferable type is a compile-time error where statically detectable, and a runtime error otherwise.
+`T` must be a **transferable** type: JSON-compatible values (`String`, `Boolean`, `Null`, all numeric types, `T[]`, and object types whose fields are transferable). Functions and iterators are not transferable (worker and thread-pool handles are shared, not copied). Attempting to spawn a thunk that returns a non-transferable type is a compile-time error where statically detectable, and a runtime error otherwise.
 
 #### 24.2.1 Spawning
 
@@ -2506,11 +2632,11 @@ val results = await([() => work(1), () => work(2), () => work(3)].map(f => poolA
 
 `poolAsync` submits one thunk `() => T` to the pool and returns a `Promise<T>`; distribute an array of thunks by mapping over it (as above). The same `var`-capture restriction as `async` applies (§24.2.1).
 
-A thread pool is an opaque runtime value. It is not transferable across async boundaries.
+A thread pool is an opaque runtime value (the nominal `ThreadPool` type). Its handle is atomically reference-counted, so it can be shared with other threads.
 
 ### 24.6 Workers
 
-A worker (conceptually `Worker<Msg, Reply>`) is a long-lived OS thread that processes messages sequentially. It is the right primitive for stateful concurrency (shared counters, connection pools, caches) and for isolating long-running background tasks.
+A worker (the nominal opaque `Worker` type) is a long-lived OS thread that processes messages sequentially. It is the right primitive for stateful concurrency (shared counters, connection pools, caches) and for isolating long-running background tasks.
 
 #### 24.6.1 Construction
 
@@ -2521,7 +2647,7 @@ worker: <Msg, Reply>(
 ) => Worker<Msg, Reply>
 ```
 
-The first argument is the message handler. The second is a shutdown handler called once when `close()` is invoked. Both run on the worker's thread.
+The first argument is the message handler. The handle's type records the handler's message and reply types: `request(w, msg)` requires `msg: Msg` and returns `Reply | Error`, and `message`/`close` take any `Worker<Msg, Reply>`. The second is a shutdown handler called once when `close()` is invoked. Both run on the worker's thread.
 
 ```txt
 val onMessage = (msg: String): Null =>
@@ -2584,6 +2710,15 @@ val n1 = counter.request("tick")   // 1
 val n2 = counter.request("tick")   // 2
 ```
 
+When `worker(...)` is called, the worker is given its **own deep copy** of everything the handler and shutdown handler capture: `val`s and `var` cells alike. After creation the creating thread and the worker never share captured state; they communicate only through messages. Concretely:
+
+- A `var` the handler reassigns (or an array it pushes onto) changes only the worker's copy. The creating thread's `var` keeps its own value, and a change the creating thread makes after `worker(...)` returns is invisible to the worker. In the example above, `count` in `makeCounter` stays `0` in the factory's frame no matter how many requests are served.
+- The handler and the shutdown handler of one worker share a single private copy of any `var` both capture, so `onShutdown` sees the handler's final state.
+- The worker owns its copies and releases them at `close`. A worker that is never closed is closed for you when the last reference to its handle is dropped: the thread drains its queue, runs the shutdown handler and exits in the background (the drop does not wait for it), and the worker's private state is released. If the program ends before that background thread finishes, the shutdown handler may not run; call `close` to run it for certain; a handle shared with another thread keeps the worker alive until every holder has dropped it. Closing the same worker from several threads at once is safe: the first closes it, the rest wait for that to finish.
+- Only state captured by the handler closures is copied. A module-level `val`/`var` is a program global, not a capture, and is not copied.
+
+A captured `Stream` that can cross threads (§24.6.6) is shared with a reference count, not moved: the parent keeps its own reference, and several workers built from one handler each hold theirs. Every capture must be transferable (§24.6.6). If a captured function value itself closes over a `var` (or a captured value holds a `Stream` composed with a closure), it cannot be copied to another thread, and `worker(...)` fails at creation with a runtime error (`worker(...): cannot give the worker a copy of its handler's captured state: ...`). Hoist that state into the handler's own `var`s, or into messages.
+
 #### 24.6.5 Worker Lifetime and Errors
 
 A runtime error inside a message handler kills the worker. The current `request` call (if any) causes the program to halt with the worker's diagnostic. Subsequent `message` or `request` calls to a dead worker are also runtime errors.
@@ -2591,6 +2726,8 @@ A runtime error inside a message handler kills the worker. The current `request`
 #### 24.6.6 Transferability
 
 `Msg` and `Reply` must be transferable types (§24.2). Functions that close over no `var` bindings may be sent as messages.
+
+Messages and replies are deep-copied across the thread boundary, with these exceptions, which are shared rather than copied: `Shared<T>`, `Promise`, and a `Stream` whose whole chain is closure-free, meaning a plain source (a file, socket, subprocess pipe or stdin) or a simple stateless adapter over one (`lines`, `chunks`, `take`, `drop`, codecs, `concat`, `manifest`, csv rows and the write sinks inherit their upstream's status). Any other `Stream` cannot cross: one composed with a closure-carrying adapter (`map`, `filter`, `flatMap`, ...) would run that closure on two threads, and the rest (`sliding`, `dedup`, csv records, the tar readers, `files`) hold Lin values or a shared cursor. The same holds for a function that captures a `var`. A refused transfer has no side effects (any partial copy is released before the refusal is reported): `request` returns an `Error` for a message that cannot cross, a reply that cannot cross reaches the requester as an `Error`, and `await`, `race`, `timeout` and `parallel` yield an `Error` for a result that cannot cross. `message` has no result to carry an `Error`, so it is a runtime fault. Perform the composition on the receiving side instead.
 
 ### 24.7 Shared State
 
@@ -2687,6 +2824,10 @@ Both give safe shared mutable state across threads; they differ in ergonomics, a
 
 Rule of thumb: reach for `Worker` when the state has logic or a lifecycle; `Shared<T>` (read-heavy) or `frozen` (read-only) when it's just data several threads must touch.
 
+#### 24.7.4 Module-level values read from several threads
+
+A top-level `val` is one program-lifetime value shared by every thread that reads it: the value built by its initialiser is made immortal (its reference counts are never changed), so concurrent reads are safe. Values stored into a shared aggregate (a map or array held by a module-level `val`) after initialisation are ordinary values and are not protected; mutating a module-level aggregate from several threads is a data race the program must avoid (issue #673).
+
 ### 24.8 `print` Ordering
 
 All workers and async thunks share a single stdout. `print` is line-atomic: a full line is written without interleaving with output from other threads. Partial output within a single `print` call will not be split.
@@ -2780,9 +2921,9 @@ type HttpResponse = {
 }
 
 type HttpOptions = {
-  "method":  String,
-  "headers": { ...String },
-  "body":    String
+  "method":  String | Null,
+  "headers": { String: String } | {} | Null,
+  "body":    String | Null
 }
 ```
 
@@ -2860,10 +3001,12 @@ export val notFound: HttpResponse =
 export val badRequest = (message: String): HttpResponse =>
   { "status": 400, "headers": {}, "body": message }
 
-export val parseBody = (req: HttpRequest): AnyVal | Error =>
+export val parseBody = (req: { "body": String }): AnyVal | Error =>
   __parseJson(req["body"])
 
-export val matchPath = (path: String, pattern: String): { ...String } | Null =>
+type PathParams = { String: String }
+
+export val matchPath = (path: String, pattern: String): PathParams | Null =>
   __serverPathMatch(pattern, path)
 ```
 
@@ -3332,6 +3475,8 @@ Every primitive supports `toString`:
 
 `<`, `<=`, `>`, `>=` on strings compare by codepoint order. On numbers, by mathematical value after widening (§21). On other types: compile-time error.
 
+The key order used by `std/array`'s `sortBy` is a separate, wider order (booleans `false` before `true`, arrays lexicographically, object keys rejected at compile time); it is defined in `docs/STDLIB.md` and does not extend these operators.
+
 ### 28.11 `length()`
 
 `length()` is defined for:
@@ -3507,7 +3652,7 @@ val parseAge = (input: String): Result<Int32, String> =>
 ### B.2 Known Gaps and Deferred Work
 
 - **`Float8` / `Float16`.** Listed in earlier drafts; not implemented. Only `Float32`/`Float64` exist.
-- **Nominal `ThreadPool` / `Worker<Msg,Reply>` types.** These remain opaque runtime values erased to `AnyVal` (§4.1, §24.1). (`Promise<T>` *is* now a first-class resolvable opaque type — §24.1, ADR-045 — so "forgot to `await`" is caught.)
+- **Parameterised `Worker<Msg, Reply>`** is implemented (§24.1, ADR-137). `ThreadPool` stays non-parameterised.
 - **`Number` / `Iterable<T>` as resolvable names.** Conceptual only; use `AnyVal` or concrete families / `Iterator<T>`.
 - **Mutual tail-call optimisation.** Only direct self-recursive tail calls are optimised (§28.3).
 - **Bytecode or JIT target.** Native code via LLVM only.

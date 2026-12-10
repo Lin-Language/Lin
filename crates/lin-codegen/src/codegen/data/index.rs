@@ -1,9 +1,10 @@
 use super::super::builder_ext::BuilderExt;
 use inkwell::values::BasicValueEnum;
 use inkwell::{AddressSpace, IntPredicate};
-use lin_common::tags::{TAG_ARRAY, TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_UINT64};
+use lin_common::tags::{TAG_ARRAY, TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_SUMNODE, TAG_UINT64};
 use lin_check::types::Type;
 use super::super::Codegen;
+use super::super::types::SlotStore;
 
 /// Returns `true` when `ty` is an integer-literal union (e.g. `DayOfWeek = 0|1|…|6`),
 /// meaning its runtime representation is a boxed `TaggedVal*` wrapping a small int.
@@ -24,7 +25,7 @@ fn sealed_seq_int_key_layout(fields: &indexmap::IndexMap<String, Type>) -> Optio
     // All values must share the same scalar type (no heap fields — those need retain).
     let mut it = fields.values();
     let first_ty = it.next().unwrap().clone();
-    if Codegen::sealed_field_kind(&first_ty).is_some() { return None; } // heap field
+    if Codegen::field_slot(&first_ty).is_heap() { return None; } // heap field
     for ty in it {
         if ty != &first_ty { return None; }
     }
@@ -177,7 +178,10 @@ impl<'ctx> Codegen<'ctx> {
             return res;
         }
         let unboxed = self.unbox_tagged_val_to_type(res, result_ty);
-        if Self::result_is_heap_pointer(result_ty) && unboxed.is_pointer_value() {
+        // An object result is already a fresh +1 (a sealed record is projected or aliased with a
+        // retain, an open object is `lin_union_force_to_map`'s +1 map): retaining it again leaked
+        // every record element an array pattern read out of a boxed `R[]` (#539).
+        if Self::result_is_heap_pointer(result_ty) && !matches!(result_ty, Type::Object { .. }) && unboxed.is_pointer_value() {
             self.emit_rc_retain_inline(unboxed.into_pointer_value());
         }
         self.builder.call(self.rt.tagged_release, &[res.into()], "");
@@ -205,6 +209,21 @@ impl<'ctx> Codegen<'ctx> {
             tagged
         } else {
             self.unbox_tagged_val_to_type(tagged, result_ty)
+        }
+    }
+
+    /// Read the inline tagged slot at `slot` (a BORROWED `TaggedVal*`) as a value of static type
+    /// `result_ty` (stage 7 / D2). A genuinely boxed result (`Union`, `AnyVal`, handles) is the slot
+    /// pointer itself: BORROWED, the lowerer takes the owning copy (`CloneBox`). A raw nullable record,
+    /// a sum, a nullable sum, a packed record or a packed array is PROJECTED into the packed form its
+    /// type implies — a fresh +1 the lowerer registers owned (`tagged_read_is_fresh`). Anything else
+    /// (string, array, closure, scalar) is unboxed out of the slot, borrowed.
+    pub(crate) fn tagged_slot_read_as(&mut self, slot: BasicValueEnum<'ctx>, result_ty: &Type) -> BasicValueEnum<'ctx> {
+        use lin_check::classify::{classify, TypeClass};
+        match classify(result_ty) {
+            TypeClass::Boxed(_) | TypeClass::NamedNullable => slot,
+            TypeClass::Sum | TypeClass::NullableSum => self.unbox_tagged_val_to_type(slot, result_ty),
+            _ => self.map_slot_to_result(slot, result_ty),
         }
     }
 
@@ -364,7 +383,9 @@ impl<'ctx> Codegen<'ctx> {
             let key_raw = self.builder.call(self.rt.unbox_ptr, &[key.into()], "ir_idxk_str").try_as_basic_value().unwrap_basic();
             let obj_tag = self.builder.call(self.rt.get_tag, &[obj.into()], "ir_idx_otag").try_as_basic_value().unwrap_basic().into_int_value();
             let is_map = self.builder.int_compare(IntPredicate::EQ, obj_tag, i8t.const_int(TAG_MAP as u64, false), "ir_idx_ismap");
-            let is_rec = self.builder.int_compare(IntPredicate::EQ, obj_tag, i8t.const_int(TAG_RECORD as u64, false), "ir_idx_isrec");
+            let is_rec_only = self.builder.int_compare(IntPredicate::EQ, obj_tag, i8t.const_int(TAG_RECORD as u64, false), "ir_idx_isrec");
+            let is_sum = self.builder.int_compare(IntPredicate::EQ, obj_tag, i8t.const_int(TAG_SUMNODE as u64, false), "ir_idx_issum");
+            let is_rec = self.builder.or(is_rec_only, is_sum, "ir_idx_isrecsum");
             let mget_b = self.context.append_basic_block(llvm_fn, "ir_idx_mget");
             let chk_rec_b = self.context.append_basic_block(llvm_fn, "ir_idx_chkrec");
             let rec_b = self.context.append_basic_block(llvm_fn, "ir_idx_recget");
@@ -383,8 +404,7 @@ impl<'ctx> Codegen<'ctx> {
             // Sealed record (TAG_RECORD) boxed in the AnyVal: descriptor-driven field read, returns an
             // OWNED +1 box (or null).
             self.builder.position_at_end(rec_b);
-            let rec_get_fn = self.get_or_declare_fn("lin_record_get_field", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-            let rec_res = self.builder.call(rec_get_fn, &[container.into(), key_raw.into()], "ir_idx_recget").try_as_basic_value().unwrap_basic();
+            let rec_res = self.emit_record_or_sumnode_get_field(obj_tag, container, key_raw);
             let rec_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(omrg);
             self.builder.position_at_end(onull_b);
@@ -444,20 +464,25 @@ impl<'ctx> Codegen<'ctx> {
                     return self.nullable_record_from_borrowed_tagged(tagged, &fields);
                 }
                 return if Self::is_union_type(result_ty) {
-                    // The IR lowering selected `Convention::Own` for this index (because
-                    // `key_ty.is_numeric()` fires before the map check in `index_result_convention`,
-                    // which only recognises a DIRECT `Type::Map` obj_ty — not a union wrapper).
-                    // That means the IR emits NO `CloneBox` and instead emits `Release(dst)` at
-                    // scope exit, expecting the result to be a fresh +1 owned box.
-                    // We satisfy that expectation by cloning the borrowed slot pointer here —
-                    // exactly the same clone the IR's `CloneBox` would have emitted for a Map result.
+                    // The result's ownership follows `index_result_convention`, which the lowerer and the ownership
+                    // passes read. An integer key is `Borrow` (the IR clones the slot itself), so hand back the
+                    // borrowed slot: cloning it here as well leaked one box per read (`it[1][2]` over
+                    // `type ITree = { Int32: ITree }`). Any other key (a boxed or float key) is `Own`: clone it.
+                    if lin_ir::ownership_verify::index_result_convention(obj_ty, key_ty) == lin_ir::ir::Convention::Borrow {
+                        return tagged;
+                    }
                     let clone_fn = self.get_or_declare_fn("lin_tagged_clone",
                         ptr_ty.fn_type(&[ptr_ty.into()], false));
                     self.builder.call(clone_fn, &[tagged.into()], "ir_nmget_clone").try_as_basic_value().unwrap_basic()
                 } else {
                     // Concrete result type (e.g. Int32): unbox the scalar directly from the
-                    // borrowed slot — no heap allocation needed.
-                    self.unbox_tagged_val_to_type(tagged, result_ty)
+                    // borrowed slot — no heap allocation needed. A plain heap result is retained so this arm
+                    // hands back +1 like every other union-receiver arm (the lowerer drops its own Retain, #395).
+                    let v = self.unbox_tagged_val_to_type(tagged, result_ty);
+                    if Self::index_heap_result_needs_retain(result_ty) && v.is_pointer_value() {
+                        self.emit_rc_retain_inline(v.into_pointer_value());
+                    }
+                    v
                 };
             }
         }
@@ -614,6 +639,22 @@ impl<'ctx> Codegen<'ctx> {
             // it back and PROJECT into a fresh SumNode so the consumer sees the packed repr the type
             // implies (the result is genuinely a SumNode — repr-consistent for verify).
             if Self::is_sum_type(result_ty) {
+                // Fast path: a keep-packed slot of this exact sum type is returned retained with no
+                // box allocation; anything else (materialised map, other layout, out of bounds) takes the
+                // general read below.
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let want_desc = self.sumnode_descriptor(result_ty);
+                let fast_fn = self.get_or_declare_fn("lin_array_get_sumnode",
+                    ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into(), ptr_ty.into()], false));
+                let fast = self.builder.call(fast_fn, &[container.into(), idx.into(), want_desc.into()], "ir_aget_kp")
+                    .try_as_basic_value().unwrap_basic();
+                let fast_bb = self.builder.get_insert_block().unwrap();
+                let fast_i = self.builder.ptr_to_int(fast.into_pointer_value(), self.context.i64_type(), "ir_aget_kp_i");
+                let hit = self.builder.int_compare(IntPredicate::NE, fast_i, self.context.i64_type().const_zero(), "ir_aget_kp_hit");
+                let slow_bb = self.context.append_basic_block(llvm_fn, "ir_aget_slow");
+                let merge_bb = self.context.append_basic_block(llvm_fn, "ir_aget_merge");
+                self.builder.conditional_branch(hit, merge_bb, slow_bb);
+                self.builder.position_at_end(slow_bb);
                 let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
                 let tagged = self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_sum").try_as_basic_value().unwrap_basic();
@@ -622,7 +663,12 @@ impl<'ctx> Codegen<'ctx> {
                 // `lin_array_get_tagged` returned a FRESH +1 box; the projection is an independent
                 // +1 node (a retained kept-packed node or a rebuilt one), so drop the box.
                 self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
-                return node;
+                let slow_end = self.builder.get_insert_block().unwrap();
+                self.builder.unconditional_branch(merge_bb);
+                self.builder.position_at_end(merge_bb);
+                let phi = self.builder.phi(ptr_ty, "ir_aget_sum_phi");
+                phi.add_incoming(&[(&fast, fast_bb), (&node, slow_end)]);
+                return phi.as_basic_value();
             }
             // `(T | Null)[]` element with a sealed-record `T` (ADR-095): the type-determined
             // representation of a `T | Null` value is a RAW struct pointer or null, never a
@@ -761,9 +807,17 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.call(self.rt.string_release, &[key_str.into()], "");
                 }
                 self.builder.call(self.rt.map_release, &[mat.into()], "");
-                // `owned` is a +1 box; the IR lowering's projection CloneBox (union result) clones it
-                // again into the binding's owned box — balanced. Match the surrounding repr.
-                return if Self::is_union_type(result_ty) { owned } else { self.unbox_tagged_val_to_type(owned, result_ty) };
+                // A union result IS the `owned` +1 box: the lowerer registers it owned with no follow-up clone
+                // (`lower::expr`, `obj_ty_is_sealed && is_union_ty(result)`; `rc_exact::index_result_fresh`).
+                // Any other result type is unboxed out of it and the lowerer then takes its own reference (a
+                // borrowed read), so the clone's +1 and its box shell are released here, after the unbox: the
+                // record (or the unboxed projection) keeps the payload alive.
+                if Self::is_union_type(result_ty) {
+                    return owned;
+                }
+                let unboxed = self.unbox_tagged_val_to_type(owned, result_ty);
+                self.builder.call(self.rt.tagged_release, &[owned.into()], "");
+                return unboxed;
             }
             return ptr_ty.const_null().into();
         }
@@ -807,8 +861,11 @@ impl<'ctx> Codegen<'ctx> {
             let i8t = self.context.i8_type();
             let is_map = self.builder.int_compare(
                 IntPredicate::EQ, obj_tag, i8t.const_int(TAG_MAP as u64, false), "ir_idx_is_map");
-            let is_record = self.builder.int_compare(
+            let is_record_only = self.builder.int_compare(
                 IntPredicate::EQ, obj_tag, i8t.const_int(TAG_RECORD as u64, false), "ir_idx_is_rec");
+            let is_sumnode = self.builder.int_compare(
+                IntPredicate::EQ, obj_tag, i8t.const_int(TAG_SUMNODE as u64, false), "ir_idx_is_sum");
+            let is_record = self.builder.or(is_record_only, is_sumnode, "ir_idx_is_recsum");
             let map_b = self.context.append_basic_block(llvm_fn, "ir_idx_map");
             let chk_rec = self.context.append_basic_block(llvm_fn, "ir_idx_chk_rec");
             let rec_b = self.context.append_basic_block(llvm_fn, "ir_idx_rec");
@@ -826,7 +883,15 @@ impl<'ctx> Codegen<'ctx> {
             // slice pointer into the container, not heap-allocated separately. Net: both live paths
             // (TAG_MAP and TAG_RECORD) exit `inner_mrg` / the phi with exactly +1 owned reference.
             // For concrete result_ty the borrow unbox path is fine (scalar extracted before inner_mrg).
-            let map_result = if Self::is_union_type(result_ty) {
+            // A `T | Null` sealed-record result is PROJECTED below into the raw nullable struct (a fresh +1 or
+            // null) on every arm, like every other nullable-record read (#384): the borrowed map slot is
+            // projected directly, so it is not cloned into a box first.
+            let nr_result_fields = if lin_ir::repr::union_nullable_record_read(obj_ty, key_ty, result_ty) {
+                Self::nullable_sealed_record_type(result_ty).cloned()
+            } else {
+                None
+            };
+            let map_result = if nr_result_fields.is_none() && Self::is_union_type(result_ty) {
                 let clone_fn = self.get_or_declare_fn(
                     "lin_tagged_clone",
                     ptr_ty.fn_type(&[ptr_ty.into()], false),
@@ -849,7 +914,10 @@ impl<'ctx> Codegen<'ctx> {
             let inner_phi = self.builder.phi(ptr_ty, "ir_idx_inner_phi");
             inner_phi.add_incoming(&[(&map_result, map_exit), (&null_res, no)]);
             let inner_result_ptr = inner_phi.as_basic_value();
-            let inner_unboxed = self.unbox_tagged_val_to_type(inner_result_ptr, result_ty);
+            let inner_unboxed = match &nr_result_fields {
+                Some(fields) => self.nullable_record_from_borrowed_tagged(inner_result_ptr, fields),
+                None => self.unbox_tagged_val_to_type(inner_result_ptr, result_ty),
+            };
             // Uniform +1: the TAG_RECORD arm below returns an OWNED concrete heap result, so retain the
             // borrowed map interior here too (null-safe), keeping every arm at +1 (see (B) below).
             if !Self::is_union_type(result_ty) && Self::index_heap_result_needs_retain(result_ty) && inner_unboxed.is_pointer_value() {
@@ -863,9 +931,7 @@ impl<'ctx> Codegen<'ctx> {
             // Stage 6a: TAG_RECORD arm — call lin_record_get_field, get owned box, unbox, release.
             self.builder.position_at_end(rec_b);
             let sealed_ptr = self.builder.call(self.rt.unbox_ptr, &[obj.into()], "ir_rec_sptr").try_as_basic_value().unwrap_basic();
-            let rec_get_fn = self.get_or_declare_fn("lin_record_get_field",
-                ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-            let rec_box = self.builder.call(rec_get_fn, &[sealed_ptr.into(), key_str.into()], "ir_recget").try_as_basic_value().unwrap_basic();
+            let rec_box = self.emit_record_or_sumnode_get_field(obj_tag, sealed_ptr, key_str);
             // rec_box is null (field not found) or an owned +1 TaggedVal*.
             //
             // TWO ownership paths depending on result_ty:
@@ -881,7 +947,12 @@ impl<'ctx> Codegen<'ctx> {
             //     LinMap for a sum-node field — so it must NOT be returned borrowed). The TAG_MAP arm
             //     retains its borrowed interior the same way, so both arms hand back +1 and the IR
             //     lowering registers the result owned WITHOUT a second retain (#173).
-            let rec_unboxed = self.unbox_tagged_val_to_type(rec_box, result_ty);
+            let rec_unboxed = if nr_result_fields.is_some() {
+                // Owned box (or null) -> raw `T | Null`: project (fresh +1 struct / null) and drop the box.
+                self.finish_owned_box_result(rec_box, result_ty)
+            } else {
+                self.unbox_tagged_val_to_type(rec_box, result_ty)
+            };
             if !Self::is_union_type(result_ty) {
                 if Self::index_heap_result_needs_retain(result_ty) && rec_unboxed.is_pointer_value() {
                     self.emit_rc_retain_inline(rec_unboxed.into_pointer_value());
@@ -903,6 +974,13 @@ impl<'ctx> Codegen<'ctx> {
         let tagged = self.inline_map_get_str(container, key_str, "ir_oget");
         if Self::sealed_array_elem(result_ty).is_some() {
             return self.read_sealed_array_slot_owned(tagged, result_ty);
+        }
+        // `T | Null` sealed-record result (a generic wrapper `{ "v": T }` instantiated with a nullable record): the slot holds
+        // the boxed value; project it into the raw nullable struct (a fresh +1, or null) exactly as the typed-map arm does. Without
+        // this the borrowed slot box itself was handed on as the raw pointer and released as a struct (#371).
+        if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
+            let fields = fields.clone();
+            return self.nullable_record_from_borrowed_tagged(tagged, &fields);
         }
         self.unbox_tagged_val_to_type(tagged, result_ty)
     }
@@ -1021,7 +1099,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         let val_is_fresh_box = !Self::is_union_type(val_ty);
         let val_tagged = if val_is_fresh_box {
-            self.box_value(value, val_ty)
+            self.box_for_slot(value, val_ty, elem_ty)
         } else { value };
         self.builder.call(self.rt.map_set,
             &[map_ptr.into(), key_ptr.into(), val_tagged.into()], "");
@@ -1049,7 +1127,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         let val_is_fresh_box = !Self::is_union_type(val_ty);
         let val_tagged = if val_is_fresh_box {
-            self.box_value(value, val_ty)
+            self.box_for_slot(value, val_ty, elem_ty)
         } else { value };
         self.builder.call(self.rt.map_set_int,
             &[map_ptr.into(), int_key.into(), val_tagged.into()], "");
@@ -1355,7 +1433,11 @@ impl<'ctx> Codegen<'ctx> {
             // the lowerer redirects all compile-time-literal keys to FieldSet before this.
             // All dynamic objects are TAG_MAP (LinMap*); route dynamic-key writes through lin_map_set.
             Type::Object { .. } | Type::Named(_) => {
-                if obj.is_pointer_value() && key.is_pointer_value() {
+                if obj.is_pointer_value() && key.is_pointer_value() && Self::sealed_scalar_fields(obj_ty).is_some() {
+                    // A PACKED record written through a runtime key: store by name.
+                    let key_str = resolve_obj_key(self, key);
+                    self.emit_record_set_by_name(obj, key_str, value, val_ty, val_repr);
+                } else if obj.is_pointer_value() && key.is_pointer_value() {
                     let key_str = resolve_obj_key(self, key);
                     self.emit_map_set(obj, key_str, value, val_ty, &Type::TypeVar(u32::MAX), &lin_ir::repr::Repr::boxed_opaque());
                 }
@@ -1547,6 +1629,106 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(owned_set, &[arr.into(), idx.into(), boxed.into()], "");
     }
 
+    /// Owned `+1` box of field `key` of a boxed `TAG_RECORD` or `TAG_SUMNODE` value `obj` (`tag` is its
+    /// runtime tag, `payload` the unboxed struct / node pointer): the descriptor-driven reader that
+    /// matches the representation.
+    fn emit_record_or_sumnode_get_field(
+        &mut self,
+        tag: inkwell::values::IntValue<'ctx>,
+        payload: BasicValueEnum<'ctx>,
+        key: BasicValueEnum<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let is_sum = self.builder.int_compare(
+            IntPredicate::EQ, tag, self.context.i8_type().const_int(TAG_SUMNODE as u64, false), "rsg_is_sum");
+        let sum_b = self.context.append_basic_block(llvm_fn, "rsg_sum");
+        let rec_b = self.context.append_basic_block(llvm_fn, "rsg_rec");
+        let mrg = self.context.append_basic_block(llvm_fn, "rsg_mrg");
+        self.builder.conditional_branch(is_sum, sum_b, rec_b);
+        self.builder.position_at_end(sum_b);
+        let sum_fn = self.get_or_declare_fn("lin_sumnode_get_field", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let sum_res = self.builder.call(sum_fn, &[payload.into(), key.into()], "rsg_sumget").try_as_basic_value().unwrap_basic();
+        let sum_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(mrg);
+        self.builder.position_at_end(rec_b);
+        let rec_fn = self.get_or_declare_fn("lin_record_get_field", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let rec_res = self.builder.call(rec_fn, &[payload.into(), key.into()], "rsg_recget").try_as_basic_value().unwrap_basic();
+        let rec_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(mrg);
+        self.builder.position_at_end(mrg);
+        let phi = self.builder.phi(ptr_ty, "rsg_phi");
+        phi.add_incoming(&[(&sum_res, sum_exit), (&rec_res, rec_exit)]);
+        phi.as_basic_value()
+    }
+
+    /// Store `value` into the packed record `obj` through a RUNTIME key (`lin_record_set_field`): the
+    /// value is boxed BY REPR for the call (the runtime retains what it keeps; the box is reclaimed
+    /// here): a raw nullable record / `S | Null` / sum node is boxed from its raw pointer, a packed
+    /// record by pointer (`TAG_RECORD`, so a same-layout record is aliased), a packed array
+    /// keep-packed, a boxed union as is.
+    pub(crate) fn emit_record_set_by_name(
+        &mut self,
+        obj: BasicValueEnum<'ctx>,
+        key_str: BasicValueEnum<'ctx>,
+        value: BasicValueEnum<'ctx>,
+        val_ty: &Type,
+        val_repr: &lin_ir::repr::Repr,
+    ) {
+        self.emit_payload_set_by_name("lin_record_set_field", obj, key_str, value, val_ty, val_repr);
+    }
+
+    /// By-name field write through the runtime setter `setter` (`lin_record_set_field` for a sealed
+    /// record, `lin_sumnode_set_field` for a sum node): boxes `value` for the slot and drops the
+    /// transient box afterwards.
+    pub(crate) fn emit_payload_set_by_name(
+        &mut self,
+        setter: &str,
+        obj: BasicValueEnum<'ctx>,
+        key_str: BasicValueEnum<'ctx>,
+        value: BasicValueEnum<'ctx>,
+        val_ty: &Type,
+        val_repr: &lin_ir::repr::Repr,
+    ) {
+    let ptr_ty = self.context.ptr_type(AddressSpace::default());
+    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+    enum Rel { None, All, Shell }
+    let (val_tagged, rel) = if value.is_pointer_value() && val_repr.nullable_sumnode_sum_ty().is_some() {
+        let sum_ty = val_repr.nullable_sumnode_sum_ty().unwrap().clone();
+        (self.box_nullable_sumnode(value.into_pointer_value(), &sum_ty, llvm_fn), Rel::All)
+    } else if value.is_pointer_value() && val_repr.sumnode_sum_ty().is_some() {
+        let sum_ty = val_repr.sumnode_sum_ty().unwrap().clone();
+        let o = self.sumnode_materialize_to_object(value, &sum_ty, llvm_fn);
+        (self.box_map_of(o), Rel::All)
+    } else if value.is_pointer_value() && val_repr.nullable_record_fields().is_some() {
+        (self.box_nullable_record(value.into_pointer_value(), llvm_fn), Rel::All)
+    } else if value.is_pointer_value() && Self::sealed_fields(val_ty).is_some() {
+        (self.builder.call(self.rt.box_record, &[value.into()], "rk_boxrec").try_as_basic_value().unwrap_basic(), Rel::All)
+    } else if value.is_pointer_value() && val_repr.packed_sealed_array_layout().is_some() {
+        (self.compile_ir_box_keep_packed(value, true), Rel::Shell)
+    } else if Self::is_union_type(val_ty) {
+        (value, Rel::None)
+    } else {
+        let b = self.box_value(value, val_ty);
+        let materialised = Self::sealed_array_elem(val_ty).is_some() || Self::is_sum_type(val_ty);
+        (b, if materialised { Rel::All } else { Rel::Shell })
+    };
+    let f = self.get_or_declare_fn(setter,
+        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+    self.builder.call(f, &[obj.into(), key_str.into(), val_tagged.into()], "");
+    if val_tagged.is_pointer_value() {
+        match rel {
+            Rel::None => {}
+            Rel::All => { self.builder.call(self.rt.tagged_release, &[val_tagged.into()], ""); }
+            Rel::Shell => {
+                let free_shell = self.get_or_declare_fn("lin_tagged_free_box",
+                    self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                self.builder.call(free_shell, &[val_tagged.into()], "");
+            }
+        }
+    }
+    }
+
     /// String-keyed store into a union/`T|Null` container that may hold a Json object/map (TAG_MAP)
     /// or sealed record (TAG_RECORD). This is the write analogue of the tag-dispatched read in
     /// `compile_ir_index`: a NESTED typed map's inner write (`outer[a][b] = v`, where `outer[a]`
@@ -1598,9 +1780,26 @@ impl<'ctx> Codegen<'ctx> {
         // there is no packed buffer to keep-pack — pass the fail-safe boxed repr.
         self.emit_map_set(container, key_str, value, val_ty, &elem, &lin_ir::repr::Repr::boxed_opaque());
         self.builder.unconditional_branch(mrg);
-        // Non-TAG_MAP fallback (e.g. TAG_RECORD): route through map_set for uniformity.
+        // A boxed PACKED record (TAG_RECORD): its payload is a sealed struct, NOT a map, so the write
+        // goes by name (`lin_record_set_field`); any other non-map payload is a null/scalar and ignored.
         self.builder.position_at_end(obj_b);
-        self.emit_map_set(container, key_str, value, val_ty, &elem, &lin_ir::repr::Repr::boxed_opaque());
+        let is_rec = self.builder.int_compare(IntPredicate::EQ, tag, i8t.const_int(lin_common::tags::TAG_RECORD as u64, false), "set_is_rec");
+        let rec_b = self.context.append_basic_block(llvm_fn, "set_rec");
+        let skip_b = self.context.append_basic_block(llvm_fn, "set_skip");
+        self.builder.conditional_branch(is_rec, rec_b, skip_b);
+        self.builder.position_at_end(rec_b);
+        self.emit_record_set_by_name(container, key_str, value, val_ty, &lin_ir::repr::Repr::boxed_opaque());
+        self.builder.unconditional_branch(mrg);
+        self.builder.position_at_end(skip_b);
+        // A keep-packed sum node (TAG_SUMNODE): the write goes by name into the node's payload.
+        let is_sum = self.builder.int_compare(IntPredicate::EQ, tag, i8t.const_int(TAG_SUMNODE as u64, false), "set_is_sum");
+        let sum_b = self.context.append_basic_block(llvm_fn, "set_sum");
+        let none_b = self.context.append_basic_block(llvm_fn, "set_none");
+        self.builder.conditional_branch(is_sum, sum_b, none_b);
+        self.builder.position_at_end(sum_b);
+        self.emit_payload_set_by_name("lin_sumnode_set_field", container, key_str, value, val_ty, &lin_ir::repr::Repr::boxed_opaque());
+        self.builder.unconditional_branch(mrg);
+        self.builder.position_at_end(none_b);
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(mrg);
     }
@@ -1731,6 +1930,16 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         let base = obj.into_pointer_value();
         let fld_ty = fields.get(field).cloned().unwrap_or(Type::Null);
+        // Stage 7 / D2: a TAGGED slot is a 16-byte inline `TaggedVal`, so its address IS a borrowed
+        // `TaggedVal*` — exactly what a `lin_map_get` of the same field used to return. A boxed
+        // (union) result is that pointer; any other result is read out of it the way the map path did
+        // (`map_slot_to_result`: unbox, or project into the packed form the type implies).
+        if Self::field_slot(&fld_ty).is_tagged() {
+            let p = unsafe {
+                self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_tag_slot")
+            };
+            return self.tagged_slot_read_as(p.into(), result_ty);
+        }
         // Pure-IntLit-union: physical slot is i32 (4 bytes); do NOT call llvm_type which would
         // return ptr (8 bytes). Load as i32; callers that need a TaggedVal* must box explicitly.
         let llvm_fld = if fld_ty.is_pure_int_lit_union() {
@@ -1774,6 +1983,7 @@ impl<'ctx> Codegen<'ctx> {
         obj_ty: &Type,
         val_ty: &Type,
         obj_repr: &lin_ir::repr::Repr,
+        val_repr: &lin_ir::repr::Repr,
     ) {
         // The fields come from the repr (the proven packed layout); fall back to the static type's
         // sealed fields if the repr did not carry them (should not happen — verifier asserts packed).
@@ -1792,54 +2002,19 @@ impl<'ctx> Codegen<'ctx> {
         let p = unsafe {
             self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_set_fld_p")
         };
-        let is_heap = Self::sealed_field_kind(&fld_ty).is_some();
-        // Pure IntLit-union: physical slot is i32, but the incoming value is a TaggedVal* (pointer).
-        // Unbox to i32 before the scalar store path.
-        if fld_ty.is_pure_int_lit_union() && value.is_pointer_value() {
-            let i32_val = self.builder.call(self.rt.unbox_int32, &[value.into()], "ilu_set_unbox")
-                .try_as_basic_value().unwrap_basic();
-            self.builder.store(p, i32_val);
-            return;
-        }
-        // Coerce a representation-mismatched source into the field's layout (a narrower/wider scalar,
-        // or an unsealed `{...}` / Json projected into a nested sealed field). A repr-changing coerce
-        // yields a FRESH +1 we then own (and must NOT additionally retain below).
-        let repr_change = Self::sealed_repr_differs(val_ty, &fld_ty);
-        let stored = if repr_change { self.compile_ir_coerce(value, val_ty, &fld_ty) } else { value };
-        if is_heap {
-            // Release the OLD heap pointer the slot held (balanced against its construction/prior-set
-            // +1), then store and take a fresh +1 for the struct. A repr-changing coerce already
-            // produced an owned +1, so only retain when the source was stored verbatim (borrowed).
-            let old = self.builder.load(self.context.ptr_type(AddressSpace::default()), p, "sealed_set_old");
-            // A SumNode field (`KIND_SUMNODE_FIELD`) stores a raw `*SumNode`, NOT a `*TaggedVal`.
-            // Routing it through `emit_release` with a Union/TypeVar type would call
-            // `lin_tagged_release`, which reads offset-0 as a tag byte → wrong-tag dealloc → UAF.
-            // Derive the field's physical repr and call the repr-aware release.
-            let fld_repr = if Self::sealed_field_kind(&fld_ty) == Some(Self::KIND_SUMNODE_FIELD) {
-                lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::SumNode { sum_ty: fld_ty.clone() })
-            } else {
-                lin_ir::repr::Repr::boxed_opaque()
-            };
-            self.emit_release_repr(old, &fld_ty, &fld_repr);
-            self.builder.store(p, stored);
-            if !repr_change && stored.is_pointer_value() {
-                self.emit_rc_retain_inline(stored.into_pointer_value());
-            }
-        } else {
-            // Scalar field: a plain store (coerced to the field width above). No RC.
-            self.builder.store(p, stored);
-        }
+        let raw_nr = val_repr.nullable_record_fields().is_some();
+        self.store_field_slot(p, &fld_ty, value, val_ty, SlotStore { owned: false, replace_old: true, raw_nullable_record: raw_nr });
     }
 
     /// FUSED `arr[idx].field` over a SEALED-RECORD ARRAY: a single constant-offset scalar load from
-    /// the element — no per-element struct materialization. Dispatches on the array's repr:
+    /// the element — no per-element struct materialization. Dispatches on the runtime `elem_tag`:
     ///
-    /// - **0xFE inline** (`arr_repr.is_inline_sealed_array()`): element payload at
-    ///   `data + actual*stride + (field_off - SEALED_HEADER)`. Stride is loaded from `arr+32`.
-    ///   OOB cold-path: `lin_sealed_array_elem_ptr(arr, idx)` (faults).
+    /// - **0xFD pointer-backed** (what compiled code builds): struct pointer at
+    ///   `*(ptr*)(data + actual*8)`; field at `sptr + field_off` (full struct-relative offset).
+    ///   OOB: `lin_sealed_ptr_array_get_ptr`.
     ///
-    /// - **0xFD pointer-backed** (default): struct pointer at `*(ptr*)(data + actual*8)`; field at
-    ///   `sptr + field_off` (full struct-relative offset). OOB: `lin_sealed_ptr_array_get_ptr`.
+    /// - **0xFE inline** (only produced by the runtime `frozen()` repack): element payload at
+    ///   `data + actual*stride + (field_off - SEALED_HEADER)`; stride is loaded from `arr+32`.
     ///
     /// `arr_ty` is `Array(elem)`. LinArray layout: len u64 @ 8, data ptr @ 24, stride u64 @ 32.
     pub(crate) fn compile_ir_sealed_array_field_get(
@@ -1859,62 +2034,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         let arr_ptr = arr.into_pointer_value();
 
-        // ── 0xFC Columnar fast path (BEFORE the PackedSealedArray early-return guard) ─────────
-        // Two-pointer-load + stride-N load: col_ptrs @ arr+24; col_ptr = col_ptrs[col_idx];
-        // elem_ptr = col_ptr + i * elem_size.
-        if arr_repr.is_columnar_array() {
-            let col_fields = arr_repr.columnar_array_layout().unwrap().clone();
-            let col_idx = match Self::col_field_index(&col_fields, field) {
-                Some(i) => i,
-                None => return self.null_value_for(result_ty),
-            };
-            let fld_ty_col = col_fields.get(field).cloned().unwrap_or(Type::Null);
-            let (_, elem_sz) = Self::col_field_kind_and_size(&fld_ty_col);
-            let elem_sz = elem_sz as u64;
-            let llvm_fld_col = self.llvm_type(&fld_ty_col);
-
-            // Normalise idx to i64.
-            let idx_i64 = if idx.is_int_value() {
-                let iv = idx.into_int_value();
-                if iv.get_type().get_bit_width() == 64 { iv } else { self.builder.int_s_extend(iv, i64_ty, "carr_idx64") }
-            } else {
-                self.unbox_value(idx, &Type::Int64).into_int_value()
-            };
-            // len @ arr+8; bounds-check; wrap negative index.
-            let len_p = unsafe { self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(8, false)], "carr_len_p") };
-            let len = self.builder.load(i64_ty, len_p, "carr_len").into_int_value();
-            let zero = i64_ty.const_zero();
-            let is_neg = self.builder.int_compare(IntPredicate::SLT, idx_i64, zero, "carr_neg");
-            let wrapped = self.builder.int_add(len, idx_i64, "carr_wrap");
-            let actual = self.builder.select(is_neg, wrapped, idx_i64, "carr_actual").into_int_value();
-            let oob = self.builder.int_compare(IntPredicate::UGE, actual, len, "carr_oob");
-
-            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-            let ok_b  = self.context.append_basic_block(llvm_fn, "carr_ok");
-            let oob_b = self.context.append_basic_block(llvm_fn, "carr_oob");
-            self.builder.conditional_branch(oob, oob_b, ok_b);
-            // OOB: fault via lin_sealed_array_elem_ptr (reuses the 0xFE fault path).
-            self.builder.position_at_end(oob_b);
-            let elem_fn = self.get_or_declare_fn("lin_sealed_array_elem_ptr",
-                ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-            self.builder.call(elem_fn, &[arr_ptr.into(), idx_i64.into()], "carr_oob_call");
-            self.builder.unreachable();
-
-            self.builder.position_at_end(ok_b);
-            // col_ptrs = *(ptr*)(arr + 24)
-            let col_ptrs_pp = unsafe { self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(24, false)], "carr_cpp") };
-            let col_ptrs = self.builder.load(ptr_ty, col_ptrs_pp, "carr_colptrs").into_pointer_value();
-            // col_ptr = col_ptrs[col_idx]  (col_ptrs is an array of pointers, each 8 bytes on 64-bit)
-            let col_ptr_p = unsafe { self.builder.gep(self.context.i8_type(), col_ptrs, &[i64_ty.const_int((col_idx * 8) as u64, false)], "carr_cp_p") };
-            let col_ptr = self.builder.load(ptr_ty, col_ptr_p, "carr_cp").into_pointer_value();
-            // elem_ptr = col_ptr + actual * elem_size
-            let byte_off = self.builder.int_mul(actual, i64_ty.const_int(elem_sz, false), "carr_boff");
-            let elem_p = unsafe { self.builder.gep(self.context.i8_type(), col_ptr, &[byte_off], "carr_ep") };
-            let loaded = self.builder.load(llvm_fld_col, elem_p, "carr_val");
-            return if &fld_ty_col == result_ty { loaded } else { self.compile_ir_coerce(loaded, &fld_ty_col, result_ty) };
-        }
-
-        // ── 0xFE / 0xFD packed sealed array path ─────────────────────────────────────────────
+        // ── packed sealed array path: 0xFD, or a `frozen()`-repacked 0xFE detected via runtime elem_tag ──
         let Some(fields) = arr_repr.packed_sealed_array_layout() else {
             return ptr_ty.const_null().into();
         };
@@ -1925,8 +2045,6 @@ impl<'ctx> Codegen<'ctx> {
         let (field_off, _total) = Self::sealed_field_layout(&fields, field);
         let fld_ty = fields.get(field).cloned().unwrap_or(Type::Null);
         let llvm_fld = self.llvm_type(&fld_ty);
-
-        let is_inline = arr_repr.is_inline_sealed_array();
 
         // Normalise idx to i64.
         let idx = if idx.is_int_value() {
@@ -1950,17 +2068,11 @@ impl<'ctx> Codegen<'ctx> {
         let oob_b = self.context.append_basic_block(llvm_fn, "sarr_oob");
         self.builder.conditional_branch(oob, oob_b, ok_b);
 
-        // Cold OOB path: delegate to a runtime fault function (same for both layouts).
+        // Cold OOB path: delegate to a runtime fault function.
         self.builder.position_at_end(oob_b);
-        if is_inline {
-            let elem_fn = self.get_or_declare_fn("lin_sealed_array_elem_ptr",
-                ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-            self.builder.call(elem_fn, &[arr_ptr.into(), idx.into()], "sarr_oob_call");
-        } else {
-            let elem_fn = self.get_or_declare_fn("lin_sealed_ptr_array_get_ptr",
-                ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-            self.builder.call(elem_fn, &[arr_ptr.into(), idx.into()], "sarr_oob_call");
-        }
+        let elem_fn = self.get_or_declare_fn("lin_sealed_ptr_array_get_ptr",
+            ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        self.builder.call(elem_fn, &[arr_ptr.into(), idx.into()], "sarr_oob_call");
         self.builder.unreachable();
 
         self.builder.position_at_end(ok_b);
@@ -1968,15 +2080,7 @@ impl<'ctx> Codegen<'ctx> {
         let data_pp = unsafe { self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(24, false)], "sarr_data_pp") };
         let data = self.builder.load(ptr_ty, data_pp, "sarr_data").into_pointer_value();
 
-        let fld_p = if is_inline {
-            // 0xFE inline (statically known): stride from arr+32; field at data + actual*stride + payload_off.
-            let stride_pp = unsafe { self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(32, false)], "sarr_str_p") };
-            let stride = self.builder.load(i64_ty, stride_pp, "sarr_stride").into_int_value();
-            let elem_off = self.builder.int_mul(actual, stride, "sarr_elem_off");
-            let payload_off = field_off - Self::SEALED_HEADER;
-            let byte_off = self.builder.int_add(elem_off, i64_ty.const_int(payload_off, false), "sarr_byte_off");
-            unsafe { self.builder.gep(self.context.i8_type(), data, &[byte_off], "sarr_fld_p") }
-        } else {
+        let fld_p = {
             // repr is 0xFD (or unknown/container-sourced). Check the runtime elem_tag to handle
             // 0xFE arrays that escaped via a container store (Phase-2: the array pointer was kept
             // packed and stored into a map value / record field; on read-back the repr is not
@@ -2020,6 +2124,39 @@ impl<'ctx> Codegen<'ctx> {
         };
         let loaded = self.builder.load(llvm_fld, fld_p, "sarr_fld");
         if &fld_ty == result_ty { loaded } else { self.compile_ir_coerce(loaded, &fld_ty, result_ty) }
+    }
+
+    fn bafg_is_numeric_scalar(ty: &Type) -> bool {
+        matches!(ty, Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8
+            | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::Float32 | Type::Float64 | Type::IntLit(_))
+    }
+
+    /// Unbox a BORROWED field box for the fused boxed-array read (#331). A null box (missing field,
+    /// non-record element) must not reach `lin_unbox_int32/float64/bool`, which dereference it: a
+    /// numeric scalar result is zero / false there; pointer unboxes are already null-safe.
+    fn bafg_unbox_null_safe(&mut self, tagged: BasicValueEnum<'ctx>, ty: &Type) -> BasicValueEnum<'ctx> {
+        if !Self::bafg_is_numeric_scalar(ty) || !tagged.is_pointer_value() {
+            return self.unbox_tagged_val_to_type(tagged, ty);
+        }
+        let zero: BasicValueEnum<'ctx> = match self.llvm_type(ty) {
+            inkwell::types::BasicTypeEnum::IntType(t) => t.const_zero().into(),
+            inkwell::types::BasicTypeEnum::FloatType(t) => t.const_zero().into(),
+            _ => return self.unbox_tagged_val_to_type(tagged, ty),
+        };
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let is_null = self.emit_tagged_is_null(tagged.into_pointer_value());
+        let hit = self.context.append_basic_block(llvm_fn, "bafg_unbox");
+        let mrg = self.context.append_basic_block(llvm_fn, "bafg_unbox_mrg");
+        let pred = self.builder.get_insert_block().unwrap();
+        self.builder.conditional_branch(is_null, mrg, hit);
+        self.builder.position_at_end(hit);
+        let v = self.unbox_tagged_val_to_type(tagged, ty);
+        let hit_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(mrg);
+        self.builder.position_at_end(mrg);
+        let phi = self.builder.phi(v.get_type(), "bafg_unbox_phi");
+        phi.add_incoming(&[(&zero, pred), (&v, hit_exit)]);
+        phi.as_basic_value()
     }
 
     /// `arr[index][field]` for a BOXED `Object[]` whose element is a sealed/typed record stored as a
@@ -2074,29 +2211,55 @@ impl<'ctx> Codegen<'ctx> {
         let is_map_tag = self.builder.int_compare(
             inkwell::IntPredicate::EQ, elem_tag,
             i8_ty.const_int(lin_common::tags::TAG_MAP as u64, false), "bafg_is_map");
+        let is_rec_tag = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, elem_tag,
+            i8_ty.const_int(lin_common::tags::TAG_RECORD as u64, false), "bafg_is_rec");
         let map_bb = self.context.append_basic_block(llvm_fn, "bafg_map");
+        let chk_rec_bb = self.context.append_basic_block(llvm_fn, "bafg_chk_rec");
+        let rec_bb = self.context.append_basic_block(llvm_fn, "bafg_rec");
         let no_bb = self.context.append_basic_block(llvm_fn, "bafg_no");
         let merge_bb = self.context.append_basic_block(llvm_fn, "bafg_merge");
-        self.builder.conditional_branch(is_map_tag, map_bb, no_bb);
-        // TAG_MAP branch: use map_get
+        self.builder.conditional_branch(is_map_tag, map_bb, chk_rec_bb);
+        // TAG_MAP branch: use map_get (borrowed interior box), unbox to the field type.
         self.builder.position_at_end(map_bb);
         let map_tagged = self.builder.call(self.rt.map_get, &[inner_obj.into(), key_str.into()], "bafg_mget")
             .try_as_basic_value().unwrap_basic();
+        let map_val = self.bafg_unbox_null_safe(map_tagged, result_ty);
         let map_pred = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_bb);
-        // Non-map fallback: return null.
+        // TAG_RECORD branch (#330): the element is a sealed struct (e.g. pushed from a typed record
+        // value), not a LinMap. `lin_record_get_field` returns an OWNED box; unbox it and, for a heap
+        // payload, drop the box again. The struct still holds the payload, so the result is BORROWED
+        // exactly like the map arm (the lowerer fuses only scalar / String / Array fields here).
+        self.builder.position_at_end(chk_rec_bb);
+        self.builder.conditional_branch(is_rec_tag, rec_bb, no_bb);
+        self.builder.position_at_end(rec_bb);
+        let rec_val = if Self::bafg_is_numeric_scalar(result_ty) {
+            // Scalar field: unboxed read, no allocation, 0 for a missing field.
+            let raw = self.builder.call(self.rt.record_read_i64, &[inner_obj.into(), key_str.into()], "bafg_ri64")
+                .try_as_basic_value().unwrap_basic().into_int_value();
+            self.i64_to_sealed_field_llvm(raw, result_ty)
+        } else {
+            let rec_get_fn = self.get_or_declare_fn("lin_record_get_field",
+                ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+            let rec_box = self.builder.call(rec_get_fn, &[inner_obj.into(), key_str.into()], "bafg_recget")
+                .try_as_basic_value().unwrap_basic();
+            let v = self.bafg_unbox_null_safe(rec_box, result_ty);
+            self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
+            v
+        };
+        let rec_pred = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        // Anything else: Null.
         self.builder.position_at_end(no_bb);
-        let no_tagged: BasicValueEnum<'ctx> = ptr_ty.const_null().into();
+        let no_val = self.bafg_unbox_null_safe(ptr_ty.const_null().into(), result_ty);
         let no_pred = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_bb);
         // merge
         self.builder.position_at_end(merge_bb);
-        let tagged_phi = self.builder.phi(ptr_ty, "bafg_phi");
-        tagged_phi.add_incoming(&[(&map_tagged, map_pred), (&no_tagged, no_pred)]);
-        let tagged = tagged_phi.as_basic_value();
-        // Coerce the (borrowed interior) field value to the field's declared type. The lowerer
-        // registers `dst` owned and retains for an RC result, so this borrowed read is balanced.
-        self.unbox_tagged_val_to_type(tagged, result_ty)
+        let phi = self.builder.phi(map_val.get_type(), "bafg_phi");
+        phi.add_incoming(&[(&map_val, map_pred), (&rec_val, rec_pred), (&no_val, no_pred)]);
+        phi.as_basic_value()
     }
 
     pub(crate) fn compile_ir_field_get(&mut self, obj: BasicValueEnum<'ctx>, field: &str, obj_ty: &Type, result_ty: &Type, obj_repr: &lin_ir::repr::Repr) -> BasicValueEnum<'ctx> {
@@ -2295,7 +2458,7 @@ impl<'ctx> Codegen<'ctx> {
         let kp_exit = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_b);
         self.builder.position_at_end(rebuild_b);
-        let rebuilt = self.sealed_array_rebuild_from_boxed(arr_raw.into(), result_ty);
+        let rebuilt = self.sealed_array_rebuild_from_boxed(arr_raw.into(), result_ty, false);
         let rebuild_exit = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_b);
         self.builder.position_at_end(merge_b);
@@ -2313,7 +2476,7 @@ impl<'ctx> Codegen<'ctx> {
     ///
     /// Exactly mirrors the runtime semantics:
     ///   - Empty slot marker: `slot_hash == 0`
-    ///   - Hash: FNV-1a over key bytes (init=0xcbf29ce484222325, mul=0x100000001b3, 0→1)
+    ///   - Hash: FNV-1a over key bytes (init=0xcbf29ce484222325, mul=0x100000001b3, ASCII state in bits 55-56, never 0; see lin_common::hash)
     ///   - Key equality: `lin_string_eq`
     ///   - Return: for VKIND_MIXED an interior pointer to the 16-byte `TaggedVal` in the slot;
     ///     for homogeneous an entry-block-alloca `TaggedVal` built from `(value_kind_u8, payload)`.

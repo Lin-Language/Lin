@@ -58,7 +58,7 @@ val s = suite("routing", [
 
   // --- reconstructPath ---
   test("reconstructPath source==target returns single node", () => [
-    expect(reconstructPath({  }, "A", "A")).toBe(["A"])
+    expect(reconstructPath({}, "A", "A")).toBe(["A"])
   ]),
 
   test("reconstructPath follows prev pointers", () =>

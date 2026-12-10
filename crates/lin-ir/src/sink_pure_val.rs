@@ -620,7 +620,7 @@ fn is_impure_return_type(ty: &Type) -> bool {
         // Function types are values, not impure by themselves.
         Type::Function { .. } => false,
         // Promise, Stream, Shared, opaque handles (Opaque): conservatively impure.
-        Type::Promise(_) | Type::Stream(_) | Type::Shared(_) | Type::Opaque(_) => true,
+        Type::Promise(_) | Type::Stream(_) | Type::Shared(_) | Type::Opaque(..) => true,
         // Never: unreachable, treat as pure.
         Type::Never => false,
     }

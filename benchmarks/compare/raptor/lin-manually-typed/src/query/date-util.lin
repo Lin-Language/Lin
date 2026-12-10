@@ -2,8 +2,10 @@ import { Date } from "std/datetime"
 import { padStart, toString } from "std/string"
 import { parseUInt32 } from "std/number"
 
-// 
+//
 // Convert a Date object into a numeric representation e.g. 20190417
-// 
+//
 export val getDateNumber = (date: Date): UInt32 =>
-  parseUInt32("${ date["year"] }${ date["month"].toString().padStart(2, "0") }${ date["day"].toString().padStart(2, "0") }")
+  parseUInt32(
+    "${date["year"]}${date["month"].toString().padStart(2, "0")}${date["day"].toString().padStart(2, "0")}"
+  )

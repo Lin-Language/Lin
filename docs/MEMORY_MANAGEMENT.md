@@ -63,7 +63,6 @@ pub struct LinArray {
 | a scalar tag (`TAG_INT32`, `TAG_FLOAT64`, `TAG_UINT8`, …) | **flat scalar** — raw `T` elements, no per-element box | none (no pointers) |
 | `0xFE` (`SEALED_ARRAY_TAG`) | inline contiguous **sealed-record payloads** (header-less, `elem_stride` apart) | descriptor-walk each slot |
 | `0xFD` (`SEALED_PTR_ARRAY_TAG`) | pointer-backed sealed-record elements | release each pointer |
-| `0xFC` (`COLUMNAR_ARRAY_TAG`, `columnar.rs`) | struct-of-arrays columnar layout | release columns |
 
 All variants share `lin_array_release`, which dispatches on `elem_tag` at drop time. Flat scalar arrays skip element recursion entirely.
 
@@ -109,7 +108,7 @@ All closures use this uniform 48-byte layout and the `fn_ptr(env_ptr, args...)` 
 
 Both are unboxed, descriptor-driven, refcount-first headers of **24 bytes** (`SEALED_HEADER` / `SUMNODE_HEADER`):
 
-- **Sealed record** (`sealed.rs`, `TAG_RECORD`): `[ u32 refcount | u32 size | u64 desc_ptr | inline fields… ]`. `desc_ptr` is a static, codegen-emitted field descriptor (a count plus `KIND_*` bytes: `KIND_STRING`/`KIND_ARRAY`/`KIND_SEALED`/`KIND_MAP`/`KIND_SUMNODE_FIELD`), or null for a scalar-only record. `lin_sealed_release(ptr, size)` walks the descriptor, releases each heap field, then frees; `lin_sealed_release_self(ptr)` reads `size` from the header first.
+- **Sealed record** (`sealed.rs`, `TAG_RECORD`): `[ u32 refcount | u32 size | u64 desc_ptr | inline fields… ]`. `desc_ptr` is a static, codegen-emitted field descriptor (a count plus `KIND_*` bytes: `KIND_STRING`/`KIND_ARRAY`/`KIND_SEALED`/`KIND_MAP`/`KIND_SUMNODE_FIELD`/`KIND_TAGGED`), or null for a scalar-only record. A `KIND_TAGGED` slot (stage 7, ADR-118) is NOT a pointer: it is a 16-byte inline `TaggedVal { tag, pad, payload }` (8-aligned) holding any `Scalar | Null`, `T | Null`, other union, `AnyVal`, function or opaque-handle field; the descriptor walk releases, retains, freezes and thread-transfers its payload by tag, and a zeroed slot is `TAG_NULL`, so a fresh record starts with every such field `null`. `lin_tagged_slot_read` hands out a fresh +1 box of a slot, `lin_tagged_slot_set` stores a borrowed box (retain new, release old). `lin_sealed_release(ptr, size)` walks the descriptor, releases each heap field, then frees; `lin_sealed_release_self(ptr)` reads `size` from the header first.
 - **Sum node** (`sumnode.rs`, `TAG_SUMNODE`): `[ u32 refcount | u32 size | u64 desc_ptr | u32 tag | u32 _pad | inline payload… ]` — an inline discriminant `tag` at offset 16. `lin_sumnode_release(ptr, size)` / `lin_sumnode_release_self(ptr)` release the active variant's heap fields via the descriptor, then free.
 
 ### `TaggedVal` box (`tagged.rs`)
@@ -136,7 +135,7 @@ Some tags name opaque runtime handles, not ordinary RC graphs: `TAG_PROMISE` (16
 | `lin_rc_retain(ptr)` | Increments `*(ptr as *u32)` — generic, works on any RC representation. No-op when the count is `>= IMMORTAL_RC`. |
 | `lin_rc_release(ptr)` | Generic decrement (guarded by `IMMORTAL_RC`). |
 | `lin_string_release(s)` | Decrements; frees the single allocation at zero. |
-| `lin_array_release(arr)` | Decrements; at zero, **recursively releases** heap-typed elements (tags `TAG_STR`, `TAG_ARRAY`, `TAG_MAP`, `TAG_RECORD`, `TAG_SUMNODE`, `TAG_FUNCTION`), or descriptor-walks sealed/columnar layouts, then frees header + data. Flat scalar arrays skip recursion. |
+| `lin_array_release(arr)` | Decrements; at zero, **recursively releases** heap-typed elements (tags `TAG_STR`, `TAG_ARRAY`, `TAG_MAP`, `TAG_RECORD`, `TAG_SUMNODE`, `TAG_FUNCTION`), or descriptor-walks sealed layouts, then frees header + data. Flat scalar arrays skip recursion. |
 | `lin_map_release(map)` | Decrements; at zero, releases string keys and heap-typed values, then frees `ctrl`/`slots`/`order` + header. |
 | `lin_closure_release(ptr)` | Decrements; at zero, releases owning captures via the capture descriptor (offset 40), then frees the env (size at offset 24) and the 48-byte struct. |
 | `lin_sealed_release{,_self}` / `lin_sumnode_release{,_self}` | Decrement; at zero, descriptor-walk the heap fields of the (active variant of the) record, then free. |
@@ -189,7 +188,7 @@ The **tail-call path** is special: scope-exit releases emitted *after* a `TailCa
 
 ### Codegen (`lin-codegen/src/codegen/rc.rs`)
 
-`Retain`/`Release` are lowered to runtime calls dispatched on the value's **physical representation** (`emit_release_repr`), not just its static type — so a sealed packed record, a packed sealed array (`0xFE`), a columnar array (`0xFC`), a `SumNode`, a nullable `SumNode` (`S | Null`, ADR-099: `lin_sumnode_release`, null-safe), a nullable-record, a plain map, and a boxed union each get the correct releaser. Non-packed reprs fall back to the type-based `emit_release` (string → `lin_string_release`, array → `lin_array_release`, sealed-scalar object → sealed releaser, other object/map → `lin_map_release`, closure → `lin_closure_release`, union/TypeVar/stream/promise/opaque → `lin_tagged_release`).
+`Retain`/`Release` are lowered to runtime calls dispatched on the value's **physical representation** (`emit_release_repr`), not just its static type — so a sealed packed record, a packed sealed array (`0xFD`, or a runtime-produced `0xFE`), a `SumNode`, a nullable `SumNode` (`S | Null`, ADR-099: `lin_sumnode_release`, null-safe), a nullable-record, a plain map, and a boxed union each get the correct releaser. Non-packed reprs fall back to the type-based `emit_release` (string → `lin_string_release`, array → `lin_array_release`, sealed-scalar object → sealed releaser, other object/map → `lin_map_release`, closure → `lin_closure_release`, union/TypeVar/stream/promise/opaque → `lin_tagged_release`).
 
 ---
 
@@ -231,6 +230,8 @@ Lin's RC is **non-atomic** on the single-threaded hot path — the refcounts are
 3. **`Frozen` — opt-in shared *read-only* state (ADR-030).** `lin_freeze(v)` (`frozen.rs`) deep-seals the graph **immortal** (saturates every node's refcount to `IMMORTAL_RC`, recursively over strings/arrays/maps/sealed records/sum nodes), reusing the interned-string immortality trick generalised to a whole graph, and returns `v` with its plain type. The `IMMORTAL_RC` guard makes retain/release no-ops on frozen nodes, so a read-only function's existing non-atomic RC runs correctly on a value shared by N threads — no recompilation, no lock, no atomics. The transfer path shares frozen nodes **by reference** (zero-copy). Immortal ⇒ never freed: `frozen` is for load-once, program-lifetime data; freezing in a loop leaks. (Compile-time read-only enforcement — the `Frozen<T>` type + mutation-inference coercion — is deferred; mutating a frozen value today is a silent no-op, not a diagnosed error.)
 
 **Catchable faults.** A runtime fault (`runtime_fault` in `fault.rs`) branches on a thread-local async-boundary depth (`ASYNC_DEPTH`): inside an async boundary it `panic!`s and unwinds to the boundary's `catch_unwind` (`with_async_boundary`), becoming an `Error` at `await` (spec §24.2.2); outside, it keeps the top-level `process::exit(1)` (spec §20.1). The faulting runtime functions and the thunk-call transmutes are `extern "C-unwind"`, and codegen drops `nounwind` from user functions whenever the program uses async (`Codegen::module_uses_async`) so the unwind can cross back through Lin frames. See ADR-028.
+
+**Known leak: a caught fault does not release what the unwound frames own (#439).** The unwind is a Rust panic travelling through compiled Lin frames, and those frames have no landing pads or cleanups, so the unwinder skips them. When a fault is caught at an async, worker or server boundary, every refcounted value owned by every Lin frame between the fault site and the boundary leaks (a local array, a string, a record, a projected node; whatever the thunk had allocated and not yet released), not only the objects of the faulting runtime function. The leak is per caught fault, bounded by what those frames held, and does not corrupt anything; a fault at the top level exits the process, so nothing leaks there. The sound fix is landing pads in codegen (an `invoke` with a cleanup block releasing the live owned temps at each call, gated on modules that use async); see issue #439 for the options considered.
 
 Atomic-RC-everywhere (Option A), dynamic shared-flag RC (Option D), and copy-on-write were rejected (ADR-028) — they tax the non-threaded hot path. **TSan** is the right tool for the RC-race class; **ASan** covers leaks/use-after-free across the transfer + box machinery and is wired in CI.
 

@@ -544,6 +544,17 @@ pub(crate) fn union_discriminator(
     None
 }
 
+/// Whether an `is <Named>` (TypeCheckDeep) test of a raw (non-nullable) `SumNode` scrutinee reaches
+/// the schema walk, which needs a boxed copy of the node. Mirrors the TypeCheckDeep arm of
+/// `lower_match_pattern` exactly: a map target the scrutinee statically is passes without a test, a
+/// discriminator reads the raw node, and everything else (including a map target, #491 review) walks.
+pub(crate) fn sum_deep_test_needs_box(scrut_ty: &Type, target: &Type, named_defs: &[(String, Type)]) -> bool {
+    if matches!(target, Type::Map { .. }) && is_definitely_subtype(scrut_ty, target) {
+        return false;
+    }
+    union_discriminator(scrut_ty, target, named_defs).is_none()
+}
+
 /// Emit the IR for a chosen `Discriminator` over the boxed scrutinee `scrut`,
 /// returning the Bool result temp. Reuses the existing `Index`+`Eq` machinery —
 /// no new instructions.
@@ -883,6 +894,31 @@ pub(crate) fn lower_match(
     } else {
         raw_scrut
     };
+    // The entry below is scoped to THIS match: the box is released with the scope that owns it, so a
+    // later `is`/match on the same temp outside that scope must not find it (#491 review: an `is`
+    // after a branch-local match walked the released box).
+    let mut sum_box_key: Option<Temp> = None;
+    // A raw (non-nullable) `SumNode` scrutinee whose `is R` arm cannot use the tag fast path falls
+    // back to the schema walk, which needs a boxed value: materialise it ONCE for the whole match
+    // (owned by the match scope), not once per arm.
+    if scrut_temp == raw_scrut
+        && !builder.sum_scrut_box.contains_key(&scrut_temp)
+        && crate::repr::sum_type_eligible(&scrut_ty)
+        && builder.temp_types.get(&scrut_temp).is_some_and(|t| *t == scrut_ty)
+        && arms.iter().any(|arm| match &arm.pattern {
+            TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
+                sum_deep_test_needs_box(&scrut_ty, target, named_defs)
+            }
+            _ => false,
+        })
+    {
+        let json_ty = Type::TypeVar(u32::MAX);
+        let boxed = builder.alloc_temp(json_ty.clone());
+        builder.emit(Instruction::Coerce { dst: boxed, src: scrut_temp, from_ty: scrut_ty.clone(), to_ty: json_ty.clone() });
+        builder.register_owned(boxed, json_ty);
+        builder.sum_scrut_box.insert(scrut_temp, boxed);
+        sum_box_key = Some(scrut_temp);
+    }
     let merge_block = builder.alloc_block("match_merge");
     let result_dst = builder.alloc_temp(result_type.clone());
     // Collect (arm_result, predecessor_block) for a Phi in the merge block — a shared
@@ -890,6 +926,28 @@ pub(crate) fn lower_match(
     let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
     let mut sum_mat_arms = 0usize;
     let mut other_arms = 0usize;
+    // `T | Null` sealed-record scrutinee: arms that merely re-read it (each re-read took its own owning retain) and arms that
+    // are `Null`; any other arm shape is left to the existing ownership rules
+    let mut nullable_reread_arms = 0usize;
+    // A boxed-union result with a `T | Null` sealed-record arm: that arm is boxed by the RETAINING `lin_box_record` (its own +1,
+    // independent of the arm's own read), a scalar arm by a fresh box, a `Null` arm by the immortal null box, so every
+    // such arm gives the merge an owned box and the arm's own raw read is released with the arm (#348: `get<T, D>` leaked the
+    // read and the box per call).
+    let nr_boxed_result = is_union_ty(result_type)
+        && !is_nullable_sealed_record(result_type)
+        && !crate::repr::sum_type_eligible(result_type)
+        && !is_nullable_sum(result_type)
+        // a self-recursive `Node | Null` result is boxed without a retain (`NullableRecordBox` returns the same raw pointer), so its
+        // arm does not own an independent +1 the way `lin_box_record` gives one
+        && !crate::repr::is_named_nullable_union(result_type)
+        && arms.iter().any(|a| is_nullable_sealed_record(&a.body.ty()));
+    let mut nullable_other_arms = 0usize;
+    // A `T | Null` sealed-record result over a scrutinee that is NOT itself a nullable record: arms whose value this arm
+    // owns (a retained read, a fresh record) or that are the `null` constant, versus any other arm (#490: a
+    // `match c is 1 => r else => null` merge carried each arm's +1 but was never registered, so a return that
+    // re-projected it into another record layout leaked it).
+    let mut nr_result_owned_arms = 0usize;
+    let mut nr_result_other_arms = 0usize;
     // True while EVERY arm that reached the merge was a CONCRETE (non-union) heap/scalar value boxed
     // into the union result by `coerce_to_slot_type`: such an arm box wraps the arm's own +1 (the
     // read-retained inner is kept with it), so the merged box is solely owned here (#272: the generic
@@ -924,6 +982,11 @@ pub(crate) fn lower_match(
             }));
 
     for (i, arm) in arms.iter().enumerate() {
+        // An arm that can never match a raw sum (#493) is not lowered at all: its bindings would read
+        // the node as an array/box. Control falls through to the next arm from the current block.
+        if raw_sum_pattern_never_matches(&arm.pattern, scrut_temp, &scrut_ty, builder) {
+            continue;
+        }
         let is_last = i == arms.len() - 1;
         let body_block = builder.alloc_block(format!("arm_{}_body", i));
         // Tag the arm body block with its source span for coverage. next/nofall blocks
@@ -1030,6 +1093,35 @@ pub(crate) fn lower_match(
                 || is_nullable_sealed_record(&scrut_ty)
                 || is_nullable_sum(&scrut_ty)
                 || branch_owned;
+            if is_nullable_sealed_record(&scrut_ty) {
+                if arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut {
+                    nullable_reread_arms += 1;
+                    if matches!(arm_ty, Type::Null) && !builder.is_const_def(arm_val) && !builder.is_owned_in_current_scope(arm_val) {
+                        // the `is Null => u` arm: null at runtime, but it takes the same null-safe reference as the others
+                        builder.emit(Instruction::Retain { val: arm_val, ty: result_type.clone() });
+                    }
+                } else if matches!(arm_ty, Type::Null) {
+                    // a `Null`-narrowed read of the scrutinee: null at runtime, but it takes the same null-safe reference as the
+                    // other arms so every merge operand holds one (see `coerce_if_branch`)
+                    if !builder.is_const_def(arm_val) && !builder.is_owned_in_current_scope(arm_val) {
+                        builder.emit(Instruction::Retain { val: arm_val, ty: result_type.clone() });
+                    }
+                } else if builder.is_owned_in_current_scope(arm_val) || builder.is_owned_in_current_scope(arm_raw) {
+                    // a value this arm owns (a narrowed re-read with its own retain, a fresh literal): its +1 is kept across the
+                    // arm's scope pop, so the merge must own it
+                    nullable_reread_arms += 1;
+                } else {
+                    nullable_other_arms += 1;
+                }
+            } else if is_nullable_sealed_record(result_type) && !branch_owned {
+                if matches!(arm_ty, Type::Null) && builder.is_const_def(arm_val) {
+                    // the null constant: nothing to own
+                } else if builder.is_owned_in_current_scope(arm_val) || builder.is_owned_in_current_scope(arm_raw) {
+                    nr_result_owned_arms += 1;
+                } else {
+                    nr_result_other_arms += 1;
+                }
+            }
             if !retaining_box
                 && (arm_val == scrut_temp || arm_raw == scrut_temp || arm_val == raw_scrut || arm_raw == raw_scrut)
             {
@@ -1058,7 +1150,22 @@ pub(crate) fn lower_match(
                 && matches!(arm_ty,
                     Type::Null | Type::Str | Type::Array(_) | Type::Map { .. }
                     | Type::Object { sealed: false, .. });
-            if !concrete_boxed_arm {
+            let nr_box_arm = nr_boxed_result && !branch_owned && arm_val != arm_raw && is_nullable_sealed_record(&arm_ty);
+            // A fresh sealed-scalar record literal coerced into a boxed union result (`{ "x": 1 }` into an `AnyVal`/union):
+            // the retaining boxer takes its OWN reference, so the arm's raw literal is still owned by this arm and must be
+            // released with it (the `if` lowering does the same); keeping it leaked the record per evaluation (#472).
+            let sealed_box_arm = !branch_owned
+                && !nr_boxed_result
+                && arm_val != arm_raw
+                && is_sealed_scalar_repr(&arm_ty)
+                && !crate::repr::sum_type_eligible(&arm_ty)
+                && is_union_ty(result_type)
+                && !crate::repr::sum_type_eligible(result_type);
+            let nr_fresh_scalar_arm = nr_boxed_result
+                && !branch_owned
+                && arm_val != arm_raw
+                && matches!(lin_check::classify::classify(&arm_ty), lin_check::classify::TypeClass::Scalar);
+            if !(concrete_boxed_arm || nr_box_arm || nr_fresh_scalar_arm || (nr_boxed_result && matches!(arm_ty, Type::Null))) {
                 all_arms_fresh_concrete_box = false;
             }
             // Slots this arm rebound survive the arm scope pop (their +1 transfers up to the
@@ -1071,6 +1178,11 @@ pub(crate) fn lower_match(
                 ns_keep.extend(reassigned_keep);
                 builder.pop_scope_releasing_keep(&ns_keep);
             } else if sum_materialized {
+                let mut k = vec![arm_val];
+                k.extend(reassigned_keep);
+                builder.pop_scope_releasing_keep(&k);
+            } else if nr_box_arm || sealed_box_arm {
+                // the box owns its own +1: release the arm's raw read with the arm
                 let mut k = vec![arm_val];
                 k.extend(reassigned_keep);
                 builder.pop_scope_releasing_keep(&k);
@@ -1096,6 +1208,9 @@ pub(crate) fn lower_match(
     builder.terminate(Terminator::Unreachable);
 
     builder.switch_to(merge_block);
+    if let Some(k) = sum_box_key {
+        builder.sum_scrut_box.remove(&k);
+    }
     merge_var_slots_n(builder, &pre_slots, &arm_branches);
     // Merge the arm results via a Phi (see lower_if). If no arm fell through to the merge
     // (all diverged), the phi has no incomings — still valid as the merge is unreachable.
@@ -1109,9 +1224,20 @@ pub(crate) fn lower_match(
     // ADR-099: every `S | Null` arm value carries its own +1 (or is null), so the merge owns it.
     if is_rc_type(result_type) || branch_owned {
         builder.register_owned(result_dst, result_type.clone());
+    } else if is_nullable_sealed_record(result_type) && is_nullable_sealed_record(&scrut_ty) && nullable_reread_arms > 0 && nullable_other_arms == 0 {
+        // every arm is `null` or a re-read of the `T | Null` scrutinee, which took its own owning retain: the merge owns it
+        // (a match with only `else => v0` leaked that reference per evaluation)
+        builder.register_owned(result_dst, result_type.clone());
+    } else if is_nullable_sealed_record(result_type)
+        && !is_nullable_sealed_record(&scrut_ty)
+        && nr_result_owned_arms > 0
+        && nr_result_other_arms == 0
+    {
+        // every arm handed the merge its own +1 (or is `null`): the merge owns it, as `lower_if`'s does
+        builder.register_owned(result_dst, result_type.clone());
     } else if is_union_ty(result_type)
         && !crate::repr::sum_type_eligible(result_type)
-        && other_arms > 0
+        && (other_arms > 0 || nr_boxed_result)
         && sum_mat_arms == 0
         && all_arms_fresh_concrete_box
     {
@@ -1141,6 +1267,48 @@ pub enum PatternTest {
     Cond(Temp),
 }
 
+/// Whether a value of type `ty` can be a record: an object or map type, the dynamic `AnyVal` / a type
+/// variable, a `Named` reference, or a union with such a member.
+pub(crate) fn could_hold_record(ty: &Type) -> bool {
+    match ty {
+        Type::Object { .. } | Type::Map { .. } | Type::TypeVar(_) | Type::Named(_) => true,
+        Type::Union(ms) => ms.iter().any(could_hold_record),
+        _ => false,
+    }
+}
+
+fn could_be_null(ty: &Type) -> bool {
+    match ty {
+        Type::Null | Type::TypeVar(_) => true,
+        Type::Union(ms) => ms.iter().any(could_be_null),
+        _ => false,
+    }
+}
+
+/// #493: a raw sum scrutinee (`*SumNode`, or the nullable `S | Null` form) is always a record (or
+/// null), so an array pattern, a literal of a non-record type, or a type check for a non-record type
+/// can never match it. Those tests need a boxed `TaggedVal*` the raw node is not (an array pattern
+/// fed it to `lin_map_get`, and `is Boolean` read the node as a tag and always matched): decide
+/// them statically, as the `x is P` expression does (#491). `Null` still matches a nullable sum.
+fn raw_sum_pattern_never_matches(pattern: &TypedMatchPattern, scrut: Temp, scrut_ty: &Type, builder: &FuncBuilder) -> bool {
+    let raw_sum = |t: &Type| crate::repr::sum_type_eligible(t) || is_nullable_sum(t);
+    if !raw_sum(scrut_ty) || !builder.temp_types.get(&scrut).is_some_and(|t| raw_sum(t)) {
+        return false;
+    }
+    let nullable = is_nullable_sum(scrut_ty);
+    let tp = match pattern {
+        TypedMatchPattern::Is(tp) | TypedMatchPattern::Has(tp) => tp,
+        TypedMatchPattern::Else => return false,
+    };
+    let never = |ty: &Type| !could_hold_record(ty) && !(nullable && could_be_null(ty));
+    match tp {
+        TypedPattern::Array { .. } => true,
+        TypedPattern::Literal(e) => never(&e.ty()),
+        TypedPattern::TypeCheck(ty, _) => never(ty),
+        _ => false,
+    }
+}
+
 pub(crate) fn lower_match_pattern(
     pattern: &TypedMatchPattern,
     scrut: Temp,
@@ -1149,6 +1317,9 @@ pub(crate) fn lower_match_pattern(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> PatternTest {
+    if raw_sum_pattern_never_matches(pattern, scrut, scrut_ty, builder) {
+        return PatternTest::Cond(builder.const_temp(Const::Bool(false)));
+    }
     match pattern {
         TypedMatchPattern::Else => PatternTest::Always,
         // A literal pattern matches by VALUE, not type: compare the scrutinee to the
@@ -1195,6 +1366,9 @@ pub(crate) fn lower_match_pattern(
                 operand_ty: Type::TypeVar(u32::MAX),
                 ty: Type::Bool,
             });
+            // The literal's box was only read by the comparison: reclaim it (one shell leaked per
+            // `match x is "lit"` over a boxed scrutinee; found by the exact ownership verifier).
+            super::expr::free_transient_test_box(lit_raw, lit_temp, &lit_ty, builder);
             PatternTest::Cond(dst)
         }
         // Array pattern (`is []`, `is [a, b]`, `is [x, ...rest]`): the value must be an
@@ -1266,10 +1440,13 @@ pub(crate) fn lower_match_pattern(
                 let cond = emit_discriminator(&disc, scrut, scrut_ty, builder);
                 return PatternTest::Cond(cond);
             }
+            // A raw `SumNode` scrutinee is not a `TaggedVal*`: `lower_match` materialised one boxed
+            // copy for the whole match (`sum_scrut_box`), walked here.
+            let val = builder.sum_scrut_box.get(&scrut).copied().unwrap_or(scrut);
             let dst = builder.alloc_temp(Type::Bool);
             builder.emit(Instruction::MatchesSchema {
                 dst,
-                val: scrut,
+                val,
                 target: target.clone(),
                 named_defs: named_defs.clone(),
             });
@@ -1282,6 +1459,9 @@ pub(crate) fn lower_match_pattern(
             // rule as the `TypedExpr::Is` site: both sides must be fully concrete.
             if is_definitely_subtype(scrut_ty, &check_ty) {
                 return PatternTest::Always;
+            }
+            if let Some(test) = lower_literal_type_test(&check_ty, scrut, scrut_ty, builder, ctx) {
+                return test;
             }
             let dst = builder.alloc_temp(Type::Bool);
             builder.emit(Instruction::IsType {
@@ -1298,6 +1478,66 @@ pub(crate) fn lower_match_pattern(
         }
         TypedMatchPattern::Has(tp) => lower_object_pattern_test(tp, scrut, false, builder, ctx),
     }
+}
+
+/// ADR-128: `is L` where `L` is (or is a union containing) a string/integer LITERAL type tests by
+/// VALUE — a literal type has no runtime tag of its own (`"r"` is a `String`, `3` an `Int32`), so
+/// the bare `IsType` tag check would accept every string / integer. Each literal member becomes a
+/// literal-pattern equality test and every other member a plain `is T` test; the results are
+/// OR-ed (each sub-test is a pure compare, so no short-circuit is needed). `None` when `ty` has no
+/// literal member (the caller keeps the plain tag check).
+pub(crate) fn lower_literal_type_test(
+    ty: &Type,
+    scrut: Temp,
+    scrut_ty: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<PatternTest> {
+    let members: Vec<Type> = match ty {
+        Type::Union(ms) => ms.clone(),
+        other => vec![other.clone()],
+    };
+    if !members.iter().any(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_))) {
+        return None;
+    }
+    let span = lin_common::Span::dummy();
+    let null_body = TypedExpr::NullLit(span);
+    let mut acc: Option<Temp> = None;
+    for m in members {
+        // A record/map member would need a field-type check, not this tag check (`{ "k": "s" }`
+        // is not a `{ "k": Int32 }`). It never gets here: the checker types a union with such a
+        // member as `TypeCheckDeep` (`check_pattern`'s `needs_deep`), which lowers to a
+        // whole-union `MatchesSchema` whose descriptor checks string literals by value.
+        debug_assert!(
+            !matches!(&m, Type::Object { fields, .. } if !fields.is_empty()) && !matches!(&m, Type::Map { .. }),
+            "lower_literal_type_test: structural member {m} must go through TypeCheckDeep"
+        );
+        let pat = match m {
+            Type::StrLit(s) => TypedPattern::Literal(Box::new(TypedExpr::StringLit(s, Type::Str, span))),
+            Type::IntLit(v) => TypedPattern::Literal(Box::new(TypedExpr::IntLit(v, Type::Int32, span))),
+            other => TypedPattern::TypeCheck(other, span),
+        };
+        let cond = match lower_match_pattern(&TypedMatchPattern::Is(pat), scrut, scrut_ty, &null_body, builder, ctx) {
+            PatternTest::Always => return Some(PatternTest::Always),
+            PatternTest::Cond(c) => c,
+        };
+        acc = Some(match acc {
+            None => cond,
+            Some(prev) => {
+                let dst = builder.alloc_temp(Type::Bool);
+                builder.emit(Instruction::Binary {
+                    dst,
+                    op: BinOp::Or,
+                    lhs: prev,
+                    rhs: cond,
+                    operand_ty: Type::Bool,
+                    ty: Type::Bool,
+                });
+                dst
+            }
+        });
+    }
+    acc.map(PatternTest::Cond)
 }
 
 /// Lower an array pattern test (`is`/`has [p0, p1, ...rest]`): the value must be an array of the
@@ -1584,24 +1824,69 @@ pub(crate) fn lower_typed_pattern_bindings(
             // causes a tagged lin_map_get path which is safe even if slower.
             let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(Type::TypeVar(u32::MAX));
             for field in fields {
-                if let Some(slot) = field.binding_slot {
-                    let t = builder.alloc_temp(field.ty.clone());
-                    builder.emit(Instruction::FieldGet {
-                        dst: t,
+                // A nullable sealed-record field (`R | Null`, incl. a recursive record's unrolled `next`) read off a BOXED
+                // scrutinee: the boxed read hands back an owned `TaggedVal` box, never the raw nullable struct pointer the
+                // binding's type implies (a box read as a record, #538). Read it boxed (an owned `obj[key]` box), and
+                // project it into a fresh +1 struct (or null) the arm owns, as an `is x: R | Null` binding does.
+                if let Some(slot) = field.binding_slot.filter(|_| is_union_ty(&scrut_ty) && is_nullable_sealed_record(&field.ty)) {
+                    let json_ty = Type::TypeVar(u32::MAX);
+                    let key = builder.const_temp(Const::Str(field.key.clone()));
+                    let boxed = builder.alloc_temp(json_ty.clone());
+                    builder.emit(Instruction::Index {
+                        dst: boxed,
                         object: scrut,
-                        field: field.key.clone(),
+                        key,
                         obj_ty: scrut_ty.clone(),
-                        result_ty: field.ty.clone(),
+                        key_ty: Type::Str,
+                        result_ty: json_ty.clone(),
+                        nonneg: false,
+                        proven_inbounds: false,
                     });
-                    // #82: a field read out of a string-keyed map's TaggedVal slot is a BORROWED
-                    // interior value (a sealed record / RC payload aliasing the map). The binding
-                    // must own its own reference, or returning/storing it outlives the scrutinee.
-                    let is_map_scrut = match &scrut_ty {
-                        Type::Map { key, .. } => !key.is_integer(),
-                        Type::Union(vs) => vs.iter().any(|v| matches!(v, Type::Map { key, .. } if !key.is_integer())),
-                        _ => false,
+                    builder.register_owned(boxed, json_ty.clone());
+                    let t = builder.alloc_temp(field.ty.clone());
+                    builder.emit(Instruction::Coerce { dst: t, src: boxed, from_ty: json_ty, to_ty: field.ty.clone() });
+                    builder.register_owned(t, field.ty.clone());
+                    builder.slots.insert(slot, t);
+                } else if let Some(slot) = field.binding_slot {
+                    // #554: a boxed field (or a nullable sum, projected fresh) of a boxed (AnyVal / union)
+                    // scrutinee is read by codegen's tag-dispatch union read, a fresh +1: emit the
+                    // `scrut["k"]` it is and own it (a `FieldGet` is a borrowed read, and the box leaked
+                    // once per match). A sum type is a `*SumNode` read by offset, not a box.
+                    let boxed = |t: &Type| is_union_ty(t) && !crate::repr::sum_type_eligible(t);
+                    let t = if boxed(&scrut_ty) && (boxed(&field.ty) || is_nullable_sum(&field.ty)) {
+                        let key = builder.const_temp(Const::Str(field.key.clone()));
+                        let t = builder.alloc_temp(field.ty.clone());
+                        builder.emit(Instruction::Index {
+                            dst: t,
+                            object: scrut,
+                            key,
+                            obj_ty: scrut_ty.clone(),
+                            key_ty: Type::Str,
+                            result_ty: field.ty.clone(),
+                            nonneg: false,
+                            proven_inbounds: false,
+                        });
+                        builder.register_owned(t, field.ty.clone());
+                        t
+                    } else {
+                        let t = builder.alloc_temp(field.ty.clone());
+                        builder.emit(Instruction::FieldGet {
+                            dst: t,
+                            object: scrut,
+                            field: field.key.clone(),
+                            obj_ty: scrut_ty.clone(),
+                            result_ty: field.ty.clone(),
+                        });
+                        // #82: a field read out of a string-keyed map's TaggedVal slot is a BORROWED
+                        // interior value (a sealed record / RC payload aliasing the map). The binding
+                        // must own its own reference, or returning/storing it outlives the scrutinee.
+                        let is_map_scrut = match &scrut_ty {
+                            Type::Map { key, .. } => !key.is_integer(),
+                            Type::Union(vs) => vs.iter().any(|v| matches!(v, Type::Map { key, .. } if !key.is_integer())),
+                            _ => false,
+                        };
+                        if is_map_scrut && !is_union_ty(&field.ty) { own_for_read(t, &field.ty, builder) } else { t }
                     };
-                    let t = if is_map_scrut && !is_union_ty(&field.ty) { own_for_read(t, &field.ty, builder) } else { t };
                     builder.slots.insert(slot, t);
                 }
                 // Nested object/array sub-pattern: bind its names from the fetched field value.
@@ -1671,6 +1956,14 @@ pub(crate) fn lower_typed_pattern_bindings(
                 if matches!(elem_pat, TypedPattern::Object { .. } | TypedPattern::Array { .. }) {
                     // Fresh +1 boxed fetch: released at the arm's scope exit.
                     builder.register_owned(elem_t, Type::TypeVar(u32::MAX));
+                }
+                // An element binding (`is [x]`, also `_`) IS the fetched element, already at the
+                // binding's type: name the fetch, like an object field binding. An alias `Bind`
+                // of it whose result is never used (an unused `x` or `_`) was dead, so the
+                // fetch's release was placed before it: a read after release (#502).
+                if let TypedPattern::Binding(slot, _, _) = elem_pat {
+                    builder.slots.insert(*slot, elem_t);
+                    continue;
                 }
                 lower_typed_pattern_bindings(elem_pat, elem_t, builder);
             }

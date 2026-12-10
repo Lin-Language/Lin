@@ -45,7 +45,7 @@
 //!   - Thread transfer: `clone_sealed` (in transfer.rs) deep-copies each heap field per the
 //!     descriptor (share-nothing); release frees them via the same descriptor walk.
 
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -95,6 +95,105 @@ pub const KIND_MAP: u32 = 4;
 /// pointer. Drop → `lin_sumnode_release_self`. Transfer → `clone_sumnode`. Freeze → `lin_sumnode_freeze`.
 /// Materialize (NKIND_SUMNODE path) → `lin_sumnode_materialize` → TAG_MAP.
 pub const KIND_SUMNODE_FIELD: u32 = 5;
+/// A TAGGED field (stage 7 / D2): a 16-byte INLINE `TaggedVal { tag, pad, payload }` slot, NOT a
+/// pointer. The descriptor offset is the slot's start; the heap payload (if the tag has one) is
+/// released / retained / frozen / transferred BY TAG. A zeroed slot is `TAG_NULL` (a valid Null).
+pub const KIND_TAGGED: u32 = 6;
+
+/// A pointer slot's kind in a SEALED descriptor (the decoded `KIND_STRING..KIND_SUMNODE_FIELD`).
+/// Every walker (release, retain, freeze, transfer) matches on this EXHAUSTIVELY, so a new kind is a
+/// compile error in each of them instead of a silently ignored `_ => {}`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PtrKind {
+    Str,
+    Array,
+    Sealed,
+    Map,
+    SumNode,
+}
+
+/// One decoded descriptor entry: the address of the field slot and what it holds.
+#[derive(Clone, Copy)]
+pub enum Slot {
+    /// An 8-byte owned pointer slot (possibly null).
+    Ptr(PtrKind, *mut *mut u8),
+    /// A 16-byte inline `TaggedVal` (its payload is owned BY TAG).
+    Tagged(*mut crate::tagged::TaggedVal),
+}
+
+/// Decode a descriptor `kind` code. `None` = `KIND_SCALAR` / unknown: never recorded in a descriptor,
+/// defensively skipped by every walk.
+#[inline]
+pub fn decode_kind(kind: u32, slot: *mut u8) -> Option<Slot> {
+    Some(match kind {
+        KIND_STRING => Slot::Ptr(PtrKind::Str, slot as *mut *mut u8),
+        KIND_ARRAY => Slot::Ptr(PtrKind::Array, slot as *mut *mut u8),
+        KIND_SEALED => Slot::Ptr(PtrKind::Sealed, slot as *mut *mut u8),
+        KIND_MAP => Slot::Ptr(PtrKind::Map, slot as *mut *mut u8),
+        KIND_SUMNODE_FIELD => Slot::Ptr(PtrKind::SumNode, slot as *mut *mut u8),
+        KIND_TAGGED => Slot::Tagged(slot as *mut crate::tagged::TaggedVal),
+        _ => return None,
+    })
+}
+
+/// THE descriptor walk. `desc` is `{ u32 count, { u32 offset, u32 kind } * count }` (null = no heap
+/// fields); each entry's STRUCT-relative `offset` is rebased by `rebase` (0 for a standalone struct,
+/// `SEALED_HEADER` for a header-less array element payload) and added to `base`. Calls `f` once per
+/// heap slot, in descriptor order. Every walker over a record's heap fields goes through here, so the
+/// descriptor format and the tagged-vs-pointer split are decoded in exactly one place.
+#[inline]
+pub unsafe fn for_each_slot(base: *mut u8, desc: *const u8, rebase: usize, mut f: impl FnMut(Slot)) {
+    if base.is_null() || desc.is_null() {
+        return;
+    }
+    let count = *(desc as *const u32);
+    let entries = desc.add(4);
+    for i in 0..count as usize {
+        let ent = entries.add(i * 8);
+        let offset = *(ent as *const u32) as usize;
+        let kind = *((ent.add(4)) as *const u32);
+        if let Some(slot) = decode_kind(kind, base.add(offset - rebase)) {
+            f(slot);
+        }
+    }
+}
+
+/// A decoded NAMED-descriptor field kind (`NKIND_*`): every scalar width plus the pointer kinds and the
+/// tagged slot. Every named-descriptor walker (pack a slot from a box, box a slot, read a scalar or a
+/// pointer by name, check a runtime-key write) matches on this EXHAUSTIVELY, so a new slot kind is a
+/// compile error in each instead of a silently ignored `_ =>`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NKind {
+    Int32, Int64, UInt64, Float64, Float32, Bool, Str, Array, Sealed, Map, SumNode,
+    UInt32, UInt16, UInt8, Int16, Int8, Tagged,
+}
+
+impl NKind {
+    /// `None` = an unknown code (a corrupt descriptor); callers keep their old defensive fallback.
+    #[inline]
+    pub fn from_u32(k: u32) -> Option<NKind> {
+        Some(match k {
+            NKIND_INT32 => NKind::Int32,
+            NKIND_INT64 => NKind::Int64,
+            NKIND_UINT64 => NKind::UInt64,
+            NKIND_FLOAT64 => NKind::Float64,
+            NKIND_FLOAT32 => NKind::Float32,
+            NKIND_BOOL => NKind::Bool,
+            NKIND_STRING => NKind::Str,
+            NKIND_ARRAY => NKind::Array,
+            NKIND_SEALED => NKind::Sealed,
+            NKIND_MAP => NKind::Map,
+            NKIND_SUMNODE => NKind::SumNode,
+            NKIND_UINT32 => NKind::UInt32,
+            NKIND_UINT16 => NKind::UInt16,
+            NKIND_UINT8 => NKind::UInt8,
+            NKIND_INT16 => NKind::Int16,
+            NKIND_INT8 => NKind::Int8,
+            NKIND_TAGGED => NKind::Tagged,
+            _ => return None,
+        })
+    }
+}
 
 /// Read the HEAP descriptor pointer from a sealed struct's header (offset 8). Null = no heap fields.
 #[inline]
@@ -116,13 +215,13 @@ pub extern "C" fn lin_sealed_alloc(size: usize, heap_desc: *const u8, named_desc
     let size = size.max(SEALED_HEADER);
     unsafe {
         let layout = Layout::from_size_align_unchecked(size, 8);
-        let ptr = alloc(layout);
+        // Zeroed so any unwritten padding/field/payload bytes (incl. heap-field ptr slots that codegen
+        // has not yet stored) are deterministic NULL; the allocator zeroes small blocks inline and skips
+        // fresh pages, which beats a separate out-of-line memset call.
+        let ptr = alloc_zeroed(layout);
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
-        // Zero the whole block so any unwritten padding/field bytes (incl. heap-field ptr slots
-        // that codegen has not yet stored) are deterministic NULL.
-        std::ptr::write_bytes(ptr, 0, size);
         let words = ptr as *mut u32;
         *words = 1; // refcount @ 0
         *words.add(1) = size as u32; // size @ 4
@@ -132,21 +231,18 @@ pub extern "C" fn lin_sealed_alloc(size: usize, heap_desc: *const u8, named_desc
     }
 }
 
-/// Release one heap field stored at `ptr` (an owned heap payload pointer) according to its `kind`.
-/// A NULL payload is a no-op (an unwritten/cleared heap slot). Used by the descriptor walk on drop.
+/// Release one owned pointer slot's payload. A NULL payload is a no-op (an unwritten/cleared slot).
 #[inline]
-unsafe fn release_field(payload: *mut u8, kind: u32) {
+unsafe fn release_ptr_slot(kind: PtrKind, payload: *mut u8) {
     if payload.is_null() {
         return;
     }
     match kind {
-        KIND_STRING => crate::string::lin_string_release(payload as *mut crate::string::LinString),
-        KIND_ARRAY => crate::array::lin_array_release(payload as *mut crate::array::LinArray),
-        KIND_SEALED => lin_sealed_release_self(payload),
-        KIND_MAP => crate::map::lin_map_release(payload as *mut crate::map::LinMap),
-        KIND_SUMNODE_FIELD => crate::sumnode::lin_sumnode_release_self(payload),
-        // KIND_SCALAR / unknown: never recorded in a descriptor; defensively a no-op.
-        _ => {}
+        PtrKind::Str => crate::string::lin_string_release(payload as *mut crate::string::LinString),
+        PtrKind::Array => crate::array::lin_array_release(payload as *mut crate::array::LinArray),
+        PtrKind::Sealed => lin_sealed_release_self(payload),
+        PtrKind::Map => crate::map::lin_map_release(payload as *mut crate::map::LinMap),
+        PtrKind::SumNode => crate::sumnode::lin_sumnode_release_self(payload),
     }
 }
 
@@ -160,26 +256,11 @@ unsafe fn release_field(payload: *mut u8, kind: u32) {
 /// records drops in bounded native stack.
 #[inline]
 unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(*mut u8)) {
-    let desc = desc_of(ptr);
-    if desc.is_null() {
-        return;
-    }
-    let count = *(desc as *const u32);
-    // Entries begin after the u32 count; each entry is { u32 offset, u32 kind } = 8 bytes.
-    let entries = desc.add(4);
-    for i in 0..count as usize {
-        let ent = entries.add(i * 8);
-        let offset = *(ent as *const u32) as usize;
-        let kind = *((ent.add(4)) as *const u32);
-        // The field slot holds an owned heap-payload pointer (8 bytes).
-        let slot = ptr.add(offset) as *mut *mut u8;
-        let payload = *slot;
-        if kind == KIND_SEALED && !payload.is_null() {
-            on_child(payload);
-            continue;
-        }
-        release_field(payload, kind);
-    }
+    for_each_slot(ptr, desc_of(ptr), 0, |slot| match slot {
+        Slot::Tagged(tv) => crate::tagged::release_tagged_payload_pub(&*tv),
+        Slot::Ptr(PtrKind::Sealed, p) if !(*p).is_null() => on_child(*p),
+        Slot::Ptr(kind, p) => release_ptr_slot(kind, *p),
+    });
 }
 
 /// Release every deferred nested sealed child (see `release_heap_fields`) iteratively: each is one
@@ -282,19 +363,10 @@ pub unsafe extern "C" fn lin_sealed_release(ptr: *mut u8, size: usize) {
 /// scalar-only record) → no heap fields → no-op. Used on sealed-record array drop (Stage 3b).
 #[inline]
 unsafe fn release_payload_fields(payload: *mut u8, desc: *const u8) {
-    if desc.is_null() {
-        return;
-    }
-    let count = *(desc as *const u32);
-    let entries = desc.add(4);
-    for i in 0..count as usize {
-        let ent = entries.add(i * 8);
-        let offset = *(ent as *const u32) as usize;
-        let kind = *((ent.add(4)) as *const u32);
-        // Element offsets are payload-relative; the descriptor stores struct-relative offsets.
-        let slot = payload.add(offset - SEALED_HEADER) as *mut *mut u8;
-        release_field(*slot, kind);
-    }
+    for_each_slot(payload, desc, SEALED_HEADER, |slot| match slot {
+        Slot::Tagged(tv) => crate::tagged::release_tagged_payload_pub(&*tv),
+        Slot::Ptr(kind, p) => release_ptr_slot(kind, *p),
+    });
 }
 
 /// Public wrapper: release the heap fields of one element payload (for the overwrite-old path in
@@ -324,22 +396,16 @@ pub unsafe fn release_sealed_array_elems(data: *mut u8, len: u64, stride: u64, d
 /// (scalar-only) → no-op.
 #[no_mangle]
 pub unsafe extern "C" fn retain_sealed_payload_fields(payload: *mut u8, desc: *const u8) {
-    if payload.is_null() || desc.is_null() {
-        return;
-    }
-    let count = *(desc as *const u32);
-    let entries = desc.add(4);
-    for i in 0..count as usize {
-        let ent = entries.add(i * 8);
-        let offset = *(ent as *const u32) as usize;
-        let slot = payload.add(offset - SEALED_HEADER) as *const *mut u8;
-        let p = *slot;
-        if !p.is_null() {
-            // All heap field kinds (String/Array/nested-sealed) carry a u32 refcount at offset 0,
-            // so the uniform retain (bump the u32) is correct for every kind.
-            crate::memory::lin_rc_retain(p as *mut u32);
+    for_each_slot(payload, desc, SEALED_HEADER, |slot| match slot {
+        Slot::Tagged(tv) => crate::tagged::retain_tagged_payload_pub(&*tv),
+        // Every pointer kind (String/Array/Map/nested record/SumNode) carries a u32 refcount at
+        // offset 0, so the uniform retain (bump the u32) is correct for each.
+        Slot::Ptr(PtrKind::Str | PtrKind::Array | PtrKind::Sealed | PtrKind::Map | PtrKind::SumNode, p) => {
+            if !(*p).is_null() {
+                crate::memory::lin_rc_retain(*p as *mut u32);
+            }
         }
-    }
+    });
 }
 
 /// Cold path for the inline sealed-release: walks heap fields and frees the allocation. Called
@@ -395,7 +461,7 @@ pub unsafe extern "C" fn lin_sealed_release_self(ptr: *mut u8) {
 pub use lin_common::tags::{
     NKIND_INT32, NKIND_INT64, NKIND_UINT64, NKIND_FLOAT64, NKIND_FLOAT32, NKIND_BOOL,
     NKIND_STRING, NKIND_ARRAY, NKIND_SEALED, NKIND_MAP, NKIND_SUMNODE,
-    NKIND_UINT32, NKIND_UINT16, NKIND_UINT8, NKIND_INT16, NKIND_INT8,
+    NKIND_UINT32, NKIND_UINT16, NKIND_UINT8, NKIND_INT16, NKIND_INT8, NKIND_TAGGED,
 };
 
 /// Read a NamedField row at byte offset `cur` in the blob. Returns the parsed fields and the offset
@@ -408,13 +474,10 @@ pub use lin_common::tags::{
 /// pointer relocations. Hence the returned next-offset is rounded UP to the next multiple of 8.
 #[inline]
 unsafe fn read_named_field(base: *const u8, cur: usize) -> (u32, u32, *const u8, &'static str, usize) {
-    let offset = u32::from_le_bytes([*base.add(cur), *base.add(cur + 1), *base.add(cur + 2), *base.add(cur + 3)]);
-    let nkind = u32::from_le_bytes([*base.add(cur + 4), *base.add(cur + 5), *base.add(cur + 6), *base.add(cur + 7)]);
-    let nested = usize::from_le_bytes([
-        *base.add(cur + 8), *base.add(cur + 9), *base.add(cur + 10), *base.add(cur + 11),
-        *base.add(cur + 12), *base.add(cur + 13), *base.add(cur + 14), *base.add(cur + 15),
-    ]) as *const u8;
-    let name_len = u16::from_le_bytes([*base.add(cur + 16), *base.add(cur + 17)]) as usize;
+    let offset = (base.add(cur) as *const u32).read_unaligned();
+    let nkind = (base.add(cur + 4) as *const u32).read_unaligned();
+    let nested = (base.add(cur + 8) as *const usize).read_unaligned() as *const u8;
+    let name_len = (base.add(cur + 16) as *const u16).read_unaligned() as usize;
     let name_off = cur + 18;
     let name = std::str::from_utf8_unchecked(std::slice::from_raw_parts(base.add(name_off), name_len));
     let next = (name_off + name_len + 7) & !7; // round the row stride up to a multiple of 8
@@ -479,10 +542,27 @@ pub unsafe fn sealed_elem_payload_to_record_box(
 ///   a self-recursive row points back at its own descriptor).
 /// Shared implementation: pack one field per descriptor entry using a caller-supplied lookup
 /// function `get_tv(key) -> *const TaggedVal` (borrowed interior pointer or null).
+/// A nested record row filled from a `TAG_RECORD` source: SAME layout aliases it (retain, the slot owns a
+/// +1); a different layout (a reordered or wider record) is projected by name into a fresh struct.
+#[inline(never)]
+unsafe fn pack_nested_record(p: *mut u8, tv: *const crate::tagged::TaggedVal, nested: *const u8) -> *mut u8 {
+    let src_desc = *((p.add(16)) as *const *const u8);
+    if !nested.is_null() && !src_desc.is_null() && !named_desc_same(src_desc, nested) {
+        let m = crate::map::dynamic_to_map(tv);
+        let heap_desc = build_heap_desc_from_named_desc(nested);
+        let q = alloc_sealed_struct_from_map(m, nested, heap_desc);
+        crate::map::lin_map_release(m);
+        q
+    } else {
+        crate::memory::lin_rc_retain(p as *mut u32);
+        p
+    }
+}
+
 unsafe fn pack_named_payload_impl(
     slot: *mut u8,
     named_desc: *const u8,
-    get_tv: impl Fn(*const crate::string::LinString) -> *const crate::tagged::TaggedVal,
+    get_tv: impl Fn(&'static str) -> *const crate::tagged::TaggedVal,
 ) {
     use crate::tagged::{
         TAG_NULL, TAG_INT32, TAG_INT64, TAG_UINT64, TAG_FLOAT32, TAG_FLOAT64, TAG_BOOL,
@@ -499,12 +579,10 @@ unsafe fn pack_named_payload_impl(
         let (offset, nkind, nested, name, next) = read_named_field(named_desc, cur);
         cur = next;
         let dst = slot.add(offset as usize - SEALED_HEADER);
-        // Intern the field-name string once per type (same rationale as materialize_named_payload_to_map).
-        let key = crate::string::lin_string_literal(name.as_ptr(), name.len() as u32);
-        let tv = get_tv(key);
+        let tv = get_tv(name);
         let (tag, payload) = if tv.is_null() { (TAG_NULL, 0u64) } else { ((*tv).tag, (*tv).payload) };
-        match nkind {
-            NKIND_INT32 => {
+        match NKind::from_u32(nkind) {
+            Some(NKind::Int32) => {
                 let v: i32 = match tag {
                     TAG_INT32 => payload as i32,
                     TAG_INT64 | TAG_UINT64 => payload as i64 as i32,
@@ -515,7 +593,7 @@ unsafe fn pack_named_payload_impl(
                 *(dst as *mut i32) = v;
             }
             // Narrow signed ints — sign-truncate from i32 to i16/i8.
-            NKIND_INT16 => {
+            Some(NKind::Int16) => {
                 let v: i16 = match tag {
                     TAG_INT32 => payload as i32 as i16,
                     TAG_INT64 | TAG_UINT64 => payload as i64 as i16,
@@ -525,7 +603,7 @@ unsafe fn pack_named_payload_impl(
                 };
                 *(dst as *mut i16) = v;
             }
-            NKIND_INT8 => {
+            Some(NKind::Int8) => {
                 let v: i8 = match tag {
                     TAG_INT32 => payload as i32 as i8,
                     TAG_INT64 | TAG_UINT64 => payload as i64 as i8,
@@ -535,7 +613,7 @@ unsafe fn pack_named_payload_impl(
                 };
                 *(dst as *mut i8) = v;
             }
-            NKIND_INT64 => {
+            Some(NKind::Int64) => {
                 let v: i64 = match tag {
                     TAG_INT32 => payload as i32 as i64,
                     TAG_INT64 | TAG_UINT64 => payload as i64,
@@ -546,7 +624,7 @@ unsafe fn pack_named_payload_impl(
                 *(dst as *mut i64) = v;
             }
             // Narrow unsigned ints — zero-truncate from u64 to u32/u16/u8.
-            NKIND_UINT32 => {
+            Some(NKind::UInt32) => {
                 let v: u32 = match tag {
                     TAG_INT32 => payload as i32 as u32,
                     TAG_INT64 | TAG_UINT64 => payload as u32,
@@ -556,7 +634,7 @@ unsafe fn pack_named_payload_impl(
                 };
                 *(dst as *mut u32) = v;
             }
-            NKIND_UINT16 => {
+            Some(NKind::UInt16) => {
                 let v: u16 = match tag {
                     TAG_INT32 => payload as i32 as u16,
                     TAG_INT64 | TAG_UINT64 => payload as u16,
@@ -566,7 +644,7 @@ unsafe fn pack_named_payload_impl(
                 };
                 *(dst as *mut u16) = v;
             }
-            NKIND_UINT8 => {
+            Some(NKind::UInt8) => {
                 let v: u8 = match tag {
                     TAG_INT32 => payload as i32 as u8,
                     TAG_INT64 | TAG_UINT64 => payload as u8,
@@ -576,7 +654,7 @@ unsafe fn pack_named_payload_impl(
                 };
                 *dst = v;
             }
-            NKIND_UINT64 => {
+            Some(NKind::UInt64) => {
                 let v: u64 = match tag {
                     TAG_INT32 => payload as i32 as i64 as u64,
                     TAG_INT64 | TAG_UINT64 => payload,
@@ -586,7 +664,7 @@ unsafe fn pack_named_payload_impl(
                 };
                 *(dst as *mut u64) = v;
             }
-            NKIND_FLOAT64 => {
+            Some(NKind::Float64) => {
                 let v: f64 = match tag {
                     TAG_FLOAT64 => f64::from_bits(payload),
                     TAG_FLOAT32 => f32::from_bits(payload as u32) as f64,
@@ -596,7 +674,7 @@ unsafe fn pack_named_payload_impl(
                 };
                 *(dst as *mut f64) = v;
             }
-            NKIND_FLOAT32 => {
+            Some(NKind::Float32) => {
                 // Physical slot is 4-byte f32; coerce from the boxed f64/f32 representation.
                 let v: f32 = match tag {
                     TAG_FLOAT64 => f64::from_bits(payload) as f32,
@@ -607,10 +685,10 @@ unsafe fn pack_named_payload_impl(
                 };
                 *(dst as *mut f32) = v;
             }
-            NKIND_BOOL => {
+            Some(NKind::Bool) => {
                 *dst = (tag == TAG_BOOL && payload != 0) as u8;
             }
-            NKIND_STRING | NKIND_ARRAY | NKIND_MAP => {
+            Some(NKind::Str | NKind::Array | NKind::Map) => {
                 let expect = match nkind {
                     NKIND_STRING => TAG_STR,
                     NKIND_ARRAY => TAG_ARRAY,
@@ -623,7 +701,7 @@ unsafe fn pack_named_payload_impl(
                 }
                 *(dst as *mut *mut u8) = p;
             }
-            NKIND_SEALED => {
+            Some(NKind::Sealed) => {
                 // Nested sealed record: the source field is either a TAG_MAP (materialized
                 // via the boxed round-trip) or a TAG_RECORD (a direct sealed-struct pointer).
                 // Either way we produce a fresh +1-owned sealed struct and store its pointer.
@@ -632,21 +710,46 @@ unsafe fn pack_named_payload_impl(
                     let heap_desc = build_heap_desc_from_named_desc(nested);
                     alloc_sealed_struct_from_map(src_map, nested, heap_desc)
                 } else if tag == TAG_RECORD {
-                    // Source is already a sealed struct; retain it so the slot owns a +1.
-                    let p = payload as *mut u8;
-                    crate::memory::lin_rc_retain(p as *mut u32);
-                    p
+                    // Source is already a sealed struct. SAME layout: alias it (retain, the slot owns a
+                    // +1); a different layout is projected by name into a fresh struct.
+                    pack_nested_record(payload as *mut u8, tv, nested)
                 } else {
                     std::ptr::null_mut()
                 };
                 *(dst as *mut *mut u8) = nested_ptr;
             }
-            NKIND_SUMNODE => {
-                crate::fault::runtime_fault(
-                    "Runtime error: internal — packing a sum-type field from a boxed element is not supported (extend pack_named_payload_impl with NKIND_SUMNODE when the array gate admits sum fields)",
-                );
+            Some(NKind::Tagged) => {
+                // Inline tagged slot: copy the source box's tag+payload and retain the payload
+                // (`obj` keeps its own reference). A missing field / null source is Null.
+                // INITIALISE the slot: it holds no live value here (a fresh, possibly uninitialised
+                // 0xFE push slot, or one whose old payload `lin_array_set` already released), so it
+                // must not be released again.
+                lin_tagged_slot_init(dst, tv as *const u8);
             }
-            _ => {
+            Some(NKind::SumNode) => {
+                // A `*SumNode` slot packed from a boxed source: a keep-packed node box is shared
+                // (retained), a record / map is projected by the sum's own projector (carried in the
+                // row's nested slot), Null clears the slot.
+                use crate::tagged::{TAG_SUMNODE, TAG_RECORD};
+                let node: *mut u8 = if tv.is_null() || tag == TAG_NULL {
+                    std::ptr::null_mut()
+                } else if tag == TAG_SUMNODE {
+                    crate::memory::lin_rc_retain(payload as *mut u32);
+                    payload as *mut u8
+                } else if (tag == TAG_MAP || tag == TAG_RECORD) && !nested.is_null() {
+                    let proj: unsafe extern "C-unwind" fn(*mut crate::map::LinMap) -> *mut u8 = std::mem::transmute(nested);
+                    let map = crate::map::lin_union_force_to_map(tv as *const u8);
+                    let n = proj(map);
+                    crate::map::lin_map_release(map);
+                    n
+                } else {
+                    crate::fault::runtime_fault(
+                        "Runtime error: the value written to a sum-typed record field is not a record of that sum",
+                    );
+                };
+                *(dst as *mut *mut u8) = node;
+            }
+            None => {
                 crate::fault::runtime_fault(
                     "Runtime error: internal — unknown sealed named-descriptor field kind",
                 );
@@ -662,7 +765,9 @@ pub unsafe fn pack_named_payload_from_map(
     map: *const crate::map::LinMap,
     named_desc: *const u8,
 ) {
-    pack_named_payload_impl(slot, named_desc, |key| {
+    pack_named_payload_impl(slot, named_desc, |name| {
+        // Intern the field-name string once per type (same rationale as materialize_named_payload_to_map).
+        let key = crate::string::lin_string_literal(name.as_ptr(), name.len() as u32);
         crate::map::lin_map_get(map, key)
     });
 }
@@ -709,13 +814,15 @@ pub unsafe fn build_heap_desc_from_named_desc(named_desc: *const u8) -> *const u
     for _ in 0..field_count {
         let (offset, nkind, _nested, _name, next) = read_named_field(named_desc, cur);
         cur = next;
-        let kind = match nkind {
-            NKIND_STRING => KIND_STRING,
-            NKIND_ARRAY  => KIND_ARRAY,
-            NKIND_MAP    => KIND_MAP,
-            NKIND_SEALED => KIND_SEALED,
-            // scalars and Bool need no heap descriptor entry
-            _ => continue,
+        let kind = match NKind::from_u32(nkind) {
+            Some(NKind::Str) => KIND_STRING,
+            Some(NKind::Array) => KIND_ARRAY,
+            Some(NKind::Map) => KIND_MAP,
+            Some(NKind::Sealed) => KIND_SEALED,
+            Some(NKind::Tagged) => KIND_TAGGED,
+            // scalars need no heap descriptor entry; a sum-typed field is not recorded here (a runtime
+            // pack of one faults, see `pack_named_payload_impl`)
+            Some(NKind::Int32 | NKind::Int64 | NKind::UInt64 | NKind::Float64 | NKind::Float32 | NKind::Bool | NKind::UInt32 | NKind::UInt16 | NKind::UInt8 | NKind::Int16 | NKind::Int8 | NKind::SumNode) | None => continue,
         };
         heap_fields.push((offset, kind));
     }
@@ -798,6 +905,166 @@ pub unsafe fn alloc_sealed_struct_from_map(
     sptr
 }
 
+/// The sealed record a `lin-runtime` FFI decl returns (ADR-139), packed straight from its field
+/// values (no intermediate map). `named_desc`/`heap_desc` are the caller's static descriptors,
+/// passed as the call's hidden trailing arguments, so the struct has exactly the layout the caller's
+/// codegen reads. Each field is written with the same per-kind conversion as a map-sourced pack.
+/// `fields` must supply EXACTLY the record's declared fields (`check_runtime_fields` faults on a
+/// missing, extra or wrongly-typed one, so a renamed Lin field or a drifted Rust builder fails
+/// loudly at the first call instead of storing a silent null / zero). A numeric field accepts any
+/// numeric tag (an `Int64` count into an `Int32` field, ...); every other kind needs its own tag.
+/// CONSUMES each field value's payload reference and returns the struct at rc 1.
+pub unsafe fn record_from_fields(
+    fields: &[(&str, crate::tagged::TaggedVal)],
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut u8 {
+    check_runtime_fields(fields, named_desc);
+    let size = struct_size_from_named_desc(named_desc);
+    let sptr = lin_sealed_alloc(size, heap_desc, named_desc);
+    // The pack takes its own reference to every heap payload it stores.
+    pack_named_payload_impl(sptr.add(SEALED_HEADER), named_desc, |name| {
+        fields
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map_or(std::ptr::null(), |(_, tv)| tv as *const crate::tagged::TaggedVal)
+    });
+    for (_, tv) in fields {
+        crate::tagged::release_tagged_payload_pub(tv);
+    }
+    sptr
+}
+
+/// An `R | Error` (or `R | Null | Error`) FFI success value (ADR-139): the record built as by
+/// `record_from_fields`, boxed as `TaggedVal(TAG_RECORD)` (the box takes the struct's only reference).
+pub unsafe fn boxed_record_from_fields(
+    fields: &[(&str, crate::tagged::TaggedVal)],
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut u8 {
+    let rec = record_from_fields(fields, named_desc, heap_desc);
+    crate::tagged::alloc_tagged(crate::tagged::TAG_RECORD, rec as u64)
+}
+
+/// Field-value constructors for `record_from_fields`. A heap value holds one fresh reference,
+/// which the record takes over.
+pub mod fv {
+    use crate::tagged::{TaggedVal, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_MAP, TAG_NULL, TAG_STR};
+
+    fn tv(tag: u8, payload: u64) -> TaggedVal {
+        TaggedVal { tag, _pad: [0; 7], payload }
+    }
+    pub fn int32(v: i32) -> TaggedVal {
+        tv(TAG_INT32, v as i64 as u64)
+    }
+    pub fn int64(v: i64) -> TaggedVal {
+        tv(TAG_INT64, v as u64)
+    }
+    pub fn bool(v: bool) -> TaggedVal {
+        tv(TAG_BOOL, v as u64)
+    }
+    pub fn null() -> TaggedVal {
+        tv(TAG_NULL, 0)
+    }
+    /// A fresh string.
+    pub unsafe fn str(s: &str) -> TaggedVal {
+        tv(TAG_STR, crate::fs::make_string(s) as u64)
+    }
+    /// A fresh string, or null.
+    pub unsafe fn opt_str(s: Option<&str>) -> TaggedVal {
+        s.map_or(null(), |s| str(s))
+    }
+    /// A `{ String: T }` map; takes over the caller's reference.
+    pub fn map(m: *mut crate::map::LinMap) -> TaggedVal {
+        tv(TAG_MAP, m as u64)
+    }
+}
+
+/// Fault unless `fields` fills exactly the fields of `named_desc` (no missing, extra or duplicate
+/// names) with tags `pack_named_payload_impl` converts for each field's kind. The runtime builders
+/// and the Lin record decls are written separately (ADR-139), so this is what catches drift between
+/// them. One descriptor walk plus a name scan per field: the same work as the pack itself.
+#[inline(never)]
+unsafe fn check_runtime_fields(fields: &[(&str, crate::tagged::TaggedVal)], named_desc: *const u8) {
+    use crate::tagged::{
+        TAG_NULL, TAG_INT32, TAG_INT64, TAG_UINT64, TAG_FLOAT32, TAG_FLOAT64, TAG_BOOL, TAG_STR,
+        TAG_ARRAY, TAG_MAP, TAG_RECORD, TAG_SUMNODE,
+    };
+    if named_desc.is_null() {
+        crate::fault::runtime_fault("Runtime error: internal — runtime-built record without a named descriptor");
+    }
+    let field_count = u32::from_le_bytes([*named_desc, *named_desc.add(1), *named_desc.add(2), *named_desc.add(3)]) as usize;
+    let mut cur = 8usize;
+    for _ in 0..field_count {
+        let (_, nkind, _, name, next) = read_named_field(named_desc, cur);
+        cur = next;
+        let mut hits = fields.iter().filter(|(k, _)| *k == name);
+        let Some((_, tv)) = hits.next() else {
+            crate::fault::runtime_fault(&format!(
+                "Runtime error: internal — the runtime did not supply field `{name}` of the record its stdlib declaration returns"
+            ));
+        };
+        if hits.next().is_some() {
+            crate::fault::runtime_fault(&format!(
+                "Runtime error: internal — the runtime supplied field `{name}` twice for a runtime-built record"
+            ));
+        }
+        let tag = tv.tag;
+        let numeric = matches!(tag, TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT64 | TAG_FLOAT32);
+        let ok = match NKind::from_u32(nkind) {
+            Some(
+                NKind::Int32 | NKind::Int16 | NKind::Int8 | NKind::Int64 | NKind::UInt64 | NKind::UInt32
+                | NKind::UInt16 | NKind::UInt8 | NKind::Float64 | NKind::Float32,
+            ) => numeric,
+            Some(NKind::Bool) => tag == TAG_BOOL,
+            Some(NKind::Str) => tag == TAG_STR,
+            Some(NKind::Array) => tag == TAG_ARRAY,
+            Some(NKind::Map) => tag == TAG_MAP,
+            // A nested record slot may be nullable (`R | Null`).
+            Some(NKind::Sealed) => matches!(tag, TAG_MAP | TAG_RECORD | TAG_NULL),
+            Some(NKind::SumNode) => matches!(tag, TAG_SUMNODE | TAG_MAP | TAG_RECORD | TAG_NULL),
+            // An inline tagged slot holds a union: any value (the checker typed the decl).
+            Some(NKind::Tagged) => true,
+            None => false,
+        };
+        if !ok {
+            crate::fault::runtime_fault(&format!(
+                "Runtime error: internal — the runtime supplied field `{name}` with value tag {tag}, which does not match its declared type (descriptor kind {nkind})"
+            ));
+        }
+    }
+    if fields.len() != field_count {
+        let mut declared = Vec::with_capacity(field_count);
+        let mut cur = 8usize;
+        for _ in 0..field_count {
+            let (_, _, _, name, next) = read_named_field(named_desc, cur);
+            cur = next;
+            declared.push(name);
+        }
+        let extra = fields.iter().map(|(k, _)| *k).find(|k| !declared.contains(k)).unwrap_or("?");
+        crate::fault::runtime_fault(&format!(
+            "Runtime error: internal — the runtime supplied field `{extra}`, which the record its stdlib declaration returns does not have"
+        ));
+    }
+}
+
+/// An `R[]` FFI result (ADR-139): a pointer-backed (0xFD) sealed array of `records`, each built as
+/// by `record_from_fields`. Returns the raw array at rc 1.
+pub unsafe fn record_array_from_fields<'a>(
+    records: impl Iterator<Item = Vec<(&'a str, crate::tagged::TaggedVal)>>,
+    named_desc: *const u8,
+    heap_desc: *const u8,
+) -> *mut crate::array::LinArray {
+    let arr = crate::array::lin_sealed_ptr_array_alloc_with(4, named_desc, heap_desc);
+    for fields in records {
+        let sptr = record_from_fields(&fields, named_desc, heap_desc);
+        // The push retains the struct; drop the local +1 so the array holds the only reference.
+        crate::array::lin_sealed_ptr_array_push(arr, sptr);
+        lin_sealed_release_self(sptr);
+    }
+    arr
+}
+
 /// Box one field of a sealed struct (identified by its struct-relative `offset`, `nkind`, and
 /// `nested` named-desc pointer) into a fresh +1-owned TaggedVal*. The caller OWNS the returned
 /// box and must `lin_tagged_release` it.
@@ -821,83 +1088,201 @@ pub(crate) unsafe fn box_field_value(
     use crate::tagged::{TAG_INT32, TAG_INT64, TAG_UINT64, TAG_FLOAT64, TAG_BOOL, TAG_MAP, alloc_tagged};
     let slot = sealed.add(offset as usize);
     let _ = nested; // carried for API symmetry; NKIND_SEALED uses lin_box_record (reads desc from struct header)
-    match nkind {
-        NKIND_INT32 => {
+    match NKind::from_u32(nkind) {
+        Some(NKind::Int32) => {
             let v = *(slot as *const i32);
             alloc_tagged(TAG_INT32, v as i64 as u64)
         }
-        NKIND_INT16 => {
+        Some(NKind::Int16) => {
             let v = *(slot as *const i16) as i32;
             alloc_tagged(TAG_INT32, v as i64 as u64)
         }
-        NKIND_INT8 => {
+        Some(NKind::Int8) => {
             let v = *(slot as *const i8) as i32;
             alloc_tagged(TAG_INT32, v as i64 as u64)
         }
-        NKIND_INT64 => {
+        Some(NKind::Int64) => {
             let v = *(slot as *const i64);
             alloc_tagged(TAG_INT64, v as u64)
         }
-        NKIND_UINT32 => {
+        Some(NKind::UInt32) => {
             let v = *(slot as *const u32) as u64;
             alloc_tagged(TAG_INT64, v)
         }
-        NKIND_UINT16 => {
+        Some(NKind::UInt16) => {
             let v = *(slot as *const u16) as u64;
             alloc_tagged(TAG_INT64, v)
         }
-        NKIND_UINT8 => {
+        Some(NKind::UInt8) => {
             let v = *(slot as *const u8) as u64;
             alloc_tagged(TAG_INT64, v)
         }
-        NKIND_UINT64 => {
+        Some(NKind::UInt64) => {
             let v = *(slot as *const u64);
             alloc_tagged(TAG_UINT64, v)
         }
-        NKIND_FLOAT64 => {
+        Some(NKind::Float64) => {
             let v = *(slot as *const f64);
             alloc_tagged(TAG_FLOAT64, v.to_bits())
         }
-        NKIND_FLOAT32 => {
+        Some(NKind::Float32) => {
             let v = *(slot as *const f32);
             alloc_tagged(crate::tagged::TAG_FLOAT32, v.to_bits() as u64)
         }
-        NKIND_BOOL => {
+        Some(NKind::Bool) => {
             let v = *(slot as *const u8);
             alloc_tagged(TAG_BOOL, (v != 0) as u64)
         }
-        NKIND_STRING => {
+        Some(NKind::Str) => {
             let p = *(slot as *const *mut u8);
             if p.is_null() { return std::ptr::null_mut(); }
             crate::memory::lin_rc_retain(p as *mut u32);
             crate::tagged::lin_box_str(p)
         }
-        NKIND_ARRAY => {
+        Some(NKind::Array) => {
             let p = *(slot as *const *mut u8);
             if p.is_null() { return std::ptr::null_mut(); }
             crate::memory::lin_rc_retain(p as *mut u32);
             crate::tagged::lin_box_array(p)
         }
-        NKIND_MAP => {
+        Some(NKind::Map) => {
             let p = *(slot as *const *mut u8);
             if p.is_null() { return std::ptr::null_mut(); }
             crate::memory::lin_rc_retain(p as *mut u32);
             crate::tagged::lin_box_map(p)
         }
-        NKIND_SEALED => {
+        Some(NKind::Sealed) => {
             let p = *(slot as *const *mut u8);
             if p.is_null() { return std::ptr::null_mut(); }
             crate::tagged::lin_box_record(p)
         }
-        NKIND_SUMNODE => {
+        Some(NKind::SumNode) => {
+            // Shared, not copied: a write through the returned child reaches the child node itself.
             let p = *(slot as *const *mut u8);
             if p.is_null() { return std::ptr::null_mut(); }
-            let sum_map = crate::sumnode::lin_sumnode_materialize(p);
-            if sum_map.is_null() { return std::ptr::null_mut(); }
-            alloc_tagged(TAG_MAP, sum_map as u64)
+            crate::memory::lin_rc_retain(p as *mut u32);
+            crate::tagged::lin_box_sumnode(p)
         }
-        _ => std::ptr::null_mut(),
+        Some(NKind::Tagged) => lin_tagged_slot_read(slot),
+        None => std::ptr::null_mut(),
     }
+}
+
+/// Read an inline TAGGED slot (`KIND_TAGGED` / `NKIND_TAGGED`, a 16-byte `TaggedVal` stored in a
+/// sealed record) as a FRESH +1-owned `TaggedVal*` box (null for Null). The heap payload is
+/// retained for the new owner; the slot keeps its own reference. Hot path of every typed read of a
+/// nullable / function / `AnyVal` record field.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_slot_read(slot: *const u8) -> *mut u8 {
+    use crate::tagged::{
+        alloc_tagged, lin_box_bool, lin_box_int32, lin_box_int64, retain_tagged_payload_pub, TaggedVal,
+        TAG_BOOL, TAG_INT32, TAG_INT64, TAG_NULL,
+    };
+    let tv = &*(slot as *const TaggedVal);
+    match tv.tag {
+        TAG_NULL => std::ptr::null_mut(),
+        // Scalars carry no heap payload and the small-int / bool boxes are cached statics: no alloc.
+        TAG_INT32 => lin_box_int32(tv.payload as i32),
+        TAG_INT64 => lin_box_int64(tv.payload as i64),
+        TAG_BOOL => lin_box_bool((tv.payload != 0) as u8),
+        tag => {
+            retain_tagged_payload_pub(tv);
+            alloc_tagged(tag, tv.payload)
+        }
+    }
+}
+
+/// Write `src` (a BORROWED `TaggedVal*`, null = Null) into a tagged slot that holds NO live value (an
+/// uninitialised or already-released slot): copy the 16 bytes and retain the payload, release nothing.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_slot_init(slot: *mut u8, src: *const u8) {
+    use crate::tagged::{retain_tagged_payload_pub, TaggedVal, TAG_NULL};
+    let dst = slot as *mut TaggedVal;
+    if src.is_null() || (*(src as *const TaggedVal)).tag == TAG_NULL {
+        std::ptr::write(dst, TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 });
+    } else {
+        let new = *(src as *const TaggedVal);
+        retain_tagged_payload_pub(&new);
+        std::ptr::write(dst, TaggedVal { tag: new.tag, _pad: [0; 7], payload: new.payload });
+    }
+}
+
+/// Store `src` (a BORROWED `TaggedVal*`, null = Null) into the inline tagged slot `slot`: the slot
+/// takes its own reference to the payload (retain) and releases whatever it held before. Used for
+/// both initialisation (the slot is zeroed = Null, so the release is a no-op) and later writes.
+/// `src` may alias the slot's own current value: the new payload is retained BEFORE the old one is
+/// released.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_slot_set(slot: *mut u8, src: *const u8) {
+    use crate::tagged::{release_tagged_payload_pub, retain_tagged_payload_pub, TaggedVal, TAG_NULL};
+    let dst = slot as *mut TaggedVal;
+    let old = *dst;
+    if src.is_null() || (*(src as *const TaggedVal)).tag == TAG_NULL {
+        *dst = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
+    } else {
+        let new = *(src as *const TaggedVal);
+        retain_tagged_payload_pub(&new);
+        *dst = TaggedVal { tag: new.tag, _pad: [0; 7], payload: new.payload };
+    }
+    release_tagged_payload_pub(&old);
+}
+
+/// True when two NAMED descriptors describe the SAME layout: same field count and, per row, the same
+/// struct-relative offset, kind and name, with nested descriptors the same in turn. Pointer equality
+/// is the fast path (a compiler-emitted descriptor is one global per layout); the content walk covers
+/// a descriptor built at run time or emitted by another module. Used to decide that a boxed record
+/// IS already a value of the target type, so it is aliased (retained), not projected into a copy.
+pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_null() || b.is_null() {
+        return false;
+    }
+    let count = |d: *const u8| u32::from_le_bytes([*d, *d.add(1), *d.add(2), *d.add(3)]) as usize;
+    let n = count(a);
+    if n != count(b) {
+        return false;
+    }
+    let (mut ca, mut cb) = (8usize, 8usize);
+    for _ in 0..n {
+        let (oa, ka, na, name_a, next_a) = read_named_field(a, ca);
+        let (ob, kb, nb, name_b, next_b) = read_named_field(b, cb);
+        ca = next_a;
+        cb = next_b;
+        if oa != ob || ka != kb || name_a != name_b {
+            return false;
+        }
+        // Every tagged field shares one NKIND, whatever its static type (`Int32 | Null`, `AnyVal`,
+        // `String | Null`, a function): the descriptor cannot tell them apart, so two records with a
+        // tagged field are never proven the same type here (they are copied, not aliased).
+        if ka == NKIND_TAGGED {
+            return false;
+        }
+        // A sum-typed row's nested slot is the sum's projector FUNCTION (not a descriptor): same type
+        // iff the same function. Never walk it as a descriptor.
+        if ka == NKIND_SUMNODE {
+            if na != nb {
+                return false;
+            }
+            continue;
+        }
+        // A nested descriptor may point back at its own (recursive) descriptor: equal pointers or
+        // equal-by-content recursion on non-recursive rows only; otherwise be conservative.
+        if na != nb && !(na.is_null() && nb.is_null()) && (na.is_null() || nb.is_null() || na == a || nb == b) {
+            return false;
+        }
+        if na != nb && !na.is_null() && !nb.is_null() && na != a && nb != b && !named_desc_same(na, nb) {
+            return false;
+        }
+    }
+    true
+}
+
+/// C entry point of `named_desc_same` for generated code (non-zero = same layout).
+#[no_mangle]
+pub unsafe extern "C" fn lin_named_desc_same(a: *const u8, b: *const u8) -> u8 {
+    named_desc_same(a, b) as u8
 }
 
 /// Walk every field in a named descriptor, invoking `f(name_bytes, offset, nkind, nested_desc)`
@@ -927,6 +1312,25 @@ pub(crate) unsafe fn record_walk_fields(
     }
 }
 
+/// The `(offset, nkind, nested)` row of the field named `key` in a NamedDesc, stopping at the first match.
+pub(crate) unsafe fn record_find_field(named_desc: *const u8, key: &[u8]) -> Option<(u32, u32, *const u8)> {
+    if named_desc.is_null() {
+        return None;
+    }
+    let field_count = u32::from_le_bytes([
+        *named_desc, *named_desc.add(1), *named_desc.add(2), *named_desc.add(3),
+    ]) as usize;
+    let mut cur = 8usize;
+    for _ in 0..field_count {
+        let (offset, nkind, nested, name, next) = read_named_field(named_desc, cur);
+        if name.as_bytes() == key {
+            return Some((offset, nkind, nested));
+        }
+        cur = next;
+    }
+    None
+}
+
 /// Unboxed scalar read: look up one field by name in a TAG_RECORD sealed struct and return its
 /// value as a raw i64 (zero-extended for unsigned integers; reinterpreted bits for Float64/Float32).
 /// Returns 0 for missing/null fields. No heap allocation — faster than `lin_record_get_field` +
@@ -952,19 +1356,34 @@ pub unsafe extern "C" fn lin_record_read_i64(
         }
         found = true;
         let slot = sealed.add(offset as usize);
-        result = match nkind {
-            NKIND_INT32  => *(slot as *const i32) as i64,
-            NKIND_INT64  => *(slot as *const i64),
-            NKIND_UINT64 => *(slot as *const u64) as i64,
-            NKIND_UINT32 => *(slot as *const u32) as i64,
-            NKIND_UINT16 => *(slot as *const u16) as i64,
-            NKIND_UINT8  => *(slot as *const u8) as i64,
-            NKIND_INT16  => *(slot as *const i16) as i64,
-            NKIND_INT8   => *(slot as *const i8) as i64,
-            NKIND_FLOAT64 => (*(slot as *const f64)).to_bits() as i64,
-            NKIND_FLOAT32 => ((*(slot as *const f32)) as f64).to_bits() as i64,
-            NKIND_BOOL   => *(slot as *const u8) as i64,
-            _ => 0,
+        if nkind == NKIND_TAGGED {
+            // A tagged source field read into a scalar target: decode by tag, in the same
+            // conventions as the fixed-width arms (floats as f64 bits, Float32 widened).
+            use crate::tagged::{TaggedVal, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT32};
+            let tv = &*(slot as *const TaggedVal);
+            result = match tv.tag {
+                TAG_INT32 => tv.payload as i32 as i64,
+                TAG_BOOL => (tv.payload != 0) as i64,
+                TAG_FLOAT64 => tv.payload as i64,
+                TAG_FLOAT32 => (f32::from_bits(tv.payload as u32) as f64).to_bits() as i64,
+                _ => tv.payload as i64,
+            };
+            return;
+        }
+        result = match NKind::from_u32(nkind) {
+            Some(NKind::Int32) => *(slot as *const i32) as i64,
+            Some(NKind::Int64) => *(slot as *const i64),
+            Some(NKind::UInt64) => *(slot as *const u64) as i64,
+            Some(NKind::UInt32) => *(slot as *const u32) as i64,
+            Some(NKind::UInt16) => *(slot as *const u16) as i64,
+            Some(NKind::UInt8) => *(slot as *const u8) as i64,
+            Some(NKind::Int16) => *(slot as *const i16) as i64,
+            Some(NKind::Int8) => *(slot as *const i8) as i64,
+            Some(NKind::Float64) => (*(slot as *const f64)).to_bits() as i64,
+            Some(NKind::Float32) => ((*(slot as *const f32)) as f64).to_bits() as i64,
+            Some(NKind::Bool) => *(slot as *const u8) as i64,
+            // not an integer-readable slot
+            Some(NKind::Str | NKind::Array | NKind::Sealed | NKind::Map | NKind::SumNode | NKind::Tagged) | None => 0,
         };
     });
     result
@@ -995,21 +1414,31 @@ pub unsafe extern "C" fn lin_record_read_ptr_retain(
         }
         found = true;
         let slot = sealed.add(offset as usize);
+        if nkind == NKIND_TAGGED {
+            // A tagged source field read into a pointer target: the payload pointer, retained by tag.
+            use crate::tagged::{TaggedVal, TAG_ARRAY, TAG_FUNCTION, TAG_MAP, TAG_RECORD, TAG_STR};
+            let tv = &*(slot as *const TaggedVal);
+            if matches!(tv.tag, TAG_STR | TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_FUNCTION) && tv.payload != 0 {
+                crate::tagged::retain_tagged_payload_pub(tv);
+                result = tv.payload as *mut u8;
+            }
+            return;
+        }
         let p = *(slot as *const *mut u8);
         if p.is_null() {
             return;
         }
-        match nkind {
-            NKIND_STRING | NKIND_ARRAY | NKIND_MAP | NKIND_SEALED => {
+        match NKind::from_u32(nkind) {
+            Some(NKind::Str | NKind::Array | NKind::Map | NKind::Sealed) => {
                 crate::memory::lin_rc_retain(p as *mut u32);
                 result = p;
             }
-            NKIND_SUMNODE => {
+            Some(NKind::SumNode) => {
                 // SumNode: materialize to a LinMap* for the caller (same as box_field_value).
                 let sum_map = crate::sumnode::lin_sumnode_materialize(p);
                 result = sum_map;
             }
-            _ => {}
+            Some(NKind::Int32 | NKind::Int64 | NKind::UInt64 | NKind::Float64 | NKind::Float32 | NKind::Bool | NKind::UInt32 | NKind::UInt16 | NKind::UInt8 | NKind::Int16 | NKind::Int8 | NKind::Tagged) | None => {}
         }
     });
     result
@@ -1027,17 +1456,137 @@ pub unsafe extern "C" fn lin_record_get_field(sealed: *const u8, key: *const cra
         return std::ptr::null_mut();
     }
     let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
-    let mut result: *mut u8 = std::ptr::null_mut();
-    let mut found = false;
-    record_walk_fields(named_desc, |name, offset, nkind, nested| {
-        if found || name != key_bytes {
-            return;
-        }
-        found = true;
-        result = box_field_value(sealed, offset, nkind, nested);
-    });
-    result
+    record_get_field_bytes(sealed, key_bytes)
 }
+
+/// [`lin_record_get_field`] keyed by raw bytes (no `LinString` needed): an OWNED +1 box, or null.
+pub unsafe fn record_get_field_bytes(sealed: *const u8, key_bytes: &[u8]) -> *mut u8 {
+    record_get_field_found(sealed, key_bytes).1
+}
+
+/// [`record_get_field_bytes`] that also reports whether the key is a declared field of the record
+/// (a null result is then the field's `null` value; otherwise the key is absent).
+pub unsafe fn record_get_field_found(sealed: *const u8, key_bytes: &[u8]) -> (bool, *mut u8) {
+    if sealed.is_null() {
+        return (false, std::ptr::null_mut());
+    }
+    let named_desc = *((sealed.add(16)) as *const *const u8);
+    record_get_field_found_desc(sealed, named_desc, key_bytes)
+}
+
+/// [`record_get_field_found`] over an explicit NamedDesc, for a base pointer that does not carry its
+/// descriptor at offset 16 (a sum node, whose variant descriptor is found through its `SumDesc`).
+pub unsafe fn record_get_field_found_desc(sealed: *const u8, named_desc: *const u8, key_bytes: &[u8]) -> (bool, *mut u8) {
+    if sealed.is_null() || named_desc.is_null() {
+        return (false, std::ptr::null_mut());
+    }
+    match record_find_field(named_desc, key_bytes) {
+        Some((offset, nkind, nested)) => (true, box_field_value(sealed, offset, nkind, nested)),
+        None => (false, std::ptr::null_mut()),
+    }
+}
+
+/// Panic when the value written through a runtime key is not of the target field's kind (it would be
+/// packed into a row of the wrong shape). A `Null`/missing value is only accepted by a tagged slot.
+unsafe fn check_set_field_kind(nkind: u32, val: *const u8, key: &[u8]) {
+    use crate::tagged::{
+        TAG_ARRAY, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT32, TAG_INT64, TAG_MAP, TAG_RECORD, TAG_STR, TAG_UINT64,
+    };
+    let tag = if val.is_null() { crate::tagged::TAG_NULL } else { *val };
+    let numeric = matches!(tag, TAG_INT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64);
+    let ok = match NKind::from_u32(nkind) {
+        Some(NKind::Tagged) => true,
+        Some(NKind::Str) => tag == TAG_STR,
+        Some(NKind::Array) => tag == TAG_ARRAY,
+        Some(NKind::Map) => tag == TAG_MAP,
+        // A nullable record field (`R | Null`) is a raw nullable pointer: `null` clears it.
+        Some(NKind::Sealed) => tag == TAG_RECORD || tag == TAG_MAP || tag == crate::tagged::TAG_NULL,
+        Some(NKind::Bool) => tag == TAG_BOOL,
+        // A sum-typed field is a `*SumNode` projected by a per-type generated function the runtime
+        // cannot reach: it cannot be written through a runtime key. Refuse it explicitly.
+        Some(NKind::SumNode) => {
+            let mut m = String::from("Runtime error: the sum-typed record field `");
+            m.push_str(&String::from_utf8_lossy(key));
+            m.push_str("` cannot be written through a runtime key; assign it with a literal key");
+            crate::fault::runtime_fault(&m);
+        }
+        Some(NKind::Int32 | NKind::Int64 | NKind::UInt64 | NKind::Float64 | NKind::Float32 | NKind::Bool | NKind::UInt32 | NKind::UInt16 | NKind::UInt8 | NKind::Int16 | NKind::Int8) | None => numeric,
+    };
+    if !ok {
+        let mut m = String::from("Runtime error: the value written to the record field `");
+        m.push_str(&String::from_utf8_lossy(key));
+        m.push_str("` is not of the field's type");
+        crate::fault::runtime_fault(&m);
+    }
+}
+
+/// Dynamic-key WRITE into a packed record: `rec[k] = v` where `k` is not a compile-time literal.
+/// Finds the field named `key` and stores `val` (a borrowed `TaggedVal*`) converted to the field's
+/// slot kind: the old heap value is released, the new one retained (the box keeps its own
+/// reference). An unknown key is a no-op (a record can never gain a field).
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_record_set_field(sealed: *mut u8, key: *const crate::string::LinString, val: *const u8) {
+    if sealed.is_null() || key.is_null() {
+        return;
+    }
+    let named_desc = *((sealed.add(16)) as *const *const u8);
+    if named_desc.is_null() {
+        return;
+    }
+    let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
+    record_set_field_desc(sealed, named_desc, key_bytes, val);
+}
+
+/// [`lin_record_set_field`] over an explicit NamedDesc (see [`record_get_field_found_desc`]).
+pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
+    if *(sealed as *const u32) >= crate::string::IMMORTAL_RC {
+        crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
+    }
+    let total = struct_size_from_named_desc(named_desc);
+    // The kind of the target row (and its slot offset) decides how to store.
+    let mut target: Option<(u32, u32)> = None;
+    record_walk_fields(named_desc, |name, offset, nkind, _nested| {
+        if target.is_none() && name == key_bytes {
+            target = Some((offset, nkind));
+        }
+    });
+    let Some((offset, nkind)) = target else {
+        let mut m = String::from("Runtime error: cannot add the field `");
+        m.push_str(&String::from_utf8_lossy(key_bytes));
+        m.push_str("` to a record (a record has a fixed set of fields; use a `{ String: T }` map)");
+        crate::fault::runtime_fault(&m);
+    };
+    let slot = sealed.add(offset as usize);
+    check_set_field_kind(nkind, val, key_bytes);
+    if nkind == NKIND_TAGGED {
+        lin_tagged_slot_set(slot, val);
+        return;
+    }
+    // Pack ONLY this field into a zeroed scratch payload (every other row reads as Null / 0 and
+    // takes no reference), then swap its bytes in after releasing the old value.
+    let mut scratch = vec![0u8; total];
+    let tv = val as *const crate::tagged::TaggedVal;
+    pack_named_payload_impl(scratch.as_mut_ptr().add(0), named_desc, |name| {
+        if name.as_bytes() == key_bytes { tv } else { std::ptr::null() }
+    });
+    // `pack_named_payload_impl` addresses a row at `slot + offset - SEALED_HEADER`.
+    let new_row = scratch.as_ptr().add(offset as usize - SEALED_HEADER);
+    let (size, _align) = lin_common::tags::nkind_size_align(nkind);
+    match NKind::from_u32(nkind) {
+        Some(NKind::Str) => crate::string::lin_string_release(*(slot as *const *mut crate::string::LinString)),
+        Some(NKind::Array) => crate::array::lin_array_release(*(slot as *const *mut crate::array::LinArray)),
+        Some(NKind::Map) => crate::map::lin_map_release(*(slot as *const *mut crate::map::LinMap)),
+        Some(NKind::Sealed) => {
+            let p = *(slot as *const *mut u8);
+            if !p.is_null() { lin_sealed_release_self(p) }
+        }
+        // scalars hold nothing; a tagged slot was handled above; a sum field cannot be written by key
+        Some(NKind::Int32 | NKind::Int64 | NKind::UInt64 | NKind::Float64 | NKind::Float32 | NKind::Bool | NKind::UInt32 | NKind::UInt16 | NKind::UInt8 | NKind::Int16 | NKind::Int8 | NKind::SumNode | NKind::Tagged) | None => {}
+    }
+    std::ptr::copy_nonoverlapping(new_row, slot, size as usize);
+}
+
+
 
 #[cfg(test)]
 mod named_desc_tests {
@@ -1054,7 +1603,20 @@ mod named_desc_tests {
     /// `[u32 count | u32 pad | { u32 offset, u32 nkind, u64 nested_ptr, u16 name_len, name_bytes,
     ///   pad-to-8 } * count]`. The 8-byte header + per-row pad-to-8 keep every `nested_ptr` 8-aligned
     /// (macOS ld64 requires it); the runtime walks the blob byte-by-byte, rounding each row up to 8.
-    pub(super) fn build_named_desc(fields: &[(&str, u32, u32, *const u8)]) -> Vec<u8> {
+    ///
+    /// The blob is LEAKED (`&'static`), matching production descriptors (codegen rodata globals,
+    /// `json.rs`'s leaked runtime blobs): the field-name bytes inside it are handed to
+    /// `lin_string_literal`, whose intern table is keyed by `(data ptr, len)` and requires the bytes
+    /// to stay valid and unchanged for the program's lifetime. A dropped `Vec` lets a later test's
+    /// descriptor reuse the address and get an earlier test's interned name back (the flake that
+    /// followed #485). Use [`build_named_desc_vec`] only when a test needs to free the buffer.
+    pub(super) fn build_named_desc(fields: &[(&str, u32, u32, *const u8)]) -> &'static [u8] {
+        Box::leak(build_named_desc_vec(fields).into_boxed_slice())
+    }
+
+    /// Owned (freeable) variant of [`build_named_desc`]. Only for tests that never intern the
+    /// field names (e.g. the heap-descriptor memo's address-reuse test).
+    pub(super) fn build_named_desc_vec(fields: &[(&str, u32, u32, *const u8)]) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(&(fields.len() as u32).to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes()); // header pad → 8-byte header
@@ -1394,11 +1956,11 @@ mod named_desc_tests {
         // Shape A: { name: String, n: Int32 } → heap desc has ONE KIND_STRING entry.
         // Shape B: { x: Int32, y: Int32 }     → scalar-only, heap desc is NULL.
         // Both blobs are the SAME byte length so the allocator is most likely to reuse the slot.
-        let build_a = || build_named_desc(&[
+        let build_a = || build_named_desc_vec(&[
             ("name", 24, NKIND_STRING, std::ptr::null()),
             ("nn", 32, NKIND_INT32, std::ptr::null()),
         ]);
-        let build_b = || build_named_desc(&[
+        let build_b = || build_named_desc_vec(&[
             ("xx", 24, NKIND_INT32, std::ptr::null()),
             ("yy", 28, NKIND_INT32, std::ptr::null()),
         ]);
@@ -1448,7 +2010,7 @@ mod repr_invariant_tests {
 
     /// Build a named descriptor for a { s: String, n: Int32 } record:
     /// header 24, s@24 (8-byte ptr, NKIND_STRING), n@32 (4-byte i32, NKIND_INT32). stride = 16.
-    fn heap_string_named_desc() -> Vec<u8> {
+    fn heap_string_named_desc() -> &'static [u8] {
         build_named_desc(&[
             ("s", 24, NKIND_STRING, std::ptr::null()),
             ("n", 32, NKIND_INT32, std::ptr::null()),
@@ -1588,4 +2150,165 @@ mod repr_invariant_tests {
             crate::tagged::lin_tagged_release(outer_tv as *mut u8);
         }
     }
+
+    /// #314 review: packing a boxed field into a TAGGED slot INITIALISES it. The slot of a fresh 0xFE
+    /// push is uninitialised memory (filled with garbage here): the pack must not release what it
+    /// "held" (a wild free), and a pack over a slot that was already released must not release twice.
+    #[test]
+    fn pack_into_a_tagged_slot_does_not_release_the_previous_garbage() {
+        unsafe {
+            let named = build_named_desc(&[("v", 24, NKIND_TAGGED, std::ptr::null())]);
+            let map = crate::map::lin_map_alloc(1, crate::map::KEY_KIND_STRING);
+            let key = crate::string::lin_string_literal(b"v".as_ptr(), 1);
+            let val = crate::string::lin_string_literal(b"hello".as_ptr(), 5);
+            let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_STR, _pad: [0; 7], payload: val as u64 };
+            crate::map::lin_map_set(map, key, &tv);
+            // Garbage that LOOKS like a live string reference: releasing it would crash.
+            let mut slot = [0xABu8; 16];
+            slot[0] = crate::tagged::TAG_STR;
+            slot[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+            pack_named_payload_from_map(slot.as_mut_ptr(), map, named.as_ptr());
+            let packed = &*(slot.as_ptr() as *const crate::tagged::TaggedVal);
+            assert_eq!(packed.tag, crate::tagged::TAG_STR);
+            assert_eq!(packed.payload, val as u64);
+            crate::tagged::release_tagged_payload_pub(packed);
+            crate::map::lin_map_release(map);
+        }
+    }
+
+    /// #314 review (nit): two descriptors with the same CONTENT at different addresses are the same
+    /// layout; a different field name is not.
+    #[test]
+    fn named_desc_same_compares_contents() {
+        let a = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_INT64, std::ptr::null())]);
+        let b = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_INT64, std::ptr::null())]);
+        let c = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("m", 32, NKIND_INT64, std::ptr::null())]);
+        // Tagged rows share one NKIND whatever their static type, so they are never proven the same.
+        let t1 = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_TAGGED, std::ptr::null())]);
+        let t2 = build_named_desc(&[("x", 24, NKIND_INT32, std::ptr::null()), ("n", 32, NKIND_TAGGED, std::ptr::null())]);
+        unsafe {
+            assert!(named_desc_same(a.as_ptr(), b.as_ptr()));
+            assert!(!named_desc_same(a.as_ptr(), c.as_ptr()));
+            assert!(!named_desc_same(t1.as_ptr(), t2.as_ptr()));
+        }
+    }
+}
+
+/// Pairs each runtime-built-record FFI symbol (ADR-139) with its real Rust signature: every entry is
+/// a compile-time assertion that the symbol takes its declared args PLUS the two hidden
+/// `(named_desc, heap_desc)` pointers codegen appends, and the list must match
+/// `lin_common::tags::RUNTIME_RECORD_FFI` (the list lowering checks the stdlib decls against).
+macro_rules! runtime_record_ffi {
+    ($($m:ident :: $f:ident ($($a:ty),*);)*) => {
+        $(const _: unsafe extern "C-unwind" fn($($a,)* *const u8, *const u8) -> *mut u8 = crate::$m::$f;)*
+        #[cfg(test)]
+        const RUNTIME_RECORD_FFI_SIGS: &[(&str, usize)] = &[$((stringify!($f), <[&str]>::len(&[$(stringify!($a)),*]))),*];
+    };
+}
+
+runtime_record_ffi! {
+    regex::lin_regex_find(*const u8, *const u8);
+    regex::lin_regex_find_all(*const u8, *const u8);
+    fs::lin_fs_stat(*const u8);
+    fs::lin_fs_lstat(*const u8);
+    http::lin_http_fetch(*const u8);
+    http::lin_http_fetch_with(*const u8, *const u8);
+    url::lin_url_parse(*const u8);
+    net::lin_udp_recv_from(i32, *const u8);
+    net::lin_tcp_accept(i32);
+    process::lin_process_exec(*const u8, *const u8);
+    process::lin_process_shell(*const u8);
+    os::lin_os_mem_info();
+}
+
+#[cfg(test)]
+mod runtime_record_ffi_tests {
+    #[test]
+    fn runtime_record_ffi_signatures_match_the_shared_list() {
+        let mut sigs = super::RUNTIME_RECORD_FFI_SIGS.to_vec();
+        let mut list = lin_common::tags::RUNTIME_RECORD_FFI.to_vec();
+        sigs.sort();
+        list.sort();
+        assert_eq!(sigs, list, "sealed::runtime_record_ffi! and lin_common::tags::RUNTIME_RECORD_FFI disagree");
+    }
+
+    use super::{check_runtime_fields, NKIND_INT32, NKIND_STRING};
+    use crate::tagged::{TaggedVal, TAG_INT32, TAG_INT64, TAG_STR};
+
+    fn tv(tag: u8, payload: u64) -> TaggedVal {
+        TaggedVal { tag, _pad: [0; 7], payload }
+    }
+
+    /// `check_runtime_fields` against the record `{ n: Int32, s: String }`; `Err` = the fault message.
+    /// Payloads are never dereferenced by the check, so dummy pointers are fine.
+    fn check(fields: &[(&str, TaggedVal)]) -> Result<(), String> {
+        let named = super::named_desc_tests::build_named_desc(&[
+            ("n", 24, NKIND_INT32, std::ptr::null()),
+            ("s", 32, NKIND_STRING, std::ptr::null()),
+        ]);
+        crate::fault::with_async_boundary(|| unsafe { check_runtime_fields(fields, named.as_ptr()) })
+    }
+
+    #[test]
+    fn runtime_built_record_fields_must_match_the_declaration() {
+        let s = || tv(TAG_STR, 8);
+        // Exact fields; a numeric field accepts another numeric tag.
+        assert_eq!(check(&[("n", tv(TAG_INT64, 3)), ("s", s())]), Ok(()));
+        assert_eq!(check(&[("s", s()), ("n", tv(TAG_INT32, 3))]), Ok(()));
+        // A field renamed on one side only (the Lin decl says `s`, the runtime builds `str`).
+        let e = check(&[("n", tv(TAG_INT32, 3)), ("str", s())]).unwrap_err();
+        assert!(e.contains("did not supply field `s`"), "{e}");
+        // A field the declaration does not have.
+        let e = check(&[("n", tv(TAG_INT32, 3)), ("s", s()), ("extra", s())]).unwrap_err();
+        assert!(e.contains("supplied field `extra`"), "{e}");
+        // The same field twice.
+        let e = check(&[("n", tv(TAG_INT32, 3)), ("s", s()), ("s", s())]).unwrap_err();
+        assert!(e.contains("field `s` twice"), "{e}");
+        // A value of the wrong type for its field.
+        let e = check(&[("n", s()), ("s", s())]).unwrap_err();
+        assert!(e.contains("field `n` with value tag"), "{e}");
+        let e = check(&[("n", tv(TAG_INT32, 3)), ("s", tv(TAG_INT32, 1))]).unwrap_err();
+        assert!(e.contains("field `s` with value tag"), "{e}");
+    }
+}
+
+// ── Pointer map for cycle-safe deep re-projection (#501) ─────────────────────────────────────────
+// A record value of a self-recursive type can form a reference cycle (`a["next"] = a` on a `var`).
+// The compiler's deep re-projection of such a value into another record layout keeps a map from each
+// source struct it has copied to its copy, so a cycle in the source becomes the same cycle in the copy
+// and the walk terminates. Only emitted for recursive record types; the map lives for one conversion.
+
+/// A fresh, empty source→copy pointer map.
+#[no_mangle]
+pub extern "C" fn lin_ptrmap_new() -> *mut u8 {
+    Box::into_raw(Box::new(HashMap::<usize, usize>::new())) as *mut u8
+}
+
+/// The copy recorded for `key`, or null.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not yet be freed.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_get(map: *mut u8, key: *const u8) -> *mut u8 {
+    let m = &*(map as *const HashMap<usize, usize>);
+    m.get(&(key as usize)).map_or(std::ptr::null_mut(), |v| *v as *mut u8)
+}
+
+/// Record `value` as the copy of `key`.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not yet be freed.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_insert(map: *mut u8, key: *const u8, value: *const u8) {
+    let m = &mut *(map as *mut HashMap<usize, usize>);
+    m.insert(key as usize, value as usize);
+}
+
+/// Free a map from `lin_ptrmap_new`. It holds no references, so nothing else is released.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not be used afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_free(map: *mut u8) {
+    drop(Box::from_raw(map as *mut HashMap<usize, usize>));
 }

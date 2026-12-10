@@ -16,11 +16,13 @@ export type Success = { "type": "success", "value": Config }
 export type Failure = { "type": "failure", "error": String }
 export type LoadResult = Success | Failure
 
-// The config schema. Each entry is { "type": "string" | "int" | "bool", "default" }; the
-// default is heterogeneous (String, Int32 or Boolean) and absent for required fields, so
-// it stays dynamic (AnyVal). `name` is required so it has no default and must be supplied
-// by the caller.
-export val schema = (): AnyVal =>
+// One schema entry: the field's type name ("string" | "int" | "bool") and its default, which
+// is a String, Int32 or Boolean, or absent (`null`) for a required field.
+export type FieldSpec = { "type": String, "default": String | Int32 | Boolean | Null }
+
+// The config schema, by field name. `name` is required so it has no default and must be
+// supplied by the caller.
+export val schema = (): { String: FieldSpec } =>
   {
     "host": { "type": "string", "default": "0.0.0.0" },
     "port": { "type": "int", "default": 3000 },

@@ -15,18 +15,7 @@ impl<'ctx> Codegen<'ctx> {
     /// a container/union holding one. Used to decide whether a NESTED-array Coerce must recurse
     /// element-wise (vs. the one-level sealed-array arms or a plain pointer pass-through).
     pub(crate) fn ty_contains_sealed(ty: &Type) -> bool {
-        if Self::sealed_array_elem(ty).is_some() || Self::sealed_scalar_fields(ty).is_some() {
-            return true;
-        }
-        match ty {
-            Type::Array(t) | Type::Iterator(t) | Type::Shared(t) => Self::ty_contains_sealed(t),
-            Type::Map { value: t, .. } => Self::ty_contains_sealed(t),
-            // ADR-099: a `S | Null` value is a raw `*SumNode` / null, stored BOXED in a container —
-            // no packed sealed layout (mirrors the lowerer's `to_contains_sealed_array`).
-            Type::Union(_) if Type::nullable_sum(ty).is_some() => false,
-            Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(Self::ty_contains_sealed),
-            _ => false,
-        }
+        lin_ir::conv_contains_sealed(ty)
     }
 
     /// Coerce a boxed/Json source ARRAY into `Array(inner_to)` element-wise, where `inner_to` itself
@@ -98,9 +87,18 @@ impl<'ctx> Codegen<'ctx> {
             // (`FixedArray`), string, function, map, unsealed object, or sealed-free array is a bare
             // unbox (alias).
             let unbox_aliases = match inner_to {
-                Type::FixedArray(_) | Type::Str | Type::StrLit(_) | Type::Function { .. } | Type::Map { .. } => true,
-                Type::Object { .. } => Self::sealed_scalar_fields(inner_to).is_none(),
-                Type::Array(_) => !Self::ty_contains_sealed(inner_to),
+                Type::FixedArray(_) | Type::Str | Type::StrLit(_) | Type::Function { .. } => true,
+                // A map target goes through `lin_to_map`, which RETAINS a TAG_MAP payload (or
+                // materialises a fresh map): not an alias, the box must be released in full.
+                Type::Map { .. } => false,
+                // A sealed record is projected, an unsealed object forced to a fresh map: neither aliases.
+                Type::Object { .. } => false,
+                // Only a sealed-RECORD array target is projected (a fresh packed array,
+                // `sealed_array_project_owned`); an array of sums / unions / nested arrays is a bare
+                // `unbox_ptr` alias. Using `ty_contains_sealed` here treated `E[]` (E a sum, whose
+                // variants are sealed records) as projected, so the box was fully released over an
+                // aliased inner array: a double free per element (#292: `[xs].filter(..)` over `E[]`).
+                Type::Array(_) => Self::sealed_array_elem(inner_to).is_none(),
                 _ => false,
             };
             let coerce_is_passthrough = unbox_aliases

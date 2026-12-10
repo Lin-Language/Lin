@@ -25,9 +25,13 @@ import { length, push, slice, sort, min } from "std/array"
 import { for, map, while } from "std/iter"
 
 val DATA_DIR = "/home/linus/Work/linusnorton/lin-lang/benchmarks/compare/raptor/gtfs.tar.gz"
-val DATE: Date = { "year": 2025, "month": 9, "day": 2 }
-val GROUP_TIME: Time = 36000   // 10:00
-val RANGE_START: Time = 28800  // 08:00
+val DATE: Date = {
+  "year": 2025,
+  "month": 9,
+  "day": 2
+}
+val GROUP_TIME: Time = 36000  // 10:00
+val RANGE_START: Time = 28800 // 08:00
 val RANGE_N: Int32 = 20
 val MOD: Int64 = 1000000007
 
@@ -52,11 +56,121 @@ val GROUP_QUERIES: [StopId[], StopId[]][] = [
   [["DVP"], ["BHM", "BMO", "BSW", "BHI"]],
   [["BXB"], ["DVP"]],
   [["MCO", "MAN", "MCV", "EXD"], ["CBW", "CBE"]],
-  [["MCO", "MAN", "MCV", "EXD"], ["EUS", "MYB", "STP", "PAD", "BFR", "CTK", "CST", "CHX", "LBG", "WAE", "VIC", "VXH", "WAT", "OLD", "MOG", "KGX", "LST", "FST"]],
-  [["BHM", "BMO", "BSW", "BHI"], ["EUS", "MYB", "STP", "PAD", "BFR", "CTK", "CST", "CHX", "LBG", "WAE", "VIC", "VXH", "WAT", "OLD", "MOG", "KGX", "LST", "FST"]],
-  [["ORP"], ["EUS", "MYB", "STP", "PAD", "BFR", "CTK", "CST", "CHX", "LBG", "WAE", "VIC", "VXH", "WAT", "OLD", "MOG", "KGX", "LST", "FST"]],
-  [["EDB"], ["EUS", "MYB", "STP", "PAD", "BFR", "CTK", "CST", "CHX", "LBG", "WAE", "VIC", "VXH", "WAT", "OLD", "MOG", "KGX", "LST", "FST"]],
-  [["CBE", "CBW"], ["EUS", "MYB", "STP", "PAD", "BFR", "CTK", "CST", "CHX", "LBG", "WAE", "VIC", "VXH", "WAT", "OLD", "MOG", "KGX", "LST", "FST"]]
+  [
+    ["MCO", "MAN", "MCV", "EXD"],
+    [
+      "EUS",
+      "MYB",
+      "STP",
+      "PAD",
+      "BFR",
+      "CTK",
+      "CST",
+      "CHX",
+      "LBG",
+      "WAE",
+      "VIC",
+      "VXH",
+      "WAT",
+      "OLD",
+      "MOG",
+      "KGX",
+      "LST",
+      "FST"
+    ]
+  ],
+  [
+    ["BHM", "BMO", "BSW", "BHI"],
+    [
+      "EUS",
+      "MYB",
+      "STP",
+      "PAD",
+      "BFR",
+      "CTK",
+      "CST",
+      "CHX",
+      "LBG",
+      "WAE",
+      "VIC",
+      "VXH",
+      "WAT",
+      "OLD",
+      "MOG",
+      "KGX",
+      "LST",
+      "FST"
+    ]
+  ],
+  [
+    ["ORP"],
+    [
+      "EUS",
+      "MYB",
+      "STP",
+      "PAD",
+      "BFR",
+      "CTK",
+      "CST",
+      "CHX",
+      "LBG",
+      "WAE",
+      "VIC",
+      "VXH",
+      "WAT",
+      "OLD",
+      "MOG",
+      "KGX",
+      "LST",
+      "FST"
+    ]
+  ],
+  [
+    ["EDB"],
+    [
+      "EUS",
+      "MYB",
+      "STP",
+      "PAD",
+      "BFR",
+      "CTK",
+      "CST",
+      "CHX",
+      "LBG",
+      "WAE",
+      "VIC",
+      "VXH",
+      "WAT",
+      "OLD",
+      "MOG",
+      "KGX",
+      "LST",
+      "FST"
+    ]
+  ],
+  [
+    ["CBE", "CBW"],
+    [
+      "EUS",
+      "MYB",
+      "STP",
+      "PAD",
+      "BFR",
+      "CTK",
+      "CST",
+      "CHX",
+      "LBG",
+      "WAE",
+      "VIC",
+      "VXH",
+      "WAT",
+      "OLD",
+      "MOG",
+      "KGX",
+      "LST",
+      "FST"
+    ]
+  ]
 ]
 
 // "next 20 journeys" pairs.
@@ -81,14 +195,7 @@ val accumulate = (journeys: Journey[], acc: Int64): Int64 =>
   a
 
 // "next N journeys departing after startTime" — the RangeQuery profile loop, capped at N.
-val nextN = (
-  group: GroupStationDepartAfterQuery,
-  origin: StopId,
-  destination: StopId,
-  date: Date,
-  startTime: Time,
-  n: Int32
-): Journey[] =>
+val nextN = (group: GroupStationDepartAfterQuery, origin: StopId, destination: StopId, date: Date, startTime: Time, n: Int32): Journey[] =>
   var results: Journey[] = []
   var time: Time = startTime
 
@@ -107,11 +214,16 @@ val nextN = (
 
   // sort by departureTime asc, then arrivalTime asc, and take the first n
   val sorted = results.sort((a, b) =>
-    if a["departureTime"] < b["departureTime"] then -1
-    else if a["departureTime"] > b["departureTime"] then 1
-    else if a["arrivalTime"] < b["arrivalTime"] then -1
-    else if a["arrivalTime"] > b["arrivalTime"] then 1
-    else 0
+    if a["departureTime"] < b["departureTime"] then
+      -1
+    else if a["departureTime"] > b["departureTime"] then
+      1
+    else if a["arrivalTime"] < b["arrivalTime"] then
+      -1
+    else if a["arrivalTime"] > b["arrivalTime"] then
+      1
+    else
+      0
   )
 
   sorted.slice(0, n)
@@ -126,12 +238,12 @@ val main = () =>
   val ftrips = frozen(trips)
   val ftransfers = frozen(transfers)
   val loadMs = now() - t0
-  print("LOAD ms=${ toString(loadMs) }")
+  print("LOAD ms=${toString(loadMs)}")
 
   val t1 = now()
   val raptor = create(ftrips, ftransfers, interchange)
   val prepMs = now() - t1
-  print("PREP ms=${ toString(prepMs) }")
+  print("PREP ms=${toString(prepMs)}")
 
   val jf: ResultsFactory = getResults
   val groupFiltered = createGroupStationDepartAfterQuery(raptor, jf, 3, [createMultipleCriteriaFilter()])
@@ -147,7 +259,9 @@ val main = () =>
     groupDigest = accumulate(results, groupDigest)
   )
   val groupMs = now() - tg
-  print("GROUP queries=${ toString(length(GROUP_QUERIES)) } journeys=${ toString(groupCount) } digest=${ toString(groupDigest) } ms=${ toString(groupMs) }")
+  print(
+    "GROUP queries=${toString(length(GROUP_QUERIES))} journeys=${toString(groupCount)} digest=${toString(groupDigest)} ms=${toString(groupMs)}"
+  )
 
   // RANGE workload ("next 20")
   val tr = now()
@@ -159,8 +273,12 @@ val main = () =>
     rangeDigest = accumulate(results, rangeDigest)
   )
   val rangeMs = now() - tr
-  print("RANGE queries=${ toString(length(RANGE_QUERIES)) } journeys=${ toString(rangeCount) } digest=${ toString(rangeDigest) } ms=${ toString(rangeMs) }")
+  print(
+    "RANGE queries=${toString(length(RANGE_QUERIES))} journeys=${toString(rangeCount)} digest=${toString(rangeDigest)} ms=${toString(rangeMs)}"
+  )
 
-  print("DIGEST group=${ toString(groupDigest) } range=${ toString(rangeDigest) } journeys=${ toString(groupCount + rangeCount) }")
+  print(
+    "DIGEST group=${toString(groupDigest)} range=${toString(rangeDigest)} journeys=${toString(groupCount + rangeCount)}"
+  )
 
 main()

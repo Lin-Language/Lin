@@ -142,6 +142,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub string_eq: FunctionValue<'ctx>,
     pub print: FunctionValue<'ctx>,
     pub panic: FunctionValue<'ctx>,
+    pub type_fault: FunctionValue<'ctx>,
     pub array_alloc: FunctionValue<'ctx>,
     pub array_push: FunctionValue<'ctx>,
     pub array_get: FunctionValue<'ctx>,
@@ -180,6 +181,9 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub array_release: FunctionValue<'ctx>,
     pub closure_release: FunctionValue<'ctx>,
     pub tagged_release: FunctionValue<'ctx>,
+    /// `lin_sealed_array_elem_fault(partial_out, elem_box)`: cold, diverging fault for an element that
+    /// cannot be converted into a record array (releases the element box and the partial output).
+    pub sealed_array_elem_fault: FunctionValue<'ctx>,
     /// Sealed-record (sealed-records Stages 1–2): `lin_sealed_alloc(size: i64, heap_desc: ptr, named_desc: ptr) -> ptr`
     /// allocates a zeroed, refcount-1 packed struct carrying the static heap descriptor `heap_desc`
     /// (NULL for a scalar-only record) and the named descriptor `named_desc` (NULL when not needed for
@@ -187,6 +191,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     /// `lin_sealed_release(ptr, size: i64)` decrements its refcount and, on zero, releases each HEAP
     /// field per the descriptor then frees the struct.
     pub sealed_alloc: FunctionValue<'ctx>,
+    /// `lin_sealed_ptr_array_alloc_d(cap: i64, named_desc: ptr, heap_desc: ptr) -> ptr`: pointer-backed record array with a static heap descriptor (NULL for scalar-only records).
+    pub sealed_ptr_array_alloc_d: FunctionValue<'ctx>,
     /// Unboxed tagged sum type (unboxed-sumtype Stage 1): `lin_sumnode_alloc(size: i64, desc: ptr) ->
     /// ptr` allocates a zeroed, refcount-1 `SumNode` (header `[rc|size|desc|tag|pad]`, payload sized
     /// to the max variant); `lin_sumnode_release(ptr, size: i64)` decrements its refcount and frees on
@@ -243,7 +249,7 @@ impl<'ctx> RuntimeFns<'ctx> {
     /// | Function                | Class          | Evidence |
     /// |-------------------------|----------------|---------|
     /// | lin_string_length       | Reader         | reads the string bytes only (codepoint count) |
-    /// | lin_string_eq           | Opaque         | writes (*key).hash via const-ptr cast (get_or_init_hash) — string.rs:164 |
+    /// | lin_string_eq           | Reader         | pointer/null/len checks + slice compare over the two strings' inline bytes; writes nothing — string.rs:436 |
     /// | lin_print               | Opaque         | stdout I/O |
     /// | lin_panic               | Opaque         | exits/panics |
     /// | lin_array_alloc         | AllocatorNoRead| heap alloc, reads only scalar arg — array.rs:103 |
@@ -310,12 +316,11 @@ impl<'ctx> RuntimeFns<'ctx> {
             i32_type.fn_type(&[string_ptr_type.into()], false),
             None,
         ));
-        // lin_string_eq writes (*key).hash lazily (get_or_init_hash writes through a const*) → Opaque
-        let string_eq = module.add_function(
+        let string_eq = decl("lin_string_eq", MemClass::Reader, module.add_function(
             "lin_string_eq",
             bool_type.fn_type(&[string_ptr_type.into(), string_ptr_type.into()], false),
             None,
-        );
+        ));
         let print = module.add_function(
             "lin_print",
             void_type.fn_type(&[string_ptr_type.into()], false),
@@ -324,6 +329,12 @@ impl<'ctx> RuntimeFns<'ctx> {
         let panic = module.add_function(
             "lin_panic",
             void_type.fn_type(&[string_ptr_type.into(), i32_type.into(), i32_type.into()], false),
+            None,
+        );
+        // lin_type_fault(msg): like lin_panic but with no source location (sum projector faults).
+        let type_fault = module.add_function(
+            "lin_type_fault",
+            void_type.fn_type(&[string_ptr_type.into()], false),
             None,
         );
         // lin_array_alloc(initial_capacity: i64) -> ptr
@@ -443,9 +454,13 @@ impl<'ctx> RuntimeFns<'ctx> {
             "lin_closure_release", void_type.fn_type(&[ptr_type.into()], false), None));
         let tagged_release = decl("lin_tagged_release", MemClass::RC, module.add_function(
             "lin_tagged_release", void_type.fn_type(&[ptr_type.into()], false), None));
+        let sealed_array_elem_fault = decl("lin_sealed_array_elem_fault", MemClass::Opaque, module.add_function(
+            "lin_sealed_array_elem_fault", void_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None));
         // lin_sealed_alloc: alloc+zero, reads desc pointers only to store them → AllocatorNoRead
         let sealed_alloc = decl("lin_sealed_alloc", MemClass::AllocatorNoRead, module.add_function(
             "lin_sealed_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
+        let sealed_ptr_array_alloc_d = decl("lin_sealed_ptr_array_alloc_d", MemClass::Opaque, module.add_function(
+            "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
         // lin_sumnode_alloc: alloc+zero, reads desc pointer only to store it → AllocatorNoRead
         let sumnode_alloc = decl("lin_sumnode_alloc", MemClass::AllocatorNoRead, module.add_function(
             "lin_sumnode_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into()], false), None));
@@ -521,11 +536,23 @@ impl<'ctx> RuntimeFns<'ctx> {
             None,
         );
 
+        define_inline_unbox_bodies(
+            context,
+            get_tag,
+            unbox_int32,
+            unbox_int64,
+            unbox_uint64,
+            unbox_float64,
+            unbox_bool,
+            unbox_ptr,
+        );
+
         Self {
             string_length,
             string_eq,
             print,
             panic,
+            type_fault,
             array_alloc,
             array_push,
             array_get,
@@ -561,7 +588,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             array_release,
             closure_release,
             tagged_release,
+            sealed_array_elem_fault,
             sealed_alloc,
+            sealed_ptr_array_alloc_d,
             sumnode_alloc,
             sumnode_release,
             map_alloc,
@@ -580,5 +609,144 @@ impl<'ctx> RuntimeFns<'ctx> {
             record_read_i64,
             record_read_ptr_retain,
         }
+    }
+}
+
+/// Give the trivial `lin_get_tag` / `lin_unbox_*` accessors a module-local body.
+///
+/// They are one-load functions living in the runtime staticlib, which is linked without LTO, so
+/// every boxed read in generated code was a real call that LLVM could neither inline nor see
+/// through. Defining them here (internal linkage, `alwaysinline`, so no symbol clashes with the
+/// runtime's own export) lets the optimiser fold the loads into the surrounding code. The layouts
+/// mirror `TaggedVal` (`#[repr(C)] { tag: u8, payload: u64 }` -> tag @ 0, payload @ 8) and the
+/// matching functions in `lin-runtime/src/tagged.rs`; keep them in sync.
+#[allow(clippy::too_many_arguments)]
+fn define_inline_unbox_bodies<'ctx>(
+    context: &'ctx Context,
+    get_tag: FunctionValue<'ctx>,
+    unbox_int32: FunctionValue<'ctx>,
+    unbox_int64: FunctionValue<'ctx>,
+    unbox_uint64: FunctionValue<'ctx>,
+    unbox_float64: FunctionValue<'ctx>,
+    unbox_bool: FunctionValue<'ctx>,
+    unbox_ptr: FunctionValue<'ctx>,
+) {
+    use inkwell::module::Linkage;
+    use inkwell::IntPredicate;
+    const PAYLOAD_OFF: u64 = 8;
+    let b = context.create_builder();
+    let ptr_ty = context.ptr_type(AddressSpace::default());
+    let i8_ty = context.i8_type();
+    let i32_ty = context.i32_type();
+    let i64_ty = context.i64_type();
+    let always_inline = inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline");
+
+    let start = |f: FunctionValue<'ctx>| {
+        f.set_linkage(Linkage::Internal);
+        if always_inline != 0 {
+            f.add_attribute(AttributeLoc::Function, context.create_enum_attribute(always_inline, 0));
+        }
+        let entry = context.append_basic_block(f, "entry");
+        b.position_at_end(entry);
+        f.get_nth_param(0).unwrap().into_pointer_value()
+    };
+    let payload_ptr = |p: inkwell::values::PointerValue<'ctx>| unsafe {
+        b.build_gep(i8_ty, p, &[i64_ty.const_int(PAYLOAD_OFF, false)], "payload_p").unwrap()
+    };
+
+    // lin_get_tag: null -> TAG_NULL (0), else the tag byte.
+    {
+        let p = start(get_tag);
+        let is_null = b.build_is_null(p, "isnull").unwrap();
+        let notnull = context.append_basic_block(get_tag, "notnull");
+        let done = context.append_basic_block(get_tag, "done");
+        let entry = b.get_insert_block().unwrap();
+        b.build_conditional_branch(is_null, done, notnull).unwrap();
+        b.position_at_end(notnull);
+        let t = b.build_load(i8_ty, p, "tag").unwrap();
+        b.build_unconditional_branch(done).unwrap();
+        b.position_at_end(done);
+        let phi = b.build_phi(i8_ty, "tagphi").unwrap();
+        phi.add_incoming(&[(&i8_ty.const_zero(), entry), (&t, notnull)]);
+        b.build_return(Some(&phi.as_basic_value())).unwrap();
+    }
+    // lin_unbox_int32: low 32 bits of the payload word.
+    {
+        let p = start(unbox_int32);
+        let v = b.build_load(i32_ty, payload_ptr(p), "v").unwrap();
+        b.build_return(Some(&v)).unwrap();
+    }
+    // lin_unbox_int64 / lin_unbox_uint64: the payload word.
+    for f in [unbox_int64, unbox_uint64] {
+        let p = start(f);
+        let v = b.build_load(i64_ty, payload_ptr(p), "v").unwrap();
+        b.build_return(Some(&v)).unwrap();
+    }
+    // lin_unbox_bool: low byte of the payload word.
+    {
+        let p = start(unbox_bool);
+        let v = b.build_load(i8_ty, payload_ptr(p), "v").unwrap();
+        b.build_return(Some(&v)).unwrap();
+    }
+    // lin_unbox_ptr: null -> null, else the payload word as a pointer.
+    {
+        let p = start(unbox_ptr);
+        let is_null = b.build_is_null(p, "isnull").unwrap();
+        let notnull = context.append_basic_block(unbox_ptr, "notnull");
+        let done = context.append_basic_block(unbox_ptr, "done");
+        let entry = b.get_insert_block().unwrap();
+        b.build_conditional_branch(is_null, done, notnull).unwrap();
+        b.position_at_end(notnull);
+        let v = b.build_load(ptr_ty, payload_ptr(p), "v").unwrap();
+        b.build_unconditional_branch(done).unwrap();
+        b.position_at_end(done);
+        let phi = b.build_phi(ptr_ty, "pphi").unwrap();
+        phi.add_incoming(&[(&ptr_ty.const_null(), entry), (&v, notnull)]);
+        b.build_return(Some(&phi.as_basic_value())).unwrap();
+    }
+    // lin_unbox_float64: TAG_FLOAT64 (the hot case) reads the f64 bits directly; otherwise
+    // TAG_FLOAT32 boxes hold f32 bits (widened exactly) and INTEGER boxes (a whole-number JSON value
+    // such as `3`) are converted (signed tags sitofp, unsigned uitofp). Mirrors `tagged.rs`.
+    {
+        let f64_ty = context.f64_type();
+        let f32_ty = context.f32_type();
+        let p = start(unbox_float64);
+        let func = unbox_float64;
+        let tag = b.build_load(i8_ty, p, "tag").unwrap().into_int_value();
+        let tag_const = |t: u8| i8_ty.const_int(t as u64, false);
+        let pp = payload_ptr(p);
+        let bits64 = b.build_load(i64_ty, pp, "bits64").unwrap().into_int_value();
+        let d = b.build_bit_cast(bits64, f64_ty, "f64").unwrap().into_float_value();
+        let is_f64 = b.build_int_compare(IntPredicate::EQ, tag, tag_const(lin_common::tags::TAG_FLOAT64), "isf64").unwrap();
+        let fast_bb = func.get_last_basic_block().unwrap();
+        let slow_bb = context.append_basic_block(func, "slow");
+        let ret_fast = context.append_basic_block(func, "fast");
+        b.build_conditional_branch(is_f64, ret_fast, slow_bb).unwrap();
+        let _ = fast_bb;
+        b.position_at_end(ret_fast);
+        b.build_return(Some(&d)).unwrap();
+        b.position_at_end(slow_bb);
+        let is_f32 = b.build_int_compare(IntPredicate::EQ, tag, tag_const(lin_common::tags::TAG_FLOAT32), "isf32").unwrap();
+        let bits32 = b.build_load(i32_ty, pp, "bits32").unwrap();
+        let wide = b
+            .build_float_ext(b.build_bit_cast(bits32, f32_ty, "f32").unwrap().into_float_value(), f64_ty, "wide")
+            .unwrap();
+        let eq_any = |tags: &[u8]| {
+            let mut acc = b.build_int_compare(IntPredicate::EQ, tag, tag_const(tags[0]), "e").unwrap();
+            for t in &tags[1..] {
+                let e = b.build_int_compare(IntPredicate::EQ, tag, tag_const(*t), "e").unwrap();
+                acc = b.build_or(acc, e, "or").unwrap();
+            }
+            acc
+        };
+        use lin_common::tags::*;
+        let is_signed = eq_any(&[TAG_INT8, TAG_INT16, TAG_INT32, TAG_INT64]);
+        let is_unsigned = eq_any(&[TAG_UINT8, TAG_UINT16, TAG_UINT32, TAG_UINT64]);
+        let from_s = b.build_signed_int_to_float(bits64, f64_ty, "sitofp").unwrap();
+        let from_u = b.build_unsigned_int_to_float(bits64, f64_ty, "uitofp").unwrap();
+        let r1 = b.build_select(is_unsigned, from_u, d, "r1").unwrap().into_float_value();
+        let r2 = b.build_select(is_signed, from_s, r1, "r2").unwrap().into_float_value();
+        let r = b.build_select(is_f32, wide, r2, "r").unwrap();
+        b.build_return(Some(&r)).unwrap();
     }
 }

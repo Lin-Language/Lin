@@ -25,7 +25,6 @@ export val getResults = (tt: Timetable, kConnections: ConnectionIndex, destinati
     }
   )
 
-
 //
 // Iterate back through each connection and build up a series of legs to plan the journey.
 // The destination cursor is a StopIndex (int) throughout; stop codes are read from `stopNames`

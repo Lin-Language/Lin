@@ -23,7 +23,7 @@ empty string (not null, not an error). Only the file-based `render` can resolve 
 #### `renderWith`
 
 ```lin
-val renderWith = (template: String, data: {  }): String | Error
+val renderWith = (template: String, data: {}): String | Error
 ```
 
 Render an in-memory Jinja-style template string (minijinja-backed).
@@ -42,7 +42,7 @@ renderWith("<h1>{{ t }}</h1>", { "t": "Hi" })  // "<h1>Hi</h1>"
 #### `render`
 
 ```lin
-val render = (path: String, data: {  }): String | Error
+val render = (path: String, data: {}): String | Error
 ```
 
 Read a template from `path` and render it, with full layout support: the template may

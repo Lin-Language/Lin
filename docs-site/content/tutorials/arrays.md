@@ -162,14 +162,14 @@ Over a [`Stream`](#iterating-over-streams), the iterable form `while(stream, pre
 
 ## `sort` and `sortBy`
 
-`sort` takes a comparator:
+`sort` takes a **comparator**, a function of two elements that returns a negative number, zero or a positive number:
 
 ```lin
 [3, 1, 4, 1, 5].sort((a, b) => a - b)
 // [1, 1, 3, 4, 5]
 ```
 
-`sortBy` takes a key extractor:
+`sortBy` takes a **key function**, a function of one element that returns the value to sort on:
 
 ```lin
 val people = [
@@ -181,6 +181,21 @@ val people = [
 val sorted = people.sortBy(p => p["name"])
 // Alice, Bob, Charlie
 ```
+
+Keys can be numbers, strings, booleans (`false` first) or arrays. Arrays compare element by element, so returning a tuple sorts by several fields:
+
+```lin
+val staff = [
+  { "first": "Cara", "last": "Smith" },
+  { "first": "Ann", "last": "Jones" },
+  { "first": "Bob", "last": "Smith" }
+]
+
+val byName = staff.sortBy(p => [p["last"], p["first"]])
+// Ann Jones, Bob Smith, Cara Smith
+```
+
+Both are stable. Use `sortBy` to sort ascending by a field, or by several fields with a tuple key. It is shorter, and it computes each key only once. Use `sort` for descending strings or any custom order (a numeric field can be sorted descending with `sortBy(p => -p["age"])`). Objects have no ordering, so an object key is a compile-time error. See the [`sort`](/stdlib/array.html#sort) and [`sortBy`](/stdlib/array.html#sortby) reference for more.
 
 ## Mutating arrays: `push`
 

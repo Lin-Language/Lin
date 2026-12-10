@@ -186,7 +186,7 @@ impl<'ctx> Codegen<'ctx> {
                 let i64_ty = self.context.i64_type();
                 let arg_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
                 // Dispatch on the argument's STATIC type, mirroring the AST `lin_length`:
-                // string→lin_string_length, array→lin_array_length, object→lin_object_length,
+                // string→lin_string_length, array→inline header length load, object→lin_object_length,
                 // Json/union→lin_length_dyn (runtime tag dispatch). Calling lin_array_length on
                 // a boxed Json (TaggedVal*) would read garbage.
                 let raw_len = match &arg_ty {
@@ -235,26 +235,24 @@ impl<'ctx> Codegen<'ctx> {
                     let elem_ty = arg_tys.get(1).cloned().unwrap_or_else(|| Type::TypeVar(u32::MAX));
                     // A statically FLAT-scalar array (e.g. `val r: Int32[] = []` then `push(r, x)`):
                     // the `[]` literal allocated a FLAT buffer (lin_flat_array_alloc_*), so a tagged
-                    // push (`lin_array_push_tagged`) would corrupt it. Route through `lin_push_dyn`,
-                    // which reads the array's runtime `elem_tag` and coerces the boxed element into
-                    // the flat slot. Scalars carry no refcount, so no RC balancing is needed (the
-                    // boxed element shell is a fresh cached/heap box freed after the move). This is
-                    // the `[]`+push flat-representation consistency fix (ADR-044).
+                    // push (`lin_array_push_tagged`) would corrupt it. With a concrete scalar element
+                    // the fast path below stores inline, guarded by a non-null array and a matching
+                    // runtime `elem_tag`; a null array or a tag mismatch (a `[]` can still be a tagged
+                    // buffer) goes through `lin_push_dyn`, which reads the array's runtime `elem_tag`
+                    // and coerces the boxed element into the slot. Every other case (union or
+                    // dynamic arrays and elements) is routed to `lin_push_dyn` directly. Scalars carry
+                    // no refcount, so no RC balancing is needed (the boxed element shell is a fresh
+                    // cached/heap box freed after the move). This is the `[]`+push
+                    // flat-representation consistency fix (ADR-044).
                     //
-                    // A SEALED-RECORD ARRAY (Stage 3): contiguous, header-less, unboxed element
-                    // payloads (`lin_sealed_array_alloc`, elem_tag 0xFE, packed-scalar stride). The
-                    // element value arrives as a STANDALONE sealed-struct pointer (the monomorphized
-                    // `push$<T>` body constructs it). Copy its payload into a fresh element slot via
-                    // `lin_sealed_array_push_struct_retaining` (verbatim byte copy for a scalar-only
-                    // record — NULL descriptor; per-field retain otherwise). The source struct stays
-                    // owned — `lower.rs` `push_into_sealed_array` skips the ownership transfer — and
-                    // is released at scope exit, balancing the retain. WITHOUT this, a sealed-array
+                    // A SEALED-RECORD ARRAY: pointer-backed (0xFD). The element value arrives as a
+                    // STANDALONE sealed-struct pointer (the monomorphized `push$<T>` body constructs
+                    // it) and `lin_sealed_ptr_array_push` retains it. The source struct stays owned
+                    // (`lower.rs` `push_into_sealed_array` skips the ownership transfer) and is
+                    // released at scope exit, balancing the retain. WITHOUT this, a sealed-array
                     // `push` fell through to `tagged_array_push_value`, which materialized a BOXED
-                    // LinMap and tagged-pushed it (TAG_MAP) into the packed-scalar buffer → a
-                    // pointer-sized tagged element written into a scalar-stride slot → heap-buffer
-                    // overflow (`realloc(): invalid next size`; ASan: heap-buffer-overflow in
-                    // lin_array_push). Stage-3 tests dodged this by using array LITERALS only. Scalar
-                    // sealed arrays ONLY (`sealed_array_elem` gates on all-scalar fields); heap-field
+                    // LinMap and tagged-pushed it into the sealed buffer -> heap-buffer overflow.
+                    // Sealed arrays ONLY (`sealed_array_elem` gates on packable fields); other
                     // record arrays fail safe to the boxed `Object[]` path.
                     // STAGE 3: the packed-sealed-array decision is read from the array operand's
                     // repr (`func.repr`, threaded in as `arg_reprs[0]`) — the pass already applied
@@ -274,27 +272,82 @@ impl<'ctx> Codegen<'ctx> {
                         let elem_is_packed = arg_reprs.get(1)
                             .map_or(false, |r| r.packed_struct_fields().is_some());
                         if arr_repr.packed_sealed_array_layout().is_some() && elem_is_packed {
-                            if arr_repr.is_inline_sealed_array() {
-                                // 0xFE inline array: copy element payload + retain heap fields.
-                                // Source struct is NOT retained by this call (stays owned by the
-                                // caller's scope-exit release). RC is balanced: push retains heap
-                                // fields (+1); scope-exit release frees the source struct header
-                                // and releases heap fields (-1) → net heap fields at rc=1 (array owns).
-                                let push_fn = self.get_or_declare_fn(
-                                    "lin_sealed_array_push_struct_retaining",
-                                    self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                                self.builder.call(push_fn, &[arr.into(), elem.into()], "");
-                            } else {
-                                // 0xFD pointer-backed array: retain the struct pointer (+1).
-                                let push_fn = self.get_or_declare_fn(
-                                    "lin_sealed_ptr_array_push",
-                                    self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                                self.builder.call(push_fn, &[arr.into(), elem.into()], "");
-                            }
+                            // 0xFD pointer-backed array: retain the struct pointer (+1).
+                            let push_fn = self.get_or_declare_fn(
+                                "lin_sealed_ptr_array_push",
+                                self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                            self.builder.call(push_fn, &[arr.into(), elem.into()], "");
                             return ptr_ty.const_null().into();
                         }
                     }
                     let arr_elem_flat = matches!(&arr_ty, Type::Array(e) if Self::is_flat_scalar(e));
+                    // A statically concrete flat-scalar array receiving a concrete scalar of the same
+                    // static element type (or another integer, width-converted): when the buffer is
+                    // flat with exactly that element tag, store inline with no box or dynamic
+                    // dispatch. Union-typed arrays and `AnyVal[]` (which may hold a flat buffer) are
+                    // excluded and keep `lin_push_dyn`.
+                    if let Type::Array(e) = &arr_ty {
+                        let e = (**e).clone();
+                        let direct = Self::is_flat_scalar(&e)
+                            && arr.is_pointer_value()
+                            && (elem.is_int_value() || elem.is_float_value())
+                            && Self::is_flat_scalar(&elem_ty)
+                            && ((elem_ty == e && elem.get_type() == self.llvm_type(&e))
+                                || (e.is_integer() && elem_ty.is_integer() && elem.is_int_value()));
+                        if direct {
+                            let val = if elem_ty == e {
+                                elem
+                            } else {
+                                let tgt = self.llvm_type(&e).into_int_type();
+                                let iv = elem.into_int_value();
+                                let (from, to) = (iv.get_type().get_bit_width(), tgt.get_bit_width());
+                                if from == to {
+                                    elem
+                                } else if to > from {
+                                    if elem_ty.is_signed() {
+                                        self.builder.int_s_extend(iv, tgt, "push_sext").into()
+                                    } else {
+                                        self.builder.int_z_extend(iv, tgt, "push_zext").into()
+                                    }
+                                } else {
+                                    self.builder.int_truncate(iv, tgt, "push_trunc").into()
+                                }
+                            };
+                            // A `[]` literal can still be a tagged buffer at runtime despite a flat static
+                            // type, so guard on the header's elem_tag and keep the dynamic path for that.
+                            // `lin_push_dyn` also tolerates a null array, so null goes there too.
+                            let i8_ty = self.context.i8_type();
+                            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                            let tag_b = self.context.append_basic_block(llvm_fn, "push_tagchk");
+                            let flat_b = self.context.append_basic_block(llvm_fn, "push_flat");
+                            let dyn_b = self.context.append_basic_block(llvm_fn, "push_dyn");
+                            let done_b = self.context.append_basic_block(llvm_fn, "push_done");
+                            let arr_int = self.builder.ptr_to_int(arr.into_pointer_value(), self.context.i64_type(), "push_arr_i");
+                            let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, arr_int, self.context.i64_type().const_zero(), "push_arr_null");
+                            self.builder.conditional_branch(is_null, dyn_b, tag_b);
+                            self.builder.position_at_end(tag_b);
+                            let tag_p = unsafe {
+                                self.builder.gep(i8_ty, arr.into_pointer_value(), &[self.context.i64_type().const_int(4, false)], "push_tag_p")
+                            };
+                            let tag = self.builder.load(i8_ty, tag_p, "push_tag").into_int_value();
+                            self.tbaa_tag_hdr(tag.into());
+                            let want = i8_ty.const_int(self.flat_elem_tag(&e) as u64, false);
+                            let is_flat = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, want, "push_is_flat");
+                            self.builder.conditional_branch(is_flat, flat_b, dyn_b);
+                            self.builder.position_at_end(flat_b);
+                            self.flat_array_push(arr, val, &e);
+                            self.builder.unconditional_branch(done_b);
+                            self.builder.position_at_end(dyn_b);
+                            let boxed = self.box_value(elem, &elem_ty);
+                            let push_dyn_fn = self.get_or_declare_fn("lin_push_dyn",
+                                self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                            self.builder.call(push_dyn_fn, &[arr.into(), boxed.into()], "");
+                            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                            self.builder.unconditional_branch(done_b);
+                            self.builder.position_at_end(done_b);
+                            return ptr_ty.const_null().into();
+                        }
+                    }
                     // A `Json[]` array (`Array(TypeVar(MAX))`, the Json/wildcard element) can hold a
                     // FLAT runtime array at runtime — a concrete `Int32[]` boxed into a `Json`-typed
                     // slot keeps its flat representation. A static tagged push would do a 16-byte
@@ -338,7 +391,27 @@ impl<'ctx> Codegen<'ctx> {
                                 || (nr_fields.is_some()
                                     && !matches!(elem_repr, Some(lin_ir::repr::Repr::Boxed(_)))));
                         let elem_is_fresh_box = !Self::is_union_type(&elem_ty) || Self::is_sum_type(&elem_ty) || elem_is_raw_nr;
-                        let elem_tagged = if elem_is_raw_nr {
+                        // A packed sum node is stored as a keep-packed `TAG_SUMNODE` box (O(1), shares the
+                        // node) instead of a materialised `LinMap`. `lin_push_dyn` retains the node for the
+                        // slot, so only the shell is reclaimed afterwards and the caller keeps its own
+                        // reference.
+                        let elem_is_kp_sum = Self::is_sum_type(&elem_ty)
+                            && !elem_is_raw_nr
+                            && elem.is_pointer_value()
+                            && matches!(&arr_ty, Type::Array(e) if Type::same_sum_tags(e, &elem_ty));
+                        // The temp is a raw `*SumNode` only when its repr says so; a boxed sum value
+                        // (a `TaggedVal*`) is projected to a node first.
+                        let elem_is_boxed_sum = elem_is_kp_sum
+                            && elem_repr.map_or(false, |r| r.sumnode_sum_ty().is_none());
+                        let mut projected_node = None;
+                        let elem_tagged = if elem_is_boxed_sum {
+                            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                            let node = self.sumnode_project_from_boxed(elem, &elem_ty, &elem_ty, llvm_fn);
+                            projected_node = Some(node);
+                            self.compile_ir_box_keep_sumnode(node)
+                        } else if elem_is_kp_sum {
+                            self.compile_ir_box_keep_sumnode(elem)
+                        } else if elem_is_raw_nr {
                             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                             self.box_nullable_record(elem.into_pointer_value(), llvm_fn)
                         } else if elem_is_fresh_box {
@@ -347,7 +420,17 @@ impl<'ctx> Codegen<'ctx> {
                         let push_dyn_fn = self.get_or_declare_fn("lin_push_dyn",
                             self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                         self.builder.call(push_dyn_fn, &[arr_raw.into(), elem_tagged.into()], "");
-                        if elem_is_fresh_box && elem_tagged.is_pointer_value() {
+                        if elem_is_kp_sum {
+                            let free_box = self.get_or_declare_fn("lin_tagged_free_box",
+                                self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                            self.builder.call(free_box, &[elem_tagged.into()], "");
+                            // The projection is a fresh +1 the slot's own retain does not consume.
+                            if let Some(node) = projected_node {
+                                let total = Self::sumnode_total_size(&elem_ty);
+                                self.builder.call(self.rt.sumnode_release,
+                                    &[node.into(), self.context.i64_type().const_int(total, false).into()], "");
+                            }
+                        } else if elem_is_fresh_box && elem_tagged.is_pointer_value() {
                             self.builder.call(self.rt.tagged_release, &[elem_tagged.into()], "");
                         }
                         // `box_nullable_record` retained the struct (+1) and `lin_push_dyn` retained it
@@ -372,11 +455,7 @@ impl<'ctx> Codegen<'ctx> {
                 // yields a 0xFF tagged array which mismatches the 0xFD read path and
                 // causes a garbage-pointer crash on field access (type_seed mismatch).
                 if let Some(fields) = Self::sealed_array_elem(ret_ty).map(|f| f.clone()) {
-                    let i64_ty = self.context.i64_type();
-                    let named_desc = self.sealed_named_descriptor(&fields);
-                    let alloc_fn = self.get_or_declare_fn("lin_sealed_ptr_array_alloc",
-                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                    return self.builder.call(alloc_fn, &[cap.into(), named_desc.into()], "ir_sarr_alloc").try_as_basic_value().unwrap_basic();
+                    return self.sealed_ptr_array_alloc(cap, &fields, "ir_sarr_alloc");
                 }
                 self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr_alloc").try_as_basic_value().unwrap_basic()
             }
@@ -501,9 +580,16 @@ impl<'ctx> Codegen<'ctx> {
             // its slot. `tasks` arrives boxed (Json-typed param) — unbox to the raw LinArray*.
             Intrinsic::Parallel => {
                 let tasks = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
-                let arr_unboxed = if tasks.is_pointer_value() {
+                // Unbox only when the arg arrives boxed (an `AnyVal`/union `TaggedVal*`); a concrete
+                // `(() => T)[]` param is already a bare `LinArray*` (unboxing it reads `len` as a ptr).
+                // Decided from the static type, as `Race` does: the repr lattice cannot tell the two apart
+                // (a bare `LinArray*` and a `TaggedVal*` are both `Boxed(Opaque)`).
+                let tasks_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
+                let arr_unboxed = if !tasks.is_pointer_value() {
+                    ptr_ty.const_null().into()
+                } else if Self::is_union_type(&tasks_ty) {
                     self.builder.call(self.rt.unbox_ptr, &[tasks.into()], "ir_par_arr").try_as_basic_value().unwrap_basic()
-                } else { ptr_ty.const_null().into() };
+                } else { tasks };
                 let par_fn = self.get_or_declare_fn("lin_parallel",
                     ptr_ty.fn_type(&[ptr_ty.into()], false));
                 self.builder.call(par_fn, &[arr_unboxed.into()], "ir_parallel").try_as_basic_value().unwrap_basic()
@@ -577,14 +663,11 @@ impl<'ctx> Codegen<'ctx> {
                 let onclose = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let onclose_ty = arg_tys.get(1).cloned().unwrap_or(Type::Null);
                 let (c_fn, c_env, c_has, c_cls) = self.extract_closure_fields_full(onclose, &onclose_ty);
-                // Hand the runtime the handler/onClose closure-struct pointers (offset-0 rc) so it
-                // can take an OWNING reference: the worker thread outlives the frame that built it
-                // (the factory in spec §24.6.4 RETURNS the worker), so without this owning ref the
-                // building frame's `lin_closure_release` would free the handler env + captured
-                // `var` cells while the worker thread still reads them (use-after-free / garbage).
-                // The retain happens inside `lin_worker_new` on THIS (parent) thread, before the
-                // worker thread is spawned — no concurrent refcount write — and the matching
-                // release happens in `lin_worker_close` after the thread is joined.
+                // Hand the runtime the handler/onClose closure-struct pointers. `lin_worker_new`
+                // deep-copies their captured state for the worker (#403) and does NOT retain the
+                // structs: the worker thread outlives the frame that built it (the factory in spec
+                // §24.6.4 RETURNS the worker) but only runs the static code against its private env
+                // copies, so the building frame's `lin_closure_release` is safe.
                 let worker_fn = self.get_or_declare_fn("lin_worker_new",
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i8_ty.into(), ptr_ty.into(), ptr_ty.into(), i8_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
                 let raw = self.builder.call(worker_fn,
@@ -625,23 +708,34 @@ impl<'ctx> Codegen<'ctx> {
                 // (`is_union_type`) value passes through unboxed.
                 let raw_nr = |idx: usize| matches!(arg_reprs.get(idx), Some(lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::NullableRecord { .. })));
                 // A RAW nullable record pointer (`R | Null`) is a union TYPE but not a boxed TaggedVal.
-                let v_boxed = if raw_nr(0) && v.is_pointer_value() { self.box_value_repr(v, &v_ty, true) }
-                    else if Self::is_union_type(&v_ty) { v } else { self.box_value(v, &v_ty) };
+                let v_boxed = self.box_arg_for_runtime(v, &v_ty, raw_nr(0));
                 let f = self.get_or_declare_fn("lin_shared_new", ptr_ty.fn_type(&[ptr_ty.into()], false));
-                self.builder.call(f, &[v_boxed.into()], "ir_shared_new").try_as_basic_value().unwrap_basic()
+                let r = self.builder.call(f, &[v_boxed.into()], "ir_shared_new").try_as_basic_value().unwrap_basic();
+                self.release_materialised_sum_box(v, v_boxed, &v_ty, raw_nr(0), arg_reprs.get(0));
+                r
             }
             // get(s) → lin_shared_get(s) → boxed snapshot (unboxed to the concrete result type).
             Intrinsic::SharedGet => {
                 let s = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let f = self.get_or_declare_fn("lin_shared_get", ptr_ty.fn_type(&[ptr_ty.into()], false));
                 let tagged = self.builder.call(f, &[s.into()], "ir_shared_get").try_as_basic_value().unwrap_basic();
-                if Self::nullable_sealed_record_type(ret_ty).is_some() {
+                if Self::raw_union_repr_result(ret_ty) {
                     // `Shared<R | Null>`: the snapshot is an OWNED boxed `TaggedVal*`, but an `R | Null`
                     // value is a RAW nullable struct pointer everywhere else. Project it (null / fresh +1
                     // struct) and drop the box, else `get(sh)["v"]` reads the box as a struct.
-                    self.finish_owned_box_result(tagged, ret_ty)
+                    self.finish_owned_union_box(tagged, ret_ty)
                 } else if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
-                    self.unbox_tagged_val_to_type(tagged, ret_ty)
+                    // The runtime returned a fresh owned box. The unboxed value carries its own +1
+                    // (a sealed record is a fresh projection, an unsealed object a retained map), so
+                    // reclaim the box: just the 16-byte shell for a plain payload-unwrap, the whole
+                    // box for any object result.
+                    let v = self.unbox_tagged_val_to_type(tagged, ret_ty);
+                    if matches!(ret_ty, Type::Object { .. }) {
+                        self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+                    } else {
+                        self.free_indirect_ret_shell(tagged, ret_ty);
+                    }
+                    v
                 } else { tagged }
             }
             // set(s, v) → lin_shared_set(s, boxed v) → Null.
@@ -654,10 +748,11 @@ impl<'ctx> Codegen<'ctx> {
                 // `lin_shared_*` deep-copies a boxed value across the thread boundary. Only an already-boxed
                 // (`is_union_type`) value passes through unboxed.
                 let raw_nr = matches!(arg_reprs.get(1), Some(lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::NullableRecord { .. })));
-                let v_boxed = if raw_nr && v.is_pointer_value() { self.box_value_repr(v, &v_ty, true) }
-                    else if Self::is_union_type(&v_ty) { v } else { self.box_value(v, &v_ty) };
+                let v_boxed = self.box_arg_for_runtime(v, &v_ty, raw_nr);
                 let f = self.get_or_declare_fn("lin_shared_set", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                self.builder.call(f, &[s.into(), v_boxed.into()], "ir_shared_set").try_as_basic_value().unwrap_basic()
+                let r = self.builder.call(f, &[s.into(), v_boxed.into()], "ir_shared_set").try_as_basic_value().unwrap_basic();
+                self.release_materialised_sum_box(v, v_boxed, &v_ty, raw_nr, arg_reprs.get(1));
+                r
             }
             // withLock(s, f) → lin_shared_with_lock(s, fclosure) → boxed result (unboxed to ret).
             Intrinsic::SharedWithLock => {
@@ -669,17 +764,28 @@ impl<'ctx> Codegen<'ctx> {
                 } else { func };
                 let f = self.get_or_declare_fn("lin_shared_with_lock", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let tagged = self.builder.call(f, &[s.into(), func.into()], "ir_shared_wl").try_as_basic_value().unwrap_basic();
-                if Self::nullable_sealed_record_type(ret_ty).is_some() {
-                    self.finish_owned_box_result(tagged, ret_ty)
+                if Self::raw_union_repr_result(ret_ty) {
+                    self.finish_owned_union_box(tagged, ret_ty)
                 } else if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
-                    self.unbox_tagged_val_to_type(tagged, ret_ty)
+                    // The runtime returned a fresh owned box. The unboxed value carries its own +1
+                    // (a sealed record is a fresh projection, an unsealed object a retained map), so
+                    // reclaim the box: just the 16-byte shell for a plain payload-unwrap, the whole
+                    // box for any object result.
+                    let v = self.unbox_tagged_val_to_type(tagged, ret_ty);
+                    if matches!(ret_ty, Type::Object { .. }) {
+                        self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+                    } else {
+                        self.free_indirect_ret_shell(tagged, ret_ty);
+                    }
+                    v
                 } else { tagged }
             }
             // frozen(v) → deep immortal seal of v's graph; returns v with its ORIGINAL type
             // (readers use the plain type transparently). For a concrete heap value (raw
             // LinArray*/LinObject*/LinString*) we box it just to hand a TaggedVal* to lin_freeze,
             // which seals the graph in place; we then return the ORIGINAL value `v` unchanged.
-            // For a boxed/union value we freeze it directly and return the same box.
+            // For a boxed/union value we freeze it in place and return a CLONE of the box (a box is
+            // not refcounted, so returning the same one would give two owners of one shell; #281).
             Intrinsic::Freeze => {
                 let v = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let v_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
@@ -689,7 +795,7 @@ impl<'ctx> Codegen<'ctx> {
                     // Treating it as one passed the node to `lin_freeze` as a box and returned it as a
                     // second owner, so the node was released twice. Seal the node graph in place
                     // (null-safe, idempotent) and return the original pointer.
-                    let sf = self.get_or_declare_fn("lin_sumnode_freeze", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                    let sf = self.get_or_declare_fn("lin_freeze_sumnode_root", self.context.void_type().fn_type(&[ptr_ty.into()], false));
                     self.builder.call(sf, &[v.into()], "");
                     v
                 } else if v.is_pointer_value()
@@ -704,8 +810,13 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
                     v
                 } else if Self::is_union_type(&v_ty) {
-                    // Already a boxed TaggedVal* — freeze it and return the same box.
-                    self.builder.call(freeze_fn, &[v.into()], "ir_freeze").try_as_basic_value().unwrap_basic()
+                    // Already a boxed TaggedVal* — freeze it in place, then return an INDEPENDENT box over
+                    // the (now immortal) payload. A box is not refcounted (`lin_tagged_release` frees the
+                    // shell), so handing back the SAME box made the caller's binding and the result
+                    // two owners of one shell: both were released at exit — a use-after-free / hang (#281).
+                    self.builder.call(freeze_fn, &[v.into()], "ir_freeze");
+                    let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                    self.builder.call(clone_fn, &[v.into()], "ir_freeze_box").try_as_basic_value().unwrap_basic()
                 } else if v.is_pointer_value()
                     && matches!(v_ty, Type::Object { .. })
                     && Self::sealed_scalar_fields(&v_ty).is_some()
@@ -727,7 +838,22 @@ impl<'ctx> Codegen<'ctx> {
                     let boxed = self.box_value(v, &v_ty);
                     self.builder.call(freeze_fn, &[boxed.into()], "ir_freeze");
                     if boxed.is_pointer_value() {
-                        self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                        if Self::box_value_yields_fresh_owned(&v_ty) {
+                            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                        } else {
+                            // The box only borrows `v`'s payload (`lin_box_function` / `box_str` / ... take
+                            // no reference), so free the shell alone: a full release would drop a
+                            // reference the box never owned (a closure's refcount underflows, #422).
+                            let free_shell = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                            self.builder.call(free_shell, &[boxed.into()], "");
+                        }
+                    }
+                    // The result is an independent owner of the same value. Freezing seals a string /
+                    // array / map graph IMMORTAL (so a second release is a no-op), but a closure is not
+                    // sealed: give the result its own reference, or the caller's binding and the result
+                    // both release the one the closure has (refcount underflow in a loop).
+                    if matches!(v_ty, Type::Function { .. }) {
+                        self.emit_rc_retain_inline(v.into_pointer_value());
                     }
                     v
                 } else {
@@ -744,11 +870,15 @@ impl<'ctx> Codegen<'ctx> {
                 // Box on the static type, not `is_pointer_value()` — see the note on `Intrinsic::Message`:
                 // a raw `LinObject*`/`LinArray*`/`LinString*` message is a pointer but not a boxed
                 // TaggedVal, and `lin_worker_request` requires a boxed value to deep-copy for transfer.
-                let msg_ptr = if Self::is_union_type(&msg_ty) { msg } else { self.box_value(msg, &msg_ty) };
+                let msg_nr = Self::arg_is_raw_nullable_record(arg_reprs, 1);
+                let msg_ptr = self.box_arg_for_runtime(msg, &msg_ty, msg_nr);
                 let req_fn = self.get_or_declare_fn("lin_worker_request",
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let tagged = self.builder.call(req_fn, &[worker.into(), msg_ptr.into()], "ir_w_reply").try_as_basic_value().unwrap_basic();
-                if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
+                self.release_materialised_sum_box(msg, msg_ptr, &msg_ty, msg_nr, arg_reprs.get(1));
+                if Self::raw_union_repr_result(ret_ty) {
+                    self.finish_owned_union_box(tagged, ret_ty)
+                } else if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
                     self.unbox_tagged_val_to_type(tagged, ret_ty)
                 } else { tagged }
             }
@@ -768,10 +898,12 @@ impl<'ctx> Codegen<'ctx> {
                 // its first bytes as a TaggedVal tag → misaligned-pointer deref (the cross-module
                 // generic-emitter crash). Only an already-boxed value (`is_union_type`: Json / union /
                 // TypeVar / Named / Shared / Stream) is passed through unboxed.
-                let msg_ptr = if Self::is_union_type(&msg_ty) { msg } else { self.box_value(msg, &msg_ty) };
+                let msg_nr = Self::arg_is_raw_nullable_record(arg_reprs, 1);
+                let msg_ptr = self.box_arg_for_runtime(msg, &msg_ty, msg_nr);
                 let msg_fn = self.get_or_declare_fn("lin_worker_message",
                     self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 self.builder.call(msg_fn, &[worker.into(), msg_ptr.into()], "");
+                self.release_materialised_sum_box(msg, msg_ptr, &msg_ty, msg_nr, arg_reprs.get(1));
                 ptr_ty.const_null().into()
             }
             // w.close() → lin_worker_close(w) (void).
@@ -1072,9 +1204,14 @@ impl<'ctx> Codegen<'ctx> {
                 let s = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let sep = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let sep_ty = arg_tys.get(1).cloned().unwrap_or(Type::Null);
-                let sep = if Self::is_union_type(&sep_ty) { sep } else { self.box_value(sep, &sep_ty) };
+                let sep_orig = sep;
+                let sep_nr = Self::arg_is_raw_nullable_record(arg_reprs, 1);
+                let sep = self.box_arg_for_runtime(sep, &sep_ty, sep_nr);
                 let fnv = self.get_or_declare_fn("lin_stream_intersperse", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                self.builder.call(fnv, &[s.into(), sep.into()], "ir_stream_intersperse").try_as_basic_value().unwrap_basic()
+                let r = self.builder.call(fnv, &[s.into(), sep.into()], "ir_stream_intersperse").try_as_basic_value().unwrap_basic();
+                // The runtime clones its own reference to the separator: reclaim the box made here.
+                self.release_materialised_sum_box(sep_orig, sep, &sep_ty, sep_nr, arg_reprs.get(1));
+                r
             }
             // zipWith(stream, b, f): (stream, boxed b array, closure) → Stream. `b` is a value (box a
             // concrete array; pass a boxed Json through); the closure may arrive boxed — unbox it.
@@ -1082,14 +1219,18 @@ impl<'ctx> Codegen<'ctx> {
                 let s = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let b = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let b_ty = arg_tys.get(1).cloned().unwrap_or(Type::Null);
-                let b = if Self::is_union_type(&b_ty) { b } else { self.box_value(b, &b_ty) };
+                let b_orig = b;
+                let b_nr = Self::arg_is_raw_nullable_record(arg_reprs, 1);
+                let b = self.box_arg_for_runtime(b, &b_ty, b_nr);
                 let func = args.get(2).copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let func_ty = arg_tys.get(2).cloned().unwrap_or(Type::Null);
                 let func = if Self::is_union_type(&func_ty) && func.is_pointer_value() {
                     self.builder.call(self.rt.unbox_ptr, &[func.into()], "ir_zipwith_cls").try_as_basic_value().unwrap_basic()
                 } else { func };
                 let fnv = self.get_or_declare_fn("lin_stream_zip_with", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
-                self.builder.call(fnv, &[s.into(), b.into(), func.into()], "ir_stream_zip_with").try_as_basic_value().unwrap_basic()
+                let r = self.builder.call(fnv, &[s.into(), b.into(), func.into()], "ir_stream_zip_with").try_as_basic_value().unwrap_basic();
+                self.release_materialised_sum_box(b_orig, b, &b_ty, b_nr, arg_reprs.get(1));
+                r
             }
             // count(start, step): (i64, i64) → infinite Stream<Int32>. No upstream, no value boxing.
             Intrinsic::StreamCount => {
@@ -1110,21 +1251,29 @@ impl<'ctx> Codegen<'ctx> {
                 let i64_ty = self.context.i64_type();
                 let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let value_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
-                let value = if Self::is_union_type(&value_ty) { value } else { self.box_value(value, &value_ty) };
+                let value_orig = value;
+                let value_nr = Self::arg_is_raw_nullable_record(arg_reprs, 0);
+                let value = self.box_arg_for_runtime(value, &value_ty, value_nr);
                 let n = args.get(1).copied().unwrap_or_else(|| i64_ty.const_int((-1i64) as u64, true).into());
                 let n_i64 = if n.is_int_value() {
                     self.builder.int_s_extend_or_bit_cast(n.into_int_value(), i64_ty, "ir_repeat_n")
                 } else { i64_ty.const_int((-1i64) as u64, true) };
                 let fnv = self.get_or_declare_fn("lin_stream_repeat", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-                self.builder.call(fnv, &[value.into(), n_i64.into()], "ir_stream_repeat").try_as_basic_value().unwrap_basic()
+                let r = self.builder.call(fnv, &[value.into(), n_i64.into()], "ir_stream_repeat").try_as_basic_value().unwrap_basic();
+                self.release_materialised_sum_box(value_orig, value, &value_ty, value_nr, arg_reprs.get(0));
+                r
             }
             // cycle(arr): (boxed array) → Stream<T>. Box a concrete array; pass a boxed Json through.
             Intrinsic::StreamCycle => {
                 let arr = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let arr_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
-                let arr = if Self::is_union_type(&arr_ty) { arr } else { self.box_value(arr, &arr_ty) };
+                let arr_orig = arr;
+                let arr_nr = Self::arg_is_raw_nullable_record(arg_reprs, 0);
+                let arr = self.box_arg_for_runtime(arr, &arr_ty, arr_nr);
                 let fnv = self.get_or_declare_fn("lin_stream_cycle", ptr_ty.fn_type(&[ptr_ty.into()], false));
-                self.builder.call(fnv, &[arr.into()], "ir_stream_cycle").try_as_basic_value().unwrap_basic()
+                let r = self.builder.call(fnv, &[arr.into()], "ir_stream_cycle").try_as_basic_value().unwrap_basic();
+                self.release_materialised_sum_box(arr_orig, arr, &arr_ty, arr_nr, arg_reprs.get(0));
+                r
             }
             // object_set_dyn(obj, key, val) => Null. Phase 2: open objects are LinMap*.
             // Unbox obj→LinMap*, key→LinString*, box val→TaggedVal*, then call lin_map_set.
@@ -1230,36 +1379,33 @@ impl<'ctx> Codegen<'ctx> {
             Intrinsic::ValueKey => {
                 if let Some(&v) = args.first() {
                     let arg_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
-                    let tagged = if Self::is_union_type(&arg_ty) && v.is_pointer_value() {
-                        v
-                    } else {
-                        self.box_value(v, &arg_ty)
-                    };
+                    let raw_nr = Self::arg_is_raw_nullable_record(arg_reprs, 0);
+                    let tagged = self.box_arg_for_runtime(v, &arg_ty, raw_nr);
                     let vk_fn = self.get_or_declare_fn("lin_value_key",
                         ptr_ty.fn_type(&[ptr_ty.into()], false));
-                    self.builder.call(vk_fn, &[tagged.into()], "ir_vkey").try_as_basic_value().unwrap_basic()
+                    let r = self.builder.call(vk_fn, &[tagged.into()], "ir_vkey").try_as_basic_value().unwrap_basic();
+                    self.release_materialised_sum_box(v, tagged, &arg_ty, raw_nr, arg_reprs.get(0));
+                    r
                 } else { ptr_ty.const_null().into() }
             }
             // lin_to_json(val) => String. The arg is declared Json, so it may already be a boxed
-            // TaggedVal* (union/Json) or a concrete value needing boxing. Box if concrete, then
-            // call the read-only recursive serializer. lin_to_json BORROWS its input (no RC
-            // balancing needed) and returns a fresh owned String.
+            // TaggedVal* (union/Json/TypeVar) or a concrete value needing boxing; a raw sum value or
+            // nullable record is boxed too. lin_to_json BORROWS its input and returns a fresh owned
+            // String, so the box made for the call is released afterwards.
             Intrinsic::ToJson => {
                 if let Some(&v) = args.first() {
                     let arg_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
-                    // Json/union/TypeVar values are already boxed TaggedVal* — pass through;
-                    // a concrete value (Int, Str, Array, Object, …) needs boxing first.
-                    let already_boxed = (Self::is_union_type(&arg_ty)
-                        || matches!(arg_ty, Type::TypeVar(_)))
-                        && v.is_pointer_value();
-                    let tagged = if already_boxed {
+                    let raw_nr = Self::arg_is_raw_nullable_record(arg_reprs, 0);
+                    let tagged = if matches!(arg_ty, Type::TypeVar(_)) && v.is_pointer_value() {
                         v
                     } else {
-                        self.box_value(v, &arg_ty)
+                        self.box_arg_for_runtime(v, &arg_ty, raw_nr)
                     };
                     let tj_fn = self.get_or_declare_fn("lin_to_json",
                         ptr_ty.fn_type(&[ptr_ty.into()], false));
-                    self.builder.call(tj_fn, &[tagged.into()], "ir_tojson").try_as_basic_value().unwrap_basic()
+                    let r = self.builder.call(tj_fn, &[tagged.into()], "ir_tojson").try_as_basic_value().unwrap_basic();
+                    self.release_materialised_sum_box(v, tagged, &arg_ty, raw_nr, arg_reprs.get(0));
+                    r
                 } else { ptr_ty.const_null().into() }
             }
             // lin_array_allocate(n) => T[]. When the result element type is a CONCRETE scalar
@@ -1300,10 +1446,7 @@ impl<'ctx> Codegen<'ctx> {
                 // type_seed(Array(SealedRecord)) = Packed(SealedPtrArray) → the consumer
                 // uses 0xFD load logic → garbage-pointer crash on first field read.
                 if let Some(fields) = Self::sealed_array_elem(ret_ty).map(|f| f.clone()) {
-                    let named_desc = self.sealed_named_descriptor(&fields);
-                    let alloc_fn = self.get_or_declare_fn("lin_sealed_ptr_array_alloc",
-                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                    return self.builder.call(alloc_fn, &[n_i64.into(), named_desc.into()], "ir_alloc_sarr").try_as_basic_value().unwrap_basic();
+                    return self.sealed_ptr_array_alloc(n_i64, &fields, "ir_alloc_sarr");
                 }
                 let alloc_fn = self.get_or_declare_fn("lin_array_alloc_null",
                     ptr_ty.fn_type(&[i64_ty.into()], false));
@@ -1318,19 +1461,13 @@ impl<'ctx> Codegen<'ctx> {
                 let fill_val = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 // Sealed element (Stage 1 pointer-backed): the fill value is a struct pointer.
                 // Allocate a 0xFD array and push the fill N times (retaining per push). This mirrors
-                // the array-literal path for sealed elements (lin_sealed_ptr_array_alloc + push).
+                // the array-literal path for sealed elements (lin_sealed_ptr_array_alloc_d + push).
                 // Without this special case, the `else` branch below creates a 0xFF tagged array and
                 // stores TAG_RECORD struct-pointer TaggedVals — but later ops (IndexSet, field reads)
                 // assume 0xFD repr → wrong element layout → crash at runtime.
                 if let Some(fill_fields) = arg_reprs.get(1).and_then(|r| r.packed_struct_fields()).filter(|_| Self::sealed_array_elem(ret_ty).is_some()) {
                     let fill_fields = fill_fields.clone();
-                    let named_desc = self.sealed_named_descriptor(&fill_fields);
-                    let alloc_fn = self.get_or_declare_fn(
-                        "lin_sealed_ptr_array_alloc",
-                        ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                    let arr = self.builder.call(alloc_fn,
-                        &[n_i64.into(), named_desc.into()], "ir_filsptr")
-                        .try_as_basic_value().unwrap_basic();
+                    let arr = self.sealed_ptr_array_alloc(n_i64, &fill_fields, "ir_filsptr");
                     let push_fn = self.get_or_declare_fn(
                         "lin_sealed_ptr_array_push",
                         self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
@@ -1457,6 +1594,20 @@ impl<'ctx> Codegen<'ctx> {
                     .call(from_json_fn, &[value.into(), desc_ptr.into()], "from_json")
                     .try_as_basic_value()
                     .unwrap_basic()
+            }
+            // The static descriptor of a sealed record, as an i64 address: a hidden argument of a
+            // `lin-runtime` FFI call that builds that record (ADR-139). The SAME globals the
+            // record's own allocations use, so the runtime-built value takes the fast pointer-equal
+            // descriptor path wherever it is narrowed or projected.
+            Intrinsic::SealedDesc { record, heap } => {
+                let desc = match Self::sealed_fields(record) {
+                    Some(fields) => {
+                        let fields = fields.clone();
+                        if *heap { self.sealed_descriptor(&fields) } else { self.sealed_named_descriptor(&fields) }
+                    }
+                    None => ptr_ty.const_null(),
+                };
+                self.builder.ptr_to_int(desc, self.context.i64_type(), "sealed_desc").into()
             }
             _ => ptr_ty.const_null().into(),
         }
@@ -1867,7 +2018,7 @@ impl<'a> DescEncoder<'a> {
             // `Promise<T>` is likewise opaque and never a `fromJson` target — accept-any.
             | Type::Promise(_)
             // Opaque handles (e.g. `TarEntry`) are never `fromJson` targets — accept-any.
-            | Type::Opaque(_) => self.put_u8(KIND_JSON),
+            | Type::Opaque(..) => self.put_u8(KIND_JSON),
             // String-keyed `{ String: T }` (#148): validate every value against `T` and convert.
             Type::Map { key, value, .. } => {
                 self.put_u8(KIND_MAP);

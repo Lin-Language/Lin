@@ -107,6 +107,12 @@ pub const NKIND_UINT8:  u32 = 14; // UInt8 → 1 byte
 /// Distinct from NKIND_INT32 so `nkind_size_align` returns (2,2)/(1,1) and offsets are correct.
 pub const NKIND_INT16: u32 = 15; // Int16 → 2-byte slot, sign-extended → TAG_INT32 on dynamic read
 pub const NKIND_INT8:  u32 = 16; // Int8  → 1-byte slot, sign-extended → TAG_INT32 on dynamic read
+/// A TAGGED field (stage 7 / D2, total sealing): a 16-byte INLINE `TaggedVal { tag, pad, payload }`
+/// slot (8-aligned) holding any value that is not a scalar or a plain pointer field — `Scalar | Null`,
+/// `String | Null`, `T[] | Null`, heterogeneous unions, `AnyVal`, function types, iterators, handles,
+/// an anonymous nested record (`TAG_MAP`). A zeroed slot is `TAG_NULL` (a valid Null). Dynamic reads
+/// hand out a fresh box (`lin_tagged_slot_read`); the heap payload is released/retained by tag.
+pub const NKIND_TAGGED: u32 = 17;
 
 /// Returns `(byte_size, alignment)` for a named-descriptor field kind code.
 /// This is the SINGLE SOURCE OF TRUTH for the nkind → layout mapping shared by the
@@ -130,7 +136,28 @@ pub const fn nkind_size_align(nkind: u32) -> (u32, u32) {
         // Narrow signed ints — native width, sign-extended to i32 on dynamic read.
         NKIND_INT16   => (2, 2),
         NKIND_INT8    => (1, 1),
+        NKIND_TAGGED  => (16, 8),
         // All heap-pointer kinds: String, Array, Sealed, Map — and any future additions.
         _ => (8, 8),
     }
 }
+
+/// Every `import foreign "lin-runtime"` decl that returns a runtime-built sealed record (ADR-139),
+/// with its DECLARED argument count. Codegen appends two hidden descriptor args to each call, so
+/// the Rust symbol takes `declared + 2` arguments. Both sides check against this list: lin-runtime
+/// asserts each symbol's real signature at compile time (`sealed::runtime_record_ffi!`), and
+/// lowering rejects a stdlib decl whose record return and this list disagree.
+pub const RUNTIME_RECORD_FFI: &[(&str, usize)] = &[
+    ("lin_regex_find", 2),
+    ("lin_regex_find_all", 2),
+    ("lin_fs_stat", 1),
+    ("lin_fs_lstat", 1),
+    ("lin_http_fetch", 1),
+    ("lin_http_fetch_with", 2),
+    ("lin_url_parse", 1),
+    ("lin_udp_recv_from", 2),
+    ("lin_tcp_accept", 1),
+    ("lin_process_exec", 2),
+    ("lin_process_shell", 1),
+    ("lin_os_mem_info", 0),
+];

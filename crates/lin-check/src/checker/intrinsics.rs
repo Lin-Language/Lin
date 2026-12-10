@@ -242,13 +242,11 @@ impl Checker {
         self.define_intrinsic("lin_await", Type::func(
             vec![Type::Promise(Box::new(Type::TypeVar(9101)))],
             Type::Union(vec![Type::TypeVar(9101), crate::resolve::error_type()])));
-        // parallel: variadic — always returns a tagged array (TypeVar(u32::MAX) = AnyVal).
-        // The runtime dispatches on each element's tag (TAG_FUNCTION → spawn thunk; TAG_PROMISE →
-        // await existing promise), so both thunks and already-spawned promises are accepted.
-        // The parameter is typed as (() => T)[] (the primary use case); the stdlib wrapper widens
-        // the union ((() => T) | Promise<T>)[]) to this via the lenient_json stdlib path.
-        // Using u32::MAX on the return prevents zonking from resolving the element type to a flat scalar.
-        self.define_intrinsic("lin_parallel", Type::func(vec![Type::Array(Box::new(Type::func(vec![], Type::TypeVar(9102))))], Type::Array(Box::new(Type::TypeVar(u32::MAX)))));
+        // parallel: ((Promise<T> | () => T)[]) => (T | Error)[]. The runtime dispatches on each
+        // element's tag (TAG_FUNCTION -> spawn thunk; TAG_PROMISE -> await existing promise). The
+        // result is a TAGGED array (a faulted task yields an Error in its slot), so its element type is
+        // the union `T | Error`, never a bare `T` that zonking could flatten to a scalar array (ADR-136).
+        self.define_intrinsic("lin_parallel", Type::func(vec![Type::Array(Box::new(Type::Union(vec![Type::Promise(Box::new(Type::TypeVar(9102))), Type::func(vec![], Type::TypeVar(9102))])))], Type::Array(Box::new(Type::Union(vec![Type::TypeVar(9102), crate::resolve::error_type()])))));
         // race: (Promise<T>[]) => Promise<T> — resolves with the first promise to settle.
         self.define_intrinsic("lin_race", Type::func(
             vec![Type::Array(Box::new(Type::Promise(Box::new(Type::TypeVar(9103)))))],
@@ -391,7 +389,7 @@ impl Checker {
         //   lin_stream_tar_entries: (Stream<UInt8[]>) -> Stream<TarEntry>
         //   lin_tar_header: (TarEntry) -> TarHeader
         //   lin_tar_body: (TarEntry) -> Stream<UInt8[]>
-        let tar_entry_ty = || Type::Opaque("TarEntry".to_string());
+        let tar_entry_ty = || Type::Opaque("TarEntry".to_string(), vec![]);
         let byte_chunk_stream = || Type::Stream(Box::new(byte_chunk()));
         self.define_intrinsic("lin_stream_tar_entries",
             Type::func(vec![byte_chunk_stream()], Type::Stream(Box::new(tar_entry_ty()))));

@@ -1,0 +1,68 @@
+import { print, args } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { toInt8, toInt16, toUInt8, toUInt16, toUInt32, toInt64, toUInt64, toFloat32, toFloat64, toInt32 } from "std/number"
+
+val k = length(args()) // 0 at runtime, opaque to folding
+
+val run = (z: Int32): Null =>
+  val a8: Int8 = toInt8(-128 + z)
+  val m1: Int8 = toInt8(-1 + z)
+  print("i8 ${a8 / m1} ${a8 % m1}")
+  val a16: Int16 = toInt16(-32768 + z)
+  val m16: Int16 = toInt16(-1 + z)
+  print("i16 ${a16 / m16} ${a16 % m16}")
+  val a32: Int32 = -2147483648 + z
+  val m32: Int32 = -1 + z
+  print("i32 ${a32 / m32} ${a32 % m32}")
+  val a64: Int64 = -9223372036854775807 - 1 + z
+  val m64: Int64 = -1 + z
+  print("i64 ${a64 / m64} ${a64 % m64}")
+  val x: Int32 = 5 + z
+  print("shl ${x << 33} ${x << 32} ${x << -1} ${x >> 33} ${x >> -1}")
+  val y: Int32 = -8 + z
+  print("sar ${y >> 1} ${y >> 33} ${y >> 31}")
+  val z6: Int64 = z
+  val big: Int64 = 4000000000 + z6
+  val u: UInt32 = toUInt32(big)
+  print("u32 ${u >> 31} ${u << 1} ${u >> 33} ${u + u} ${u * 2}")
+  val b: UInt8 = toUInt8(200 + z)
+  print("u8 ${b + b} ${b * 2} ${b << 1} ${b >> 9} ${b - toUInt8(250 + z)}")
+  val wide: Int32 = b + b
+  print("u8 wide ${wide}")
+  val i8x: Int8 = toInt8(100 + z)
+  print("i8 ${i8x + i8x} ${i8x * 2} ${-i8x} ${i8x << 1}")
+  val mn: Int8 = toInt8(-128 + z)
+  print("neg ${-mn} ${-a32} ${-a64}")
+  val f: Float64 = 1.0 + z
+  print(
+    "f ${f / 0.0} ${-f / 0.0} ${(f - 1.0) / 0.0} ${f / 3.0} ${100000000000000000000.0 * f} ${0.0000001 * f} ${123456789.0 * f}"
+  )
+  val f32: Float32 = toFloat32(0.1 + z)
+  print("f32 ${f32} ${f32 + f32}")
+  print(
+    "conv ${toInt32(3.99 + z)} ${toInt32(-3.99 + z)} ${toUInt8(300 + z)} ${toInt8(200 + z)} ${toUInt16(-1 + z)} ${toUInt64(-1 + z)}"
+  )
+  print(
+    "mod ${-7 % (3 + z)} ${7 % (-3 + z)} ${-7 / (2 + z)} ${5.5 % (2.0 + z)} ${-5.5 % (2.0 + z)}"
+  )
+  print(
+    "cmp ${(1 + z) == (1.0 + z)} ${toUInt64(-1 + z) > toUInt64(1 + z)} ${toUInt32(big) > 5} ${(0.0 + z) / 0.0 == (0.0 + z) / 0.0}"
+  )
+  print("fcmp ${(0.0 + z) / 0.0 < 1.0} ${(0.0 + z) / 0.0 != (0.0 + z) / 0.0}")
+  null
+
+run(k)
+print("--- consts")
+// `2147483648` does not fit Int32, so the untyped literals below are Int64 and `-2147483648 / -1` is
+// the exact Int64 value `2147483648`. The Int32 wrap (`MIN / -1 = MIN`) is the typed pair that follows.
+val i32min: Int32 = -2147483648
+val i32m1: Int32 = -1
+val i32fold: Int32 = -2147483648 / -1
+print("i32 typed consts ${i32min / i32m1} ${i32min % i32m1} ${i32fold}")
+print("i32c ${-2147483648 / -1} ${-2147483648 % -1} ${5 << 33} ${5 << -1} ${-8 >> 33}")
+val b8: UInt8 = 200
+print("u8c ${b8 + b8} ${b8 * 2} ${b8 << 1}")
+print(
+  "fc ${1.0 / 0.0} ${-1.0 / 0.0} ${0.0 / 0.0} ${100000000000000000000.0 * 1.0} ${0.0000001 * 1.0} ${123456789.0 * 1.0} ${-7 % 3} ${7 % -3} ${-5.5 % 2.0}"
+)

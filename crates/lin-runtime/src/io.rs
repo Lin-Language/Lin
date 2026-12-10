@@ -30,7 +30,7 @@ pub unsafe extern "C" fn lin_io_read_all() -> *mut LinString {
 /// Read all stdin lines into a LinArray of TaggedVal*(Str). Returns bare LinArray*.
 /// Result type is Array(Str), so codegen expects a raw LinArray*.
 #[no_mangle]
-pub unsafe extern "C" fn lin_io_lines() -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_io_lines() -> *mut u8 {
     let stdin = std::io::stdin();
     let mut lines: Vec<String> = Vec::new();
     for line in stdin.lock().lines() {
@@ -79,7 +79,7 @@ pub unsafe extern "C" fn lin_io_print_err(s: *const LinString) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_io_args() -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_io_args() -> *mut u8 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arr = crate::array::lin_array_alloc(args.len().max(4) as u64);
     for arg in &args {
@@ -109,4 +109,14 @@ pub unsafe extern "C-unwind" fn lin_panic(msg: *const LinString, file_id: i32, o
     // Inside an async boundary this unwinds to the thread boundary (caught → Error);
     // at the top level it prints and exits (uncatchable, spec §20.1).
     crate::fault::runtime_fault(&format!("Runtime error at {}:{}: {}", file_id, offset, string));
+}
+
+/// Raise a runtime type fault with `msg` verbatim and no source location. Used by generated code
+/// that has no single span to report (e.g. the per-type sum projector shared by every narrowing
+/// site). Unwinds to the async boundary / exits like `lin_panic`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_type_fault(msg: *const LinString) {
+    let slice = std::slice::from_raw_parts((*msg).data.as_ptr(), (*msg).len as usize);
+    let string = std::str::from_utf8_unchecked(slice);
+    crate::fault::runtime_fault(string);
 }

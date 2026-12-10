@@ -426,6 +426,13 @@ mod tests {
             coverage_origin: None,
             substr_fuse: std::collections::HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
+            consumed_global_slots: Vec::new(),
+            alias_boxes: Default::default(),
+            ret_may_alias: false,
+            rc_taken: Default::default(),
         }
     }
 

@@ -155,8 +155,9 @@ exceptions), teardown always runs:
 ```lin
 import { withFixture } from "std/test"
 
-val openConn = (): AnyVal => { "rows": [] }
-val closeConn = (c: AnyVal): Null => null
+type Conn = { "rows": Int32[] }
+val openConn = (): Conn => { "rows": [] }
+val closeConn = (c: Conn): Null => null
 
 // Partial application builds a reusable per-fixture helper:
 val withConn = withFixture(openConn, closeConn,)
@@ -262,6 +263,21 @@ instrumented — stdlib internals are excluded from the report.
 | `--timeout <secs>` | Kill a test binary after this many seconds (default: 30) |
 | `--verbose` | Show stdout/stderr from passing tests too |
 | `--coverage` | Enable coverage instrumentation |
+
+## Running tests in VS Code
+
+With the **Lin Language** extension, `*.test.lin` files appear in VS Code's Testing view. Run a
+single test or suite from its gutter ▶ or its **Run Test** / **Run Suite** CodeLens, the whole file
+from the beaker button in the editor title bar, or everything with **Lin: Test Project**. Every run
+lands in Test Results history and can be stopped from the Testing UI, and VS Code's testing
+shortcuts work as usual (`Cmd` instead of `Ctrl` on macOS):
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+;` `L` | Rerun the last run, however it was started |
+| `Ctrl+;` `F` | Run the tests in the current file |
+| `Ctrl+;` `C` | Run the test or suite at the cursor |
+| `Ctrl+;` `A` | Run all tests |
 
 ## What's next?
 

@@ -69,7 +69,7 @@ print(firstOf(["a", "b"]))      // a   — a String
 
 ## Variance
 
-When one generic type is assignable to another, Lin follows the usual rules. Generic types are **covariant** in producer positions (return types, array elements, container contents) and **contravariant** in consumer positions (function arguments).
+When one generic type is assignable to another, Lin follows the usual rules. Generic types are **covariant** in producer positions (return types, iterators) and **contravariant** in consumer positions (function arguments); arrays and maps are **invariant** in their element type.
 
 In practice that means a more specific type flows into a more general one where you'd expect:
 
@@ -78,14 +78,14 @@ import { length } from "std/array"
 
 type Person = { "name": String, "age": Int32 }
 
-val countAll = (items: AnyVal[]): Int32 => length(items)
+val countAll = <T>(items: T[]): Int32 => length(items)
 
 val people: Person[] = [
   { "name": "Ada", "age": 36 },
   { "name": "Bob", "age": 41 }
 ]
 
-countAll(people)   // Person[] is assignable to AnyVal[]
+countAll(people)   // arrays are invariant: a Person[] is not an AnyVal[], so take a <T>(items: T[])
 ```
 
 Likewise, `Iterator<Person>` is assignable to `Iterator<AnyVal>`, and a function returning `Person` is assignable to one returning `AnyVal`.

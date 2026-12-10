@@ -44,6 +44,25 @@ build them into separate output paths when scripting by hand. A few-percent diff
 (`recursion`) with identical IR and machine code is function-placement alignment, not a regression: diff the
 `LIN_EMIT_IR=1` output per function and, where perf is unavailable, use `valgrind --tool=callgrind` for instruction counts.
 
+### Ref-vs-ref regression gate: `scripts/bench_ab.sh <base-ref> <new-ref>`
+
+Builds both refs in release mode in separate worktrees, compiles every `benchmarks/*.lin`, every
+`benchmarks/compare/*/<name>.lin` and a short RAPTOR GTFS load (`raptor_load`, skipped if the feed is missing)
+with each compiler, then times them interleaved A/B/A/B (min of `RUNS=7`) and prints a table with the delta %.
+A program is flagged `SLOWER` when the new ref is more than `THRESHOLD=3` % slower; programs under `MIN_MS=30` ms
+are shown but never flagged (ms resolution makes their % meaningless), and suspects are automatically re-timed
+with 2x runs before being flagged (`CONFIRM=1`). Exit status is 1 if anything is flagged. Builds run under
+`lin-orch/heavy` and timing holds `lin-orch/bench` when those wrappers exist.
+
+Noise floor (origin/master vs itself, two separate builds, 24-core box): programs of 30 ms or more stay within
+about +-3% (mean delta about -1%), and sub-30 ms programs swing by tens of percent, so read those rows as noise.
+Thread-heavy programs (name contains `worker`, `async` or `thread`) are bimodal when the scheduler places the
+cooperating threads freely (`worker_roundtrip` ranges 150-240 ms for one binary), so the script times them
+automatically pinned to two CPUs (`taskset -c 2,3`, `PIN_CPUS`), with 21 interleaved samples (`PIN_RUNS`), and
+compares the 25th percentile instead of the min; their rows are marked `(pin,p25)` and are stable to about 1%.
+`NO_PIN=1` turns this off; `PIN_PATTERN` adds more names. For a one-off look at another program use
+`taskset -c 2,3` yourself and compare p25 or the median.
+
 ## Comparing before/after a change
 
 ```bash
@@ -68,6 +87,8 @@ changed.
 
 ## What each benchmark targets
 
+The benchmarks that were resized (see the PR history) target roughly 0.5-2 s on the reference machine so that a 10% change is measurable above process-startup noise; `array_pipeline` and `closures` stay near 0.2 s because larger `n` makes their intermediate arrays exceed ~2 GB (and `array_pipeline` hits an erratic slowdown above ~170M elements), and the sub-second `micro_*` files are deliberately small. When adding a benchmark, size it the same way unless memory prevents it. Lengthen a benchmark by raising its size constant, keeping its top-level shape, so earlier results stay comparable.
+
 | File | Hot path exercised |
 |------|--------------------|
 | `recursion.lin` | Function call/return overhead, TCO trampoline (tail `sumTo`), non-tail self-recursion (`fib`). Mostly unboxed Int32, so isolates call + branch cost. |
@@ -81,6 +102,7 @@ changed.
 | `worker_roundtrip.lin` | `Worker` request/reply: mailbox send + handler dispatch + oneshot reply, per blocking `request`, over a long-lived worker thread. |
 | `sum_nullable_child.lin` | A recursive sum type with nullable children (`Expr | Null`, issue #87): build a depth-22 tree and sum it through an `Expr | Null` param. Tracks the boxed-union fallback vs the unboxed `SumNode` representation (time and RSS). |
 | `sum_nullable_param.lin` | An unboxed recursive sum (`Expr`, non-nullable children) walked through an `Expr | Null` param (issue #87 stage 1, ADR-099): a depth-20 tree summed five times. `Expr | Null` is a raw nullable `*SumNode`; before ADR-099 every call materialized the child subtree. |
+| `multifile_hotloop.lin` | Hot loops that live in an imported module and read imported `val`s: `multifile/kernel.lin` loops over module-level globals from `multifile/params.lin` (an imported record, array and scalar), and the main file calls the imported `mix` each iteration. Covers cross-module calls and lazily initialised module-level globals, which the single-file benchmarks cannot see. |
 
 | `micro_*.lin` | 2026-12-02 audit micro-benchmarks targeting the day's correctness changes: `micro_tailrec_walk` (TCO + `P \| Null` build/match), `micro_match_nullable`, `micro_map_rmw` (map read-modify-write), `micro_array_push_index` (flat + record arrays), `micro_string_interp`, `micro_closure_loop` (closure creation + indirect calls), `micro_fromjson_map` (`fromJson` of a 50k map + record array), `micro_float32_anyval` (Float32 through `AnyVal[]`). |
 

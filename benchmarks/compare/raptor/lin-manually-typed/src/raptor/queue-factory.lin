@@ -3,41 +3,26 @@ import { for, range } from "std/iter"
 import { arrayAllocateFilled, length, push } from "std/array"
 import { toInt32 } from "std/number"
 
-export type QueueFactory = {
-  "stopRoutes": RouteIntId[],
-  "stopRoutesBase": Offset[],
-  "stopRoutePos": RoutePosition[],
-  "numRoutes": Int32
-}
+export type QueueFactory = { "stopRoutes": RouteIntId[], "stopRoutesBase": Offset[], "stopRoutePos": RoutePosition[], "numRoutes": Int32 }
 
 // Dense queue representation (mirrors Go's scanRoutes):
 //   queuePos[routeId] = earliest stop position on that route (only valid when queueSet[routeId] is true)
 //   queueOrder = route ids in first-seen insertion order (LOAD-BEARING: digest depends on scan order)
-export type RouteQueue = {
-  "queuePos": RoutePosition[],
-  "queueSet": Boolean[],
-  "queueOrder": RouteIntId[]
-}
+export type RouteQueue = { "queuePos": RoutePosition[], "queueSet": Boolean[], "queueOrder": RouteIntId[] }
 
 // Inverse-index type: kept as a named alias for factory construction in raptor-algorithm-factory.
 export type RoutesIndexedByStop = { StopIntId: RouteIntId[] }
 
-
 //
 // Create a queue factory from the global stop-routes inverse index and the parallel stopRoutePos array.
 //
-export val createQueueFactory = (
-  stopRoutes: RouteIntId[],
-  stopRoutesBase: Offset[],
-  stopRoutePos: RoutePosition[],
-  numRoutes: Int32
-): QueueFactory => {
-  stopRoutes,
-  stopRoutesBase,
-  stopRoutePos,
-  numRoutes
-}
-
+export val createQueueFactory = (stopRoutes: RouteIntId[], stopRoutesBase: Offset[], stopRoutePos: RoutePosition[], numRoutes: Int32): QueueFactory =>
+  {
+    "stopRoutes": stopRoutes,
+    "stopRoutesBase": stopRoutesBase,
+    "stopRoutePos": stopRoutePos,
+    "numRoutes": numRoutes
+  }
 
 //
 // Take the marked stops and return an index of any routes that pass through those stops.
@@ -65,4 +50,8 @@ export val getQueue = (factory: QueueFactory, markedStops: RouteIntId[]): RouteQ
         queuePos[routeIdInt] = pos
     )
   )
-  { queuePos, queueSet, queueOrder }
+  {
+    "queuePos": queuePos,
+    "queueSet": queueSet,
+    "queueOrder": queueOrder
+  }

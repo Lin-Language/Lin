@@ -60,6 +60,17 @@ pub trait StreamSource: Send {
     /// explicit `close()` or by the finalizer.
     fn close(&mut self);
 
+    /// True when the stream may be shared across a thread boundary: a bare OS source
+    /// (file/tcp/process/stdin), or an adapter that is provably stateless and holds nothing shared
+    /// (`lines`, `chunks`, `take`, `drop`, codecs, `concat`, `count`, `manifest`, csv rows, write
+    /// sinks) over a transferable upstream. Everything else keeps the default `false`: adapters
+    /// that wrap a Lin closure (`map`, `filter`, `flatMap`, ...), that hold Lin values
+    /// (`sliding`, `dedup`, csv records' shared header keys), or that share a driver's cursor
+    /// (tar entries and bodies, `files`).
+    fn is_transferable(&self) -> bool {
+        false
+    }
+
     /// Drive this source to completion on the calling thread → `Null | Error` (the `.drain()`
     /// terminal). The default pulls-and-discards every item (forcing a non-sink pipeline for
     /// effects); `WriteSink` overrides this to run its file-write loop. `_self_box` is the
@@ -106,6 +117,9 @@ pub struct StreamBox {
     /// stream is pulled by one driver at a time) and makes the box `Sync`. The `Option` is
     /// taken when closed, so a closed stream's backend is dropped immediately.
     state: Mutex<StreamState>,
+    /// Whether the source may cross a thread boundary (see `StreamSource::is_transferable`),
+    /// fixed at construction so it can be read without taking the (possibly held) state lock.
+    transferable: bool,
 }
 
 struct StreamState {
@@ -128,8 +142,10 @@ pub enum ReadOutcome {
 impl StreamBox {
     /// Allocate a `StreamBox` over `source`, boxed into a `TaggedVal*(TAG_STREAM)` with refcount 1.
     pub unsafe fn new_boxed(source: Box<dyn StreamSource>) -> *mut u8 {
+        let transferable = source.is_transferable();
         let b = Box::into_raw(Box::new(StreamBox {
             rc: AtomicU32::new(1),
+            transferable,
             state: Mutex::new(StreamState { source: Some(source), closed: false }),
         }));
         crate::tagged::alloc_tagged(TAG_STREAM, b as u64)
@@ -289,6 +305,9 @@ struct FileSource {
 }
 
 impl StreamSource for FileSource {
+    fn is_transferable(&self) -> bool {
+        true
+    }
     fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
         use std::io::Read;
         let f = match self.file.as_mut() {
@@ -322,6 +341,9 @@ struct TcpSource {
     open: bool,
 }
 impl StreamSource for TcpSource {
+    fn is_transferable(&self) -> bool {
+        true
+    }
     fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
         if !self.open {
             return Ok(None);
@@ -343,6 +365,9 @@ struct ProcessSource {
     handle: i64,
 }
 impl StreamSource for ProcessSource {
+    fn is_transferable(&self) -> bool {
+        true
+    }
     fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
         crate::process::process_stdout_read(self.handle, FILE_CHUNK)
     }
@@ -354,6 +379,9 @@ struct StdinSource {
     done: bool,
 }
 impl StreamSource for StdinSource {
+    fn is_transferable(&self) -> bool {
+        true
+    }
     fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
         use std::io::Read;
         if self.done {
@@ -477,7 +505,7 @@ impl LinFn {
         let closure_addr = self.closure as usize;
         let a0 = arg0 as usize;
         let a1 = arg1 as usize;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = crate::fault::catch_fault(|| {
             // ManuallyDrop: this is a BORROWED alias of `self` (no retain was done), so its
             // destructor must never fire — not on success, and not on the unwind path if the
             // closure faults. The old code used `std::mem::forget(f)` on the success branch, but
@@ -485,7 +513,7 @@ impl LinFn {
             // (double-free) on the fault path. ManuallyDrop suppresses drop unconditionally.
             let f = std::mem::ManuallyDrop::new(LinFn { closure: closure_addr as *mut u8 });
             f.call2(a0 as *mut u8, a1 as *mut u8, index)
-        }));
+        });
         match result {
             Ok(v) => Ok(v),
             Err(_) => Err("stream transform faulted".to_string()),
@@ -495,7 +523,7 @@ impl LinFn {
     /// Call the transform, CATCHING any unwinding fault (array OOB, division-by-zero, an explicit
     /// `panic`, …) and converting it to an in-band `Err(message)` (streams brief §8 fault
     /// boundary). This MUST wrap every transform call, because the surrounding drive path crosses
-    /// `extern "C"` (non-unwind) ABI boundaries (`lin_stream_drain`/`_drive_owned`) — an
+    /// ABI boundaries (`lin_stream_drain`/`_drive_owned`) — an
     /// uncaught panic there would ABORT the process ("panic in a function that cannot unwind")
     /// rather than surface as the awaited `Error`. The closure call itself is `extern "C-unwind"`,
     /// so the panic unwinds INTO this Rust frame, where `catch_unwind` can intercept it.
@@ -505,7 +533,7 @@ impl LinFn {
         // `AssertUnwindSafe`: the closure pointer + arg are raw and not Rust-UnwindSafe, but a
         // caught fault leaves them in a defined (already-released-by-the-caller) state — we do not
         // re-touch `arg` after a catch (the caller releases it), so this is sound here.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = crate::fault::catch_fault(|| {
             // ManuallyDrop: this is a BORROWED alias of `self` (no retain was done), so its
             // destructor must never fire — not on success, and not on the unwind path if the
             // closure faults. The old code used `std::mem::forget(f)` on the success branch, but
@@ -513,7 +541,7 @@ impl LinFn {
             // (double-free) on the fault path. ManuallyDrop suppresses drop unconditionally.
             let f = std::mem::ManuallyDrop::new(LinFn { closure: closure_addr as *mut u8 });
             f.call(arg_addr as *mut u8, index)
-        }));
+        });
         match result {
             Ok(v) => Ok(v),
             Err(_) => Err("stream transform faulted".to_string()),
@@ -555,6 +583,10 @@ struct Upstream {
 unsafe impl Send for Upstream {}
 
 impl Upstream {
+    /// Whether the upstream stream may cross a thread boundary (closure-free adapters inherit it).
+    fn is_transferable(&self) -> bool {
+        unsafe { lin_stream_is_transferable(self.boxptr as *const u8) }
+    }
     /// Pull the next item from upstream, surfacing a latched source error first (once).
     unsafe fn pull(&mut self) -> TaggedOutcome {
         if let Some(m) = self.pending_err.take() {
@@ -652,6 +684,9 @@ struct TakeSource {
     remaining: i64,
 }
 impl StreamSource for TakeSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         if self.remaining <= 0 {
             return TaggedOutcome::Eof;
@@ -702,6 +737,9 @@ impl LinesSource {
     }
 }
 impl StreamSource for LinesSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             if let Some(line) = self.pop_line() {
@@ -749,6 +787,9 @@ struct ChunksSource {
     upstream_done: bool,
 }
 impl StreamSource for ChunksSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             if self.buf.len() >= self.size && self.size > 0 {
@@ -803,6 +844,9 @@ struct DropSource {
     remaining: i64,
 }
 impl StreamSource for DropSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         while self.remaining > 0 {
             match self.up.pull() {
@@ -1059,6 +1103,9 @@ struct ConcatSource {
     on_b: bool,
 }
 impl StreamSource for ConcatSource {
+    fn is_transferable(&self) -> bool {
+        self.a.is_transferable() && self.b.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         if !self.on_b {
             match self.a.pull() {
@@ -1097,6 +1144,9 @@ unsafe fn window_array_from(items: &[*mut u8]) -> *mut u8 {
     for &it in items {
         let cloned = crate::tagged::lin_tagged_clone(it);
         crate::array::lin_array_push_tagged(arr as *mut crate::array::LinArray, cloned);
+        // push_tagged copies the value and takes over the clone's payload reference, but not the
+        // box shell, so free it (and only it). Leaving it leaked one box per item per window.
+        crate::tagged::lin_tagged_free_box(cloned);
     }
     alloc_tagged(TAG_ARRAY, arr as u64)
 }
@@ -1333,6 +1383,9 @@ struct CountSource {
 }
 unsafe impl Send for CountSource {}
 impl StreamSource for CountSource {
+    fn is_transferable(&self) -> bool {
+        true
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let v = self.next;
         self.next = self.next.wrapping_add(self.step);
@@ -1476,6 +1529,9 @@ struct CodecSource {
 unsafe impl Send for CodecSource {}
 
 impl StreamSource for CodecSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             if self.finished {
@@ -1567,6 +1623,9 @@ struct WriteSink {
     line_mode: bool,
 }
 impl StreamSource for WriteSink {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         // A sink yields nothing when pulled as a source; driving happens in `drive`.
         TaggedOutcome::Eof
@@ -1654,7 +1713,7 @@ unsafe fn render_to_string(item: *mut u8) -> Vec<u8> {
 ///   * a `{ type:"error", message }` tagged object on I/O error.
 /// The stdlib `readStream` adapter layer interprets these three shapes (Stage 4).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_read(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_read(s: *const u8) -> *mut u8 {
     read_outcome_to_tagged(stream_read_outcome(s))
 }
 
@@ -1946,7 +2005,7 @@ pub unsafe extern "C" fn lin_stream_write_lines(s: *const u8, path: *const u8) -
 /// (so a non-sink pipeline can still be forced for effects), surfacing the first Err. Always
 /// closes the stream afterwards (deterministic resource release).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_drain(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_drain(s: *const u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         // A failed source (non-stream Error arg) drained directly: surface the fault in-band
@@ -1978,7 +2037,7 @@ pub unsafe extern "C" fn lin_stream_drain(s: *const u8) -> *mut u8 {
 /// value, brief §3). `body` is a 1-arg boxed-ABI closure; its return is discarded. Closes the
 /// stream when the loop ends (deterministic release; the RC finalizer would close it anyway).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_for(s: *const u8, body: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_for(s: *const u8, body: *mut u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2013,7 +2072,7 @@ pub unsafe extern "C" fn lin_stream_for(s: *const u8, body: *mut u8) -> *mut u8 
 /// accumulator starts at `init` (the caller hands us an owned +1 ref) and is replaced each step
 /// (the old acc is released, the new one — the closure's result — is owned). Closes the stream.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_reduce(s: *const u8, init: *mut u8, f: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_reduce(s: *const u8, init: *mut u8, f: *mut u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2059,7 +2118,7 @@ pub unsafe extern "C" fn lin_stream_reduce(s: *const u8, init: *mut u8, f: *mut 
 /// `find(s, p)` → the first item where `p(item)` is truthy → `T | Null | Error` (Null if none).
 /// Closes the stream when it ends (match, EOF, or error).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_find(s: *const u8, p: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_find(s: *const u8, p: *mut u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2098,7 +2157,7 @@ pub unsafe extern "C" fn lin_stream_find(s: *const u8, p: *mut u8) -> *mut u8 {
 /// `some(s, p)` → `Boolean | Error`: true on the first truthy `p(item)` (short-circuit), false if
 /// none. A read/transform fault → Error. Closes the stream.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_some(s: *const u8, p: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_some(s: *const u8, p: *mut u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2137,7 +2196,7 @@ pub unsafe extern "C" fn lin_stream_some(s: *const u8, p: *mut u8) -> *mut u8 {
 /// `every(s, p)` → `Boolean | Error`: false on the first falsy `p(item)` (short-circuit), true if
 /// all pass (or empty). A read/transform fault → Error. Closes the stream.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_every(s: *const u8, p: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_every(s: *const u8, p: *mut u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2177,7 +2236,7 @@ pub unsafe extern "C" fn lin_stream_every(s: *const u8, p: *mut u8) -> *mut u8 {
 /// `Null | Error`. Like `for` but with early stop on a falsy predicate result. A read/transform
 /// fault → Error. Closes the stream.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_while(s: *const u8, f: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_while(s: *const u8, f: *mut u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2219,7 +2278,7 @@ pub unsafe extern "C" fn lin_stream_while(s: *const u8, f: *mut u8) -> *mut u8 {
 /// sink (or pulls-and-discards a non-sink), then releases the stream so the fd closes exactly
 /// once on the worker. A read/transform fault surfaces as the returned Error object (in-band).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_drive_owned(s: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_drive_owned(s: *mut u8) -> *mut u8 {
     let result = lin_stream_drain(s);
     // `drain` closed the backend; release the worker's owned reference (frees the box).
     crate::tagged::lin_tagged_release(s);
@@ -2229,7 +2288,7 @@ pub unsafe extern "C" fn lin_stream_drive_owned(s: *mut u8) -> *mut u8 {
 /// `collect(s)` → pull all items, concatenating their bytes into a single `UInt8[]` → `UInt8[] |
 /// Error`. Closes the stream afterwards.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_collect(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_collect(s: *const u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2255,7 +2314,7 @@ pub unsafe extern "C" fn lin_stream_collect(s: *const u8) -> *mut u8 {
 /// `readText(s)` → pull all items, concatenating into a single UTF-8 `String` → `String | Error`.
 /// Closes the stream afterwards.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_read_text(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_read_text(s: *const u8) -> *mut u8 {
     let b = unwrap_stream(s);
     if b.is_null() {
         if let Some(m) = stream_arg_error(s) {
@@ -2276,6 +2335,13 @@ pub unsafe extern "C" fn lin_stream_read_text(s: *const u8) -> *mut u8 {
     };
     close_box(b);
     result
+}
+
+/// Can the raw `*const StreamBox` payload be shared with another thread? (A plain OS source: yes;
+/// a closure-carrying adapter: no.) Null counts as transferable.
+pub unsafe fn lin_stream_is_transferable(b: *const u8) -> bool {
+    let b = b as *const StreamBox;
+    b.is_null() || (*b).transferable
 }
 
 /// Atomic retain given the RAW `*const StreamBox` payload (not a boxed TaggedVal*). Called from
@@ -2560,7 +2626,7 @@ impl StreamSource for BoundedSource {
 /// active entry's body is exposed as a bounded sub-stream. A body fault → in-band Error (like
 /// `lin_stream_for`); a parent read Error short-circuits to that Error. Closes the parent at the end.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_untar(s: *const u8, body: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_stream_untar(s: *const u8, body: *mut u8) -> *mut u8 {
     // Own the parent (one ref) inside the shared state; release the caller-suppressed boxed value.
     let state = std::sync::Arc::new(std::sync::Mutex::new(TarReaderState {
         up: own_upstream(s),
@@ -2663,6 +2729,9 @@ impl ManifestSource {
     }
 }
 impl StreamSource for ManifestSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let header = match self.take_front(512) {
             Ok(h) => h,
@@ -3446,6 +3515,9 @@ impl CsvRowsSource {
 }
 
 impl StreamSource for CsvRowsSource {
+    fn is_transferable(&self) -> bool {
+        self.up.is_transferable()
+    }
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         match self.next_raw() {
             RawRecord::Eof => TaggedOutcome::Eof,
@@ -3674,7 +3746,7 @@ pub unsafe extern "C" fn lin_stream_csv_records(s: *const u8, delim: i32) -> *mu
 /// named in `cols` (a boxed `String[]`). Columns not in `cols` are never allocated per row.
 /// `cols` is borrowed (caller retains ownership); pass NULL for no projection (all columns).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_csv_records_projected(
+pub unsafe extern "C-unwind" fn lin_stream_csv_records_projected(
     s: *const u8, delim: i32, cols: *const u8,
 ) -> *mut u8 {
     // Decode the `cols` String[] argument into a Vec<Vec<u8>> of wanted column names.
@@ -3819,6 +3891,101 @@ mod tests {
                 close_count,
                 fail_after,
             }))
+        }
+    }
+
+    /// A backend with a settable transferability that counts `close` calls.
+    struct FlagSource {
+        close_count: Arc<AtomicUsize>,
+        transferable: bool,
+    }
+    impl StreamSource for FlagSource {
+        fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+        fn close(&mut self) {
+            self.close_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn is_transferable(&self) -> bool {
+            self.transferable
+        }
+    }
+
+    unsafe fn flag_stream(cc: &Arc<AtomicUsize>, transferable: bool) -> *mut u8 {
+        StreamBox::new_boxed(Box::new(FlagSource { close_count: cc.clone(), transferable }))
+    }
+
+    /// Partial-value transfer: an array holding a shareable stream FOLLOWED by a composed one must
+    /// fail as a whole, releasing the retain already taken on the first stream. If that retain
+    /// leaked, the shareable stream's fd would never close.
+    #[test]
+    fn transfer_of_array_with_composed_stream_fails_without_leaking_retains() {
+        unsafe {
+            let plain_cc = Arc::new(AtomicUsize::new(0));
+            let comp_cc = Arc::new(AtomicUsize::new(0));
+            let plain = flag_stream(&plain_cc, true);
+            let composed = flag_stream(&comp_cc, false);
+            let arr = crate::array::lin_array_alloc(2);
+            crate::array::lin_array_push_tagged(arr, plain as *const u8);
+            crate::array::lin_array_push_tagged(arr, composed as *const u8);
+            let boxed = crate::tagged::alloc_tagged(crate::tagged::TAG_ARRAY, arr as u64);
+
+            let r = crate::transfer::transfer_clone_checked(boxed as *const u8);
+            let err = r.expect_err("a composed stream must not cross a thread boundary");
+            assert!(err.contains("cannot cross a thread boundary"), "{err}");
+
+            // `lin_array_push_tagged` MOVES each stream into the array (it takes the payload without a
+            // retain), so only the 16-byte shells are still ours. Releasing the array must drop the
+            // LAST reference of each stream: if the failed transfer had leaked a retain, the plain
+            // stream would not close here.
+            crate::tagged::lin_tagged_release(boxed);
+            crate::tagged::lin_tagged_free_box(plain);
+            crate::tagged::lin_tagged_free_box(composed);
+            assert_eq!(plain_cc.load(Ordering::SeqCst), 1, "plain stream's retain leaked");
+            assert_eq!(comp_cc.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// A transferable stream is shared (retained), a closure-free adapter inherits its upstream.
+    #[test]
+    fn transferable_stream_is_shared_not_copied() {
+        unsafe {
+            let cc = Arc::new(AtomicUsize::new(0));
+            let s = flag_stream(&cc, true);
+            let copy = crate::transfer::transfer_clone_checked(s as *const u8).expect("shareable");
+            crate::tagged::lin_tagged_release(s);
+            assert_eq!(cc.load(Ordering::SeqCst), 0, "the copy still holds the stream");
+            crate::tagged::lin_tagged_release(copy);
+            assert_eq!(cc.load(Ordering::SeqCst), 1);
+
+            // lines() over a shareable stream stays shareable; over a composed one it does not.
+            for (up_ok, want) in [(true, true), (false, false)] {
+                let cc = Arc::new(AtomicUsize::new(0));
+                let up = flag_stream(&cc, up_ok);
+                let lines = lin_stream_lines(up, 0);
+                crate::tagged::lin_tagged_release(up);
+                assert_eq!(crate::transfer::transfer_clone_checked(lines as *const u8).map(|c| {
+                    crate::tagged::lin_tagged_release(c);
+                }).is_ok(), want);
+                crate::tagged::lin_tagged_release(lines);
+            }
+        }
+    }
+
+    /// Async case: an `await`/`race`/`timeout`-style copy of a settled result that holds a composed
+    /// stream resolves to an Error value instead of aborting through an `extern "C"` frame.
+    #[test]
+    fn await_of_composed_stream_result_is_an_error_not_an_abort() {
+        unsafe {
+            let cc = Arc::new(AtomicUsize::new(0));
+            let composed = flag_stream(&cc, false);
+            let p = crate::async_rt::lin_make_promise(composed);
+            let v = crate::async_rt::lin_await_promise(p);
+            assert_ne!(crate::tagged::lin_get_tag(v), crate::tagged::TAG_STREAM);
+            assert!(error_message_of(v).unwrap().contains("cannot cross a thread boundary"));
+            crate::tagged::lin_tagged_release(v);
+            crate::async_rt::lin_promise_release(p as *const u8);
+            assert_eq!(cc.load(Ordering::SeqCst), 1);
         }
     }
 
@@ -4075,46 +4242,80 @@ mod tests {
         }
     }
 
-    // Stage 7: CAP_MOVE across the closure-env transfer ABI. Simulates moving a Stream capture
-    // onto a worker: build an env holding the boxed stream at a CAP_MOVE slot, deep-copy the env
-    // for the worker (`transfer_clone_env` — CAP_MOVE hands the pointer off VERBATIM, no clone),
-    // then release BOTH the worker's env copy and the source closure's captures. The fd must close
-    // EXACTLY ONCE — by the worker — and the source must NOT release it (handoff). Run under ASan
-    // this proves the no-clone / no-source-release / worker-releases path has no double-free.
-    #[test]
-    fn cap_move_stream_closes_once_by_worker() {
-        unsafe {
-            use crate::transfer::{transfer_clone_env, release_env_copy, CAP_MOVE};
-            let cc = Arc::new(AtomicUsize::new(0));
-            let stream = make(vec![b"data".to_vec()], cc.clone(), None);
+    // CAP_MOVE across the closure-env transfer ABI. A spawned thunk's env copy SHARES a captured
+    // plain stream with a retain (as a worker's env and a message do): the source env keeps its own
+    // reference, so the thunk can be spawned again (`retry`, `parallel([t, t])`, `async(t)` twice).
+    // The fd closes exactly once, when the LAST holder releases.
+    unsafe fn move_desc(count: usize, kinds: &[u8]) -> (*mut u8, std::alloc::Layout) {
+        let layout = std::alloc::Layout::from_size_align_unchecked(4 + count.max(4), 4);
+        let desc = std::alloc::alloc_zeroed(layout);
+        *(desc as *mut u32) = count as u32;
+        for (i, k) in kinds.iter().enumerate() {
+            *desc.add(4 + i) = *k;
+        }
+        (desc, layout)
+    }
 
-            // Build a source env: { u64 size, cap0 = stream_ptr } (one capture, 16 bytes).
+    #[test]
+    fn cap_move_stream_is_shared_and_respawnable() {
+        unsafe {
+            use crate::transfer::{release_env_copy, transfer_clone_env_checked, CAP_MOVE};
+            let cc = Arc::new(AtomicUsize::new(0));
+            let stream = flag_stream(&cc, true);
             let env_size = 8 + 8usize;
             let src_env = crate::memory::lin_alloc(env_size);
             *(src_env as *mut u64) = env_size as u64;
             *(src_env.add(8) as *mut *mut u8) = stream;
+            let (desc, layout) = move_desc(1, &[CAP_MOVE]);
 
-            // Capture descriptor: { u32 count=1, u8 kinds[1] = CAP_MOVE }.
-            let desc_layout = std::alloc::Layout::from_size_align_unchecked(8, 4);
-            let desc = std::alloc::alloc(desc_layout);
-            *(desc as *mut u32) = 1;
-            *desc.add(4) = CAP_MOVE;
-
-            // Worker side: deep-copy the env. CAP_MOVE → the SAME stream pointer is handed off.
-            let worker_env = transfer_clone_env(src_env as *const u8, desc as *const u8);
-            assert_eq!(*(worker_env.add(8) as *const *mut u8), stream, "move hands off verbatim");
+            // Spawn the same thunk env twice: both copies share the stream, the source keeps it.
+            let c1 = transfer_clone_env_checked(src_env as *const u8, desc as *const u8).unwrap();
+            assert_eq!(*(src_env.add(8) as *const *mut u8), stream, "the source slot is not stolen");
+            let c2 = transfer_clone_env_checked(src_env as *const u8, desc as *const u8).unwrap();
+            assert_eq!(*(src_env.add(8) as *const *mut u8), stream, "a second spawn still sees the stream");
             assert_eq!(cc.load(Ordering::SeqCst), 0, "no close on transfer");
 
-            // Source closure teardown: `release_captures` skips CAP_MOVE (handed off) — model it
-            // by simply NOT releasing the source slot, then free the source env shell.
+            release_env_copy(c1, desc as *const u8, env_size as u64);
+            release_env_copy(c2, desc as *const u8, env_size as u64);
+            assert_eq!(cc.load(Ordering::SeqCst), 0, "the source still owns a reference");
+
+            // Source closure teardown releases its own reference: the last holder closes, once.
+            crate::tagged::lin_tagged_release(*(src_env.add(8) as *const *mut u8));
             crate::memory::lin_cell_free(src_env, env_size);
-            assert_eq!(cc.load(Ordering::SeqCst), 0, "source handoff does not close");
+            assert_eq!(cc.load(Ordering::SeqCst), 1, "closed exactly once by the last holder");
+            std::alloc::dealloc(desc, layout);
+        }
+    }
 
-            // Worker teardown: release the env COPY — CAP_MOVE releases the stream (close once).
-            release_env_copy(worker_env, desc as *const u8, env_size as u64);
-            assert_eq!(cc.load(Ordering::SeqCst), 1, "worker closes the moved stream exactly once");
+    // #423 review: an env copy that fails partway must not release a stream the source still owns
+    // (use-after-free, then a double free in the inline fallback).
+    #[test]
+    fn cap_move_stream_survives_a_failed_env_copy() {
+        unsafe {
+            use crate::transfer::{transfer_clone_env_checked, CAP_CLOSURE, CAP_MOVE};
+            let cc = Arc::new(AtomicUsize::new(0));
+            let stream = flag_stream(&cc, true);
+            // A captured closure with a live env but no capture descriptor cannot be copied.
+            let fake_closure = crate::memory::lin_alloc(48);
+            std::ptr::write_bytes(fake_closure, 0, 48);
+            *(fake_closure.add(16) as *mut *mut u8) = fake_closure; // non-null env, null desc @40
 
-            std::alloc::dealloc(desc, desc_layout);
+            let env_size = 8 + 16usize;
+            let src_env = crate::memory::lin_alloc(env_size);
+            *(src_env as *mut u64) = env_size as u64;
+            *(src_env.add(8) as *mut *mut u8) = stream;
+            *(src_env.add(16) as *mut *mut u8) = fake_closure;
+            let (desc, layout) = move_desc(2, &[CAP_MOVE, CAP_CLOSURE]);
+
+            assert!(transfer_clone_env_checked(src_env as *const u8, desc as *const u8).is_err());
+            assert_eq!(cc.load(Ordering::SeqCst), 0, "the failed copy must not close the source's stream");
+
+            // The source still owns the stream and releases it exactly once.
+            crate::tagged::lin_tagged_release(stream);
+            assert_eq!(cc.load(Ordering::SeqCst), 1);
+            crate::memory::lin_cell_free(src_env, env_size);
+            crate::memory::lin_cell_free(fake_closure, 48);
+            std::alloc::dealloc(desc, layout);
         }
     }
 

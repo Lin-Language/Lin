@@ -38,6 +38,59 @@ val unwrapFd = (r: Int32 | Error): Int32 =>
     is Error => -1
     else => r
 val s = suite("std/net", [
+  // ── return shapes: error arms and the Null | Error / Int32 | Error values of the FFI-backed calls ──
+  test("tcpConnect to a closed port returns an Error carrying a message", () =>
+    // Port 1 on loopback is never listening, so the connect is refused.
+    val r = tcpConnect("127.0.0.1", 1)
+    match r
+      is Error => [expect(r["message"] != "").toBe(true)]
+      else => [expect(false).toBe(true)]
+  ),
+
+  test("binding an already-bound UDP / TCP port returns an Error", () =>
+    val first = unwrapFd(udpBind(39311))
+    val again = udpBind(39311)
+    val lis = unwrapFd(tcpListen(39411))
+    val lisAgain = tcpListen(39411)
+    udpClose(first)
+    tcpClose(lis)
+    [
+      expect(first >= 0).toBe(true),
+      expect(lis >= 0).toBe(true),
+      expect(again is Error).toBe(true),
+      expect(lisAgain is Error).toBe(true)
+    ]
+  ),
+
+  test("set-nonblocking is Null on a real fd and an Error on a bad one", () =>
+    val sock = unwrapFd(udpBind(39312))
+    val lis = unwrapFd(tcpListen(39412))
+    val okUdp = udpSetNonblocking(sock, true)
+    val okTcp = tcpSetNonblocking(lis, true)
+    val badUdp = udpSetNonblocking(-1, true)
+    val badTcp = tcpSetNonblocking(-1, true)
+    udpClose(sock)
+    tcpClose(lis)
+    [
+      expect(sock >= 0).toBe(true),
+      expect(lis >= 0).toBe(true),
+      expect(okUdp == null).toBe(true),
+      expect(okTcp == null).toBe(true),
+      expect(badUdp is Error).toBe(true),
+      expect(badTcp is Error).toBe(true)
+    ]
+  ),
+
+  test("send / recv on a bad fd return an Error, not an Int32", () =>
+    val buf: UInt8[] = [0, 0, 0, 0]
+    [
+      expect(tcpSend(-1, buf) is Error).toBe(true),
+      expect(tcpRecv(-1, buf) is Error).toBe(true),
+      expect(udpRecv(-1, buf) is Error).toBe(true),
+      expect(udpSendTo(-1, "127.0.0.1", 39313, buf) is Error).toBe(true)
+    ]
+  ),
+
   test("udpBind returns a non-error fd handle", () =>
     val sock = udpBind(39301)
     val ok = match sock

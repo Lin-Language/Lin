@@ -33,6 +33,7 @@ pub(crate) fn register_default_adapters(
         ret: Box::new(ret_type.clone()),
         required,
         lset: lin_check::types::LambdaSet::Top,
+        opaque: false,
     };
     // A monomorphized spec of a generic optional-default function can be REPRESENTATIONALLY
     // INVALID to default-fill: `at = <T, D>(…, default: D = null)` instantiated at `D = Int32`
@@ -309,6 +310,11 @@ pub(crate) fn lower_function_expr_with_id(
     ctx: &mut LowerCtx,
 ) -> Temp {
     let forced_ret = forced_ret.as_ref();
+    // The safe-callback context describes how THIS closure value is consumed (a synchronous
+    // combinator argument), not how closures nested in its body are: a closure created inside the
+    // body may be returned or stored. Lower the body with the context cleared and restore it for
+    // this closure's own capture decisions below.
+    let saved_safe_depth = std::mem::replace(&mut ctx.safe_callback_depth, 0);
     // #154: a fresh scalar array literal returned from an `AnyVal`-returning function is built tagged.
     let retagged_body = if ret_type.is_any_val() || matches!(ret_type, Type::Array(i) if i.is_any_val()) { super::coerce::retag_fresh_literal_for_anyval(body) } else { None };
     let body = retagged_body.as_ref().unwrap_or(body);
@@ -356,6 +362,7 @@ pub(crate) fn lower_function_expr_with_id(
             }
             m
         },
+        sum_scrut_box: HashMap::new(),
         block_counter: 1,
         slots: slot_to_temp,
         intrinsic_slots: builder.intrinsic_slots.clone(),
@@ -363,10 +370,10 @@ pub(crate) fn lower_function_expr_with_id(
         scope_box_shells: Vec::new(),
         diverged_blocks: std::collections::HashSet::new(),
         borrowed_packed: std::collections::HashSet::new(),
+        double_registered: std::collections::HashSet::new(),
         null_consts: std::collections::HashSet::new(),
         cell_slots: HashMap::new(),
         created_cells: Vec::new(),
-        escaping_cells: std::collections::HashSet::new(),
         escape_alias: HashMap::new(),
         nonneg_range_ivs: std::collections::HashSet::new(),
         local_fn_exprs: HashMap::new(),
@@ -410,19 +417,6 @@ pub(crate) fn lower_function_expr_with_id(
         }
     }
 
-    // Push a param scope so Function-typed params are released on exit even when never
-    // read inside the body. The caller always retains before passing a Function-typed
-    // argument (via retain_call_arg), so the callee owns one reference per Function param
-    // that must be released. The body scope below handles LocalGet retains; this param
-    // scope handles the initial caller-transferred reference.
-    inner_builder.push_scope(); // param scope
-    for param in params {
-        if matches!(param.ty, Type::Function { .. }) {
-            if let Some(&t) = inner_builder.slots.get(&param.slot) {
-                inner_builder.register_owned(t, param.ty.clone());
-            }
-        }
-    }
     inner_builder.push_scope(); // body scope
     // DEBUG (Phase 3): record each parameter's source name + type as a DWARF formal-parameter, so
     // a `--debug` build shows function params by name in the debugger. Purely additive metadata
@@ -441,20 +435,6 @@ pub(crate) fn lower_function_expr_with_id(
                 span: body.span(),
             });
         }
-    }
-    // Imported-module top-level `var` init: if this is an exported entry point, run the
-    // module's once-guarded var initialiser before the body so any `var` it reads/mutates is
-    // already set up. `take()` ensures only this top-level body emits the call; nested
-    // closures lowered within it (which re-enter this function with the flag already cleared)
-    // do not re-run init.
-    if let Some(init_sym) = ctx.import_var_init_prologue.take() {
-        let dst = inner_builder.alloc_temp(Type::Null);
-        inner_builder.emit(Instruction::Call {
-            dst,
-            callee: CallTarget::Named(init_sym),
-            args: vec![],
-            ret_ty: Type::Null,
-        });
     }
     // RETURN-position sealed-literal fast path (sealed-records Stage 1). When the body IS an object
     // LITERAL whose declared return type is a sealed scalar record, construct the packed struct
@@ -734,6 +714,12 @@ pub(crate) fn lower_function_expr_with_id(
     let nullable_record_boxed_return = ret_coerced
         && (is_nullable_sealed_record(&body_ty) || is_nullable_sum(&body_ty))
         && is_union_ty(&effective_ret);
+    // NULLABLE-RECORD RE-PROJECTION: a `PtR | Null` body (an `if`/`match` merging a reordered or
+    // narrower record with `null`) returned as `Pt | Null` of another layout is re-projected into a
+    // fresh struct (`conv_nullable_record_source`). `ret_temp` does not alias `raw_ret`, which keeps its
+    // own +1 and must be released at scope exit (#490).
+    let nullable_record_reproject_return = ret_coerced
+        && matches!(super::conv::boundary(&body_ty, &effective_ret), Some(super::conv::ConvKind::NullableRecordReproject));
     // SEALED-RECORD BOX: a packed sealed-record body returned through a union/Json slot is wrapped by
     // codegen's sealed->union Coerce (`lin_box_record`, which RETAINS the struct, or a fresh
     // materialized map). Either way `ret_temp` owns an independent +1 and `raw_ret` (an owning
@@ -750,6 +736,24 @@ pub(crate) fn lower_function_expr_with_id(
         && is_sealed_scalar_repr(&body_ty)
         && matches!(effective_ret, Type::Object { .. })
         && !is_sealed_scalar_repr(&effective_ret);
+    // BOXED OBJECT -> SUM: a concrete boxed object body (a sum-typed literal that fell back from the
+    // `SumNode` fast path, e.g. one with a spread) returned as a declared unboxed sum is PROJECTED
+    // into a fresh `SumNode` (`sumnode_project_from_boxed`, a deep copy). `ret_temp` does not alias
+    // `raw_ret`, so the object keeps its own +1 and must be released at scope exit, not kept (it
+    // leaked the object and everything it retained on every call, #453).
+    let sum_projection_from_object = ret_coerced
+        && !is_union_ty(&body_ty)
+        && is_rc_type(&body_ty)
+        && !crate::repr::sum_type_eligible(&body_ty)
+        && crate::repr::sum_type_eligible(&effective_ret)
+        // Representations do not exist yet at lowering time, so require a body that is PROVABLY a boxed
+        // object: the result of a `MakeObject` with a spread (`make_object_repr` can never make that a
+        // `SumNode`). A value merely TYPED as an object (a variant-narrowed binding, a `Copy`/`Phi` of a
+        // sum) may already be a `SumNode` at runtime, where the return coercion is an identity that
+        // aliases `raw_ret`, and releasing it would free the node being returned.
+        && inner_builder.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| {
+            matches!(i, Instruction::MakeObject { dst, spreads, .. } if *dst == raw_ret && !spreads.is_empty())
+        });
     let return_keep: Vec<Temp> = if void_ret {
         // A void (`: Null`/`Never`) function emits `Return(None)` — the body value is NOT returned.
         // Keep NOTHING, so an OWNED heap body value (now possible since a `: Null` body may be any
@@ -763,8 +767,10 @@ pub(crate) fn lower_function_expr_with_id(
         || sealed_array_projection_from_union
         || sum_materialized_return
         || nullable_record_boxed_return
+        || nullable_record_reproject_return
         || sealed_record_boxed_return
         || sealed_to_boxed_object_return
+        || sum_projection_from_object
     {
         // For these cases `raw_ret` does not alias `ret_temp`: release it via scope-exit. For
         // `sealed_array_projection_from_union`, `raw_ret` is a union box whose full release
@@ -785,8 +791,8 @@ pub(crate) fn lower_function_expr_with_id(
     // scope-release Releases and the Return) — never inside the loop that uses it. Skipped when
     // the block already diverged (dead code). A cell pointer is never the return value (returns
     // come from CellGet copies, which `own_for_read` clones/retains independently), but we still
-    // exclude ret_temp/raw_ret defensively. Escaping cells (in `escaping_cells`) are left
-    // leaking — sound: freeing one would be a use-after-free when a surviving closure reads it.
+    // exclude ret_temp/raw_ret defensively. A cell a surviving closure captured is refcounted
+    // (`CaptureRelease::Cell`), so this only drops the creator's reference.
     if !inner_builder.is_current_block_terminated() {
         let to_free: Vec<(Temp, Type)> = inner_builder
             .created_cells
@@ -797,7 +803,6 @@ pub(crate) fn lower_function_expr_with_id(
             .filter(|(c, _, blk)| {
                 (*blk == BlockId(0)
                     || block_dominates_exit_acyclic(&inner_builder.blocks, *blk, inner_builder.current_block))
-                    && !inner_builder.escaping_cells.contains(c)
                     && !return_keep.contains(c)
             })
             .map(|(c, ty, _)| (*c, ty.clone()))
@@ -810,9 +815,6 @@ pub(crate) fn lower_function_expr_with_id(
     // temp: a box (e.g. lin_box_object) shares the underlying pointer, so releasing the
     // original would free what the returned box wraps.
     inner_builder.pop_scope_releasing_keep(&return_keep); // body scope
-    // Release Function-typed params that are not being returned. This balances the
-    // retain_call_arg retain emitted by every caller for each Function argument.
-    inner_builder.pop_scope_releasing_keep(&return_keep); // param scope
     // UNBOX-TO-HEAP shell leak fix: `raw_ret` was kept in `return_keep` to prevent the scope-exit
     // Release from calling `lin_tagged_release` (which would decrement the inner's rc and UAF).
     // Now that the scope pops are done, free ONLY the 16-byte TaggedVal shell via FreeBoxShell.
@@ -834,6 +836,7 @@ pub(crate) fn lower_function_expr_with_id(
     inner_builder.ret_ty = effective_ret;
     let inner_fn = inner_builder.finish();
     ctx.pending_functions.push(inner_fn);
+    ctx.safe_callback_depth = saved_safe_depth;
     // Restore the outer function's packed-elem views before the capture-reads below — they run in
     // the outer builder and consult `packed_elem_slots` to materialize a captured element view.
     ctx.packed_elem_slots = saved_packed_elem_slots;
@@ -893,17 +896,34 @@ pub(crate) fn lower_function_expr_with_id(
         });
         // Mutable-cell captures (the var-by-reference cell pointer) stay borrow-only — the cell
         // has its own MakeCell/FreeCell/escaping-cell lifecycle, so the env must NOT own it.
-        if cap.is_mutable || !needs_owning(&cap.ty) {
+        if cap.is_mutable {
+            // The cell is refcounted: a closure that may outlive the creating function (anything
+            // but a synchronous combinator callback argument) owns a reference on it, taken by
+            // codegen when the closure is built and dropped when the closure is freed. The
+            // creator's own reference is released by `FreeCell` at its scope exit, so the cell
+            // lives exactly as long as its last user (#290: it used to be leaked outright
+            // whenever a closure escaped).
+            capture_temps.push(base);
+            capture_kinds.push(if ctx.safe_callback_depth == 0 {
+                CaptureRelease::Cell(cell_content_kind(&cap.ty).code())
+            } else {
+                CaptureRelease::None
+            });
+            continue;
+        }
+        if !needs_owning(&cap.ty) {
             capture_temps.push(base);
             capture_kinds.push(CaptureRelease::None);
             continue;
         }
         if type_is_streamish_ir(&cap.ty) {
-            // MOVE capture (streams brief §9): a Stream crosses by MOVE, not copy. Hand the
-            // boxed-stream pointer off VERBATIM — NO CloneBox, NO Retain. The env takes the
-            // source's reference; the source's scope-exit release is SUPPRESSED (the slot is
-            // recorded as moved-out below) so the fd closes exactly once, on the worker that owns
-            // the env copy. The affine check (Stage 6) guarantees the source never touches it again.
+            // MOVE capture (streams brief §9): a Stream is captured by MOVE into the closure. Hand
+            // the boxed-stream pointer to the env VERBATIM — NO CloneBox, NO Retain. The env takes
+            // the source's reference; the source's scope-exit release is SUPPRESSED (the slot is
+            // recorded as moved-out below). The closure owns that one reference and releases it
+            // when it is freed; a thread copy of the env (async thunk, worker) takes its OWN
+            // reference with a retain at spawn time, so the closure can be spawned again. The affine
+            // check (Stage 6) guarantees the source never touches the stream again.
             // A source NOT owned in this scope (a borrowed param: its caller releases it) has no +1 to
             // hand over — moving it verbatim would make the caller AND the worker release the same
             // box (double free). Take the env its own reference with a CloneBox instead.
@@ -911,8 +931,8 @@ pub(crate) fn lower_function_expr_with_id(
                 capture_temps.push(base);
                 capture_kinds.push(CaptureRelease::Move);
                 // Suppress the source's scope-exit release of this very temp — its +1 has been
-                // transferred to the env, so the source scope and the worker's `release_env_copy`
-                // never both release the same boxed-stream pointer (double-free / double-close).
+                // transferred to the env, so the source scope and the closure's release never both
+                // release the same boxed-stream pointer (double-free / double-close).
                 builder.unregister_owned(base);
             } else {
                 let owned = builder.alloc_temp(cap.ty.clone());
@@ -940,7 +960,11 @@ pub(crate) fn lower_function_expr_with_id(
             capture_temps.push(base);
             capture_kinds.push(match &cap.ty {
                 Type::Str | Type::StrLit(_) => CaptureRelease::Str,
-                Type::Array(_) | Type::FixedArray(_) => CaptureRelease::Array,
+                // An `Iterator` is a `LinArray`-backed handle released by `lin_array_release`
+                // (codegen `emit_release`); a `Map` is a `LinMap`, the same word `Object` releases.
+                // Both were retained above but fell through to `None` (never released: #290).
+                Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) => CaptureRelease::Array,
+                Type::Map { .. } => CaptureRelease::Object,
                 // A SEALED scalar record is a packed struct, not a LinObject — its capture must be
                 // released via lin_sealed_release_self (CaptureRelease::Sealed), NOT lin_object_release.
                 Type::Object { .. } if is_sealed_scalar_repr(&cap.ty) => CaptureRelease::Sealed,
@@ -948,26 +972,12 @@ pub(crate) fn lower_function_expr_with_id(
                 Type::Function { .. } => CaptureRelease::Closure,
                 // ADR-099: a raw nullable `*SumNode`.
                 _ if is_nullable_sum(&cap.ty) => CaptureRelease::SumNode,
+                // A raw nullable sealed-record pointer (`R | Null`): retained above, released by the
+                // null-safe self-sized sealed release (it fell through to `None` and leaked).
+                _ if is_nullable_sealed_record(&cap.ty) => CaptureRelease::Sealed,
                 // is_rc_type covers exactly the above; any other owning type is union (handled).
                 _ => CaptureRelease::None,
             });
-        }
-    }
-
-    // Captured-cell escape analysis. A mutably-captured `var` is a heap cell whose pointer is
-    // shared into THIS closure's env. The cell is SAFE to free at the creating function's scope
-    // exit only if EVERY closure that captures it is consumed synchronously and non-retained
-    // (i.e. lowered as a direct callback argument to a known consuming combinator). When this
-    // closure is lowered OUTSIDE that context (`safe_callback_depth == 0`) — it is bound,
-    // returned, stored, passed to async/worker, or passed to an unknown callee — any cell it
-    // captures may outlive the creating function, so we mark it escaping and never free it.
-    // Conservative by construction: anything not provably a synchronous combinator callback
-    // escapes. (A capture temp that is one of THIS function's created cells is the cell pointer.)
-    if ctx.safe_callback_depth == 0 {
-        for &cap_t in &capture_temps {
-            if builder.created_cells.iter().any(|(c, _, _)| *c == cap_t) {
-                builder.escaping_cells.insert(cap_t);
-            }
         }
     }
 
@@ -976,6 +986,7 @@ pub(crate) fn lower_function_expr_with_id(
         ret: Box::new(ret_type.clone()),
         required: params.iter().filter(|p| p.default.is_none()).count(),
         lset: lin_check::types::LambdaSet::Top,
+        opaque: false,
     };
     let dst = builder.alloc_temp(closure_ty.clone());
     builder.emit(Instruction::MakeClosure {
@@ -1224,4 +1235,33 @@ fn block_dominates_exit_acyclic(blocks: &[BasicBlock], cand: BlockId, exit: Bloc
         if reach(s, None).contains(&cand) { return false; }
     }
     true
+}
+
+/// The release/transfer kind of the VALUE a captured `var` cell holds (#403): the same decision the
+/// owning-capture path above makes for an immutable capture of that type, so the runtime can
+/// deep-copy the cell's content (`worker(...)` gives the worker a private cell) and release it.
+pub fn cell_content_kind(ty: &Type) -> CaptureRelease {
+    if !needs_owning(ty) {
+        return CaptureRelease::None;
+    }
+    if type_is_streamish_ir(ty) {
+        return CaptureRelease::Move;
+    }
+    if crate::repr::sum_type_eligible(ty) {
+        return CaptureRelease::SumNode;
+    }
+    if is_union_ty(ty) {
+        return CaptureRelease::Tagged;
+    }
+    match ty {
+        Type::Str | Type::StrLit(_) => CaptureRelease::Str,
+        Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) => CaptureRelease::Array,
+        Type::Map { .. } => CaptureRelease::Object,
+        Type::Object { .. } if is_sealed_scalar_repr(ty) => CaptureRelease::Sealed,
+        Type::Object { .. } => CaptureRelease::Object,
+        Type::Function { .. } => CaptureRelease::Closure,
+        _ if is_nullable_sum(ty) => CaptureRelease::SumNode,
+        _ if is_nullable_sealed_record(ty) => CaptureRelease::Sealed,
+        _ => CaptureRelease::None,
+    }
 }

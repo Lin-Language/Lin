@@ -17,7 +17,7 @@ val tarPath = "stdlib/fixtures/sample.tar"
 val gzPath = "stdlib/fixtures/sample.tar.gz"
 
 // `readText` returns `String | Error`; unwrap the success arm for the assertion.
-val unwrapStr = (r: AnyVal): String =>
+val unwrapStr = (r: String | Error): String =>
   match r
     is Error => "err"
     else => r
@@ -25,7 +25,7 @@ val unwrapStr = (r: AnyVal): String =>
 val s = suite("std/archive", [
   // (a) manifest() lists the expected entry names (body skipped, meta-only).
   test("manifest lists entry names", () =>
-    val names: AnyVal[] = []
+    val names: String[] = []
     readStream(tarPath)
       .manifest()
       .for(m =>
@@ -41,7 +41,7 @@ val s = suite("std/archive", [
 
   // manifest over a gzipped archive (tar.gz = gunzip composed with the splitter).
   test("manifest works over a tar.gz via gunzip", () =>
-    val sizes: AnyVal[] = []
+    val sizes: Int64[] = []
     readStream(gzPath)
       .gunzip()
       .manifest()
@@ -92,6 +92,21 @@ val s = suite("std/archive", [
     )
     [
       expect(r).toBe(null)
+    ]
+  ),
+
+  // The body's result is discarded whatever its type (a scalar, a fresh string).
+  test("untar discards a scalar or string body result", () =>
+    var seen = 0
+    val a = readStream(tarPath).untar((meta, data) =>
+      seen = seen + 1
+      seen
+    )
+    val b = readStream(tarPath).untar((meta, data) => "entry ${meta["name"]}")
+    [
+      expect(a).toBe(null),
+      expect(b).toBe(null),
+      expect(seen).toBe(3)
     ]
   ),
 

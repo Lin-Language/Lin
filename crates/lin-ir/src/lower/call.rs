@@ -174,9 +174,31 @@ pub(crate) fn lower_call(
     result_type: &Type,
     is_tail: bool,
     partial: bool,
+    span: lin_common::Span,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
+    // Arity of a non-partial call. The checker enforces it for every callee with a KNOWN function
+    // type (#347), but a callee whose type is a type variable at check time (`val call1 = (f) =>
+    // f(1)`) is only resolved after monomorphization, so a mismatch can surface here. Report it as
+    // a normal user-facing error (BUILD-ONLY: `lin check` and the LSP stop before lowering and
+    // never see it; the build aborts on lowering diagnostics) instead of emitting a
+    // call that reads garbage arguments. The bare `Function` annotation accepts any arity.
+    if let Type::Function { required, opaque: false, .. } = func.ty() {
+        if !partial && args.len() < required {
+            crate::lower::push_lowering_error(
+                lin_common::Diagnostic::error(
+                    span,
+                    format!("Too few arguments: expected at least {}, got {}", required, args.len()),
+                )
+                .with_help(
+                    "the callee's type was only known after specialisation; pass every argument, or partially apply with a trailing comma: f(x,)"
+                        .to_string(),
+                ),
+            );
+            return builder.alloc_temp(result_type.clone());
+        }
+    }
     // Check if this is an intrinsic call.
     if let TypedExpr::LocalGet { slot, .. } = func {
         if let Some(name) = builder.intrinsic_slots.get(slot).cloned() {
@@ -293,12 +315,11 @@ pub(crate) fn lower_call(
             // the call.
             let mut full_release_boxes: Vec<(Temp, Type)> = Vec::new();
             let mut escape_lits: Vec<Temp> = Vec::new();
-            let lowered_args: Vec<Temp> = args
+            let mut lowered_args: Vec<Temp> = args
                 .iter()
                 .enumerate()
                 .map(|(i, a)| {
                     let (arg, raw_lit) = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
-                    retain_call_arg(arg, &a.ty(), expr_is_fresh_alloc(a), builder);
                     // A sealed-record array boxed into a Json param is a FRESH fully-owned tagged
                     // array (not a borrowed-inner shell): FULLY release it RIGHT AFTER the call (box
                     // + inner array + element objects), not at function scope exit — the call may be
@@ -319,6 +340,13 @@ pub(crate) fn lower_call(
                     arg
                 })
                 .collect();
+            // A `lin-runtime` decl returning a sealed record gets its descriptors (ADR-139).
+            if let Some(rec) = ctx.runtime_record_ret_slots.get(slot) {
+                if partial {
+                    runtime_ffi::reject_indirect_use(&sym, "partially applied", span);
+                }
+                runtime_ffi::push_desc_args(rec, &mut lowered_args, builder);
+            }
             // A default-fill call targets the import's `{sym}$default{k}` adapter, which fills
             // the remaining defaults and tail-calls the real export.
             let callee_sym = if is_default_fill {
@@ -364,8 +392,8 @@ pub(crate) fn lower_call(
                     return lower_intrinsic_call(intr, args, result_type, builder, ctx);
                 }
             }
-            // Box concrete args to Json/union params and retain Function-typed args,
-            // matching the callee's compiled signature (see imported-function path).
+            // Box concrete args to Json/union params, matching the callee's compiled signature
+            // (see imported-function path). A Function-typed argument is only borrowed.
             let mut param_tys: Vec<Type> = match func.ty() {
                 Type::Function { params, .. } => params,
                 _ => vec![],
@@ -392,7 +420,6 @@ pub(crate) fn lower_call(
                 .enumerate()
                 .map(|(i, a)| {
                     let (arg, raw_lit) = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
-                    retain_call_arg(arg, &a.ty(), expr_is_fresh_alloc(a), builder);
                     // A sealed-record array boxed into a Json param is a FRESH fully-owned tagged
                     // array (not a borrowed-inner shell): FULLY release it RIGHT AFTER the call (box
                     // + inner array + element objects), not at function scope exit — the call may be
@@ -505,7 +532,7 @@ pub(crate) fn lower_call(
     }
 
     let fn_temp = lower_expr(func, builder, ctx);
-    // Box concrete args to Json/union params and retain Function-typed args, matching the
+    // Box concrete args to Json/union params (a Function-typed argument is only borrowed), matching the
     // closure's declared parameter types — exactly as the named/imported call paths above.
     // Without this, e.g. an Array passed to a `Json` closure param reaches the callee as a
     // raw `LinArray*` instead of a boxed `TaggedVal*`, so the callee reads the tag/payload
@@ -526,7 +553,6 @@ pub(crate) fn lower_call(
             // Indirect call through a closure value: the callee is not a known synchronous
             // combinator, so cb_idx is None (no safe captured-cell context — conservative).
             let (arg, raw_lit) = lower_call_arg_tracked(a, param_tys.get(i), i, None, builder, ctx);
-            retain_call_arg(arg, &a.ty(), expr_is_fresh_alloc(a), builder);
             // A sealed-record array OR sealed scalar record boxed into a Json/union param MATERIALIZES
             // a FRESH fully-owned inner heap value (not a borrowed-inner shell): FULLY release it
             // (box + inner + element/field refs) right after the call, like the named/imported paths.
@@ -642,9 +668,9 @@ pub(crate) fn lower_call(
         builder.register_owned(call_dst, json_ty.clone());
         // Coerce from boxed → SumNode; codegen compiles this to `sumnode_project_from_boxed`,
         // producing a fresh +1 *SumNode the caller uses. The intermediate box is owned (above)
-        // and released at scope-exit; the Coerce result is NOT registered (SumNode ownership is
-        // tracked per-construction, not via `needs_owning` — consistent with the construction
-        // site in `try_lower_sum_literal` and named call Coerce paths).
+        // and released at scope-exit. The Coerce result is a `Fresh` projection
+        // (`ConvKind::SumReproject`, ADR-111) the call site owns, like the nullable-record bridge
+        // below: left unregistered it leaked one node per evaluation (#290, `closure` x `E`).
         let coerce_dst = builder.alloc_temp(result_type.clone());
         builder.emit(Instruction::Coerce {
             dst: coerce_dst,
@@ -652,6 +678,7 @@ pub(crate) fn lower_call(
             from_ty: json_ty,
             to_ty: result_type.clone(),
         });
+        builder.register_owned(coerce_dst, result_type.clone());
         let _ = &escape_lits;
         return coerce_dst;
     }
@@ -673,7 +700,14 @@ pub(crate) fn lower_call(
     // returns are a fresh +1) so scope-exit releases it after the Coerce consumes it.
     // ADR-099: an `S | Null` result takes the same bridge — the boxed return is projected into a
     // raw nullable `*SumNode` (TAG_NULL → null, else a fresh +1 node).
-    if crate::repr::nullable_sealed_record(result_type).is_some() || is_nullable_sum(result_type) {
+    // Stage 7 (#291): a PACKED RECORD result takes the same bridge. The closure returns a boxed
+    // `TAG_RECORD`; the Coerce re-types it as the record (the same struct, retained, when the layout
+    // is identical), and the intermediate box is owned and released at scope exit. Without it the box
+    // had no owner and leaked one shell and one reference per call.
+    if crate::repr::nullable_sealed_record(result_type).is_some()
+        || is_nullable_sum(result_type)
+        || is_sealed_scalar_repr(result_type)
+    {
         let json_ty = Type::TypeVar(u32::MAX);
         let call_dst = builder.alloc_temp(json_ty.clone());
         builder.emit(Instruction::Call {
@@ -882,15 +916,11 @@ pub(crate) fn lower_intrinsic_call(
     let mut shell_to_free: Option<Temp> = None;
     // `push(arr, elem)` ownership accounting — three sealed cases:
     //
-    // A. `elem` is sealed-repr AND `arr` is a sealed-record array (0xFD pointer-backed OR 0xFE
-    //    inline): RC is balanced WITHOUT any extra transfer here.
-    //      0xFD: `lin_sealed_ptr_array_push` internally retains the struct pointer (+1). Caller
-    //            keeps its own +1; scope-exit release reclaims it. Net: array owns +1, caller
-    //            releases +1 at scope exit. Do NOT emit a retain here → would cause leak.
-    //      0xFE: `lin_sealed_array_push_struct_retaining` copies the payload + retains heap fields
-    //            (+1 each). Caller's struct is released at scope exit (struct header freed +
-    //            heap fields −1 each). Net: array owns the heap fields at rc=1; source freed. RC
-    //            balanced without any extra ownership transfer.
+    // A. `elem` is sealed-repr AND `arr` is a sealed-record array (0xFD pointer-backed; compiled
+    //    code never builds a 0xFE inline array): RC is balanced WITHOUT any extra transfer here.
+    //      `lin_sealed_ptr_array_push` internally retains the struct pointer (+1). Caller
+    //      keeps its own +1; scope-exit release reclaims it. Net: array owns +1, caller
+    //      releases +1 at scope exit. Do NOT emit a retain here -> would cause leak.
     //
     // B. `elem` is sealed-repr AND `arr` is a TAGGED array (the `push$Object` materialization
     //    path): codegen MATERIALIZES the sealed struct into a fresh boxed LinObject and stores

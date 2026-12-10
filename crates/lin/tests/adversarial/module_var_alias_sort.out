@@ -1,0 +1,6 @@
+before {"x": 0, "name": "c"} after {"x": 2, "name": "c!!"}
+snap {"x": 2, "name": "c!!"} now {"x": 3, "name": "c!!!"}
+r {"x": 10, "name": "l"} local {"x": 12, "name": "l2"}
+sorted [{"x": 1, "name": "a"}, {"x": 2, "name": "b"}, {"x": 3, "name": "c"}] orig [{"x": 3, "name": "c"}, {"x": 1, "name": "a"}, {"x": 2, "name": "b"}]
+m [{"x": 100, "name": "c"}, {"x": 2, "name": "a"}, {"x": 4, "name": "b"}] xs [{"x": 3, "name": "c"}, {"x": 1, "name": "a"}, {"x": 2, "name": "b"}]
+[{"x": 1, "name": "z"}, {"x": 2, "name": "y"}]

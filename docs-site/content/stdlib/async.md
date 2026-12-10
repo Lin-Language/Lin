@@ -22,6 +22,24 @@ lock-free read-only state any thread can share without copying.
 
 ## Reference
 
+#### `ThreadPool`
+
+```lin
+type ThreadPool = opaque
+```
+
+A bounded pool of worker threads, from `threadPool`. An opaque, nominal handle (it does not widen
+to `AnyVal`). The handle is atomically reference-counted, so it can be shared with other threads.
+
+#### `Worker`
+
+```lin
+type Worker<Msg, Reply> = opaque
+```
+
+A long-lived worker thread with thread-confined state, from `worker`. An opaque, nominal handle:
+the only operations are `request`, `message` and `close`, and it does not widen to `AnyVal`.
+
 #### `async`
 
 ```lin
@@ -52,17 +70,14 @@ Resolve a promise to its value.
 #### `parallel`
 
 ```lin
-val parallel = (tasks: AnyVal): AnyVal[]
+val parallel = <T>(tasks: (Promise<T> | () => T)[]): (T | Error)[]
 ```
 
 Run a list of thunks (or already-spawned promises) concurrently and collect their results in order.
-- **`tasks`** — an array of zero-argument thunks (`(() => T)[]`) or already-spawned `Promise<T>` values
-              (or a mix: the runtime dispatches on each element's tag at runtime). Typed `AnyVal`
-              because the element type is a genuinely heterogeneous thunk-or-promise union the
-              type system can't express, and each element may yield a different result type. The
-              argument is an Array (not a bare Function), so it is unaffected by the Function→AnyVal
-              rejection rule; this is the documented dynamic-escape case, not a smuggled function.
-- **Returns** a `AnyVal[]` of the results, one per task, in input order.
+- **`tasks`** — an array of zero-argument thunks (`(() => T)[]`) and/or already-spawned `Promise<T>`
+              values; the two may be mixed (the runtime dispatches on each element's tag).
+- **Returns** a `(T | Error)[]` of the results, one per task, in input order. A task that faulted
+  yields an `Error` in its slot, so handle it (`match … is Error => … else => …`) before using the value.
 
 **Example:**
 
@@ -77,7 +92,7 @@ val race = <T>(promises: Promise<T>[]): Promise<T>
 ```
 
 Return a promise that resolves to the first of `promises` to settle.
-- **`promises`** — an array of `Promise` handles (passed as `AnyVal`).
+- **`promises`** — an array of `Promise` handles.
 - **Returns** an opaque `Promise` handle for the first settled result; resolve with `await`.
 
 **Example:**
@@ -110,7 +125,7 @@ val retry = <T>(f: () => T, times: Int32): Promise<T>
 ```
 
 Retry a faulting thunk up to `times` attempts.
-- **`f`** — a zero-argument thunk `() => T` (passed as `AnyVal`).
+- **`f`** — a zero-argument thunk `() => T`.
 - **`times`** — the maximum number of attempts.
 - **Returns** an opaque `Promise` handle; awaiting it yields the first success, or the last `Error`.
 
@@ -123,7 +138,7 @@ val data = await(retry(() => unstableFetch(), 3))
 #### `threadPool`
 
 ```lin
-val threadPool = (size: Int32): AnyVal
+val threadPool = (size: Int32): ThreadPool
 ```
 
 Create a fixed-size pool of worker threads.
@@ -133,14 +148,14 @@ Create a fixed-size pool of worker threads.
 #### `poolAsync`
 
 ```lin
-val poolAsync = <T>(pool: AnyVal, f: () => T): Promise<T>
+val poolAsync = <T>(pool: ThreadPool, f: () => T): Promise<T>
 ```
 
 Submit thunk `f` to a thread pool for execution. A pool bounds concurrency: at most `n` thunks
 run at once, and excess work queues until a worker frees up. Designed for the dot-call form
 `pool.poolAsync(thunk)`.
-- **`pool`** — a pool handle from `threadPool`.
-- **`f`** — a zero-argument thunk `() => T` (passed as `AnyVal`).
+- **`pool`** — a `ThreadPool` from `threadPool`.
+- **`f`** — a zero-argument thunk `() => T`.
 - **Returns** an opaque `Promise` handle for the result; resolve with `await`.
 
 **Example:**
@@ -158,7 +173,7 @@ val result = await(pool.poolAsync(() => heavyWork()))
 #### `worker`
 
 ```lin
-val worker = (handler: (AnyVal) => AnyVal, onClose: () => Null): AnyVal
+val worker = <Msg, Reply>(handler: (Msg) => Reply, onClose: () => Null): Worker<Msg, Reply>
 ```
 
 Spawn a long-lived worker thread that owns thread-confined state.
@@ -194,7 +209,7 @@ close(w)
 #### `request`
 
 ```lin
-val request = (w: AnyVal, msg: AnyVal): AnyVal
+val request = <Msg, Reply>(w: Worker<Msg, Reply>, msg: Msg): Reply | Error
 ```
 
 Send `msg` to a worker and block until it replies. This is synchronous and gives backpressure.
@@ -205,7 +220,7 @@ Send `msg` to a worker and block until it replies. This is synchronous and gives
 #### `message`
 
 ```lin
-val message = (w: AnyVal, msg: AnyVal): Null
+val message = <Msg, Reply>(w: Worker<Msg, Reply>, msg: Msg): Null
 ```
 
 Send `msg` to a worker, fire-and-forget: enqueue it and return immediately, with no reply.
@@ -215,7 +230,7 @@ Send `msg` to a worker, fire-and-forget: enqueue it and return immediately, with
 #### `close`
 
 ```lin
-val close = (w: AnyVal): Null
+val close = <Msg, Reply>(w: Worker<Msg, Reply>): Null
 ```
 
 Shut a worker down (drain in-flight work, run its `onClose`, join the thread).

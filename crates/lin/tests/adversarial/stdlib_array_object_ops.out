@@ -1,0 +1,34 @@
+sortBy [{"x": 1, "name": "a"}, {"x": 1, "name": "a2"}, {"x": 2, "name": "b"}, {"x": 3, "name": "c"}]
+sortBy name [{"x": 1, "name": "a"}, {"x": 1, "name": "a2"}, {"x": 2, "name": "b"}, {"x": 3, "name": "c"}]
+partition [[{"x": 3, "name": "c"}, {"x": 2, "name": "b"}], [{"x": 1, "name": "a"}, {"x": 1, "name": "a2"}]]
+zip [[{"x": 3, "name": "c"}, 1], [{"x": 1, "name": "a"}, 2], [{"x": 2, "name": "b"}, 3]]
+chunk [[{"x": 3, "name": "c"}, {"x": 1, "name": "a"}, {"x": 2, "name": "b"}], [{"x": 1, "name": "a2"}]]
+scan [0, 3, 4, 6, 7]
+append [{"x": 3, "name": "c"}, {"x": 1, "name": "a"}, {"x": 2, "name": "b"}, {"x": 1, "name": "a2"}, {"x": 9, "name": "z"}] 4
+prepend [{"x": 9, "name": "z"}, {"x": 3, "name": "c"}, {"x": 1, "name": "a"}, {"x": 2, "name": "b"}, {"x": 1, "name": "a2"}] 4
+at {"x": 1, "name": "a2"} null d
+reverse [{"x": 1, "name": "a2"}, {"x": 2, "name": "b"}, {"x": 1, "name": "a"}, {"x": 3, "name": "c"}] [{"x": 3, "name": "c"}, {"x": 1, "name": "a"}, {"x": 2, "name": "b"}, {"x": 1, "name": "a2"}]
+slice [{"x": 1, "name": "a"}, {"x": 2, "name": "b"}] [{"x": 2, "name": "b"}, {"x": 1, "name": "a2"}] []
+take [{"x": 3, "name": "c"}, {"x": 1, "name": "a"}] [{"x": 1, "name": "a2"}] [] []
+tw [{"x": 3, "name": "c"}] [{"x": 1, "name": "a"}, {"x": 2, "name": "b"}, {"x": 1, "name": "a2"}]
+sliding [[{"x": 3, "name": "c"}, {"x": 1, "name": "a"}, {"x": 2, "name": "b"}], [{"x": 1, "name": "a"}, {"x": 2, "name": "b"}, {"x": 1, "name": "a2"}]]
+pairwise [[1, 2], [2, 3], [3, 4]] []
+sliding big []
+zipWith [13, 21]
+intersperse [1, 0, 2, 0, 3] [1] []
+dedup [1, 2, 1] [3, 1, 2]
+flatten [1, 2, 3]
+find {"x": 2, "name": "b"} null
+some true false false true
+findMap b
+compact [1, 2]
+min/max 1 3 6
+insertSorted [1, 3, 4, 5]
+dedupBy [[{"x": 3, "name": "c"}], [{"x": 1, "name": "a"}], [{"x": 2, "name": "b"}], [{"x": 1, "name": "a2"}]]
+findIndex 2 -1 2 -1
+merge {"a": 1, "b": 3, "c": 4}
+pick {"a": 1} {"b": 2}
+mapValues {"a": 6, "b": 2}
+get {"x": 3, "name": "c"} null 5
+split ["a", "b", "", "c"] [""] ["a", "b", "c"] ["", ""]
+join a-b  x

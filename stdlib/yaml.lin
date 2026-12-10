@@ -40,5 +40,5 @@ export val stringify = (value: AnyVal): String =>
 // Serialize an array of values to a multi-document (`---`-separated) YAML stream.
 // @param values  the values to serialize, one document each.
 // @returns the multi-document YAML text.
-export val stringifyAll = (values: AnyVal[]): String =>
+export val stringifyAll = <T>(values: T[]): String =>
   lin_yaml_stringify_all(values)

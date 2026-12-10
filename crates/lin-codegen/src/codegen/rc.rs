@@ -136,12 +136,16 @@ impl<'ctx> Codegen<'ctx> {
     /// threaded UNCHANGED (`old == new` for its own slot) or when some OTHER new arg still
     /// references this slot's old value. `ty` selects the per-type runtime release via
     /// `emit_release`.
+    /// RESIDUAL (stage 9m): only a parameter slot whose class the insertion pass did not take (`tco_exact_slots`) reaches
+    /// this alias-guard heuristic; over the corpus that is one function of 260 self-tail-calling ones (see ADR-126, 9m).
     pub(crate) fn emit_tco_release_old(
         &mut self,
         llvm_fn: FunctionValue<'ctx>,
         owns_flag: PointerValue<'ctx>,
+        definite_flag: Option<PointerValue<'ctx>>,
         old: PointerValue<'ctx>,
         new_ptrs: &[PointerValue<'ctx>],
+        entry_ptrs: &[PointerValue<'ctx>],
         ty: &Type,
         repr: &Repr,
     ) {
@@ -156,6 +160,22 @@ impl<'ctx> Codegen<'ctx> {
             let np_int = self.builder.ptr_to_int(*np, i64_ty, "tco_new_i");
             let ne = self.builder.int_compare(IntPredicate::NE, old_int, np_int, "tco_ne");
             differs = self.builder.and(differs, ne, "tco_diff");
+        }
+        // #337: an entry pointer is the caller's borrowed value, so a slot that merely holds one must not release it.
+        // A slot whose value arrived as a `fresh` argument is DEFINITELY owned (its own +1), even when it equals an
+        // entry pointer (`val q = b[0]; f(q, b, ..)`), and then only the new-argument guard applies.
+        if !entry_ptrs.is_empty() {
+            let mut ent_ok = self.context.bool_type().const_int(1, false);
+            for ep in entry_ptrs {
+                let ent_int = self.builder.ptr_to_int(*ep, i64_ty, "tco_ent_i");
+                let ne = self.builder.int_compare(IntPredicate::NE, old_int, ent_int, "tco_entne");
+                ent_ok = self.builder.and(ent_ok, ne, "tco_entok");
+            }
+            if let Some(df) = definite_flag {
+                let def = self.builder.load(bool_ty, df, "tco_def").into_int_value();
+                ent_ok = self.builder.or(ent_ok, def, "tco_entdef");
+            }
+            differs = self.builder.and(differs, ent_ok, "tco_diffent");
         }
         let rel_bb = self.context.append_basic_block(llvm_fn, "tco_rel");
         let cont_bb = self.context.append_basic_block(llvm_fn, "tco_relcont");
@@ -188,10 +208,12 @@ impl<'ctx> Codegen<'ctx> {
     /// INTERMEDIATE loop-produced values on each overwrite; this frees the FINAL slot value when the
     /// loop returns. They are disjoint — a loop-produced value is either overwritten on a back-edge
     /// OR is the final value at return, never both — so no double-free.
+    /// RESIDUAL (stage 9m): see [`emit_tco_release_old`]; an exact slot passes no entry pointers.
     pub(crate) fn emit_tco_release_final(
         &mut self,
         llvm_fn: FunctionValue<'ctx>,
         owns_flag: PointerValue<'ctx>,
+        definite_flag: Option<PointerValue<'ctx>>,
         slot_val: PointerValue<'ctx>,
         entry_ptrs: &[PointerValue<'ctx>],
         ty: &Type,
@@ -205,10 +227,19 @@ impl<'ctx> Codegen<'ctx> {
         let slot_int = self.builder.ptr_to_int(slot_val, i64_ty, "tco_fslot_i");
         // Don't release a value that is ANY borrowed entry param (the caller owns/frees them) — a
         // pass-through OR permuted-between-slots param ends the loop still holding a borrowed value.
-        for ep in entry_ptrs {
-            let ent_int = self.builder.ptr_to_int(*ep, i64_ty, "tco_fent_i");
-            let ne = self.builder.int_compare(IntPredicate::NE, slot_int, ent_int, "tco_fentne");
-            cond = self.builder.and(cond, ne, "tco_fentdiff");
+        if !entry_ptrs.is_empty() {
+            let mut ent_ok = bool_ty.const_int(1, false);
+            for ep in entry_ptrs {
+                let ent_int = self.builder.ptr_to_int(*ep, i64_ty, "tco_fent_i");
+                let ne = self.builder.int_compare(IntPredicate::NE, slot_int, ent_int, "tco_fentne");
+                ent_ok = self.builder.and(ent_ok, ne, "tco_fentdiff");
+            }
+            // a slot that holds a `fresh` argument owns its own +1 even when it equals an entry pointer (#337)
+            if let Some(df) = definite_flag {
+                let def = self.builder.load(bool_ty, df, "tco_fdef").into_int_value();
+                ent_ok = self.builder.or(ent_ok, def, "tco_fentdef");
+            }
+            cond = self.builder.and(cond, ent_ok, "tco_fentall");
         }
         let rel_bb = self.context.append_basic_block(llvm_fn, "tco_frel");
         let cont_bb = self.context.append_basic_block(llvm_fn, "tco_frelcont");
@@ -245,14 +276,8 @@ impl<'ctx> Codegen<'ctx> {
                 self.emit_sealed_release(val, &fields);
                 return;
             }
-            // PACKED sealed array → the 0xFE-aware array release.
+            // PACKED sealed array → the array release (which also handles a `frozen()`-repacked 0xFE).
             Repr::Packed(lin_ir::repr::Layout::PackedSealedArray { .. }) => {
-                self.builder.call(self.rt.array_release, &[val.into_pointer_value().into()], "");
-                return;
-            }
-            // COLUMNAR array (0xFC) → the standard array release (lin_array_release dispatches on
-            // elem_tag = 0xFC and calls free_columnar_array_cols + lin_array_free).
-            Repr::Packed(lin_ir::repr::Layout::ColumnarArray { .. }) => {
                 self.builder.call(self.rt.array_release, &[val.into_pointer_value().into()], "");
                 return;
             }
@@ -296,6 +321,15 @@ impl<'ctx> Codegen<'ctx> {
                 self.emit_sealed_release(val, &fields);
                 self.builder.unconditional_branch(cont_bb);
                 self.builder.position_at_end(cont_bb);
+                return;
+            }
+            // A nullable-record type (`T | Null`, or a `Named | Null` whose alias is a sealed record) whose value the
+            // repr pass holds BOXED is a `TaggedVal*`: e.g. an element read out of a boxed `T[] | Null` is a fresh tagged
+            // box, not the raw nullable pointer the type-based release below assumes (that path decrements the box's
+            // tag word and frees nothing). The repr decides, so the tagged release. (A raw nullable record is labelled
+            // `NullableRecord`, handled above.)
+            Repr::Boxed(_) if Self::nullable_sealed_record_type(ty).is_some() || lin_check::classify::named_nullable_is_raw(ty) => {
+                self.builder.call(self.rt.tagged_release, &[val.into_pointer_value().into()], "");
                 return;
             }
             // A boxed slot (Opaque): the box is a TaggedVal/LinMap whose release is the
@@ -389,9 +423,13 @@ impl<'ctx> Codegen<'ctx> {
             // Promise<T> is a boxed TaggedVal*(TAG_PROMISE); its release dispatches the tag-aware
             // `lin_tagged_release`, whose TAG_PROMISE arm joins/drops the promise box. Owning model.
             Type::Promise(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
+            // Shared<T> is a boxed TaggedVal*(TAG_SHARED) whose release dispatches the tag-aware
+            // `lin_tagged_release` (atomic box refcount; the last drop frees the inner value and the
+            // box). It was missing here, so a local `Shared` handle was never released (#409).
+            Type::Shared(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
             // Opaque handles (e.g. TarEntry) are all boxed TaggedVal*; their release dispatches
             // through `lin_tagged_release` whose tag-specific arm decrements the box RC. Owning model.
-            Type::Opaque(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
+            Type::Opaque(..) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
             Type::Named(_) => { self.builder.call(self.rt.tagged_release, &[ptr.into()], ""); }
             _ => {} // scalars: nothing to release
         }

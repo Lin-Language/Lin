@@ -217,6 +217,17 @@ pub enum Intrinsic {
         target: Box<Type>,
         named_defs: Vec<(String, Type)>,
     },
+    /// The address of the codegen-emitted static descriptor of the sealed record `record`, as an
+    /// `Int64` (no args, no ownership: the global lives for the whole process). `heap == false` is
+    /// the NAMED full-field descriptor, `heap == true` the heap-field-only descriptor (null when the
+    /// record has no heap fields). Only emitted as the hidden trailing arguments of a call to a
+    /// `lin-runtime` FFI decl whose declared return type carries a sealed record
+    /// (`lower::runtime_ffi::record_return_target`, ADR-139), so the runtime can build the record in
+    /// the exact layout codegen reads.
+    SealedDesc {
+        record: Box<Type>,
+        heap: bool,
+    },
 }
 
 /// How a closure env releases one captured slot when the closure is freed (ADR-041: owning
@@ -256,6 +267,13 @@ pub enum CaptureRelease {
     /// sound. The release action is the SAME as `Tagged` (`lin_tagged_release`); `Move` differs
     /// only in the CAPTURE side (no clone/retain) and in suppressing the source's scope release.
     Move,
+    /// A mutably-captured `var`'s shared heap cell. The env owns one reference (taken by codegen
+    /// at closure construction via `lin_cell_retain`, dropped by `lin_closure_release`), so the
+    /// cell outlives its creating function when a closure escapes (#290). Mirrors
+    /// `transfer::CAP_CELL_BASE`. The payload is the `code()` of the cell's CONTENT kind (what the
+    /// cell's value word is: Str/Array/…/Tagged), so `worker(...)` can deep-copy the cell into a
+    /// private one for the worker thread (#403). Not transferable by `async` thunks.
+    Cell(u8),
 }
 
 impl CaptureRelease {
@@ -270,6 +288,8 @@ impl CaptureRelease {
             CaptureRelease::Tagged => 5,
             CaptureRelease::Sealed => 7,
             CaptureRelease::SumNode => 8,
+            // Cell kinds are `16 + content code` (see `transfer::CAP_CELL_BASE`).
+            CaptureRelease::Cell(content) => 16 + content,
             // CAP_MOVE: the worker releases a moved resource the same way it releases a Tagged
             // capture (`lin_tagged_release` → TAG_STREAM finalizer). The distinction is on the
             // capture/source side, not the release side. Mirrors `transfer::CAP_MOVE`.
@@ -442,20 +462,7 @@ pub enum Instruction {
         stack: bool,
     },
     /// result = [ elements... ]  — allocates array on heap.
-    ///
-    /// `inline` (0xFE Phase 1): when `true`, the escape analysis (`escape.rs`) proved that NONE of
-    /// the element temps escape (no aliasing after the copy), so codegen uses `lin_sealed_array_alloc`
-    /// + `lin_sealed_array_push_struct_retaining` (contiguous inline 0xFE buffer) instead of the
-    /// pointer-backed 0xFD path. Only set on sealed-record-array literals whose elements are all
-    /// proven non-escaping. `false` → 0xFD pointer-backed (current default; safe, supports aliasing).
-    ///
-    /// `columnar` (Phase 1 columnar POC): when `true` AND `inline == true`, the escape analysis
-    /// additionally proved ALL element fields are flat scalars (no String/Array/nested-record fields),
-    /// so codegen uses `lin_columnar_array_alloc` (tag `0xFC`) — one contiguous column buffer per
-    /// field. Field reads (`SealedArrayFieldGet`) are two pointer loads + GEP + load (same depth as
-    /// 0xFE, but cache-line-efficient for single-field sequential scans). Always `false` unless
-    /// `inline == true` AND `all_scalar_fields`. `false` → fall back to 0xFE/0xFD (safe default).
-    MakeArray { dst: Temp, elements: Vec<Temp>, spreads: Vec<(usize, Temp)>, elem_ty: Type, inline: bool, columnar: bool },
+    MakeArray { dst: Temp, elements: Vec<Temp>, spreads: Vec<(usize, Temp)>, elem_ty: Type },
     /// result = object[key]  — safe field access (missing key → null temp).
     /// `nonneg`: the key is provably >= 0 (e.g. a fused range-for IV starting at 0),
     /// so the flat-array read path can skip the negative-wrap select and emit the
@@ -759,9 +766,48 @@ pub struct LinFunction {
     /// single `lin_map_upsert_slot_bytes` probe).  Codegen uses this to emit ONE probe instead of
     /// a separate `get_bytes` + `set_bytes`.
     pub getset_fuse: std::collections::HashSet<Temp>,
+    /// Set by `rc_insert` when it took at least one class of this function: its retains and releases
+    /// are then placed by liveness (a parent can be released at its last use), and `rc_elide` must not
+    /// pair a retain with a release across a release of another value.
+    pub rc_inserted: bool,
+    /// Set by `rc_insert`: a borrowed read of an unmanaged value (a boxed union element), or a clone of
+    /// one, mapped to the managed container it points into, which the pass keeps alive until the temp's
+    /// last use. `rc_elide` uses it to tell which writes can invalidate such a read.
+    pub read_parent: HashMap<Temp, Temp>,
+    /// Set by `rc_insert`: the user-parameter slots (indices into `user_params()`) of a self-tail-calling
+    /// function whose back-edge ownership is EXACT. For such a slot codegen's TCO machinery follows the
+    /// pass's protocol instead of the lowerer's alias-guard heuristics: an argument that is the slot's own
+    /// parameter temp is passed through (nothing happens), an argument listed in `TailCall::fresh` carries
+    /// its own +1 (the slot's previous loop-owned value is released unconditionally, the slot becomes
+    /// loop-owned), any other argument is not owned (the previous value is released, the slot becomes
+    /// borrowed). At loop exit a loop-owned slot is released with no entry-pointer guard.
+    pub tco_exact_slots: Vec<usize>,
+    /// Set by `rc_insert`: the module-global slots whose (immutable) store this function's pass-taken class
+    /// CONSUMES, i.e. moves its reference into the global. Keyed by slot, not by the stored temp, so that the exact
+    /// verifier still finds it after a later pass has renamed the operand.
+    pub consumed_global_slots: Vec<usize>,
+    /// Set by `rc_insert`: boxes of a string / array / map taken as classes of their own, `box -> payload`. Such a
+    /// box holds the 16-byte shell only (`lin_box_str` and friends take no reference to the payload, which stays
+    /// the function's own class); consuming it whole first takes the payload reference with a `Retain` of the box.
+    /// The exact verifier follows this model instead of the lowerer's "the box owns its payload".
+    pub alias_boxes: HashMap<Temp, Temp>,
+    /// Set by `box_shell`: a `Return` operand of this function may be (an alias of) one of its union parameters, so
+    /// a caller must not assume the result is a box distinct from its arguments.
+    pub ret_may_alias: bool,
+    /// Set by `rc_insert`: every temp of an alias class the pass took (the releases it placed are on these). `rc_elide`'s strict view
+    /// rule treats a release of ANOTHER value as interference only for these; a hand-placed release of an untaken class sits at scope
+    /// exit, after its children, as it always did.
+    pub rc_taken: std::collections::HashSet<Temp>,
 }
 
 impl LinFunction {
+    /// The parameters a CALLER supplies, i.e. `params` without a closure's implicit env pointer
+    /// (`params[0]`, `Temp(0)`). A self-`TailCall`'s `args[i]` flows into `user_params()[i]`, NOT
+    /// `params[i]`; codegen's TCO back-edge applies the same offset (`env_offset`).
+    pub fn user_params(&self) -> &[(Temp, Type)] {
+        if self.is_closure && !self.params.is_empty() { &self.params[1..] } else { &self.params }
+    }
+
     pub fn entry_block(&self) -> &BasicBlock {
         &self.blocks[0]
     }
@@ -817,6 +863,9 @@ pub struct LinModule {
     /// Codegen builds a static descriptor global per entry and attaches it to closure
     /// values so indirect under-arity calls dispatch to the right default-fill adapter.
     pub default_descriptors: HashMap<FuncId, DefaultDescriptor>,
+    /// The whole-program effect facts (`box_shell::whole_program_alias_facts`) `rc_insert::run` was given for a closed
+    /// world, kept so the passes after it (`rc_elide`, the exact verifier) judge a call's heap effects the same way.
+    pub heap_facts: Option<std::sync::Arc<HashMap<String, bool>>>,
 }
 
 impl LinModule {
@@ -839,19 +888,5 @@ impl LinModule {
 /// tracked via construction-site `register_owned` + runtime KIND_SUMNODE drop walk, not
 /// via this predicate (adding them would double-retain match scrutinees and leak the tree).
 pub fn is_concrete_rc_ty(ty: &Type) -> bool {
-    // ADR-099: a `S | Null` sum value is a raw nullable `*SumNode` managed like a NullableRecord.
-    if crate::repr::nullable_sealed_record(ty).is_some() || crate::repr::nullable_sum(ty).is_some() {
-        return true;
-    }
-    matches!(
-        ty,
-        Type::Str
-            | Type::StrLit(_)
-            | Type::Array(_)
-            | Type::FixedArray(_)
-            | Type::Object { .. }
-            | Type::Map { .. }
-            | Type::Iterator(_)
-            | Type::Function { .. }
-    )
+    lin_check::classify::classify(ty).is_concrete_rc()
 }

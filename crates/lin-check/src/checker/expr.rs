@@ -202,6 +202,12 @@ impl Checker {
     }
 
     pub(crate) fn check_expr(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        if expected.is_any_val() && matches!(expr, Expr::Object(..) | Expr::Array(..)) && !self.dynamic_literal {
+            self.dynamic_literal = true;
+            let r = self.check_expr(expr, expected);
+            self.dynamic_literal = false;
+            return r;
+        }
         if self.in_tail_position && !Self::inherits_tail_position(expr) {
             self.in_tail_position = false;
             let r = self.check_expr_node(expr, expected);
@@ -251,6 +257,15 @@ impl Checker {
                     *span,
                     format!("Expected type {}, got {}", expected, v),
                 ));
+            }
+            // A union mixing integer literals with non-integer members (`Port | Null`, ADR-128):
+            // mirrors the string-literal rule below.
+            let members = self.flat_union_members(expected);
+            if members.len() > 1
+                && !members.iter().any(|m| m.is_numeric() || m.is_any_val())
+                && members.iter().any(|m| matches!(m, Type::IntLit(t) if t == v))
+            {
+                return Ok(TypedExpr::IntLit(*v, Type::IntLit(*v), *span));
             }
         }
 
@@ -447,6 +462,17 @@ impl Checker {
                     format!("Expected type {}, got \"{}\"", expected, s),
                 ));
             }
+            // A union MIXING string literals with non-string members (`StopId | Null`, ADR-128):
+            // a literal equal to one of the string-literal members takes that member's `StrLit`,
+            // unless the union also admits any `String` (then the literal is fine as `String`).
+            // A non-member literal falls through and is rejected by the ordinary check.
+            let members = self.flat_union_members(expected);
+            if members.len() > 1
+                && !members.iter().any(|m| matches!(m, Type::Str) || m.is_any_val())
+                && members.iter().any(|m| matches!(m, Type::StrLit(t) if t == s))
+            {
+                return Ok(TypedExpr::StringLit(s.clone(), Type::StrLit(s.clone()), *span));
+            }
         }
 
         // Object-literal refinement against an expected object/union/named type. Pushing the
@@ -476,9 +502,16 @@ impl Checker {
             let nullable_map_target = matches!(expected, Type::Union(vs)
                 if vs.iter().any(|v| matches!(v, Type::Null))
                     && vs.iter().any(|v| matches!(v, Type::Map { .. })));
-            if expected_pushes_into_branches(expected)
+            // Likewise against a nullable LITERAL union (`StopId | Null`, ADR-128): a bare
+            // literal in the other branch must be checked against the literal members, or it is
+            // inferred as `String` and rejected.
+            let literal_target = self
+                .flat_union_members(expected)
+                .iter()
+                .any(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_)));
+            if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
                 && array_branches_pushable(expected, expr)
-                && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target)
+                && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target || literal_target)
             {
                 let in_tail = self.in_tail_position;
                 self.in_tail_position = false;
@@ -544,7 +577,9 @@ impl Checker {
         // arm declared `: R` was inferred independently, unioned into `Json | {concrete}`, and
         // that union rejected against `R`). Each arm is now checked against `R` directly.
         if let Expr::Match { scrutinee, arms, span, .. } = expr {
-            if expected_pushes_into_branches(expected) && array_branches_pushable(expected, expr) {
+            if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
+                && array_branches_pushable(expected, expr)
+            {
                 return self.check_match(scrutinee, arms, expected, *span);
             }
         }
@@ -563,7 +598,10 @@ impl Checker {
         // each element against its declared type. This is deliberately gated on the final
         // expression being an array literal so `if`/`match`/`??` block-tail bodies are not
         // affected (they still go through `infer_expr`, preserving their existing inference).
+        // An expected array type whose block tails are all array literals also pushes
+        // (`array_literal_tails`).
         let block_push = expected_pushes_into_branches(expected)
+            || array_literal_tails(expected, expr)
             || matches!((expected, final_expr_of_block(expr)), (Type::FixedArray(_), Some(Expr::Array(..))));
         if let (Expr::Block(stmts, final_expr, span, _), true) = (expr, block_push) {
             self.env.push_scope();
@@ -663,9 +701,10 @@ impl Checker {
             }
         }
 
-        if !self.types_compatible(&actual_ty, expected) {
+        // A record literal is exact: a field it omits is absent (ADR-138).
+        if !self.expr_types_compatible(expr, &actual_ty, expected) {
             let mut msg = format!("Expected type {}, got {}", expected, actual_ty);
-            if let Some(breakdown) = self.explain_mismatch(&actual_ty, expected) {
+            if let Some(breakdown) = self.explain_mismatch_from(&actual_ty, expected, Self::is_exact_record_literal(expr)) {
                 msg.push_str(&breakdown);
             }
             let mut diag = Diagnostic::error(expr.span(), msg);
@@ -792,11 +831,13 @@ impl Checker {
             Expr::Call { func, args, partial, span, .. }  => {
                 let r = self.infer_call(func, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
+                if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
             Expr::DotCall { receiver, method, method_span, args, partial, span, .. } => {
                 let r = self.infer_dot_call(receiver, method, *method_span, args, *partial, *span);
                 self.clear_index_narrowings_after_call();
+                if let Ok(t) = &r { self.note_handle_call(t); }
                 r
             }
             Expr::Index { object, key, span, .. }         => self.infer_index(object, key, *span),
@@ -839,6 +880,15 @@ impl Checker {
                     Ok(TypedExpr::MakeArray { elements: typed, spreads: vec![], ty: Type::FixedArray(types), span: *span })
                 }
             }
+            // `StopId[]` outside a `fromJson` receiver / first argument (which intercept it).
+            Expr::TypeRef(te, span, _) => Err(Diagnostic::error(
+                *span,
+                format!(
+                    "`{}` is an array type, not a value (an index needs a key); a type expression is only valid as the target of `fromJson`, e.g. `{}.fromJson(value)`",
+                    lin_parse::formatter::fmt_type(te),
+                    lin_parse::formatter::fmt_type(te),
+                ),
+            )),
         }
     }
 
@@ -1118,6 +1168,9 @@ impl Checker {
             // cycle with no indexable layer) or a non-indexable type, fall through to the existing
             // "Cannot index" error — i.e. fail conservatively, never invent a result type.
             Type::Named(name) => {
+                // `name` is the declaration id (`Node@<tag>`); the user-facing name and the raw
+                // declaration table (keyed by source name) use the display form.
+                let display = Type::decl_display_name(name);
                 if let Some(resolved) = self.resolve_named_body(&obj_ty) {
                     return self.infer_index_into(typed_obj, typed_key, &resolved, span);
                 }
@@ -1133,7 +1186,7 @@ impl Checker {
                     if matches!(&decl.body, Type::Named(n) if n == name) {
                         // Forward-declaration self-cycle — env body not yet resolved.
                         // Use the raw AST body instead.
-                        self.raw_type_decls.get(name)
+                        self.raw_type_decls.get(display)
                             .map(|raw| lin_parse::fmt_type(raw))
                     } else if decl.params.is_empty() {
                         Some(format!("{}", decl.body))
@@ -1146,20 +1199,20 @@ impl Checker {
                 let key_is_string_or_unknown =
                     key_ty.is_string_ish() || matches!(key_ty, Type::TypeVar(_));
                 // Pick a headline that reflects the actual kind of type.
-                let is_fwd_index_sig = self.raw_type_decls.get(name)
+                let is_fwd_index_sig = self.raw_type_decls.get(display)
                     .is_some_and(|raw| matches!(raw, lin_parse::ast::TypeExpr::IndexSig(..)));
                 let headline = if is_fwd_index_sig {
-                    format!("`{}` is not yet resolved at this point", name)
+                    format!("`{}` is not yet resolved at this point", display)
                 } else {
-                    format!("`{}` is a fixed-shape record and cannot be indexed dynamically", name)
+                    format!("`{}` is a fixed-shape record and cannot be indexed dynamically", display)
                 };
                 let mut diag = Diagnostic::error(span, headline);
                 if is_generic {
                     diag = diag.with_help(format!(
-                        "`{}` is a generic type — provide type arguments to index into it", name
+                        "`{}` is a generic type — provide type arguments to index into it", display
                     ));
                 } else {
-                    let raw_is_index_sig = self.raw_type_decls.get(name)
+                    let raw_is_index_sig = self.raw_type_decls.get(display)
                         .is_some_and(|raw| matches!(raw, lin_parse::ast::TypeExpr::IndexSig(..)));
                     let help = if raw_is_index_sig {
                         // The type IS declared as a map (`{ KeyType: ValueType }`) but the
@@ -1168,11 +1221,11 @@ impl Checker {
                         match &expanded {
                             Some(body) => format!(
                                 "`{}` = {} — move this type declaration above its first use",
-                                name, body
+                                display, body
                             ),
                             None => format!(
                                 "`{}` is declared as a map but not yet resolved — move the type declaration above its first use",
-                                name
+                                display
                             ),
                         }
                     } else {
@@ -1181,9 +1234,9 @@ impl Checker {
                         match (&expanded, key_is_string_or_unknown) {
                             (Some(body), true) => format!(
                                 "`{}` = {} — to index dynamically, change to a map: `{{ String: <ValueType> }}`",
-                                name, body
+                                display, body
                             ),
-                            (Some(body), false) => format!("`{}` = {}", name, body),
+                            (Some(body), false) => format!("`{}` = {}", display, body),
                             (None, true) => "to index dynamically, change the type to a map: `{ String: <ValueType> }`".to_string(),
                             (None, false) => String::new(),
                         }
@@ -1558,14 +1611,17 @@ impl Checker {
                     _ => return None,
                 };
                 let matched = match pattern.as_ref() {
-                    lin_parse::ast::Pattern::TypeName(name, span) => resolve_type(
-                        &lin_parse::ast::TypeExpr::Named(name.clone(), *span),
-                        &self.env,
-                    )
-                    .ok()?,
+                    // Same resolution as the `match` arm path, so a bare `is Worker` (ADR-137)
+                    // takes its arguments from the binding's matching union member.
+                    lin_parse::ast::Pattern::TypeName(name, span) => {
+                        let place_ty = self.narrow_place_type(&NarrowPlace::Ident(ident.clone()))?;
+                        self.resolve_is_type_name(name, *span, &place_ty).ok()?
+                    }
                     lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                         Type::Null
                     }
+                    // `x is "r"` / `x is 3`: the singleton literal type (ADR-128).
+                    lin_parse::ast::Pattern::Literal(e) => Self::literal_pattern_type(e)?,
                     _ => return None,
                 };
                 (NarrowPlace::Ident(ident.clone()), matched, true)
@@ -1575,6 +1631,13 @@ impl Checker {
         // The place's current static type — for an ident it is the binding's type; for an index
         // place it is the index read's result type (`T | Null` for a `{String:T}` map).
         let place_ty = self.narrow_place_type(&place)?;
+        // A literal test (`is "r"`, `is StopId` with `StopId = "r" | "o"`) narrows a `String`-ish
+        // place to the matching literals (ADR-128), which `without_variant` (exact members only)
+        // cannot express.
+        if self.literal_members(&matched).is_some() {
+            let (then_ty, else_ty) = self.literal_test_narrowing(&place_ty, &matched)?;
+            return Some(NarrowTest { place, then_ty, else_ty });
+        }
         // The complement (union minus the matched member) — also confirms `matched` is an exact
         // member of the union, the precondition for narrowing in either direction.
         let complement = place_ty.without_variant(&matched)?;
@@ -1586,6 +1649,78 @@ impl Checker {
             (Some(complement), Some(matched))
         };
         Some(NarrowTest { place, then_ty, else_ty })
+    }
+
+    /// The singleton literal type of a literal PATTERN expression: `"r"` → `StrLit("r")`,
+    /// `3` / `-3` → `IntLit`. `None` for any other pattern expression (null, floats, booleans, …).
+    pub(crate) fn literal_pattern_type(e: &Expr) -> Option<Type> {
+        match e {
+            Expr::StringLit(s, _) => Some(Type::StrLit(s.clone())),
+            Expr::IntLit(v, None, _) => Some(Type::IntLit(*v)),
+            _ => None,
+        }
+    }
+
+    /// The members of `ty` after peeling `Named` aliases and flattening nested unions.
+    fn flat_union_members(&self, ty: &Type) -> Vec<Type> {
+        let resolved = self.resolve_named_body(ty).unwrap_or_else(|| ty.clone());
+        match resolved {
+            Type::Union(vs) => vs.iter().flat_map(|v| self.flat_union_members(v)).collect(),
+            other => vec![other],
+        }
+    }
+
+    /// If EVERY member of `ty` (after peeling aliases) is a string or integer literal type, return
+    /// those members; otherwise `None`.
+    pub(crate) fn literal_members(&self, ty: &Type) -> Option<Vec<Type>> {
+        let members = self.flat_union_members(ty);
+        members
+            .iter()
+            .all(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_)))
+            .then_some(members)
+    }
+
+    /// Narrowing for a literal type test `place is L`, where every member of `L` is a literal
+    /// (ADR-128). Returns `(then, else)`:
+    ///   - THEN: the members of `L` the place can actually hold — a member is kept when the place
+    ///     type has it as an exact member, or has its base type (`String` for a string literal, an
+    ///     integer type for an integer literal), or is dynamic (`AnyVal`). `L` itself is kept (for
+    ///     its alias name) when every member survives. `None` when no member survives.
+    ///   - ELSE: the place type with `L`'s exact literal members removed (`"r" | "o" | Null` minus
+    ///     `"r"` = `"o" | Null`). `None` when nothing was removed (`String` stays `String`) or the
+    ///     remainder would be empty.
+    pub(crate) fn literal_test_narrowing(&self, place_ty: &Type, matched: &Type) -> Option<(Option<Type>, Option<Type>)> {
+        let lits = self.literal_members(matched)?;
+        let place = self.flat_union_members(place_ty);
+        // The narrowed binding reuses the original slot, so the literal's representation must be
+        // the place's: a string literal is a `String` (and may come out of a boxed `AnyVal`); an
+        // integer literal is an `Int32`, so only an `Int32` place narrows to it (an `Int64` or
+        // `AnyVal` slot holds a different width / may carry another integer tag).
+        let holds = |l: &Type| {
+            place.iter().any(|p| {
+                p == l
+                    || match l {
+                        Type::StrLit(_) => matches!(p, Type::Str) || p.is_any_val(),
+                        Type::IntLit(_) => matches!(p, Type::Int32),
+                        _ => false,
+                    }
+            })
+        };
+        let kept: Vec<Type> = lits.iter().filter(|l| holds(l)).cloned().collect();
+        let then_ty = if kept.is_empty() {
+            None
+        } else if kept.len() == lits.len() && !place.iter().any(|p| lits.contains(p)) {
+            Some(matched.clone())
+        } else {
+            Some(Type::flatten_union(kept))
+        };
+        let rest: Vec<Type> = place.iter().filter(|p| !lits.contains(p)).cloned().collect();
+        let else_ty = if rest.len() == place.len() || rest.is_empty() {
+            None
+        } else {
+            Some(Type::flatten_union(rest))
+        };
+        Some((then_ty, else_ty))
     }
 
     /// Recursive compound-condition narrowing: given a boolean condition expression, return the
@@ -1824,9 +1959,11 @@ impl Checker {
         // whichever branch the structural collapse picks (PartialEq ignores `lset`).
         let then_lset = top_level_lambda_set(&then_ty);
         let else_lset = top_level_lambda_set(&else_ty);
+        let any_opaque = then_ty.is_opaque_function() || else_ty.is_opaque_function();
         let result_type = self.join_branch_types(then_ty, else_ty);
         // Path-11: stamp the result with the join of the branch lambda sets (inert metadata).
         let result_type = with_joined_lambda_set(result_type, &then_lset, &else_lset);
+        let result_type = or_opaque_marker(result_type, any_opaque);
         Ok(TypedExpr::If {
             cond: Box::new(typed_cond),
             then_br: Box::new(typed_then),
@@ -1922,6 +2059,55 @@ impl Checker {
             (Type::Object { fields: tf, sealed: false, .. }, Type::Object { fields: ef, sealed: true, .. })
                 if tf == ef => return else_ty,
             _ => {}
+        }
+
+        // Arm 4.6 — two records of DIFFERENT physical layout (stage 7 / D2: every record is a packed
+        // struct). Collapsing `{ a, b }` into the structurally-wider-compatible `{ a }` would narrow
+        // the value BY COPY at the phi, silently dropping `b` for any later dynamic use (`AnyVal`,
+        // `toString`, `==`). Keep the honest union; a same-layout pair still collapses below.
+        let holds_record = |t: &Type| match t {
+            Type::Object { .. } => true,
+            Type::Union(ms) => ms.iter().any(|m| matches!(m, Type::Object { .. })),
+            _ => false,
+        };
+        // Two bare records over the SAME field set (a different order, or a numeric field of a different
+        // width) are the same shape: they join through Arm 5, and the branch whose layout differs is
+        // re-packed (with the numeric conversion) at the phi. Only a genuinely different field set keeps
+        // the union.
+        // Same field set: join field-wise (a numeric field widens: `{ "x": Int32 }` / `{ "x": Float64 }`
+        // is `{ "x": Float64 }`), keeping the then-branch's field order; the branch whose layout
+        // differs is re-packed at the phi. A field pair that is neither equal nor numeric falls through.
+        if let (Type::Object { fields: tf, sealed: ts, name: _ }, Type::Object { fields: ef, sealed: es, name: _ }) = (&then_ty, &else_ty) {
+            if tf.len() == ef.len() && tf.keys().all(|k| ef.contains_key(k)) && (*ts || *es) {
+                let mut joined = indexmap::IndexMap::new();
+                let mut ok = true;
+                for (k, a) in tf.iter() {
+                    let b = &ef[k];
+                    if a == b {
+                        joined.insert(k.clone(), a.clone());
+                    } else if a.is_numeric() && b.is_numeric() {
+                        match crate::widen::widen_numeric(a, b) {
+                            Some(w) => { joined.insert(k.clone(), w); }
+                            None => { ok = false; break; }
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && !then_ty.layout_eq(&else_ty) || (ok && joined.values().zip(tf.values()).any(|(j, t)| j != t)) {
+                    return Type::object_sealing(joined);
+                }
+            }
+        }
+        let same_field_set = match (&then_ty, &else_ty) {
+            (Type::Object { fields: a, .. }, Type::Object { fields: b, .. }) => {
+                a.len() == b.len() && a.keys().all(|k| b.contains_key(k))
+            }
+            _ => false,
+        };
+        if holds_record(&then_ty) && holds_record(&else_ty) && !same_field_set && !then_ty.layout_eq(&else_ty) && then_ty != else_ty {
+            return Type::flatten_union(vec![then_ty, else_ty]);
         }
 
         // Arm 5 — structural subtype collapse: standard path.
@@ -2126,8 +2312,15 @@ impl Checker {
             if arm.guard.is_some() {
                 continue;
             }
-            let Some(excluded) = self.arm_excluded_type(arm) else { continue };
             let base = narrowed.as_ref().unwrap_or(scrutinee_ty);
+            let Some(excluded) = self.arm_excluded_type(arm, base) else { continue };
+            // A literal arm (`is "r"`, `is StopId`) removes its literal members (ADR-128).
+            if self.literal_members(&excluded).is_some() {
+                if let Some((_, Some(next))) = self.literal_test_narrowing(base, &excluded) {
+                    narrowed = Some(next);
+                }
+                continue;
+            }
             if let Some(next) = base.without_variant(&excluded) {
                 narrowed = Some(next);
             }
@@ -2142,20 +2335,18 @@ impl Checker {
     /// `{ "type": String, "message": String }` (so it subtracts the union's Error member);
     /// `is Int32` / `is <Name>` → the resolved named/scalar type. Soundness for the resolved type
     /// is delegated to `without_variant`, which only subtracts an exactly-matching union member.
-    fn arm_excluded_type(&self, arm: &MatchArm) -> Option<Type> {
+    fn arm_excluded_type(&self, arm: &MatchArm, scrutinee_ty: &Type) -> Option<Type> {
         let lin_parse::ast::MatchPattern::Is(pat) = &arm.pattern else { return None };
         match pat {
             lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                 Some(Type::Null)
             }
+            lin_parse::ast::Pattern::Literal(e) => Self::literal_pattern_type(e),
             lin_parse::ast::Pattern::TypeName(name, span) => {
                 // `is Error` resolves to the structural Error alias; resolving "Error" via the
-                // env yields exactly `error_type()`, which is the union member to subtract.
-                resolve_type(
-                    &lin_parse::ast::TypeExpr::Named(name.clone(), *span),
-                    &self.env,
-                )
-                .ok()
+                // env yields exactly `error_type()`, which is the union member to subtract. A bare
+                // `is Worker` (ADR-137) resolves to the scrutinee's matching Worker member.
+                self.resolve_is_type_name(name, *span, scrutinee_ty).ok()
             }
             _ => None,
         }
@@ -2206,9 +2397,10 @@ impl Checker {
         };
         // Path-11: join arm inhabitant sets onto a function-typed result (see `infer_match`).
         let result_type = join_arm_lambda_sets(result_type, &arm_types);
+        let result_type = or_opaque_marker(result_type, arm_types.iter().any(|t| t.is_opaque_function()));
 
         let exhaustiveness_diags =
-            crate::exhaustiveness::check_exhaustiveness(&scrutinee_ty, &typed_arms, span, &self.ambiguous_type_names);
+            crate::exhaustiveness::check_exhaustiveness(&scrutinee_ty, &typed_arms, span);
         for d in exhaustiveness_diags {
             self.diagnostics.push(d);
         }
@@ -2251,6 +2443,7 @@ impl Checker {
         // Path-11: a function-typed match (arms returning distinct lambdas) carries the JOIN of the
         // arms' inhabitant sets, since `unify_types`/PartialEq ignore `lset`.
         let result_type = join_arm_lambda_sets(result_type, &arm_types);
+        let result_type = or_opaque_marker(result_type, arm_types.iter().any(|t| t.is_opaque_function()));
 
         // Exhaustiveness check: emit diagnostics but don't fail — warnings stay as warnings,
         // errors are collected alongside other diagnostics and reported together.
@@ -2258,7 +2451,6 @@ impl Checker {
             &scrutinee_ty,
             &typed_arms,
             span,
-            &self.ambiguous_type_names,
         );
         for d in exhaustiveness_diags {
             self.diagnostics.push(d);
@@ -2394,8 +2586,10 @@ impl Checker {
                 MapLitEntry::Int(..) | MapLitEntry::Computed(..) => unreachable!("record path has only string keys and spreads"),
             }
         }
-        // Object literal → anonymous structural type → UNSEALED.
-        Ok(TypedExpr::MakeObject { fields: typed_fields, spreads, computed_fields: Vec::new(), order, ty: Type::object(obj_type), span })
+        // Object literal → anonymous structural type. Stage 7 / D2 (decision 2): a literal with no
+        // spread is a packed struct of its inferred field list.
+        let ty = if spreads.is_empty() && !self.dynamic_literal { Type::object_sealing(obj_type) } else { Type::object(obj_type) };
+        Ok(TypedExpr::MakeObject { fields: typed_fields, spreads, computed_fields: Vec::new(), order, ty, span })
     }
 
     /// Infer an integer-keyed map literal `{ 1: v, -1: w, 42: x }`.
@@ -3027,8 +3221,12 @@ impl Checker {
                         {
                             ft.clone()
                         }
+                        // Stage 7 / D2: a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...) is a
+                        // 16-byte `TaggedVal` in the expected layout, so the literal records the
+                        // EXPECTED field type too: a `true` for a `Boolean | Null` field must not make
+                        // the literal a `{ Boolean }` struct, whose layout differs from the declared one.
                         Some(ft) if sealed
-                            && ft.is_sealed_heap_field()
+                            && (ft.is_sealed_heap_field() || ft.is_sealed_tagged_field())
                             && self.types_compatible(&typed_val.ty(), ft) =>
                         {
                             ft.clone()
@@ -3243,7 +3441,15 @@ impl Checker {
 
     pub(crate) fn infer_index_assign(&mut self, object: &Expr, key: &Expr, value: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
         let typed_obj = self.infer_expr(object)?;
-        let typed_key = self.infer_expr(key)?;
+        let mut typed_key = self.infer_expr(key)?;
+        // An integer-LITERAL key into a record whose fields are the closed integer-literal key set
+        // (`type M = { 1 | 2: String }`, fields "1" and "2") names the field by its decimal string.
+        if let (Type::Object { fields, .. }, TypedExpr::IntLit(n, _, kspan)) = (&typed_obj.ty(), &typed_key) {
+            let name = n.to_string();
+            if fields.contains_key(&name) {
+                typed_key = TypedExpr::StringLit(name.clone(), Type::StrLit(name), *kspan);
+            }
+        }
         // A write `obj[..] = ..` (where `obj` may itself be a compound place like `rec["a"]`)
         // invalidates any active index-narrowing rooted at the same identifier — the value at any
         // path under that root may have changed (e.g. `if m[k] == null then m[k] = []` followed by
@@ -3292,6 +3498,61 @@ impl Checker {
         }
         let typed_value = match &obj_ty {
             Type::Object { fields, .. } => {
+                // A record (packed, or an open anonymous parameter specialised to a packed layout) has a
+                // FIXED set of fields (no hash table to grow): a write to an absent field, or through a
+                // runtime key that is not provably one of its fields, cannot be honoured, and silently
+                // dropping it is worse than refusing it. (ADR-121; the dictionary pattern needs
+                // `{ String: T }`.) An empty `{}` is the map-like open object and is exempt.
+                if !fields.is_empty() {
+                    let hint = "a record has a fixed set of fields; to use it as a growing dictionary annotate it as a map, e.g. `val counts: { String: Int32 } = { \"a\": 0 }`";
+                    // The statically known key set of a runtime key whose type is a closed union of string
+                    // literals (`type K = "a" | "b"`): every member must name a field.
+                    fn closed_string_keys(t: &Type) -> Option<Vec<String>> {
+                        match t {
+                            Type::StrLit(s) => Some(vec![s.clone()]),
+                            Type::Union(ms) if !ms.is_empty() => {
+                                let mut out = Vec::new();
+                                for m in ms { out.extend(closed_string_keys(m)?); }
+                                Some(out)
+                            }
+                            _ => None,
+                        }
+                    }
+                    match &typed_key {
+                        TypedExpr::StringLit(ref key_str, _, _) if !fields.contains_key(key_str) => {
+                            return Err(Diagnostic::error(
+                                span,
+                                format!("cannot add the field `{key_str}` to a record of type `{obj_ty}`: {hint}"),
+                            ));
+                        }
+                        TypedExpr::StringLit(..) => {}
+                        other => match closed_string_keys(&other.ty()) {
+                            Some(keys) if keys.iter().all(|k| fields.contains_key(k)) => {
+                                // A sum-typed field is a `*SumNode`, projected by generated code that a
+                                // runtime-key write cannot reach: write it with a literal key.
+                                if let Some(k) = keys.iter().find(|k| Type::sum_type_eligible(&fields[*k])) {
+                                    return Err(Diagnostic::error(
+                                        span,
+                                        format!("cannot write the sum-typed field `{k}` through a runtime key; assign it with a literal key (`r[\"{k}\"] = ..`)"),
+                                    ));
+                                }
+                            }
+                            Some(keys) => {
+                                let bad = keys.iter().find(|k| !fields.contains_key(*k)).cloned().unwrap_or_default();
+                                return Err(Diagnostic::error(
+                                    span,
+                                    format!("cannot add the field `{bad}` to a record of type `{obj_ty}`: {hint}"),
+                                ));
+                            }
+                            None => {
+                                return Err(Diagnostic::error(
+                                    span,
+                                    format!("cannot write to a record of type `{obj_ty}` through a runtime key: {hint}"),
+                                ));
+                            }
+                        },
+                    }
+                }
                 if let TypedExpr::StringLit(ref key_str, _, _) = typed_key {
                     if let Some(field_ty) = fields.get(key_str) {
                         self.check_expr(value, field_ty)?
@@ -3414,8 +3675,11 @@ pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
     match ty {
         Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::FixedArray(_) | Type::Map { .. } => true,
         // An array pushes only when its element type would (sized scalar, record, map, nested
-        // array, ...), so literals in it adopt the element type; `Int32[]` / `Json[]` keep the
-        // old infer-then-check path (no behaviour change without a non-default expected element).
+        // array, ...), so literals in it adopt the element type. `Int32[]` / `Json[]` do not push
+        // here; a body built only of array literals is routed separately by `array_literal_tails`.
+        // `AnyVal[]` pushes too (stage 7, decision 4): a fresh literal in any branch must adopt the `AnyVal`
+        // element type, since a concrete `T[]` no longer widens to `AnyVal[]` after the fact.
+        Type::Array(elem) if elem.is_any_val() => true,
         Type::Array(elem) => expected_pushes_into_branches(elem),
         _ => expected_pushes_scalar_width(ty) || type_mentions_strlit(ty),
     }
@@ -3428,20 +3692,28 @@ pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
 /// result is converted at the binding/return boundary exactly like a plain `val v: Int64[] = xs`.
 /// Non-array expected types are unaffected.
 fn array_branches_pushable(expected: &Type, expr: &lin_parse::ast::Expr) -> bool {
+    !matches!(expected, Type::Array(_)) || all_tails_array_literals(expr)
+}
+
+fn all_tails_array_literals(e: &lin_parse::ast::Expr) -> bool {
     use lin_parse::ast::Expr;
-    if !matches!(expected, Type::Array(_)) {
-        return true;
-    }
-    fn lit_tail(e: &Expr) -> bool {
-        match e {
-            Expr::Array(..) => true,
-            Expr::If { then_branch, else_branch, .. } => lit_tail(then_branch) && lit_tail(else_branch),
-            Expr::Match { arms, .. } => arms.iter().all(|a| lit_tail(&a.body)),
-            Expr::Block(_, tail, _, _) => lit_tail(tail),
-            _ => false,
+    match e {
+        Expr::Array(..) => true,
+        Expr::If { then_branch, else_branch, .. } => {
+            all_tails_array_literals(then_branch) && all_tails_array_literals(else_branch)
         }
+        Expr::Match { arms, .. } => arms.iter().all(|a| all_tails_array_literals(&a.body)),
+        Expr::Block(_, tail, _, _) => all_tails_array_literals(tail),
+        _ => false,
     }
-    lit_tail(expr)
+}
+
+/// An expected array type whose target expression is built entirely from array literals (directly
+/// or through `if`/`match`/block tails): each literal must adopt the expected element type, or an
+/// empty `[]` is inferred with a wildcard element and allocates a tagged buffer under a flat static
+/// type (`(): Int32[] => []`).
+pub(crate) fn array_literal_tails(expected: &Type, expr: &lin_parse::ast::Expr) -> bool {
+    matches!(expected, Type::Array(_)) && all_tails_array_literals(expr)
 }
 
 /// Return the final (tail) expression of a `Block`, or `None` if the expression is not a block.
@@ -3567,9 +3839,22 @@ pub(crate) fn type_mentions_named(ty: &Type, name: &str) -> bool {
         Type::Array(inner) | Type::Iterator(inner) | Type::Shared(inner) | Type::Stream(inner) | Type::Promise(inner) => {
             type_mentions_named(inner, name)
         }
-        Type::FixedArray(elems) | Type::Union(elems) => elems.iter().any(|e| type_mentions_named(e, name)),
+        Type::FixedArray(elems) | Type::Union(elems) | Type::Opaque(_, elems) => elems.iter().any(|e| type_mentions_named(e, name)),
         Type::Object { fields, .. } => fields.values().any(|f| type_mentions_named(f, name)),
         Type::Map { value, .. } => type_mentions_named(value, name),
+        _ => false,
+    }
+}
+
+/// Whether `ty` has a string/integer literal type as a VALUE position — itself, a union member, or
+/// an array/tuple element — rather than only inside a record field (a discriminant, which the
+/// record-literal paths already handle).
+pub(crate) fn type_mentions_literal(ty: &Type) -> bool {
+    match ty {
+        Type::StrLit(_) | Type::IntLit(_) => true,
+        Type::Array(inner) => type_mentions_literal(inner),
+        Type::FixedArray(elems) => elems.iter().any(type_mentions_literal),
+        Type::Union(variants) => variants.iter().any(type_mentions_literal),
         _ => false,
     }
 }
@@ -3578,7 +3863,7 @@ pub(crate) fn type_mentions_strlit(ty: &Type) -> bool {
     match ty {
         Type::StrLit(_) => true,
         Type::Array(inner) | Type::Iterator(inner) | Type::Shared(inner) | Type::Stream(inner) | Type::Promise(inner) => type_mentions_strlit(inner),
-        Type::FixedArray(elems) => elems.iter().any(type_mentions_strlit),
+        Type::FixedArray(elems) | Type::Opaque(_, elems) => elems.iter().any(type_mentions_strlit),
         Type::Union(variants) => variants.iter().any(type_mentions_strlit),
         Type::Object { fields, .. } => fields.values().any(type_mentions_strlit),
         Type::Function { params, ret, .. } => {
@@ -3607,12 +3892,24 @@ fn with_joined_lambda_set(
     else_lset: &Option<crate::types::LambdaSet>,
 ) -> Type {
     use crate::types::LambdaSet;
-    if let Type::Function { params, ret, required, .. } = ty {
+    if let Type::Function { params, ret, required, opaque, .. } = ty {
         let a = then_lset.clone().unwrap_or(LambdaSet::Top);
         let b = else_lset.clone().unwrap_or(LambdaSet::Top);
-        Type::Function { params, ret, required, lset: a.join(&b) }
+        Type::Function { params, ret, required, lset: a.join(&b), opaque }
     } else {
         ty
+    }
+}
+
+/// A merge of function types that are equal apart from the `opaque` marker (bare `Function` vs a
+/// written `(AnyVal) => AnyVal`; `PartialEq` ignores the marker) must not depend on which branch
+/// comes first: opaque (any arity) wins, so `if c then g else h` and `if c then h else g` agree.
+fn or_opaque_marker(result: Type, any_opaque: bool) -> Type {
+    match result {
+        Type::Function { params, ret, required, lset, .. } if any_opaque => {
+            Type::Function { params, ret, required, lset, opaque: true }
+        }
+        other => other,
     }
 }
 
@@ -3620,13 +3917,13 @@ fn with_joined_lambda_set(
 /// set. A non-function arm (or an arm with no set) contributes `Top`. Inert metadata only.
 fn join_arm_lambda_sets(result: Type, arm_types: &[Type]) -> Type {
     use crate::types::LambdaSet;
-    if let Type::Function { params, ret, required, .. } = result {
+    if let Type::Function { params, ret, required, opaque, .. } = result {
         let mut joined = LambdaSet::Known(vec![]);
         for at in arm_types {
             let s = top_level_lambda_set(at).unwrap_or(LambdaSet::Top);
             joined = joined.join(&s);
         }
-        Type::Function { params, ret, required, lset: joined }
+        Type::Function { params, ret, required, lset: joined, opaque }
     } else {
         result
     }
@@ -3645,6 +3942,7 @@ pub(crate) fn erase_generic_type_vars(ty: &Type) -> Type {
         Type::Shared(t) => Type::Shared(Box::new(erase_generic_type_vars(t))),
         Type::Stream(t) => Type::Stream(Box::new(erase_generic_type_vars(t))),
         Type::Promise(t) => Type::Promise(Box::new(erase_generic_type_vars(t))),
+        Type::Opaque(n, args) => Type::Opaque(n.clone(), args.iter().map(erase_generic_type_vars).collect()),
         Type::Map { key, value, .. } => Type::Map { key: Box::new(erase_generic_type_vars(key)), value: Box::new(erase_generic_type_vars(value)), name: None },
         Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(erase_generic_type_vars).collect()),
         Type::Union(ts) => Type::Union(ts.iter().map(erase_generic_type_vars).collect()),
@@ -3653,11 +3951,12 @@ pub(crate) fn erase_generic_type_vars(ty: &Type) -> Type {
             sealed: *sealed,
             name: name.clone(),
         },
-        Type::Function { params, ret, required, lset } => Type::Function {
+        Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(erase_generic_type_vars).collect(),
             ret: Box::new(erase_generic_type_vars(ret)),
             required: *required,
             lset: lset.clone(),
+            opaque: *opaque,
         },
         _ => ty.clone(),
     }
@@ -3670,7 +3969,7 @@ pub(crate) fn type_mentions_generic_tv(ty: &Type) -> bool {
         Type::TypeVar(id) => *id != u32::MAX,
         Type::Array(inner) | Type::Iterator(inner) | Type::Shared(inner) | Type::Stream(inner) | Type::Promise(inner) => type_mentions_generic_tv(inner),
         Type::Map { key, value, .. } => type_mentions_generic_tv(key) || type_mentions_generic_tv(value),
-        Type::FixedArray(elems) => elems.iter().any(type_mentions_generic_tv),
+        Type::FixedArray(elems) | Type::Opaque(_, elems) => elems.iter().any(type_mentions_generic_tv),
         Type::Union(variants) => variants.iter().any(type_mentions_generic_tv),
         Type::Object { fields, .. } => fields.values().any(type_mentions_generic_tv),
         Type::Function { params, ret, .. } => {

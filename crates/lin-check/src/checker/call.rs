@@ -2,7 +2,7 @@ use lin_common::{Diagnostic, Span};
 use lin_parse::ast::Expr;
 
 use super::Checker;
-use super::helpers::{apply_type_subs, empty_literal_kind, first_mutable_capture, first_non_transferable_capture, integer_range, is_definitely_non_transferable};
+use super::helpers::{weak_anyval_bind, apply_type_subs, empty_literal_kind, first_mutable_capture, first_non_transferable_capture, integer_range, is_definitely_non_transferable};
 use crate::resolve::{error_type, any_val_type};
 use crate::typed_ir::*;
 use crate::types::Type;
@@ -192,26 +192,38 @@ impl Checker {
                 return None;
             }
         }
-        // arg0 must be a bare identifier naming a type.
-        let type_name = match type_arg {
-            Expr::Ident(n, _) => n.as_str(),
+        // arg0 must be a bare identifier naming a type, or a type expression in value position
+        // (`StopId[]`, `(A | B)[]` — `Expr::TypeRef`).
+        let target = match type_arg {
+            // Resolve in the type namespace. If it is not a known type, this is not a fromJson
+            // special form — defer (the normal path will report whatever is appropriate). Built-in
+            // type names (String, Int32, Json, ...) resolve here even without a user `type` decl.
+            Expr::Ident(type_name, _) => match crate::resolve::resolve_type(
+                &lin_parse::ast::TypeExpr::Named(type_name.to_string(), span),
+                &self.env,
+            ) {
+                Ok(t) => t,
+                Err(_) => return None,
+            },
+            // A written type expression IS the target: an unknown name in it is an error here.
+            // The error points at the offending leaf (`Nope` in `(Nope | Int32)[]`).
+            Expr::TypeRef(te, _, _) => match crate::resolve::resolve_type_spanned(te, &self.env) {
+                Ok(t) => t,
+                Err((sp, e, help)) => {
+                    let d = Diagnostic::error(sp, e);
+                    return Some(Err(match help {
+                        Some(h) => d.with_help(h),
+                        None => d,
+                    }));
+                }
+            },
             _ => return None,
-        };
-        // Resolve in the type namespace. If it is not a known type, this is not a fromJson
-        // special form — defer (the normal path will report whatever is appropriate). Built-in
-        // type names (String, Int32, Json, ...) resolve here even without a user `type` decl.
-        let target = match crate::resolve::resolve_type(
-            &lin_parse::ast::TypeExpr::Named(type_name.to_string(), span),
-            &self.env,
-        ) {
-            Ok(t) => t,
-            Err(_) => return None,
         };
 
         // Infer the value argument as a value; it must be Json-compatible.
         // The value is wrapped by the conversion, so a call inside it is never a tail call.
         let outer_tail = std::mem::replace(&mut self.in_tail_position, false);
-        let typed_value = self.infer_expr(value_arg);
+        let typed_value = self.check_expr(value_arg, &Type::TypeVar(u32::MAX));
         self.in_tail_position = outer_tail;
         let typed_value = match typed_value {
             Ok(t) => t,
@@ -402,6 +414,48 @@ impl Checker {
         matches!(typed_func, TypedExpr::LocalGet { slot, .. } if self.object_map_reader_slots.contains(slot))
     }
 
+    /// Can a `sortBy` key of type `ty` be ordered by the runtime key comparison
+    /// (`lin_tagged_sort_cmp`, ADR-127)? False only for types that DEFINITELY hold an
+    /// unorderable value: objects/maps, functions, iterators, streams, promises and opaque
+    /// handles, including as an array element, or a union none of whose members is orderable.
+    /// Type variables
+    /// (`AnyVal`, an unsolved generic) and unresolvable aliases are accepted.
+    fn is_orderable_sort_key(&self, ty: &Type, depth: u32) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        match ty {
+            Type::Object { .. } | Type::Map { .. } | Type::Function { .. } | Type::Iterator(_)
+            | Type::Stream(_) | Type::Promise(_) | Type::Shared(_) | Type::Opaque(..) => false,
+            Type::Array(elem) => self.is_orderable_sort_key(elem, depth + 1),
+            Type::FixedArray(elems) => elems.iter().all(|e| self.is_orderable_sort_key(e, depth + 1)),
+            // A union is rejected only when NO member is orderable: `Int64 | Error` (a parse
+            // result) is a legitimate key whose numbers sort, and the error arm compares equal.
+            Type::Union(members) => members.iter().any(|m| self.is_orderable_sort_key(m, depth + 1)),
+            Type::Named(_) => match self.resolve_named_body(ty) {
+                Some(body) => self.is_orderable_sort_key(&body, depth + 1),
+                None => true,
+            },
+            _ => true,
+        }
+    }
+
+    /// True when `func` is one of the stdlib's pure OBSERVERS of an `AnyVal`: it reads the value (a count, a string
+    /// rendering, a tag test) and neither hands it back out nor forwards it to another thread or to code that could
+    /// call a function inside it. Only these may take a function-containing value through an `AnyVal` parameter
+    /// (compat.rs `contains_function`, #468, #473). Deliberately a NAMED allowlist: `unwrapOr`/`request`/`message`/
+    /// `jq`/`fromJson`/... return or forward their argument, so a closure passed through them would be called back
+    /// with unchecked arguments (or sent to another thread).
+    fn callee_is_stdlib_observer(&self, func: &Expr) -> bool {
+        let Expr::Ident(name, _) = func else { return false };
+        matches!(self.import_origins.get(name),
+            Some((m, e)) if matches!((m.as_str(), e.as_str()),
+                ("std/array", "length")
+                | ("std/string", "toString")
+                | ("std/io", "print" | "printErr")
+                | ("std/object", "isEmpty" | "isError" | "isOk" | "isNull")))
+    }
+
     /// True when `func` is a direct reference to one of std/number's numeric cast functions.
     fn callee_is_numeric_cast(&self, func: &Expr) -> bool {
         let Expr::Ident(name, _) = func else { return false };
@@ -536,6 +590,42 @@ impl Checker {
     ) {
         use super::helpers::EmptyLiteralKind;
         for i in 0..typed_args.len().min(args.len()).min(params.len()) {
+            // A NON-empty record literal bound for a generic param that a LATER argument widened
+            // (`twoP({ "v": 1, "next": null }, l)` with `l: L`, so `T = L`) was typed bottom-up at its
+            // own narrower shape; passed as-is it would be read at `L`'s layout (#476). Re-check it
+            // against the settled param type so it is built at that type, as `val a: L = { .. }` is.
+            if matches!(&args[i], Expr::Object(fs, _, _) if !fs.is_empty())
+                && super::expr::type_mentions_generic_tv(&params[i])
+                && !super::expr::type_mentions_generic_tv(&concrete_params[i])
+            {
+                let arg_ty = typed_args[i].ty();
+                let target = concrete_params[i].clone();
+                if arg_ty != target && matches!(&arg_ty, Type::Object { .. }) && self.arg_compatible(&arg_ty, &target) {
+                    let before = self.diagnostics.len();
+                    let snap = self.checker_state_snapshot();
+                    match self.check_expr(&args[i], &target) {
+                        Ok(t) => {
+                            typed_args[i] = t;
+                            // The first (bottom-up) check already reported this literal's own
+                            // diagnostics; the re-check reports them again. Drop the earlier copies.
+                            // (matched by span + message: an object literal's own span is only its
+                            // opening brace, so a containment test would miss nested diagnostics).
+                            let fresh: Vec<(lin_common::Span, String)> = self.diagnostics[before.min(self.diagnostics.len())..]
+                                .iter()
+                                .map(|d| (d.span, d.message.clone()))
+                                .collect();
+                            let mut idx = 0usize;
+                            self.diagnostics.retain(|d| {
+                                let i0 = idx;
+                                idx += 1;
+                                !(i0 < before && fresh.iter().any(|(sp, m)| *sp == d.span && *m == d.message))
+                            });
+                        }
+                        Err(_) => self.restore_checker_state(snap),
+                    }
+                }
+                continue;
+            }
             let Some(kind) = empty_literal_kind(&args[i]) else { continue };
             let declared = &params[i];
             let concrete = &concrete_params[i];
@@ -645,14 +735,46 @@ impl Checker {
                 // such functions take Json IN and the freshen-return behaviour was only ever
                 // intended for the bare `Function` annotation). We therefore require a non-empty
                 // param list whose params are ALL TypeVar(MAX) AND a TypeVar(MAX) return.
-                let all_params_json = !params.is_empty()
-                    && params.iter().all(|p| matches!(p, Type::TypeVar(n) if *n == u32::MAX));
-                let ret_is_typevar_max = matches!(ret.as_ref(), Type::TypeVar(n) if *n == u32::MAX);
-                let is_opaque = all_params_json && ret_is_typevar_max;
-                if is_opaque {
+                // The legacy shape (all params + ret are the AnyVal wildcard) also covers a WRITTEN
+                // `(a: AnyVal, ...) => AnyVal` signature: that keeps the freshened return (callers
+                // rely on it flowing into concrete types) but its arity is still enforced (#347).
+                // Only the bare `Function` annotation (`is_opaque_function`) accepts any arity.
+                let legacy_all_anyval = !params.is_empty()
+                    && params.iter().all(|p| matches!(p, Type::TypeVar(n) if *n == u32::MAX))
+                    && matches!(ret.as_ref(), Type::TypeVar(n) if *n == u32::MAX);
+                if legacy_all_anyval {
+                    if !func_ty.is_opaque_function() {
+                        if args.len() > params.len() {
+                            return Err(Diagnostic::error(
+                                span,
+                                format!("Too many arguments: expected {}, got {}", params.len(), args.len()),
+                            ));
+                        }
+                        if !partial && args.len() < *required {
+                            return Err(Diagnostic::error(
+                                span,
+                                format!("Too few arguments: expected at least {}, got {}", required, args.len()),
+                            ).with_help(format!(
+                                "this function takes {} argument{} — to partially apply, add a trailing comma: f(x,)",
+                                params.len(),
+                                if params.len() == 1 { "" } else { "s" },
+                            )));
+                        }
+                    }
                     let mut typed_args = Vec::new();
                     for arg in args {
-                        typed_args.push(self.infer_expr(arg)?);
+                        let typed = self.infer_expr(arg)?;
+                        // A WRITTEN `(AnyVal) => AnyVal` signature still has AnyVal parameters, so each
+                        // argument must be assignable to `AnyVal`: a function (or a value containing one)
+                        // is not (compat.rs; #468, #473). Only the bare opaque `Function` annotation skips it.
+                        if !func_ty.is_opaque_function() && !self.callee_is_stdlib_observer(func) && !self.types_compatible(&typed.ty(), &Type::TypeVar(u32::MAX)) {
+                            return Err(Diagnostic::error(
+                                arg.span(),
+                                format!("Argument has type {}, expected AnyVal", typed.ty()),
+                            )
+                            .with_help("a function cannot be passed as (or inside) an `AnyVal`; give the parameter its function type".to_string()));
+                        }
+                        typed_args.push(typed);
                     }
                     self.in_tail_position = prev_tail;
                     let result_type = self.env.fresh_type_var();
@@ -871,6 +993,9 @@ impl Checker {
                         } else if call_arg_against_determined_param
                             || object_lit_against_determined_union_or_record
                             || empty_array_lit_against_determined_array
+                            // A record literal handed to a dynamic (`AnyVal`) parameter is wire-shaped
+                            // data: check it AGAINST `AnyVal` so it stays a string-keyed map.
+                            || (matches!(arg, Expr::Object(..)) && substituted_param.is_any_val())
                         {
                             let snap = self.checker_state_snapshot();
                             match self.check_expr(arg, &substituted_param) {
@@ -1094,6 +1219,12 @@ impl Checker {
                     typed_args.push(typed);
                 }
                 self.in_tail_position = prev_tail;
+
+                // A bare `AnyVal` argument against a generic tuple param binds its still
+                // unbound type parameters to `AnyVal`, AFTER every other argument (ADR-133).
+                for (p, a) in params.iter().zip(typed_args.iter()) {
+                    weak_anyval_bind(p, &a.ty(), &mut subs);
+                }
 
                 // Omitted optional argument carrying a type-parameter default (`default: D = null`):
                 // an omitted optional arg is filled from its default value, so its type parameter
@@ -1396,6 +1527,12 @@ impl Checker {
                             "a record / AnyVal value is not a map; only a direct call of std/object's keys/values/entries accepts one — pass a typed `{ String: T }` map instead".to_string(),
                         ));
                     }
+                    if param_ty.is_any_val()
+                        && super::super::compat::contains_function(&arg_ty, Some(&self.env), 0)
+                        && self.callee_is_stdlib_observer(func)
+                    {
+                        continue;
+                    }
                     if !self.fresh_arg_compatible(&args[i], &arg_ty, param_ty) {
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /
@@ -1469,6 +1606,7 @@ impl Checker {
                             ret: Box::new(concrete_ret),
                             required: remaining_required,
                             lset: crate::types::LambdaSet::Top,
+                            opaque: false,
                         }
                     } else {
                         concrete_ret
@@ -1538,6 +1676,39 @@ impl Checker {
                         || matches!(elem.as_ref(), Type::Never)
                     {
                         result_type = Type::Array(Box::new(Type::Str));
+                    }
+                }
+            }
+        }
+
+        // `sortBy` key orderability (ADR-127). The runtime key comparison orders numbers, strings,
+        // booleans and arrays of those; an object (or other non-orderable) key would compare equal
+        // to every other key and silently leave the input order unchanged, so reject it here. Keyed
+        // on the import binding's slot, so a user function named `sortBy` is unaffected. A dynamic
+        // (`AnyVal`) or still-generic key cannot be checked statically and is accepted. Applies to
+        // any call with both arguments present, including a trailing-comma full call `sortBy(a, f,)`.
+        // Not checked (runtime fallback: objects compare equal): a call through an alias value
+        // (`val sb = sortBy`), a namespace import, or a user generic wrapper around `sortBy`.
+        if typed_args.len() >= 2 {
+            if let TypedExpr::LocalGet { slot, .. } = &typed_func {
+                if self.sort_key_slots.contains(slot) {
+                    let key_fn_ty = crate::zonk::zonk_type(&typed_args[1].ty(), &self.solved_type_vars);
+                    if let Type::Function { ret, .. } = &key_fn_ty {
+                        if !self.is_orderable_sort_key(ret, 0) {
+                            let arg_span = args.get(1).map(|a| a.span()).unwrap_or(span);
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    arg_span,
+                                    format!(
+                                        "sortBy key must be a number, string, boolean or array; got {}",
+                                        ret
+                                    ),
+                                )
+                                .with_help(
+                                    "objects have no ordering — return one of its fields, or a tuple of fields like `p => [p[\"last\"], p[\"first\"]]`, or use `sort` with a comparator".to_string(),
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -1662,15 +1833,6 @@ impl Checker {
     ) -> Result<(usize, Type), Diagnostic> {
         let candidates = self.env.overload_candidates(name);
         // Speculatively infer argument types (rolled back below).
-        let stream_snap = self.consumed_streams.clone();
-        // Preserve the caller's active index-place flow narrowings (`x[k] = x[k] ?? d` then a
-        // narrowed read of `x[k]`) across the speculative pass: inferring an argument that contains a
-        // call CLEARS `index_narrowings` (`clear_index_narrowings_after_call`), which would otherwise
-        // leak out of this throw-away pass and un-narrow the REAL argument inference that follows —
-        // surfacing the receiver of an overloaded dot-call (now desugared to arg 0) as its pre-narrow
-        // nullable union. `checker_state_snapshot` doesn't cover this Vec, so snapshot it explicitly,
-        // exactly as `consumed_streams` is handled.
-        let index_narrow_snap = self.index_narrowings.clone();
         let snap = self.checker_state_snapshot();
         let mut arg_inference_failed = false; // stream-consumption error: fall back to primary overload
         let mut arg_diag: Option<Diagnostic> = None; // first other arg failure (reported if selection fails)
@@ -1695,8 +1857,6 @@ impl Checker {
             })
             .collect();
         self.restore_checker_state(snap);
-        self.consumed_streams = stream_snap;
-        self.index_narrowings = index_narrow_snap;
         // A non-lambda argument whose inference failed because a stream was used after it was
         // consumed has a genuine error of its own. Selecting on a missing type would mask that error with a
         // misleading "no matching overload"/"ambiguous" diagnostic, so fall back to the primary
@@ -1709,10 +1869,20 @@ impl Checker {
         // An argument that failed inference on its own (e.g. an undefined variable) has a genuine
         // error independent of the overload: if selection can't proceed, report THAT instead of a
         // misleading "no matching overload" (#85).
-        match self.select_overload(&candidates, &arg_tys, partial, name, span) {
+        // A record-literal argument is exact (ADR-138): `g({})` fits a `{ "a": Int32 | Null }`
+        // overload, as it does when the call is not overloaded.
+        let arg_exact: Vec<bool> = args.iter().map(Self::is_exact_record_literal).collect();
+        match self.select_overload(&candidates, &arg_tys, &arg_exact, partial, name, span) {
             Err(_) if arg_diag.is_some() => Err(arg_diag.unwrap()),
             r => r,
         }
+    }
+
+    /// Overload applicability of one argument: `arg_compatible`, or for an exact record literal
+    /// (`exact`) the literal rule of ADR-138, so an omitted field may fill an optional parameter field.
+    fn overload_arg_compatible(&self, at: &Type, param: &Type, exact: bool) -> bool {
+        self.arg_compatible(at, param)
+            || (exact && crate::compat::is_compatible_record_literal(at, param, Some(&self.env), self.lenient_json))
     }
 
     /// Pure overload-resolution core (ADR-074): pick the unique most-specific applicable candidate.
@@ -1720,6 +1890,7 @@ impl Checker {
         &self,
         candidates: &[(usize, Type)],
         arg_tys: &[Option<Type>],
+        arg_exact: &[bool],
         partial: bool,
         name: &str,
         span: Span,
@@ -1748,9 +1919,9 @@ impl Checker {
                         super::helpers::collect_type_subs(param, at, &mut subs);
                     }
                 }
-                arg_tys.iter().zip(params.iter()).all(|(arg, param)| match arg {
+                arg_tys.iter().zip(params.iter()).enumerate().all(|(i, (arg, param))| match arg {
                     Some(at) => {
-                        self.arg_compatible(at, param)
+                        self.overload_arg_compatible(at, param, arg_exact.get(i).copied().unwrap_or(false))
                             || (matches!(param, Type::Map { .. })
                                 && self.arg_compatible(at, &apply_type_subs(param, &subs)))
                     }
@@ -1777,9 +1948,9 @@ impl Checker {
                     if n > params.len() || (!partial && n < *required) {
                         return false;
                     }
-                    arg_tys.iter().zip(params.iter()).all(|(a, param)| match a {
+                    arg_tys.iter().zip(params.iter()).enumerate().all(|(j, (a, param))| match a {
                         Some(at) if at.is_any_val() => true,
-                        Some(at) => self.arg_compatible(at, param),
+                        Some(at) => self.overload_arg_compatible(at, param, arg_exact.get(j).copied().unwrap_or(false)),
                         None => matches!(param, Type::Function { .. }),
                     })
                 })

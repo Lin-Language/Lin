@@ -1,5 +1,5 @@
 use indexmap::IndexMap;
-use lin_common::Diagnostic;
+use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{MatchPattern, Pattern};
 
 use super::Checker;
@@ -67,17 +67,7 @@ impl Checker {
                 let tp = self.check_pattern(pat, scrutinee_ty)?;
                 // Narrow the scrutinee variable within this arm's scope.
                 // Reuse the same slot so LocalGet can unbox the TaggedVal pointer correctly.
-                // `TypeCheckDeep` (ADR-036) narrows to its object type exactly like `TypeCheck`.
-                let narrowed = match &tp {
-                    TypedPattern::TypeCheck(ty, _) => Some(ty.clone()),
-                    TypedPattern::TypeCheckDeep(ty, _, _) => Some(ty.clone()),
-                    _ if Self::is_error_pattern(pat) => Self::error_member(scrutinee_ty).or_else(|| narrow_to.cloned()),
-                    // No positive narrowing for this `is`-pattern (e.g. `is Error` desugars to an
-                    // object discriminant pattern, a literal check, a binding/destructure). Fall
-                    // back to the complement of preceding excluded arms, if any — this still tightens
-                    // the scrutinee away from cases already handled above.
-                    _ => narrow_to.cloned(),
-                };
+                let narrowed = self.is_arm_narrowing(pat, &tp, scrutinee_ty, narrow_to);
                 if let (Some(name), Some(narrowed_ty)) = (scrutinee_name, narrowed) {
                     if let Some(orig_info) = self.env.lookup(name) {
                         let orig_slot = orig_info.slot;
@@ -165,6 +155,52 @@ impl Checker {
         }
     }
 
+    /// The type the scrutinee binding narrows to inside an `is`-arm.
+    ///   - `is T` (`TypeCheck`/`TypeCheckDeep`, ADR-036) narrows to `T` — except when every member
+    ///     of `T` is a literal (`is StopId` with `StopId = "r" | "o"`), and for a literal pattern
+    ///     (`is "r"`): those narrow to the literals the scrutinee can hold (ADR-128).
+    ///   - `is Error` narrows to the union's `Error` member.
+    ///   - Anything else (a binding/destructure, or a literal test that cannot narrow) falls back
+    ///     to the complement of preceding excluded arms, if any — this still tightens the
+    ///     scrutinee away from cases already handled above.
+    fn is_arm_narrowing(&self, pat: &Pattern, tp: &TypedPattern, scrutinee_ty: &Type, narrow_to: Option<&Type>) -> Option<Type> {
+        let base = narrow_to.unwrap_or(scrutinee_ty);
+        let literal_then =
+            |matched: &Type| self.literal_test_narrowing(base, matched).and_then(|(then_ty, _)| then_ty);
+        match tp {
+            TypedPattern::TypeCheck(ty, _) | TypedPattern::TypeCheckDeep(ty, _, _) => {
+                if self.literal_members(ty).is_some() {
+                    // No literal member survives (an `Int64`/`UInt8`/`AnyVal` place tested against
+                    // an integer literal type): keep the place's type, as the `if` path does. The
+                    // written type would retype a raw scalar slot as a boxed union.
+                    literal_then(ty).or_else(|| narrow_to.cloned())
+                } else {
+                    Some(ty.clone())
+                }
+            }
+            TypedPattern::Literal(_) => match pat {
+                Pattern::Literal(e) => Self::literal_pattern_type(e)
+                    .and_then(|lit| literal_then(&lit))
+                    .or_else(|| narrow_to.cloned()),
+                _ => narrow_to.cloned(),
+            },
+            _ if Self::is_error_pattern(pat) => Self::error_member(scrutinee_ty).or_else(|| narrow_to.cloned()),
+            _ => narrow_to.cloned(),
+        }
+    }
+
+    /// The first opaque type inside `ty` (directly, or as a union member) that has no runtime test.
+    fn untestable_opaque(ty: &Type) -> Option<String> {
+        match ty {
+            Type::Opaque(id, _) => match Type::decl_display_name(id) {
+                "Worker" | "ThreadPool" | "BigInt" | "Decimal" | "TarEntry" => None,
+                other => Some(other.to_string()),
+            },
+            Type::Union(ms) => ms.iter().find_map(Self::untestable_opaque),
+            _ => None,
+        }
+    }
+
     fn is_error_pattern(pat: &Pattern) -> bool {
         matches!(pat, Pattern::TypeName(name, _) if name == "Error")
     }
@@ -200,14 +236,7 @@ impl Checker {
         let typed_pattern = match &arm.pattern {
             MatchPattern::Is(pat) => {
                 let tp = self.check_pattern(pat, scrutinee_ty)?;
-                let narrowed = match &tp {
-                    TypedPattern::TypeCheck(ty, _) => Some(ty.clone()),
-                    TypedPattern::TypeCheckDeep(ty, _, _) => Some(ty.clone()),
-                    _ if Self::is_error_pattern(pat) => Self::error_member(scrutinee_ty).or_else(|| narrow_to.cloned()),
-                    // See `check_match_arm`: fall back to the complement when this `is`-pattern has
-                    // no positive narrowing (e.g. `is Error`).
-                    _ => narrow_to.cloned(),
-                };
+                let narrowed = self.is_arm_narrowing(pat, &tp, scrutinee_ty, narrow_to);
                 if let (Some(name), Some(narrowed_ty)) = (scrutinee_name, narrowed) {
                     if let Some(orig_info) = self.env.lookup(name) {
                         let orig_slot = orig_info.slot;
@@ -252,6 +281,53 @@ impl Checker {
         })
     }
 
+    /// The type an `is <Name>` test checks for. Usually just the named type, but `is Worker`
+    /// (ADR-137) names a parameterised opaque handle without its arguments: the runtime test only
+    /// checks the handle kind, so the arguments come from the scrutinee's matching union member
+    /// (else `AnyVal`, which is only reachable when no member can be that handle, so the arm is
+    /// dead). When the scrutinee holds more than one instantiation of that handle
+    /// (`Worker<String, String> | Worker<Int32, Int32>`) the runtime test cannot tell them apart,
+    /// so narrowing to either would be unsound: that is an error. A type-variable member (`T` in
+    /// `<T>(x: T | Worker<Int32, Int32>)`, or an unannotated lambda parameter) is ambiguous the
+    /// same way: it may be specialised to a Worker with OTHER arguments, and the monomorphizer
+    /// does not re-check the narrowing, so it is also an error. (`AnyVal` is not such a member: a
+    /// handle never converts to `AnyVal`, ADR-132.) Shared by the `match` arm, the `if x is ...`
+    /// and the match-complement narrowing paths.
+    pub(crate) fn resolve_is_type_name(&self, name: &str, span: Span, scrutinee_ty: &Type) -> Result<Type, String> {
+        // A bare generic alias whose body is a parameterised opaque handle: `Worker` itself, or an
+        // alias such as `type W1<T> = Worker<T, T>`. The argument count is the opaque's, not the
+        // alias's.
+        let bare_opaque = self.env.lookup_type(name).and_then(|d| match &d.body {
+            Type::Opaque(id, args) if !d.params.is_empty() && !args.is_empty() => Some((id.clone(), args.len())),
+            _ => None,
+        });
+        let Some((id, n)) = bare_opaque else {
+            return resolve_type(&lin_parse::ast::TypeExpr::Named(name.to_string(), span), &self.env);
+        };
+        let handle = Type::decl_display_name(&id).to_string();
+        let all: Vec<&Type> = match scrutinee_ty {
+            Type::Union(ms) => ms.iter().collect(),
+            t => vec![t],
+        };
+        // A type variable (not the `AnyVal` marker) could be instantiated at any Worker.
+        if all.iter().any(|m| matches!(m, Type::TypeVar(i) if *i != u32::MAX)) {
+            return Err(format!(
+                "`is {name}` cannot be checked on a value whose type is (or includes) a type parameter or an uninferred type: it may be a {handle} with different type arguments, which the runtime test cannot tell apart. Give the value a concrete type (e.g. a `{handle}<...>` annotation) before testing it"
+            ));
+        }
+        let members: Vec<&Type> = all.into_iter().filter(|m| matches!(m, Type::Opaque(i, _) if *i == id)).collect();
+        match members.as_slice() {
+            [] => Ok(Type::Opaque(id, (0..n).map(|_| crate::resolve::any_val_type()).collect())),
+            [one] => Ok((*one).clone()),
+            many => Err(format!(
+                "`is {name}` cannot tell {} apart at runtime: the test only checks that the value is a {}, not its type arguments. Give the value a single {} type, or keep the instantiations in separate bindings",
+                many.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(" and "),
+                Type::decl_display_name(&id),
+                Type::decl_display_name(&id),
+            )),
+        }
+    }
+
     pub(crate) fn check_pattern(
         &mut self,
         pattern: &Pattern,
@@ -259,11 +335,7 @@ impl Checker {
     ) -> Result<TypedPattern, Diagnostic> {
         match pattern {
             Pattern::TypeName(name, span) => {
-                let ty = resolve_type(
-                    &lin_parse::ast::TypeExpr::Named(name.clone(), *span),
-                    &self.env,
-                )
-                .map_err(|e| Diagnostic::error(*span, e))?;
+                let ty = self.resolve_is_type_name(name, *span, scrutinee_ty).map_err(|e| Diagnostic::error(*span, e))?;
                 // `is Error` / `match | is Error` (ADR-031): `Error` is a structural object
                 // alias `{ "type": String, "message": String }`. A bare tag check would match
                 // ANY object (e.g. a successfully-decoded `Person`), so `is Error` could not
@@ -274,6 +346,16 @@ impl Checker {
                 // carries `"type": "error"`; a decoded value of any other shape does not.
                 if name == "Error" {
                     return Ok(self.error_discriminant_pattern(*span));
+                }
+                // `is <Opaque>` (ADR-132): only the handle kinds the runtime can tell apart (`Worker`,
+                // `ThreadPool`) and the boxed numeric/archive kinds have a runtime test. Any other
+                // opaque type (e.g. `Regex`, a handle kind no `is` test reads) has no tag, so the test could never
+                // succeed; reject it rather than silently evaluating to false.
+                if let Some(bad) = Self::untestable_opaque(&ty) {
+                    return Err(Diagnostic::error(
+                        *span,
+                        format!("`is {}` is not supported: a `{}` value has no runtime tag to test", bad, bad),
+                    ));
                 }
                 // `is <Name>` resolving to a non-empty object type (ADR-036): validate field
                 // TYPES recursively at runtime, not just the field presence the earlier rule
@@ -311,29 +393,6 @@ impl Checker {
                     let mut named_defs: Vec<(String, Type)> = Vec::new();
                     let mut seen: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
-                    // #268: `is LNode` for `import { Node as LNode }`: the imported body refers to
-                    // itself as `Named("Node")`; resolving that through this module's env would
-                    // pick up a local `type Node`. Bind the original name to the imported body
-                    // itself, and skip the scrutinee lookup table (it would resolve names the
-                    // same ambiguous way; the table is only an IR fast-path hint).
-                    let imported_self = self
-                        .import_type_origins
-                        .get(name)
-                        .filter(|orig| Type::mentions_named(&ty, orig))
-                        .cloned();
-                    if let Some(orig) = imported_self {
-                        // `resolve_type` already expanded the self-reference through THIS
-                        // module's env (to the local `type Node`); use the import's own body,
-                        // whose self-references are still `Named(orig)`.
-                        let ty = match self.env.lookup_type(name) {
-                            Some(decl) if decl.params.is_empty() => decl.body.clone(),
-                            _ => ty,
-                        };
-                        seen.insert(orig.clone());
-                        named_defs.push((orig, ty.clone()));
-                        self.collect_named_defs(&ty, &mut seen, &mut named_defs);
-                        return Ok(TypedPattern::TypeCheckDeep(ty, named_defs, *span));
-                    }
                     self.collect_named_defs(&ty, &mut seen, &mut named_defs);
                     // Also collect the named-type bodies reachable from the
                     // SCRUTINEE type (e.g. the `Ast = Num | BinOp` alias and its
@@ -388,6 +447,9 @@ impl Checker {
                     } else {
                         self.env.fresh_type_var()
                     };
+                    // ADR-095: a recursive record's `Named | Null` field is unrolled one level at the
+                    // read, exactly as `n["next"]` is (#538).
+                    let field_ty = self.unroll_named_nullable_record(field_ty);
 
                     // `{ "c": Int32 }` / `{ "c": Person }`: an identifier sub-pattern that names a
                     // type (and is not a value in scope) is a per-field `is T` test, not a
@@ -620,7 +682,7 @@ impl Checker {
                                     && !self.protected_type_vars.contains(&id)
                                     && !occurs_in(id, new_ret, &self.solved_type_vars)
                                 {
-                                    self.solved_type_vars.entry(id).or_insert_with(|| *new_ret.clone());
+                                    self.record_solved(id, (**new_ret).clone());
                                 }
                             }
                         }
@@ -665,6 +727,7 @@ impl Checker {
                             format!("Cannot destructure non-object type {}", ty),
                         ));
                     };
+                    let field_ty = self.unroll_named_nullable_record(field_ty);
 
                     self.bind_pattern(&field.pattern, &field_ty, mutable)?;
                 }
@@ -722,7 +785,7 @@ impl Checker {
                 && !self.protected_type_vars.contains(id)
                 && !occurs_in(*id, ty, &self.solved_type_vars)
             {
-                self.solved_type_vars.entry(*id).or_insert_with(|| ty.clone());
+                self.record_solved(*id, ty.clone());
             }
         }
     }
@@ -756,50 +819,20 @@ impl Checker {
         for (id, ty) in fresh {
             match local.get(&id) {
                 // Keep the established binding when the new candidate is assignable to it
-                // (the narrower-item-widens-into-T case, e.g. UInt8 fields into an Int32 record).
-                Some(existing) if self.arg_compatible(&ty, existing) => {}
-                // Keep the established record binding when the candidate record OMITS a required
-                // field it has (the soundness guard above) — so the arg-compat gate rejects the
-                // deficient argument instead of silently rebinding `T` past it.
-                Some(existing) if Self::omits_required_field(&ty, existing) => {}
+                // (the narrower-item-widens-into-T case, e.g. UInt8 fields into an Int32 record)
+                // or omits a required field of it (the soundness guard above). The rule is shared
+                // with lin-ir's `merge_arg_subs` (compat::keep_established_binding).
+                Some(existing) if crate::compat::keep_established_binding(existing, &ty, Some(&self.env), self.lenient_json) => {}
                 _ => {
                     local.insert(id, ty.clone());
                     if id < 9000
                         && !self.protected_type_vars.contains(&id)
                         && !occurs_in(id, &ty, &self.solved_type_vars)
                     {
-                        self.solved_type_vars.entry(id).or_insert(ty);
+                        self.record_solved(id, ty);
                     }
                 }
             }
-        }
-    }
-
-    /// True when `candidate` is an object that omits a required (non-nullable) field present in the
-    /// `existing` object binding — i.e. assigning `candidate` where `existing` is expected would be
-    /// the unsound width-OMISSION case (the value is missing a field the type requires). EXTRAS on
-    /// the candidate are fine (width subtyping); only a MISSING required field trips this. Non-object
-    /// pairs never trip it, so numeric/other conflicts keep their last-wins behaviour.
-    fn omits_required_field(candidate: &Type, existing: &Type) -> bool {
-        if let (
-            Type::Object { fields: cand_fields, .. },
-            Type::Object { fields: exist_fields, .. },
-        ) = (candidate, existing)
-        {
-            exist_fields.iter().any(|(key, exist_ty)| {
-                !cand_fields.contains_key(key) && !Self::type_includes_null(exist_ty)
-            })
-        } else {
-            false
-        }
-    }
-
-    /// True if `t` is `Null`, or a union that includes `Null` (an optional field type).
-    fn type_includes_null(t: &Type) -> bool {
-        match t {
-            Type::Null => true,
-            Type::Union(variants) => variants.iter().any(Self::type_includes_null),
-            _ => false,
         }
     }
 }
@@ -881,7 +914,7 @@ impl Checker {
 fn literal_can_match(lit: &TypedExpr, field: &Type) -> bool {
     match field {
         Type::Union(ms) => return ms.iter().any(|m| literal_can_match(lit, m)),
-        Type::TypeVar(_) | Type::Named(_) | Type::Opaque(_) | Type::Never => return true,
+        Type::TypeVar(_) | Type::Named(_) | Type::Opaque(..) | Type::Never => return true,
         _ => {}
     }
     let is_num = matches!(

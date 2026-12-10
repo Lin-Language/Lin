@@ -104,8 +104,9 @@ boundary and surfaces here as a value, rather than aborting the program — hand
 `match … is Error`. The `sample` argument on `emitter`/`drain` exists only to pin the payload type
 for inference; it is never folded.
 
-> The emitter handle itself is an opaque `Worker` value (typed `AnyVal` — that is the runtime handle,
-> never your payload). Everything you emit and fold stays fully typed.
+> The emitter handle itself is an opaque `Emitter<T, S>` (a `Worker<Msg<T>, S>`): it is never your
+> payload, and it records the event type `T` and the folded state `S`, so `send`/`drain` check them.
+> Everything you emit and fold stays fully typed.
 
 ## Putting it together: stream in, process, emit
 

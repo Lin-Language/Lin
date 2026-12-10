@@ -236,14 +236,14 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // threadPool(n) → lin_thread_pool_new(n): scalar in, fresh *LinThreadPool out (boxed handle →
         // Own). CONFIDENT (async_rt.rs:632).
         ThreadPool => IntrinsicConv::new(vec![Own], Own),
-        // worker(handler, onClose) → lin_worker_new(…): EXCEPTION — the runtime takes an OWNING
-        // reference to BOTH closure structs (`lin_rc_retain` on on_msg_cls / on_close_cls), holding
-        // them for the worker thread's whole lifetime and releasing them in `lin_worker_close`. This
-        // is the textbook Own (ownership transferred into the worker). ret = fresh *LinWorker (boxed
-        // handle → Own). CONFIDENT (async_rt.rs:717 lin_worker_new + :829 lin_worker_close). NOTE: the
-        // IR `args` are the 2 closure VALUES (handler, onClose); codegen later explodes each into
-        // fn/env/has/cls C-ABI args, but the table is positional over the IR `args` vector.
-        Worker => IntrinsicConv::new(vec![Own, Own], Own),
+        // worker(handler, onClose) → lin_worker_new(…): BORROWS both closures. Since #403 the runtime
+        // deep-copies their captured state into private env copies and does NOT retain the closure
+        // structs (it only reads their static code pointers), so the building frame keeps (and
+        // releases) its own reference. ret = fresh *LinWorker (boxed handle → Own). CONFIDENT
+        // (async_rt.rs lin_worker_new). NOTE: the IR `args` are the 2 closure VALUES (handler,
+        // onClose); codegen later explodes each into fn/env/has/cls C-ABI args, but the table is
+        // positional over the IR `args` vector.
+        Worker => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // serve(handler, port) → lin_serve(…): reads the handler closure (invoked per request; blocks
         // forever, never returns), port scalar. ret = Null. The handler is borrowed (the call never
         // returns to free anything; treat as read). CONFIDENT (intrinsics.rs:512; server.rs lin_serve).
@@ -263,9 +263,13 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // CONFIDENT (shared.rs:112).
         SharedWithLock => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // frozen(v) → lin_freeze(v): SEALS the graph rooted at v IN PLACE (immortalizes its rc) and
-        // returns the SAME pointer v unchanged — not a fresh +1. So v is mutated-in-place (Inout) and
-        // the result is the borrowed-through same value (ret Borrow). CONFIDENT (frozen.rs:79 returns
-        // `v` as-is; intrinsics.rs:584 returns the original `v`, freeing only a transient box shell).
+        // returns the SAME pointer v for a CONCRETE value (record / array / string / sum node / raw
+        // nullable record) — not a fresh +1. So v is mutated-in-place (Inout) and the result is the
+        // borrowed-through same value (ret Borrow). EXCEPTION (#281): for an already-BOXED union value
+        // codegen returns an independent clone of the box (`lin_tagged_clone`: a fresh +1 box over the
+        // now-immortal payload) because boxes are not refcounted. The table is per-intrinsic and cannot
+        // see the type, so it states the common (Borrow) case; `rc_exact` skips the `Freeze` result
+        // (it is not a count it tracks) and the strict verifier is clean over the corpus either way.
         Freeze => IntrinsicConv::new(vec![Inout], Borrow),
         // w.request(w, msg) → lin_worker_request(w, msg): reads the worker handle, DEEP-CLONES msg for
         // transfer (`lin_transfer_clone`) — both borrowed; ret = the reply (Own). CONFIDENT
@@ -379,6 +383,10 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // (lower.rs:5844 lower_from_json, decode.rs:289).
         FromJson { .. } => IntrinsicConv::new(vec![Borrow], Own),
 
+        // SealedDesc → the address of a static descriptor global, carried as an Int64 scalar (no
+        // args, nothing to own or release). CONFIDENT (codegen `Intrinsic::SealedDesc`).
+        SealedDesc { .. } => IntrinsicConv::new(vec![], Own),
+
         // The match is now EXHAUSTIVE over `Intrinsic` — every intrinsic is individually audited, so
         // there is no longer a conservative all-Own blanket / gap fall-through. The return type stays
         // `Option` so the verifier's gap-enumeration (and Wave-2 consumers) keep their existing shape,
@@ -445,7 +453,7 @@ pub fn index_result_convention(obj_ty: &Type, key_ty: &Type) -> Convention {
     }
     if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || key_ty.is_numeric() {
         Own
-    } else if crate::lower::is_union_ty(obj_ty) && matches!(key_ty, Type::Str | Type::StrLit(_)) {
+    } else if crate::lower::is_union_ty(obj_ty) && crate::rc_exact::open_object_key_ty(key_ty) {
         // Union/AnyVal/TypeVar object indexed by a string key: `compile_ir_index` tag-dispatches
         // at runtime. The TAG_RECORD arm returns an OWNED +1 TaggedVal* from `lin_record_get_field`.
         // The TAG_MAP arm returns a BORROWED interior pointer, BUT `compile_ir_index` normalises
@@ -505,12 +513,7 @@ pub fn owning_strategy(ty: &Type) -> OwningStrategy {
 /// `owning_strategy`; mirrors `lower::is_union_ty`. Stage 3: NullableRecord unions are EXCLUDED
 /// (they use Retain, not Clone — a raw nullable ptr, not a TaggedVal shell).
 fn is_union_owning_ty(ty: &Type) -> bool {
-    if crate::repr::nullable_sealed_record(ty).is_some() { return false; }
-    if crate::repr::nullable_sum(ty).is_some() { return false; }
-    matches!(
-        ty,
-        Type::Union(_) | Type::TypeVar(_) | Type::Named(_) | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_)
-    )
+    lin_check::classify::classify(ty).is_boxed_union()
 }
 
 // Delegates to the shared `ir::is_concrete_rc_ty`; the alias keeps call-site names stable.
@@ -742,7 +745,7 @@ fn infer_fn(func: &mut LinFunction) {
             classify_carry_edges(instr, &mut uf);
         }
         if let Terminator::TailCall { args, .. } = &block.terminator {
-            let _ = classify_tailcall_carry(args, &func.params, &mut uf);
+            let _ = classify_tailcall_carry(args, func.user_params(), &mut uf);
         }
     }
 
@@ -820,18 +823,7 @@ fn infer_fn(func: &mut LinFunction) {
 /// A type that participates in ownership (heap rc or boxed union) — only these have a meaningful
 /// borrow/own distinction. Mirrors the lowerer's `needs_owning` (kept local to avoid coupling).
 fn needs_owning_conv(ty: &Type) -> bool {
-    matches!(
-        ty,
-        Type::Str
-            | Type::StrLit(_)
-            | Type::Array(_)
-            | Type::FixedArray(_)
-            | Type::Object { .. }
-            | Type::Map { .. }
-            | Type::Iterator(_)
-            | Type::Function { .. }
-            | Type::Union(_)
-    ) || matches!(ty, Type::TypeVar(_)) // includes Json = TypeVar(u32::MAX)
+    lin_check::classify::classify(ty).needs_owning_conv()
 }
 
 /// Classify each temp USED by `instr` into a [`UseKind`]. Carry edges (Copy/Bind/Phi/no-op-Coerce)
@@ -1291,6 +1283,13 @@ mod tests {
             coverage_origin: None,
             substr_fuse: HashMap::new(),
             getset_fuse: std::collections::HashSet::new(),
+            rc_inserted: false,
+            read_parent: std::collections::HashMap::new(),
+            tco_exact_slots: Vec::new(),
+            consumed_global_slots: Vec::new(),
+            alias_boxes: Default::default(),
+            ret_may_alias: false,
+            rc_taken: Default::default(),
         }
     }
 
@@ -1314,7 +1313,7 @@ mod tests {
             vec![
                 blk(
                     0,
-                    vec![Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32, inline: false, columnar: false }],
+                    vec![Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32 }],
                     Terminator::TailCall { args: vec![], fresh: vec![] },
                 ),
                 // Dead block: never reached (TailCall has no successors).
@@ -1342,7 +1341,7 @@ mod tests {
                 blk(
                     0,
                     vec![
-                        Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32, inline: false, columnar: false },
+                        Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32 },
                         Instruction::Release { val: Temp(0), ty: arr.clone() },
                     ],
                     Terminator::TailCall { args: vec![], fresh: vec![] },
@@ -1368,7 +1367,7 @@ mod tests {
             vec![blk(
                 0,
                 vec![
-                    Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32, inline: false, columnar: false },
+                    Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32 },
                     Instruction::Release { val: Temp(0), ty: arr.clone() },
                     Instruction::Release { val: Temp(0), ty: arr.clone() },
                 ],
@@ -1390,7 +1389,7 @@ mod tests {
             vec![blk(
                 0,
                 vec![
-                    Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32, inline: false, columnar: false },
+                    Instruction::MakeArray { dst: Temp(0), elements: vec![], spreads: vec![], elem_ty: Type::Int32 },
                     Instruction::Retain { val: Temp(0), ty: arr.clone() },
                     Instruction::Release { val: Temp(0), ty: arr.clone() },
                     Instruction::Release { val: Temp(0), ty: arr.clone() },
@@ -1449,8 +1448,8 @@ mod tests {
     }
 
     /// Async/worker/shared/stream/FromJson families are now audited (no longer table GAPs). Pin the
-    /// load-bearing decisions — including the two consuming EXCEPTIONS (`Worker`, `StreamPromise`,
-    /// `StreamReduce` init) and the borrowed-through `Freeze` — so a future edit cannot drift them.
+    /// load-bearing decisions — including the borrowing `Worker` (#403) and `StreamPromise`, the consuming
+    /// `StreamReduce` init and the borrowed-through `Freeze` — so a future edit cannot drift them.
     #[test]
     fn intrinsic_table_async_stream_families_audited() {
         // Borrow-in / Own-out is the dominant async/stream shape.
@@ -1460,10 +1459,10 @@ mod tests {
         assert_eq!(intrinsic_conventions(&Intrinsic::Async).unwrap().ret, Convention::Own);
         assert_eq!(intrinsic_conventions(&Intrinsic::SharedNew).unwrap().params, vec![Convention::Borrow]);
 
-        // EXCEPTION 1 — Worker RETAINS both handler closures → Own (ownership into the worker).
+        // Worker deep-copies the closures' captured state and does not retain them → Borrow (#403).
         assert_eq!(
             intrinsic_conventions(&Intrinsic::Worker).unwrap().params,
-            vec![Convention::Own, Convention::Own]
+            vec![Convention::Borrow, Convention::Borrow]
         );
         // StreamPromise clones the stream box for its worker (the caller keeps its own ref) → Borrow.
         assert_eq!(intrinsic_conventions(&Intrinsic::StreamPromise).unwrap().params, vec![Convention::Borrow]);
@@ -1472,7 +1471,9 @@ mod tests {
             intrinsic_conventions(&Intrinsic::StreamReduce).unwrap().params,
             vec![Convention::Borrow, Convention::Own, Convention::Borrow]
         );
-        // Freeze SEALS in place and returns the SAME pointer (not a fresh +1): Inout arg, Borrow ret.
+        // Freeze SEALS in place and returns the SAME pointer for a concrete value (not a fresh +1): Inout
+        // arg, Borrow ret. A boxed-union argument gets a fresh cloned box back (#281) — the table is
+        // type-blind, so that case is documented here, not encoded.
         let fr = intrinsic_conventions(&Intrinsic::Freeze).unwrap();
         assert_eq!(fr.params, vec![Convention::Inout]);
         assert_eq!(fr.ret, Convention::Borrow);

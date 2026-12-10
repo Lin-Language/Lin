@@ -23,6 +23,7 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         val: BasicMetadataValueEnum<'ctx>,
         arg_ty: &Type,
+        param_ty: Option<&Type>,
     ) -> BasicValueEnum<'ctx> {
         let basic: BasicValueEnum<'ctx> = match val {
             BasicMetadataValueEnum::IntValue(v) => v.into(),
@@ -37,7 +38,54 @@ impl<'ctx> Codegen<'ctx> {
         if Self::is_union_type(arg_ty) {
             return basic;
         }
+        // A packed record headed for a callee parameter of the SAME layout (the record itself or
+        // its nullable form `P | Null`) is boxed by pointer (`TAG_RECORD`, a +1 on the struct) and
+        // the wrapper reads it back through the same-descriptor alias. A parameter of a different
+        // layout (a narrower or reordered record) gets the materialised map, which the wrapper
+        // projects into a copy, as a direct call does. An argument already typed as a union or an
+        // opaque `Function` argument arrives boxed and is passed through above.
+        if let (Some(pt), true) = (param_ty, basic.is_pointer_value()) {
+            if Self::sealed_scalar_fields(arg_ty).is_some() && Self::same_slot_record_layout(arg_ty, pt) {
+                return self.builder.call(self.rt.box_record, &[basic.into()], "box_arg_rec").try_as_basic_value().unwrap_basic();
+            }
+        }
         self.box_value(basic, arg_ty)
+    }
+
+    /// The declared type of parameter `i` of a function value's static type; `None` for an opaque
+    /// `Function` (its params are placeholders).
+    pub(crate) fn closure_param_ty(callee_ty: &Type, i: usize) -> Option<&Type> {
+        match callee_ty {
+            Type::Function { params, opaque: false, .. } => params.get(i),
+            _ => None,
+        }
+    }
+
+    /// Box `val` for a DYNAMIC container slot whose declared element/value type is `slot_ty` (a typed
+    /// map value). A packed record headed for a slot of the SAME record type (or its nullable form) is
+    /// boxed BY POINTER as `TAG_RECORD` (`lin_box_record`: a fresh +1, like the materialized map it
+    /// replaces), so the container holds the very record (reference semantics, #291) and reads it back
+    /// through the same-layout alias. Any other value (a record headed for a sum or an anonymous object
+    /// slot, which read it back as a map) keeps `box_value`.
+    /// `val_ty` (a packed record) has EXACTLY the physical layout of the record behind `slot_ty` (the
+    /// record itself or its nullable form). Anything else (a wider record, a reordered one) must be
+    /// materialized: the slot is read back at the slot record's offsets.
+    pub(crate) fn same_slot_record_layout(val_ty: &Type, slot_ty: &Type) -> bool {
+        let Some(vf) = Self::sealed_fields(val_ty) else { return false };
+        match Self::sealed_fields(slot_ty).cloned().or_else(|| Self::nr_like_fields(slot_ty).filter(|f| !f.is_empty())) {
+            Some(sf) => Type::same_layout(vf, &sf),
+            None => false,
+        }
+    }
+
+    pub(crate) fn box_for_slot(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type, slot_ty: &Type) -> BasicValueEnum<'ctx> {
+        if val.is_pointer_value()
+            && Self::sealed_fields(val_ty).is_some()
+            && Self::same_slot_record_layout(val_ty, slot_ty)
+        {
+            return self.builder.call(self.rt.box_record, &[val.into()], "box_slot_rec").try_as_basic_value().unwrap_basic();
+        }
+        self.box_value(val, val_ty)
     }
 
     /// Repr-aware `box_value`. A `{ …sealed… } | Null` value has TWO physical forms that share one
@@ -53,6 +101,92 @@ impl<'ctx> Codegen<'ctx> {
             return self.box_nullable_record(val.into_pointer_value(), llvm_fn);
         }
         self.box_value(val, val_ty)
+    }
+
+    /// True when the intrinsic argument at `idx` is a RAW nullable sealed record (`R | Null` /
+    /// `Named | Null`): a union TYPE whose value is a packed struct pointer, not a boxed TaggedVal.
+    pub(crate) fn arg_is_raw_nullable_record(arg_reprs: &[lin_ir::repr::Repr], idx: usize) -> bool {
+        matches!(arg_reprs.get(idx), Some(lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::NullableRecord { .. })))
+    }
+
+    /// Box an argument for a runtime function that takes a `TaggedVal*`. An already-boxed union
+    /// (Json / a generic union / TypeVar / Named / Shared / Stream) passes through, but a sum type
+    /// (`A | B | C` of records), its nullable form, and a raw nullable record (`raw_nr`) are unions
+    /// by TYPE while their value is a RAW pointer (`*SumNode` / packed struct), so they must be boxed
+    /// like any concrete value -- passing the raw pointer through made the runtime read a struct
+    /// header as a `TaggedVal`.
+    pub(crate) fn box_arg_for_runtime(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool) -> BasicValueEnum<'ctx> {
+        if raw_nr && val.is_pointer_value() {
+            return self.box_value_repr(val, ty, true);
+        }
+        let raw_sum = Self::is_sum_type(ty) || Self::nullable_sum_type(ty).is_some();
+        if Self::is_union_type(ty) && !(raw_sum && val.is_pointer_value()) {
+            val
+        } else {
+            self.box_value(val, ty)
+        }
+    }
+
+    /// After a runtime call that takes its own copy or retained reference of a boxed argument
+    /// (`shared`/`set`/`request`/`message` deep-copy; the stream constructors retain),
+    /// reclaim the box `box_arg_for_runtime` created (the caller owns it; an already-boxed union
+    /// argument was passed through and is untouched). A raw sum value was materialised into a fresh
+    /// map owned by the box alone, so it is released in full. A scalar / string / array / function /
+    /// map was boxed BORROWING its payload, so only the 16-byte shell is freed (cached small-int and
+    /// bool boxes are immutable statics that `lin_tagged_free_box` skips). A value whose boxing yields
+    /// a fresh owned payload (`box_value_yields_fresh_owned`, e.g. a sealed record materialised into
+    /// a map) is released in full. Other kinds (unsealed objects, whose boxing may retain) are left
+    /// as they were.
+    pub(crate) fn release_materialised_sum_box(&mut self, orig: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool, repr: Option<&lin_ir::repr::Repr>) {
+        if boxed == orig || !boxed.is_pointer_value() {
+            return;
+        }
+        let raw_sum = Self::is_sum_type(ty) || Self::nullable_sum_type(ty).is_some();
+        // A raw sum / nullable record was materialised or boxed over a retained struct into a box
+        // that owns its payload alone: release it in full.
+        if (raw_sum || raw_nr) && orig.is_pointer_value() {
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            return;
+        }
+        // Only a value that really is a packed struct was materialised into a fresh map; a boxed-repr
+        // value of the same static type is the caller's own map and must not be released here.
+        if Self::box_value_yields_fresh_owned(ty) && repr.is_some_and(|r| r.packed_struct_fields().is_some()) {
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            return;
+        }
+        let borrowing = matches!(
+            ty,
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::IntLit(_)
+                | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::Int64 | Type::UInt64
+                | Type::Float32 | Type::Float64 | Type::Bool
+                | Type::Str | Type::StrLit(_)
+                | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. }
+        );
+        if borrowing {
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            let f = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+            self.builder.call(f, &[boxed.into()], "");
+        }
+    }
+
+    /// A union-typed result whose VALUE is not a boxed `TaggedVal*` but a raw representation: a sum
+    /// type or its nullable form (a raw `*SumNode`, ADR-099) or a nullable sealed record.
+    pub(crate) fn raw_union_repr_result(ty: &Type) -> bool {
+        Self::is_sum_type(ty) || Self::nullable_sum_type(ty).is_some() || Self::nullable_sealed_record_type(ty).is_some()
+    }
+
+    /// Finish a runtime call that returned an OWNED boxed `TaggedVal*` for a `raw_union_repr_result`
+    /// type: project it into the raw representation (a fresh +1 node/struct, or null) and drop the box.
+    pub(crate) fn finish_owned_union_box(&mut self, tagged: BasicValueEnum<'ctx>, ret_ty: &Type) -> BasicValueEnum<'ctx> {
+        if Self::is_sum_type(ret_ty) {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            // Null-safe: a null / TAG_NULL box projects to a null node instead of being read as a map.
+            let node = self.project_nullable_sumnode(tagged, &Type::TypeVar(u32::MAX), ret_ty, llvm_fn);
+            self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+            node
+        } else {
+            self.finish_owned_box_result(tagged, ret_ty)
+        }
     }
 
     /// Box a value into a tagged union pointer (TaggedVal*).
@@ -258,7 +392,7 @@ impl<'ctx> Codegen<'ctx> {
             // unchanged. is_union_type() returns true for all of these, so call sites that guard
             // with is_union_type() never reach here; the pass-through is the safety net for any
             // site that doesn't guard.
-            Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_)
+            Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(..)
             | Type::Named(_) | Type::Never => val,
             // Any Type variant that reaches here was not expected to be boxed. In a release build
             // the old fall-through behaviour is preserved (return val unchanged) so existing
@@ -325,7 +459,7 @@ impl<'ctx> Codegen<'ctx> {
                 // so the TAG_RECORD arm uses const-offset GEP instead of descriptor walk.
                 self.sealed_project_from_hint(ptr, &Type::TypeVar(u32::MAX), &fields, Some(&fields))
             }
-            Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Function { .. } | Type::Map { .. } => {
+            Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. } => {
                 self.builder.call(self.rt.unbox_ptr, &[ptr_val.into()], "uptr")
                     .try_as_basic_value().unwrap_basic()
             }
@@ -347,8 +481,8 @@ impl<'ctx> Codegen<'ctx> {
             // Already tagged — return as-is.
             Type::Union(_) | Type::TypeVar(_) => ptr,
             // Opaque handle types: their runtime value IS the tagged box pointer.
-            Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_)
-            | Type::Named(_) | Type::Never | Type::Iterator(_) => ptr,
+            Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(..)
+            | Type::Named(_) | Type::Never => ptr,
             // Sum type: project from the boxed LinMap back to a fresh *SumNode.
             _ if Self::is_sum_type(target_ty) => {
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -549,7 +683,7 @@ impl<'ctx> Codegen<'ctx> {
             // a fresh 16-byte shell WITHOUT taking a reference, so the shell alone is the caller's
             // to reclaim (#202: one leaked shell per element at a generic `filter` predicate call).
             // A sealed record / sum (box_record retains, materialize allocates) is NOT here.
-            | Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_)
+            | Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_)
             | Type::Function { .. } | Type::Map { .. })
             || matches!(ty, Type::Object { .. }) && Self::sealed_scalar_fields(ty).is_none()
     }
@@ -569,9 +703,9 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// FULLY release the fresh +1 boxes (a sealed record materialised to a `LinMap` by
-    /// `box_value`) that an indirect closure call's args were boxed into. The boxed-ABI callee only
-    /// borrows its args (its wrapper projects a fresh copy), so the caller owns these (#262). Skipped
+    /// FULLY release the fresh +1 boxes (a sealed record boxed by `box_value`, or by pointer as a
+    /// `TAG_RECORD`) that an indirect closure call's args were boxed into. The boxed-ABI callee only
+    /// borrows its args (its wrapper projects or aliases them), so the caller owns these (#262). Skipped
     /// when pointer-equal to the call's result (a union-returning closure may return an arg box +0).
     pub(crate) fn release_owned_arg_boxes_if_distinct(&mut self, boxes: &[BasicValueEnum<'ctx>], result: BasicValueEnum<'ctx>) {
         if boxes.is_empty() || !result.is_pointer_value() { return; }
@@ -589,8 +723,9 @@ impl<'ctx> Codegen<'ctx> {
     /// result into a fresh box (cached small-int/bool boxes are immutable statics, which
     /// `lin_tagged_free_box` skips); the unboxed scalar / +1-owned inner pointer now lives in the
     /// caller, so the shell is garbage and leaked once per call otherwise (#179). Only the plain
-    /// payload-unwrap return kinds are handled — a sealed/sum return is PROJECTED from the box (a
-    /// fresh copy) and keeps its existing behaviour.
+    /// payload-unwrap return kinds are handled — a sealed/sum return is PROJECTED from the box (the
+    /// `TAG_RECORD` struct is aliased when the layouts match, otherwise copied) and keeps its
+    /// existing behaviour.
     pub(crate) fn free_indirect_ret_shell(&mut self, boxed: BasicValueEnum<'ctx>, ret_ty: &Type) {
         if !boxed.is_pointer_value() { return; }
         let plain = match ret_ty {
@@ -598,7 +733,7 @@ impl<'ctx> Codegen<'ctx> {
             | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::Int64 | Type::UInt64
             | Type::Float32 | Type::Float64 | Type::Bool
             | Type::Str | Type::StrLit(_)
-            | Type::Array(_) | Type::FixedArray(_) | Type::Function { .. } | Type::Map { .. } => true,
+            | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. } => true,
             Type::Object { .. } => Self::sealed_scalar_fields(ret_ty).is_none(),
             _ => false,
         };
@@ -669,7 +804,12 @@ impl<'ctx> Codegen<'ctx> {
             // nested store (`m[a][b] = v`) and a chained read both operate on the SHARED inner
             // container, not on the TaggedVal box (which a missing arm here would leak through,
             // making nested-map mutation a no-op).
-            Type::Array(_) | Type::FixedArray(_) | Type::Object { .. } | Type::Function { .. } | Type::Map { .. } => {
+            // An UNSEALED object target: the box holds a packed `TAG_RECORD` or a `TAG_MAP`; hand back
+            // a fresh +1 `LinMap` either way (conv table: `Unbox` to an unsealed object is Fresh).
+            Type::Object { .. } => {
+                self.builder.call(self.rt.map_force, &[ptr.into()], "ir_uobj").try_as_basic_value().unwrap_basic()
+            }
+            Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. } => {
                 self.builder.call(self.rt.unbox_ptr, &[ptr.into()], "ir_uptr").try_as_basic_value().unwrap_basic()
             }
             // ADR-099: a (borrowed) box read at `S | Null` is PROJECTED into a raw nullable
@@ -702,12 +842,8 @@ impl<'ctx> Codegen<'ctx> {
             // whose runtime rep IS a tagged box), Named aliases, and Never (unreachable in
             // practice).
             Type::Union(_) | Type::TypeVar(_)
-            | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(_)
+            | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(..)
             | Type::Named(_) | Type::Never => tagged,
-            // Iterator<T> values materialise as a LinArray* (TAG_ARRAY) at the IR boundary;
-            // unboxing to the raw pointer falls through here when Iterator is the stated target
-            // type. Pass through unchanged — the pointer IS the value.
-            Type::Iterator(_) => tagged,
             // Any Type variant that reaches here was not expected to be unboxed via this entry
             // point. Preserve old fall-through in release builds; panic in debug/test so the
             // corpus gate catches the gap immediately.

@@ -227,7 +227,7 @@ unsafe fn map_get_i32(map: *const LinMap, key: &str) -> Option<i32> {
 /// Extract the LinMap from a TaggedVal that may be TAG_MAP or TAG_RECORD (sealed struct).
 /// Returns (map ptr, owned: bool) where owned=true means caller must call lin_map_release.
 /// TAG_RECORD: builds the map inline via record_walk_fields + lin_map_set (no generic materialize).
-unsafe fn response_to_map(tv: *const TaggedVal) -> Option<(*const LinMap, bool)> {
+pub(crate) unsafe fn response_to_map(tv: *const TaggedVal) -> Option<(*const LinMap, bool)> {
     use crate::tagged::{TAG_RECORD, TAG_MAP};
     if tv.is_null() { return None; }
     match (*tv).tag {
@@ -260,6 +260,10 @@ unsafe fn response_to_map(tv: *const TaggedVal) -> Option<(*const LinMap, bool)>
                 }
             });
             Some((map as *const LinMap, true))
+        }
+        crate::tagged::TAG_SUMNODE => {
+            let map = crate::sumnode::lin_sumnode_materialize((*tv).payload as *mut u8) as *const LinMap;
+            if map.is_null() { None } else { Some((map, true)) }
         }
         _ => None,
     }
@@ -393,7 +397,7 @@ unsafe fn call_serve_handler(fn_ptr: *mut u8, env_ptr: *mut u8, has_env: u8, req
 /// `handler` for each. `handler_*` is the Lin handler closure `(HttpRequest) -> HttpResponse`.
 /// Blocks forever; returns only on bind failure (as an `Error` object).
 #[no_mangle]
-pub unsafe extern "C" fn lin_serve(
+pub unsafe extern "C-unwind" fn lin_serve(
     handler_fn: *mut u8,
     handler_env: *mut u8,
     has_env: u8,

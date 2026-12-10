@@ -17,6 +17,8 @@ import foreign "lin-runtime"
   val lin_array_prepend_dyn: (AnyVal, AnyVal) => AnyVal
   val lin_map_get_or_insert_array: (AnyVal, String) => AnyVal
   val lin_array_unique: (AnyVal) => AnyVal
+  val lin_tagged_sort_cmp: (AnyVal, AnyVal) => Int32
+  val lin_array_elem_sort_cmp: (AnyVal, Int32, Int32) => Int32
 
 // Iterable combinators moved to std/iter (Stage 1 of the std/iter unification). The array-shaped
 // functions below that need them internally (reverse/partition/zip/unique/chunk/sort/scan/groupBy/
@@ -75,16 +77,13 @@ export val arrayAllocateFilled = <T>(n: Int32, fill: T): T[] =>
 // @example length("hello")       // 5
 // @example length({ "a": 1 })    // 1
 export val length = (x: AnyVal): Int32 =>
+  // Stays `(x: AnyVal)` rather than `<T>(x: T)`: a generic `length` is monomorphised into one call per
+  // argument type (`length$String`, `length$Arr_Int64`, ...) instead of an inlined `lin_length`, a
+  // measurable cost on every `length(x)` hot loop (ir_snapshot rises).
   lin_length(x)
 
-// Non-generic AnyVal wrappers over the lin_map/lin_filter/lin_reduce intrinsics, used internally by the
-// heterogeneous stdlib combinators (sortBy/minBy/maxBy/compact/sum/...) that operate on `AnyVal[]`.
-val _mapJ = (arr: AnyVal, f: Function): AnyVal =>
-  lin_map(arr, f)
-
-val _filterJ = (arr: AnyVal, f: Function): AnyVal =>
-  lin_filter(arr, f)
-
+// Non-generic AnyVal wrapper over the lin_reduce intrinsic, used internally by the heterogeneous
+// stdlib combinators (minBy/maxBy/sum/product) that fold an `AnyVal[]` with an `AnyVal` accumulator.
 val _reduceJ = (arr: AnyVal, init: AnyVal, f: (AnyVal, AnyVal) => AnyVal): AnyVal =>
   lin_reduce(arr, init, f)
 
@@ -252,12 +251,17 @@ val _mergePass = <T>(buf: T[], work: T[], n: Int32, width: Int32, cmp: (T, T) =>
     _mergeRuns(buf, work, n, width, 0, cmp)
     _mergePass(work, buf, n, width * 2, cmp)
 
-// Stable, O(n log n) sort (bottom-up merge sort, O(n) extra space). Equal elements keep their
-// original input order, and it scales to large inputs. Does not mutate `arr`.
+// Sort with a **comparator** of two elements, `(a, b) => Int32` (vs `sortBy`, which takes a key
+// function of one element). Use `sort` for descending order, multi-field ordering/tie-breaks, or any
+// custom ordering; for "sort ascending by one field" `sortBy` is shorter. Stable, O(n log n)
+// (bottom-up merge sort, O(n) extra space; the comparator is called O(n log n) times). Equal
+// elements keep their original input order. Does not mutate `arr`. See also: `sortBy`.
 // @param arr  the array to sort.
 // @param cmp  comparator `(a, b) => Int32`: negative if `a` sorts before `b`, positive if after, 0 if equal.
 // @returns a new sorted `T[]`; ties retain their original relative order.
 // @example [3, 1, 4, 1, 5].sort((a, b) => a - b)   // [1, 1, 3, 4, 5]
+// @example [3, 1, 4, 1, 5].sort((a, b) => b - a)   // [5, 4, 3, 1, 1] (descending)
+// @example people.sort((a, b) => if a["last"] < b["last"] then -1 else if a["last"] > b["last"] then 1 else b["age"] - a["age"])   // by last name, then oldest first
 export val sort = <T>(arr: T[], cmp: (T, T) => Int32): T[] =>
   val n = length(arr)
   if n <= 1 then
@@ -275,61 +279,41 @@ export val sort = <T>(arr: T[], cmp: (T, T) => Int32): T[] =>
     )
     _mergePass(buf, work, n, 1, cmp)
 
-// AnyVal-internal sort used by `sortBy` (and any heterogeneous helper that sorts `AnyVal` pair
-// arrays). It does NOT route through the generic `sort`: passing a bare `AnyVal` value to
-// `<T>(arr: T[], …)` leaves `T` unresolved at monomorphization (the bare-`AnyVal`-to-generic
-// inference gap also documented in bench.lin). Pinning `T = AnyVal` explicitly here (via the
-// `AnyVal` signature, so the `arrayAllocateFilled` fill and the `_mergePass` element type are all
-// `AnyVal` → a tagged buffer matching the tagged pair elements) keeps the merge sound.
-val _sortJ = (arr: AnyVal, cmp: (AnyVal, AnyVal) => Int32): AnyVal =>
-  val n = length(arr)
-  if n <= 1 then
-    concat(arr, [])
-  else
-    val buf: AnyVal = arrayAllocateFilled(n, arr[0])
-    val work: AnyVal = arrayAllocateFilled(n, arr[0])
-    var i = 0
-    arr.for(item =>
-      set(buf, i, item)
-      i = i + 1
-    )
-    _mergePass(buf, work, n, 1, cmp)
-
-// Build the heterogeneous `[key, item]` pair array for the keyed helpers (`sortBy`/`minBy`/
-// `maxBy`). Generic over `T` so `keyFn` is element-type-checked AND so `keyFn(item)`/the stored
-// `item` see `T`'s native representation. The pairs themselves are a `AnyVal` array (a `[AnyVal, T]`
-// literal infers a `AnyVal` element), which the helpers then sort/reduce via the boxed-`AnyVal` path.
-// It maps with the RAW `lin_map` builtin (NOT the `_mapJ` wrapper, whose `Function`/`AnyVal`-typed
-// params would coerce the generic `keyFn`/`item` into the boxed-`AnyVal` ABI — sound for object `T`
-// but a misaligned read for a scalar `T`). Calling `lin_map` from this generic body keeps `arr`
-// at `T[]` and the lambda's `item` at `T`, so `keyFn(item)` is invoked on the `T` ABI; `lin_map`
-// boxes each result `[key, item]` pair into the returned tagged `AnyVal` array itself.
-val _keyedPairs = <T, K>(arr: T[], keyFn: (T) => K): AnyVal =>
-  lin_map(arr, item => [keyFn(item), item])
-
-// Stably sort `arr` by a key extracted from each element, comparing keys with Lin's natural
-// `<`/`>` ordering. Does not mutate `arr`. (Paired with `searchBy`, which searches such an array.)
+// Sort ascending by a **key function** of one element, `(item) => key` (vs `sort`, which takes a
+// comparator of two elements). The best fit for "sort by a field": shorter than a comparator, and
+// each key is computed once per element (decorate-sort-undecorate) rather than on every comparison.
+// Stable; ascending only. Keys compare with Lin's natural ordering: numbers numerically (Int and
+// Float mix exactly by value, NaN after every other number), strings by byte (so "Z" < "a" and "10" < "9"), booleans `false` before
+// `true`, and arrays lexicographically — element by element with the same rules, a shorter array
+// that is a prefix of a longer one first — so a tuple key `p => [p["last"], p["first"]]` sorts by
+// several fields. An object key (or an array of objects) is a compile-time error; an object
+// reaching the comparison through an `AnyVal` key, an alias of `sortBy`, a namespace import or a
+// generic wrapper (none of which are checked when compiling) compares equal to every other object
+// (input order kept). `BigInt` and `Decimal` keys order by value among their own kind. Keys of
+// different kinds order null < boolean < number < BigInt < Decimal < string < array < object, but
+// prefer a single key type.
+// Descending numbers: negate the key. Descending strings or mixed directions: use `sort`
+// (`.reverse()` also flips the order of ties). Does not mutate `arr`. See also: `sort`,
+// `minBy`/`maxBy`, `searchBy`.
 // @param arr    the array to sort.
-// @param keyFn  maps an element to its (comparable) sort key `K`; must accept the element type `T`.
+// @param keyFn  maps an element to its sort key `K` (a number, string, boolean or array of those); must accept the element type `T`.
 // @returns a new `T[]` sorted ascending by key, ties in original order.
 // @example people.sortBy(p => p["name"])
+// @example people.sortBy(p => [p["last"], p["first"]])   // by last name, then first name
+// @example people.sortBy(p => p["active"])   // inactive (false) first
+// @example people.sortBy(p => -p["age"])   // oldest first; equal ages keep input order
 export val sortBy = <T, K>(arr: T[], keyFn: (T) => K): T[] =>
-  // The key `K` is checker-visible but only ever flows into the `[keyFn(item), item]` AnyVal pair
-  // literal built by `_keyedPairs` (which BOXES it into the tagged AnyVal array). The sort comparator
-  // below reads it back as the AnyVal `a[0]`/`b[0]`, so the runtime comparison path is the boxed
-  // `lin_tagged_cmp` regardless of `K`'s monomorphization — no flat-scalar-vs-tagged hazard here.
-  val pairs = _keyedPairs(arr, keyFn)
-  val sorted = _sortJ(pairs, (a, b) =>
-    if a[0] < b[0] then -1 else if a[0] > b[0] then 1 else 0
+  val keys: K[] = []
+  val idx: Int32[] = []
+  arr.for((item, i) =>
+    push(keys, keyFn(item))
+    push(idx, i)
   )
-  // Unpack the sorted `[key, item]` pairs back to a `T[]` in THIS generic body (each `pair[1]` is
-  // the original element, restored to the `T` representation in the annotated `result`). Building
-  // the result here rather than via `_mapJ(sorted, pair => pair[1])` keeps the returned array a
-  // real `T[]`: the `AnyVal` `_mapJ` result, bound to the `T[]` return, read back element-by-element
-  // is the same erasure hazard that affects a `AnyVal`-returning function consumed as a typed array.
-  val result: T[] = []
-  sorted.for(pair => push(result, pair[1]))
-  result
+  val keyBox: AnyVal = keys
+  val order: Int32[] = sort(idx, (a: Int32, b: Int32): Int32 => lin_array_elem_sort_cmp(keyBox, a, b))
+  val out: T[] = []
+  order.for(i => push(out, arr[i]))
+  out
 
 // --- Sorted-array search layer (binary search / bounds / sorted-insert) ---
 //
@@ -486,24 +470,46 @@ export val max = <T>(arr: T[]): T =>
   arr.reduce(arr[0], (acc, x) => if x > acc then x else acc)
 
 // Find the element with the smallest key under `keyFn`.
+// Takes a key function like `sortBy`, but keys must be numbers.
 // @param arr    a non-empty array.
 // @param keyFn  maps an element to a `Number` key, compared with `<`; checked against the element type.
 // @returns the element whose key is smallest (the first such element on a tie).
 export val minBy = <T>(arr: T[], keyFn: (T) => Number): T =>
-  val pairs = _keyedPairs(arr, x => keyFn(x))
-  _reduceJ(pairs, pairs[0], (acc, x) =>
-    if x[0] < acc[0] then x else acc
-  )[1]
+  var best = arr[0]
+  var bestKey = keyFn(best)
+  arr.for((x, i) =>
+    if i == 0 then
+      null
+    else
+      val k = keyFn(x)
+      if k < bestKey then
+        best = x
+        bestKey = k
+      else
+        null
+  )
+  best
 
 // Find the element with the largest key under `keyFn`.
+// Takes a key function like `sortBy`, but keys must be numbers.
 // @param arr    a non-empty array.
 // @param keyFn  maps an element to a `Number` key, compared with `>`; checked against the element type.
 // @returns the element whose key is largest (the first such element on a tie).
 export val maxBy = <T>(arr: T[], keyFn: (T) => Number): T =>
-  val pairs = _keyedPairs(arr, x => keyFn(x))
-  _reduceJ(pairs, pairs[0], (acc, x) =>
-    if x[0] > acc[0] then x else acc
-  )[1]
+  var best = arr[0]
+  var bestKey = keyFn(best)
+  arr.for((x, i) =>
+    if i == 0 then
+      null
+    else
+      val k = keyFn(x)
+      if k > bestKey then
+        best = x
+        bestKey = k
+      else
+        null
+  )
+  best
 
 // Append `item` to the end of `arr`, returning a new array (does not mutate `arr`). A flat array
 // (e.g. `UInt8[]`) stays flat; a tagged `AnyVal[]` stays tagged.
@@ -614,12 +620,9 @@ export val findLastIndex = <T>(arr: T[], f: (T, Int32) => Boolean): Int32 =>
 // @returns a `T[][]` of the consecutive runs (`[]` for an empty input).
 export val dedupBy = <T, K>(arr: T[], f: (T) => K): T[][] =>
   val result: T[][] = []
-  // `prevKey` stays `AnyVal` (not `K`): it must hold a `null` sentinel before the first element, which
-  // a bare `K` cannot. The first comparison is guarded by `have`, so the `null` is never compared.
-  // `prevKey != key` is then a AnyVal-vs-`K` compare; codegen's order-symmetric tagged-equality arm
-  // boxes the concrete `K` operand by its static type before `lin_tagged_eq`, so a flat-scalar `K`
-  // is correctly boxed (no flat-vs-tagged read hazard).
-  var prevKey: AnyVal = null
+  // `prevKey` is `K | Null`: it holds a `null` sentinel before the first element. The first comparison
+  // is guarded by `have`, so the sentinel is never compared.
+  var prevKey: K | Null = null
   var have = false
   arr.for(item =>
     val key = f(item)

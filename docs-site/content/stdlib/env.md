@@ -42,11 +42,19 @@ val unsetEnv = (name: String): Null
 Remove an environment variable from this process.
 - **`name`** — the variable name to unset.
 
+#### `Environ`
+
+```lin
+type Environ = { String: String }
+```
+
+Every environment variable, by name.
+
 #### `environ`
 
 ```lin
-val environ = (): AnyVal
+val environ = (): Environ
 ```
 
 Snapshot all environment variables.
-- **Returns** a AnyVal object mapping each variable name to its String value.
+- **Returns** a map from each variable name to its value.

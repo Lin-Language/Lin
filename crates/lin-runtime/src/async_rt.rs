@@ -109,13 +109,98 @@ struct PoolTask {
 unsafe impl Send for PoolTask {}
 
 /// A bounded thread pool (spec §24.5): `n` worker threads draining a shared MPMC task queue.
-/// `pool.async` enqueues work rather than spawning. Dropping the pool (program exit) closes the
-/// queue; workers finish the in-flight task and exit.
+/// `pool.async` enqueues work rather than spawning. The handle is atomically refcounted (see
+/// `handle_retain` / `handle_release`): the last release shuts the queue down without blocking, so the
+/// workers drain what is queued and exit on their own.
 #[repr(C)]
 pub struct LinThreadPool {
+    /// Handle header (see `HANDLE_KIND_*`): the first two words of every opaque handle behind a
+    /// `TAG_HANDLE` box, so retain/release can dispatch on what the handle is.
+    kind: u32,
+    /// Atomic reference count (a pool handle may be copied to a worker thread).
+    rc: std::sync::atomic::AtomicU32,
     pub n: i32,
     queue: Arc<PoolQueue>,
     workers: Vec<JoinHandle<()>>,
+}
+
+/// First word of every handle behind a `TAG_HANDLE` box.
+const HANDLE_KIND_POOL: u32 = 1;
+const HANDLE_KIND_WORKER: u32 = 2;
+/// A compiled `std/regex` pattern (`regex::LinRegex`, #518).
+pub(crate) const HANDLE_KIND_REGEX: u32 = 3;
+
+/// Retain the handle behind a `TAG_HANDLE` payload. Pools and workers are both atomically
+/// refcounted.
+pub unsafe fn handle_retain(h: *const u8) {
+    if h.is_null() {
+        return;
+    }
+    match *(h as *const u32) {
+        HANDLE_KIND_POOL => {
+            (*(h as *const LinThreadPool)).rc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        HANDLE_KIND_WORKER => {
+            (*(h as *const LinWorker)).rc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        HANDLE_KIND_REGEX => crate::regex::regex_retain(h as *const crate::regex::LinRegex),
+        _ => {}
+    }
+}
+
+/// Release the handle behind a `TAG_HANDLE` payload. The last release of a pool NEVER blocks: it sets
+/// the queue's shutdown flag, wakes the workers and detaches them. They drain the tasks already
+/// queued and exit; the shared queue (`Arc<PoolQueue>`) is freed by whichever of the pool and its
+/// workers drops it last, and the `LinThreadPool` struct itself is freed here. (Joining here could
+/// deadlock: a release can run under a lock, before a promise resolves, or on a thread a pool task is
+/// waiting on, and it would make `async` synchronous at scope exit.) At process exit detached workers
+/// may be cut off mid-task, exactly like any other detached thread.
+pub unsafe fn handle_release(h: *const u8) {
+    if h.is_null() {
+        return;
+    }
+    if *(h as *const u32) == HANDLE_KIND_WORKER {
+        worker_release(h as *mut LinWorker);
+        return;
+    }
+    if *(h as *const u32) == HANDLE_KIND_REGEX {
+        crate::regex::regex_release(h as *mut crate::regex::LinRegex);
+        return;
+    }
+    if *(h as *const u32) != HANDLE_KIND_POOL {
+        return;
+    }
+    let pool = h as *mut LinThreadPool;
+    if (*pool).rc.fetch_sub(1, std::sync::atomic::Ordering::Release) != 1 {
+        return;
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    {
+        let queue = Arc::clone(&(*pool).queue);
+        {
+            let mut state = queue.tasks.lock().unwrap();
+            state.shutdown = true;
+        }
+        queue.cvar.notify_all();
+    }
+    // Dropping the struct detaches the JoinHandles and drops the pool's `Arc<PoolQueue>`.
+    std::ptr::drop_in_place(pool);
+    crate::memory::lin_cell_free(pool as *mut u8, std::mem::size_of::<LinThreadPool>());
+}
+
+/// Drop one reference on a worker handle (#420). The last release closes the worker if it is still
+/// open WITHOUT joining (like a pool: a release can run under a lock or on a thread the worker is
+/// waiting on, and a join would make scope exit block), then frees the handle struct. The detached
+/// thread keeps only its own channel receiver and private env, so freeing the struct is safe.
+unsafe fn worker_release(w: *mut LinWorker) {
+    if (*w).rc.fetch_sub(1, std::sync::atomic::Ordering::Release) != 1 {
+        return;
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    worker_close(w, false);
+    // Drops the sender (the receiver side is owned by the worker thread) and any join handle.
+    std::ptr::drop_in_place(w);
+    crate::memory::lin_cell_free(w as *mut u8, std::mem::size_of::<LinWorker>());
 }
 
 /// Shared task queue + shutdown flag, guarded by a mutex with a condvar for idle workers.
@@ -128,11 +213,29 @@ struct PoolQueueState {
     shutdown: bool,
 }
 
+/// An owned, deep-copied message crossing to a worker. It releases itself when dropped, so a message
+/// that is still queued when the channel is torn down (a send that raced `close`, or one left behind
+/// when the worker thread exited) is freed instead of leaked; the worker takes it out with `into_raw`.
+struct MsgBox(*mut u8);
+unsafe impl Send for MsgBox {}
+impl MsgBox {
+    fn into_raw(self) -> *mut u8 {
+        let p = self.0;
+        std::mem::forget(self);
+        p
+    }
+}
+impl Drop for MsgBox {
+    fn drop(&mut self) {
+        unsafe { crate::tagged::lin_tagged_release(self.0) }
+    }
+}
+
 /// A message sent to a worker's mailbox (spec §24.6). `Request` carries a oneshot reply
 /// channel; `Message` is fire-and-forget; `Close` triggers `onShutdown` + thread exit.
 enum WorkerMsg {
-    Request { msg: SendPtr, reply: std::sync::mpsc::Sender<WorkerReply> },
-    Message { msg: SendPtr },
+    Request { msg: MsgBox, reply: std::sync::mpsc::Sender<WorkerReply> },
+    Message { msg: MsgBox },
     Close,
 }
 unsafe impl Send for WorkerMsg {}
@@ -152,20 +255,65 @@ unsafe impl Send for WorkerReply {}
 /// `onShutdown`, and joins. Messages crossing into the worker are deep-copied (transferable).
 #[repr(C)]
 pub struct LinWorker {
+    /// Handle header, as in `LinThreadPool`: the handle is atomically refcounted (a worker handle
+    /// may be copied to another thread); the last release closes the worker if it is still open,
+    /// detaches its thread (no join) and frees this struct (#420).
+    kind: u32,
+    rc: std::sync::atomic::AtomicU32,
     tx: std::sync::mpsc::Sender<WorkerMsg>,
-    handle: Option<JoinHandle<()>>,
+    /// The thread handle. Its mutex also serialises `close`: whoever closes holds it for the whole close
+    /// (including the join), so a concurrent `close` from another thread that shares the handle waits for
+    /// the first to finish instead of racing it on the slot swap or the closure releases.
+    handle: Mutex<Option<JoinHandle<()>>>,
     /// True once `close` has been called, so later sends are rejected (§24.6.5).
-    closed: bool,
-    /// OWNING references to the handler / onClose closure structs (the heap allocations whose
-    /// refcount lives at offset 0). The worker thread runs these closures for its whole lifetime,
-    /// so the worker must hold a reference that outlives the frame that built it (the factory in
-    /// §24.6.4 returns the worker, then its frame releases the closures). Retained on the parent
-    /// thread in `lin_worker_new` BEFORE the worker thread is spawned, released in
-    /// `lin_worker_close` AFTER the thread is joined (no concurrent refcount access). Cleared to
-    /// null after release so a double `close` cannot double-release. Null when the corresponding
-    /// closure was absent (e.g. no onClose).
-    on_msg_cls: *mut u8,
-    on_close_cls: *mut u8,
+    closed: std::sync::atomic::AtomicBool,
+    // The handler / onClose closure STRUCTS are deliberately not retained: the worker thread runs only
+    // their static code pointers against its PRIVATE env copies (#403), never the parent's closure or
+    // env, so nothing here keeps the parent's non-atomic closure refcounts alive or touches them from
+    // another thread.
+}
+
+/// A private env copy plus what is needed to release it (null `env` = nothing to release).
+///
+/// The worker's PRIVATE deep copies of the handler / onClose closure envs (#403) are owned by the
+/// worker THREAD: it releases them itself when its loop exits, so a worker that is closed without
+/// a join (the last handle released, #420) still frees them, and nothing else ever touches them.
+#[derive(Clone, Copy)]
+struct WorkerEnv {
+    env: *mut u8,
+    desc: *const u8,
+    size: u64,
+}
+
+unsafe impl Send for WorkerEnv {}
+
+impl WorkerEnv {
+    const NONE: WorkerEnv = WorkerEnv { env: std::ptr::null_mut(), desc: std::ptr::null(), size: 0 };
+
+    unsafe fn release(self) {
+        if !self.env.is_null() {
+            crate::transfer::release_env_copy(self.env, self.desc, self.size);
+        }
+    }
+}
+
+/// Deep-copy the env of the closure struct `cls` for a worker (#403). A null closure or env copies
+/// to nothing. `Err` when a capture cannot cross a thread boundary.
+unsafe fn clone_worker_env(cls: *mut u8, cells: &mut crate::transfer::CellMap) -> Result<WorkerEnv, String> {
+    if cls.is_null() {
+        return Ok(WorkerEnv::NONE);
+    }
+    let env = *(cls.add(16) as *const *const u8);
+    let desc = *(cls.add(40) as *const *const u8);
+    if env.is_null() {
+        return Ok(WorkerEnv::NONE);
+    }
+    if desc.is_null() {
+        return Err("a worker handler's captured state has no capture descriptor and cannot be copied".to_string());
+    }
+    let copy = crate::transfer::transfer_clone_worker_env(env, desc, cells)?;
+    let count = *(desc as *const u32) as u64;
+    Ok(WorkerEnv { env: copy, desc, size: 8 + count * 8 })
 }
 
 /// Build an `Error` map `{ "type": "error", "message": <msg> }` as a TAG_MAP TaggedVal*.
@@ -245,7 +393,7 @@ pub unsafe extern "C" fn lin_make_promise(value: *mut u8) -> *mut LinPromise {
 /// captures and non-transferable *returns*; an opaque *captured function* is the only case that
 /// reaches here, and §24.2.1 allows it — running inline keeps it correct.)
 #[no_mangle]
-pub unsafe extern "C" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
     crate::fault::install_quiet_fault_hook();
     if thunk.is_null() {
         return lin_make_promise(std::ptr::null_mut());
@@ -255,20 +403,17 @@ pub unsafe extern "C" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
     let env_ptr = *(thunk.add(16) as *const *mut u8);
     let cap_desc = *(thunk.add(40) as *const *const u8);
 
-    if !crate::transfer::env_is_transferable(env_ptr, cap_desc) {
-        // Run inline (sound fallback). We still want fault isolation even inline, so wrap it.
-        let outcome = crate::fault::with_async_boundary(|| {
-            let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
-            call(env_ptr)
-        });
-        return match outcome {
-            Ok(v) => lin_make_promise(v),
-            Err(msg) => lin_make_promise(make_error_tagged(&msg)),
-        };
-    }
-
-    // Deep-copy the env so the worker owns a private graph (null env → null, no copy needed).
-    let env_copy = crate::transfer::transfer_clone_env(env_ptr, cap_desc);
+    // Deep-copy the env so the worker owns a private graph (null env -> null, no copy needed). When
+    // the env cannot be copied -- a non-transferable capture, or a captured value holding a Stream
+    // that cannot cross (the partial copy is already released) -- run inline, the sound fallback.
+    let env_copy = if crate::transfer::env_is_transferable(env_ptr, cap_desc) {
+        crate::transfer::transfer_clone_env_checked(env_ptr, cap_desc).ok()
+    } else {
+        None
+    };
+    let Some(env_copy) = env_copy else {
+        return run_thunk_inline(fn_ptr, env_ptr);
+    };
     // env_size for releasing the copy on the worker: 8 + count*8, recovered from the descriptor.
     let env_size: u64 = if env_copy.is_null() {
         0
@@ -320,7 +465,7 @@ pub unsafe extern "C" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
 /// to deep-copy — the single moved resource pointer IS the whole transfer, so this always runs on
 /// a real worker (never the inline fallback).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_promise(s: *mut u8) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_stream_promise(s: *mut u8) -> *mut LinPromise {
     crate::fault::install_quiet_fault_hook();
     if s.is_null() {
         return lin_make_promise(std::ptr::null_mut());
@@ -360,7 +505,7 @@ pub unsafe extern "C" fn lin_stream_promise(s: *mut u8) -> *mut LinPromise {
 /// independently-owned DEEP COPY: the promise keeps (and later frees) its own value, so awaiting
 /// the same promise again returns the same result (ADR-103). Null promise → null (Json null).
 #[no_mangle]
-pub unsafe extern "C" fn lin_await_promise(promise: *mut LinPromise) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_await_promise(promise: *mut LinPromise) -> *mut u8 {
     await_impl(promise, false)
 }
 
@@ -390,7 +535,7 @@ unsafe fn await_impl(promise: *mut LinPromise, take: bool) -> *mut u8 {
                         break Ok(v);
                     }
                     // Copy while holding the lock so concurrent awaiters/release are ordered.
-                    break Ok(crate::transfer::lin_transfer_clone(v as *const u8));
+                    break crate::transfer::transfer_clone_checked(v as *const u8);
                 }
                 PromiseState::Failed(msg) => break Err(msg.clone()),
             }
@@ -440,7 +585,7 @@ unsafe fn poll_promise(promise: *mut LinPromise) -> Option<Result<*mut u8, Strin
 /// payloads are `*mut LinPromise`. The winning value is deep-copied into the returned promise so
 /// ownership is independent of the still-live source promises.
 #[no_mangle]
-pub unsafe extern "C" fn lin_race(promises: *mut u8) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_race(promises: *mut u8) -> *mut LinPromise {
     use crate::array::{lin_array_length, LinArray};
     let arr = promises as *mut LinArray;
     if arr.is_null() {
@@ -456,7 +601,7 @@ pub unsafe extern "C" fn lin_race(promises: *mut u8) -> *mut LinPromise {
             let p = (*elem).payload as *mut LinPromise;
             if let Some(settled) = poll_promise(p) {
                 let v = match settled {
-                    Ok(v) => crate::transfer::lin_transfer_clone(v as *const u8),
+                    Ok(v) => clone_or_error(v),
                     Err(msg) => make_error_tagged(&msg),
                 };
                 return lin_make_promise(v);
@@ -472,7 +617,7 @@ pub unsafe extern "C" fn lin_race(promises: *mut u8) -> *mut LinPromise {
 /// thread is abandoned, not cancelled). An error result is passed through. The value is
 /// deep-copied so it is independent of the source promise.
 #[no_mangle]
-pub unsafe extern "C" fn lin_timeout(promise: *mut LinPromise, ms: i32) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_timeout(promise: *mut LinPromise, ms: i32) -> *mut LinPromise {
     if promise.is_null() {
         return lin_make_promise(std::ptr::null_mut());
     }
@@ -482,7 +627,7 @@ pub unsafe extern "C" fn lin_timeout(promise: *mut LinPromise, ms: i32) -> *mut 
     loop {
         if let Some(settled) = poll_promise(promise) {
             let v = match settled {
-                Ok(v) => crate::transfer::lin_transfer_clone(v as *const u8),
+                Ok(v) => clone_or_error(v),
                 Err(msg) => make_error_tagged(&msg),
             };
             return lin_make_promise(v);
@@ -501,7 +646,7 @@ pub unsafe extern "C" fn lin_timeout(promise: *mut LinPromise, ms: i32) -> *mut 
 /// the result. `thunk` is the raw closure pointer. Runs attempts sequentially (each is itself a
 /// real spawn+await), which is the spec's "spawns the thunk up to n times" semantics.
 #[no_mangle]
-pub unsafe extern "C" fn lin_retry(thunk: *mut u8, n: i32) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_retry(thunk: *mut u8, n: i32) -> *mut LinPromise {
     let attempts = n.max(1);
     let mut last: *mut u8 = std::ptr::null_mut();
     for _ in 0..attempts {
@@ -555,6 +700,17 @@ unsafe fn is_error_value(v: *mut u8) -> bool {
             crate::tagged::lin_tagged_release(field_box);
             return is_err;
         }
+        crate::tagged::TAG_SUMNODE => {
+            let k = crate::string::lin_string_literal(b"type".as_ptr(), 4);
+            let field_box = crate::sumnode::lin_sumnode_get_field(tv.payload as *mut u8, k);
+            if field_box.is_null() { return false; }
+            let got = &*(field_box as *const TaggedVal);
+            let is_err = got.tag == TAG_STR
+                && !(got.payload as *const crate::string::LinString).is_null()
+                && (*(got.payload as *const crate::string::LinString)).as_str() == "error";
+            crate::tagged::lin_tagged_release(field_box);
+            return is_err;
+        }
         _ => return false,
     };
     match got_type {
@@ -588,7 +744,7 @@ unsafe fn is_error_value(v: *mut u8) -> bool {
 ///
 /// `tasks` is the raw (unboxed) array. Ownership of the result array transfers to the caller.
 #[no_mangle]
-pub unsafe extern "C" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
     use crate::array::{lin_array_alloc, lin_array_length, lin_array_push_tagged, LinArray};
     use crate::tagged::{TAG_FUNCTION, TAG_PROMISE};
     crate::fault::install_quiet_fault_hook();
@@ -647,7 +803,7 @@ pub unsafe extern "C" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
                 let v = loop {
                     if let Some(settled) = poll_promise(p) {
                         break match settled {
-                            Ok(v) => crate::transfer::lin_transfer_clone(v as *const u8),
+                            Ok(v) => clone_or_error(v),
                             Err(msg) => make_error_tagged(&msg),
                         };
                     }
@@ -659,7 +815,7 @@ pub unsafe extern "C" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
                 }
             }
             Slot::Passthrough(elem) => {
-                let copy = crate::transfer::lin_transfer_clone(elem);
+                let copy = clone_or_error(elem);
                 lin_array_push_tagged(out, copy as *const u8);
                 if !copy.is_null() {
                     crate::tagged::lin_tagged_free_box(copy);
@@ -722,7 +878,7 @@ pub unsafe extern "C" fn lin_thread_pool_new(n: i32) -> *mut LinThreadPool {
         workers.push(std::thread::spawn(move || pool_worker_loop(q)));
     }
     let ptr = lin_alloc(std::mem::size_of::<LinThreadPool>()) as *mut LinThreadPool;
-    std::ptr::write(ptr, LinThreadPool { n, queue, workers });
+    std::ptr::write(ptr, LinThreadPool { kind: HANDLE_KIND_POOL, rc: std::sync::atomic::AtomicU32::new(1), n, queue, workers });
     ptr
 }
 
@@ -731,7 +887,7 @@ pub unsafe extern "C" fn lin_thread_pool_new(n: i32) -> *mut LinThreadPool {
 /// env (CAP_OPAQUE) falls back to running inline on the calling thread. Mirror of
 /// `lin_async_spawn` but enqueues instead of spawning a fresh thread.
 #[no_mangle]
-pub unsafe extern "C" fn lin_pool_async_one(pool: *mut LinThreadPool, thunk: *mut u8) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_pool_async_one(pool: *mut LinThreadPool, thunk: *mut u8) -> *mut LinPromise {
     if pool.is_null() || thunk.is_null() {
         return lin_async_spawn(thunk);
     }
@@ -739,18 +895,14 @@ pub unsafe extern "C" fn lin_pool_async_one(pool: *mut LinThreadPool, thunk: *mu
     let env_ptr = *(thunk.add(16) as *const *mut u8);
     let cap_desc = *(thunk.add(40) as *const *const u8);
 
-    if !crate::transfer::env_is_transferable(env_ptr, cap_desc) {
-        let outcome = crate::fault::with_async_boundary(|| {
-            let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
-            call(env_ptr)
-        });
-        return match outcome {
-            Ok(v) => lin_make_promise(v),
-            Err(msg) => lin_make_promise(make_error_tagged(&msg)),
-        };
-    }
-
-    let env_copy = crate::transfer::transfer_clone_env(env_ptr, cap_desc);
+    let env_copy = if crate::transfer::env_is_transferable(env_ptr, cap_desc) {
+        crate::transfer::transfer_clone_env_checked(env_ptr, cap_desc).ok()
+    } else {
+        None
+    };
+    let Some(env_copy) = env_copy else {
+        return run_thunk_inline(fn_ptr, env_ptr);
+    };
     let env_size: u64 = if env_copy.is_null() {
         0
     } else {
@@ -788,12 +940,48 @@ unsafe fn call_worker_handler(fn_ptr: *mut u8, env_ptr: *mut u8, has_env: u8, ms
     }
 }
 
+/// Run an async thunk on the calling thread (the fallback when its env cannot be copied for a
+/// worker), still isolating faults into an `Error` result.
+unsafe fn run_thunk_inline(fn_ptr: *mut u8, env_ptr: *mut u8) -> *mut LinPromise {
+    let outcome = crate::fault::with_async_boundary(|| {
+        let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
+        call(env_ptr)
+    });
+    match outcome {
+        Ok(v) => lin_make_promise(v),
+        Err(msg) => lin_make_promise(make_error_tagged(&msg)),
+    }
+}
+
+/// Deep-copy `v` for a settled result, or an `Error` value when something in it cannot cross a
+/// thread boundary (the partial copy is already released).
+unsafe fn clone_or_error(v: *const u8) -> *mut u8 {
+    match crate::transfer::transfer_clone_checked(v) {
+        Ok(c) => c,
+        Err(msg) => make_error_tagged(&msg),
+    }
+}
+
+/// Release what a worker handler call left behind on the worker thread: the owned reply (`reply`,
+/// may be null) and the transferred message copy. The handler borrows its message (the caller
+/// releases). A forwarding handler may return the message's own box SHELL with its payload retained
+/// (+1), so when `reply == msg` the shell is freed once but the extra payload reference must be
+/// dropped separately; otherwise each box is released in full.
+unsafe fn release_handler_temps(msg: *mut u8, reply: *mut u8) {
+    if !reply.is_null() && reply == msg {
+        crate::tagged::release_tagged_payload_pub(&*(reply as *const crate::tagged::TaggedVal));
+    } else {
+        crate::tagged::lin_tagged_release(reply);
+    }
+    crate::tagged::lin_tagged_release(msg);
+}
+
 /// Spawn a long-lived worker thread with an MPSC mailbox. `on_msg_*` is the message handler
 /// closure (`(Msg) => Reply`); `on_close_*` is the optional `onShutdown` closure (`() => Null`,
 /// invoked once at `close`). The handler env stays on the worker thread (thread-confined state,
 /// so the handler may close over `var`, §24.6.4). Returns a `*LinWorker` handle.
 #[no_mangle]
-pub unsafe extern "C" fn lin_worker_new(
+pub unsafe extern "C-unwind" fn lin_worker_new(
     on_msg_fn: *mut u8,
     on_msg_env: *mut u8,
     on_msg_has_env: u8,
@@ -804,48 +992,105 @@ pub unsafe extern "C" fn lin_worker_new(
     on_close_cls: *mut u8,
 ) -> *mut LinWorker {
     crate::fault::install_quiet_fault_hook();
-    // Take an OWNING reference to the handler / onClose closures (their fn_ptr + env live for the
-    // worker thread's whole lifetime, §24.6.4). The refcount is the u32 at offset 0 of the closure
-    // struct — exactly the same pointer codegen read fn_ptr/env_ptr from — so this bumps the live
-    // closure (NOT a derived/garbage pointer, which was the prior unsound attempt). Done HERE on
-    // the parent thread before `thread::spawn`, so there is no concurrent refcount write.
-    if !on_msg_cls.is_null() {
-        crate::memory::lin_rc_retain(on_msg_cls as *mut u32);
-    }
-    if !on_close_cls.is_null() {
-        crate::memory::lin_rc_retain(on_close_cls as *mut u32);
-    }
+    // #403: the worker gets its OWN deep copy of the handler's / onClose's captured state (`val`s
+    // and `var` cells alike). Running against the parent's env would share non-atomic refcounts
+    // (and mutable cells) across two threads. Copy HERE, on the parent thread, before the worker
+    // exists; a capture that cannot cross a thread boundary fails creation with a clear error.
+    // Both closures may capture the same `var`, so they share one cell map (one private cell).
+    let mut cells = crate::transfer::CellMap::new();
+    let msg_priv = match clone_worker_env(on_msg_cls, &mut cells) {
+        Ok(e) => e,
+        Err(e) => crate::fault::runtime_fault(&format!("Runtime error: worker(...): cannot give the worker a copy of its handler's captured state: {e}")),
+    };
+    let close_priv = match clone_worker_env(on_close_cls, &mut cells) {
+        Ok(e) => e,
+        Err(e) => {
+            msg_priv.release();
+            crate::fault::runtime_fault(&format!("Runtime error: worker(...): cannot give the worker a copy of its onClose's captured state: {e}"))
+        }
+    };
+    // The worker does NOT retain the closure structs: it only reads their static code pointers and
+    // runs against the private env copies made above, so the building frame may release the closures
+    // freely (the factory in §24.6.4 returns the worker) and no closure refcount is ever touched from
+    // the worker's or a closing thread.
     let (tx, rx) = std::sync::mpsc::channel::<WorkerMsg>();
 
     // Capture handler/onClose pointers as addresses (Send); they are read-only code + a
     // thread-confined env that lives on the worker thread for the worker's lifetime.
     let msg_fn = on_msg_fn as usize;
-    let msg_env = on_msg_env as usize;
+    // The worker thread sees only its private copies (a closure without a descriptor-bearing
+    // struct, i.e. null `cls`, keeps the caller's pointer — it has no captured heap state).
+    let msg_env = if on_msg_cls.is_null() { on_msg_env as usize } else { msg_priv.env as usize };
     let close_fn = on_close_fn as usize;
-    let close_env = on_close_env as usize;
+    let close_env = if on_close_cls.is_null() { on_close_env as usize } else { close_priv.env as usize };
 
     let handle = std::thread::spawn(move || {
+        // The private envs are this thread's to release, once the loop is done (see `WorkerEnv`).
+        struct ReleaseEnvs(WorkerEnv, WorkerEnv);
+        impl Drop for ReleaseEnvs {
+            fn drop(&mut self) {
+                unsafe {
+                    self.0.release();
+                    self.1.release();
+                }
+            }
+        }
+        let _envs = ReleaseEnvs(msg_priv, close_priv);
         // Process messages sequentially until Close (or the sender is dropped).
         while let Ok(m) = rx.recv() {
             match m {
                 WorkerMsg::Request { msg, reply } => {
-                    let msg_ptr = msg.0;
+                    let msg_ptr = msg.into_raw();
+                    // The handler returns an owned +1 reply that may alias worker-private state it
+                    // also keeps (`var cache` returned from the handler), whose refcounts are
+                    // non-atomic: it must not cross threads as-is. Deep-copy it HERE on the worker
+                    // thread and release the original. The copy runs INSIDE the fault boundary so a
+                    // reply holding a non-transferable value (a closure over a `var`) surfaces as an
+                    // `Error` reply instead of killing the process.
+                    let mut original: *mut u8 = std::ptr::null_mut();
+                    // A plain scalar reply (null/bool/int/float box, tag <= TAG_FLOAT64) owns no heap
+                    // payload, so nothing in it can alias worker-private state, and the box SHELL is
+                    // exclusively ours: the handler returns an OWNED box (the lowerer `CloneBox`es a
+                    // returned capture or parameter, so a returned var/param is never the cell's or the
+                    // caller's own box). That owned box itself crosses (no copy, no free), saving an
+                    // allocation per request; a cached static box is immutable and freed by no one.
+                    // The one exception, `v != msg_ptr`, is the forwarding convention: a handler may
+                    // return the message's own box shell (its payload retained), which the message
+                    // release below also frees, so that reply keeps the full copy-then-release path.
+                    let mut moved = false;
                     let outcome = crate::fault::with_async_boundary(|| {
-                        call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr)
+                        let v = call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr);
+                        original = v;
+                        if !v.is_null() && v != msg_ptr && (*(v as *const crate::tagged::TaggedVal)).tag <= crate::tagged::TAG_FLOAT64 {
+                            moved = true;
+                            return Ok(v);
+                        }
+                        crate::transfer::transfer_clone_checked(v as *const u8)
                     });
+                    if moved {
+                        // The reply box now belongs to the reply: release only the message copy.
+                        crate::tagged::lin_tagged_release(msg_ptr);
+                    } else {
+                        release_handler_temps(msg_ptr, original);
+                    }
+                    // A reply that cannot cross (composed Stream, closure over a `var`) is an Error.
                     let r = match outcome {
-                        Ok(v) => WorkerReply::Ok(SendPtr(v)),
-                        Err(e) => WorkerReply::Err(e),
+                        Ok(Ok(copy)) => WorkerReply::Ok(SendPtr(copy)),
+                        Ok(Err(e)) | Err(e) => WorkerReply::Err(e),
                     };
                     // If the requester has gone away, drop the reply silently.
-                    let _ = reply.send(r);
+                    if let Err(std::sync::mpsc::SendError(WorkerReply::Ok(c))) = reply.send(r) {
+                        crate::tagged::lin_tagged_release(c.0);
+                    }
                 }
                 WorkerMsg::Message { msg } => {
-                    let msg_ptr = msg.0;
+                    let msg_ptr = msg.into_raw();
                     // Fire-and-forget: a fault here is isolated (worker survives), result dropped.
+                    let mut original: *mut u8 = std::ptr::null_mut();
                     let _ = crate::fault::with_async_boundary(|| {
-                        call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr)
+                        original = call_worker_handler(msg_fn as *mut u8, msg_env as *mut u8, on_msg_has_env, msg_ptr);
                     });
+                    release_handler_temps(msg_ptr, original);
                 }
                 WorkerMsg::Close => {
                     // Run onShutdown (if any), then exit the loop. Fault in onShutdown is isolated.
@@ -862,11 +1107,11 @@ pub unsafe extern "C" fn lin_worker_new(
 
     let ptr = lin_alloc(std::mem::size_of::<LinWorker>()) as *mut LinWorker;
     std::ptr::write(ptr, LinWorker {
+        kind: HANDLE_KIND_WORKER,
+        rc: std::sync::atomic::AtomicU32::new(1),
         tx,
-        handle: Some(handle),
-        closed: false,
-        on_msg_cls,
-        on_close_cls,
+        handle: Mutex::new(Some(handle)),
+        closed: std::sync::atomic::AtomicBool::new(false),
     });
     ptr
 }
@@ -875,13 +1120,19 @@ pub unsafe extern "C" fn lin_worker_new(
 /// deep-copied for transfer (Option C). On handler fault, returns an `Error` object. Sending to
 /// a closed/dead worker returns an `Error` (§24.6.5).
 #[no_mangle]
-pub unsafe extern "C" fn lin_worker_request(worker: *mut LinWorker, msg: *mut u8) -> *mut u8 {
-    if worker.is_null() || (*worker).closed {
+pub unsafe extern "C-unwind" fn lin_worker_request(worker: *mut LinWorker, msg: *mut u8) -> *mut u8 {
+    if worker.is_null() || (*worker).closed.load(std::sync::atomic::Ordering::Acquire) {
         return make_error_tagged("worker is closed");
     }
-    let msg_copy = crate::transfer::lin_transfer_clone(msg as *const u8);
+    // A message that cannot cross a thread boundary is an Error result (nothing is left allocated).
+    let msg_copy = match crate::transfer::transfer_clone_checked(msg as *const u8) {
+        Ok(c) => c,
+        Err(e) => return make_error_tagged(&e),
+    };
     let (reply_tx, reply_rx) = std::sync::mpsc::channel::<WorkerReply>();
-    if (*worker).tx.send(WorkerMsg::Request { msg: SendPtr(msg_copy), reply: reply_tx }).is_err() {
+    // A send that fails, or one that lands after the worker stopped reading (it raced `close`), leaves
+    // the message in the channel or in the returned error: `MsgBox` releases it when dropped.
+    if (*worker).tx.send(WorkerMsg::Request { msg: MsgBox(msg_copy), reply: reply_tx }).is_err() {
         return make_error_tagged("worker is dead");
     }
     match reply_rx.recv() {
@@ -894,36 +1145,44 @@ pub unsafe extern "C" fn lin_worker_request(worker: *mut LinWorker, msg: *mut u8
 /// Fire-and-forget message to a worker (spec §24.6: `message`); the reply is discarded. The
 /// message is deep-copied for transfer. Sending to a closed worker is a no-op.
 #[no_mangle]
-pub unsafe extern "C" fn lin_worker_message(worker: *mut LinWorker, msg: *mut u8) {
-    if worker.is_null() || (*worker).closed {
+pub unsafe extern "C-unwind" fn lin_worker_message(worker: *mut LinWorker, msg: *mut u8) {
+    if worker.is_null() || (*worker).closed.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
+    // `message` has no result to carry an Error, so a message that cannot cross faults (C-unwind, so
+    // it reaches the surrounding boundary) -- before anything is queued, with no partial copy left.
     let msg_copy = crate::transfer::lin_transfer_clone(msg as *const u8);
-    let _ = (*worker).tx.send(WorkerMsg::Message { msg: SendPtr(msg_copy) });
+    // A failed send, or one that raced `close` and is never read, is released by `MsgBox`'s drop.
+    let _ = (*worker).tx.send(WorkerMsg::Message { msg: MsgBox(msg_copy) });
 }
 
 /// Close a worker (spec §24.6: `close`): send the shutdown sentinel (the worker drains queued
 /// messages first, then runs `onShutdown`), and join the thread. Idempotent.
 #[no_mangle]
 pub unsafe extern "C" fn lin_worker_close(worker: *mut LinWorker) {
-    if worker.is_null() || (*worker).closed {
+    worker_close(worker, true);
+}
+
+/// Close `worker` (idempotent): send the shutdown sentinel and, when `join`, wait for the thread.
+/// Without `join` (the last handle released, #420) the thread is detached: it drains its queue, runs
+/// `onShutdown`, releases its private env and exits on its own. The closing thread touches no
+/// closure: the worker owns only private copies (see `LinWorker`), so this can run on any thread.
+unsafe fn worker_close(worker: *mut LinWorker, join: bool) {
+    if worker.is_null() {
         return;
     }
-    (*worker).closed = true;
+    // Take the slot lock BEFORE testing `closed`: a loser of a concurrent close then waits here until
+    // the winner has finished (joined and released), and only then sees `closed` set.
+    let mut slot = (*worker).handle.lock().unwrap_or_else(|e| e.into_inner());
+    if (*worker).closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let _ = (*worker).tx.send(WorkerMsg::Close);
-    if let Some(h) = (*worker).handle.take() {
-        let _ = h.join();
-    }
-    // The worker thread has now exited and will never touch the handler/onClose closures again,
-    // so it is safe (and single-threaded) to drop the owning reference taken in `lin_worker_new`.
-    // Clear the slots so a second `close` (idempotent, §24.6.5) cannot double-release.
-    let on_msg_cls = std::mem::replace(&mut (*worker).on_msg_cls, std::ptr::null_mut());
-    if !on_msg_cls.is_null() {
-        crate::memory::lin_closure_release(on_msg_cls);
-    }
-    let on_close_cls = std::mem::replace(&mut (*worker).on_close_cls, std::ptr::null_mut());
-    if !on_close_cls.is_null() {
-        crate::memory::lin_closure_release(on_close_cls);
+    if let Some(h) = slot.take() {
+        if join {
+            let _ = h.join();
+        }
+        // else: dropping the JoinHandle detaches the thread.
     }
 }
 
@@ -960,6 +1219,8 @@ mod parallel_tests {
             // Passthrough: a plain scalar element flows through unchanged.
             let v3 = alloc_tagged(TAG_INT64, 3u64);
             lin_array_push_tagged(tasks, v3 as *const u8);
+            // push_tagged took the value; the box shell is still ours.
+            crate::tagged::lin_tagged_free_box(v3);
 
             let out = lin_parallel(tasks as *mut u8) as *mut crate::array::LinArray;
             assert_eq!(lin_array_length(out), 3);
@@ -987,4 +1248,123 @@ mod parallel_tests {
             crate::tagged::lin_tagged_free_box(boxed_p2);
         }
     }
+
+    static KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Handler that keeps a worker-private array and returns a +1 reference to it (the
+    /// `var cache` returned from a handler shape).
+    unsafe extern "C-unwind" fn keep_and_return(_msg: *mut u8) -> *mut u8 {
+        let kept = KEPT.load(std::sync::atomic::Ordering::SeqCst) as *mut crate::array::LinArray;
+        crate::memory::lin_rc_retain(kept as *mut u32);
+        alloc_tagged(crate::tagged::TAG_ARRAY, kept as u64)
+    }
+
+    /// Regression: a worker reply must be a deep copy, never an alias of worker-private state
+    /// (non-atomic refcounts would race across threads), and the worker must release the original
+    /// reply and the transferred message (no leaks, no double-free; ASan-sensitive).
+    #[test]
+    fn worker_reply_is_deep_copied() {
+        unsafe {
+            let kept = lin_array_alloc(2);
+            let one = alloc_tagged(TAG_INT64, 1u64);
+            lin_array_push_tagged(kept, one as *const u8);
+            lin_tagged_release(one);
+            KEPT.store(kept as usize, std::sync::atomic::Ordering::SeqCst);
+
+            let w = lin_worker_new(
+                keep_and_return as *mut u8, std::ptr::null_mut(), 0,
+                std::ptr::null_mut(), std::ptr::null_mut(), 0,
+                std::ptr::null_mut(), std::ptr::null_mut(),
+            );
+            let msg = alloc_tagged(TAG_INT64, 7u64);
+            let reply = lin_worker_request(w, msg);
+            lin_worker_message(w, msg);
+            lin_worker_close(w);
+            lin_tagged_release(msg);
+
+            assert_eq!(lin_get_tag(reply), crate::tagged::TAG_ARRAY);
+            let reply_arr = (*(reply as *const TaggedVal)).payload as *mut crate::array::LinArray;
+            assert_ne!(reply_arr, kept, "reply must not alias the worker's kept array");
+            assert_eq!(lin_array_length(reply_arr), 1);
+            // The worker released its +1 on the original reply: only our `kept` reference remains.
+            assert_eq!((*kept).refcount, 1);
+            lin_tagged_release(reply);
+            crate::array::lin_array_release(kept);
+        }
+    }
+
+    unsafe extern "C-unwind" fn null_handler(_msg: *mut u8) -> *mut u8 {
+        std::ptr::null_mut()
+    }
+
+    unsafe fn plain_worker() -> *mut LinWorker {
+        lin_worker_new(
+            null_handler as *mut u8, std::ptr::null_mut(), 0,
+            std::ptr::null_mut(), std::ptr::null_mut(), 0,
+            std::ptr::null_mut(), std::ptr::null_mut(),
+        )
+    }
+
+    /// #420: a worker handle is shared by several threads (it is atomically refcounted). Closing it
+    /// concurrently from two threads, while a third keeps messaging it, must neither race on the
+    /// `closed` flag / join-handle slot nor double-release (TSan + ASan sensitive); the last
+    /// release then frees the handle.
+    #[test]
+    fn worker_handle_concurrent_close_and_release() {
+        for _ in 0..50 {
+            unsafe {
+                let w = plain_worker();
+                handle_retain(w as *const u8);
+                handle_retain(w as *const u8);
+                let addr = w as usize;
+                let t1 = std::thread::spawn(move || {
+                    lin_worker_close(addr as *mut LinWorker);
+                    handle_release(addr as *const u8);
+                });
+                let t2 = std::thread::spawn(move || {
+                    lin_worker_close(addr as *mut LinWorker);
+                    handle_release(addr as *const u8);
+                });
+                let t3 = std::thread::spawn(move || {
+                    for i in 0..20 {
+                        let m = alloc_tagged(TAG_INT64, i as u64);
+                        lin_worker_message(addr as *mut LinWorker, m);
+                        lin_tagged_release(m);
+                    }
+                });
+                t1.join().unwrap();
+                t2.join().unwrap();
+                t3.join().unwrap();
+                // The creator's own reference: the worker is already closed, so this only frees it.
+                handle_release(w as *const u8);
+            }
+        }
+    }
+
+    /// #420: releasing the last reference of a worker that was never closed closes it WITHOUT a join
+    /// and frees the handle; the detached thread drains its queue and releases its own state.
+    #[test]
+    fn worker_last_release_closes_and_detaches() {
+        unsafe {
+            let w = plain_worker();
+            let m = alloc_tagged(TAG_INT64, 5u64);
+            lin_worker_message(w, m);
+            lin_tagged_release(m);
+            handle_release(w as *const u8);
+        }
+    }
+}
+
+/// `v is Worker` / `v is ThreadPool` (ADR-132): does the boxed value `p` hold a `TAG_HANDLE` of the
+/// given kind (1 = thread pool, 2 = worker)? Null and every other tag are false.
+#[no_mangle]
+pub unsafe extern "C" fn lin_is_handle_kind(p: *const u8, kind: u32) -> u8 {
+    if p.is_null() {
+        return 0;
+    }
+    let tv = &*(p as *const crate::tagged::TaggedVal);
+    if tv.tag != crate::tagged::TAG_HANDLE || tv.payload == 0 {
+        return 0;
+    }
+    (*(tv.payload as *const u32) == kind) as u8
 }

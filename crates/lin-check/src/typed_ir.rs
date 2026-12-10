@@ -43,6 +43,20 @@ pub struct TypedModule {
     /// copied here (a warm build must not see aliases a cold one would not). Side-channel metadata.
     #[serde(default)]
     pub sum_aliases: Vec<(String, Type)>,
+    /// This module's identity tag (hash of its source): the `@<tag>` of every declaration id it
+    /// made (`Type::decl_id`). Empty for tag-less checks (unit tests, the LSP).
+    #[serde(default)]
+    pub module_tag: String,
+    /// `(id, params, resolved body)` of EVERY `type` declaration this module made (exported or
+    /// not), so a cache hit can re-register them: a `Named(id)` reference may reach another module
+    /// through a re-export or an imported function's signature (stage 3).
+    #[serde(default)]
+    pub decls: Vec<(String, Vec<String>, Type)>,
+    /// Whether the checker ran in the trusted-stdlib `lenient_json` mode. The monomorphizer merges
+    /// generic argument bindings with the checker's compatibility rule (`compat::keep_established_binding`)
+    /// and must evaluate it under the same flag.
+    #[serde(default)]
+    pub lenient_json: bool,
 }
 
 /// One `replace <name> = <expr>` override (ADR-046). See `TypedModule::replacements`.
@@ -139,6 +153,11 @@ pub struct ImportSlot {
     /// `{module_key}_{symbol}` from it instead of from `name`. `None` for ordinary imports.
     #[serde(default)]
     pub symbol: Option<String>,
+    /// The export is a value (any top-level `val` that is not a function literal), including one of
+    /// function TYPE such as `makeAdder(1)`. Such an export has no `{module_key}_{name}` function
+    /// symbol; it is read through the exporter's module global.
+    #[serde(default)]
+    pub is_value: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -356,6 +375,7 @@ impl TypedExpr {
                 } else {
                     crate::types::LambdaSet::singleton(*lambda_id)
                 },
+                opaque: false,
             },
             TypedExpr::MakeObject { ty, .. } => ty.clone(),
             TypedExpr::MakeArray { ty, .. } => ty.clone(),

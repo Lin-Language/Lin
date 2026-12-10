@@ -19,7 +19,7 @@ use crate::tagged::{
     TaggedVal, tagged_as_f64, lin_unbox_ptr, lin_tagged_clone,
     TAG_NULL, TAG_BOOL, TAG_INT8, TAG_INT16, TAG_INT32, TAG_INT64,
     TAG_UINT8, TAG_UINT16, TAG_UINT32, TAG_UINT64, TAG_FLOAT32, TAG_FLOAT64,
-    TAG_STR, TAG_ARRAY, TAG_RECORD, TAG_MAP,
+    TAG_STR, TAG_ARRAY, TAG_RECORD, TAG_MAP, TAG_SUMNODE,
     alloc_tagged, string_map_shape,
 };
 use crate::map::{LinMap, KEY_KIND_STRING};
@@ -125,6 +125,15 @@ unsafe fn validate(
 ) -> Result<(), String> {
     let kind = desc.u8_at(node);
     let (tag, payload) = tag_payload(value);
+
+    // A keep-packed sum node is validated through its map view.
+    if tag == TAG_SUMNODE && kind != KIND_JSON {
+        let m = crate::map::dynamic_to_map(value as *const TaggedVal);
+        let boxed = alloc_tagged(TAG_MAP, m as u64);
+        let r = validate(boxed as *const u8, desc, node, path, cx);
+        crate::tagged::lin_tagged_release(boxed);
+        return r;
+    }
 
     match kind {
         KIND_JSON => Ok(()),
@@ -269,7 +278,8 @@ unsafe fn validate(
                         };
                         let field_present = !field.is_null() && (*field).tag != TAG_NULL;
                         if !field_present {
-                            if nullable { continue; }
+                            // A key that is present with the value `null` satisfies an `AnyVal` field.
+                            if nullable || (!field.is_null() && desc.u8_at(val_off) == KIND_JSON) { continue; }
                             return Err(format!("missing required field \"{}\" at {}", key, path));
                         }
                         let base_len = path.len();
@@ -298,13 +308,14 @@ unsafe fn validate(
                         let val_off = desc.u32_at(cur + 2 + klen + 1) as usize;
                         cur += 2 + klen + 1 + 4;
                         // lin_record_get_field returns OWNED +1 box (or null for missing/null field).
-                        let k = crate::string::lin_string_literal(key.as_ptr(), key.len() as u32);
-                        let field_box = crate::sealed::lin_record_get_field(sealed, k);
+                        let (declared, field_box) = crate::sealed::record_get_field_found(sealed, key.as_bytes());
                         let field_present = !field_box.is_null()
                             && (*(field_box as *const TaggedVal)).tag != TAG_NULL;
                         if !field_present {
                             if !field_box.is_null() { crate::tagged::lin_tagged_release(field_box); }
-                            if nullable { continue; }
+                            // A declared `AnyVal` field reading null is the value `null`; a key the record
+                            // does not declare at all is still missing.
+                            if nullable || (declared && desc.u8_at(val_off) == KIND_JSON) { continue; }
                             return Err(format!("missing required field \"{}\" at {}", key, path));
                         }
                         let base_len = path.len();
@@ -464,7 +475,7 @@ unsafe fn num_as_f64(tag: u8, payload: u64) -> f64 {
 
 /// Integer value of any numeric tag, sign-extending the narrow signed tags and zero-extending
 /// the unsigned ones. A float-tagged value truncates (callers check integrality first).
-unsafe fn num_as_i128(tag: u8, payload: u64) -> i128 {
+pub(crate) unsafe fn num_as_i128(tag: u8, payload: u64) -> i128 {
     match tag {
         TAG_FLOAT32 | TAG_FLOAT64 => tagged_as_f64(tag, payload) as i128,
         TAG_UINT64 => payload as u128 as i128,
@@ -537,6 +548,21 @@ unsafe fn decode(
     path: &mut String,
     in_map: bool,
 ) -> Result<Option<*mut u8>, String> {
+    // A PACKED record (`TAG_RECORD`: a typed or un-annotated record boxed to `AnyVal`) at ANY level is
+    // decoded through its map view, so the numeric conversions (`3` -> `3.0`) and the structural
+    // checks run as for wire data, and the result never aliases a differently laid-out struct. An
+    // unchanged result is the converted map (an independent copy), not the original record.
+    if !value.is_null() && (*value == TAG_RECORD || *value == TAG_SUMNODE) {
+        let m = crate::map::dynamic_to_map(value as *const TaggedVal);
+        let boxed = alloc_tagged(TAG_MAP, m as u64);
+        let r = decode(boxed as *const u8, desc, node, path, in_map);
+        let out = match r {
+            Ok(None) => Ok(Some(crate::tagged::lin_tagged_clone(boxed as *const u8))),
+            other => other,
+        };
+        crate::tagged::lin_tagged_release(boxed);
+        return out;
+    }
     let wrapped = desc.u8_at(node) == KIND_CONV;
     let n = unwrap_node(desc, node);
     let cx = Cx { is_mode: false, in_map };
@@ -1037,7 +1063,8 @@ unsafe fn decode_object(
             crate::map::lin_map_get_bytes(map, key.as_ptr(), key.len() as u32)
         };
         if field.is_null() || (*field).tag == TAG_NULL {
-            if nullable { continue; }
+            // A key present with `null` satisfies an `AnyVal` field (agrees with `is`).
+            if nullable || (!field.is_null() && desc.u8_at(val_off) == KIND_JSON) { continue; }
             err = Some(format!("missing required field \"{}\" at {}", key, path));
             break;
         }
@@ -1072,7 +1099,7 @@ unsafe fn decode_object(
 /// the target's value representation), or a fresh `Error` object on the first mismatch
 /// (ADR-031). The input is borrowed (never consumed).
 #[no_mangle]
-pub unsafe extern "C" fn lin_from_json(value: *const u8, desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_from_json(value: *const u8, desc: *const u8) -> *mut u8 {
     let d = Desc { base: desc };
     let mut path = String::from("$");
     match decode(value, &d, 0, &mut path, false) {
@@ -1092,7 +1119,7 @@ pub unsafe extern "C" fn lin_from_json(value: *const u8, desc: *const u8) -> *mu
 /// so the narrowed binding must already carry the target representation (`in_map: true` is the
 /// "strict numerics" flag).
 #[no_mangle]
-pub unsafe extern "C" fn lin_matches_schema(value: *const u8, desc: *const u8) -> u8 {
+pub unsafe extern "C-unwind" fn lin_matches_schema(value: *const u8, desc: *const u8) -> u8 {
     let d = Desc { base: desc };
     let mut p = String::new();
     validate(value, &d, 0, &mut p, Cx { is_mode: true, in_map: true }).is_ok() as u8

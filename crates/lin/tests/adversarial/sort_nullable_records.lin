@@ -1,0 +1,16 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { length, sort } from "std/array"
+
+// #356: sorting an array of nullable records goes through the boxed generic `sort`; the `var i` cell
+// captured by its `.for` callback sits in the `else` arm and must be freed at the end of that arm.
+type P = { "x": Int32, "name": String }
+
+val sorting = (): Null =>
+  val v0: P | Null = { "x": 2, "name": "q" }
+  val v1: P | Null = null
+  val so: (P | Null)[] = [v0, v1, v0].sort((a, b) => 0)
+  print("sorted ${length(so)} ${toString(so)}")
+  null
+
+sorting()

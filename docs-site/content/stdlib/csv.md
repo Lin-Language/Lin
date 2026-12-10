@@ -28,7 +28,7 @@ named columns (others are never allocated).
 #### `parse`
 
 ```lin
-val parse = (s: String, opts: CsvOptions = {  }): String[][] | Error
+val parse = (s: String, opts: CsvOptions = {}): String[][] | Error
 ```
 
 Parse a CSV document into positional records (a list of rows, each a list of String fields).
@@ -52,7 +52,7 @@ parse("a,b\n1,2")  // [["a", "b"], ["1", "2"]]
 #### `parseWithHeader`
 
 ```lin
-val parseWithHeader = (s: String, opts: CsvOptions = {  }): { String: String }[] | Error
+val parseWithHeader = (s: String, opts: CsvOptions = {}): { String: String }[] | Error
 ```
 
 Parse a CSV document whose first row is a header, mapping each subsequent data row to a
@@ -68,7 +68,7 @@ omit trailing keys, extra fields are dropped).
 #### `stringify`
 
 ```lin
-val stringify = (csvRows: String[][], opts: CsvOptions = {  }): String
+val stringify = (csvRows: String[][], opts: CsvOptions = {}): String
 ```
 
 Serialize positional rows to a CSV document. A field is quoted only when it contains the
@@ -80,7 +80,7 @@ delimiter, a `"`, a CR, or an LF (embedded `"` is doubled); rows are LF-terminat
 #### `stringifyRecords`
 
 ```lin
-val stringifyRecords = (records: { String: String }[], opts: CsvOptions = {  }): String
+val stringifyRecords = (records: { String: String }[], opts: CsvOptions = {}): String
 ```
 
 Serialize keyed records to a CSV document with a header row. The header is the union of all keys
@@ -95,7 +95,7 @@ across all records; a record missing a column emits an empty field.
 #### `rows`
 
 ```lin
-val rows = (src: Stream<UInt8[]>, opts: CsvOptions = {  }): Stream<String[]>
+val rows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<String[]>
 ```
 
 Lazily parse a byte stream into a stream of CSV rows (`String[]` per row), quote-aware so a
@@ -108,7 +108,7 @@ quoted field may span newlines without splitting the row. Memory is bounded; a m
 #### `recordRows`
 
 ```lin
-val recordRows = (src: Stream<UInt8[]>, opts: CsvOptions = {  }): Stream<{ String: String }>
+val recordRows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<{ String: String }>
 ```
 
 Lazily parse a byte stream into a stream of keyed records, using the first row as the header.
