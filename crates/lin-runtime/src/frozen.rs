@@ -288,7 +288,7 @@ unsafe fn repack_ptr_array_to_inline(arr: *mut LinArray) {
 /// Mirrors `freeze_sealed` but operates on a payload pointer (no refcount field, no size field).
 /// `desc` is the heap-only field descriptor (the same format walked by `release_payload_fields`
 /// in sealed.rs). NULL descriptor → no heap fields → no-op.
-unsafe fn freeze_sealed_payload(payload: *mut u8, desc: *const u8) {
+pub(crate) unsafe fn freeze_sealed_payload(payload: *mut u8, desc: *const u8) {
     if payload.is_null() || desc.is_null() {
         return;
     }
@@ -461,6 +461,28 @@ unsafe fn immortalize_word(ptr: *mut u8, kind: u8) {
         CAP_CLOSURE => immortalize_closure(ptr),
         _ => {}
     }
+}
+
+/// A value is being stored into a container that is already immortal (a module global's aggregate
+/// after its once-initialiser ran): the container is shared by every thread, so what it holds must
+/// be immortal too or readers on different threads would retain and release it with plain,
+/// non-atomic counts. Seals the stored value in place, keeping its layout so later mutation through
+/// the owner's reference stays visible.
+#[inline]
+pub(crate) unsafe fn immortalize_stored(tag: u8, payload: u64) {
+    if payload == 0 || !matches!(tag, TAG_STR | TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE | TAG_FUNCTION) {
+        return;
+    }
+    let prev = KEEP_LAYOUT.with(|k| k.replace(true));
+    freeze_payload(tag, payload);
+    KEEP_LAYOUT.with(|k| k.set(prev));
+}
+
+/// `immortalize_stored` for a packed (0xFE) slot's heap fields.
+pub(crate) unsafe fn immortalize_stored_payload(payload: *mut u8, desc: *const u8) {
+    let prev = KEEP_LAYOUT.with(|k| k.replace(true));
+    freeze_sealed_payload(payload, desc);
+    KEEP_LAYOUT.with(|k| k.set(prev));
 }
 
 /// Seal a closure and everything it captured.
@@ -973,6 +995,38 @@ mod tests {
 
             crate::tagged::lin_tagged_free_box(boxed);
             // Shells are IMMORTAL — not freed (program-lifetime semantics for frozen graphs).
+        }
+    }
+
+    /// A value stored into an immortal map or array (a module global's container) becomes
+    /// immortal; a store into an ordinary container leaves the value mortal.
+    #[test]
+    fn store_into_immortal_container_immortalizes_the_value() {
+        use crate::array::{lin_array_push, lin_array_release};
+        use crate::map::{lin_map_alloc, lin_map_set, KEY_KIND_STRING};
+        use crate::string::lin_string_literal;
+        unsafe {
+            let key = lin_string_literal(b"k".as_ptr(), 1);
+
+            let mortal_map = lin_map_alloc(0, KEY_KIND_STRING);
+            let inner = lin_array_alloc(4);
+            let tv = crate::tagged::TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: inner as u64 };
+            lin_map_set(mortal_map, key, &tv);
+            assert!((*inner).refcount < IMMORTAL_RC, "a mortal container must not immortalise its values");
+
+            let shared_map = lin_map_alloc(0, KEY_KIND_STRING);
+            freeze_map(shared_map);
+            lin_map_set(shared_map, key, &tv);
+            assert!((*inner).refcount >= IMMORTAL_RC, "map store into an immortal map");
+
+            let shared_arr = lin_array_alloc(4);
+            freeze_array(shared_arr);
+            let pushed = lin_array_alloc(4);
+            let cell = pushed as u64;
+            lin_array_push(shared_arr, &cell as *const u64 as *const u8, TAG_ARRAY);
+            assert!((*pushed).refcount >= IMMORTAL_RC, "array push into an immortal array");
+
+            lin_array_release(shared_arr);
         }
     }
 }

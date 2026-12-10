@@ -398,6 +398,7 @@ pub unsafe extern "C" fn lin_sealed_array_push_slot(arr: *mut LinArray) -> *mut 
 pub unsafe extern "C" fn lin_sealed_array_push(arr: *mut LinArray, src: *const u8) {
     let slot = lin_sealed_array_push_slot(arr);
     std::ptr::copy_nonoverlapping(src, slot, (*arr).elem_stride as usize);
+    seal_packed_slot_if_immortal(arr, slot);
 }
 
 /// Push an element by copying `stride` bytes from a STANDALONE sealed struct `obj` (skipping its
@@ -408,6 +409,7 @@ pub unsafe extern "C" fn lin_sealed_array_push_struct(arr: *mut LinArray, obj: *
     if obj.is_null() { return; }
     let slot = lin_sealed_array_push_slot(arr);
     std::ptr::copy_nonoverlapping(obj.add(crate::sealed::SEALED_HEADER), slot, (*arr).elem_stride as usize);
+    seal_packed_slot_if_immortal(arr, slot);
 }
 
 /// Push an element by copying its payload AND retaining each heap field per the descriptor, leaving
@@ -426,6 +428,7 @@ pub unsafe extern "C" fn lin_sealed_array_push_struct_retaining(arr: *mut LinArr
     if *(obj as *const u32) < crate::string::IMMORTAL_RC {
         crate::sealed::retain_sealed_payload_fields(slot, desc);
     }
+    seal_packed_slot_if_immortal(arr, slot);
 }
 
 /// `arr[idx] = record`: overwrite element `idx`'s payload with `stride` bytes from standalone sealed
@@ -450,6 +453,7 @@ pub unsafe extern "C" fn lin_sealed_array_set(arr: *mut LinArray, idx: i64, obj:
     if *(obj as *const u32) < crate::string::IMMORTAL_RC {
         crate::sealed::retain_sealed_payload_fields(slot, desc);
     }
+    seal_packed_slot_if_immortal(arr, slot);
 }
 
 // -------------------------------------------------------------------------
@@ -536,6 +540,9 @@ pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *con
 #[no_mangle]
 pub unsafe extern "C" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sptr: *mut u8) {
     if sptr.is_null() { return; }
+    if (*arr).refcount >= crate::string::IMMORTAL_RC {
+        crate::frozen::immortalize_stored(crate::tagged::TAG_RECORD, sptr as u64);
+    }
     let len = (*arr).len;
     let cap = (*arr).cap;
     if len == cap {
@@ -650,6 +657,9 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_get_ptr(arr: *const LinArra
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_set(arr: *mut LinArray, idx: i64, new_sptr: *mut u8) {
     if arr.is_null() || new_sptr.is_null() { return; }
+    if (*arr).refcount >= crate::string::IMMORTAL_RC {
+        crate::frozen::immortalize_stored(crate::tagged::TAG_RECORD, new_sptr as u64);
+    }
     let len = (*arr).len as i64;
     let actual = if idx < 0 { len + idx } else { idx };
     if actual < 0 || actual >= len {
@@ -775,9 +785,28 @@ pub unsafe extern "C" fn lin_sealed_any_to_tagged(arr: *const LinArray) -> *mut 
     }
 }
 
+/// A store into an immortal array (a module global's container) immortalises the stored value.
+#[inline]
+unsafe fn store_tagged_into_immortal(arr: *const LinArray, tagged: *const crate::tagged::TaggedVal) {
+    if !arr.is_null() && (*arr).refcount >= crate::string::IMMORTAL_RC && !tagged.is_null() {
+        crate::frozen::immortalize_stored((*tagged).tag, (*tagged).payload);
+    }
+}
+
+/// A packed record written into an immortal 0xFE array has its heap fields sealed.
+#[inline]
+unsafe fn seal_packed_slot_if_immortal(arr: *const LinArray, slot: *mut u8) {
+    if (*arr).refcount >= crate::string::IMMORTAL_RC {
+        crate::frozen::immortalize_stored_payload(slot, (*arr).elem_desc);
+    }
+}
+
 /// Push an element. `elem_ptr` points to the value; `tag` is the type tag.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *const u8, tag: u8) {
+    if (*arr).refcount >= crate::string::IMMORTAL_RC {
+        crate::frozen::immortalize_stored(tag, *(elem_ptr as *const u64));
+    }
     // A SEALED (0xFE) destination: the static type said "tagged record array" (the `sealed` bit is
     // not part of type identity, so it can be dropped across generic/union seams — e.g. a packed
     // map value fetched back via `std/object.get`), but the runtime buffer is packed with
@@ -866,6 +895,7 @@ pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *co
 /// The array takes ownership of the inner heap value (no retain performed).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged: *const u8) {
+    store_tagged_into_immortal(arr, tagged as *const crate::tagged::TaggedVal);
     // SEALED (0xFE) destination: pack instead of blind-copying a 16-byte TaggedVal into the
     // stride-sized packed buffer (see `lin_array_push`). Same move contract: the array takes
     // ownership of the inner heap value, so the inner object is consumed (released) after its
@@ -943,6 +973,7 @@ pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const 
     use crate::tagged::*;
     if arr.is_null() { return; }
     let elem_tag = (*arr).elem_tag;
+    store_tagged_into_immortal(arr, tagged);
     // SEALED (0xFE) destination: pack the boxed record element into a fresh packed slot. This
     // previously fell into the flat-coercion `else` below and hit its `_ => {}` arm — the push
     // was SILENTLY DROPPED (the "throwaway copy / lost mutation" symptom). `lin_push_dyn` has
@@ -1306,6 +1337,7 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
 pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
     use crate::tagged::*;
     if arr.is_null() { return; }
+    store_tagged_into_immortal(arr, tagged);
     let len = (*arr).len as i64;
     let actual = if idx < 0 { len + idx } else { idx };
     if actual < 0 || actual >= len { return; }

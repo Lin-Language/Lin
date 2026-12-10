@@ -332,6 +332,8 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         }
     }
     cg.set_uses_async(uses_async);
+    // Only these modules reach the runtime's thread spawners (`std/http` through `lin_serve`).
+    cg.set_seal_globals(imported_modules.keys().any(|k| matches!(k.as_str(), "std/async" | "std/event" | "std/http")));
 
     // Point coverage at the main module's source (canonical absolute path so llvm-cov can
     // locate the file when reporting).

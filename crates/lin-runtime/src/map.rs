@@ -1128,6 +1128,14 @@ pub(crate) unsafe fn lin_map_alloc_mixed(hint: u32, key_kind: u32) -> *mut LinMa
     m
 }
 
+/// A store into an immortal map (a module global's container) immortalises the stored value.
+#[inline]
+unsafe fn store_into_immortal(map: *const LinMap, val: *const TaggedVal) {
+    if (*map).refcount >= IMMORTAL_RC && !val.is_null() {
+        crate::frozen::immortalize_stored((*val).tag, (*val).payload);
+    }
+}
+
 /// Insert / overwrite `key -> *val` (String map).
 ///
 /// A scalar value stored into a map already committed to that scalar tag, under a key whose hash is
@@ -1182,6 +1190,7 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
 #[inline(never)]
 unsafe fn lin_map_set_slow(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if map.is_null() { return; }
+    store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
@@ -1286,6 +1295,7 @@ pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const
 #[inline(never)]
 unsafe fn lin_map_set_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if map.is_null() { return; }
+    store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
@@ -1501,6 +1511,7 @@ pub unsafe extern "C" fn lin_map_set_bytes(
     val: *const TaggedVal,
 ) {
     if map.is_null() { return; }
+    store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
