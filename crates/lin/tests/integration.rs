@@ -53818,7 +53818,8 @@ print("done")
 fn test_rest_anyval_union_store_and_generic_max_min_do_not_leak_per_iteration() {
     let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
 import {{ range, for }} from "std/iter"
-import {{ max, min }} from "std/array"
+import {{ max, min, length }} from "std/array"
+import {{ toString }} from "std/string"
 
 // (`...others` alone: a field bound next to it, `{{ "a": x, ...others }}`, is a borrowed union read of its own that
 // the lowerer does not release either, a separate leak)
@@ -53828,6 +53829,7 @@ val rest = (o: AnyVal): AnyVal =>
 val mk = (b: Boolean): String | Int32 => if b then "a payload string long enough to be heap allocated" else 5
 var j: AnyVal = [1, "x"]
 var t = 0
+val warm = toString(length(j))
 range(0, {n}).for(i =>
   val r = rest({{ "a": i, "b": "kept", "c": [i] }})
   j[0] = mk(true)
@@ -54340,6 +54342,7 @@ val fs: ((P) => Int64)[] = [sum, dbl, bump]
 val rs: ((P) => P)[] = [ident, mk, getcap]
 val gs: ((N) => String)[] = [nm]
 val ps: ((Int64, P) => Int64)[] = [add3]
+val warm = toString(length(gs))
 var acc: Int64 = 0
 range(0, {n}).for(i =>
   val q: P = {{ "x": i, "y": 2 }}
