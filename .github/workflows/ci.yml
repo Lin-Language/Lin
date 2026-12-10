@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}) [${{ matrix.runner }}]
     runs-on: ${{ matrix.runner }}
     # The macOS leg is informational: it runs and reports, but a failure there does not fail CI.
     continue-on-error: ${{ matrix.os == 'macos-latest' }}
@@ -42,6 +42,14 @@ jobs:
         include:
           - os: ubuntu-22.04
             runner: blacksmith-8vcpu-ubuntu-2204
+          - os: ubuntu-22.04
+            runner: blacksmith-4vcpu-ubuntu-2204
+          - os: ubuntu-22.04
+            runner: blacksmith-16vcpu-ubuntu-2204
+          - os: ubuntu-22.04
+            runner: blacksmith-32vcpu-ubuntu-2204
+          - os: ubuntu-22.04
+            runner: ubuntu-22.04
           - os: macos-latest
             runner: macos-latest
 
@@ -247,8 +255,12 @@ jobs:
   # builds ship next to `lin` on Linux, then links the stdlib + example suites with it as fully
   # static binaries — the configuration a user with no C compiler gets.
   bundled-toolchain:
-    name: Bundled toolchain (static musl, Linux)
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    name: Bundled toolchain (static musl, Linux) [${{ matrix.runner }}]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, blacksmith-2vcpu-ubuntu-2204, blacksmith-4vcpu-ubuntu-2204, blacksmith-8vcpu-ubuntu-2204]
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
@@ -342,8 +354,12 @@ jobs:
   # the new IR backend (the AST path masks several latent leaks; ASan catches the
   # use-after-frees they hide).
   asan:
-    name: ASan (LinIR path, Linux)
-    runs-on: blacksmith-16vcpu-ubuntu-2204
+    name: ASan (LinIR path, Linux) [${{ matrix.runner }}]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, blacksmith-4vcpu-ubuntu-2204, blacksmith-8vcpu-ubuntu-2204, blacksmith-16vcpu-ubuntu-2204, blacksmith-32vcpu-ubuntu-2204]
     env:
       # Line tables only: sanitizer reports still symbolize file:line, but the archive stays small enough for fast links.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -474,8 +490,12 @@ jobs:
   # #[test] suite — which includes multi-threaded tests (concurrent Shared get/set, etc.) —
   # under TSan, building std instrumented via -Zbuild-std (requires the rust-src component).
   tsan:
-    name: TSan (lin-runtime, Linux)
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    name: TSan (lin-runtime, Linux) [${{ matrix.runner }}]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, blacksmith-2vcpu-ubuntu-2204, blacksmith-4vcpu-ubuntu-2204, blacksmith-8vcpu-ubuntu-2204]
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
@@ -556,8 +576,12 @@ jobs:
           key: tsan-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
 
   vscode-extension:
-    name: VS Code extension (JS tests)
-    runs-on: blacksmith-2vcpu-ubuntu-2204
+    name: VS Code extension (JS tests) [${{ matrix.runner }}]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, blacksmith-2vcpu-ubuntu-2204]
     defaults:
       run:
         working-directory: editors/vscode
