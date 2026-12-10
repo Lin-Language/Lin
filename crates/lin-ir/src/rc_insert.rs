@@ -1796,11 +1796,15 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &C
         IndexSet { value, obj_ty, .. } if *value == t => {
             if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) && base == Use::Consume {
                 Use::ConsumeP
-            } else if matches!(obj_ty, Type::Map { .. } | Type::Object { sealed: false, .. })
+            } else if matches!(obj_ty, Type::Map { .. } | Type::Object { .. } | Type::Named(_))
                 && matches!(func.repr_of(t), crate::repr::Repr::Boxed(_))
             {
                 // a boxed union stored into a map / open object goes to `lin_map_set{,_int,_tagged_key}`
-                // as is, which copies the tag and retains the payload: the caller keeps its box
+                // as is, which copies the tag and retains the payload: the caller keeps its box. A record
+                // written through `IndexSet` (one with a recursive-sum field, say, which is not lowered to
+                // `FieldSet`) does the same: `emit_record_set_by_name` hands the box as is to
+                // `lin_record_set_field`, which stores into the slot like `store_field_slot`, and an unpacked
+                // record is a map (`emit_map_set`)
                 Use::Borrow
             } else if matches!(obj_ty, Type::TypeVar(_) | Type::Union(_)) && matches!(func.repr_of(t), crate::repr::Repr::Boxed(_)) {
                 // a boxed union stored into a dynamic (`AnyVal` / union) container: codegen dispatches on the key and
