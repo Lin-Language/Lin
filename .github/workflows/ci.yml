@@ -86,13 +86,13 @@ jobs:
 
       - name: Build the leak-count runtime (leak-oracle tests skip without it)
         if: runner.os == 'Linux'
-        run: scripts/build-leakcount-runtime.sh
+        run: |
+          scripts/build-leakcount-runtime.sh
+          # The leak-count tests skip silently when the runtime is absent; fail instead (Linux only).
+          echo "LIN_REQUIRE_LEAKCOUNT_RUNTIME=1" >> "$GITHUB_ENV"
 
       - name: Test
         timeout-minutes: 75
-        env:
-          # The leak-count tests skip silently when target/leakcount-runtime is absent; fail instead.
-          LIN_REQUIRE_LEAKCOUNT_RUNTIME: ${{ runner.os == 'Linux' && '1' || '' }}
         run: cargo test --workspace
 
       - name: Benchmark IR snapshot gate

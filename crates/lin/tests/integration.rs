@@ -10422,7 +10422,7 @@ fn assert_no_per_call_leak(prog: impl Fn(u32) -> String, tag: &str) {
     let b = live_allocs_with_leak_runtime(&prog(240), &format!("{tag}_b"));
     let (Some(a), Some(b)) = (a, b) else {
         assert!(
-            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none(),
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none_or(|v| v != "1"),
             "leak-count runtime not built (scripts/build-leakcount-runtime.sh)"
         );
         return;
