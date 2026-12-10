@@ -329,3 +329,34 @@ print(depth(build(3)))
         assert!(!packed(field), "a field `{field}` mentioning AnyVal must keep the sum boxed");
     }
 }
+
+// A function-typed variant field survives a sub-union conversion (materialise then project): the
+// projector hands the node the boxed copy of the entry, so the closure itself is stored and called.
+#[test]
+fn test_sum_function_field_survives_sub_union_conversion() {
+    let src = r##"import { print } from "std/io"
+type Leaf = { "t": "leaf", "s": String }
+type Wrap = { "t": "wrap", "n": Int32, "f": (Int32) => Int32 }
+type Pair = { "t": "pair", "a": Val, "b": Val }
+type Val = Leaf | Wrap | Pair
+val name = (v: Val): String => match v
+  is Leaf => v["s"]
+  else =>
+    val w = v
+    "w(${inner(w)})"
+val inner = (v: Val): String => match v
+  is Wrap => "wrap ${v["f"](v["n"])}"
+  is Pair => "${name(v["a"])},${name(v["b"])}"
+  else => "?"
+val v: Val = { "t": "wrap", "n": 2, "f": (n: Int32): Int32 => n + 40 }
+print(name(v))
+val p: Val = { "t": "pair", "a": v, "b": { "t": "leaf", "s": "x" } }
+print(name(p))
+"##;
+    let expected = vec!["w(wrap 42)", "w(w(wrap 42),x)"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}

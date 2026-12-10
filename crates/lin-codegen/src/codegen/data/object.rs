@@ -2863,7 +2863,9 @@ impl<'ctx> Codegen<'ctx> {
                     } else {
                         self.unbox_tagged_val_to_type(tagged, fty)
                     };
-                    v.push((k.clone(), val, fty.clone(), None));
+                    // A tagged field's value is the boxed `TaggedVal*` clone, whatever the slot type is.
+                    let val_ty = if Self::field_slot(fty).is_tagged() { Type::TypeVar(u32::MAX) } else { fty.clone() };
+                    v.push((k.clone(), val, val_ty, None));
                 }
                 v
             };
