@@ -106,14 +106,17 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// After a runtime call that DEEP-COPIES its boxed argument (`shared`/`set`/`request`/`message`),
+    /// After a runtime call that takes its own copy or retained reference of a boxed argument
+    /// (`shared`/`set`/`request`/`message` deep-copy; the stream constructors retain),
     /// reclaim the box `box_arg_for_runtime` created (the caller owns it; an already-boxed union
     /// argument was passed through and is untouched). A raw sum value was materialised into a fresh
     /// map owned by the box alone, so it is released in full. A scalar / string / array / function /
     /// map was boxed BORROWING its payload, so only the 16-byte shell is freed (cached small-int and
-    /// bool boxes are immutable statics that `lin_tagged_free_box` skips). Other kinds (sealed and
-    /// unsealed objects, whose boxing may retain) are left as they were.
-    pub(crate) fn release_materialised_sum_box(&mut self, orig: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool) {
+    /// bool boxes are immutable statics that `lin_tagged_free_box` skips). A value whose boxing yields
+    /// a fresh owned payload (`box_value_yields_fresh_owned`, e.g. a sealed record materialised into
+    /// a map) is released in full. Other kinds (unsealed objects, whose boxing may retain) are left
+    /// as they were.
+    pub(crate) fn release_materialised_sum_box(&mut self, orig: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool, repr: Option<&lin_ir::repr::Repr>) {
         if boxed == orig || !boxed.is_pointer_value() {
             return;
         }
@@ -121,6 +124,12 @@ impl<'ctx> Codegen<'ctx> {
         // A raw sum / nullable record was materialised or boxed over a retained struct into a box
         // that owns its payload alone: release it in full.
         if (raw_sum || raw_nr) && orig.is_pointer_value() {
+            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            return;
+        }
+        // Only a value that really is a packed struct was materialised into a fresh map; a boxed-repr
+        // value of the same static type is the caller's own map and must not be released here.
+        if Self::box_value_yields_fresh_owned(ty) && repr.is_some_and(|r| r.packed_struct_fields().is_some()) {
             self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
             return;
         }
