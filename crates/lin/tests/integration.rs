@@ -57082,3 +57082,318 @@ fn test_recursive_record_array_field_writes_through_packed_params_and_aliases_ar
         assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
     }
 }
+
+// ── #736 / #737 ──────────────────────────────────────────────────────────────────────────────
+
+/// Checks `prog(2)` prints `expected` plainly, under the exact ownership verifier and under ASan +
+/// LeakSanitizer, then that the live-allocation count is flat from 10 to 300 iterations.
+fn assert_looped_program_sound(prog: &dyn Fn(u32) -> String, expected: &[&str], tag: &str) {
+    let src = prog(2);
+    assert_eq!(run(&src), expected, "{tag}: plain run");
+    assert_eq!(run_rc_exact(&src), expected, "{tag}: LIN_VERIFY_RC=exact");
+    if let Some(out) = run_asan_case_full(&src, None, true, true, false) {
+        assert_eq!(out, expected, "{tag}: ASan");
+    }
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime_env(&prog(10), &format!("{tag}_a"), &[]),
+        live_allocs_with_leak_runtime_env(&prog(300), &format!("{tag}_b"), &[]),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "{tag}: live allocations grew with the iteration count ({a} -> {b})");
+}
+
+const P_OR_ERROR_DECLS: &str = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type P = { "x": Int32, "name": String }
+val parseP = (s: String): P | Error =>
+  if s == "bad" then
+    { "type": "error", "message": "bad ${s}" }
+  else
+    { "x": 1, "name": s }
+val step2 = (p: P | Error): String | Error =>
+  match p
+    is Error => p
+    else => p["name"]
+"#;
+
+#[test]
+fn test_p_or_error_literal_error_branch_matches_and_narrows_736() {
+    let prog = |k: u32| {
+        format!(
+            "{P_OR_ERROR_DECLS}range(0, {k}).for(i =>
+  val s = if i % 2 == 0 then \"bad\" else \"ok${{i}}\"
+  val r = parseP(s)
+  match r
+    is Error => print(\"E:${{r[\"message\"]}}\")
+    else => print(r[\"name\"])
+  val q = step2(parseP(s))
+  match q
+    is Error => print(\"F:${{q[\"message\"]}}\")
+    is String => print(q)
+)
+"
+        )
+    };
+    assert_looped_program_sound(&prog, &["E:bad bad", "F:bad bad", "ok1", "ok1"], "p_or_error_736");
+}
+
+#[test]
+fn test_error_literal_needs_the_error_tag_736() {
+    // `is Error` tests `"type" == "error"` at runtime, so a record with any other tag is not an
+    // `Error` (it used to type-check and then take the wrong arm / crash).
+    let err = run_expect_err(
+        r#"type P = { "x": Int32, "name": String }
+val parseP = (s: String): P | Error =>
+  if s == "bad" then { "type": "parse", "message": "bad" } else { "x": 1, "name": s }
+"#,
+    );
+    assert!(err.contains("must be the literal \"error\""), "{err}");
+    let err = run_expect_err("val e: Error = { \"type\": \"parse\", \"message\": \"bad\" }\n");
+    assert!(err.contains("Expected literal type \"error\", got \"parse\""), "{err}");
+}
+
+#[test]
+fn test_nested_sum_literal_inside_sum_array_literal_736() {
+    let prog = |k: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ join }} from "std/string"
+import {{ map, for, range }} from "std/iter"
+type Circle = {{ "kind": "circle", "r": Float64 }}
+type Group = {{ "kind": "group", "items": Shape[], "name": String }}
+type Shape = Circle | Group
+val describe = (s: Shape): String =>
+  match s
+    is Circle => "C"
+    is Group => "G(${{s["name"]}}:[${{join(s["items"].map(describe), ",")}}])"
+val mkC = (i: Int32): Shape => {{ "kind": "circle", "r": 1.0 }}
+range(0, {k}).for(i =>
+  val g: Shape = {{ "kind": "group", "name": "g${{i}}", "items": [mkC(1), {{ "kind": "group", "name": "inner", "items": [mkC(3), {{ "kind": "circle", "r": 2.0 }}] }}] }}
+  print(describe(g))
+)
+"#
+        )
+    };
+    assert_looped_program_sound(&prog, &["G(g0:[C,G(inner:[C,C])])", "G(g1:[C,G(inner:[C,C])])"], "nested_sum_lit_736");
+}
+
+#[test]
+fn test_local_recursive_closure_over_sum_and_other_returns_736() {
+    let prog = |k: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+type Nil = {{ "k": "nil" }}
+type Cons = {{ "k": "cons", "v": String, "rest": L }}
+type L = Nil | Cons
+type P = {{ "a": Int32, "s": String }}
+val count = (l: L): Int32 =>
+  val lenL = (q: L): Int32 =>
+    match q
+      is Cons => 1 + lenL(q["rest"])
+      is Nil => 0
+  lenL(l)
+val run = (l: L, pre: String): String =>
+  var calls = 0
+  val cat = (q: L): String =>
+    calls = calls + 1
+    match q
+      is Cons => "${{pre}}${{q["v"]}},${{cat(q["rest"])}}"
+      is Nil => "."
+  val r = cat(l)
+  "${{r}}#${{calls}}"
+val opt = (n: Int32): Int32 | Null =>
+  val g = (k: Int32): Int32 | Null =>
+    if k == 0 then null
+    else
+      val x = g(k - 1)
+      if x is Null then k else x + k
+  g(n)
+val rec = (n: Int32): P =>
+  val h = (k: Int32): P =>
+    if k == 0 then {{ "a": 0, "s": "" }}
+    else
+      val p = h(k - 1)
+      {{ "a": p["a"] + k, "s": "${{p["s"]}}${{k}}" }}
+  h(n)
+range(0, {k}).for(i =>
+  val l: L = {{ "k": "cons", "v": "a${{i}}", "rest": {{ "k": "cons", "v": "b", "rest": {{ "k": "nil" }} }} }}
+  print(toString(count(l)))
+  print(run(l, "p"))
+  print(toString(opt(i + 1)))
+  print(rec(i + 1)["s"])
+)
+"#
+        )
+    };
+    let expected = ["2", "pa0,pb,.#3", "1", "1", "2", "pa1,pb,.#3", "3", "12"];
+    assert_looped_program_sound(&prog, &expected, "local_rec_closure_736");
+}
+
+#[test]
+fn test_generic_call_into_wider_union_keeps_the_value_736() {
+    let prog = |k: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+val pick = <T>(c: Boolean, a: T, b: T): T => if c then a else b
+range(0, {k}).for(i =>
+  val u: String | Null = pick(true, "u${{i}}", null)
+  print(toString(u))
+  val w: String | Int32 | Null = pick(true, "w${{i}}", null)
+  print(toString(w))
+  val x: String | Int32 | Null = pick(false, "x", 3)
+  print(toString(x))
+  val z: Int32 | Null = pick(true, 5, null)
+  print(toString(z))
+)
+"#
+        )
+    };
+    assert_looped_program_sound(&prog, &["u0", "w0", "3", "5", "u1", "w1", "3", "5"], "generic_wider_union_736");
+}
+
+#[test]
+fn test_iter_of_local_heap_arrays_keeps_its_elements_737() {
+    let prog = |k: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ iterOf, for, range }} from "std/iter"
+import {{ length }} from "std/array"
+type P = {{ "s": String, "n": Int32 }}
+type Tree = {{ "v": Int32, "kids": Tree[] }}
+val sumKids = (x: Tree): Int32 =>
+  var s = 0
+  iterOf(x["kids"]).for(k => s = s + k["v"] + length(k["kids"]))
+  s
+range(0, {k}).for(i =>
+  val ss: String[] = ["a${{i}}", "b${{i}}"]
+  iterOf(ss).for(p => print(p))
+  val ps: P[] = [{{ "s": "p${{i}}", "n": i }}]
+  iterOf(ps).for(p => print(p["s"]))
+  val t = Tree.fromJson({{ "v": i, "kids": [{{ "v": 2, "kids": [] }}, {{ "v": 3, "kids": [{{ "v": 4, "kids": [] }}] }}] }})
+  if t is Tree then print(sumKids(t))
+)
+"#
+        )
+    };
+    assert_looped_program_sound(&prog, &["a0", "b0", "p0", "6", "a1", "b1", "p1", "6"], "iter_of_local_737");
+}
+
+const NARROWED_TREE_DECLS: &str = r#"import { print } from "std/io"
+import { for, range, map, reduce } from "std/iter"
+import { length, push } from "std/array"
+type Tree = { "v": Int32, "kids": Tree[] }
+type P = { "s": String, "n": Int32 }
+val lenP = (ks: Tree[]): Int32 => length(ks)
+val sumT = (ks: Tree[]): Int32 => ks.reduce(0, (a, k) => a + k["v"] + sumT(k["kids"]))
+val leaf = (v: Int32): Tree => { "v": v, "kids": [] }
+"#;
+
+#[test]
+fn test_closure_capturing_a_narrowed_union_binding_737() {
+    // Top level: `r` is the `Tree | Error` global narrowed by `is Tree`, captured by the callbacks.
+    let src = format!(
+        r#"{NARROWED_TREE_DECLS}val r = Tree.fromJson({{ "v": 1, "kids": [{{ "v": 2, "kids": [] }}, {{ "v": 3, "kids": [{{ "v": 4, "kids": [] }}] }}] }})
+if r is Tree then
+  for(r["kids"], k => print("${{k["v"]}} ${{lenP(r["kids"])}} ${{length(k["kids"])}}"))
+  r["kids"].for(k => print(sumT(r["kids"])))
+  push(r["kids"], leaf(5))
+  print(sumT(r["kids"]))
+"#
+    );
+    let expected = vec!["2 2 0", "3 2 1", "9", "9", "14"];
+    assert_eq!(run(&src), expected);
+    assert_eq!(run_rc_exact(&src), expected);
+    if let Some(out) = run_asan_case_full(&src, None, true, true, false) {
+        assert_eq!(out, expected);
+    }
+
+    // Function-local narrowings (`is Tree`, a `match` else arm, a `T | Null` check), in a loop.
+    let prog = |k: u32| {
+        format!(
+            r#"{NARROWED_TREE_DECLS}val f = (i: Int32): Int32 =>
+  val r = Tree.fromJson({{ "v": i, "kids": [{{ "v": 2, "kids": [] }}, {{ "v": 3, "kids": [] }}] }})
+  var s = 0
+  if r is Tree then r["kids"].for(k => s = s + k["v"] + length(r["kids"]) + r["v"])
+  s
+val g = (x: P | Error): String[] => match x
+  is Error => []
+  else => [1, 2].map(n => "${{x["s"]}}${{n}}")
+val h = (x: P | Null): String[] => if x is P then [1, 2].map(n => "${{x["s"]}}${{n}}") else []
+range(0, {k}).for(i =>
+  print(f(i))
+  print(g({{ "s": "q${{i}}", "n": 1 }}))
+  print(h({{ "s": "z", "n": i }}))
+)
+"#
+        )
+    };
+    let expected = ["9", "[\"q01\", \"q02\"]", "[\"z1\", \"z2\"]", "11", "[\"q11\", \"q12\"]", "[\"z1\", \"z2\"]"];
+    assert_looped_program_sound(&prog, &expected, "narrowed_capture_737");
+}
+
+const THREAD_GLOBAL_DECLS: &str = r#"import { print } from "std/io"
+import { async, await, frozen, worker, request, close, parallel } from "std/async"
+import { length } from "std/array"
+import { reduce, range, map } from "std/iter"
+type Tree = { "v": Int32, "kids": Tree[] }
+val leaf = (v: Int32): Tree => { "v": v, "kids": [] }
+val mk = (d: Int32): Tree => if d == 0 then leaf(1) else { "v": d, "kids": range(0, 3).map(i => mk(d - 1)) }
+val sumT = (ks: Tree[]): Int32 => ks.reduce(0, (a, k) => a + k["v"] + sumT(k["kids"]))
+"#;
+
+#[test]
+fn test_thread_thunks_reject_shared_module_globals_737() {
+    // Directly, through a called function, from `parallel` / `worker`, and a module-level `var`.
+    let cases = [
+        ("val g: Tree[] = [mk(2)]\nval p = async(() => sumT(g))\nprint(await(p))\n", "module-level `val g`"),
+        (
+            "val g: Tree[] = [mk(2)]\nval work = (n: Int32): Int32 => sumT(g) + n\nval p = async(() => work(1))\nprint(await(p))\n",
+            "through `work`",
+        ),
+        ("val g: Tree[] = [mk(2)]\nval ps = parallel([() => sumT(g), () => 1])\n", "module-level `val g`"),
+        (
+            "val g: Tree[] = [mk(2)]\nval w = worker((n: Int32): Int32 => sumT(g) + n, () => null)\nprint(request(w, 1))\nclose(w)\n",
+            "module-level `val g`",
+        ),
+        (
+            "var hits = 0\nval bump = (): Int32 =>\n  hits = hits + 1\n  hits\nval p = async(() => bump())\nprint(await(p))\n",
+            "module-level `var hits`",
+        ),
+    ];
+    for (body, want) in cases {
+        let err = run_expect_err(&format!("{THREAD_GLOBAL_DECLS}{body}"));
+        assert!(err.contains("runs on another thread") && err.contains(want), "{body}\n{err}");
+    }
+
+    // Allowed: a `frozen` global read from 4 tasks + main, scalar/string globals, and a local capture.
+    let src = format!(
+        r#"{THREAD_GLOBAL_DECLS}val kidsOf = (t: Tree): Tree[] => t["kids"]
+val g: Tree[] = frozen([mk(3), mk(2)])
+val n = 7
+val label = "t"
+val work = (k: Int32): Int32 => range(0, k).reduce(0, (acc, i) => acc + sumT(g) + sumT(kidsOf(g[i % 2])) + length(g[0]["kids"]) + n)
+val local = (): Int32 =>
+  val t: Tree[] = [mk(1)]
+  val v = await(async(() => sumT(t)))
+  if v is Error then 0 else v
+val ps = range(0, 4).map(i => async(() => work(20)))
+val mine = work(20)
+val got = ps.map(p => await(p))
+print(mine)
+got.map(r => if r is Error then print(r["message"]) else print(r))
+print("${{label}}${{local()}}")
+"#
+    );
+    let out = run(&src);
+    assert_eq!(out.len(), 6, "{out:?}");
+    assert!(out[1..5].iter().all(|l| *l == out[0]), "{out:?}");
+    assert_eq!(out[5], "t4");
+    if let Some(asan) = run_asan_case_full(&src, None, true, true, false) {
+        assert_eq!(asan, out);
+    }
+}
