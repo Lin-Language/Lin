@@ -780,11 +780,11 @@ unsafe fn sort_perm_uniform_numeric(views: &[TaggedVal]) -> Option<Vec<u32>> {
     }
     match first {
         TAG_INT32 | TAG_INT64 => {
-            let mut keyed: Vec<(i128, u32)> = views
+            let mut keyed: Vec<(i64, u32)> = views
                 .iter()
                 .enumerate()
                 .map(|(i, v)| match sort_num(v.tag, v.payload) {
-                    SortNum::Int(k) => (k, i as u32),
+                    SortNum::Int(k) => (k as i64, i as u32),
                     SortNum::Float(_) => unreachable!("integer tag decoded as float"),
                 })
                 .collect();
