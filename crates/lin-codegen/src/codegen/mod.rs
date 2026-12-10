@@ -1102,13 +1102,18 @@ impl<'ctx> Codegen<'ctx> {
     /// Create the `_ir_gv_{slot}` LLVM global backing a top-level `val`/`var` slot.
     ///
     /// These globals are inherently translation-unit-local: nothing references them by name
-    /// across modules. Cross-module reads of an exported `val` go through a `__val` wrapper
+    /// across modules. Cross-module reads of an exported `val` go through a `__valref` wrapper
     /// FUNCTION (lower.rs), and an imported `var` is only read inside its own module's exported
     /// functions — never by the importer directly. Even though all modules share one LLVM module
     /// (and `_ir_gv_{slot}` names aren't module-prefixed, so two modules can both define slot N),
     /// each `compile_module_from_ir` call keeps its OWN `ir_global_vals` handle map and accesses
     /// the global by handle; LLVM auto-disambiguates the colliding names. So the slots are private
     /// to the defining TU regardless of linkage.
+    ///
+    /// `immutable` applies to the main module's top-level `val`s only: a lazily initialised global
+    /// (an imported module's `val`/`var`, or an entry module an importer reads) is written inside its
+    /// once-guarded init function and is never marked immutable. An imported `val` bound to a literal
+    /// has no global at all (its wrappers return the constant, which LLVM folds into importers).
     ///
     /// `immutable` (a top-level `val`, single-store) → `Internal` linkage. Internal linkage lets
     /// LLVM GlobalOpt prove a single-store-of-a-constant global is itself constant and propagate
@@ -1137,8 +1142,9 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Compile a `LinModule` (produced by `lin_ir::lower_module` + `elide_rc`) to LLVM IR.
     /// This is the sole compilation backend (the legacy TypedAST path has been removed).
-    /// The reserved global slots of once-init "done" flags (`usize::MAX - 1 - id` for an entry-module
-    /// definition, `usize::MAX` for an import's var-init guard). Real slots are small indices.
+    /// The reserved global slots of once-init "done" flags (`usize::MAX - 1 - statement index`, one per
+    /// guarded top-level definition of any module). Real slots are small indices. The flag is stored
+    /// with release and loaded with acquire ordering.
     fn is_init_flag_slot(slot: usize) -> bool {
         slot > usize::MAX - (1 << 24)
     }

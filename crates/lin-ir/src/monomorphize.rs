@@ -1478,7 +1478,7 @@ enum OriginRef {
     /// module. `path` is the module that actually DEFINES the symbol (the origin module itself for
     /// a local sibling, or the origin's own import source for an import-of-import — the symbol lives
     /// under THAT module's mangled prefix, never the intermediate importer's).
-    Sibling { path: String, name: String, ty: Type },
+    Sibling { path: String, name: String, ty: Type, is_value: bool },
     /// A foreign (FFI) binding `name` with type `ty`. Re-declared as a ForeignImport so the raw
     /// symbol resolves.
     Foreign(String, Type),
@@ -1516,11 +1516,12 @@ fn classify_origin_slot(
                     return Some(OriginRef::Intrinsic(intr));
                 }
                 // Otherwise: a real sibling, resolved through a Named symbol under the origin's
-                // mangled prefix (`{key}_{name}` for fns, `{key}_{name}__val` for non-fn vals).
+                // mangled prefix (`{key}_{name}` for fns, `{key}_{name}__valref` for non-fn vals).
                 return Some(OriginRef::Sibling {
                     path: origin_path.to_string(),
                     name: name.clone(),
                     ty: ty.clone(),
+                    is_value: !matches!(value, TypedExpr::Function { .. }),
                 });
             }
             TypedStmt::ForeignImport { bindings, .. } => {
@@ -1571,6 +1572,7 @@ fn classify_origin_slot(
                             path: path.clone(),
                             name: b.name.clone(),
                             ty: b.ty.clone(),
+                            is_value: b.is_value,
                         });
                     }
                 }
@@ -1905,11 +1907,11 @@ fn rehome_free_slot(
             state.rehomed_intrinsics.insert(fresh, name);
             Some(fresh)
         }
-        OriginRef::Sibling { path, name, ty } => {
-            rehome_import_binding(&path, &name, ty, false, state)
+        OriginRef::Sibling { path, name, ty, is_value } => {
+            rehome_import_binding(&path, &name, ty, false, is_value, state)
         }
         OriginRef::Foreign(name, ty) => {
-            rehome_import_binding(origin_path, &name, ty, true, state)
+            rehome_import_binding(origin_path, &name, ty, true, false, state)
         }
     }
 }
@@ -1940,6 +1942,7 @@ fn rehome_import_binding(
     name: &str,
     ty: Type,
     foreign: bool,
+    is_value: bool,
     state: &mut MonoState<'_>,
 ) -> Option<usize> {
     let key = (origin_path.to_string(), name.to_string());
@@ -1992,7 +1995,7 @@ fn rehome_import_binding(
     } else {
         state.rehomed_imports.push(TypedStmt::Import {
             path: origin_path.to_string(),
-            bindings: vec![ImportSlot { name: name.to_string(), slot: fresh, ty, symbol: None }],
+            bindings: vec![ImportSlot { name: name.to_string(), slot: fresh, ty, symbol: None, is_value }],
             span,
         });
     }

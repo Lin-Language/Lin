@@ -1,0 +1,9 @@
+import { print } from "std/io"
+import { for, range } from "std/iter"
+import { MOD } from "./multifile_val_read/consts"
+
+var acc: Int64 = 1
+range(0, 20000000).for(i =>
+  acc = (acc * 31 + i) % MOD
+)
+print(acc)

@@ -33,6 +33,11 @@ pub struct ModuleSignature {
     /// id of an imported type as `Name@<tag>`.
     #[serde(default)]
     pub module_tag: String,
+    /// Exported names bound by a top-level `val` whose value is not a function literal (a value,
+    /// possibly of function type). Importers read these through the module global rather than
+    /// calling a function symbol.
+    #[serde(default)]
+    pub value_exports: std::collections::BTreeSet<String>,
 }
 
 impl ModuleSignature {
@@ -59,11 +64,17 @@ impl ModuleSignature {
         // emitted symbol lives in the Val's `TypedExpr::Function.name` (ADR-074); the source name is
         // `TypedStmt::Val.name`.
         let mut grouped: HashMap<String, Vec<OverloadExport>> = HashMap::new();
+        let mut value_exports = std::collections::BTreeSet::new();
         for stmt in &module.statements {
             if let TypedStmt::Val { name: Some(n), ty, value, .. } = stmt {
                 exports.insert(n.clone(), ty.clone());
                 // Only FUNCTION definitions form overload sets (matching the env's rule). A repeated
                 // non-function name is ordinary shadowing — last wins, recorded only in `exports`.
+                if !matches!(value, TypedExpr::Function { .. }) {
+                    value_exports.insert(n.clone());
+                } else {
+                    value_exports.remove(n);
+                }
                 if let TypedExpr::Function { name, .. } = value {
                     let symbol = name.clone().unwrap_or_else(|| n.clone());
                     grouped
@@ -80,7 +91,7 @@ impl ModuleSignature {
         for (name, members) in &overloads {
             exports.insert(name.clone(), members[0].ty.clone());
         }
-        Self { exports, type_exports: module.exported_types.clone(), overloads, module_tag: module.module_tag.clone() }
+        Self { exports, type_exports: module.exported_types.clone(), overloads, module_tag: module.module_tag.clone(), value_exports }
     }
 
     /// Serialize to bytes (for caching).
