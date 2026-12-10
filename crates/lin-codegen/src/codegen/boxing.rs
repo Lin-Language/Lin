@@ -182,7 +182,7 @@ impl<'ctx> Codegen<'ctx> {
                 | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::Int64 | Type::UInt64
                 | Type::Float32 | Type::Float64 | Type::Bool
                 | Type::Str | Type::StrLit(_)
-                | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. }
+                | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. } | Type::Object { .. }
         );
         if borrowing {
             let ptr_ty = self.context.ptr_type(AddressSpace::default());
