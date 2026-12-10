@@ -681,6 +681,25 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.tagged_release, &[res.into()], "");
                 return projected;
             }
+            // A bare sealed-record element read off an array whose static type is NOT a packed sealed
+            // array: chiefly a recursive record's own `Tree[]` field (`Array(Named("Tree"))`, whose
+            // element the checker unrolls to the record body, #569). Such an array's runtime storage
+            // is not fixed by its type: a literal or `fromJson` builds a tagged (0xFF) array, but a
+            // `map`/`filter` result stored into the field keeps its pointer-backed 0xFD form (every
+            // runtime array primitive dispatches on `elem_tag`, and keep-packed is the design for
+            // sealed arrays crossing into a boxed slot). The raw `lin_array_get` below assumes 0xFF
+            // `LinArrayElem` slots and read a 0xFD struct pointer as a box (a segfault). Read the
+            // element through the dispatching `lin_array_get_tagged` (an owned +1 box for every
+            // elem_tag) and project it into a fresh +1 struct, as the `T | Null` arm above does.
+            if let (Some(fields), Type::Array(_)) = (Self::sealed_fields(result_ty), obj_ty) {
+                let fields = fields.clone();
+                let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
+                    ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
+                let res = self.builder.call(get_tagged_fn, &[container.into(), idx.into()], "ir_aget_rec").try_as_basic_value().unwrap_basic();
+                let projected = self.sealed_project_from(res, &Type::TypeVar(u32::MAX), &fields);
+                self.builder.call(self.rt.tagged_release, &[res.into()], "");
+                return projected;
+            }
             // For TypeVar/Union result, use lin_array_get_tagged so the result is always
             // a valid TaggedVal* regardless of whether the array is flat or tagged.
             if Self::is_union_type(result_ty) {

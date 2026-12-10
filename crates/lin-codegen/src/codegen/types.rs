@@ -280,7 +280,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// `p`, or a pointer to a constant zero `TaggedVal` (tag `TAG_NULL`, payload 0) when `p` is
     /// null, so the tag and payload can be loaded unconditionally and without a branch.
-    fn tagged_or_null_box(&mut self, p: inkwell::values::PointerValue<'ctx>) -> inkwell::values::PointerValue<'ctx> {
+    pub(crate) fn tagged_or_null_box(&mut self, p: inkwell::values::PointerValue<'ctx>) -> inkwell::values::PointerValue<'ctx> {
         let i64_ty = self.context.i64_type();
         let null_box = match self.module.get_global("lin_null_tagged_val") {
             Some(g) => g,
