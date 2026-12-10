@@ -808,7 +808,9 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
         // builds a new +1 value (retaining whatever it copies, `sumnode_project_from_boxed` retains a kept-packed node it
         // unwraps) and only reads its source. Gated on the source's repr the way codegen picks its executor: a same-layout
         // packed struct into a nullable record, or a sum carried as is, is the SAME pointer (`conv::repr_projection_is_fresh`)
-        (SealedRecordBox | NullableRecordProject | SumReproject, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
+        // (`NamedNullableBox` out of a box: a boxed value projected into the raw `Named("T") | Null` record pointer, the
+        // projection the lowerer's deleted `register_nr_projection` registered as owned)
+        (SealedRecordBox | NullableRecordProject | NamedNullableBox | SumReproject, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
         // a nullable sum projected out of an unsealed object / a boxed value / a node of another layout (`conv_nullable_sum_target`)
         (NullableSumConv, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
         _ => None,
