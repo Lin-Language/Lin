@@ -476,22 +476,32 @@ primitive (histogram buckets, "values between X and Y"). Precondition: `arr` is 
 #### `sum`
 
 ```lin
+val sum = (arr: Int32[]): Int32
+val sum = (arr: Int64[]): Int64
+val sum = (arr: Float64[]): Float64
 val sum = <T>(arr: T[]): T
 ```
 
 Sum the elements of `arr`.
 - **`arr`** — an array of numeric elements.
 - **Returns** the sum (`0` for an empty array).
+`Int32[]`, `Int64[]` and `Float64[]` use a native typed fold; any other element type falls back to
+the generic overload below.
 
 #### `product`
 
 ```lin
+val product = (arr: Int32[]): Int32
+val product = (arr: Int64[]): Int64
+val product = (arr: Float64[]): Float64
 val product = <T>(arr: T[]): T
 ```
 
 Multiply the elements of `arr` together.
 - **`arr`** — an array of numeric elements.
 - **Returns** the product (`1` for an empty array).
+`Int32[]`, `Int64[]` and `Float64[]` use a native typed fold; any other element type falls back to
+the generic overload below.
 
 #### `min`
 
