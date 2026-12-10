@@ -1,0 +1,12 @@
+__lin_fn_10: lin_box_int64=1 lin_panic=1
+__lin_fn_11: lin_box_int64=3 lin_tagged_free_box=2 lin_tagged_free_box_if_distinct=2 lin_unbox_int64=2
+__lin_fn_12: lin_unbox_ptr=1
+__lin_fn_7: lin_box_int64=1 lin_panic=1
+__lin_fn_8: lin_box_int64=1 lin_panic=1
+__lin_fn_9: lin_box_int64=1 lin_panic=3
+applyAll: lin_array_length=1 lin_box_int64=1 lin_closure_release=1 lin_sealed_alloc=1 lin_sealed_array_elem_ptr=1 lin_sealed_drop_at_zero=1 lin_sealed_ptr_array_get_ptr=1 lin_tagged_free_box=1 lin_tagged_free_box_if_distinct=1 lin_unbox_int64=1 lin_unbox_ptr=1
+compose: lin_alloc=2
+main: lin_alloc=7 lin_array_release=2 lin_box_array=1 lin_box_int64=2 lin_box_str=1 lin_closure_release=9 lin_panic=3 lin_sealed_drop_at_zero=1 lin_sealed_ptr_array_alloc=1 lin_string_build_n=1 lin_string_release=3 lin_tagged_free_box=3 lin_tagged_free_box_if_distinct=1 lin_tagged_release=1 lin_unbox_int64=1
+makeHandler: lin_alloc=8 lin_box_function=4 lin_closure_release=4 lin_sealed_alloc=4 lin_tagged_free_box=4 lin_tagged_slot_set=4
+push$SObj_kind_Int32_run_Fn: lin_sealed_ptr_array_push=1
+reduce$SObj_kind_Int32_run_Fn_Fn: lin_array_get_tagged=1 lin_box_function=1 lin_box_int32=1 lin_iterable_length=1 lin_tagged_clone=1 lin_tagged_free_box=1 lin_tagged_release=4 lin_unbox_ptr=2
