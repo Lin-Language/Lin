@@ -149,7 +149,7 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    pub(crate) fn compile_ir_intrinsic(&mut self, intrinsic: &lir::Intrinsic, args: &[BasicValueEnum<'ctx>], arg_tys: &[Type], arg_reprs: &[lin_ir::repr::Repr], ret_ty: &Type) -> BasicValueEnum<'ctx> {
+    pub(crate) fn compile_ir_intrinsic(&mut self, intrinsic: &lir::Intrinsic, args: &[BasicValueEnum<'ctx>], arg_tys: &[Type], arg_reprs: &[lin_ir::repr::Repr], arg_taken: &[bool], ret_ty: &Type) -> BasicValueEnum<'ctx> {
         use lir::Intrinsic;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         match intrinsic {
@@ -378,9 +378,16 @@ impl<'ctx> Codegen<'ctx> {
                         // Sum-type unions (Packed(SumNode) repr) are NOT already-boxed TaggedVal*
                         // even though is_union_type returns true — their runtime value is a raw
                         // *SumNode. box_value materializes *SumNode → fresh LinMap → TaggedVal*.
-                        // The IR emits a scope-exit Release for the SumNode (ContainerInsert::Nothing
-                        // leaves it owned), so we must NOT release it here — only release the fresh
-                        // TaggedVal shell we created (tagged_release below handles both shell + inner).
+                        // Who owns the node's reference afterwards depends on the ownership pass: when it took
+                        // the element's class (`arg_taken`) it models this push as consuming the operand and
+                        // emits no release, so the push drops the reference itself once the array slot holds
+                        // its own; otherwise the lowerer's scope-exit Release still balances the caller's
+                        // reference and the push must leave it alone. The fresh TaggedVal shell is released
+                        // below either way (tagged_release handles both shell + inner).
+                        let elem_node_consumed = arg_taken.get(1).copied().unwrap_or(false)
+                            && Self::is_sum_type(&elem_ty)
+                            && elem.is_pointer_value()
+                            && arg_reprs.get(1).map_or(false, |r| r.sumnode_sum_ty().is_some());
                         // A `T | Null` (sealed record) element is a RAW struct pointer-or-null (ADR-095), not
                         // a TaggedVal*, though `is_union_type` says union: box it (TAG_RECORD / TAG_NULL).
                         let elem_repr = arg_reprs.get(1);
@@ -393,8 +400,8 @@ impl<'ctx> Codegen<'ctx> {
                         let elem_is_fresh_box = !Self::is_union_type(&elem_ty) || Self::is_sum_type(&elem_ty) || elem_is_raw_nr;
                         // A packed sum node is stored as a keep-packed `TAG_SUMNODE` box (O(1), shares the
                         // node) instead of a materialised `LinMap`. `lin_push_dyn` retains the node for the
-                        // slot, so only the shell is reclaimed afterwards and the caller keeps its own
-                        // reference.
+                        // slot, so only the shell is reclaimed afterwards; the caller's own reference is
+                        // handled by `elem_node_consumed` below.
                         let elem_is_kp_sum = Self::is_sum_type(&elem_ty)
                             && !elem_is_raw_nr
                             && elem.is_pointer_value()
@@ -432,6 +439,14 @@ impl<'ctx> Codegen<'ctx> {
                             }
                         } else if elem_is_fresh_box && elem_tagged.is_pointer_value() {
                             self.builder.call(self.rt.tagged_release, &[elem_tagged.into()], "");
+                        }
+                        // A consumed raw `*SumNode` element: the slot holds its own reference (the keep-packed
+                        // retain, or the materialized copy a different-layout or dynamic array stores), so the
+                        // caller's is dropped here.
+                        if elem_node_consumed {
+                            let total = Self::sumnode_total_size(&elem_ty);
+                            self.builder.call(self.rt.sumnode_release,
+                                &[elem.into(), self.context.i64_type().const_int(total, false).into()], "");
                         }
                         // `box_nullable_record` retained the struct (+1) and `lin_push_dyn` retained it
                         // again (+1) before the shell release dropped one; the IR already gave the

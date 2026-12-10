@@ -2765,7 +2765,10 @@ impl<'ctx> Codegen<'ctx> {
                             // re-deriving from the static type.
                             let arg_reprs: Vec<lin_ir::repr::Repr> =
                                 args.iter().map(|a| func.repr_of(*a)).collect();
-                            let result = self.compile_ir_intrinsic(intrinsic, &arg_vals, &arg_tys, &arg_reprs, ret_ty);
+                            // Whether the ownership pass took each operand's class: it then owns the operand's
+                            // reference accounting, so an intrinsic that consumes an operand must really drop it.
+                            let arg_taken: Vec<bool> = args.iter().map(|a| func.rc_taken.contains(a)).collect();
+                            let result = self.compile_ir_intrinsic(intrinsic, &arg_vals, &arg_tys, &arg_reprs, &arg_taken, ret_ty);
                             temp_map.insert(*dst, result);
                         }
                         Instruction::MakeObject { dst, fields, spreads, computed_fields, order, ty, stack } => {
