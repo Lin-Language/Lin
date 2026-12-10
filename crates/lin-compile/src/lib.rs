@@ -469,6 +469,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // a single Copy, which is a no-op from the LLVM perspective and lets LLVM
         // fold away any bookkeeping around the now-dead box temp.
         lin_ir::box_unbox_elide::elide_box_unbox(&mut ir_module);
+        lin_ir::unbox_closure_ret::run(&mut ir_module);
         // Bounds-check elision: mark flat-scalar-array Index instructions as
         // `proven_inbounds` when the IR-level analysis proves `0 <= key < len`.
         // Runs last (after all other passes) so it sees the final IR state.
