@@ -845,9 +845,8 @@ impl<'a> AnonRetCx<'a> {
                 else {
                     return None;
                 };
-                let defs = module.statements.iter().filter(|s| matches!(s, TypedStmt::Val { name: Some(n), .. } if n == name)).count();
                 let anon = params.iter().any(|p| is_anon_struct_param(&p.ty)) && !params.iter().any(|p| mentions_generic_tv(&p.ty));
-                (defs == 1 && anon).then(|| (func, Some(path.clone())))
+                anon.then(|| (func, Some(path.clone())))
             }
         }
     }
@@ -1664,6 +1663,7 @@ fn monomorphize_inner(
         rehomed_imports: Vec::new(),
         rehomed_intrinsics: HashMap::new(),
         rehome_binding_cache: HashMap::new(),
+        keep_all_originals,
         rehome_intrinsic_cache: HashMap::new(),
         direct_callable_fn_slots,
         no_capture_fn_slots,
@@ -1686,6 +1686,7 @@ fn monomorphize_inner(
     let mut materialized: Vec<TypedStmt> = Vec::new();
     // Coverage attribution for cross-module specializations: spec slot → origin module path.
     let mut spec_origins: HashMap<usize, String> = HashMap::new();
+    let mut templated: HashSet<usize> = HashSet::new();
     // Steps 3 and 3a run to a JOINT fixpoint: an anon-layout specialisation's body can call a generic
     // at the caller's packed layout (`(o: { "b": Int32 }) => gen(o)`), which queues a native
     // specialisation after step 3 has drained (#507). (Not re-indented, to keep the diff small.)
@@ -1855,6 +1856,12 @@ fn monomorphize_inner(
         });
     }
     if state.worklist.is_empty() && state.anon_worklist.is_empty() {
+        // The kept originals are only known once the specialisation fixpoint has drained; specialise
+        // concrete calls in each newly kept one (import compilation does this up front) and drain
+        // again, since that can queue further specialisations or keep further originals.
+        if !keep_all_originals && specialise_kept_originals(&mut stmts, &mut state, &mut templated) {
+            continue;
+        }
         break;
     }
     }
@@ -2040,7 +2047,10 @@ enum OriginRef {
     /// module. `path` is the module that actually DEFINES the symbol (the origin module itself for
     /// a local sibling, or the origin's own import source for an import-of-import — the symbol lives
     /// under THAT module's mangled prefix, never the intermediate importer's).
-    Sibling { path: String, name: String, ty: Type, is_value: bool },
+    ///
+    /// `symbol` is the exact mangled symbol of one member of an overload set (ADR-074); `None` for
+    /// an ordinary export, whose symbol derives from `name`.
+    Sibling { path: String, name: String, ty: Type, is_value: bool, symbol: Option<String> },
     /// A foreign (FFI) binding `name` with type `ty`. Re-declared as a ForeignImport so the raw
     /// symbol resolves.
     Foreign(String, Type),
@@ -2079,11 +2089,22 @@ fn classify_origin_slot(
                 }
                 // Otherwise: a real sibling, resolved through a Named symbol under the origin's
                 // mangled prefix (`{key}_{name}` for fns, `{key}_{name}__valref` for non-fn vals).
+                let overloaded = origin
+                    .statements
+                    .iter()
+                    .filter(|s| matches!(s, TypedStmt::Val { name: Some(n), .. } if n == name))
+                    .count()
+                    > 1;
+                let symbol = match value {
+                    TypedExpr::Function { name: Some(f), .. } if overloaded => Some(f.clone()),
+                    _ => None,
+                };
                 return Some(OriginRef::Sibling {
                     path: origin_path.to_string(),
                     name: name.clone(),
                     ty: ty.clone(),
                     is_value: !matches!(value, TypedExpr::Function { .. }),
+                    symbol,
                 });
             }
             TypedStmt::ForeignImport { bindings, .. } => {
@@ -2135,6 +2156,7 @@ fn classify_origin_slot(
                             name: b.name.clone(),
                             ty: b.ty.clone(),
                             is_value: b.is_value,
+                            symbol: b.symbol.clone(),
                         });
                     }
                 }
@@ -2469,13 +2491,13 @@ fn rehome_free_slot(
             state.rehomed_intrinsics.insert(fresh, name);
             Some(fresh)
         }
-        OriginRef::Sibling { path, name, ty, is_value } => {
-            let fresh = rehome_import_binding(&path, &name, ty, false, is_value, state)?;
-            register_rehomed_anon_fn(fresh, &path, &name, state);
+        OriginRef::Sibling { path, name, ty, is_value, symbol } => {
+            let fresh = rehome_import_binding(&path, &name, ty, false, is_value, symbol.clone(), state)?;
+            register_rehomed_anon_fn(fresh, &path, &name, symbol.as_deref(), state);
             Some(fresh)
         }
         OriginRef::Foreign(name, ty) => {
-            rehome_import_binding(origin_path, &name, ty, true, false, state)
+            rehome_import_binding(origin_path, &name, ty, true, false, None, state)
         }
     }
 }
@@ -2488,7 +2510,7 @@ fn rehome_free_slot(
 /// read as a packed record (#507 review). (A GENERIC sibling is registered by
 /// `rehome_import_binding` itself.) Replaced exports and overloaded names keep their plain call,
 /// as generic siblings do.
-fn register_rehomed_anon_fn(slot: usize, path: &str, name: &str, state: &mut MonoState<'_>) {
+fn register_rehomed_anon_fn(slot: usize, path: &str, name: &str, symbol: Option<&str>, state: &mut MonoState<'_>) {
     if state.anon_fns.contains_key(&slot) || state.generics.contains_key(&slot) {
         return;
     }
@@ -2497,10 +2519,10 @@ fn register_rehomed_anon_fn(slot: usize, path: &str, name: &str, state: &mut Mon
     }
     let Some(module) = state.imports.get(path) else { return };
     let defs = module.statements.iter().filter(|s| matches!(s, TypedStmt::Val { name: Some(n), .. } if n == name)).count();
-    if defs != 1 {
+    if defs != 1 && symbol.is_none() {
         return;
     }
-    let Some(func) = find_exported_fn(module, name, None) else { return };
+    let Some(func) = find_exported_fn(module, name, symbol) else { return };
     let TypedExpr::Function { params, .. } = &func else { return };
     if params.iter().any(|p| mentions_generic_tv(&p.ty)) || !params.iter().any(|p| is_anon_struct_param(&p.ty)) {
         return;
@@ -2512,19 +2534,18 @@ fn register_rehomed_anon_fn(slot: usize, path: &str, name: &str, state: &mut Mon
     state.anon_fns.insert(slot, AnonFn { name: name.to_string(), func, origin: Some(path.to_string()) });
 }
 
-/// The body of `module`'s top-level generic function `name`, unless the name is overloaded
-/// (ADR-074): a by-name lookup could then select the wrong member (re-homing an overloaded
-/// sibling is not supported at all yet, #668).
-fn generic_sibling_fn(module: &TypedModule, name: &str) -> Option<TypedExpr> {
+/// The body of `module`'s top-level generic function `name`. An overloaded name (ADR-074) is
+/// selected by the member's exact `symbol`; without one a by-name lookup could pick the wrong member.
+fn generic_sibling_fn(module: &TypedModule, name: &str, symbol: Option<&str>) -> Option<TypedExpr> {
     let defs = module
         .statements
         .iter()
         .filter(|s| matches!(s, TypedStmt::Val { name: Some(n), .. } if n == name))
         .count();
-    if defs != 1 {
+    if defs != 1 && symbol.is_none() {
         return None;
     }
-    let func = find_exported_fn(module, name, None)?;
+    let func = find_exported_fn(module, name, symbol)?;
     match &func {
         TypedExpr::Function { params, .. } if params.iter().any(|p| mentions_generic_tv(&p.ty)) => Some(func),
         _ => None,
@@ -2539,29 +2560,36 @@ fn rehome_import_binding(
     ty: Type,
     foreign: bool,
     is_value: bool,
+    symbol: Option<String>,
     state: &mut MonoState<'_>,
 ) -> Option<usize> {
-    let key = (origin_path.to_string(), name.to_string());
+    let key = (origin_path.to_string(), symbol.clone().unwrap_or_else(|| name.to_string()));
     if let Some(&s) = state.rehome_binding_cache.get(&key) {
         return Some(s);
     }
     // A re-homed reference to a sibling that is itself generic must stay a generic call in the
     // importer so the fixpoint specialises it at this body's concrete types; left as a plain
     // Named call it would run the boxed original against unboxed arguments. Trusted stdlib
-    // siblings, replaced exports and overloaded names keep their boxed call.
+    // siblings and replaced exports keep their boxed call.
     let generic_sibling = if foreign
         || origin_path.starts_with("std/")
         || state.replaced.get(origin_path).is_some_and(|s| s.contains(name))
     {
         None
     } else {
-        state.imports.get(origin_path).and_then(|m| generic_sibling_fn(m, name))
+        state.imports.get(origin_path).and_then(|m| generic_sibling_fn(m, name, symbol.as_deref()))
     };
     if generic_sibling.is_some() {
         let existing = state
             .generics
             .iter()
-            .filter(|(_, g)| g.name == name && g.origin.as_deref() == Some(origin_path))
+            .filter(|(_, g)| {
+                g.name == name
+                    && g.origin.as_deref() == Some(origin_path)
+                    && symbol.as_deref().is_none_or(|sym| {
+                        matches!(&g.func, TypedExpr::Function { name: Some(f), .. } if f == sym)
+                    })
+            })
             .map(|(&slot, _)| slot)
             .min();
         if let Some(slot) = existing {
@@ -2591,7 +2619,7 @@ fn rehome_import_binding(
     } else {
         state.rehomed_imports.push(TypedStmt::Import {
             path: origin_path.to_string(),
-            bindings: vec![ImportSlot { name: name.to_string(), slot: fresh, ty, symbol: None, is_value }],
+            bindings: vec![ImportSlot { name: name.to_string(), slot: fresh, ty, symbol, is_value }],
             span,
         });
     }
@@ -2770,6 +2798,10 @@ struct MonoState<'a> {
     /// Dedup: (origin_path, exported-name) → the fresh importer slot already minted for re-homing
     /// a reference to that origin binding (sibling fn / foreign / val). Keeps one binding per use.
     rehome_binding_cache: HashMap<(String, String), usize>,
+    /// Import compilation keeps every generic original (an importer that does not specialise a
+    /// call resolves the boxed symbol), so their bodies are emitted and must not call a generic
+    /// sibling at a concrete type through its boxed ABI.
+    keep_all_originals: bool,
     /// Dedup: (origin_path, intrinsic-name) → fresh importer slot already minted.
     rehome_intrinsic_cache: HashMap<(String, String), usize>,
     /// Module-level slots that name a DIRECT-CALLABLE function: a top-level `val f = (…) => …` or an
@@ -3054,6 +3086,51 @@ fn max_slot_expr(expr: &TypedExpr, m: &mut usize) {
 // Call rewriting
 // ---------------------------------------------------------------------------
 
+/// Inside a kept generic original, specialise the calls to generic functions whose result type and
+/// whole argument subtrees (nested calls and lambda bodies included) are free of the original's type
+/// parameters (`ident(5)` in `<T>(xs: T[]) => ident(5)`): the boxed callee would hand back a boxed
+/// value where the call is typed as a scalar. Calls that depend on a type parameter stay as they are.
+/// The specialisations share keys with real instantiations of the same generic.
+fn specialise_concrete_calls_in_template(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
+    if let TypedExpr::Call { func, args, result_type, .. } = expr {
+        if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
+            let generic = state.generics.contains_key(slot) || state.aliases.contains_key(slot);
+            if generic
+                && !mentions_generic_tv(result_type)
+                && !args.iter().any(expr_mentions_generic_tv)
+            {
+                rewrite_expr(expr, state);
+                return;
+            }
+        }
+    }
+    for_each_child_mut(expr, &mut |c| specialise_concrete_calls_in_template(c, state));
+}
+
+/// Specialise concrete calls in every this-module generic original that the fixpoint kept (still
+/// used as a value, or the target of a boxed-fallback call) and not yet processed. Returns whether any
+/// original was processed.
+fn specialise_kept_originals(stmts: &mut [TypedStmt], state: &mut MonoState<'_>, done: &mut HashSet<usize>) -> bool {
+    let kept: HashSet<usize> = state
+        .used_generic_slots
+        .union(&state.boxed_fallback_used)
+        .copied()
+        .filter(|s| !done.contains(s) && state.generics.get(s).is_some_and(|g| g.origin.is_none()))
+        .collect();
+    if kept.is_empty() {
+        return false;
+    }
+    for stmt in stmts.iter_mut() {
+        if let TypedStmt::Val { slot, value: value @ TypedExpr::Function { .. }, .. } = stmt {
+            if kept.contains(slot) {
+                specialise_concrete_calls_in_template(value, state);
+            }
+        }
+    }
+    done.extend(kept);
+    true
+}
+
 fn rewrite_stmt(stmt: &mut TypedStmt, state: &mut MonoState<'_>) {
     match stmt {
         // The body of a top-level generic function is a TEMPLATE whose param/return types are
@@ -3061,8 +3138,11 @@ fn rewrite_stmt(stmt: &mut TypedStmt, state: &mut MonoState<'_>) {
         // resolvable once the body is cloned and substituted at a concrete instantiation
         // (materialization re-runs `rewrite_expr` on the substituted body). Rewriting the template
         // in place would see an inner call like `id(y:U)` as an unconstrained generic call.
-        TypedStmt::Val { slot, value: TypedExpr::Function { .. }, .. }
-            if state.generics.contains_key(slot) => {}
+        TypedStmt::Val { slot, value, .. } if state.generics.contains_key(slot) && matches!(value, TypedExpr::Function { .. }) => {
+            if state.keep_all_originals {
+                specialise_concrete_calls_in_template(value, state);
+            }
+        }
         TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => rewrite_expr(value, state),
         TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => {
             rewrite_expr(value, state)

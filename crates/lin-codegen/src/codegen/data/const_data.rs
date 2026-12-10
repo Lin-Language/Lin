@@ -5,27 +5,66 @@ use lin_ir::ir as lir;
 use std::collections::{HashMap, HashSet};
 
 impl<'ctx> Codegen<'ctx> {
-    /// `MakeArray` temps that build an empty array nothing can write to: no elements, no spreads,
-    /// and every use of the value (followed through `Copy`/`Phi`) is a retain, a release or a
-    /// `length`. Such an array is one immortal read-only global instead of an allocation per
+    /// `MakeArray` temps that build an array nothing can write to, mapped to the little-endian
+    /// element bytes of the contents (empty for `[]`). Either no elements, or a flat scalar array
+    /// whose every element is a literal constant of the element type. No spreads, and every use of
+    /// the value (followed through `Copy`/`Phi`) is a retain, a release, a `length` or an index
+    /// read. Such an array is one immortal read-only global instead of an allocation per
     /// evaluation (retain/release are no-ops on an immortal refcount).
-    pub(crate) fn const_empty_array_temps(func: &lir::LinFunction) -> HashSet<lir::Temp> {
-        let mut candidates: Vec<lir::Temp> = Vec::new();
+    pub(crate) fn const_array_temps(func: &lir::LinFunction) -> HashMap<lir::Temp, Vec<u8>> {
+        let mut consts: HashMap<lir::Temp, &lir::Const> = HashMap::new();
+        let mut candidates: Vec<(lir::Temp, Vec<u8>)> = Vec::new();
+        for blk in &func.blocks {
+            for ins in &blk.instructions {
+                if let lir::Instruction::Const { dst, val } = ins {
+                    consts.insert(*dst, val);
+                }
+            }
+        }
         for blk in &func.blocks {
             for ins in &blk.instructions {
                 if let lir::Instruction::MakeArray { dst, elements, spreads, elem_ty } = ins {
-                    if elements.is_empty()
-                        && spreads.is_empty()
-                        && func.repr_of(*dst).packed_sealed_array_layout().is_none()
-                        && !matches!(elem_ty, Type::Object { .. } | Type::Named(_))
+                    if !spreads.is_empty()
+                        || func.repr_of(*dst).packed_sealed_array_layout().is_some()
+                        || matches!(elem_ty, Type::Object { .. } | Type::Named(_))
                     {
-                        candidates.push(*dst);
+                        continue;
+                    }
+                    if elements.is_empty() {
+                        candidates.push((*dst, Vec::new()));
+                    } else if Self::is_flat_scalar(elem_ty) {
+                        let mut bytes = Vec::new();
+                        let all_const = elements.iter().all(|e| match consts.get(e) {
+                            Some(lir::Const::Int(v, ty)) if ty == elem_ty && !matches!(elem_ty, Type::Float32 | Type::Float64) => {
+                                match elem_ty {
+                                    Type::Int8 => bytes.extend_from_slice(&(*v as i8).to_ne_bytes()),
+                                    Type::UInt8 => bytes.extend_from_slice(&(*v as u8).to_ne_bytes()),
+                                    Type::Int16 => bytes.extend_from_slice(&(*v as i16).to_ne_bytes()),
+                                    Type::UInt16 => bytes.extend_from_slice(&(*v as u16).to_ne_bytes()),
+                                    Type::Int32 => bytes.extend_from_slice(&(*v as i32).to_ne_bytes()),
+                                    Type::UInt32 => bytes.extend_from_slice(&(*v as u32).to_ne_bytes()),
+                                    _ => bytes.extend_from_slice(&v.to_ne_bytes()),
+                                }
+                                true
+                            }
+                            Some(lir::Const::Float(v, ty)) if ty == elem_ty => {
+                                match elem_ty {
+                                    Type::Float32 => bytes.extend_from_slice(&(*v as f32).to_ne_bytes()),
+                                    _ => bytes.extend_from_slice(&v.to_ne_bytes()),
+                                }
+                                true
+                            }
+                            _ => false,
+                        });
+                        if all_const {
+                            candidates.push((*dst, bytes));
+                        }
                     }
                 }
             }
         }
         if candidates.is_empty() {
-            return HashSet::new();
+            return HashMap::new();
         }
 
         // `forwarded[t]`: temps that take `t`'s value unchanged (`Copy`/`Phi` results).
@@ -42,6 +81,9 @@ impl<'ctx> Codegen<'ctx> {
                         }
                     }
                     lir::Instruction::Retain { .. } | lir::Instruction::Release { .. } => {}
+                    lir::Instruction::Index { key, .. } => {
+                        blocked.insert(*key);
+                    }
                     lir::Instruction::CallIntrinsic { intrinsic: lir::Intrinsic::Length, args, .. } if args.len() == 1 => {}
                     _ => blocked.extend(lin_ir::liveness::instr_use_def(ins).0),
                 }
@@ -63,7 +105,8 @@ impl<'ctx> Codegen<'ctx> {
 
         candidates
             .into_iter()
-            .filter(|&cand| {
+            .filter(|(cand, _)| {
+                let cand = *cand;
                 let mut seen: HashSet<lir::Temp> = HashSet::from([cand]);
                 let mut work = vec![cand];
                 while let Some(t) = work.pop() {
@@ -81,26 +124,54 @@ impl<'ctx> Codegen<'ctx> {
             .collect()
     }
 
-    /// The shared immortal empty array for an element kind: a constant `LinArray` header
-    /// (`IMMORTAL_RC`, `elem_tag`, len 0, cap 0, null data) in rodata. Layout mirrors
-    /// `lin_runtime::array::LinArray`.
-    pub(crate) fn const_empty_array_global(&self, elem_tag: u8) -> inkwell::values::PointerValue<'ctx> {
-        let name = format!("__imm_empty_arr_{elem_tag}");
-        if let Some(g) = self.module.get_global(&name) {
-            return g.as_pointer_value();
+    /// Byte width of one flat scalar element.
+    pub(crate) fn flat_elem_bytes(ty: &Type) -> usize {
+        match ty {
+            Type::Int8 | Type::UInt8 => 1,
+            Type::Int16 | Type::UInt16 => 2,
+            Type::Int32 | Type::UInt32 | Type::Float32 => 4,
+            _ => 8,
         }
+    }
+
+    /// The shared immortal array for an element kind and contents: a constant `LinArray` header
+    /// (`IMMORTAL_RC`, `elem_tag`, len, cap, data pointer) plus a constant data buffer in rodata.
+    /// Layout mirrors `lin_runtime::array::LinArray`. The empty array has null data.
+    pub(crate) fn const_array_global(&self, elem_tag: u8, elem_bytes: usize, data: &[u8]) -> inkwell::values::PointerValue<'ctx> {
+        if let Some(&g) = self.const_array_globals.borrow().get(&(elem_tag, data.to_vec())) {
+            return g;
+        }
+        let name = if data.is_empty() {
+            format!("__imm_empty_arr_{elem_tag}")
+        } else {
+            format!("__imm_arr_{elem_tag}_{}", self.const_array_globals.borrow().len())
+        };
         let i8_ty = self.context.i8_type();
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let len = (data.len() / elem_bytes.max(1)) as u64;
+        let data_ptr = if data.is_empty() {
+            ptr_ty.const_null()
+        } else {
+            let bytes: Vec<_> = data.iter().map(|&b| i8_ty.const_int(b as u64, false)).collect();
+            let arr = i8_ty.const_array(&bytes);
+            let g = self.module.add_global(arr.get_type(), None, &format!("{name}_data"));
+            g.set_constant(true);
+            g.set_initializer(&arr);
+            g.set_linkage(inkwell::module::Linkage::Internal);
+            g.set_unnamed_addr(true);
+            g.set_alignment(8);
+            g.as_pointer_value()
+        };
         let init = self.context.const_struct(
             &[
                 i32_ty.const_int(IMMORTAL_RC as u64, false).into(),
                 i8_ty.const_int(elem_tag as u64, false).into(),
                 i8_ty.array_type(3).const_zero().into(),
-                i64_ty.const_zero().into(),
-                i64_ty.const_zero().into(),
-                ptr_ty.const_null().into(),
+                i64_ty.const_int(len, false).into(),
+                i64_ty.const_int(len, false).into(),
+                data_ptr.into(),
                 i64_ty.const_zero().into(),
                 ptr_ty.const_null().into(),
                 ptr_ty.const_null().into(),
@@ -113,7 +184,9 @@ impl<'ctx> Codegen<'ctx> {
         global.set_linkage(inkwell::module::Linkage::Internal);
         global.set_unnamed_addr(true);
         global.set_alignment(8);
-        global.as_pointer_value()
+        let ptr = global.as_pointer_value();
+        self.const_array_globals.borrow_mut().insert((elem_tag, data.to_vec()), ptr);
+        ptr
     }
 }
 

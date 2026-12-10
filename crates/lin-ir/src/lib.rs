@@ -18,6 +18,7 @@ pub mod redundant_read;
 pub mod repr;
 pub mod sink_pure_val;
 pub mod substr_map_fuse;
+pub mod unbox_closure_ret;
 pub mod getset_map_fuse;
 
 pub use ir::*;
