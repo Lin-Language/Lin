@@ -30591,6 +30591,34 @@ print(opN(null))
     assert_eq!(output, vec!["2003", "2003", "1002", "1002", "9", "0"]);
 }
 
+/// Narrowing an `Ex` to the sub-union `Op` re-projects the node into `Op`'s layout; the `Ex`-typed child slots
+/// are projected fresh (+1) and owned by the new node. Checked under the ASan leak detector and by
+/// live-allocation count (the count must not grow with the number of narrowings).
+#[test]
+fn test_recursive_sub_union_narrowing_does_not_leak_children() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, reduce }} from "std/iter"
+{SUB_UNION_163_PRELUDE}val opS = (o: Op): Int32 => match o
+  is Neg => 1000 + ev(o["x"])
+  is Add => 2000 + ev(o["l"])
+val route = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  else => opS(e)
+val t: Ex = {{ "k": "add", "l": {{ "k": "num", "v": 3 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }} }}
+print(range(0, {n}).reduce(0, (acc, i) => acc + route(t)))
+"#);
+    if let Some(output) = run_asan_case(&prog(3), true, true) {
+        assert_eq!(output, vec!["6009"]);
+    }
+    if let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(60), "sub_union_narrow_a"),
+        live_allocs_with_leak_runtime(&prog(120), "sub_union_narrow_b"),
+    ) {
+        assert_eq!(a, b, "live allocations grow with the number of narrowings ({a} -> {b})");
+    }
+}
+
+
 #[test]
 fn test_recursive_sub_union_narrowed_merge_and_nested_match() {
     // #163: a narrowed sub-union value flowing into a match / if MERGE (`else => e` into an
@@ -52408,4 +52436,243 @@ print(toString(charCode(u, -1)))
 print(toString(charCode(s, -1)))
 "#);
     assert_eq!(output, vec!["7", "8", "9", "5080000", "233", "-1", "233", "106"]);
+}
+
+const SUM_FIELD_IN_VARIANT_DECLS: &str = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "binop", "op": String, "left": Ast, "right": Ast }
+type Ast = Num | BinOp
+type Failure = { "type": "failure", "error": String }
+type Cursor = { "type": "cursor", "node": Ast, "pos": Int32 }
+type Step = Cursor | Failure
+val pos = (s: Step): Int32 =>
+  match s
+    is Cursor => s["pos"]
+    is Failure => -1
+"#;
+
+// A variant whose field is itself a sum type (not a recursive self-child) owns the child node's
+// reference: the child is released exactly once, when the parent node dies.
+#[test]
+fn test_sum_variant_with_sum_typed_field_does_not_leak_under_asan() {
+    let src = format!(
+        r#"{SUM_FIELD_IN_VARIANT_DECLS}
+val run = (): Int32 =>
+  val ast: Ast = {{ "kind": "num", "value": 42 }}
+  val step: Step = {{ "type": "cursor", "node": ast, "pos": 1 }}
+  val inner: Ast = {{ "kind": "binop", "op": "+", "left": ast, "right": {{ "kind": "num", "value": 1 }} }}
+  val step2: Step = {{ "type": "cursor", "node": inner, "pos": 2 }}
+  pos(step) + pos(step2)
+print(run())
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["3"]);
+    }
+}
+
+#[test]
+fn test_sum_variant_with_sum_typed_field_does_not_leak_per_construct() {
+    let prog = |n: u32| {
+        format!(
+            r#"{SUM_FIELD_IN_VARIANT_DECLS}
+range(0, {n}).for(i =>
+  val ast: Ast = {{ "kind": "num", "value": i }}
+  val step: Step = {{ "type": "cursor", "node": ast, "pos": 1 }}
+  val q = pos(step)
+)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sumfield_a"),
+        live_allocs_with_leak_runtime(&prog(500), "sumfield_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): sum-typed variant field leaks its child");
+}
+
+const SUM_FIELD_CONVERSION_DECLS: &str = r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+type Op = Neg | Add
+type Wrap = { "t": "w", "e": Ex }
+type Zero = { "t": "z" }
+type W = Wrap | Zero
+val wrap = (o: Op): W => { "t": "w", "e": o }
+val tagOf = (e: Ex): String => match e
+  is Num => "num"
+  is Neg => "neg"
+  is Add => "add"
+val inner = (w: W): String => match w
+  is Wrap => tagOf(w["e"])
+  is Zero => "zero"
+val route = (e: Ex): String => match e
+  is Num => "num"
+  else => inner(wrap(e))
+"#;
+
+// A sub-union (`Op`, whose variant tags differ from `Ex`'s) stored into an `Ex`-typed field is converted
+// to `Ex`'s layout, so a match on the field dispatches the right variant.
+#[test]
+fn test_sum_variant_field_stores_converted_sub_union_under_asan() {
+    let src = format!(
+        r#"{SUM_FIELD_CONVERSION_DECLS}val n: Ex = {{ "k": "num", "v": 1 }}
+val neg: Ex = {{ "k": "neg", "x": n }}
+val add: Ex = {{ "k": "add", "l": n, "r": neg }}
+print(route(n))
+print(route(neg))
+print(route(add))
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["num", "neg", "add"]);
+    }
+}
+
+#[test]
+fn test_sum_variant_field_converted_sub_union_does_not_leak_per_construct() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ for, range }} from "std/iter"
+{SUM_FIELD_CONVERSION_DECLS}
+val n: Ex = {{ "k": "num", "v": 1 }}
+val add: Ex = {{ "k": "add", "l": n, "r": n }}
+range(0, {n}).for(i =>
+  val s = route(add)
+)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sumconv_a"),
+        live_allocs_with_leak_runtime(&prog(500), "sumconv_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): converted sum field leaks");
+}
+
+const SUM_NULLABLE_FIELD_DECLS: &str = r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+type Op = Neg | Add
+type WrapN = { "t": "w", "e": Ex | Null }
+type WrapE = { "t": "e", "e": Ex }
+type Zero = { "t": "z" }
+type W = WrapN | WrapE | Zero
+val pick = (e: Ex): Op | Null => match e
+  is Num => null
+  else => e
+val wrapN = (o: Op | Null): W => { "t": "w", "e": o }
+val wrapNum = (n: Num): W => { "t": "e", "e": n }
+val tagOf = (e: Ex | Null): String => match e
+  is Null => "null"
+  is Num => "num"
+  is Neg => "neg"
+  is Add => "add"
+val inner = (w: W): String => match w
+  is WrapN => tagOf(w["e"])
+  is WrapE => tagOf(w["e"])
+  is Zero => "zero"
+"#;
+
+// A nullable sub-union (`Op | Null`) stored into an `Ex | Null` field is converted to `Ex`'s tag layout, and a
+// sealed variant record stored into an `Ex` field is converted too; the match on the field dispatches the
+// right variant.
+#[test]
+fn test_sum_variant_field_stores_converted_nullable_sub_union_and_variant_under_asan() {
+    let src = format!(
+        r#"{SUM_NULLABLE_FIELD_DECLS}val n: Ex = {{ "k": "num", "v": 1 }}
+val neg: Ex = {{ "k": "neg", "x": n }}
+val add: Ex = {{ "k": "add", "l": n, "r": neg }}
+print(inner(wrapN(pick(n))))
+print(inner(wrapN(pick(neg))))
+print(inner(wrapN(pick(add))))
+print(inner(wrapNum({{ "k": "num", "v": 4 }})))
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["null", "neg", "add", "num"]);
+    }
+}
+
+#[test]
+fn test_sum_variant_field_converted_nullable_and_variant_do_not_leak_per_construct() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ for, range }} from "std/iter"
+{SUM_NULLABLE_FIELD_DECLS}
+val neg: Ex = {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }}
+range(0, {n}).for(i =>
+  val a = inner(wrapN(pick(neg)))
+  val b = inner(wrapNum({{ "k": "num", "v": i }}))
+)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sumnullconv_a"),
+        live_allocs_with_leak_runtime(&prog(500), "sumnullconv_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): converted sum field leaks");
+}
+
+const SUM_INTO_BOXED_SLOT_DECLS: &str =r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+type Holder = { "t": "h", "v": Ex | String }
+type Empty = { "t": "e" }
+type H = Holder | Empty
+val hold = (e: Ex): H => { "t": "h", "v": e }
+val describe = (h: H): String => match h
+  is Holder => "${h["v"]}"
+  is Empty => "empty"
+"#;
+
+// A sum value stored into a variant field of a boxed-union type (`Ex | String`) is released exactly once:
+// nothing is left behind per construction and nothing is freed early.
+#[test]
+fn test_sum_value_into_boxed_variant_field_does_not_leak_under_asan() {
+    let src = format!(
+        r#"{SUM_INTO_BOXED_SLOT_DECLS}val n: Ex = {{ "k": "num", "v": 1 }}
+val neg: Ex = {{ "k": "neg", "x": n }}
+print(describe(hold(n)))
+print(describe(hold(neg)))
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec![r#"{"k": "num", "v": 1}"#, r#"{"k": "neg", "x": {"k": "num", "v": 1}}"#]);
+    }
+}
+
+#[test]
+fn test_sum_value_into_boxed_variant_field_does_not_leak_per_construct() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ for, range }} from "std/iter"
+{SUM_INTO_BOXED_SLOT_DECLS}
+val n: Ex = {{ "k": "num", "v": 1 }}
+range(0, {n}).for(i =>
+  val s = describe(hold(n))
+)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sumbox_a"),
+        live_allocs_with_leak_runtime(&prog(500), "sumbox_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): boxed variant field leaks its sum operand");
 }

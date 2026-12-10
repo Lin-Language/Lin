@@ -2844,12 +2844,12 @@ impl<'ctx> Codegen<'ctx> {
                                         }
                                     });
                                     if let Some(disc_val) = disc_val {
-                                        let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type)> = fields
+                                        let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)> = fields
                                             .iter()
                                             .filter_map(|(k, t)| {
                                                 temp_map.get(t).map(|v| {
                                                     let vty = func.temp_types.get(t).cloned().unwrap_or(Type::Null);
-                                                    (k.clone(), *v, vty)
+                                                    (k.clone(), *v, vty, Some(func.repr_of(*t).clone()))
                                                 })
                                             })
                                             .collect();
