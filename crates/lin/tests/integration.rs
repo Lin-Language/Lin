@@ -51738,6 +51738,79 @@ print(r["message"])
     assert!(out[0].contains("array length -5 is negative"), "got {out:?}");
 }
 
+#[test]
+fn test_empty_array_literal_adopts_flat_declared_type() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { range, for, map } from "std/iter"
+
+type R = { "xs": Int32[] }
+val lam = (): Int32[] => []
+val lamF = (): Float64[] => []
+val lam64 = (): Int64[] => []
+val lam8 = (): UInt8[] => []
+val named = (): Int32[] =>
+  []
+val viaIf = (b: Boolean): Int32[] => if b then [] else [1]
+val viaMatch = (n: Int32): Int32[] =>
+  match n
+    is 0 => []
+    else => [n]
+val fill = (a: Int32[]): Int32 =>
+  range(0, 20).for(i => a.push(i))
+  a[19]
+val r: R = { "xs": [] }
+val fillF = (a: Float64[]): Float64 =>
+  range(0, 20).for(i => a.push(i * 1.0))
+  a[19]
+val call = (f: () => Int32[]): Int32[] => f()
+val call2 = (f: (Boolean) => Int32[]): Int32[] => f(true)
+val callF = (f: () => Float64[]): Float64[] => f()
+val callF2 = (f: (Boolean) => Float64[]): Float64[] => f(true)
+val mk = (): Int32[] => []
+val mkF = (): Float64[] => []
+val blockTail = (): Int32[] =>
+  val x = 1
+  mk()
+val blockTailF = (): Float64[] =>
+  val x = 1
+  mkF()
+
+print(fill(lam()))
+val f = lamF()
+range(0, 20).for(i => f.push(i * 1.0))
+print(f[19])
+val l = lam64()
+range(0, 20).for(i => l.push(i))
+print(l[19])
+val b = lam8()
+range(0, 20).for(i => b.push(7))
+print(b[19])
+print(fill(named()))
+print(fill(viaIf(true)))
+print(fill(viaMatch(0)))
+print(fill([]))
+print(fill(r["xs"]))
+print(call(() => []).fill())
+print(call2(flag => if flag then [] else [1]).fill())
+val arrs: Int32[][] = range(0, 2).map(i => [])
+print(fill(arrs[0]))
+print(callF(() => []).fillF())
+print(callF2(flag => if flag then [] else [1.0]).fillF())
+val arrsF: Float64[][] = range(0, 2).map(i => [])
+print(fillF(arrsF[0]))
+print(fill(blockTail()))
+print(fillF(blockTailF()))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "19", "19.0", "19", "7", "19", "19", "19", "19", "19", "19", "19", "19", "19.0", "19.0", "19.0",
+            "19", "19.0"
+        ]
+    );
+}
+
 /// #588: a sealed record crossing the closure ABI is boxed by pointer (`TAG_RECORD`) and read back
 /// through the same-descriptor alias. A closure that mutates its record argument therefore mutates
 /// the caller's record, exactly as a direct call does (`101`, `101` below).
