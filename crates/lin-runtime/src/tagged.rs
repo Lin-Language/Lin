@@ -1181,13 +1181,35 @@ pub(crate) unsafe fn retain_tagged_payload(tv: &TaggedVal) {
 }
 
 /// Public wrapper for retain_tagged_payload, used by array.rs and map.rs.
+#[inline(always)]
 pub unsafe fn retain_tagged_payload_pub(tv: &TaggedVal) {
-    retain_tagged_payload(tv);
+    if !is_scalar_tag(tv.tag) {
+        retain_tagged_payload_cold(tv);
+    }
+}
+
+/// True for a tag that never owns a heap payload (null, bool, every int and float width, and the
+/// retired `TAG_OBJECT`).
+#[inline(always)]
+pub(crate) fn is_scalar_tag(tag: u8) -> bool {
+    const SCALARS: u32 = (1 << TAG_NULL) | (1 << TAG_BOOL) | (1 << TAG_INT32) | (1 << TAG_INT64)
+        | (1 << TAG_FLOAT32) | (1 << TAG_FLOAT64) | (1 << TAG_OBJECT) | (1 << TAG_UINT8)
+        | (1 << TAG_INT8) | (1 << TAG_UINT16) | (1 << TAG_INT16) | (1 << TAG_UINT64)
+        | (1 << TAG_UINT32);
+    tag < 32 && (SCALARS >> tag) & 1 != 0
 }
 
 /// Public wrapper for release_tagged_payload, used by map.rs (the typed-map container reuses the
 /// exact object value RC discipline; see ADR-055).
+#[inline(always)]
 pub unsafe fn release_tagged_payload_pub(tv: &TaggedVal) {
+    if !is_scalar_tag(tv.tag) {
+        release_tagged_payload_cold(tv);
+    }
+}
+
+#[inline(never)]
+unsafe fn release_tagged_payload_cold(tv: &TaggedVal) {
     // release_tagged_payload is the body of lin_tagged_release (without the shell free).
     // For simplicity, box the value, release it (which frees the payload), then rebuild — but
     // this would double-free the shell. Instead: inline the payload-only release here.

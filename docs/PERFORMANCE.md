@@ -285,7 +285,9 @@ preserve.
   per-thread scratch ring + record-materializers born MIXED) *shipped* this
   session — but it's **neutral on RAPTOR** precisely because those dominant maps
   are heterogeneous; it wins on genuinely homogeneous scalar maps (`{_:UInt32}`).
-  The cheap structural win (`INITIAL_CAP` 8→4, −1.4 GB, byte-identical IR) shipped.
+  The cheap structural win (`INITIAL_CAP` 8→4, −1.4 GB, byte-identical IR) shipped, and was later
+  reverted to 8 with the SwissTable layout (4 slots hold three entries at the 7/8 limit, so a four-field
+  literal map grew on its last insert).
   See §5.7 for the full memory deep-dive.
 - **No reference-cycle collection** (ADR-024). Cycles between long-lived heap
   objects leak; documented, the fix is to null a field to break the cycle.
@@ -410,7 +412,7 @@ changing what the program *allocates*.
   whole record a value struct; this seals one *field* and keeps reference semantics + removes the map.)
 - **Interp leak fix.** Interp leaked ~34 MB / 1.49 M allocs *per run* (a String-TCO under-release in
   `lin_string_slice`/`char_at`) → **424 B / 27 allocs** (residual = intentional string-interning).
-- **LinMap `INITIAL_CAP` 8→4** (−1.4 GB, byte-identical) — the one cheap structural memory win.
+- **LinMap `INITIAL_CAP` 8→4** (−1.4 GB, byte-identical) — the one cheap structural memory win (current value: 8; see §5.7).
 
 **Sound but ~0 % (the pattern is the point):**
 
