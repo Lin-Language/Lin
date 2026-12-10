@@ -4,11 +4,11 @@
 # Prints exactly one stdout line "RESULT=<int>".
 #
 # RESULT = stretchCheck + (sum of all iteration checks) + longLivedCheck.
-# Parameters (identical across all languages): MIN_DEPTH=4, MAX_DEPTH=16.
+# Parameters (identical across all languages): MIN_DEPTH=4, MAX_DEPTH=19.
 import sys
 
 MIN_DEPTH = 4
-MAX_DEPTH = 16
+MAX_DEPTH = 19
 sys.setrecursionlimit(100000)
 
 

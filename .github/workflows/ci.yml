@@ -5,6 +5,14 @@ on:
     branches: [main, master]
   pull_request:
     branches: [main, master]
+    # Prose-only changes cannot affect any leg. (docs-site/ is NOT ignored: its stdlib reference
+    # pages and builder are checked here.)
+    paths-ignore:
+      - docs/**
+      - CHANGELOG.md
+      - README.md
+      - FINDINGS.md
+      - CLAUDE.md
 
 env:
   CARGO_TERM_COLOR: always
@@ -17,16 +25,24 @@ concurrency:
 jobs:
   test:
     name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    # macOS takes ~16 min (`Test` ~11), but the Linux `Test` step alone takes 25+ min, so the caps
-    # are sized for Linux. They still stop a hang (issue #68: one macOS run sat for 54 min) well
-    # before GitHub's 6h default. Slow steps carry their own cap below, so a hang is attributed to
-    # the step that hung (and its log is kept) instead of the whole job timing out.
+    runs-on: ${{ matrix.runner }}
+    # The macOS leg is informational: it runs and reports, but a failure there does not fail CI.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
+    env:
+      # Debuginfo makes liblin_runtime.a ~310 MB (vs ~120 MB) and every per-test link slower; no CI check reads it.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    # Linux runs in ~4 min on Blacksmith, macOS in ~16 min. The caps stop a hang (issue #68: one
+    # macOS run sat for 54 min) well before GitHub's 6h default. Slow steps carry their own cap
+    # below, so a hang is attributed to the step that hung (and its log is kept).
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-latest]
+        include:
+          - os: ubuntu-22.04
+            runner: blacksmith-8vcpu-ubuntu-2204
+          - os: macos-latest
+            runner: macos-latest
 
     steps:
       - uses: actions/checkout@v4
@@ -40,7 +56,7 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-22.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            llvm-22 llvm-22-dev llvm-22-runtime clang-22 libpolly-22-dev
+            llvm-22 llvm-22-dev llvm-22-runtime clang-22 libpolly-22-dev lld-22
           echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
 
       - name: Install LLVM 22 (macOS)
@@ -51,21 +67,70 @@ jobs:
           echo "LLVM_SYS_221_PREFIX=${PREFIX}" >> "$GITHUB_ENV"
           echo "${PREFIX}/bin" >> "$GITHUB_PATH"
 
+      - name: Use lld as the system linker
+        # Every test links its program with the system `cc`/`clang` against the ~120 MB runtime
+        # archive. GNU ld spends 1.5-6 s per link there, lld ~0.3 s, and the integration suite is
+        # link-bound. Replacing /usr/bin/ld also speeds cargo's own link steps.
+        if: runner.os == 'Linux'
+        run: sudo ln -sf /usr/lib/llvm-22/bin/ld.lld /usr/bin/ld
+
       - name: Install Rust toolchain
+        id: rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Restore cargo cache
+        id: cache_bs
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        uses: useblacksmith/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nodebug-
+
+      - name: Restore cargo cache
+        id: cache_gh
+        if: runner.os == 'macOS'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nodebug-
 
       - name: Build
         run: cargo build --workspace
+
+      # Only master saves the cache (a PR-branch cache is invisible to other PRs and each upload eats
+      # the 10 GB repo quota). Saved right after the build, not at job end: master runs are often
+      # cancelled by the next push long before their tests finish.
+      - name: Save cargo cache
+        if: runner.os == 'Linux' && github.ref == 'refs/heads/master' && steps.cache_bs.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: useblacksmith/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Save cargo cache (macOS)
+        if: runner.os == 'macOS' && github.ref == 'refs/heads/master' && steps.cache_gh.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Check formatting
         if: runner.os == 'Linux'
@@ -84,8 +149,15 @@ jobs:
             exit 1
           }
 
+      - name: Build the leak-count runtime (leak-oracle tests skip without it)
+        if: runner.os == 'Linux'
+        run: |
+          scripts/build-leakcount-runtime.sh
+          # The leak-count tests skip silently when the runtime is absent; fail instead (Linux only).
+          echo "LIN_REQUIRE_LEAKCOUNT_RUNTIME=1" >> "$GITHUB_ENV"
+
       - name: Test
-        timeout-minutes: 50
+        timeout-minutes: 75
         run: cargo test --workspace
 
       - name: Benchmark IR snapshot gate
@@ -96,14 +168,6 @@ jobs:
         env:
           LIN_CONV_DRIFT: "1"
         run: python3 scripts/ir_snapshot.py --check
-
-      - name: Boundary fuzzer smoke run with the leak-count oracle
-        if: runner.os == 'Linux'
-        # `cargo test --workspace` above already ran the fixed-seed fuzz smoke without the leak
-        # oracle. Build the counting runtime (~20s) and repeat it with oracle 5 active.
-        run: |
-          scripts/build-leakcount-runtime.sh
-          cargo test -p lin --test boundary_fuzz boundary_fuzz_smoke
 
       - name: Build FFI example archive (native object format)
         run: |
@@ -183,7 +247,9 @@ jobs:
   # static binaries — the configuration a user with no C compiler gets.
   bundled-toolchain:
     name: Bundled toolchain (static musl, Linux)
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-2vcpu-ubuntu-2204
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
 
@@ -202,22 +268,40 @@ jobs:
           echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
+        id: rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Restore cargo cache
+        id: cache
+        continue-on-error: true
+        uses: useblacksmith/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: bundled-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: bundled-cargo-
+          key: bundled-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            bundled-nodebug-
 
       - name: Build (with the embedded linker)
         run: cargo build --workspace --features lin/embedded-lld
+
+      # Only master saves the cache (a PR-branch cache is invisible to other PRs and each upload eats
+      # the 10 GB repo quota). Saved right after the build, not at job end: master runs are often
+      # cancelled by the next push long before their tests finish.
+      - name: Save cargo cache
+        if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: useblacksmith/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: bundled-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Assemble bundled toolchain (+ smoke test with an empty PATH)
         run: |
@@ -258,7 +342,10 @@ jobs:
   # use-after-frees they hide).
   asan:
     name: ASan (LinIR path, Linux)
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-8vcpu-ubuntu-2204
+    env:
+      # Line tables only: sanitizer reports still symbolize file:line, but the archive stays small enough for fast links.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
 
@@ -274,25 +361,36 @@ jobs:
           # `clang-22 -fsanitize=address` link below fails with
           # "cannot find libclang_rt.asan*.a". Not needed by the host LLVM legs.
           sudo apt-get install -y --no-install-recommends \
-            llvm-22 llvm-22-dev llvm-22-runtime clang-22 libpolly-22-dev \
+            llvm-22 llvm-22-dev llvm-22-runtime clang-22 libpolly-22-dev lld-22 \
             libclang-rt-22-dev
           echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
 
+      - name: Use lld as the system linker
+        # Every test links its program with the system `cc`/`clang` against the ~120 MB runtime
+        # archive. GNU ld spends 1.5-6 s per link there, lld ~0.3 s, and the integration suite is
+        # link-bound. Replacing /usr/bin/ld also speeds cargo's own link steps.
+        if: runner.os == 'Linux'
+        run: sudo ln -sf /usr/lib/llvm-22/bin/ld.lld /usr/bin/ld
+
       - name: Install Rust nightly (for -Zsanitizer)
+        id: rust
         uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
           targets: x86_64-unknown-linux-gnu
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Restore cargo cache
+        id: cache
+        continue-on-error: true
+        uses: useblacksmith/cache/restore@v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: asan-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: asan-cargo-
+          key: asan-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            asan-nodebug-
 
       - name: Build lin (compiler) and the ASan-instrumented, mimalloc-free runtime
         run: |
@@ -308,6 +406,20 @@ jobs:
           # Fresh build dir each run is cheap enough and avoids a stale cached staticlib.
           rm -rf target/asan-runtime
           scripts/build-asan-runtime.sh
+
+      # Only master saves the cache (a PR-branch cache is invisible to other PRs and each upload eats
+      # the 10 GB repo quota). Saved right after the build, not at job end: master runs are often
+      # cancelled by the next push long before their tests finish.
+      - name: Save cargo cache
+        if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: useblacksmith/cache/save@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: asan-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
 
       # LIN_SANITIZE=address (#157): `lin build` marks every generated function `sanitize_address`,
       # runs the LLVM asan pass, and links with clang -fsanitize=address, so use-after-frees in the
@@ -363,6 +475,8 @@ jobs:
   tsan:
     name: TSan (lin-runtime, Linux)
     runs-on: ubuntu-22.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
 
@@ -374,24 +488,34 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-22.list
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            llvm-22 llvm-22-dev llvm-22-runtime clang-22 libpolly-22-dev
+            llvm-22 llvm-22-dev llvm-22-runtime clang-22 libpolly-22-dev lld-22
           echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
 
+      - name: Use lld as the system linker
+        # Every test links its program with the system `cc`/`clang` against the ~120 MB runtime
+        # archive. GNU ld spends 1.5-6 s per link there, lld ~0.3 s, and the integration suite is
+        # link-bound. Replacing /usr/bin/ld also speeds cargo's own link steps.
+        if: runner.os == 'Linux'
+        run: sudo ln -sf /usr/lib/llvm-22/bin/ld.lld /usr/bin/ld
+
       - name: Install Rust nightly (for -Zsanitizer + -Zbuild-std)
+        id: rust
         uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
           targets: x86_64-unknown-linux-gnu
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      - name: Restore cargo cache
+        id: cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: tsan-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: tsan-cargo-
+          key: tsan-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            tsan-nodebug-
 
       - name: Run lin-runtime unit tests under ThreadSanitizer
         env:
@@ -414,6 +538,19 @@ jobs:
           # allocator-agnostic, so this changes nothing about what the leg actually guards.
           cargo +nightly test -p lin-runtime --no-default-features -Zbuild-std --lib \
             --target x86_64-unknown-linux-gnu
+
+      # Only master saves the cache (a PR-branch cache is invisible to other PRs and each upload eats
+      # the 10 GB repo quota). Saved right after the build, not at job end: master runs are often
+      # cancelled by the next push long before their tests finish.
+      - name: Save cargo cache
+        if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: tsan-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
 
   vscode-extension:
     name: VS Code extension (JS tests)

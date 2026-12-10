@@ -9,7 +9,7 @@ import (
 
 const (
 	start  = 27
-	iters  = 300000000
+	iters  = 1200000000
 	chunks = 8
 )
 
