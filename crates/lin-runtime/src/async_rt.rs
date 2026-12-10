@@ -393,7 +393,7 @@ pub unsafe extern "C" fn lin_make_promise(value: *mut u8) -> *mut LinPromise {
 /// captures and non-transferable *returns*; an opaque *captured function* is the only case that
 /// reaches here, and §24.2.1 allows it — running inline keeps it correct.)
 #[no_mangle]
-pub unsafe extern "C" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
     crate::fault::install_quiet_fault_hook();
     if thunk.is_null() {
         return lin_make_promise(std::ptr::null_mut());
@@ -465,7 +465,7 @@ pub unsafe extern "C" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromise {
 /// to deep-copy — the single moved resource pointer IS the whole transfer, so this always runs on
 /// a real worker (never the inline fallback).
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_promise(s: *mut u8) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_stream_promise(s: *mut u8) -> *mut LinPromise {
     crate::fault::install_quiet_fault_hook();
     if s.is_null() {
         return lin_make_promise(std::ptr::null_mut());
@@ -505,7 +505,7 @@ pub unsafe extern "C" fn lin_stream_promise(s: *mut u8) -> *mut LinPromise {
 /// independently-owned DEEP COPY: the promise keeps (and later frees) its own value, so awaiting
 /// the same promise again returns the same result (ADR-103). Null promise → null (Json null).
 #[no_mangle]
-pub unsafe extern "C" fn lin_await_promise(promise: *mut LinPromise) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_await_promise(promise: *mut LinPromise) -> *mut u8 {
     await_impl(promise, false)
 }
 
@@ -585,7 +585,7 @@ unsafe fn poll_promise(promise: *mut LinPromise) -> Option<Result<*mut u8, Strin
 /// payloads are `*mut LinPromise`. The winning value is deep-copied into the returned promise so
 /// ownership is independent of the still-live source promises.
 #[no_mangle]
-pub unsafe extern "C" fn lin_race(promises: *mut u8) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_race(promises: *mut u8) -> *mut LinPromise {
     use crate::array::{lin_array_length, LinArray};
     let arr = promises as *mut LinArray;
     if arr.is_null() {
@@ -617,7 +617,7 @@ pub unsafe extern "C" fn lin_race(promises: *mut u8) -> *mut LinPromise {
 /// thread is abandoned, not cancelled). An error result is passed through. The value is
 /// deep-copied so it is independent of the source promise.
 #[no_mangle]
-pub unsafe extern "C" fn lin_timeout(promise: *mut LinPromise, ms: i32) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_timeout(promise: *mut LinPromise, ms: i32) -> *mut LinPromise {
     if promise.is_null() {
         return lin_make_promise(std::ptr::null_mut());
     }
@@ -646,7 +646,7 @@ pub unsafe extern "C" fn lin_timeout(promise: *mut LinPromise, ms: i32) -> *mut 
 /// the result. `thunk` is the raw closure pointer. Runs attempts sequentially (each is itself a
 /// real spawn+await), which is the spec's "spawns the thunk up to n times" semantics.
 #[no_mangle]
-pub unsafe extern "C" fn lin_retry(thunk: *mut u8, n: i32) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_retry(thunk: *mut u8, n: i32) -> *mut LinPromise {
     let attempts = n.max(1);
     let mut last: *mut u8 = std::ptr::null_mut();
     for _ in 0..attempts {
@@ -744,7 +744,7 @@ unsafe fn is_error_value(v: *mut u8) -> bool {
 ///
 /// `tasks` is the raw (unboxed) array. Ownership of the result array transfers to the caller.
 #[no_mangle]
-pub unsafe extern "C" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
     use crate::array::{lin_array_alloc, lin_array_length, lin_array_push_tagged, LinArray};
     use crate::tagged::{TAG_FUNCTION, TAG_PROMISE};
     crate::fault::install_quiet_fault_hook();
@@ -887,7 +887,7 @@ pub unsafe extern "C" fn lin_thread_pool_new(n: i32) -> *mut LinThreadPool {
 /// env (CAP_OPAQUE) falls back to running inline on the calling thread. Mirror of
 /// `lin_async_spawn` but enqueues instead of spawning a fresh thread.
 #[no_mangle]
-pub unsafe extern "C" fn lin_pool_async_one(pool: *mut LinThreadPool, thunk: *mut u8) -> *mut LinPromise {
+pub unsafe extern "C-unwind" fn lin_pool_async_one(pool: *mut LinThreadPool, thunk: *mut u8) -> *mut LinPromise {
     if pool.is_null() || thunk.is_null() {
         return lin_async_spawn(thunk);
     }
@@ -1120,7 +1120,7 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
 /// deep-copied for transfer (Option C). On handler fault, returns an `Error` object. Sending to
 /// a closed/dead worker returns an `Error` (§24.6.5).
 #[no_mangle]
-pub unsafe extern "C" fn lin_worker_request(worker: *mut LinWorker, msg: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_worker_request(worker: *mut LinWorker, msg: *mut u8) -> *mut u8 {
     if worker.is_null() || (*worker).closed.load(std::sync::atomic::Ordering::Acquire) {
         return make_error_tagged("worker is closed");
     }

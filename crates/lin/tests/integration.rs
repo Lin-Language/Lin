@@ -9896,6 +9896,38 @@ fn test_worker_private_state_under_asan_and_leak_detector() {
     }
 }
 
+/// The CSV field intern table's immortal strings are reachable only through a thread-local table, so
+/// the ASan runtime must register them as roots or LeakSanitizer reports them at exit.
+#[test]
+fn test_csv_interned_fields_are_not_reported_as_a_leak() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { recordRows } from "std/csv"
+import { readStream } from "std/stream"
+import { writeFile } from "std/fs"
+import { reduce } from "std/iter"
+
+val run = (path: String): String =>
+  writeFile(path, "a,b\nx1,y1\nx2,y2\nx1,y3\n")
+  val outcome = readStream(path)
+    .recordRows()
+    .reduce("", (acc, rec) => "${acc}${rec["a"]}${rec["b"]};")
+  match outcome
+    is Error => "ERR"
+    else => outcome
+print(run("{CSV}"))
+"#;
+    let require = std::env::var_os("LIN_REQUIRE_ASAN_RUNTIME").is_some();
+    let asan_rt = workspace_root().join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a");
+    assert!(!require || asan_rt.exists(), "LIN_REQUIRE_ASAN_RUNTIME is set but the ASan runtime is not built");
+    let csv = workspace_root().join(format!("target/lin_csv_intern_leak_{}.csv", TEST_COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let result = run_asan_case(&src.replace("{CSV}", csv.to_str().unwrap()), true, true);
+    let _ = fs::remove_file(&csv);
+    if let Some(output) = result {
+        assert_eq!(output, vec!["x1y1;x2y2;x1y3;"]);
+    }
+}
+
 /// A frozen graph created inside a function (string, array of records, bare record, scalar array, sum
 /// node, nullable record) leaves no LeakSanitizer report. `LIN_REQUIRE_ASAN_RUNTIME=1` turns a missing
 /// ASan runtime into a failure instead of a skip.
@@ -10457,8 +10489,15 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
 /// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_NO_LOWERER_RC=1`).
 fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<u64> {
     let ws = workspace_root();
-    let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
+    let rt = match std::env::var_os("LIN_FUZZ_LEAK_RUNTIME") {
+        Some(p) => PathBuf::from(p),
+        None => ws.join("target/leakcount-runtime/debug/liblin_runtime.a"),
+    };
     if !rt.exists() {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none_or(|v| v != "1"),
+            "leak-count runtime not built (scripts/build-leakcount-runtime.sh) but LIN_REQUIRE_LEAKCOUNT_RUNTIME is set"
+        );
         eprintln!("skipped: leak-count runtime not built");
         return None;
     }
@@ -10959,7 +10998,7 @@ fn assert_no_per_call_leak(prog: impl Fn(u32) -> String, tag: &str) {
     let b = live_allocs_with_leak_runtime(&prog(240), &format!("{tag}_b"));
     let (Some(a), Some(b)) = (a, b) else {
         assert!(
-            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none(),
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none_or(|v| v != "1"),
             "leak-count runtime not built (scripts/build-leakcount-runtime.sh)"
         );
         return;
@@ -12195,6 +12234,97 @@ print(r["type"])
 print("ok")
 "#);
     assert_eq!(output, vec!["error", "ok"]);
+}
+
+#[test]
+fn test_async_fault_flat_conversion_null_element() {
+    // lin_array_as_flat faults while converting a Null element into a flat Int32 array. The fault
+    // must unwind through the runtime frame (`extern "C-unwind"`) to the async boundary.
+    let output = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+
+val src: AnyVal = [1, null, 3]
+val p = async((): Int32 =>
+  val xs: Int32[] = src
+  xs[0]
+)
+val r = await(p)
+print(if r is Error then "caught" else "no")
+print("continued")
+"#);
+    assert_eq!(output, vec!["caught", "continued"]);
+}
+
+#[test]
+fn test_async_fault_flat_conversion_string_element() {
+    let output = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+
+val src: AnyVal = ["a", "b"]
+val p = async((): UInt8 =>
+  val xs: UInt8[] = src
+  xs[0]
+)
+val r = await(p)
+print(r["type"])
+print("continued")
+"#);
+    assert_eq!(output, vec!["error", "continued"]);
+}
+
+#[test]
+fn test_async_fault_float_into_flat_int_array() {
+    let output = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+
+val src: AnyVal = [1.5, 2.5]
+val p = async((): Int64 =>
+  val xs: Int64[] = src
+  xs[0]
+)
+val r = await(p)
+print(if r is Error then "caught" else "no")
+print("continued")
+"#);
+    assert_eq!(output, vec!["caught", "continued"]);
+}
+
+#[test]
+fn test_async_fault_flat_array_set_wrong_type() {
+    // lin_array_set faults storing a String into a flat Int32 array.
+    let output = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+
+val bad: AnyVal = "x"
+val p = async((): Int32 =>
+  val xs: Int32[] = [1, 2, 3]
+  val a: AnyVal = xs
+  a[0] = bad
+  xs[0]
+)
+val r = await(p)
+print(if r is Error then "caught" else "no")
+print("continued")
+"#);
+    assert_eq!(output, vec!["caught", "continued"]);
+}
+
+#[test]
+fn test_async_fault_flat_small_int_array_oob() {
+    // The macro-generated flat accessors (`lin_flat_array_get_u8`, ...) fault on the cold OOB path.
+    let output = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+
+val p = async((): UInt8 =>
+  val xs: UInt8[] = [1, 2]
+  val i: Int32 = -5
+  xs[i]
+)
+val r = await(p)
+print(if r is Error then "caught" else "no")
+print("continued")
+"#);
+    assert_eq!(output, vec!["caught", "continued"]);
 }
 
 #[test]
@@ -31017,6 +31147,34 @@ print(opN(null))
     assert_eq!(output, vec!["2003", "2003", "1002", "1002", "9", "0"]);
 }
 
+/// Narrowing an `Ex` to the sub-union `Op` re-projects the node into `Op`'s layout; the `Ex`-typed child slots
+/// are projected fresh (+1) and owned by the new node. Checked under the ASan leak detector and by
+/// live-allocation count (the count must not grow with the number of narrowings).
+#[test]
+fn test_recursive_sub_union_narrowing_does_not_leak_children() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, reduce }} from "std/iter"
+{SUB_UNION_163_PRELUDE}val opS = (o: Op): Int32 => match o
+  is Neg => 1000 + ev(o["x"])
+  is Add => 2000 + ev(o["l"])
+val route = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  else => opS(e)
+val t: Ex = {{ "k": "add", "l": {{ "k": "num", "v": 3 }}, "r": {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }} }}
+print(range(0, {n}).reduce(0, (acc, i) => acc + route(t)))
+"#);
+    if let Some(output) = run_asan_case(&prog(3), true, true) {
+        assert_eq!(output, vec!["6009"]);
+    }
+    if let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(60), "sub_union_narrow_a"),
+        live_allocs_with_leak_runtime(&prog(120), "sub_union_narrow_b"),
+    ) {
+        assert_eq!(a, b, "live allocations grow with the number of narrowings ({a} -> {b})");
+    }
+}
+
+
 #[test]
 fn test_recursive_sub_union_narrowed_merge_and_nested_match() {
     // #163: a narrowed sub-union value flowing into a match / if MERGE (`else => e` into an
@@ -38536,6 +38694,112 @@ val bad: Int32[] = mixed
 print(bad)
 "#);
     assert!(err.contains("cannot convert a String element to a flat Int32 array"), "got: {}", err);
+}
+
+#[test]
+fn test_array_allocate_null_slots_into_record_array_faults() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { arrayAllocate, length } from "std/array"
+type P = { "a": Int64 }
+val xs: P[] = arrayAllocate(10)
+print(length(xs))
+"#);
+    assert!(err.contains("cannot convert a Null element to a record array"), "got: {}", err);
+}
+
+#[test]
+fn test_array_allocate_lengths_for_untyped_and_filled_record_buffers() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { arrayAllocate, arrayAllocateFilled, length, set } from "std/array"
+type P = { "a": Int64 }
+val buf = arrayAllocate(10)
+print(length(buf))
+val filled: P[] = arrayAllocateFilled(10, { "a": 7 })
+print(length(filled))
+set(filled, 3, { "a": 9 })
+print(filled[3]["a"] + filled[0]["a"])
+"#);
+    assert_eq!(output, vec!["10", "10", "16"]);
+}
+
+#[test]
+fn test_array_allocate_non_record_elements_into_record_array_fault() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { arrayAllocate, set } from "std/array"
+type P = { "a": Int64 }
+val buf = arrayAllocate(2)
+set(buf, 0, "x")
+set(buf, 1, "y")
+val xs: P[] = buf
+print(xs[0]["a"])
+"#);
+    assert!(err.contains("cannot convert a String element to a record array"), "got: {}", err);
+}
+
+#[test]
+fn test_array_allocate_partly_filled_buffer_into_record_array_faults() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { arrayAllocate, set } from "std/array"
+type P = { "a": Int64 }
+val buf = arrayAllocate(3)
+set(buf, 0, { "a": 1 })
+val xs: P[] = buf
+print(xs[0]["a"])
+"#);
+    assert!(err.contains("cannot convert a Null element to a record array"), "got: {}", err);
+}
+
+#[test]
+fn test_array_allocate_filled_buffer_into_record_array_converts() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { arrayAllocate, set, length } from "std/array"
+type P = { "a": Int64 }
+val buf = arrayAllocate(3)
+set(buf, 0, { "a": 1 })
+set(buf, 1, { "a": 2 })
+set(buf, 2, { "a": 3 })
+val xs: P[] = buf
+print(xs[0]["a"] + xs[1]["a"] + xs[2]["a"] + length(xs))
+"#);
+    assert_eq!(output, vec!["9"]);
+}
+
+#[test]
+fn test_array_allocate_record_array_fault_in_async_is_error() {
+    let src = r#"import { print } from "std/io"
+import { arrayAllocate, set } from "std/array"
+import { async, await } from "std/async"
+type P = { "a": Int64 }
+val p = async(() =>
+  val buf = arrayAllocate(4)
+  set(buf, 0, { "a": 1 })
+  set(buf, 1, { "a": 2 })
+  val xs: P[] = buf
+  xs[0]["a"]
+)
+val r = await(p)
+print(r is Error)
+"#;
+    if let Some(output) = run_asan_case(src, true, false) {
+        assert_eq!(output, vec!["true"]);
+    }
+    let output = run_rc_strict(src);
+    assert_eq!(output, vec!["true"]);
+}
+
+#[test]
+fn test_record_array_slot_decode_rejects_null_element_without_exiting() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type P = { "a": Int64 | Null }
+type H = { "xs": P[] }
+val bad: AnyVal = { "xs": [null, { "a": 3 }] }
+print(H.fromJson(bad) is Error)
+val good: AnyVal = { "xs": [{ "a": 3 }, { "a": null }] }
+val r = H.fromJson(good)
+if r is H then print(r["xs"][0]["a"]) else print("err")
+"#);
+    assert_eq!(output, vec!["true", "3"]);
 }
 
 #[test]
@@ -52841,4 +53105,243 @@ print(toString(charCode(u, -1)))
 print(toString(charCode(s, -1)))
 "#);
     assert_eq!(output, vec!["7", "8", "9", "5080000", "233", "-1", "233", "106"]);
+}
+
+const SUM_FIELD_IN_VARIANT_DECLS: &str = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Num = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "binop", "op": String, "left": Ast, "right": Ast }
+type Ast = Num | BinOp
+type Failure = { "type": "failure", "error": String }
+type Cursor = { "type": "cursor", "node": Ast, "pos": Int32 }
+type Step = Cursor | Failure
+val pos = (s: Step): Int32 =>
+  match s
+    is Cursor => s["pos"]
+    is Failure => -1
+"#;
+
+// A variant whose field is itself a sum type (not a recursive self-child) owns the child node's
+// reference: the child is released exactly once, when the parent node dies.
+#[test]
+fn test_sum_variant_with_sum_typed_field_does_not_leak_under_asan() {
+    let src = format!(
+        r#"{SUM_FIELD_IN_VARIANT_DECLS}
+val run = (): Int32 =>
+  val ast: Ast = {{ "kind": "num", "value": 42 }}
+  val step: Step = {{ "type": "cursor", "node": ast, "pos": 1 }}
+  val inner: Ast = {{ "kind": "binop", "op": "+", "left": ast, "right": {{ "kind": "num", "value": 1 }} }}
+  val step2: Step = {{ "type": "cursor", "node": inner, "pos": 2 }}
+  pos(step) + pos(step2)
+print(run())
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["3"]);
+    }
+}
+
+#[test]
+fn test_sum_variant_with_sum_typed_field_does_not_leak_per_construct() {
+    let prog = |n: u32| {
+        format!(
+            r#"{SUM_FIELD_IN_VARIANT_DECLS}
+range(0, {n}).for(i =>
+  val ast: Ast = {{ "kind": "num", "value": i }}
+  val step: Step = {{ "type": "cursor", "node": ast, "pos": 1 }}
+  val q = pos(step)
+)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sumfield_a"),
+        live_allocs_with_leak_runtime(&prog(500), "sumfield_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): sum-typed variant field leaks its child");
+}
+
+const SUM_FIELD_CONVERSION_DECLS: &str = r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+type Op = Neg | Add
+type Wrap = { "t": "w", "e": Ex }
+type Zero = { "t": "z" }
+type W = Wrap | Zero
+val wrap = (o: Op): W => { "t": "w", "e": o }
+val tagOf = (e: Ex): String => match e
+  is Num => "num"
+  is Neg => "neg"
+  is Add => "add"
+val inner = (w: W): String => match w
+  is Wrap => tagOf(w["e"])
+  is Zero => "zero"
+val route = (e: Ex): String => match e
+  is Num => "num"
+  else => inner(wrap(e))
+"#;
+
+// A sub-union (`Op`, whose variant tags differ from `Ex`'s) stored into an `Ex`-typed field is converted
+// to `Ex`'s layout, so a match on the field dispatches the right variant.
+#[test]
+fn test_sum_variant_field_stores_converted_sub_union_under_asan() {
+    let src = format!(
+        r#"{SUM_FIELD_CONVERSION_DECLS}val n: Ex = {{ "k": "num", "v": 1 }}
+val neg: Ex = {{ "k": "neg", "x": n }}
+val add: Ex = {{ "k": "add", "l": n, "r": neg }}
+print(route(n))
+print(route(neg))
+print(route(add))
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["num", "neg", "add"]);
+    }
+}
+
+#[test]
+fn test_sum_variant_field_converted_sub_union_does_not_leak_per_construct() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ for, range }} from "std/iter"
+{SUM_FIELD_CONVERSION_DECLS}
+val n: Ex = {{ "k": "num", "v": 1 }}
+val add: Ex = {{ "k": "add", "l": n, "r": n }}
+range(0, {n}).for(i =>
+  val s = route(add)
+)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sumconv_a"),
+        live_allocs_with_leak_runtime(&prog(500), "sumconv_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): converted sum field leaks");
+}
+
+const SUM_NULLABLE_FIELD_DECLS: &str = r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+type Op = Neg | Add
+type WrapN = { "t": "w", "e": Ex | Null }
+type WrapE = { "t": "e", "e": Ex }
+type Zero = { "t": "z" }
+type W = WrapN | WrapE | Zero
+val pick = (e: Ex): Op | Null => match e
+  is Num => null
+  else => e
+val wrapN = (o: Op | Null): W => { "t": "w", "e": o }
+val wrapNum = (n: Num): W => { "t": "e", "e": n }
+val tagOf = (e: Ex | Null): String => match e
+  is Null => "null"
+  is Num => "num"
+  is Neg => "neg"
+  is Add => "add"
+val inner = (w: W): String => match w
+  is WrapN => tagOf(w["e"])
+  is WrapE => tagOf(w["e"])
+  is Zero => "zero"
+"#;
+
+// A nullable sub-union (`Op | Null`) stored into an `Ex | Null` field is converted to `Ex`'s tag layout, and a
+// sealed variant record stored into an `Ex` field is converted too; the match on the field dispatches the
+// right variant.
+#[test]
+fn test_sum_variant_field_stores_converted_nullable_sub_union_and_variant_under_asan() {
+    let src = format!(
+        r#"{SUM_NULLABLE_FIELD_DECLS}val n: Ex = {{ "k": "num", "v": 1 }}
+val neg: Ex = {{ "k": "neg", "x": n }}
+val add: Ex = {{ "k": "add", "l": n, "r": neg }}
+print(inner(wrapN(pick(n))))
+print(inner(wrapN(pick(neg))))
+print(inner(wrapN(pick(add))))
+print(inner(wrapNum({{ "k": "num", "v": 4 }})))
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["null", "neg", "add", "num"]);
+    }
+}
+
+#[test]
+fn test_sum_variant_field_converted_nullable_and_variant_do_not_leak_per_construct() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ for, range }} from "std/iter"
+{SUM_NULLABLE_FIELD_DECLS}
+val neg: Ex = {{ "k": "neg", "x": {{ "k": "num", "v": 1 }} }}
+range(0, {n}).for(i =>
+  val a = inner(wrapN(pick(neg)))
+  val b = inner(wrapNum({{ "k": "num", "v": i }}))
+)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sumnullconv_a"),
+        live_allocs_with_leak_runtime(&prog(500), "sumnullconv_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): converted sum field leaks");
+}
+
+const SUM_INTO_BOXED_SLOT_DECLS: &str =r#"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Ex = Num | Neg
+type Holder = { "t": "h", "v": Ex | String }
+type Empty = { "t": "e" }
+type H = Holder | Empty
+val hold = (e: Ex): H => { "t": "h", "v": e }
+val describe = (h: H): String => match h
+  is Holder => "${h["v"]}"
+  is Empty => "empty"
+"#;
+
+// A sum value stored into a variant field of a boxed-union type (`Ex | String`) is released exactly once:
+// nothing is left behind per construction and nothing is freed early.
+#[test]
+fn test_sum_value_into_boxed_variant_field_does_not_leak_under_asan() {
+    let src = format!(
+        r#"{SUM_INTO_BOXED_SLOT_DECLS}val n: Ex = {{ "k": "num", "v": 1 }}
+val neg: Ex = {{ "k": "neg", "x": n }}
+print(describe(hold(n)))
+print(describe(hold(neg)))
+"#
+    );
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec![r#"{"k": "num", "v": 1}"#, r#"{"k": "neg", "x": {"k": "num", "v": 1}}"#]);
+    }
+}
+
+#[test]
+fn test_sum_value_into_boxed_variant_field_does_not_leak_per_construct() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ for, range }} from "std/iter"
+{SUM_INTO_BOXED_SLOT_DECLS}
+val n: Ex = {{ "k": "num", "v": 1 }}
+range(0, {n}).for(i =>
+  val s = describe(hold(n))
+)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sumbox_a"),
+        live_allocs_with_leak_runtime(&prog(500), "sumbox_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): boxed variant field leaks its sum operand");
 }
