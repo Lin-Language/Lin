@@ -7,4 +7,4 @@ minFrom: lin_flat_array_oob=2
 push$Obj_to_Int32_w_Int32: lin_array_push=1
 set$AnyVal: lin_array_set=1 lin_tagged_retain=1
 set$Bool: lin_array_set=1
-step: lin_array_get=1 lin_array_get_tagged=1 lin_box_int32=2 lin_flat_array_oob=5 lin_get_tag=2 lin_iterable_length=1 lin_map_get=2 lin_record_get_field=2 lin_string_eq=2 lin_tagged_arith=1 lin_tagged_clone=2 lin_tagged_cmp=1 lin_tagged_free_box=1 lin_tagged_release=8 lin_unbox_bool=1 lin_unbox_int32=1 lin_unbox_int64=1 lin_unbox_ptr=5 lin_union_get_int=1
+step: lin_array_get=1 lin_array_get_tagged=1 lin_box_int32=2 lin_flat_array_oob=5 lin_get_tag=2 lin_iterable_length=1 lin_map_get=2 lin_string_eq=2 lin_tagged_arith=1 lin_tagged_clone=2 lin_tagged_cmp=1 lin_tagged_free_box=1 lin_tagged_release=8 lin_unbox_bool=1 lin_unbox_int32=1 lin_unbox_int64=1 lin_unbox_ptr=3 lin_union_get_field=2 lin_union_get_int=1

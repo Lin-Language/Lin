@@ -39738,6 +39738,176 @@ print(toString(r))
     );
 }
 
+/// A `Shape[]` built by literal, `push`, `map`, `filter`, `reverse`, `slice` and `fromJson` stores its sum elements keep-packed; every read-back (match, `==`, toString, JSON, spread) gives the same result as the materialised form (#591).
+#[test]
+fn test_sum_array_keep_packed_stores_read_back_identically() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map, filter } from "std/iter"
+import { push, length, sort, slice, reverse } from "std/array"
+import { fromJson, toJson } from "std/json"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape => if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"] * s["r"] * 3.0
+    is Rect => s["w"] * s["h"]
+val lit: Shape[] = [mk(0), mk(1), mk(2)]
+print(toString(lit))
+val pushed: Shape[] = []
+range(0, 4).for(i => push(pushed, mk(i)))
+print(toString(pushed))
+print(toString(lit == [mk(0), mk(1), mk(2)]))
+print(toString(pushed[1] == mk(1)))
+val mapped = range(0, 5).map(mk)
+print(toString(mapped.map(area)))
+val f = pushed.filter(s => area(s) > 3.0)
+print(toString(f))
+print(toString(reverse(pushed)))
+print(toString(slice(pushed, 1, 3)))
+print(toJson(pushed))
+val js0 = fromJson(Shape[], pushed)
+val js: Shape[] = if js0 is Error then [] else js0
+print(toString(js.map(area)))
+print(toString(js == pushed))
+val unf = [mk(7), mk(8)].map(s => s)
+print(toString(unf))
+val s0 = pushed[0]
+print(toString(area(s0)))
+val any: AnyVal = pushed[2]
+print(toString(any))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[{"k": "c", "r": 0.0}, {"k": "r", "w": 1.0, "h": 2.0}, {"k": "c", "r": 2.0}]"##,
+            r##"[{"k": "c", "r": 0.0}, {"k": "r", "w": 1.0, "h": 2.0}, {"k": "c", "r": 2.0}, {"k": "r", "w": 3.0, "h": 2.0}]"##,
+            r##"true"##,
+            r##"true"##,
+            r##"[0.0, 2.0, 12.0, 6.0, 48.0]"##,
+            r##"[{"k": "c", "r": 2.0}, {"k": "r", "w": 3.0, "h": 2.0}]"##,
+            r##"[{"k": "r", "w": 3.0, "h": 2.0}, {"k": "c", "r": 2.0}, {"k": "r", "w": 1.0, "h": 2.0}, {"k": "c", "r": 0.0}]"##,
+            r##"[{"k": "r", "w": 1.0, "h": 2.0}, {"k": "c", "r": 2.0}]"##,
+            r##"[{"k":"c","r":0.0},{"k":"r","w":1.0,"h":2.0},{"k":"c","r":2.0},{"k":"r","w":3.0,"h":2.0}]"##,
+            r##"[0.0, 2.0, 12.0, 6.0]"##,
+            r##"true"##,
+            r##"[{"k": "r", "w": 7.0, "h": 2.0}, {"k": "c", "r": 8.0}]"##,
+            r##"0.0"##,
+            r##"{"k": "c", "r": 2.0}"##,
+            ]
+        );
+    }
+}
+
+/// A keep-packed sum element read through an `AnyVal` view (string index, object pattern, destructuring, `keys`) behaves like a materialised map (#591).
+#[test]
+fn test_sum_array_elements_read_through_dynamic_views() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push, length } from "std/array"
+import { keys } from "std/object"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape => if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
+val pushed: Shape[] = []
+range(0, 4).for(i => push(pushed, mk(i)))
+val f1 = (a: AnyVal): String => toString(a[1]["k"])
+print(f1(pushed))
+val f2 = (a: AnyVal): String => toString(a[1]["k"])
+print(f2(pushed))
+val f3 = (a: AnyVal): String => toString(keys(a[1]))
+print(f3(pushed))
+val f4 = (a: AnyVal): String =>
+  match a[3]
+    is { "k": "r", "w": w } => "rect ${toString(w)}"
+    else => "other"
+print(f4(pushed))
+val f5 = (a: AnyVal): String =>
+  match a[3]
+    is Rect => "rect"
+    else => "other"
+print(f5(pushed))
+val f6 = (a: AnyVal): String =>
+  val { k } = a[2]
+  toString(k)
+print(f6(pushed))
+val f7 = <T>(a: T[]): T => a[2]
+print(toString(f7(pushed)))
+print(toString(f7(pushed)["k"]))
+val g = pushed.map((s: AnyVal) => s["k"])
+print(toString(g))
+val h = pushed.map(s => s["k"])
+print(toString(h))
+val j = { "x": pushed }
+print(toString(j["x"][1]["h"]))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"r"##,
+            r##"r"##,
+            r##"["k", "w", "h"]"##,
+            r##"rect 3.0"##,
+            r##"rect"##,
+            r##"c"##,
+            r##"{"k": "c", "r": 2.0}"##,
+            r##"c"##,
+            r##"["c", "r", "c", "r"]"##,
+            r##"["c", "r", "c", "r"]"##,
+            r##"2.0"##,
+            ]
+        );
+    }
+}
+
+/// Object-literal and `push`ed elements of a sum-typed array read back correctly (#591).
+#[test]
+fn test_sum_array_object_literal_elements_are_projected_once() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push, length } from "std/array"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val shapes: Shape[] = []
+push(shapes, { "k": "c", "r": 1.5 })
+push(shapes, { "k": "r", "w": 2.0, "h": 3.0 })
+val c: Circle = { "k": "c", "r": 4.0 }
+push(shapes, c)
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"] * s["r"] * 3.0
+    is Rect => s["w"] * s["h"]
+print(toString(shapes.map(area)))
+print(toString(shapes))
+val lit: Shape[] = [{ "k": "c", "r": 1.0 }, c, { "k": "r", "w": 1.0, "h": 5.0 }]
+print(toString(lit.map(area)))
+val big: Shape[] = []
+range(0, 30).for(i =>
+  push(big, if i % 3 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 1.0 })
+)
+print(toString(big.map(area)))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[6.75, 6.0, 48.0]"##,
+            r##"[{"k": "c", "r": 1.5}, {"k": "r", "w": 2.0, "h": 3.0}, {"k": "c", "r": 4.0}]"##,
+            r##"[3.0, 48.0, 5.0]"##,
+            r##"[0.0, 1.0, 2.0, 27.0, 4.0, 5.0, 108.0, 7.0, 8.0, 243.0, 10.0, 11.0, 432.0, 13.0, 14.0, 675.0, 16.0, 17.0, 972.0, 19.0, 20.0, 1323.0, 22.0, 23.0, 1728.0, 25.0, 26.0, 2187.0, 28.0, 29.0]"##,
+            ]
+        );
+    }
+}
+
 /// #217 review: a sum-variant literal whose discriminant is not a string literal falls back to the
 /// generic path; its field expressions must be evaluated exactly once.
 #[test]
