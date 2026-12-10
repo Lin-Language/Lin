@@ -1445,7 +1445,8 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             }
         }
         MakeClosure { dst, .. } => one(*dst, Def::Owned),
-        MakeNamedClosure { dst, .. } => one(*dst, Def::Unknown("named closure")),
+        // a capture-less closure over an imported / FFI symbol: `make_closure_struct_desc` allocates a fresh +1 closure
+        MakeNamedClosure { dst, .. } => one(*dst, Def::Owned),
         MakeObject { dst, stack, .. } => one(*dst, if *stack { Def::Unknown("stack object") } else { Def::Owned }),
         MakeArray { dst, .. } => one(*dst, Def::Owned),
         Index { dst, object, obj_ty, key_ty, result_ty, .. } => {
