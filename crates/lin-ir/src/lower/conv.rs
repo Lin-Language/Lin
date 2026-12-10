@@ -538,12 +538,16 @@ fn nullable_sum_target_is_fresh(src: &crate::repr::Repr, from: &Type, to: &Type)
 }
 
 /// `conv_sumnode_source` into a map, an unsealed object, a boxed union / generic or a sum of another tag layout: the
-/// node is materialised (and re-projected or boxed) into a fresh +1 value, the node only read. The same sum is carried
-/// as is; a sealed variant target is not modelled here.
+/// node is materialised (and re-projected or boxed) into a fresh +1 value, the node only read. A sealed variant target
+/// (the match-arm narrowing) is `sumnode_project_to_sealed`, a fresh +1 struct that retains the fields it copies. The
+/// same sum is carried as is.
 fn sumnode_source_is_fresh(src: &crate::repr::Repr, to: &Type) -> bool {
     let Some(sum) = src.sumnode_sum_ty() else { return false };
-    if to == sum || crate::repr::sealed_fields(to).is_some() {
+    if to == sum {
         return false;
+    }
+    if crate::repr::sealed_fields(to).is_some() {
+        return true;
     }
     matches!(to, Type::Map { .. } | Type::Object { sealed: false, .. } | Type::TypeVar(_))
         || lin_check::classify::classify(to).is_boxed_union_codegen()
