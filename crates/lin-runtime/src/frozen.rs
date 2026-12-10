@@ -364,7 +364,7 @@ pub(crate) unsafe fn freeze_root(tag: u8, payload: u64) {
 
 /// `frozen(v)` on a raw `*SumNode` (a union type that is not a boxed `TaggedVal`).
 #[no_mangle]
-pub unsafe extern "C" fn lin_freeze_sumnode_root(ptr: *mut u8) {
+pub unsafe extern "C-unwind" fn lin_freeze_sumnode_root(ptr: *mut u8) {
     freeze_root(TAG_SUMNODE, ptr as u64);
 }
 
@@ -424,7 +424,7 @@ pub(crate) unsafe fn freeze_sealed(ptr: *mut u8) {
 /// readers use it through the plain type. `v` must be transferable/acyclic (same rule as
 /// `shared`). Idempotent and safe to call on an already-frozen graph.
 #[no_mangle]
-pub unsafe extern "C" fn lin_freeze(v: *mut u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_freeze(v: *mut u8) -> *mut u8 {
     if v.is_null() {
         return v;
     }
@@ -441,7 +441,7 @@ pub unsafe extern "C" fn lin_freeze(v: *mut u8) -> *mut u8 {
 /// count. `kind` is the `transfer::CAP_*` code of the value's type. Unlike `lin_freeze` this never
 /// repacks, so a mutable record or array keeps its layout and later mutations stay visible.
 #[no_mangle]
-pub unsafe extern "C" fn lin_immortalize(ptr: *mut u8, kind: u8) {
+pub unsafe extern "C-unwind" fn lin_immortalize(ptr: *mut u8, kind: u8) {
     let prev = KEEP_LAYOUT.with(|k| k.replace(true));
     immortalize_word(ptr, kind);
     KEEP_LAYOUT.with(|k| k.set(prev));
