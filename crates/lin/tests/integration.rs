@@ -39908,6 +39908,128 @@ print(toString(big.map(area)))
     }
 }
 
+/// Writing a scalar field of a sum-array element through an `AnyVal` view updates the element, as it did when elements were materialised maps (#591).
+#[test]
+fn test_sum_array_element_field_write_through_anyval_view_is_visible() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape => if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
+val pushed: Shape[] = []
+push(pushed, mk(1))
+val a: AnyVal = pushed
+a[0]["w"] = 9.0
+print(toString(pushed[0]))
+print(toString(a[0]))
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"]
+    is Rect => s["w"] * s["h"]
+print(toString(area(pushed[0])))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"{"k": "r", "w": 9.0, "h": 2.0}"##,
+            r##"{"k": "r", "w": 9.0, "h": 2.0}"##,
+            r##"18.0"##,
+            ]
+        );
+    }
+}
+
+/// String, array, nested-record and scalar field writes through an `AnyVal` view of a sum array are visible to typed reads (#591).
+#[test]
+fn test_sum_array_element_string_array_record_field_writes() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Pt = { "x": Int32, "y": Int32 }
+type Named = { "k": "n", "name": String, "tags": String[], "at": Pt, "n": Int64 }
+type Plain = { "k": "p", "v": Float64 }
+type Item = Named | Plain
+val a: Item[] = []
+val mkn = (s: String): Item => { "k": "n", "name": s, "tags": ["a", "b"], "at": { "x": 1, "y": 2 }, "n": 5i64 }
+push(a, mkn("first-${toString(1)}"))
+push(a, { "k": "p", "v": 1.5 })
+val v: AnyVal = a
+v[0]["name"] = "renamed-${toString(2)}"
+v[0]["n"] = 77i64
+v[0]["at"] = { "x": 10, "y": 20 }
+v[0]["tags"] = ["z"]
+v[1]["v"] = 2.5
+print(toString(a))
+val nm = (i: Item): String =>
+  match i
+    is Named => "${i["name"]}/${toString(i["at"]["x"])}/${toString(i["n"])}/${toString(i["tags"])}"
+    is Plain => toString(i["v"])
+print(nm(a[0]))
+print(nm(a[1]))
+print(toString(v[0]["name"]))
+print(toString(v[0]["at"]["y"]))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[{"k": "n", "name": "renamed-2", "tags": ["z"], "at": {"x": 10, "y": 20}, "n": 77}, {"k": "p", "v": 2.5}]"##,
+            r##"renamed-2/10/77/["z"]"##,
+            r##"2.5"##,
+            r##"renamed-2"##,
+            r##"20"##,
+            ]
+        );
+    }
+}
+
+/// `push` of a sum value that arrives boxed (read from a typed map, narrowed from `AnyVal`) into a sum array (#591).
+#[test]
+fn test_push_of_optional_and_narrowed_sum_values_into_sum_array() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push } from "std/array"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"]
+    is Rect => s["w"] * s["h"]
+val m: { String: Shape } = { "a": { "k": "c", "r": 2.0 }, "b": { "k": "r", "w": 2.0, "h": 4.0 } }
+val out: Shape[] = []
+val a = m["a"]
+if a is Null then print("none") else push(out, a)
+val b = m["b"]
+match b
+  is Null => print("none")
+  else => push(out, b)
+push(out, a)
+val cl = (x: Shape): Null =>
+  push(out, x)
+  null
+if b is Null then print("none") else cl(b)
+val any: AnyVal = m
+val c = any["a"]
+if c is Shape then push(out, c) else print("not")
+print(toString(out.map(area)))
+print(toString(out))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[2.0, 8.0, 2.0, 8.0, 2.0]"##,
+            r##"[{"k": "c", "r": 2.0}, {"k": "r", "w": 2.0, "h": 4.0}, {"k": "c", "r": 2.0}, {"k": "r", "w": 2.0, "h": 4.0}, {"k": "c", "r": 2.0}]"##,
+            ]
+        );
+    }
+}
+
 /// #217 review: a sum-variant literal whose discriminant is not a string literal falls back to the
 /// generic path; its field expressions must be evaluated exactly once.
 #[test]

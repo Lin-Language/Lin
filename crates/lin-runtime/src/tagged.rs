@@ -301,13 +301,7 @@ pub unsafe extern "C" fn lin_union_get_field(tv: *const u8, key: *const crate::s
             crate::sealed::lin_record_get_field(sealed, key)
         }
         // A keep-packed sum node escaping into dynamic code: materialize, then read as a map.
-        TAG_SUMNODE => {
-            let m = crate::map::dynamic_to_map(tv as *const TaggedVal);
-            let borrowed = crate::map::lin_map_get(m, key);
-            let r = lin_tagged_clone(borrowed as *const u8);
-            crate::map::lin_map_release(m);
-            r
-        }
+        TAG_SUMNODE => crate::sumnode::lin_sumnode_get_field(payload as *mut u8, key),
         _ => std::ptr::null_mut(),
     }
 }

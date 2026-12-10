@@ -328,7 +328,17 @@ impl<'ctx> Codegen<'ctx> {
                             && !elem_is_raw_nr
                             && elem.is_pointer_value()
                             && matches!(&arr_ty, Type::Array(e) if Type::same_sum_tags(e, &elem_ty));
-                        let elem_tagged = if elem_is_kp_sum {
+                        // The temp is a raw `*SumNode` only when its repr says so; a boxed sum value
+                        // (a `TaggedVal*`) is projected to a node first.
+                        let elem_is_boxed_sum = elem_is_kp_sum
+                            && elem_repr.map_or(false, |r| r.sumnode_sum_ty().is_none());
+                        let mut projected_node = None;
+                        let elem_tagged = if elem_is_boxed_sum {
+                            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                            let node = self.sumnode_project_from_boxed(elem, &elem_ty, &elem_ty, llvm_fn);
+                            projected_node = Some(node);
+                            self.compile_ir_box_keep_sumnode(node)
+                        } else if elem_is_kp_sum {
                             self.compile_ir_box_keep_sumnode(elem)
                         } else if elem_is_raw_nr {
                             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -343,6 +353,12 @@ impl<'ctx> Codegen<'ctx> {
                             let free_box = self.get_or_declare_fn("lin_tagged_free_box",
                                 self.context.void_type().fn_type(&[ptr_ty.into()], false));
                             self.builder.call(free_box, &[elem_tagged.into()], "");
+                            // The projection is a fresh +1 the slot's own retain does not consume.
+                            if let Some(node) = projected_node {
+                                let total = Self::sumnode_total_size(&elem_ty);
+                                self.builder.call(self.rt.sumnode_release,
+                                    &[node.into(), self.context.i64_type().const_int(total, false).into()], "");
+                            }
                         } else if elem_is_fresh_box && elem_tagged.is_pointer_value() {
                             self.builder.call(self.rt.tagged_release, &[elem_tagged.into()], "");
                         }

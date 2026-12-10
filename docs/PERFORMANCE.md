@@ -1326,8 +1326,10 @@ still reads correctly through the projecting fallback. Measured on a `Shape[]` e
 match (10^7 reads): 380 ms to 41 ms and 3.5 allocations per read to 0; the `bytecode` workload
 (sum-dispatch VM) 1.37 s to 0.15 s and 1.2M allocations to 238. Dynamic consumers of the element
 (`AnyVal` views, `keys`, object patterns, `==`, `toString`, JSON, `fromJson`) go through the runtime
-`TAG_SUMNODE` handlers. Assigning a field of a sum element through an `AnyVal` view is a runtime
-error (it silently updated a throwaway copy before).
+`TAG_SUMNODE` handlers: a field is read or written by name straight from the node through the
+per-variant field tables its `SumDesc` points at (`lin_sumnode_get_field` / `lin_sumnode_set_field`),
+so an `AnyVal` view of a sum element still reads and writes fields in place. The node is shared with
+whatever pushed it, so a write through such a view is visible to every holder of the node.
 
 ## 6. Guidance for writing fast Lin
 

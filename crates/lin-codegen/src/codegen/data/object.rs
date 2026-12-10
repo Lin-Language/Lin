@@ -288,10 +288,10 @@ impl<'ctx> Codegen<'ctx> {
         // `lin_summat_<key>`), so the runtime can materialize a kept-packed `TAG_SUMNODE` slot that
         // escaped a record field into the type-erased dynamic domain (toString/eq/json — where codegen
         // has lost the sum type). The heap-field drop table follows, its `variant_count` now read at
-        // BYTE OFFSET 8 (after the ptr). The descriptor is ALWAYS emitted (non-null) — even a
+        // BYTE OFFSET 16 (after the two ptrs). The descriptor is ALWAYS emitted (non-null) — even a
         // scalar-only sum type needs the materializer ptr; its heap-field table is just all-empty
         // (every per-variant heap_count = 0), so the drop walk is still a no-op for it.
-        //   SumDesc = [ u64 matfn_ptr | u32 variant_count | VariantDesc * variant_count ]
+        //   SumDesc = [ u64 matfn_ptr | u64 variant_fields_ptr | u32 variant_count | VariantDesc * variant_count ]
         //   VariantDesc = [ u32 heap_field_count | { u32 byte_offset, u32 kind } * heap_field_count ]
         // Build the trailing i32 table.
         let mut words: Vec<inkwell::values::IntValue<'ctx>> = Vec::new();
@@ -318,17 +318,58 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(g) = self.module.get_global(&key) {
             return g.as_pointer_value();
         }
-        // Build the materializer fn-ptr FIRST (it positions the builder elsewhere; the descriptor is a
-        // const global so insertion point does not matter, but the materializer must exist).
+        // The global is declared before its pieces are built: the materializer / field tables can
+        // reach this descriptor again (a recursive sum), and the cache lookup above must find it.
+        let arr_ty = i32_ty.array_type(words.len() as u32);
+        let struct_ty = self.context.struct_type(&[ptr_ty.into(), ptr_ty.into(), arr_ty.into()], false);
+        let global = self.module.add_global(struct_ty, None, &key);
+        global.set_constant(true);
+        // Build the materializer fn-ptr (it positions the builder elsewhere; the descriptor is a const
+        // global so insertion point does not matter, but the materializer must exist).
         let matfn = self.get_or_build_sumnode_materializer(sum_ty);
         let matfn_ptr = matfn.as_global_value().as_pointer_value();
-        let arr_ty = i32_ty.array_type(words.len() as u32);
-        let struct_ty = self.context.struct_type(&[ptr_ty.into(), arr_ty.into()], false);
+        // Per-variant payload field tables (a sealed NamedDesc whose offsets are the node's own
+        // payload offsets), read by the runtime to get / set a payload field by name. A variant whose
+        // payload cannot be described that way gets a null entry and the runtime falls back.
+        let mut vfields: Vec<inkwell::values::PointerValue<'ctx>> = Vec::with_capacity(variants.len());
+        for v in variants {
+            let mut entry = ptr_ty.const_null();
+            if let Type::Object { fields, .. } = v {
+                let payload = Self::sumnode_variant_payload_fields(fields, &disc_key);
+                let describable = payload.iter().all(|(k, fty)| {
+                    Self::sealed_named_field_kind(fty).is_some()
+                        && Self::sumnode_field_offset(&payload, k) == Self::sealed_field_layout(&payload, k).0
+                });
+                if describable && !payload.is_empty() {
+                    entry = self.sealed_named_descriptor(&payload);
+                }
+            }
+            vfields.push(entry);
+        }
+        // The table also names the discriminant (it is not a payload field, so no NamedDesc row has
+        // it): `[disc_key | NamedDesc * N | disc_value * N]`, the names immortal string literals.
+        let mut vtab_entries: Vec<inkwell::values::PointerValue<'ctx>> = Vec::with_capacity(1 + 2 * variants.len());
+        vtab_entries.push(self.compile_string_lit(&disc_key).into_pointer_value());
+        vtab_entries.extend(vfields.iter().copied());
+        for v in variants.iter() {
+            let val = match v {
+                Type::Object { fields, .. } => match fields.get(&disc_key) {
+                    Some(Type::StrLit(s)) => s.clone(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+            vtab_entries.push(self.compile_string_lit(&val).into_pointer_value());
+        }
+        let vfields = vtab_entries;
+        let vtab_arr_ty = ptr_ty.array_type(vfields.len() as u32);
+        let vtab_init = ptr_ty.const_array(&vfields);
+        let vtab = self.module.add_global(vtab_arr_ty, None, &format!("{}_vf", key));
+        vtab.set_initializer(&vtab_init);
+        vtab.set_constant(true);
         let arr = i32_ty.const_array(&words);
-        let init = struct_ty.const_named_struct(&[matfn_ptr.into(), arr.into()]);
-        let global = self.module.add_global(struct_ty, None, &key);
+        let init = struct_ty.const_named_struct(&[matfn_ptr.into(), vtab.as_pointer_value().into(), arr.into()]);
         global.set_initializer(&init);
-        global.set_constant(true);
         global.as_pointer_value()
     }
 

@@ -6,6 +6,6 @@ __lin_fn_6: lin_box_int32=1
 __lin_fn_7: lin_box_int32=1
 __lin_fn_8: lin_box_int32=1
 __lin_fn_9: lin_box_int32=1
-main: lin_alloc=11 lin_array_alloc=1 lin_array_get_tagged=1 lin_array_length=1 lin_array_push=8 lin_array_release=3 lin_box_int32=1 lin_box_str=2 lin_closure_release=3 lin_get_tag=1 lin_map_get=1 lin_panic=1 lin_string_eq=1 lin_string_release=1 lin_tagged_clone=1 lin_tagged_eq=1 lin_tagged_free_box=2 lin_tagged_release=4 lin_unbox_int32=1 lin_unbox_ptr=1 lin_union_get_field=1 lin_value_has_field=2
+main: lin_alloc=11 lin_array_alloc=1 lin_array_get_tagged=1 lin_array_length=1 lin_array_push=8 lin_array_release=3 lin_box_int32=1 lin_box_str=2 lin_closure_release=3 lin_get_tag=1 lin_map_get=1 lin_panic=1 lin_record_get_field=1 lin_string_eq=1 lin_string_release=1 lin_sumnode_get_field=1 lin_tagged_clone=1 lin_tagged_eq=1 lin_tagged_free_box=2 lin_tagged_release=4 lin_unbox_int32=1 lin_unbox_ptr=2 lin_value_has_field=2
 parallel$Int32: lin_parallel=1
 walk: lin_panic=2
