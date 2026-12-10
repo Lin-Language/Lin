@@ -791,6 +791,8 @@ impl<'ctx> Codegen<'ctx> {
     /// Descriptor kind code for a RECURSIVE child (`*SumNode`) slot of a sum-type variant
     /// (unboxed-sumtype Stage 2). MUST stay in lockstep with `lin_runtime::sumnode::KIND_SUMNODE`.
     pub(crate) const KIND_SUMNODE: u32 = 4;
+    /// A `{ String: T }` map field of a sum variant. MUST stay in lockstep with `lin_runtime::sumnode::KIND_VARIANT_MAP`.
+    pub(crate) const KIND_VARIANT_MAP: u32 = 7;
 
     /// True when `ty` is a permissible scalar field of a Stage-1 sum-type variant. Delegates to
     /// `Type::is_sealed_scalar_field` (the canonical definition in `lin_check::types`).

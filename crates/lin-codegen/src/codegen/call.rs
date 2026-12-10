@@ -180,9 +180,7 @@ impl<'ctx> Codegen<'ctx> {
             self.emit_raw_nullable_record_release(p.into_pointer_value(), &fields);
         }
         for (node, sum_ty) in projected_sum_args {
-            let total = Self::sumnode_total_size(&sum_ty);
-            let size = self.context.i64_type().const_int(total, false);
-            self.builder.call(self.rt.sumnode_release, &[node.into(), size.into()], "");
+            self.emit_sumnode_release_inline(node.into_pointer_value(), &sum_ty);
         }
         // Box the concrete return to a TaggedVal*. Prefer the true Lin return type; fall back
         // to inferring from the LLVM return kind (scalars only — a bare pointer of unknown Lin
@@ -259,8 +257,7 @@ impl<'ctx> Codegen<'ctx> {
             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
             let obj = self.sumnode_materialize_to_object(rv, &lin_ty, llvm_fn);
             let b = self.box_map_of(obj);
-            let size = self.context.i64_type().const_int(Self::sumnode_total_size(&lin_ty), false);
-            self.builder.call(self.rt.sumnode_release, &[rv.into(), size.into()], "");
+            self.emit_sumnode_release_inline(rv.into_pointer_value(), &lin_ty);
             b
         } else if let (Some(sum_ty), true) = (Self::nullable_sum_type(&lin_ty), rv.is_pointer_value()) {
             // ADR-099: an `S | Null` return is an owned raw nullable `*SumNode`: box it (a
@@ -269,8 +266,7 @@ impl<'ctx> Codegen<'ctx> {
             // (#407). `lin_sumnode_release` is null-safe.
             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
             let b = self.box_nullable_sumnode(rv.into_pointer_value(), &sum_ty, llvm_fn);
-            let size = self.context.i64_type().const_int(Self::sumnode_total_size(&sum_ty), false);
-            self.builder.call(self.rt.sumnode_release, &[rv.into(), size.into()], "");
+            self.emit_sumnode_release_inline(rv.into_pointer_value(), &sum_ty);
             b
         } else if Self::is_union_type(&lin_ty) {
             rv
@@ -501,9 +497,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.emit_sealed_release(node, &fields);
             }
             for (node, sum_ty) in projected {
-                let total = Self::sumnode_total_size(&sum_ty);
-                let size = self.context.i64_type().const_int(total, false);
-                self.builder.call(self.rt.sumnode_release, &[node.into(), size.into()], "");
+                self.emit_sumnode_release_inline(node.into_pointer_value(), &sum_ty);
             }
             // Box the concrete result to a TaggedVal* (uniform closure return ABI).
             match call.try_as_basic_value().basic() {

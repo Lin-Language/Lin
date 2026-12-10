@@ -26,6 +26,20 @@ impl<'ctx> Codegen<'ctx> {
     // flows through the existing object-as-ptr ABI). The descriptor at offset 8 lists the heap
     // fields so every drop site can release them without the static type (see lin_runtime::sealed).
 
+    /// The heap slots of a sealed record in layout order: `(struct-relative offset, slot, field type)`.
+    /// The single source for both the heap descriptor and the generated per-type drop function.
+    pub(crate) fn sealed_heap_slots(fields: &indexmap::IndexMap<String, Type>) -> Vec<(u64, FieldSlot, Type)> {
+        let mut heap = Vec::new();
+        for (k, fty) in fields.iter() {
+            let slot = Self::field_slot(fty);
+            if slot.heap_kind().is_some() {
+                let (offset, _) = Self::sealed_field_layout(fields, k);
+                heap.push((offset, slot, fty.clone()));
+            }
+        }
+        heap
+    }
+
     /// Emit (and cache) the static field DESCRIPTOR global for a sealed record and return a pointer
     /// to it (NULL pointer constant when the record has no heap fields — a scalar-only Stage-1
     /// record). The descriptor is `{ u32 count, { u32 offset, u32 kind } * count }`, listing ONLY
@@ -34,14 +48,10 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn sealed_descriptor(&mut self, fields: &indexmap::IndexMap<String, Type>) -> inkwell::values::PointerValue<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
-        // Collect (offset, kind) for each heap field, in layout order.
-        let mut heap: Vec<(u64, u32)> = Vec::new();
-        for (k, fty) in fields.iter() {
-            if let Some(kind) = Self::field_slot(fty).heap_kind() {
-                let (offset, _) = Self::sealed_field_layout(fields, k);
-                heap.push((offset, kind));
-            }
-        }
+        let heap: Vec<(u64, u32)> = Self::sealed_heap_slots(fields)
+            .into_iter()
+            .map(|(offset, slot, _)| (offset, slot.heap_kind().unwrap()))
+            .collect();
         if heap.is_empty() {
             return ptr_ty.const_null();
         }
@@ -298,6 +308,48 @@ impl<'ctx> Codegen<'ctx> {
         Some(global.as_pointer_value())
     }
 
+    /// The heap slots of each variant of a sum type, in declaration (tag) order: `(offset, kind,
+    /// self_recursive, field type)`. `kind` is the SumDesc kind (a non-recursive sum field also uses
+    /// `KIND_SUMNODE`); `self_recursive` marks a child of the sum type itself. The single source for
+    /// both the SumDesc table and the generated per-type drop function. `None` when `sum_ty` is not
+    /// a sum type.
+    pub(crate) fn sumnode_variant_heap_slots(sum_ty: &Type) -> Option<Vec<Vec<(u64, u32, bool, Type)>>> {
+        let disc_key = Self::sum_type_discriminant(sum_ty)?;
+        let self_name = Self::sum_recursive_self_name(sum_ty);
+        let variants = match sum_ty {
+            Type::Union(vs) => vs,
+            _ => return None,
+        };
+        let mut per_variant: Vec<Vec<(u64, u32, bool, Type)>> = Vec::with_capacity(variants.len());
+        for v in variants {
+            let mut heap: Vec<(u64, u32, bool, Type)> = Vec::new();
+            if let Type::Object { fields, .. } = v {
+                let payload = Self::sumnode_variant_payload_fields(fields, &disc_key);
+                for (k, fty) in payload.iter() {
+                    let is_recursive = self_name
+                        .as_deref()
+                        .is_some_and(|n| Self::is_sum_recursive_child(fty, n));
+                    if is_recursive {
+                        heap.push((Self::sumnode_field_offset(&payload, k), Self::KIND_SUMNODE, true, fty.clone()));
+                    } else if let Some(kind) = Self::field_slot(fty).heap_kind() {
+                        // `heap_kind()` returns KIND_SUMNODE_FIELD (5) for a non-recursive sum-type
+                        // field, valid only in sealed descriptors; a SumDesc walk only understands
+                        // kinds 1-4 and 7, so a sum field is recorded as KIND_SUMNODE (4).
+                        // A map's `KIND_MAP` (4) would alias `KIND_SUMNODE`, so it gets its own SumDesc kind.
+                        let sumdesc_kind = match kind {
+                            Self::KIND_SUMNODE_FIELD => Self::KIND_SUMNODE,
+                            Self::KIND_MAP => Self::KIND_VARIANT_MAP,
+                            other => other,
+                        };
+                        heap.push((Self::sumnode_field_offset(&payload, k), sumdesc_kind, false, fty.clone()));
+                    }
+                }
+            }
+            per_variant.push(heap);
+        }
+        Some(per_variant)
+    }
+
     /// Emit (and cache) the static `SumDesc` global for a sum type and return a pointer to it (NULL
     /// pointer constant when NO variant has a heap/recursive field — a Stage-1 scalar-only sum type,
     /// whose drop is a pure refcount decrement + free). The descriptor is the variant-indexed
@@ -312,55 +364,19 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn sumnode_descriptor(&mut self, sum_ty: &Type) -> inkwell::values::PointerValue<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
-        let disc_key = match Self::sum_type_discriminant(sum_ty) {
-            Some(k) => k,
+        let per_variant: Vec<Vec<(u64, u32)>> = match Self::sumnode_variant_heap_slots(sum_ty) {
+            Some(pv) => pv
+                .into_iter()
+                .map(|v| v.into_iter().map(|(o, k, _, _)| (o, k)).collect())
+                .collect(),
             None => return ptr_ty.const_null(),
         };
+        let disc_key = Self::sum_type_discriminant(sum_ty).expect("sum type has a discriminant");
         let self_name = Self::sum_recursive_self_name(sum_ty);
         let variants = match sum_ty {
             Type::Union(vs) => vs,
             _ => return ptr_ty.const_null(),
         };
-        // Per-variant heap-field lists, in declaration (tag) order.
-        let mut per_variant: Vec<Vec<(u64, u32)>> = Vec::with_capacity(variants.len());
-        let mut any_heap = false;
-        for v in variants {
-            let mut heap: Vec<(u64, u32)> = Vec::new();
-            if let Type::Object { fields, .. } = v {
-                let payload = Self::sumnode_variant_payload_fields(fields, &disc_key);
-                for (k, fty) in payload.iter() {
-                    let is_recursive = self_name
-                        .as_deref()
-                        .is_some_and(|n| Self::is_sum_recursive_child(fty, n));
-                    if is_recursive {
-                        let offset = Self::sumnode_field_offset(&payload, k);
-                        heap.push((offset, Self::KIND_SUMNODE));
-                        any_heap = true;
-                    } else if let Some(kind) = Self::field_slot(fty).heap_kind() {
-                        // Heap-field SumNode Stage 3: String/Array/nested-sealed fields need a
-                        // descriptor entry so the runtime drop walk releases them. Uses the same
-                        // KIND_STRING/KIND_ARRAY/KIND_SEALED constants as sealed records.
-                        //
-                        // CRITICAL: `field_slot(..).heap_kind()` returns KIND_SUMNODE_FIELD (5) for a
-                        // non-recursive sum-type field — that code is valid ONLY in sealed record
-                        // descriptors (walked by `sealed::release_field`). In a SumDesc, the drop
-                        // walk is `sumnode::release_field`, which only understands kinds 1–4.
-                        // A `*SumNode` field inside a SumNode variant must use KIND_SUMNODE (4)
-                        // so the runtime calls `lin_sumnode_release_self`, not panics on kind 5.
-                        let sumdesc_kind = if kind == Self::KIND_SUMNODE_FIELD {
-                            Self::KIND_SUMNODE
-                        } else {
-                            kind
-                        };
-                        let offset = Self::sumnode_field_offset(&payload, k);
-                        heap.push((offset, sumdesc_kind));
-                        any_heap = true;
-                    }
-                }
-            }
-            per_variant.push(heap);
-        }
-        let _ = any_heap;
         // SumDesc layout (keep-packed-through-record-fields extension): the descriptor now ALWAYS
         // begins with an 8-byte MATERIALIZER fn-ptr (`*SumNode -> *LinObject`, the per-type
         // `lin_summat_<key>`), so the runtime can materialize a kept-packed `TAG_SUMNODE` slot that
@@ -385,12 +401,7 @@ impl<'ctx> Codegen<'ctx> {
         // function of the shape, so two identical sum types share one descriptor + materializer).
         let key: String = format!(
             "__sumdesc_{:x}_{}",
-            {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                Self::sum_layout_key(sum_ty).hash(&mut h);
-                h.finish()
-            },
+            Self::sum_layout_hash(sum_ty),
             words.iter().map(|w| w.get_zero_extended_constant().unwrap_or(0).to_string()).collect::<Vec<_>>().join("_")
         );
         if let Some(g) = self.module.get_global(&key) {
@@ -1726,8 +1737,7 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn emit_sealed_release(&mut self, val: BasicValueEnum<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
         if !val.is_pointer_value() { return; }
         let ptr = val.into_pointer_value();
-        let total = Self::sealed_struct_size(fields);
-        self.emit_sealed_release_inline(ptr, total);
+        self.emit_sealed_release_inline(ptr, fields);
     }
 
     /// The Null value in the representation `result_ty` expects. A union/Json slot holds a boxed
@@ -2084,12 +2094,7 @@ impl<'ctx> Codegen<'ctx> {
         let i32_ty = self.context.i32_type();
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("sumnode_materialize: not a sum type");
         let self_name = Self::sum_recursive_self_name(sum_ty);
-        let key = format!("lin_summat_{:x}", {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            Self::sum_layout_key(sum_ty).hash(&mut h);
-            h.finish()
-        });
+        let key = format!("lin_summat_{:x}", Self::sum_layout_hash(sum_ty));
         if let Some(f) = self.module.get_function(&key) {
             return f;
         }
@@ -2384,6 +2389,13 @@ impl<'ctx> Codegen<'ctx> {
         format!("{:?}", sum_ty.erase_lambda_sets())
     }
 
+    pub(crate) fn sum_layout_hash(sum_ty: &Type) -> u64 {
+        // FNV-1a: stable across toolchains, since the value is part of generated symbol names.
+        Self::sum_layout_key(sum_ty)
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
+    }
+
     /// `lin_tagged_int_fits` kind code of an integer payload field type (`None` for any other type).
     fn sumproj_int_kind(fty: &Type) -> Option<(u32, &'static str)> {
         match fty {
@@ -2611,12 +2623,7 @@ impl<'ctx> Codegen<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("project_from_boxed: not a sum type");
         let self_name = Self::sum_recursive_self_name(sum_ty);
-        let key = format!("lin_sumproj_{:x}", {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            Self::sum_layout_key(sum_ty).hash(&mut h);
-            h.finish()
-        });
+        let key = format!("lin_sumproj_{:x}", Self::sum_layout_hash(sum_ty));
         if let Some(f) = self.module.get_function(&key) {
             return f;
         }
