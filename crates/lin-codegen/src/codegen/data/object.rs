@@ -689,6 +689,72 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.store(slot_ptr, stored);
     }
 
+    /// Allocate a block of `size` bytes from the `lin_obj` allocation family and initialise every
+    /// byte of it inline: the header (rc = 1 @ 0, size @ 4, heap descriptor @ 8; a sealed record also
+    /// stores its named descriptor @ 16) and zero for every byte of the payload that `plain_slots`
+    /// (`(offset, size)` slots the caller is about to overwrite with a plain store) does not cover.
+    ///
+    /// The block is not zeroed by the allocator, so nothing may read it before the caller's stores
+    /// complete. Between this call and the last slot store the construction emits only those stores,
+    /// retains of other objects and conversions of the incoming values: nothing releases or walks the
+    /// new block. A tagged slot reads its old content on store, so it must not be in `plain_slots`.
+    fn alloc_obj_inline_header(
+        &mut self,
+        size: u64,
+        heap_desc: inkwell::values::PointerValue<'ctx>,
+        named_desc: Option<inkwell::values::PointerValue<'ctx>>,
+        plain_slots: &[(u64, u64)],
+        name: &str,
+    ) -> inkwell::values::PointerValue<'ctx> {
+        let i64_ty = self.context.i64_type();
+        let i32_ty = self.context.i32_type();
+        let i8_ty = self.context.i8_type();
+        let obj = self.builder.call(self.rt.obj_alloc, &[i64_ty.const_int(size, false).into()], name)
+            .try_as_basic_value().unwrap_basic().into_pointer_value();
+        self.builder.store(obj, i32_ty.const_int(1, false));
+        let size_p = unsafe { self.builder.gep(i8_ty, obj, &[i64_ty.const_int(4, false)], "obj_size_p") };
+        self.builder.store(size_p, i32_ty.const_int(size, false));
+        let hd_p = unsafe { self.builder.gep(i8_ty, obj, &[i64_ty.const_int(8, false)], "obj_hdesc_p") };
+        self.builder.store(hd_p, heap_desc);
+        let mut covered: Vec<(u64, u64)> = vec![(0, 4), (4, 4), (8, 8)];
+        if let Some(named_desc) = named_desc {
+            let nd_p = unsafe { self.builder.gep(i8_ty, obj, &[i64_ty.const_int(16, false)], "obj_ndesc_p") };
+            self.builder.store(nd_p, named_desc);
+            covered.push((16, 8));
+        }
+        covered.extend_from_slice(plain_slots);
+        covered.sort_unstable();
+        let mut at = 0u64;
+        for (off, sz) in covered {
+            if off > at {
+                self.zero_obj_bytes(obj, at, off);
+            }
+            at = at.max(off + sz);
+        }
+        if at < size {
+            self.zero_obj_bytes(obj, at, size);
+        }
+        obj
+    }
+
+    /// Store zero over bytes `[from, to)` of `obj` in the widest aligned pieces.
+    fn zero_obj_bytes(&mut self, obj: inkwell::values::PointerValue<'ctx>, mut from: u64, to: u64) {
+        let i64_ty = self.context.i64_type();
+        let i8_ty = self.context.i8_type();
+        while from < to {
+            let width = [8u64, 4, 2, 1].into_iter().find(|w| from % w == 0 && from + w <= to).unwrap();
+            let p = unsafe { self.builder.gep(i8_ty, obj, &[i64_ty.const_int(from, false)], "obj_zero_p") };
+            let zero = match width {
+                8 => self.context.i64_type().const_zero(),
+                4 => self.context.i32_type().const_zero(),
+                2 => self.context.i16_type().const_zero(),
+                _ => self.context.i8_type().const_zero(),
+            };
+            self.builder.store(p, zero);
+            from += width;
+        }
+    }
+
     pub(crate) fn sealed_construct(
         &mut self,
         fields: &indexmap::IndexMap<String, Type>,
@@ -701,8 +767,15 @@ impl<'ctx> Codegen<'ctx> {
         // header offset 16 (`SEALED_HEADER` = 24). This enables TAG_RECORD field access via
         // `lin_record_get_field` — it reads named_desc from offset 16 to look up field names + offsets.
         let named_desc = self.sealed_named_descriptor(fields);
-        let obj = self.builder.call(self.rt.sealed_alloc, &[i64_ty.const_int(total, false).into(), desc.into(), named_desc.into()], "sealed_obj")
-            .try_as_basic_value().unwrap_basic().into_pointer_value();
+        let mut plain_slots = Vec::new();
+        for (name, _, _, _) in field_vals {
+            if let Some(fld_ty) = fields.get(name) {
+                if !Self::field_slot(fld_ty).is_tagged() {
+                    plain_slots.push((Self::sealed_field_layout(fields, name).0, Self::sealed_slot_size(fld_ty)));
+                }
+            }
+        }
+        let obj = self.alloc_obj_inline_header(total.max(Self::SEALED_HEADER), desc, Some(named_desc), &plain_slots, "sealed_obj");
         for (name, val, val_ty, already_owned) in field_vals {
             // A literal may carry EXTRA fields beyond the declared sealed shape (width subtyping:
             // `val p: Pt = { x, y, extra }` is well-typed; extras are dropped on assignment). The
@@ -1778,12 +1851,15 @@ impl<'ctx> Codegen<'ctx> {
         // The SumDesc (NULL for a scalar-only sum type — the runtime drop is then a pure rc dec+free;
         // non-NULL for a recursive sum type so the drop walk recurses into `*SumNode` children).
         let desc = self.sumnode_descriptor(sum_ty);
-        let node = self
-            .builder
-            .call(self.rt.sumnode_alloc, &[i64_ty.const_int(total, false).into(), desc.into()], "sumnode")
-            .try_as_basic_value()
-            .unwrap_basic()
-            .into_pointer_value();
+        let mut plain_slots = vec![(Self::SUMNODE_TAG_OFFSET, 4)];
+        for (name, _, _, _) in field_vals {
+            if name != &disc_key {
+                if let Some(fld_ty) = payload_fields.get(name) {
+                    plain_slots.push((Self::sumnode_field_offset(&payload_fields, name), Self::sumnode_slot_size(fld_ty)));
+                }
+            }
+        }
+        let node = self.alloc_obj_inline_header(total.max(Self::SUMNODE_HEADER), desc, None, &plain_slots, "sumnode");
         // Inline tag @ 16.
         let tag_p = unsafe { self.builder.gep(i8_ty, node, &[i64_ty.const_int(Self::SUMNODE_TAG_OFFSET, false)], "sumnode_tag_p") };
         self.builder.store(tag_p, i32_ty.const_int(tag as u64, false));

@@ -54,6 +54,12 @@ enum MemClass {
     RC,
     /// Full effects (IO, arbitrary memory, may panic/unwind). No attribute emitted.
     Opaque,
+    /// Raw allocator of the `lin_obj` allocation family: `noalias nonnull` result,
+    /// `allockind("alloc,uninitialized")`, `allocsize(0)`. LLVM may delete an allocation whose only
+    /// uses are stores and the matching free.
+    ObjAlloc,
+    /// The matching deallocator of the `lin_obj` family (`allockind("free")`, arg 0 `allocptr`).
+    ObjFree,
 }
 
 // LLVM 22 `memory` attribute kind ID (verified by probe: Attribute::get_named_enum_kind_id("memory") = 95).
@@ -98,8 +104,35 @@ fn apply_mem_class(ctx: &Context, f: FunctionValue<'_>, class: MemClass) {
         MemClass::Opaque => {
             // No attribute — conservative default.
         }
+        MemClass::ObjAlloc => {
+            add_memory(12);         // memory(inaccessiblemem: readwrite)
+            add_enum("nounwind", 0);
+            add_enum("willreturn", 0);
+            f.add_attribute(AttributeLoc::Return, ctx.create_enum_attribute(
+                inkwell::attributes::Attribute::get_named_enum_kind_id("noalias"), 0));
+            f.add_attribute(AttributeLoc::Return, ctx.create_enum_attribute(
+                inkwell::attributes::Attribute::get_named_enum_kind_id("nonnull"), 0));
+            add_enum("allockind", ALLOCKIND_ALLOC | ALLOCKIND_UNINITIALIZED);
+            // allocsize(0): size argument index 0, no element-count argument (~0u).
+            add_enum("allocsize", 0xFFFF_FFFF);
+            f.add_attribute(AttributeLoc::Function, ctx.create_string_attribute("alloc-family", OBJ_ALLOC_FAMILY));
+        }
+        MemClass::ObjFree => {
+            add_memory(15);         // memory(argmem: readwrite, inaccessiblemem: readwrite)
+            add_enum("nounwind", 0);
+            add_enum("willreturn", 0);
+            add_enum("allockind", ALLOCKIND_FREE);
+            f.add_attribute(AttributeLoc::Function, ctx.create_string_attribute("alloc-family", OBJ_ALLOC_FAMILY));
+            f.add_attribute(AttributeLoc::Param(0), ctx.create_enum_attribute(
+                inkwell::attributes::Attribute::get_named_enum_kind_id("allocptr"), 0));
+        }
     }
 }
+
+const ALLOCKIND_ALLOC: u64 = 1;
+const ALLOCKIND_FREE: u64 = 4;
+const ALLOCKIND_UNINITIALIZED: u64 = 8;
+const OBJ_ALLOC_FAMILY: &str = "lin_obj";
 
 // ---------------------------------------------------------------------------
 // Ownership conventions of the runtime intrinsics (Path-10/11 Leg 1) — CROSS-CHECK ANCHOR.
@@ -193,6 +226,9 @@ pub(crate) struct RuntimeFns<'ctx> {
     /// `lin_sealed_release(ptr, size: i64)` decrements its refcount and, on zero, releases each HEAP
     /// field per the descriptor then frees the struct.
     pub sealed_alloc: FunctionValue<'ctx>,
+    /// `lin_obj_alloc(size: i64) -> ptr`: raw UNINITIALISED block of the `lin_obj` allocation family;
+    /// the caller initialises every byte inline. Paired by LLVM with `lin_sealed_free` / `lin_sumnode_free`.
+    pub obj_alloc: FunctionValue<'ctx>,
     /// `lin_sealed_ptr_array_alloc_d(cap: i64, named_desc: ptr, heap_desc: ptr) -> ptr`: pointer-backed record array with a static heap descriptor (NULL for scalar-only records).
     pub sealed_ptr_array_alloc_d: FunctionValue<'ctx>,
     /// Unboxed tagged sum type (unboxed-sumtype Stage 1): `lin_sumnode_alloc(size: i64, desc: ptr) ->
@@ -479,6 +515,8 @@ impl<'ctx> RuntimeFns<'ctx> {
         // lin_sealed_alloc: alloc+zero, reads desc pointers only to store them → AllocatorNoRead
         let sealed_alloc = decl("lin_sealed_alloc", MemClass::AllocatorNoRead, module.add_function(
             "lin_sealed_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
+        let obj_alloc = decl("lin_obj_alloc", MemClass::ObjAlloc, module.add_function(
+            "lin_obj_alloc", ptr_type.fn_type(&[i64_type.into()], false), None));
         let sealed_ptr_array_alloc_d = decl("lin_sealed_ptr_array_alloc_d", MemClass::Opaque, module.add_function(
             "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
         // lin_sumnode_alloc: alloc+zero, reads desc pointer only to store it → AllocatorNoRead
@@ -535,7 +573,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             None,
         ));
 
-        let sealed_free = decl("lin_sealed_free", MemClass::RC, module.add_function(
+        let sealed_free = decl("lin_sealed_free", MemClass::ObjFree, module.add_function(
             "lin_sealed_free",
             void_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
             None,
@@ -556,7 +594,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             None,
         ));
 
-        let sumnode_free = decl("lin_sumnode_free", MemClass::RC, module.add_function(
+        let sumnode_free = decl("lin_sumnode_free", MemClass::ObjFree, module.add_function(
             "lin_sumnode_free",
             void_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
             None,
@@ -653,6 +691,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             sealed_array_elem_fault,
             tagged_payload_release,
             sealed_alloc,
+            obj_alloc,
             sealed_ptr_array_alloc_d,
             sumnode_alloc,
             sumnode_release,
