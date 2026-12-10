@@ -548,13 +548,17 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_get_ptr(arr: *const LinArra
 /// pointer and stores the new one (retaining it, since the array takes shared ownership). The
 /// `new_sptr` must be a valid sealed-struct pointer; ownership is transferred to the slot (array
 /// takes its own +1 via retain, so the caller's ref is NOT consumed — use with RETAINING semantics).
-/// No-op if index is out of bounds or the array is null.
+/// An out-of-bounds index is a runtime fault, as in `lin_sealed_ptr_array_get` (spec §6.1): silently
+/// dropping the write turned a bad index (e.g. a result buffer allocated with capacity but `len` 0)
+/// into a wrong answer. No-op if the array is null.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_ptr_array_set(arr: *mut LinArray, idx: i64, new_sptr: *mut u8) {
+pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_set(arr: *mut LinArray, idx: i64, new_sptr: *mut u8) {
     if arr.is_null() || new_sptr.is_null() { return; }
     let len = (*arr).len as i64;
     let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len { return; }
+    if actual < 0 || actual >= len {
+        crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
+    }
     let slot = ((*arr).data as *mut *mut u8).add(actual as usize);
     let old_sptr = *slot;
     // Retain the new struct FIRST (in case old == new), then release the old one.
