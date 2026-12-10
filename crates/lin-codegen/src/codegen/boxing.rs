@@ -513,6 +513,17 @@ impl<'ctx> Codegen<'ctx> {
                 );
                 let cold = inkwell::attributes::Attribute::get_named_enum_kind_id("cold");
                 f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(cold, 0));
+                // `memory(argmem: read, inaccessiblemem: readwrite, errnomem: readwrite, other: read)`
+                // (LLVM 22's packing: 2 bits each for argmem, inaccessiblemem, errnomem, other = 1 | 3<<2 |
+                // 3<<4 | 1<<6). It reads the box and what it points to and never writes memory
+                // the generated module can see: on a kind mismatch it prints and exits, or unwinds to a
+                // runtime `catch_fault` (allocator, IO and panic state are all runtime-internal). Without
+                // it the cold call clobbers every global and heap load around the hot path, which cost
+                // ~5% on cmp_dijkstra. Not `willreturn` (it may exit), so it is never deleted.
+                let mem = inkwell::attributes::Attribute::get_named_enum_kind_id("memory");
+                if mem != 0 {
+                    f.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(mem, 125));
+                }
                 f
             }
         };
