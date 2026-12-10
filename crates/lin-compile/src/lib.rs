@@ -352,10 +352,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
     // module supplies the canonical symbol instead.
     let mut replaced_by_path: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     for r in &typed_module.replacements {
-        replaced_by_path
-            .entry(r.module_path.clone())
-            .or_default()
-            .insert(r.export_name.clone());
+        let names = replaced_by_path.entry(r.module_path.clone()).or_default();
+        names.insert(r.export_name.clone());
+        names.insert(r.binding_name.clone());
     }
     let empty_replaced: std::collections::HashSet<String> = std::collections::HashSet::new();
 

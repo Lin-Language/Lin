@@ -28,10 +28,10 @@ impl<'ctx> Codegen<'ctx> {
         //   { i32 refcount=IMMORTAL_RC | i32 len | i64 hash | [len x i8] data }
         // refcount@0, len@4, hash@8, data@16.
         //
-        // `hash` stores the precomputed FNV-1a of the string bytes (same as lin_map_get uses).
+        // `hash` stores the precomputed `lin_common::hash::hash_word` of the string bytes (the word lin_map_get reads).
         // Baking it into the constant means lin_map_get/set never need to compute or cache it —
         // every rodata literal is already hash-ready at startup. Combined with the lazy-cache for
-        // heap strings, this eliminates essentially all FNV-1a rehashing on RAPTOR hot paths.
+        // heap strings, this eliminates essentially all rehashing on RAPTOR hot paths.
         //
         // The refcount sentinel `IMMORTAL_RC` (0x8000_0000) makes retain/release a no-op.
         // Globals are deduped by content (`str_literal_globals`).
