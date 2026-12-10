@@ -107,7 +107,6 @@ fn apply_mem_class(ctx: &Context, f: FunctionValue<'_>, class: MemClass) {
         MemClass::ObjAlloc => {
             add_memory(12);         // memory(inaccessiblemem: readwrite)
             add_enum("nounwind", 0);
-            add_enum("willreturn", 0);
             f.add_attribute(AttributeLoc::Return, ctx.create_enum_attribute(
                 inkwell::attributes::Attribute::get_named_enum_kind_id("noalias"), 0));
             f.add_attribute(AttributeLoc::Return, ctx.create_enum_attribute(
@@ -219,23 +218,15 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub sealed_array_elem_fault: FunctionValue<'ctx>,
     /// `lin_tagged_payload_release(tag: u64, payload: u64)`: release the heap payload an inline tagged-slot store overwrote.
     pub tagged_payload_release: FunctionValue<'ctx>,
-    /// Sealed-record (sealed-records Stages 1–2): `lin_sealed_alloc(size: i64, heap_desc: ptr, named_desc: ptr) -> ptr`
-    /// allocates a zeroed, refcount-1 packed struct carrying the static heap descriptor `heap_desc`
-    /// (NULL for a scalar-only record) and the named descriptor `named_desc` (NULL when not needed for
-    /// TAG_RECORD lookup; non-NULL stores the named desc at offset 16 of the header for Stage 6a);
-    /// `lin_sealed_release(ptr, size: i64)` decrements its refcount and, on zero, releases each HEAP
-    /// field per the descriptor then frees the struct.
-    pub sealed_alloc: FunctionValue<'ctx>,
+    /// `lin_sealed_release(ptr, size: i64)` decrements a sealed record's refcount and, on zero, releases each HEAP
+    /// field per the descriptor then frees the struct. Compiled construction uses `obj_alloc` (below), not
+    /// `lin_sealed_alloc`/`lin_sumnode_alloc`, which only runtime-side constructors call.
     /// `lin_obj_alloc(size: i64) -> ptr`: raw UNINITIALISED block of the `lin_obj` allocation family;
     /// the caller initialises every byte inline. Paired by LLVM with `lin_sealed_free` / `lin_sumnode_free`.
     pub obj_alloc: FunctionValue<'ctx>,
     /// `lin_sealed_ptr_array_alloc_d(cap: i64, named_desc: ptr, heap_desc: ptr) -> ptr`: pointer-backed record array with a static heap descriptor (NULL for scalar-only records).
     pub sealed_ptr_array_alloc_d: FunctionValue<'ctx>,
-    /// Unboxed tagged sum type (unboxed-sumtype Stage 1): `lin_sumnode_alloc(size: i64, desc: ptr) ->
-    /// ptr` allocates a zeroed, refcount-1 `SumNode` (header `[rc|size|desc|tag|pad]`, payload sized
-    /// to the max variant); `lin_sumnode_release(ptr, size: i64)` decrements its refcount and frees on
-    /// zero (Stage 1 scalar-only → no per-field release, desc may be NULL).
-    pub sumnode_alloc: FunctionValue<'ctx>,
+    /// `lin_sumnode_release(ptr, size: i64)` decrements a `SumNode`'s refcount and frees on zero.
     pub sumnode_release: FunctionValue<'ctx>,
     /// Typed index-signature map `{ K: V }` (ADR-055 + numeric-key): the hashed `LinMap` container.
     pub map_alloc: FunctionValue<'ctx>,
@@ -339,8 +330,8 @@ impl<'ctx> RuntimeFns<'ctx> {
     /// | lin_array_release       | RC             | dec refcount + recursive element releases — array.rs:219 |
     /// | lin_closure_release     | RC             | dec refcount + env walk + free — memory.rs:95 |
     /// | lin_tagged_release      | RC             | dec inner refcount + free TaggedVal box — tagged.rs:644 |
-    /// | lin_sealed_alloc        | AllocatorNoRead| alloc+zero+write header, no meaningful arg ptr read — sealed.rs:107 |
-    /// | lin_sumnode_alloc       | AllocatorNoRead| alloc+zero+write header — sumnode.rs:102 |
+    /// | lin_obj_alloc           | ObjAlloc       | raw uninitialised block, `lin_obj` alloc family; header written inline by codegen |
+    /// | lin_sealed_free / lin_sumnode_free | ObjFree | free member of the `lin_obj` family |
     /// | lin_sumnode_release     | RC             | dec refcount + field walk + free — sumnode.rs:242 |
     /// | lin_map_alloc           | AllocatorNoRead| alloc map header, no meaningful arg ptr read — map.rs:631 |
     /// | lin_map_set             | Writer         | mutates map slots, keys, order array — map.rs:655 |
@@ -512,16 +503,10 @@ impl<'ctx> RuntimeFns<'ctx> {
             "lin_sealed_array_elem_fault", void_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None));
         let tagged_payload_release = module.add_function(
             "lin_tagged_payload_release", void_type.fn_type(&[i64_type.into(), i64_type.into()], false), None);
-        // lin_sealed_alloc: alloc+zero, reads desc pointers only to store them → AllocatorNoRead
-        let sealed_alloc = decl("lin_sealed_alloc", MemClass::AllocatorNoRead, module.add_function(
-            "lin_sealed_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
         let obj_alloc = decl("lin_obj_alloc", MemClass::ObjAlloc, module.add_function(
             "lin_obj_alloc", ptr_type.fn_type(&[i64_type.into()], false), None));
         let sealed_ptr_array_alloc_d = decl("lin_sealed_ptr_array_alloc_d", MemClass::Opaque, module.add_function(
             "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
-        // lin_sumnode_alloc: alloc+zero, reads desc pointer only to store it → AllocatorNoRead
-        let sumnode_alloc = decl("lin_sumnode_alloc", MemClass::AllocatorNoRead, module.add_function(
-            "lin_sumnode_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into()], false), None));
         let sumnode_release = decl("lin_sumnode_release", MemClass::Opaque, module.add_function(
             "lin_sumnode_release", void_type.fn_type(&[ptr_type.into(), i64_type.into()], false), None));
         // Typed index-signature map (ADR-055 + numeric-key).
@@ -690,10 +675,8 @@ impl<'ctx> RuntimeFns<'ctx> {
             tagged_release,
             sealed_array_elem_fault,
             tagged_payload_release,
-            sealed_alloc,
             obj_alloc,
             sealed_ptr_array_alloc_d,
-            sumnode_alloc,
             sumnode_release,
             map_alloc,
             map_set,

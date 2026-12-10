@@ -695,9 +695,9 @@ impl<'ctx> Codegen<'ctx> {
     /// (`(offset, size)` slots the caller is about to overwrite with a plain store) does not cover.
     ///
     /// The block is not zeroed by the allocator, so nothing may read it before the caller's stores
-    /// complete. Between this call and the last slot store the construction emits only those stores,
-    /// retains of other objects and conversions of the incoming values: nothing releases or walks the
-    /// new block. A tagged slot reads its old content on store, so it must not be in `plain_slots`.
+    /// complete. Between this call and the last slot store the construction may retain or release
+    /// OTHER objects and convert the incoming values, but the new block itself is never read,
+    /// released or walked. A tagged slot reads its old content on store, so it must not be in `plain_slots`.
     fn alloc_obj_inline_header(
         &mut self,
         size: u64,
@@ -763,9 +763,7 @@ impl<'ctx> Codegen<'ctx> {
         let total = Self::sealed_struct_size(fields);
         let i64_ty = self.context.i64_type();
         let desc = self.sealed_descriptor(fields);
-        // Stage 6a: pass the NAMED descriptor as the 3rd arg so the sealed struct stores it at
-        // header offset 16 (`SEALED_HEADER` = 24). This enables TAG_RECORD field access via
-        // `lin_record_get_field` — it reads named_desc from offset 16 to look up field names + offsets.
+        // The named descriptor (header offset 16) lets `lin_record_get_field` look up field names + offsets on a TAG_RECORD value.
         let named_desc = self.sealed_named_descriptor(fields);
         let mut plain_slots = Vec::new();
         for (name, _, _, _) in field_vals {

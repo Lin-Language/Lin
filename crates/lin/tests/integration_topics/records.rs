@@ -55,11 +55,13 @@ keep.for(p =>
   sum = sum + p["x"] + p["y"]
 )
 print(toString(sum))
+keep = []
 "#;
-    let Some((_, total)) = leak_counts_with_leak_runtime_env(src, "escaping_rec_alloc", &[]) else {
+    let Some((live, total)) = leak_counts_with_leak_runtime_env(src, "escaping_rec_alloc", &[]) else {
         eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
         return;
     };
+    assert!(live < 100, "escaping records were not freed: live_allocs={live}");
     assert!(total >= 1000, "an escaping record must stay heap-allocated: total_allocs={total}");
     assert_eq!(run(src), vec!["1000000"]);
 }

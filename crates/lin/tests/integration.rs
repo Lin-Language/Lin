@@ -10690,6 +10690,7 @@ fn leak_counts_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .env("LIN_RUNTIME_LIB", &rt)
         // each leg sets its own mode: an inherited `LIN_LOWERER_RC` must not leak into the default leg
+        .env_remove("LIN_NO_OPT")
         .env_remove("LIN_LOWERER_RC")
         .envs(env.iter().copied())
         .current_dir(&ws)
@@ -26090,8 +26091,8 @@ main()
     );
     // And no heap allocation of the element struct (lin_sealed_alloc) either.
     assert!(
-        !main_ir.contains("lin_obj_alloc"),
-        "expected no lin_obj_alloc in @main (view-only bind should bypass materialization):\n{main_ir}"
+        !main_ir.contains("lin_obj_alloc") && !main_ir.contains("lin_sealed_alloc"),
+        "expected no lin_obj_alloc / lin_sealed_alloc in @main (view-only bind should bypass materialization):\n{main_ir}"
     );
 }
 
