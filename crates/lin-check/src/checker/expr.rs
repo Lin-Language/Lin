@@ -264,6 +264,18 @@ impl Checker {
         self.coerce_literal_go(v, slot, depth + 1)
     }
 
+    /// The type of an `if` / `match` some of whose branch literals were converted: the slot type when
+    /// every branch fits it, otherwise the union of the branch types (which the caller's compatibility
+    /// check then rejects). Never the slot type for a branch that does not fit it.
+    fn converted_branches_type(&self, branch_tys: &[Type], target: &Type) -> Type {
+        let unified = unify_types(branch_tys);
+        if self.types_compatible(&unified, target) {
+            target.clone()
+        } else {
+            unified
+        }
+    }
+
     fn coerce_literal_go(&self, typed: TypedExpr, target: &Type, depth: usize) -> TypedExpr {
         if depth > 16 {
             return typed;
@@ -350,14 +362,19 @@ impl Checker {
                 let (tb, eb) = (then_br.ty(), else_br.ty());
                 let t = self.coerce_literal_go(*then_br, target, depth + 1);
                 let e = self.coerce_literal_go(*else_br, target, depth + 1);
-                // A converted branch is a value of the slot type: the `if` produces one too (each
-                // branch is then coerced to it like any other).
-                let result_type = if t.ty() != tb || e.ty() != eb { target.clone() } else { result_type };
+                // The `if`'s type is rebuilt from the converted branches, so a branch that does not
+                // fit (an `else null` against `P`, a `String[]` against `Int32[]`) still fails the
+                // compatibility check. When the branches do fit, the slot type is kept (as before).
+                let result_type = if t.ty() != tb || e.ty() != eb {
+                    self.converted_branches_type(&[t.ty(), e.ty()], target)
+                } else {
+                    result_type
+                };
                 TypedExpr::If { cond, then_br: Box::new(t), else_br: Box::new(e), result_type, span }
             }
             TypedExpr::Match { scrutinee, arms, result_type, span } => {
                 let mut changed = false;
-                let arms = arms
+                let arms: Vec<crate::typed_ir::TypedMatchArm> = arms
                     .into_iter()
                     .map(|mut a| {
                         let before = a.body.ty();
@@ -366,7 +383,12 @@ impl Checker {
                         a
                     })
                     .collect();
-                let result_type = if changed { target.clone() } else { result_type };
+                let result_type = if changed {
+                    let tys: Vec<Type> = arms.iter().map(|a| a.body.ty()).collect();
+                    self.converted_branches_type(&tys, target)
+                } else {
+                    result_type
+                };
                 TypedExpr::Match { scrutinee, arms, result_type, span }
             }
             other => other,

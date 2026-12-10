@@ -451,15 +451,15 @@ fn compat_impl(
     }
 }
 
-/// True when `t` (unfolding non-generic `Named` aliases and union variants) is or contains the
-/// dynamic `AnyVal` wildcard (`TypeVar(MAX)`). With `any_typevar`, ANY `TypeVar` counts (used for
-/// the target side, where a generic/inference variable is as permissive as `AnyVal`).
 /// True when `t` is (or is a union / alias with a member that is) `AnyVal` or any other type
 /// variable: a slot of that type holds the box itself, so nothing is converted into it.
 pub fn mentions_anyval_or_typevar(t: &Type, env: Option<&TypeEnv>) -> bool {
     mentions_anyval(t, env, true, 0)
 }
 
+/// True when `t` (unfolding non-generic `Named` aliases and union variants) is or contains the
+/// dynamic `AnyVal` wildcard (`TypeVar(MAX)`). With `any_typevar`, ANY `TypeVar` counts (used for
+/// the target side, where a generic/inference variable is as permissive as `AnyVal`).
 fn mentions_anyval(t: &Type, env: Option<&TypeEnv>, any_typevar: bool, depth: usize) -> bool {
     if depth > 16 {
         return true;

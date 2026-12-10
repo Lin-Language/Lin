@@ -52107,6 +52107,46 @@ fn test_anyval_integer_index_fast_path_keeps_the_dynamic_semantics() {
     assert!(wrong_get.contains("AnyVal value used as Int32 is String"), "{wrong_get}");
 }
 
+/// #529 round 6: converting an inferred `if`'s record/array literal does not retype the whole `if` as
+/// the slot type, so a branch that does not fit (`else null` against `P`, a `String[]` against `Int32[]`)
+/// is still a compile error, as on master.
+#[test]
+fn test_converted_if_branch_does_not_hide_a_mismatched_branch() {
+    let pre = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\ntype P = { \"x\": Int32 }\n";
+    let cases = [
+        (
+            "val go = (j: AnyVal, c: Int32): Int32 =>\n  val p: P = if c == 1 then { \"x\": j[\"a\"] } else null\n  p[\"x\"] + 1\nprint(toString(go({ \"a\": 5 }, 0)))\n",
+            "Expected type P, got",
+        ),
+        (
+            "val mk = (j: AnyVal, c: Int32): P => if c == 1 then { \"x\": j[\"a\"] } else null\nprint(toString(mk({ \"a\": 5 }, 0)[\"x\"] + 1))\n",
+            "Expected type P, got",
+        ),
+        (
+            "val go = (j: AnyVal, c: Int32, names: String[]): Int32 =>\n  val xs: Int32[] = if c == 1 then [j[\"a\"]] else names\n  xs[0] + 1\nprint(toString(go({ \"a\": 5 }, 0, [\"a\", \"b\"])))\n",
+            "Expected type Int32[], got",
+        ),
+    ];
+    for (body, want) in cases {
+        let err = run_expect_err(&format!("{pre}{body}"));
+        assert!(err.contains(want), "{body}\n{err}");
+    }
+}
+
+/// #529 round 6: an Error subtype whose `"message"` is a string literal is cancelled too.
+#[test]
+fn test_unwrapor_cancels_an_error_subtype_with_a_literal_message() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { unwrapOr } from "std/object"
+type ML = { "type": "error", "message": "boom" }
+val k2 = (s: String): Int32 | ML => if s == "" then { "type": "error", "message": "boom" } else 3
+val z: Int32 = k2("").unwrapOr(9)
+print(toString(z + 1))
+"#;
+    assert_eq!(run(src), vec!["10"]);
+}
+
 /// #529 round-4 review: `unwrapOr`'s `Error` arm cancels a structural Error subtype (a record whose
 /// `"type"` is the literal `"error"`), so `Int32 | ME` binds `T = Int32`.
 #[test]

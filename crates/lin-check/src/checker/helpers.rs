@@ -106,8 +106,9 @@ pub(crate) fn check_int_literal_fits(v: i64, ty: &Type, span: Span) -> Result<()
 }
 
 /// A pattern `Error` arm cancels a structural Error SUBTYPE in the actual union, not only the exact
-/// `Error` shape: a record whose `"type"` field is the literal `"error"` and which has a `String`
-/// `"message"` (`{ "type": "error", "message": String, "code": Int32 }`) is always matched by the
+/// `Error` shape: a record whose `"type"` field is the literal `"error"` and whose `"message"` is a
+/// `String` or a string literal (`{ "type": "error", "message": String, "code": Int32 }`,
+/// `{ "type": "error", "message": "boom" }`) is always matched by the
 /// runtime `is Error` discriminant (`{ "type": "error", "message": _ }`), so `T | Error | Null`
 /// against `Int32 | ME` binds `T = Int32` (`unwrapOr`, ADR-142).
 fn cancels_as_error(pattern: &Type, actual: &Type) -> bool {
@@ -116,7 +117,7 @@ fn cancels_as_error(pattern: &Type, actual: &Type) -> bool {
     }
     let Type::Object { fields, .. } = actual else { return false };
     matches!(fields.get("type"), Some(Type::StrLit(s)) if s == "error")
-        && matches!(fields.get("message"), Some(Type::Str))
+        && matches!(fields.get("message"), Some(Type::Str | Type::StrLit(_)))
 }
 
 /// Collect TypeVar substitutions from matching `actual` against `pattern`.
