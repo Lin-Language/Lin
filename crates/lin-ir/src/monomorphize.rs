@@ -1663,6 +1663,7 @@ fn monomorphize_inner(
         rehomed_imports: Vec::new(),
         rehomed_intrinsics: HashMap::new(),
         rehome_binding_cache: HashMap::new(),
+        keep_all_originals,
         rehome_intrinsic_cache: HashMap::new(),
         direct_callable_fn_slots,
         no_capture_fn_slots,
@@ -2790,6 +2791,10 @@ struct MonoState<'a> {
     /// Dedup: (origin_path, exported-name) → the fresh importer slot already minted for re-homing
     /// a reference to that origin binding (sibling fn / foreign / val). Keeps one binding per use.
     rehome_binding_cache: HashMap<(String, String), usize>,
+    /// Import compilation keeps every generic original (an importer that does not specialise a
+    /// call resolves the boxed symbol), so their bodies are emitted and must not call a generic
+    /// sibling at a concrete type through its boxed ABI.
+    keep_all_originals: bool,
     /// Dedup: (origin_path, intrinsic-name) → fresh importer slot already minted.
     rehome_intrinsic_cache: HashMap<(String, String), usize>,
     /// Module-level slots that name a DIRECT-CALLABLE function: a top-level `val f = (…) => …` or an
@@ -3074,6 +3079,26 @@ fn max_slot_expr(expr: &TypedExpr, m: &mut usize) {
 // Call rewriting
 // ---------------------------------------------------------------------------
 
+/// Inside a kept generic original, specialise the calls to generic functions whose argument and
+/// result types are fully concrete (`ident(5)` in `<T>(xs: T[]) => ident(5)`): they do not depend
+/// on the original's own type parameters, and the boxed callee would hand back a boxed value where
+/// the call is typed as a scalar. Calls that mention a type parameter stay as they are.
+fn specialise_concrete_calls_in_template(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
+    if let TypedExpr::Call { func, args, result_type, .. } = expr {
+        if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
+            let generic = state.generics.contains_key(slot) || state.aliases.contains_key(slot);
+            if generic
+                && !mentions_generic_tv(result_type)
+                && args.iter().all(|a| !mentions_generic_tv(&a.ty()))
+            {
+                rewrite_expr(expr, state);
+                return;
+            }
+        }
+    }
+    for_each_child_mut(expr, &mut |c| specialise_concrete_calls_in_template(c, state));
+}
+
 fn rewrite_stmt(stmt: &mut TypedStmt, state: &mut MonoState<'_>) {
     match stmt {
         // The body of a top-level generic function is a TEMPLATE whose param/return types are
@@ -3081,8 +3106,11 @@ fn rewrite_stmt(stmt: &mut TypedStmt, state: &mut MonoState<'_>) {
         // resolvable once the body is cloned and substituted at a concrete instantiation
         // (materialization re-runs `rewrite_expr` on the substituted body). Rewriting the template
         // in place would see an inner call like `id(y:U)` as an unconstrained generic call.
-        TypedStmt::Val { slot, value: TypedExpr::Function { .. }, .. }
-            if state.generics.contains_key(slot) => {}
+        TypedStmt::Val { slot, value, .. } if state.generics.contains_key(slot) && matches!(value, TypedExpr::Function { .. }) => {
+            if state.keep_all_originals {
+                specialise_concrete_calls_in_template(value, state);
+            }
+        }
         TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => rewrite_expr(value, state),
         TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => {
             rewrite_expr(value, state)
