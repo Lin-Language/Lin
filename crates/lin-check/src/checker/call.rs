@@ -1005,6 +1005,35 @@ impl Checker {
                                     self.infer_expr(arg)?
                                 }
                             }
+                        } else if matches!(arg, Expr::If { .. } | Expr::Match { .. } | Expr::Block(..))
+                            && !substituted_param.contains_type_var()
+                        {
+                            // ADR-143: an `if` / `match` / block argument whose branch is a literal
+                            // with `AnyVal` parts (`use(if c then { "x": j["a"] } else { "x": 2 })`)
+                            // infers bottom-up as `{ "x": AnyVal }`. LAST RESORT, like the tuple case:
+                            // the bottom-up typing is kept whenever it already fits the param; only
+                            // when it does not is the argument checked against the param, which pushes
+                            // the type into the branches and converts their literal parts (the same
+                            // path as `val p: P = if ...`). A branch that does not fit (`else null`
+                            // against `P`) still fails there, and the bottom-up typing is then kept so
+                            // the argument check below rejects it as before.
+                            let snap = self.checker_state_snapshot();
+                            let inferred = self.infer_expr(arg).ok();
+                            if let Some(inferred) = inferred
+                                .filter(|t| self.arg_compatible(&t.ty(), &substituted_param))
+                            {
+                                inferred
+                            } else {
+                                self.restore_checker_state(snap);
+                                let snap = self.checker_state_snapshot();
+                                match self.check_expr(arg, &substituted_param) {
+                                    Ok(t) => t,
+                                    Err(_) => {
+                                        self.restore_checker_state(snap);
+                                        self.infer_expr(arg)?
+                                    }
+                                }
+                            }
                         } else {
                             self.infer_expr(arg)?
                         };

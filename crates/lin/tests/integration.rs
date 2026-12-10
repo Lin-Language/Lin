@@ -52430,6 +52430,24 @@ fn test_converted_if_branch_does_not_hide_a_mismatched_branch() {
     }
 }
 
+/// #529 round 7: an `if` / `match` argument whose branch literal has `AnyVal` parts is checked against
+/// the parameter (its literal parts converted), as on master; a branch that does not fit is still
+/// rejected.
+#[test]
+fn test_if_or_match_argument_with_anyval_literal_branch_is_converted() {
+    let pre = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\ntype P = { \"x\": Int32 }\n";
+    let rec = format!("{pre}val use = (p: P): Int32 => p[\"x\"] + 1\nval go = (j: AnyVal, c: Int32): Int32 => use(if c == 1 then {{ \"x\": j[\"a\"] }} else {{ \"x\": 2 }})\nprint(toString(go({{ \"a\": 5 }}, 0)))\nprint(toString(go({{ \"a\": 5 }}, 1)))\n");
+    assert_eq!(run(&rec), vec!["3", "6"]);
+    let m = format!("{pre}val use = (p: P): Int32 => p[\"x\"] + 1\nval go = (j: AnyVal, c: Int32): Int32 => use(match c\n  is 1 => {{ \"x\": j[\"a\"] }}\n  else => {{ \"x\": 2 }})\nprint(toString(go({{ \"a\": 5 }}, 1)))\n");
+    assert_eq!(run(&m), vec!["6"]);
+    let nullable = format!("{pre}val use = (p: P | Null): String => match p\n  is Null => \"null\"\n  else => toString(p[\"x\"] + 1)\nval go = (j: AnyVal, c: Int32): String => use(if c == 1 then {{ \"x\": j[\"a\"] }} else null)\nprint(go({{ \"a\": 5 }}, 0))\nprint(go({{ \"a\": 5 }}, 1))\n");
+    assert_eq!(run(&nullable), vec!["null", "6"]);
+    let wrong = run_expecting_fault(&format!("{pre}val use = (p: P): Int32 => p[\"x\"] + 1\nval go = (j: AnyVal, c: Int32): Int32 => use(if c == 1 then {{ \"x\": j[\"a\"] }} else {{ \"x\": 2 }})\nprint(toString(go({{ \"a\": \"s\" }}, 1)))\n"));
+    assert!(wrong.contains("AnyVal value used as Int32 is String"), "{wrong}");
+    let bad = run_expect_err(&format!("{pre}val use = (p: P): Int32 => p[\"x\"] + 1\nval go = (j: AnyVal, c: Int32): Int32 => use(if c == 1 then {{ \"x\": j[\"a\"] }} else null)\nprint(toString(go({{ \"a\": 5 }}, 0)))\n"));
+    assert!(bad.contains("expected P"), "{bad}");
+}
+
 /// #529 round 6: an Error subtype whose `"message"` is a string literal is cancelled too.
 #[test]
 fn test_unwrapor_cancels_an_error_subtype_with_a_literal_message() {
