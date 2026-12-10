@@ -188,40 +188,6 @@ impl<'ctx> Codegen<'ctx> {
         let boxed: BasicValueEnum<'ctx> = match named_ret_ty {
             Some(rt) => {
                 let rv = call.try_as_basic_value().basic().unwrap();
-                // VA.1 CPR: if the callee returns a flat-union struct `{ i1, i64 }`, unpack it
-                // and box the result so the wrapper can return a `ptr` like every other wrapper.
-                if rt.is_struct_type() && rv.is_struct_value() {
-                    let flat = rv.into_struct_value();
-                    let wf_llvm = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                    // Detect the scalar type from the known Lin return type.
-                    let scalar_ty: Type = match lin_ret_ty.and_then(|t| Self::flat_union_scalar_type(t)) {
-                        Some(s) => s,
-                        None => Type::Int64, // fallback: treat as i64 (safe for re-boxing)
-                    };
-                    // Branch: is_null = extractvalue 0
-                    let is_null = self.builder.extract_value(flat, 0, "wu_isnull").into_int_value();
-                    let null_bb  = self.context.append_basic_block(wf_llvm, "wu_null");
-                    let val_bb   = self.context.append_basic_block(wf_llvm, "wu_val");
-                    let mrg_bb   = self.context.append_basic_block(wf_llvm, "wu_mrg");
-                    self.builder.conditional_branch(is_null, null_bb, val_bb);
-                    // Null arm → lin_box_null()
-                    self.builder.position_at_end(null_bb);
-                    let null_box = self.builder.call(self.rt.box_null, &[], "wu_boxnull")
-                        .try_as_basic_value().unwrap_basic();
-                    let null_pred = self.builder.get_insert_block().unwrap();
-                    self.builder.unconditional_branch(mrg_bb);
-                    // Value arm → extract i64, narrow to scalar, box
-                    self.builder.position_at_end(val_bb);
-                    let scalar_val = self.flat_union_extract_scalar(flat, &scalar_ty);
-                    let scalar_box = self.box_value(scalar_val, &scalar_ty);
-                    let val_pred = self.builder.get_insert_block().unwrap();
-                    self.builder.unconditional_branch(mrg_bb);
-                    // Merge
-                    self.builder.position_at_end(mrg_bb);
-                    let phi = self.builder.phi(ptr_ty, "wu_box");
-                    phi.add_incoming(&[(&null_box, null_pred), (&scalar_box, val_pred)]);
-                    phi.as_basic_value()
-                } else {
                 let lin_ty = match lin_ret_ty {
                     // Known Lin return type: box exactly per that type (Str/Array/Object are raw
                     // pointers that MUST be boxed; union/Json values are already boxed).
@@ -235,51 +201,7 @@ impl<'ctx> Codegen<'ctx> {
                     // Already a pointer of unknown Lin type — assume boxed Json (TypeVar).
                     None => Type::TypeVar(u32::MAX),
                 };
-                // Union/Json/Named values arrive already boxed; pass through. Everything else
-                // (scalars, Str, Array, Object) is boxed into a TaggedVal*.
-                if let (Some(fields), true) = (Self::nr_like_fields(&lin_ty), rv.is_pointer_value()) {
-                    // A `T | Null` return is a RAW owned struct pointer (or null): box it
-                    // (TAG_RECORD retains the struct / TAG_NULL) and drop the body's +1 (#192).
-                    let wf_llvm = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                    let b = self.box_nullable_record(rv.into_pointer_value(), wf_llvm);
-                    self.emit_raw_nullable_record_release(rv.into_pointer_value(), &fields);
-                    b
-                } else if Self::is_sum_type(&lin_ty) && rv.is_pointer_value() {
-                    // A sum-typed return is an owned `*SumNode`, NOT a `TaggedVal*`: materialize it
-                    // to a boxed map for the boxed-ABI caller and drop the body's +1 on the node.
-                    // (Passing the raw node through as "already boxed" only worked while the body
-                    // happened to return a box, #302.)
-                    let wf_llvm = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                    let obj = self.sumnode_materialize_to_object(rv, &lin_ty, wf_llvm);
-                    let b = self.box_map_of(obj);
-                    let total = Self::sumnode_total_size(&lin_ty);
-                    let size = self.context.i64_type().const_int(total, false);
-                    self.builder.call(self.rt.sumnode_release, &[rv.into(), size.into()], "");
-                    b
-                } else if let (Some(sum_ty), true) = (Self::nullable_sum_type(&lin_ty), rv.is_pointer_value()) {
-                    // ADR-099: an `S | Null` return is an owned raw nullable `*SumNode`: box it (a
-                    // fresh materialised map, or a null box) and drop the body's +1 on the node. The
-                    // generic `box_value` path below only borrows it, which leaked the node per call
-                    // (#407). `lin_sumnode_release` is null-safe.
-                    let wf_llvm = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                    let b = self.box_nullable_sumnode(rv.into_pointer_value(), &sum_ty, wf_llvm);
-                    let total = Self::sumnode_total_size(&sum_ty);
-                    let size = self.context.i64_type().const_int(total, false);
-                    self.builder.call(self.rt.sumnode_release, &[rv.into(), size.into()], "");
-                    b
-                } else if Self::is_union_type(&lin_ty) { rv } else if let (Some(f), true) = (Self::sealed_scalar_fields(&lin_ty), rv.is_pointer_value()) {
-                    // A SEALED-record return is an owned +1 packed struct. Box it by pointer
-                    // (`TAG_RECORD` retains the struct) and drop the body's +1, so the box holds the
-                    // one reference; the caller reads it back through the same-descriptor alias and
-                    // releases the box.
-                    let f = f.clone();
-                    let boxed_rv = self.builder.call(self.rt.box_record, &[rv.into()], "box_ret_rec").try_as_basic_value().unwrap_basic();
-                    self.emit_sealed_release(rv, &f);
-                    boxed_rv
-                } else {
-                    self.box_value(rv, &lin_ty)
-                }
-                }
+                self.box_direct_return(rv, &lin_ty)
             }
             None => ptr_ty.const_null().into(),
         };
@@ -289,6 +211,78 @@ impl<'ctx> Codegen<'ctx> {
         }
         self.leave_helper_fn_dbg(saved_dbg);
         wf
+    }
+
+    /// Box the value a direct-ABI function returned into the uniform `TaggedVal*` closure return, dropping
+    /// the callee's +1 wherever boxing copies instead of adopting (a raw nullable record, a `*SumNode`,
+    /// `S | Null`, a sealed record). Union/Json/Named values already arrive boxed and pass through.
+    fn box_direct_return(&mut self, rv: BasicValueEnum<'ctx>, lin_ty: &Type) -> BasicValueEnum<'ctx> {
+        if rv.is_struct_value() {
+            // A scalar-nullable union (`Int32 | Null`) comes back as the flat `{ i1 is_null, i64 }`
+            // struct: unpack it into a null box or the boxed scalar so the wrapper can return a `ptr`.
+            let flat = rv.into_struct_value();
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let scalar_ty = Self::flat_union_scalar_type(lin_ty).unwrap_or(Type::Int64);
+            let is_null = self.builder.extract_value(flat, 0, "wu_isnull").into_int_value();
+            let null_bb = self.context.append_basic_block(llvm_fn, "wu_null");
+            let val_bb = self.context.append_basic_block(llvm_fn, "wu_val");
+            let mrg_bb = self.context.append_basic_block(llvm_fn, "wu_mrg");
+            self.builder.conditional_branch(is_null, null_bb, val_bb);
+            self.builder.position_at_end(null_bb);
+            let null_box = self.builder.call(self.rt.box_null, &[], "wu_boxnull").try_as_basic_value().unwrap_basic();
+            let null_pred = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(mrg_bb);
+            self.builder.position_at_end(val_bb);
+            let scalar_val = self.flat_union_extract_scalar(flat, &scalar_ty);
+            let scalar_box = self.box_value(scalar_val, &scalar_ty);
+            let val_pred = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(mrg_bb);
+            self.builder.position_at_end(mrg_bb);
+            let phi = self.builder.phi(self.context.ptr_type(AddressSpace::default()), "wu_box");
+            phi.add_incoming(&[(&null_box, null_pred), (&scalar_box, val_pred)]);
+            return phi.as_basic_value();
+        }
+        if let (Some(fields), true) = (Self::nr_like_fields(lin_ty), rv.is_pointer_value()) {
+            // A `T | Null` return is a RAW owned struct pointer (or null): box it
+            // (TAG_RECORD retains the struct / TAG_NULL) and drop the body's +1 (#192).
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let b = self.box_nullable_record(rv.into_pointer_value(), llvm_fn);
+            self.emit_raw_nullable_record_release(rv.into_pointer_value(), &fields);
+            b
+        } else if Self::is_sum_type(&lin_ty) && rv.is_pointer_value() {
+            // A sum-typed return is an owned `*SumNode`, NOT a `TaggedVal*`: materialize it
+            // to a boxed map for the boxed-ABI caller and drop the body's +1 on the node.
+            // (Passing the raw node through as "already boxed" only worked while the body
+            // happened to return a box, #302.)
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let obj = self.sumnode_materialize_to_object(rv, &lin_ty, llvm_fn);
+            let b = self.box_map_of(obj);
+            let size = self.context.i64_type().const_int(Self::sumnode_total_size(&lin_ty), false);
+            self.builder.call(self.rt.sumnode_release, &[rv.into(), size.into()], "");
+            b
+        } else if let (Some(sum_ty), true) = (Self::nullable_sum_type(&lin_ty), rv.is_pointer_value()) {
+            // ADR-099: an `S | Null` return is an owned raw nullable `*SumNode`: box it (a
+            // fresh materialised map, or a null box) and drop the body's +1 on the node. The
+            // generic `box_value` path below only borrows it, which leaked the node per call
+            // (#407). `lin_sumnode_release` is null-safe.
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let b = self.box_nullable_sumnode(rv.into_pointer_value(), &sum_ty, llvm_fn);
+            let size = self.context.i64_type().const_int(Self::sumnode_total_size(&sum_ty), false);
+            self.builder.call(self.rt.sumnode_release, &[rv.into(), size.into()], "");
+            b
+        } else if Self::is_union_type(&lin_ty) {
+            rv
+        } else if let (Some(f), true) = (Self::sealed_scalar_fields(&lin_ty), rv.is_pointer_value()) {
+            // A SEALED-record return is an owned +1 packed struct. Box it by pointer (`TAG_RECORD`
+            // retains the struct) and drop the body's +1, so the box holds the one reference; the
+            // caller reads it back through the same-descriptor alias and releases the box.
+            let f = f.clone();
+            let boxed_rv = self.builder.call(self.rt.box_record, &[rv.into()], "box_ret_rec").try_as_basic_value().unwrap_basic();
+            self.emit_sealed_release(rv, &f);
+            boxed_rv
+        } else {
+            self.box_value(rv, &lin_ty)
+        }
     }
 
     /// Wrap a capture-less named function as a closure value, attaching a default-argument
@@ -512,15 +506,7 @@ impl<'ctx> Codegen<'ctx> {
             // Box the concrete result to a TaggedVal* (uniform closure return ABI).
             match call.try_as_basic_value().basic() {
                 Some(v) => {
-                    let boxed = self.box_value(v, final_ret);
-                    // A SEALED-record return is an owned +1 packed struct that `box_value`
-                    // MATERIALIZES into a fresh boxed map (a copy): release the original (#214).
-                    if v.is_pointer_value() {
-                        if let Some(f) = Self::sealed_scalar_fields(final_ret) {
-                            let f = f.clone();
-                            self.emit_sealed_release(v, &f);
-                        }
-                    }
+                    let boxed = self.box_direct_return(v, final_ret);
                     self.builder.r#return(Some(&boxed));
                 }
                 None => { self.builder.r#return(Some(&ptr_ty.const_null())); }
