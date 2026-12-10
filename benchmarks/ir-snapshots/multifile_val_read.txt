@@ -1,0 +1,3 @@
+__multifile_val_read_consts_hc5130521c6aec9df__init_1: lin_array_release=1 lin_entry_begin=1 lin_entry_end=1 lin_flat_array_alloc_i64=1 lin_flat_array_push_i64=4 lin_immortalize=1 lin_type_fault=2
+__multifile_val_read_consts_hc5130521c6aec9df__init_2: lin_entry_begin=1 lin_entry_end=1 lin_immortalize=1 lin_sealed_alloc=1 lin_sealed_drop_at_zero=1 lin_type_fault=2
+main: lin_box_int64=1 lin_flat_array_oob=1 lin_panic=1 lin_tagged_release=1

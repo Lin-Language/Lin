@@ -832,7 +832,7 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`) is projected the same way
                 // (codegen's tag-dispatch union read finishes with the raw nullable struct, #384), so it is a
                 // NullableRecord too — never a boxed value that a packed record could meet at a phi unconverted.
-                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_nullable_record_read(obj_ty, key_ty, result_ty) {
+                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_nullable_record_read(obj_ty, key_ty, result_ty) || anyval_int_nullable_record_read(obj_ty, key_ty, result_ty) {
                     set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
                 }
             } else if is_named_nullable_union(result_ty) && matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
@@ -1877,6 +1877,25 @@ mod tests {
         assert!(!union_nullable_record_read(&u, &Type::Str, &p), "result must be P | Null");
     }
 
+    /// #563: `anyval[i]` read at `P | Null` is projected by codegen (`finish_owned_box_result`), so its
+    /// dst is a NullableRecord, not the Boxed default (whose release is `lin_tagged_release`).
+    #[test]
+    fn anyval_int_key_nullable_record_read_is_a_nullable_record() {
+        let (p, pn) = rec_pn();
+        let any = Type::TypeVar(u32::MAX);
+        assert!(anyval_int_nullable_record_read(&any, &Type::Int64, &pn));
+        assert!(!anyval_int_nullable_record_read(&any, &Type::Str, &pn), "a string key is another arm");
+        assert!(!anyval_int_nullable_record_read(&any, &Type::Int64, &p), "result must be P | Null");
+        assert!(!anyval_int_nullable_record_read(&Type::Array(Box::new(pn.clone())), &Type::Int64, &pn), "an array receiver is another arm");
+        let instrs = vec![
+            Instruction::Const { dst: Temp(1), val: Const::Int(0, Type::Int64) },
+            Instruction::Index { dst: Temp(2), object: Temp(0), key: Temp(1), obj_ty: any.clone(), key_ty: Type::Int64, result_ty: pn.clone(), nonneg: false, proven_inbounds: false },
+        ];
+        let f = with_types(func_of(instrs, Some(Temp(2)), 3, vec![(Temp(0), any.clone())]), &[(0, any), (1, Type::Int64), (2, pn)]);
+        let a = analyze_detailed(&f);
+        assert!(matches!(a.result[2], Repr::Packed(Layout::NullableRecord { .. })), "{:?}", a.result);
+    }
+
     /// Temps 0, 1: Int32 constants; temp 2: the packed `MakeObject` of `p`.
     fn packed_prologue(p: &Type) -> Vec<Instruction> {
         vec![
@@ -2712,6 +2731,19 @@ mod tests {
 pub fn union_nullable_record_read(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
     matches!(obj_ty, Type::Union(_))
         && crate::rc_exact::open_object_key_ty(key_ty)
+        && nullable_sealed_record(result_ty).is_some()
+}
+
+/// True for an `Index` of an `AnyVal` receiver at a numeric key whose result is `R | Null`. Codegen's
+/// `AnyVal` int-key arm reads an owned box (`lin_union_get_int`) and `finish_owned_box_result`
+/// PROJECTS it into a fresh raw nullable struct (or null), so the dst is a NullableRecord, never a
+/// box. An array pattern over a boxed element (`is { "kids": [k0, _] }` over a recursive record,
+/// #563) produced one: the dst folded to Boxed, so its release was `lin_tagged_release` on the raw
+/// struct pointer (a heap use-after-free the ownership verifiers cannot see: the +1 itself was right).
+pub fn anyval_int_nullable_record_read(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
+    obj_ty.is_any_val()
+        && !lin_check::classify::classify(key_ty).is_boxed_union()
+        && key_ty.is_numeric()
         && nullable_sealed_record(result_ty).is_some()
 }
 

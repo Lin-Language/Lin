@@ -8,14 +8,14 @@
 //
 // RESULT = fold h = (h*31 + code) mod 1000000007 over the reverse-complement, in
 // order (h < 1e9 so h*31 stays < 2^53 — bit-identical across all languages).
-// Parameters (identical across all languages): N=20000000.
+// Parameters (identical across all languages): N=100000000.
 import { print } from "std/io"
 import { toString } from "std/string"
 import { set, arrayAllocateFilled } from "std/array"
 import { while } from "std/iter"
 import { toInt32 } from "std/number"
 
-val N = 20000000
+val N = 100000000
 
 // ACGT code points, indexed by (state % 4).
 val codeOf = [65, 67, 71, 84]

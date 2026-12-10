@@ -345,6 +345,8 @@ impl Checker {
                         obj_fields.get(&key).cloned().unwrap_or(Type::Null)
                     } else if let Some(t) = self.string_map_field_ty(value_ty) {
                         t
+                    } else if let Some(t) = self.nullable_record_field_ty(value_ty, &key) {
+                        t
                     } else {
                         // KEEP: param type is AnyVal/union/generic — field type is dynamically unknowable;
                         // AnyVal is the correct static type for a field destructured from a dynamic record.
@@ -401,7 +403,10 @@ impl Checker {
                 let mut typed_elements = Vec::new();
                 let mut nested: Vec<(usize, Pattern, Type)> = Vec::new();
                 for (i, elem) in elements.iter().enumerate() {
-                    let et = elem_ty_at(i);
+                    // Read like `xs[i]`: a recursive record's element is unrolled one level (ADR-095), a
+                    // `Named | Null` one (#563) and a bare `Named` one (#569); the rest slice below keeps
+                    // the array's element type.
+                    let et = self.unroll_named_record_elem(self.unroll_named_nullable_record(elem_ty_at(i)));
                     let slot = match elem {
                         Pattern::Ident(name, name_span) => {
                             self.check_shadowing(name, *name_span);
@@ -786,7 +791,10 @@ impl Checker {
             }
         }
         let typed_body_raw = match &declared_ret {
-            Some(declared) if super::expr::expected_pushes_into_branches(declared) => {
+            Some(declared)
+                if super::expr::expected_pushes_into_branches(declared)
+                    || super::expr::array_literal_tails(declared, body) =>
+            {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
             }
@@ -1211,7 +1219,10 @@ impl Checker {
             None
         };
         let typed_body_raw = match &declared_ret {
-            Some(declared) if super::expr::expected_pushes_into_branches(declared) => {
+            Some(declared)
+                if super::expr::expected_pushes_into_branches(declared)
+                    || super::expr::array_literal_tails(declared, body) =>
+            {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
             }
@@ -1279,6 +1290,13 @@ impl Checker {
             // inference and stays free for the call site to solve from the body. The post-pass
             // `ret_type` reconciliation below still records the body's resulting type.
             None if Self::expected_ret_drives_body(expected_ret) => {
+                self.check_expr(body, expected_ret)?
+            }
+            // A concrete expected array return and a body made only of array literals: each literal
+            // adopts the expected element type (`call(() => [])` against `() => Int32[]`).
+            None if !expected_ret.contains_type_var()
+                && super::expr::array_literal_tails(expected_ret, body) =>
+            {
                 self.check_expr(body, expected_ret)?
             }
             // No written return, but the callback's return type is the SAME generic slot as one of

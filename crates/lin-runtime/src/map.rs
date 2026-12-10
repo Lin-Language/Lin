@@ -544,19 +544,19 @@ unsafe fn dense_set(map: *mut LinMap, key: u64, val: &TaggedVal) {
         crate::tagged::retain_tagged_payload_pub(val);
         (*map).len += 1;
     } else {
-        // Overwrite: release old, store new.
+        // Retain the new payload before releasing the old: `val` may alias the old value.
+        crate::tagged::retain_tagged_payload_pub(val);
         if vk == VKIND_MIXED {
             let slot = ((*map).slots as *mut TaggedVal).add(key as usize);
             let old = std::ptr::read(slot);
-            crate::tagged::release_tagged_payload_pub(&old);
             std::ptr::write(slot, TaggedVal { tag: val.tag, _pad: [0; 7], payload: val.payload });
+            crate::tagged::release_tagged_payload_pub(&old);
         } else {
             let slot = (*map).slots.add(key as usize * 8) as *mut u64;
             let old_tv = TaggedVal { tag: vk as u8, _pad: [0; 7], payload: *slot };
-            crate::tagged::release_tagged_payload_pub(&old_tv);
             *slot = val.payload;
+            crate::tagged::release_tagged_payload_pub(&old_tv);
         }
-        crate::tagged::retain_tagged_payload_pub(val);
     }
 }
 
@@ -727,11 +727,11 @@ unsafe fn hash_string_key(key: *const LinString) -> u64 {
     if key.is_null() {
         return 1;
     }
-    let h = (*key).hash;
+    let h = LinString::load_hash(key);
     if h != 0 {
         return h;
     }
-    (*key).get_or_init_hash()
+    LinString::get_or_init_hash(key)
 }
 
 /// Murmurhash3 finalizer (fmix64) for Int keys. Guarantees nonzero output.
@@ -766,8 +766,8 @@ unsafe fn string_key_eq(a: *const LinString, b: *const LinString) -> bool {
     if al != bl {
         return false;
     }
-    let ha = (*a).hash;
-    let hb = (*b).hash;
+    let ha = LinString::load_hash(a);
+    let hb = LinString::load_hash(b);
     if ha != 0 && hb != 0 && ha != hb {
         return false;
     }
@@ -1041,14 +1041,24 @@ unsafe fn normalize_float_kind(map: *mut LinMap, want: u8) {
 }
 
 /// Ensure `ctrl` + `slots` are allocated and have room for one more entry.
-#[inline]
+/// The no-grow case is a two-compare inline check; allocation and rehash stay out of line.
+#[inline(always)]
 unsafe fn ensure_capacity(map: *mut LinMap) {
+    if !(*map).ctrl.is_null() && !over_load((*map).len + 1, (*map).cap) {
+        return;
+    }
+    ensure_capacity_slow(map);
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn ensure_capacity_slow(map: *mut LinMap) {
     if (*map).ctrl.is_null() {
         // First insert: allocate ctrl + slots.
         let stride = slot_stride((*map).value_kind);
         (*map).ctrl = alloc_ctrl((*map).cap);
         (*map).slots = alloc_slots((*map).cap, stride);
-    } else if over_load((*map).len + 1, (*map).cap) {
+    } else {
         grow(map);
     }
 }
@@ -1087,7 +1097,8 @@ pub(crate) unsafe fn lin_map_alloc_mixed(hint: u32, key_kind: u32) -> *mut LinMa
 pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if map.is_null() { return; }
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
-    let val_ref: &TaggedVal = if val.is_null() { &null_tv } else { &*val };
+    let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
+    let val_ref: &TaggedVal = &val_copy;
     note_value_tag(map, val_ref.tag);
     ensure_capacity(map);
     let vk = (*map).value_kind;
@@ -1107,11 +1118,11 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
         crate::tagged::retain_tagged_payload_pub(val_ref);
         (*map).len += 1;
     } else {
-        // Overwrite — release old value.
+        // Retain the new payload before releasing the old: `val` may alias the old value.
         let old = slot_value_owned(slot, vk);
-        crate::tagged::release_tagged_payload_pub(&old);
-        store_slot_value(slot, vk, val_ref);
         crate::tagged::retain_tagged_payload_pub(val_ref);
+        store_slot_value(slot, vk, val_ref);
+        crate::tagged::release_tagged_payload_pub(&old);
     }
 }
 
@@ -1144,7 +1155,8 @@ pub unsafe extern "C" fn lin_map_get(map: *const LinMap, key: *const LinString) 
 pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if map.is_null() { return; }
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
-    let val_ref: &TaggedVal = if val.is_null() { &null_tv } else { &*val };
+    let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
+    let val_ref: &TaggedVal = &val_copy;
     // Dense path: direct flat-array set (O(1), no hashing) — but only for non-negative keys within
     // the dense capacity ceiling. A negative or large/sparse key would force a pathological flat
     // array, so spill to a SwissTable and fall through to the normal int path.
@@ -1175,9 +1187,9 @@ pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const
         (*map).len += 1;
     } else {
         let old = slot_value_owned(slot, vk);
-        crate::tagged::release_tagged_payload_pub(&old);
-        store_slot_value(slot, vk, val_ref);
         crate::tagged::retain_tagged_payload_pub(val_ref);
+        store_slot_value(slot, vk, val_ref);
+        crate::tagged::release_tagged_payload_pub(&old);
     }
 }
 
@@ -1241,7 +1253,7 @@ pub unsafe extern "C" fn lin_map_get_tagged_key(map: *const LinMap, key: *const 
 /// map). A key whose kind does not match a NON-empty map is a runtime fault — never silently
 /// dropped (unreachable for well-typed code).
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const TaggedVal, val: *const TaggedVal) {
+pub unsafe extern "C-unwind" fn lin_map_set_tagged_key(map: *mut LinMap, key: *const TaggedVal, val: *const TaggedVal) {
     if map.is_null() { return; }
     // Re-committing the kind is only safe before any storage exists: the String / Int SwissTable
     // and the Dense bitmap use incompatible slot layouts, so require BOTH `len == 0` and no
@@ -1337,7 +1349,8 @@ pub unsafe extern "C" fn lin_map_set_bytes(
 ) {
     if map.is_null() { return; }
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
-    let val_ref: &TaggedVal = if val.is_null() { &null_tv } else { &*val };
+    let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
+    let val_ref: &TaggedVal = &val_copy;
     note_value_tag(map, val_ref.tag);
     ensure_capacity(map);
     let bytes = std::slice::from_raw_parts(key_ptr, key_len as usize);
@@ -1355,7 +1368,7 @@ pub unsafe extern "C" fn lin_map_set_bytes(
             // New key: materialise the LinString and insert.
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             // Store the cached hash so subsequent lin_map_get fast-paths can reuse it.
-            (*key_str).hash = khash;
+            LinString::store_hash(key_str, khash);
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             set_slot_key(slot_at((*map).slots, idx, stride), key_str as u64);
@@ -1373,9 +1386,9 @@ pub unsafe extern "C" fn lin_map_set_bytes(
                 if kb == bytes {
                     // Hit: overwrite value, no string alloc.
                     let old = slot_value_owned(slot, vk);
-                    crate::tagged::release_tagged_payload_pub(&old);
-                    store_slot_value(slot, vk, val_ref);
                     crate::tagged::retain_tagged_payload_pub(val_ref);
+                    store_slot_value(slot, vk, val_ref);
+                    crate::tagged::release_tagged_payload_pub(&old);
                     return;
                 }
             }
@@ -1384,9 +1397,9 @@ pub unsafe extern "C" fn lin_map_set_bytes(
     }
     // Table is full (should be unreachable after ensure_capacity), fall back to inserting.
     let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
-    (*key_str).hash = khash;
+    LinString::store_hash(key_str, khash);
     let key_lin = key_str as *mut LinString;
-    lin_map_set(map, key_lin, val);
+    lin_map_set(map, key_lin, val_ref);
     // lin_map_set inc_refs the key; the construction +1 from from_bytes is our temp — release it.
     lin_string_release(key_lin);
 }
@@ -1435,7 +1448,7 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
         if c == CTRL_EMPTY {
             // New key: materialise the LinString, insert the slot.
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
-            (*key_str).hash = khash;
+            LinString::store_hash(key_str, khash);
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             let slot = slot_at((*map).slots, idx, stride);
@@ -1688,6 +1701,7 @@ pub unsafe extern "C" fn lin_keys_any(p: *const u8) -> *mut crate::array::LinArr
             });
             arr
         }
+        crate::tagged::TAG_SUMNODE => crate::tagged::lin_tagged_keys(p),
         _ => crate::array::lin_array_alloc(0),
     }
 }
@@ -1749,28 +1763,26 @@ pub unsafe extern "C" fn lin_to_map(p: *const u8) -> *mut LinMap {
 
 /// Structural, order-independent equality of two maps.
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -> u8 {
+pub unsafe extern "C-unwind" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -> u8 {
     if a == b { return 1; }
     if a.is_null() || b.is_null() { return 0; }
     // Dense and SwissTable maps with same key_kind=DENSE are treated equally by content.
     // Mixed key-kinds (DENSE vs INT) should still compare equal if content matches.
     if (*a).len != (*b).len { return 0; }
+    if (*a).len > 0 && map_is_int_keyed(a) != map_is_int_keyed(b) { return 0; }
     // Dense path: iterate via order list, check each key in b.
     if (*a).key_kind == KEY_KIND_DENSE || (*b).key_kind == KEY_KIND_DENSE {
         // Walk a's entries, look up in b.
         let len = (*a).len as usize;
         if len == 0 { return 1; }
         if (*a).order.is_null() { return 1; }
-        let a_vk = (*a).value_kind;
         for i in 0..len {
             let key = *(*a).order.add(i);
-            // Get value from a.
-            let ap = dense_get(a, key);
+            let ap = lin_map_get_int(a, key as i64);
             if ap.is_null() { return 0; }
             let av = *ap;
             // Get value from b (supports both key_kind).
             let bval = lin_map_get_int(b, key as i64);
-            let _ = a_vk;
             if bval.is_null() { return 0; }
             let av_ptr = &av as *const TaggedVal as *const u8;
             if crate::tagged::lin_tagged_eq(av_ptr, bval as *const u8) == 0 {
@@ -2354,6 +2366,47 @@ mod tests {
     }
 
     #[test]
+    fn map_eq_swiss_int_vs_dense() {
+        unsafe {
+            let swiss = lin_map_alloc(0, KEY_KIND_INT);
+            let dense = lin_map_alloc(0, KEY_KIND_DENSE);
+            for (k, v) in [(3i64, 10), (5, 20), (70, 30)] {
+                lin_map_set_int(swiss, k, &int_val(v));
+                lin_map_set_int(dense, k, &int_val(v));
+            }
+            assert_eq!((*swiss).key_kind, KEY_KIND_INT);
+            assert_eq!((*dense).key_kind, KEY_KIND_DENSE);
+            assert_eq!(lin_map_eq(swiss, dense), 1);
+            assert_eq!(lin_map_eq(dense, swiss), 1);
+            lin_map_set_int(dense, 5, &int_val(99));
+            assert_eq!(lin_map_eq(swiss, dense), 0);
+            assert_eq!(lin_map_eq(dense, swiss), 0);
+            lin_map_release(swiss);
+            lin_map_release(dense);
+
+            let neg = lin_map_alloc(0, KEY_KIND_INT);
+            let dense2 = lin_map_alloc(0, KEY_KIND_DENSE);
+            lin_map_set_int(neg, -1, &int_val(1));
+            lin_map_set_int(dense2, 1, &int_val(1));
+            assert_eq!(lin_map_eq(neg, dense2), 0);
+            assert_eq!(lin_map_eq(dense2, neg), 0);
+            lin_map_release(neg);
+            lin_map_release(dense2);
+
+            let sm = lin_map_alloc(0, KEY_KIND_STRING);
+            let d3 = lin_map_alloc(0, KEY_KIND_DENSE);
+            let k = str_key("x");
+            lin_map_set(sm, k, &int_val(1));
+            lin_string_release(k);
+            lin_map_set_int(d3, 1, &int_val(1));
+            assert_eq!(lin_map_eq(sm, d3), 0);
+            assert_eq!(lin_map_eq(d3, sm), 0);
+            lin_map_release(sm);
+            lin_map_release(d3);
+        }
+    }
+
+    #[test]
     fn map_merge_overwrites() {
         unsafe {
             let dst = lin_map_alloc(0, KEY_KIND_STRING);
@@ -2521,6 +2574,123 @@ mod tests {
                 lin_map_release(*inner);
             }
             lin_map_release(outer);
+        }
+    }
+
+    #[test]
+    fn overwrite_with_own_sole_owned_string_value() {
+        unsafe {
+            let m = lin_map_alloc(0, KEY_KIND_STRING);
+            let k = str_key("k");
+            let v = str_key("heap value");
+            let tv = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: v as u64 };
+            lin_map_set(m, k, &tv);
+            crate::string::lin_string_release(v);
+            lin_map_set(m, k, lin_map_get(m, k));
+            let p = lin_map_get(m, k);
+            assert_eq!((*p).tag, TAG_STR);
+            assert_eq!((*((*p).payload as *const LinString)).len, 10);
+            assert_eq!((*((*p).payload as *const LinString)).refcount, 1);
+            let bytes = b"kb";
+            lin_map_set_bytes(m, bytes.as_ptr(), 2, lin_map_get(m, k));
+            lin_map_set_bytes(m, bytes.as_ptr(), 2, lin_map_get_bytes(m, bytes.as_ptr(), 2));
+            lin_map_release(m);
+            crate::string::lin_string_release(k);
+        }
+    }
+
+    #[test]
+    fn int_and_dense_overwrite_with_own_sole_owned_value() {
+        unsafe {
+            for kind in [KEY_KIND_INT, KEY_KIND_DENSE] {
+                let m = lin_map_alloc(0, kind);
+                let v = str_key("heap value");
+                let tv = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: v as u64 };
+                lin_map_set_int(m, 3, &tv);
+                crate::string::lin_string_release(v);
+                lin_map_set_int(m, 3, lin_map_get_int(m, 3));
+                let p = lin_map_get_int(m, 3);
+                assert_eq!((*((*p).payload as *const LinString)).refcount, 1);
+                assert_eq!((*((*p).payload as *const LinString)).len, 10);
+                lin_map_release(m);
+            }
+        }
+    }
+
+    #[test]
+    fn dense_spill_with_value_from_own_slot() {
+        unsafe {
+            let m = lin_map_alloc(0, KEY_KIND_DENSE);
+            let v = str_key("heap value");
+            let tv = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: v as u64 };
+            lin_map_set_int(m, 1, &tv);
+            crate::string::lin_string_release(v);
+            lin_map_set_int(m, -5, lin_map_get_int(m, 1));
+            assert_eq!((*m).key_kind, KEY_KIND_INT);
+            assert_eq!((*m).len, 2);
+            assert_eq!((*lin_map_get_int(m, -5)).tag, TAG_STR);
+            assert_eq!((*lin_map_get_int(m, 1)).tag, TAG_STR);
+            lin_map_release(m);
+        }
+    }
+
+    #[test]
+    fn new_tag_from_own_slot_switches_to_mixed() {
+        unsafe {
+            let m = lin_map_alloc(0, KEY_KIND_STRING);
+            let k0 = str_key("k0");
+            let k1 = str_key("k1");
+            let k2 = str_key("k2");
+            let (s, sv) = str_tagged_val("payload");
+            lin_map_set(m, k0, &sv);
+            lin_map_set(m, k1, &int_val(1));
+            assert_eq!((*m).value_kind, VKIND_MIXED);
+            lin_map_set(m, k2, lin_map_get(m, k0));
+            assert_eq!((*lin_map_get(m, k2)).tag, TAG_STR);
+            lin_map_release(m);
+            for k in [k0, k1, k2] { crate::string::lin_string_release(k); }
+            crate::string::lin_string_release(s);
+        }
+    }
+
+    #[test]
+    fn homogeneous_to_mixed_with_value_from_own_slot() {
+        unsafe {
+            let m = lin_map_alloc(0, KEY_KIND_STRING);
+            let k0 = str_key("k0");
+            let k1 = str_key("k1");
+            lin_map_set(m, k0, &int_val(5));
+            let tv = TaggedVal { tag: TAG_INT64, _pad: [0; 7], payload: 9 };
+            lin_map_set(m, k1, &tv);
+            lin_map_set(m, k0, lin_map_get(m, k1));
+            assert_eq!((*lin_map_get(m, k0)).payload, 9);
+            lin_map_release(m);
+            crate::string::lin_string_release(k0);
+            crate::string::lin_string_release(k1);
+        }
+    }
+
+    #[test]
+    fn mixed_set_from_own_slot_while_growing() {
+        unsafe {
+            let m = lin_map_alloc(0, KEY_KIND_STRING);
+            let (s, sv) = str_tagged_val("payload");
+            let k0 = str_key("k0");
+            let ki = str_key("ki");
+            lin_map_set(m, ki, &int_val(7));
+            lin_map_set(m, k0, &sv);
+            assert_eq!((*m).value_kind, VKIND_MIXED);
+            for i in 1..64 {
+                let k = str_key(&format!("k{}", i));
+                lin_map_set(m, k, lin_map_get(m, k0));
+                crate::string::lin_string_release(k);
+            }
+            assert_eq!((*m).len, 65);
+            assert_eq!((*lin_map_get(m, k0)).tag, TAG_STR);
+            lin_map_release(m);
+            crate::string::lin_string_release(k0);
+            crate::string::lin_string_release(ki);
+            crate::string::lin_string_release(s);
         }
     }
 

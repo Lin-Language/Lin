@@ -197,7 +197,12 @@ fn owning_producer_def(instr: &Instruction) -> Option<Temp> {
         //     (it is conservatively assumed accounted-for by that machinery). This drops the
         //     boxed-comparator-result noise (`f(x) < pivot` whose `f` returns `TypeVar`) while keeping
         //     the high-signal concrete-heap leaks (a returned `String`/`Array`/`Object` never freed).
-        Call { dst, ret_ty, .. } if is_concrete_rc_ty(ret_ty) => Some(*dst),
+        // `{key}_{name}__valref` returns a BORROWED reference to a module global: nothing to release.
+        Call { dst, ret_ty, callee, .. }
+            if is_concrete_rc_ty(ret_ty) && !matches!(callee, CallTarget::Named(n) if crate::lower::is_borrowed_val_wrapper(n)) =>
+        {
+            Some(*dst)
+        }
         CallIntrinsic { dst, intrinsic, ret_ty, .. }
             if intrinsic_conventions(intrinsic).map(|c| c.ret) == Some(Convention::Own)
                 && intrinsic_ret_is_heap(intrinsic)
@@ -399,7 +404,9 @@ fn run_block(
         // 1. A new owning producer seeds its result at +1 (balance 1). It overwrites any prior
         //    tracking of that temp (SSA temps are single-def in practice; if reused, the fresh def
         //    legitimately resets the count).
-        if let Some(d) = owning_producer_def(instr) {
+        // A temp held as the flat `{ i1, i64 }` `Scalar | Null` aggregate holds no reference at all (a `CloneBox`
+        // into it copies the scalar out of the box): not a producer. Since the flip (ADR-126) nothing releases it.
+        if let Some(d) = owning_producer_def(instr).filter(|d| !func.repr_of(*d).is_flat_nullable()) {
             st.insert(d, Acct::Live(1));
         }
 
@@ -1004,5 +1011,23 @@ mod tests {
         let mut out = Vec::new();
         verify_fn(&f, &mut out);
         assert!(out.is_empty(), "a value Phi-merged into the return must not leak-flag, got {out:?}");
+    }
+
+    /// A `CloneBox` into a flat `{ i1, i64 }` `Scalar | Null` temp copies the scalar out of the box and holds no
+    /// reference, so it is not an owning producer: nothing releases it once the lowerer's RC is dropped (ADR-126).
+    /// The same clone into a boxed temp is still tracked.
+    #[test]
+    fn a_clone_into_a_flat_nullable_scalar_is_not_a_producer() {
+        let nullable = Type::Union(vec![Type::Int32, Type::Null]);
+        let clone = Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: nullable.clone() };
+        let mut f = func(vec![blk(0, vec![clone], Terminator::Return(None))], vec![(Temp(0), nullable.clone())], 2);
+        f.temp_types.insert(Temp(1), nullable.clone());
+        let mut out = Vec::new();
+        verify_fn(&f, &mut out);
+        assert!(out.iter().any(|v| v.kind == RcViolationKind::Leak && v.temp == Temp(1)), "a boxed clone is tracked: {out:?}");
+        f.repr = vec![crate::repr::Repr::boxed_opaque(), crate::repr::Repr::FlatNullable { scalar: Type::Int32 }];
+        let mut out = Vec::new();
+        verify_fn(&f, &mut out);
+        assert!(out.is_empty(), "a flat clone holds no reference: {out:?}");
     }
 }

@@ -19,7 +19,7 @@ use crate::tagged::{TaggedVal, TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLO
 pub struct LinString {
     pub refcount: u32,
     pub len: u32,
-    pub hash: u64,   // cached FNV-1a of data bytes; 0 = not yet computed
+    pub hash: u64,   // `lin_common::hash::hash_word` of data (FNV-1a, ASCII state in bits 55-56); 0 = not yet computed
     pub data: [u8; 0],
 }
 
@@ -150,10 +150,18 @@ pub(crate) unsafe fn intern_csv_field_in(
     if len > 0 {
         std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len as usize);
     }
-    (*ptr).hash = fnv1a_bytes_str(bytes);
+    LinString::store_hash(ptr, fnv1a_bytes_str(bytes));
     map.insert(bytes.to_vec().into_boxed_slice(), ptr);
+    #[cfg(feature = "lsan-roots")]
+    CSV_INTERNED_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).push(ptr as usize);
     ptr
 }
+
+/// The interned strings are only reachable through the per-thread table, which is dropped when its
+/// thread exits (the values have no `Drop`). The `lsan-roots` build (the ASan runtime) also records
+/// each one in a static so LeakSanitizer sees the deliberately immortal strings as reachable.
+#[cfg(feature = "lsan-roots")]
+static CSV_INTERNED_ROOTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 /// Read out the CSV intern stats (hits, misses, distinct count) for a given thread and print them
 /// to stderr. Used by the bench/gate to validate the intern mechanism is firing.
@@ -258,7 +266,7 @@ pub unsafe extern "C" fn lin_string_literal(data: *const u8, len: u32) -> *mut L
                 }
                 // Precompute and cache the hash so lin_map_get/set can use it without recomputing.
                 let bytes = std::slice::from_raw_parts(data, len as usize);
-                (*ptr).hash = fnv1a_bytes_str(bytes);
+                LinString::store_hash(ptr, fnv1a_bytes_str(bytes));
                 g.insert(key, ptr as usize);
                 ptr
             }
@@ -292,36 +300,118 @@ impl LinString {
         std::str::from_utf8_unchecked(slice)
     }
 
-    /// Return the FNV-1a hash of this string's bytes, using the cached value if available.
+    /// The cached hash word viewed as an atomic cell.
+    ///
+    /// Every runtime access to `LinString.hash` goes through this view (relaxed): read-only string
+    /// operations on a string shared between threads may all try to fill the word, and the value
+    /// is a pure function of the bytes, so any interleaving stores the same word and a reader that
+    /// sees a stale 0 just recomputes it. Compiled code reads the word with plain loads for the
+    /// inline map probe; on the supported targets an aligned 8-byte relaxed load is the same
+    /// instruction, and a stale 0 there falls back to the runtime path.
+    /// Takes a raw pointer, not `&self`: the cache write-back must not go through a shared
+    /// reference, whose `readonly` guarantee lets LLVM delete the store once this is inlined.
+    /// SAFETY: `this` must be non-null and point to a live `LinString`, writable unless the word
+    /// is already populated (never rodata with an unpopulated word).
+    #[inline(always)]
+    unsafe fn hash_cell(this: *const LinString) -> *const std::sync::atomic::AtomicU64 {
+        std::ptr::addr_of!((*this).hash) as *const std::sync::atomic::AtomicU64
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn load_hash(this: *const LinString) -> u64 {
+        (*Self::hash_cell(this)).load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn store_hash(this: *const LinString, word: u64) {
+        (*Self::hash_cell(this)).store(word, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Return the cached hash word of this string's bytes (`lin_common::hash::hash_word`: FNV-1a
+    /// with the ASCII state in bits 55-56), computing it if absent.
     /// A zero `hash` field means "not yet computed"; this writes the computed value back.
-    /// SAFETY: must not be called on a string stored in read-only memory (rodata). Callers that
-    /// deal with potentially-rodata strings (codegen-emitted literals) must ensure the hash was
-    /// precomputed at construction time (as `lin_string_literal` and `compile_string_lit` do).
+    /// SAFETY: as `hash_cell`; must not be called on a string stored in read-only memory (rodata)
+    /// whose word is unpopulated. Callers that deal with potentially-rodata strings
+    /// (codegen-emitted literals) must ensure the hash was precomputed at construction time (as
+    /// `lin_string_literal` and `compile_string_lit` do).
     #[inline]
-    pub unsafe fn get_or_init_hash(&self) -> u64 {
-        if self.hash != 0 {
-            return self.hash;
+    pub unsafe fn get_or_init_hash(this: *const LinString) -> u64 {
+        let cached = Self::load_hash(this);
+        if cached != 0 {
+            return cached;
         }
-        let bytes = std::slice::from_raw_parts(self.data.as_ptr(), self.len as usize);
+        let bytes = std::slice::from_raw_parts((*this).data.as_ptr(), (*this).len as usize);
         let h = fnv1a_bytes_str(bytes);
-        // Write-back through a const ptr: the hash field is a cache that is safe to mutate
-        // because (a) its value is deterministic (same bytes → same hash), (b) an observed
-        // stale 0 on a concurrent reader is harmless — it will just recompute the same value.
-        let self_mut = self as *const LinString as *mut LinString;
-        (*self_mut).hash = h;
+        Self::store_hash(this, h);
         h
     }
 }
 
-/// FNV-1a over raw bytes, returns nonzero (maps 0 → 1). Mirrors `fnv1a_bytes` in map.rs.
+impl LinString {
+    /// Whether the string is all ASCII, from the state folded into the cached hash word.
+    /// With `compute` false an uncomputed word yields `None`; with `compute` true the word is
+    /// computed and cached first (one pass), so the answer is always `Some`.
+    ///
+    /// See `hash_cell` for the access discipline.
+    #[inline]
+    pub unsafe fn is_ascii_cached(this: *const LinString, compute: bool) -> Option<bool> {
+        let mut word = Self::load_hash(this);
+        if word == 0 {
+            if !compute {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts((*this).data.as_ptr(), (*this).len as usize);
+            word = fnv1a_bytes_str(bytes);
+            Self::store_hash(this, word);
+        }
+        Some(lin_common::hash::ascii_state(word) == lin_common::hash::ASCII_STATE_ASCII)
+    }
+
+    /// ASCII state for an operation that would otherwise scan `scan_len` bytes of this string.
+    /// A cached word answers immediately. Otherwise the cheap prefix scan is left to the caller
+    /// (`None`) until repeated operations on this same string have scanned a few string-lengths
+    /// of bytes in total, at which point the word is computed once (ski-rental), so a loop over
+    /// a long string becomes O(1) per call while a one-shot operation never hashes the string.
+    #[inline]
+    pub unsafe fn ascii_known(this: *const LinString, scan_len: usize) -> Option<bool> {
+        if let Some(v) = Self::is_ascii_cached(this, false) {
+            return Some(v);
+        }
+        if scan_len < ASCII_PROBE_THRESHOLD {
+            return None;
+        }
+        let len = (*this).len as usize;
+        let addr = this as usize;
+        let pay = SCAN_DEBT.with(|d| {
+            let mut slots = d.get();
+            let pos = slots.iter().position(|&(a, _)| a == addr).unwrap_or(SCAN_DEBT_SLOTS - 1);
+            let debt = if slots[pos].0 == addr { slots[pos].1.saturating_add(scan_len) } else { scan_len };
+            slots.copy_within(0..pos, 1);
+            slots[0] = (addr, debt);
+            d.set(slots);
+            debt >= len.saturating_mul(4)
+        });
+        if pay { Self::is_ascii_cached(this, true) } else { None }
+    }
+}
+
+thread_local! {
+    /// (string address, bytes scanned so far) for the few strings most recently probed by
+    /// `ascii_known`, most recent first, so a loop over several strings still accumulates.
+    /// Only a heuristic: a stale match merely hashes a string slightly early.
+    static SCAN_DEBT: std::cell::Cell<[(usize, usize); SCAN_DEBT_SLOTS]> =
+        const { std::cell::Cell::new([(0, 0); SCAN_DEBT_SLOTS]) };
+}
+
+const SCAN_DEBT_SLOTS: usize = 4;
+
+/// Below this many scanned bytes the prefix scan is cheaper than any bookkeeping.
+const ASCII_PROBE_THRESHOLD: usize = 32;
+
+/// Cached hash word for a string's bytes; see `lin_common::hash::hash_word`.
 #[inline]
 pub(crate) fn fnv1a_bytes_str(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    if h == 0 { 1 } else { h }
+    lin_common::hash::hash_word(bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -386,7 +476,7 @@ pub unsafe extern "C" fn lin_string_from_bytes(data: *const u8, len: u32) -> *mu
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_concat(a: *const LinString, b: *const LinString) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_concat(a: *const LinString, b: *const LinString) -> *mut LinString {
     let a_len = (*a).len;
     let b_len = (*b).len;
     let new_len = a_len.checked_add(b_len).unwrap_or_else(|| {
@@ -402,7 +492,7 @@ pub unsafe extern "C" fn lin_string_concat(a: *const LinString, b: *const LinStr
 /// Concatenate `n` strings in a single allocation.
 /// `parts` is a pointer to an array of `n` `*const LinString` pointers.
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_build_n(parts: *const *const LinString, n: u32) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_build_n(parts: *const *const LinString, n: u32) -> *mut LinString {
     let parts = std::slice::from_raw_parts(parts, n as usize);
     let total_len: u32 = parts.iter().try_fold(0u32, |acc, &s| acc.checked_add((*s).len)).unwrap_or_else(|| {
         crate::fault::runtime_fault("string build_n overflow: combined length exceeds 4 GB")
@@ -422,6 +512,9 @@ pub unsafe extern "C" fn lin_string_build_n(parts: *const *const LinString, n: u
 /// byte count.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_length(s: *const LinString) -> i32 {
+    if LinString::is_ascii_cached(s, false) == Some(true) {
+        return (*s).len as i32;
+    }
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
     bytes.iter().map(|&b| ((b & 0xC0) != 0x80) as u32).sum::<u32>() as i32
 }
@@ -458,10 +551,13 @@ pub unsafe extern "C" fn lin_string_slice(
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
     // With non-negative bounds, an ASCII prefix up to `end` means codepoint == byte indices, so
     // only that prefix needs scanning rather than the whole string.
-    let ascii_prefix = if start >= 0 && end >= 0 {
-        bytes[..(end as usize).min(bytes.len())].is_ascii()
-    } else {
-        bytes.is_ascii()
+    let nonneg = start >= 0 && end >= 0;
+    let scan_len = if nonneg { (end as usize).min(bytes.len()) } else { bytes.len() };
+    let ascii_prefix = match LinString::ascii_known(s, scan_len) {
+        Some(true) => true,
+        _ if nonneg => bytes[..scan_len].is_ascii(),
+        Some(false) => false,
+        None => bytes.is_ascii(),
     };
     if ascii_prefix {
         return lin_string_byte_slice(s, start, end);
@@ -512,8 +608,18 @@ unsafe fn ascii_byte_at(s: *const LinString, index: i32) -> Option<u8> {
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
     if index >= 0 {
         let i = index as usize;
-        if i < bytes.len() && bytes[..=i].is_ascii() { Some(bytes[i]) } else { None }
-    } else if bytes.is_ascii() {
+        if i >= bytes.len() {
+            return None;
+        }
+        match LinString::ascii_known(s, i + 1) {
+            Some(true) => Some(bytes[i]),
+            _ if bytes[..=i].is_ascii() => Some(bytes[i]),
+            _ => None,
+        }
+    } else if match LinString::ascii_known(s, bytes.len()) {
+        Some(known) => known,
+        None => bytes.is_ascii(),
+    } {
         let i = bytes.len() as i64 + index as i64;
         if i >= 0 { Some(bytes[i as usize]) } else { None }
     } else {
@@ -523,7 +629,8 @@ unsafe fn ascii_byte_at(s: *const LinString, index: i32) -> Option<u8> {
 
 /// Return the single-character string at Unicode code-point index `index`.
 /// A negative `index` counts from the end (codepoint-wise): -1 is the last codepoint.
-/// Returns "" for out-of-range indices. O(n) — walks the UTF-8 string from the start.
+/// Returns "" for out-of-range indices. O(1) on an all-ASCII string once its ASCII state is
+/// cached (see `LinString::ascii_known`), otherwise O(n) — walks the UTF-8 string from the start.
 /// Matches the codepoint indexing of `lin_string_char_code` / `std/string.charCode`.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_char_at(s: *const LinString, index: i32) -> *mut LinString {
@@ -547,8 +654,9 @@ pub unsafe extern "C" fn lin_string_char_at(s: *const LinString, index: i32) -> 
 
 /// Return the Unicode code point at CHAR index `index`. Returns -1 if OOB.
 /// A negative `index` counts from the end (codepoint-wise): -1 is the last codepoint.
-/// O(n): walks the UTF-8 string from the start (codepoint-correct). For O(1) ASCII/byte
-/// scanning use `lin_string_byte_at` (exposed as `std/string.byteAt`).
+/// O(1) on an all-ASCII string once its ASCII state is cached (see `LinString::ascii_known`),
+/// otherwise O(n): walks the UTF-8 string from the start (codepoint-correct). `lin_string_byte_at`
+/// (exposed as `std/string.byteAt`) is O(1) unconditionally.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_char_code(s: *const LinString, index: i32) -> i32 {
     if let Some(b) = ascii_byte_at(s, index) {
@@ -563,8 +671,8 @@ pub unsafe extern "C" fn lin_string_char_code(s: *const LinString, index: i32) -
 /// Return the raw UTF-8 BYTE at byte index `index` (0..len), or -1 if OOB / negative.
 /// O(1) — a direct indexed load from the string's byte buffer (same byte-index space as
 /// `lin_string_char_at`). This is the primitive that makes Lin-side string scanning viable:
-/// indexing `0..length(s)` with `byteAt` is O(n) total, whereas `charCode` (codepoint-indexed,
-/// O(n) per call) makes the same loop O(n²). For pure-ASCII text `byteAt(s,i) == charCode(s,i)`.
+/// indexing `0..length(s)` with `byteAt` is O(n) total, whereas `charCode` (codepoint-indexed)
+/// is O(n) per call on non-ASCII text. For pure-ASCII text `byteAt(s,i) == charCode(s,i)`.
 /// Inlined in codegen (see codegen/intrinsics.rs) so the per-byte cost is a single load, not a
 /// non-inlinable staticlib call — the same lever as the flat-array-read inlining (ADR-044).
 #[no_mangle]
@@ -647,7 +755,7 @@ fn int_str_cache() -> &'static IntStrCache {
                     std::ptr::copy_nonoverlapping(s.as_ptr(), (*ptr).data.as_mut_ptr(), s.len());
                 }
                 // Precompute hash so these strings are instantly usable as map keys.
-                (*ptr).hash = fnv1a_bytes_str(s.as_bytes());
+                LinString::store_hash(ptr, fnv1a_bytes_str(s.as_bytes()));
                 v.push(ptr);
             }
         }
@@ -673,7 +781,7 @@ fn build_ascii_str_cache() -> AsciiStrCache {
             let ptr = lin_string_alloc(1);
             (*ptr).refcount = IMMORTAL_RC;
             *(*ptr).data.as_mut_ptr() = i as u8;
-            (*ptr).hash = fnv1a_bytes_str(&[i as u8]);
+            LinString::store_hash(ptr, fnv1a_bytes_str(&[i as u8]));
             *slot = ptr;
         }
     }
@@ -754,7 +862,7 @@ pub fn f32_display_f64(f: f32) -> f64 {
 
 /// `toString` of a statically-typed Float32: shortest f32 round-trip decimal, `.0` kept.
 #[no_mangle]
-pub extern "C" fn lin_float32_to_string(f: f32) -> *mut LinString {
+pub extern "C-unwind" fn lin_float32_to_string(f: f32) -> *mut LinString {
     lin_float_to_string(f32_display_f64(f))
 }
 
@@ -854,7 +962,7 @@ pub unsafe extern "C" fn lin_string_index_of(s: *const LinString, needle: *const
     let st = (*s).as_str();
     let nd = (*needle).as_str();
     match st.find(nd) {
-        Some(i) => byte_to_cp(st, i),
+        Some(i) => byte_to_cp(s, st, i),
         None => -1,
     }
 }
@@ -864,7 +972,7 @@ pub unsafe extern "C" fn lin_string_last_index_of(s: *const LinString, needle: *
     let st = (*s).as_str();
     let nd = (*needle).as_str();
     match st.rfind(nd) {
-        Some(byte_pos) => byte_to_cp(st, byte_pos),
+        Some(byte_pos) => byte_to_cp(s, st, byte_pos),
         None => -1,
     }
 }
@@ -880,13 +988,17 @@ pub unsafe extern "C" fn lin_string_find_byte(s: *const LinString, needle: *cons
 }
 
 /// Codepoint index of `byte_pos` within `st` (`byte_pos` must be a char boundary).
-fn byte_to_cp(st: &str, byte_pos: usize) -> i32 {
-    if st.as_bytes()[..byte_pos].is_ascii() { byte_pos as i32 } else { st[..byte_pos].chars().count() as i32 }
+unsafe fn byte_to_cp(s: *const LinString, st: &str, byte_pos: usize) -> i32 {
+    if LinString::ascii_known(s, byte_pos) == Some(true)
+        || st.as_bytes()[..byte_pos].is_ascii()
+    { byte_pos as i32 } else { st[..byte_pos].chars().count() as i32 }
 }
 
 /// Byte offset of codepoint index `cp` in `st`, or `st.len()` if past the end.
-fn cp_to_byte(st: &str, cp: usize) -> usize {
-    if st.as_bytes()[..cp.min(st.len())].is_ascii() { cp.min(st.len()) } else { st.char_indices().nth(cp).map(|(b, _)| b).unwrap_or(st.len()) }
+unsafe fn cp_to_byte(s: *const LinString, st: &str, cp: usize) -> usize {
+    if LinString::ascii_known(s, cp) == Some(true)
+        || st.as_bytes()[..cp.min(st.len())].is_ascii()
+    { cp.min(st.len()) } else { st.char_indices().nth(cp).map(|(b, _)| b).unwrap_or(st.len()) }
 }
 
 /// Codepoint index of first occurrence of `needle` at or after codepoint index `from`. -1 if none.
@@ -894,9 +1006,9 @@ fn cp_to_byte(st: &str, cp: usize) -> usize {
 pub unsafe extern "C" fn lin_string_index_of_from(s: *const LinString, needle: *const LinString, from: i32) -> i32 {
     let st = (*s).as_str();
     let nd = (*needle).as_str();
-    let from_byte = cp_to_byte(st, from.max(0) as usize);
+    let from_byte = cp_to_byte(s, st, from.max(0) as usize);
     match st[from_byte..].find(nd) {
-        Some(i) => byte_to_cp(st, from_byte + i),
+        Some(i) => byte_to_cp(s, st, from_byte + i),
         None => -1,
     }
 }
@@ -909,10 +1021,10 @@ pub unsafe extern "C" fn lin_string_last_index_of_from(s: *const LinString, need
     let nd = (*needle).as_str();
     if before < 0 { return -1; }
     // A match may START at <= before, so search the prefix ending at before + needle.len().
-    let mut end = cp_to_byte(st, before as usize).saturating_add(nd.len()).min(st.len());
+    let mut end = cp_to_byte(s, st, before as usize).saturating_add(nd.len()).min(st.len());
     while !st.is_char_boundary(end) { end -= 1; }
     match st[..end].rfind(nd) {
-        Some(byte_pos) => byte_to_cp(st, byte_pos),
+        Some(byte_pos) => byte_to_cp(s, st, byte_pos),
         None => -1,
     }
 }
@@ -962,7 +1074,7 @@ pub unsafe extern "C" fn lin_string_repeat(s: *const LinString, count: i32) -> *
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_split(s: *const LinString, delimiter: *const LinString) -> *mut crate::array::LinArray {
+pub unsafe extern "C-unwind" fn lin_string_split(s: *const LinString, delimiter: *const LinString) -> *mut crate::array::LinArray {
     use crate::array::{lin_array_alloc, lin_array_push};
     use crate::tagged::TAG_STR;
     let st = (*s).as_str();
@@ -992,7 +1104,7 @@ pub unsafe extern "C" fn lin_string_split(s: *const LinString, delimiter: *const
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_join(arr: *const crate::array::LinArray, separator: *const LinString) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_join(arr: *const crate::array::LinArray, separator: *const LinString) -> *mut LinString {
     use crate::array::{lin_array_length, lin_array_get};
     let n = lin_array_length(arr) as usize;
     let sep = (*separator).as_str();
@@ -1251,7 +1363,7 @@ unsafe fn push_display_map(out: &mut String, map: *const crate::map::LinMap) {
 
 /// Convert a LinArray* to its JSON string representation.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_to_string(arr: *const crate::array::LinArray) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_array_to_string(arr: *const crate::array::LinArray) -> *mut LinString {
     if arr.is_null() {
         return lin_string_from_bytes(b"null".as_ptr(), 4);
     }
@@ -1261,7 +1373,7 @@ pub unsafe extern "C" fn lin_array_to_string(arr: *const crate::array::LinArray)
 
 /// Convert a LinMap* (open object / TAG_MAP) to its JSON string representation.
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_to_string(map: *const crate::map::LinMap) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_map_to_string(map: *const crate::map::LinMap) -> *mut LinString {
     if map.is_null() {
         return lin_string_from_bytes(b"null".as_ptr(), 4);
     }
@@ -1286,7 +1398,7 @@ pub unsafe extern "C" fn lin_map_to_string(map: *const crate::map::LinMap) -> *m
 ///   function  → "fn:<pointer>"  (identity — consistent with no function equality)
 ///   iterator  → "it:<pointer>"
 #[no_mangle]
-pub unsafe extern "C" fn lin_value_key(tagged: *const TaggedVal) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_value_key(tagged: *const TaggedVal) -> *mut LinString {
     let s = tagged_to_key_string(tagged);
     lin_string_from_bytes(s.as_ptr(), s.len() as u32)
 }
@@ -1389,6 +1501,15 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
             push_display_sealed_struct(&mut s, sptr, named_desc);
             format!("o:{s}")
         }
+        // A keep-packed sum node keys like the map it materialises to.
+        TAG_SUMNODE => {
+            let m = crate::sumnode::lin_sumnode_materialize(payload as *mut u8) as *mut crate::map::LinMap;
+            if m.is_null() { return "N".to_string(); }
+            let as_map = TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: m as u64 };
+            let s = tagged_to_key_string(&as_map);
+            crate::map::lin_map_release(m);
+            s
+        }
         crate::tagged::TAG_FUNCTION => format!("fn:{:#x}", payload),
         _ => format!("?:{}", payload),
     }
@@ -1397,7 +1518,7 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
 /// Join an array of strings with a separator in a single allocation.
 /// `arr` must be a LinArray* of LinString* elements (TAG_STR).
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_join_arr(arr: *const crate::array::LinArray, separator: *const LinString) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_join_arr(arr: *const crate::array::LinArray, separator: *const LinString) -> *mut LinString {
     use crate::array::lin_array_length;
     let n = lin_array_length(arr) as usize;
     if n == 0 {
@@ -1467,7 +1588,7 @@ pub unsafe extern "C" fn lin_string_replace_all(
 /// intermittent heap corruption when a fresh heap string (e.g. a `join` result) was stringified on
 /// an assertion's fail path (`toString(value)` in std/test).
 #[no_mangle]
-pub unsafe extern "C" fn lin_tagged_to_string(tagged: *const TaggedVal) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_tagged_to_string(tagged: *const TaggedVal) -> *mut LinString {
     if tagged.is_null() {
         return lin_null_to_string();
     }
@@ -1709,7 +1830,7 @@ unsafe fn push_json_map(out: &mut String, map: *const crate::map::LinMap) {
 /// `lin_fs_write_file_bytes`). The returned box is independently owned by the caller (release
 /// with `lin_tagged_release`).
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_from_utf8(arr: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_string_from_utf8(arr: *const u8) -> *mut u8 {
     use crate::array::{lin_array_get_tagged, lin_array_length, LinArray};
     use crate::fs::make_error_tagged;
     use crate::tagged::{alloc_tagged, TaggedVal, TAG_ARRAY, TAG_UINT8, TAG_INT8};
@@ -1781,7 +1902,7 @@ pub unsafe extern "C" fn lin_string_utf8_bytes(s: *const LinString) -> *mut crat
 /// not a Unicode scalar value) contribute no bytes, matching `lin_string_from_char_code`'s
 /// "" behaviour per element. Borrows `arr`; returns an OWNED (+1) raw `LinString`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_from_code_points(arr: *const u8) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_from_code_points(arr: *const u8) -> *mut LinString {
     use crate::array::{lin_array_get_tagged, lin_array_length, LinArray};
     use crate::tagged::{TaggedVal, TAG_ARRAY};
     if arr.is_null() {
@@ -1845,7 +1966,7 @@ fn push_code_point(out: &mut Vec<u8>, code: i32, cbuf: &mut [u8; 4]) {
 /// anything it did not allocate — so, unlike `lin_tagged_to_string`'s TAG_STR fast path, there
 /// is no aliasing of the input string and thus no double-free risk on the input.
 #[no_mangle]
-pub unsafe extern "C" fn lin_to_json(tagged: *const TaggedVal) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_to_json(tagged: *const TaggedVal) -> *mut LinString {
     let mut out = String::new();
     push_json_value(&mut out, tagged);
     lin_string_from_bytes(out.as_ptr(), out.len() as u32)
@@ -1913,4 +2034,125 @@ pub unsafe extern "C" fn lin_strbuf_push_i64(buf: *mut LinStrBuf, n: i64) {
 pub unsafe extern "C" fn lin_strbuf_push_bool(buf: *mut LinStrBuf, b: bool) {
     let s = if b { b"true" as &[u8] } else { b"false" as &[u8] };
     (*buf).bytes.extend_from_slice(s);
+}
+
+#[cfg(test)]
+mod ascii_state_tests {
+    use super::*;
+
+    #[test]
+    fn long_ascii_string_caches_its_state() {
+        unsafe {
+            let bytes = vec![b'a'; 100];
+            let s = lin_string_from_bytes(bytes.as_ptr(), 100);
+            assert_eq!(LinString::load_hash(s), 0);
+            assert_eq!(LinString::is_ascii_cached(s, false), None);
+            assert_eq!(LinString::is_ascii_cached(s, true), Some(true));
+            assert_ne!(LinString::load_hash(s), 0);
+            assert_eq!(LinString::is_ascii_cached(s, false), Some(true));
+            assert_eq!(lin_string_char_code(s, 50), 97);
+            assert_eq!(lin_string_length(s), 100);
+        }
+    }
+
+    #[test]
+    fn one_shot_operations_do_not_hash_a_large_string() {
+        unsafe {
+            let bytes = vec![b'a'; 100_000];
+            let s = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+            assert_eq!(lin_string_char_code(s, 5000), 97);
+            assert_eq!(lin_string_char_at(s, 6000) as usize != 0, true);
+            assert_eq!(LinString::load_hash(s), 0);
+        }
+    }
+
+    #[test]
+    fn repeated_operations_on_one_string_eventually_cache_the_state() {
+        unsafe {
+            let bytes = vec![b'a'; 100_000];
+            let s = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+            for i in 0..2000 {
+                assert_eq!(lin_string_char_code(s, 2000 + i), 97);
+            }
+            assert_ne!(LinString::load_hash(s), 0);
+        }
+    }
+
+    #[test]
+    fn alternating_between_strings_caches_both() {
+        unsafe {
+            let bytes = vec![b'a'; 100_000];
+            let a = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+            let b = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+            for i in 0..4000 {
+                assert_eq!(lin_string_char_code(a, 2000 + i), 97);
+                assert_eq!(lin_string_char_code(b, 2000 + i), 97);
+            }
+            assert_ne!(LinString::load_hash(a), 0);
+            assert_ne!(LinString::load_hash(b), 0);
+        }
+    }
+
+    #[test]
+    fn non_ascii_string_caches_its_state() {
+        unsafe {
+            let text = "h\u{e9}llo";
+            let s = lin_string_from_bytes(text.as_ptr(), text.len() as u32);
+            assert_eq!(LinString::is_ascii_cached(s, true), Some(false));
+            assert_eq!(lin_string_length(s), 5);
+            assert_eq!(lin_string_char_code(s, 1), 0xe9);
+        }
+    }
+}
+
+#[cfg(test)]
+mod hash_cache_tests {
+    use super::*;
+
+    #[test]
+    fn get_or_init_hash_fills_cache() {
+        unsafe {
+            let s = lin_string_from_bytes(b"hash me please".as_ptr(), 14);
+            LinString::store_hash(s, 0);
+            let h = LinString::get_or_init_hash(s);
+            assert_ne!(h, 0);
+            assert_eq!(LinString::load_hash(s), h);
+            assert_eq!(h, fnv1a_bytes_str(b"hash me please"));
+            assert_eq!(LinString::get_or_init_hash(s), h);
+            lin_string_release(s);
+        }
+    }
+
+    #[test]
+    fn map_lookup_fills_key_hash_cache() {
+        use crate::map::{lin_map_alloc, lin_map_get, lin_map_release, lin_map_set, KEY_KIND_STRING};
+        use crate::tagged::{TaggedVal, TAG_INT32};
+        unsafe {
+            let m = lin_map_alloc(0, KEY_KIND_STRING);
+            let other = lin_string_from_bytes(b"other".as_ptr(), 5);
+            lin_map_set(m, other, &TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: 1 });
+            let k = lin_string_from_bytes(b"cached".as_ptr(), 6);
+            LinString::store_hash(k, 0);
+            let _ = lin_map_get(m, k);
+            assert_ne!(LinString::load_hash(k), 0, "lookup must write the computed hash back into the key");
+            lin_string_release(k);
+            lin_string_release(other);
+            lin_map_release(m);
+        }
+    }
+
+    #[test]
+    fn concurrent_hash_fill_agrees() {
+        unsafe {
+            let s = lin_string_from_bytes(vec![b'z'; 4096].as_ptr(), 4096);
+            let addr = s as usize;
+            let handles: Vec<_> = (0..4)
+                .map(|_| std::thread::spawn(move || LinString::get_or_init_hash(addr as *const LinString)))
+                .collect();
+            let hs: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(hs.iter().all(|&h| h == hs[0] && h != 0));
+            assert_eq!(LinString::load_hash(s), hs[0]);
+            lin_string_release(s);
+        }
+    }
 }

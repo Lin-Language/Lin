@@ -251,6 +251,8 @@ impl Checker {
                                 obj_fields.get(&key).cloned().unwrap_or(Type::Null)
                             } else if let Some(t) = self.string_map_field_ty(&ty) {
                                 t
+                            } else if let Some(t) = self.nullable_record_field_ty(&ty, &key) {
+                                t
                             } else { Type::TypeVar(u32::MAX) };
                             // ADR-095: a recursive record's `Named | Null` field is unrolled one level
                             // at the read, exactly as `n["next"]` is (#538).
@@ -316,8 +318,13 @@ impl Checker {
                             let pos_ty = if let Type::FixedArray(ref types) = resolved_ty {
                                 types.get(i).cloned().unwrap_or(Type::Never)
                             } else {
-                                elem_ty_inner.clone()
+                                // A bound element is read like `xs[i]`: a bare `Named` sealed-record
+                                // element is unrolled to the record body (#569), the array (and the
+                                // rest slice) keep their type.
+                                self.unroll_named_record_elem(elem_ty_inner.clone())
                             };
+                            // ADR-095: a recursive record's `Named | Null` element is unrolled one level, as `xs[0]` is (#563).
+                            let pos_ty = self.unroll_named_nullable_record(pos_ty);
                             let slot = match elem {
                                 lin_parse::ast::Pattern::Ident(name, name_span) => {
                                     self.check_shadowing(name, *name_span);
@@ -518,6 +525,7 @@ impl Checker {
                                 slot,
                                 ty,
                                 symbol: Some(symbol),
+                                is_value: false,
                             });
                         }
                         continue;
@@ -545,6 +553,7 @@ impl Checker {
                             slot,
                             ty,
                             symbol: None,
+                            is_value: false,
                         });
                         continue;
                     }
@@ -584,6 +593,7 @@ impl Checker {
                         slot,
                         ty,
                         symbol: None,
+                        is_value: self.import_value_exports.contains(&key),
                     });
                 }
                 Ok(TypedStmt::Import {
@@ -697,7 +707,8 @@ impl Checker {
                     None => self.infer_expr(value)?,
                 };
                 let ty = expected.unwrap_or_else(|| typed_value.ty());
-                let is_function = matches!(ty, Type::Function { .. });
+                let is_function = matches!(ty, Type::Function { .. })
+                    && !self.import_value_exports.contains(&(module_path.clone(), export_name.clone()));
 
                 let module_key: String = lin_common::mangle_module_key(&module_path);
                 let sym = format!("{}_{}", module_key, export_name);

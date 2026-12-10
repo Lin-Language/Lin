@@ -181,6 +181,9 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub array_release: FunctionValue<'ctx>,
     pub closure_release: FunctionValue<'ctx>,
     pub tagged_release: FunctionValue<'ctx>,
+    /// `lin_sealed_array_elem_fault(partial_out, elem_box)`: cold, diverging fault for an element that
+    /// cannot be converted into a record array (releases the element box and the partial output).
+    pub sealed_array_elem_fault: FunctionValue<'ctx>,
     /// Sealed-record (sealed-records Stages 1–2): `lin_sealed_alloc(size: i64, heap_desc: ptr, named_desc: ptr) -> ptr`
     /// allocates a zeroed, refcount-1 packed struct carrying the static heap descriptor `heap_desc`
     /// (NULL for a scalar-only record) and the named descriptor `named_desc` (NULL when not needed for
@@ -188,6 +191,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     /// `lin_sealed_release(ptr, size: i64)` decrements its refcount and, on zero, releases each HEAP
     /// field per the descriptor then frees the struct.
     pub sealed_alloc: FunctionValue<'ctx>,
+    /// `lin_sealed_ptr_array_alloc_d(cap: i64, named_desc: ptr, heap_desc: ptr) -> ptr`: pointer-backed record array with a static heap descriptor (NULL for scalar-only records).
+    pub sealed_ptr_array_alloc_d: FunctionValue<'ctx>,
     /// Unboxed tagged sum type (unboxed-sumtype Stage 1): `lin_sumnode_alloc(size: i64, desc: ptr) ->
     /// ptr` allocates a zeroed, refcount-1 `SumNode` (header `[rc|size|desc|tag|pad]`, payload sized
     /// to the max variant); `lin_sumnode_release(ptr, size: i64)` decrements its refcount and frees on
@@ -244,7 +249,7 @@ impl<'ctx> RuntimeFns<'ctx> {
     /// | Function                | Class          | Evidence |
     /// |-------------------------|----------------|---------|
     /// | lin_string_length       | Reader         | reads the string bytes only (codepoint count) |
-    /// | lin_string_eq           | Opaque         | writes (*key).hash via const-ptr cast (get_or_init_hash) — string.rs:164 |
+    /// | lin_string_eq           | Reader         | pointer/null/len checks + slice compare over the two strings' inline bytes; writes nothing — string.rs `lin_string_eq` |
     /// | lin_print               | Opaque         | stdout I/O |
     /// | lin_panic               | Opaque         | exits/panics |
     /// | lin_array_alloc         | AllocatorNoRead| heap alloc, reads only scalar arg — array.rs:103 |
@@ -311,12 +316,11 @@ impl<'ctx> RuntimeFns<'ctx> {
             i32_type.fn_type(&[string_ptr_type.into()], false),
             None,
         ));
-        // lin_string_eq writes (*key).hash lazily (get_or_init_hash writes through a const*) → Opaque
-        let string_eq = module.add_function(
+        let string_eq = decl("lin_string_eq", MemClass::Reader, module.add_function(
             "lin_string_eq",
             bool_type.fn_type(&[string_ptr_type.into(), string_ptr_type.into()], false),
             None,
-        );
+        ));
         let print = module.add_function(
             "lin_print",
             void_type.fn_type(&[string_ptr_type.into()], false),
@@ -450,9 +454,13 @@ impl<'ctx> RuntimeFns<'ctx> {
             "lin_closure_release", void_type.fn_type(&[ptr_type.into()], false), None));
         let tagged_release = decl("lin_tagged_release", MemClass::RC, module.add_function(
             "lin_tagged_release", void_type.fn_type(&[ptr_type.into()], false), None));
+        let sealed_array_elem_fault = decl("lin_sealed_array_elem_fault", MemClass::Opaque, module.add_function(
+            "lin_sealed_array_elem_fault", void_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None));
         // lin_sealed_alloc: alloc+zero, reads desc pointers only to store them → AllocatorNoRead
         let sealed_alloc = decl("lin_sealed_alloc", MemClass::AllocatorNoRead, module.add_function(
             "lin_sealed_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
+        let sealed_ptr_array_alloc_d = decl("lin_sealed_ptr_array_alloc_d", MemClass::Opaque, module.add_function(
+            "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
         // lin_sumnode_alloc: alloc+zero, reads desc pointer only to store it → AllocatorNoRead
         let sumnode_alloc = decl("lin_sumnode_alloc", MemClass::AllocatorNoRead, module.add_function(
             "lin_sumnode_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into()], false), None));
@@ -580,7 +588,9 @@ impl<'ctx> RuntimeFns<'ctx> {
             array_release,
             closure_release,
             tagged_release,
+            sealed_array_elem_fault,
             sealed_alloc,
+            sealed_ptr_array_alloc_d,
             sumnode_alloc,
             sumnode_release,
             map_alloc,

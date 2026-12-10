@@ -1,0 +1,14 @@
+// Micro: a sealed record passed to, and returned from, indirect (closure) calls.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type P = { "x": Int64, "y": Int64 }
+val f1 = (p: P): Int64 => p["y"] + p["x"]
+val f2 = (p: P): Int64 => p["y"] * 2 + p["x"]
+val fs: ((P) => Int64)[] = [f1, f2]
+val p: P = { "x": 5, "y": 1 }
+var total: Int64 = 0
+range(0, 10000000).for(i =>
+  total = total + fs[i % 2](p)
+)
+print(toString(total))

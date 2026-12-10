@@ -179,6 +179,9 @@ pub struct Codegen<'ctx> {
     /// evaluated ~457M string literals/run (constant object keys in hot scan loops); this turns
     /// each into a constant pointer the optimiser can hoist and CSE. See `compile_string_lit`.
     str_literal_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
+    /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
+    /// compare against a constant operand.
+    str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
     /// VA.1 CPR return-flattening: the set of IR functions that return a simple scalar nullable
     /// union (`T | Null` where T is a scalar) via a flat `{ i1 is_null, i64 value }` LLVM struct
     /// instead of a heap-allocated `TaggedVal*`. Direct call sites unpack the struct in registers;
@@ -240,6 +243,7 @@ impl<'ctx> Codegen<'ctx> {
             current_dbg_loc: std::cell::Cell::new(None),
             nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
+            str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
@@ -1098,13 +1102,18 @@ impl<'ctx> Codegen<'ctx> {
     /// Create the `_ir_gv_{slot}` LLVM global backing a top-level `val`/`var` slot.
     ///
     /// These globals are inherently translation-unit-local: nothing references them by name
-    /// across modules. Cross-module reads of an exported `val` go through a `__val` wrapper
+    /// across modules. Cross-module reads of an exported `val` go through a `__valref` wrapper
     /// FUNCTION (lower.rs), and an imported `var` is only read inside its own module's exported
     /// functions — never by the importer directly. Even though all modules share one LLVM module
     /// (and `_ir_gv_{slot}` names aren't module-prefixed, so two modules can both define slot N),
     /// each `compile_module_from_ir` call keeps its OWN `ir_global_vals` handle map and accesses
     /// the global by handle; LLVM auto-disambiguates the colliding names. So the slots are private
     /// to the defining TU regardless of linkage.
+    ///
+    /// `immutable` applies to the main module's top-level `val`s only: a lazily initialised global
+    /// (an imported module's `val`/`var`, or an entry module an importer reads) is written inside its
+    /// once-guarded init function and is never marked immutable. An imported `val` bound to a literal
+    /// has no global at all (its wrappers return the constant, which LLVM folds into importers).
     ///
     /// `immutable` (a top-level `val`, single-store) → `Internal` linkage. Internal linkage lets
     /// LLVM GlobalOpt prove a single-store-of-a-constant global is itself constant and propagate
@@ -1133,8 +1142,9 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Compile a `LinModule` (produced by `lin_ir::lower_module` + `elide_rc`) to LLVM IR.
     /// This is the sole compilation backend (the legacy TypedAST path has been removed).
-    /// The reserved global slots of once-init "done" flags (`usize::MAX - 1 - id` for an entry-module
-    /// definition, `usize::MAX` for an import's var-init guard). Real slots are small indices.
+    /// The reserved global slots of once-init "done" flags (`usize::MAX - 1 - statement index`, one per
+    /// guarded top-level definition of any module). Real slots are small indices. The flag is stored
+    /// with release and loaded with acquire ordering.
     fn is_init_flag_slot(slot: usize) -> bool {
         slot > usize::MAX - (1 << 24)
     }
@@ -1355,6 +1365,120 @@ impl<'ctx> Codegen<'ctx> {
                             }
                         }
                     }
+                }
+            }
+            // A packed sum node coerced to its own boxed sum type solely to be an element of an array
+            // literal of that sum type is stored keep-packed (`TAG_SUMNODE`) instead of materialised to a
+            // `LinMap`: the box is consumed only by the `MakeArray` move and its shell free.
+            let kp_array_elem_coerce: std::collections::HashSet<lir::Temp> = {
+                let mut uses: StdMap<lir::Temp, usize> = StdMap::new();
+                let mut arr_elem_uses: StdMap<lir::Temp, usize> = StdMap::new();
+                let mut shell_frees: StdMap<lir::Temp, usize> = StdMap::new();
+                for blk in &func.blocks {
+                    for ins in &blk.instructions {
+                        for t in lin_ir::substr_map_fuse::temps_used(ins) {
+                            *uses.entry(t).or_insert(0) += 1;
+                        }
+                        match ins {
+                            Instruction::MakeArray { dst, elements, .. } => {
+                                if matches!(func.temp_types.get(dst), Some(Type::Array(_))) {
+                                    for e in elements { *arr_elem_uses.entry(*e).or_insert(0) += 1; }
+                                }
+                            }
+                            Instruction::FreeBoxShell { val } => { *shell_frees.entry(*val).or_insert(0) += 1; }
+                            _ => {}
+                        }
+                    }
+                    match &blk.terminator {
+                        lir::Terminator::Return(Some(t)) => { *uses.entry(*t).or_insert(0) += 1; }
+                        lir::Terminator::CondJump { cond, .. } => { *uses.entry(*cond).or_insert(0) += 1; }
+                        lir::Terminator::Switch { val, .. } => { *uses.entry(*val).or_insert(0) += 1; }
+                        lir::Terminator::TailCall { args, .. } => {
+                            for a in args { *uses.entry(*a).or_insert(0) += 1; }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut set = std::collections::HashSet::new();
+                for blk in &func.blocks {
+                    for ins in &blk.instructions {
+                        if let Instruction::MakeArray { dst, elements, .. } = ins {
+                            let Some(Type::Array(arr_elem)) = func.temp_types.get(dst) else { continue };
+                            for e in elements {
+                                let used = uses.get(e).copied().unwrap_or(0);
+                                if arr_elem_uses.get(e).copied() != Some(1)
+                                    || used != 1 + shell_frees.get(e).copied().unwrap_or(0)
+                                {
+                                    continue;
+                                }
+                                if let Some(Instruction::Coerce { src, from_ty, .. }) = blk.instructions.iter()
+                                    .find(|i| matches!(i, Instruction::Coerce { dst: d, .. } if d == e))
+                                {
+                                    if func.repr_of(*src).sumnode_sum_ty().is_some()
+                                        && func.repr_of(*e).sumnode_sum_ty().is_none()
+                                        && Self::is_sum_type(from_ty)
+                                        && Type::same_sum_tags(arr_elem, from_ty)
+                                    {
+                                        set.insert(*e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                set
+            };
+            // A string literal boxed only to be compared (`Coerce` of a literal to a union whose sole
+            // uses are `==`/`!=` operands and `FreeBoxShell`) is never materialised: the compare is
+            // done inline against the literal (`emit_tagged_eq_str_literal`) and the shell free is a
+            // no-op (`temp_map` has no entry for it). Only temps whose EVERY compare partner is a
+            // plain boxed union qualify; any other use keeps the box built once at its `Coerce`.
+            // Maps boxed temp -> (literal temp, bytes).
+            let mut lit_box_cmp: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
+            {
+                let mut str_consts: StdMap<lir::Temp, String> = StdMap::new();
+                let mut cands: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
+                for blk in &func.blocks {
+                    for ins in &blk.instructions {
+                        match ins {
+                            Instruction::Const { dst, val: Const::Str(s) } => { str_consts.insert(*dst, s.clone()); }
+                            Instruction::Coerce { dst, src, from_ty, to_ty } if from_ty.is_string_ish() && Self::is_union_type(to_ty) => {
+                                if let Some(bytes) = str_consts.get(src) {
+                                    cands.insert(*dst, (*src, bytes.clone()));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !cands.is_empty() {
+                    for blk in &func.blocks {
+                        for ins in &blk.instructions {
+                            if matches!(ins, Instruction::FreeBoxShell { .. }) {
+                                continue;
+                            }
+                            if let Instruction::Binary { op: lin_parse::ast::BinOp::Eq | lin_parse::ast::BinOp::NotEq, lhs, rhs, .. } = ins {
+                                match (cands.contains_key(lhs), cands.contains_key(rhs)) {
+                                    (true, true) => {
+                                        cands.remove(lhs);
+                                        cands.remove(rhs);
+                                    }
+                                    (true, false) if !Self::plain_boxed_union_operand(func, *rhs) => { cands.remove(lhs); }
+                                    (false, true) if !Self::plain_boxed_union_operand(func, *lhs) => { cands.remove(rhs); }
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            let (uses, _) = lin_ir::liveness::instr_use_def(ins);
+                            for u in uses {
+                                cands.remove(&u);
+                            }
+                        }
+                        for u in lin_ir::liveness::terminator_uses(&blk.terminator) {
+                            cands.remove(&u);
+                        }
+                    }
+                    lit_box_cmp = cands;
                 }
             }
             // Substring-key fusion (substr_map_fuse pass): for each fused slice temp, store
@@ -1586,9 +1710,18 @@ impl<'ctx> Codegen<'ctx> {
                             pending_phis.push((phi, incomings.clone()));
                         }
                         Instruction::Binary { dst, op, lhs, rhs, operand_ty, ty } => {
-                            // A missing operand temp means malformed IR (an undefined SSA temp) —
-                            // the old null-pointer fallback silently miscompiled to garbage
-                            // arithmetic. Fail loudly with the offending temp instead.
+                            if matches!(op, lin_parse::ast::BinOp::Eq | lin_parse::ast::BinOp::NotEq) {
+                                let lit = lit_box_cmp.get(rhs).map(|l| (*lhs, l)).or_else(|| lit_box_cmp.get(lhs).map(|l| (*rhs, l)));
+                                if let Some((other, (lit_t, bytes))) = lit {
+                                    let ov = *temp_map.get(&other).unwrap_or_else(|| panic!("Binary: undefined operand temp {other:?}"));
+                                    let lit_v = *temp_map.get(lit_t).unwrap_or_else(|| panic!("Binary: undefined literal temp {lit_t:?}"));
+                                    assert!(ov.is_pointer_value() && lit_v.is_pointer_value(), "literal compare candidate with a non-pointer operand");
+                                    let eq = self.emit_tagged_eq_str_literal(ov.into_pointer_value(), lit_v.into_pointer_value(), bytes.as_bytes());
+                                    let res = if matches!(op, lin_parse::ast::BinOp::NotEq) { self.builder.not(eq, "ir_tlne") } else { eq };
+                                    temp_map.insert(*dst, res.into());
+                                    continue;
+                                }
+                            }
                             let mut lv = *temp_map.get(lhs).unwrap_or_else(|| panic!("Binary: undefined lhs temp {lhs:?}"));
                             let mut rv = *temp_map.get(rhs).unwrap_or_else(|| panic!("Binary: undefined rhs temp {rhs:?}"));
                             // A flat `Scalar | Null` operand is only proven flat when compared with
@@ -2242,6 +2375,57 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                 }
                                 CallTarget::Named(name)
+                                    if name == "lin_string_char_code"
+                                        && arg_vals.len() == 2
+                                        && arg_vals[0].is_pointer_value()
+                                        && arg_vals[1].is_int_value()
+                                        && arg_vals[1].into_int_value().get_type().get_bit_width() == 32 =>
+                                {
+                                    // Open-code the ASCII fast path: when the cached hash word says
+                                    // the string is all ASCII (state bits, see lin_common::hash) and
+                                    // the index is in range, codepoint index == byte index. Anything
+                                    // else (negative or OOB index, non-ASCII, word not yet computed)
+                                    // goes to the runtime. The word is a plain load: the runtime only
+                                    // ever stores the same pure-function value with a relaxed atomic,
+                                    // so a racing read sees either 0 (slow path) or the final word.
+                                    let i8_ty = self.context.i8_type();
+                                    let i32_ty = self.context.i32_type();
+                                    let i64_ty = self.context.i64_type();
+                                    let sp = arg_vals[0].into_pointer_value();
+                                    let index = arg_vals[1].into_int_value();
+                                    let len_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(4, false)], "scc_len_p") };
+                                    let len = self.builder.load(i32_ty, len_p, "scc_len").into_int_value();
+                                    let word_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(8, false)], "scc_word_p") };
+                                    let word = self.builder.load(i64_ty, word_p, "scc_word").into_int_value();
+                                    let shifted = self.builder.right_shift(word, i64_ty.const_int(lin_common::hash::ASCII_STATE_SHIFT as u64, false), false, "scc_state_sh");
+                                    let state = self.builder.and(shifted, i64_ty.const_int(3, false), "scc_state");
+                                    let is_ascii = self.builder.int_compare(inkwell::IntPredicate::EQ, state, i64_ty.const_int(lin_common::hash::ASCII_STATE_ASCII, false), "scc_ascii");
+                                    let in_range = self.builder.int_compare(inkwell::IntPredicate::ULT, index, len, "scc_inrange");
+                                    let fast = self.builder.and(is_ascii, in_range, "scc_fast");
+                                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                                    let fast_b = self.context.append_basic_block(llvm_fn, "scc_fast");
+                                    let slow_b = self.context.append_basic_block(llvm_fn, "scc_slow");
+                                    let mrg = self.context.append_basic_block(llvm_fn, "scc_mrg");
+                                    self.builder.conditional_branch(fast, fast_b, slow_b);
+                                    self.builder.position_at_end(fast_b);
+                                    let idx64 = self.builder.int_z_extend_or_bit_cast(index, i64_ty, "scc_i64");
+                                    let data_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(16, false)], "scc_data") };
+                                    let byte_p = unsafe { self.builder.in_bounds_gep(i8_ty, data_p, &[idx64], "scc_byte_p") };
+                                    let byte = self.builder.load(i8_ty, byte_p, "scc_byte").into_int_value();
+                                    let byte_i32 = self.builder.int_z_extend(byte, i32_ty, "scc_zext");
+                                    self.builder.unconditional_branch(mrg);
+                                    self.builder.position_at_end(slow_b);
+                                    let f = self.get_or_declare_fn("lin_string_char_code",
+                                        i32_ty.fn_type(&[ptr_ty.into(), i32_ty.into()], false));
+                                    let slow_v = self.builder.call(f, &arg_vals, "scc_call").try_as_basic_value().unwrap_basic();
+                                    let slow_exit = self.builder.get_insert_block().unwrap();
+                                    self.builder.unconditional_branch(mrg);
+                                    self.builder.position_at_end(mrg);
+                                    let phi = self.builder.phi(i32_ty, "scc_phi");
+                                    phi.add_incoming(&[(&byte_i32, fast_b), (&slow_v, slow_exit)]);
+                                    phi.as_basic_value()
+                                }
+                                CallTarget::Named(name)
                                     if arg_vals.len() == 1
                                         && matches!(
                                             name.as_str(),
@@ -2371,7 +2555,8 @@ impl<'ctx> Codegen<'ctx> {
                                                 let (partials, partial_kinds): (Vec<BasicValueEnum>, Vec<u8>) = arg_vals
                                                     .iter()
                                                     .zip(arg_temps.iter())
-                                                    .map(|(a, a_temp)| {
+                                                    .enumerate()
+                                                    .map(|(ai, (a, a_temp))| {
                                                         let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
                                                         let repr = func.repr_of(*a_temp).clone();
                                                         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -2386,7 +2571,7 @@ impl<'ctx> Codegen<'ctx> {
                                                             };
                                                             return self.own_partial_arg(v, &arg_ty, &repr);
                                                         }
-                                                        let boxed = self.box_arg_for_closure_abi(*a, &arg_ty);
+                                                        let boxed = self.box_arg_for_closure_abi(*a, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
                                                         if !boxed.is_pointer_value() {
                                                             return (boxed, 0);
                                                         }
@@ -2459,9 +2644,9 @@ impl<'ctx> Codegen<'ctx> {
                                                 let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
                                                 let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
                                                 let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
-                                                for (av, a_temp) in arg_vals.iter().zip(args.iter()) {
+                                                for (ai, (av, a_temp)) in arg_vals.iter().zip(args.iter()).enumerate() {
                                                     let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                    let boxed = self.box_arg_for_closure_abi(*av, &arg_ty);
+                                                    let boxed = self.box_arg_for_closure_abi(*av, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
                                                     if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
                                                     else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
                                                     fn_param_types.push(ptr_ty.into());
@@ -2515,9 +2700,9 @@ impl<'ctx> Codegen<'ctx> {
                                             let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
                                             let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
                                             let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
-                                            for (av, a_temp) in arg_vals.iter().zip(args.iter()) {
+                                            for (ai, (av, a_temp)) in arg_vals.iter().zip(args.iter()).enumerate() {
                                                 let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                let boxed = self.box_arg_for_closure_abi(*av, &arg_ty);
+                                                let boxed = self.box_arg_for_closure_abi(*av, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
                                                 if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
                                             else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
                                                 fn_param_types.push(ptr_ty.into());
@@ -2727,12 +2912,12 @@ impl<'ctx> Codegen<'ctx> {
                                         }
                                     });
                                     if let Some(disc_val) = disc_val {
-                                        let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type)> = fields
+                                        let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)> = fields
                                             .iter()
                                             .filter_map(|(k, t)| {
                                                 temp_map.get(t).map(|v| {
                                                     let vty = func.temp_types.get(t).cloned().unwrap_or(Type::Null);
-                                                    (k.clone(), *v, vty)
+                                                    (k.clone(), *v, vty, Some(func.repr_of(*t).clone()))
                                                 })
                                             })
                                             .collect();
@@ -2907,7 +3092,7 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
                             let cap = i64_ty.const_int(elements.len().max(4) as u64, false);
                             // Sealed-record array: always 0xFD POINTER-BACKED --
-                            //   lin_sealed_ptr_array_alloc(cap, named_desc); each slot is an 8-byte
+                            //   lin_sealed_ptr_array_alloc_d(cap, named_desc, heap_desc); each slot is an 8-byte
                             //   struct pointer and lin_sealed_ptr_array_push retains the struct (+1).
                             //   Array and temp are independent owners; mutations to the original temp
                             //   are visible through arr[i] (reference semantics). (The runtime may
@@ -2922,13 +3107,7 @@ impl<'ctx> Codegen<'ctx> {
                             let arr_repr = func.repr_of(*dst);
                             let arr = if let Some(fields) = arr_repr.packed_sealed_array_layout() {
                                 let fields = fields.clone();
-                                let named_desc = self.sealed_named_descriptor(&fields);
-                                let alloc_fn = self.get_or_declare_fn(
-                                    "lin_sealed_ptr_array_alloc",
-                                    ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-                                let arr_v = self.builder.call(alloc_fn,
-                                    &[cap.into(), named_desc.into()],
-                                    "ir_sptrr").try_as_basic_value().unwrap_basic();
+                                let arr_v = self.sealed_ptr_array_alloc(cap, &fields, "ir_sptrr");
                                 let push_fn = self.get_or_declare_fn(
                                     "lin_sealed_ptr_array_push",
                                     self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
@@ -2972,12 +3151,17 @@ impl<'ctx> Codegen<'ctx> {
                                 arr_v
                             } else {
                                 let arr_v = self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr").try_as_basic_value().unwrap_basic();
+                                let packed_sum_arr_elem: Option<Type> = match func.temp_types.get(dst) {
+                                    Some(Type::Array(e)) if Self::is_sum_type(e) => Some((**e).clone()),
+                                    _ => None,
+                                };
                                 let spread_fn = if !spreads.is_empty() {
                                     Some(self.get_or_declare_fn(
                                         "lin_array_spread_into",
                                         void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false)))
                                 } else { None };
                                 let mut spread_idx = 0;
+                                let mut boxed_nr_shells: Vec<lin_ir::ir::Temp> = Vec::new();
                                 for (elem_idx, e_temp) in elements.iter().enumerate() {
                                     while spread_idx < spreads.len() && spreads[spread_idx].0 <= elem_idx {
                                         let (_, s_temp) = &spreads[spread_idx];
@@ -2998,9 +3182,63 @@ impl<'ctx> Codegen<'ctx> {
                                         {
                                             // Raw sealed pointer (or null) into a union-typed slot (ADR-095).
                                             self.push_raw_nullable_record(arr_v, ev.into_pointer_value());
+                                        } else if let Some(sum_ty) = packed_sum_arr_elem.as_ref().filter(|_| {
+                                            ev.is_pointer_value()
+                                                && !kp_array_elem_coerce.contains(e_temp)
+                                                && er.sumnode_sum_ty().is_none()
+                                                && er.nullable_sumnode_sum_ty().is_none()
+                                        }) {
+                                            // A boxed element of a sum-typed array literal (a materialised
+                                            // map from an object literal, or a node already boxed): project
+                                            // it to a node ONCE here and store it keep-packed, so every later
+                                            // element read is a zero-copy unwrap instead of a re-projection.
+                                            // The array takes over the box's payload reference, so that
+                                            // reference is dropped once the node owns its own; the shell is
+                                            // still freed by the IR's `FreeBoxShell`.
+                                            let node = self.sumnode_project_from_boxed(ev, sum_ty, sum_ty, llvm_fn);
+                                            let kp_box = self.compile_ir_box_keep_sumnode(node);
+                                            self.push_tagged_val(arr_v, kp_box, elem_ty);
+                                            let free_box = self.get_or_declare_fn("lin_tagged_free_box",
+                                                void_ty.fn_type(&[ptr_ty.into()], false));
+                                            self.builder.call(free_box, &[kp_box.into()], "");
+                                            let rel_payload = self.get_or_declare_fn("lin_tagged_release_payload",
+                                                void_ty.fn_type(&[ptr_ty.into()], false));
+                                            self.builder.call(rel_payload, &[ev.into()], "");
                                         } else {
                                             self.tagged_array_push_value(arr_v, ev, elem_ty);
+                                            // A boxed element whose static type is a raw nullable record (an element read
+                                            // out of a boxed `T[] | Null`): the slot copies the box's payload reference and
+                                            // the shell is left over. The ownership model counts no shell for that type, so
+                                            // free it here, once per box, after every slot has copied it (#613). Only when
+                                            // nothing else uses the box (its other uses are the retains that pin it for these
+                                            // slots): a later read or release of it would touch the freed shell.
+                                            let ety = func.temp_types.get(e_temp);
+                                            let only_stored_here = || {
+                                                func.blocks.iter().all(|b| {
+                                                    !matches!(&b.terminator, lin_ir::ir::Terminator::Return(Some(t)) if t == e_temp)
+                                                        && !matches!(&b.terminator, lin_ir::ir::Terminator::TailCall { args, .. } if args.contains(e_temp))
+                                                        && b.instructions.iter().all(|i| {
+                                                            std::ptr::eq(i, instr)
+                                                                || matches!(i, Instruction::Retain { val, .. } if val == e_temp)
+                                                                || !lin_ir::liveness::instr_use_def(i).0.contains(e_temp)
+                                                        })
+                                                })
+                                            };
+                                            if ev.is_pointer_value()
+                                                && matches!(er, lin_ir::repr::Repr::Boxed(_))
+                                                && ety.is_some_and(|t| Self::nullable_sealed_record_type(t).is_some() || Self::is_named_nullable_union(t))
+                                                && !boxed_nr_shells.contains(e_temp)
+                                                && only_stored_here()
+                                            {
+                                                boxed_nr_shells.push(*e_temp);
+                                            }
                                         }
+                                    }
+                                }
+                                for t in &boxed_nr_shells {
+                                    if let Some(&ev) = temp_map.get(t) {
+                                        let free_fn = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                                        self.builder.call(free_fn, &[ev.into()], "");
                                     }
                                 }
                                 while spread_idx < spreads.len() {
@@ -3324,6 +3562,7 @@ impl<'ctx> Codegen<'ctx> {
                                 // Globals hold the uniform boxed representation; the classifier
                                 // boxes flat temps stored here at their definition.
                                 debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a global");
+                                let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);
                                 self.builder.store(glob.as_pointer_value(), v);
                             }
                         }
@@ -3412,6 +3651,7 @@ impl<'ctx> Codegen<'ctx> {
                                         self.emit_release(old, ty);
                                     }
                                     debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a cell");
+                                    let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);
                                     self.builder.store(c.into_pointer_value(), v);
                                 }
                             }
@@ -3573,6 +3813,7 @@ impl<'ctx> Codegen<'ctx> {
                                 temp_map.insert(*dst, result.into());
                             }
                         }
+                        Instruction::Coerce { dst, .. } if lit_box_cmp.contains_key(dst) => {}
                         Instruction::Coerce { dst, src, from_ty, to_ty } => {
                             if let Some(&sv) = temp_map.get(src) {
                                 // VA.1 CPR: intercept coercions involving flat-union values.
@@ -3613,6 +3854,12 @@ impl<'ctx> Codegen<'ctx> {
                                         temp_map.insert(*dst, ptr_ty.const_null().into());
                                         continue;
                                     }
+                                }
+                                if kp_array_elem_coerce.contains(dst) && sv.is_pointer_value() {
+                                    self.emit_rc_retain_inline(sv.into_pointer_value());
+                                    let boxed = self.compile_ir_box_keep_sumnode(sv);
+                                    temp_map.insert(*dst, boxed);
+                                    continue;
                                 }
                                 // The SOURCE operand's repr decides the sum-type coercion direction:
                                 // a SumNode source materializes/projects via the `sumnode_*` helpers,

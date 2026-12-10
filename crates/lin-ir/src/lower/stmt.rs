@@ -178,7 +178,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             // (non-function exports), matching the AST path's `compile_stmt` Import logic.
             let module_key = mangle_module_key(path);
             for b in bindings {
-                if let Type::Function { params, .. } = &b.ty {
+                if let (false, Type::Function { params, .. }) = (b.is_value, &b.ty) {
                     // ADR-074: an imported overload member carries the exporting module's exact
                     // mangled function name in `symbol`; use it so the target matches the emitted
                     // `{module_key}_{Function.name}`. Ordinary imports use the plain export name.
@@ -197,16 +197,17 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                             ctx.safe_combinator_slots.insert(b.slot, idx);
                         }
                     }
-                } else if ctx.entry_key_mangled.as_deref() == Some(module_key.as_str()) {
-                    // The ENTRY module's `val`: a program-lifetime global that is never reassigned.
-                    // Read it through the borrowed wrapper (no retain, no release, no copy), like a
-                    // main-module closure reads a global.
-                    let wrapper = format!("{}_{}__valref", module_key, b.name);
-                    ctx.import_val_slots.insert(b.slot, (wrapper, b.ty.clone()));
-                    ctx.import_val_borrowed.insert(b.slot);
-                } else {
+                } else if ctx.replaced_syms.contains(&format!("{}_{}", module_key, b.name)) {
                     let wrapper = format!("{}_{}__val", module_key, b.name);
                     ctx.import_val_slots.insert(b.slot, (wrapper, b.ty.clone()));
+                } else {
+                    // A top-level `val` is one program-lifetime module global of its exporter,
+                    // initialised once; read it through the borrowed wrapper (no retain, no release,
+                    // no copy) like a closure reads a global of its own module.
+                    let wrapper = format!("{}_{}{}", module_key, b.name, super::BORROWED_VAL_SUFFIX);
+                    super::register_borrowed_val_wrapper(&wrapper);
+                    ctx.import_val_slots.insert(b.slot, (wrapper, b.ty.clone()));
+                    ctx.import_val_borrowed.insert(b.slot);
                 }
             }
         }
@@ -250,8 +251,26 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 }
                 _ => false,
             };
+            // #554: a boxed (AnyVal / union) source is read by codegen's tag-dispatch union read,
+            // which hands back a fresh +1 box: lower it as the `o["k"]` it is, so the result is owned
+            // (a `FieldGet` is a borrowed read, and the box leaked once per destructure).
+            // A sum source (`Expr = Num | Add`) takes `Index` too: its field read dispatches on the
+            // node's variant, where a `FieldGet` reads a fixed offset (garbage for another variant).
+            // #573: a nullable source (`R | Null`) reads each field as `r["k"]` too, which is `Null`
+            // through a null source; a `FieldGet` read through the null pointer.
+            let is_boxed = is_union_ty(obj_ty) || obj_ty.without_null().is_some();
+            // #566: the source is a BOXED record — an anonymous/unsealed object (a `LinMap` at
+            // runtime), e.g. the anon-layout parameter of a generic specialized at a named record.
+            // A `FieldGet` off it hands back the slot's `TaggedVal` box, but a nullable sealed-record
+            // field's type means the raw nullable struct pointer, so the box was returned and then
+            // read as a record (a heap-buffer-overflow). Read it as the `o["k"]` it is, which
+            // projects the box into a fresh +1 struct (or null) the binding owns — the same routing
+            // #554 added for a boxed source and #538 for a match pattern. Gated on the VALUE's type
+            // (`dobj_ty`), not the annotation (`obj_ty`): `val { next }: { ..unsealed.. } = node`
+            // destructures a sealed `Node` struct, which the borrowed `FieldGet` reads correctly.
+            let boxed_record_src = matches!(dobj_ty, Type::Object { sealed: false, .. });
             for (field_name, binding_slot, field_ty) in fields {
-                if is_map {
+                if is_map || is_boxed || (boxed_record_src && is_nullable_sealed_record(field_ty)) {
                     let idx = TypedExpr::Index {
                         object: Box::new(TypedExpr::LocalGet {
                             slot: *obj_slot,

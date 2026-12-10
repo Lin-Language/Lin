@@ -153,6 +153,11 @@ pub struct ImportSlot {
     /// `{module_key}_{symbol}` from it instead of from `name`. `None` for ordinary imports.
     #[serde(default)]
     pub symbol: Option<String>,
+    /// The export is a value (any top-level `val` that is not a function literal), including one of
+    /// function TYPE such as `makeAdder(1)`. Such an export has no `{module_key}_{name}` function
+    /// symbol; it is read through the exporter's module global.
+    #[serde(default)]
+    pub is_value: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

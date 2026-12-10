@@ -509,7 +509,7 @@ impl Checker {
                 .flat_union_members(expected)
                 .iter()
                 .any(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_)));
-            if expected_pushes_into_branches(expected)
+            if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
                 && array_branches_pushable(expected, expr)
                 && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target || literal_target)
             {
@@ -577,7 +577,9 @@ impl Checker {
         // arm declared `: R` was inferred independently, unioned into `Json | {concrete}`, and
         // that union rejected against `R`). Each arm is now checked against `R` directly.
         if let Expr::Match { scrutinee, arms, span, .. } = expr {
-            if expected_pushes_into_branches(expected) && array_branches_pushable(expected, expr) {
+            if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
+                && array_branches_pushable(expected, expr)
+            {
                 return self.check_match(scrutinee, arms, expected, *span);
             }
         }
@@ -596,7 +598,10 @@ impl Checker {
         // each element against its declared type. This is deliberately gated on the final
         // expression being an array literal so `if`/`match`/`??` block-tail bodies are not
         // affected (they still go through `infer_expr`, preserving their existing inference).
+        // An expected array type whose block tails are all array literals also pushes
+        // (`array_literal_tails`).
         let block_push = expected_pushes_into_branches(expected)
+            || array_literal_tails(expected, expr)
             || matches!((expected, final_expr_of_block(expr)), (Type::FixedArray(_), Some(Expr::Array(..))));
         if let (Expr::Block(stmts, final_expr, span, _), true) = (expr, block_push) {
             self.env.push_scope();
@@ -1009,7 +1014,7 @@ impl Checker {
             ));
         }
         let result_type = match &obj_ty {
-            Type::Array(elem) => *elem.clone(),
+            Type::Array(elem) => self.unroll_named_record_elem(*elem.clone()),
             Type::FixedArray(elems) => {
                 if let TypedExpr::IntLit(idx, _, _) = typed_key {
                     elems.get(idx as usize).cloned().unwrap_or(Type::Null)
@@ -1259,6 +1264,20 @@ impl Checker {
         Ok(TypedExpr::Index { object: Box::new(typed_obj), key: Box::new(typed_key), result_type, span })
     }
 
+    /// The type a destructured field `key` of a nullable record (`R | Null`) binds at: `r["key"]`'s
+    /// type, the field widened with `Null` (§7.1-7.2: a read through `Null` is `Null`), so destructuring
+    /// a null source binds every field to null (#573). `None` when `ty` is not `R | Null`.
+    pub(crate) fn nullable_record_field_ty(&self, ty: &Type, key: &str) -> Option<Type> {
+        let inner = ty.without_null()?;
+        let body = match &inner {
+            Type::Named(n) => self.expand_alias_record(n)?,
+            other => other.clone(),
+        };
+        let Type::Object { fields, .. } = body else { return None };
+        let field = fields.get(key).cloned().unwrap_or(Type::Null);
+        Some(Type::flatten_union(vec![field, Type::Null]))
+    }
+
     /// Resolve a `Type::Named` to its underlying non-`Named` body via the type environment,
     /// peeling chained aliases (`type A = B; type B = { … }`). Cycle-guarded: a self-referential
     /// alias that never reaches a concrete body (`type T = T`, or a recursive union with no
@@ -1320,6 +1339,20 @@ impl Checker {
             );
         }
         ty
+    }
+
+    /// ADR-095 for an array element: a recursive record's array field (`type Tree = { "kids": Tree[] }`)
+    /// keeps the cycle-breaking `Array(Named("Tree"))`, so `xs[i]` read a bare `Named("Tree")` whose
+    /// static type hides the record. Flowing into a `Tree`-typed slot (a `: Tree` return, #569) it was
+    /// carried as the array's `TaggedVal*` box but read as a sealed struct. Unroll the element ONE
+    /// level to the sealed record body at the read, so the read projects the boxed element into a
+    /// fresh struct. The array's own type stays `Named`, so its (boxed) representation is unchanged.
+    pub(crate) fn unroll_named_record_elem(&self, ty: Type) -> Type {
+        let Type::Named(n) = &ty else { return ty };
+        match self.expand_alias_record(n) {
+            Some(body) if matches!(body, Type::Object { sealed: true, .. }) && Type::sealed_fields(&body).is_some() => body,
+            _ => ty,
+        }
     }
 
     pub(crate) fn resolve_named_body(&self, ty: &Type) -> Option<Type> {
@@ -1445,7 +1478,7 @@ impl Checker {
             ));
         }
         let result_type = match obj_ty {
-            Type::Array(elem) => *elem.clone(),
+            Type::Array(elem) => self.unroll_named_record_elem(*elem.clone()),
             Type::FixedArray(elems) => {
                 if let TypedExpr::IntLit(idx, _, _) = typed_key {
                     elems.get(idx as usize).cloned().unwrap_or(Type::Null)
@@ -3670,8 +3703,8 @@ pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
     match ty {
         Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::FixedArray(_) | Type::Map { .. } => true,
         // An array pushes only when its element type would (sized scalar, record, map, nested
-        // array, ...), so literals in it adopt the element type; `Int32[]` / `Json[]` keep the
-        // old infer-then-check path (no behaviour change without a non-default expected element).
+        // array, ...), so literals in it adopt the element type. `Int32[]` / `Json[]` do not push
+        // here; a body built only of array literals is routed separately by `array_literal_tails`.
         // `AnyVal[]` pushes too (stage 7, decision 4): a fresh literal in any branch must adopt the `AnyVal`
         // element type, since a concrete `T[]` no longer widens to `AnyVal[]` after the fact.
         Type::Array(elem) if elem.is_any_val() => true,
@@ -3687,20 +3720,28 @@ pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
 /// result is converted at the binding/return boundary exactly like a plain `val v: Int64[] = xs`.
 /// Non-array expected types are unaffected.
 fn array_branches_pushable(expected: &Type, expr: &lin_parse::ast::Expr) -> bool {
+    !matches!(expected, Type::Array(_)) || all_tails_array_literals(expr)
+}
+
+fn all_tails_array_literals(e: &lin_parse::ast::Expr) -> bool {
     use lin_parse::ast::Expr;
-    if !matches!(expected, Type::Array(_)) {
-        return true;
-    }
-    fn lit_tail(e: &Expr) -> bool {
-        match e {
-            Expr::Array(..) => true,
-            Expr::If { then_branch, else_branch, .. } => lit_tail(then_branch) && lit_tail(else_branch),
-            Expr::Match { arms, .. } => arms.iter().all(|a| lit_tail(&a.body)),
-            Expr::Block(_, tail, _, _) => lit_tail(tail),
-            _ => false,
+    match e {
+        Expr::Array(..) => true,
+        Expr::If { then_branch, else_branch, .. } => {
+            all_tails_array_literals(then_branch) && all_tails_array_literals(else_branch)
         }
+        Expr::Match { arms, .. } => arms.iter().all(|a| all_tails_array_literals(&a.body)),
+        Expr::Block(_, tail, _, _) => all_tails_array_literals(tail),
+        _ => false,
     }
-    lit_tail(expr)
+}
+
+/// An expected array type whose target expression is built entirely from array literals (directly
+/// or through `if`/`match`/block tails): each literal must adopt the expected element type, or an
+/// empty `[]` is inferred with a wildcard element and allocates a tagged buffer under a flat static
+/// type (`(): Int32[] => []`).
+pub(crate) fn array_literal_tails(expected: &Type, expr: &lin_parse::ast::Expr) -> bool {
+    matches!(expected, Type::Array(_)) && all_tails_array_literals(expr)
 }
 
 /// Return the final (tail) expression of a `Block`, or `None` if the expression is not a block.
