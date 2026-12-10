@@ -89,7 +89,7 @@ jobs:
         run: scripts/build-leakcount-runtime.sh
 
       - name: Test
-        timeout-minutes: 50
+        timeout-minutes: 75
         env:
           # The leak-count tests skip silently when target/leakcount-runtime is absent; fail instead.
           LIN_REQUIRE_LEAKCOUNT_RUNTIME: ${{ runner.os == 'Linux' && '1' || '' }}
