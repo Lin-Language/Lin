@@ -796,6 +796,41 @@ mod tests {
         }
     }
 
+    /// A variant's inline `TaggedVal` slot (`sealed::KIND_TAGGED`) owns its payload by tag: release
+    /// drops it, deep clone gives the copy its own, freeze seals it, and a zeroed slot is a null.
+    #[test]
+    fn variant_tagged_slot_is_released_cloned_and_frozen_by_tag() {
+        use crate::tagged::{TaggedVal, TAG_STR};
+        let mut desc = vec![0u8; SUMDESC_TABLE_OFFSET];
+        for w in [1u32, 1, SUMNODE_HEADER as u32, crate::sealed::KIND_TAGGED] {
+            desc.extend_from_slice(&w.to_le_bytes());
+        }
+        let size = SUMNODE_HEADER + 16;
+        unsafe {
+            let node = lin_sumnode_alloc(size, desc.as_ptr());
+            let slot = node.add(SUMNODE_HEADER) as *mut TaggedVal;
+            assert_eq!((*slot).tag, crate::tagged::TAG_NULL, "a fresh slot is null");
+            let s = crate::string::lin_string_from_bytes(b"hello".as_ptr(), 5);
+            *slot = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: s as u64 };
+
+            let copy = crate::transfer::clone_sumnode(node);
+            let cslot = copy.add(SUMNODE_HEADER) as *const TaggedVal;
+            assert_eq!((*cslot).tag, TAG_STR);
+            assert_ne!((*cslot).payload, s as u64, "the string is deep-cloned");
+            lin_sumnode_release(copy, size);
+
+            lin_sumnode_release(node, size);
+
+            let frozen = lin_sumnode_alloc(size, desc.as_ptr());
+            let fslot = frozen.add(SUMNODE_HEADER) as *mut TaggedVal;
+            let fs = crate::string::lin_string_from_bytes(b"x".as_ptr(), 1);
+            *fslot = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: fs as u64 };
+            lin_sumnode_freeze(frozen);
+            assert!(*(frozen as *const u32) >= crate::string::IMMORTAL_RC);
+            assert!(*(fs as *const u32) >= crate::string::IMMORTAL_RC, "the tagged payload is sealed too");
+        }
+    }
+
     #[test]
     fn null_and_immortal_are_inert() {
         unsafe {

@@ -1,0 +1,20 @@
+// Micro: a sum whose variant carries a `String | Null` field (#592) matched and read in a hot loop.
+// The variant is a packed sum node with an inline tagged slot, so `match` is a tag switch and the
+// reads are constant-offset loads rather than hashed map lookups.
+import { print } from "std/io"
+import { for, range } from "std/iter"
+type Circle = { "k": "c", "r": Float64, "label": String | Null }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape => if i % 2 == 0 then { "k": "c", "r": i * 1.0, "label": null } else { "k": "r", "w": i * 1.0, "h": 2.0 }
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"] * s["r"] * 3.0
+    is Rect => s["w"] * s["h"]
+type Holder = { "a": Shape, "b": Shape }
+val h: Holder = { "a": mk(0), "b": mk(1) }
+var total: Float64 = 0.0
+range(0, 10000000).for(i =>
+  total = total + area(if i % 2 == 0 then h["a"] else h["b"])
+)
+print(total)
