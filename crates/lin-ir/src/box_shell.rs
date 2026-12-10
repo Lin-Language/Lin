@@ -570,8 +570,9 @@ mod tests {
         m.functions[0].blocks[0].instructions.iter().filter(|i| matches!(i, Instruction::FreeBoxShellIfDistinct { .. })).count()
     }
 
-    /// A callee that returns a fresh clone of its union parameter does not hand the caller's shell back; one that
-    /// returns the parameter itself, a copy of it, or the result of an unresolved call on it, does.
+    /// A callee that returns a fresh clone of its union parameter, the parameter itself or a copy of it does not hand the
+    /// caller's shell back (`rc_insert` clones a returned class the function does not own, ADR-126 stage 9); one that
+    /// returns the result of an unresolved call on it does.
     #[test]
     fn the_guarded_shell_free_is_dropped_only_for_a_callee_that_returns_an_owned_value() {
         let u = Type::TypeVar(u32::MAX);
@@ -587,7 +588,7 @@ mod tests {
             Terminator::Return(Some(Temp(1))),
             u.clone(),
         );
-        for (callee, kept) in [(clone, 0), (ident, 1), (via_copy, 1), (via_ext, 1)] {
+        for (callee, kept) in [(clone, 0), (ident, 0), (via_copy, 0), (via_ext, 1)] {
             let name = callee.name.clone().unwrap();
             let mut m = module(vec![caller(CallTarget::Direct(FuncId(1))), callee]);
             resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
@@ -602,12 +603,12 @@ mod tests {
     }
 
     /// Review of #341: `CloneBox` of a source that is not a `TaggedVal` box (a sum node, a packed or nullable
-    /// record) retains and forwards the same pointer, so a callee returning such a clone may hand back its
-    /// argument: the guard stays. With a boxed source (or the old unconditional assumption) it would not.
+    /// record) retains and forwards the same pointer. Returned, it is an alias of the parameter the function does not
+    /// own, which `rc_insert` clones at the return, so neither callee hands back the caller's shell.
     #[test]
-    fn a_clone_of_a_non_box_source_may_return_the_argument() {
+    fn a_clone_of_a_non_box_source_is_cloned_again_at_the_return() {
         let u = Type::TypeVar(u32::MAX);
-        for (boxed, kept) in [(true, 0), (false, 1)] {
+        for (boxed, kept) in [(true, 0), (false, 0)] {
             let mut callee = func(1, "clone", vec![(Temp(0), u.clone())], vec![Instruction::CloneBox { dst: Temp(1), src: Temp(0), ty: u.clone() }], Terminator::Return(Some(Temp(1))), u.clone());
             if !boxed {
                 // not PROVEN boxed (a packed repr is never a caller's shell, so it would not even be seeded)
@@ -645,9 +646,16 @@ mod tests {
         assert!(!can_be_shell(&Type::Str));
         assert!(!can_be_shell(&Type::Int32));
         assert!(!can_be_shell(&Type::Array(Box::new(Type::Int32))));
-        // and end to end: the callee returns the argument, the call result is a named nullable
+        // and end to end: the callee forwards the argument through an unaudited symbol, the call result is a named nullable
         let u = Type::TypeVar(u32::MAX);
-        let ident = func(1, "ident", vec![(Temp(0), u.clone())], vec![], Terminator::Return(Some(Temp(0))), named_nullable.clone());
+        let ident = func(
+            1,
+            "ident",
+            vec![(Temp(0), u.clone())],
+            vec![Instruction::Call { dst: Temp(1), callee: CallTarget::Named("ext".into()), args: vec![Temp(0)], ret_ty: named_nullable.clone() }],
+            Terminator::Return(Some(Temp(1))),
+            named_nullable.clone(),
+        );
         let mut c = caller(CallTarget::Direct(FuncId(1)));
         if let Instruction::Call { ret_ty, .. } = &mut c.blocks[0].instructions[2] {
             *ret_ty = named_nullable;
@@ -701,7 +709,8 @@ mod tests {
     }
 
     /// Narrowing a union parameter to a record and boxing it back (`match p is Failure => p`) builds a NEW shell (`lin_box_record`),
-    /// so it is not an alias of the caller's; a union-to-union conversion keeps the shell and is.
+    /// so it is not an alias of the caller's; a union-to-union conversion keeps the shell, so one of a call that may forward the
+    /// parameter is. (One of the parameter itself is cloned by `rc_insert` at the return.)
     #[test]
     fn a_record_round_trip_of_a_union_parameter_is_not_an_alias() {
         let u = Type::TypeVar(u32::MAX);
@@ -710,11 +719,15 @@ mod tests {
         let f = func(1, "round", vec![(Temp(0), u.clone())], vec![coerce(&u, &rec, 1, 0), coerce(&rec, &u, 2, 1)], Terminator::Return(Some(Temp(2))), u.clone());
         assert_eq!(ret_may_alias_param(&module(vec![f]), &HashMap::new(), true).get(&FuncId(1)), Some(&false));
         let g = func(1, "same", vec![(Temp(0), u.clone())], vec![coerce(&u, &u, 1, 0)], Terminator::Return(Some(Temp(1))), u.clone());
-        assert_eq!(ret_may_alias_param(&module(vec![g]), &HashMap::new(), true).get(&FuncId(1)), Some(&true));
+        assert_eq!(ret_may_alias_param(&module(vec![g]), &HashMap::new(), true).get(&FuncId(1)), Some(&false));
+        let ext = Instruction::Call { dst: Temp(2), callee: CallTarget::Named("ext".into()), args: vec![Temp(0)], ret_ty: u.clone() };
+        let h = func(1, "same_via_ext", vec![(Temp(0), u.clone())], vec![ext, coerce(&u, &u, 1, 2)], Terminator::Return(Some(Temp(1))), u.clone());
+        assert_eq!(ret_may_alias_param(&module(vec![h]), &HashMap::new(), true).get(&FuncId(1)), Some(&true));
     }
 
-    /// The identity rows over a populated representation table: a boxed named union returned through a union-to-union conversion
-    /// is an alias; the same shape held as a packed nullable record is not (it is never a `TaggedVal` the caller owns).
+    /// The identity rows over a populated representation table: a boxed named union forwarded by a call and returned through a
+    /// union-to-union conversion is an alias; the same shape held as a packed nullable record is not (it is never a `TaggedVal`
+    /// the caller owns).
     #[test]
     fn an_identity_conversion_aliases_only_a_boxed_parameter() {
         let rec = Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("a".into()))]), sealed: true, name: None };
@@ -724,7 +737,10 @@ mod tests {
                 1,
                 "ident",
                 vec![(Temp(0), nullable.clone())],
-                vec![Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: nullable.clone(), to_ty: nullable.clone() }],
+                vec![
+                    Instruction::Call { dst: Temp(2), callee: CallTarget::Named("ext".into()), args: vec![Temp(0)], ret_ty: nullable.clone() },
+                    Instruction::Coerce { dst: Temp(1), src: Temp(2), from_ty: nullable.clone(), to_ty: nullable.clone() },
+                ],
                 Terminator::Return(Some(Temp(1))),
                 nullable.clone(),
             );

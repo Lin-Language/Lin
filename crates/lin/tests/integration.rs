@@ -56146,9 +56146,10 @@ print(rebuild(xs).map(y => ev(y)))
 print(anyv(num(5)))
 "#;
 
-// The push drops the caller's reference only when the ownership pass took the element's class. A function the pass
-// leaves to the lowerer (`LIN_RC_INSERT_SKIP`) keeps its scope-exit Release, so the push must not also release.
-// The `AnyVal[]` array stores a materialized copy, so a consumed node must be released there too.
+// The push drops the caller's reference to a sum node the ownership pass consumes into it. (The legs that skipped
+// the pass for `push` / `rebuild` to exercise the lowerer's scope-exit Release went with the lowerer's RC: a skipped
+// function now has no RC at all, ADR-126.) The `AnyVal[]` array stores a materialized copy, so a consumed node must
+// be released there too.
 #[test]
 fn test_push_of_sum_node_matches_the_ownership_passs_accounting_under_asan() {
     let src = format!("{SUM_PUSH_DECLS}{SUM_PUSH_REBUILD_PROG}");
@@ -56156,9 +56157,7 @@ fn test_push_of_sum_node_matches_the_ownership_passs_accounting_under_asan() {
         "[1, 7]".to_string(),
         r#"[{"k": "num", "v": 5}, {"k": "add", "l": {"k": "num", "v": 5}, "r": null}]"#.to_string(),
     ];
-    for env in [&[][..], &[("LIN_RC_INSERT_SKIP", "push")][..], &[("LIN_RC_INSERT_SKIP", "rebuild")][..]] {
-        if let Some(output) = run_asan_case_full_env(&src, None, true, true, false, env) {
-            assert_eq!(output, expected, "env {env:?}");
-        }
+    if let Some(output) = run_asan_case_full_env(&src, None, true, true, false, &[]) {
+        assert_eq!(output, expected);
     }
 }

@@ -101,8 +101,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 if ctx.global_val_slots.contains_key(slot) {
                     // An entry-module init function releases its scope temps, so the global owns its
                     // own reference there (`lazy_global_init`), exactly as for an imported `var`.
-                    let gv = if ctx.lazy_global_init { t } else { t };
-                    builder.emit(Instruction::GlobalValSet { slot: *slot, value: gv, ty: ty.clone(), immutable: !ctx.lazy_global_init });
+                    builder.emit(Instruction::GlobalValSet { slot: *slot, value: t, ty: ty.clone(), immutable: !ctx.lazy_global_init });
                 }
             }
         }
@@ -408,12 +407,11 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
 
 /// A top-level destructured binding is an immutable module global (like a top-level `val`), so
 /// closures and functions can read it. No-op for local destructures (slot not in the global map).
-/// In an imported module the global is initialised lazily and the init function releases its
-/// scope temps, so the global must own its own +1 reference (as a top-level `var` does).
+/// In an imported module the global is initialised lazily and owns its own reference (as a
+/// top-level `var` does), which `rc_insert` gives it.
 fn publish_destructured_global(slot: usize, t: Temp, ty: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
     if ctx.global_val_slots.contains_key(&slot) {
-        let gv = if ctx.lazy_global_init { t } else { t };
-        builder.emit(Instruction::GlobalValSet { slot, value: gv, ty: ty.clone(), immutable: !ctx.lazy_global_init });
+        builder.emit(Instruction::GlobalValSet { slot, value: t, ty: ty.clone(), immutable: !ctx.lazy_global_init });
     }
 }
 
