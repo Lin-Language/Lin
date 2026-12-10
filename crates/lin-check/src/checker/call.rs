@@ -1566,8 +1566,18 @@ impl Checker {
                 // for a call of some OTHER generic (whose parameter ids are not rigid here). The
                 // suspension covers only the compatibility checks below — the arguments were
                 // already typed above, so a rigid misuse INSIDE an argument is still reported.
-                let _poly_rec = if matches!(func, Expr::Ident(n, _) if Some(n.as_str()) == self.current_function.as_deref())
-                {
+                // The call is matched on the BINDING (its env slot is one of the enclosing
+                // generic functions being checked), not the name: a call from inside a lambda in
+                // the body (`[x].map(y => nest([y], n - 1))`) still qualifies, and a parameter or
+                // nested function that merely shares the enclosing function's name does not.
+                let is_poly_rec_call = match func {
+                    Expr::Ident(n, _) => self
+                        .env
+                        .lookup(n)
+                        .is_some_and(|info| self.current_fn_self_slots.contains(&info.slot)),
+                    _ => false,
+                };
+                let _poly_rec = if is_poly_rec_call {
                     let mut ids = Vec::new();
                     for p in &concrete_params {
                         crate::compat::rigid_ids_in(p, &mut ids);

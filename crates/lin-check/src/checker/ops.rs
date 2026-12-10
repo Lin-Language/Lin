@@ -284,8 +284,14 @@ impl Checker {
         } else if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq) {
             // An ordering is defined between two values of one type parameter (the stdlib's
             // generic `sort`), not between a `T` and some other type (`x < 1` for `T = String`).
+            // `T` against `T | Null` (a map lookup `x < m["k"]`) is allowed, as the concrete
+            // `Int32 < Int32 | Null` is: the Null member is the only other runtime kind.
             for (ty, other) in [(&left_ty, &right_ty), (&right_ty, &left_ty)] {
-                if self.is_unbounded_rigid(ty) && ty != other && !other.is_any_val() {
+                if self.is_unbounded_rigid(ty)
+                    && ty != other
+                    && other.without_null().as_ref() != Some(ty)
+                    && !other.is_any_val()
+                {
                     return Err(Self::unbounded_operand_error(op, ty, span));
                 }
             }

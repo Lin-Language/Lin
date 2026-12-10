@@ -51442,6 +51442,88 @@ print(g("s", 2))
     assert_eq!(output, vec!["1"]);
 }
 
+/// #525 review round 5: an integer of at most 24 bits with a `Float32` is typed `Float32` by the
+/// checker (`widen_int_float`), so codegen must compute in `float`, not `double`. Computing in
+/// `double` and boxing with `lin_box_float32(float)` was an LLVM signature mismatch, which
+/// `(n + 1) * f` with `n = UInt8` reached once the literal adopted `UInt8`. Every int width, every
+/// arithmetic op, both operand orders, and an unsigned int that must convert as unsigned.
+#[test]
+fn test_int_float32_mixed_arith_all_widths() {
+    let types = ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64"];
+    let mut src = String::from("import { print } from \"std/io\"\nval f: Float32 = 2.5\n");
+    for t in types {
+        let v = t.to_lowercase();
+        src.push_str(&format!("val {v}: {t} = 5\n"));
+        src.push_str(&format!(
+            "print(\"{t} ${{{v} + f}} ${{{v} - f}} ${{{v} * f}} ${{{v} / f}} ${{f + {v}}} ${{f - {v}}} ${{f * {v}}} ${{f / {v}}} ${{{v} < f}}\")\n"
+        ));
+    }
+    src.push_str(
+        r#"val scale = (n: Number, g: Float32) => (n + 1) * g
+val b: UInt8 = 3
+print(scale(b, 1.5))
+val gen = (n: Number, m: Number) => (n + 1) * m
+val i8: Int8 = 3
+print(gen(i8, f))
+val u: UInt8 = 250
+print(u + f)
+"#,
+    );
+    let mut expected: Vec<String> = types
+        .iter()
+        .map(|t| format!("{t} 7.5 2.5 12.5 2.0 7.5 -2.5 12.5 0.5 false"))
+        .collect();
+    expected.extend(["6.0", "10.0", "252.5"].map(String::from));
+    assert_eq!(run(&src), expected);
+}
+
+/// #525 review round 5: ordering a rigid `T` against `T | Null` (a map lookup) is accepted, as
+/// the concrete `Int32 < Int32 | Null` is.
+#[test]
+fn test_generic_rigid_ordering_against_nullable_same_param() {
+    let src = r#"import { print } from "std/io"
+val lt = <T>(m: { String: T }, x: T): Boolean => x < m["k"]
+val gt = <T>(m: { String: T }, x: T): Boolean => m["k"] > x
+val m: { String: Int32 } = { "k": 5 }
+print(lt(m, 3))
+print(gt(m, 3))
+print(lt(m, 7))
+"#;
+    assert_eq!(run(src), vec!["true", "true", "false"]);
+    // A different type is still rejected.
+    let err = run_expect_err(
+        r#"val bad = <T>(m: { String: Int32 }, x: T): Boolean => x < m["k"]
+"#,
+    );
+    assert!(err.contains("Cannot apply operator <"), "got: {err}");
+}
+
+/// #525 review round 5: polymorphic recursion is recognised by the callee's BINDING, so a
+/// self-call from inside a lambda in the body qualifies, while a parameter or nested function
+/// that only shares the enclosing function's name does not get the outer `T` suspended.
+#[test]
+fn test_generic_polymorphic_recursion_keyed_on_binding() {
+    let src = r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { length } from "std/array"
+val nest = <T>(x: T, n: Int32): Int32 => if n == 0 then 0 else [x].map(y => nest([y], n - 1)).length()
+print(nest(1, 3))
+"#;
+    assert_eq!(run(src), vec!["1"]);
+    let err = run_expect_err(
+        r#"val f = <T>(x: T, f: (T[]) => Int32): Int32 => f(x)
+"#,
+    );
+    assert!(err.contains("Argument 1 has type T, expected T[]"), "got: {err}");
+    let err = run_expect_err(
+        r#"val g = <T>(x: T): Int32 =>
+  val g = (y: T[]): Int32 => 0
+  g(x)
+"#,
+    );
+    assert!(err.contains("Argument 1 has type T, expected T[]"), "got: {err}");
+}
+
 /// #508 review: a `match` arm that is impossible for an instantiation (`is Int32` at `T = String`)
 /// is dropped from that specialisation rather than compiled at the wrong type (a codegen panic).
 #[test]
