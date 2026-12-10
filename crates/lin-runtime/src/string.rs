@@ -436,6 +436,20 @@ pub unsafe extern "C" fn lin_string_alloc(len: u32) -> *mut LinString {
     ptr
 }
 
+/// Allocate a string whose payload the caller overwrites completely before it is observed.
+#[inline]
+unsafe fn string_alloc_uninit(len: u32) -> *mut LinString {
+    let layout = Layout::from_size_align_unchecked(HEADER_SIZE + len as usize, HEADER_ALIGN);
+    let ptr = std::alloc::alloc(layout) as *mut LinString;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    (*ptr).refcount = 1;
+    (*ptr).len = len;
+    LinString::store_hash(ptr, 0);
+    ptr
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_free(s: *mut LinString) {
     let layout = Layout::from_size_align_unchecked(HEADER_SIZE + (*s).len as usize, HEADER_ALIGN);
@@ -468,7 +482,7 @@ pub unsafe extern "C" fn lin_string_release(s: *mut LinString) {
 /// Create a LinString from a raw byte pointer + length. Copies the bytes.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_from_bytes(data: *const u8, len: u32) -> *mut LinString {
-    let ptr = lin_string_alloc(len);
+    let ptr = string_alloc_uninit(len);
     if len > 0 {
         std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len as usize);
     }
@@ -497,11 +511,103 @@ pub unsafe extern "C-unwind" fn lin_string_build_n(parts: *const *const LinStrin
     let total_len: u32 = parts.iter().try_fold(0u32, |acc, &s| acc.checked_add((*s).len)).unwrap_or_else(|| {
         crate::fault::runtime_fault("string build_n overflow: combined length exceeds 4 GB")
     });
-    let ptr = lin_string_alloc(total_len);
+    let ptr = string_alloc_uninit(total_len);
     let mut dst = (*ptr).data.as_mut_ptr();
     for &s in parts {
         let len = (*s).len as usize;
         std::ptr::copy_nonoverlapping((*s).data.as_ptr(), dst, len);
+        dst = dst.add(len);
+    }
+    ptr
+}
+
+pub const PART_STR: u8 = 0;
+pub const PART_I64: u8 = 1;
+pub const PART_U64: u8 = 2;
+pub const PART_F64: u8 = 3;
+pub const PART_F32: u8 = 4;
+pub const PART_BOOL: u8 = 5;
+
+/// Bytes of formatted scalar parts that `lin_string_build_parts` keeps on the stack.
+const PARTS_SCRATCH: usize = 512;
+const PARTS_INLINE: usize = 16;
+
+struct PartsScratch {
+    base: *mut u8,
+    used: usize,
+    spill: Vec<Vec<u8>>,
+}
+
+impl PartsScratch {
+    /// Keep `bytes` alive until the build finishes and return where they live.
+    #[inline(always)]
+    unsafe fn put(&mut self, bytes: &[u8]) -> (*const u8, usize) {
+        if self.used + bytes.len() <= PARTS_SCRATCH {
+            let p = self.base.add(self.used);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            self.used += bytes.len();
+            (p as *const u8, bytes.len())
+        } else {
+            self.spill.push(bytes.to_vec());
+            (self.spill.last().unwrap().as_ptr(), bytes.len())
+        }
+    }
+}
+
+/// Concatenate `n` typed parts in a single allocation. `kinds[i]` is a `PART_*` tag and `vals[i]`
+/// the part's raw 64 bits: a borrowed `*const LinString`, an `i64`/`u64`, `f64` bits, `f32` bits
+/// in the low half, or a bool. Scalars render exactly as their `toString`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *const u64, n: u32) -> *mut LinString {
+    use std::mem::MaybeUninit;
+    let n = n as usize;
+    let mut scratch_buf = MaybeUninit::<[u8; PARTS_SCRATCH]>::uninit();
+    let mut scratch = PartsScratch { base: scratch_buf.as_mut_ptr() as *mut u8, used: 0, spill: Vec::new() };
+    let mut inline_slots = MaybeUninit::<[MaybeUninit<(*const u8, usize)>; PARTS_INLINE]>::uninit();
+    let mut heap_slots: Vec<MaybeUninit<(*const u8, usize)>>;
+    let slots: *mut MaybeUninit<(*const u8, usize)> = if n <= PARTS_INLINE {
+        inline_slots.as_mut_ptr() as *mut MaybeUninit<(*const u8, usize)>
+    } else {
+        heap_slots = vec![MaybeUninit::uninit(); n];
+        heap_slots.as_mut_ptr()
+    };
+    let mut total = 0usize;
+    for i in 0..n {
+        let v = *vals.add(i);
+        let kind = *kinds.add(i);
+        let slot = match kind {
+            PART_STR => {
+                let s = v as *const LinString;
+                ((*s).data.as_ptr(), (*s).len as usize)
+            }
+            PART_I64 | PART_U64 => {
+                let mut tmp = [0u8; 24];
+                let start = if kind == PART_I64 { fmt_i64_into(v as i64, &mut tmp) } else { fmt_u64_into(v, &mut tmp) };
+                scratch.put(&tmp[start..])
+            }
+            PART_F64 | PART_F32 => {
+                let f = if kind == PART_F64 { f64::from_bits(v) } else { f32_display_f64(f32::from_bits(v as u32)) };
+                let mut buf = StackBuf::new();
+                fmt_f64_into(&mut buf, f);
+                scratch.put(buf.as_bytes())
+            }
+            PART_BOOL => {
+                let t: &'static str = if v & 1 != 0 { "true" } else { "false" };
+                (t.as_ptr(), t.len())
+            }
+            _ => ("null".as_ptr(), 4),
+        };
+        (*slots.add(i)).write(slot);
+        total += slot.1;
+    }
+    let total_len = u32::try_from(total).unwrap_or_else(|_| {
+        crate::fault::runtime_fault("string build_n overflow: combined length exceeds 4 GB")
+    });
+    let ptr = string_alloc_uninit(total_len);
+    let mut dst = (*ptr).data.as_mut_ptr();
+    for i in 0..n {
+        let (p, len) = (*slots.add(i)).assume_init();
+        std::ptr::copy_nonoverlapping(p, dst, len);
         dst = dst.add(len);
     }
     ptr
@@ -799,14 +905,16 @@ pub extern "C" fn lin_int_to_string(n: i64) -> *mut LinString {
     if n >= crate::tagged::SMALL_INT_MIN && n < crate::tagged::SMALL_INT_MAX {
         return int_str_cache().0[(n - crate::tagged::SMALL_INT_MIN) as usize];
     }
-    let s = n.to_string();
-    unsafe { lin_string_from_bytes(s.as_ptr(), s.len() as u32) }
+    let mut tmp = [0u8; 24];
+    let start = fmt_i64_into(n, &mut tmp);
+    unsafe { lin_string_from_bytes(tmp.as_ptr().add(start), (tmp.len() - start) as u32) }
 }
 
 #[no_mangle]
 pub extern "C" fn lin_uint_to_string(n: u64) -> *mut LinString {
-    let s = n.to_string();
-    unsafe { lin_string_from_bytes(s.as_ptr(), s.len() as u32) }
+    let mut tmp = [0u8; 24];
+    let start = fmt_u64_into(n, &mut tmp);
+    unsafe { lin_string_from_bytes(tmp.as_ptr().add(start), (tmp.len() - start) as u32) }
 }
 
 /// Capacity of `StackBuf`. Rust's `Display` for `f64` emits the FULL decimal expansion (not
@@ -819,19 +927,21 @@ const STACK_BUF_CAP: usize = 384;
 /// A fixed-capacity stack buffer that implements `core::fmt::Write`, so `write!(buf, "{}", f)`
 /// formats into it with no heap allocation. On the (impossible-for-the-numeric-inputs-here)
 /// overflow path it silently stops appending; callers only feed integer/float formats that fit.
+#[repr(C)]
 struct StackBuf {
-    buf: [u8; STACK_BUF_CAP],
     len: usize,
+    buf: std::mem::MaybeUninit<[u8; STACK_BUF_CAP]>,
 }
 
 impl StackBuf {
     #[inline]
     fn new() -> Self {
-        StackBuf { buf: [0; STACK_BUF_CAP], len: 0 }
+        StackBuf { buf: std::mem::MaybeUninit::uninit(), len: 0 }
     }
     #[inline]
     fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
+        // SAFETY: `buf[..len]` is exactly the prefix `write_str` has initialised.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr() as *const u8, self.len) }
     }
 }
 
@@ -840,8 +950,11 @@ impl std::fmt::Write for StackBuf {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         let bytes = s.as_bytes();
         let end = self.len + bytes.len();
-        if end <= self.buf.len() {
-            self.buf[self.len..end].copy_from_slice(bytes);
+        if end <= STACK_BUF_CAP {
+            // SAFETY: `end <= buf.len()`, so the destination range is in bounds.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.buf.as_mut_ptr() as *mut u8).add(self.len), bytes.len());
+            }
             self.len = end;
         }
         Ok(())
@@ -860,6 +973,48 @@ pub fn f32_display_f64(f: f32) -> f64 {
     std::str::from_utf8(buf.as_bytes()).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(f as f64)
 }
 
+/// The `toString` rendering of an `f64`: integral values below 1e15 keep a `.0`.
+#[inline]
+fn fmt_f64_into(w: &mut impl std::fmt::Write, f: f64) {
+    if f.fract() == 0.0 && f.abs() < 1e15 {
+        if f == 0.0 {
+            let _ = w.write_str(if f.is_sign_negative() { "-0.0" } else { "0.0" });
+            return;
+        }
+        let mut tmp = [0u8; 24];
+        let start = fmt_i64_into(f as i64, &mut tmp);
+        // SAFETY: the buffer holds only ASCII digits and an optional sign.
+        let _ = w.write_str(unsafe { std::str::from_utf8_unchecked(&tmp[start..]) });
+        let _ = w.write_str(".0");
+    } else {
+        let _ = write!(w, "{}", f);
+    }
+}
+
+/// Decimal digits of `n` written right-aligned into `out`; returns the start index.
+#[inline]
+fn fmt_u64_into(mut n: u64, out: &mut [u8; 24]) -> usize {
+    let mut i = out.len();
+    loop {
+        i -= 1;
+        out[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return i;
+        }
+    }
+}
+
+#[inline]
+fn fmt_i64_into(n: i64, out: &mut [u8; 24]) -> usize {
+    let mut i = fmt_u64_into(n.unsigned_abs(), out);
+    if n < 0 {
+        i -= 1;
+        out[i] = b'-';
+    }
+    i
+}
+
 /// `toString` of a statically-typed Float32: shortest f32 round-trip decimal, `.0` kept.
 #[no_mangle]
 pub extern "C-unwind" fn lin_float32_to_string(f: f32) -> *mut LinString {
@@ -868,13 +1023,8 @@ pub extern "C-unwind" fn lin_float32_to_string(f: f32) -> *mut LinString {
 
 #[no_mangle]
 pub extern "C" fn lin_float_to_string(f: f64) -> *mut LinString {
-    use std::fmt::Write as _;
     let mut buf = StackBuf::new();
-    if f.fract() == 0.0 && f.abs() < 1e15 {
-        let _ = write!(buf, "{:.1}", f);
-    } else {
-        let _ = write!(buf, "{}", f);
-    }
+    fmt_f64_into(&mut buf, f);
     let bytes = buf.as_bytes();
     unsafe { lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32) }
 }
@@ -2153,6 +2303,54 @@ mod hash_cache_tests {
             assert!(hs.iter().all(|&h| h == hs[0] && h != 0));
             assert_eq!(LinString::load_hash(s), hs[0]);
             lin_string_release(s);
+        }
+    }
+}
+
+#[cfg(test)]
+mod build_parts_tests {
+    use super::*;
+
+    fn reference_f64(f: f64) -> String {
+        if f.fract() == 0.0 && f.abs() < 1e15 { format!("{:.1}", f) } else { format!("{}", f) }
+    }
+
+    unsafe fn build_one(kind: u8, val: u64) -> String {
+        let kinds = [kind];
+        let vals = [val];
+        let s = lin_string_build_parts(kinds.as_ptr(), vals.as_ptr(), 1);
+        let out = (*s).as_str().to_string();
+        lin_string_release(s);
+        out
+    }
+
+    #[test]
+    fn scalar_formatters_match_std_formatting() {
+        let ints = [0i64, 1, -1, 9, 10, -10, 12345, i64::MAX, i64::MIN, i64::MIN + 1];
+        let floats = [0.0, -0.0, 1.0, -1.0, 0.5, 2.5e-5, 1e14, 999999999999999.0, 1e15, 1e21, 123456.789, f64::MAX, f64::MIN, 5e-324, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        unsafe {
+            for &n in &ints {
+                assert_eq!(build_one(PART_I64, n as u64), n.to_string());
+                let t = lin_int_to_string(n);
+                assert_eq!((*t).as_str(), n.to_string());
+                lin_string_release(t);
+            }
+            for &u in &[0u64, 7, u64::MAX, u64::MAX / 3] {
+                assert_eq!(build_one(PART_U64, u), u.to_string());
+                let t = lin_uint_to_string(u);
+                assert_eq!((*t).as_str(), u.to_string());
+                lin_string_release(t);
+            }
+            for &f in &floats {
+                let want = if f.is_nan() || f.is_infinite() { format!("{}", f) } else { reference_f64(f) };
+                assert_eq!(build_one(PART_F64, f.to_bits()), want);
+                let t = lin_float_to_string(f);
+                assert_eq!((*t).as_str(), want);
+                lin_string_release(t);
+            }
+            assert_eq!(build_one(PART_BOOL, 1), "true");
+            assert_eq!(build_one(PART_BOOL, 0), "false");
+            assert_eq!(build_one(PART_F32, 0.1f32.to_bits() as u64), "0.1");
         }
     }
 }
