@@ -38,8 +38,7 @@ impl<'ctx> Codegen<'ctx> {
         let src_raw = if Self::is_union_type(src_ty) {
             self.builder.call(self.rt.unbox_ptr, &[src.into()], "nestarr_unbox").try_as_basic_value().unwrap_basic()
         } else { src };
-        let len_fn = self.get_or_declare_fn("lin_array_length", i64_ty.fn_type(&[ptr_ty.into()], false));
-        let len = self.builder.call(len_fn, &[src_raw.into()], "nestarr_len").try_as_basic_value().unwrap_basic().into_int_value();
+        let len = self.array_len_inline(src_raw);
         let out = self.builder.call(self.rt.array_alloc, &[len.into()], "nestarr_out").try_as_basic_value().unwrap_basic();
         let get_tagged = self.get_or_declare_fn("lin_array_get_tagged", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -137,9 +136,7 @@ impl<'ctx> Codegen<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         let src_raw = src;
-        let len_fn = self.get_or_declare_fn("lin_array_length", i64_ty.fn_type(&[ptr_ty.into()], false));
-        let len = self.builder.call(len_fn, &[src_raw.into()], "fwiden_len")
-            .try_as_basic_value().unwrap_basic().into_int_value();
+        let len = self.array_len_inline(src_raw);
         // Allocate a fresh dest-strided flat buffer with capacity = len (so the fast push path is
         // taken for every element; the cold grow path is never needed).
         let to_suffix = Self::flat_suffix(to_elem);

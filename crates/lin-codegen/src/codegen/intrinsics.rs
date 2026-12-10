@@ -193,7 +193,8 @@ impl<'ctx> Codegen<'ctx> {
                     Type::Str | Type::StrLit(_) => {
                         self.builder.call(self.rt.string_length, &[arg.into()], "ir_slen").try_as_basic_value().unwrap_basic()
                     }
-                    Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) => {
+                    Type::Array(_) | Type::FixedArray(_) => self.array_len_inline(arg).into(),
+                    Type::Iterator(_) => {
                         let len_fn = self.get_or_declare_fn("lin_array_length",
                             i64_ty.fn_type(&[ptr_ty.into()], false));
                         self.builder.call(len_fn, &[arg.into()], "ir_alen").try_as_basic_value().unwrap_basic()
