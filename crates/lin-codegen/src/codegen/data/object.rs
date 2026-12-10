@@ -2078,12 +2078,7 @@ impl<'ctx> Codegen<'ctx> {
         let i32_ty = self.context.i32_type();
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("sumnode_materialize: not a sum type");
         let self_name = Self::sum_recursive_self_name(sum_ty);
-        let key = format!("lin_summat_{:x}", {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            Self::sum_layout_key(sum_ty).hash(&mut h);
-            h.finish()
-        });
+        let key = format!("lin_summat_{:x}", Self::sum_layout_hash(sum_ty));
         if let Some(f) = self.module.get_function(&key) {
             return f;
         }
@@ -2612,12 +2607,7 @@ impl<'ctx> Codegen<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("project_from_boxed: not a sum type");
         let self_name = Self::sum_recursive_self_name(sum_ty);
-        let key = format!("lin_sumproj_{:x}", {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            Self::sum_layout_key(sum_ty).hash(&mut h);
-            h.finish()
-        });
+        let key = format!("lin_sumproj_{:x}", Self::sum_layout_hash(sum_ty));
         if let Some(f) = self.module.get_function(&key) {
             return f;
         }

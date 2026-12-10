@@ -77,7 +77,9 @@ impl<'ctx> Codegen<'ctx> {
     // HOT path (dec > 0 → continue) is the plain LLVM instructions that mem2reg/instcombine can
     // see and cancel against matching inline retains.
     //
-    // Semantics mirror `lin_sealed_release(ptr, size)` EXACTLY.
+    // Same guards and decrement as `lin_sealed_release(ptr, size)`; at zero the generated per-layout
+    // drop function (or a direct free for a heap-free record) replaces the runtime descriptor walk, and
+    // checks the block's header descriptor so a differently-laid-out value still drops correctly.
 
     /// Emit an inline sealed-record release of `ptr` (layout `fields`). Null-safe; IMMORTAL-safe.
     pub(crate) fn emit_sealed_release_inline(&mut self, ptr: PointerValue<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
@@ -129,7 +131,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             None => {
                 let null_desc = self.context.ptr_type(inkwell::AddressSpace::default()).const_null();
-                self.emit_guarded_free(ptr, null_desc, self.rt.sealed_free, self.rt.sealed_drop_at_zero, true);
+                self.emit_guarded_free(ptr, null_desc, self.rt.sealed_free, self.rt.sealed_drop_at_zero, true, None);
             }
         }
         self.builder.unconditional_branch(cont_bb);
@@ -146,6 +148,7 @@ impl<'ctx> Codegen<'ctx> {
         free_fn: FunctionValue<'ctx>,
         fallback: FunctionValue<'ctx>,
         sealed: bool,
+        depth: Option<inkwell::values::IntValue<'ctx>>,
     ) {
         let i8_ty = self.context.i8_type();
         let i64_ty = self.context.i64_type();
@@ -165,7 +168,10 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(fb_bb);
         if sealed {
             let size = self.load_header_size(p);
-            self.builder.call(fallback, &[p.into(), size.into()], "");
+            match depth {
+                Some(d) => self.builder.call(self.rt.sealed_drop_at_zero_depth, &[p.into(), size.into(), d.into()], ""),
+                None => self.builder.call(fallback, &[p.into(), size.into()], ""),
+            };
         } else {
             self.builder.call(fallback, &[p.into()], "");
         }
@@ -225,7 +231,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             None => {
                 let null_desc = self.context.ptr_type(inkwell::AddressSpace::default()).const_null();
-                self.emit_guarded_free(c, null_desc, self.rt.sealed_free, self.rt.sealed_drop_at_zero, true);
+                self.emit_guarded_free(c, null_desc, self.rt.sealed_free, self.rt.sealed_drop_at_zero, true, Some(depth));
                 self.builder.unconditional_branch(next_bb);
             }
         }
@@ -303,7 +309,7 @@ impl<'ctx> Codegen<'ctx> {
             },
             None => {
                 let own_desc = self.sumnode_descriptor(sum_ty);
-                self.emit_guarded_free(ptr, own_desc, self.rt.sumnode_free, self.rt.sumnode_release_deep, false);
+                self.emit_guarded_free(ptr, own_desc, self.rt.sumnode_free, self.rt.sumnode_release_deep, false, None);
             }
         }
         self.builder.unconditional_branch(cont_bb);
@@ -557,7 +563,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(desc_ok, body_bb, fallback_bb);
         self.builder.position_at_end(fallback_bb);
         let fb_size = self.load_header_size(p);
-        self.builder.call(self.rt.sealed_drop_at_zero, &[p.into(), fb_size.into()], "");
+        self.builder.call(self.rt.sealed_drop_at_zero_depth, &[p.into(), fb_size.into(), depth.into()], "");
         self.builder.r#return(None);
         self.builder.position_at_end(body_bb);
         let sumnode_release_depth = self.rt.sumnode_release_depth;
@@ -629,7 +635,8 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Some(None) => {
                             let null_desc = ptr_ty.const_null();
-                            self.emit_guarded_free(c, null_desc, self.rt.sealed_free, self.rt.sealed_drop_at_zero, true);
+                            let cd = self.builder.int_add(depth, i32_ty.const_int(1, false), "drop_cd");
+                            self.emit_guarded_free(c, null_desc, self.rt.sealed_free, self.rt.sealed_drop_at_zero, true, Some(cd));
                             self.builder.unconditional_branch(next_bb);
                         }
                         None => {
@@ -656,7 +663,8 @@ impl<'ctx> Codegen<'ctx> {
                             let csz_p = unsafe { self.builder.gep(i8_ty, c, &[i64_ty.const_int(4, false)], "drop_csz_p") };
                             let csz = self.builder.load(i32_ty, csz_p, "drop_csz").into_int_value();
                             let csz64 = self.builder.int_z_extend(csz, i64_ty, "drop_csz64");
-                            self.builder.call(self.rt.sealed_drop_at_zero, &[c.into(), csz64.into()], "");
+                            let cd = self.builder.int_add(depth, i32_ty.const_int(1, false), "drop_cd");
+                            self.builder.call(self.rt.sealed_drop_at_zero_depth, &[c.into(), csz64.into(), cd.into()], "");
                             self.builder.unconditional_branch(next_bb);
                         }
                     }

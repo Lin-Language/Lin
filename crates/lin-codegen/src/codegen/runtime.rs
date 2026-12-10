@@ -227,6 +227,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub sealed_drop_at_zero: FunctionValue<'ctx>,
     /// `lin_sealed_free(ptr, size)`: deallocate a sealed block whose fields are already released.
     pub sealed_free: FunctionValue<'ctx>,
+    /// `lin_sealed_drop_at_zero_depth(ptr, size, depth)`: `lin_sealed_drop_at_zero` continuing a drop at `depth`.
+    pub sealed_drop_at_zero_depth: FunctionValue<'ctx>,
     /// `lin_sealed_release_deep(ptr)`: iteratively finish a sealed child whose rc just hit zero.
     pub sealed_release_deep: FunctionValue<'ctx>,
     /// `lin_tagged_slot_release(slot)`: release the payload of an inline `TaggedVal` record slot.
@@ -538,6 +540,11 @@ impl<'ctx> RuntimeFns<'ctx> {
             void_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
             None,
         ));
+        let sealed_drop_at_zero_depth = decl("lin_sealed_drop_at_zero_depth", MemClass::Opaque, module.add_function(
+            "lin_sealed_drop_at_zero_depth",
+            void_type.fn_type(&[ptr_type.into(), i64_type.into(), i32_type.into()], false),
+            None,
+        ));
         let sealed_release_deep = decl("lin_sealed_release_deep", MemClass::Opaque, module.add_function(
             "lin_sealed_release_deep",
             void_type.fn_type(&[ptr_type.into()], false),
@@ -662,6 +669,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             map_upsert_slot_bytes,
             sealed_drop_at_zero,
             sealed_free,
+            sealed_drop_at_zero_depth,
             sealed_release_deep,
             tagged_slot_release,
             sumnode_free,

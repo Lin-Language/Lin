@@ -424,6 +424,17 @@ pub unsafe extern "C" fn lin_sealed_release_depth(ptr: *mut u8, depth: u32) {
     }
 }
 
+/// `lin_sealed_drop_at_zero` for a block found at drop `depth` inside a generated drop walk: the
+/// walk continues at that depth and hands over to the iterative path past `MAX_DROP_DEPTH`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sealed_drop_at_zero_depth(ptr: *mut u8, size: usize, depth: u32) {
+    if depth <= crate::sumnode::MAX_DROP_DEPTH {
+        drop_rec(ptr, size, depth);
+    } else {
+        release_deep(ptr, size);
+    }
+}
+
 /// Free a sealed block whose rc is already zero and whose heap fields are already released
 /// (generated per-type drop functions; the all-scalar at-zero path).
 #[no_mangle]
