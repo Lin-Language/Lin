@@ -45,7 +45,7 @@
 //!   - Thread transfer: `clone_sealed` (in transfer.rs) deep-copies each heap field per the
 //!     descriptor (share-nothing); release frees them via the same descriptor walk.
 
-use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -227,6 +227,26 @@ pub extern "C" fn lin_sealed_alloc(size: usize, heap_desc: *const u8, named_desc
         *words.add(1) = size as u32; // size @ 4
         *((ptr.add(8)) as *mut *const u8) = heap_desc; // heap_desc @ 8
         *((ptr.add(16)) as *mut *const u8) = named_desc; // named_desc @ 16
+        ptr
+    }
+}
+
+/// Raw UNINITIALISED, 8-aligned block for a sealed record or sum node: the caller initialises every
+/// byte inline (header, fields, and zero for anything not stored). Same allocator as
+/// `lin_sealed_alloc`, so the block is freed by `lin_sealed_free` / `lin_sumnode_free` (an LLVM
+/// allocation family: a block whose only uses are stores and that free is deleted). Debug builds
+/// fill the block with 0xA5 so a read of an unwritten slot yields a wild pointer immediately.
+/// Aborts on allocation failure.
+#[no_mangle]
+pub extern "C" fn lin_obj_alloc(size: usize) -> *mut u8 {
+    unsafe {
+        let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
+        let ptr = alloc(layout);
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        #[cfg(debug_assertions)]
+        std::ptr::write_bytes(ptr, 0xA5, layout.size());
         ptr
     }
 }
