@@ -102,13 +102,20 @@ fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
                 f(a);
             }
         }
-        TypedExpr::If { cond, then_br, else_br, .. } => {
+        TypedExpr::If {
+            cond,
+            then_br,
+            else_br,
+            ..
+        } => {
             f(cond);
             f(then_br);
             f(else_br);
         }
         TypedExpr::FromJson { value, .. } => f(value),
-        TypedExpr::Match { scrutinee, arms, .. } => {
+        TypedExpr::Match {
+            scrutinee, arms, ..
+        } => {
             f(scrutinee);
             for arm in arms {
                 if let Some(g) = &arm.guard {
@@ -131,7 +138,12 @@ fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
             f(expr);
         }
         TypedExpr::Function { body, .. } => f(body),
-        TypedExpr::MakeObject { fields, spreads, computed_fields, .. } => {
+        TypedExpr::MakeObject {
+            fields,
+            spreads,
+            computed_fields,
+            ..
+        } => {
             for (_, v) in fields {
                 f(v);
             }
@@ -143,7 +155,9 @@ fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
                 f(v);
             }
         }
-        TypedExpr::MakeArray { elements, spreads, .. } => {
+        TypedExpr::MakeArray {
+            elements, spreads, ..
+        } => {
             for e in elements {
                 f(e);
             }
@@ -156,7 +170,9 @@ fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
             f(key);
         }
         TypedExpr::FieldGet { object, .. } => f(object),
-        TypedExpr::IndexSet { object, key, value, .. } => {
+        TypedExpr::IndexSet {
+            object, key, value, ..
+        } => {
             f(object);
             f(key);
             f(value);
@@ -252,7 +268,13 @@ impl Checker {
         let mut fns: HashMap<usize, (String, &TypedExpr)> = HashMap::new();
         for s in stmts {
             match s {
-                TypedStmt::Val { slot, name, value, ty, .. } => {
+                TypedStmt::Val {
+                    slot,
+                    name,
+                    value,
+                    ty,
+                    ..
+                } => {
                     let name = name.clone().unwrap_or_else(|| "_".to_string());
                     match strip_coerce(value) {
                         f @ TypedExpr::Function { .. } => {
@@ -260,35 +282,89 @@ impl Checker {
                         }
                         _ if is_frozen(value) || immutable_shareable(ty) => {}
                         _ => {
-                            hazards.insert(*slot, Hazard { name, ty: ty.clone(), is_var: false });
+                            hazards.insert(
+                                *slot,
+                                Hazard {
+                                    name,
+                                    ty: ty.clone(),
+                                    is_var: false,
+                                },
+                            );
                         }
                     }
                 }
                 TypedStmt::Var { slot, name, ty, .. } => {
                     let name = name.clone().unwrap_or_else(|| "_".to_string());
-                    hazards.insert(*slot, Hazard { name, ty: ty.clone(), is_var: true });
+                    hazards.insert(
+                        *slot,
+                        Hazard {
+                            name,
+                            ty: ty.clone(),
+                            is_var: true,
+                        },
+                    );
                 }
-                TypedStmt::Destructure { fields, rest, obj_ty, value, .. } => {
+                TypedStmt::Destructure {
+                    fields,
+                    rest,
+                    obj_ty,
+                    value,
+                    ..
+                } => {
                     if !is_frozen(value) {
                         for (name, slot, ty) in fields {
                             if !immutable_shareable(ty) {
-                                hazards.insert(*slot, Hazard { name: name.clone(), ty: ty.clone(), is_var: false });
+                                hazards.insert(
+                                    *slot,
+                                    Hazard {
+                                        name: name.clone(),
+                                        ty: ty.clone(),
+                                        is_var: false,
+                                    },
+                                );
                             }
                         }
                         if let Some(r) = rest {
-                            hazards.insert(*r, Hazard { name: "...rest".to_string(), ty: obj_ty.clone(), is_var: false });
+                            hazards.insert(
+                                *r,
+                                Hazard {
+                                    name: "...rest".to_string(),
+                                    ty: obj_ty.clone(),
+                                    is_var: false,
+                                },
+                            );
                         }
                     }
                 }
-                TypedStmt::ArrayDestructure { elements, rest, elem_ty, value, .. } => {
+                TypedStmt::ArrayDestructure {
+                    elements,
+                    rest,
+                    elem_ty,
+                    value,
+                    ..
+                } => {
                     if !is_frozen(value) {
                         for (_, slot, ty) in elements {
                             if !immutable_shareable(ty) {
-                                hazards.insert(*slot, Hazard { name: format!("element of slot {slot}"), ty: ty.clone(), is_var: false });
+                                hazards.insert(
+                                    *slot,
+                                    Hazard {
+                                        name: format!("element of slot {slot}"),
+                                        ty: ty.clone(),
+                                        is_var: false,
+                                    },
+                                );
                             }
                         }
                         if let Some((r, _)) = rest {
-                            hazards.insert(*r, Hazard { name: "...rest".to_string(), ty: Type::Array(Box::new(elem_ty.clone())), is_var: false });
+                            hazards.insert(
+                                *r,
+                                Hazard {
+                                    name: "...rest".to_string(),
+                                    ty: Type::Array(Box::new(elem_ty.clone())),
+                                    is_var: false,
+                                },
+                            );
                         }
                     }
                 }
@@ -301,7 +377,11 @@ impl Checker {
         // Every spawn call in the module, with the thunk arguments that run on the other thread.
         type Sites<'e> = Vec<(Span, &'e TypedExpr, bool)>;
         let mut sites: Sites<'_> = Vec::new();
-        fn collect<'e>(e: &'e TypedExpr, spawn: &HashMap<usize, (&'static [usize], bool)>, out: &mut Sites<'e>) {
+        fn collect<'e>(
+            e: &'e TypedExpr,
+            spawn: &HashMap<usize, (&'static [usize], bool)>,
+            out: &mut Sites<'e>,
+        ) {
             if let TypedExpr::Call { func, args, .. } = e {
                 if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
                     if let Some((idx, adr022)) = spawn.get(slot) {
@@ -320,7 +400,9 @@ impl Checker {
                 TypedStmt::Val { value, .. }
                 | TypedStmt::Var { value, .. }
                 | TypedStmt::Destructure { value, .. }
-                | TypedStmt::ArrayDestructure { value, .. } => collect(value, &spawn_slots, &mut sites),
+                | TypedStmt::ArrayDestructure { value, .. } => {
+                    collect(value, &spawn_slots, &mut sites)
+                }
                 TypedStmt::Expr(e) => collect(e, &spawn_slots, &mut sites),
                 _ => {}
             }
@@ -346,9 +428,15 @@ impl Checker {
                 other => push_thunk(other, &mut thunks),
             }
             for t in thunks {
-                let mut walk = Walk { hazards: &hazards, fns: &fns, visited: HashSet::new() };
+                let mut walk = Walk {
+                    hazards: &hazards,
+                    fns: &fns,
+                    visited: HashSet::new(),
+                };
                 let mut via = Vec::new();
-                let Some((slot, via)) = walk.find(t, &mut via) else { continue };
+                let Some((slot, via)) = walk.find(t, &mut via) else {
+                    continue;
+                };
                 if !reported.insert((span.file_id, span.start, slot)) {
                     continue;
                 }
@@ -356,7 +444,11 @@ impl Checker {
                 if adr022 && h.is_var && via.is_empty() {
                     continue;
                 }
-                let through = if via.is_empty() { String::new() } else { format!(" (through `{}`)", via.join("` -> `")) };
+                let through = if via.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (through `{}`)", via.join("` -> `"))
+                };
                 let (what, help) = if h.is_var {
                     (
                         format!("module-level `var {}`", h.name),

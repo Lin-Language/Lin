@@ -121,7 +121,7 @@ Variables are **slot-indexed** rather than name-indexed. `LocalGet { slot }` ref
 
 ### Key checker passes
 
-The `Checker` is one `impl` split across a `checker/` module tree by concern: `checker/mod.rs` (struct + `check_module` + module-level passes), `stmt.rs`, `expr.rs` (expression inference), `ops.rs` (binary/unary), `call.rs`, `function.rs`, `pattern.rs`, `intrinsics.rs`, `helpers.rs` (free functions). The passes below cross-cut those files.
+The `Checker` is one `impl` split across a `checker/` module tree by concern: `checker/mod.rs` (struct + `check_module` + module-level passes), `stmt.rs`, `expr.rs` (expression inference), `ops.rs` (binary/unary), `call.rs`, `function.rs`, `pattern.rs`, `intrinsics.rs`, `helpers.rs` (free functions), `thread_globals.rs` (the ADR-144 check that a function run on another thread reaches no shared mutable module state). The passes below cross-cut those files.
 
 | Pass | Where | What |
 |------|-------|-------|
