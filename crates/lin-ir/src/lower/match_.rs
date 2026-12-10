@@ -794,7 +794,19 @@ fn ns_arm_is_raw(pattern: &TypedMatchPattern, scrut_ty: &Type) -> bool {
         // An object pattern materialises the node for its own test (`lower_object_pattern_test`) and
         // binds by offset from the raw node, as over a plain sum. Boxing the scrutinee instead bound
         // each recursive child as a box typed as the sum (#567: a box read as a `*SumNode`).
-        TypedMatchPattern::Is(TypedPattern::Object { .. }) | TypedMatchPattern::Has(TypedPattern::Object { .. }) => true,
+        // A `...rest` (at any depth) builds its map from a box: keep the boxed scrutinee for it.
+        TypedMatchPattern::Is(p @ TypedPattern::Object { .. }) | TypedMatchPattern::Has(p @ TypedPattern::Object { .. }) => !pattern_has_object_rest(p),
+        _ => false,
+    }
+}
+
+/// Whether an object `...rest` occurs anywhere in `p` (its own, or a nested object/array sub-pattern's).
+fn pattern_has_object_rest(p: &TypedPattern) -> bool {
+    match p {
+        TypedPattern::Object { fields, rest, .. } => {
+            rest.is_some() || fields.iter().any(|f| f.type_test.as_deref().is_some_and(pattern_has_object_rest))
+        }
+        TypedPattern::Array { elements, .. } => elements.iter().any(pattern_has_object_rest),
         _ => false,
     }
 }
@@ -1764,7 +1776,6 @@ pub(crate) fn lower_object_pattern_test(
     PatternTest::Cond(cond)
 }
 
-/// After a pattern test succeeds, bind pattern variables into slots.
 /// A boxed (AnyVal / union) value whose field reads are codegen's tag-dispatch union read. A sum is a
 /// `*SumNode` read by offset, not a box. Shared by `val` destructuring and match patterns (#554).
 pub(crate) fn is_boxed_receiver(ty: &Type) -> bool {
@@ -1790,6 +1801,7 @@ pub(crate) fn lower_scrut_index(scrut: Temp, scrut_ty: &Type, key: &str, result_
     t
 }
 
+/// After a pattern test succeeds, bind pattern variables into slots.
 pub(crate) fn lower_match_bindings(
     pattern: &TypedMatchPattern,
     scrut: Temp,
@@ -1933,11 +1945,22 @@ pub(crate) fn lower_typed_pattern_bindings(
             // `...rest` binds a new object with all fields except the matched ones.
             if let Some(rest_slot) = rest {
                 let rest_ty = Type::TypeVar(u32::MAX);
+                // A raw sum node (`S`, or ADR-099's raw `S | Null`) is a `*SumNode`, not a box or a
+                // map: `ObjectRest` would read it as a `TaggedVal`. Materialise it to a boxed map first,
+                // as `lower_object_pattern_test` does for the arm's test.
+                let (src, src_ty) = if crate::repr::sum_type_eligible(&scrut_ty) || is_nullable_sum(&scrut_ty) {
+                    let m = builder.alloc_temp(rest_ty.clone());
+                    builder.emit(Instruction::Coerce { dst: m, src: scrut, from_ty: scrut_ty.clone(), to_ty: rest_ty.clone() });
+                    builder.register_owned(m, rest_ty.clone());
+                    (m, rest_ty.clone())
+                } else {
+                    (scrut, scrut_ty.clone())
+                };
                 let dst = builder.alloc_temp(rest_ty.clone());
                 builder.emit(Instruction::ObjectRest {
                     dst,
-                    src: scrut,
-                    src_ty: scrut_ty.clone(),
+                    src,
+                    src_ty,
                     exclude: fields.iter().map(|f| f.key.clone()).collect(),
                 });
                 builder.register_owned(dst, rest_ty);

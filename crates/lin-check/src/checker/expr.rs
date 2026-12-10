@@ -1264,16 +1264,6 @@ impl Checker {
         Ok(TypedExpr::Index { object: Box::new(typed_obj), key: Box::new(typed_key), result_type, span })
     }
 
-    /// Resolve a `Type::Named` to its underlying non-`Named` body via the type environment,
-    /// peeling chained aliases (`type A = B; type B = { … }`). Cycle-guarded: a self-referential
-    /// alias that never reaches a concrete body (`type T = T`, or a recursive union with no
-    /// indexable layer at the top) returns `None` rather than looping forever. Generic named types
-    /// (params non-empty) and unknown names also return `None`. Returns the resolved body for any
-    /// other (non-Named) starting type unchanged.
-    /// The fully-expanded record type behind a (possibly self-recursive) type alias `n`, e.g.
-    /// `Tree` -> `Object { v, l: Named("Tree") | Null, sealed, name: "Tree" }`. A recursive alias's
-    /// stored declaration body can be the opaque `Named(n)` cycle sentinel, so this re-runs the
-    /// resolver's cycle-safe expansion instead of reading `decl.body`. `None` for generics / unknowns.
     /// The type a destructured field `key` of a nullable record (`R | Null`) binds at: `r["key"]`'s
     /// type, the field widened with `Null` (§7.1-7.2: a read through `Null` is `Null`), so destructuring
     /// a null source binds every field to null (#573). `None` when `ty` is not `R | Null`.
@@ -1288,6 +1278,16 @@ impl Checker {
         Some(Type::flatten_union(vec![field, Type::Null]))
     }
 
+    /// Resolve a `Type::Named` to its underlying non-`Named` body via the type environment,
+    /// peeling chained aliases (`type A = B; type B = { … }`). Cycle-guarded: a self-referential
+    /// alias that never reaches a concrete body (`type T = T`, or a recursive union with no
+    /// indexable layer at the top) returns `None` rather than looping forever. Generic named types
+    /// (params non-empty) and unknown names also return `None`. Returns the resolved body for any
+    /// other (non-Named) starting type unchanged.
+    /// The fully-expanded record type behind a (possibly self-recursive) type alias `n`, e.g.
+    /// `Tree` -> `Object { v, l: Named("Tree") | Null, sealed, name: "Tree" }`. A recursive alias's
+    /// stored declaration body can be the opaque `Named(n)` cycle sentinel, so this re-runs the
+    /// resolver's cycle-safe expansion instead of reading `decl.body`. `None` for generics / unknowns.
     pub(crate) fn expand_alias_record(&self, n: &str) -> Option<Type> {
         let decl = self.env.lookup_type(n)?;
         if !decl.params.is_empty() {
