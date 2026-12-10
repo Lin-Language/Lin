@@ -148,7 +148,9 @@ pub(crate) fn own_tagged_field_read(dst: Temp, result_type: &Type, builder: &mut
         || is_nullable_sum(result_type)
         || is_nullable_sealed_record(result_type)
         || is_sealed_scalar_repr(result_type)
-        || is_sealed_scalar_array(result_type);
+        || is_sealed_scalar_array(result_type)
+        // an open object is unboxed into a fresh +1 map (`rc_exact::tagged_open_object_field_read`)
+        || (matches!(result_type, Type::Object { sealed: false, .. }) && !crate::repr::sum_type_eligible(result_type));
     if fresh {
         builder.register_owned(dst, result_type.clone());
         return dst;
@@ -2620,6 +2622,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // `read_sealed_array_slot_owned` retains or rebuilds): the generic retain below was a second reference
             // that nothing released, leaking the array once per read (`m[k].push(x)` in RAPTOR's gtfs loader).
             if is_sealed_scalar_array(result_type) && matches!(&obj_ty_for_nr, Type::Map { key: mk, .. } if mk.is_string_ish()) {
+                builder.register_owned(dst, result_type.clone());
+                return dst;
+            }
+            // An open-object element read out of an array is unboxed into a FRESH +1 map
+            // (`rc_exact::array_open_object_elem_read`): no retain of its own.
+            if is_rc_type(result_type) && crate::rc_exact::array_open_object_elem_read(&obj_ty_for_nr, result_type) {
                 builder.register_owned(dst, result_type.clone());
                 return dst;
             }

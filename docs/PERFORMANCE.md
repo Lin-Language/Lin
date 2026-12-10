@@ -1349,6 +1349,12 @@ whatever pushed it, so a write through such a view is visible to every holder of
 
 Per section (setup 21.5M Ir included in each): heap-field record 88.2M -> 27.6M, record array 104.8M -> 26.3M, union-vs-literal 28.6M -> 25.6M, all-scalar record unchanged (already inline).
 
+### 5.28 Generated per-type drop functions (issue #582) — 2026-12-09
+
+**Mechanism.** The at-zero path of a sealed-record or sum-node release now calls a straight-line `__drop_*` / `__dropS_*` function emitted per layout instead of the runtime's descriptor walk (`drop_rec`, `for_each_variant_slot`). Each generated function first compares the block's header descriptor with the static type's and falls back to the descriptor walk on mismatch. Measured with callgrind Ir, release build, vs master `23531b2e`, guards included: binarytrees (MAX_DEPTH 12) 149.3M -> 116.2M (-22.2%); `sum_nullable_child` 1532M -> 1218M (-20.5%); `micro_match_nullable` 2022M -> 1702M (-15.8%); `micro_tailrec_walk` 3687M -> 3111M (-15.6%); `micro_sum_variant_self_alias` 1621M -> 1247M (-23.1%); `micro_sum_nullable_record` 620M -> 492M (-20.6%); interp (REPS=300) 28.0M -> 25.9M (-7.7%). Wall (min of 5, locked, before the guards were added): binarytrees 144 -> 113 ms, interp 41 -> 38 ms.
+
+**Limit.** interp's remaining drop cost is array-element drops (`lin_array_drop` -> `lin_sealed_release_self` -> `drop_rec`) and release of nodes behind type-erased slots; those have no static type at the release site and still walk the descriptor.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the
