@@ -13,3 +13,6 @@ tmp/
 *.local.json
 *.local.md
 benchmarks/compare/raptor/raptor-typescript/
+/cg.*
+/callgrind.*
+/vgcore.*

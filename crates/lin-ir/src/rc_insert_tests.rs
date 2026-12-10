@@ -2269,3 +2269,31 @@ fn a_borrowed_val_wrapper_returns_its_global_with_no_rc() {
     let f = run_one(func(vec![blk(0, vec![read], Terminator::Return(Some(Temp(0))))], vec![], vec![(Temp(0), Type::Str)], Type::Str));
     assert_eq!((count(&f, true), count(&f, false)), (1, 0), "an owned return retains: {f:#?}");
 }
+
+/// #708: a class the pass leaves untaken keeps the lowerer's RC through the strip (the fallback), while the lowerer's
+/// RC on a taken class is replaced by the pass's own.
+#[test]
+fn an_untaken_class_keeps_the_lowerers_rc_through_the_strip() {
+    let mut t = temps(2, arr());
+    t.push((Temp(2), Type::Int64));
+    let rel = |v: u32| Instruction::Release { val: Temp(v), ty: arr() };
+    // t1 is defined twice (an untaken "not single-def" class); t0 is an ordinary owned array, taken
+    let body = vec![make(0), make(1), make(1), rel(1), len(2, 0), rel(0)];
+    let mut f = func(vec![blk(0, body, Terminator::Return(Some(Temp(2))))], vec![], t, Type::Int64);
+    let mut stats = Stats::default();
+    let untaken = run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
+    assert_eq!(stats.reasons.get("not single-def"), Some(&1), "{:?}", stats.reasons);
+    assert!(untaken.contains(&Temp(1)) && !untaken.contains(&Temp(0)), "{untaken:?}");
+    crate::rc_insert::strip_lowerer_rc(&mut f, &untaken);
+    let releases: Vec<Temp> = f.blocks[0].instructions.iter().filter_map(|i| match i {
+        Instruction::Release { val, .. } => Some(*val),
+        _ => None,
+    }).collect();
+    // the lowerer's release of t1 survives; t0 has exactly the pass's one release
+    assert_eq!(releases.iter().filter(|v| **v == Temp(1)).count(), 1, "{f:#?}");
+    assert_eq!(releases.iter().filter(|v| **v == Temp(0)).count(), 1, "{f:#?}");
+    // with nothing untaken the strip drops the lowerer's RC as before
+    let mut g = func(vec![blk(0, vec![make(1), make(1), rel(1)], Terminator::Return(None))], vec![], temps(2, arr()), Type::Null);
+    crate::rc_insert::strip_lowerer_rc(&mut g, &HashSet::new());
+    assert!(!g.blocks[0].instructions.iter().any(|i| matches!(i, Instruction::Release { .. })), "{g:#?}");
+}

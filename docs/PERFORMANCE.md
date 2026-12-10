@@ -251,7 +251,12 @@ preserve.
   and is why Tier-1 "make the runtime inlinable" bought <2% alone (§5, path-8):
   the *consumer* stays opaque. Devirtualization (this session: `find`/`some`/`every`
   with a named no-capture callback) attacks it directly and measured **2.54×** on
-  the microbench, but the general case is unsolved.
+  the microbench, but the general case is unsolved. Closures over scalar and `String`
+  signatures now also carry a typed entry (`(env, T...) -> R`, closure offset 48,
+  signature id at offset 4): a call whose static function type matches passes raw
+  arguments and skips the argument boxes (a closure array of `(Int64) => Int64`
+  dropped from 2 allocations per call to 0). Anonymous closure bodies still return
+  a boxed result, so a capturing closure keeps one result box per call.
 - **String building had no SSO historically.** Every `LinString` is a heap
   allocation; hot interpolation/concat loops allocate per step. Partially
   addressed this session (immortal small-int `toString` cache, one-pass
@@ -1330,6 +1335,19 @@ match (10^7 reads): 380 ms to 41 ms and 3.5 allocations per read to 0; the `byte
 per-variant field tables its `SumDesc` points at (`lin_sumnode_get_field` / `lin_sumnode_set_field`),
 so an `AnyVal` view of a sum element still reads and writes fields in place. The node is shared with
 whatever pushed it, so a write through such a view is visible to every holder of the node.
+
+### 5.27 Typed structural equality for records, sums, record arrays and union-vs-literal (issue #601) — 2026-12-10
+
+**Mechanism.** `==`/`!=` on two records of the same layout with a heap field, two values of the same sum type, two record arrays, and a boxed union against a string literal used to materialise both operands into `LinMap`s (or a tagged `Object[]`), call `lin_tagged_eq`/`lin_array_eq`, and release the copies. Codegen now emits one internal function per layout (`__eq_<hash>`, from `field_slot`) and per sum type (`__eqS_<hash>`) that compares the slots in place, scalar slots first so a mismatch exits early; a record-array function (`__eqA_<hash>`) loops over a pair of pointer-backed (0xFD) arrays and defers any other representation (a frozen 0xFE array) to `lin_array_eq`. A boxed pair of the same sum type takes the node compare when both boxes hold a `TAG_SUMNODE`. `u == "lit"` is a tag test plus the inline literal compare, with no shell allocated for the literal. The last self-child of a sum variant is compared in tail position (a linear chain runs in constant stack); other children recurse to a depth of 64, then the rest is compared through the materialising runtime path. Open or width-subtyped operands, a differently ordered layout with heap fields, and any record with a slot the generator does not cover (a `Named` self-reference, a pure `IntLit` field) keep the runtime path.
+
+**Measured** (`benchmarks/micro_record_eq.lin`: 20 000 heap-field record compares, 20 000 all-scalar record compares, 20 000 sum compares, 20 000 `String | Null == "lit"` and 200 record-array compares; release `lin`/runtime vs master `4c6474bc`, callgrind total Ir):
+
+| | master | typed `==` |
+|---|---:|---:|
+| total Ir | 247 431 436 | 36 169 399 |
+| `total_allocs` (leak-count runtime) | 1 152 751 | 191 951 |
+
+Per section (setup 21.5M Ir included in each): heap-field record 88.2M -> 27.6M, record array 104.8M -> 26.3M, union-vs-literal 28.6M -> 25.6M, all-scalar record unchanged (already inline).
 
 ## 6. Guidance for writing fast Lin
 

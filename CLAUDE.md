@@ -37,6 +37,8 @@ Environment variables for `lin build`:
 - `LIN_LINK_VERBOSE=1` — print the exact link command and the linker's raw status/stdout/stderr (the user-facing link error is deliberately jargon-free)
 - `LIN_TOOLCHAIN_DIR=<dir>` — location of the bundled toolchain (default `<dir of lin>/toolchain`). It only works with a `lin` built with `--features embedded-lld` (links LLVM 22's lld into lin; needs `liblld-22-dev`). Assemble one with `cargo build -p lin --features embedded-lld && scripts/build-toolchain.sh` (→ `target/lin-toolchain`; needs rustup's musl target and `musl-tools`). The toolchain is stamped for the exact lin + runtime sources it was built with and rejected otherwise. Dev builds don't have one next to `target/debug/lin` (and the test harness sets `LIN_RUNTIME_LIB`, which forces `cc`), so the test suite links with `cc`; the bundled-toolchain integration tests skip unless a fresh toolchain exists (`LIN_REQUIRE_BUNDLED_TOOLCHAIN=1` turns the skip into a failure, as in CI).
 
+New integration tests go in the matching topic module `crates/lin/tests/integration_topics/<topic>.rs` (`sums`, `workers`, `rc_leaks`, `closures`, `records`, `arrays`, `maps`, `strings`, `stdlib`, `checker`, `misc`); create a new topic file and add a `#[path = "integration_topics/<topic>.rs"] mod <topic>;` line to `integration.rs` if none fits. Never append tests to `integration.rs` itself: concurrent PRs all appending at the end of a 50k-line file always conflict. Topic modules are compiled into the same `integration` test binary (the subdirectory has no `main.rs`, so Cargo does not make it a separate target; do not add new test targets, since extra binaries cost link time). They start with `use super::*;` to reuse the helpers in `integration.rs`. Test names become `<topic>::test_foo`, and substring filters such as `cargo test -p lin --test integration test_foo` still match.
+
 CI runs on GitHub Actions (`.github/workflows/ci.yml`): `cargo build`, `cargo test --workspace`, `lin fmt --check` over `stdlib/`/`examples/`/`benchmarks/`, and all non-network `examples/*.lin` on every push.
 
 A source formatter exists: `cargo run -p lin -- fmt <paths>` rewrites `.lin` files to canonical form in place; `lin fmt --check <paths>` verifies without writing (used by CI). It is comment-preserving and AST-faithful — it must never change program meaning, which is enforced by the corpus type-check + run-equivalence gate in the formatter tests (`crates/lin/tests/integration.rs`). See ADR-025 for comment handling.
@@ -117,7 +119,7 @@ The typical path:
 3. **Parser** — wire into the `lin-parse/src/parser/` module tree (expressions in `expr.rs`, statements in `stmt.rs`, etc.). For postfix operators, mind the DEDENT suppression rule (ADR-010). For continuation-line constructs, use the `skip_continuation_newline` pattern (ADR-005).
 4. **Type checker** — add handling in the `lin-check/src/checker/` module tree (expression inference in `expr.rs`, statements in `stmt.rs`, etc.).
 5. **Codegen** — add handling in the `lin-codegen/src/codegen/` module tree (instruction dispatch in `mod.rs`; intrinsics in `intrinsics.rs`, etc.). If a new runtime intrinsic is needed, add it to `lin-runtime/src/` and declare it in `codegen/runtime.rs`'s `RuntimeFns`.
-6. **Tests** — add an end-to-end test in `crates/lin/tests/integration.rs` and a fixture in `examples/`.
+6. **Tests** — add an end-to-end test in the matching `crates/lin/tests/integration_topics/<topic>.rs` (never appended to `integration.rs`) and a fixture in `examples/`.
 
 ## Adding a stdlib function
 
