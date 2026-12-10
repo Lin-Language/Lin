@@ -764,6 +764,42 @@ pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 
     }
 }
 
+/// Stable permutation for keys that are all `Int32`, all `Int64` or all `Float64`: sorts `(key, index)`
+/// pairs with a direct comparison (same order as `lin_tagged_sort_cmp`: NaN after every number, all NaNs
+/// equal, `-0.0 == 0.0`). `None` for any other key mix.
+unsafe fn sort_perm_uniform_numeric(views: &[TaggedVal]) -> Option<Vec<u32>> {
+    let first = views.first()?.tag;
+    if !views.iter().all(|v| v.tag == first) {
+        return None;
+    }
+    match first {
+        TAG_INT32 | TAG_INT64 => {
+            let mut keyed: Vec<(i64, u32)> = views
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let k = if first == TAG_INT32 { (v.payload as i32) as i64 } else { v.payload as i64 };
+                    (k, i as u32)
+                })
+                .collect();
+            keyed.sort_by_key(|&(k, _)| k);
+            Some(keyed.into_iter().map(|(_, i)| i).collect())
+        }
+        TAG_FLOAT64 => {
+            let mut keyed: Vec<(f64, u32)> =
+                views.iter().enumerate().map(|(i, v)| (f64::from_bits(v.payload), i as u32)).collect();
+            keyed.sort_by(|a, b| match (a.0.is_nan(), b.0.is_nan()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal),
+            });
+            Some(keyed.into_iter().map(|(_, i)| i).collect())
+        }
+        _ => None,
+    }
+}
+
 /// `sortBy` permutation (std/array, via a `lin-runtime` FFI import): the stable ascending order of the
 /// indices `0..keys.len()` by `keys[i]`, as a fresh flat `Int32[]`. Orders with `lin_tagged_sort_cmp`
 /// (ADR-127) over borrowed views of the keys, so there is no closure call or allocation per comparison.
@@ -787,6 +823,13 @@ pub unsafe extern "C-unwind" fn lin_sort_perm(arr: *const crate::array::LinArray
         crate::fault::runtime_fault("sortBy: too many elements to sort");
     }
     let views: Vec<TaggedVal> = (0..n).map(|i| sort_elem(arr, i)).collect();
+    if let Some(order) = sort_perm_uniform_numeric(&views) {
+        let out = crate::array::lin_flat_array_alloc_i32(n as u64);
+        for i in order {
+            crate::array::lin_flat_array_push_i32(out, i as i32);
+        }
+        return out;
+    }
     let mut order: Vec<u32> = (0..n as u32).collect();
     // `sort_by` may panic on a comparator that is not a total order; a panic must not cross the C ABI.
     let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

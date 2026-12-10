@@ -437,6 +437,15 @@ export val countInRange = <T>(arr: T[], lo: T, hi: T, compare: (T, T) => Int32):
 // Sum the elements of `arr`.
 // @param arr  an array of numeric elements.
 // @returns the sum (`0` for an empty array).
+export val sum = (arr: Int32[]): Int32 =>
+  arr.reduce(0, (acc, x) => acc + x)
+
+export val sum = (arr: Int64[]): Int64 =>
+  arr.reduce(0i64, (acc, x) => acc + x)
+
+export val sum = (arr: Float64[]): Float64 =>
+  arr.reduce(0.0, (acc, x) => acc + x)
+
 export val sum = <T>(arr: T[]): T =>
   // Folds through the dynamic `_reduceJ` (AnyVal accumulator) so a mixed/widening numeric fold stays
   // correct (an `Int32`-literal init pinned to a generic `T` would mis-type a `Float64` sum), then
@@ -447,6 +456,15 @@ export val sum = <T>(arr: T[]): T =>
 // Multiply the elements of `arr` together.
 // @param arr  an array of numeric elements.
 // @returns the product (`1` for an empty array).
+export val product = (arr: Int32[]): Int32 =>
+  arr.reduce(1, (acc, x) => acc * x)
+
+export val product = (arr: Int64[]): Int64 =>
+  arr.reduce(1i64, (acc, x) => acc * x)
+
+export val product = (arr: Float64[]): Float64 =>
+  arr.reduce(1.0, (acc, x) => acc * x)
+
 export val product = <T>(arr: T[]): T =>
   _reduceJ(arr, 1, (acc, x) => acc * x)
 
