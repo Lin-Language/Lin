@@ -684,7 +684,7 @@ pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 
 /// out-of-range index and on a packed record-element key array, which has no key order (object keys
 /// are rejected at the `sortBy` call site; reaching one here must not silently compare equal).
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_elem_sort_cmp(keys: *const u8, i: i32, j: i32) -> i32 {
+pub unsafe extern "C-unwind" fn lin_array_elem_sort_cmp(keys: *const u8, i: i32, j: i32) -> i32 {
     let tv = keys as *const TaggedVal;
     if tv.is_null() || (*tv).tag != TAG_ARRAY {
         crate::fault::runtime_fault("sortBy: key array is not an array");
