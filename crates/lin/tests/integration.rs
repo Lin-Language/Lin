@@ -53826,14 +53826,25 @@ val sum = (x: Tree): Int32 => x["v"] + x["kids"].reduce(0, (acc, k) => acc + sum
 val firstDes = (x: Tree): Tree =>
   val [k, ..._r] = x["kids"]
   k
+val firstM = (x: Tree): Tree =>
+  match x["kids"]
+    has [k, ..._r] => k
+    else => x
+val secondM = (x: Tree): Tree =>
+  match x["kids"]
+    is [_, k] => k
+    else => x
 val t: Tree = { "v": 1, "kids": [{ "v": 2, "kids": [] }, { "v": 3, "kids": [{ "v": 4, "kids": [] }, { "v": 5, "kids": [] }] }] }
 val [a, b] = t["kids"]
 print(a["v"])
 print(sum(b))
 print(sum(firstDes(b)))
 print(firstDes(t)["v"])
+print(sum(firstM(t)))
+print(sum(secondM(t)))
+print(sum(firstM(secondM(t))))
 "#;
-    let expected = vec!["2", "12", "4", "2"];
+    let expected = vec!["2", "12", "4", "2", "2", "12", "4"];
     assert_eq!(run(src), expected);
     assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
 
