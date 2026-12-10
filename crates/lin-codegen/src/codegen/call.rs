@@ -658,7 +658,12 @@ impl<'ctx> Codegen<'ctx> {
     /// typed_fn@48 (initialised null with sig 0; see `set_closure_typed_entry`). The
     /// single allocator for every closure so the size stays in one place.
     pub(crate) fn alloc_closure(&mut self) -> PointerValue<'ctx> {
-        let size = self.context.i64_type().const_int(Self::CLOSURE_SIZE, false);
+        self.alloc_closure_with_env(0)
+    }
+
+    /// [`alloc_closure`] with `env_bytes` of trailing space for an inline env (one allocation).
+    pub(crate) fn alloc_closure_with_env(&mut self, env_bytes: u64) -> PointerValue<'ctx> {
+        let size = self.context.i64_type().const_int(Self::CLOSURE_SIZE + env_bytes, false);
         let cls = self.builder.call(self.rt.alloc, &[size.into()], "cls").try_as_basic_value().unwrap_basic().into_pointer_value();
         self.set_closure_typed_entry(cls, 0, self.context.ptr_type(AddressSpace::default()).const_null());
         cls
@@ -861,7 +866,8 @@ impl<'ctx> Codegen<'ctx> {
         // 56-byte closure (CLOSURE_SIZE): 32-byte header + env_size@24 + default-arg
         // descriptor@32 + CAPTURE descriptor@40 (ADR-041). The capture descriptor records each
         // owning capture's release kind; `lin_closure_release` walks it to release captures.
-        let cls_mem = self.alloc_closure();
+        let inline_env_bytes = if captures.is_empty() { 0 } else { 8 + captures.len() as u64 * 8 };
+        let cls_mem = self.alloc_closure_with_env(inline_env_bytes);
         let cls_ty = self.closure_struct_type();
         let rc_f = self.builder.struct_gep(cls_ty, cls_mem, 0, "ir_rc");
         self.builder.store(rc_f, self.context.i32_type().const_int(1, false));
@@ -886,12 +892,18 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.store(ep_f, ptr_ty.const_null());
         } else {
             // Build an env struct.
-            // Layout: {u64 size, cap0, cap1, ...}  (offset 0 is the redundant size header, read
-            // by no one; the capture descriptor lives in the CLOSURE at offset 40, not here).
+            // Layout: {u64 size, cap0, cap1, ...}, placed directly after the closure header in the same
+            // allocation. The size header is what `lin_closure_release` uses to size the block; the
+            // capture descriptor lives in the CLOSURE at offset 40, not here.
             let n = captures.len();
             let env_size_bytes = 8u64 + (n as u64 * 8); // size header + 8 bytes per capture (ptr/i64)
             let env_size_val = i64_ty.const_int(env_size_bytes, false);
-            let env_mem = self.builder.call(self.rt.alloc, &[env_size_val.into()], "ir_env").try_as_basic_value().unwrap_basic().into_pointer_value();
+            let env_mem = unsafe { self.builder.gep(
+                self.context.i8_type(),
+                cls_mem,
+                &[i64_ty.const_int(Self::CLOSURE_SIZE, false)],
+                "ir_env"
+            ) };
             self.builder.store(env_mem, env_size_val);
             // Write captures at offsets 8, 16, ...
             for (i, &cap) in captures.iter().enumerate() {
@@ -927,7 +939,8 @@ impl<'ctx> Codegen<'ctx> {
                 &[i64_ty.const_int(24, false)],
                 "ir_env_sz"
             ) };
-            self.builder.store(env_size_gep, env_size_val);
+            // The env shares the closure's allocation: `env_size` stays 0 and release frees one block.
+            self.builder.store(env_size_gep, i64_ty.const_zero());
         }
         cls_mem.into()
     }

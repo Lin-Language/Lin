@@ -555,6 +555,9 @@ unsafe fn clone_closure(src: *const u8) -> *mut u8 {
     let inner_desc = *(src.add(40) as *const *const u8);
     let env_copy = clone_env_with(src_env, inner_desc, EnvMode::Nested);
     *(fresh.add(16) as *mut *mut u8) = env_copy;
+    // The copy's env is always its own allocation, whatever shape the source used.
+    let env_bytes = if env_copy.is_null() { 0 } else { *(env_copy as *const u64) };
+    *(fresh.add(24) as *mut u64) = env_bytes;
     fresh
 }
 

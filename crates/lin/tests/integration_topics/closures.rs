@@ -109,3 +109,34 @@ print(toString(total))
 "#);
     assert!(!ir.contains("__cls_typedu_"), "typed entry should be the body itself");
 }
+
+#[test]
+fn test_capturing_closure_and_env_share_one_allocation() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { async, await } from "std/async"
+val mk = (k: Int64): (Int64) => Int64 => (x: Int64): Int64 => x + k
+val mkNamed = (tag: String, k: Int64): (Int64) => String => (x: Int64): String => "${tag}${toString(x + k)}"
+val nest = (f: (Int64) => Int64, k: Int64): (Int64) => Int64 => (x: Int64): Int64 => f(x) * k
+var total: Int64 = 0
+range(0, 600).for(i =>
+  val f = mk(i)
+  total = total + f(1)
+)
+print(toString(total))
+val g = nest(mk(3), 2)
+print(toString(g(4)))
+print(mkNamed("t", 5)(6))
+val n = mkNamed("w", 1)
+print(await(async(() => g(10))))
+print(await(async(() => n(1))))
+"#;
+    assert_eq!(run(src), vec!["180300", "14", "t11", "26", "w2"]);
+    let few = leak_counts_with_leak_runtime_env(src, "inline_env_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&src.replace("range(0, 600)", "range(0, 1200)"), "inline_env_b", &[]);
+    if let (Some((live_a, total_a)), Some((live_b, total_b))) = (few, many) {
+        assert_eq!(live_a, live_b, "closures leaked per creation");
+        assert!(total_b - total_a <= 600 + 100, "a closure and its env took more than one allocation: {total_a} vs {total_b}");
+    }
+}
