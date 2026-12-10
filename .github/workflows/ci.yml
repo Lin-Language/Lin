@@ -105,12 +105,22 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-nodebug-
 
+      - name: Drop restored workspace artifacts
+        # Only third-party dependency artifacts may come from the cache. A restored workspace-crate
+        # artifact can have an mtime newer than this checkout, so cargo would treat the crate as
+        # fresh and test stale code (it did: PRs compiled against master's lin-common).
+        run: scripts/ci-prune-target.sh
+
       - name: Build
         run: cargo build --workspace
 
       # Only master saves the cache (a PR-branch cache is invisible to other PRs and each upload eats
       # the 10 GB repo quota). Saved right after the build, not at job end: master runs are often
       # cancelled by the next push long before their tests finish.
+      - name: Drop workspace artifacts before saving
+        if: runner.os == 'Linux' && github.ref == 'refs/heads/master' && steps.cache_bs.outputs.cache-hit != 'true'
+        run: scripts/ci-prune-target.sh
+
       - name: Save cargo cache
         if: runner.os == 'Linux' && github.ref == 'refs/heads/master' && steps.cache_bs.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -122,6 +132,15 @@ jobs:
             target
           key: ${{ runner.os }}-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Rebuild the workspace after pruning
+        if: runner.os == 'Linux' && github.ref == 'refs/heads/master' && steps.cache_bs.outputs.cache-hit != 'true'
+        run: |
+          cargo build --workspace
+
+      - name: Drop workspace artifacts before saving
+        if: runner.os == 'macOS' && github.ref == 'refs/heads/master' && steps.cache_gh.outputs.cache-hit != 'true'
+        run: scripts/ci-prune-target.sh
+
       - name: Save cargo cache (macOS)
         if: runner.os == 'macOS' && github.ref == 'refs/heads/master' && steps.cache_gh.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -131,6 +150,11 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Rebuild the workspace after pruning
+        if: runner.os == 'macOS' && github.ref == 'refs/heads/master' && steps.cache_gh.outputs.cache-hit != 'true'
+        run: |
+          cargo build --workspace
 
       - name: Check formatting
         if: runner.os == 'Linux'
@@ -291,12 +315,22 @@ jobs:
           restore-keys: |
             bundled-nodebug-
 
+      - name: Drop restored workspace artifacts
+        # Only third-party dependency artifacts may come from the cache. A restored workspace-crate
+        # artifact can have an mtime newer than this checkout, so cargo would treat the crate as
+        # fresh and test stale code (it did: PRs compiled against master's lin-common).
+        run: scripts/ci-prune-target.sh
+
       - name: Build (with the embedded linker)
         run: cargo build --workspace --features lin/embedded-lld
 
       # Only master saves the cache (a PR-branch cache is invisible to other PRs and each upload eats
       # the 10 GB repo quota). Saved right after the build, not at job end: master runs are often
       # cancelled by the next push long before their tests finish.
+      - name: Drop workspace artifacts before saving
+        if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        run: scripts/ci-prune-target.sh
+
       - name: Save cargo cache
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -307,6 +341,11 @@ jobs:
             ~/.cargo/git
             target
           key: bundled-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Rebuild the workspace after pruning
+        if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cargo build --workspace --features lin/embedded-lld
 
       - name: Assemble bundled toolchain (+ smoke test with an empty PATH)
         run: |
@@ -397,6 +436,12 @@ jobs:
           restore-keys: |
             asan-nodebug-
 
+      - name: Drop restored workspace artifacts
+        # Only third-party dependency artifacts may come from the cache. A restored workspace-crate
+        # artifact can have an mtime newer than this checkout, so cargo would treat the crate as
+        # fresh and test stale code (it did: PRs compiled against master's lin-common).
+        run: scripts/ci-prune-target.sh
+
       - name: Build lin (compiler) and the ASan-instrumented, mimalloc-free runtime
         run: |
           # Build the regular lin-runtime staticlib too: `cargo build -p lin` alone does not
@@ -415,6 +460,10 @@ jobs:
       # Only master saves the cache (a PR-branch cache is invisible to other PRs and each upload eats
       # the 10 GB repo quota). Saved right after the build, not at job end: master runs are often
       # cancelled by the next push long before their tests finish.
+      - name: Drop workspace artifacts before saving
+        if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        run: scripts/ci-prune-target.sh
+
       - name: Save cargo cache
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -425,6 +474,13 @@ jobs:
             ~/.cargo/git
             target
           key: asan-nodebug-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Rebuild the workspace after pruning
+        if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cargo build -p lin -p lin-runtime
+          rm -rf target/asan-runtime
+          scripts/build-asan-runtime.sh
 
       # LIN_SANITIZE=address (#157): `lin build` marks every generated function `sanitize_address`,
       # runs the LLVM asan pass, and links with clang -fsanitize=address, so use-after-frees in the
@@ -522,6 +578,12 @@ jobs:
           restore-keys: |
             tsan-nodebug-
 
+      - name: Drop restored workspace artifacts
+        # Only third-party dependency artifacts may come from the cache. A restored workspace-crate
+        # artifact can have an mtime newer than this checkout, so cargo would treat the crate as
+        # fresh and test stale code (it did: PRs compiled against master's lin-common).
+        run: scripts/ci-prune-target.sh
+
       - name: Run lin-runtime unit tests under ThreadSanitizer
         env:
           RUSTFLAGS: "-Zsanitizer=thread"
@@ -547,6 +609,10 @@ jobs:
       # Only master saves the cache (a PR-branch cache is invisible to other PRs and each upload eats
       # the 10 GB repo quota). Saved right after the build, not at job end: master runs are often
       # cancelled by the next push long before their tests finish.
+      - name: Drop workspace artifacts before saving
+        if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        run: scripts/ci-prune-target.sh
+
       - name: Save cargo cache
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
