@@ -4,9 +4,9 @@
 // stdout line "RESULT=<int>".
 //
 // RESULT = stretchCheck + (sum of all iteration checks) + longLivedCheck.
-// Parameters (identical across all languages): MIN_DEPTH=4, MAX_DEPTH=16.
+// Parameters (identical across all languages): MIN_DEPTH=4, MAX_DEPTH=19.
 const MIN_DEPTH: i32 = 4;
-const MAX_DEPTH: i32 = 16;
+const MAX_DEPTH: i32 = 19;
 
 struct Tree {
     l: Option<Box<Tree>>,

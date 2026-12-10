@@ -3,10 +3,10 @@
 // (~2.3e18) exceeds 2^53, so the State fields are BigInt; the final sum is printed
 // as a decimal string. Prints "RESULT=<int>".
 //
-// Parameters (identical across all languages): N=50000000, MOD=2147483647.
+// Parameters (identical across all languages): N=400000000, MOD=2147483647.
 'use strict';
 
-const N = 50000000;
+const N = 400000000;
 const MOD = 2147483647n;
 
 function step(s) {

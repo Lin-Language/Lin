@@ -6,7 +6,7 @@
 # exactly one stdout line "RESULT=<int>".
 #
 # Generator: Park-Miller MINSTD state = state*16807 mod 2147483647 (seed 1234).
-N = 30000
+N = 90000
 INF = 1000000000
 
 

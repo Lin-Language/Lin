@@ -5,8 +5,8 @@
 # result. Prints exactly one stdout line "RESULT=<int>".
 #
 # RESULT = fold h = (h*31 + code) mod 1000000007 over the reverse-complement.
-# Parameters (identical across all languages): N=20000000.
-N = 20000000
+# Parameters (identical across all languages): N=100000000.
+N = 100000000
 CODES = b"ACGT"
 
 COMP = [0] * 128

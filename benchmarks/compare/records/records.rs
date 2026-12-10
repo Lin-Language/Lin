@@ -1,8 +1,8 @@
 // records.rs — record-access-bound stateful simulation. A single value-semantics
 // struct threaded through field-read + reconstruct cycles. Prints "RESULT=<int>".
 //
-// Parameters (identical across all languages): N=50000000, MOD=2147483647.
-const N: i64 = 50_000_000;
+// Parameters (identical across all languages): N=400000000, MOD=2147483647.
+const N: i64 = 400_000_000;
 const MOD: i64 = 2147483647;
 
 #[derive(Clone, Copy)]

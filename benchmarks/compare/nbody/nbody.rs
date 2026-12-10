@@ -7,8 +7,8 @@
 // ordinary runtime f64, matching the other languages. Prints "RESULT=<int>".
 //
 // RESULT = (energy * 1e9) as i64 (truncate toward zero).
-// Parameters (identical across all languages): N=5000000, dt=0.01.
-const N: usize = 5000000;
+// Parameters (identical across all languages): N=30000000, dt=0.01.
+const N: usize = 30000000;
 
 fn offset_momentum(vx: &mut [f64; 5], vy: &mut [f64; 5], vz: &mut [f64; 5], mass: &[f64; 5], solar_mass: f64) {
     let mut px = 0.0;

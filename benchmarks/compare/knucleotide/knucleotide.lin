@@ -10,7 +10,7 @@
 //
 // RESULT = (sum over keys of count^2) + (number of distinct keys) — order-independent,
 // so it does not depend on map iteration order. Parameters (identical across all
-// languages): N=4000000, K=8. The generator is Park-Miller MINSTD
+// languages): N=40000000, K=8. The generator is Park-Miller MINSTD
 // (state = state*16807 mod 2147483647, seed 42); every intermediate stays < 2^53 so
 // it is bit-identical across i64 / int64 / Python-int / JS Number.
 import { print } from "std/io"
@@ -20,7 +20,7 @@ import { set, arrayAllocateFilled } from "std/array"
 import { while, for } from "std/iter"
 import { toInt32 } from "std/number"
 
-val N = 4000000
+val N = 40000000
 val K = 8
 
 // ACGT code points, indexed by (state % 4).

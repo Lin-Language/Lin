@@ -4,7 +4,7 @@ package main
 import "fmt"
 
 const (
-	fibN = 42
+	fibN = 44
 	sumN = 50000000
 )
 
