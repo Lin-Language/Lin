@@ -7769,6 +7769,28 @@ print(toString(length(values(m))))
 }
 
 #[test]
+fn test_map_overwrite_with_own_sole_owned_value_asan() {
+    // `m[k] = m[k]` on a map that is the sole owner of a runtime-built String: the overwrite must
+    // retain the new payload before releasing the old, and a value read from the map itself must
+    // survive growth and the MIXED switch.
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+var m: { String: String | Null } = {}
+m["k"] = "heap-${toString(12345)}"
+m["k"] = m["k"]
+range(0, 100).for(i =>
+  m["n${toString(i)}"] = m["k"]
+)
+print(m["k"])
+print(m["n99"])
+"#;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(output, vec!["heap-12345", "heap-12345"]);
+    }
+}
+
+#[test]
 fn test_int_literal_union_keyed_object_dynamic_lookup() {
     // Regression: `{ DayOfWeek: Boolean }` where `DayOfWeek = 0|1|...|6` expands at type-check
     // time to a sealed record with string field names "0".."6" (closed-int-literal-union sugar).
@@ -31766,7 +31788,7 @@ fn test_substr_fuse_soundness_value_use_disqualifies() {
     let output = run(r#"import { print } from "std/io"
 import { substring } from "std/string"
 val s = "HELLOWORLD"
-var m: { String: String } = {}
+var m: { String: String | Null } = {}
 m["k"] = substring(s, 0, 5)
 val got = m["k"]
 print(got)
