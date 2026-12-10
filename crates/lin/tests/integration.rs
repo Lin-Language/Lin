@@ -11,6 +11,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
+#[path = "common/leak_runtime.rs"]
+mod leak_runtime;
+
 static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 fn workspace_root() -> PathBuf {
@@ -10670,7 +10673,7 @@ fn leak_counts_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
     let ws = workspace_root();
     let rt = match std::env::var_os("LIN_FUZZ_LEAK_RUNTIME") {
         Some(p) => PathBuf::from(p),
-        None => ws.join("target/leakcount-runtime/debug/liblin_runtime.a"),
+        None => leak_runtime::fresh_default_runtime().unwrap_or_else(|| ws.join("target/leakcount-runtime/debug/liblin_runtime.a")),
     };
     if !rt.exists() {
         assert!(
@@ -41437,7 +41440,7 @@ range(0, 20).for(r =>
 print(toString(total))
 "##;
     let ws = workspace_root();
-    let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
+    let rt = leak_runtime::fresh_default_runtime().unwrap_or_else(|| ws.join("target/leakcount-runtime/debug/liblin_runtime.a"));
     if !rt.exists() {
         eprintln!("skipped: leak-count runtime not built");
         return;
@@ -52361,6 +52364,189 @@ range(0, {n}).for(i => count(conv(l), 0) + count(conv(mk(i, l)), 0))
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
+/// #507: an anon-layout specialisation (`(o: { "b": Int32 }) => o` called with a wider packed record)
+/// returns the caller's packed `{ "b", "a" }` record, and the call site converts it to the open
+/// `{ "b": Int32 }` it was checked at. Call sites used to read the packed struct as a boxed object, so
+/// every store into a sealed slot (a local / global / captured `var`, an `if` join, an array literal, a
+/// map value, `push`, a binding, a return) read it as the wrong representation and segfaulted.
+const OPEN_INTO_PACKED_507: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type P = { "b": Int32 }
+val id = (o: { "b": Int32 }) => o
+val x = id({ "b": 1, "a": "s" })
+print(toString(x["b"]))
+var g: P = { "b": 0 }
+g = id({ "b": 2, "a": "s" })
+print(toString(g["b"]))
+val f = (): Int32 =>
+  var l: P = { "b": 0 }
+  l = id({ "b": 3, "a": "s" })
+  l["b"]
+print(toString(f()))
+val cap = (): Int32 =>
+  var c: P = { "b": 0 }
+  val set = () =>
+    c = id({ "b": 4, "a": "s" })
+  set()
+  c["b"]
+print(toString(cap()))
+val t = true
+val j: P = if t then id({ "b": 5, "a": "s" }) else { "b": 0 }
+print(toString(j["b"]))
+val arr: P[] = [{ "b": 0 }, id({ "b": 6, "a": "s" })]
+print(toString(arr[1]["b"]))
+val m: { String: P } = {}
+m["k"] = id({ "b": 7, "a": "s" })
+val mk2: P = m["k"]
+print(toString(mk2["b"]))
+val ps: P[] = []
+ps.push(id({ "b": 8, "a": "s" }))
+print(toString(ps[0]["b"]))
+val r = (): P => id({ "b": 9, "a": "s" })
+print(toString(r()["b"]))
+val same = id({ "b": 10 })
+print(toString(same["b"]))
+var w = { "b": 1 }
+w = id({ "b": 12, "a": "s" })
+val k = if t then id({ "b": 13, "a": "x" }) else { "b": 3 }
+val arr2 = [{ "b": 4 }, id({ "b": 14, "a": "y" })]
+print(toString(w["b"] + k["b"] + arr2[1]["b"]))
+"#;
+
+#[test]
+fn test_open_record_result_stored_into_sealed_slots() {
+    let expected: Vec<String> = (1..=10).map(|n| n.to_string()).chain(["39".to_string()]).collect();
+    assert_eq!(run(OPEN_INTO_PACKED_507), expected);
+    assert_eq!(run_env(OPEN_INTO_PACKED_507, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(OPEN_INTO_PACKED_507, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #507: a specialisation whose result is a closure over the anon param. The closure's boxed return
+/// ABI reconciles the packed capture with the open result type. Calling the returned closure inline
+/// and reading an open record off its result released only the box shell of the indirect call's
+/// result, leaking the payload (#516).
+#[test]
+fn test_open_record_closure_result_of_anon_layout_specialisation() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val mk = (o: { "b": Int32 }) => () => o
+print(toString(mk({ "b": 11, "a": "s" })()["b"]))
+val c = mk({ "b": 12, "a": "s" })
+print(toString(c()["b"]))
+"#;
+    let expected = vec!["11", "12"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #507: the specialisation's boxed result and each sealed-slot projection of it are released.
+#[test]
+fn test_open_record_result_stored_into_sealed_slots_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+import {{ push }} from "std/array"
+type P = {{ "b": Int32 }}
+val id = (o: {{ "b": Int32 }}) => o
+var g: P = {{ "b": 0 }}
+val m: {{ String: P }} = {{}}
+range(0, {n}).for(i =>
+  var l: P = {{ "b": 0 }}
+  l = id({{ "b": i, "a": "s" }})
+  g = id({{ "b": i, "a": "s" }})
+  val set = () =>
+    l = id({{ "b": i, "a": "s" }})
+  set()
+  val j: P = if i % 2 == 0 then id({{ "b": i, "a": "s" }}) else {{ "b": 0 }}
+  val arr: P[] = [{{ "b": 0 }}, id({{ "b": i, "a": "s" }})]
+  m["k"] = id({{ "b": i, "a": "s" }})
+  val ps: P[] = []
+  ps.push(id({{ "b": i, "a": "s" }}))
+  l["b"] + j["b"] + arr[1]["b"] + ps[0]["b"] + g["b"]
+)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "open507_a"),
+        live_allocs_with_leak_runtime(&prog(240), "open507_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
+/// #507: the result of an anon-layout specialisation used as the packed record it is: chained through a
+/// second specialisation and through a generic function (whose specialisation is queued while the anon
+/// specialisations are materialised, so both worklists run to a joint fixpoint), read straight off the
+/// call, bound to a `val` that is read and passed on, and wrapped in an array, a record and a closure.
+/// The `{ "x": o }` result is re-projected into its open-field type at the call site; the packed field
+/// used to be stored as a map and released as one (a use-after-free, also with an exact-layout argument).
+const ANON_SPEC_RESULT_SHAPES_507: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val id = (o: { "b": Int32 }) => o
+val inner = (o: { "b": Int32 }) => o
+val outer = (o: { "b": Int32 }) => inner(o)
+val gen = <T>(x: T): T => x
+val viaGen = (o: { "b": Int32 }) => gen(o)
+val bump = (o: { "b": Int32 }): Int32 => o["b"] + 1
+val wrapA = (o: { "b": Int32 }) => [o]
+val wrapO = (o: { "b": Int32 }) => { "x": o }
+val mk = (o: { "b": Int32 }) => () => o
+val step = (i: Int32): Int32 =>
+  val r = { "b": i, "a": "s" }
+  val x = id(r)
+  val y = id(x)
+  x["b"] + y["b"] + bump(x) + bump(id(r)) + id(r)["b"]
+val shown = (i: Int32): String =>
+  val x = id({ "b": i, "a": "s" })
+  "${toString(x)} ${toString(x["b"])}"
+print(toString(outer({ "b": 1, "a": "s" })["b"]))
+print(toString(viaGen({ "b": 2, "a": "s" })["b"]))
+print(toString(wrapA({ "b": 3, "a": "s" })[0]["b"]))
+print(toString(wrapO({ "b": 4, "a": "s" })["x"]["b"]))
+print(toString(wrapO({ "b": 5 })["x"]["b"]))
+print(toString(mk({ "b": 6, "a": "s" })()["b"]))
+print(toString(mk({ "b": 7 })()["b"]))
+print(toString(step(2)))
+print(shown(8))
+"#;
+
+#[test]
+fn test_anon_layout_specialisation_result_shapes() {
+    let expected = vec!["1", "2", "3", "4", "5", "6", "7", "12", r#"{"b": 8, "a": "s"} 8"#];
+    assert_eq!(run(ANON_SPEC_RESULT_SHAPES_507), expected);
+    assert_eq!(run_env(ANON_SPEC_RESULT_SHAPES_507, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(ANON_SPEC_RESULT_SHAPES_507, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #507: the open records the call sites read off a specialisation's result are released: an element
+/// of an array result and a field of a record result (both unboxed into a fresh map, but modelled as
+/// borrowed views), and the result of a returned closure called inline (#516). Live allocations must
+/// not grow with the number of calls.
+#[test]
+fn test_anon_layout_specialisation_result_reads_do_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ range, for }} from "std/iter"
+val id = (o: {{ "b": Int32 }}) => o
+val wrapA = (o: {{ "b": Int32 }}) => [o]
+val wrapO = (o: {{ "b": Int32 }}) => {{ "x": o }}
+val mk = (o: {{ "b": Int32 }}) => () => o
+val bump = (o: {{ "b": Int32 }}): Int32 => o["b"] + 1
+range(0, {n}).for(i =>
+  val r = {{ "b": i, "a": "s" }}
+  val arr = [id(r)]
+  wrapA(r)[0]["b"] + wrapO(r)["x"]["b"] + wrapO({{ "b": i }})["x"]["b"] + mk(r)()["b"] + mk({{ "b": i }})()["b"] + arr[0]["b"] + bump(id(r))
+)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(30), "anon507_reads_a"),
+        live_allocs_with_leak_runtime(&prog(240), "anon507_reads_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
+}
+
 /// #547: a record literal's recursive `Named | Null` field built from an `if` over two differently ordered
 /// record aliases (`Node | Null` and `NodeR | Null`, merged into a boxed `Node | Null | NodeR`) is projected
 /// into the field's `Node` layout. The boxed merge value was stored as the raw struct pointer: garbage
@@ -52604,6 +52790,141 @@ print(total)
         live_allocs_with_leak_runtime(&prog(30), "named_nr_diff_b"),
     ) else { return };
     assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
+}
+
+/// #507 review: an anon-layout specialisation whose body builds a NEW object from its param
+/// (`{ ...o, "b": o["b"] + 1 }`, always built as a map) typed that object at the caller's packed
+/// layout, and returned it as one: the caller read the map as a packed record (a segfault in
+/// `lin_map_set`). The spread is now kept at its declared type, the result is returned at the
+/// declared type, and a param-derived result (`if c then o else ...`) keeps the packed layout.
+const ANON_SPEC_FRESH_RESULT_507: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val mod2 = (o: { "b": Int32 }) => { ...o, "b": o["b"] + 1 }
+val inner = (o: { "b": Int32 }) =>
+  val x = { ...o, "b": 7 }
+  x["b"]
+val phi = (o: { "b": Int32 }, c: Boolean) => if c then o else { ...o, "b": 9 }
+val ext = (o: { "b": Int32 }) => { ...o, "c": 5 }
+print(toString(mod2({ "b": 1 })))
+print(toString(mod2({ "b": 1, "a": "s" })))
+print(toString(mod2({ "b": 1, "a": "s" })["b"]))
+val m = mod2({ "b": 1, "a": "s" })
+print(toString(m["b"]))
+print(toString(inner({ "b": 1, "a": "s" })))
+print(toString(phi({ "b": 1, "a": "s" }, true)))
+print(toString(phi({ "b": 1, "a": "s" }, false)))
+print(toString(phi({ "b": 1, "a": "s" }, false)["b"]))
+print(toString(ext({ "b": 1, "a": "s" })))
+"#;
+
+#[test]
+fn test_anon_layout_specialisation_fresh_object_result() {
+    let expected = vec![
+        r#"{"b": 2}"#,
+        r#"{"b": 2, "a": "s"}"#,
+        "2",
+        "2",
+        "7",
+        r#"{"b": 1, "a": "s"}"#,
+        r#"{"b": 9, "a": "s"}"#,
+        "9",
+        r#"{"b": 1, "a": "s", "c": 5}"#,
+    ];
+    assert_eq!(run(ANON_SPEC_FRESH_RESULT_507), expected);
+    assert_eq!(run_env(ANON_SPEC_FRESH_RESULT_507, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(ANON_SPEC_FRESH_RESULT_507, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #507 review: anon-param functions chained ACROSS a module boundary. The imported `b2`'s body
+/// calls its sibling `b1`; re-homed into the importer, the sibling reference became a plain import
+/// binding that was never re-specialised, so the call went to `b1`'s open-ABI symbol while the
+/// specialised body typed its result at the packed layout (a segfault). The same with a generic in
+/// the chain (`a1 = (o) => g1(o)`: `a1(r)["b"]` printed 0). Re-homed siblings are now registered and
+/// re-specialised, like a same-module chain.
+const ANON_SPEC_XMOD_LIB_507: &str = r#"export val b1 = (o: { "b": Int32 }) => o
+export val b2 = (o: { "b": Int32 }) => b1(o)
+export val g1 = <T>(o: T) => o
+export val a1 = (o: { "b": Int32 }) => g1(o)
+export val a2 = (o: { "b": Int32 }) => a1(o)
+export val wrap = (o: { "b": Int32 }) => [b1(o)]
+export val fresh = (o: { "b": Int32 }) => { ...b1(o), "b": 3 }
+"#;
+
+const ANON_SPEC_XMOD_MAIN_507: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { b1, b2, a1, a2, wrap, fresh } from "./{LIB}"
+val r = { "b": 5, "a": "s" }
+print(toString(b2(r)["b"]))
+val z = b2(r)
+print(toString(z))
+print(toString(a1(r)["b"]))
+print(toString(a2(r)["b"]))
+print(toString(a2(r)))
+print(toString(wrap(r)[0]["b"]))
+print(toString(fresh(r)))
+print(toString(b1({ "b": 6 })["b"]))
+"#;
+
+#[test]
+fn test_anon_layout_specialisation_cross_module_chain() {
+    let expected = vec!["5", r#"{"b": 5, "a": "s"}"#, "5", "5", r#"{"b": 5, "a": "s"}"#, "5", r#"{"b": 3, "a": "s"}"#, "6"];
+    let lib = Some(ANON_SPEC_XMOD_LIB_507);
+    assert_eq!(run_asan_case_full(ANON_SPEC_XMOD_MAIN_507, lib, false, false, false).unwrap(), expected);
+    assert_eq!(run_asan_case_full(ANON_SPEC_XMOD_MAIN_507, lib, false, false, true).unwrap(), expected);
+    if let Some(output) = run_asan_case_lib(ANON_SPEC_XMOD_MAIN_507, lib, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #560: two anonymous params of the SAME type, called with two different wider records, were both
+/// specialised at one of the layouts (the substitution was keyed by the type), so the other was read
+/// at the wrong offsets. Each param now takes its own layout.
+const ANON_SPEC_SAME_TYPE_PARAMS_560: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val two = (x: { "b": Int32 }, y: { "b": Int32 }) => x["b"] * 10 + y["b"]
+val pick = (x: { "b": Int32 }, y: { "b": Int32 }) => y
+val both = (x: { "b": Int32 }, y: { "b": Int32 }) => [x, y]
+print(toString(two({ "b": 1, "a": "s" }, { "c": true, "b": 2 })))
+print(toString(two({ "b": 3 }, { "c": true, "b": 4 })))
+print(toString(pick({ "b": 1, "a": "s" }, { "c": true, "b": 2 })))
+print(toString(pick({ "b": 1, "a": "s" }, { "c": true, "b": 2 })["b"]))
+print(toString(both({ "b": 1, "a": "s" }, { "c": true, "b": 2 })[1]["b"]))
+"#;
+
+#[test]
+fn test_anon_layout_specialisation_same_type_params() {
+    let expected = vec!["12", "34", r#"{"c": true, "b": 2}"#, "2", "2"];
+    assert_eq!(run(ANON_SPEC_SAME_TYPE_PARAMS_560), expected);
+    assert_eq!(run_env(ANON_SPEC_SAME_TYPE_PARAMS_560, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(ANON_SPEC_SAME_TYPE_PARAMS_560, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #516: a closure RETURNED by an anon-layout specialisation (`(o) => () => [o]`) returned the
+/// caller's packed array through its boxed result, which the caller unboxed at the declared
+/// `{ "b": Int32 }[]`, reading packed records as maps (a segfault, on master too). A returned closure
+/// now keeps its declared result type and converts its body to it.
+const ANON_SPEC_RETURNED_CLOSURE_516: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val mk3 = (o: { "b": Int32 }) => () => [o]
+val mk = (o: { "b": Int32 }) => () => o
+print(toString(mk3({ "b": 1, "a": "s" })()[0]["b"]))
+print(toString(mk3({ "b": 2 })()[0]["b"]))
+print(toString(mk3({ "b": 3, "a": "s" })()))
+print(toString(mk({ "b": 4, "a": "s" })()["b"]))
+"#;
+
+#[test]
+fn test_anon_layout_specialisation_returned_closure_array() {
+    let expected = vec!["1", "2", r#"[{"b": 3, "a": "s"}]"#, "4"];
+    assert_eq!(run(ANON_SPEC_RETURNED_CLOSURE_516), expected);
+    assert_eq!(run_env(ANON_SPEC_RETURNED_CLOSURE_516, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(ANON_SPEC_RETURNED_CLOSURE_516, true, true) {
+        assert_eq!(output, expected);
+    }
 }
 
 // #555: a generic over an array of a self-recursive record (`type Tree = { ..., "l": Tree | Null }`)
@@ -54664,6 +54985,40 @@ print(b)
 print(c)
 "#);
     assert_pattern_review_both_modes(&src, &["obj", "obj", "other"], true);
+}
+
+/// #507 re-review: a write into a nested field of an anon-layout specialisation's result was lost. The
+/// packed child converted into the caller's open slot (`{ "x": <open> }`, `<open>[]`) was boxed by
+/// pointer as a `TAG_RECORD`, which every read unboxes into a fresh copy, so `w["x"]["b"] = 9` wrote
+/// to the copy. The child is now materialised into a real map. Wider and exact-layout arguments.
+const ANON_SPEC_NESTED_WRITE_507: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val wrapO = (o: { "b": Int32 }) => { "x": o }
+val wrapA = (o: { "b": Int32 }) => [o]
+val w = wrapO({ "b": 1, "a": "s" })
+w["x"]["b"] = 9
+print(toString(w["x"]["b"]))
+val w2 = wrapO({ "b": 1 })
+w2["x"]["b"] = 8
+print(toString(w2["x"]["b"]))
+val a = wrapA({ "b": 1, "a": "s" })
+a[0]["b"] = 7
+print(toString(a[0]["b"]))
+val a2 = wrapA({ "b": 1 })
+a2[0]["b"] = 6
+print(toString(a2[0]["b"]))
+print(toString(w))
+print(toString(a))
+"#;
+
+#[test]
+fn test_anon_layout_specialisation_nested_write_into_result() {
+    let expected = vec!["9", "8", "7", "6", r#"{"x": {"b": 9, "a": "s"}}"#, r#"[{"b": 7, "a": "s"}]"#];
+    assert_eq!(run(ANON_SPEC_NESTED_WRITE_507), expected);
+    assert_eq!(run_env(ANON_SPEC_NESTED_WRITE_507, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(ANON_SPEC_NESTED_WRITE_507, true, true) {
+        assert_eq!(output, expected);
+    }
 }
 
 // #707 / #708: the shapes #703's review found `rc_insert` leaving untaken (a match over a union and a nullable record,

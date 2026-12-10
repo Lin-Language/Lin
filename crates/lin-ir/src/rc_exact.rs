@@ -761,6 +761,31 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         || (obj_ty.is_any_val() && !crate::lower::is_union_ty(key_ty) && (key_ty.is_integer() || matches!(key_ty, Type::IntLit(_)))
             && matches!(result_ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Object { .. } | Type::Map { .. }
                 | Type::Function { .. } | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(..)))
+        || array_open_object_elem_read(obj_ty, result_ty)
+}
+
+/// An OPEN-object element read out of an array (`rs[i]` over `{ "b": Int32 }[]`): codegen reads the element box
+/// and unboxes it through `lin_union_force_to_map` (`unbox_tagged_val_to_type`), which hands back a FRESH +1 map:
+/// it retains a `TAG_MAP` element and builds a new map from a packed `TAG_RECORD` one (a sealed-record array boxed
+/// to the open element type, #507). Modelled as a borrowed view, the map was never released: a leaked reference
+/// per read, and for a `TAG_RECORD` element a whole map.
+pub(crate) fn array_open_object_elem_read(obj_ty: &Type, result_ty: &Type) -> bool {
+    matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) && open_object_result(result_ty)
+}
+
+/// An OPEN-object read out of a record's TAGGED slot (`r["x"]` over `{ "x": { "b": Int32 } }` with an unsealed `x`):
+/// codegen unboxes the slot through `lin_union_force_to_map` (`tagged_slot_read_as` → `unbox_tagged_val_to_type`),
+/// a FRESH +1 map, exactly like [`array_open_object_elem_read`]. The lowerer registers it owned
+/// (`own_tagged_field_read`), `rc_insert` defines it owned and the exact model holds it.
+pub(crate) fn tagged_open_object_field_read(obj_ty: &Type, field: &str, result_ty: &Type) -> bool {
+    matches!(obj_ty, Type::Object { fields, .. } if fields.get(field).is_some_and(|t| t.is_sealed_tagged_field()))
+        && open_object_result(result_ty)
+}
+
+fn open_object_result(result_ty: &Type) -> bool {
+    matches!(result_ty, Type::Object { sealed: false, .. })
+        && !crate::lower::is_sealed_scalar_repr(result_ty)
+        && !crate::repr::sum_type_eligible(result_ty)
 }
 
 /// A `FieldGet` of a pure `IntLit`-union field out of a record: the field is stored as an `i32` and codegen boxes it
@@ -903,7 +928,7 @@ fn view_links(func: &LinFunction, cls: &mut Classes) -> (Vec<(Temp, Temp)>, Hash
     let mut made: HashSet<Temp> = HashSet::new();
     for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         match i {
-            Instruction::FieldGet { dst, object, obj_ty, field, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, obj_ty, field) => views.push((*dst, *object)),
+            Instruction::FieldGet { dst, object, obj_ty, field, result_ty, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, obj_ty, field) && !tagged_open_object_field_read(obj_ty, field, result_ty) => views.push((*dst, *object)),
             Instruction::SealedArrayFieldGet { dst, array, .. } | Instruction::BoxedArrayFieldGet { dst, array, .. } if is_tracked_temp(func, *dst) => views.push((*dst, *array)),
             Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. } if is_tracked_temp(func, *dst) && !index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => views.push((*dst, *object)),
             Instruction::MakeObject { dst, stack: false, .. } | Instruction::MakeArray { dst, .. } => {
@@ -1195,7 +1220,9 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
 
             // ---- borrowed reads ----
-            Instruction::FieldGet { dst, object, obj_ty, field, .. } if field_get_fresh(func, *object, obj_ty, field) => {
+            Instruction::FieldGet { dst, object, obj_ty, field, result_ty, .. }
+                if field_get_fresh(func, *object, obj_ty, field) || tagged_open_object_field_read(obj_ty, field, result_ty) =>
+            {
                 if is_tracked_temp(func, *dst) {
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                 }
