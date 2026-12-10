@@ -516,17 +516,30 @@ pub fn nullable_record_target_is_identity(src: &crate::repr::Repr, to: &Type) ->
 /// `SumReproject`, `NullableSumConv`) really builds a new +1 value for a source of representation `src`. The first
 /// repr-dependent conversion codegen tries decides: none (the type-driven cascade builds the value), a sum target
 /// (`sumnode_project_from_boxed`), a nullable record target that re-projects, a nullable sum target that projects
-/// (`conv_nullable_sum_target`), or a `*SumNode` source materialised or re-projected out of its node
-/// (`conv_sumnode_source`). Every other repr conversion may carry the same pointer (a no-op sum carry, a nullable
-/// record re-typed, a boxed passthrough), so it is not modelled.
+/// (`conv_nullable_sum_target`), a `*SumNode` source materialised or re-projected out of its node
+/// (`conv_sumnode_source`), or a nullable `*SumNode` source narrowed out of its node
+/// (`conv_nullable_sum_source`). Every other repr conversion may carry the same pointer (a no-op sum carry, a
+/// nullable record re-typed, a boxed passthrough), so it is not modelled.
 pub fn repr_projection_is_fresh(src: &crate::repr::Repr, from: &Type, to: &Type) -> bool {
     match repr_conversions(src, from, to).first() {
         None | Some(ReprConv::SumTarget) => true,
         Some(ReprConv::NullableRecordTarget) => !matches!(from, Type::Null) && !nullable_record_target_is_identity(src, to),
         Some(ReprConv::NullableSumTarget) => nullable_sum_target_is_fresh(src, from, to),
         Some(ReprConv::SumNodeSource) => sumnode_source_is_fresh(src, to),
+        Some(ReprConv::NullableSumSource) => nullable_sum_source_is_fresh(src, from, to),
         Some(_) => false,
     }
+}
+
+/// `conv_nullable_sum_source`: a destination of the same tag layout (`S | Null`, `S`, the recursive `Named` alias) is
+/// the SAME node pointer and `Null` is the null constant; every other destination builds a fresh +1 value that only
+/// reads the node — a sealed variant record is `sumnode_project_to_sealed` (the match-arm narrowing), an unsealed
+/// object / map is materialised, another sum or nullable-sum layout is re-projected through a transient box codegen
+/// releases, and a boxed destination is `box_nullable_sumnode` (that last one reaches `union_def` and
+/// `repr_box_is_fresh` instead, which agrees).
+fn nullable_sum_source_is_fresh(src: &crate::repr::Repr, from: &Type, to: &Type) -> bool {
+    let Some(sum) = src.nullable_sumnode_sum_ty() else { return false };
+    !Type::same_sum_tags(from, to) && !Type::same_sum_tags(sum, to) && !matches!(to, Type::Named(_) | Type::Null)
 }
 
 /// `conv_nullable_sum_target`: the same pointer for a `*SumNode` of the destination's tag layout, the recursive `Named`

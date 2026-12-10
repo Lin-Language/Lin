@@ -259,6 +259,13 @@ fn why_all() -> bool {
     *ON.get_or_init(|| std::env::var("LIN_RC_INSERT_WHY").is_ok_and(|v| v == "all"))
 }
 
+/// `LIN_RC_INSERT_WHY=bad` (or `all`): an `[rc-bad]` line for EVERY untaken class, with its reason and type,
+/// not only the array ones. How a non-zero `scripts/rc-untaken-check.sh` count is located.
+fn why_bad_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LIN_RC_INSERT_WHY").is_ok_and(|v| v == "all" || v == "bad"))
+}
+
 fn box_audit_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LIN_BOX_AUDIT").is_some())
@@ -453,7 +460,9 @@ fn is_unconditional_shell_free(func: &LinFunction, cx: &Cx, ins: &Instruction) -
     if !matches!(func.repr_of(*val), crate::repr::Repr::Boxed(_)) || !is_union(func, *val) {
         return None;
     }
-    if is_scalar_temp(func, *other) {
+    // `other` is not a pointer at run time (a scalar, or a `Scalar | Null` held as the flat `{ i1, i64 }`
+    // aggregate): codegen's `_` arm calls the plain `lin_tagged_free_box`, so the free is unconditional.
+    if is_scalar_temp(func, *other) || matches!(func.repr_of(*other), crate::repr::Repr::FlatScalar(_) | crate::repr::Repr::FlatNullable { .. }) {
         return Some(*val);
     }
     // ... or its `other` is a merge of fresh boxes (`fresh_box_merges`) none of which is `val` itself
@@ -463,15 +472,23 @@ fn is_unconditional_shell_free(func: &LinFunction, cx: &Cx, ins: &Instruction) -
     (v != root(*other) && incomings.iter().all(|t| root(*t) != v)).then_some(*val)
 }
 
-/// The if/else merges of fresh boxes, with their incomings: a boxed (not flat) `Phi` each of whose incomings is a
-/// `CloneBox` of a boxed union at a union type (`lin_tagged_clone`, a new shell, or the very same pointer only for a
-/// cached static box nothing frees; a `CloneBox` at a non-union type retains and forwards the same pointer). Such a
-/// merge is never the same live box as a temp that is neither it nor one of its incomings, so a
-/// `FreeBoxShellIfDistinct { val, other }` against it always frees `val`'s shell (the generic `max` / `min`:
-/// `if x > acc then x else acc` over a boxed accumulator, each arm a clone, guarded against the box of `acc`), and is
-/// a plain shell free of `val` plus a read of `other`. Computed once per function.
+/// The if/else merges of fresh boxes, with the boxes they merge: a boxed (not flat) `Phi` every one of whose
+/// incomings is a box this function built, directly or through another such `Phi`. A box counts as built here when
+/// it is
+/// - a `CloneBox` of a boxed union at a union type (`lin_tagged_clone`: a new shell, or the very same pointer only
+///   for a cached static box nothing frees; a `CloneBox` at a non-union type retains and forwards the same pointer), or
+/// - a `Coerce` of a payload that is not refcounted at all — a scalar, a literal, `Null` (`lin_box_int32`, the null
+///   box / null pointer: a fresh box, or a cached immortal one `lin_tagged_free_box` ignores, and never the box of a
+///   heap value).
+///
+/// Such a merge is never the same live box as a temp that is neither it nor one of the boxes it merges, so a
+/// `FreeBoxShellIfDistinct { val, other }` against it always frees `val`'s shell, and is a plain shell free of `val`
+/// plus a read of `other`. Two shapes in the corpus: the generic `max` / `min` (`if x > acc then x else acc` over a
+/// boxed accumulator, each arm a clone, guarded against the box of `acc`) and `minBy` / `maxBy` over a heap element
+/// type (the `for` body's `Int32 | Null` result, a merge of a boxed key and the null box, guarded against the box of
+/// the element). Computed once per function.
 fn fresh_box_merges(func: &LinFunction) -> HashMap<Temp, Vec<Temp>> {
-    let clones: HashSet<Temp> = func
+    let built: HashSet<Temp> = func
         .blocks
         .iter()
         .flat_map(|b| b.instructions.iter())
@@ -481,23 +498,37 @@ fn fresh_box_merges(func: &LinFunction) -> HashMap<Temp, Vec<Temp>> {
             {
                 Some(*dst)
             }
-            _ => None,
-        })
-        .collect();
-    func.blocks
-        .iter()
-        .flat_map(|b| b.instructions.iter())
-        .filter_map(|i| match i {
-            Instruction::Phi { dst, incomings, .. }
-                if !incomings.is_empty()
-                    && matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_))
-                    && incomings.iter().all(|(t, _)| clones.contains(t)) =>
+            Instruction::Coerce { dst, from_ty, .. }
+                if !conv::is_rc_type(from_ty) && !managed_ty(from_ty) && is_union(func, *dst) && matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_)) =>
             {
-                Some((*dst, incomings.iter().map(|(t, _)| *t).collect()))
+                Some(*dst)
             }
             _ => None,
         })
-        .collect()
+        .collect();
+    // A phi of such boxes, closed over phis of phis (the merge of an `if` nested in an `if`): to a fixed point,
+    // because a phi's incoming phi may be defined in a later block.
+    let mut merges: HashMap<Temp, Vec<Temp>> = HashMap::new();
+    loop {
+        let mut added = false;
+        for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            let Instruction::Phi { dst, incomings, .. } = i else { continue };
+            if incomings.is_empty() || merges.contains_key(dst) || !matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_)) {
+                continue;
+            }
+            if incomings.iter().all(|(t, _)| built.contains(t) || merges.contains_key(t)) {
+                // every temp `other` can be: each incoming AND, for an incoming that is itself a merge, its own
+                // boxes (so a `val` that is the inner phi blocks the free as well)
+                let leaves = incomings.iter().flat_map(|(t, _)| std::iter::once(*t).chain(merges.get(t).cloned().unwrap_or_default())).collect();
+                merges.insert(*dst, leaves);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    merges
 }
 
 /// Is `ty` a raw sum or nullable sum node type?
@@ -2536,9 +2567,10 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     stats.classes += n;
     for c in &classes {
         if why_on() {
-            // which array classes the pass leaves to the lowerer, and why (`LIN_RC_INSERT_WHY=1`)
+            // which classes the pass leaves to the lowerer, and why: the array ones with
+            // `LIN_RC_INSERT_WHY=1`, every one with `LIN_RC_INSERT_WHY=bad`
             if let (Some(why), Some(ty)) = (c.bad, c.rep.and_then(|r| func.temp_types.get(&r))) {
-                if matches!(ty, Type::Array(_) | Type::FixedArray(_)) {
+                if why_bad_all() || matches!(ty, Type::Array(_) | Type::FixedArray(_)) {
                     eprintln!("[rc-bad] {} :: {} :: {}", func.name.as_deref().unwrap_or("?"), why, format!("{ty:?}").chars().take(70).collect::<String>());
                 }
             }
