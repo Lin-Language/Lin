@@ -3129,7 +3129,7 @@ fn instantiate_generic_value_args(
                     continue;
                 };
                 let mut subs: HashMap<u32, Type> = HashMap::new();
-                for (j, (p, a)) in params.iter().zip(args.iter()).enumerate() {
+                for (p, a) in params.iter().zip(args.iter()) {
                     let is_value_arg = matches!(a, TypedExpr::LocalGet { slot, .. }
                         if state.generics.contains_key(slot) || state.aliases.contains_key(slot));
                     if is_value_arg {
