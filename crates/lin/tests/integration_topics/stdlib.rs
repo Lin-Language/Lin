@@ -35,3 +35,27 @@ print(toString(viaImp(["a", "b", "c"])))
     );
     assert_eq!(run(&main), vec!["21", "21"]);
 }
+
+#[test]
+fn test_generic_specialised_across_modules_calls_generic_and_anon_record_overload_members() {
+    let proj = TempProject::new("generic_overload_members", &[(
+        "lib.lin",
+        "val ident = <T>(x: T, n: Int32): T => x\n\
+         val ident = (x: String): String => \"${x}!\"\n\
+         val rd = (o: { \"a\": Int32 }): Int32 => o[\"a\"]\n\
+         val rd = (s: String): Int32 => 100\n\
+         export val viaIdent = <T>(xs: T[], v: T): T => ident(v, 1)\n\
+         export val viaRd = <T>(xs: T[]): Int32 => rd({ \"a\": 3, \"b\": 9 }) + rd(\"x\")\n",
+    )]);
+    let main = format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ viaIdent, viaRd }} from "{}"
+print(toString(viaIdent([1, 2], 41)))
+print(viaIdent(["a"], "s"))
+print(toString(viaRd(["a"])))
+"#,
+        proj.path("lib")
+    );
+    assert_eq!(run(&main), vec!["41", "s", "103"]);
+}
