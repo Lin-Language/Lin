@@ -684,50 +684,61 @@ impl Checker {
                     ));
                 }
 
-                // The export's declared type (the contract the mock must satisfy).
-                let expected = self
-                    .import_types
-                    .get(&(module_path.clone(), export_name.clone()))
-                    .cloned();
-
-                // Check the body against the real signature so drift is a compile error. The
-                // function-hint path uses expected param types as HINTS (an explicit annotation
-                // can override them), so verify structural compatibility explicitly afterwards —
-                // otherwise `replace double = (x: String): String => x` against `(Int32)=>Int32`
-                // would slip through and emit a mismatched-ABI symbol.
-                let typed_value = match &expected {
-                    Some(ty) => {
-                        let tv = self.check_expr(value, ty)?;
-                        let actual = tv.ty();
-                        if !self.types_compatible(&actual, ty) {
-                            return Err(Diagnostic::error(
-                                *span,
-                                format!(
-                                    "`replace {}` body has type `{}`, which does not match the import's declared type `{}` (ADR-046).",
-                                    name, actual, ty
-                                ),
-                            ));
-                        }
-                        tv
-                    }
-                    None => self.infer_expr(value)?,
-                };
-                let ty = expected.unwrap_or_else(|| typed_value.ty());
-                let is_function = matches!(ty, Type::Function { .. })
-                    && !self.import_value_exports.contains(&(module_path.clone(), export_name.clone()));
-
+                // An overloaded export (ADR-074) is one symbol per member; the mock is checked against
+                // and emitted under EVERY member symbol so a call resolving to any overload reaches it.
+                // A plain export is the single target `(declared type, canonical symbol)`.
                 let module_key: String = lin_common::mangle_module_key(&module_path);
-                let sym = format!("{}_{}", module_key, export_name);
+                let targets: Vec<(Option<Type>, String)> = match self
+                    .import_overloads
+                    .get(&(module_path.clone(), export_name.clone()))
+                {
+                    Some(members) if members.len() > 1 => {
+                        members.iter().map(|(t, sym)| (Some(t.clone()), sym.clone())).collect()
+                    }
+                    _ => vec![(
+                        self.import_types.get(&(module_path.clone(), export_name.clone())).cloned(),
+                        export_name.clone(),
+                    )],
+                };
 
-                self.replacements.push(crate::typed_ir::Replacement {
-                    sym,
-                    export_name: export_name.clone(),
-                    module_path: module_path.clone(),
-                    is_function,
-                    value: typed_value,
-                    ty,
-                    span: *span,
-                });
+                for (expected, symbol_name) in targets {
+                    // Check the body against the real signature so drift is a compile error. The
+                    // function-hint path uses expected param types as HINTS (an explicit annotation
+                    // can override them), so verify structural compatibility explicitly afterwards:
+                    // otherwise `replace double = (x: String): String => x` against `(Int32)=>Int32`
+                    // would slip through and emit a mismatched-ABI symbol.
+                    let typed_value = match &expected {
+                        Some(ty) => {
+                            let tv = self.check_expr(value, ty)?;
+                            let actual = tv.ty();
+                            if !self.types_compatible(&actual, ty) {
+                                return Err(Diagnostic::error(
+                                    *span,
+                                    format!(
+                                        "`replace {}` body has type `{}`, which does not match the declared type `{}` (ADR-046).",
+                                        name, actual, ty
+                                    ),
+                                ));
+                            }
+                            tv
+                        }
+                        None => self.infer_expr(value)?,
+                    };
+                    let ty = expected.unwrap_or_else(|| typed_value.ty());
+                    let is_function = matches!(ty, Type::Function { .. })
+                        && !self.import_value_exports.contains(&(module_path.clone(), export_name.clone()));
+
+                    self.replacements.push(crate::typed_ir::Replacement {
+                        sym: format!("{}_{}", module_key, symbol_name),
+                        export_name: symbol_name,
+                        binding_name: export_name.clone(),
+                        module_path: module_path.clone(),
+                        is_function,
+                        value: typed_value,
+                        ty,
+                        span: *span,
+                    });
+                }
 
                 // No runtime statement; lowering handles emission.
                 Ok(TypedStmt::Expr(TypedExpr::NullLit(*span)))
