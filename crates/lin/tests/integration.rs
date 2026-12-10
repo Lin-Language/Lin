@@ -9352,6 +9352,35 @@ fn test_worker_private_state_under_asan_and_leak_detector() {
     }
 }
 
+/// The CSV field intern table's immortal strings are reachable only through a thread-local table, so
+/// the ASan runtime must register them as roots or LeakSanitizer reports them at exit.
+#[test]
+fn test_csv_interned_fields_are_not_reported_as_a_leak() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { recordRows } from "std/csv"
+import { readStream } from "std/stream"
+import { writeFile } from "std/fs"
+import { reduce } from "std/iter"
+
+val run = (path: String): String =>
+  writeFile(path, "a,b\nx1,y1\nx2,y2\nx1,y3\n")
+  val outcome = readStream(path)
+    .recordRows()
+    .reduce("", (acc, rec) => "${acc}${rec["a"]}${rec["b"]};")
+  match outcome
+    is Error => "ERR"
+    else => outcome
+print(run("/tmp/lin_csv_intern_leak.csv"))
+"#;
+    let require = std::env::var_os("LIN_REQUIRE_ASAN_RUNTIME").is_some();
+    let asan_rt = workspace_root().join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a");
+    assert!(!require || asan_rt.exists(), "LIN_REQUIRE_ASAN_RUNTIME is set but the ASan runtime is not built");
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, vec!["x1y1;x2y2;x1y3;"]);
+    }
+}
+
 /// A frozen graph created inside a function (string, array of records, bare record, scalar array, sum
 /// node, nullable record) leaves no LeakSanitizer report. `LIN_REQUIRE_ASAN_RUNTIME=1` turns a missing
 /// ASan runtime into a failure instead of a skip.

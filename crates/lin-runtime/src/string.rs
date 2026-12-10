@@ -152,8 +152,16 @@ pub(crate) unsafe fn intern_csv_field_in(
     }
     (*ptr).hash = fnv1a_bytes_str(bytes);
     map.insert(bytes.to_vec().into_boxed_slice(), ptr);
+    #[cfg(feature = "lsan-roots")]
+    CSV_INTERNED_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).push(ptr as usize);
     ptr
 }
+
+/// The interned strings are only reachable through the per-thread table, which is dropped when its
+/// thread exits (the values have no `Drop`). The `lsan-roots` build (the ASan runtime) also records
+/// each one in a static so LeakSanitizer sees the deliberately immortal strings as reachable.
+#[cfg(feature = "lsan-roots")]
+static CSV_INTERNED_ROOTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 /// Read out the CSV intern stats (hits, misses, distinct count) for a given thread and print them
 /// to stderr. Used by the bench/gate to validate the intern mechanism is firing.
