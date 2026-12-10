@@ -33546,8 +33546,8 @@ print("${shape({ "kind": "a", "n": 1 })}${shape({ "kind": "b", "n": 1 })}${shape
     );
     let shape = ir_function(&ir, "shape");
     assert!(
-        shape.contains("@lin_tagged_eq"),
-        "an object-shape match must still dispatch through lin_tagged_eq:\n{shape}"
+        shape.contains("@lin_value_has_field") && !shape.contains("@lin_box_str") && !shape.contains("@lin_tagged_eq"),
+        "an object-shape match tests the field inline without boxing the literal:\n{shape}"
     );
     let out = run(src);
     assert_eq!(out, vec!["str-hi int-7 str int", "AB?"]);
@@ -42236,6 +42236,104 @@ range(0, 600000).for(i =>
 print(t)
 "#);
     assert_eq!(output, vec!["1200000"]);
+}
+
+#[test]
+fn test_literal_discriminant_patterns_match_without_boxing_the_literal() {
+    // #677: `is Error` / `is { "type": "lit" }` compare the field against the literal inline.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString } from "std/string"
+type Ok = { "type": "ok", "value": Int64 }
+type Fail = { "type": "fail", "code": Int64 }
+val mk = (x: Int64): Int64 | Error =>
+  if x % 7 == 0 then { "type": "error", "message": "bad" } else x
+val addOne = (v: Int64 | Error): Int64 | Error =>
+  match v
+    is Error => v
+    else => v + 1
+val kind = (r: Ok | Fail): String =>
+  match r
+    is { "type": "ok" } => "ok"
+    is { "type": "fail" } => "fail"
+val any = (v: AnyVal): String =>
+  match v
+    is { "type": "error" } => "error"
+    is { "type": "ok" } => "ok"
+    else => "other"
+var n = 0i64
+var k = 0
+range(0, 300000).for(i =>
+  val r = addOne(mk(i))
+  match r
+    is Error => n = n + 1
+    else => n = n + 2
+  val o: Ok | Fail = if i % 2 == 0 then { "type": "ok", "value": i } else { "type": "fail", "code": i }
+  if kind(o) == "ok" then k = k + 1
+)
+print(n)
+print(k)
+print(any({ "type": "error", "message": "m" }))
+print(any({ "type": "ok" }))
+print(any({ "type": "okay" }))
+print(any({ "type": 5 }))
+print(any({ "kind": "error" }))
+print(any({ "type": null }))
+print(any(null))
+print(any("error"))
+print(any(7))
+print(any([1, 2]))
+"#);
+    assert_eq!(output, vec!["557142", "150000", "error", "ok", "other", "other", "other", "other", "other", "other", "other", "other"]);
+}
+
+#[test]
+fn test_literal_compare_fallback_operand_shapes_balance() {
+    // #677 review: a literal compared against sum-node / nullable-record / plain-string operands and
+    // at several sites in different branches keeps one box per literal, freed on every path.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type A = { "kind": "a", "n": Int32 }
+type B = { "kind": "b", "s": String }
+type Sum = A | B
+type Rec = { "type": "x", "v": Int32 }
+val sumKind = (v: Sum): String =>
+  match v
+    is { "kind": "a" } => "a"
+    is { "kind": "b" } => "b"
+val nullableKind = (r: Rec | Null): String =>
+  match r
+    is { "type": "x" } => "x"
+    else => "none"
+val branchy = (c: Boolean, v: AnyVal): Int32 =>
+  if c then
+    match v
+      is { "type": "error" } => 1
+      else => 2
+  else
+    match v
+      is { "type": "error" } => 3
+      else => 4
+val plain = (s: String, t: String | Null): Int32 =>
+  (if s == "error" then 1 else 0) + (if t == "error" then 10 else 0) + (if t != "error" then 100 else 0)
+var t = 0
+range(0, 200000).for(i =>
+  val sv: Sum = if i % 2 == 0 then { "kind": "a", "n": i } else { "kind": "b", "s": "q" }
+  if sumKind(sv) == "a" then t = t + 1
+  val r: Rec | Null = if i % 3 == 0 then null else { "type": "x", "v": i }
+  if nullableKind(r) == "x" then t = t + 1
+  val e: AnyVal = if i % 5 == 0 then { "type": "error" } else { "type": "ok" }
+  t = t + branchy(i % 2 == 0, e)
+  t = t + plain(if i % 4 == 0 then "error" else "fine", if i % 6 == 0 then null else if i % 2 == 0 then "error" else "z")
+)
+print(t)
+print(branchy(true, { "type": "error" }))
+print(branchy(false, { "type": "error" }))
+print(branchy(true, null))
+print(nullableKind(null))
+print(plain("error", null))
+"#);
+    assert_eq!(output, vec!["14843393", "1", "3", "2", "none", "101"]);
 }
 
 #[test]
