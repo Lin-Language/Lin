@@ -50407,3 +50407,486 @@ print(r["message"])
     assert_eq!(out.len(), 1);
     assert!(out[0].contains("array length -5 is negative"), "got {out:?}");
 }
+
+/// #588: a sealed record crossing the closure ABI is boxed by pointer (`TAG_RECORD`) and read back
+/// through the same-descriptor alias. A closure that mutates its record argument therefore mutates
+/// the caller's record, exactly as a direct call does (`101`, `101` below).
+#[test]
+fn test_closure_record_abi_boxes_by_pointer() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+
+type P = { "x": Int64, "y": Int64 }
+type W = { "x": Int64, "y": Int64, "z": Int64 }
+type R = { "y": Int64, "x": Int64 }
+type N = { "name": String, "p": P }
+
+val sum = (a1: P): Int64 => a1["y"] + a1["x"]
+val dbl = (a2: P): Int64 => a2["y"] * 2 + a2["x"]
+val fs: ((P) => Int64)[] = [sum, dbl]
+val p0: P = { "x": 5, "y": 1 }
+print(toString(fs[0](p0)))
+print(toString(fs[1](p0)))
+
+val w0: W = { "x": 1, "y": 2, "z": 3 }
+print(toString(fs[0](w0)))
+val r0: R = { "y": 10, "x": 20 }
+print(toString(fs[1](r0)))
+
+val nm = (n1: N): String => "${n1["name"]}${n1["p"]["x"]}"
+val gs: ((N) => String)[] = [nm]
+val n0: N = { "name": "abc", "p": { "x": 7, "y": 8 } }
+print(gs[0](n0))
+
+val bump = (a3: P): Int64 =>
+  a3["x"] = a3["x"] + 100
+  a3["x"]
+val hs: ((P) => Int64)[] = [bump]
+val q0: P = { "x": 1, "y": 2 }
+print(toString(hs[0](q0)))
+print(toString(q0["x"]))
+
+val ident = (a4: P): P => a4
+val mk = (a5: P): P => { "x": a5["y"] + 1, "y": a5["x"] }
+val rs: ((P) => P)[] = [ident, mk]
+val ra = rs[0](p0)
+val rb = rs[1](p0)
+print(toString(ra["x"] + ra["y"]))
+print("${rb["x"]} ${rb["y"]}")
+
+val cap: P = { "x": 40, "y": 2 }
+val getcap = (a6: P): P => cap
+val cs: ((P) => P)[] = [getcap]
+val rc = cs[0](p0)
+print(toString(rc["x"]))
+
+val add3 = (k: Int64, a7: P): Int64 => k + a7["x"]
+val ps: ((Int64, P) => Int64)[] = [add3]
+print(toString(ps[0](3, p0)))
+
+val add3b = (a: P, k: Int64): Int64 => k + a["x"]
+val psb: ((P, Int64) => Int64)[] = [add3b]
+val partb = psb[0](p0,)
+print(toString(partb(3)))
+
+val narrowb = (a: { "x": Int64 }): Int64 => a["x"] + 1
+val ns: (({ "x": Int64 }) => Int64)[] = [narrowb]
+print(toString(ns[0](w0)))
+
+val wide = (a: W): W => a
+val ws2: ((W) => W)[] = [wide]
+val w1 = ws2[0](w0)
+print(toString(w1["z"]))
+
+val job = (a: P): Int64 => a["x"] * 2
+val th = async(() => job(p0))
+print(toString(await(th)))
+
+val anyf = (a: AnyVal): Int64 => 1
+val af: ((AnyVal) => Int64)[] = [anyf]
+print(toString(af[0](p0)))
+"#;
+    let expected = vec!["6", "7", "3", "40", "abc7", "101", "101", "6", "2 5", "40", "8", "8", "2", "3", "10", "1"];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #588: the by-pointer record box is released by the caller (arguments) and after projection
+/// (returns); live allocations must not grow with the call count.
+#[test]
+fn test_closure_record_abi_does_not_leak_per_call() {
+    let prog = |n: u32| format!(r#"import {{ for, range }} from "std/iter"
+import {{ length }} from "std/array"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+type P = {{ "x": Int64, "y": Int64 }}
+type W = {{ "x": Int64, "y": Int64, "z": Int64 }}
+type R = {{ "y": Int64, "x": Int64 }}
+type N = {{ "name": String, "p": P }}
+
+val sum = (a1: P): Int64 => a1["y"] + a1["x"]
+val dbl = (a2: P): Int64 => a2["y"] * 2 + a2["x"]
+val p0: P = {{ "x": 5, "y": 1 }}
+val w0: W = {{ "x": 1, "y": 2, "z": 3 }}
+val r0: R = {{ "y": 10, "x": 20 }}
+val n0: N = {{ "name": "abc", "p": {{ "x": 7, "y": 8 }} }}
+val cap: P = {{ "x": 40, "y": 2 }}
+val getcap = (a6: P): P => cap
+val ident = (a4: P): P => a4
+val mk = (a5: P): P => {{ "x": a5["y"] + 1, "y": a5["x"] }}
+val nm = (n1: N): String => "${{n1["name"]}}${{n1["p"]["x"]}}"
+val bump = (a3: P): Int64 =>
+  a3["x"] = a3["x"] + 1
+  a3["x"]
+val add3 = (k: Int64, a7: P): Int64 => k + a7["x"]
+val fs: ((P) => Int64)[] = [sum, dbl, bump]
+val rs: ((P) => P)[] = [ident, mk, getcap]
+val gs: ((N) => String)[] = [nm]
+val ps: ((Int64, P) => Int64)[] = [add3]
+var acc: Int64 = 0
+range(0, {n}).for(i =>
+  val q: P = {{ "x": i, "y": 2 }}
+  acc = acc + fs[i % 3](p0) + fs[0](w0) + fs[1](r0) + fs[2](q) + ps[0](1, q)
+  val a = rs[i % 3](q)
+  acc = acc + a["x"] + a["y"] + length(gs[0](n0))
+)
+print(toString(acc))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(100), "closure_rec_a"),
+        live_allocs_with_leak_runtime(&prog(1000), "closure_rec_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with the call count ({a} -> {b})");
+}
+
+/// #588 review: through a function value the closure ABI behaves exactly like the equivalent direct
+/// call whatever the callee's real parameter/return types are: a record returned where a union is
+/// expected is the callee's record (not a copy), a record passed to a union-typed parameter is the
+/// caller's record, and a record bound by partial application is shared like one passed in a full call.
+#[test]
+fn test_closure_record_abi_matches_direct_calls() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type P = { "x": Int64, "y": Int64 }
+
+val cap1: P = { "x": 40, "y": 2 }
+val cap2: P = { "x": 40, "y": 2 }
+val getcap1 = (a: P): P => cap1
+val getcap2 = (a: P): P => cap2
+val cs: ((P) => AnyVal)[] = [getcap2]
+val p0: P = { "x": 5, "y": 1 }
+val d: AnyVal = getcap1(p0)
+d["x"] = 0
+val r = cs[0](p0)
+r["x"] = 0
+print(toString(cap1["x"]))
+print(toString(cap2["x"]))
+
+val g = (m: AnyVal): Int64 =>
+  m["x"] = 99
+  0
+val hs: ((P) => Int64)[] = [g]
+val e0: P = { "x": 5, "y": 1 }
+val e1: P = { "x": 5, "y": 1 }
+g(e0)
+hs[0](e1)
+print(toString(e0["x"]))
+print(toString(e1["x"]))
+
+val bumpk = (a: P, k: Int64): Int64 =>
+  a["x"] = a["x"] + k
+  a["x"]
+val bs: ((P, Int64) => Int64)[] = [bumpk]
+val q0: P = { "x": 1, "y": 2 }
+val q1: P = { "x": 1, "y": 2 }
+val q2: P = { "x": 1, "y": 2 }
+val q3: P = { "x": 1, "y": 2 }
+bumpk(q0, 100)
+bs[0](q1, 100)
+val part = bs[0](q2,)
+part(100)
+val dpart = bumpk(q3,)
+dpart(100)
+print(toString(q0["x"]))
+print(toString(q1["x"]))
+print(toString(q2["x"]))
+print(toString(q3["x"]))
+"#;
+    let expected = vec!["0", "0", "99", "99", "101", "101", "101", "101"];
+    assert_eq!(run(src), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+#[test]
+fn test_closure_record_abi_union_paths_do_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ for, range }} from "std/iter"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+type P = {{ "x": Int64, "y": Int64 }}
+val cap: P = {{ "x": 40, "y": 2 }}
+val getcap = (a: P): P => cap
+val cs: ((P) => AnyVal)[] = [getcap]
+val g = (m: AnyVal): Int64 =>
+  m["x"]
+val hs: ((P) => Int64)[] = [g]
+val bumpk = (a: P, k: Int64): Int64 =>
+  a["x"] = a["x"] + k
+  a["x"]
+val bs: ((P, Int64) => Int64)[] = [bumpk]
+var acc: Int64 = 0
+range(0, {n}).for(i =>
+  val q: P = {{ "x": i, "y": 2 }}
+  val r = cs[0](q)
+  val part = bs[0](q,)
+  acc = acc + hs[0](q) + r["x"] + part(1)
+)
+print(toString(acc))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(500), "closure_rec_u_a"),
+        live_allocs_with_leak_runtime(&prog(2000), "closure_rec_u_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with the call count ({a} -> {b})");
+}
+
+const PARAMS: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type P = { "x": Int64, "y": Int64 }
+type W = { "x": Int64, "y": Int64, "z": Int64 }
+type N = { "x": Int64 }
+
+val fa = (m: P, k: Int64): Int64 =>
+  m["x"] = 99
+  k
+val fn = (m: N, k: Int64): Int64 =>
+  m["x"] = 99
+  k
+val fv = (m: AnyVal, k: Int64): Int64 =>
+  m["x"] = 99
+  k
+val fu = (m: P | Null, k: Int64): Int64 =>
+  if m is Null then k else
+    m["x"] = 99
+    k
+
+val mk = (): P => { "x": 1, "y": 2 }
+val sa: ((P, Int64) => Int64)[] = [fa, fn, fv, fu]
+val sv: ((AnyVal, Int64) => Int64)[] = [fv]
+
+val e1 = mk()
+fa(e1, 0)
+val e2 = mk()
+fn(e2, 0)
+val e3 = mk()
+fv(e3, 0)
+val e4 = mk()
+fu(e4, 0)
+print("direct A N V U: ${e1["x"]} ${e2["x"]} ${e3["x"]} ${e4["x"]}")
+
+val c1 = mk()
+sa[0](c1, 0)
+val c2 = mk()
+sa[1](c2, 0)
+val c3 = mk()
+sa[2](c3, 0)
+val c4 = mk()
+sa[3](c4, 0)
+print("typed  A N V U: ${c1["x"]} ${c2["x"]} ${c3["x"]} ${c4["x"]}")
+
+val v3 = mk()
+sv[0](v3, 0)
+print("anyval-array V: ${v3["x"]}")
+
+val d1 = mk()
+val pd1 = fa(d1,)
+pd1(0)
+val d2 = mk()
+val pd2 = fn(d2,)
+pd2(0)
+val d3 = mk()
+val pd3 = fv(d3,)
+pd3(0)
+val d4 = mk()
+val pd4 = fu(d4,)
+pd4(0)
+print("dpart  A N V U: ${d1["x"]} ${d2["x"]} ${d3["x"]} ${d4["x"]}")
+
+val p1 = mk()
+val q1 = sa[0](p1,)
+q1(0)
+val p2 = mk()
+val q2 = sa[1](p2,)
+q2(0)
+val p3 = mk()
+val q3 = sa[2](p3,)
+q3(0)
+val p4 = mk()
+val q4 = sa[3](p4,)
+q4(0)
+print("tpart  A N V U: ${p1["x"]} ${p2["x"]} ${p3["x"]} ${p4["x"]}")
+val p5 = mk()
+val q5 = sv[0](p5,)
+q5(0)
+print("vpart V: ${p5["x"]}")
+"#;
+
+const RETURNS: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type P = { "x": Int64, "y": Int64 }
+type W = { "x": Int64, "y": Int64, "z": Int64 }
+type NN = { "x": Int64 }
+
+val mkw = (): W => { "x": 1, "y": 2, "z": 3 }
+val cw1: W = mkw()
+val cw2: W = mkw()
+val cw3: W = mkw()
+val cw4: W = mkw()
+val cw5: W = mkw()
+val cw6: W = mkw()
+val cw7: W = mkw()
+val f1 = (a: P): W => cw1
+val f2 = (a: P): W => cw2
+val f3 = (a: P): W => cw3
+val f4 = (a: P): W => cw4
+val f5 = (a: P): W => cw5
+val f6 = (a: P): W => cw6
+val f7 = (a: P): W => cw7
+val p0: P = { "x": 5, "y": 1 }
+
+val r1: P = f1(p0)
+r1["x"] = 0
+
+val sw: ((P) => W)[] = [f2]
+val sp: ((P) => P)[] = [f3]
+val sa: ((P) => AnyVal)[] = [f4]
+val sn: ((P) => NN)[] = [f5]
+val r2: W = sw[0](p0)
+r2["x"] = 0
+val r3: P = sp[0](p0)
+r3["x"] = 0
+val r4 = sa[0](p0)
+r4["x"] = 0
+val r5 = sn[0](p0)
+r5["x"] = 0
+val d6: AnyVal = f6(p0)
+d6["x"] = 0
+val d7: NN = f7(p0)
+d7["x"] = 0
+print("direct W as P: ${cw1["x"]}")
+print("closure typed W ${cw2["x"]}  P ${cw3["x"]}  AnyVal ${cw4["x"]}  NN ${cw5["x"]}")
+print("direct AnyVal ${cw6["x"]} NN ${cw7["x"]}")
+"#;
+
+const GENERIC: &str = r#"import { print } from "std/io"
+import { for } from "std/iter"
+type P = { "x": Int64, "y": Int64 }
+val mk = (): P => { "x": 1, "y": 2 }
+val apply = <T>(v: T, f: (T) => Int64): Int64 => f(v)
+val bump = (m: P): Int64 =>
+  m["x"] = 99
+  0
+val bumpv = (m: AnyVal): Int64 =>
+  m["x"] = 99
+  0
+val e1 = mk()
+bump(e1)
+val e2 = mk()
+apply(e2, bump)
+val e3 = mk()
+apply(e3, m =>
+  m["x"] = 99
+  0
+)
+val e4 = mk()
+val arr: P[] = [e4]
+arr.for(m =>
+  m["x"] = 99
+)
+val e5 = mk()
+apply(e5, bumpv)
+print("direct ${e1["x"]} apply ${e2["x"]} lambda ${e3["x"]} for ${e4["x"]} applyAnyVal ${e5["x"]}")
+val cap: P = mk()
+val fnr = (a: P): P | Null => cap
+val snr: ((P) => P | Null)[] = [fnr]
+val n1 = fnr(e1)
+if n1 is Null then print("null") else
+  n1["x"] = 77
+print("cap direct ${cap["x"]}")
+val n2 = snr[0](e1)
+if n2 is Null then print("null") else
+  n2["x"] = 55
+print("cap closure ${cap["x"]}")
+"#;
+
+/// #588 review: aliasing of a record across a call must not depend on how the callee is reached.
+/// For each callee parameter type (exact record, narrower record, `AnyVal`, `P | Null`) the
+/// mutation visible to the caller is the direct call's, whether the callee is called directly,
+/// through a typed function-value array, through an `AnyVal`-typed one, or partially applied; the
+/// same holds for returns viewed as the exact, a wider, a narrower, a union or an `AnyVal` type, and
+/// for generic callbacks (a `TypeVar` parameter, monomorphised).
+#[test]
+fn test_closure_record_abi_matrix_matches_direct_calls() {
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        (PARAMS, vec![
+            "direct A N V U: 99 1 99 99",
+            "typed  A N V U: 99 1 99 99",
+            "anyval-array V: 99",
+            "dpart  A N V U: 99 1 99 99",
+            "tpart  A N V U: 99 1 99 99",
+            "vpart V: 99",
+        ]),
+        (RETURNS, vec![
+            "direct W as P: 1",
+            "closure typed W 0  P 1  AnyVal 0  NN 1",
+            "direct AnyVal 0 NN 1",
+        ]),
+        (GENERIC, vec![
+            "direct 99 apply 99 lambda 99 for 99 applyAnyVal 99",
+            "cap direct 77",
+            "cap closure 55",
+        ]),
+    ];
+    for (src, expected) in cases {
+        assert_eq!(run(src), expected);
+        if let Some(output) = run_asan_case(src, true, true) {
+            assert_eq!(output, expected);
+        }
+    }
+}
+
+#[test]
+fn test_closure_record_abi_matrix_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ for, range }} from "std/iter"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+type P = {{ "x": Int64, "y": Int64 }}
+type W = {{ "x": Int64, "y": Int64, "z": Int64 }}
+type N = {{ "x": Int64 }}
+
+val fa = (m: P, k: Int64): Int64 => m["x"] + k
+val fn = (m: N, k: Int64): Int64 => m["x"] + k
+val fv = (m: AnyVal, k: Int64): Int64 => m["x"] + k
+val fu = (m: P | Null, k: Int64): Int64 => if m is Null then k else m["x"] + k
+val sa: ((P, Int64) => Int64)[] = [fa, fn, fv, fu]
+val sv: ((AnyVal, Int64) => Int64)[] = [fv]
+val cw: W = {{ "x": 1, "y": 2, "z": 3 }}
+val fw = (a: P): W => cw
+val sw: ((P) => W)[] = [fw]
+val sp: ((P) => P)[] = [fw]
+val sy: ((P) => AnyVal)[] = [fw]
+val sn: ((P) => N)[] = [fw]
+var acc: Int64 = 0
+range(0, {n}).for(i =>
+  val q: P = {{ "x": i, "y": 2 }}
+  val part = sa[i % 4](q,)
+  val w: W = sw[0](q)
+  val p: P = sp[0](q)
+  val nn: N = sn[0](q)
+  val y = sy[0](q)
+  acc = acc + sa[0](q, 1) + sa[1](q, 1) + sa[2](q, 1) + sa[3](q, 1) + sv[0](q, 1) + part(1) + w["x"] + p["x"] + nn["x"] + y["x"] + fa(q, 1)
+)
+print(toString(acc))
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(500), "closure_rec_m_a"),
+        live_allocs_with_leak_runtime(&prog(2000), "closure_rec_m_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with the call count ({a} -> {b})");
+}
