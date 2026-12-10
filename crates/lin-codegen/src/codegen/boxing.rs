@@ -154,11 +154,11 @@ impl<'ctx> Codegen<'ctx> {
     /// reclaim the box `box_arg_for_runtime` created (the caller owns it; an already-boxed union
     /// argument was passed through and is untouched). A raw sum value was materialised into a fresh
     /// map owned by the box alone, so it is released in full. A scalar / string / array / function /
-    /// map was boxed BORROWING its payload, so only the 16-byte shell is freed (cached small-int and
+    /// map / unsealed object was boxed BORROWING its payload (`lin_box_map` takes no reference), so only the
+    /// 16-byte shell is freed (cached small-int and
     /// bool boxes are immutable statics that `lin_tagged_free_box` skips). A value whose boxing yields
     /// a fresh owned payload (`box_value_yields_fresh_owned`, e.g. a sealed record materialised into
-    /// a map) is released in full. Other kinds (unsealed objects, whose boxing may retain) are left
-    /// as they were.
+    /// a map) is released in full. Other kinds are left as they were.
     pub(crate) fn release_materialised_sum_box(&mut self, orig: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool, repr: Option<&lin_ir::repr::Repr>) {
         if boxed == orig || !boxed.is_pointer_value() {
             return;
