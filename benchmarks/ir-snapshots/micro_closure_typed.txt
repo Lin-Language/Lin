@@ -1,3 +1,3 @@
 __lin_fn_6: lin_panic=1
 main: lin_array_alloc=4 lin_array_get=4 lin_array_push=6 lin_array_release=4 lin_box_float64=2 lin_box_int32=1 lin_box_int64=3 lin_box_str=4 lin_closure_release=5 lin_panic=2 lin_string_release=3 lin_tagged_free_box=7 lin_tagged_free_box_if_distinct=4 lin_tagged_release=3 lin_unbox_float64=1 lin_unbox_int32=1 lin_unbox_int64=2 lin_unbox_ptr=4
-mk: lin_alloc=2
+mk: lin_alloc=1
