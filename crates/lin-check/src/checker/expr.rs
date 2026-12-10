@@ -1014,7 +1014,7 @@ impl Checker {
             ));
         }
         let result_type = match &obj_ty {
-            Type::Array(elem) => *elem.clone(),
+            Type::Array(elem) => self.unroll_named_record_elem(*elem.clone()),
             Type::FixedArray(elems) => {
                 if let TypedExpr::IntLit(idx, _, _) = typed_key {
                     elems.get(idx as usize).cloned().unwrap_or(Type::Null)
@@ -1264,6 +1264,20 @@ impl Checker {
         Ok(TypedExpr::Index { object: Box::new(typed_obj), key: Box::new(typed_key), result_type, span })
     }
 
+    /// The type a destructured field `key` of a nullable record (`R | Null`) binds at: `r["key"]`'s
+    /// type, the field widened with `Null` (§7.1-7.2: a read through `Null` is `Null`), so destructuring
+    /// a null source binds every field to null (#573). `None` when `ty` is not `R | Null`.
+    pub(crate) fn nullable_record_field_ty(&self, ty: &Type, key: &str) -> Option<Type> {
+        let inner = ty.without_null()?;
+        let body = match &inner {
+            Type::Named(n) => self.expand_alias_record(n)?,
+            other => other.clone(),
+        };
+        let Type::Object { fields, .. } = body else { return None };
+        let field = fields.get(key).cloned().unwrap_or(Type::Null);
+        Some(Type::flatten_union(vec![field, Type::Null]))
+    }
+
     /// Resolve a `Type::Named` to its underlying non-`Named` body via the type environment,
     /// peeling chained aliases (`type A = B; type B = { … }`). Cycle-guarded: a self-referential
     /// alias that never reaches a concrete body (`type T = T`, or a recursive union with no
@@ -1325,6 +1339,20 @@ impl Checker {
             );
         }
         ty
+    }
+
+    /// ADR-095 for an array element: a recursive record's array field (`type Tree = { "kids": Tree[] }`)
+    /// keeps the cycle-breaking `Array(Named("Tree"))`, so `xs[i]` read a bare `Named("Tree")` whose
+    /// static type hides the record. Flowing into a `Tree`-typed slot (a `: Tree` return, #569) it was
+    /// carried as the array's `TaggedVal*` box but read as a sealed struct. Unroll the element ONE
+    /// level to the sealed record body at the read, so the read projects the boxed element into a
+    /// fresh struct. The array's own type stays `Named`, so its (boxed) representation is unchanged.
+    pub(crate) fn unroll_named_record_elem(&self, ty: Type) -> Type {
+        let Type::Named(n) = &ty else { return ty };
+        match self.expand_alias_record(n) {
+            Some(body) if matches!(body, Type::Object { sealed: true, .. }) && Type::sealed_fields(&body).is_some() => body,
+            _ => ty,
+        }
     }
 
     pub(crate) fn resolve_named_body(&self, ty: &Type) -> Option<Type> {
@@ -1450,7 +1478,7 @@ impl Checker {
             ));
         }
         let result_type = match obj_ty {
-            Type::Array(elem) => *elem.clone(),
+            Type::Array(elem) => self.unroll_named_record_elem(*elem.clone()),
             Type::FixedArray(elems) => {
                 if let TypedExpr::IntLit(idx, _, _) = typed_key {
                     elems.get(idx as usize).cloned().unwrap_or(Type::Null)
