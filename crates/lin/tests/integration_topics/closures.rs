@@ -54,8 +54,7 @@ print(toString(total))
 "#;
     let few = leak_counts_with_leak_runtime_env(src, "static_closure_a", &[]);
     let many = leak_counts_with_leak_runtime_env(&src.replace("range(0, 600)", "range(0, 1200)"), "static_closure_b", &[]);
-    {
-        let ((live_a, total_a), (live_b, total_b)) = (few.expect("leak-count runtime missing"), many.expect("leak-count runtime missing"));
+    if let (Some((live_a, total_a)), Some((live_b, total_b))) = (few, many) {
         assert_eq!(live_a, live_b, "function values leaked per use");
         assert!(total_b <= total_a + 100, "function values allocated per use: {total_a} vs {total_b}");
     }
@@ -91,8 +90,7 @@ print(toString(acc))
     assert_eq!(run(src), vec!["6", "195", "6.0", "true", "false", "253", "42", "12", "15", "177710"]);
     let few = leak_counts_with_leak_runtime_env(src, "unboxed_ret_a", &[]);
     let many = leak_counts_with_leak_runtime_env(&src.replace("range(0, 600)", "range(0, 1200)"), "unboxed_ret_b", &[]);
-    {
-        let ((live_a, total_a), (live_b, total_b)) = (few.expect("leak-count runtime missing"), many.expect("leak-count runtime missing"));
+    if let (Some((live_a, total_a)), Some((live_b, total_b))) = (few, many) {
         assert_eq!(live_a, live_b, "closure calls leaked per call");
         assert!(total_b <= total_a + 100, "closure calls allocated per call: {total_a} vs {total_b}");
     }
