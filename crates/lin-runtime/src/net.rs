@@ -42,7 +42,7 @@ static REGISTRY: Mutex<Option<HashMap<i32, SocketKind>>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut HashMap<i32, SocketKind>) -> R) -> R {
     // Recover from a poisoned lock instead of `.unwrap()`-panicking: these registry ops run
-    // from `extern "C"` functions, where unwinding is UB / process abort. Poisoning only means a
+    // from runtime entry points that must not unwind on a poisoned lock. Poisoning only means a
     // prior thread panicked while holding the guard (plausible: handler closures run user code
     // under this registry on worker/async paths). The HashMap itself stays consistent, so we take
     // the inner guard and carry on.
@@ -155,7 +155,7 @@ pub unsafe extern "C" fn lin_udp_recv(fd: i32, buf: *const u8) -> *mut u8 {
 /// udpRecvFrom: (fd, buf) => Datagram | Null | Error. The call passes `Datagram`'s descriptors
 /// (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_udp_recv_from(fd: i32, buf: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_udp_recv_from(fd: i32, buf: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let (data, cap) = match buf_parts(buf) {
         Some(p) => p,
         None => return make_error_tagged("invalid buffer"),
@@ -248,7 +248,7 @@ pub unsafe extern "C" fn lin_tcp_listen(port: i32) -> *mut u8 {
 /// tcpAccept: (fd) => TcpPeer | Null | Error. The accepted stream is registered under its own fd.
 /// Null = would-block (listener is non-blocking). The call passes `TcpPeer`'s descriptors (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_tcp_accept(fd: i32, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_tcp_accept(fd: i32, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let result = with_registry(|m| match m.get(&fd) {
         Some(SocketKind::TcpListener(listener)) => Some(listener.accept()),
         _ => None,

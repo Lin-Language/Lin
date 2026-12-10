@@ -737,7 +737,7 @@ unsafe fn pack_named_payload_impl(
                     crate::memory::lin_rc_retain(payload as *mut u32);
                     payload as *mut u8
                 } else if (tag == TAG_MAP || tag == TAG_RECORD) && !nested.is_null() {
-                    let proj: unsafe extern "C" fn(*mut crate::map::LinMap) -> *mut u8 = std::mem::transmute(nested);
+                    let proj: unsafe extern "C-unwind" fn(*mut crate::map::LinMap) -> *mut u8 = std::mem::transmute(nested);
                     let map = crate::map::lin_union_force_to_map(tv as *const u8);
                     let n = proj(map);
                     crate::map::lin_map_release(map);
@@ -1525,7 +1525,7 @@ unsafe fn check_set_field_kind(nkind: u32, val: *const u8, key: &[u8]) {
 /// slot kind: the old heap value is released, the new one retained (the box keeps its own
 /// reference). An unknown key is a no-op (a record can never gain a field).
 #[no_mangle]
-pub unsafe extern "C" fn lin_record_set_field(sealed: *mut u8, key: *const crate::string::LinString, val: *const u8) {
+pub unsafe extern "C-unwind" fn lin_record_set_field(sealed: *mut u8, key: *const crate::string::LinString, val: *const u8) {
     if sealed.is_null() || key.is_null() {
         return;
     }
@@ -2200,7 +2200,7 @@ mod repr_invariant_tests {
 /// `lin_common::tags::RUNTIME_RECORD_FFI` (the list lowering checks the stdlib decls against).
 macro_rules! runtime_record_ffi {
     ($($m:ident :: $f:ident ($($a:ty),*);)*) => {
-        $(const _: unsafe extern "C" fn($($a,)* *const u8, *const u8) -> *mut u8 = crate::$m::$f;)*
+        $(const _: unsafe extern "C-unwind" fn($($a,)* *const u8, *const u8) -> *mut u8 = crate::$m::$f;)*
         #[cfg(test)]
         const RUNTIME_RECORD_FFI_SIGS: &[(&str, usize)] = &[$((stringify!($f), <[&str]>::len(&[$(stringify!($a)),*]))),*];
     };
