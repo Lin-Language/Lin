@@ -5,10 +5,10 @@
 # Prints exactly one stdout line "RESULT=<int>".
 #
 # RESULT = int(energy * 1e9) (truncate toward zero).
-# Parameters (identical across all languages): N=5000000, dt=0.01.
+# Parameters (identical across all languages): N=30000000, dt=0.01.
 from math import sqrt
 
-N = 5000000
+N = 30000000
 PI = 3.141592653589793
 SOLAR_MASS = 4.0 * PI * PI
 DAYS_PER_YEAR = 365.24

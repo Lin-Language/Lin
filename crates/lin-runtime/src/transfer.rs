@@ -261,7 +261,7 @@ unsafe fn clone_sealed_array(src: *const LinArray) -> *mut LinArray {
 unsafe fn clone_sealed_ptr_array(src: *const LinArray) -> *mut LinArray {
     let len = (*src).len;
     let named = (*src).elem_named_desc;
-    let dst = crate::array::lin_sealed_ptr_array_alloc(len.max(4), named);
+    let dst = crate::array::lin_sealed_ptr_array_alloc_with(len.max(4), named, (*src).elem_desc);
     let slots = (*src).data as *const *mut u8;
     for i in 0..len as usize {
         let sptr = *slots.add(i);

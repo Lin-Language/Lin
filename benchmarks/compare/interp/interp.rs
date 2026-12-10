@@ -4,9 +4,9 @@
 // division (Rust `/` truncates toward zero). Prints exactly one stdout line
 // "RESULT=<int>".
 //
-// Parameters (identical across all languages): REPS=10000 over 8 fixed exprs.
+// Parameters (identical across all languages): REPS=300000 over 8 fixed exprs.
 
-const REPS: i64 = 10000;
+const REPS: i64 = 300000;
 
 const EXPRS: [&str; 8] = [
     "2 + 3 * 4",

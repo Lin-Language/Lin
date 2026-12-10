@@ -1314,6 +1314,23 @@ Two non-obvious details. (1) Fewer instructions was not faster: a first version 
 
 **What did not get faster, and why.** A tagged read of a union-typed field returns a fresh +1 box (`lin_tagged_clone` of the slot: small ints and booleans come from the cached boxes, a string/array field allocates one 16-byte shell), exactly the allocation the `lin_map_get` path already paid for its `CloneBox`; the win is the hash lookup, not the box. A borrowed read of a union field (no clone when the consumer only inspects it) is the follow-up that would remove the remaining allocation; the exact verifier (`LIN_VERIFY_RC=exact`) models `FieldGet` as a borrowed view, so it is a table change, not a new instruction.
 
+### Sum-typed arrays store packed nodes (#591)
+
+An element of a `Shape[]` (an eligible sum type) is stored as a keep-packed `TAG_SUMNODE` box
+sharing the `*SumNode`, not a materialised `LinMap`. Stores that do this: `push` of a sum value,
+array literals whose elements are sum values, and array-literal elements that are object literals
+(projected to a node once at construction). A read of such an element is
+`lin_array_get_sumnode`: a tag + descriptor compare and a retain, with no allocation; a slot
+holding a materialised map (from `fromJson`, `map` results through the boxed closure ABI, transfer)
+still reads correctly through the projecting fallback. Measured on a `Shape[]` element read plus
+match (10^7 reads): 380 ms to 41 ms and 3.5 allocations per read to 0; the `bytecode` workload
+(sum-dispatch VM) 1.37 s to 0.15 s and 1.2M allocations to 238. Dynamic consumers of the element
+(`AnyVal` views, `keys`, object patterns, `==`, `toString`, JSON, `fromJson`) go through the runtime
+`TAG_SUMNODE` handlers: a field is read or written by name straight from the node through the
+per-variant field tables its `SumDesc` points at (`lin_sumnode_get_field` / `lin_sumnode_set_field`),
+so an `AnyVal` view of a sum element still reads and writes fields in place. The node is shared with
+whatever pushed it, so a write through such a view is visible to every holder of the node.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the

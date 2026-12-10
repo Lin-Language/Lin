@@ -137,7 +137,7 @@ unsafe fn opts_headers(opts: *const TaggedVal) -> Result<Vec<(String, String)>, 
 /// (ADR-139) the call passes `HttpResponse`'s descriptors; the result is a boxed sealed
 /// `{ status, headers, body }`, or `{ type: "error", message }` on a network error.
 #[no_mangle]
-pub unsafe extern "C" fn lin_http_fetch(url: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_http_fetch(url: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let url_str = match resolve_lin_str(url) {
         Some(s) => s,
         None => return make_error_object("invalid URL"),
@@ -163,7 +163,7 @@ pub unsafe extern "C" fn lin_http_fetch(url: *const u8, named_desc: *const u8, h
 /// duplicate header, or a value with anything but visible ASCII, space and tab). Same result ABI as
 /// `lin_http_fetch` (ADR-139).
 #[no_mangle]
-pub unsafe extern "C" fn lin_http_fetch_with(
+pub unsafe extern "C-unwind" fn lin_http_fetch_with(
     url: *const u8,
     opts: *const u8,
     named_desc: *const u8,
@@ -199,6 +199,17 @@ pub unsafe extern "C" fn lin_http_fetch_with(
                 let sealed = (*tv).payload as *const u8;
                 if sealed.is_null() { return std::ptr::null_mut(); }
                 let boxed = crate::sealed::record_get_field_bytes(sealed, key_bytes);
+                if boxed.is_null() { return std::ptr::null_mut(); }
+                if (*(boxed as *const TaggedVal)).tag != TAG_STR {
+                    crate::tagged::lin_tagged_release(boxed);
+                    return std::ptr::null_mut();
+                }
+                boxed
+            }
+            crate::tagged::TAG_SUMNODE => {
+                let key = crate::string::lin_string_from_bytes(key_bytes.as_ptr(), key_bytes.len() as u32);
+                let boxed = crate::sumnode::lin_sumnode_get_field((*tv).payload as *mut u8, key);
+                crate::string::lin_string_release(key);
                 if boxed.is_null() { return std::ptr::null_mut(); }
                 if (*(boxed as *const TaggedVal)).tag != TAG_STR {
                     crate::tagged::lin_tagged_release(boxed);

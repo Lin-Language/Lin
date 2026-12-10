@@ -1,0 +1,15 @@
+// Micro: a sealed record round trip through an indirect (closure) call.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type P = { "x": Int64, "y": Int64 }
+val g1 = (p: P): P => { "x": p["y"] + 1, "y": p["x"] }
+val g2 = (p: P): P => p
+val gs: ((P) => P)[] = [g1, g2]
+val p: P = { "x": 5, "y": 1 }
+var total: Int64 = 0
+range(0, 10000000).for(i =>
+  val r = gs[i % 2](p)
+  total = total + r["x"] + r["y"]
+)
+print(toString(total))

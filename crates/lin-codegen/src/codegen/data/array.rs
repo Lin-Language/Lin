@@ -503,7 +503,7 @@ impl<'ctx> Codegen<'ctx> {
     /// (the bug#2 journey corruption). For a borrowing consumer the redundant retain pairs with that
     /// site's own scope-exit Release and the `rc_elide` pass cancels them (RSS-flat over millions of
     /// narrowings), so a single always-owned method serves both.
-    pub(crate) fn sealed_array_project_owned(&mut self, src: BasicValueEnum<'ctx>, src_ty: &Type, arr_ty: &Type) -> BasicValueEnum<'ctx> {
+    pub(crate) fn sealed_array_project_owned(&mut self, src: BasicValueEnum<'ctx>, src_ty: &Type, arr_ty: &Type, strict: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         if Self::sealed_array_elem(arr_ty).is_none() {
@@ -539,7 +539,7 @@ impl<'ctx> Codegen<'ctx> {
         // Rebuild: a genuinely-boxed `Object[]` (e.g. a Json literal field) → element-wise rebuild into
         // a fresh +1 pointer-backed (0xFD) buffer.
         self.builder.position_at_end(rebuild_b);
-        let rebuilt = self.sealed_array_rebuild_from_boxed(src_raw, arr_ty);
+        let rebuilt = self.sealed_array_rebuild_from_boxed(src_raw, arr_ty, strict);
         let rebuild_exit = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_b);
         self.builder.position_at_end(merge_b);
@@ -548,27 +548,32 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
+    /// Allocate an empty pointer-backed record array, passing the static named and heap descriptors
+    /// so the runtime never derives the heap descriptor per call.
+    pub(crate) fn sealed_ptr_array_alloc(&mut self, cap: inkwell::values::IntValue<'ctx>, fields: &indexmap::IndexMap<String, Type>, name: &str) -> BasicValueEnum<'ctx> {
+        let named_desc = self.sealed_named_descriptor(fields);
+        let heap_desc = self.sealed_descriptor(fields);
+        self.builder.call(self.rt.sealed_ptr_array_alloc_d, &[cap.into(), named_desc.into(), heap_desc.into()], name)
+            .try_as_basic_value().unwrap_basic()
+    }
+
     /// Element-by-element rebuild of a sealed-record array from a genuinely-boxed `Object[]` source
     /// (each element a boxed `LinObject` projected into the sealed element layout). The cold path of
     /// `sealed_array_project_owned` — used only when the source is NOT already a sealed 0xFE/0xFD
     /// buffer (e.g. a `fromJson` result or a tagged literal). Split out so the keep-packed fast path
     /// is the common case. Stage 1: output is a 0xFD pointer-backed array.
-    pub(crate) fn sealed_array_rebuild_from_boxed(&mut self, src_raw: BasicValueEnum<'ctx>, arr_ty: &Type) -> BasicValueEnum<'ctx> {
+    pub(crate) fn sealed_array_rebuild_from_boxed(&mut self, src_raw: BasicValueEnum<'ctx>, arr_ty: &Type, strict: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         let fields = match Self::sealed_array_elem(arr_ty) {
             Some(f) => f.clone(),
             None => return ptr_ty.const_null().into(),
         };
-        let named_desc = self.sealed_named_descriptor(&fields);
         // len = lin_array_length(src_raw)
         let len_fn = self.get_or_declare_fn("lin_array_length", i64_ty.fn_type(&[ptr_ty.into()], false));
         let len = self.builder.call(len_fn, &[src_raw.into()], "sarrp_len").try_as_basic_value().unwrap_basic().into_int_value();
-        // Stage 1: out = lin_sealed_ptr_array_alloc(len, named_desc) — produces a 0xFD pointer-backed array.
-        let alloc_fn = self.get_or_declare_fn("lin_sealed_ptr_array_alloc",
-            ptr_ty.fn_type(&[i64_ty.into(), ptr_ty.into()], false));
-        let out = self.builder.call(alloc_fn, &[len.into(), named_desc.into()], "sarrp_out")
-            .try_as_basic_value().unwrap_basic();
+        // Stage 1: out = lin_sealed_ptr_array_alloc_d(len, named_desc, heap_desc) — produces a 0xFD pointer-backed array.
+        let out = self.sealed_ptr_array_alloc(len, &fields, "sarrp_out");
         // Push each projected struct via lin_sealed_ptr_array_push (retains the struct pointer).
         let push_fn = self.get_or_declare_fn("lin_sealed_ptr_array_push",
             self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
@@ -587,6 +592,26 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(cond, body, done);
         self.builder.position_at_end(body);
         let elem_box = self.builder.call(get_tagged, &[src_raw.into(), i.into()], "sarrp_get").try_as_basic_value().unwrap_basic();
+        if strict {
+            let tag_ok_b = self.context.append_basic_block(llvm_fn, "sarrp_tagchk");
+            let bad_b = self.context.append_basic_block(llvm_fn, "sarrp_bad");
+            let proj_b = self.context.append_basic_block(llvm_fn, "sarrp_proj");
+            let nn = self.builder.build_is_not_null(elem_box.into_pointer_value(), "sarrp_nn").unwrap();
+            self.builder.conditional_branch(nn, tag_ok_b, bad_b);
+            self.builder.position_at_end(tag_ok_b);
+            let i8_ty = self.context.i8_type();
+            let etag = self.builder.load(i8_ty, elem_box.into_pointer_value(), "sarrp_etag").into_int_value();
+            let is_map = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(lin_common::tags::TAG_MAP as u64, false), "sarrp_ismap");
+            let is_rec = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(lin_common::tags::TAG_RECORD as u64, false), "sarrp_isrec");
+            let is_sum = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(lin_common::tags::TAG_SUMNODE as u64, false), "sarrp_issum");
+            let ok = self.builder.or(is_map, is_rec, "sarrp_ok0");
+            let ok = self.builder.or(ok, is_sum, "sarrp_ok");
+            self.builder.conditional_branch(ok, proj_b, bad_b);
+            self.builder.position_at_end(bad_b);
+            self.builder.call(self.rt.sealed_array_elem_fault, &[out.into(), elem_box.into()], "");
+            self.builder.unreachable();
+            self.builder.position_at_end(proj_b);
+        }
         // Project the boxed element into the element record's struct layout.
         // Source layout == target layout (rebuilding same element type), so pass hint for
         // const-offset GEP reads in the TAG_RECORD arm (no descriptor walk).

@@ -364,7 +364,6 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
     // those importers call; compiling it again here as an ordinary import would duplicate its
     // init and give it a second set of globals.
     let entry_imported_back = import_order.contains(&entry_key);
-    lin_ir::set_entry_module_key(if entry_imported_back { Some(entry_key.as_str()) } else { None });
     // Phase 1: lower every import (ownership conventions + representation inference). Whether an indirect call can
     // hand back its union argument depends on every function of the program (a callback is compiled after the stdlib
     // combinator that calls it), so the return-alias facts are computed over all modules before any pass that uses
@@ -819,8 +818,12 @@ fn check_module_with_imports(
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
     let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
     let mut import_module_tags: HashMap<String, String> = HashMap::new();
+    let mut import_value_exports: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for (path, imp_module) in imported_modules {
         let sig = ModuleSignature::from_module(imp_module);
+        for name in &sig.value_exports {
+            import_value_exports.insert((path.clone(), name.clone()));
+        }
         import_module_tags.insert(path.clone(), sig.module_tag.clone());
         for (name, ty) in sig.exports {
             import_type_map.insert((path.clone(), name), ty);
@@ -841,6 +844,7 @@ fn check_module_with_imports(
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
+    checker.import_value_exports = import_value_exports;
     checker.stdlib_export_index = build_stdlib_export_index();
     checker.import_type_decls = import_type_decls;
     // Every import here is a fully-resolved `TypedModule`, so unknown-export validation is safe.
@@ -875,6 +879,7 @@ fn check_module_with_seeded_imports(
     imported_modules: &HashMap<String, TypedModule>,
     seeded: &HashMap<(String, String), Type>,
     seeded_types: &HashMap<(String, String), (Vec<String>, Type)>,
+    seeded_values: &std::collections::HashSet<(String, String)>,
     peer_tags: &HashMap<String, String>,
     lenient_json: bool,
     tag: &str,
@@ -883,9 +888,13 @@ fn check_module_with_seeded_imports(
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
     let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
     let mut import_module_tags: HashMap<String, String> = peer_tags.clone();
+    let mut import_value_exports: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // Already-resolved (acyclic) imports first.
     for (path, imp_module) in imported_modules {
         let sig = ModuleSignature::from_module(imp_module);
+        for name in &sig.value_exports {
+            import_value_exports.insert((path.clone(), name.clone()));
+        }
         import_module_tags.insert(path.clone(), sig.module_tag.clone());
         for (name, ty) in sig.exports {
             import_type_map.insert((path.clone(), name), ty);
@@ -900,6 +909,7 @@ fn check_module_with_seeded_imports(
             );
         }
     }
+    import_value_exports.extend(seeded_values.iter().cloned());
     // Provisional peer signatures from within the SCC override/augment the map (a peer is not in
     // `imported_modules` yet, so this is the only source of its type).
     for ((path, name), ty) in seeded {
@@ -917,6 +927,7 @@ fn check_module_with_seeded_imports(
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
+    checker.import_value_exports = import_value_exports;
     checker.stdlib_export_index = build_stdlib_export_index();
     checker.import_type_decls = import_type_decls;
     // Only the acyclic deps (`imported_modules`) are fully resolved. The seeded SCC peers carry
@@ -1608,11 +1619,16 @@ fn check_scc(
     // signatures accurate — a function whose parameter is a peer record must advertise that record
     // (its concrete representation) so callers box/seal the argument consistently with the callee.
     let mut provisional: HashMap<(String, String), Type> = HashMap::new();
+    let mut provisional_values: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let no_values: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for m in &members {
         let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &peer_tags, m.is_stdlib, &m.tag)
+            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &no_values, &peer_tags, m.is_stdlib, &m.tag)
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
         let sig = ModuleSignature::from_module(&typed);
+        for name in &sig.value_exports {
+            provisional_values.insert((m.key.clone(), name.clone()));
+        }
         for (name, ty) in sig.exports {
             // Seed under every path string this member is reached by, so a peer importing it by
             // any spelling finds the provisional type.
@@ -1633,10 +1649,9 @@ fn check_scc(
                     continue;
                 }
                 for b in bindings {
-                    let is_value = matches!(
-                        provisional.get(&(path.clone(), b.name.clone())),
-                        Some(t) if !matches!(t, Type::Function { .. })
-                    );
+                    let key = (path.clone(), b.name.clone());
+                    let is_value = provisional_values.contains(&key)
+                        || matches!(provisional.get(&key), Some(t) if !matches!(t, Type::Function { .. }));
                     if is_value {
                         peer_value_imports.insert(b.alias.clone().unwrap_or_else(|| b.name.clone()));
                     }
@@ -1671,7 +1686,7 @@ fn check_scc(
     // import-type map, so cross-module references resolve to concrete types.
     for (identity, m) in scc.iter().zip(members.iter()) {
         let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, &peer_tags, m.is_stdlib, &m.tag)
+            check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, &provisional_values, &peer_tags, m.is_stdlib, &m.tag)
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
         let sig = ModuleSignature::from_module(&typed);
         // Cyclic members are always freshly checked (their type depends on peers), so their `.typed`

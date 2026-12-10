@@ -6,8 +6,8 @@
 // Prints exactly one stdout line "RESULT=<int>".
 //
 // RESULT = Math.trunc(energy * 1e9) (truncate toward zero).
-// Parameters (identical across all languages): N=5000000, dt=0.01.
-const N = 5000000;
+// Parameters (identical across all languages): N=30000000, dt=0.01.
+const N = 30000000;
 const PI = 3.141592653589793;
 const SOLAR_MASS = 4.0 * PI * PI;
 const DAYS_PER_YEAR = 365.24;

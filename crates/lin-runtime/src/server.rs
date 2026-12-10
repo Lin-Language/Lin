@@ -261,6 +261,10 @@ pub(crate) unsafe fn response_to_map(tv: *const TaggedVal) -> Option<(*const Lin
             });
             Some((map as *const LinMap, true))
         }
+        crate::tagged::TAG_SUMNODE => {
+            let map = crate::sumnode::lin_sumnode_materialize((*tv).payload as *mut u8) as *const LinMap;
+            if map.is_null() { None } else { Some((map, true)) }
+        }
         _ => None,
     }
 }
@@ -393,7 +397,7 @@ unsafe fn call_serve_handler(fn_ptr: *mut u8, env_ptr: *mut u8, has_env: u8, req
 /// `handler` for each. `handler_*` is the Lin handler closure `(HttpRequest) -> HttpResponse`.
 /// Blocks forever; returns only on bind failure (as an `Error` object).
 #[no_mangle]
-pub unsafe extern "C" fn lin_serve(
+pub unsafe extern "C-unwind" fn lin_serve(
     handler_fn: *mut u8,
     handler_env: *mut u8,
     has_env: u8,
