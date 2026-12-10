@@ -2733,10 +2733,26 @@ impl<'ctx> Codegen<'ctx> {
         let slot_ptr = unsafe { self.builder.gep(i8_ty, slots_v, &[slot_off], &format!("{label}_slot")) };
         // slot_key_ptr = *(u64*)(slot_ptr + 0) reinterpreted as *LinString
         let slot_key_v = self.builder.load(ptr_ty, slot_ptr, &format!("{label}_sk")).into_pointer_value();
-        // lin_string_eq(key_ptr, slot_key_v) → bool (i8: 0=false 1=true)
-        let str_eq_result = self.builder.call(self.rt.string_eq, &[key_ptr_v.into(), slot_key_v.into()], &format!("{label}_seq"))
-            .try_as_basic_value().unwrap_basic().into_int_value();
-        let str_eq_bool = self.builder.int_truncate_or_bit_cast(str_eq_result, self.context.bool_type(), &format!("{label}_seqb"));
+        let lit_bytes = self.str_literal_contents.borrow().get(&key_ptr_v).cloned();
+        let str_eq_bool = if let Some(bytes) = lit_bytes {
+            self.emit_string_eq_literal(slot_key_v, key_ptr_v, bytes.as_bytes())
+        } else {
+            let same_key = self.builder.int_compare(IntPredicate::EQ, slot_key_v, key_ptr_v, &format!("{label}_samek"));
+            let seq_call_b = self.context.append_basic_block(llvm_fn, &format!("{label}_seqc"));
+            let seq_join_b = self.context.append_basic_block(llvm_fn, &format!("{label}_seqj"));
+            let seq_entry_b = self.builder.get_insert_block().unwrap();
+            self.builder.conditional_branch(same_key, seq_join_b, seq_call_b);
+            self.builder.position_at_end(seq_call_b);
+            let str_eq_result = self.builder.call(self.rt.string_eq, &[key_ptr_v.into(), slot_key_v.into()], &format!("{label}_seq"))
+                .try_as_basic_value().unwrap_basic().into_int_value();
+            let called = self.builder.int_truncate_or_bit_cast(str_eq_result, self.context.bool_type(), &format!("{label}_seqb"));
+            let seq_call_end_b = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(seq_join_b);
+            self.builder.position_at_end(seq_join_b);
+            let phi = self.builder.phi(self.context.bool_type(), &format!("{label}_seqp"));
+            phi.add_incoming(&[(&self.context.bool_type().const_int(1, false), seq_entry_b), (&called, seq_call_end_b)]);
+            phi.as_basic_value().into_int_value()
+        };
         let hit_b      = self.context.append_basic_block(llvm_fn, &format!("{label}_hit"));
         let str_miss_b = self.context.append_basic_block(llvm_fn, &format!("{label}_smiss"));
         self.builder.conditional_branch(str_eq_bool, hit_b, str_miss_b);

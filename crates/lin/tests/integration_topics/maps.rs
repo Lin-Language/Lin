@@ -41,3 +41,68 @@ print(toString(bad2))
 "#);
     assert_eq!(output, vec!["0", "0"]);
 }
+
+#[test]
+fn test_map_literal_key_lookup_matches_dynamic_and_literal_slot_keys() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type M = { String: Int32 }
+val dyn = (head: String, tail: String): String => "${head}${tail}"
+
+var built: M = {}
+built[dyn("", "")] = 1
+built[dyn("a", "")] = 2
+built[dyn("abc", "defg")] = 3
+built[dyn("abcd", "efgh")] = 4
+built[dyn("abcdefgh", "ijklmnop")] = 5
+built[dyn("abcdefgh", "ijklmnopq")] = 6
+built[dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD")] = 7
+built[dyn("héllo ", "wörld ✓")] = 8
+
+val lit: M = {
+  "": 11,
+  "a": 12,
+  "abcdefg": 13,
+  "abcdefgh": 14,
+  "abcdefghijklmnop": 15,
+  "abcdefghijklmnopq": 16,
+  "abcdefghijklmnopqrstuvwxyz0123456789ABCD": 17,
+  "héllo wörld ✓": 18
+}
+
+val show = (v: Int32 | Null): String => toString(v ?? -1)
+
+print(show(built[""]))
+print(show(built["a"]))
+print(show(built["abcdefg"]))
+print(show(built["abcdefgh"]))
+print(show(built["abcdefghijklmnop"]))
+print(show(built["abcdefghijklmnopq"]))
+print(show(built["abcdefghijklmnopqrstuvwxyz0123456789ABCD"]))
+print(show(built["héllo wörld ✓"]))
+print(show(built["abcdefgz"]))
+print(show(built["abcdefghijklmnopz"]))
+print(show(built["abcdefghijklmnopqz"]))
+print(show(built["abcdefghijklmnopqrstuvwxyz0123456789ABCz"]))
+print(show(lit[""]))
+print(show(lit["a"]))
+print(show(lit["abcdefg"]))
+print(show(lit["abcdefgh"]))
+print(show(lit["abcdefghijklmnop"]))
+print(show(lit["abcdefghijklmnopq"]))
+print(show(lit["abcdefghijklmnopqrstuvwxyz0123456789ABCD"]))
+print(show(lit["héllo wörld ✓"]))
+print(show(lit["b"]))
+print(show(lit[dyn("abcdefgh", "")]))
+print(show(lit[dyn("abcdefgh", "ijklmnopq")]))
+print(show(lit[dyn("abcdefgh", "ijklmnopz")]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "1", "2", "3", "4", "5", "6", "7", "8", "-1", "-1", "-1", "-1",
+            "11", "12", "13", "14", "15", "16", "17", "18", "-1", "14", "16", "-1"
+        ]
+    );
+}
