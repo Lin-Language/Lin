@@ -68,6 +68,9 @@ pub struct Replacement {
     /// The export name as seen in the source module (e.g. `readFile`), used to identify which of
     /// an imported module's exports to suppress during that module's lowering.
     pub export_name: String,
+    /// The export source name; differs from `export_name` for one member of an overload set, whose
+    /// `export_name` is the mangled member symbol.
+    pub binding_name: String,
     /// The resolved import path (e.g. `std/fs`), so lowering can match the owning module.
     pub module_path: String,
     /// True when the replacement body is a function (emitted as a named function); false for a

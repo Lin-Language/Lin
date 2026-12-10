@@ -2,3 +2,107 @@
 
 #[allow(unused_imports)]
 use super::*;
+
+#[test]
+fn test_map_literal_and_built_keys_agree_at_every_hash_length() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val z = toString(7)
+val m: { String: Int32 } = {
+  "7": 1, "ab7": 2, "abcdef7": 3, "abcdefg7": 4, "abcdefgh7": 5,
+  "abcdefghijklmno7": 6, "abcdefghijklmnop7": 7, "héllo7": 8,
+  "abcdefghijklmnopqrstuvwxyz012345678907": 9
+}
+var bad = 0
+bad = bad + (m["${z}"] ?? 100) - 1
+bad = bad + (m["ab${z}"] ?? 100) - 2
+bad = bad + (m["abcdef${z}"] ?? 100) - 3
+bad = bad + (m["abcdefg${z}"] ?? 100) - 4
+bad = bad + (m["abcdefgh${z}"] ?? 100) - 5
+bad = bad + (m["abcdefghijklmno${z}"] ?? 100) - 6
+bad = bad + (m["abcdefghijklmnop${z}"] ?? 100) - 7
+bad = bad + (m["héllo${z}"] ?? 100) - 8
+bad = bad + (m["abcdefghijklmnopqrstuvwxyz01234567890${z}"] ?? 100) - 9
+
+var rev: { String: Int32 } = {}
+rev["${z}"] = 1
+rev["ab${z}"] = 2
+rev["abcdefg${z}"] = 4
+rev["abcdefghijklmnop${z}"] = 7
+var bad2 = 0
+bad2 = bad2 + (rev["7"] ?? 100) - 1
+bad2 = bad2 + (rev["ab7"] ?? 100) - 2
+bad2 = bad2 + (rev["abcdefg7"] ?? 100) - 4
+bad2 = bad2 + (rev["abcdefghijklmnop7"] ?? 100) - 7
+bad2 = bad2 + (rev["abcdefghijklmnop8"] ?? 0)
+print(toString(bad))
+print(toString(bad2))
+"#);
+    assert_eq!(output, vec!["0", "0"]);
+}
+
+#[test]
+fn test_map_literal_key_lookup_matches_dynamic_and_literal_slot_keys() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type M = { String: Int32 }
+val dyn = (head: String, tail: String): String => "${head}${tail}"
+
+var built: M = {}
+built[dyn("", "")] = 1
+built[dyn("a", "")] = 2
+built[dyn("abc", "defg")] = 3
+built[dyn("abcd", "efgh")] = 4
+built[dyn("abcdefgh", "ijklmnop")] = 5
+built[dyn("abcdefgh", "ijklmnopq")] = 6
+built[dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD")] = 7
+built[dyn("héllo ", "wörld ✓")] = 8
+
+val lit: M = {
+  "": 11,
+  "a": 12,
+  "abcdefg": 13,
+  "abcdefgh": 14,
+  "abcdefghijklmnop": 15,
+  "abcdefghijklmnopq": 16,
+  "abcdefghijklmnopqrstuvwxyz0123456789ABCD": 17,
+  "héllo wörld ✓": 18
+}
+
+val show = (v: Int32 | Null): String => toString(v ?? -1)
+
+print(show(built[""]))
+print(show(built["a"]))
+print(show(built["abcdefg"]))
+print(show(built["abcdefgh"]))
+print(show(built["abcdefghijklmnop"]))
+print(show(built["abcdefghijklmnopq"]))
+print(show(built["abcdefghijklmnopqrstuvwxyz0123456789ABCD"]))
+print(show(built["héllo wörld ✓"]))
+print(show(built["abcdefgz"]))
+print(show(built["abcdefghijklmnopz"]))
+print(show(built["abcdefghijklmnopqz"]))
+print(show(built["abcdefghijklmnopqrstuvwxyz0123456789ABCz"]))
+print(show(lit[""]))
+print(show(lit["a"]))
+print(show(lit["abcdefg"]))
+print(show(lit["abcdefgh"]))
+print(show(lit["abcdefghijklmnop"]))
+print(show(lit["abcdefghijklmnopq"]))
+print(show(lit["abcdefghijklmnopqrstuvwxyz0123456789ABCD"]))
+print(show(lit["héllo wörld ✓"]))
+print(show(lit["b"]))
+print(show(lit[dyn("abcdefgh", "")]))
+print(show(lit[dyn("abcdefgh", "ijklmnopq")]))
+print(show(lit[dyn("abcdefgh", "ijklmnopz")]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "1", "2", "3", "4", "5", "6", "7", "8", "-1", "-1", "-1", "-1",
+            "11", "12", "13", "14", "15", "16", "17", "18", "-1", "14", "16", "-1"
+        ]
+    );
+}

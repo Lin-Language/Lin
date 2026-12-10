@@ -29,7 +29,7 @@ Every heap value carries a `u32` refcount as its **first field** (offset 0), so 
 pub struct LinString {
     pub refcount: u32,   // +0
     pub len: u32,        // +4
-    pub hash: u64,       // +8   cached FNV-1a of data bytes; 0 = not yet computed
+    pub hash: u64,       // +8   cached `lin_common::hash::hash_word` of data bytes (multiply-fold, ASCII state in bits 55-56); 0 = not yet computed
     pub data: [u8; 0],   // +16  inline UTF-8 bytes
 }
 ```
