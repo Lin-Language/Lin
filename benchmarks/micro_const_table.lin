@@ -1,0 +1,42 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+val daysIn = (m: Int32): Int32 =>
+  val table = [
+    31,
+    28,
+    31,
+    30,
+    31,
+    30,
+    31,
+    31,
+    30,
+    31,
+    30,
+    31
+  ]
+  table[m]
+
+val MONTHS = [
+  31,
+  28,
+  31,
+  30,
+  31,
+  30,
+  31,
+  31,
+  30,
+  31,
+  30,
+  31
+]
+val globalDays = (m: Int32): Int32 => MONTHS[m]
+
+var sum: Int64 = 0
+range(0, 3000000).for(i =>
+  sum = sum + daysIn(i % 12) + globalDays((i + 5) % 12)
+)
+print(toString(sum))

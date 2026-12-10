@@ -179,6 +179,8 @@ pub struct Codegen<'ctx> {
     /// evaluated ~457M string literals/run (constant object keys in hot scan loops); this turns
     /// each into a constant pointer the optimiser can hoist and CSE. See `compile_string_lit`.
     str_literal_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
+    /// Immortal constant array globals keyed by (element tag, element bytes); see `const_array_global`.
+    const_array_globals: std::cell::RefCell<HashMap<(u8, Vec<u8>), inkwell::values::PointerValue<'ctx>>>,
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
     /// compare against a constant operand.
     str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
@@ -245,6 +247,7 @@ impl<'ctx> Codegen<'ctx> {
             current_dbg_loc: std::cell::Cell::new(None),
             nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
+            const_array_globals: std::cell::RefCell::new(HashMap::new()),
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             eq_fns: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
@@ -1431,7 +1434,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 set
             };
-            let const_empty_arrays = Self::const_empty_array_temps(func);
+            let const_arrays = Self::const_array_temps(func);
             // A string literal boxed only to be compared (`Coerce` of a literal to a union whose sole
             // uses are `==`/`!=` operands and `FreeBoxShell`) is never materialised: the compare is
             // done inline against the literal (`emit_tagged_eq_str_literal`) and the shell free is a
@@ -3190,9 +3193,13 @@ impl<'ctx> Codegen<'ctx> {
                             temp_map.insert(*dst, obj_ptr.into());
                         }
                         Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
-                            if const_empty_arrays.contains(dst) {
-                                let tag = if Self::is_flat_scalar(elem_ty) { self.flat_elem_tag(elem_ty) } else { 0xFF };
-                                temp_map.insert(*dst, self.const_empty_array_global(tag).into());
+                            if let Some(data) = const_arrays.get(dst) {
+                                let (tag, width) = if Self::is_flat_scalar(elem_ty) {
+                                    (self.flat_elem_tag(elem_ty), Self::flat_elem_bytes(elem_ty))
+                                } else {
+                                    (0xFF, 1)
+                                };
+                                temp_map.insert(*dst, self.const_array_global(tag, width, data).into());
                                 continue;
                             }
                             let cap = i64_ty.const_int(elements.len().max(4) as u64, false);
