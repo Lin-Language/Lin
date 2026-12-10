@@ -52247,141 +52247,6 @@ print(total)
     assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
 }
 
-/// #554: a field destructured or matched out of an `AnyVal` value is the fresh +1 box codegen's
-/// tag-dispatch read hands back; it must be released (it leaked one box per read, in both RC modes).
-#[test]
-fn test_anyval_destructure_and_match_fields_do_not_leak() {
-    let src = r#"import { print } from "std/io"
-import { for, range } from "std/iter"
-import { toString } from "std/string"
-val f = (o: AnyVal) =>
-  val { "a": x, "b": s } = o
-  "${x.toString()}${s.toString()}"
-val g = (o: AnyVal) => match o
-  has { "a": y, "b": t } => "${y.toString()}${t.toString()}"
-  else => "none"
-range(0, 3).for(i =>
-  val o: AnyVal = { "a": i, "b": "s${i}", "c": [i] }
-  print(f(o))
-  print(g(o)))
-"#;
-    let expected = vec!["0s0", "0s0", "1s1", "1s1", "2s2", "2s2"];
-    assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
-    if let Some(output) = run_asan_case(src, true, true) {
-        assert_eq!(output, expected);
-    }
-}
-
-/// #563: an array-pattern element over a recursive nullable record (`(T | Null)[]`) is unrolled one
-/// level (ADR-095) like `xs[0]` is, in a match, a `val`, a parameter and a parameter array pattern.
-/// The match bound a box as a raw record pointer (heap-buffer-overflow).
-#[test]
-fn test_array_pattern_elements_over_recursive_nullable_record_are_unrolled() {
-    let src = r#"import { print } from "std/io"
-import { for, range } from "std/iter"
-import { length } from "std/array"
-type T = { "v": Int32, "kids": (T | Null)[] }
-val f = (n: T) =>
-  match n
-    is { "kids": [k0, _] } => k0
-    else => null
-val g = (n: T) =>
-  val [a, _] = n["kids"]
-  a
-val h = ({ "kids": [b, _] }: T) => b
-val q = ([c, ...rest]: (T | Null)[]) => if rest.length() > 0 then c else null
-val show = (x: T | Null): String => if x == null then "nil" else "${x["v"]}"
-range(0, 2).for(i =>
-  val leaf: T = { "v": i, "kids": [] }
-  val n: T = { "v": 100, "kids": [leaf, null] }
-  print(show(f(n)))
-  print(show(g(n)))
-  print(show(h(n)))
-  print(show(q(n["kids"])))
-  print(show(if i % 2 == 0 then f(n) else leaf)))
-"#;
-    let expected = vec!["0", "0", "0", "0", "0", "1", "1", "1", "1", "1"];
-    assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
-    if let Some(output) = run_asan_case_full(src, None, true, true, false) {
-        assert_eq!(output, expected);
-    }
-}
-
-/// #567: object patterns over a nullable sum (`Expr | Null`) bind their recursive children as raw
-/// sum nodes, as over a plain sum; the scrutinee was boxed and each child bound as a box read as a
-/// node (a non-exhaustive trap, a heap-buffer-overflow under ASan).
-#[test]
-fn test_object_patterns_over_nullable_sum_bind_raw_children() {
-    let src = r#"import { print } from "std/io"
-type Num = { "k": "num", "n": Int32 }
-type Add = { "k": "add", "l": Expr, "r": Expr }
-type Expr = Num | Add
-type H = { "e": Expr | Null, "tag": Int32 }
-val ev = (e: Expr | Null): Int32 => match e
-  is Null => 0
-  is { "k": "num", "n": n } => n
-  is { "k": "add", "l": l, "r": r } => ev(l) + ev(r)
-val e: Expr | Null = { "k": "add", "l": { "k": "num", "n": 2 }, "r": { "k": "add", "l": { "k": "num", "n": 3 }, "r": { "k": "num", "n": 4 } } }
-print(ev(e))
-print(ev(null))
-val h: H = { "e": { "k": "add", "l": { "k": "num", "n": 5 }, "r": { "k": "num", "n": 1 } }, "tag": 0 }
-print(ev(h["e"]))
-"#;
-    let expected = vec!["9", "0", "6"];
-    assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
-    if let Some(output) = run_asan_case(src, true, true) {
-        assert_eq!(output, expected);
-    }
-}
-
-/// #573: destructuring a nullable record (`R | Null`) reads each field as `r["k"]` does (spec §7.1:
-/// a read through `Null` is `Null`): every bound field is `T | Null`, and all are null when the source
-/// is. It read the fields through the null pointer (memory corruption / a segfault).
-#[test]
-fn test_destructuring_a_null_nullable_record_binds_null_fields() {
-    let src = r#"import { print } from "std/io"
-import { for, range } from "std/iter"
-type R = { "name": String, "v": Int32 }
-val get = (i: Int32): R | Null => if i % 2 == 1 then { "name": "x${i}", "v": i } else null
-val p = ({ "name": pn }: R | Null): String => pn ?? "pnull"
-range(0, 4).for(i =>
-  val r = get(i)
-  val { "name": nm, "v": v } = r
-  print("${nm ?? "null"} ${v ?? -1} ${p(r)}"))
-"#;
-    let expected = vec!["null -1 pnull", "x1 1 x1", "null -1 pnull", "x3 3 x3"];
-    assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
-    if let Some(output) = run_asan_case(src, true, true) {
-        assert_eq!(output, expected);
-    }
-}
-
-/// #571: an object pattern with no required field (`has {}`, or an `is { "f": f }` whose fields are
-/// all nullable and so irrefutable) still requires an object: it matched a `String` / a scalar.
-#[test]
-fn test_object_pattern_without_required_fields_does_not_match_non_objects() {
-    let src = r#"import { print } from "std/io"
-type H = { "e": String | Null, "tag": Int32 }
-val f = (o: H | String): String => match o
-  is { "e": e } => e ?? "nil"
-  else => "str"
-val g = (o: AnyVal): String => match o
-  has {} => "obj"
-  else => "other"
-print(f({ "e": "x", "tag": 1 }))
-print(f({ "e": null, "tag": 1 }))
-print(f("s"))
-print(g({ "a": 1 }))
-print(g("s"))
-print(g(3))
-"#;
-    assert_eq!(run(src), vec!["x", "nil", "str", "obj", "other", "other"]);
-}
-
 // Stage 9 (ADR-126): the three shapes the insertion pass now owns: an object rest (`{ a, ...rest }`, a new boxed map
 // that only reads its source), a boxed union stored into an `AnyVal` container by an int key (the runtime clones it,
 // the caller keeps its box) and the generic `max` / `min` merge (a guarded shell free against a merge of fresh
@@ -52411,19 +52276,6 @@ range(0, {n}).for(i =>
 print(t)
 print(j)
 "#);
-    let (Some(a), Some(b)) = (
-        live_allocs_with_leak_runtime(&prog(10), "rest_max_a"),
-        live_allocs_with_leak_runtime(&prog(400), "rest_max_b"),
-    ) else {
-        return;
-    };
-    assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
-}
-
-/// #565 review follow-ups: a field bound next to `...rest` over `AnyVal` / a union, `has` over `AnyVal`, `has` on
-/// typed heap fields of a boxed union (`R | Int32`, `P | Q`, `P | Q | Null`) and `has` on a nullable sum all read
-/// through the owned `scrut["k"]`: live allocations must not grow with the iteration count, in either RC mode.
-
     for (mode, env) in [("default", &[][..]), ("no-lowerer-rc", &[("LIN_NO_LOWERER_RC", "1")][..])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_max_a_{mode}"), env),
@@ -52497,62 +52349,26 @@ print(t)
 /// #554: a field destructured or matched out of an `AnyVal` value is the fresh +1 box codegen's
 /// tag-dispatch read hands back; it must be released (it leaked one box per read, in both RC modes).
 #[test]
-fn test_rest_and_has_field_reads_over_boxed_scrutinees_do_not_leak_per_iteration() {
-    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
-import {{ for, range }} from "std/iter"
-import {{ keys }} from "std/object"
-import {{ length }} from "std/array"
-type U = {{ "a": Int32, "b": String, "c": Int32[] }} | String
-type P = {{ "k": "p", "a": String, "r": Int32[] }}
-type Q = {{ "k": "q", "b": String }}
-type Num = {{ "k": "num", "n": Int32 }}
-type Add = {{ "k": "add", "l": Expr, "r": Expr }}
-type Expr = Num | Add
-val r1 = (o: AnyVal): Int32 =>
-  val {{ "a": x, ...rest }} = o
-  rest.keys().length()
-val r2 = (o: U): Int32 =>
-  val {{ "a": x, ...rest }} = o
-  rest.keys().length()
-val r3 = (o: AnyVal): Int32 => match o
-  has {{ "a": x, ...rest }} => rest.keys().length()
-  else => -1
-val h1 = (o: AnyVal): Int32 => match o
-  has {{ "b": b }} => 1
-  else => 0
-val h2 = (x: {{ "a": String, "r": Int32[] }} | Int32): Int32 => match x
-  has {{ "a": s, "r": r }} => r.length()
-  else => 0
-val h3 = (x: P | Q): Int32 => match x
-  has {{ "a": s, "r": r }} => r.length()
-  has {{ "b": b }} => 1
-  else => 0
-val h4 = (x: P | Q | Null): Int32 => match x
-  is P => 1
-  has {{ "b": b }} => 2
-  else => 0
-val h5 = (e: Expr | Null): Int32 => match e
-  has {{ "n": n }} => n
-  has {{ "l": l }} => 1
-  else => 0
-var t = 0
-range(0, {n}).for(i =>
-  val o: AnyVal = {{ "a": i, "b": "s${{i}}", "c": [i] }}
-  val u: U = {{ "a": i, "b": "t${{i}}", "c": [i, i] }}
-  val e: Expr | Null = {{ "k": "add", "l": {{ "k": "num", "n": i }}, "r": {{ "k": "num", "n": 1 }} }}
-  t = t + r1(o) + r2(u) + r3(o) + h1(o) + h2({{ "a": "a${{i}}", "r": [i] }}) + h2(i)
-    + h3({{ "k": "p", "a": "p${{i}}", "r": [i] }}) + h3({{ "k": "q", "b": "q${{i}}" }}) + h4({{ "k": "q", "b": "h${{i}}" }}) + h4(null)
-    + h5(e) + h5(null))
-print(t)
-"#);
-    for (mode, envs) in [("lowerer", &[][..]), ("no_lowerer", &[("LIN_NO_LOWERER_RC", "1")][..])] {
-        let (Some(a), Some(b)) = (
-            live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_has_{mode}_a"), envs),
-            live_allocs_with_leak_runtime_env(&prog(200), &format!("rest_has_{mode}_b"), envs),
-        ) else {
-            return;
-        };
-        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+fn test_anyval_destructure_and_match_fields_do_not_leak() {
+    let src = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString } from "std/string"
+val f = (o: AnyVal) =>
+  val { "a": x, "b": s } = o
+  "${x.toString()}${s.toString()}"
+val g = (o: AnyVal) => match o
+  has { "a": y, "b": t } => "${y.toString()}${t.toString()}"
+  else => "none"
+range(0, 3).for(i =>
+  val o: AnyVal = { "a": i, "b": "s${i}", "c": [i] }
+  print(f(o))
+  print(g(o)))
+"#;
+    let expected = vec!["0s0", "0s0", "1s1", "1s1", "2s2", "2s2"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
     }
 }
 
@@ -53521,4 +53337,176 @@ range(0, {n}).for(i =>
         return;
     };
     assert_eq!(a, b, "live allocations grew with construct count ({a} -> {b}): boxed variant field leaks its sum operand");
+}
+
+/// #563: an array-pattern element over a recursive nullable record (`(T | Null)[]`) is unrolled one
+/// level (ADR-095) like `xs[0]` is, in a match, a `val`, a parameter and a parameter array pattern.
+/// The match bound a box as a raw record pointer (heap-buffer-overflow).
+#[test]
+fn test_array_pattern_elements_over_recursive_nullable_record_are_unrolled() {
+    let src = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+type T = { "v": Int32, "kids": (T | Null)[] }
+val f = (n: T) =>
+  match n
+    is { "kids": [k0, _] } => k0
+    else => null
+val g = (n: T) =>
+  val [a, _] = n["kids"]
+  a
+val h = ({ "kids": [b, _] }: T) => b
+val q = ([c, ...rest]: (T | Null)[]) => if rest.length() > 0 then c else null
+val show = (x: T | Null): String => if x == null then "nil" else "${x["v"]}"
+range(0, 2).for(i =>
+  val leaf: T = { "v": i, "kids": [] }
+  val n: T = { "v": 100, "kids": [leaf, null] }
+  print(show(f(n)))
+  print(show(g(n)))
+  print(show(h(n)))
+  print(show(q(n["kids"])))
+  print(show(if i % 2 == 0 then f(n) else leaf)))
+"#;
+    let expected = vec!["0", "0", "0", "0", "0", "1", "1", "1", "1", "1"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case_full(src, None, true, true, false) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #567: object patterns over a nullable sum (`Expr | Null`) bind their recursive children as raw
+/// sum nodes, as over a plain sum; the scrutinee was boxed and each child bound as a box read as a
+/// node (a non-exhaustive trap, a heap-buffer-overflow under ASan).
+#[test]
+fn test_object_patterns_over_nullable_sum_bind_raw_children() {
+    let src = r#"import { print } from "std/io"
+type Num = { "k": "num", "n": Int32 }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Expr = Num | Add
+type H = { "e": Expr | Null, "tag": Int32 }
+val ev = (e: Expr | Null): Int32 => match e
+  is Null => 0
+  is { "k": "num", "n": n } => n
+  is { "k": "add", "l": l, "r": r } => ev(l) + ev(r)
+val e: Expr | Null = { "k": "add", "l": { "k": "num", "n": 2 }, "r": { "k": "add", "l": { "k": "num", "n": 3 }, "r": { "k": "num", "n": 4 } } }
+print(ev(e))
+print(ev(null))
+val h: H = { "e": { "k": "add", "l": { "k": "num", "n": 5 }, "r": { "k": "num", "n": 1 } }, "tag": 0 }
+print(ev(h["e"]))
+"#;
+    let expected = vec!["9", "0", "6"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #573: destructuring a nullable record (`R | Null`) reads each field as `r["k"]` does (spec §7.1:
+/// a read through `Null` is `Null`): every bound field is `T | Null`, and all are null when the source
+/// is. It read the fields through the null pointer (memory corruption / a segfault).
+#[test]
+fn test_destructuring_a_null_nullable_record_binds_null_fields() {
+    let src = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type R = { "name": String, "v": Int32 }
+val get = (i: Int32): R | Null => if i % 2 == 1 then { "name": "x${i}", "v": i } else null
+val p = ({ "name": pn }: R | Null): String => pn ?? "pnull"
+range(0, 4).for(i =>
+  val r = get(i)
+  val { "name": nm, "v": v } = r
+  print("${nm ?? "null"} ${v ?? -1} ${p(r)}"))
+"#;
+    let expected = vec!["null -1 pnull", "x1 1 x1", "null -1 pnull", "x3 3 x3"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_NO_LOWERER_RC", "1")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #571: an object pattern with no required field (`has {}`, or an `is { "f": f }` whose fields are
+/// all nullable and so irrefutable) still requires an object: it matched a `String` / a scalar.
+#[test]
+fn test_object_pattern_without_required_fields_does_not_match_non_objects() {
+    let src = r#"import { print } from "std/io"
+type H = { "e": String | Null, "tag": Int32 }
+val f = (o: H | String): String => match o
+  is { "e": e } => e ?? "nil"
+  else => "str"
+val g = (o: AnyVal): String => match o
+  has {} => "obj"
+  else => "other"
+print(f({ "e": "x", "tag": 1 }))
+print(f({ "e": null, "tag": 1 }))
+print(f("s"))
+print(g({ "a": 1 }))
+print(g("s"))
+print(g(3))
+"#;
+    assert_eq!(run(src), vec!["x", "nil", "str", "obj", "other", "other"]);
+}
+
+/// #565 review follow-ups: a field bound next to `...rest` over `AnyVal` / a union, `has` over `AnyVal`, `has` on
+/// typed heap fields of a boxed union (`R | Int32`, `P | Q`, `P | Q | Null`) and `has` on a nullable sum all read
+/// through the owned `scrut["k"]`: live allocations must not grow with the iteration count, in either RC mode.
+#[test]
+fn test_rest_and_has_field_reads_over_boxed_scrutinees_do_not_leak_per_iteration() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+import {{ keys }} from "std/object"
+import {{ length }} from "std/array"
+type U = {{ "a": Int32, "b": String, "c": Int32[] }} | String
+type P = {{ "k": "p", "a": String, "r": Int32[] }}
+type Q = {{ "k": "q", "b": String }}
+type Num = {{ "k": "num", "n": Int32 }}
+type Add = {{ "k": "add", "l": Expr, "r": Expr }}
+type Expr = Num | Add
+val r1 = (o: AnyVal): Int32 =>
+  val {{ "a": x, ...rest }} = o
+  rest.keys().length()
+val r2 = (o: U): Int32 =>
+  val {{ "a": x, ...rest }} = o
+  rest.keys().length()
+val r3 = (o: AnyVal): Int32 => match o
+  has {{ "a": x, ...rest }} => rest.keys().length()
+  else => -1
+val h1 = (o: AnyVal): Int32 => match o
+  has {{ "b": b }} => 1
+  else => 0
+val h2 = (x: {{ "a": String, "r": Int32[] }} | Int32): Int32 => match x
+  has {{ "a": s, "r": r }} => r.length()
+  else => 0
+val h3 = (x: P | Q): Int32 => match x
+  has {{ "a": s, "r": r }} => r.length()
+  has {{ "b": b }} => 1
+  else => 0
+val h4 = (x: P | Q | Null): Int32 => match x
+  is P => 1
+  has {{ "b": b }} => 2
+  else => 0
+val h5 = (e: Expr | Null): Int32 => match e
+  has {{ "n": n }} => n
+  has {{ "l": l }} => 1
+  else => 0
+var t = 0
+range(0, {n}).for(i =>
+  val o: AnyVal = {{ "a": i, "b": "s${{i}}", "c": [i] }}
+  val u: U = {{ "a": i, "b": "t${{i}}", "c": [i, i] }}
+  val e: Expr | Null = {{ "k": "add", "l": {{ "k": "num", "n": i }}, "r": {{ "k": "num", "n": 1 }} }}
+  t = t + r1(o) + r2(u) + r3(o) + h1(o) + h2({{ "a": "a${{i}}", "r": [i] }}) + h2(i)
+    + h3({{ "k": "p", "a": "p${{i}}", "r": [i] }}) + h3({{ "k": "q", "b": "q${{i}}" }}) + h4({{ "k": "q", "b": "h${{i}}" }}) + h4(null)
+    + h5(e) + h5(null))
+print(t)
+"#);
+    for (mode, envs) in [("lowerer", &[][..]), ("no_lowerer", &[("LIN_NO_LOWERER_RC", "1")][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_has_{mode}_a"), envs),
+            live_allocs_with_leak_runtime_env(&prog(200), &format!("rest_has_{mode}_b"), envs),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
 }
