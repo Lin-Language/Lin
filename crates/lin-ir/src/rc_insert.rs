@@ -121,7 +121,7 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             continue;
         }
         run_fn(f, &mut stats, &arity, &writes);
-        // the residual is counted BEFORE the measurement switch strips it
+        // the residual is counted BEFORE the strip removes it
         if k.stats {
             let (a, b, c, d) = residual_counts(f);
             residual.0 += a;
@@ -202,16 +202,18 @@ fn flat_temps(func: &LinFunction) -> HashSet<Temp> {
     (0..func.temp_count).map(Temp).filter(|t| func.repr_of(*t).is_flat_nullable()).collect()
 }
 
-/// `LIN_NO_LOWERER_RC=1` (measurement only; exactly the value `1`).
+/// Whether the lowerer's hand-placed RC is dropped after the pass (stage 9, the flip): the default. `LIN_LOWERER_RC=1`
+/// (exactly the value `1`) keeps it on the classes the pass did not take, the pre-flip behaviour, for bisecting only.
+/// (`LIN_NO_LOWERER_RC=1`, the measurement switch the flip made the default, is accepted and changes nothing.)
 fn no_lowerer_rc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LIN_NO_LOWERER_RC").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| !std::env::var("LIN_LOWERER_RC").is_ok_and(|v| v == "1"))
 }
 
-/// Measurement only: drop every RC instruction the lowerer placed on a temp of a class the pass did NOT take in a
-/// function the pass ran on (an untaken `CloneBox` becomes a plain `Copy`, so the consumers share the one box), so
-/// what still fails (a leak, a use after free) is what depends on the hand-placed RC. Done after the analysis, which
-/// reads those instructions as evidence.
+/// Drop every RC instruction the lowerer placed on a temp of a class the pass did NOT take in a function the pass ran
+/// on (an untaken `CloneBox` becomes a plain `Copy`, so the consumers share the one box): the pass's own RC is the
+/// whole of a function's RC. Done after the analysis, which still reads those instructions as evidence. (The lowerer's
+/// RC emission itself is deleted in the next step.)
 fn strip_lowerer_rc(f: &mut LinFunction) {
     let taken = f.rc_taken.clone();
     let flat = flat_temps(f);
@@ -257,6 +259,13 @@ fn why_on() -> bool {
 fn why_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LIN_RC_INSERT_WHY").is_ok_and(|v| v == "all"))
+}
+
+/// `LIN_RC_INSERT_WHY=bad` (or `all`): an `[rc-bad]` line for EVERY untaken class, with its reason and type,
+/// not only the array ones. How a non-zero `scripts/rc-untaken-check.sh` count is located.
+fn why_bad_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LIN_RC_INSERT_WHY").is_ok_and(|v| v == "all" || v == "bad"))
 }
 
 fn box_audit_on() -> bool {
@@ -453,7 +462,9 @@ fn is_unconditional_shell_free(func: &LinFunction, cx: &Cx, ins: &Instruction) -
     if !matches!(func.repr_of(*val), crate::repr::Repr::Boxed(_)) || !is_union(func, *val) {
         return None;
     }
-    if is_scalar_temp(func, *other) {
+    // `other` is not a pointer at run time (a scalar, or a `Scalar | Null` held as the flat `{ i1, i64 }`
+    // aggregate): codegen's `_` arm calls the plain `lin_tagged_free_box`, so the free is unconditional.
+    if is_scalar_temp(func, *other) || matches!(func.repr_of(*other), crate::repr::Repr::FlatScalar(_) | crate::repr::Repr::FlatNullable { .. }) {
         return Some(*val);
     }
     // ... or its `other` is a merge of fresh boxes (`fresh_box_merges`) none of which is `val` itself
@@ -463,15 +474,23 @@ fn is_unconditional_shell_free(func: &LinFunction, cx: &Cx, ins: &Instruction) -
     (v != root(*other) && incomings.iter().all(|t| root(*t) != v)).then_some(*val)
 }
 
-/// The if/else merges of fresh boxes, with their incomings: a boxed (not flat) `Phi` each of whose incomings is a
-/// `CloneBox` of a boxed union at a union type (`lin_tagged_clone`, a new shell, or the very same pointer only for a
-/// cached static box nothing frees; a `CloneBox` at a non-union type retains and forwards the same pointer). Such a
-/// merge is never the same live box as a temp that is neither it nor one of its incomings, so a
-/// `FreeBoxShellIfDistinct { val, other }` against it always frees `val`'s shell (the generic `max` / `min`:
-/// `if x > acc then x else acc` over a boxed accumulator, each arm a clone, guarded against the box of `acc`), and is
-/// a plain shell free of `val` plus a read of `other`. Computed once per function.
+/// The if/else merges of fresh boxes, with the boxes they merge: a boxed (not flat) `Phi` every one of whose
+/// incomings is a box this function built, directly or through another such `Phi`. A box counts as built here when
+/// it is
+/// - a `CloneBox` of a boxed union at a union type (`lin_tagged_clone`: a new shell, or the very same pointer only
+///   for a cached static box nothing frees; a `CloneBox` at a non-union type retains and forwards the same pointer), or
+/// - a `Coerce` of a payload that is not refcounted at all — a scalar, a literal, `Null` (`lin_box_int32`, the null
+///   box / null pointer: a fresh box, or a cached immortal one `lin_tagged_free_box` ignores, and never the box of a
+///   heap value).
+///
+/// Such a merge is never the same live box as a temp that is neither it nor one of the boxes it merges, so a
+/// `FreeBoxShellIfDistinct { val, other }` against it always frees `val`'s shell, and is a plain shell free of `val`
+/// plus a read of `other`. Two shapes in the corpus: the generic `max` / `min` (`if x > acc then x else acc` over a
+/// boxed accumulator, each arm a clone, guarded against the box of `acc`) and `minBy` / `maxBy` over a heap element
+/// type (the `for` body's `Int32 | Null` result, a merge of a boxed key and the null box, guarded against the box of
+/// the element). Computed once per function.
 fn fresh_box_merges(func: &LinFunction) -> HashMap<Temp, Vec<Temp>> {
-    let clones: HashSet<Temp> = func
+    let built: HashSet<Temp> = func
         .blocks
         .iter()
         .flat_map(|b| b.instructions.iter())
@@ -481,23 +500,37 @@ fn fresh_box_merges(func: &LinFunction) -> HashMap<Temp, Vec<Temp>> {
             {
                 Some(*dst)
             }
-            _ => None,
-        })
-        .collect();
-    func.blocks
-        .iter()
-        .flat_map(|b| b.instructions.iter())
-        .filter_map(|i| match i {
-            Instruction::Phi { dst, incomings, .. }
-                if !incomings.is_empty()
-                    && matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_))
-                    && incomings.iter().all(|(t, _)| clones.contains(t)) =>
+            Instruction::Coerce { dst, from_ty, .. }
+                if !conv::is_rc_type(from_ty) && !managed_ty(from_ty) && is_union(func, *dst) && matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_)) =>
             {
-                Some((*dst, incomings.iter().map(|(t, _)| *t).collect()))
+                Some(*dst)
             }
             _ => None,
         })
-        .collect()
+        .collect();
+    // A phi of such boxes, closed over phis of phis (the merge of an `if` nested in an `if`): to a fixed point,
+    // because a phi's incoming phi may be defined in a later block.
+    let mut merges: HashMap<Temp, Vec<Temp>> = HashMap::new();
+    loop {
+        let mut added = false;
+        for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            let Instruction::Phi { dst, incomings, .. } = i else { continue };
+            if incomings.is_empty() || merges.contains_key(dst) || !matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_)) {
+                continue;
+            }
+            if incomings.iter().all(|(t, _)| built.contains(t) || merges.contains_key(t)) {
+                // every temp `other` can be: each incoming AND, for an incoming that is itself a merge, its own
+                // boxes (so a `val` that is the inner phi blocks the free as well)
+                let leaves = incomings.iter().flat_map(|(t, _)| std::iter::once(*t).chain(merges.get(t).cloned().unwrap_or_default())).collect();
+                merges.insert(*dst, leaves);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    merges
 }
 
 /// Is `ty` a raw sum or nullable sum node type?
@@ -563,8 +596,13 @@ fn is_value_ty(ty: &Type) -> bool {
     matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Scalar)
 }
 
-fn is_alias_coerce(from_ty: &Type, to_ty: &Type) -> bool {
-    conv::aliases_source(from_ty, to_ty) && managed_ty(from_ty) && managed_ty(to_ty)
+/// A `Coerce` whose result is the same managed pointer as its source. A boxed nullable record narrowed into its record is
+/// not one, even though the type table calls it the identity: codegen projects a fresh +1 (`nullable_record_projection_is_fresh`).
+fn is_alias_coerce(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
+    conv::aliases_source(from_ty, to_ty)
+        && managed_ty(from_ty)
+        && managed_ty(to_ty)
+        && !conv::nullable_record_projection_is_fresh(&func.repr_of(src), from_ty, to_ty)
 }
 
 /// Module-wide facts the tables need besides the instruction itself.
@@ -656,6 +694,10 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
     if conv::named_record_projection_is_fresh(from, to) {
         return Some(Def::Owned);
     }
+    // ... and so does a BOXED `T | Null` narrowed into `T` (#578)
+    if conv::nullable_record_projection_is_fresh(src_repr, from, to) {
+        return Some(Def::Owned);
+    }
     let p = conv::convert(from, to)?;
     if !managed_ty(to) {
         return None;
@@ -697,6 +739,32 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
         (NullableSumConv, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
         _ => None,
     }
+}
+
+/// Intrinsics whose `Own` result is a reference of the FUNCTION's own even though an argument of theirs is a
+/// boxed union: the result is a fresh allocation, or the box of an argument the intrinsic CONSUMES (an `Own`
+/// parameter, whose token moved into the call), never the box of one it only borrows. Each was read in
+/// `lin-runtime/src/stream.rs`:
+///
+/// * the adapters `StreamSliding`, `StreamPairwise`, `StreamIntersperse`, `StreamZipWith` and `StreamDedup`
+///   return `StreamBox::new_boxed` on every path, having taken their own reference to what they keep
+///   (`own_upstream` retains the upstream box, `lin_tagged_clone` the boxed separator / array, `retain_closure`
+///   the closure);
+/// * the terminals `StreamFind`, `StreamSome`, `StreamEvery` and `StreamWhile` return `make_error_tagged`, a
+///   cached `lin_box_bool` static (immortal: release is a no-op), null, or -- for `find` -- the item
+///   `pull_tagged` handed over as an owned +1. None of those is an argument's box;
+/// * `StreamReduce` returns `make_error_tagged`, the value its reducer closure returned (adopted as an owned
+///   +1), or, for an empty stream, the `init` accumulator it was given. `init` is its one `Own` parameter
+///   (`intrinsic_conventions`), so that reference is the caller's token moved in and handed straight back:
+///   exactly one reference either way.
+///
+/// This is deliberately NOT `box_shell::allocates_fresh_result`, whose question is pointer identity (it decides
+/// the caller's `*IfDistinct` shell-free guards, where being conservative only costs a pointer comparison).
+/// `StreamReduce` can hand an argument's pointer back, so it must stay out of that list while still being an
+/// owned reference here.
+fn result_is_own_reference(i: &Intrinsic) -> bool {
+    use Intrinsic::*;
+    matches!(i, StreamSliding | StreamPairwise | StreamIntersperse | StreamZipWith | StreamDedup | StreamFind | StreamSome | StreamEvery | StreamWhile | StreamReduce)
 }
 
 fn freeze_def(func: &LinFunction, args: &[Temp]) -> Def {
@@ -856,7 +924,7 @@ fn pointer_aliases(func: &LinFunction, t: Temp) -> HashSet<Temp> {
         for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
             let pair = match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => Some((*dst, *src)),
-                Instruction::Coerce { dst, src, from_ty, to_ty } if is_alias_coerce(from_ty, to_ty) => Some((*dst, *src)),
+                Instruction::Coerce { dst, src, from_ty, to_ty } if is_alias_coerce(func, *src, from_ty, to_ty) => Some((*dst, *src)),
                 _ => None,
             };
             if let Some((d, s)) = pair {
@@ -1333,7 +1401,9 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
                 // reference (the result is an alias box, not an owner)
                 Some(Convention::Own)
                     if !matches!(intrinsic, Intrinsic::BoxStr | Intrinsic::BoxArray | Intrinsic::BoxObject | Intrinsic::BoxFunction)
-                        && (crate::box_shell::allocates_fresh_result(intrinsic) || !args.iter().any(|a| is_union(func, *a))) =>
+                        && (crate::box_shell::allocates_fresh_result(intrinsic)
+                            || !args.iter().any(|a| is_union(func, *a))
+                            || result_is_own_reference(intrinsic)) =>
                 {
                     Def::Owned
                 }
@@ -1397,7 +1467,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
         Phi { dst, .. } => one(*dst, Def::Phi),
         Unary { .. } | Binary { .. } => vec![],
         Coerce { dst, src, from_ty, to_ty } => {
-            if is_alias_coerce(from_ty, to_ty) {
+            if is_alias_coerce(func, *src, from_ty, to_ty) {
                 one(*dst, Def::Alias)
             } else if cx.box_parent.contains_key(dst) {
                 // the box is an unmanaged temp whose payload is kept alive through `box_parent`
@@ -1436,7 +1506,8 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             }
         }
         MakeClosure { dst, .. } => one(*dst, Def::Owned),
-        MakeNamedClosure { dst, .. } => one(*dst, Def::Unknown("named closure")),
+        // a capture-less closure over an imported / FFI symbol: `make_closure_struct_desc` allocates a fresh +1 closure
+        MakeNamedClosure { dst, .. } => one(*dst, Def::Owned),
         MakeObject { dst, stack, .. } => one(*dst, if *stack { Def::Unknown("stack object") } else { Def::Owned }),
         MakeArray { dst, .. } => one(*dst, Def::Owned),
         Index { dst, object, obj_ty, key_ty, result_ty, .. } => {
@@ -1553,6 +1624,58 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_fs_write_json",
     "lin_fs_write_json_compact",
     "lin_http_fetch_with",
+    // The CSV stream adapters (`stream.rs`): each takes its upstream with `own_upstream`, which RETAINS its own
+    // reference (`lin_stream_retain_box`) and leaves the caller's box alone, and reads the projection's column
+    // array without freeing it ("we read from the boxed array but do NOT free it (caller owns it)").
+    "lin_stream_csv_rows",
+    "lin_stream_csv_records",
+    "lin_stream_csv_records_projected",
+    // `lin_array_elem_sort_cmp` (tagged.rs) reads the key array's header and two of its elements through
+    // `array_elem_as_tagged` (a copy of the in-place element, no RC change) and compares them with the
+    // read-only `lin_tagged_sort_cmp`: no retain, no release, nothing stored.
+    "lin_array_elem_sort_cmp",
+    // `lin_immortalize` (frozen.rs) seals the value's refcount in place (and a closure's captured env): it takes
+    // no reference, frees nothing and stores nothing. The sealed count makes every later retain / release of the
+    // value a no-op, so the class's own accounting stays balanced whoever placed it.
+    "lin_immortalize",
+    // The `Decimal` / `BigInt` operators (decimal.rs, bignum.rs): every one of them reads its operands through
+    // `borrow`, which checks the tag and copies (`Decimal`) or reborrows (`BigInt`) the payload behind the box,
+    // and returns a new `DecimalBox` / `BigNumBox`, a new string, a scalar or `make_error_tagged`. No retain, no
+    // release, nothing stored (the `lin_tagged_release` calls in those files are all in their `#[test]` modules).
+    "lin_decimal_add",
+    "lin_decimal_sub",
+    "lin_decimal_mul",
+    "lin_decimal_div",
+    "lin_decimal_pow",
+    "lin_decimal_neg",
+    "lin_decimal_abs",
+    "lin_decimal_round",
+    "lin_decimal_set_scale",
+    "lin_decimal_scale",
+    "lin_decimal_cmp",
+    "lin_decimal_to_string",
+    "lin_decimal_to_int64",
+    "lin_decimal_to_float64",
+    "lin_bignum_add",
+    "lin_bignum_sub",
+    "lin_bignum_mul",
+    "lin_bignum_div",
+    "lin_bignum_mod",
+    "lin_bignum_pow",
+    "lin_bignum_modpow",
+    "lin_bignum_neg",
+    "lin_bignum_abs",
+    "lin_bignum_cmp",
+    "lin_bignum_sign",
+    "lin_bignum_to_string",
+    "lin_bignum_to_int64",
+    "lin_bignum_to_float64",
+    // `lin_jq_query` (jq.rs) and `lin_yaml_stringify` / `lin_yaml_stringify_all` (yaml.rs) read their input with
+    // `tagged_to_json`, which walks the value and only releases the temporaries it made itself
+    // (`box_field_value`, `dynamic_to_map`), and build a new value / string or `make_error_tagged`.
+    "lin_jq_query",
+    "lin_yaml_stringify",
+    "lin_yaml_stringify_all",
 ];
 
 fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &Cx) -> Use {
@@ -1627,7 +1750,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             v.push((*rhs, Use::Borrow));
         }
         Coerce { dst, src, from_ty, to_ty } => {
-            if !is_alias_coerce(from_ty, to_ty) {
+            if !is_alias_coerce(func, *src, from_ty, to_ty) {
                 let modelled = cx.box_parent.contains_key(dst)
                     || cx.ubox_payload.contains_key(dst)
                     || conv_def(cx, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()
@@ -1910,6 +2033,12 @@ pub(crate) fn clobbers(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool
     }
 }
 
+/// Whether `func` is a generated `{module_key}_{name}__valref` wrapper, whose `Return` hands back a BORROWED
+/// reference to its module global (see `lower::emit_global_val_wrappers`): the caller holds nothing to release.
+fn returns_borrowed(func: &LinFunction) -> bool {
+    func.name.as_deref().is_some_and(crate::lower::is_borrowed_val_wrapper)
+}
+
 fn successors(term: &Terminator) -> Vec<BlockId> {
     let v = match term {
         Terminator::Jump(b) => vec![*b],
@@ -2059,7 +2188,6 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     // tail argument is a CONSUME, except an argument that is just its own parameter passed through
     // unchanged (the slot keeps what it has); every consumed argument carries its own +1 and is marked
     // `fresh`, so the old value is always dropped.
-    let has_tail_call = func.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }));
     // ---- classes ----
     let mut uf = Uf { parent: HashMap::new() };
     for b in &func.blocks {
@@ -2068,7 +2196,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
                 Instruction::CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => uf.union(*dst, *src),
                 Instruction::Coerce { dst, src, from_ty, to_ty }
-                    if is_alias_coerce(from_ty, to_ty)
+                    if is_alias_coerce(func, *src, from_ty, to_ty)
                         || (conv::plan(from_ty, to_ty).is_none() && is_union(func, *dst) && is_union(func, *src))
                         || crate::rc_exact::boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) =>
                 {
@@ -2162,7 +2290,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         }
     }
 
-    for (t, ty) in &func.params {
+    for (t, _) in &func.params {
         if let Some(c) = cls(*t) {
             classes[c].ndefs += 1;
             classes[c].def = Some(Def::Stable);
@@ -2317,7 +2445,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
         }
         match &b.terminator {
-            Terminator::Return(Some(t)) => consumed.extend(cls(*t)),
+            // a borrowed `__valref` wrapper hands its global back without a reference: not a consume
+            Terminator::Return(Some(t)) if !returns_borrowed(func) => consumed.extend(cls(*t)),
             Terminator::TailCall { args, .. } => consumed.extend(args.iter().filter_map(|a| cls(*a))),
             _ => {}
         }
@@ -2455,9 +2584,10 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     stats.classes += n;
     for c in &classes {
         if why_on() {
-            // which array classes the pass leaves to the lowerer, and why (`LIN_RC_INSERT_WHY=1`)
+            // which classes the pass leaves to the lowerer, and why: the array ones with
+            // `LIN_RC_INSERT_WHY=1`, every one with `LIN_RC_INSERT_WHY=bad`
             if let (Some(why), Some(ty)) = (c.bad, c.rep.and_then(|r| func.temp_types.get(&r))) {
-                if matches!(ty, Type::Array(_) | Type::FixedArray(_)) {
+                if why_bad_all() || matches!(ty, Type::Array(_) | Type::FixedArray(_)) {
                     eprintln!("[rc-bad] {} :: {} :: {}", func.name.as_deref().unwrap_or("?"), why, format!("{ty:?}").chars().take(70).collect::<String>());
                 }
             }
@@ -2651,6 +2781,15 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
         };
         match &b.terminator {
+            // A borrowed `__valref` wrapper returns its module global with no reference for the caller (the caller's
+            // `Call` is `Def::Stable`, and `rc_exact` drops the token at this `Return`): a borrow, not a consume.
+            Terminator::Return(Some(t)) if returns_borrowed(func) => {
+                if let Some(c) = cls(*t) {
+                    if classes[c].ok() && !classes[c].immortal() && !te.borrow.iter().any(|(x, _)| *x == c) {
+                        te.borrow.push((c, *t));
+                    }
+                }
+            }
             Terminator::Return(Some(t)) => add(*t, &mut te),
             Terminator::TailCall { args, .. } => {
                 for (i, a) in args.iter().enumerate() {
