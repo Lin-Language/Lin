@@ -11,7 +11,7 @@
 // pre-mod product `a*1103515245` ~ 2.3e18 fits i64 but exceeds 2^53, hence JS
 // uses BigInt). Prints exactly one stdout line "RESULT=<int>".
 //
-// Parameters (identical across all languages): N=50000000, MOD=2147483647.
+// Parameters (identical across all languages): N=400000000, MOD=2147483647.
 import { print } from "std/io"
 import { toString } from "std/string"
 
@@ -49,7 +49,7 @@ val init: State = {
   "e": 5i64,
   "f": 6i64
 }
-val final = step(50000000i64, init)
+val final = step(400000000i64, init)
 
 val sum = final["a"] + final["b"] + final["c"] + final["d"] + final["e"] + final["f"]
 val result = sum - (sum / MOD) * MOD

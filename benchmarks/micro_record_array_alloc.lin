@@ -1,0 +1,13 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+
+type P = { "a": Int64, "b": Int64 }
+var total: Int64 = 0
+range(0, 2000000).for(i =>
+  val v: Int64 = i
+  val ps: P[] = [{ "a": v, "b": 1 }, { "a": 2, "b": v }]
+  total = total + ps[0]["a"] + ps[1]["b"] + length(ps)
+)
+print(toString(total))

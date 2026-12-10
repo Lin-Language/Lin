@@ -4,18 +4,24 @@
 // the other languages match this by materializing each stage too (no lazy/fused
 // iterators). Prints exactly one stdout line "RESULT=<int>".
 //
-// Parameters (identical across all languages): N=200000000.
+// Parameters (identical across all languages): N=20000000, REPS=40.
 import { print } from "std/io"
 import { toString } from "std/string"
-import { range, map, filter, reduce } from "std/iter"
+import { range, map, filter, reduce, for } from "std/iter"
 
 val n = 20000000
+val reps = 40
 
-// reduce accumulates into an Int64 (the sum ~1.3e12 overflows Int32); each
-// Int32 element widens into the accumulator at the `acc + x` site.
-val total: Int64 = range(0, n)
-  .map(x => x * 2)
-  .filter(x => x - (x / 3) * 3 == 0)
-  .reduce(0i64, (acc, x) => acc + x)
+// reduce accumulates into an Int64 (the per-rep sum ~1.3e14 overflows Int32); each
+// Int32 element widens into the accumulator at the `a + x` site. Rep r runs the
+// pipeline over [r, r+n) so no two repetitions are identical.
+var total: Int64 = 0
+range(0, reps).for(r =>
+  val part: Int64 = range(r, r + n)
+    .map(x => x * 2)
+    .filter(x => x - (x / 3) * 3 == 0)
+    .reduce(0i64, (a, x) => a + x)
+  total = total + part
+)
 
 print("RESULT=${toString(total)}")

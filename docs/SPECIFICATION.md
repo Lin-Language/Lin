@@ -841,6 +841,12 @@ nullable field reads as `null`. Arrays *of* records (`Person[]`)
 are pointer-backed (each element a shared sealed pointer), so `push` shares rather
 than copies. Records have **reference semantics** — `val b = a` makes `b` and `a`
 the same record, and mutation through a parameter is visible to all aliases.
+A value of an eligible sum type (a discriminated union such as `Circle | Rect`) stored in an
+array is shared the same way: `push(shapes, s)` stores `s` itself, not a copy, so a field
+written through another view of the element (an `AnyVal` view of the array, say) is visible
+through `s` and every other holder. Sum values are otherwise read through `match`; the write
+form exists only for such dynamic views, and only a variant's payload fields can be written
+(not the discriminant, and not a recursive sum-typed field).
 
 **Anonymous and un-annotated records are packed too (ADR-121).** The inferred type of a
 record literal (`val r = { "id": 1, "name": "x" }`) and an anonymous record annotation
@@ -2401,11 +2407,13 @@ resolves to `myDir/anotherDir/aFile.lin`, located relative to the importing file
 
 ### 22.5 Import Resolution and Initialisation
 
-Imports are resolved **eagerly at compile time**: the entry-point module and all of its transitive imports are parsed and type-checked before code generation. Each imported module is type-checked once and cached by source hash (`.lin-cache/`), and a separate signature file records just its exported name→type map so dependents can verify their usage without re-checking the full module. Module-level `val`/`var` initialise in dependency order at program start.
+Imports are resolved **eagerly at compile time**: the entry-point module and all of its transitive imports are parsed and type-checked before code generation. Each imported module is type-checked once and cached by source hash (`.lin-cache/`), and a separate signature file records just its exported name→type map so dependents can verify their usage without re-checking the full module. A module-level `val`/`var` is evaluated at most once per program. A `val`/`var` of an imported module is evaluated lazily at its first read, in whatever order readers reach it; the entry module's definitions run eagerly in statement order at program start (an initialiser's side effects run once however often, and from however many threads, it is read); every importer shares the one value.
 
 **Import cycles are supported for function references.** Resolution loads the whole import graph up front and decomposes it into strongly-connected components; the members of a true cycle are type-checked together (a two-pass seed-and-recheck), so mutually-recursive functions across the import boundary compile **as written**, with no extra annotations. A diamond — the same module reached by two independent import paths — is not a cycle and is resolved once.
 
 A cyclic **value** initialisation is still a compile-time error: a top-level `val`/`var` whose initialiser reads an imported *value* (not a function) from a module that imports it back would recurse forever during module init, and is reported as `circular import detected: a <-> b (a top-level value initializer reads an imported VALUE …)`. Binding or calling a peer *function* is fine — function symbols are resolved by name, not recomputed at init.
+
+A top-level `val` is initialised once, on first read, and a definition that is read while it is being initialised (``value `x` read during its own initialisation``) is a runtime fault. If an initialiser faults inside an `async` task, the value is poisoned: every later read, from any thread, faults with ``value `x` is unavailable: its initialiser faulted`` (an `Error` at the `await`), rather than waiting. An initialiser must not wait for another thread that reads the same value (`await` on an `async` task that reads it): that thread waits for the initialiser and the program deadlocks; the compiler does not detect this.
 
 ### 22.6 Naming Conventions
 
@@ -2856,6 +2864,10 @@ Both give safe shared mutable state across threads; they differ in ergonomics, a
 - **`Shared<T>`** — state is a *passive* structure that many threads **lock and touch** directly. Best for a plain shared table/counter/cache where an owner thread plus a message protocol is overkill. Its `RwLock` gives **concurrent reads** (`get`), which a single-owner `Worker` cannot.
 
 Rule of thumb: reach for `Worker` when the state has logic or a lifecycle; `Shared<T>` (read-heavy) or `frozen` (read-only) when it's just data several threads must touch.
+
+#### 24.7.4 Module-level values read from several threads
+
+A top-level `val` is one program-lifetime value shared by every thread that reads it: the value built by its initialiser is made immortal (its reference counts are never changed), so concurrent reads are safe. Values stored into a shared aggregate (a map or array held by a module-level `val`) after initialisation are ordinary values and are not protected; mutating a module-level aggregate from several threads is a data race the program must avoid (issue #673).
 
 ### 24.8 `print` Ordering
 

@@ -301,13 +301,7 @@ pub unsafe extern "C" fn lin_union_get_field(tv: *const u8, key: *const crate::s
             crate::sealed::lin_record_get_field(sealed, key)
         }
         // A keep-packed sum node escaping into dynamic code: materialize, then read as a map.
-        TAG_SUMNODE => {
-            let m = crate::map::dynamic_to_map(tv as *const TaggedVal);
-            let borrowed = crate::map::lin_map_get(m, key);
-            let r = lin_tagged_clone(borrowed as *const u8);
-            crate::map::lin_map_release(m);
-            r
-        }
+        TAG_SUMNODE => crate::sumnode::lin_sumnode_get_field(payload as *mut u8, key),
         _ => std::ptr::null_mut(),
     }
 }
@@ -430,7 +424,7 @@ pub unsafe extern "C" fn lin_unbox_ptr(p: *const u8) -> *mut u8 {
 /// Handles null (TAG_NULL), scalars (bool/int/float), strings, objects, and arrays.
 /// Either pointer may be null (treated as TAG_NULL).
 #[no_mangle]
-pub unsafe extern "C" fn lin_tagged_eq(a: *const u8, b: *const u8) -> u8 {
+pub unsafe extern "C-unwind" fn lin_tagged_eq(a: *const u8, b: *const u8) -> u8 {
     let av = a as *const TaggedVal;
     let bv = b as *const TaggedVal;
     let at = if av.is_null() { TAG_NULL } else { (*av).tag };
@@ -685,6 +679,33 @@ pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 
     }
 }
 
+/// `sortBy` key comparison of elements `i` and `j` of the boxed key array `keys` (std/array), with no
+/// per-comparison allocation. Same order as `lin_tagged_sort_cmp`; `keys` is only read. Faults on an
+/// out-of-range index and on a packed record-element key array, which has no key order (object keys
+/// are rejected at the `sortBy` call site; reaching one here must not silently compare equal).
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_elem_sort_cmp(keys: *const u8, i: i32, j: i32) -> i32 {
+    let tv = keys as *const TaggedVal;
+    if tv.is_null() || (*tv).tag != TAG_ARRAY {
+        crate::fault::runtime_fault("sortBy: key array is not an array");
+    }
+    let arr = (*tv).payload as *const crate::array::LinArray;
+    if arr.is_null() {
+        crate::fault::runtime_fault("sortBy: key array is null");
+    }
+    let et = (*arr).elem_tag;
+    if et == crate::array::SEALED_ARRAY_TAG || et == crate::array::SEALED_PTR_ARRAY_TAG {
+        crate::fault::runtime_fault("sortBy: record keys cannot be ordered");
+    }
+    let len = (*arr).len as i64;
+    if i < 0 || j < 0 || i as i64 >= len || j as i64 >= len {
+        crate::fault::runtime_fault("sortBy: key index out of bounds");
+    }
+    let a = sort_elem(arr, i as usize);
+    let b = sort_elem(arr, j as usize);
+    lin_tagged_sort_cmp(&a as *const TaggedVal as *const u8, &b as *const TaggedVal as *const u8)
+}
+
 pub(crate) unsafe fn tagged_as_f64(tag: u8, payload: u64) -> f64 {
     match tag {
         TAG_INT32 => (payload as i32) as f64,
@@ -856,6 +877,16 @@ pub unsafe extern "C" fn lin_tagged_free_box(p: *mut u8) {
         return;
     }
     std::alloc::dealloc(p, std::alloc::Layout::new::<TaggedVal>());
+}
+
+/// Release the heap payload a box owns (one reference), leaving the 16-byte shell allocated for the
+/// caller's own `lin_tagged_free_box`. Null-safe.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_release_payload(p: *const u8) {
+    if p.is_null() {
+        return;
+    }
+    release_tagged_payload_pub(&*(p as *const TaggedVal));
 }
 
 /// Free the `TaggedVal*` box shell of `p`, but ONLY if `p` is a DIFFERENT pointer than `other`.
@@ -1535,6 +1566,13 @@ pub unsafe extern "C-unwind" fn lin_union_get_int(tv: *const u8, idx: i64) -> *m
             let s = idx.to_string();
             let key = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
             let r = crate::sealed::lin_record_get_field(sealed, key);
+            crate::string::lin_string_release(key);
+            r
+        }
+        TAG_SUMNODE => {
+            let s = idx.to_string();
+            let key = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+            let r = crate::sumnode::lin_sumnode_get_field(payload as *mut u8, key);
             crate::string::lin_string_release(key);
             r
         }

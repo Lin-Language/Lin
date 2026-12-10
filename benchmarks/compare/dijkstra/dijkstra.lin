@@ -18,7 +18,7 @@ import { toInt32 } from "std/number"
 import { arrayAllocate, arrayAllocateFilled, set, push, length } from "std/array"
 import { for, range } from "std/iter"
 
-val N = 30000
+val N = 90000
 val INF = 1000000000
 
 // adj[u] = array of { "to": Int32, "w": Int32 }. Each slot gets its OWN array.

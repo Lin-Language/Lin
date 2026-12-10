@@ -401,7 +401,7 @@ fn parse_iso(s: &str) -> Result<i64, String> {
 
 /// format: (ts_ms: Int64, pattern: String) => String. Strftime-style, UTC.
 #[no_mangle]
-pub unsafe extern "C" fn lin_time_format(ms: i64, pattern: *const u8) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_time_format(ms: i64, pattern: *const u8) -> *mut LinString {
     let pat = resolve_lin_str(pattern).unwrap_or_default();
     let c = CivilDateTime::from_unix_secs(div_floor(ms, 1000));
     let s = strftime(&c, &pat);
@@ -410,7 +410,7 @@ pub unsafe extern "C" fn lin_time_format(ms: i64, pattern: *const u8) -> *mut Li
 
 /// fromIso: (s: String) => Int64 | Error. Unix milliseconds, or an Error object.
 #[no_mangle]
-pub unsafe extern "C" fn lin_time_from_iso(s: *const u8) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_time_from_iso(s: *const u8) -> *mut u8 {
     let input = match resolve_lin_str(s) {
         Some(v) => v,
         None => return make_error_tagged("fromIso: invalid string"),
