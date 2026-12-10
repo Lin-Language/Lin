@@ -52814,6 +52814,140 @@ print(total)
     assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
 }
 
+// #555: a generic over an array of a self-recursive record (`type Tree = { ..., "l": Tree | Null }`)
+// segfaulted. The sealed-array gate admitted the `Named("Tree") | Null` row only when the element
+// Object's `name` was `Tree`, and the monomorphizer drops names, so `Tree[]` was a packed pointer
+// array at the call site and a boxed array inside `first$SObj_...`. The gate now matches the alias by
+// layout. Covers first/last/index, a generic map/filter, an anonymous record of the same shape, and a
+// nested recursive record.
+#[test]
+fn test_generic_over_recursive_record_array_keeps_the_packed_repr() {
+    let out = run_rc_exact(r#"import { print } from "std/io"
+import { map, filter, take, drop } from "std/iter"
+import { length, at, reverse, zip, slice } from "std/array"
+import { toString } from "std/string"
+type Tree = { "v": Int32, "tag": String, "l": Tree | Null }
+type S = { "x": Int32, "nxt": S | Null }
+type Inner = { "x": Int32, "s": String }
+type Deep = { "in": Inner, "name": String, "next": Deep | Null }
+val first = <T>(xs: T[]): T => xs[0]
+val lastOf = <T>(xs: T[]): T => xs[length(xs) - 1]
+val pick = <T>(xs: T[], i: Int32): T => xs[i]
+val ident = <T>(xs: T[]): T[] => xs
+val t0: Tree = { "v": 0, "tag": "leaf", "l": null }
+val t1: Tree = { "v": 1, "tag": "a", "l": t0 }
+val t2: Tree = { "v": 2, "tag": "b", "l": t1 }
+val ts: Tree[] = [t1, t2]
+print(first(ts)["tag"])
+print(lastOf(ts)["tag"])
+print(pick(ts, 1)["v"])
+val la = ts.at(1)
+print(if la is Null then "none" else la["tag"])
+val l = first(ts)["l"]
+print(if l is Null then "null" else l["tag"])
+print(ident(ts).map(t => t["tag"]))
+print(ts.filter(t => t["v"] > 1).map(t => t["tag"]))
+print(ts.map(t => first([t, t])["v"]))
+print(first(ident(ts))["tag"])
+val anon = [{ "v": 7, "tag": "anon", "l": null }]
+print(first(anon)["tag"])
+val d1: Deep = { "in": { "x": 1, "s": "p" }, "name": "d1", "next": null }
+val d2: Deep = { "in": { "x": 2, "s": "q" }, "name": "d2", "next": d1 }
+val ds: Deep[] = [d2, d1]
+print(first(ds)["in"]["s"])
+print(lastOf(ds)["name"])
+val dn = first(ds)["next"]
+print(if dn is Null then "null" else dn["in"]["x"].toString())
+print(ident(ds).map(d => d["name"]))
+val ss: S[] = [{ "x": 1, "nxt": { "x": 2, "nxt": null } }, { "x": 3, "nxt": null }]
+print(ss.reverse())
+print(ts.reverse().map(t => t["tag"]))
+print(ts.zip(ts).map(p => p[0]["tag"]))
+print(ts.take(1).map(t => t["tag"]))
+print(ts.drop(1).map(t => t["tag"]))
+print(ts.slice(1, 2).map(t => t["tag"]))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "a", "b", "2", "b", "leaf", "[\"a\", \"b\"]", "[\"b\"]", "[1, 2]", "a", "anon", "q", "d1", "1", "[\"d2\", \"d1\"]",
+            "[{\"x\": 3, \"nxt\": null}, {\"x\": 1, \"nxt\": {\"x\": 2, \"nxt\": null}}]",
+            "[\"b\", \"a\"]", "[\"a\", \"b\"]", "[\"a\"]", "[\"b\"]", "[\"b\"]",
+        ]
+    );
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Tree = {{ "v": Int32, "tag": String, "l": Tree | Null }}
+val first = <T>(xs: T[]): T => xs[0]
+var total = 0
+range(0, {n}).for(i =>
+  val t: Tree = {{ "v": i, "tag": "t${{i}}", "l": {{ "v": i + 1, "tag": "c", "l": null }} }}
+  val ts: Tree[] = [t, t]
+  total = total + first(ts)["v"])
+print(total)
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["3"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "generic_rec_arr_a"),
+        live_allocs_with_leak_runtime(&prog(30), "generic_rec_arr_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
+}
+
+// #555: the same crossing through generics imported from another module, at a record type that
+// module exports.
+#[test]
+fn test_imported_generic_over_recursive_record_array() {
+    let dir = std::env::temp_dir().join(format!("lin_555_xmod_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("lib.lin"), r#"export type Node = { "id": Int32, "label": String, "next": Node | Null }
+export val head = <T>(xs: T[]): T => xs[0]
+export val mk = (id: Int32, label: String, next: Node | Null): Node => { "id": id, "label": label, "next": next }
+"#).unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ head, mk, Node }} from "{}/lib"
+val first = <T>(xs: T[]): T => xs[0]
+val n1 = mk(1, "one", null)
+val n2 = mk(2, "two", n1)
+val ns: Node[] = [n2, n1]
+print(head(ns)["label"])
+print(first(ns)["label"])
+val nx = head(ns)["next"]
+print(if nx is Null then "null" else nx["label"])
+"#, dir.to_str().unwrap());
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output, vec!["two", "two", "one"]);
+}
+
+// #556: a `: Null` function whose body ends in a sum value discards it (an owned call result, or a
+// borrowed parameter). Codegen materialized the `*SumNode` into a fresh map for the `Coerce` to
+// `Null` and never released it. The discard now
+// yields the null constant (the source keeps its own Release), as it already did for a sealed record.
+#[test]
+fn test_sum_value_discarded_into_null_does_not_leak() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Num = {{ "k": "num", "n": Int32 }}
+type Neg = {{ "k": "neg", "e": E }}
+type E = Num | Neg
+val mkE = (i: Int32): E => if i % 2 == 0 then {{ "k": "num", "n": i }} else {{ "k": "neg", "e": {{ "k": "num", "n": i }} }}
+val discard = (i: Int32): Null => mkE(i)
+val discardP = (e: E): Null => e
+range(0, {n}).for(i => discard(i))
+range(0, {n}).for(i =>
+  val e = mkE(i)
+  discardP(e))
+print("done")
+"#);
+    assert_eq!(run_rc_exact(&prog(3)), vec!["done"]);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sum_discard_null_a"),
+        live_allocs_with_leak_runtime(&prog(30), "sum_discard_null_b"),
+    ) else { return };
+    assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
+}
+
 // Stage 9 (ADR-126): the three shapes the insertion pass now owns: an object rest (`{ a, ...rest }`, a new boxed map
 // that only reads its source), a boxed union stored into an `AnyVal` container by an int key (the runtime clones it,
 // the caller keeps its box) and the generic `max` / `min` merge (a guarded shell free against a merge of fresh
