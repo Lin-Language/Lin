@@ -254,7 +254,11 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             // #554: a boxed (AnyVal / union) source is read by codegen's tag-dispatch union read,
             // which hands back a fresh +1 box: lower it as the `o["k"]` it is, so the result is owned
             // (a `FieldGet` is a borrowed read, and the box leaked once per destructure).
-            let is_boxed = is_union_ty(obj_ty);
+            // A sum source (`Expr = Num | Add`) takes `Index` too: its field read dispatches on the
+            // node's variant, where a `FieldGet` reads a fixed offset (garbage for another variant).
+            // #573: a nullable source (`R | Null`) reads each field as `r["k"]` too, which is `Null`
+            // through a null source; a `FieldGet` read through the null pointer.
+            let is_boxed = is_union_ty(obj_ty) || obj_ty.without_null().is_some();
             // #566: the source is a BOXED record — an anonymous/unsealed object (a `LinMap` at
             // runtime), e.g. the anon-layout parameter of a generic specialized at a named record.
             // A `FieldGet` off it hands back the slot's `TaggedVal` box, but a nullable sealed-record

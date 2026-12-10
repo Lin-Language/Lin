@@ -5,7 +5,7 @@ use inkwell::{AddressSpace, IntPredicate};
 use lin_check::types::Type;
 use lin_ir::ir as lir;
 use super::Codegen;
-use lin_common::tags::{TAG_NULL, TAG_RECORD, TAG_MAP, TAG_FLOAT32, TAG_FLOAT64, TAG_BIGNUM, TAG_DECIMAL, TAG_TAR_ENTRY};
+use lin_common::tags::{TAG_NULL, TAG_RECORD, TAG_MAP, TAG_SUMNODE, TAG_FLOAT32, TAG_FLOAT64, TAG_BIGNUM, TAG_DECIMAL, TAG_TAR_ENTRY};
 
 impl<'ctx> Codegen<'ctx> {
     pub(crate) fn compile_ir_is_type(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> inkwell::values::IntValue<'ctx> {
@@ -257,6 +257,18 @@ impl<'ctx> Codegen<'ctx> {
         // creation that breaks SSA dominance when used inside match arms).
         let has_fn = self.get_or_declare_fn("lin_value_has_field",
             i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        // No required field (`has {}`, or an `is { "f": f }` whose every field is nullable and so
+        // irrefutable): the value must still be an object. An all-true fold matched any value, a
+        // `String` included (#571).
+        if pattern.require_object && pattern.required_fields.is_empty() {
+            let tag = self.builder.call(self.rt.get_tag, &[val.into()], "ir_has_tag").try_as_basic_value().unwrap_basic().into_int_value();
+            let eq_rec = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_RECORD as u64, false), "has_is_rec");
+            let eq_map = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_MAP as u64, false), "has_is_map");
+            // A kept-packed sum node is an object too, as `lin_value_has_field` treats it.
+            let eq_sum = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_SUMNODE as u64, false), "has_is_sum");
+            let rec_or_map = self.builder.or(eq_rec, eq_map, "has_is_rec_map");
+            return self.builder.or(rec_or_map, eq_sum, "has_is_obj");
+        }
         let mut all_present = bool_ty.const_int(1, false);
         for field in &pattern.required_fields {
             let key_str = self.compile_string_lit(field).into_pointer_value();
