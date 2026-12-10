@@ -2050,3 +2050,64 @@ fn a_guarded_shell_free_against_a_merge_of_fresh_clones_is_taken() {
     }
     assert_exact_clean(&f);
 }
+
+/// A `*SumNode` narrowed to one of its sealed variant records (the match-arm `Coerce`, `SumReproject` by the type
+/// table) is codegen's `sumnode_project_to_sealed`: a fresh +1 packed struct whose heap fields are retained as they
+/// are copied, the node only read. The result's class is taken and released at its last use.
+#[test]
+fn a_sum_node_narrowed_to_a_variant_record_is_owned() {
+    let v = variant("num", ("v", Type::Str));
+    let sum = Type::Union(vec![v.clone(), variant("neg", ("x", Type::Int64))]);
+    assert_eq!(crate::lower::convert(&sum, &v).map(|p| p.kind), Some(crate::lower::ConvKind::SumReproject));
+    let Type::Object { fields, .. } = &v else { unreachable!() };
+    let mut f = func(
+        vec![blk(
+            0,
+            vec![Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: sum.clone(), to_ty: v.clone() }, len(2, 1)],
+            Terminator::Return(Some(Temp(2))),
+        )],
+        vec![(Temp(0), sum.clone())],
+        vec![(Temp(1), v.clone()), (Temp(2), Type::Int64)],
+        Type::Int64,
+    );
+    f.repr = vec![
+        crate::repr::Repr::Packed(crate::repr::Layout::SumNode { sum_ty: sum.clone() }),
+        crate::repr::Repr::Packed(crate::repr::Layout::PackedStruct { fields: fields.clone() }),
+        crate::repr::Repr::FlatScalar(crate::repr::ScalarTy::I64),
+    ];
+    let (f, stats) = run_stats(f);
+    assert!(!stats.reasons.contains_key("conversion"), "{:?}", stats.reasons);
+    assert!(f.rc_taken.contains(&Temp(1)), "{f:#?}");
+    // the projection is +1 already, so the class needs no retain and exactly one release
+    assert_eq!((count(&f, true), count(&f, false)), (0, 1), "{f:#?}");
+}
+
+/// `MakeNamedClosure` (an imported top-level function or FFI symbol used as a value) is
+/// `make_closure_struct_desc` over a null env: a fresh +1 closure, so its class is taken and released, not left to
+/// the lowerer as an unknown.
+#[test]
+fn a_named_closure_value_is_owned() {
+    let fty = Type::Function {
+        params: vec![Type::Int64],
+        ret: Box::new(Type::Int64),
+        required: 1,
+        lset: lin_check::types::LambdaSet::Top,
+        opaque: false,
+    };
+    let (f, stats) = run_stats(func(
+        vec![blk(
+            0,
+            vec![
+                Instruction::MakeNamedClosure { dst: Temp(0), sym: "mod__f".into(), ty: fty.clone() },
+                Instruction::Call { dst: Temp(1), callee: CallTarget::Indirect(Temp(0)), args: vec![], ret_ty: Type::Int64 },
+            ],
+            Terminator::Return(Some(Temp(1))),
+        )],
+        vec![],
+        vec![(Temp(0), fty), (Temp(1), Type::Int64)],
+        Type::Int64,
+    ));
+    assert!(!stats.reasons.contains_key("named closure"), "{:?}", stats.reasons);
+    assert!(f.rc_taken.contains(&Temp(0)), "{f:#?}");
+    assert_eq!((count(&f, true), count(&f, false)), (0, 1), "{f:#?}");
+}
