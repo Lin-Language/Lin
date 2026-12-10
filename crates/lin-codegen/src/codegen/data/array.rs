@@ -572,6 +572,25 @@ impl<'ctx> Codegen<'ctx> {
         // len = lin_array_length(src_raw)
         let len_fn = self.get_or_declare_fn("lin_array_length", i64_ty.fn_type(&[ptr_ty.into()], false));
         let len = self.builder.call(len_fn, &[src_raw.into()], "sarrp_len").try_as_basic_value().unwrap_basic().into_int_value();
+        // Fast path: a tagged array whose elements are all `TAG_RECORD` boxes of this very record
+        // type is re-viewed as a pointer-backed array (pointers copied + retained), with no
+        // per-element box or projection.
+        let named_desc = self.sealed_named_descriptor(&fields);
+        let heap_desc = self.sealed_descriptor(&fields);
+        let alias_fn = self.get_or_declare_fn("lin_sealed_ptr_array_from_tagged_records",
+            ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+        let aliased = self.builder.call(alias_fn, &[src_raw.into(), named_desc.into(), heap_desc.into()], "sarrp_alias")
+            .try_as_basic_value().unwrap_basic().into_pointer_value();
+        let llvm_fn0 = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let alias_hit = self.context.append_basic_block(llvm_fn0, "sarrp_alias_hit");
+        let slow_b = self.context.append_basic_block(llvm_fn0, "sarrp_slow");
+        let join_b = self.context.append_basic_block(llvm_fn0, "sarrp_join");
+        let aliased_i = self.builder.ptr_to_int(aliased, i64_ty, "sarrp_alias_i");
+        let alias_null = self.builder.int_compare(IntPredicate::EQ, aliased_i, i64_ty.const_zero(), "sarrp_alias_null");
+        self.builder.conditional_branch(alias_null, slow_b, alias_hit);
+        self.builder.position_at_end(alias_hit);
+        self.builder.unconditional_branch(join_b);
+        self.builder.position_at_end(slow_b);
         // Stage 1: out = lin_sealed_ptr_array_alloc_d(len, named_desc, heap_desc) — produces a 0xFD pointer-backed array.
         let out = self.sealed_ptr_array_alloc(len, &fields, "sarrp_out");
         // Push each projected struct via lin_sealed_ptr_array_push (retains the struct pointer).
@@ -628,7 +647,12 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.store(idx_slot, next);
         self.builder.unconditional_branch(head);
         self.builder.position_at_end(done);
-        out
+        let slow_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(join_b);
+        self.builder.position_at_end(join_b);
+        let phi = self.builder.phi(ptr_ty, "sarrp_phi");
+        phi.add_incoming(&[(&aliased, alias_hit), (&out, slow_exit)]);
+        phi.as_basic_value()
     }
 
     /// Materialize a whole SEALED-RECORD ARRAY into a tagged `Object[]` `LinArray*` (the Json view).

@@ -1014,7 +1014,7 @@ impl Checker {
             ));
         }
         let result_type = match &obj_ty {
-            Type::Array(elem) => *elem.clone(),
+            Type::Array(elem) => self.unroll_named_record_elem(*elem.clone()),
             Type::FixedArray(elems) => {
                 if let TypedExpr::IntLit(idx, _, _) = typed_key {
                     elems.get(idx as usize).cloned().unwrap_or(Type::Null)
@@ -1341,6 +1341,20 @@ impl Checker {
         ty
     }
 
+    /// ADR-095 for an array element: a recursive record's array field (`type Tree = { "kids": Tree[] }`)
+    /// keeps the cycle-breaking `Array(Named("Tree"))`, so `xs[i]` read a bare `Named("Tree")` whose
+    /// static type hides the record. Flowing into a `Tree`-typed slot (a `: Tree` return, #569) it was
+    /// carried as the array's `TaggedVal*` box but read as a sealed struct. Unroll the element ONE
+    /// level to the sealed record body at the read, so the read projects the boxed element into a
+    /// fresh struct. The array's own type stays `Named`, so its (boxed) representation is unchanged.
+    pub(crate) fn unroll_named_record_elem(&self, ty: Type) -> Type {
+        let Type::Named(n) = &ty else { return ty };
+        match self.expand_alias_record(n) {
+            Some(body) if matches!(body, Type::Object { sealed: true, .. }) && Type::sealed_fields(&body).is_some() => body,
+            _ => ty,
+        }
+    }
+
     pub(crate) fn resolve_named_body(&self, ty: &Type) -> Option<Type> {
         let mut current = ty.clone();
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1464,7 +1478,7 @@ impl Checker {
             ));
         }
         let result_type = match obj_ty {
-            Type::Array(elem) => *elem.clone(),
+            Type::Array(elem) => self.unroll_named_record_elem(*elem.clone()),
             Type::FixedArray(elems) => {
                 if let TypedExpr::IntLit(idx, _, _) = typed_key {
                     elems.get(idx as usize).cloned().unwrap_or(Type::Null)
@@ -3509,6 +3523,30 @@ impl Checker {
                     obj_ty
                 ),
             ));
+        }
+        // A sum-typed value (a union of tagged record variants) is one `*SumNode`; a field write
+        // through it, whether the place is still the whole sum or has been narrowed to one variant
+        // by a flow test, has no variant record to write into. Reject it rather than let codegen
+        // treat the node as a map or write to a projected copy.
+        {
+            let declared_root_ty = match object {
+                Expr::Ident(name, _) => self.env.lookup(name).map(|i| i.declared_ty.clone().unwrap_or_else(|| i.ty.clone())),
+                _ => None,
+            };
+            let is_sum = |t: &Type| {
+                let t = self.resolve_named_body(t).unwrap_or_else(|| t.clone());
+                let t = t.without_null().unwrap_or(t);
+                Type::sum_type_eligible(&t)
+            };
+            if is_sum(&obj_ty) || declared_root_ty.as_ref().is_some_and(|t| is_sum(t)) {
+                return Err(Diagnostic::error(
+                    span,
+                    format!(
+                        "cannot assign to a field of a sum-typed value (`{}`): a sum is an immutable tagged variant, so rebuild it instead (e.g. `x = {{ \"k\": .., .. }}`)",
+                        declared_root_ty.filter(|t| is_sum(t)).unwrap_or_else(|| obj_ty.clone())
+                    ),
+                ));
+            }
         }
         let typed_value = match &obj_ty {
             Type::Object { fields, .. } => {

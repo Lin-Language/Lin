@@ -18,7 +18,7 @@ import foreign "lin-runtime"
   val lin_map_get_or_insert_array: (AnyVal, String) => AnyVal
   val lin_array_unique: (AnyVal) => AnyVal
   val lin_tagged_sort_cmp: (AnyVal, AnyVal) => Int32
-  val lin_array_elem_sort_cmp: (AnyVal, Int32, Int32) => Int32
+  val lin_sort_perm: (AnyVal[]) => Int32[]
 
 // Iterable combinators moved to std/iter (Stage 1 of the std/iter unification). The array-shaped
 // functions below that need them internally (reverse/partition/zip/unique/chunk/sort/scan/groupBy/
@@ -111,12 +111,8 @@ export val indexOf = <T>(arr: T[], target: T, fromIndex: Int32 = 0): Int32 =>
 // @returns a new `T[]` holding `arr`'s elements last-to-first.
 export val reverse = <T>(arr: T[]): T[] =>
   val n = length(arr)
-  val result = lin_array_allocate(n)
-  var i = n - 1
-  arr.for(item =>
-    result[i] = item
-    i = i - 1
-  )
+  val result: T[] = []
+  lin_range(0, n).for(i => push(result, arr[n - 1 - i]))
   result
 
 // Write `item` into `arr` at index `idx`, mutating in place.
@@ -304,13 +300,8 @@ export val sort = <T>(arr: T[], cmp: (T, T) => Int32): T[] =>
 // @example people.sortBy(p => -p["age"])   // oldest first; equal ages keep input order
 export val sortBy = <T, K>(arr: T[], keyFn: (T) => K): T[] =>
   val keys: K[] = []
-  val idx: Int32[] = []
-  arr.for((item, i) =>
-    push(keys, keyFn(item))
-    push(idx, i)
-  )
-  val keyBox: AnyVal = keys
-  val order: Int32[] = sort(idx, (a: Int32, b: Int32): Int32 => lin_array_elem_sort_cmp(keyBox, a, b))
+  arr.for(item => push(keys, keyFn(item)))
+  val order: Int32[] = lin_sort_perm(keys)
   val out: T[] = []
   order.for(i => push(out, arr[i]))
   out

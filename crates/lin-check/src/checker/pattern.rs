@@ -531,8 +531,9 @@ impl Checker {
                     } else {
                         self.env.fresh_type_var()
                     };
-                    // ADR-095: a recursive record's `Named | Null` element is unrolled one level, as `xs[0]` is (#563).
-                    let elem_ty = self.unroll_named_nullable_record(elem_ty);
+                    // ADR-095: a recursive record's `Named | Null` (#563) or bare `Named` (#569) element is unrolled
+                    // one level, as `xs[0]` is.
+                    let elem_ty = self.unroll_named_record_elem(self.unroll_named_nullable_record(elem_ty));
                     // An uppercase identifier naming a type (and not a value in scope) is an
                     // `is T` element test, not a binding (same rule as object-field sub-patterns).
                     let elem_pat = match elem {
@@ -756,8 +757,9 @@ impl Checker {
                             format!("Cannot destructure non-array type {}", ty),
                         ));
                     };
-                    // ADR-095: a recursive record's `Named | Null` element is unrolled one level, as `xs[0]` is (#563).
-                    let elem_ty = self.unroll_named_nullable_record(elem_ty);
+                    // ADR-095: a recursive record's `Named | Null` (#563) or bare `Named` (#569) element is unrolled
+                    // one level, as `xs[0]` is.
+                    let elem_ty = self.unroll_named_record_elem(self.unroll_named_nullable_record(elem_ty));
                     self.bind_pattern(elem, &elem_ty, mutable)?;
                 }
                 if let Some(rest_name) = rest {

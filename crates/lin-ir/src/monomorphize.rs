@@ -232,6 +232,28 @@ fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
     }
 }
 
+/// ADR-095 for a type argument: a binding `T = Named("Node") | Null` (a recursive record's
+/// self-reference field, e.g. `<T>(r: { "next": T }): T` called with a `Node`) is unrolled one level
+/// to `{ ..Node.. } | Null`, the type the checker gives the same field read in non-generic code.
+/// Left as `Named | Null`, the specialized body read the field off its (boxed) record parameter as a
+/// boxed union and returned that box where the caller expects the raw nullable `*sealed Node`
+/// (#566). Resolved through the record-alias registry (`Type::nullable_record_fields`); an alias it
+/// does not know is left as it is.
+fn unroll_named_nullable_binding(ty: &Type) -> Type {
+    if !lin_check::classify::is_named_nullable_union(ty) {
+        return ty.clone();
+    }
+    let (Type::Union(ms), Some(fields)) = (ty, Type::nullable_record_fields(ty)) else { return ty.clone() };
+    Type::Union(
+        ms.iter()
+            .map(|m| match m {
+                Type::Named(n) => Type::Object { fields: fields.clone(), sealed: true, name: Some(n.clone()) },
+                other => other.clone(),
+            })
+            .collect(),
+    )
+}
+
 /// Rewrite every LEFTOVER/UNSOLVED inference `TypeVar` mentioned in `ty` (an id `< GENERIC_TV_BASE`,
 /// i.e. a fresh checker inference var that never got solved, e.g. `TypeVar(44)`) to the `u32::MAX`
 /// Json wildcard. The existing Json wildcard (`u32::MAX`) is already a wildcard and is preserved.
@@ -2683,6 +2705,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         } else {
                             *v = erase_nonconcrete_typevars(v);
                         }
+                        *v = unroll_named_nullable_binding(v);
                     }
 
                     // Fully instantiated ⇔ every quantified id has a (now Json-erased) binding
