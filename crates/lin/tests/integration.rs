@@ -54028,3 +54028,36 @@ print(c)
 "#);
     assert_pattern_review_both_modes(&src, &["obj", "obj", "other"], true);
 }
+
+#[test]
+fn test_field_write_through_sum_typed_var_is_a_compile_error() {
+    let prelude = r#"type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+var a: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+"#;
+    let msg = "cannot assign to a field of a sum-typed value";
+    for body in [
+        "a[\"v\"] = 99\n",
+        "if a is Cons then\n  a[\"v\"] = 99\n",
+        "if a[\"k\"] == \"cons\" then\n  a[\"v\"] = 99\n",
+        "if a is Cons then\n  a[\"rest\"][\"k\"] = \"nil\"\n",
+    ] {
+        let err = run_expect_err(&format!("{prelude}{body}"));
+        assert!(err.contains(msg), "{body}: got: {err}");
+    }
+}
+
+#[test]
+fn test_rebuilding_a_sum_typed_var_still_works() {
+    let output = run(r#"import { print } from "std/io"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+var a: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+if a is Cons then
+  a = { "k": "cons", "v": 99, "rest": { "k": "nil" } }
+print(a["k"])
+"#);
+    assert_eq!(output, vec!["cons"]);
+}
