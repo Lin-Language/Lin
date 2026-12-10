@@ -10539,12 +10539,16 @@ fn test_value_key_and_to_json_arg_box_does_not_leak_per_call() {
     // `hash` (`lin_value_key`) and `toJson` borrow their boxed argument; the box made for the call
     // (shell for a string/array, materialised map for a sealed record) must be released after it.
     assert_no_per_call_leak(|n| format!(r#"import {{ hash }} from "std/encoding"
+import {{ toJson }} from "std/json"
 import {{ range, for }} from "std/iter"
 
 range(0, {n}).for(i =>
   hash("abc")
   hash([1, 2, 3])
   hash({{ "x": i, "name": "a" }})
+  toJson("abc")
+  toJson([1, 2, 3])
+  toJson({{ "x": i, "name": "a" }})
 )
 "#), "value_key_box");
 }
@@ -10554,6 +10558,7 @@ fn test_value_key_boxed_args_are_asan_leak_clean() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { hash } from "std/encoding"
+import { toJson } from "std/json"
 
 val run = (): Int32 =>
   val a = hash("abc")
@@ -10561,12 +10566,52 @@ val run = (): Int32 =>
   val c = hash({ "x": 1, "y": 2 })
   val rec = { "x": 5, "name": "keep" }
   val d = hash(rec)
+  val e = toJson("abc")
+  val f = toJson([1, 2, 3])
+  val g = toJson(rec)
   print(toString(rec["name"]))
   1
 print(toString(run()))
 "#;
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, vec!["keep", "1"]);
+    }
+}
+
+#[test]
+fn test_value_key_and_to_json_of_nullable_record_and_sum_keep_caller_value_under_asan() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { hash } from "std/encoding"
+import { toJson } from "std/json"
+
+type Shape = { "kind": "circle", "r": Int32 } | { "kind": "rect", "w": Int32, "h": Int32 }
+type P = { "x": Int32 }
+
+val mkMaybe = (i: Int32): P | Null => if i > 0 then { "x": i } else null
+val mkShape = (): Shape => { "kind": "rect", "w": 2, "h": 3 }
+
+val run = (): Int32 =>
+  val some = mkMaybe(1)
+  val none = mkMaybe(0)
+  val shape = mkShape()
+  val h1 = hash(some)
+  val h2 = hash(none)
+  val h3 = hash(shape)
+  val j1 = toJson(some)
+  val j2 = toJson(none)
+  val j3 = toJson(shape)
+  print(toString(some["x"]))
+  print(toString(shape["w"]))
+  print(j1)
+  print(j2)
+  print(j3)
+  print(toString(h1 == hash(mkMaybe(1))))
+  1
+print(toString(run()))
+"#;
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, vec!["1", "2", "{\"x\":1}", "null", "{\"kind\":\"rect\",\"w\":2,\"h\":3}", "true", "1"]);
     }
 }
 

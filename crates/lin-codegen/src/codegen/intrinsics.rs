@@ -1288,26 +1288,22 @@ impl<'ctx> Codegen<'ctx> {
                 } else { ptr_ty.const_null().into() }
             }
             // lin_to_json(val) => String. The arg is declared Json, so it may already be a boxed
-            // TaggedVal* (union/Json) or a concrete value needing boxing. Box if concrete, then
-            // call the read-only recursive serializer. lin_to_json BORROWS its input (no RC
-            // balancing needed) and returns a fresh owned String.
+            // TaggedVal* (union/Json/TypeVar) or a concrete value needing boxing; a raw sum value or
+            // nullable record is boxed too. lin_to_json BORROWS its input and returns a fresh owned
+            // String, so the box made for the call is released afterwards.
             Intrinsic::ToJson => {
                 if let Some(&v) = args.first() {
                     let arg_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
-                    // Json/union/TypeVar values are already boxed TaggedVal* — pass through;
-                    // a concrete value (Int, Str, Array, Object, …) needs boxing first.
-                    let already_boxed = (Self::is_union_type(&arg_ty)
-                        || matches!(arg_ty, Type::TypeVar(_)))
-                        && v.is_pointer_value();
-                    let tagged = if already_boxed {
+                    let raw_nr = Self::arg_is_raw_nullable_record(arg_reprs, 0);
+                    let tagged = if matches!(arg_ty, Type::TypeVar(_)) && v.is_pointer_value() {
                         v
                     } else {
-                        self.box_value(v, &arg_ty)
+                        self.box_arg_for_runtime(v, &arg_ty, raw_nr)
                     };
                     let tj_fn = self.get_or_declare_fn("lin_to_json",
                         ptr_ty.fn_type(&[ptr_ty.into()], false));
                     let r = self.builder.call(tj_fn, &[tagged.into()], "ir_tojson").try_as_basic_value().unwrap_basic();
-                    self.release_materialised_sum_box(v, tagged, &arg_ty, Self::arg_is_raw_nullable_record(arg_reprs, 0), arg_reprs.get(0));
+                    self.release_materialised_sum_box(v, tagged, &arg_ty, raw_nr, arg_reprs.get(0));
                     r
                 } else { ptr_ty.const_null().into() }
             }
