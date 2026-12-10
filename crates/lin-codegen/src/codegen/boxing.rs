@@ -154,11 +154,11 @@ impl<'ctx> Codegen<'ctx> {
     /// reclaim the box `box_arg_for_runtime` created (the caller owns it; an already-boxed union
     /// argument was passed through and is untouched). A raw sum value was materialised into a fresh
     /// map owned by the box alone, so it is released in full. A scalar / string / array / function /
-    /// map was boxed BORROWING its payload, so only the 16-byte shell is freed (cached small-int and
+    /// map / unsealed object was boxed BORROWING its payload (`lin_box_map` takes no reference), so only the
+    /// 16-byte shell is freed (cached small-int and
     /// bool boxes are immutable statics that `lin_tagged_free_box` skips). A value whose boxing yields
     /// a fresh owned payload (`box_value_yields_fresh_owned`, e.g. a sealed record materialised into
-    /// a map) is released in full. Other kinds (unsealed objects, whose boxing may retain) are left
-    /// as they were.
+    /// a map) is released in full. Other kinds are left as they were.
     pub(crate) fn release_materialised_sum_box(&mut self, orig: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool, repr: Option<&lin_ir::repr::Repr>) {
         if boxed == orig || !boxed.is_pointer_value() {
             return;
@@ -182,7 +182,7 @@ impl<'ctx> Codegen<'ctx> {
                 | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::Int64 | Type::UInt64
                 | Type::Float32 | Type::Float64 | Type::Bool
                 | Type::Str | Type::StrLit(_)
-                | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. }
+                | Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. } | Type::Object { .. }
         );
         if borrowing {
             let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -735,6 +735,19 @@ impl<'ctx> Codegen<'ctx> {
                 } else { i64_ty.const_zero() }
             }
         }
+    }
+
+    /// Build a stack-allocated TaggedVal from a runtime tag and a raw 64-bit payload.
+    pub(crate) fn stack_view_box(&mut self, tag: inkwell::values::IntValue<'ctx>, payload: inkwell::values::IntValue<'ctx>) -> PointerValue<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let tagged_ty = self.context.struct_type(&[i8_ty.into(), i8_ty.array_type(7).into(), i64_ty.into()], false);
+        let alloca = self.entry_block_alloca(tagged_ty, "tv");
+        let tag_ptr = self.builder.struct_gep(tagged_ty, alloca, 0, "tv_tag");
+        self.builder.store(tag_ptr, tag);
+        let payload_ptr = self.builder.struct_gep(tagged_ty, alloca, 2, "tv_payload");
+        self.builder.store(payload_ptr, payload);
+        alloca
     }
 
     /// Build a stack-allocated TaggedVal from a value + type, return its alloca ptr.
