@@ -2561,7 +2561,7 @@ impl Checker {
     /// scrutinee union). Returns `None` for non-`is` arms, `is` arms whose pattern is not a plain
     /// type/`null`-literal check (bindings, destructuring object/array patterns, etc.), and types
     /// that fail to resolve. `is Null`/`is null` → `Null`; `is Error` → the structural Error alias
-    /// `{ "type": String, "message": String }` (so it subtracts the union's Error member);
+    /// `{ "type": "error", "message": String }` (so it subtracts the union's Error member);
     /// `is Int32` / `is <Name>` → the resolved named/scalar type. Soundness for the resolved type
     /// is delegated to `without_variant`, which only subtracts an exactly-matching union member.
     fn arm_excluded_type(&self, arm: &MatchArm, scrutinee_ty: &Type) -> Option<Type> {
@@ -3353,9 +3353,9 @@ impl Checker {
                     // them UNSEALED preserves existing behaviour (the discriminant still narrows).
                     Some(vf) => Ok(Some(self.check_object_fields(fields, vf, false, span)?)),
                     None => {
-                        // The union also has a non-discriminated record member (`T | Error`, whose
-                        // `Error` is `{ "type": String, "message": String }`): the literal may be
-                        // that member, so leave it to plain inference + the compatibility check
+                        // The union also has a non-discriminated record member (an untagged `T` in
+                        // `T | Error`): the literal may be that member, so leave it to plain
+                        // inference + the compatibility check
                         // instead of rejecting on the tagged variants alone (#252).
                         let has_untagged_record = variants.iter().any(|v| {
                             let resolved = match v {

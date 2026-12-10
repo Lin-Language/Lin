@@ -310,6 +310,7 @@ pub(crate) fn lower_function_expr_with_id(
     ctx: &mut LowerCtx,
 ) -> Temp {
     let forced_ret = forced_ret.as_ref();
+    let self_slot = ctx.pending_self_slot.take();
     // The safe-callback context describes how THIS closure value is consumed (a synchronous
     // combinator argument), not how closures nested in its body are: a closure created inside the
     // body may be returned or stored. Lower the body with the context cleared and restore it for
@@ -377,6 +378,7 @@ pub(crate) fn lower_function_expr_with_id(
         escape_alias: HashMap::new(),
         nonneg_range_ivs: std::collections::HashSet::new(),
         local_fn_exprs: HashMap::new(),
+        self_call: None,
     };
 
     // Add entry block. Tag it with the function body's span so coverage records a
@@ -456,6 +458,13 @@ pub(crate) fn lower_function_expr_with_id(
     } else {
         ret_type.clone()
     };
+    inner_builder.self_call = self_slot.map(|slot| super::SelfCall {
+        slot,
+        fid,
+        is_closure,
+        params: params.iter().map(|p| p.ty.clone()).collect(),
+        ret: effective_ret_pre.clone(),
+    });
     // RETURN-position UNBOXED-SUM fast path (unboxed-sumtype Stage 2). When the body IS a sum-type
     // construction LITERAL whose effective return type is a sum type, construct the packed `SumNode`
     // DIRECTLY (`try_lower_sum_literal`, which also pushes the per-variant expected type into each

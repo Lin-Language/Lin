@@ -357,7 +357,11 @@ impl<'ctx> Codegen<'ctx> {
                     // the array's runtime `elem_tag` and coerces the boxed element into the correct
                     // (flat or tagged) slot. This is the `push$Json` / `push(jsonArr, …)` case (e.g.
                     // `(a: Json) => push(a, 1)` applied to a flat `Int32[]`).
-                    let arr_elem_dynamic = matches!(&arr_ty, Type::Array(e) if Self::is_union_type(e));
+                    // An `Iterator` buffer (`lin_iter`'s eager output, a tagged array of boxed `Json`
+                    // elements) is the same case: the ownership contract says `Push` RETAINS a union
+                    // element's inner, so the move push would hand the slot a reference the caller's
+                    // release then drops (every heap element of `iterOf(local)` read back freed, #737).
+                    let arr_elem_dynamic = matches!(&arr_ty, Type::Array(e) | Type::Iterator(e) if Self::is_union_type(e));
                     // A UNION/Json element pushed into a CONCRETE heap `T[]` (e.g. a `Json`-typed
                     // loop element flowing into a `String[]` accumulator — flatMap's inner
                     // `inner.for(x => push(result, x))`). The lin-ir `transfer_into_container`

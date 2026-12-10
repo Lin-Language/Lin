@@ -848,7 +848,9 @@ fn substitute(
 /// subtyping permits. Used as the second variant of `fromJson`'s `T | Error` result.
 pub fn error_type() -> Type {
     let mut fields = IndexMap::new();
-    fields.insert("type".to_string(), Type::Str);
+    // The tag is the LITERAL `"error"` (spec §4/§20): `is Error` tests `"type" == "error"` at
+    // runtime, so a record with any other tag must not type as an `Error` (#736).
+    fields.insert("type".to_string(), Type::StrLit("error".to_string()));
     fields.insert("message".to_string(), Type::Str);
     // `Error` is a built-in STRUCTURAL alias, NOT a sealed named record — it is used with extra
     // fields in practice (e.g. the decode-error `"path"`). Keep it UNSEALED. See §6 Q5.

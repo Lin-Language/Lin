@@ -1022,6 +1022,10 @@ pub(crate) struct LowerCtx {
     /// scope exit. When this is 0, any captured cell is conservatively marked escaping (left
     /// leaking). See `FreeCell` and the captured-cell escape analysis.
     safe_callback_depth: u32,
+    /// The slot of the LOCAL function `val` whose literal is about to be lowered (set by the `val`
+    /// statement, taken by `lower_function_expr_with_id`): the body's non-tail self-calls become
+    /// direct calls (#736; the checker never captures a function in its own env).
+    pub(crate) pending_self_slot: Option<usize>,
     /// PATH-1 in-place packed iteration: lambda param slots that are bound to a BORROWED packed
     /// sealed-array element view rather than a materialized struct. slot → (array_temp, index_temp,
     /// sealed element type). A `param["field"]` read on such a slot lowers to a const-offset
@@ -1105,6 +1109,7 @@ impl LowerCtx {
             range2_spec_slots: std::collections::HashSet::new(),
             range3_spec_slots: std::collections::HashSet::new(),
             safe_callback_depth: 0,
+            pending_self_slot: None,
             packed_elem_slots: HashMap::new(),
             entry_lazy: HashMap::new(),
             entry_stmt_init: HashMap::new(),
@@ -1202,6 +1207,20 @@ pub(crate) struct FuncBuilder {
     /// `LocalGet{slot}` back to the original lambda body, enabling the combinator inline path to
     /// fire even when the callback arrives as a stored value rather than an inline literal.
     pub(crate) local_fn_exprs: HashMap<usize, TypedExpr>,
+    /// A local function `val`'s own slot while its body is lowered (see `SelfCall`).
+    pub(crate) self_call: Option<SelfCall>,
+}
+
+/// How a local function `val` calls itself from its own body: its env is not one of its captures
+/// (it does not exist while the env is built), so a non-tail self-call is a DIRECT call of the
+/// function, passing its own env parameter on, and reading its closure-ABI return (#736).
+#[derive(Clone, Debug)]
+pub(crate) struct SelfCall {
+    pub(crate) slot: usize,
+    pub(crate) fid: FuncId,
+    pub(crate) is_closure: bool,
+    pub(crate) params: Vec<Type>,
+    pub(crate) ret: Type,
 }
 
 impl FuncBuilder {
@@ -1256,6 +1275,7 @@ impl FuncBuilder {
             escape_alias: HashMap::new(),
             nonneg_range_ivs: std::collections::HashSet::new(),
             local_fn_exprs: HashMap::new(),
+            self_call: None,
         }
     }
 

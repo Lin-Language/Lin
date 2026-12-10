@@ -86,7 +86,11 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 // bound to a Json/union slot must be boxed so later reads (LocalGet, is/has)
                 // see a TaggedVal*. A sealed scalar-record slot bound to an object literal is
                 // constructed directly as a packed struct (fast path inside lower_value_into_slot).
+                if matches!(value, TypedExpr::Function { .. }) {
+                    ctx.pending_self_slot = Some(*slot);
+                }
                 let t = lower_value_into_slot(value, ty, builder, ctx);
+                ctx.pending_self_slot = None;
                 builder.slots.insert(*slot, t);
                 // DEBUG (Phase 3): declare this `val` as a named DWARF local so it shows by name
                 // in the debugger under `--debug`. Metadata-only (see `Instruction::DebugDeclare`).

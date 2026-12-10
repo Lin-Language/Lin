@@ -7,17 +7,20 @@
 // handler also accumulates confined `var` state, §32.6.4).
 import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 import { for, range } from "std/iter"
 // Confined accumulator: each request adds its message to a running total kept on
-// the worker thread, and replies with the new total.
-var total = 0
-val acc = worker(
-  (n: Int32): Int32 =>
-    total = total + n
-    total,
-  () => null
-)
+// the worker thread, and replies with the new total. The `var` is captured by the
+// handler (the worker gets its own copy), not a module-level `var` (ADR-144).
+val makeAcc = (): Worker<Int32, Int32> =>
+  var total = 0
+  worker(
+    (n: Int32): Int32 =>
+      total = total + n
+      total,
+    () => null
+  )
+val acc = makeAcc()
 
 var last: Int32 | Error = 0
 range(0, 400000).for(i => last = request(acc, 1))
