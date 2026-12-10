@@ -150,7 +150,7 @@ pub(crate) unsafe fn intern_csv_field_in(
     if len > 0 {
         std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len as usize);
     }
-    (*ptr).hash = fnv1a_bytes_str(bytes);
+    LinString::store_hash(ptr, fnv1a_bytes_str(bytes));
     map.insert(bytes.to_vec().into_boxed_slice(), ptr);
     #[cfg(feature = "lsan-roots")]
     CSV_INTERNED_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).push(ptr as usize);
@@ -266,7 +266,7 @@ pub unsafe extern "C" fn lin_string_literal(data: *const u8, len: u32) -> *mut L
                 }
                 // Precompute and cache the hash so lin_map_get/set can use it without recomputing.
                 let bytes = std::slice::from_raw_parts(data, len as usize);
-                (*ptr).hash = fnv1a_bytes_str(bytes);
+                LinString::store_hash(ptr, fnv1a_bytes_str(bytes));
                 g.insert(key, ptr as usize);
                 ptr
             }
@@ -300,24 +300,49 @@ impl LinString {
         std::str::from_utf8_unchecked(slice)
     }
 
+    /// The cached hash word viewed as an atomic cell.
+    ///
+    /// Every runtime access to `LinString.hash` goes through this view (relaxed): read-only string
+    /// operations on a string shared between threads may all try to fill the word, and the value
+    /// is a pure function of the bytes, so any interleaving stores the same word and a reader that
+    /// sees a stale 0 just recomputes it. Compiled code reads the word with plain loads for the
+    /// inline map probe; on the supported targets an aligned 8-byte relaxed load is the same
+    /// instruction, and a stale 0 there falls back to the runtime path.
+    /// Takes a raw pointer, not `&self`: the cache write-back must not go through a shared
+    /// reference, whose `readonly` guarantee lets LLVM delete the store once this is inlined.
+    /// SAFETY: `this` must be non-null and point to a live `LinString`, writable unless the word
+    /// is already populated (never rodata with an unpopulated word).
+    #[inline(always)]
+    pub(crate) unsafe fn hash_cell<'a>(this: *const LinString) -> &'a std::sync::atomic::AtomicU64 {
+        &*(std::ptr::addr_of!((*this).hash) as *const std::sync::atomic::AtomicU64)
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn load_hash(this: *const LinString) -> u64 {
+        Self::hash_cell(this).load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn store_hash(this: *const LinString, word: u64) {
+        Self::hash_cell(this).store(word, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Return the cached hash word of this string's bytes (`lin_common::hash::hash_word`: FNV-1a
     /// with the ASCII state in bits 55-56), computing it if absent.
     /// A zero `hash` field means "not yet computed"; this writes the computed value back.
-    /// SAFETY: must not be called on a string stored in read-only memory (rodata). Callers that
-    /// deal with potentially-rodata strings (codegen-emitted literals) must ensure the hash was
-    /// precomputed at construction time (as `lin_string_literal` and `compile_string_lit` do).
+    /// SAFETY: as `hash_cell`; must not be called on a string stored in read-only memory (rodata)
+    /// whose word is unpopulated. Callers that deal with potentially-rodata strings
+    /// (codegen-emitted literals) must ensure the hash was precomputed at construction time (as
+    /// `lin_string_literal` and `compile_string_lit` do).
     #[inline]
-    pub unsafe fn get_or_init_hash(&self) -> u64 {
-        if self.hash != 0 {
-            return self.hash;
+    pub unsafe fn get_or_init_hash(this: *const LinString) -> u64 {
+        let cached = Self::load_hash(this);
+        if cached != 0 {
+            return cached;
         }
-        let bytes = std::slice::from_raw_parts(self.data.as_ptr(), self.len as usize);
+        let bytes = std::slice::from_raw_parts((*this).data.as_ptr(), (*this).len as usize);
         let h = fnv1a_bytes_str(bytes);
-        // Write-back through a const ptr: the hash field is a cache that is safe to mutate
-        // because (a) its value is deterministic (same bytes → same hash), (b) an observed
-        // stale 0 on a concurrent reader is harmless — it will just recompute the same value.
-        let self_mut = self as *const LinString as *mut LinString;
-        (*self_mut).hash = h;
+        Self::store_hash(this, h);
         h
     }
 }
@@ -327,23 +352,17 @@ impl LinString {
     /// With `compute` false an uncomputed word yields `None`; with `compute` true the word is
     /// computed and cached first (one pass), so the answer is always `Some`.
     ///
-    /// Takes a raw pointer rather than `&self`: the cache write-back must not go through a shared
-    /// reference, whose `readonly` guarantee lets LLVM delete the store once this is inlined.
-    /// The word is accessed atomically (relaxed) because read-only string operations on a string
-    /// shared between threads may all try to fill it; the value is a pure function of the bytes,
-    /// so any interleaving stores the same word. Compiled code and `map.rs` read the same word
-    /// with plain loads, which on the supported targets compile to the same instruction.
+    /// See `hash_cell` for the access discipline.
     #[inline]
     pub unsafe fn is_ascii_cached(this: *const LinString, compute: bool) -> Option<bool> {
-        let cell = &*(std::ptr::addr_of!((*this).hash) as *const std::sync::atomic::AtomicU64);
-        let mut word = cell.load(std::sync::atomic::Ordering::Relaxed);
+        let mut word = Self::load_hash(this);
         if word == 0 {
             if !compute {
                 return None;
             }
             let bytes = std::slice::from_raw_parts((*this).data.as_ptr(), (*this).len as usize);
             word = fnv1a_bytes_str(bytes);
-            cell.store(word, std::sync::atomic::Ordering::Relaxed);
+            Self::store_hash(this, word);
         }
         Some(lin_common::hash::ascii_state(word) == lin_common::hash::ASCII_STATE_ASCII)
     }
@@ -736,7 +755,7 @@ fn int_str_cache() -> &'static IntStrCache {
                     std::ptr::copy_nonoverlapping(s.as_ptr(), (*ptr).data.as_mut_ptr(), s.len());
                 }
                 // Precompute hash so these strings are instantly usable as map keys.
-                (*ptr).hash = fnv1a_bytes_str(s.as_bytes());
+                LinString::store_hash(ptr, fnv1a_bytes_str(s.as_bytes()));
                 v.push(ptr);
             }
         }
@@ -762,7 +781,7 @@ fn build_ascii_str_cache() -> AsciiStrCache {
             let ptr = lin_string_alloc(1);
             (*ptr).refcount = IMMORTAL_RC;
             *(*ptr).data.as_mut_ptr() = i as u8;
-            (*ptr).hash = fnv1a_bytes_str(&[i as u8]);
+            LinString::store_hash(ptr, fnv1a_bytes_str(&[i as u8]));
             *slot = ptr;
         }
     }
@@ -2082,6 +2101,58 @@ mod ascii_state_tests {
             assert_eq!(LinString::is_ascii_cached(s, true), Some(false));
             assert_eq!(lin_string_length(s), 5);
             assert_eq!(lin_string_char_code(s, 1), 0xe9);
+        }
+    }
+}
+
+#[cfg(test)]
+mod hash_cache_tests {
+    use super::*;
+
+    #[test]
+    fn get_or_init_hash_fills_cache() {
+        unsafe {
+            let s = lin_string_from_bytes(b"hash me please".as_ptr(), 14);
+            LinString::store_hash(s, 0);
+            let h = LinString::get_or_init_hash(s);
+            assert_ne!(h, 0);
+            assert_eq!(LinString::load_hash(s), h);
+            assert_eq!(h, fnv1a_bytes_str(b"hash me please"));
+            assert_eq!(LinString::get_or_init_hash(s), h);
+            lin_string_release(s);
+        }
+    }
+
+    #[test]
+    fn map_lookup_fills_key_hash_cache() {
+        use crate::map::{lin_map_alloc, lin_map_get, lin_map_release, lin_map_set, KEY_KIND_STRING};
+        use crate::tagged::{TaggedVal, TAG_INT32};
+        unsafe {
+            let m = lin_map_alloc(0, KEY_KIND_STRING);
+            let other = lin_string_from_bytes(b"other".as_ptr(), 5);
+            lin_map_set(m, other, &TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: 1 });
+            let k = lin_string_from_bytes(b"cached".as_ptr(), 6);
+            LinString::store_hash(k, 0);
+            let _ = lin_map_get(m, k);
+            assert_ne!(LinString::load_hash(k), 0, "lookup must write the computed hash back into the key");
+            lin_string_release(k);
+            lin_string_release(other);
+            lin_map_release(m);
+        }
+    }
+
+    #[test]
+    fn concurrent_hash_fill_agrees() {
+        unsafe {
+            let s = lin_string_from_bytes(vec![b'z'; 4096].as_ptr(), 4096);
+            let addr = s as usize;
+            let handles: Vec<_> = (0..4)
+                .map(|_| std::thread::spawn(move || LinString::get_or_init_hash(addr as *const LinString)))
+                .collect();
+            let hs: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            assert!(hs.iter().all(|&h| h == hs[0] && h != 0));
+            assert_eq!(LinString::load_hash(s), hs[0]);
+            lin_string_release(s);
         }
     }
 }

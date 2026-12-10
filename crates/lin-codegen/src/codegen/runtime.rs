@@ -246,7 +246,7 @@ impl<'ctx> RuntimeFns<'ctx> {
     /// | Function                | Class          | Evidence |
     /// |-------------------------|----------------|---------|
     /// | lin_string_length       | Reader         | reads the string bytes only (codepoint count) |
-    /// | lin_string_eq           | Reader         | pointer/null/len checks + slice compare over the two strings' inline bytes; writes nothing — string.rs:436 |
+    /// | lin_string_eq           | Reader         | pointer/null/len checks + slice compare over the two strings' inline bytes; writes nothing — string.rs `lin_string_eq` |
     /// | lin_print               | Opaque         | stdout I/O |
     /// | lin_panic               | Opaque         | exits/panics |
     /// | lin_array_alloc         | AllocatorNoRead| heap alloc, reads only scalar arg — array.rs:103 |

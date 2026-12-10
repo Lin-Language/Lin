@@ -727,11 +727,7 @@ unsafe fn hash_string_key(key: *const LinString) -> u64 {
     if key.is_null() {
         return 1;
     }
-    let h = (*key).hash;
-    if h != 0 {
-        return h;
-    }
-    (*key).get_or_init_hash()
+    LinString::get_or_init_hash(key)
 }
 
 /// Murmurhash3 finalizer (fmix64) for Int keys. Guarantees nonzero output.
@@ -766,8 +762,8 @@ unsafe fn string_key_eq(a: *const LinString, b: *const LinString) -> bool {
     if al != bl {
         return false;
     }
-    let ha = (*a).hash;
-    let hb = (*b).hash;
+    let ha = LinString::load_hash(a);
+    let hb = LinString::load_hash(b);
     if ha != 0 && hb != 0 && ha != hb {
         return false;
     }
@@ -1368,7 +1364,7 @@ pub unsafe extern "C" fn lin_map_set_bytes(
             // New key: materialise the LinString and insert.
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             // Store the cached hash so subsequent lin_map_get fast-paths can reuse it.
-            (*key_str).hash = khash;
+            LinString::store_hash(key_str, khash);
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             set_slot_key(slot_at((*map).slots, idx, stride), key_str as u64);
@@ -1397,7 +1393,7 @@ pub unsafe extern "C" fn lin_map_set_bytes(
     }
     // Table is full (should be unreachable after ensure_capacity), fall back to inserting.
     let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
-    (*key_str).hash = khash;
+    LinString::store_hash(key_str, khash);
     let key_lin = key_str as *mut LinString;
     lin_map_set(map, key_lin, val_ref);
     // lin_map_set inc_refs the key; the construction +1 from from_bytes is our temp — release it.
@@ -1448,7 +1444,7 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
         if c == CTRL_EMPTY {
             // New key: materialise the LinString, insert the slot.
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
-            (*key_str).hash = khash;
+            LinString::store_hash(key_str, khash);
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             let slot = slot_at((*map).slots, idx, stride);
