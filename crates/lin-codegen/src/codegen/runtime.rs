@@ -178,6 +178,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub unbox_ptr: FunctionValue<'ctx>,
     pub tagged_to_string: FunctionValue<'ctx>,
     pub string_release: FunctionValue<'ctx>,
+    pub string_build_parts: FunctionValue<'ctx>,
     pub array_release: FunctionValue<'ctx>,
     pub closure_release: FunctionValue<'ctx>,
     pub tagged_release: FunctionValue<'ctx>,
@@ -466,6 +467,10 @@ impl<'ctx> RuntimeFns<'ctx> {
         // Retain / release: adjust refcount, free if zero.
         let string_release = decl("lin_string_release", MemClass::RC, module.add_function(
             "lin_string_release", void_type.fn_type(&[ptr_type.into()], false), None));
+        // Reads its kind/value arrays and part strings, allocates, and may fault on overflow → Opaque.
+        let string_build_parts = module.add_function(
+            "lin_string_build_parts",
+            string_ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), context.i32_type().into()], false), None);
         let array_release = decl("lin_array_release", MemClass::RC, module.add_function(
             "lin_array_release", void_type.fn_type(&[ptr_type.into()], false), None));
         let closure_release = decl("lin_closure_release", MemClass::RC, module.add_function(
@@ -647,6 +652,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             unbox_ptr,
             tagged_to_string,
             string_release,
+            string_build_parts,
             array_release,
             closure_release,
             tagged_release,

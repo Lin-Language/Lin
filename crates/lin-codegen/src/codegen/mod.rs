@@ -2832,16 +2832,18 @@ impl<'ctx> Codegen<'ctx> {
                                 continue;
                             }
                             if matches!(intrinsic, lir::Intrinsic::StringBuildN) && args.iter().any(|a| interp_scalar.contains_key(a)) {
-                                let parts: Vec<(BasicValueEnum<'ctx>, Option<&Type>)> = args
+                                let parts: Option<Vec<(BasicValueEnum<'ctx>, Option<&Type>)>> = args
                                     .iter()
                                     .map(|a| match interp_scalar.get(a) {
-                                        Some(src) => (temp_map[src], func.temp_types.get(src)),
-                                        None => (temp_map[a], None),
+                                        Some(src) => temp_map.get(src).map(|v| (*v, func.temp_types.get(src))),
+                                        None => temp_map.get(a).map(|v| (*v, None)),
                                     })
                                     .collect();
-                                let result = self.compile_string_build_typed(&parts);
-                                temp_map.insert(*dst, result);
-                                continue;
+                                if let Some(parts) = parts {
+                                    let result = self.compile_string_build_typed(&parts);
+                                    temp_map.insert(*dst, result);
+                                    continue;
+                                }
                             }
                             // Recover each argument's static type so intrinsics can
                             // dispatch correctly (e.g. ToString of Str vs tagged ptr).

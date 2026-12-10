@@ -521,12 +521,7 @@ pub unsafe extern "C-unwind" fn lin_string_build_n(parts: *const *const LinStrin
     ptr
 }
 
-pub const PART_STR: u8 = 0;
-pub const PART_I64: u8 = 1;
-pub const PART_U64: u8 = 2;
-pub const PART_F64: u8 = 3;
-pub const PART_F32: u8 = 4;
-pub const PART_BOOL: u8 = 5;
+use lin_common::tags::{PART_BOOL, PART_F32, PART_F64, PART_I64, PART_STR, PART_U64};
 
 /// Bytes of formatted scalar parts that `lin_string_build_parts` keeps on the stack.
 const PARTS_SCRATCH: usize = 512;
@@ -598,7 +593,7 @@ pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *
         total += slot.1;
     }
     let total_len = u32::try_from(total).unwrap_or_else(|_| {
-        crate::fault::runtime_fault("string build_n overflow: combined length exceeds 4 GB")
+        crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
     });
     let ptr = string_alloc_uninit(total_len);
     let mut dst = (*ptr).data.as_mut_ptr();

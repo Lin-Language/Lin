@@ -165,3 +165,11 @@ pub const RUNTIME_RECORD_FFI: &[(&str, usize)] = &[
 /// Maximum direct-recursion depth of a recursive-child drop (sum nodes and sealed records), shared by
 /// the runtime's drop walks and the generated per-type drop functions.
 pub const MAX_DROP_DEPTH: u32 = 64;
+
+/// Part kinds of `lin_string_build_parts`: how the runtime reads each raw 64-bit part value.
+pub const PART_STR: u8 = 0;
+pub const PART_I64: u8 = 1;
+pub const PART_U64: u8 = 2;
+pub const PART_F64: u8 = 3;
+pub const PART_F32: u8 = 4;
+pub const PART_BOOL: u8 = 5;

@@ -6,13 +6,7 @@ use lin_check::types::Type;
 use lin_ir::ir as lir;
 use super::Codegen;
 
-/// `lin_string_build_parts` part kinds; mirrors `PART_*` in `lin-runtime/src/string.rs`.
-const PART_STR: u8 = 0;
-const PART_I64: u8 = 1;
-const PART_U64: u8 = 2;
-const PART_F64: u8 = 3;
-const PART_F32: u8 = 4;
-const PART_BOOL: u8 = 5;
+use lin_common::tags::{PART_BOOL, PART_F32, PART_F64, PART_I64, PART_STR, PART_U64};
 
 fn interp_part_kind(ty: &Type) -> Option<u8> {
     match ty {
@@ -142,12 +136,8 @@ impl<'ctx> Codegen<'ctx> {
         kinds_global.set_unnamed_addr(true);
         kinds_global.set_linkage(inkwell::module::Linkage::Private);
         kinds_global.set_initializer(&kinds_arr);
-        let f = self.get_or_declare_fn(
-            "lin_string_build_parts",
-            ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into()], false),
-        );
         self.builder
-            .call(f, &[kinds_global.as_pointer_value().into(), vals.into(), i32_ty.const_int(n as u64, false).into()], "ir_bldp")
+            .call(self.rt.string_build_parts, &[kinds_global.as_pointer_value().into(), vals.into(), i32_ty.const_int(n as u64, false).into()], "ir_bldp")
             .try_as_basic_value()
             .unwrap_basic()
     }
