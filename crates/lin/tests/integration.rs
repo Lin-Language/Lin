@@ -54485,6 +54485,7 @@ if a is Cons then
 print(a["k"])
 "#);
     assert_eq!(output, vec!["cons"]);
+}
 
 /// #692: a record literal assigned to a sum-typed `var` (or returned from an un-annotated `reduce`
 /// callback) was materialized to nested maps and re-projected every step, O(depth) per step. A
