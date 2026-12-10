@@ -376,12 +376,27 @@ pub fn lower_entry_module_with_imports(
 fn emit_global_val_wrappers(module: &TypedModule, mk: &str, ctx: &mut LowerCtx) {
     for stmt in &module.statements {
         if let TypedStmt::Val { slot, value, ty, name: Some(name), .. } = stmt {
+            if ctx.literal_val_slots.contains(slot) {
+                for suffix in [BORROWED_VAL_SUFFIX, "__val"] {
+                    let fid = ctx.alloc_func_id();
+                    let sym = format!("{}_{}{}", mk, name, suffix);
+                    let mut wb = FuncBuilder::new(fid, Some(sym), vec![], false, ty.clone(), ctx.intrinsics.clone());
+                    wb.push_scope();
+                    let t = lower_expr(value, &mut wb, ctx);
+                    let t = coerce_to_slot_type(t, &value.ty(), ty, &mut wb);
+                    wb.pop_scope_releasing_keep(&[t]);
+                    wb.terminate(Terminator::Return(Some(t)));
+                    wb.seal();
+                    ctx.functions.push(wb.finish());
+                }
+                continue;
+            }
             if matches!(value, TypedExpr::Function { .. }) || !ctx.global_val_slots.contains_key(slot) {
                 continue;
             }
             for borrowed in [true, false] {
                 let fid = ctx.alloc_func_id();
-                let sym = format!("{}_{}{}", mk, name, if borrowed { "__valref" } else { "__val" });
+                let sym = format!("{}_{}{}", mk, name, if borrowed { BORROWED_VAL_SUFFIX } else { "__val" });
                 let mut wb = FuncBuilder::new(fid, Some(sym), vec![], false, ty.clone(), ctx.intrinsics.clone());
                 wb.push_scope();
                 let t = if borrowed {
@@ -404,6 +419,23 @@ fn emit_global_val_wrappers(module: &TypedModule, mk: &str, ctx: &mut LowerCtx) 
             }
         }
     }
+}
+
+/// Symbol suffix of the generated wrapper that returns a BORROWED reference to a module's `val`
+/// (see `emit_global_val_wrappers`). The ownership passes and verifiers recognise a call to or a
+/// definition of such a wrapper by `is_borrowed_val_wrapper`, the single place the convention lives.
+pub(crate) const BORROWED_VAL_SUFFIX: &str = "__valref";
+
+pub(crate) fn is_borrowed_val_wrapper(sym: &str) -> bool {
+    sym.ends_with(BORROWED_VAL_SUFFIX)
+}
+
+/// A `val` bound directly to a scalar or string literal: a compile-time constant needing no storage.
+fn is_literal_val(value: &TypedExpr, ty: &Type) -> bool {
+    matches!(
+        value,
+        TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) | TypedExpr::StringLit(..) | TypedExpr::BoolLit(..)
+    ) && !is_union_ty(ty)
 }
 
 /// Process-wide id of one module definition's once-guard (`lin_entry_begin`/`lin_entry_end` key a
@@ -459,7 +491,8 @@ fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, bound: &
     ib.switch_to(cycle);
     let name = match stmt {
         TypedStmt::Val { name: Some(n), .. } | TypedStmt::Var { name: Some(n), .. } => n.clone(),
-        TypedStmt::Destructure { fields, .. } => fields.first().map(|(n, _, _)| n.clone()).unwrap_or_default(),
+        TypedStmt::Destructure { fields, .. } => fields.first().map(|(n, _, _)| n.clone()).unwrap_or_else(|| "(destructured binding)".to_string()),
+        TypedStmt::ArrayDestructure { .. } => "(destructured binding)".to_string(),
         _ => String::new(),
     };
     for (blk, text) in [(cycle, "read during its own initialisation"), (poisoned_blk, "is unavailable: its initialiser faulted")] {
@@ -715,7 +748,7 @@ pub fn lower_import_module_with_imports(
     // initialised once by a once-guarded per-definition init function (`lin_entry_begin`) that every
     // reader runs first (`ensure_entry_init`): a `val`'s initialiser runs at most once per program,
     // and a `var` is persistent shared state an exported function mutates. Initialisation stays lazy
-    // per definition, so import cycles keep their current initialisation order. A `var` that is
+    // per definition, which import cycles rely on. A `var` that is
     // mutably captured by a closure is already a heap cell (MakeCell) — that path takes priority in
     // `lower_stmt`, so it is NOT also made a global (the global would never be written and reads
     // would route to it incorrectly).
@@ -727,6 +760,13 @@ pub fn lower_import_module_with_imports(
                 if matches!(value, TypedExpr::Function { .. })
                     || name.as_ref().is_some_and(|n| replaced_exports.contains(n))
                 {
+                    continue;
+                }
+                if let (true, Some(n)) = (is_literal_val(value, ty), name) {
+                    ctx.literal_val_slots.insert(*slot);
+                    let wrapper = format!("{}_{}{}", module_key, n, BORROWED_VAL_SUFFIX);
+                    ctx.import_val_slots.insert(*slot, (wrapper, ty.clone()));
+                    ctx.import_val_borrowed.insert(*slot);
                     continue;
                 }
                 vec![(*slot, ty.clone())]
@@ -881,6 +921,10 @@ pub(crate) struct LowerCtx {
     /// export is mocked by an owned `{sym}__val` wrapper rather than the exporter's module global,
     /// so importers read it owned through that wrapper.
     replaced_syms: std::collections::HashSet<String>,
+    /// Imported-module `val` slots whose value is a scalar or string LITERAL. They have no global and
+    /// no guard: the `__valref`/`__val` wrappers just return the literal, so LLVM inlines and folds
+    /// it into every importer exactly like a local constant.
+    literal_val_slots: std::collections::HashSet<usize>,
     /// `var` slots that are mutably captured by an inner closure. These are stored as
     /// heap cells (MakeCell) shared by reference; reads/writes go through CellGet/CellSet
     /// and closures capture the cell pointer (ADR-012).
@@ -1017,6 +1061,7 @@ impl LowerCtx {
             runtime_record_ret_slots: HashMap::new(),
             import_val_slots: HashMap::new(),
             replaced_syms: std::collections::HashSet::new(),
+            literal_val_slots: std::collections::HashSet::new(),
             mutable_cell_slots: std::collections::HashSet::new(),
             branch_reassigned_var_slots: std::collections::HashSet::new(),
             global_val_slots: HashMap::new(),

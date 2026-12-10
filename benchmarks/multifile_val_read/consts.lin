@@ -3,3 +3,4 @@ export type Cfg = { "a": Int64, "b": Int64 }
 export val TABLE: Int64[] = [1, 2, 3, 4]
 export val CFG: Cfg = { "a": 3, "b": 4 }
 export val K: Int64 = 7
+export val MOD: Int64 = 2147483647

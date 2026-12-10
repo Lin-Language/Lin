@@ -56,6 +56,22 @@ pub fn runtime_fault(message: &str) -> ! {
     }
 }
 
+/// `catch_unwind` for every site that intercepts a runtime fault. A fault that unwinds out of a
+/// once-guarded definition's initialiser (begun inside `f`) leaves it Running forever, so such
+/// definitions are poisoned and their waiters woken. Use this instead of a bare
+/// `std::panic::catch_unwind` anywhere in the runtime that catches generated-code unwinds.
+pub fn catch_fault<F, R>(f: F) -> std::thread::Result<R>
+where
+    F: FnOnce() -> R,
+{
+    let inits_before = crate::entry_once::running_depth();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    if result.is_err() {
+        crate::entry_once::poison_from(inits_before);
+    }
+    result
+}
+
 /// Run `f` inside an async boundary, catching any runtime fault it raises.
 ///
 /// Returns `Ok(value)` on normal completion or `Err(message)` if a fault unwound to here.
@@ -79,14 +95,10 @@ where
 
     // Suppress the default panic hook's backtrace spam for *fault* panics while still
     // letting genuine bugs print. We only quiet our own FaultPanic payload.
-    let inits_before = crate::entry_once::running_depth();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = catch_fault(|| {
         let _guard = DepthGuard::enter();
         f()
-    }));
-    if result.is_err() {
-        crate::entry_once::poison_from(inits_before);
-    }
+    });
 
     match result {
         Ok(v) => Ok(v),

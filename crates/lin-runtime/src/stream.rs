@@ -505,7 +505,7 @@ impl LinFn {
         let closure_addr = self.closure as usize;
         let a0 = arg0 as usize;
         let a1 = arg1 as usize;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = crate::fault::catch_fault(|| {
             // ManuallyDrop: this is a BORROWED alias of `self` (no retain was done), so its
             // destructor must never fire — not on success, and not on the unwind path if the
             // closure faults. The old code used `std::mem::forget(f)` on the success branch, but
@@ -513,7 +513,7 @@ impl LinFn {
             // (double-free) on the fault path. ManuallyDrop suppresses drop unconditionally.
             let f = std::mem::ManuallyDrop::new(LinFn { closure: closure_addr as *mut u8 });
             f.call2(a0 as *mut u8, a1 as *mut u8, index)
-        }));
+        });
         match result {
             Ok(v) => Ok(v),
             Err(_) => Err("stream transform faulted".to_string()),
@@ -533,7 +533,7 @@ impl LinFn {
         // `AssertUnwindSafe`: the closure pointer + arg are raw and not Rust-UnwindSafe, but a
         // caught fault leaves them in a defined (already-released-by-the-caller) state — we do not
         // re-touch `arg` after a catch (the caller releases it), so this is sound here.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = crate::fault::catch_fault(|| {
             // ManuallyDrop: this is a BORROWED alias of `self` (no retain was done), so its
             // destructor must never fire — not on success, and not on the unwind path if the
             // closure faults. The old code used `std::mem::forget(f)` on the success branch, but
@@ -541,7 +541,7 @@ impl LinFn {
             // (double-free) on the fault path. ManuallyDrop suppresses drop unconditionally.
             let f = std::mem::ManuallyDrop::new(LinFn { closure: closure_addr as *mut u8 });
             f.call(arg_addr as *mut u8, index)
-        }));
+        });
         match result {
             Ok(v) => Ok(v),
             Err(_) => Err("stream transform faulted".to_string()),

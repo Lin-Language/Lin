@@ -431,11 +431,20 @@ pub unsafe extern "C" fn lin_freeze(v: *mut u8) -> *mut u8 {
 /// repacks, so a mutable record or array keeps its layout and later mutations stay visible.
 #[no_mangle]
 pub unsafe extern "C" fn lin_immortalize(ptr: *mut u8, kind: u8) {
+    let prev = KEEP_LAYOUT.with(|k| k.replace(true));
+    immortalize_word(ptr, kind);
+    KEEP_LAYOUT.with(|k| k.set(prev));
+}
+
+/// Immortalise one value of `transfer::CAP_*` kind `kind`. A closure also seals the values it
+/// captured (its env, per the capture descriptor at offset 40: `{u32 count, u8 kinds[]}` over env
+/// words at `8 + 8*i`), so concurrent calls never touch a mortal count. A captured `var` cell is
+/// shared mutable state and is left alone.
+unsafe fn immortalize_word(ptr: *mut u8, kind: u8) {
     use crate::transfer::{CAP_ARRAY, CAP_CLOSURE, CAP_OBJECT, CAP_SEALED, CAP_STR, CAP_SUMNODE, CAP_TAGGED};
     if ptr.is_null() {
         return;
     }
-    let prev = KEEP_LAYOUT.with(|k| k.replace(true));
     match kind {
         CAP_STR => freeze_string(ptr as *mut LinString),
         CAP_ARRAY => freeze_array(ptr as *mut LinArray),
@@ -447,13 +456,24 @@ pub unsafe extern "C" fn lin_immortalize(ptr: *mut u8, kind: u8) {
         }
         CAP_CLOSURE => {
             let rc = ptr as *mut u32;
-            if *rc < IMMORTAL_RC {
-                *rc = IMMORTAL_RC;
+            if *rc >= IMMORTAL_RC {
+                return;
+            }
+            *rc = IMMORTAL_RC;
+            let env = *(ptr.add(16) as *const *const u8);
+            let desc = *(ptr.add(40) as *const *const u8);
+            if env.is_null() || desc.is_null() {
+                return;
+            }
+            let count = *(desc as *const u32) as usize;
+            for i in 0..count {
+                let k = *desc.add(4 + i);
+                let word = *(env.add(8 + 8 * i) as *const u64);
+                immortalize_word(word as *mut u8, k);
             }
         }
         _ => {}
     }
-    KEEP_LAYOUT.with(|k| k.set(prev));
 }
 
 #[cfg(test)]

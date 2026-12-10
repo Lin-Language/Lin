@@ -2818,6 +2818,10 @@ Both give safe shared mutable state across threads; they differ in ergonomics, a
 
 Rule of thumb: reach for `Worker` when the state has logic or a lifecycle; `Shared<T>` (read-heavy) or `frozen` (read-only) when it's just data several threads must touch.
 
+#### 24.7.4 Module-level values read from several threads
+
+A top-level `val` is one program-lifetime value shared by every thread that reads it: the value built by its initialiser is made immortal (its reference counts are never changed), so concurrent reads are safe. Values stored into a shared aggregate (a map or array held by a module-level `val`) after initialisation are ordinary values and are not protected; mutating a module-level aggregate from several threads is a data race the program must avoid (issue #673).
+
 ### 24.8 `print` Ordering
 
 All workers and async thunks share a single stdout. `print` is line-atomic: a full line is written without interleaving with output from other threads. Partial output within a single `print` call will not be split.

@@ -4967,6 +4967,66 @@ print(if rb is Error then "error" else "value")
 }
 
 #[test]
+fn test_imported_val_whose_initialiser_faults_inside_a_stream_transform_does_not_hang() {
+    let proj = TempProject::new("val_stream_fault", &[
+        ("lib.lin", "export val pick = (n: Int64): Int64 => [1, 2][n]\n\
+                     export val boom: Int64 = pick(5)\n"),
+        ("data.txt", "one\ntwo\n"),
+    ]);
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ async, await }} from "std/async"
+import {{ map }} from "std/iter"
+import {{ readStream, lines, collect }} from "std/stream"
+import {{ boom }} from "{lib}"
+val run = (): Int64[] | Error => readStream("{data}").lines().map((l: String): Int64 => boom).collect()
+val a = async(run)
+val b = async(run)
+val ra = await(a)
+val rb = await(b)
+print(if ra is Error then "error" else "value")
+print(if rb is Error then "error" else "value")
+"#, lib = proj.path("lib"), data = proj.path("data.txt"));
+    let out = run_with_timeout(&main, "val_stream_fault", 20);
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec!["error", "error"]);
+}
+
+#[test]
+fn test_imported_closure_val_capturing_a_string_called_from_four_tasks() {
+    let proj = TempProject::new("closure_capture_hammer", &[(
+        "lib.lin",
+        "import { length } from \"std/array\"\n\
+         import { toString } from \"std/string\"\n\
+         export val makeProbe = (s: String): ((Int64) => Int64) => (n: Int64): Int64 => [s, s].length() + n\n\
+         export val probe = makeProbe(toString(12345))\n",
+    )]);
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ async, await }} from "std/async"
+import {{ map, range, reduce }} from "std/iter"
+import {{ toString }} from "std/string"
+import {{ probe }} from "{}"
+val work = (): Int64 => range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 => acc + probe(0))
+val ps = [async(work), async(work), async(work), async(work)]
+print(toString(ps.map(p => await(p))))
+"#, proj.path("lib"));
+    assert_eq!(run(&main), vec!["[400000, 400000, 400000, 400000]"]);
+}
+
+#[test]
+fn test_cyclic_closure_value_initialisation_across_modules_is_a_compile_error() {
+    let proj = TempProject::new("closure_value_cycle", &[
+        ("a.lin", "import { bAdd } from \"./b\"\n\
+                   export val aAdd: (Int64) => Int64 = bAdd\n"),
+        ("b.lin", "import { aAdd } from \"./a\"\n\
+                   export val bAdd: (Int64) => Int64 = aAdd\n"),
+    ]);
+    let main = format!(r#"import {{ aAdd }} from "{}"
+aAdd(1)
+"#, proj.path("a"));
+    let err = run_expect_err(&main);
+    assert!(err.contains("circular import"), "got: {err}");
+}
+
+#[test]
 fn test_imported_aggregate_vals_stay_mutable_and_survive_thread_refcount_hammering() {
     let proj = TempProject::new("val_hammer", &[(
         "lib.lin",

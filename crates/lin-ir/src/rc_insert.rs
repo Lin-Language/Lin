@@ -1296,7 +1296,7 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
             _ => Def::Unknown("union conversion"),
         },
         Call { callee, args, .. } => match callee {
-            CallTarget::Named(n) if n.ends_with("__valref") => Def::Stable,
+            CallTarget::Named(n) if crate::lower::is_borrowed_val_wrapper(n) => Def::Stable,
             // a runtime symbol is owned only when audited (a symbol may return its argument's box or a pointer into it)
             CallTarget::Named(n) if n.starts_with("lin_") => {
                 // ... or when it cannot have derived its result from an argument at all: every argument is a scalar or a
@@ -1416,7 +1416,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
                 return vec![];
             }
             match callee {
-                CallTarget::Named(n) if n.ends_with("__valref") => one(*dst, Def::Stable),
+                CallTarget::Named(n) if crate::lower::is_borrowed_val_wrapper(n) => one(*dst, Def::Stable),
                 _ => one(*dst, Def::Owned),
             }
         }

@@ -204,7 +204,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     // A top-level `val` is one program-lifetime module global of its exporter,
                     // initialised once; read it through the borrowed wrapper (no retain, no release,
                     // no copy) like a closure reads a global of its own module.
-                    let wrapper = format!("{}_{}__valref", module_key, b.name);
+                    let wrapper = format!("{}_{}{}", module_key, b.name, super::BORROWED_VAL_SUFFIX);
                     ctx.import_val_slots.insert(b.slot, (wrapper, b.ty.clone()));
                     ctx.import_val_borrowed.insert(b.slot);
                 }

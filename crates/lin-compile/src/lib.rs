@@ -1649,10 +1649,9 @@ fn check_scc(
                     continue;
                 }
                 for b in bindings {
-                    let is_value = matches!(
-                        provisional.get(&(path.clone(), b.name.clone())),
-                        Some(t) if !matches!(t, Type::Function { .. })
-                    );
+                    let key = (path.clone(), b.name.clone());
+                    let is_value = provisional_values.contains(&key)
+                        || matches!(provisional.get(&key), Some(t) if !matches!(t, Type::Function { .. }));
                     if is_value {
                         peer_value_imports.insert(b.alias.clone().unwrap_or_else(|| b.name.clone()));
                     }

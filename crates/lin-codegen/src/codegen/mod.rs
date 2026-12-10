@@ -1110,6 +1110,11 @@ impl<'ctx> Codegen<'ctx> {
     /// the global by handle; LLVM auto-disambiguates the colliding names. So the slots are private
     /// to the defining TU regardless of linkage.
     ///
+    /// `immutable` applies to the main module's top-level `val`s only: a lazily initialised global
+    /// (an imported module's `val`/`var`, or an entry module an importer reads) is written inside its
+    /// once-guarded init function and is never marked immutable. An imported `val` bound to a literal
+    /// has no global at all (its wrappers return the constant, which LLVM folds into importers).
+    ///
     /// `immutable` (a top-level `val`, single-store) → `Internal` linkage. Internal linkage lets
     /// LLVM GlobalOpt prove a single-store-of-a-constant global is itself constant and propagate
     /// it into readers (e.g. a literal divisor `val MOD = 2147483647i64` folds from a per-iteration

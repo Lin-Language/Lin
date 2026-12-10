@@ -1150,7 +1150,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     }
                 }
                 // `{key}_{name}__valref` returns a BORROWED reference to an entry-module global (#298).
-                let borrowed_ret = matches!(callee, CallTarget::Named(n) if n.ends_with("__valref"));
+                let borrowed_ret = matches!(callee, CallTarget::Named(n) if crate::lower::is_borrowed_val_wrapper(n));
                 if !borrowed_ret && is_tracked_ty(ret_ty) && is_tracked_temp(func, *dst) {
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                 }
@@ -1250,7 +1250,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
     // ---- terminator ----
     match &block.terminator {
         // A `{key}_{name}__valref` wrapper hands back a BORROWED reference to a module global.
-        Terminator::Return(Some(t)) if func.name.as_deref().is_some_and(|n| n.ends_with("__valref")) => {
+        Terminator::Return(Some(t)) if func.name.as_deref().is_some_and(crate::lower::is_borrowed_val_wrapper) => {
             st.remove(&cx.rep(*t));
         }
         Terminator::Return(Some(t)) => {

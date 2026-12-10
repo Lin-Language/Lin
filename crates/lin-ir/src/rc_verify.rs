@@ -199,7 +199,7 @@ fn owning_producer_def(instr: &Instruction) -> Option<Temp> {
         //     the high-signal concrete-heap leaks (a returned `String`/`Array`/`Object` never freed).
         // `{key}_{name}__valref` returns a BORROWED reference to a module global: nothing to release.
         Call { dst, ret_ty, callee, .. }
-            if is_concrete_rc_ty(ret_ty) && !matches!(callee, CallTarget::Named(n) if n.ends_with("__valref")) =>
+            if is_concrete_rc_ty(ret_ty) && !matches!(callee, CallTarget::Named(n) if crate::lower::is_borrowed_val_wrapper(n)) =>
         {
             Some(*dst)
         }
