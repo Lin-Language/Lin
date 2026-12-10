@@ -4770,6 +4770,51 @@ print(toString(scale(5, 3)))
 }
 
 #[test]
+fn test_concurrent_lin_test_runs_in_one_directory_all_succeed() {
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = Dir(std::env::temp_dir().join(format!("lin_concurrent_test_{}_{}", std::process::id(), id)));
+    fs::create_dir_all(&dir.0).unwrap();
+    for n in 0..6u32 {
+        let src = format!(
+            "import {{ expect, toBe, test, suite, run }} from \"std/test\"\n\
+             val s = suite(\"case {n}\", [\n  test(\"adds\", () => [expect({n} + 1).toBe({m})])\n])\nrun(s)\n",
+            m = n + 1
+        );
+        fs::write(dir.0.join(format!("case{n}.test.lin")), src).unwrap();
+    }
+    let runs: Vec<_> = (0..4)
+        .map(|_| {
+            lin_cmd()
+                .args(["test", dir.0.to_str().unwrap()])
+                .current_dir(workspace_root())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("failed to spawn lin test")
+        })
+        .collect();
+    for child in runs {
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "a concurrent `lin test` run failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let leftovers = fs::read_dir(dir.0.join(".lin-cache/test-bins"))
+        .map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".bin")).count())
+        .unwrap_or(0);
+    assert_eq!(leftovers, 0, "test binaries were left behind");
+}
+
+#[test]
 fn test_default_args_cross_module_nullable_record() {
     // Regression: an imported function with a `T | Null = null` default on a sealed-record param
     // failed to link — `$defaultN` wrapper was not emitted because `is_union_ty` returns false for

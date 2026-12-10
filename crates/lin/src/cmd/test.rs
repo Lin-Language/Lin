@@ -177,6 +177,10 @@ pub fn run(args: &TestArgs) {
     // compile diagnostics still happens inside `compile_test` (to stderr); interleaving across
     // threads is acceptable (each diagnostic block is emitted by a single `eprintln!` sequence and
     // failures are also surfaced per-file in the run phase below).
+    let bin_dirs: std::collections::BTreeSet<PathBuf> = test_files.iter().map(|f| test_bins_dir(f)).collect();
+    for dir in &bin_dirs {
+        remove_stale_test_bins(dir);
+    }
     let compiled: Vec<Result<PathBuf, String>> = pool.install(|| {
         test_files
             .par_iter()
@@ -261,6 +265,41 @@ pub fn run(args: &TestArgs) {
     }
 }
 
+/// The directory holding the compiled test binaries for a test file.
+fn test_bins_dir(src: &std::path::Path) -> PathBuf {
+    src.parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join(".lin-cache")
+        .join("test-bins")
+}
+
+/// Remove `{stem}.{pid}.bin` leftovers of runs that were killed before they could clean up (a
+/// binary whose process id no longer exists). Only done where `/proc` can say whether a process is
+/// alive; elsewhere the leftovers stay.
+fn remove_stale_test_bins(dir: &std::path::Path) {
+    if !std::path::Path::new("/proc/self").exists() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_suffix(".bin") else { continue };
+        let Some((_, pid)) = rest.rsplit_once('.') else { continue };
+        let Ok(pid) = pid.parse::<u32>() else { continue };
+        // The age guard keeps a live run from another pid namespace (a container sharing the
+        // checkout) safe: its binary is deleted by its own run long before this.
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(3600));
+        if old && pid != std::process::id() && !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Compile a single test file. On failure returns a human-readable error message. In human
 /// mode the rich Ariadne diagnostics are still rendered to stderr here (preserving the previous
 /// behaviour); in json mode rendering is suppressed and the message is instead folded into a
@@ -269,16 +308,13 @@ fn compile_test(src: &PathBuf, coverage: bool, json: bool) -> Result<PathBuf, St
     use lin_compile::{compile, CompileOptions, CompileError};
     use std::fs;
 
-    // Place binaries in .lin-cache/test-bins/ to avoid collisions.
-    let cache_dir = src
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .join(".lin-cache")
-        .join("test-bins");
+    let cache_dir = test_bins_dir(src);
     let _ = fs::create_dir_all(&cache_dir);
 
+    // The process id in the name keeps concurrent `lin test` runs in one checkout from overwriting
+    // each other's binaries.
     let stem = src.file_stem().unwrap_or_default().to_string_lossy();
-    let bin = cache_dir.join(format!("{}.bin", stem));
+    let bin = cache_dir.join(format!("{}.{}.bin", stem, std::process::id()));
 
     let opts = CompileOptions {
         source_path: src.clone(),
