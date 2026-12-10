@@ -1015,6 +1015,20 @@ impl<'ctx> Codegen<'ctx> {
         obj: BasicValueEnum<'ctx>,
         fields: &indexmap::IndexMap<String, Type>,
     ) -> BasicValueEnum<'ctx> {
+        self.sealed_materialize_to_map_opt(obj, fields, None)
+    }
+
+    /// As `sealed_materialize_to_map`; with `keep_sum_into` a sum-typed field whose target variant slot
+    /// is the sum's own recursive child is stored as a retained `TAG_SUMNODE` slot (O(1)) instead of
+    /// being materialized to a nested map (O(depth)). Only valid when the map is consumed by that
+    /// sum's projector, which reads such a slot zero-copy; any other field (a record, `AnyVal`, a
+    /// generic, a plain union) is materialized so no dynamic consumer sees a raw node.
+    pub(crate) fn sealed_materialize_to_map_opt(
+        &mut self,
+        obj: BasicValueEnum<'ctx>,
+        fields: &indexmap::IndexMap<String, Type>,
+        keep_sum_into: Option<&Type>,
+    ) -> BasicValueEnum<'ctx> {
         let i32_ty = self.context.i32_type();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let new_map = self.builder.call(self.rt.map_alloc,
@@ -1038,6 +1052,13 @@ impl<'ctx> Codegen<'ctx> {
             }
             let is_heap = Self::field_slot(&fld_ty).is_heap();
             let v = self.sealed_field_get(obj, k, fields, &fld_ty);
+            if keep_sum_into.is_some_and(|t| Self::sum_slot_is_recursive_child(t, k)) && Self::is_sum_type(&fld_ty) && v.is_pointer_value() {
+                let boxed = self.compile_ir_box_keep_sumnode(v);
+                let key_str = self.compile_string_lit(k).into_pointer_value();
+                self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), boxed.into()], "");
+                self.builder.call(free_box_shell, &[boxed.into()], "");
+                continue;
+            }
             // box_value(heap) wraps the BORROWED pointer (no retain); box_value(scalar) wraps the
             // scalar (cached/heap box). For a nested sealed field, box_value materializes it to its
             // own boxed LinMap (a fresh +1), which map_set then retains — handled below.
@@ -1100,6 +1121,26 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         new_map.into()
+    }
+
+    /// True when every variant of `sum_ty` that declares `key` declares it as the sum's own
+    /// non-nullable recursive child, and at least one does.
+    fn sum_slot_is_recursive_child(sum_ty: &Type, key: &str) -> bool {
+        let (Some(self_name), Type::Union(variants)) = (Self::sum_recursive_self_name(sum_ty), sum_ty) else {
+            return false;
+        };
+        let mut seen = false;
+        for v in variants {
+            if let Type::Object { fields, .. } = v {
+                if let Some(fty) = fields.get(key) {
+                    if !matches!(fty, Type::Named(n) if *n == self_name) {
+                        return false;
+                    }
+                    seen = true;
+                }
+            }
+        }
+        seen
     }
 
     /// Project a source value (`src`, statically `src_ty`) into a FRESH sealed scalar record of
