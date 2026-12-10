@@ -1125,6 +1125,7 @@ fn monomorphize_inner(
         diagnostics: Vec::new(),
         budget: specialization_budget(),
         imports,
+        replaced,
         rehomed_imports: Vec::new(),
         rehomed_intrinsics: HashMap::new(),
         rehome_binding_cache: HashMap::new(),
@@ -1926,10 +1927,12 @@ fn rehome_import_binding(
     state.next_slot += 1;
     state.rehome_binding_cache.insert(key, fresh);
     let span = lin_common::Span::dummy();
-    if !foreign {
+    let replaced = state.replaced.get(origin_path).is_some_and(|s| s.contains(name));
+    if !foreign && !replaced && !origin_path.starts_with("std/") {
         // A re-homed reference to a sibling that is itself generic must stay a generic call in the
         // importer so the fixpoint specialises it at this body's concrete types; left as a plain
-        // Named call it would run the boxed original against unboxed arguments.
+        // Named call it would run the boxed original against unboxed arguments. Trusted stdlib
+        // siblings keep their boxed call (they are written against that ABI).
         if let Some(func) = state.imports.get(origin_path).and_then(|m| find_exported_fn(m, name, None)) {
             if let TypedExpr::Function { params, .. } = &func {
                 if params.iter().any(|p| mentions_generic_tv(&p.ty)) {
@@ -2117,6 +2120,8 @@ struct MonoState<'a> {
     /// Imported TypedModules, keyed by import path — the source of cross-module generic bodies
     /// and the scope used to classify a re-homed body's free references.
     imports: &'a HashMap<String, TypedModule>,
+    /// ADR-046 test `replace` targets; a replaced sibling must stay a boxed call to the mock.
+    replaced: &'a ReplacedExports,
     /// `TypedStmt::Import`/`ForeignImport` statements synthesised while re-homing cross-module
     /// bodies (sibling/foreign/val bindings of the origin modules), prepended to the module.
     rehomed_imports: Vec<TypedStmt>,
