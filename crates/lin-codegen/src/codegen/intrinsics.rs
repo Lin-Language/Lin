@@ -6,7 +6,142 @@ use lin_check::types::Type;
 use lin_ir::ir as lir;
 use super::Codegen;
 
+use lin_common::tags::{PART_BOOL, PART_F32, PART_F64, PART_I64, PART_STR, PART_U64};
+
+fn interp_part_kind(ty: &Type) -> Option<u8> {
+    match ty {
+        Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+        | Type::UInt8 | Type::UInt16 | Type::UInt32 => Some(PART_I64),
+        Type::UInt64 => Some(PART_U64),
+        Type::Float64 => Some(PART_F64),
+        Type::Float32 => Some(PART_F32),
+        Type::Bool => Some(PART_BOOL),
+        _ => None,
+    }
+}
+
+/// Interpolation parts whose `ToString` result exists only to be concatenated: a scalar-typed
+/// `ToString` whose result is used by exactly one `StringBuildN` (once) and otherwise only released.
+/// Maps the `ToString` result temp to its scalar operand; codegen formats those parts straight
+/// into the built string (`lin_string_build_parts`) and skips the per-part string.
+pub(crate) fn interp_scalar_parts(func: &lir::LinFunction) -> std::collections::HashMap<lir::Temp, lir::Temp> {
+    use std::collections::HashMap;
+    let mut cands: HashMap<lir::Temp, lir::Temp> = HashMap::new();
+    for blk in &func.blocks {
+        for ins in &blk.instructions {
+            if let lir::Instruction::CallIntrinsic { dst, intrinsic: lir::Intrinsic::ToString, args, .. } = ins {
+                if let [src] = args.as_slice() {
+                    if func.temp_types.get(src).and_then(interp_part_kind).is_some() {
+                        cands.insert(*dst, *src);
+                    }
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return cands;
+    }
+    let mut total: HashMap<lir::Temp, usize> = HashMap::new();
+    let mut accounted: HashMap<lir::Temp, usize> = HashMap::new();
+    for blk in &func.blocks {
+        for ins in &blk.instructions {
+            for u in lin_ir::liveness::instr_use_def(ins).0 {
+                if cands.contains_key(&u) {
+                    *total.entry(u).or_default() += 1;
+                }
+            }
+            match ins {
+                lir::Instruction::Release { val, .. } if cands.contains_key(val) => {
+                    *accounted.entry(*val).or_default() += 1;
+                }
+                lir::Instruction::CallIntrinsic { intrinsic: lir::Intrinsic::StringBuildN, args, .. } => {
+                    for a in args {
+                        if cands.contains_key(a) {
+                            *accounted.entry(*a).or_default() += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for u in lin_ir::liveness::terminator_uses(&blk.terminator) {
+            if cands.contains_key(&u) {
+                *total.entry(u).or_default() += 1;
+            }
+        }
+    }
+    let mut builds: HashMap<lir::Temp, usize> = HashMap::new();
+    for blk in &func.blocks {
+        for ins in &blk.instructions {
+            if let lir::Instruction::CallIntrinsic { intrinsic: lir::Intrinsic::StringBuildN, args, .. } = ins {
+                for a in args {
+                    *builds.entry(*a).or_default() += 1;
+                }
+            }
+        }
+    }
+    cands.retain(|t, _| {
+        builds.get(t) == Some(&1) && total.get(t) == accounted.get(t)
+    });
+    cands
+}
+
 impl<'ctx> Codegen<'ctx> {
+    /// One `lin_string_build_parts` call: `parts` are `(value, scalar type)` pairs, with `None`
+    /// marking an already-built string part.
+    pub(crate) fn compile_string_build_typed(&mut self, parts: &[(BasicValueEnum<'ctx>, Option<&Type>)]) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let n = parts.len() as u32;
+        let mut kinds: Vec<u8> = Vec::with_capacity(parts.len());
+        let vals_ty = i64_ty.array_type(n);
+        let vals = self.entry_alloca(vals_ty, "bldp_vals");
+        for (i, (v, ty)) in parts.iter().enumerate() {
+            let kind = ty.and_then(interp_part_kind).unwrap_or(PART_STR);
+            kinds.push(kind);
+            let raw: inkwell::values::IntValue<'ctx> = match kind {
+                PART_STR => self.builder.ptr_to_int(v.into_pointer_value(), i64_ty, "bldp_p2i"),
+                PART_I64 => {
+                    let iv = v.into_int_value();
+                    if ty.map_or(false, |t| t.is_signed()) {
+                        self.builder.int_s_extend_or_bit_cast(iv, i64_ty, "bldp_sext")
+                    } else {
+                        self.builder.int_z_extend_or_bit_cast(iv, i64_ty, "bldp_zext")
+                    }
+                }
+                PART_U64 => self.builder.int_z_extend_or_bit_cast(v.into_int_value(), i64_ty, "bldp_zext"),
+                PART_F64 => self.builder.bit_cast(v.into_float_value(), i64_ty, "bldp_f64").into_int_value(),
+                PART_F32 => {
+                    let bits = self.builder.bit_cast(v.into_float_value(), i32_ty, "bldp_f32").into_int_value();
+                    self.builder.int_z_extend_or_bit_cast(bits, i64_ty, "bldp_zext")
+                }
+                _ => self.builder.int_z_extend_or_bit_cast(v.into_int_value(), i64_ty, "bldp_zext"),
+            };
+            let slot = unsafe {
+                self.builder.in_bounds_gep(
+                    vals_ty,
+                    vals,
+                    &[i32_ty.const_zero(), i32_ty.const_int(i as u64, false)],
+                    "bldp_slot",
+                )
+            };
+            self.builder.store(slot, raw);
+        }
+        let kind_consts: Vec<_> = kinds.iter().map(|&k| i8_ty.const_int(k as u64, false)).collect();
+        let kinds_arr = i8_ty.const_array(&kind_consts);
+        let kinds_global = self.module.add_global(i8_ty.array_type(n), None, "lin_build_parts_kinds");
+        kinds_global.set_constant(true);
+        kinds_global.set_unnamed_addr(true);
+        kinds_global.set_linkage(inkwell::module::Linkage::Private);
+        kinds_global.set_initializer(&kinds_arr);
+        self.builder
+            .call(self.rt.string_build_parts, &[kinds_global.as_pointer_value().into(), vals.into(), i32_ty.const_int(n as u64, false).into()], "ir_bldp")
+            .try_as_basic_value()
+            .unwrap_basic()
+    }
+
     pub(crate) fn value_to_string_simple(
         &mut self,
         val: BasicValueEnum<'ctx>,

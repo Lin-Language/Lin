@@ -3379,3 +3379,19 @@ mod sealed_ptr_copy_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod header_layout_tests {
+    use super::LinArray;
+    use std::mem::{offset_of, size_of};
+
+    /// The codegen emits constant `LinArray` headers (`const_empty_array_global`); its layout test pins the same numbers.
+    #[test]
+    fn lin_array_header_layout_matches_codegen_constant() {
+        assert_eq!(
+            [offset_of!(LinArray, refcount), offset_of!(LinArray, elem_tag), offset_of!(LinArray, len), offset_of!(LinArray, cap), offset_of!(LinArray, data), offset_of!(LinArray, elem_stride), offset_of!(LinArray, elem_desc), offset_of!(LinArray, elem_named_desc)],
+            [0, 4, 8, 16, 24, 32, 40, 48]
+        );
+        assert_eq!(size_of::<LinArray>(), 56);
+    }
+}
