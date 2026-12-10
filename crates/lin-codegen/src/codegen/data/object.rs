@@ -2009,6 +2009,66 @@ impl<'ctx> Codegen<'ctx> {
             Type::Union(vs) => vs,
             _ => return self.null_value_for(result_ty),
         };
+        // A field shared by several variants at different offsets or with different types has no
+        // single static slot: dispatch on the node's runtime tag.
+        let mut declaring: Vec<(u32, indexmap::IndexMap<String, Type>)> = Vec::new();
+        for (i, v) in variants.iter().enumerate() {
+            if let Type::Object { fields, .. } = v {
+                let payload = Self::sumnode_variant_payload_fields(fields, &disc_key);
+                if payload.contains_key(field) {
+                    declaring.push((i as u32, payload));
+                }
+            }
+        }
+        let first_slot = declaring.first().map(|(_, p)| (Self::sumnode_field_offset(p, field), p.get(field).cloned()));
+        let divergent = declaring
+            .iter()
+            .any(|(_, p)| Some((Self::sumnode_field_offset(p, field), p.get(field).cloned())) != first_slot);
+        if divergent {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let i32_ty = self.context.i32_type();
+            let tag = self.sumnode_tag_load(node);
+            let merge_bb = self.context.append_basic_block(llvm_fn, "sumnode_fget_merge");
+            let default_bb = self.context.append_basic_block(llvm_fn, "sumnode_fget_default");
+            let arms: Vec<_> = declaring.iter().map(|_| self.context.append_basic_block(llvm_fn, "sumnode_fget_arm")).collect();
+            let cases: Vec<_> = declaring.iter().zip(&arms).map(|((t, _), bb)| (i32_ty.const_int(*t as u64, false), *bb)).collect();
+            self.builder.switch(tag, default_bb, &cases);
+            let mut incoming: Vec<(BasicValueEnum<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> = Vec::new();
+            self.builder.position_at_end(default_bb);
+            let null = self.null_value_for(result_ty);
+            incoming.push((null, self.builder.get_insert_block().unwrap()));
+            self.builder.unconditional_branch(merge_bb);
+            for ((_, payload), bb) in declaring.iter().zip(&arms) {
+                self.builder.position_at_end(*bb);
+                let fty = &payload[field];
+                let is_recursive = self_name.as_deref().is_some_and(|n| Self::is_sum_recursive_child(fty, n));
+                let val = if is_recursive {
+                    let off = Self::sumnode_field_offset(payload, field);
+                    let base = node.into_pointer_value();
+                    let p = unsafe { self.builder.gep(self.context.i8_type(), base, &[self.context.i64_type().const_int(off, false)], "sumnode_child_p") };
+                    self.builder.load(self.context.ptr_type(AddressSpace::default()), p, "sumnode_child")
+                } else if Self::is_union_type(result_ty)
+                    && !Self::is_union_type(fty)
+                    && (Self::is_flat_scalar(fty) || matches!(fty, Type::Bool | Type::Str | Type::StrLit(_)))
+                {
+                    // The IR treats a union field read as a borrowed view of a box that already
+                    // exists, so a scalar or string slot is wrapped in a scratch box instead of a
+                    // heap one nobody would free.
+                    let raw = self.sumnode_field_get(node, field, payload, fty);
+                    self.build_tagged_val_alloca(&raw, fty).into()
+                } else {
+                    self.sumnode_field_get(node, field, payload, result_ty)
+                };
+                incoming.push((val, self.builder.get_insert_block().unwrap()));
+                self.builder.unconditional_branch(merge_bb);
+            }
+            self.builder.position_at_end(merge_bb);
+            let phi = self.builder.phi(incoming[0].0.get_type(), "sumnode_fget_phi");
+            for (v, bb) in &incoming {
+                phi.add_incoming(&[(v, *bb)]);
+            }
+            return phi.as_basic_value();
+        }
         // Find the variant payload that declares `field`, and whether it is a recursive child.
         for v in variants {
             if let Type::Object { fields, .. } = v {

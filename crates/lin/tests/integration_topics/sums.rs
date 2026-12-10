@@ -37,4 +37,27 @@ print(toString(total({ "k": "b", "n": 7 })))
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, vec!["100", "4950", "7"]);
     }
+
+#[test]
+fn test_sum_shared_field_name_with_different_types() {
+    let output = run(r#"import { print } from "std/io"
+
+type A = { "type": "a", "v": Int32 }
+type B = { "type": "b", "v": String }
+type C = { "type": "c", "w": Float64, "v": Int64 }
+type S = A | B | C
+
+val show = (s: S): String =>
+  match s
+    has { "v": v } => "v=${v}"
+    else => "none"
+
+val x: S = { "type": "a", "v": 42 }
+val y: S = { "type": "b", "v": "hi" }
+val z: S = { "type": "c", "w": 1.5, "v": 7 }
+print(show(x))
+print(show(y))
+print(show(z))
+"#);
+    assert_eq!(output, vec!["v=42", "v=hi", "v=7"]);
 }
