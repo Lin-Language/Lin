@@ -8,19 +8,24 @@
 //!
 //! # Soundness contract
 //!
-//! An `Index { dst: cur, object: m, key: k }` is eligible when:
+//! An `Index { dst: cur, object: m, key: k }` is eligible only in this strictly narrow shape:
 //!   1. `k` is a substring-fused byte key, or the Index's key type is a plain `String`.
-//!   2. `m` is a `GlobalValGet` of slot S (the same mutable `var` / `val`).
-//!   3. EVERY control-flow path from the Index reaches an `IndexSet { key: k }` on slot S before
-//!      the function exits, and before any call, `GlobalValSet` of S, other `IndexSet` on S, or a
-//!      cycle back to the Index. (A path that left without setting would leave a fresh zero-valued
-//!      entry in the map; a call could grow the map and dangle the held slot pointer.)
-//!   4. Those `IndexSet`s are the ONLY `IndexSet`s on key temp `k` in the function, and each is
-//!      dominated by the Index (the slot pointer is defined at the Index).
-//!   5. At most one Index per key temp is fused.
-//!   6. The map value type is a flat scalar (Int/UInt/Float, no RC).
-//!
-//! `cur` is a stack copy of the old value, so it may be used anywhere after the Index.
+//!   2. `m` is a fresh `GlobalValGet` of slot S in the Index's block, with nothing that could
+//!      reassign S or grow a map between that load and the Index.
+//!   3. The WINDOW (every instruction on any path from the Index up to the write that ends that path)
+//!      contains no call, no `GlobalValSet` of S, no `IndexSet` (other than the ending write) on a value
+//!      that might be a map, no `FieldSet`, and NO OTHER USE OF THE MAP: no instruction other than the
+//!      ending write uses `m`, or any load of S made inside the window (a second read of the key
+//!      would see the freshly inserted zero slot instead of "absent").
+//!   4. EVERY path from the Index reaches an `IndexSet { key: k }` on S before the function exits or
+//!      loops back (a path that left without writing would leave a fresh zero entry in the map). Each
+//!      such write's object is `m` or a load made inside the window.
+//!   5. Those writes are the ONLY `IndexSet`s on key temp `k` in the function, each dominated by the
+//!      Index, and at most one Index per key temp is fused.
+//!   6. `cur` is used only inside the window (it may feed arithmetic, comparisons and branches there;
+//!      reference-count and debug bookkeeping may follow it) and never returned, tail-called, captured, stored, copied or merged by a `Phi`: for a union
+//!      result it points into a stack slot that is reused on the next execution of the Index.
+//!   7. The map value type is a flat scalar (Int/UInt/Float, no RC).
 //!
 //! Gate: `LIN_NO_GETSET_FUSE=1` disables the pass.
 
@@ -67,6 +72,7 @@ fn run_fn(func: &mut LinFunction) {
         }
     }
 
+    let use_sites = collect_use_sites(func);
     let mut fused_keys: HashSet<Temp> = HashSet::new();
     let mut fused: Vec<Temp> = Vec::new();
 
@@ -92,7 +98,7 @@ fn run_fn(func: &mut LinFunction) {
             // after the object load).
             let def_ok = match gvg_def.get(&m) {
                 Some(&(db, di)) if db == bi && di < ii => {
-                    !func.blocks[bi].instructions[di + 1..ii].iter().any(|i| check_map_write(slot_s, i, &gvg_slot))
+                    !func.blocks[bi].instructions[di + 1..ii].iter().any(|i| check_map_write(slot_s, i))
                 }
                 _ => false,
             };
@@ -101,13 +107,57 @@ fn run_fn(func: &mut LinFunction) {
             // Every path from the Index must reach an IndexSet on (slot_s, k) before the function
             // returns, with no call, no other write to any map, no reassignment of the slot and no
             // loop back to the Index in between.
-            let mut reached: HashSet<(usize, usize)> = HashSet::new();
-            let mut window_gvgs: HashSet<Temp> = HashSet::new();
-            if !paths_reach_set(func, &succs, &gvg_slot, slot_s, k, bi, ii + 1, &mut reached, &mut window_gvgs)
-                || reached.is_empty()
+            let mut win = Window::default();
+            if !paths_reach_set(func, &succs, &gvg_slot, slot_s, k, m, bi, ii + 1, &mut win)
+                || win.reached.is_empty()
             {
                 continue;
             }
+            let reached = &win.reached;
+            let window_gvgs = &win.gvgs;
+
+            // `cur` (and anything that merely aliases it through a `Copy`) must stay inside the window.
+            let mut aliases: Vec<Temp> = vec![cur];
+            let mut ai = 0;
+            while ai < aliases.len() {
+                for &(ub, ui) in use_sites.get(&aliases[ai]).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    if ui != usize::MAX {
+                        if let Instruction::Copy { dst, .. } = &func.blocks[ub].instructions[ui] {
+                            if !aliases.contains(dst) {
+                                aliases.push(*dst);
+                            }
+                        }
+                    }
+                }
+                ai += 1;
+            }
+            let cur_ok = aliases.iter().all(|a| {
+                use_sites.get(a).map(|sites| sites.iter().all(|&(ub, ui)| {
+                    if ui == usize::MAX {
+                        return win.terms.contains(&ub)
+                            && matches!(func.blocks[ub].terminator, Terminator::CondJump { .. });
+                    }
+                    let instr = &func.blocks[ub].instructions[ui];
+                    // Reference-count and debug bookkeeping on a borrowed `cur` is inert and may follow the write.
+                    if matches!(instr, Instruction::Retain { .. } | Instruction::Release { .. } | Instruction::DebugDeclare { .. }) {
+                        return true;
+                    }
+                    win.positions.contains(&(ub, ui)) && !matches!(
+                        instr,
+                        Instruction::Phi { .. }
+                            | Instruction::MakeClosure { .. }
+                            | Instruction::MakeObject { .. }
+                            | Instruction::MakeArray { .. }
+                            | Instruction::Call { .. }
+                            | Instruction::CallIntrinsic { .. }
+                            | Instruction::IndexSet { .. }
+                            | Instruction::FieldSet { .. }
+                            | Instruction::GlobalValSet { .. }
+                            | Instruction::CellSet { .. }
+                    )
+                })).unwrap_or(true)
+            });
+            if !cur_ok { continue; }
 
             // Each fused write must target the map the Index read: the same load, or a load made inside
             // the window (a load made before the Index could name a different map if a call or a
@@ -145,10 +195,23 @@ fn run_fn(func: &mut LinFunction) {
     func.getset_fuse.extend(fused);
 }
 
+/// What `paths_reach_set` learned about the window.
+#[derive(Default)]
+struct Window {
+    /// The `IndexSet`s that end each path.
+    reached: HashSet<(usize, usize)>,
+    /// Every load of the slot made inside the window.
+    gvgs: HashSet<Temp>,
+    /// Every instruction position inside the window.
+    positions: HashSet<(usize, usize)>,
+    /// Blocks scanned to their end (their terminator is inside the window).
+    terms: HashSet<usize>,
+}
+
 /// True when every control-flow path leaving `(block, start)` reaches an `IndexSet` of `key` on map
-/// slot `slot_s` without passing a hazard (`check_map_write`), a function exit, or a cycle. The
-/// `IndexSet`s that end each path are collected in `reached`, and every load of the slot met on the
-/// way in `window_gvgs`. Iterative, so a long chain of blocks cannot overflow the stack.
+/// slot `slot_s` without passing a hazard (`check_map_write`), any other use of the map `m` or of a
+/// load of the slot made in the window, a function exit, or a cycle. Iterative, so a long chain of
+/// blocks cannot overflow the stack.
 #[allow(clippy::too_many_arguments)]
 fn paths_reach_set(
     func: &LinFunction,
@@ -156,38 +219,47 @@ fn paths_reach_set(
     gvg_slot: &HashMap<Temp, usize>,
     slot_s: usize,
     key: Temp,
+    m: Temp,
     block: usize,
     start: usize,
-    reached: &mut HashSet<(usize, usize)>,
-    window_gvgs: &mut HashSet<Temp>,
+    win: &mut Window,
 ) -> bool {
     // Some(true): every path from here ends in a write; Some(false): a bad path; None: look at successors.
-    let mut scan = |b: usize, from: usize| -> Option<bool> {
+    let mut scan = |b: usize, from: usize, win: &mut Window| -> Option<bool> {
         let instrs = &func.blocks[b].instructions;
         for pos in from..instrs.len() {
+            win.positions.insert((b, pos));
             match &instrs[pos] {
                 Instruction::IndexSet { key: k2, object: m2, obj_ty, .. }
                     if *k2 == key && gvg_slot.get(m2).copied() == Some(slot_s) && is_flat_scalar_map(obj_ty) =>
                 {
-                    reached.insert((b, pos));
+                    win.reached.insert((b, pos));
                     return Some(true);
                 }
                 Instruction::GlobalValGet { dst, slot, .. } if *slot == slot_s => {
-                    window_gvgs.insert(*dst);
+                    win.gvgs.insert(*dst);
                 }
                 instr => {
-                    if check_map_write(slot_s, instr, gvg_slot) {
+                    if check_map_write(slot_s, instr) {
+                        return Some(false);
+                    }
+                    let uses = crate::substr_map_fuse::temps_used(instr);
+                    if uses.iter().any(|t| *t == m || win.gvgs.contains(t)) {
                         return Some(false);
                     }
                 }
             }
         }
-        if succs[b].is_empty() { Some(false) } else { None }
+        if succs[b].is_empty() {
+            Some(false)
+        } else {
+            win.terms.insert(b);
+            None
+        }
     };
 
-    match scan(block, start) {
-        Some(r) => return r,
-        None => {}
+    if let Some(r) = scan(block, start, win) {
+        return r;
     }
     let mut in_progress: HashSet<usize> = HashSet::new();
     let mut done: HashSet<usize> = HashSet::new();
@@ -209,7 +281,7 @@ fn paths_reach_set(
         if in_progress.contains(&s) {
             return false;
         }
-        match scan(s, 0) {
+        match scan(s, 0, win) {
             Some(true) => {
                 done.insert(s);
             }
@@ -235,7 +307,7 @@ fn paths_reach_set(
 /// parameter), can reach the map without being visible as an IndexSet on this slot, so any call, and
 /// any write to a value that might be a map, disqualifies the pair. (knucleotide's window is a null
 /// check and an add, so it still fuses.)
-fn check_map_write(slot_s: usize, instr: &Instruction, _gvg_slot: &HashMap<Temp, usize>) -> bool {
+fn check_map_write(slot_s: usize, instr: &Instruction) -> bool {
     match instr {
         Instruction::GlobalValSet { slot, .. } => *slot == slot_s,
         Instruction::IndexSet { obj_ty, .. } => !matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)),
@@ -258,6 +330,29 @@ fn block_succs(b: usize, blocks: &[BasicBlock]) -> Vec<usize> {
         }
         _ => vec![],
     }
+}
+
+/// Every use site `(block, instruction index)` of each temp; terminator uses carry `usize::MAX`.
+fn collect_use_sites(func: &LinFunction) -> HashMap<Temp, Vec<(usize, usize)>> {
+    let mut map: HashMap<Temp, Vec<(usize, usize)>> = HashMap::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (ii, instr) in block.instructions.iter().enumerate() {
+            for t in crate::substr_map_fuse::temps_used(instr) {
+                map.entry(t).or_default().push((bi, ii));
+            }
+        }
+        match &block.terminator {
+            Terminator::Return(Some(t)) => map.entry(*t).or_default().push((bi, usize::MAX)),
+            Terminator::CondJump { cond, .. } => map.entry(*cond).or_default().push((bi, usize::MAX)),
+            Terminator::TailCall { args, .. } => {
+                for t in args {
+                    map.entry(*t).or_default().push((bi, usize::MAX));
+                }
+            }
+            _ => {}
+        }
+    }
+    map
 }
 
 /// True when `ty` is a `{ String: T }` map where T is a flat scalar.

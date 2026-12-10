@@ -3474,18 +3474,20 @@ impl<'ctx> Codegen<'ctx> {
                                 // Get-set fusion: if this Index is part of a get-set pair, emit
                                 // lin_map_upsert_slot_bytes now and defer the actual value read;
                                 // the IndexSet emitter will write the new value to the slot directly.
-                                if func.getset_fuse.contains(dst) {
-                                    let upsert_key = if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
+                                let upsert_key = if func.getset_fuse.contains(dst) {
+                                    if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
                                         Some(UpsertKey::Bytes(data_ptr, key_len))
                                     } else {
                                         temp_map.get(key).map(|&k| UpsertKey::Str(k))
-                                    };
-                                    if let Some(upsert_key) = upsert_key {
-                                        result = Some(self.emit_upsert_index(
-                                            obj_v, upsert_key, obj_ty, result_ty,
-                                            *key, &mut upsert_slot_map, *dst,
-                                        ));
                                     }
+                                } else {
+                                    None
+                                };
+                                if let Some(upsert_key) = upsert_key {
+                                    result = Some(self.emit_upsert_index(
+                                        obj_v, upsert_key, obj_ty, result_ty,
+                                        *key, &mut upsert_slot_map, *dst,
+                                    ));
                                 }
                                 // Substring-key fusion (non-getset): if key is a fused slice temp, use the
                                 // byte-keyed map get (lin_map_get_bytes) instead of the normal string path.

@@ -201,6 +201,39 @@ print(toString(counts["x199"] ?? -1))
 }
 
 #[test]
+fn test_map_second_read_of_the_key_in_the_window_still_sees_absent() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val counts: { String: Int64 } = {}
+val k = "a"
+counts[k] = (counts[k] ?? 10) + (counts[k] ?? 10)
+print(toString(counts["a"] ?? -1))
+counts[k] = (counts[k] ?? 10) + (counts[k] ?? 10)
+print(toString(counts["a"] ?? -1))
+"#);
+    assert_eq!(output, vec!["20", "40"]);
+}
+
+#[test]
+fn test_map_read_value_returned_out_of_the_window_is_not_fused() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val counts: { String: Int64 } = {}
+val bump = (k: String): Int64 | Null =>
+  val cur = counts[k]
+  counts[k] = (cur ?? 0) + 1
+  cur
+print(toString(bump("a") ?? -1))
+print(toString(bump("a") ?? -1))
+print(toString(bump("a") ?? -1))
+print(toString(counts["a"] ?? -1))
+"#);
+    assert_eq!(output, vec!["-1", "1", "2", "3"]);
+}
+
+#[test]
 fn test_map_read_modify_write_when_the_slot_is_reassigned_before_the_read() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
