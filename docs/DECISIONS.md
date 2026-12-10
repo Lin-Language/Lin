@@ -4071,7 +4071,7 @@ Some of the pass's analysis had used the lowerer's RC as evidence, and some shap
 
 (j) **The `null` literal crosses into the null box.** A temp defined once by `Const Null` is the null pointer whatever its static type (`Cx::null_consts`), so its conversion into a boxed form (`Tree | Null` to `AnyVal`, say) is the null box, which a release ignores.
 
-(k) **Smaller rows.** `lin_immortalize` borrows a closure-valued module `val` (it already borrowed every other kind). A conversion into `Never` (the element of `[]`) is dead code and only reads its source. A temp nothing defines (`val f = id` for a generic `id`, whose value is never materialised) is not a class.
+(k) **Smaller rows.** `lin_immortalize` borrows a closure-valued module `val` (it already borrowed every other kind). A conversion into `Never` (the element of `[]`) is dead code and only reads its source. A temp nothing defines (`val f = id` for a generic `id`, whose value is never materialised) is not a class. A boxed value projected into the raw `Named("T") | Null` record pointer (`NamedNullableBox`, `Fresh`) is owned, as the lowerer's `register_nr_projection` had it. `box_shell::returns_alias`'s `via_call` set follows phis and same-pointer clones of a forwarded call result.
 
 (h)-(k) were found by the integration tests, not the gate corpus: those programs are not in it, and master only warned about them.
 
