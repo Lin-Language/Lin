@@ -105,6 +105,21 @@ pub(crate) fn check_int_literal_fits(v: i64, ty: &Type, span: Span) -> Result<()
     Ok(())
 }
 
+/// A pattern `Error` arm cancels a structural Error SUBTYPE in the actual union, not only the exact
+/// `Error` shape: a record whose `"type"` field is the literal `"error"` and whose `"message"` is a
+/// `String` or a string literal (`{ "type": "error", "message": String, "code": Int32 }`,
+/// `{ "type": "error", "message": "boom" }`) is always matched by the
+/// runtime `is Error` discriminant (`{ "type": "error", "message": _ }`), so `T | Error | Null`
+/// against `Int32 | ME` binds `T = Int32` (`unwrapOr`, ADR-142).
+fn cancels_as_error(pattern: &Type, actual: &Type) -> bool {
+    if pattern != &crate::resolve::error_type() {
+        return false;
+    }
+    let Type::Object { fields, .. } = actual else { return false };
+    matches!(fields.get("type"), Some(Type::StrLit(s)) if s == "error")
+        && matches!(fields.get("message"), Some(Type::Str | Type::StrLit(_)))
+}
+
 /// Collect TypeVar substitutions from matching `actual` against `pattern`.
 /// E.g., matching `Iterator<Int32>` against `Iterator<TypeVar(9010)>` yields `9010 -> Int32`.
 /// TypeVar(u32::MAX) is the special `AnyVal` wildcard — never substituted.
@@ -224,7 +239,9 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
             // `Int32 | String` binds `T = Int32`. Mirrors lin-ir's `collect_subs` leftover rule.
             let stripped: Option<Type> = match actual {
                 Type::Union(ats) => {
-                    let cancels = |a: &Type| pts.iter().any(|p| !p.contains_type_var() && p == a);
+                    let cancels = |a: &Type| {
+                        pts.iter().any(|p| !p.contains_type_var() && (p == a || cancels_as_error(p, a)))
+                    };
                     let rest: Vec<Type> = ats.iter().filter(|a| !cancels(a)).cloned().collect();
                     if rest.is_empty() || rest.len() == ats.len() { None } else { Some(Type::flatten_union(rest)) }
                 }
@@ -279,6 +296,32 @@ pub fn weak_anyval_bind(pattern: &Type, actual: &Type, subs: &mut std::collectio
     }
     for (id, ty) in fresh {
         subs.entry(id).or_insert(ty);
+    }
+}
+
+/// A dynamic `AnyVal` container argument for a `T[]` param binds `T = AnyVal` (the tagged runtime
+/// path), but when another argument fills a bare `T` param with an anonymous, unsealed record
+/// (`push(adj[i], { "to": j, "w": w })` with `adj` an `AnyVal`), `T` binds to that record instead.
+/// A boxed record array has the same representation as the tagged array the `AnyVal` holds, so the
+/// container crosses with only the checked `AnyVal -> Rec[]` unbox (ADR-143), no copy, and the call
+/// specialises at the record (`push$Obj_...`) instead of boxing every element (`lin_push_dyn`).
+/// Sealed / named records and scalars keep `AnyVal`: their arrays are laid out differently, so the
+/// crossing would copy the container and lose writes. Runs after `weak_anyval_bind`, in the checker
+/// and the monomorphizer alike, so both agree on `T`.
+pub fn dynamic_container_record_item_bind(params: &[Type], args: &[Type], subs: &mut std::collections::HashMap<u32, Type>) {
+    for (p, a) in params.iter().zip(args.iter()) {
+        let Type::Array(elem) = p else { continue };
+        let Type::TypeVar(id) = **elem else { continue };
+        if !is_quantified_tv(elem) || !a.is_any_val() || !subs.get(&id).is_some_and(|b| b.is_any_val()) {
+            continue;
+        }
+        let item = params.iter().zip(args.iter()).find_map(|(p2, a2)| match (p2, a2) {
+            (Type::TypeVar(i2), Type::Object { sealed: false, name: None, fields }) if *i2 == id && !fields.is_empty() => Some(a2),
+            _ => None,
+        });
+        if let Some(item) = item {
+            subs.insert(id, item.clone());
+        }
     }
 }
 

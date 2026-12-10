@@ -515,6 +515,20 @@ pub(crate) fn lower_function_expr_with_id(
     } else {
         ret_type.clone()
     };
+    // ADR-143: a closure declared to return a scalar or a `String` whose body is a dynamic
+    // (`AnyVal`) value returns it through the boxed closure ABI, and the caller reads the box as
+    // the declared type. Check the box's kind here, as a named function's return conversion does
+    // (`(): Int32 => v` with `v` a `String` box faults instead of returning garbage). The checked
+    // conversion's result is unused: the box itself is still what is returned.
+    let body_dynamic = body_ty.is_any_val() || matches!(&body_ty, Type::Union(ms) if ms.iter().any(|m| m.is_any_val()));
+    if body_dynamic
+        && effective_ret != *ret_type
+        && !inner_builder.is_current_block_terminated()
+        && (ret_type.is_numeric() || matches!(ret_type, Type::Bool | Type::IntLit(_) | Type::Str))
+    {
+        let dst = inner_builder.alloc_temp(ret_type.clone());
+        inner_builder.emit(Instruction::Coerce { dst, src: raw_ret, from_ty: body_ty.clone(), to_ty: ret_type.clone() });
+    }
     // A scalar numeric width change on the return path (e.g. a `Float32` body value returned
     // where the declaration says `Float64`, or a narrower int) is a representation change codegen
     // must materialize via fpext/fptrunc/sext (`compile_ir_coerce`'s numeric-widening arm), just

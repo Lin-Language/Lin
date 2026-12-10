@@ -18064,8 +18064,13 @@ val scan = (arr: AnyVal, j: Int32, n: Int32, cur: T | Null): Int32 =>
       is T => cur["a"]
       else => -1
   else
-    val nx: T = arr[j]
-    scan(arr, j + 1, n, nx)
+    // ADR-143: an `AnyVal` element is narrowed to the record before it is bound to a `T` slot.
+    val e = arr[j]
+    match e
+      is T =>
+        val nx: T = e
+        scan(arr, j + 1, n, nx)
+      else => -2
 val once = (i: Int32): Int32 =>
   var arr: AnyVal = []
   push(arr, { "a": i, "b": 0 })
@@ -23492,8 +23497,13 @@ val scanProj = (arr: AnyVal, i: Int32, n: Int32, trip: Trip | Null): Int32 =>
       is Trip => trip["dep"]
       else => -1
   else
-    val cur: Trip = arr[i]
-    scanProj(arr, i + 1, n, cur)
+    // ADR-143: an `AnyVal` element is narrowed to the record before it is bound to a `Trip` slot.
+    val e = arr[i]
+    match e
+      is Trip =>
+        val cur: Trip = e
+        scanProj(arr, i + 1, n, cur)
+      else => -2
 val build = (): Int32 =>
   var arr: AnyVal = []
   arr.push({ "id": "a", "dep": 7 })
@@ -24427,13 +24437,20 @@ val mk = (): AnyVal => { "listeners": {  }, "n": 0 }
 val readVia = (m: { String: Int32 }, k: String): Int32 =>
   get(m, k, -1)
 
+type Listeners = { String: Int32 }
+
 val main = (): Null =>
   val b = mk()
   b["listeners"]["tick"] = 1
-  // present key via the typed-map parameter (object → map materialize)
-  print("present=${toString(readVia(b["listeners"], "tick"))}")
-  // ABSENT key — this is the call that used to hang forever
-  print("absent=${toString(readVia(b["listeners"], "zzz"))}")
+  // ADR-143: an `AnyVal` field is narrowed to the typed map (object → map materialize) first.
+  val l = b["listeners"]
+  match l
+    is Listeners =>
+      // present key via the typed-map parameter
+      print("present=${toString(readVia(l, "tick"))}")
+      // ABSENT key — this is the call that used to hang forever
+      print("absent=${toString(readVia(l, "zzz"))}")
+    else => print("not a map")
 
 main()
 "#;
@@ -34257,8 +34274,13 @@ val scan = (arr: AnyVal, j: Int32, n: Int32, cur: T | Null): Int32 =>
       is T => cur["a"]
       else => -1
   else
-    val nx: T = arr[j]
-    scan(arr, j + 1, n, nx)
+    // ADR-143: an `AnyVal` element is narrowed to the record before it is bound to a `T` slot.
+    val e = arr[j]
+    match e
+      is T =>
+        val nx: T = e
+        scan(arr, j + 1, n, nx)
+      else => -2
 val once = (i: Int32): Int32 =>
   var arr: AnyVal = []
   push(arr, { "a": i, "b": 0 })
@@ -41471,6 +41493,9 @@ print(toString(["pear", "fig"].sortBy(s => s)))
 }
 
 /// `hash`, `keys`, `merge`, `omit` and `mapValues` over sum-array elements viewed as `AnyVal` objects (#591).
+/// The element is narrowed to the map type with `match ... is Obj` before the typed map ops: an `AnyVal` read
+/// does not flow into a typed map implicitly (ADR-143/ADR-055). The narrowed value is the same sum-node
+/// payload, so every op below runs over exactly the runtime shape #591 covers.
 #[test]
 fn test_sum_array_elements_through_hash_keys_merge_omit_map_values() {
     let src = r##"import { print } from "std/io"
@@ -41482,6 +41507,7 @@ import { hash } from "std/encoding"
 type Circle = { "k": "c", "r": Float64 }
 type Rect = { "k": "r", "w": Float64, "h": Float64 }
 type Shape = Circle | Rect
+type Obj = { String: AnyVal }
 val mk = (i: Int32): Shape => if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
 val a: Shape[] = []
 val b: Shape[] = []
@@ -41495,7 +41521,11 @@ print(toString(hash(a[1]) == hash(b[2])))
 print(toString(hash(a[0]) == hash(a[2])))
 print(hash(a[1]))
 val v: AnyVal = a
-val e0: { String: AnyVal } = v[1]
+val raw = v[1]
+val empty: Obj = {}
+val e0 = match raw
+  is Obj => raw
+  else => empty
 print(toString(hash(a[1]) == hash(e0)))
 print(toString(keys(e0)))
 val m = merge(e0, { "extra": 1 })
@@ -51269,8 +51299,8 @@ main()
 #[test]
 fn test_a_std_function_that_forwards_its_anyval_rejects_a_function_containing_value() {
     let unwrap = run_expect_err(r#"import { print } from "std/io"
-import { unwrapOr } from "std/object"
-val hs: AnyVal = unwrapOr([(y: Int32): Int32 => y + 1], 0)
+import { jq } from "std/jq"
+val hs = jq([(y: Int32): Int32 => y + 1], ".")
 print("unreachable")
 "#);
     assert!(unwrap.contains("Argument 1 has type ((Int32) => Int32)[], expected AnyVal"), "unexpected error: {unwrap}");
@@ -52080,6 +52110,426 @@ range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asFie
     ) else { return };
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
+
+/// ADR-142: `unwrapOr` is `<T, D>(T | Error | Null, D): T | D`, so its result is the success type when the default
+/// is a `T`, and `T | D` otherwise (a `null` default gives `T | Null`, as before the retyping).
+#[test]
+fn test_unwrapor_is_typed_as_the_success_type() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { unwrapOr, error } from "std/object"
+val parse = (s: String): Int32 | Error => if s == "1" then 1 else error("bad")
+val m: { String: String } = { "a": "x" }
+val n = parse("1").unwrapOr(9)
+val d = parse("2").unwrapOr(9)
+val s = m["b"].unwrapOr("anon")
+val j: AnyVal = 5
+val w = parse("2").unwrapOr("none")
+print(toString(n + d))
+print(s)
+print(toString(j.unwrapOr(0)))
+print(toString(w))
+"#;
+    assert_eq!(run(src), vec!["10", "anon", "5", "none"]);
+    let err = run_expect_err(r#"import { unwrapOr, error } from "std/object"
+val parse = (s: String): Int32 | Error => if s == "1" then 1 else error("bad")
+val n: Int32 = parse("2").unwrapOr("none")
+"#);
+    assert!(err.contains("Int32 | String"), "expected the result to be typed Int32 | String: {err}");
+}
+
+/// ADR-142 review (u1): a `null` default binds `D` to `Null`, so `parse(s).unwrapOr(null)` over an
+/// `Int32 | Error` is an `Int32 | Null` (it compiled and printed `null` before the retyping, and must again).
+#[test]
+fn test_unwrapor_with_a_null_default_is_nullable() {
+    let src = r#"import { print } from "std/io"
+import { unwrapOr, error } from "std/object"
+val parse = (s: String): Int32 | Error => if s == "x" then error("bad") else 3
+val a = parse("x").unwrapOr(null)
+val b = parse("y").unwrapOr(null)
+print(a)
+print(b)
+val c: Int32 | Null = a
+print(c)
+"#;
+    assert_eq!(run(src), vec!["null", "3", "null"]);
+}
+
+/// ADR-142 review (u7, u8): over an `AnyVal` receiver `unwrapOr`'s result is `AnyVal | D`. Into an `Int32`
+/// slot with an `Int32` default that is a checked unbox (ADR-143), so a `String` behind the key is a clear
+/// runtime fault (it used to be read as an integer, then segfault); into a `String` slot with an `Int32`
+/// default it is a compile error, because the default's arm is not a `String`.
+#[test]
+fn test_unwrapor_over_anyval_does_not_launder_into_a_concrete_slot() {
+    let e = run_expecting_fault(r#"import { print } from "std/io"
+import { unwrapOr } from "std/object"
+import { range, for } from "std/iter"
+val run = (j: AnyVal) =>
+  val b: Int32 = j["b"].unwrapOr(5)
+  print(b * 2)
+  var t = 0
+  range(0, 3).for(i =>
+    t = t + j["b"].unwrapOr(1))
+  print(t)
+  val a: Int32 = j["a"].unwrapOr(5)
+  print(a * 2)
+run({ "a": "str", "b": 41 })
+"#);
+    assert!(e.contains("AnyVal value used as Int32 is String"), "{e}");
+    let out = run_failing_binary_stdout(r#"import { print } from "std/io"
+import { unwrapOr } from "std/object"
+import { range, for } from "std/iter"
+val run = (j: AnyVal) =>
+  val b: Int32 = j["b"].unwrapOr(5)
+  print(b * 2)
+  var t = 0
+  range(0, 3).for(i =>
+    t = t + j["b"].unwrapOr(1))
+  print(t)
+  val a: Int32 = j["a"].unwrapOr(5)
+  print(a * 2)
+run({ "a": "str", "b": 41 })
+"#);
+    assert_eq!(out, "82\n123\n");
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { unwrapOr } from "std/object"
+val run = (j: AnyVal) =>
+  val q: String = j["b"].unwrapOr(5)
+  print(q)
+run({ "a": "str", "b": 41 })
+"#);
+    assert!(err.contains("AnyVal | Int32"), "expected the AnyVal | Int32 result to be rejected: {err}");
+}
+
+/// Build `src`, run it expecting a runtime fault, and return its STDOUT (what it printed before the fault).
+fn run_failing_binary_stdout(src: &str) -> String {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&path, src).unwrap();
+    let c = lin_cmd().args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_file(&path);
+    assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
+    let out = std::process::Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(!out.status.success(), "expected a runtime fault");
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+/// ADR-143 (#536, u9): an `AnyVal` value crossing into a concretely typed slot (a parameter, an
+/// annotated `val`, a generic bound to `AnyVal` returned into an `Int32`) is a checked unbox: a value of the
+/// wrong kind is a clear runtime fault instead of its payload being read as an integer.
+#[test]
+fn test_anyval_into_a_typed_slot_is_a_checked_unbox() {
+    let prelude = "import { print } from \"std/io\"\nval dbl = (x: Int32): Int32 => x * 2\nval id = <T>(x: T, d: T): T => x\n";
+    let e = run_expecting_fault(&format!("{prelude}val run = (j: AnyVal) =>\n  print(dbl(j[\"a\"]))\nrun({{ \"a\": \"str\" }})\n"));
+    assert!(e.contains("AnyVal value used as Int32 is String"), "{e}");
+    let e = run_expecting_fault(&format!("{prelude}val run = (j: AnyVal) =>\n  val b: Int32 = id(j[\"a\"], 5)\n  print(b * 2)\nrun({{ \"a\": \"str\" }})\n"));
+    assert!(e.contains("AnyVal value used as Int32 is String"), "{e}");
+    let e = run_expecting_fault(&format!("{prelude}val s = (x: String): String => x\nval run = (j: AnyVal) =>\n  print(s(j[\"a\"]))\nrun({{ \"a\": 41 }})\n"));
+    assert!(e.contains("AnyVal value used as String is Int32"), "{e}");
+    let e = run_expecting_fault(&format!("{prelude}val run = (j: AnyVal) =>\n  print(dbl(j[\"missing\"]))\nrun({{ \"a\": 1 }})\n"));
+    assert!(e.contains("AnyVal value used as Int32 is Null"), "{e}");
+    let e = run_expecting_fault(&format!("{prelude}val b8 = (x: UInt8): UInt8 => x\nval run = (j: AnyVal) =>\n  print(b8(j[\"a\"]))\nrun({{ \"a\": 300 }})\n"));
+    assert!(e.contains("AnyVal value used as UInt8 is the integer 300"), "{e}");
+    // The valid encodings still convert: another integer width that fits, an integer into a float, a
+    // packed record into an object type.
+    let ok = run(&format!("{prelude}val f = (x: Float64): Float64 => x\nval i64 = (x: Int64): Int64 => x\nval b8 = (x: UInt8): UInt8 => x\nval run = (j: AnyVal) =>\n  print(dbl(j[\"a\"]))\n  print(f(j[\"a\"]))\n  print(i64(j[\"a\"]))\n  print(b8(j[\"a\"]))\n  print(f(j[\"f\"]))\nrun({{ \"a\": 21, \"f\": 1.5 }})\n"));
+    assert_eq!(ok, vec!["42", "21.0", "21", "21", "1.5"]);
+}
+
+/// ADR-142: a generic predicate passed to a combinator inside a generic body is instantiated in each
+/// specialisation; the dropped generic original is not reported as a first-class use. (A genuinely
+/// unanchored value use is still reported: `test_generic_function_value_with_no_concrete_expected_type_is_a_clear_error`.)
+#[test]
+fn test_generic_predicate_passed_inside_a_specialised_generic_body() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter } from "std/iter"
+import { length } from "std/array"
+val isErr = <T>(x: T): Boolean =>
+  match x
+    is Error => true
+    else => false
+val countErrors = <T>(xs: T[]): Int32 => xs.filter(isErr).length()
+val e: Int32 | Error = { "type": "error", "message": "m" }
+val xs: (Int32 | Error)[] = [1, e, 3, e]
+val se: String | Error = { "type": "error", "message": "s" }
+val ys: (String | Error)[] = ["a", se]
+print(toString(countErrors(xs)))
+print(toString(countErrors(ys)))
+"#;
+    assert_eq!(run(src), vec!["2", "1"]);
+}
+
+/// ADR-143 (#529 review): an `AnyVal` read written into a concretely typed field, map value or
+/// element of a LITERAL is the same checked unbox as a binding. The literal used to store the box
+/// pointer raw (`MakeObject { fields: [("x", box)] }` into a packed `{ "x": Int32 }`), so the read
+/// printed garbage. Covers a packed record, a boxed record, a call argument, a nested literal, an
+/// array literal, a typed map, an `if` branch and a dot-call receiver.
+#[test]
+fn test_anyval_field_of_a_literal_is_a_checked_unbox() {
+    let pre = "import { print } from \"std/io\"\ntype P = { \"x\": Int32 }\n";
+    let bodies = [
+        "val run = (j: AnyVal) =>\n  val p: P = { \"x\": j[\"a\"] }\n  print(p[\"x\"] * 2)\n",
+        "type Q = { \"x\": Int32, \"s\": String }\nval run = (j: AnyVal) =>\n  val q: Q = { \"x\": j[\"a\"], \"s\": \"k\" }\n  print(q[\"x\"] * 2)\n",
+        "val f = (p: P): Int32 => p[\"x\"] * 2\nval run = (j: AnyVal) => print(f({ \"x\": j[\"a\"] }))\n",
+        "type O = { \"inner\": { \"x\": Int32 } }\nval run = (j: AnyVal) =>\n  val o: O = { \"inner\": { \"x\": j[\"a\"] } }\n  print(o[\"inner\"][\"x\"] * 2)\n",
+        "val run = (j: AnyVal) =>\n  val xs: Int32[] = [j[\"a\"], 1]\n  print(xs[0] * 2)\n",
+        "val run = (j: AnyVal) =>\n  val m: { String: Int32 } = { \"x\": j[\"a\"] }\n  print((m[\"x\"] ?? 0) * 2)\n",
+        "val run = (j: AnyVal) =>\n  val p: P = if j[\"c\"] == null then { \"x\": 3 } else { \"x\": j[\"a\"] }\n  print(p[\"x\"] * 2)\n",
+        "val dbl = (p: P, k: Int32): Int32 => p[\"x\"] * k\nval run = (j: AnyVal) => print({ \"x\": j[\"a\"] }.dbl(2))\n",
+    ];
+    for body in bodies {
+        let ok = run(&format!("{pre}{body}run({{ \"a\": 21, \"c\": 1 }})\n"));
+        assert_eq!(ok, vec!["42"], "{body}");
+        let e = run_expecting_fault(&format!("{pre}{body}run({{ \"a\": \"str\", \"c\": 1 }})\n"));
+        assert!(e.contains("AnyVal value used as Int32 is String"), "{body}\n{e}");
+    }
+}
+
+/// ADR-143 (#529 review, p09): a closure declared `Int32` whose body is a captured `AnyVal` returns
+/// it through the boxed closure ABI; the box's kind is checked before it is returned.
+#[test]
+fn test_closure_returning_a_captured_anyval_checks_the_box() {
+    let closure = "import { print } from \"std/io\"\nval run = (j: AnyVal) =>\n  val v = j[\"a\"]\n  val k = (): Int32 => v\n  print(k() * 2)\n";
+    assert_eq!(run(&format!("{closure}run({{ \"a\": 21 }})\n")), vec!["42"]);
+    let e = run_expecting_fault(&format!("{closure}run({{ \"a\": \"str\" }})\n"));
+    assert!(e.contains("AnyVal value used as Int32 is String"), "{e}");
+}
+
+/// #529 review (dijkstra +8.6%): `push(adj[i], { "to": j, "w": w })` with `adj` an untyped
+/// `arrayAllocate` binds `T` to the record, as before ADR-143, so the call is specialised at the
+/// record (no per-element `lin_push_dyn` box). A scalar item still takes the dynamic push, which
+/// converts at run time.
+#[test]
+fn test_push_of_a_record_into_an_anyval_array_specialises_at_the_record() {
+    let src = r#"import { print } from "std/io"
+import { push, arrayAllocate, set } from "std/array"
+import { toString } from "std/string"
+var adj = arrayAllocate(2)
+set(adj, 0, [])
+set(adj, 1, [])
+push(adj[0], { "to": 1, "w": 2 })
+push(adj[0], { "to": 3, "w": 4 })
+push(adj[1], 7)
+print(toString(adj[0]))
+print(toString(adj[1]))
+"#;
+    let want = vec![r#"[{"to": 1, "w": 2}, {"to": 3, "w": 4}]"#, "[7]"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+}
+
+/// #529 review: the record-item binding is limited to `std/array` `push`. Other `<T>(arr: T[], item: T)`
+/// generics (`append`, `prepend`, a user generic) keep `T = AnyVal`, so reading the result of a mixed
+/// array is a clean dynamic fault, not a segfault from a record-typed read of a non-record element.
+#[test]
+fn test_generic_over_an_anyval_array_and_a_record_item_stays_dynamic() {
+    for (imp, call) in [
+        ("import { append } from \"std/array\"", "append(xs, { \"a\": 1 })[0][\"a\"] * 2"),
+        ("import { prepend } from \"std/array\"", "prepend(xs, { \"a\": 1 })[1][\"a\"] * 2"),
+        ("val first = <T>(arr: T[], item: T): T => arr[0]", "first(xs, { \"a\": 1 })[\"a\"] * 2"),
+    ] {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\n{imp}\nval run = (xs: AnyVal) => print({call})\nrun([1, \"s\"])\n"
+        );
+        let err = run_expecting_fault(&src);
+        assert!(err.contains("cannot apply operator"), "{imp}: {err}");
+    }
+}
+
+/// #529 review: `push` of a record through an `AnyVal` that holds a flat scalar array (`Int32[]`,
+/// `Float64[]`) must not write a 16-byte tagged slot into the flat buffer (an ASan heap-buffer-overflow):
+/// `lin_array_push` routes a flat destination through the converting dynamic push.
+#[test]
+fn test_push_of_a_record_into_an_anyval_flat_array_is_memory_safe() {
+    let cases = [
+        ("Int32[] = [1, 2, 3]", 5, "8"),
+        ("Float64[] = [1.5, 2.5]", 3, "5"),
+    ];
+    for (decl, n, want) in cases {
+        let pushes: String = (0..n).map(|i| format!("  push(x, {{ \"to\": {i}, \"w\": {i} }})\n")).collect();
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ push, length }} from \"std/array\"\nimport {{ toString }} from \"std/string\"\nval run = (x: AnyVal) =>\n{pushes}val ys: {decl}\nrun(ys)\nprint(toString(length(ys)))\n"
+        );
+        assert_eq!(run(&src), vec![want], "{decl}");
+        assert_eq!(run_rc_exact(&src), vec![want], "{decl}");
+        if let Some(out) = run_asan_case(&src, true, false) {
+            assert_eq!(out, vec![want], "asan {decl}");
+        }
+    }
+}
+
+/// #529 round-4 review: a decode-or-null `if` (`else null` is left to inference) converts the record
+/// literal's `AnyVal` field like the pushed-down form, so it builds against `P | Null` as on master.
+#[test]
+fn test_if_else_null_record_literal_with_anyval_field_is_a_checked_unbox() {
+    let src = |call: &str| {
+        format!(
+            "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\ntype P = {{ \"x\": Int32 }}\nval mk = (j: AnyVal, c: Int32): P | Null => if c == 1 then {{ \"x\": j[\"b\"] }} else null\nprint(toString({call}))\n"
+        )
+    };
+    assert_eq!(run(&src("mk({ \"b\": 5 }, 1)")), vec![r#"{"x": 5}"#]);
+    assert_eq!(run(&src("mk({ \"b\": 5 }, 2)")), vec!["null"]);
+    let err = run_expecting_fault(&src("mk({ \"b\": \"s\" }, 1)"));
+    assert!(err.contains("AnyVal value used as Int32 is String"), "{err}");
+}
+
+/// #529 round 5: `v[i]` on an `AnyVal` takes an inline array fast path (`lin_array_get_tagged`) and
+/// keeps `lin_union_get_int`'s semantics for every other case: a map/record key lookup, `Null` for a
+/// scalar, and a fault for a negative or out-of-range array index. An `AnyVal` key into a typed array
+/// is checked too.
+#[test]
+fn test_anyval_integer_index_fast_path_keeps_the_dynamic_semantics() {
+    let pre = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nimport { for } from \"std/iter\"\nval run = (x: AnyVal, i: Int32) => print(toString(x[i]))\n";
+    let ok = format!("{pre}run([10, 20, 30], 1)\nrun({{ \"1\": \"m\" }}, 1)\nrun(5, 0)\nrun(null, 0)\nval each = (adj: AnyVal) => adj[0].for(e => print(toString(e[\"to\"])))\neach([[{{ \"to\": 1 }}, {{ \"to\": 2 }}]])\n");
+    assert_eq!(run(&ok), vec!["20", "m", "null", "null", "1", "2"]);
+    let oob = run_expecting_fault(&format!("{pre}run([10, 20, 30], 7)\n"));
+    assert!(oob.contains("out of bounds"), "{oob}");
+    let neg = run_expecting_fault(&format!("{pre}run([10, 20, 30], -1)\n"));
+    assert!(neg.contains("out of bounds"), "{neg}");
+    let key = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nimport { set } from \"std/array\"\nval xs: Int32[] = [1, 2, 3]\nval run = (j: AnyVal) =>\n  val k = j[\"k\"]\n  set(xs, k, 9)\n  print(toString(xs))\n";
+    assert_eq!(run(&format!("{key}run({{ \"k\": 1 }})\n")), vec!["[1, 9, 3]"]);
+    let wrong = run_expecting_fault(&format!("{key}run({{ \"k\": \"s\" }})\n"));
+    assert!(wrong.contains("AnyVal value used as Int32 is String"), "{wrong}");
+    // A read with a wrong-kind key faults on the key, not on its payload read as a huge index.
+    let get = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nval xs: Int32[] = [1, 2, 3]\nval run = (j: AnyVal) =>\n  val k = j[\"k\"]\n  print(toString(xs[k]))\n";
+    assert_eq!(run(&format!("{get}run({{ \"k\": 2 }})\n")), vec!["3"]);
+    let wrong_get = run_expecting_fault(&format!("{get}run({{ \"k\": \"s\" }})\n"));
+    assert!(wrong_get.contains("AnyVal value used as Int32 is String"), "{wrong_get}");
+}
+
+/// #529 round 6: converting an inferred `if`'s record/array literal does not retype the whole `if` as
+/// the slot type, so a branch that does not fit (`else null` against `P`, a `String[]` against `Int32[]`)
+/// is still a compile error, as on master.
+#[test]
+fn test_converted_if_branch_does_not_hide_a_mismatched_branch() {
+    let pre = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\ntype P = { \"x\": Int32 }\n";
+    let cases = [
+        (
+            "val go = (j: AnyVal, c: Int32): Int32 =>\n  val p: P = if c == 1 then { \"x\": j[\"a\"] } else null\n  p[\"x\"] + 1\nprint(toString(go({ \"a\": 5 }, 0)))\n",
+            "Expected type P, got",
+        ),
+        (
+            "val mk = (j: AnyVal, c: Int32): P => if c == 1 then { \"x\": j[\"a\"] } else null\nprint(toString(mk({ \"a\": 5 }, 0)[\"x\"] + 1))\n",
+            "Expected type P, got",
+        ),
+        (
+            "val go = (j: AnyVal, c: Int32, names: String[]): Int32 =>\n  val xs: Int32[] = if c == 1 then [j[\"a\"]] else names\n  xs[0] + 1\nprint(toString(go({ \"a\": 5 }, 0, [\"a\", \"b\"])))\n",
+            "Expected type Int32[], got",
+        ),
+    ];
+    for (body, want) in cases {
+        let err = run_expect_err(&format!("{pre}{body}"));
+        assert!(err.contains(want), "{body}\n{err}");
+    }
+}
+
+/// #529 round 7: an `if` / `match` argument whose branch literal has `AnyVal` parts is checked against
+/// the parameter (its literal parts converted), as on master; a branch that does not fit is still
+/// rejected.
+#[test]
+fn test_if_or_match_argument_with_anyval_literal_branch_is_converted() {
+    let pre = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\ntype P = { \"x\": Int32 }\n";
+    let rec = format!("{pre}val use = (p: P): Int32 => p[\"x\"] + 1\nval go = (j: AnyVal, c: Int32): Int32 => use(if c == 1 then {{ \"x\": j[\"a\"] }} else {{ \"x\": 2 }})\nprint(toString(go({{ \"a\": 5 }}, 0)))\nprint(toString(go({{ \"a\": 5 }}, 1)))\n");
+    assert_eq!(run(&rec), vec!["3", "6"]);
+    let m = format!("{pre}val use = (p: P): Int32 => p[\"x\"] + 1\nval go = (j: AnyVal, c: Int32): Int32 => use(match c\n  is 1 => {{ \"x\": j[\"a\"] }}\n  else => {{ \"x\": 2 }})\nprint(toString(go({{ \"a\": 5 }}, 1)))\n");
+    assert_eq!(run(&m), vec!["6"]);
+    let nullable = format!("{pre}val use = (p: P | Null): String => match p\n  is Null => \"null\"\n  else => toString(p[\"x\"] + 1)\nval go = (j: AnyVal, c: Int32): String => use(if c == 1 then {{ \"x\": j[\"a\"] }} else null)\nprint(go({{ \"a\": 5 }}, 0))\nprint(go({{ \"a\": 5 }}, 1))\n");
+    assert_eq!(run(&nullable), vec!["null", "6"]);
+    let wrong = run_expecting_fault(&format!("{pre}val use = (p: P): Int32 => p[\"x\"] + 1\nval go = (j: AnyVal, c: Int32): Int32 => use(if c == 1 then {{ \"x\": j[\"a\"] }} else {{ \"x\": 2 }})\nprint(toString(go({{ \"a\": \"s\" }}, 1)))\n"));
+    assert!(wrong.contains("AnyVal value used as Int32 is String"), "{wrong}");
+    let bad = run_expect_err(&format!("{pre}val use = (p: P): Int32 => p[\"x\"] + 1\nval go = (j: AnyVal, c: Int32): Int32 => use(if c == 1 then {{ \"x\": j[\"a\"] }} else null)\nprint(toString(go({{ \"a\": 5 }}, 0)))\n"));
+    assert!(bad.contains("expected P"), "{bad}");
+}
+
+/// #529 round 6: an Error subtype whose `"message"` is a string literal is cancelled too.
+#[test]
+fn test_unwrapor_cancels_an_error_subtype_with_a_literal_message() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { unwrapOr } from "std/object"
+type ML = { "type": "error", "message": "boom" }
+val k2 = (s: String): Int32 | ML => if s == "" then { "type": "error", "message": "boom" } else 3
+val z: Int32 = k2("").unwrapOr(9)
+print(toString(z + 1))
+"#;
+    assert_eq!(run(src), vec!["10"]);
+}
+
+/// #529 round-4 review: `unwrapOr`'s `Error` arm cancels a structural Error subtype (a record whose
+/// `"type"` is the literal `"error"`), so `Int32 | ME` binds `T = Int32`.
+#[test]
+fn test_unwrapor_cancels_a_structural_error_subtype() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { unwrapOr } from "std/object"
+type ME = { "type": "error", "message": String, "code": Int32 }
+val k = (s: String): Int32 | ME => if s == "" then { "type": "error", "message": "m", "code": 1 } else 3
+val z: Int32 = k("").unwrapOr(9)
+val y: Int32 = k("a").unwrapOr(9)
+print(toString(z + 1))
+print(toString(y + 1))
+"#;
+    assert_eq!(run(src), vec!["10", "4"]);
+}
+
+/// #529 review: a computed-key map literal's values are converted like a static key's (ADR-143), so an
+/// `AnyVal` value into `{ String: Int32 }` is a checked unbox.
+#[test]
+fn test_computed_key_map_literal_value_is_a_checked_unbox() {
+    let src = |arg: &str| {
+        format!(
+            "import {{ print }} from \"std/io\"\nimport {{ unwrapOr }} from \"std/object\"\nval run = (j: AnyVal, k: String) =>\n  val m: {{ String: Int32 }} = {{ [k]: j[\"a\"] }}\n  print(m[k].unwrapOr(0) * 2)\nrun({arg}, \"q\")\n"
+        )
+    };
+    assert_eq!(run(&src("{ \"a\": 21 }")), vec!["42"]);
+    let err = run_expecting_fault(&src("{ \"a\": \"str\" }"));
+    assert!(err.contains("AnyVal value used as Int32"), "{err}");
+}
+
+/// #529 review: a union target with a dynamic member (`{ "x": Int32 } | AnyVal`) takes the literal as is.
+#[test]
+fn test_literal_into_a_union_with_anyval_is_not_converted() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val run = (j: AnyVal) =>
+  val p: { "x": Int32 } | AnyVal = { "x": j["a"] }
+  print(toString(p))
+run({ "a": 21 })
+run({ "a": "str" })
+"#;
+    assert_eq!(run(src), vec![r#"{"x": 21}"#, r#"{"x": "str"}"#]);
+}
+
+/// #529 review: a record built with a spread, or returned from an unannotated lambda, keeps its `AnyVal`
+/// field type, and the error says why and how to convert.
+#[test]
+fn test_anyval_field_outside_a_direct_literal_explains_the_rejection() {
+    let spread = r#"import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+val run = (j: AnyVal) =>
+  val base: P = { "x": 1, "y": 2 }
+  val p: P = { ...base, "x": j["a"] }
+  print(p["x"])
+run({ "a": 21 })
+"#;
+    let lambda = r#"import { print } from "std/io"
+import { map } from "std/iter"
+type P = { "x": Int32 }
+val run = (xs: AnyVal[]) =>
+  val ps: P[] = xs.map(e => { "x": e["v"] })
+  print(ps[0]["x"])
+run([{ "v": 1 }])
+"#;
+    for src in [spread, lambda] {
+        let err = run_expect_err(src);
+        assert!(err.contains("only in a record literal written directly"), "{err}");
+    }
+}
+
 
 /// #546 review: `redundant_read` must not CSE a flat `Int32 | Null` map read and a boxed read of the same key into a
 /// `Copy` (the flat decision is made before the pass; a `Copy` joins two temps of one representation).

@@ -325,8 +325,10 @@ fn compat_impl(
             let exact = value_is_exact(value_type, *value_sealed, exact_literal);
             target_fields.iter().all(|(key, target_ty)| {
                 match value_fields.get(key) {
-                    // Record fields are not converted either (ADR-093).
-                    Some(vt) if anyval_into_concrete(vt, target_ty, env) => false,
+                    // Record fields are not converted either (ADR-093). A record LITERAL's field is
+                    // the exception: the literal is built at the target's layout, so each field is a
+                    // fresh conversion, which is a checked unbox out of `AnyVal` (ADR-143).
+                    Some(vt) if !exact_literal && anyval_into_concrete(vt, target_ty, env) => false,
                     // Record fields are INVARIANT in their numeric type (ADR-104): a `{ "x": UInt8 }`
                     // aliased as `{ "x": Int32 }` would let the receiver write an out-of-range value.
                     Some(vt) if field_numeric_widened(vt, target_ty) => false,
@@ -447,6 +449,12 @@ fn compat_impl(
 
         _ => false,
     }
+}
+
+/// True when `t` is (or is a union / alias with a member that is) `AnyVal` or any other type
+/// variable: a slot of that type holds the box itself, so nothing is converted into it.
+pub fn mentions_anyval_or_typevar(t: &Type, env: Option<&TypeEnv>) -> bool {
+    mentions_anyval(t, env, true, 0)
 }
 
 /// True when `t` (unfolding non-generic `Named` aliases and union variants) is or contains the
@@ -747,6 +755,15 @@ fn explain_walk(
                     let copy = record_copy_example(target_fields.keys().filter(|f| value_fields.contains_key(*f)));
                     out.push(format!(
                         "the optional field \"{k}\" (type `{tf}`) is not in `{value}`, but `{value}` is an open record type: the value may be a wider record that does have a \"{k}\" of another type. Copy it into a record literal listing the fields you need (e.g. `{copy}` for a value `v`), pass a named-type value, or add \"{k}\" to the source's type"
+                    ));
+                    return;
+                }
+                if !exact_literal && value_fields.contains_key(k) && anyval_into_concrete(&value_field_ty, tf, env) {
+                    // ADR-143: only a record literal written where the type is expected
+                    // converts its `AnyVal` fields (a checked unbox); one built with a spread,
+                    // or returned from an unannotated lambda, keeps the `AnyVal` field type.
+                    out.push(format!(
+                        "field \"{k}\" is `{value_field_ty}` but `{tf}` is expected: an `AnyVal` field is converted (checked at run time) only in a record literal written directly where the record type is expected, not one built with a `...spread` or returned from a lambda without a return type; bind the value to a typed `val` first (e.g. `val {k}: {tf} = v`) or annotate the lambda's return type"
                     ));
                     return;
                 }
