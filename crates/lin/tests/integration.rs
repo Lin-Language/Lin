@@ -42017,6 +42017,55 @@ print(any([1, 2]))
 }
 
 #[test]
+fn test_literal_compare_fallback_operand_shapes_balance() {
+    // #677 review: a literal compared against sum-node / nullable-record / plain-string operands and
+    // at several sites in different branches keeps one box per literal, freed on every path.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type A = { "kind": "a", "n": Int32 }
+type B = { "kind": "b", "s": String }
+type Sum = A | B
+type Rec = { "type": "x", "v": Int32 }
+val sumKind = (v: Sum): String =>
+  match v
+    is { "kind": "a" } => "a"
+    is { "kind": "b" } => "b"
+val nullableKind = (r: Rec | Null): String =>
+  match r
+    is { "type": "x" } => "x"
+    else => "none"
+val branchy = (c: Boolean, v: AnyVal): Int32 =>
+  if c then
+    match v
+      is { "type": "error" } => 1
+      else => 2
+  else
+    match v
+      is { "type": "error" } => 3
+      else => 4
+val plain = (s: String, t: String | Null): Int32 =>
+  (if s == "error" then 1 else 0) + (if t == "error" then 10 else 0) + (if t != "error" then 100 else 0)
+var t = 0
+range(0, 200000).for(i =>
+  val sv: Sum = if i % 2 == 0 then { "kind": "a", "n": i } else { "kind": "b", "s": "q" }
+  if sumKind(sv) == "a" then t = t + 1
+  val r: Rec | Null = if i % 3 == 0 then null else { "type": "x", "v": i }
+  if nullableKind(r) == "x" then t = t + 1
+  val e: AnyVal = if i % 5 == 0 then { "type": "error" } else { "type": "ok" }
+  t = t + branchy(i % 2 == 0, e)
+  t = t + plain(if i % 4 == 0 then "error" else "fine", if i % 6 == 0 then null else if i % 2 == 0 then "error" else "z")
+)
+print(t)
+print(branchy(true, { "type": "error" }))
+print(branchy(false, { "type": "error" }))
+print(branchy(true, null))
+print(nullableKind(null))
+print(plain("error", null))
+"#);
+    assert_eq!(output, vec!["14843393", "1", "3", "2", "none", "101"]);
+}
+
+#[test]
 fn test_reverse_sort_of_record_array_does_not_leak() {
     // Issue #240: `reverse`/`sort` on `{..}[]` leaked the per-element box shell of the generic
     // `arr.for(item => ..)` body (an un-substituted `T` lambda param bound to a borrowed object).

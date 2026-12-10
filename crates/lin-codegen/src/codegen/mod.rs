@@ -1431,7 +1431,9 @@ impl<'ctx> Codegen<'ctx> {
             // A string literal boxed only to be compared (`Coerce` of a literal to a union whose sole
             // uses are `==`/`!=` operands and `FreeBoxShell`) is never materialised: the compare is
             // done inline against the literal (`emit_tagged_eq_str_literal`) and the shell free is a
-            // no-op (`temp_map` has no entry for it). Maps boxed temp -> (literal temp, bytes).
+            // no-op (`temp_map` has no entry for it). Only temps whose EVERY compare partner is a
+            // plain boxed union qualify; any other use keeps the box built once at its `Coerce`.
+            // Maps boxed temp -> (literal temp, bytes).
             let mut lit_box_cmp: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
             {
                 let mut str_consts: StdMap<lir::Temp, String> = StdMap::new();
@@ -1456,9 +1458,14 @@ impl<'ctx> Codegen<'ctx> {
                                 continue;
                             }
                             if let Instruction::Binary { op: lin_parse::ast::BinOp::Eq | lin_parse::ast::BinOp::NotEq, lhs, rhs, .. } = ins {
-                                if cands.contains_key(lhs) && cands.contains_key(rhs) {
-                                    cands.remove(lhs);
-                                    cands.remove(rhs);
+                                match (cands.contains_key(lhs), cands.contains_key(rhs)) {
+                                    (true, true) => {
+                                        cands.remove(lhs);
+                                        cands.remove(rhs);
+                                    }
+                                    (true, false) if !Self::plain_boxed_union_operand(func, *rhs) => { cands.remove(lhs); }
+                                    (false, true) if !Self::plain_boxed_union_operand(func, *lhs) => { cands.remove(rhs); }
+                                    _ => {}
                                 }
                                 continue;
                             }
@@ -1708,26 +1715,13 @@ impl<'ctx> Codegen<'ctx> {
                                 if let Some((other, (lit_t, bytes))) = lit {
                                     let ov = *temp_map.get(&other).unwrap_or_else(|| panic!("Binary: undefined operand temp {other:?}"));
                                     let lit_v = *temp_map.get(lit_t).unwrap_or_else(|| panic!("Binary: undefined literal temp {lit_t:?}"));
-                                    if ov.is_pointer_value() && lit_v.is_pointer_value() && func.temp_types.get(&other).is_some_and(|t| Self::is_union_type(t))
-                                        && !func.repr_of(other).is_flat_nullable()
-                                        && !func.repr_of(other).is_packed()
-                                        && func.repr_of(other).nullable_record_fields().is_none()
-                                        && func.repr_of(other).nullable_sumnode_sum_ty().is_none()
-                                        && func.repr_of(other).sumnode_sum_ty().is_none()
-                                    {
-                                        let eq = self.emit_tagged_eq_str_literal(ov.into_pointer_value(), lit_v.into_pointer_value(), bytes.as_bytes());
-                                        let res = if matches!(op, lin_parse::ast::BinOp::NotEq) { self.builder.not(eq, "ir_tlne") } else { eq };
-                                        temp_map.insert(*dst, res.into());
-                                        continue;
-                                    }
-                                    let boxed = self.box_value(lit_v, &Type::Str);
-                                    let box_t = if lit_box_cmp.contains_key(rhs) { *rhs } else { *lhs };
-                                    temp_map.insert(box_t, boxed);
+                                    assert!(ov.is_pointer_value() && lit_v.is_pointer_value(), "literal compare candidate with a non-pointer operand");
+                                    let eq = self.emit_tagged_eq_str_literal(ov.into_pointer_value(), lit_v.into_pointer_value(), bytes.as_bytes());
+                                    let res = if matches!(op, lin_parse::ast::BinOp::NotEq) { self.builder.not(eq, "ir_tlne") } else { eq };
+                                    temp_map.insert(*dst, res.into());
+                                    continue;
                                 }
                             }
-                            // A missing operand temp means malformed IR (an undefined SSA temp) —
-                            // the old null-pointer fallback silently miscompiled to garbage
-                            // arithmetic. Fail loudly with the offending temp instead.
                             let mut lv = *temp_map.get(lhs).unwrap_or_else(|| panic!("Binary: undefined lhs temp {lhs:?}"));
                             let mut rv = *temp_map.get(rhs).unwrap_or_else(|| panic!("Binary: undefined rhs temp {rhs:?}"));
                             // A flat `Scalar | Null` operand is only proven flat when compared with

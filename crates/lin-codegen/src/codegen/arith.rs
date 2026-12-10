@@ -235,6 +235,17 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value().into_int_value()
     }
 
+    /// True when `t` is a plain boxed `TaggedVal*` union value (not a flat nullable, packed record,
+    /// nullable record or sum node): the operand shapes `emit_tagged_eq_str_literal` can test.
+    pub(crate) fn plain_boxed_union_operand(func: &lir::LinFunction, t: lir::Temp) -> bool {
+        func.temp_types.get(&t).is_some_and(|ty| Self::is_union_type(ty))
+            && !func.repr_of(t).is_flat_nullable()
+            && !func.repr_of(t).is_packed()
+            && func.repr_of(t).nullable_record_fields().is_none()
+            && func.repr_of(t).nullable_sumnode_sum_ty().is_none()
+            && func.repr_of(t).sumnode_sum_ty().is_none()
+    }
+
     /// `lin_tagged_eq(boxed, box_str(lit))` without boxing: a null or non-string box is unequal, a
     /// string box compares its payload with the literal inline.
     pub(crate) fn emit_tagged_eq_str_literal(
