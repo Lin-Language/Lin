@@ -1935,11 +1935,16 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 let stored = if val_ty == &fld_ty || raw_nr { *val } else { self.compile_ir_coerce(*val, val_ty, &fld_ty) };
                 self.builder.store(p, stored);
+                // A conversion that projects into a new value (an `AnyVal` read as a sealed record)
+                // yields a fresh +1 the node adopts; an aliasing one is retained like a direct store.
+                let converted_fresh = stored != *val
+                    && lin_ir::conv_plan(val_ty, &fld_ty)
+                        .is_some_and(|k| k.ownership(val_ty, &fld_ty) == lin_ir::Ownership::Fresh);
                 if consumed_sum {
                     if stored != *val {
                         self.release_consumed_sum_operand(*val, val_ty);
                     }
-                } else if stored.is_pointer_value() {
+                } else if stored.is_pointer_value() && !converted_fresh {
                     self.emit_rc_retain_inline(stored.into_pointer_value());
                 }
             } else if fld_ty.is_pure_int_lit_union() {
@@ -2829,7 +2834,16 @@ impl<'ctx> Codegen<'ctx> {
                         fresh_records.push(child);
                         child
                     } else {
-                        self.unbox_tagged_val_to_type(tagged, fty)
+                        let projected = self.unbox_tagged_val_to_type(tagged, fty);
+                        // A sealed record is projected out of the box into a fresh +1 struct, but
+                        // `sumnode_construct` retains the heap field it stores: drop the projection's own.
+                        if matches!(fty, Type::Object { .. })
+                            && Self::sealed_scalar_fields(fty).is_some()
+                            && projected.is_pointer_value()
+                        {
+                            fresh_records.push(projected);
+                        }
+                        projected
                     };
                     v.push((k.clone(), val, fty.clone(), None));
                 }
