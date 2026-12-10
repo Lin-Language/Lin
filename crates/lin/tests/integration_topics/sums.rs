@@ -37,6 +37,7 @@ print(toString(total({ "k": "b", "n": 7 })))
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, vec!["100", "4950", "7"]);
     }
+}
 
 #[test]
 fn test_sum_shared_field_name_with_different_types() {
