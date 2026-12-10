@@ -55332,3 +55332,93 @@ fn test_map_store_of_wider_record_projects_once() {
     }
 }
 
+const SUM_PUSH_DECLS: &str = r#"import { print } from "std/io"
+import { map, filter } from "std/iter"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val ev = (e: Ex | Null): Int32 => match e
+  is Num => e["v"]
+  is Add => ev(e["l"]) + ev(e["r"])
+  else => 0
+val num = (v: Int32): Ex => { "k": "num", "v": v }
+val add = (l: Ex | Null, r: Ex | Null): Ex => { "k": "add", "l": l, "r": r }
+"#;
+
+// A freshly built sum node pushed into an `Ex[]` result (the rebuilding `map` callback) is handed to the
+// array: the slot keeps its own reference and the caller's is consumed, so the node is freed with the array.
+#[test]
+fn test_push_of_fresh_sum_node_into_sum_array_under_asan() {
+    let src = format!(
+        r#"{SUM_PUSH_DECLS}val xs: Ex[] = [add(num(1), null), num(2), add(add(num(3), num(4)), null)]
+print(xs.map(x => add(x, null)))
+print(xs.map(x => add(x, null)).map(y => ev(y)))
+"#
+    );
+    if let Some(output) = run_asan_case_full(&src, None, true, true, false) {
+        assert_eq!(
+            output,
+            vec![
+                r#"[{"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 1}, "r": null}, "r": null}, {"k": "add", "l": {"k": "num", "v": 2}, "r": null}, {"k": "add", "l": {"k": "add", "l": {"k": "add", "l": {"k": "num", "v": 3}, "r": {"k": "num", "v": 4}}, "r": null}, "r": null}]"#,
+                "[1, 2, 7]"
+            ]
+        );
+    }
+}
+
+#[test]
+fn test_push_of_fresh_sum_node_into_sum_array_does_not_leak_per_call() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ for, range }} from "std/iter"
+{SUM_PUSH_DECLS}val xs: Ex[] = [num(1), add(num(2), null)]
+var total = 0
+range(0, {n}).for(i =>
+  val ys = xs.map(x => add(x, null))
+  total = total + ev(ys[1])
+)
+print(total)
+"#
+        )
+    };
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "sumpush_a"),
+        live_allocs_with_leak_runtime(&prog(500), "sumpush_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): pushing a fresh sum node leaks it");
+}
+
+const SUM_PUSH_REBUILD_PROG: &str = r#"import { push } from "std/array"
+val rebuild = (xs: Ex[]): Ex[] =>
+  var out: Ex[] = []
+  push(out, add(xs[0], null))
+  push(out, num(7))
+  out
+val anyv = (e: Ex): AnyVal[] =>
+  var out: AnyVal[] = []
+  push(out, e)
+  push(out, add(e, null))
+  out
+val xs: Ex[] = [num(1), add(num(2), null)]
+print(rebuild(xs).map(y => ev(y)))
+print(anyv(num(5)))
+"#;
+
+// The push drops the caller's reference only when the ownership pass took the element's class. A function the pass
+// leaves to the lowerer (`LIN_RC_INSERT_SKIP`) keeps its scope-exit Release, so the push must not also release.
+// The `AnyVal[]` array stores a materialized copy, so a consumed node must be released there too.
+#[test]
+fn test_push_of_sum_node_matches_the_ownership_passs_accounting_under_asan() {
+    let src = format!("{SUM_PUSH_DECLS}{SUM_PUSH_REBUILD_PROG}");
+    let expected = vec![
+        "[1, 7]".to_string(),
+        r#"[{"k": "num", "v": 5}, {"k": "add", "l": {"k": "num", "v": 5}, "r": null}]"#.to_string(),
+    ];
+    for env in [&[][..], &[("LIN_RC_INSERT_SKIP", "push")][..], &[("LIN_RC_INSERT_SKIP", "rebuild")][..]] {
+        if let Some(output) = run_asan_case_full_env(&src, None, true, true, false, env) {
+            assert_eq!(output, expected, "env {env:?}");
+        }
+    }
+}
