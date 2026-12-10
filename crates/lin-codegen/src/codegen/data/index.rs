@@ -311,8 +311,7 @@ impl<'ctx> Codegen<'ctx> {
             } else {
                 self.unbox_value(key, &Type::Int64).into_int_value()
             };
-            let f = self.get_or_declare_fn("lin_union_get_int", ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
-            let res = self.builder.call(f, &[obj.into(), idx.into()], "ir_any_iget").try_as_basic_value().unwrap_basic();
+            let res = self.emit_union_get_int(obj, idx, "ir_any_iget");
             return self.finish_owned_box_result(res, result_ty);
         }
         // When the object is statically Json/union, `obj` is a TaggedVal* wrapping the
@@ -372,10 +371,7 @@ impl<'ctx> Codegen<'ctx> {
             // be one, so `lin_array_get_tagged` on the unboxed container would misread a map arm.
             // Both key arms return OWNED boxes (the string arm clones its borrowed `map_get` slot);
             // `index_result_convention` mirrors this as `Own`.
-            let arr_res = {
-                let f = self.get_or_declare_fn("lin_union_get_int", ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
-                self.builder.call(f, &[obj.into(), idx.into()], "ir_idx_any_iget").try_as_basic_value().unwrap_basic()
-            };
+            let arr_res = self.emit_union_get_int(obj, idx, "ir_idx_any_iget");
             let int_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(mrg);
             // string key → map get: dispatch on the container's tag (TAG_MAP only; no other producers).
@@ -451,8 +447,7 @@ impl<'ctx> Codegen<'ctx> {
                 // array as a map. Dispatch on the runtime tag; returns an OWNED +1 box
                 // (`index_result_convention` reports `Own` for this shape).
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
-                let f = self.get_or_declare_fn("lin_union_get_int", ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
-                let res = self.builder.call(f, &[obj.into(), i64_key.into()], "ir_nm_uget").try_as_basic_value().unwrap_basic();
+                let res = self.emit_union_get_int(obj, i64_key, "ir_nm_uget");
                 return self.finish_owned_box_result(res, result_ty);
             }
             if int_map_variant.is_some() {

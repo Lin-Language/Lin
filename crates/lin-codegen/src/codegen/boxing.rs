@@ -528,7 +528,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Attach `!prof !{"branch_weights", then, else}` to a conditional branch (a cold edge is weighted
     /// down so LLVM lays its block out of line).
-    fn set_branch_weights(&self, br: inkwell::values::InstructionValue<'ctx>, then_w: u32, else_w: u32) {
+    pub(crate) fn set_branch_weights(&self, br: inkwell::values::InstructionValue<'ctx>, then_w: u32, else_w: u32) {
         let i32_ty = self.context.i32_type();
         let md = self.context.metadata_node(&[
             self.context.metadata_string("branch_weights").into(),
@@ -536,6 +536,54 @@ impl<'ctx> Codegen<'ctx> {
             i32_ty.const_int(else_w as u64, false).into(),
         ]);
         let _ = br.set_metadata(md, self.context.get_kind_id("prof"));
+    }
+
+    /// `v[i]` on a dynamically typed box (`lin_union_get_int`'s contract: an OWNED +1 box, null =
+    /// `Null`), with the common case inline: a non-null `TAG_ARRAY` box and a non-negative index go
+    /// straight to `lin_array_get_tagged` on the payload (exactly what `lin_union_get_int` does for that
+    /// case, minus its call). A null box, another kind or a negative index takes the cold
+    /// `lin_union_get_int` (map / record lookup, `Null`, or the negative-index fault).
+    pub(crate) fn emit_union_get_int(&mut self, obj: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, name: &str) -> BasicValueEnum<'ctx> {
+        use lin_common::tags::TAG_ARRAY;
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let idx = if idx.get_type().get_bit_width() == 64 { idx } else { self.builder.int_s_extend_or_bit_cast(idx, i64_ty, "ugi_idx") };
+        let slow_fn = self.get_or_declare_fn("lin_union_get_int", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        if !obj.is_pointer_value() {
+            return self.builder.call(slow_fn, &[obj.into(), idx.into()], name).try_as_basic_value().unwrap_basic();
+        }
+        let get_tagged = self.get_or_declare_fn("lin_array_get_tagged", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        let p = obj.into_pointer_value();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let tag_bb = self.context.append_basic_block(llvm_fn, "ugi_tag");
+        let fast_bb = self.context.append_basic_block(llvm_fn, "ugi_arr");
+        let slow_bb = self.context.append_basic_block(llvm_fn, "ugi_slow");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "ugi_merge");
+        let is_null = self.builder.build_is_null(p, "ugi_isnull").unwrap();
+        let br = self.builder.conditional_branch(is_null, slow_bb, tag_bb);
+        self.set_branch_weights(br, 1, 2000);
+        self.builder.position_at_end(tag_bb);
+        let tag = self.builder.build_load(i8_ty, p, "ugi_tagv").unwrap().into_int_value();
+        let is_arr = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, i8_ty.const_int(TAG_ARRAY as u64, false), "ugi_isarr");
+        let nonneg = self.builder.int_compare(inkwell::IntPredicate::SGE, idx, i64_ty.const_zero(), "ugi_nonneg");
+        let ok = self.builder.build_and(is_arr, nonneg, "ugi_ok").unwrap();
+        let br = self.builder.conditional_branch(ok, fast_bb, slow_bb);
+        self.set_branch_weights(br, 2000, 1);
+        self.builder.position_at_end(fast_bb);
+        let payload_p = unsafe { self.builder.build_gep(i8_ty, p, &[i64_ty.const_int(8, false)], "ugi_pp").unwrap() };
+        let arr = self.builder.build_load(ptr_ty, payload_p, "ugi_arrp").unwrap();
+        let fast = self.builder.call(get_tagged, &[arr.into(), idx.into()], "ugi_fast").try_as_basic_value().unwrap_basic();
+        let fast_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(slow_bb);
+        let slow = self.builder.call(slow_fn, &[obj.into(), idx.into()], "ugi_slowv").try_as_basic_value().unwrap_basic();
+        let slow_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.build_phi(ptr_ty, name).unwrap();
+        phi.add_incoming(&[(&fast, fast_end), (&slow, slow_end)]);
+        phi.as_basic_value()
     }
 
     /// Unbox a tagged union pointer to the concrete type `target_ty`.
