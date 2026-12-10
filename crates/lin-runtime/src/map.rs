@@ -686,9 +686,10 @@ unsafe fn slots_layout(cap: u32, stride: usize) -> Layout {
     Layout::from_size_align_unchecked(stride * cap as usize, 8)
 }
 
-/// Allocate a zeroed slot table of `cap` slots at `stride` bytes each.
+/// Allocate an uninitialised slot table of `cap` slots at `stride` bytes each. Every reader checks
+/// the slot's control byte before touching it, and every insert writes the whole slot.
 unsafe fn alloc_slots(cap: u32, stride: usize) -> *mut u8 {
-    alloc_zeroed(slots_layout(cap, stride))
+    alloc(slots_layout(cap, stride))
 }
 
 unsafe fn ctrl_layout(cap: u32) -> Layout {
