@@ -91,6 +91,36 @@ pub unsafe extern "C" fn lin_sumnode_materialize(node: *mut u8) -> *mut u8 {
     matfn(node)
 }
 
+/// Zero-copy read of a keep-packed sum element: when `arr` is a tagged array whose slot `idx`
+/// (negative counts from the end) holds a `TAG_SUMNODE` node of descriptor `want_desc`, return the
+/// node retained (+1); otherwise null, and the caller takes the general read path (which also owns
+/// the out-of-bounds fault). Allocates nothing.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_get_sumnode(
+    arr: *const crate::array::LinArray,
+    idx: i64,
+    want_desc: *const u8,
+) -> *mut u8 {
+    if arr.is_null() || (*arr).elem_tag != 0xFF {
+        return std::ptr::null_mut();
+    }
+    let len = (*arr).len as i64;
+    let i = if idx < 0 { len + idx } else { idx };
+    if i < 0 || i >= len {
+        return std::ptr::null_mut();
+    }
+    let slot = (*arr).data.add(i as usize);
+    if (*slot).tag != crate::tagged::TAG_SUMNODE {
+        return std::ptr::null_mut();
+    }
+    let node = (*slot).payload as *mut u8;
+    if node.is_null() || desc_of(node) != want_desc {
+        return std::ptr::null_mut();
+    }
+    crate::memory::lin_rc_retain(node as *mut u32);
+    node
+}
+
 /// Read the descriptor pointer from a sum node's header (offset 8). Null = no heap fields anywhere.
 #[inline]
 unsafe fn desc_of(ptr: *const u8) -> *const u8 {

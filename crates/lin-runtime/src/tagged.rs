@@ -885,6 +885,16 @@ pub unsafe extern "C" fn lin_tagged_free_box(p: *mut u8) {
     std::alloc::dealloc(p, std::alloc::Layout::new::<TaggedVal>());
 }
 
+/// Release the heap payload a box owns (one reference), leaving the 16-byte shell allocated for the
+/// caller's own `lin_tagged_free_box`. Null-safe.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_release_payload(p: *const u8) {
+    if p.is_null() {
+        return;
+    }
+    release_tagged_payload_pub(&*(p as *const TaggedVal));
+}
+
 /// Free the `TaggedVal*` box shell of `p`, but ONLY if `p` is a DIFFERENT pointer than `other`.
 /// Used by `for`/`while` to reclaim a per-iteration element box shell while avoiding a
 /// double-free when the callback returned (an alias of) that very box: in that case the loop's

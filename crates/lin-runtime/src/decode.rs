@@ -19,7 +19,7 @@ use crate::tagged::{
     TaggedVal, tagged_as_f64, lin_unbox_ptr, lin_tagged_clone,
     TAG_NULL, TAG_BOOL, TAG_INT8, TAG_INT16, TAG_INT32, TAG_INT64,
     TAG_UINT8, TAG_UINT16, TAG_UINT32, TAG_UINT64, TAG_FLOAT32, TAG_FLOAT64,
-    TAG_STR, TAG_ARRAY, TAG_RECORD, TAG_MAP,
+    TAG_STR, TAG_ARRAY, TAG_RECORD, TAG_MAP, TAG_SUMNODE,
     alloc_tagged, string_map_shape,
 };
 use crate::map::{LinMap, KEY_KIND_STRING};
@@ -125,6 +125,15 @@ unsafe fn validate(
 ) -> Result<(), String> {
     let kind = desc.u8_at(node);
     let (tag, payload) = tag_payload(value);
+
+    // A keep-packed sum node is validated through its map view.
+    if tag == TAG_SUMNODE && kind != KIND_JSON {
+        let m = crate::map::dynamic_to_map(value as *const TaggedVal);
+        let boxed = alloc_tagged(TAG_MAP, m as u64);
+        let r = validate(boxed as *const u8, desc, node, path, cx);
+        crate::tagged::lin_tagged_release(boxed);
+        return r;
+    }
 
     match kind {
         KIND_JSON => Ok(()),
@@ -543,7 +552,7 @@ unsafe fn decode(
     // decoded through its map view, so the numeric conversions (`3` -> `3.0`) and the structural
     // checks run as for wire data, and the result never aliases a differently laid-out struct. An
     // unchanged result is the converted map (an independent copy), not the original record.
-    if !value.is_null() && *value == TAG_RECORD {
+    if !value.is_null() && (*value == TAG_RECORD || *value == TAG_SUMNODE) {
         let m = crate::map::dynamic_to_map(value as *const TaggedVal);
         let boxed = alloc_tagged(TAG_MAP, m as u64);
         let r = decode(boxed as *const u8, desc, node, path, in_map);
