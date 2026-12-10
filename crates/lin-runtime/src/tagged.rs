@@ -1569,6 +1569,13 @@ pub unsafe extern "C-unwind" fn lin_union_get_int(tv: *const u8, idx: i64) -> *m
             crate::string::lin_string_release(key);
             r
         }
+        TAG_SUMNODE => {
+            let s = idx.to_string();
+            let key = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+            let r = crate::sumnode::lin_sumnode_get_field(payload as *mut u8, key);
+            crate::string::lin_string_release(key);
+            r
+        }
         _ => std::ptr::null_mut(),
     }
 }

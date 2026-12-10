@@ -39908,7 +39908,7 @@ print(toString(big.map(area)))
     }
 }
 
-/// Writing a scalar field of a sum-array element through an `AnyVal` view updates the element, as it did when elements were materialised maps (#591).
+/// Writing a scalar field of a sum-array element through an `AnyVal` view updates the element (#591).
 #[test]
 fn test_sum_array_element_field_write_through_anyval_view_is_visible() {
     let src = r##"import { print } from "std/io"
@@ -40031,7 +40031,7 @@ print(toString(out))
 }
 
 /// A recursive-child sum variant (`cons` holding a `rest: L`) is written by name through an `AnyVal`
-/// view of a sum array and read back typed, as with materialised elements (#591).
+/// view of a sum array and read back typed (#591).
 #[test]
 fn test_sum_array_recursive_variant_field_write_through_anyval_view() {
     let src = r##"import { print } from "std/io"
@@ -40061,6 +40061,115 @@ print(toString(a[0]["rest"]["v"]))
             r##"42"##,
             r##"43"##,
             r##"1"##,
+            ]
+        );
+    }
+}
+
+/// `hash`, `keys`, `merge`, `omit` and `mapValues` over sum-array elements viewed as `AnyVal` objects (#591).
+#[test]
+fn test_sum_array_elements_through_hash_keys_merge_omit_map_values() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push, length } from "std/array"
+import { merge, omit, mapValues, keys } from "std/object"
+import { hash } from "std/encoding"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape => if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0 }
+val a: Shape[] = []
+val b: Shape[] = []
+range(0, 4).for(i =>
+  push(a, mk(i))
+  push(b, mk(i))
+)
+print(toString(hash(a) == hash(b)))
+print(toString(hash(a[1]) == hash(b[1])))
+print(toString(hash(a[1]) == hash(b[2])))
+val v: AnyVal = a
+val e0: { String: AnyVal } = v[1]
+print(toString(keys(e0)))
+val m = merge(e0, { "extra": 1 })
+print(toString(m))
+print(toString(omit(e0, ["k"])))
+print(toString(mapValues(e0, x => toString(x))))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"true"##,
+            r##"true"##,
+            r##"true"##,
+            r##"["k", "w", "h"]"##,
+            r##"{"k": "r", "w": 1.0, "h": 2.0, "extra": 1}"##,
+            r##"{"w": 1.0, "h": 2.0}"##,
+            r##"{"k": "r", "w": "1.0", "h": "2.0"}"##,
+            ]
+        );
+    }
+}
+
+/// Nested writes through a sum child reach the shared node; a variant with an undescribable field still writes its other fields; an int-literal-union field does not overlap the next field (#591).
+#[test]
+fn test_sum_array_nested_writes_nullable_fields_and_int_literal_layout() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Tree = { "k": "leaf", "n": Int32 } | { "k": "node", "n": Int32, "left": Tree, "right": Tree }
+val leaf = (n: Int32): Tree => { "k": "leaf", "n": n }
+val ts: Tree[] = []
+push(ts, { "k": "node", "n": 1, "left": leaf(2), "right": leaf(3) })
+val v: AnyVal = ts
+v[0]["left"]["n"] = 9
+v[0]["n"] = 7
+print(toString(ts))
+val total = (t: Tree): Int32 =>
+  match t
+    is { "k": "node", "n": n, "left": l, "right": r } => n + total(l) + total(r)
+    is { "k": "leaf", "n": n } => n
+print(toString(total(ts[0])))
+print(toString(v[0]["left"]["n"]))
+
+type B = { "k": "b", "v": Int32 }
+type Mid = { "k": "x", "x": Int32, "next": B | Null } | { "k": "y", "y": Int32 }
+val ms: Mid[] = []
+push(ms, { "k": "x", "x": 1, "next": null })
+push(ms, { "k": "y", "y": 2 })
+val mv: AnyVal = ms
+mv[0]["x"] = 5
+print(toString(ms))
+val rd = (m: Mid): Int32 =>
+  match m
+    is { "k": "x", "x": x } => x
+    is { "k": "y", "y": y } => y
+print(toString(rd(ms[0])))
+
+type Lv = { "k": "a", "lvl": 1 | 2, "ok": Boolean } | { "k": "z" }
+val ls: Lv[] = []
+push(ls, { "k": "a", "lvl": 1, "ok": true })
+val lv: AnyVal = ls
+lv[0]["lvl"] = 2
+print(toString(ls))
+val rl = (l: Lv): String =>
+  match l
+    is { "k": "a", "lvl": n, "ok": ok } => "${toString(n)}/${toString(ok)}"
+    else => "z"
+print(rl(ls[0]))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(
+            output,
+            vec![
+            r##"[{"k": "node", "n": 7, "left": {"k": "leaf", "n": 9}, "right": {"k": "leaf", "n": 3}}]"##,
+            r##"19"##,
+            r##"9"##,
+            r##"[{"k": "x", "x": 5, "next": null}, {"k": "y", "y": 2}]"##,
+            r##"5"##,
+            r##"[{"k": "a", "lvl": 2, "ok": true}]"##,
+            r##"2/true"##,
             ]
         );
     }

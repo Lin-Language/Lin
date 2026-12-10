@@ -206,6 +206,17 @@ pub unsafe extern "C" fn lin_http_fetch_with(
                 }
                 boxed
             }
+            crate::tagged::TAG_SUMNODE => {
+                let key = crate::string::lin_string_from_bytes(key_bytes.as_ptr(), key_bytes.len() as u32);
+                let boxed = crate::sumnode::lin_sumnode_get_field((*tv).payload as *mut u8, key);
+                crate::string::lin_string_release(key);
+                if boxed.is_null() { return std::ptr::null_mut(); }
+                if (*(boxed as *const TaggedVal)).tag != TAG_STR {
+                    crate::tagged::lin_tagged_release(boxed);
+                    return std::ptr::null_mut();
+                }
+                boxed
+            }
             _ => std::ptr::null_mut(),
         }
     }

@@ -700,6 +700,17 @@ unsafe fn is_error_value(v: *mut u8) -> bool {
             crate::tagged::lin_tagged_release(field_box);
             return is_err;
         }
+        crate::tagged::TAG_SUMNODE => {
+            let k = crate::string::lin_string_literal(b"type".as_ptr(), 4);
+            let field_box = crate::sumnode::lin_sumnode_get_field(tv.payload as *mut u8, k);
+            if field_box.is_null() { return false; }
+            let got = &*(field_box as *const TaggedVal);
+            let is_err = got.tag == TAG_STR
+                && !(got.payload as *const crate::string::LinString).is_null()
+                && (*(got.payload as *const crate::string::LinString)).as_str() == "error";
+            crate::tagged::lin_tagged_release(field_box);
+            return is_err;
+        }
         _ => return false,
     };
     match got_type {

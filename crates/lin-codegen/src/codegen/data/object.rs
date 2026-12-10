@@ -223,8 +223,7 @@ impl<'ctx> Codegen<'ctx> {
     /// The NamedDesc of one sum variant's payload, with each row at the field's offset INSIDE THE NODE
     /// (`sumnode_field_offset`), read by `lin_sumnode_get_field` / `lin_sumnode_set_field`. A recursive
     /// or nullable sum child is an 8-byte `*SumNode` slot (`NKIND_SUMNODE`: readable, not writable by
-    /// name). `None` when a field has no named-descriptor kind (the runtime then falls back to the
-    /// materialised path for that variant).
+    /// name). A field with no named-descriptor kind has no row.
     fn sumnode_variant_field_table(
         &mut self,
         payload: &indexmap::IndexMap<String, Type>,
@@ -240,14 +239,23 @@ impl<'ctx> Codegen<'ctx> {
                 || matches!(fty, Type::Named(n) if Type::is_sum_alias_name(n))
                 || Type::nullable_sum(fty).is_some()
                 || Self::is_nullable_sum_alias_ref(fty);
-            let kind = if is_sum_child { Self::NKIND_SUMNODE } else { Self::sealed_named_field_kind(fty)? };
+            // A field with no named kind is left out of the table: the runtime reads it through the
+            // materialised map and refuses to write it, without affecting the variant's other fields.
+            let Some(kind) = (if is_sum_child { Some(Self::NKIND_SUMNODE) } else { Self::sealed_named_field_kind(fty) }) else {
+                continue;
+            };
             let nested = if kind == Self::NKIND_SEALED {
-                let nf = Self::sealed_fields(fty).or_else(|| Self::nullable_sealed_record_type(fty))?.clone();
+                let Some(nf) = Self::sealed_fields(fty).or_else(|| Self::nullable_sealed_record_type(fty)).cloned() else {
+                    continue;
+                };
                 self.sealed_named_descriptor(&nf)
             } else {
                 ptr_ty.const_null()
             };
             rows.push((k.clone(), Self::sumnode_field_offset(payload, k), kind, nested));
+        }
+        if rows.is_empty() {
+            return None;
         }
         let key = format!(
             "__sumvariantfields_{}",

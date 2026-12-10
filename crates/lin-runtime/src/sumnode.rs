@@ -170,11 +170,18 @@ pub unsafe extern "C" fn lin_sumnode_get_field(node: *mut u8, key: *const crate:
         }
     }
     let nd = variant_named_desc(node);
-    if !nd.is_null() {
-        let (found, boxed) = crate::sealed::record_get_field_found_desc(node, nd, key_bytes);
-        if found {
-            return boxed;
+    if let Some((offset, nkind, nested)) = crate::sealed::record_find_field(nd, key_bytes) {
+        if nkind == lin_common::tags::NKIND_SUMNODE {
+            // A sum-typed child is returned keep-packed and shared, so a write through it reaches the
+            // child node itself rather than a throwaway copy.
+            let child = *(node.add(offset as usize) as *const *mut u8);
+            if child.is_null() {
+                return std::ptr::null_mut();
+            }
+            crate::memory::lin_rc_retain(child as *mut u32);
+            return crate::tagged::lin_box_sumnode(child);
         }
+        return crate::sealed::box_field_value(node, offset, nkind, nested);
     }
     let m = lin_sumnode_materialize(node) as *mut crate::map::LinMap;
     if m.is_null() {
@@ -194,15 +201,16 @@ pub unsafe extern "C" fn lin_sumnode_set_field(node: *mut u8, key: *const crate:
     }
     let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
     let nd = variant_named_desc(node);
-    let mut declared = false;
-    if !nd.is_null() {
-        crate::sealed::record_walk_fields(nd, |name, _o, _k, _n| {
-            if name == key_bytes {
-                declared = true;
-            }
-        });
+    let row = crate::sealed::record_find_field(nd, key_bytes);
+    if let Some((_, nkind, _)) = row {
+        if nkind == lin_common::tags::NKIND_SUMNODE {
+            let mut m = String::from("Runtime error: cannot assign the sum-typed field `");
+            m.push_str(&String::from_utf8_lossy(key_bytes));
+            m.push_str("` of a sum value; write through the child value instead");
+            crate::fault::runtime_fault(&m);
+        }
     }
-    if !declared {
+    if row.is_none() {
         let mut m = String::from("Runtime error: cannot assign the field `");
         m.push_str(&String::from_utf8_lossy(key_bytes));
         m.push_str("` of a sum value (only the variant's payload fields can be written)");

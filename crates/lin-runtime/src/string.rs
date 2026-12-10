@@ -1389,6 +1389,15 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
             push_display_sealed_struct(&mut s, sptr, named_desc);
             format!("o:{s}")
         }
+        // A keep-packed sum node keys like the map it materialises to.
+        TAG_SUMNODE => {
+            let m = crate::sumnode::lin_sumnode_materialize(payload as *mut u8) as *mut crate::map::LinMap;
+            if m.is_null() { return "N".to_string(); }
+            let as_map = TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: m as u64 };
+            let s = tagged_to_key_string(&as_map);
+            crate::map::lin_map_release(m);
+            s
+        }
         crate::tagged::TAG_FUNCTION => format!("fn:{:#x}", payload),
         _ => format!("?:{}", payload),
     }
