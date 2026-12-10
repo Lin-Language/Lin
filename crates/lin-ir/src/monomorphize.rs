@@ -1126,7 +1126,8 @@ fn monomorphize_inner(
         budget: specialization_budget(),
         imports,
         replaced,
-        drain_ctx: None,
+        drain_key: None,
+        spec_parent: HashMap::new(),
         rehomed_imports: Vec::new(),
         rehomed_intrinsics: HashMap::new(),
         rehome_binding_cache: HashMap::new(),
@@ -1212,9 +1213,9 @@ fn monomorphize_inner(
         };
         state.current_source = Some(generic_slot);
         state.current_origin = origin.clone();
-        state.drain_ctx = Some((generic_slot, subs.clone()));
+        state.drain_key = Some(key.clone());
         rewrite_expr(&mut func, &mut state);
-        state.drain_ctx = None;
+        state.drain_key = None;
         state.current_source = None;
         state.current_origin = None;
         state.lenient_json = module_lenient;
@@ -1961,8 +1962,9 @@ fn rehome_import_binding(
         let existing = state
             .generics
             .iter()
-            .find(|(_, g)| g.name == name && g.origin.as_deref() == Some(origin_path))
-            .map(|(&slot, _)| slot);
+            .filter(|(_, g)| g.name == name && g.origin.as_deref() == Some(origin_path))
+            .map(|(&slot, _)| slot)
+            .min();
         if let Some(slot) = existing {
             state.rehome_binding_cache.insert(key, slot);
             return Some(slot);
@@ -2156,8 +2158,10 @@ struct MonoState<'a> {
     imports: &'a HashMap<String, TypedModule>,
     /// ADR-046 test `replace` targets; a replaced sibling must stay a boxed call to the mock.
     replaced: &'a ReplacedExports,
-    /// The generic slot and bindings of the specialisation whose body is being re-monomorphized.
-    drain_ctx: Option<(usize, HashMap<u32, Type>)>,
+    /// The specialisation whose body is currently being re-monomorphized.
+    drain_key: Option<SpecKey>,
+    /// The specialisation whose body was being re-monomorphized when each spec was first requested.
+    spec_parent: HashMap<SpecKey, SpecKey>,
     /// `TypedStmt::Import`/`ForeignImport` statements synthesised while re-homing cross-module
     /// bodies (sibling/foreign/val bindings of the origin modules), prepended to the module.
     rehomed_imports: Vec<TypedStmt>,
@@ -2993,24 +2997,41 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     }
 }
 
-/// True when a call inside the specialisation of `gslot` currently being materialised would
-/// instantiate `gslot` itself with a binding that properly contains the current one.
+/// True when instantiating `gslot` at `subs` from inside a specialisation whose chain of
+/// requesting specialisations already contains `gslot` at a smaller total type depth. The same
+/// body would then request an ever larger instantiation (polymorphic recursion, direct or
+/// through other generics), so specialising never reaches a fixpoint.
 fn instantiates_at_larger_type(state: &MonoState<'_>, gslot: usize, subs: &HashMap<u32, Type>) -> bool {
-    let Some((cur_slot, cur)) = &state.drain_ctx else { return false };
-    *cur_slot == gslot
-        && subs.iter().any(|(id, new)| cur.get(id).is_some_and(|old| is_proper_subterm(old, new)))
+    let new_depth = subs_depth(subs);
+    let mut cur = state.drain_key.as_ref();
+    while let Some(key) = cur {
+        if let Some(info) = state.specs.get(key) {
+            if info.generic_slot == gslot && subs_depth(&info.subs) < new_depth {
+                return true;
+            }
+        }
+        cur = state.spec_parent.get(key);
+    }
+    false
 }
 
-fn is_proper_subterm(needle: &Type, hay: &Type) -> bool {
-    let children: Vec<&Type> = match hay {
+fn subs_depth(subs: &HashMap<u32, Type>) -> usize {
+    subs.values().map(type_depth).sum()
+}
+
+/// Constructor nesting depth. A union is as deep as its deepest member: widening a binding to
+/// `T | Null` is not growth.
+fn type_depth(ty: &Type) -> usize {
+    let children: Vec<&Type> = match ty {
         Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => vec![t],
-        Type::Opaque(_, ts) | Type::FixedArray(ts) | Type::Union(ts) => ts.iter().collect(),
+        Type::Opaque(_, ts) | Type::FixedArray(ts) => ts.iter().collect(),
+        Type::Union(ts) => return ts.iter().map(type_depth).max().unwrap_or(0),
         Type::Map { key, value, .. } => vec![key, value],
         Type::Object { fields, .. } => fields.values().collect(),
         Type::Function { params, ret, .. } => params.iter().chain(std::iter::once(ret.as_ref())).collect(),
-        _ => return false,
+        _ => return 0,
     };
-    children.into_iter().any(|c| c == needle || is_proper_subterm(needle, c))
+    1 + children.into_iter().map(type_depth).max().unwrap_or(0)
 }
 
 /// Seed bindings from the call's EXPECTED result type: only fills type parameters the arguments
@@ -3609,6 +3630,9 @@ fn native_spec_slot(
     let callback_keyed = callback_devirt.is_some();
     if callback_keyed {
         state.total_callback_specs += 1;
+    }
+    if let Some(parent) = &state.drain_key {
+        state.spec_parent.insert(key.clone(), parent.clone());
     }
     state.specs.insert(
         key.clone(),
