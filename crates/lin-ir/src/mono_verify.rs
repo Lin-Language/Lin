@@ -299,7 +299,10 @@ impl Verifier<'_> {
                             // A callee that is still generic here (an imported generic called through
                             // its boxed symbol) is checked at the bindings its concrete arguments
                             // imply, as the checker inferred them: non-literal, non-function
-                            // arguments first, then callbacks for what is still unbound.
+                            // arguments first, then callbacks for what is still unbound. Bindings
+                            // merge across arguments with the monomorphizer's (and checker's) rule,
+                            // `merge_arg_subs`: an established binding survives a later argument
+                            // assignable to it, so `T` is not simply the last argument's type.
                             let mut subs = std::collections::HashMap::new();
                             if params.iter().any(|p| p.contains_type_var()) {
                                 for (a, p) in args.iter().zip(params.iter()) {
@@ -308,7 +311,7 @@ impl Verifier<'_> {
                                         && !matches!(at, Type::Function { .. })
                                         && concrete(&at)
                                     {
-                                        crate::monomorphize::collect_subs(p, &at, &mut subs);
+                                        crate::monomorphize::merge_arg_subs(p, &at, &mut subs, self.env, self.lenient);
                                     }
                                 }
                                 for (a, p) in args.iter().zip(params.iter()) {

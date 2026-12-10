@@ -3093,7 +3093,7 @@ fn seed_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
 /// `twoP(1, e)` with `e: Int32 | Error` binds `T = Int32 | Error`, and `twoP(1, 2.5)` binds
 /// `T = Float64`. Plain first-wins specialised at `T = Int32` while the typed arguments carried the
 /// wider type, reading a boxed union/Float64 as a raw `Int32` (garbage).
-fn merge_arg_subs(
+pub(crate) fn merge_arg_subs(
     pattern: &Type,
     actual: &Type,
     subs: &mut HashMap<u32, Type>,

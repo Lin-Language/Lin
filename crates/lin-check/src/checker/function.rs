@@ -670,7 +670,7 @@ impl Checker {
             .and_then(|n| self.env.lookup(n).map(|info| info.slot))
             .filter(|&s| self.forward_declared.contains(&s));
         if let Some(s) = self_slot {
-            self.current_fn_self_slots.push(s);
+            self.current_fn_self_slots.push((s, type_param_guard.rigid.iter().map(|(id, _)| *id).collect()));
         }
 
         // Resolve the declared return type up front so the body can be CHECKED against it
@@ -1187,7 +1187,7 @@ impl Checker {
             .and_then(|n| self.env.lookup(n).map(|info| info.slot))
             .filter(|&s| self.forward_declared.contains(&s));
         if let Some(s) = self_slot {
-            self.current_fn_self_slots.push(s);
+            self.current_fn_self_slots.push((s, type_param_guard.rigid.iter().map(|(id, _)| *id).collect()));
         }
 
         // Resolve the declared return type up front so the body can be CHECKED against it

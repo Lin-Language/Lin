@@ -248,7 +248,9 @@ pub struct Checker {
     /// env is constructed BEFORE the closure value exists). The self-reference is resolved
     /// directly via the function's LLVM symbol, not through the env. Stack of Option<usize> to
     /// handle nested function definitions.
-    current_fn_self_slots: Vec<usize>,
+    /// Each entry also carries that function's OWN quantified type-parameter ids, which a
+    /// polymorphically recursive call may re-instantiate (#525).
+    current_fn_self_slots: Vec<(usize, Vec<u32>)>,
 }
 
 impl Default for Checker {

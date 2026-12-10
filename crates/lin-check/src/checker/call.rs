@@ -1138,6 +1138,9 @@ impl Checker {
                     // from the same state, not on top of the first attempt's records.
                     let pre_snap = (!literal_seeds.is_empty() && partially_typed[i].is_none())
                         .then(|| self.checker_state_snapshot());
+                    // The callback's index-check flags, kept so a seed-adoption retry re-checks the
+                    // callback with the same flags as its first check.
+                    let mut cb_flags: Option<Vec<bool>> = None;
                     let typed = match partially_typed[i].take() {
                         Some(t) => t,
                         None => {
@@ -1183,6 +1186,7 @@ impl Checker {
                                                 _ => true,
                                             })
                                             .collect();
+                                        cb_flags = Some(flags.clone());
                                         self.callback_declared_concrete = Some(flags);
                                     }
                                     let r = self.check_expr(arg, &expected);
@@ -1236,7 +1240,10 @@ impl Checker {
                             }
                             let expected = apply_type_subs(&params[i], &trial);
                             self.restore_checker_state(pre.clone());
-                            match self.check_expr(arg, &expected) {
+                            self.callback_declared_concrete = cb_flags.clone();
+                            let retried = self.check_expr(arg, &expected);
+                            self.callback_declared_concrete = None;
+                            match retried {
                                 Ok(re) => {
                                     typed = re;
                                     subs = trial;
@@ -1252,7 +1259,10 @@ impl Checker {
                                     // Redo the original check from the clean state.
                                     self.restore_checker_state(pre.clone());
                                     let orig = apply_type_subs(&params[i], &subs);
-                                    typed = match self.check_expr(arg, &orig) {
+                                    self.callback_declared_concrete = cb_flags.clone();
+                                    let redone = self.check_expr(arg, &orig);
+                                    self.callback_declared_concrete = None;
+                                    typed = match redone {
                                         Ok(t) => t,
                                         Err(_) => {
                                             self.restore_checker_state(pre.clone());
@@ -1388,6 +1398,21 @@ impl Checker {
                         }
                     }
                 }
+
+                let poly_rec_own_ids: Option<Vec<u32>> = match func {
+                    Expr::Ident(n, _) => self.env.lookup(n).and_then(|info| {
+                        self.current_fn_self_slots.iter().rev().find(|(s, _)| *s == info.slot).map(|(_, ids)| ids.clone())
+                    }),
+                    _ => None,
+                };
+                // A RIGID type parameter of an enclosing generic body is not the callee's to bind
+                // unless the call re-instantiates the callee's own parameters (polymorphic
+                // recursion, below): a nested non-generic helper `(y: T, …) => …` takes that
+                // body's `T` itself, so `inner(1, …)` must check `1` against the rigid `T`.
+                subs.retain(|id, _| {
+                    !crate::compat::is_rigid_type_param(*id)
+                        || poly_rec_own_ids.as_ref().is_some_and(|own| own.contains(id))
+                });
 
                 // Re-apply substitutions (may have new entries from lambda args).
                 let concrete_params: Vec<Type> = params.iter()
@@ -1570,25 +1595,20 @@ impl Checker {
                 // generic functions being checked), not the name: a call from inside a lambda in
                 // the body (`[x].map(y => nest([y], n - 1))`) still qualifies, and a parameter or
                 // nested function that merely shares the enclosing function's name does not.
-                let is_poly_rec_call = match func {
-                    Expr::Ident(n, _) => self
-                        .env
-                        .lookup(n)
-                        .is_some_and(|info| self.current_fn_self_slots.contains(&info.slot)),
-                    _ => false,
-                };
-                let _poly_rec = if is_poly_rec_call {
-                    let mut ids = Vec::new();
-                    for p in &concrete_params {
-                        crate::compat::rigid_ids_in(p, &mut ids);
-                    }
-                    crate::compat::RigidSuspend::many(&ids)
-                } else {
-                    None
-                };
+                //
+                // Only the CALLEE's OWN quantified parameters are suspended, and only for an
+                // argument whose parameter mentions one: `t(x, x)` into `(x: T, n: Int32)` still
+                // rejects `T` into `Int32`, and a nested non-generic helper whose parameter is the
+                // enclosing function's `T` does not re-instantiate it.
                 for (i, (arg, param_ty)) in
                     typed_args.iter().zip(concrete_params.iter()).enumerate()
                 {
+                    let _poly_rec = poly_rec_own_ids.as_ref().and_then(|own| {
+                        let mut ids = Vec::new();
+                        crate::compat::rigid_ids_in(param_ty, &mut ids);
+                        ids.retain(|id| own.contains(id));
+                        crate::compat::RigidSuspend::many(&ids)
+                    });
                     let arg_ty = arg.ty();
                     if super::expr::type_is_streamish(&arg_ty) && param_accepts_stream(param_ty) {
                         continue;

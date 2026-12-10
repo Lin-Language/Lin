@@ -51498,6 +51498,47 @@ print(lt(m, 7))
     assert!(err.contains("Cannot apply operator <"), "got: {err}");
 }
 
+/// #525 round 6: a literal branch that adopted a `Number` var is retyped to the wider declared
+/// or annotated type it is re-widened into (ADR-096), not materialised at the instantiation and
+/// coerced. `if n > 0 then n else 300` declared `Int32` at `UInt8` returns 300 (master's result);
+/// it was rejected as "the literal 300 does not fit in UInt8". Covers a declared return, an
+/// annotated binding, an `if` under arithmetic, and a `match`, at several widths.
+#[test]
+fn test_generic_number_literal_branch_widens_to_declared_type() {
+    let src = r#"import { print } from "std/io"
+val k = (n: Number): Int32 => if n > 0 then n else 300
+val h = (n: Number, flag: Boolean): Int32 =>
+  val total: Int32 = (if flag then n else 1000) + 1
+  total
+val g = (x: Number): Int32 =>
+  val d: Int32 = if x > 0 then x else 300
+  d
+val m = (x: Number): Int32 => match x > 0
+  is true => x
+  else => 400
+val int8a: Int8 = 5
+val int8z: Int8 = 0
+print("Int8 ${k(int8a)} ${k(int8z)} ${h(int8a, false)} ${h(int8a, true)} ${g(int8a)} ${g(int8z)} ${m(int8a)} ${m(int8z)}")
+val uint8a: UInt8 = 5
+val uint8z: UInt8 = 0
+print("UInt8 ${k(uint8a)} ${k(uint8z)} ${h(uint8a, false)} ${h(uint8a, true)} ${g(uint8a)} ${g(uint8z)} ${m(uint8a)} ${m(uint8z)}")
+val int16a: Int16 = 5
+val int16z: Int16 = 0
+print("Int16 ${k(int16a)} ${k(int16z)} ${h(int16a, false)} ${h(int16a, true)} ${g(int16a)} ${g(int16z)} ${m(int16a)} ${m(int16z)}")
+val uint16a: UInt16 = 5
+val uint16z: UInt16 = 0
+print("UInt16 ${k(uint16a)} ${k(uint16z)} ${h(uint16a, false)} ${h(uint16a, true)} ${g(uint16a)} ${g(uint16z)} ${m(uint16a)} ${m(uint16z)}")
+val int32a: Int32 = 5
+val int32z: Int32 = 0
+print("Int32 ${k(int32a)} ${k(int32z)} ${h(int32a, false)} ${h(int32a, true)} ${g(int32a)} ${g(int32z)} ${m(int32a)} ${m(int32z)}")
+"#;
+    let expected: Vec<String> = ["Int8", "UInt8", "Int16", "UInt16", "Int32"]
+        .iter()
+        .map(|t| format!("{t} 5 300 1001 6 5 300 5 400"))
+        .collect();
+    assert_eq!(run(src), expected);
+}
+
 /// #525 review round 5: polymorphic recursion is recognised by the callee's BINDING, so a
 /// self-call from inside a lambda in the body qualifies, while a parameter or nested function
 /// that only shares the enclosing function's name does not get the outer `T` suspended.
@@ -51522,6 +51563,21 @@ print(nest(1, 3))
 "#,
     );
     assert!(err.contains("Argument 1 has type T, expected T[]"), "got: {err}");
+    // Round 6: only the callee's OWN parameters are re-instantiated. The enclosing `T` into an
+    // unrelated `Int32` parameter of a self-call is still an error, and a nested non-generic
+    // helper over the enclosing `T` takes that `T` itself, so a literal cannot stand in for it.
+    let err = run_expect_err(
+        r#"val t = <T>(x: T, n: Int32): Int32 => if n == 0 then 0 else t(x, x)
+"#,
+    );
+    assert!(err.contains("Argument 2 has type T, expected Int32"), "got: {err}");
+    let err = run_expect_err(
+        r#"val outer = <T>(x: T, n: Int32): Int32 =>
+  val inner = (y: T, m: Int32): Int32 => if m == 0 then 0 else inner(1, m - 1)
+  inner(x, n)
+"#,
+    );
+    assert!(err.contains("Argument 1 has type Int32, expected T"), "got: {err}");
 }
 
 /// #508 review: a `match` arm that is impossible for an instantiation (`is Int32` at `T = String`)

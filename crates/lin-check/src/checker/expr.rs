@@ -942,7 +942,7 @@ impl Checker {
         // is built BEFORE the closure value exists, so a self-reference would require the env to
         // contain a circular pointer to itself. The self-call is lowered as a direct jump (TCO) or
         // direct call — it resolves via the LLVM symbol, not through the env.
-        let is_self_ref = self.current_fn_self_slots.last().copied() == Some(slot);
+        let is_self_ref = self.current_fn_self_slots.last().map(|e| e.0) == Some(slot);
         if var_scope_depth > 0 && !is_self_ref {
             // Shared with the dot-call method-callee path (`record_dot_call_capture`) — the multi-
             // level capture rule lives in one place; see `record_capture_in_enclosing_fns`.
