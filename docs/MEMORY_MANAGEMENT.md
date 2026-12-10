@@ -87,22 +87,23 @@ pub struct LinMap {
 
 `lin_map_release` at rc==0 releases all string keys (when `key_kind == KEY_KIND_STRING`) and all heap-typed values, then frees the `ctrl`, `slots`, and `order` allocations and the header.
 
-### Closure (48 bytes, `memory.rs`)
+### Closure (56 bytes, `memory.rs`)
 
 There is no named `LinClosure` Rust struct; the layout is written by codegen (`make_closure_struct_desc_caps`) and documented in `lin_closure_release`:
 
 ```
 Offset  Field               Type   Notes
 0       refcount            u32    bumped on retain, freed at 0
-4       _pad                u32    alignment
+4       signature id        u32    typed-entry signature (0 = none); see below
 8       fn_ptr              ptr    LLVM function: (env_ptr, args...) -> ret
 16      env_ptr             ptr    heap env struct, or null for non-capturing
 24      env_size            u64    byte-size of env allocation; 0 when env_ptr is null
 32      default_descriptor  ptr    static global (default-arg desc), or null; never freed here
 40      capture_descriptor  ptr    static global (capture desc, ADR-041), or null; never freed here
+48      typed_fn            ptr    (env_ptr, T...) -> R, valid when the signature id is non-zero
 ```
 
-All closures use this uniform 48-byte layout and the `fn_ptr(env_ptr, args...)` calling convention. The **env struct** is `{ u64 size @0, cap0 @8, cap1 @16, … }` — captured values sit at 8-byte slots starting at offset 8. The **capture descriptor** (a static global pointed to from closure offset 40) is `{ u32 count, u8 kinds[count] }` with one `CAP_*` byte per captured slot; when non-null, the closure *owns* one reference per owning capture, so `lin_closure_release` releases each before freeing the env and the 48-byte struct.
+All closures use this uniform 56-byte layout. `fn_ptr` is the boxed entry (`(env_ptr, boxed args...) -> boxed result`), which runtime callers use. A closure whose signature is over scalars and `String` also carries a typed entry at offset 48 and a signature id at offset 4 (a nibble encoding of return then parameter types, `Codegen::closure_sig_id`); a call site whose static function type has that signature compares the id and calls the typed entry with raw arguments, and any other closure takes the boxed entry. The **env struct** is `{ u64 size @0, cap0 @8, cap1 @16, … }` — captured values sit at 8-byte slots starting at offset 8. The **capture descriptor** (a static global pointed to from closure offset 40) is `{ u32 count, u8 kinds[count] }` with one `CAP_*` byte per captured slot; when non-null, the closure *owns* one reference per owning capture, so `lin_closure_release` releases each before freeing the env and the 56-byte struct.
 
 ### Sealed records and sum nodes
 
@@ -137,7 +138,7 @@ Some tags name opaque runtime handles, not ordinary RC graphs: `TAG_PROMISE` (16
 | `lin_string_release(s)` | Decrements; frees the single allocation at zero. |
 | `lin_array_release(arr)` | Decrements; at zero, **recursively releases** heap-typed elements (tags `TAG_STR`, `TAG_ARRAY`, `TAG_MAP`, `TAG_RECORD`, `TAG_SUMNODE`, `TAG_FUNCTION`), or descriptor-walks sealed layouts, then frees header + data. Flat scalar arrays skip recursion. |
 | `lin_map_release(map)` | Decrements; at zero, releases string keys and heap-typed values, then frees `ctrl`/`slots`/`order` + header. |
-| `lin_closure_release(ptr)` | Decrements; at zero, releases owning captures via the capture descriptor (offset 40), then frees the env (size at offset 24) and the 48-byte struct. |
+| `lin_closure_release(ptr)` | Decrements; at zero, releases owning captures via the capture descriptor (offset 40), then frees the env (size at offset 24) and the 56-byte struct. |
 | `lin_sealed_release{,_self}` / `lin_sumnode_release{,_self}` | Decrement; at zero, descriptor-walk the heap fields of the (active variant of the) record, then free. |
 | `lin_tagged_release(p)` | Releases the inner heap value by tag, then frees the 16-byte `TaggedVal` box. |
 

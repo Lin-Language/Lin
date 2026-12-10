@@ -1,0 +1,28 @@
+// Micro: calls through function values whose static type is concrete over scalars and String
+// (closures in arrays and a capturing closure), the shape the typed closure entry serves.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+val f1 = (x: Int64): Int64 => x * 3 + 1
+val f2 = (x: Int64): Int64 => x * 5 + 2
+val fs: ((Int64) => Int64)[] = [f1, f2]
+val h1 = (x: Float64): Float64 => x * 1.5 + 1.0
+val hs: ((Float64) => Float64)[] = [h1]
+val mk = (k: Int64): (Int64) => Int64 => (x: Int64): Int64 => (x + k) % 1000003
+val adders: ((Int64) => Int64)[] = [
+  mk(10),
+  mk(20)
+]
+val tag = (s: String): Int32 => 7
+val tags: ((String) => Int32)[] = [tag]
+var total: Int64 = 0
+var ftotal: Float64 = 0.0
+var stotal: Int32 = 0
+range(0, 3000000).for(i =>
+  total = total + fs[i % 2](i) + adders[i % 2](i)
+  ftotal = ftotal + hs[0](1.0)
+  stotal = stotal + tags[0]("abc")
+)
+print(toString(total))
+print(toString(ftotal))
+print(toString(stotal))

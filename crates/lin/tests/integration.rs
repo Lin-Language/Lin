@@ -8469,6 +8469,107 @@ print(toString(a(inc, 4)))
     assert!(specs <= 3, "mutual recursion minted {} callback specs", specs);
 }
 
+const TYPED_CLOSURE_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+val f1 = (x: Int64): Int64 => x * 3 + 1
+val f2 = (x: Int64): Int64 => x * 5 + 2
+val fs: ((Int64) => Int64)[] = [f1, f2]
+val h1 = (x: Float64): Float64 => x * 1.5
+val hs: ((Float64) => Float64)[] = [h1]
+val s1 = (s: String): String => "${s}!"
+val s2 = (s: String): Int32 => s.length()
+val ss: ((String) => String)[] = [s1]
+val ls: ((String) => Int32)[] = [s2]
+val widen = (x: Int32): Int32 => x + 1
+val wide: ((Int32) => Int64)[] = [widen]
+val b1 = (x: UInt8): Boolean => x > 3u8
+val bs: ((UInt8) => Boolean)[] = [b1]
+val mk = (k: Int64): (Int64) => Int64 => (x: Int64): Int64 => x + k
+val adders: ((Int64) => Int64)[] = [mk(10), mk(20)]
+type Box = { "run": (Int64) => Int64 }
+val bx: Box = { "run": mk(7) }
+val opaque = (g: Function, v: Int64): Int64 => g(v)
+var total: Int64 = 0
+range(0, 6).for(i =>
+  total = total + fs[i % 2](i) + adders[i % 2](i) + bx["run"](i)
+)
+print(toString(total))
+print(toString(hs[0](2.0)))
+print(ss[0]("hi"))
+print(toString(ls[0]("four")))
+print(toString(wide[0](41)))
+print(toString(bs[0](5u8)))
+print(toString(bs[0](2u8)))
+print(toString(opaque(f1, 4)))
+"#;
+
+#[test]
+fn test_typed_closure_entry_calls() {
+    // 0..6: fs/adders alternate; bx adds 7.
+    let out = run(TYPED_CLOSURE_SRC);
+    assert_eq!(out, vec!["234", "3.0", "hi!", "4", "42", "true", "false", "13"]);
+}
+
+#[test]
+fn test_typed_closure_entry_does_not_leak() {
+    // Live allocations must not grow with the number of calls (the program has a fixed one-off
+    // overhead independent of the loop count).
+    let few = live_allocs_with_leak_runtime(&TYPED_CLOSURE_SRC, "typed_closure_a");
+    let many = live_allocs_with_leak_runtime(&TYPED_CLOSURE_SRC.replace("range(0, 6)", "range(0, 600)"), "typed_closure_b");
+    if std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_some() {
+        assert!(few.is_some() && many.is_some(), "LIN_REQUIRE_LEAKCOUNT_RUNTIME is set but the leak-count runtime is not built");
+    }
+    if let (Some(few), Some(many)) = (few, many) {
+        assert_eq!(few, many, "typed closure calls leaked per call");
+    }
+}
+
+#[test]
+fn test_one_body_two_declared_signatures_get_distinct_typed_entries() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val inc = (x: Int32): Int32 => x + 1
+val a: ((Int32) => Int32)[] = [inc]
+val b: ((Int32) => Int64)[] = [inc]
+print(toString(a[0](41)))
+print(toString(b[0](41)))
+"#);
+    assert_eq!(out, vec!["42", "42"]);
+}
+
+#[test]
+fn test_typed_closure_string_returning_capturing_closure() {
+    let out = run(r#"import { print } from "std/io"
+val makeGreeter = (name: String) => () => "hi ${name}"
+val g0 = makeGreeter("alice")
+val g1 = makeGreeter("bob")
+print(g0())
+print(g1())
+"#);
+    assert_eq!(out, vec!["hi alice", "hi bob"]);
+}
+
+#[test]
+fn test_typed_closure_call_has_no_per_call_boxing_in_ir() {
+    let ir = build_ir(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+val f1 = (x: Int64): Int64 => x * 3 + 1
+val f2 = (x: Int64): Int64 => x * 5 + 2
+val fs: ((Int64) => Int64)[] = [f1, f2]
+var total: Int64 = 0
+range(0, 10).for(i =>
+  total = total + fs[i % 2](i)
+)
+print(total)
+"#);
+    let call = ir.find("%ir_typed_call").expect("a v1-signature closure call must have a typed arm");
+    let start = ir[..call].rfind("\ncls_typed").expect("typed arm label");
+    let end = start + ir[start..].find("br label %cls_merge").expect("typed arm end");
+    assert!(!ir[start..end].contains("lin_box_int64"), "the typed arm must not box its argument");
+}
+
 #[test]
 fn test_recursive_hof_lambda_chain_is_bounded() {
     let src = r#"import { print } from "std/io"
