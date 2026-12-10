@@ -727,6 +727,10 @@ unsafe fn hash_string_key(key: *const LinString) -> u64 {
     if key.is_null() {
         return 1;
     }
+    let h = LinString::load_hash(key);
+    if h != 0 {
+        return h;
+    }
     LinString::get_or_init_hash(key)
 }
 

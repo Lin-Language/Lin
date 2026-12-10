@@ -313,18 +313,18 @@ impl LinString {
     /// SAFETY: `this` must be non-null and point to a live `LinString`, writable unless the word
     /// is already populated (never rodata with an unpopulated word).
     #[inline(always)]
-    pub(crate) unsafe fn hash_cell<'a>(this: *const LinString) -> &'a std::sync::atomic::AtomicU64 {
-        &*(std::ptr::addr_of!((*this).hash) as *const std::sync::atomic::AtomicU64)
+    unsafe fn hash_cell(this: *const LinString) -> *const std::sync::atomic::AtomicU64 {
+        std::ptr::addr_of!((*this).hash) as *const std::sync::atomic::AtomicU64
     }
 
     #[inline(always)]
     pub(crate) unsafe fn load_hash(this: *const LinString) -> u64 {
-        Self::hash_cell(this).load(std::sync::atomic::Ordering::Relaxed)
+        (*Self::hash_cell(this)).load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[inline(always)]
     pub(crate) unsafe fn store_hash(this: *const LinString, word: u64) {
-        Self::hash_cell(this).store(word, std::sync::atomic::Ordering::Relaxed)
+        (*Self::hash_cell(this)).store(word, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Return the cached hash word of this string's bytes (`lin_common::hash::hash_word`: FNV-1a
@@ -2045,10 +2045,10 @@ mod ascii_state_tests {
         unsafe {
             let bytes = vec![b'a'; 100];
             let s = lin_string_from_bytes(bytes.as_ptr(), 100);
-            assert_eq!((*s).hash, 0);
+            assert_eq!(LinString::load_hash(s), 0);
             assert_eq!(LinString::is_ascii_cached(s, false), None);
             assert_eq!(LinString::is_ascii_cached(s, true), Some(true));
-            assert_ne!((*s).hash, 0);
+            assert_ne!(LinString::load_hash(s), 0);
             assert_eq!(LinString::is_ascii_cached(s, false), Some(true));
             assert_eq!(lin_string_char_code(s, 50), 97);
             assert_eq!(lin_string_length(s), 100);
@@ -2062,7 +2062,7 @@ mod ascii_state_tests {
             let s = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
             assert_eq!(lin_string_char_code(s, 5000), 97);
             assert_eq!(lin_string_char_at(s, 6000) as usize != 0, true);
-            assert_eq!((*s).hash, 0);
+            assert_eq!(LinString::load_hash(s), 0);
         }
     }
 
@@ -2074,7 +2074,7 @@ mod ascii_state_tests {
             for i in 0..2000 {
                 assert_eq!(lin_string_char_code(s, 2000 + i), 97);
             }
-            assert_ne!((*s).hash, 0);
+            assert_ne!(LinString::load_hash(s), 0);
         }
     }
 
@@ -2088,8 +2088,8 @@ mod ascii_state_tests {
                 assert_eq!(lin_string_char_code(a, 2000 + i), 97);
                 assert_eq!(lin_string_char_code(b, 2000 + i), 97);
             }
-            assert_ne!((*a).hash, 0);
-            assert_ne!((*b).hash, 0);
+            assert_ne!(LinString::load_hash(a), 0);
+            assert_ne!(LinString::load_hash(b), 0);
         }
     }
 
