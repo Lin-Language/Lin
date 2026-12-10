@@ -52,18 +52,22 @@ impl<'ctx> Codegen<'ctx> {
         match slow {
             SharedSlow::Retain => {
                 let f = self.get_or_declare_fn(
-                    "lin_rc_retain",
+                    "lin_rc_shared_retain",
                     self.context.void_type().fn_type(&[self.context.ptr_type(inkwell::AddressSpace::default()).into()], false),
                 );
                 self.builder.call(f, &[ptr.into()], "");
             }
             SharedSlow::SealedRelease(d) => {
                 let d = d.unwrap_or_else(|| i32_ty.const_zero());
-                self.builder.call(self.rt.sealed_release_depth, &[ptr.into(), d.into()], "");
+                let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+                let f = self.get_or_declare_fn("lin_sealed_shared_release", self.context.void_type().fn_type(&[ptr_ty.into(), i32_ty.into()], false));
+                self.builder.call(f, &[ptr.into(), d.into()], "");
             }
             SharedSlow::SumNodeRelease(d) => {
                 let d = d.unwrap_or_else(|| i32_ty.const_zero());
-                self.builder.call(self.rt.sumnode_release_depth, &[ptr.into(), d.into()], "");
+                let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+                let f = self.get_or_declare_fn("lin_sumnode_shared_release", self.context.void_type().fn_type(&[ptr_ty.into(), i32_ty.into()], false));
+                self.builder.call(f, &[ptr.into(), d.into()], "");
             }
         }
         self.builder.unconditional_branch(cont);

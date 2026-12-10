@@ -268,9 +268,10 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
     if node.is_null() || key.is_null() {
         return;
     }
-    if *(node as *const u32) >= crate::string::IMMORTAL_RC {
+    if *(node as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
     }
+    crate::sealed::seal_stored_into_global_record(node, val);
     let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
     let nd = variant_named_desc(node);
     match crate::sealed::record_find_field(nd, key_bytes) {
@@ -520,10 +521,11 @@ pub unsafe extern "C" fn lin_sumnode_freeze(ptr: *mut u8) {
         return;
     }
     let rc = ptr as *mut u32;
-    if *rc >= crate::string::IMMORTAL_RC {
+    if crate::frozen::already_sealed(*rc) {
         return; // already frozen — also breaks any accidental sharing/cycle
     }
-    *rc = crate::string::IMMORTAL_RC;
+    crate::frozen::note_global_node(ptr as usize);
+    *rc = crate::frozen::seal_rc_for(*rc);
     for_each_variant_slot(ptr, desc_of(ptr), false, |slot| match slot {
         VariantSlot::Str(p) => {
             if !(*p).is_null() {
@@ -594,6 +596,12 @@ unsafe fn release_iter(ptr: *mut u8) {
 
 /// Release one reference to a sum node that sits at drop depth `depth` inside a generated drop walk,
 /// continuing the depth count so a chain alternating records and sum nodes stays bounded.
+/// Out-of-line half of an inline sum-node release for a count at or above `SHARED_FLAG`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_shared_release(ptr: *mut u8, depth: u32) {
+    lin_sumnode_release_depth(ptr, depth)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_sumnode_release_depth(ptr: *mut u8, depth: u32) {
     if ptr.is_null() {

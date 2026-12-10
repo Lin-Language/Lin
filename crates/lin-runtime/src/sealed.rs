@@ -413,6 +413,12 @@ pub unsafe extern "C" fn lin_sealed_drop_at_zero(ptr: *mut u8, size: usize) {
 
 /// Release one reference to a sealed record that sits at drop depth `depth` inside a generated drop
 /// walk, continuing the depth count so a chain alternating records and sum nodes stays bounded.
+/// Out-of-line half of an inline sealed-record release for a count at or above `SHARED_FLAG`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sealed_shared_release(ptr: *mut u8, depth: u32) {
+    lin_sealed_release_depth(ptr, depth)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_sealed_release_depth(ptr: *mut u8, depth: u32) {
     if ptr.is_null() {
@@ -1593,11 +1599,21 @@ pub unsafe extern "C-unwind" fn lin_record_set_field(sealed: *mut u8, key: *cons
     record_set_field_desc(sealed, named_desc, key_bytes, val);
 }
 
+/// A value written into a record sealed because a global holds it is sealed too: every thread can
+/// reach the record, so the value must not carry a plain refcount.
+pub(crate) unsafe fn seal_stored_into_global_record(rec: *const u8, val: *const u8) {
+    if crate::frozen::is_shared_rc(*(rec as *const u32)) && !val.is_null() {
+        let tv = val as *const crate::tagged::TaggedVal;
+        crate::frozen::immortalize_stored((*tv).tag, (*tv).payload);
+    }
+}
+
 /// [`lin_record_set_field`] over an explicit NamedDesc (see [`record_get_field_found_desc`]).
 pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
-    if *(sealed as *const u32) >= crate::string::IMMORTAL_RC {
+    if *(sealed as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
     }
+    seal_stored_into_global_record(sealed, val);
     let total = struct_size_from_named_desc(named_desc);
     // The kind of the target row (and its slot offset) decides how to store.
     let mut target: Option<(u32, u32)> = None;

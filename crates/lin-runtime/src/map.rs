@@ -1128,6 +1128,14 @@ pub(crate) unsafe fn lin_map_alloc_mixed(hint: u32, key_kind: u32) -> *mut LinMa
     m
 }
 
+/// A store into an immortal map (a module global's container) immortalises the stored value.
+#[inline]
+unsafe fn store_into_immortal(map: *const LinMap, val: *const TaggedVal) {
+    if (*map).refcount >= crate::string::SHARED_FLAG && !val.is_null() {
+        crate::frozen::immortalize_stored((*val).tag, (*val).payload);
+    }
+}
+
 /// Insert / overwrite `key -> *val` (String map).
 ///
 /// A scalar value stored into a map already committed to that scalar tag, under a key whose hash is
@@ -1157,6 +1165,9 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
                         let slot = slot_at(base, idx, HOMO_STRIDE);
                         *(*map).order.add((*map).len as usize) = key as u64;
                         *ctrl.add(idx) = h2;
+                        if (*map).refcount >= crate::string::SHARED_FLAG {
+                            crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
+                        }
                         lin_string_inc_ref(key);
                         set_slot_key(slot, key as u64);
                         *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
@@ -1182,6 +1193,7 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
 #[inline(never)]
 unsafe fn lin_map_set_slow(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if map.is_null() { return; }
+    store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
@@ -1196,6 +1208,9 @@ unsafe fn lin_map_set_slow(map: *mut LinMap, key: *mut LinString, val: *const Ta
     let slot = slot_at((*map).slots, idx, stride);
     if *ctrl_byte == CTRL_EMPTY {
         // Fresh insert.
+        if (*map).refcount >= crate::string::SHARED_FLAG {
+            crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
+        }
         order_push(map, key as u64);
         *ctrl_byte = h2;
         lin_string_inc_ref(key);
@@ -1286,6 +1301,7 @@ pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const
 #[inline(never)]
 unsafe fn lin_map_set_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if map.is_null() { return; }
+    store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
@@ -1501,6 +1517,7 @@ pub unsafe extern "C" fn lin_map_set_bytes(
     val: *const TaggedVal,
 ) {
     if map.is_null() { return; }
+    store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
@@ -1522,6 +1539,9 @@ pub unsafe extern "C" fn lin_map_set_bytes(
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             // Store the cached hash so subsequent lin_map_get fast-paths can reuse it.
             LinString::store_hash(key_str, khash);
+            if (*map).refcount >= crate::string::SHARED_FLAG {
+                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
+            }
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             set_slot_key(slot_at((*map).slots, idx, stride), key_str as u64);
@@ -1602,6 +1622,9 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
             // New key: materialise the LinString, insert the slot.
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             LinString::store_hash(key_str, khash);
+            if (*map).refcount >= crate::string::SHARED_FLAG {
+                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
+            }
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             let slot = slot_at((*map).slots, idx, stride);

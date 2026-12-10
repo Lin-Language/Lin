@@ -159,6 +159,9 @@ pub struct Codegen<'ctx> {
     /// any function reachable from a thunk — and any function can be (ADR-027, doc §2.4.3
     /// option a). Conservatively program-wide; the non-async hot path keeps `nounwind`.
     uses_async: bool,
+    /// The program can run Lin code on other threads, so every top-level `val` it defines is sealed
+    /// immortal as it is stored (see `GlobalValSet`).
+    seal_globals: bool,
     /// `--debug`: emit DWARF line tables for source-level debugging. When false (the default) no
     /// debug metadata is produced and codegen output is byte-identical to a normal build.
     debug: bool,
@@ -233,6 +236,7 @@ impl<'ctx> Codegen<'ctx> {
             foreign_lib_paths: Vec::new(),
             ir_anon_prefix: String::new(),
             uses_async: false,
+            seal_globals: false,
             coverage: if coverage_enabled {
                 // Source path is set by set_main_source; start with empty path.
                 Some(CoverageEmitter::new(String::new()))
@@ -433,6 +437,11 @@ impl<'ctx> Codegen<'ctx> {
         if n_instrs <= Self::ALWAYSINLINE_MAX_INSTRS {
             self.add_fn_attrs(f, &["alwaysinline"]);
         }
+    }
+
+    /// Set by the driver before any module is compiled. See `seal_globals`.
+    pub fn set_seal_globals(&mut self, v: bool) {
+        self.seal_globals = v;
     }
 
     /// Set by the driver before any module is compiled, once it has scanned the whole program
@@ -1654,6 +1663,15 @@ impl<'ctx> Codegen<'ctx> {
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
+
+                if self.seal_globals
+                    && func.id == lir::FuncId(0)
+                    && self.ir_anon_prefix.is_empty()
+                    && block.id == func.blocks[0].id
+                {
+                    let enable_fn = self.get_or_declare_fn("lin_enable_store_sealing", void_ty.fn_type(&[], false));
+                    self.builder.build_call(enable_fn, &[], "").unwrap();
+                }
 
                 // Coverage: increment this block's counter on entry.
                 if let (Some(profc), Some(&k)) = (profc, block_counter.get(&block.id)) {
@@ -3695,6 +3713,21 @@ impl<'ctx> Codegen<'ctx> {
                                 debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a global");
                                 let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);
                                 self.builder.store(glob.as_pointer_value(), v);
+                                // In a program that can spawn threads, a top-level `val` is a program-lifetime
+                                // global every thread can read: seal its graph so concurrent reads never touch
+                                // a mortal, non-atomic count. A once-guarded module's initialiser seals the
+                                // same value right after this store, which is then a no-op.
+                                if *immutable && self.seal_globals && v.is_pointer_value() {
+                                    let kind = lin_ir::lower::cell_content_kind(ty).code();
+                                    if kind != 0 && kind != 6 {
+                                        let imm_fn = self.get_or_declare_fn(
+                                            "lin_immortalize",
+                                            self.context.void_type().fn_type(&[ptr_ty.into(), self.context.i8_type().into()], false),
+                                        );
+                                        let kind_v = self.context.i8_type().const_int(kind as u64, false);
+                                        self.builder.build_call(imm_fn, &[v.into(), kind_v.into()], "").unwrap();
+                                    }
+                                }
                             }
                         }
                         Instruction::GlobalValGet { dst, slot, ty, immutable } => {

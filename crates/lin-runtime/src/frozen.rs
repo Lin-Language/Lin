@@ -85,7 +85,27 @@ pub(crate) unsafe fn freeze_string(s: *mut LinString) {
     // READ-ONLY rodata (with refcount already == IMMORTAL_RC; see codegen `compile_string_lit`).
     // Writing their refcount would segfault. An already-immortal string needs no sealing anyway.
     if !s.is_null() && (*s).refcount < IMMORTAL_RC {
+        note_global_node(s as usize);
         (*s).refcount = IMMORTAL_RC;
+    }
+}
+
+/// True for a refcount word in the shared (atomic) range, below frozen.
+#[inline]
+pub(crate) fn is_shared_rc(rc: u32) -> bool {
+    rc >= crate::string::SHARED_FLAG && rc < IMMORTAL_RC
+}
+
+/// True when a node needs no sealing in the current mode. A value sealed because a global holds it
+/// (`SHARED_FLAG`) is still unfrozen: `frozen()` walks it again to make it immutable.
+#[inline]
+pub(crate) fn already_sealed(rc: u32) -> bool {
+    if !KEEP_LAYOUT.with(|k| k.get()) {
+        rc == IMMORTAL_RC
+    } else if SEAL_STORES.load(std::sync::atomic::Ordering::Relaxed) {
+        rc >= crate::string::SHARED_FLAG
+    } else {
+        rc >= IMMORTAL_RC
     }
 }
 
@@ -94,7 +114,7 @@ pub(crate) unsafe fn freeze_string(s: *mut LinString) {
 /// For 0xFD pointer-backed sealed-record arrays: REPACK to 0xFE inline before sealing (see
 /// module-level doc for rationale and sequence).
 pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
-    if arr.is_null() || (*arr).refcount >= IMMORTAL_RC {
+    if arr.is_null() || already_sealed((*arr).refcount) {
         return; // null or already frozen (also breaks any accidental sharing/cycle)
     }
     // Repack 0xFD → 0xFE BEFORE setting IMMORTAL_RC: the repack modifies the array header
@@ -160,10 +180,12 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
             }
         }
         // Fall through: the elements' heap fields were frozen above; seal the array header.
-        (*arr).refcount = IMMORTAL_RC;
+        note_global_node(arr as usize);
+        (*arr).refcount = seal_rc_for((*arr).refcount);
         return;
     }
-    (*arr).refcount = IMMORTAL_RC;
+    note_global_node(arr as usize);
+    (*arr).refcount = seal_rc_for((*arr).refcount);
     if (*arr).elem_tag == 0xFF {
         let len = (*arr).len as usize;
         for i in 0..len {
@@ -288,7 +310,7 @@ unsafe fn repack_ptr_array_to_inline(arr: *mut LinArray) {
 /// Mirrors `freeze_sealed` but operates on a payload pointer (no refcount field, no size field).
 /// `desc` is the heap-only field descriptor (the same format walked by `release_payload_fields`
 /// in sealed.rs). NULL descriptor → no heap fields → no-op.
-unsafe fn freeze_sealed_payload(payload: *mut u8, desc: *const u8) {
+pub(crate) unsafe fn freeze_sealed_payload(payload: *mut u8, desc: *const u8) {
     if payload.is_null() || desc.is_null() {
         return;
     }
@@ -320,10 +342,11 @@ unsafe fn freeze_slot(slot: crate::sealed::Slot) {
 
 /// Recursively seal a `LinMap` (string-keyed open object, TAG_MAP) immortal.
 pub(crate) unsafe fn freeze_map(map: *mut LinMap) {
-    if map.is_null() || (*map).refcount >= IMMORTAL_RC {
+    if map.is_null() || already_sealed((*map).refcount) {
         return;
     }
-    (*map).refcount = IMMORTAL_RC;
+    note_global_node(map as usize);
+    (*map).refcount = seal_rc_for((*map).refcount);
     // Only a STRING-keyed map's `key_bits` is a `LinString*` to freeze. For an INT-keyed map
     // (`{ UInt32: … }` / `{ Int64: … }`, e.g. a GTFS `dates`/`days` calendar) `key_bits` is the raw
     // integer key — freezing it as a string pointer dereferences the integer and segfaults (a
@@ -393,15 +416,36 @@ unsafe fn freeze_payload(tag: u8, payload: u64) {
 /// `sealed::release_heap_fields`' descriptor walk but immortal-seals instead of releasing.
 /// (Kept here, not in sealed.rs, so the freeze walk and the drop walk don't share a file during the
 /// reset; the planned TagClass walker unification — docs/TODO.md B2 — will merge these.)
+/// The refcount a node receives when sealed: shared (atomic, still writable and freed when its count
+/// reaches zero) while a module global's graph is promoted in a threaded program, immortal otherwise.
+/// Under the ASan runtime, record a node sealed for a global so LeakSanitizer keeps seeing it as
+/// reachable after the global overwrites the field that held it (sealed values are never freed).
+#[inline]
+pub(crate) fn note_global_node(_p: usize) {
+    #[cfg(feature = "lsan-roots")]
+    if KEEP_LAYOUT.with(|k| k.get()) {
+        FROZEN_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(_p);
+    }
+}
+
+pub(crate) fn seal_rc_for(cur: u32) -> u32 {
+    if KEEP_LAYOUT.with(|k| k.get()) && SEAL_STORES.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::string::SHARED_FLAG | cur
+    } else {
+        IMMORTAL_RC
+    }
+}
+
 pub(crate) unsafe fn freeze_sealed(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
     let rc = ptr as *mut u32;
-    if *rc >= IMMORTAL_RC {
+    if already_sealed(*rc) {
         return; // already frozen — also breaks any accidental sharing/cycle
     }
-    *rc = IMMORTAL_RC;
+    note_global_node(ptr as usize);
+    *rc = seal_rc_for(*rc);
     // heap_desc @ offset 8; NULL for a scalar-only record.
     let desc = *((ptr.add(8)) as *const *const u8);
     if desc.is_null() {
@@ -461,6 +505,49 @@ unsafe fn immortalize_word(ptr: *mut u8, kind: u8) {
         CAP_CLOSURE => immortalize_closure(ptr),
         _ => {}
     }
+}
+
+/// Set at program start when the program can run Lin code on other threads. Until then a store into
+/// an immortal container leaves the value alone: a single-threaded program has nothing to race with.
+pub(crate) static SEAL_STORES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[no_mangle]
+pub extern "C" fn lin_enable_store_sealing() {
+    SEAL_STORES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A value of `transfer::CAP_*` kind `kind` was written into the sealed record `rec` by a direct
+/// field-slot store: seal it when the record is global-sealed (frozen records reject the write).
+#[no_mangle]
+pub unsafe extern "C" fn lin_seal_stored(rec: *const u8, ptr: *mut u8, kind: u8) {
+    if !rec.is_null() && is_shared_rc(*(rec as *const u32)) && SEAL_STORES.load(std::sync::atomic::Ordering::Relaxed) {
+        lin_immortalize(ptr, kind);
+    }
+}
+
+/// A value is being stored into a container that is already immortal (a module global's aggregate
+/// after its once-initialiser ran): the container is shared by every thread, so what it holds must
+/// be immortal too or readers on different threads would retain and release it with plain,
+/// non-atomic counts. Seals the stored value in place, keeping its layout so later mutation through
+/// the owner's reference stays visible.
+#[inline]
+pub(crate) unsafe fn immortalize_stored(tag: u8, payload: u64) {
+    if !SEAL_STORES.load(std::sync::atomic::Ordering::Relaxed) || payload == 0 || !matches!(tag, TAG_STR | TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE | TAG_FUNCTION) {
+        return;
+    }
+    let prev = KEEP_LAYOUT.with(|k| k.replace(true));
+    freeze_root(tag, payload);
+    KEEP_LAYOUT.with(|k| k.set(prev));
+}
+
+/// `immortalize_stored` for a packed (0xFE) slot's heap fields.
+pub(crate) unsafe fn immortalize_stored_payload(payload: *mut u8, desc: *const u8) {
+    if !SEAL_STORES.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let prev = KEEP_LAYOUT.with(|k| k.replace(true));
+    freeze_sealed_payload(payload, desc);
+    KEEP_LAYOUT.with(|k| k.set(prev));
 }
 
 /// Seal a closure and everything it captured.
@@ -973,6 +1060,114 @@ mod tests {
 
             crate::tagged::lin_tagged_free_box(boxed);
             // Shells are IMMORTAL — not freed (program-lifetime semantics for frozen graphs).
+        }
+    }
+
+    /// A value stored into an immortal map or array (a module global's container) becomes
+    /// immortal; a store into an ordinary container leaves the value mortal.
+    #[test]
+    fn store_into_immortal_container_immortalizes_the_value() {
+        lin_enable_store_sealing();
+        use crate::array::{lin_array_push, lin_array_release};
+        use crate::map::{lin_map_alloc, lin_map_set, KEY_KIND_STRING};
+        use crate::string::lin_string_literal;
+        unsafe {
+            let key = lin_string_literal(b"k".as_ptr(), 1);
+
+            let mortal_map = lin_map_alloc(0, KEY_KIND_STRING);
+            let inner = lin_array_alloc(4);
+            let tv = crate::tagged::TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: inner as u64 };
+            lin_map_set(mortal_map, key, &tv);
+            assert!((*inner).refcount < IMMORTAL_RC, "a mortal container must not immortalise its values");
+
+            let shared_map = lin_map_alloc(0, KEY_KIND_STRING);
+            freeze_map(shared_map);
+            lin_map_set(shared_map, key, &tv);
+            assert!((*inner).refcount >= crate::string::SHARED_FLAG, "map store into a sealed map");
+
+            let shared_arr = lin_array_alloc(4);
+            freeze_array(shared_arr);
+            let pushed = lin_array_alloc(4);
+            let cell = pushed as u64;
+            lin_array_push(shared_arr, &cell as *const u64 as *const u8, TAG_ARRAY);
+            assert!((*pushed).refcount >= crate::string::SHARED_FLAG, "array push into a sealed array");
+
+            lin_array_release(shared_arr);
+        }
+    }
+
+    /// A shared (global-reachable) array keeps an atomic count: promoting it preserves the count,
+    /// transfer shares it with a retain, `lin_array_adopt_contents` converts it in place, and
+    /// `frozen()` later makes it immortal. Retain/release from many threads balance exactly.
+    #[test]
+    fn shared_array_has_atomic_counts_and_is_shared_on_transfer() {
+        use crate::array::{lin_array_adopt_contents, lin_array_release};
+        use crate::string::{rc_release_raw, rc_retain_raw, SHARED_FLAG};
+        lin_enable_store_sealing();
+        unsafe {
+            let global = lin_array_alloc(4);
+            let prev = KEEP_LAYOUT.with(|k| k.replace(true));
+            freeze_array(global);
+            KEEP_LAYOUT.with(|k| k.set(prev));
+            assert_eq!((*global).refcount, SHARED_FLAG | 1);
+
+            let addr = global as usize;
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    std::thread::spawn(move || {
+                        let p = addr as *mut u32;
+                        for _ in 0..100_000 {
+                            rc_retain_raw(p);
+                            assert!(!rc_release_raw(p));
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!((*global).refcount, SHARED_FLAG | 1, "concurrent retain/release balance");
+
+            let copy = crate::transfer::clone_array(global);
+            assert_eq!(copy, global, "a shared array is shared by reference, retained");
+            assert_eq!((*global).refcount, SHARED_FLAG | 2);
+            lin_array_release(copy);
+            assert_eq!((*global).refcount, SHARED_FLAG | 1);
+
+            let fresh = lin_array_alloc(4);
+            (*fresh).len = 2;
+            assert_eq!(lin_array_adopt_contents(global, fresh), global);
+            assert_eq!((*global).len, 2, "contents adopted into the shared array");
+            assert_eq!((*global).refcount, SHARED_FLAG | 2);
+            lin_array_release(global);
+
+            let frozen = lin_array_alloc(4);
+            freeze_array(frozen);
+            assert_eq!((*frozen).refcount, IMMORTAL_RC);
+            assert_eq!(crate::transfer::clone_array(frozen), frozen, "frozen arrays are shared");
+            let fresh2 = lin_array_alloc(4);
+            assert_eq!(lin_array_adopt_contents(frozen, fresh2), fresh2);
+        }
+    }
+
+    /// A value written into a shared record is promoted; `frozen()` of the same record makes it immortal.
+    #[test]
+    fn value_written_into_shared_record_is_promoted() {
+        lin_enable_store_sealing();
+        unsafe {
+            let rec = lin_sealed_alloc(SEALED_HEADER + 8, std::ptr::null(), std::ptr::null());
+            let prev = KEEP_LAYOUT.with(|k| k.replace(true));
+            freeze_sealed(rec);
+            KEEP_LAYOUT.with(|k| k.set(prev));
+            assert_eq!(*(rec as *const u32), crate::string::SHARED_FLAG | 1);
+
+            let arr = lin_array_alloc(4);
+            let tv = TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: arr as u64 };
+            crate::sealed::seal_stored_into_global_record(rec, &tv as *const TaggedVal as *const u8);
+            assert!(crate::frozen::is_shared_rc((*arr).refcount));
+
+            freeze_sealed(rec);
+            assert_eq!(*(rec as *const u32), IMMORTAL_RC, "frozen() upgrades a shared record");
         }
     }
 }

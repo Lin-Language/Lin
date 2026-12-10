@@ -222,6 +222,13 @@ unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
 /// Atomic init-flag: 0=unchecked, 1=checked.
 static RC_COUNT_CHECKED: AtomicBool = AtomicBool::new(false);
 
+/// Out-of-line half of an inline retain for a count at or above `SHARED_FLAG`: atomic for a shared
+/// value, inert for an immortal one.
+#[no_mangle]
+pub unsafe extern "C" fn lin_rc_shared_retain(ptr: *mut u32) {
+    crate::string::rc_retain_raw(ptr);
+}
+
 #[no_mangle]
 pub extern "C" fn lin_rc_retain(ptr: *mut u32) {
     // Lazy init: check env var exactly once.
