@@ -54801,3 +54801,52 @@ print(k(-1.0))
     assert_eq!(out, vec!["3", "null", "3.0", "null"]);
 }
 
+
+fn map_wide_record_program(slot: &str, body: &str) -> String {
+    format!(
+        r#"import {{ print }} from "std/io"
+type Narrow = {{ "type": String }}
+val main = (s: String) =>
+  val jx: AnyVal = 0
+  val wide = {{ "type": s, "extra": 99, "blob": jx }}
+  var m: {{ String: {slot} }} = {{}}
+  m["key"] = wide
+  wide["type"] = "changed"
+{body}
+main("orig")
+"#
+    )
+}
+
+// A wider record stored into a typed map is projected into the map's value layout at the store: reads see
+// the narrow record, sharing with the source is severed, and the extra fields are gone. The build-and-run
+// check asserts the behaviour everywhere; under ASan with leak detection the repeated reads must also leave
+// no projected struct behind (the leak-count runtime does not see these allocations, so there is no
+// allocation-count check).
+#[test]
+fn test_map_store_of_wider_record_projects_once() {
+    let bare = map_wide_record_program(
+        "Narrow",
+        r#"  val a = m["key"]["type"]
+  val b = m["key"]["type"]
+  print("${a} ${b} ${m["key"]["extra"] ?? "none"}")"#,
+    );
+    let nullable = map_wide_record_program(
+        "Narrow | Null",
+        r#"  val r = m["key"]
+  val t = match r
+    is Null => "absent"
+    else => r["type"]
+  val u = match m["key"]
+    is Null => "absent"
+    else => "present"
+  print("${t} ${t} ${u}")"#,
+    );
+    for (src, expected) in [(&bare, "orig orig none"), (&nullable, "orig orig present")] {
+        assert_eq!(run(src), vec![expected], "{src}");
+        if let Some(output) = run_asan_case(src, true, true) {
+            assert_eq!(output, vec![expected], "{src}");
+        }
+    }
+}
+
