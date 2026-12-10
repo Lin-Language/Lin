@@ -66,6 +66,11 @@ fn note_alloc(size: usize) {
         unsafe {
             libc::atexit(report);
         }
+        // std allocates the main thread's `Thread` handle the first time it needs it (the first mpsc
+        // receive that actually blocks) and never frees it. Whether a program blocks depends on thread
+        // timing, so left lazy it adds one live allocation to some runs and not others. Creating it
+        // here, before any program work, makes it part of the constant baseline.
+        let _ = std::thread::current();
     }
 }
 
