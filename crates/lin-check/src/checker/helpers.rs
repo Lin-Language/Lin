@@ -105,6 +105,20 @@ pub(crate) fn check_int_literal_fits(v: i64, ty: &Type, span: Span) -> Result<()
     Ok(())
 }
 
+/// A pattern `Error` arm cancels a structural Error SUBTYPE in the actual union, not only the exact
+/// `Error` shape: a record whose `"type"` field is the literal `"error"` and which has a `String`
+/// `"message"` (`{ "type": "error", "message": String, "code": Int32 }`) is always matched by the
+/// runtime `is Error` discriminant (`{ "type": "error", "message": _ }`), so `T | Error | Null`
+/// against `Int32 | ME` binds `T = Int32` (`unwrapOr`, ADR-142).
+fn cancels_as_error(pattern: &Type, actual: &Type) -> bool {
+    if pattern != &crate::resolve::error_type() {
+        return false;
+    }
+    let Type::Object { fields, .. } = actual else { return false };
+    matches!(fields.get("type"), Some(Type::StrLit(s)) if s == "error")
+        && matches!(fields.get("message"), Some(Type::Str))
+}
+
 /// Collect TypeVar substitutions from matching `actual` against `pattern`.
 /// E.g., matching `Iterator<Int32>` against `Iterator<TypeVar(9010)>` yields `9010 -> Int32`.
 /// TypeVar(u32::MAX) is the special `AnyVal` wildcard — never substituted.
@@ -224,7 +238,9 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
             // `Int32 | String` binds `T = Int32`. Mirrors lin-ir's `collect_subs` leftover rule.
             let stripped: Option<Type> = match actual {
                 Type::Union(ats) => {
-                    let cancels = |a: &Type| pts.iter().any(|p| !p.contains_type_var() && p == a);
+                    let cancels = |a: &Type| {
+                        pts.iter().any(|p| !p.contains_type_var() && (p == a || cancels_as_error(p, a)))
+                    };
                     let rest: Vec<Type> = ats.iter().filter(|a| !cancels(a)).cloned().collect();
                     if rest.is_empty() || rest.len() == ats.len() { None } else { Some(Type::flatten_union(rest)) }
                 }

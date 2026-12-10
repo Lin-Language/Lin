@@ -485,10 +485,19 @@ impl<'ctx> Codegen<'ctx> {
         let ok_bb = self.context.append_basic_block(llvm_fn, "av_expect_ok");
         match primary {
             Some(tag) => {
-                let t = self.builder.call(self.rt.get_tag, &[val.into()], "av_tag")
-                    .try_as_basic_value().unwrap_basic().into_int_value();
+                // The hot path is call-free: a null test and an inline load of the box's tag byte
+                // (`TaggedVal.tag`, offset 0; a null box is `Null`, which no primary tag equals). A
+                // miss goes to the cold out-of-line check, weighted as unlikely.
+                let p = val.into_pointer_value();
+                let load_bb = self.context.append_basic_block(llvm_fn, "av_expect_tag");
+                let is_null = self.builder.build_is_null(p, "av_isnull").unwrap();
+                let br = self.builder.conditional_branch(is_null, slow_bb, load_bb);
+                self.set_branch_weights(br, 1, 2000);
+                self.builder.position_at_end(load_bb);
+                let t = self.builder.build_load(i8_ty, p, "av_tag").unwrap().into_int_value();
                 let hit = self.builder.int_compare(inkwell::IntPredicate::EQ, t, i8_ty.const_int(tag as u64, false), "av_hit");
-                self.builder.conditional_branch(hit, ok_bb, slow_bb);
+                let br = self.builder.conditional_branch(hit, ok_bb, slow_bb);
+                self.set_branch_weights(br, 2000, 1);
             }
             None => {
                 self.builder.unconditional_branch(slow_bb);
@@ -515,6 +524,18 @@ impl<'ctx> Codegen<'ctx> {
         );
         self.builder.unconditional_branch(ok_bb);
         self.builder.position_at_end(ok_bb);
+    }
+
+    /// Attach `!prof !{"branch_weights", then, else}` to a conditional branch (a cold edge is weighted
+    /// down so LLVM lays its block out of line).
+    fn set_branch_weights(&self, br: inkwell::values::InstructionValue<'ctx>, then_w: u32, else_w: u32) {
+        let i32_ty = self.context.i32_type();
+        let md = self.context.metadata_node(&[
+            self.context.metadata_string("branch_weights").into(),
+            i32_ty.const_int(then_w as u64, false).into(),
+            i32_ty.const_int(else_w as u64, false).into(),
+        ]);
+        let _ = br.set_metadata(md, self.context.get_kind_id("prof"));
     }
 
     /// Unbox a tagged union pointer to the concrete type `target_ty`.

@@ -52068,6 +52068,38 @@ fn test_push_of_a_record_into_an_anyval_flat_array_is_memory_safe() {
     }
 }
 
+/// #529 round-4 review: a decode-or-null `if` (`else null` is left to inference) converts the record
+/// literal's `AnyVal` field like the pushed-down form, so it builds against `P | Null` as on master.
+#[test]
+fn test_if_else_null_record_literal_with_anyval_field_is_a_checked_unbox() {
+    let src = |call: &str| {
+        format!(
+            "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\ntype P = {{ \"x\": Int32 }}\nval mk = (j: AnyVal, c: Int32): P | Null => if c == 1 then {{ \"x\": j[\"b\"] }} else null\nprint(toString({call}))\n"
+        )
+    };
+    assert_eq!(run(&src("mk({ \"b\": 5 }, 1)")), vec![r#"{"x": 5}"#]);
+    assert_eq!(run(&src("mk({ \"b\": 5 }, 2)")), vec!["null"]);
+    let err = run_expecting_fault(&src("mk({ \"b\": \"s\" }, 1)"));
+    assert!(err.contains("AnyVal value used as Int32 is String"), "{err}");
+}
+
+/// #529 round-4 review: `unwrapOr`'s `Error` arm cancels a structural Error subtype (a record whose
+/// `"type"` is the literal `"error"`), so `Int32 | ME` binds `T = Int32`.
+#[test]
+fn test_unwrapor_cancels_a_structural_error_subtype() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { unwrapOr } from "std/object"
+type ME = { "type": "error", "message": String, "code": Int32 }
+val k = (s: String): Int32 | ME => if s == "" then { "type": "error", "message": "m", "code": 1 } else 3
+val z: Int32 = k("").unwrapOr(9)
+val y: Int32 = k("a").unwrapOr(9)
+print(toString(z + 1))
+print(toString(y + 1))
+"#;
+    assert_eq!(run(src), vec!["10", "4"]);
+}
+
 /// #529 review: a computed-key map literal's values are converted like a static key's (ADR-143), so an
 /// `AnyVal` value into `{ String: Int32 }` is a checked unbox.
 #[test]

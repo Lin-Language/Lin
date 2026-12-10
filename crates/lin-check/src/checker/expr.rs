@@ -824,6 +824,15 @@ impl Checker {
         } else {
             inferred
         };
+        // ADR-143: an inferred `if` (an `else null` branch is left to inference above) whose other
+        // branch is a record literal with `AnyVal` fields — `if c then { "x": j["b"] } else null`
+        // against `P | Null` — gets the same checked conversion of those fields as the pushed-down
+        // form, before the compatibility check (which would reject `{ "x": AnyVal } | Null`).
+        let inferred = if matches!(inferred, TypedExpr::If { .. }) {
+            self.coerce_literal_dynamic_parts(inferred, expected)
+        } else {
+            inferred
+        };
         let actual_ty = inferred.ty();
 
         // Refine a fresh `arrayAllocate(n)` against an `Array(_)` expectation (Phase 4.5). The
