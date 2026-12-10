@@ -580,11 +580,8 @@ pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *
                 let s = v as *const LinString;
                 ((*s).data.as_ptr(), (*s).len as usize)
             }
-            PART_I64 | PART_U64 => {
-                let mut tmp = [0u8; 24];
-                let start = if kind == PART_I64 { fmt_i64_into(v as i64, &mut tmp) } else { fmt_u64_into(v, &mut tmp) };
-                scratch.put(&tmp[start..])
-            }
+            PART_I64 => (std::ptr::null(), dec_len_i64(v as i64)),
+            PART_U64 => (std::ptr::null(), dec_len_u64(v)),
             PART_F64 | PART_F32 => {
                 let f = if kind == PART_F64 { f64::from_bits(v) } else { f32_display_f64(f32::from_bits(v as u32)) };
                 let mut buf = StackBuf::new();
@@ -607,7 +604,16 @@ pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *
     let mut dst = (*ptr).data.as_mut_ptr();
     for i in 0..n {
         let (p, len) = (*slots.add(i)).assume_init();
-        std::ptr::copy_nonoverlapping(p, dst, len);
+        if p.is_null() {
+            let v = *vals.add(i);
+            if *kinds.add(i) == PART_I64 {
+                write_i64_at(dst, len, v as i64);
+            } else {
+                write_u64_at(dst, len, v);
+            }
+        } else {
+            std::ptr::copy_nonoverlapping(p, dst, len);
+        }
         dst = dst.add(len);
     }
     ptr
@@ -1013,6 +1019,52 @@ fn fmt_i64_into(n: i64, out: &mut [u8; 24]) -> usize {
         out[i] = b'-';
     }
     i
+}
+
+#[inline(always)]
+fn dec_len_u64(n: u64) -> usize {
+    n.checked_ilog10().map_or(1, |l| l as usize + 1)
+}
+
+#[inline(always)]
+fn dec_len_i64(n: i64) -> usize {
+    dec_len_u64(n.unsigned_abs()) + (n < 0) as usize
+}
+
+const DIGIT_PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Write the `len`-byte decimal form of `n` (as sized by `dec_len_u64`) at `dst`.
+#[inline(always)]
+unsafe fn write_u64_at(dst: *mut u8, len: usize, mut n: u64) {
+    let mut i = len;
+    while n >= 100 {
+        let r = (n % 100) as usize * 2;
+        n /= 100;
+        i -= 2;
+        *dst.add(i) = DIGIT_PAIRS[r];
+        *dst.add(i + 1) = DIGIT_PAIRS[r + 1];
+    }
+    if n >= 10 {
+        let r = n as usize * 2;
+        *dst.add(i - 2) = DIGIT_PAIRS[r];
+        *dst.add(i - 1) = DIGIT_PAIRS[r + 1];
+    } else {
+        *dst.add(i - 1) = b'0' + n as u8;
+    }
+}
+
+#[inline(always)]
+unsafe fn write_i64_at(dst: *mut u8, len: usize, n: i64) {
+    if n < 0 {
+        *dst = b'-';
+        write_u64_at(dst.add(1), len - 1, n.unsigned_abs());
+    } else {
+        write_u64_at(dst, len, n as u64);
+    }
 }
 
 /// `toString` of a statically-typed Float32: shortest f32 round-trip decimal, `.0` kept.
@@ -2326,7 +2378,7 @@ mod build_parts_tests {
 
     #[test]
     fn scalar_formatters_match_std_formatting() {
-        let ints = [0i64, 1, -1, 9, 10, -10, 12345, i64::MAX, i64::MIN, i64::MIN + 1];
+        let ints = [0i64, 1, -1, 9, 10, -10, 99, 100, 101, -100, 999, 10000, 12345, i64::MAX, i64::MIN, i64::MIN + 1];
         let floats = [0.0, -0.0, 1.0, -1.0, 0.5, 2.5e-5, 1e14, 999999999999999.0, 1e15, 1e21, 123456.789, f64::MAX, f64::MIN, 5e-324, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
         unsafe {
             for &n in &ints {
