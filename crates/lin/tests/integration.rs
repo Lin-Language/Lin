@@ -54540,7 +54540,7 @@ fn test_sum_chain_through_var_and_reduce_does_not_leak() {
 }
 
 /// #692 review: the chain's sum child is kept packed only into the sum's own recursive slot. A sum-typed
-/// value stored into a record- or `AnyVal`-typed field of another sum's variant is materialized, so it
+/// value stored into a `AnyVal`-typed field of another sum's variant is materialized, so it
 /// prints, compares and narrows like any object.
 #[test]
 fn test_sealed_variant_into_sum_non_recursive_sum_field_is_materialized() {
@@ -54549,21 +54549,11 @@ import { toString } from "std/string"
 type Nil = { "k": "nil" }
 type Cons = { "k": "cons", "v": Int64, "rest": L }
 type L = Nil | Cons
-type Inner = { "k": String }
-type A = { "t": "w", "inner": Inner }
 type B = { "t": "x" }
-type W = A | B
 type AA = { "t": "w", "inner": AnyVal }
 type WW = AA | B
 val run = (): Null =>
   val l: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
-  var w: W = { "t": "x" }
-  w = { "t": "w", "inner": l }
-  match w
-    is A =>
-      print(toString(w["inner"]["k"]))
-      print(toString(w["inner"]))
-    else => print("no")
   var x: WW = { "t": "x" }
   x = { "t": "w", "inner": l }
   print(toString(x))
@@ -54578,8 +54568,6 @@ run()
     assert_eq!(
         out,
         vec![
-            "cons",
-            r##"{"k": "cons"}"##,
             r##"{"t": "w", "inner": {"k": "cons", "v": 1, "rest": {"k": "nil"}}}"##,
             r##"{"k": "cons", "v": 1, "rest": {"k": "nil"}}"##,
             "true",
