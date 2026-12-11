@@ -230,6 +230,25 @@ pub enum Intrinsic {
     },
 }
 
+impl Intrinsic {
+    /// The intrinsic runs a thunk under an async boundary (a thread, a worker or a request handler) that
+    /// catches a runtime fault.
+    pub fn spawns_threads(&self) -> bool {
+        matches!(
+            self,
+            Intrinsic::Async
+                | Intrinsic::Parallel
+                | Intrinsic::Race
+                | Intrinsic::Timeout
+                | Intrinsic::Retry
+                | Intrinsic::ThreadPool
+                | Intrinsic::Worker
+                | Intrinsic::Serve
+                | Intrinsic::StreamPromise
+        )
+    }
+}
+
 /// How a closure env releases one captured slot when the closure is freed (ADR-041: owning
 /// captures). The env owns one reference per owning capture; `lin_closure_release` walks the
 /// emitted capture descriptor and applies the matching release.
@@ -871,6 +890,13 @@ pub struct LinModule {
 }
 
 impl LinModule {
+    /// Some function of the module calls an intrinsic that spawns an async boundary.
+    pub fn spawns_threads(&self) -> bool {
+        self.functions.iter().any(|f| {
+            f.blocks.iter().any(|b| b.instructions.iter().any(|i| matches!(i, Instruction::CallIntrinsic { intrinsic, .. } if intrinsic.spawns_threads())))
+        })
+    }
+
     pub fn function(&self, id: FuncId) -> Option<&LinFunction> {
         self.functions.iter().find(|f| f.id == id)
     }

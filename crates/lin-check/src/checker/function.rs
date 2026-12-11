@@ -1458,6 +1458,17 @@ impl Checker {
             // return coercion). Recording the narrower body type left the closure returning an
             // `i8` where the caller reads an `i32` (`lin_box_int32(i8)` — invalid LLVM).
             expected_ret.clone()
+        } else if Type::sum_type_eligible(expected_ret)
+            && !expected_ret.contains_type_var()
+            && !body_ty.contains_type_var()
+            && !body_ty.is_any_val()
+            && (body_ty == *expected_ret || matches!(body_ty, Type::Object { .. }))
+            && self.types_compatible(&body_ty, expected_ret)
+        {
+            // The context fixes the return to a concrete sum type (`reduce`'s accumulator) and the body
+            // is one of its variant records or the sum itself: the lambda returns the sum, so the packed
+            // node is built directly.
+            expected_ret.clone()
         } else {
             body_ty
         };
