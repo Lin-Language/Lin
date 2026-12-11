@@ -551,3 +551,21 @@ fn test_narrowed_union_member_reboxed_into_union_keeps_one_box() {
     assert!(total_big - total < 20000, "per-iteration allocations: {total} -> {total_big}");
     assert_eq!(run(NARROW_REBOX), vec!["529 2671"]);
 }
+
+#[test]
+fn test_fresh_record_whose_borrowed_read_outlives_a_second_call_compiles_and_runs() {
+    let src = dps_program(
+        r#"
+val nest = (i: Int32, s: String): Cur =>
+  val x = mk(s, i)
+  val y = mk(x["node"], i + 1)
+  if i > 0 then y else x
+val u = (i: Int32): Int32 => nest(i, "a long string to avoid small-string opts")["pos"]
+print(toString(u(0)))
+print(toString(u(5)))
+"#,
+    );
+    let ir = build_ir(&src);
+    assert!(!ir.contains("nest$dps"), "two records alive across the second call cannot share one destination:\n{ir}");
+    assert_eq!(run(&src), vec!["1", "7"]);
+}

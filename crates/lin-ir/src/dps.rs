@@ -308,12 +308,54 @@ fn class_values_never_coexist(func: &LinFunction, uf: &mut UnionFind, roots: &Ha
             _ => vec![],
         }
     };
+    // Reference counting places a member's release anywhere after its last use, up to the function exit (a borrowed
+    // field read keeps its base alive for as long as the value read is used). Before that pass runs the release
+    // point is unknown, so a member is taken to live from its definition to every exit it can reach: the members
+    // maybe defined at an exit are live-out of it.
+    // A member a `Phi` of the successor takes over on an edge lives on as the phi's result, so it leaves the set
+    // along that edge only.
+    let mut phi_taken: HashMap<(usize, usize), HashSet<Temp>> = HashMap::new();
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for instr in &b.instructions {
+            if let Instruction::Phi { incomings, .. } = instr {
+                for (t, pred) in incomings {
+                    if let Some(&pi) = index.get(pred) {
+                        phi_taken.entry((pi, bi)).or_default().insert(*t);
+                    }
+                }
+            }
+        }
+    }
+    let mut def_out: Vec<HashSet<Temp>> = vec![HashSet::new(); n];
+    loop {
+        let mut changed = false;
+        for bi in 0..n {
+            let mut inn: HashSet<Temp> = HashSet::new();
+            for (pi, p) in func.blocks.iter().enumerate() {
+                if succs(&p.terminator).iter().any(|s| index.get(s) == Some(&bi)) {
+                    let taken = phi_taken.get(&(pi, bi));
+                    inn.extend(def_out[pi].iter().copied().filter(|t| taken.is_none_or(|k| !k.contains(t))));
+                }
+            }
+            inn.extend(defs[bi].iter().copied());
+            if inn != def_out[bi] {
+                def_out[bi] = inn;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     let mut live_in: Vec<HashSet<Temp>> = vec![HashSet::new(); n];
     let mut live_out: Vec<HashSet<Temp>> = vec![HashSet::new(); n];
     loop {
         let mut changed = false;
         for bi in (0..n).rev() {
             let mut out: HashSet<Temp> = edge_uses[bi].clone();
+            if succs(&func.blocks[bi].terminator).is_empty() {
+                out.extend(def_out[bi].iter().copied());
+            }
             for s in succs(&func.blocks[bi].terminator) {
                 if let Some(&si) = index.get(&s) {
                     out.extend(live_in[si].iter().copied());
