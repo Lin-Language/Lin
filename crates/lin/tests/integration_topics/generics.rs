@@ -115,3 +115,55 @@ print(toString(inner([true])))
     let (_, out) = run_with_spec_budget(src, "1");
     assert_eq!(out, vec!["1", "2", "12", "12", "12"]);
 }
+
+/// A generic function named where the context fixes the function type (an annotated array literal, the
+/// branches of an annotated `if`, an annotated `val`, a call argument that is an array of them) is
+/// instantiated at that type.
+#[test]
+fn test_generic_function_value_is_instantiated_at_the_annotated_context() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter } from "std/iter"
+import { length } from "std/array"
+val isE = <T>(x: T): Boolean =>
+  match x
+    is Error => true
+    else => false
+val isBig = <T>(x: T): Boolean => true
+val q: ((Int32) => Boolean)[] = [isE, isBig]
+print(toString(q[0](1)))
+print(toString(q[1](1)))
+val c = true
+val p: (Int32) => Boolean = if c then isBig else isE
+print(toString(p(2)))
+val r: (String) => Boolean = isBig
+print(toString(r("a")))
+val callAll = (fs: ((Int32) => Boolean)[], n: Int32): Int32 => fs.filter(f => f(n)).length()
+print(toString(callAll([isE, isBig, isBig], 3)))
+"##);
+    assert_eq!(out, vec!["false", "true", "true", "true", "2"]);
+}
+
+#[test]
+fn test_generic_function_value_without_a_fixed_type_is_a_check_error() {
+    let prelude = r#"val isE = <T>(x: T): Boolean =>
+  match x
+    is Error => true
+    else => false
+"#;
+    for body in ["val q = [isE]\n", "val p = if true then isE else isE\n"] {
+        let err = run_expect_err(&format!("{prelude}{body}"));
+        assert!(err.contains("where its type parameters are not determined"), "{body}: got: {err}");
+        assert!(err.contains("annotate the target"), "{body}: got: {err}");
+    }
+}
+
+#[test]
+fn test_generic_call_result_without_a_fixed_type_is_a_check_error() {
+    let prelude = "import { print } from \"std/io\"\nimport { length } from \"std/array\"\nval alloc = <T>(n: Int32): (T | Null)[] => []\n";
+    let err = run_expect_err(&format!("{prelude}val a = alloc(3)\nprint(length(a))\n"));
+    assert!(err.contains("cannot infer a concrete type for the type parameter(s) of generic function 'alloc'"), "got: {err}");
+    assert!(err.contains("annotate the binding"), "got: {err}");
+    let out = run(&format!("{prelude}val a: (Int32 | Null)[] = alloc(3)\nprint(length(a))\n"));
+    assert_eq!(out, vec!["0"]);
+}

@@ -749,3 +749,78 @@ mod tests {
         assert_eq!(bind(&u(vec![t, Type::Null]), &u(vec![Type::Int32, Type::Str])), Some(u(vec![Type::Int32, Type::Str])));
     }
 }
+
+impl crate::Checker {
+    /// `val a = f(..)` with `f` generic and no annotation: when a type parameter of `f` appears in the
+    /// result but nothing the call can see pins it down, the monomorphizer has no concrete type to
+    /// instantiate `f` at and `lin build` fails. Report it here, where `lin check` can too, with the
+    /// annotation that would fix it. A type parameter of an ENCLOSING generic function (in scope here)
+    /// is legitimately still open.
+    pub(crate) fn reject_uninferable_generic_result(&self, value: &lin_parse::ast::Expr, ty: &Type) -> Result<(), Diagnostic> {
+        use lin_parse::ast::Expr;
+        let Expr::Call { func, span, .. } = value else { return Ok(()) };
+        let Expr::Ident(name, _) = func.as_ref() else { return Ok(()) };
+        if !self.generic_fn_params.contains_key(name) {
+            return Ok(());
+        }
+        fn open_ids(ty: &Type, out: &mut Vec<u32>) {
+            match ty {
+                Type::TypeVar(id) if *id >= 9001 && *id != u32::MAX => out.push(*id),
+                Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => open_ids(t, out),
+                Type::Map { key, value, .. } => {
+                    open_ids(key, out);
+                    open_ids(value, out);
+                }
+                Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().for_each(|t| open_ids(t, out)),
+                Type::Object { fields, .. } => fields.values().for_each(|t| open_ids(t, out)),
+                Type::Function { params, ret, .. } => {
+                    params.iter().for_each(|t| open_ids(t, out));
+                    open_ids(ret, out);
+                }
+                _ => {}
+            }
+        }
+        let mut ids = Vec::new();
+        open_ids(ty, &mut ids);
+        let in_scope: std::collections::HashSet<u32> = self
+            .env
+            .type_decls
+            .values()
+            .filter_map(|d| match d.body {
+                Type::TypeVar(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        if ids.iter().any(|id| !in_scope.contains(id)) {
+            return Err(Diagnostic::error(
+                *span,
+                format!("cannot infer a concrete type for the type parameter(s) of generic function '{name}' at this call"),
+            )
+            .with_help(format!("nothing at this call determines the type parameter; annotate the binding with the type you want, e.g. `val x: (Int32 | Null)[] = {name}(..)`")));
+        }
+        Ok(())
+    }
+}
+
+impl crate::Checker {
+    /// A bare generic function used as a value where nothing fixes the function type it is used at (an
+    /// element of an array literal or a branch of an `if` that is itself inferred, with no annotation or
+    /// parameter type around it). `lin build` would have no concrete type to instantiate it at, so report
+    /// it here, where `lin check` can too.
+    pub(crate) fn reject_unpinned_generic_value(&self, e: &lin_parse::ast::Expr, position: &str) -> Result<(), Diagnostic> {
+        let lin_parse::ast::Expr::Ident(name, span) = e else { return Ok(()) };
+        if self.function_typed_context || !self.generic_fn_params.contains_key(name) {
+            return Ok(());
+        }
+        match self.env.lookup(name).map(|i| &i.ty) {
+            Some(Type::Function { .. }) => Err(Diagnostic::error(
+                *span,
+                format!("generic function '{name}' is used as {position} here, where its type parameters are not determined"),
+            )
+            .with_help(format!(
+                "annotate the target with the function type you want (e.g. `val xs: ((Int32) => Boolean)[] = [{name}]`), or call `{name}` directly"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
