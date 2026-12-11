@@ -3034,7 +3034,18 @@ impl<'ctx> Codegen<'ctx> {
                             }
                             if let Some(sf) = repr.packed_struct_fields() {
                                 {
-                                    let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = fields.iter().filter_map(|(k, t)| {
+                                    let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = fields.iter().enumerate().filter_map(|(fi, (k, t))| {
+                                        // A key written twice keeps its last value (the earlier operand stays
+                                        // owned by the pass and is never stored).
+                                        if fields[fi + 1..].iter().any(|(k2, _)| k2 == k) {
+                                            return None;
+                                        }
+                                        if temp_map.get(t).is_none() {
+                                            debug_assert!(
+                                                !lin_ir::rc_insert::record_literal_field_moves(func, *dst, fields, fi),
+                                                "a record literal field the pass treats as moved has no value to store"
+                                            );
+                                        }
                                         temp_map.get(t).map(|v| {
                                             let vty = func.temp_types.get(t).cloned().unwrap_or(Type::Null);
                                             // Stage 7 / D2: a RAW nullable sealed record bound for a tagged slot
@@ -3049,7 +3060,8 @@ impl<'ctx> Codegen<'ctx> {
                                                 let boxed = self.box_value_repr(*v, &vty, true);
                                                 return (k.clone(), boxed, sf.get(k).cloned().unwrap_or(Type::TypeVar(u32::MAX)), true);
                                             }
-                                            (k.clone(), *v, vty, false)
+                                            let moved = lin_ir::rc_insert::record_literal_field_moves(func, *dst, fields, fi);
+                                            (k.clone(), *v, vty, moved)
                                         })
                                     }).collect();
                                     // Sealed-records Stage 4: the escape analysis proved this
@@ -3491,6 +3503,8 @@ impl<'ctx> Codegen<'ctx> {
                                 let upsert_key = if func.getset_fuse.contains(dst) {
                                     if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
                                         Some(UpsertKey::Bytes(data_ptr, key_len))
+                                    } else if key_ty.is_integer() {
+                                        temp_map.get(key).map(|&k| UpsertKey::Int(self.int_map_key_to_i64(k, key_ty)))
                                     } else {
                                         temp_map.get(key).map(|&k| UpsertKey::Str(k))
                                     }
