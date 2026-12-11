@@ -27,6 +27,8 @@ val p = async(() => compute())
 
 The thunk must be `() => T` (zero arguments). Thunks may not capture `var` bindings (compile-time error), and must return a transferable (JSON-shaped) value — returning a `Function` or `Iterator` is a compile-time error.
 
+A thunk also may not reach shared mutable module state, directly or through functions of the same module it calls: using a module-level `var`, or a module-level `val` holding an array, record or map that is not `frozen(...)`, is a compile-time error ("this function runs on another thread but uses module-level `val g` ... which every thread shares"). Module-level scalars, strings, functions, `Shared<T>` values and `frozen(...)` values are fine. Use `frozen(...)` for read-only data, a `Shared<T>` for state threads update, or bind the value to a local `val` and capture that. The rule covers `async`, `parallel`, `retry`, `poolAsync` and `worker` handlers alike.
+
 ## `await(promise)`
 
 Blocks the current thread until the promise resolves, returning `T | Error`:
@@ -142,7 +144,7 @@ Waits for in-progress message to finish, calls `onClose`, terminates the thread:
 close(w)
 ```
 
-Workers may close over `var` bindings (safe because messages are processed one at a time).
+Workers may close over `var` bindings (safe because messages are processed one at a time). A handler may not use a module-level `var` or a non-frozen module-level aggregate (see `async` above): that state is a program global, not a capture, so it is not copied to the worker.
 
 ## `ThreadPool`
 

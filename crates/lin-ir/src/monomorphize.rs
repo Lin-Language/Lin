@@ -266,6 +266,18 @@ fn unroll_named_nullable_binding(ty: &Type) -> Type {
     )
 }
 
+/// A binding that is the bare cycle-breaking `Named(n)` of a recursive packed record (the `T` of
+/// `iterOf(t["kids"])` over a `Tree[]` field) is that record: specialise at its sealed layout,
+/// which is what the value is (`conv::boundary`). Left `Named`, the spec's `T`-typed reads and
+/// returns took no reference and skipped the closure-ABI box, so the elements an `iterOf` copied
+/// out were freed with the source array (#737).
+fn unroll_named_record_binding(ty: &Type) -> Type {
+    let Type::Named(n) = ty else { return ty.clone() };
+    let Some(fields) = Type::named_record_fields(n) else { return ty.clone() };
+    let resolved = Type::Object { fields, sealed: true, name: Some(n.clone()) };
+    if crate::lower::is_sealed_scalar_repr(&resolved) { resolved } else { ty.clone() }
+}
+
 /// Rewrite every LEFTOVER/UNSOLVED inference `TypeVar` mentioned in `ty` (an id `< GENERIC_TV_BASE`,
 /// i.e. a fresh checker inference var that never got solved, e.g. `TypeVar(44)`) to the `u32::MAX`
 /// Json wildcard. The existing Json wildcard (`u32::MAX`) is already a wildcard and is preserved.
@@ -3431,6 +3443,31 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     for (p, a) in params.iter().zip(args.iter()) {
                         merge_arg_subs(&p.ty, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
                     }
+                    // The checker seeds the bindings from the expected result BEFORE the arguments
+                    // (ADR-085), so `val u: Int32 | Null = pick(c, 5, null)` binds `T = Int32 | Null`
+                    // where the arguments alone (later wins) give `T = Null`, which `5` does not fit.
+                    // When the argument-driven bindings do not fit every argument, take the checker's
+                    // order (#736: the `Null` spec returned `null` for every call).
+                    let fits = |subs: &HashMap<u32, Type>| {
+                        params.iter().zip(args.iter()).all(|(p, a)| {
+                            let pt = subst_type(&p.ty, subs);
+                            mentions_generic_tv(&pt)
+                                || lin_check::compat::arg_compatible_env(&a.ty(), &pt, Some(&state.bind_env), state.lenient_json)
+                        })
+                    };
+                    if !matches!(ret_type, Type::Union(_)) && !fits(&subs) {
+                        let mut seeded: HashMap<u32, Type> = HashMap::new();
+                        seed_subs(&ret_type, result_type, &mut seeded);
+                        seeded.retain(|_, t| !mentions_generic_tv(t));
+                        if !seeded.is_empty() {
+                            for (p, a) in params.iter().zip(args.iter()) {
+                                merge_arg_subs(&p.ty, &a.ty(), &mut seeded, &state.bind_env, state.lenient_json);
+                            }
+                            if fits(&seeded) {
+                                subs = seeded;
+                            }
+                        }
+                    }
                     seed_subs(&ret_type, result_type, &mut subs);
                     // A bare `AnyVal` argument against a generic tuple param binds its
                     // still-unbound type parameters to `AnyVal`, after everything else and never
@@ -3569,6 +3606,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                             *v = erase_nonconcrete_typevars(v);
                         }
                         *v = unroll_named_nullable_binding(v);
+                        *v = unroll_named_record_binding(v);
                     }
 
                     // Fully instantiated ⇔ every quantified id has a (now Json-erased) binding

@@ -67,7 +67,7 @@ val decoded = Person.fromJson(someJson)   // Person | Error
 `Error` is a built-in type, structurally equivalent to:
 
 ```lin
-{ "type": String, "message": String }
+{ "type": "error", "message": String }
 ```
 
 Fallible stdlib operations return `T | Error`, and faults inside `async` thunks surface as `Error` at `await`. Use `is Error` to detect it.
