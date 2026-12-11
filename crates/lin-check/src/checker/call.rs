@@ -1772,6 +1772,21 @@ impl Checker {
         } else {
             false
         };
+        let is_freeze = matches!(func, Expr::Ident(name, _) if name == "lin_freeze" || name == "frozen");
+        if is_freeze {
+            let globals = self.mutable_global_slots.clone();
+            for arg in &typed_args {
+                if let Some(var_name) = first_mutable_capture(arg, &globals) {
+                    self.diagnostics.push(Diagnostic::error(
+                        span,
+                        format!(
+                            "frozen value holds a closure that captures mutable variable '{}' — a frozen value is shared read-only across threads",
+                            var_name
+                        ),
+                    ).with_help("capture an immutable copy: `val snap = n; frozen(() => snap)`".to_string()));
+                }
+            }
+        }
         if is_async_spawn {
             let globals = self.mutable_global_slots.clone();
             for arg in &typed_args {

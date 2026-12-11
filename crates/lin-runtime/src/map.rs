@@ -1584,6 +1584,10 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
         return std::ptr::null_mut();
     }
     normalize_float_kind(map, value_tag);
+    if !upsert_slot_usable(map, KEY_KIND_STRING, value_tag) {
+        *is_new_out = 0;
+        return std::ptr::null_mut();
+    }
     note_value_tag(map, value_tag);
     ensure_capacity(map);
     let bytes = std::slice::from_raw_parts(key_ptr, key_len as usize);
@@ -1627,6 +1631,76 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
         idx = (idx + 1) & mask;
     }
     // Full table (unreachable after ensure_capacity).
+    *is_new_out = 0;
+    std::ptr::null_mut()
+}
+
+/// Whether a fused read-modify-write may hold a raw slot of `map` for a value of `value_tag`: the
+/// map must be a hash table of `want_kind` keys whose values are stored as bare 8-byte payloads of
+/// exactly that tag (or not yet committed). A MIXED map stores 16-byte tagged values and a map of
+/// another tag would be converted by the first write, so the caller falls back to the plain
+/// get/set instead. Changes nothing.
+unsafe fn upsert_slot_usable(map: *const LinMap, want_kind: u32, value_tag: u8) -> bool {
+    if map.is_null() || (*map).key_kind != want_kind {
+        return false;
+    }
+    let vk = (*map).value_kind;
+    vk == VKIND_UNINIT || vk == value_tag as u32
+}
+
+/// `lin_map_upsert_slot_bytes` for a `LinString` key: get-or-insert the slot of `key`, returning the
+/// raw slot pointer and writing `1` / `0` into `*is_new_out` for fresh / existing. Returns null
+/// (changing nothing) when the map cannot hand out a bare-payload slot for `value_tag` (see
+/// `upsert_slot_usable`); the caller then does an ordinary get and set. A fresh slot
+/// retains `key` (as `lin_map_set` does), has its value region zeroed and is appended to the
+/// insertion order. The slot pointer stays valid until the next mutation of the map.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_upsert_slot(
+    map: *mut LinMap,
+    key: *mut LinString,
+    value_tag: u8,
+    is_new_out: *mut u8,
+) -> *mut u8 {
+    *is_new_out = 0;
+    if key.is_null() || map.is_null() {
+        return std::ptr::null_mut();
+    }
+    normalize_float_kind(map, value_tag);
+    if !upsert_slot_usable(map, KEY_KIND_STRING, value_tag) {
+        return std::ptr::null_mut();
+    }
+    note_value_tag(map, value_tag);
+    ensure_capacity(map);
+    let khash = hash_string_key(key);
+    let h2 = h2_of(khash);
+    let vk = (*map).value_kind;
+    let stride = slot_stride(vk);
+    let mask = (*map).cap as usize - 1;
+    let mut idx = (khash as usize) & mask;
+    for _ in 0..=mask {
+        let ctrl_byte = (*map).ctrl.add(idx);
+        let c = *ctrl_byte;
+        if c == CTRL_EMPTY {
+            order_push(map, key as u64);
+            *ctrl_byte = h2;
+            lin_string_inc_ref(key);
+            let slot = slot_at((*map).slots, idx, stride);
+            set_slot_key(slot, key as u64);
+            std::ptr::write_bytes(slot.add(SLOT_VAL_OFF), 0, value_bytes(vk));
+            (*map).len += 1;
+            *is_new_out = 1;
+            return slot;
+        }
+        if c == h2 {
+            let slot = slot_at((*map).slots, idx, stride);
+            let sk = slot_key(slot) as *const LinString;
+            if sk == key as *const LinString || string_key_eq(sk, key) {
+                *is_new_out = 0;
+                return slot;
+            }
+        }
+        idx = (idx + 1) & mask;
+    }
     *is_new_out = 0;
     std::ptr::null_mut()
 }
@@ -2967,6 +3041,50 @@ mod tests {
                 lin_map_release(m);
                 crate::string::lin_string_release(s);
             }
+        }
+    }
+
+    /// The fused read-modify-write holds a bare 8-byte payload slot, so a MIXED map, a map of another
+    /// value tag, or a map of the wrong key kind gets no slot and is left untouched.
+    #[test]
+    fn upsert_slot_declines_maps_it_cannot_hold_as_bare_payloads() {
+        use crate::tagged::TAG_INT64;
+        unsafe {
+            let mut is_new = 7u8;
+            let mixed = lin_map_alloc(0, KEY_KIND_STRING);
+            let ka = str_key("a");
+            let (s, sv) = str_tagged_val("x");
+            lin_map_set(mixed, ka, &int_val(1));
+            lin_map_set(mixed, ka, &sv);
+            assert_eq!((*mixed).value_kind, VKIND_MIXED);
+            assert!(lin_map_upsert_slot(mixed, ka, TAG_INT32, &mut is_new).is_null());
+            assert_eq!(is_new, 0);
+            assert_eq!((*mixed).len, 1);
+
+            let other = lin_map_alloc(0, KEY_KIND_STRING);
+            lin_map_set(other, ka, &int_val(1));
+            assert!(lin_map_upsert_slot(other, ka, TAG_INT64, &mut is_new).is_null());
+            assert_eq!((*other).value_kind, TAG_INT32 as u32);
+            assert_eq!((*other).len, 1);
+
+            let int_keyed = lin_map_alloc(0, KEY_KIND_INT);
+            assert!(lin_map_upsert_slot(int_keyed, ka, TAG_INT32, &mut is_new).is_null());
+            assert!(lin_map_upsert_slot(std::ptr::null_mut(), ka, TAG_INT32, &mut is_new).is_null());
+
+            let fresh = lin_map_alloc(0, KEY_KIND_STRING);
+            let slot = lin_map_upsert_slot(fresh, ka, TAG_INT32, &mut is_new);
+            assert!(!slot.is_null());
+            assert_eq!(is_new, 1);
+            assert_eq!((*fresh).len, 1);
+            let again = lin_map_upsert_slot(fresh, ka, TAG_INT32, &mut is_new);
+            assert_eq!((again, is_new), (slot, 0));
+
+            lin_map_release(mixed);
+            lin_map_release(other);
+            lin_map_release(int_keyed);
+            lin_map_release(fresh);
+            crate::string::lin_string_release(ka);
+            crate::string::lin_string_release(s);
         }
     }
 

@@ -106,3 +106,172 @@ print(show(lit[dyn("abcdefgh", "ijklmnopz")]))
         ]
     );
 }
+
+#[test]
+fn test_map_read_modify_write_with_plain_string_keys() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { keys } from "std/object"
+
+val counts: { String: Int64 } = {}
+val words: String[] = ["a", "bb", "a", "ccc", "bb", "a"]
+range(0, 6).for(i =>
+  val k = words[i]
+  val cur = counts[k]
+  match cur
+    is Int64 => counts[k] = cur + 1
+    else => counts[k] = 1
+)
+print(toString(counts["a"] ?? -1))
+print(toString(counts["bb"] ?? -1))
+print(toString(counts["ccc"] ?? -1))
+print(toString(keys(counts)))
+"#);
+    assert_eq!(output, vec!["3", "2", "1", r#"["a", "bb", "ccc"]"#]);
+}
+
+#[test]
+fn test_map_read_without_write_on_every_path_does_not_insert() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { keys } from "std/object"
+
+val seen: { String: Int64 } = {}
+val words: String[] = ["x", "y", "x", "z"]
+range(0, 4).for(i =>
+  val k = words[i]
+  val cur = seen[k]
+  match cur
+    is Int64 => seen[k] = cur + 10
+    else => null
+)
+print(toString(length(keys(seen))))
+"#);
+    assert_eq!(output, vec!["0"]);
+}
+
+#[test]
+fn test_map_read_modify_write_key_set_elsewhere_and_dynamic_keys() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+val totals: { String: Int64 } = {}
+range(0, 10).for(i =>
+  val k = "k${i % 3}"
+  totals[k] = 100
+  val cur = totals[k]
+  match cur
+    is Int64 => totals[k] = cur + i
+    else => totals[k] = -1
+)
+print(toString(totals["k0"] ?? -1))
+print(toString(totals["k1"] ?? -1))
+print(toString(totals["k2"] ?? -1))
+"#);
+    assert_eq!(output, vec!["109", "107", "108"]);
+}
+
+#[test]
+fn test_map_read_modify_write_through_an_alias_write_in_the_window() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { keys } from "std/object"
+
+val counts: { String: Int64 } = {}
+val alias = counts
+range(0, 200).for(i =>
+  val k = "k${i % 50}"
+  val cur = counts[k]
+  alias["x${i}"] = 1
+  match cur
+    is Int64 => counts[k] = cur + 1
+    else => counts[k] = 1
+)
+print(toString(length(keys(counts))))
+print(toString(counts["k7"] ?? -1))
+print(toString(counts["x199"] ?? -1))
+"#);
+    assert_eq!(output, vec!["250", "4", "1"]);
+}
+
+#[test]
+fn test_map_second_read_of_the_key_in_the_window_still_sees_absent() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val counts: { String: Int64 } = {}
+val k = "a"
+counts[k] = (counts[k] ?? 10) + (counts[k] ?? 10)
+print(toString(counts["a"] ?? -1))
+counts[k] = (counts[k] ?? 10) + (counts[k] ?? 10)
+print(toString(counts["a"] ?? -1))
+"#);
+    assert_eq!(output, vec!["20", "40"]);
+}
+
+#[test]
+fn test_map_read_value_returned_out_of_the_window_is_not_fused() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val counts: { String: Int64 } = {}
+val bump = (k: String): Int64 | Null =>
+  val cur = counts[k]
+  counts[k] = (cur ?? 0) + 1
+  cur
+print(toString(bump("a") ?? -1))
+print(toString(bump("a") ?? -1))
+print(toString(bump("a") ?? -1))
+print(toString(counts["a"] ?? -1))
+"#);
+    assert_eq!(output, vec!["-1", "1", "2", "3"]);
+}
+
+#[test]
+fn test_map_read_modify_write_when_the_slot_is_reassigned_before_the_read() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+var counts: { String: Int64 } = { "a": 1 }
+val reset = (): Int64 =>
+  counts = { "a": 100 }
+  0
+val k = "a"
+counts[k] = reset() + (counts[k] ?? 0) + 1
+print(toString(counts["a"] ?? -1))
+"#);
+    assert_eq!(output, vec!["101"]);
+}
+
+#[test]
+fn test_map_read_modify_write_on_a_map_decoded_from_json() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { fromJson } from "std/json"
+
+type Counts = { String: Int32 }
+var counts: Counts = {}
+val decoded = Counts.fromJson({ "a": 1, "b": 2 })
+match decoded
+  is Counts => counts = decoded
+  else => null
+range(0, 5).for(i =>
+  val k = if i % 2 == 0 then "a" else "c"
+  val cur = counts[k]
+  match cur
+    is Int32 => counts[k] = cur + 1
+    else => counts[k] = 1
+)
+print(toString(counts["a"] ?? -1))
+print(toString(counts["b"] ?? -1))
+print(toString(counts["c"] ?? -1))
+"#);
+    assert_eq!(output, vec!["4", "2", "2"]);
+}

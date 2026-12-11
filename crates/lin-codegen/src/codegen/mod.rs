@@ -30,6 +30,7 @@ mod literals;
 mod arith;
 mod call;
 mod data;
+use data::UpsertKey;
 mod intrinsics;
 mod rc;
 mod r#match;
@@ -3489,13 +3490,20 @@ impl<'ctx> Codegen<'ctx> {
                                 // Get-set fusion: if this Index is part of a get-set pair, emit
                                 // lin_map_upsert_slot_bytes now and defer the actual value read;
                                 // the IndexSet emitter will write the new value to the slot directly.
-                                if func.getset_fuse.contains(dst) {
+                                let upsert_key = if func.getset_fuse.contains(dst) {
                                     if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
-                                        result = Some(self.emit_upsert_index(
-                                            obj_v, data_ptr, key_len, obj_ty, result_ty,
-                                            *key, &mut upsert_slot_map, *dst,
-                                        ));
+                                        Some(UpsertKey::Bytes(data_ptr, key_len))
+                                    } else {
+                                        temp_map.get(key).map(|&k| UpsertKey::Str(k))
                                     }
+                                } else {
+                                    None
+                                };
+                                if let Some(upsert_key) = upsert_key {
+                                    result = Some(self.emit_upsert_index(
+                                        obj_v, upsert_key, obj_ty, result_ty,
+                                        *key, &mut upsert_slot_map, *dst,
+                                    ));
                                 }
                                 // Substring-key fusion (non-getset): if key is a fused slice temp, use the
                                 // byte-keyed map get (lin_map_get_bytes) instead of the normal string path.
@@ -3526,7 +3534,26 @@ impl<'ctx> Codegen<'ctx> {
                                 let fused_slot = upsert_slot_map.get(key).map(|&(_, slot_ptr, _)| slot_ptr);
                                 if let Some(slot_ptr) = fused_slot {
                                     let val_repr = func.repr_of(*value);
+                                    // The slot is null when the runtime declined it at the read: plain set.
+                                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                                    let fused_b = self.context.append_basic_block(llvm_fn, "gs_setf");
+                                    let plain_b = self.context.append_basic_block(llvm_fn, "gs_setp");
+                                    let done_b = self.context.append_basic_block(llvm_fn, "gs_setd");
+                                    let i64_ty = self.context.i64_type();
+                                    let slot_i = self.builder.ptr_to_int(slot_ptr, i64_ty, "gs_set_slot_i");
+                                    let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, slot_i, i64_ty.const_zero(), "gs_set_null");
+                                    self.builder.conditional_branch(is_null, plain_b, fused_b);
+                                    self.builder.position_at_end(fused_b);
                                     self.emit_upsert_index_set(slot_ptr, val_v, obj_ty, val_ty, &val_repr);
+                                    self.builder.unconditional_branch(done_b);
+                                    self.builder.position_at_end(plain_b);
+                                    if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
+                                        self.emit_map_set_bytes_fused(obj_v, data_ptr, key_len, val_v, obj_ty, val_ty, &val_repr);
+                                    } else if let Some(&key_v) = temp_map.get(key) {
+                                        self.compile_ir_index_set(obj_v, key_v, val_v, obj_ty, key_ty, val_ty, &val_repr, *nonneg, *proven_inbounds);
+                                    }
+                                    self.builder.unconditional_branch(done_b);
+                                    self.builder.position_at_end(done_b);
                                 }
                                 // Substring-key fusion (non-getset): if key is a fused slice temp, use
                                 // lin_map_set_bytes to avoid a per-iteration string allocation.
