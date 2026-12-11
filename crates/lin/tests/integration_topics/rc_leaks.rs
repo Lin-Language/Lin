@@ -605,3 +605,99 @@ print(toString(obj["j"]))
         assert_eq!(out, vec!["3 4 5", "v5"]);
     }
 }
+
+// #836: a module-level `var` reassigned inside the callback of a loop that iterates the value it held when the loop
+// started. The read of the slot is borrowed, so the store inside the loop freed the array under the iteration.
+#[test]
+fn test_global_var_reassigned_inside_the_loop_over_its_old_value() {
+    let array = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+type Trip = { "id": Int32, "name": String }
+val mk = (i: Int32): Trip => { "id": i, "name": "t${i}" }
+var trips: Trip[] = [mk(1), mk(2), mk(3)]
+var total = 0
+trips.for(tr =>
+  trips = [mk(100)]
+  total = total + tr["id"] + length(tr["name"])
+)
+print(total)
+print(trips[0]["id"])
+"#;
+    let scalars = r#"import { print } from "std/io"
+import { for } from "std/iter"
+var xs: Int32[] = [1, 2, 3, 4]
+var sum = 0
+xs.for(x =>
+  xs = [x * 10]
+  sum = sum + x
+)
+print(sum)
+print(xs[0])
+"#;
+    let strings = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+var names: String[] = ["a", "bb", "ccc"]
+var total = 0
+names.for(n =>
+  names = ["z"]
+  total = total + length(n)
+)
+print(total)
+"#;
+    let map = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { keys } from "std/object"
+type Row = { "n": Int32, "label": String }
+var m: { String: Row } = { "a": { "n": 1, "label": "x" }, "b": { "n": 2, "label": "y" } }
+var total = 0
+keys(m).for(k =>
+  val r = m[k]
+  m = { "c": { "n": 3, "label": "z" } }
+  total = total + (r["n"] ?? 0)
+)
+print(total)
+"#;
+    let record = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+type Box = { "items": String[], "tag": String }
+var b: Box = { "items": ["p", "qq", "rrr"], "tag": "one" }
+var total = 0
+b["items"].for(s =>
+  b = { "items": ["new"], "tag": "two" }
+  total = total + length(s)
+)
+print(total)
+print(b["tag"])
+"#;
+    let cell = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+val f = (): Int32 =>
+  var xs: String[] = ["a", "bb", "ccc"]
+  var total = 0
+  xs.for(x =>
+    xs = ["z"]
+    total = total + length(x)
+  )
+  total + length(xs)
+print(f())
+"#;
+    let cases: [(&str, &str, Vec<&str>); 6] = [
+        ("array", array, vec!["12", "100"]),
+        ("scalars", scalars, vec!["10", "40"]),
+        ("strings", strings, vec!["6"]),
+        ("map", map, vec!["1"]),
+        ("record", record, vec!["6", "two"]),
+        ("cell", cell, vec!["7"]),
+    ];
+    for (name, src, expected) in cases {
+        assert_eq!(run(src), expected, "{name}");
+        assert_eq!(run_rc_exact(src), expected, "{name} under the exact verifier");
+        if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+            assert_eq!(out, expected, "{name} under ASan");
+        }
+    }
+}
