@@ -1757,6 +1757,17 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::MakeArray { elements, spreads, ty, .. } => {
+            // A recursive sum's own `S[]` field (`"items": [ ... ]` inside an `S` literal) is typed
+            // with the cycle-breaking `Named(S)` element: build it as the sum array it is, or its
+            // elements are pushed untagged and every read-back faults (#736).
+            let resolved_sum_arr = match ty {
+                Type::Array(inner) => match inner.as_ref() {
+                    Type::Named(n) => Type::unique_sum_alias_body(n).map(|b| Type::Array(Box::new(b))),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let ty = resolved_sum_arr.as_ref().unwrap_or(ty);
             // #154: nested fresh scalar array literals inside an `AnyVal[]` literal are built tagged.
             let retagged_elems: Option<Vec<TypedExpr>> = if matches!(ty, Type::Array(i) if i.is_any_val()) {
                 Some(elements.iter().map(|e| super::coerce::retag_fresh_literal_for_anyval(e).unwrap_or_else(|| e.clone())).collect())

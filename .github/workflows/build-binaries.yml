@@ -125,7 +125,7 @@ jobs:
         run: |
           cargo build --release -p lin --target ${{ matrix.target }} ${{ matrix.lin_features }}
           cargo build --release -p lin-lsp --target ${{ matrix.target }}
-          cargo build --release -p lin-runtime --target ${{ matrix.target }}
+          cargo build --release -p lin-runtime -p lin-runtime-shared --target ${{ matrix.target }}
 
       - name: Assemble bundled link toolchain (Linux)
         # Static musl sysroot + musl liblin_runtime.a (the linker itself is embedded in lin), so
@@ -148,7 +148,8 @@ jobs:
           cp target/${{ matrix.target }}/release/lin dist/lin
           cp target/${{ matrix.target }}/release/lin-lsp dist/lin-lsp
           cp target/${{ matrix.target }}/release/liblin_runtime.a dist/liblin_runtime.a
-          files="lin lin-lsp liblin_runtime.a"
+          cp target/${{ matrix.target }}/release/liblin_runtime_shared.a dist/liblin_runtime_shared.a
+          files="lin lin-lsp liblin_runtime.a liblin_runtime_shared.a"
           if [ -d target/lin-toolchain ]; then
             cp -R target/lin-toolchain dist/toolchain
             files="$files toolchain"
@@ -164,6 +165,7 @@ jobs:
           cp target/${{ matrix.target }}/release/lin              editors/vscode/bin/${{ matrix.vsix_platform }}/lin
           cp target/${{ matrix.target }}/release/lin-lsp          editors/vscode/bin/${{ matrix.vsix_platform }}/lin-lsp
           cp target/${{ matrix.target }}/release/liblin_runtime.a editors/vscode/bin/${{ matrix.vsix_platform }}/liblin_runtime.a
+          cp target/${{ matrix.target }}/release/liblin_runtime_shared.a editors/vscode/bin/${{ matrix.vsix_platform }}/liblin_runtime_shared.a
           if [ -d target/lin-toolchain ]; then
             rm -rf editors/vscode/bin/${{ matrix.vsix_platform }}/toolchain
             cp -R target/lin-toolchain editors/vscode/bin/${{ matrix.vsix_platform }}/toolchain
@@ -211,6 +213,7 @@ jobs:
             [ -x "$smoke/$f" ] || { echo "::error::tarball is missing executable $f"; exit 1; }
           done
           [ -f "$smoke/liblin_runtime.a" ] || { echo "::error::tarball is missing liblin_runtime.a"; exit 1; }
+          [ -f "$smoke/liblin_runtime_shared.a" ] || { echo "::error::tarball is missing liblin_runtime_shared.a"; exit 1; }
           "$smoke/lin" --version
 
       - uses: actions/upload-artifact@v4

@@ -168,6 +168,9 @@ pub struct Codegen<'ctx> {
     extra_unwind_pads: Vec<UnwindPad<'ctx>>,
     /// The lowered function whose instructions are being emitted: the only one cleanup blocks are filled for.
     unwind_owner: Option<FunctionValue<'ctx>>,
+    /// The program can run Lin code on other threads, so every top-level `val` it defines is sealed
+    /// immortal as it is stored (see `GlobalValSet`).
+    seal_globals: bool,
     /// `--debug`: emit DWARF line tables for source-level debugging. When false (the default) no
     /// debug metadata is produced and codegen output is byte-identical to a normal build.
     debug: bool,
@@ -249,6 +252,7 @@ impl<'ctx> Codegen<'ctx> {
             unwind_items: Vec::new(),
             extra_unwind_pads: Vec::new(),
             unwind_owner: None,
+            seal_globals: false,
             coverage: if coverage_enabled {
                 // Source path is set by set_main_source; start with empty path.
                 Some(CoverageEmitter::new(String::new()))
@@ -452,6 +456,11 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Set by the driver before any module is compiled. See `seal_globals`.
+    pub fn set_seal_globals(&mut self, v: bool) {
+        self.seal_globals = v;
+    }
+
     /// Set by the driver before any module is compiled, once it has scanned the whole program
     /// (main + all imports) for any concurrency intrinsic. See `uses_async`.
     pub fn set_unwind_pads(&mut self, v: bool) {
@@ -517,6 +526,7 @@ impl<'ctx> Codegen<'ctx> {
         // so the corpus run covers std/* and example imports. Inference is pure data; the verifier
         // (gated by LIN_OWNERSHIP_SHADOW) is report-only. Neither changes codegen output.
         lin_ir::union_roundtrip::run(&mut ir_module);
+        lin_ir::dead_union_result::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);
         // Collect name→convention map for this import's exported functions and merge into the
         // accumulator so the main module's elide_rc can treat Named calls to these functions
@@ -564,6 +574,7 @@ impl<'ctx> Codegen<'ctx> {
         lin_ir::rc_elide::elide_rc(&mut ir_module, &self.import_named_convs);
         // Sealed-records Stage 4: stack-allocate non-escaping all-scalar sealed records and suppress
         // their Retain/Release emission (imports get the same analysis as the main module).
+        lin_ir::dps::run(&mut ir_module, &self.import_ret_alias);
         lin_ir::escape::analyze(&mut ir_module);
         // Stack-allocate non-escaping `var` cells (entry-block alloca instead of lin_alloc) so
         // mem2reg/LICM/bounds_elide are not defeated by an opaque heap pointer in hot loops.
@@ -1676,6 +1687,15 @@ impl<'ctx> Codegen<'ctx> {
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
+
+                if self.seal_globals
+                    && func.id == lir::FuncId(0)
+                    && self.ir_anon_prefix.is_empty()
+                    && block.id == func.blocks[0].id
+                {
+                    let enable_fn = self.get_or_declare_fn("lin_enable_store_sealing", void_ty.fn_type(&[], false));
+                    self.builder.build_call(enable_fn, &[], "").unwrap();
+                }
 
                 // Coverage: increment this block's counter on entry.
                 if let (Some(profc), Some(&k)) = (profc, block_counter.get(&block.id)) {
@@ -3126,6 +3146,15 @@ impl<'ctx> Codegen<'ctx> {
                                     // can never reach the alloca path.
                                     let obj = if *stack && sf.values().all(Self::is_sealed_scalar_field) {
                                         self.sealed_construct_stack(sf, &field_vals, llvm_fn)
+                                    } else if *stack && fields.is_empty() {
+                                        // Destination-passing shell: stack storage a `$dps` call fills in.
+                                        self.sealed_shell_stack(sf, llvm_fn)
+                                    } else if *stack {
+                                        // Inside a `$dps` entry: the returned record is built into the caller's
+                                        // destination, its leading parameter.
+                                        debug_assert!(func.name.as_deref().is_some_and(lin_ir::dps::is_dps_name));
+                                        let dest = llvm_fn.get_nth_param(0).expect("a $dps entry has a destination").into_pointer_value();
+                                        self.sealed_construct_into(dest, sf, &field_vals)
                                     } else {
                                         self.sealed_construct(sf, &field_vals)
                                     };
@@ -3787,6 +3816,21 @@ impl<'ctx> Codegen<'ctx> {
                                 debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a global");
                                 let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);
                                 self.builder.store(glob.as_pointer_value(), v);
+                                // In a program that can spawn threads, a top-level `val` is a program-lifetime
+                                // global every thread can read: seal its graph so concurrent reads never touch
+                                // a mortal, non-atomic count. A once-guarded module's initialiser seals the
+                                // same value right after this store, which is then a no-op.
+                                if *immutable && self.seal_globals && v.is_pointer_value() {
+                                    let kind = lin_ir::lower::cell_content_kind(ty).code();
+                                    if kind != 0 && kind != 6 {
+                                        let imm_fn = self.get_or_declare_fn(
+                                            "lin_immortalize",
+                                            self.context.void_type().fn_type(&[ptr_ty.into(), self.context.i8_type().into()], false),
+                                        );
+                                        let kind_v = self.context.i8_type().const_int(kind as u64, false);
+                                        self.builder.build_call(imm_fn, &[v.into(), kind_v.into()], "").unwrap();
+                                    }
+                                }
                             }
                         }
                         Instruction::GlobalValGet { dst, slot, ty, immutable } => {

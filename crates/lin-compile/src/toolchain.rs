@@ -13,6 +13,7 @@
 //!   STAMP                      `lin __toolchain-stamp` of the lin it was built for
 //!   sysroot/crt1.o crti.o crtn.o crtbegin.o crtend.o libc.a libunwind.a
 //!   sysroot/liblin_runtime.a   lin-runtime built for <arch>-unknown-linux-musl
+//!   sysroot/liblin_runtime_shared.a   the same sources with atomic shared refcounts (thread-spawning programs)
 //!   LICENSES/                  licence notices for the bundled components
 //! ```
 //!
@@ -80,6 +81,7 @@ const REQUIRED_SYSROOT_FILES: &[&str] = &[
     "libc.a",
     "libunwind.a",
     "liblin_runtime.a",
+    "liblin_runtime_shared.a",
 ];
 
 /// A located, complete, version-matched bundled toolchain.
@@ -95,12 +97,13 @@ impl BundledToolchain {
         self.root.join("sysroot").join(name)
     }
 
-    pub fn runtime_lib(&self) -> PathBuf {
-        self.sysroot_file("liblin_runtime.a")
+    /// The runtime archive to link: the shared-refcount flavour for a program that spawns threads.
+    pub fn runtime_lib(&self, shared: bool) -> PathBuf {
+        self.sysroot_file(if shared { "liblin_runtime_shared.a" } else { "liblin_runtime.a" })
     }
 
     /// Build the invocation that links `obj` into a fully static musl executable.
-    pub fn link_command(&self, obj: &Path, output: &Path) -> Command {
+    pub fn link_command(&self, obj: &Path, output: &Path, shared_runtime: bool) -> Command {
         let mut cmd = Command::new(&self.lin_exe);
         cmd.arg(LLD_SUBCOMMAND);
         cmd.arg("-static")
@@ -122,7 +125,7 @@ impl BundledToolchain {
         // needing a compiler-builtins helper that lives in the runtime archive). musl's libc.a
         // also provides libm, so there is no separate -lm.
         cmd.arg("--start-group")
-            .arg(self.runtime_lib())
+            .arg(self.runtime_lib(shared_runtime))
             .arg(self.sysroot_file("libunwind.a"))
             .arg(self.sysroot_file("libc.a"))
             .arg("--end-group");
@@ -446,7 +449,7 @@ mod tests {
 
     #[test]
     fn link_command_shape() {
-        let cmd = tc().link_command(Path::new("/tmp/a.o"), Path::new("/tmp/a"));
+        let cmd = tc().link_command(Path::new("/tmp/a.o"), Path::new("/tmp/a"), false);
         assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/opt/lin/lin"));
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[0], LLD_SUBCOMMAND);
@@ -459,5 +462,14 @@ mod tests {
         assert!(pos("libc.a") < pos("--end-group"));
         assert!(pos("--end-group") < pos("crtend.o"));
         assert_eq!(args.last().unwrap(), "/opt/lin/toolchain/sysroot/crtn.o");
+        assert!(!args.iter().any(|a| a.ends_with("liblin_runtime_shared.a")));
+    }
+
+    #[test]
+    fn link_command_selects_the_shared_runtime_for_a_threaded_program() {
+        let cmd = tc().link_command(Path::new("/tmp/a.o"), Path::new("/tmp/a"), true);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.contains(&"/opt/lin/toolchain/sysroot/liblin_runtime_shared.a".to_string()));
+        assert!(!args.contains(&"/opt/lin/toolchain/sysroot/liblin_runtime.a".to_string()));
     }
 }

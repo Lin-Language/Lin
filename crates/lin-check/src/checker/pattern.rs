@@ -337,7 +337,7 @@ impl Checker {
             Pattern::TypeName(name, span) => {
                 let ty = self.resolve_is_type_name(name, *span, scrutinee_ty).map_err(|e| Diagnostic::error(*span, e))?;
                 // `is Error` / `match | is Error` (ADR-031): `Error` is a structural object
-                // alias `{ "type": String, "message": String }`. A bare tag check would match
+                // alias `{ "type": "error", "message": String }`. A bare tag check would match
                 // ANY object (e.g. a successfully-decoded `Person`), so `is Error` could not
                 // discriminate a decode failure from a decoded value. Desugar `is Error` into a
                 // value-constrained object pattern `{ "type": "error", "message": _ }`, reusing

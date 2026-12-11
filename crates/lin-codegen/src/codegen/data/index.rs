@@ -1086,6 +1086,7 @@ impl<'ctx> Codegen<'ctx> {
                 let boxed = self.box_nullable_sumnode(value.into_pointer_value(), &sum_ty, llvm_fn);
                 self.builder.call(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), boxed.into()], "");
                 self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                self.release_consumed_sum_operand(value, val_ty);
                 return;
             }
             if let Some(sum_ty) = val_repr.sumnode_sum_ty() {
@@ -1160,8 +1161,33 @@ impl<'ctx> Codegen<'ctx> {
     /// `map_ptr` is the raw `LinMap*`; `int_key` is an i64 LLVM value; `elem_ty` is the map's value type.
     /// Mirrors `emit_map_set` but calls the int-key runtime entry point.
     pub(crate) fn emit_map_set_int(&mut self, map_ptr: BasicValueEnum<'ctx>, int_key: BasicValueEnum<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type, elem_ty: &Type, val_repr: &lin_ir::repr::Repr) {
-        // Reuse the same value-boxing logic from emit_map_set, then call lin_map_set_int.
-        let _ = val_repr; // repr handling same as String-map
+        // A `*SumNode` value (or `S | Null`) is materialised into a boxed map exactly as `emit_map_set`
+        // does; the slot retains it and the transient box is released after.
+        if value.is_pointer_value() {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let boxed = if let Some(sum_ty) = val_repr.nullable_sumnode_sum_ty() {
+                let sum_ty = sum_ty.clone();
+                Some((self.box_nullable_sumnode(value.into_pointer_value(), &sum_ty, llvm_fn), true))
+            } else if let Some(sum_ty) = val_repr.sumnode_sum_ty() {
+                let sum_ty = sum_ty.clone();
+                let obj = self.sumnode_materialize_to_object(value, &sum_ty, llvm_fn);
+                Some((self.box_map_of(obj), false))
+            } else {
+                None
+            };
+            if let Some((boxed, node_consumed)) = boxed {
+                self.builder.call(self.rt.map_set_int, &[map_ptr.into(), int_key.into(), boxed.into()], "");
+                if boxed.is_pointer_value() {
+                    self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                }
+                // The slot holds a materialised copy. The IR hands a nullable node's reference to the
+                // store, so it is dropped here; a plain sum node stays owned by the caller.
+                if node_consumed {
+                    self.release_consumed_sum_operand(value, val_ty);
+                }
+                return;
+            }
+        }
         if Self::is_flat_scalar(elem_ty) {
             let coerced = if val_ty == elem_ty {
                 value
@@ -2190,6 +2216,19 @@ impl<'ctx> Codegen<'ctx> {
         };
         let raw_nr = val_repr.nullable_record_fields().is_some();
         self.store_field_slot(p, &fld_ty, value, val_ty, SlotStore { owned: false, replace_old: true, raw_nullable_record: raw_nr });
+        if self.seal_globals && value.is_pointer_value() {
+            let kind = lin_ir::lower::cell_content_kind(val_ty).code();
+            if kind != 0 && kind != 6 {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let i8_ty = self.context.i8_type();
+                let seal_fn = self.get_or_declare_fn(
+                    "lin_seal_stored",
+                    self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), i8_ty.into()], false),
+                );
+                let kind_v = i8_ty.const_int(kind as u64, false);
+                self.builder.call(seal_fn, &[base.into(), value.into(), kind_v.into()], "");
+            }
+        }
     }
 
     /// FUSED `arr[idx].field` over a SEALED-RECORD ARRAY: a single constant-offset scalar load from

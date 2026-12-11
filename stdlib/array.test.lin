@@ -8,7 +8,7 @@ type UniqueRec = { "name": String, "score": Int32 }
 type SortPerson = { "first": String, "last": String, "active": Boolean, "scores": Int32[] }
 
 val sortKeyOrError = (s: String): Int32 | Error =>
-  if s == "bad" then { "type": "Bad", "message": "bad" } else length(s)
+  if s == "bad" then { "type": "error", "message": "bad" } else length(s)
 
 val frozenRecords: UniqueRec[] = frozen([
   { "name": "a", "score": 1 },

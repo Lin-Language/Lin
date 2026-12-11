@@ -813,7 +813,7 @@ impl<'ctx> Codegen<'ctx> {
         let i32_ty = self.context.i32_type();
         let arr_rc = self.builder.load(i32_ty, arr_ptr, "smat_fe_rc").into_int_value();
         let immortal_val = i32_ty.const_int(0x8000_0000u64, false);
-        let arr_is_immortal = self.builder.int_compare(IntPredicate::UGE, arr_rc, immortal_val, "smat_fe_imm");
+        let arr_is_immortal = self.builder.int_compare(IntPredicate::EQ, arr_rc, immortal_val, "smat_fe_imm");
         let retain_bb = self.context.append_basic_block(llvm_fn, "smat_fe_ret");
         let after_retain_bb = self.context.append_basic_block(llvm_fn, "smat_fe_noret");
         self.builder.conditional_branch(arr_is_immortal, after_retain_bb, retain_bb);

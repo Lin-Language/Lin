@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 # Standalone runtime builds: always rebuilt by their scripts, and made entirely of workspace code.
 rm -rf target/asan-runtime target/leakcount-runtime
 
-members="lin lin-common lin-lex lin-parse lin-check lin-ir lin-codegen lin-runtime lin-compile lin-lsp"
+members="lin lin-common lin-lex lin-parse lin-check lin-ir lin-codegen lin-runtime lin-runtime-shared lin-compile lin-lsp"
 
 find target -type d -name .fingerprint | while read -r fp; do
   prof=$(dirname "$fp")

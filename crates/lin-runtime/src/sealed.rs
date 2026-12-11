@@ -307,18 +307,14 @@ unsafe fn drop_rec(ptr: *mut u8, size: usize, depth: u32) {
                 crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let rc = c as *mut u32;
-            if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
-                return;
-            }
-            *rc -= 1;
-            if *rc == 0 {
+            crate::string::rc_release_zero_safe_then!(rc, {
                 let csize = *((c as *const u32).add(1)) as usize;
                 if depth < crate::sumnode::MAX_DROP_DEPTH {
                     drop_rec(c, csize, depth + 1);
                 } else {
                     release_deep(c, csize);
                 }
-            }
+            });
         }
     });
     let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
@@ -360,13 +356,9 @@ pub unsafe extern "C" fn lin_sealed_release(ptr: *mut u8, size: usize) {
     // so any Retain/Release the codegen owning model emits on it (RC suppression should remove these
     // in the hot path, but this is defense-in-depth) is a safe no-op. The escape analysis (lin-ir
     // `escape.rs`) is what guarantees such a value never outlives its frame.
-    if *rc >= crate::string::IMMORTAL_RC {
-        return;
-    }
-    *rc -= 1;
-    if *rc == 0 {
+    crate::string::rc_release_zero_safe_then!(rc, {
         drop_rec(ptr, size, 0);
-    }
+    });
 }
 
 /// Walk a field descriptor over an element PAYLOAD (header-less: a sealed-record array element,
@@ -430,6 +422,13 @@ pub unsafe extern "C" fn lin_sealed_drop_at_zero(ptr: *mut u8, size: usize) {
     drop_rec(ptr, size, 0);
 }
 
+/// Out-of-line half of an inline sealed-record release for a count at or above `SHARED_FLAG`.
+#[cfg(feature = "shared-rc")]
+#[no_mangle]
+pub unsafe extern "C" fn lin_sealed_shared_release(ptr: *mut u8, depth: u32) {
+    lin_sealed_release_depth(ptr, depth)
+}
+
 /// Release one reference to a sealed record that sits at drop depth `depth` inside a generated drop
 /// walk, continuing the depth count so a chain alternating records and sum nodes stays bounded.
 #[no_mangle]
@@ -441,18 +440,14 @@ pub unsafe extern "C" fn lin_sealed_release_depth(ptr: *mut u8, depth: u32) {
         crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let rc = ptr as *mut u32;
-    if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
-        return;
-    }
-    *rc -= 1;
-    if *rc == 0 {
+    crate::string::rc_release_zero_safe_then!(rc, {
         let size = *((ptr as *const u32).add(1)) as usize;
         if depth <= crate::sumnode::MAX_DROP_DEPTH {
             drop_rec(ptr, size, depth);
         } else {
             release_deep(ptr, size);
         }
-    }
+    });
 }
 
 /// `lin_sealed_drop_at_zero` for a block found at drop `depth` inside a generated drop walk: the
@@ -1671,11 +1666,23 @@ pub unsafe extern "C-unwind" fn lin_record_set_field(sealed: *mut u8, key: *cons
     record_set_field_desc(sealed, named_desc, key_bytes, val);
 }
 
+/// A value written into a record sealed because a global holds it is sealed too: every thread can
+/// reach the record, so the value must not carry a plain refcount.
+#[cfg(feature = "shared-rc")]
+pub(crate) unsafe fn seal_stored_into_global_record(rec: *const u8, val: *const u8) {
+    if crate::frozen::is_shared_rc(*(rec as *const u32)) && !val.is_null() {
+        let tv = val as *const crate::tagged::TaggedVal;
+        crate::frozen::immortalize_stored((*tv).tag, (*tv).payload);
+    }
+}
+
 /// [`lin_record_set_field`] over an explicit NamedDesc (see [`record_get_field_found_desc`]).
 pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
-    if *(sealed as *const u32) >= crate::string::IMMORTAL_RC {
+    if *(sealed as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
     }
+    #[cfg(feature = "shared-rc")]
+    seal_stored_into_global_record(sealed, val);
     let total = struct_size_from_named_desc(named_desc);
     // The kind of the target row (and its slot offset) decides how to store.
     let mut target: Option<(u32, u32)> = None;
