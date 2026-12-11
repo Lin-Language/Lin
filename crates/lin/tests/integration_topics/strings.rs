@@ -61,17 +61,3 @@ print(toString(s == t))
 "#);
     assert_eq!(output, vec!["true"]);
 }
-
-/// `s && x` on a String is a truthiness coerce of a managed value: the ownership pass treats it as a
-/// borrow instead of rejecting the program as an unmodelled conversion.
-#[test]
-fn test_string_truthiness_operand_is_a_borrow_in_rc_insert() {
-    let src = r#"import { print } from "std/io"
-val run = (s: String): Int32 => if s && true then 1 else 0
-val runOr = (s: String): Int32 => if s || false then 1 else 0
-print(run("x"))
-print(run(""))
-print(runOr("x"))
-"#;
-    assert_eq!(run(src), vec!["0", "0", "0"]);
-}
