@@ -761,10 +761,10 @@ pub struct LinFunction {
     /// Empty by default; the pass is a no-op when the pattern is absent.
     pub substr_fuse: HashMap<Temp, [Temp; 3]>,
     /// Get-set fusion set (populated by `getset_map_fuse::run`). Contains the `dst` temp of an
-    /// `Index` on a flat-scalar `{ String: T }` global map whose key temp is written back by an
+    /// `Index` on a flat-scalar `{ String: T }` or `{ Int: T }` global map whose key temp is written back by an
     /// `IndexSet` on EVERY path before the function exits, with nothing else touching the map in
     /// between (see the pass header for the full contract). Codegen emits ONE find-or-insert probe
-    /// (`lin_map_upsert_slot` / `lin_map_upsert_slot_bytes`) at the `Index` and writes the new value
+    /// (`lin_map_upsert_slot` / `_bytes` / `_int`) at the `Index` and writes the new value
     /// through the returned slot at each such `IndexSet`, falling back to the plain get/set when the
     /// runtime declines the slot.
     pub getset_fuse: std::collections::HashSet<Temp>,

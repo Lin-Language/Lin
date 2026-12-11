@@ -3503,6 +3503,8 @@ impl<'ctx> Codegen<'ctx> {
                                 let upsert_key = if func.getset_fuse.contains(dst) {
                                     if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
                                         Some(UpsertKey::Bytes(data_ptr, key_len))
+                                    } else if key_ty.is_integer() {
+                                        temp_map.get(key).map(|&k| UpsertKey::Int(self.int_map_key_to_i64(k, key_ty)))
                                     } else {
                                         temp_map.get(key).map(|&k| UpsertKey::Str(k))
                                     }

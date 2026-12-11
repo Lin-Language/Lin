@@ -847,8 +847,18 @@ unsafe impl Send for IntStrCache {}
 
 static INT_STR_CACHE: OnceLock<IntStrCache> = OnceLock::new();
 
+#[cfg(feature = "leak-count")]
+fn immortal_scope<R>(f: impl FnOnce() -> R) -> R {
+    crate::leak_count::immortal(f)
+}
+#[cfg(not(feature = "leak-count"))]
+#[inline(always)]
+fn immortal_scope<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 fn int_str_cache() -> &'static IntStrCache {
-    INT_STR_CACHE.get_or_init(|| {
+    INT_STR_CACHE.get_or_init(|| immortal_scope(|| {
         let len = (crate::tagged::SMALL_INT_MAX - crate::tagged::SMALL_INT_MIN) as usize;
         let mut v = Vec::with_capacity(len);
         for i in 0..len {
@@ -867,7 +877,7 @@ fn int_str_cache() -> &'static IntStrCache {
             }
         }
         IntStrCache(v)
-    })
+    }))
 }
 
 // Immortal one-byte ASCII strings for `charAt`/`at`: same safety contract as `IntStrCache`
@@ -898,7 +908,7 @@ fn build_ascii_str_cache() -> AsciiStrCache {
 /// The shared immortal one-character string for ASCII byte `b` (`b < 128`).
 #[inline]
 fn ascii_char_str(b: u8) -> *mut LinString {
-    ASCII_STR_CACHE.get_or_init(build_ascii_str_cache).0[(b & 0x7f) as usize]
+    ASCII_STR_CACHE.get_or_init(|| immortal_scope(build_ascii_str_cache)).0[(b & 0x7f) as usize]
 }
 
 #[no_mangle]
