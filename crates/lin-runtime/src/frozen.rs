@@ -1441,4 +1441,25 @@ mod tests {
             assert_eq!((*arr).refcount, IMMORTAL_RC);
         }
     }
+
+    /// A record handed to `lin_sealed_ptr_array_push_owned` for an array reachable from a global is
+    /// promoted with its heap fields, like every other store into a shared container.
+    #[cfg(feature = "shared-rc")]
+    #[test]
+    fn owned_push_of_a_record_into_a_shared_pointer_array_promotes_it() {
+        use crate::array::lin_sealed_ptr_array_push_owned;
+        lin_enable_store_sealing();
+        unsafe {
+            let named = heap_named_desc();
+            let arr = lin_sealed_ptr_array_alloc(4, named.as_ptr());
+            with_global_walk(|| freeze_array(arr));
+            assert!(is_shared_rc((*arr).refcount));
+            let s = crate::string::lin_string_from_bytes(b"field".as_ptr(), 5);
+            let sptr = lin_sealed_alloc(SEALED_HEADER + 16, (*arr).elem_desc, named.as_ptr());
+            *(sptr.add(24) as *mut *mut crate::string::LinString) = s;
+            lin_sealed_ptr_array_push_owned(arr, sptr);
+            assert!(is_shared_rc(*(sptr as *const u32)), "pushed record is shared");
+            assert!(is_shared_rc((*s).refcount), "its string field is shared");
+        }
+    }
 }

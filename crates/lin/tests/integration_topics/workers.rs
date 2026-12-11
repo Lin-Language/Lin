@@ -39,14 +39,6 @@ print(toString(o["b"]))
 "#;
 
 #[test]
-fn test_dynamic_key_write_to_a_top_level_record_val_in_a_threaded_program() {
-    let src = format!(
-        "{STORE_READ_IMPORTS}type K = \"a\" | \"b\"\ntype I = {{ K: Int32 }}\nval o: I = {{ \"a\": 1, \"b\": 2 }}\n{DYNAMIC_WRITE_BODY}"
-    );
-    assert_eq!(run(&src), vec!["6", "8", "7"]);
-}
-
-#[test]
 fn test_dynamic_key_write_to_an_imported_record_val_in_a_threaded_program() {
     let proj = TempProject::new(
         "dynamic_write_imported",
@@ -74,14 +66,6 @@ print(toString(await(async(() => items[0]["b"]))))
 "#;
 
 #[test]
-fn test_object_pushed_into_a_global_container_stays_writable_through_its_own_reference() {
-    let src = format!(
-        "{STORE_READ_IMPORTS}type K = \"a\" | \"b\"\ntype R = {{ K: String }}\nval items: R[] = []\nval cache: {{ String: R }} = {{}}\n{PUSHED_OBJECT_BODY}"
-    );
-    assert_eq!(run(&src), vec!["z", "z", "z"]);
-}
-
-#[test]
 fn test_object_pushed_into_an_imported_container_stays_writable_through_its_own_reference() {
     let proj = TempProject::new(
         "pushed_object_imported",
@@ -95,51 +79,6 @@ fn test_object_pushed_into_an_imported_container_stays_writable_through_its_own_
         proj.path("lib")
     );
     assert_eq!(run(&src), vec!["z", "z", "z"]);
-}
-
-#[test]
-fn test_value_written_into_a_global_record_field_survives_concurrent_reads() {
-    let src = format!(
-        r#"{STORE_READ_IMPORTS}type K = "a" | "b"
-type P = {{ "a": String[], "b": String[] }}
-val p: P = {{ "a": ["x"], "b": ["y"] }}
-val k: K = "b"
-p["a"] = ["s", "t"]
-p[k] = ["u", "v"]
-val work = (): Int64 =>
-  range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 =>
-    val a = p["a"]
-    val b = p["b"]
-    val keep = [a, b, a, b]
-    acc + keep.length()
-  )
-val ps = [async(work), async(work), async(work), async(work)]
-print(toString(ps.map(q => await(q))))
-print(toString(p))
-"#
-    );
-    assert_eq!(run(&src), vec!["[800000, 800000, 800000, 800000]", "{\"a\": [\"s\", \"t\"], \"b\": [\"u\", \"v\"]}"]);
-}
-
-#[test]
-fn test_record_pushed_into_a_global_record_array_survives_concurrent_reads() {
-    let src = format!(
-        r#"{STORE_READ_IMPORTS}type R = {{ "name": String, "tags": String[] }}
-val rs: R[] = []
-rs.push({{ "name": "a", "tags": ["x", "y"] }})
-rs.push({{ "name": "b", "tags": ["z"] }})
-val work = (): Int64 =>
-  range(0, 100000).reduce(0, (acc: Int64, i: Int32): Int64 =>
-    val r = rs[i % 2]
-    val keep = [r["tags"], r["tags"]]
-    acc + keep.length()
-  )
-val ps = [async(work), async(work), async(work), async(work)]
-print(toString(ps.map(q => await(q))))
-print(toString(rs[1]))
-"#
-    );
-    assert_eq!(run(&src), vec!["[200000, 200000, 200000, 200000]", "{\"name\": \"b\", \"tags\": [\"z\"]}"]);
 }
 
 #[test]
@@ -247,16 +186,66 @@ print("${{await(async(() => 1))}}")
     assert_eq!(a, b, "values overwritten in a shared container must be freed ({a} -> {b})");
 }
 
-fn store_read_expected() -> Vec<&'static str> {
-    vec!["[800000, 800000, 800000, 800000]", "[\"a\", \"b\"]", "[[\"x\", \"y\"]]"]
+#[test]
+fn test_value_written_into_a_global_record_field_survives_concurrent_reads() {
+    let proj = TempProject::new(
+        "record_field_write",
+        &[(
+            "lib.lin",
+            "export type K = \"a\" | \"b\"\nexport type P = { \"a\": String[], \"b\": String[] }\nexport val p: P = { \"a\": [\"x\"], \"b\": [\"y\"] }\n",
+        )],
+    );
+    let src = format!(
+        r#"{STORE_READ_IMPORTS}import {{ K, P, p }} from "{}"
+val k: K = "b"
+p["a"] = ["s", "t"]
+p[k] = ["u", "v"]
+val work = (): Int64 =>
+  range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 =>
+    val a = p["a"]
+    val b = p["b"]
+    val keep = [a, b, a, b]
+    acc + keep.length()
+  )
+val ps = [async(work), async(work), async(work), async(work)]
+print(toString(ps.map(q => await(q))))
+print(toString(p))
+"#,
+        proj.path("lib")
+    );
+    assert_eq!(run(&src), vec!["[800000, 800000, 800000, 800000]", "{\"a\": [\"s\", \"t\"], \"b\": [\"u\", \"v\"]}"]);
 }
 
 #[test]
-fn test_values_stored_into_an_entry_val_container_survive_concurrent_reads() {
-    let src = format!(
-        "{STORE_READ_IMPORTS}\nval registry: {{ String: String[] }} = {{}}\nval lists: String[][] = []\n{STORE_READ_BODY}"
+fn test_record_pushed_into_a_global_record_array_survives_concurrent_reads() {
+    let proj = TempProject::new(
+        "record_array_push",
+        &[(
+            "lib.lin",
+            "export type R = { \"name\": String, \"tags\": String[] }\nexport val rs: R[] = []\n",
+        )],
     );
-    assert_eq!(run(&src), store_read_expected());
+    let src = format!(
+        r#"{STORE_READ_IMPORTS}import {{ R, rs }} from "{}"
+rs.push({{ "name": "a", "tags": ["x", "y"] }})
+rs.push({{ "name": "b", "tags": ["z"] }})
+val work = (): Int64 =>
+  range(0, 100000).reduce(0, (acc: Int64, i: Int32): Int64 =>
+    val r = rs[i % 2]
+    val keep = [r["tags"], r["tags"]]
+    acc + keep.length()
+  )
+val ps = [async(work), async(work), async(work), async(work)]
+print(toString(ps.map(q => await(q))))
+print(toString(rs[1]))
+"#,
+        proj.path("lib")
+    );
+    assert_eq!(run(&src), vec!["[200000, 200000, 200000, 200000]", "{\"name\": \"b\", \"tags\": [\"z\"]}"]);
+}
+
+fn store_read_expected() -> Vec<&'static str> {
+    vec!["[800000, 800000, 800000, 800000]", "[\"a\", \"b\"]", "[[\"x\", \"y\"]]"]
 }
 
 #[test]

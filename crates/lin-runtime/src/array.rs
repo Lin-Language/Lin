@@ -578,6 +578,8 @@ pub unsafe extern "C" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sptr: *mu
 #[no_mangle]
 pub unsafe extern "C" fn lin_sealed_ptr_array_push_owned(arr: *mut LinArray, sptr: *mut u8) {
     if sptr.is_null() { return; }
+    #[cfg(feature = "shared-rc")]
+    seal_shell_if_immortal(arr, sptr);
     let len = (*arr).len;
     let cap = (*arr).cap;
     if len == cap {
