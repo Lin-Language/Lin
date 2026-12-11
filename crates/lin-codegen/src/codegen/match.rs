@@ -1179,9 +1179,8 @@ impl<'ctx> Codegen<'ctx> {
                 // and will release it at scope exit — that release covers the inner array's ownership.
                 // A pure BORROW in the kp path (no extra retain) is correct here in isolation because
                 // the single release of the outer box is the sole decrement. The result temp's
-                // register_owned at the call site (lower_expr::Coerce narrowed_to_sealed) adds the
-                // scope-exit release that matches the retain the caller added when it owned the narrowed
-                // value. `sealed_array_project_owned` handles both `Trip[]|Null → Trip[]` (O(1)) and
+                // class in `rc_insert` (an owned conversion result) gets the release that matches the
+                // retain the caller added when it owned the narrowed value. `sealed_array_project_owned` handles both `Trip[]|Null → Trip[]` (O(1)) and
                 // `Json → Item[]` (O(n)), ALWAYS returning a FRESH +1-OWNED packed array (retain the
                 // kept-packed buffer in the kp branch, fresh +1 in rebuild). This is required for an
                 // OWNING consumer — a FUNCTION RETURN of `: T[]` whose body is a union box (e.g.
@@ -1281,8 +1280,7 @@ impl<'ctx> Codegen<'ctx> {
         // accessors require a real `LinMap`. MATERIALIZE via `lin_to_map` which handles both.
         // Skip when the source is already a map (`from_ty` is `Type::Map`): that is a verbatim
         // pointer pass-through. The source may arrive boxed (union/Json TaggedVal*) — unbox to the
-        // raw pointer first. The fresh map is +1 owned (matching the `register_owned` the lowerer
-        // applies to a Coerce result).
+        // raw pointer first. The fresh map is +1 owned (`rc_insert` defines the Coerce result owned).
         // `M | Null` -> `M` (a null-narrowing of a map the type already says is a map) is a bare
         // payload unbox, a BORROW of the box's map: the conversion table says so (`Unbox`,
         // `Borrowed`), and the lowerer's narrowed read retains it itself. `lin_to_map` retains too,

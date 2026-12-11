@@ -1,8 +1,8 @@
 //! The ownership insertion pass (simplification stage 9; ADR-126).
 //!
 //! Lowering used to place every `Retain` / `Release` by hand (`register_owned`, `own_for_read`,
-//! scope-exit releases, keep sets). This pass derives them instead, Perceus-style, from two facts the
-//! IR already carries:
+//! scope-exit releases, keep sets). That is deleted (stage 9 item 8): the lowerer emits no RC, and this
+//! pass is the only source of it. It derives it, Perceus-style, from two facts the IR already carries:
 //!
 //! * **what each definition gives the function** ([`Def`]): an owned +1 (a call result, a literal, a
 //!   `Phi`), a view borrowed from a parent value (a field / element read), a borrowed global, or a
@@ -23,13 +23,15 @@
 //!   parent's token is held until the view's last use); a view whose live range crosses an instruction
 //!   that may mutate or free (a call, a store) pins its own reference at the read instead.
 //!
-//! A class is only handled when every def and every use of every member is in the tables above;
-//! anything else (boxes and unboxes, `CloneBox` / `*IfDistinct`, tail calls, cells, sums crossing a
-//! conversion, ...) leaves the class to the lowerer's hand-placed RC, exactly as before. Migration is
-//! therefore construct by construct: widen the tables, delete the corresponding lowerer path.
+//! A class is only handled when every def and every use of every member is in the tables above. A class
+//! that is not (an instruction or conversion whose ownership the tables do not describe) would have no
+//! RC at all, so it is an internal compiler error naming the function, the type and the reason
+//! (`scripts/rc-untaken-check.sh` keeps the repository's corpus at zero of them). The tables still read
+//! `Retain` / `Release` / `CloneBox` / `FreeBoxShell*` / `*IfDistinct` in their input, which a unit test
+//! may hand-write; the lowerer no longer emits any, and the pass strips those of the classes it takes.
 //!
-//! The pass always runs (there is no opt-out). It strips the lowerer's retains and releases of the classes it takes.
-//! `LIN_RC_INSERT_STATS=1` prints how many classes were taken and why the rest were not.
+//! The pass always runs (there is no opt-out). `LIN_RC_INSERT_STATS=1` prints how many classes were
+//! taken and why the rest were not (and reports instead of failing on an untaken class).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -74,19 +76,34 @@ pub struct Stats {
     pub union_taken: usize,
     /// `LIN_BOX_AUDIT=1`: how the boxes made by `Coerce` are ended (kind | the categories of their uses).
     pub boxes: BTreeMap<String, usize>,
+    /// The classes the pass does not model, one line each (function, type, reason). Non-empty means the module has
+    /// values with no reference counting at all: the driver must fail the compilation ([`untaken_error`]).
+    pub untaken: Vec<String>,
+}
+
+/// The internal-compiler-error text for the classes `run` left untaken (`Stats::untaken`).
+pub fn untaken_error(untaken: &[String]) -> String {
+    format!(
+        "internal compiler error: the ownership pass (rc_insert) does not model {} value(s), which would be left with no reference counting:\n{}\nPlease report this at https://github.com/Lin-Language/Lin/issues with the program that triggers it.",
+        untaken.len(),
+        untaken.join("\n")
+    )
 }
 
 /// Debug knobs, read once. `LIN_RC_INSERT_ONLY=<substr>` / `_SKIP=<substr>` restrict the pass to functions
 /// whose name (or `fn#<id>`) matches, which bisects a miscompile to a function; `_CLASSES=<k>` takes only
 /// the first k classes of each selected function (by temp order), which bisects it to a class;
 /// `_DUMP=<substr>` prints the selected functions after the pass; `_STATS=1` prints what was taken and
-/// why the rest were not.
+/// why the rest were not (diagnostics only: an untaken class still fails the compilation).
+/// `_FORCE_UNTAKEN=<substr>` treats every class of the matching functions as unmodelled, which is how the tests
+/// exercise the internal-compiler-error path without a real gap in the tables.
 struct Knobs {
     only: Option<String>,
     skip: Option<String>,
     classes: Option<usize>,
     dump: Option<String>,
     stats: bool,
+    force_untaken: Option<String>,
 }
 
 fn knobs() -> &'static Knobs {
@@ -97,6 +114,7 @@ fn knobs() -> &'static Knobs {
         classes: std::env::var("LIN_RC_INSERT_CLASSES").ok().and_then(|v| v.parse().ok()),
         dump: std::env::var("LIN_RC_INSERT_DUMP").ok(),
         stats: std::env::var_os("LIN_RC_INSERT_STATS").is_some(),
+        force_untaken: std::env::var("LIN_RC_INSERT_FORCE_UNTAKEN").ok(),
     })
 }
 
@@ -112,25 +130,45 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
     };
     module.heap_facts = closed_world.then(|| std::sync::Arc::new(imported.clone()));
     let writes = crate::rc_elide::Writes::build(module);
-    let mut residual = (0usize, 0usize, 0usize, 0usize);
+    let mut untaken: Vec<String> = Vec::new();
     for f in &mut module.functions {
         let nm = f.name.clone().unwrap_or_else(|| format!("fn#{}", f.id.0));
+        // A function skipped by LIN_RC_INSERT_ONLY / _SKIP gets no RC at all (a debugging aid: its values leak).
         let go = k.only.as_ref().is_none_or(|o| nm.contains(o.as_str())) && k.skip.as_ref().is_none_or(|o| !nm.contains(o.as_str()));
-        // (functions skipped by LIN_RC_INSERT_ONLY/SKIP are excluded from the residual counts too: nothing ran on them)
         if !go {
             continue;
         }
-        let untaken = run_fn(f, &mut stats, &arity, &writes);
-        // the residual is counted BEFORE the strip removes it
-        if k.stats {
-            let (a, b, c, d) = residual_counts(f);
-            residual.0 += a;
-            residual.1 += b;
-            residual.2 += c;
-            residual.3 += d;
+        // A function whose classes are not all taken as lowered gets its borrowed boxed-union reads materialised (a
+        // `CloneBox` after each, `materialize_union_reads`), which is the shape the pass models, and is analysed again
+        // from the lowered IR.
+        // A boxed union read out of a mutable module slot or a cell is a view of the variable's own box, which any
+        // assignment of the variable frees: it always gets its own `CloneBox`, and
+        // `rc_elide` removes the clones that nothing assigning the variable can reach.
+        // (a borrowed `__valref` wrapper hands its global back without a reference: its read is the result, not a view)
+        if !returns_borrowed(f) && materialize_union_reads(f, true) {
+            crate::repr::mark_flat_nullable_fn(f);
         }
-        if no_lowerer_rc() {
-            strip_lowerer_rc(f, &untaken);
+        let lowered = (!union_read_sites(f, false).is_empty()).then(|| f.clone());
+        let mut trial = Stats::default();
+        QUIET.with(|q| q.set(lowered.is_some()));
+        let first = run_fn(f, &mut trial, &arity, &writes);
+        QUIET.with(|q| q.set(false));
+        match lowered {
+            Some(mut g) if !first.is_empty() => {
+                materialize_union_reads(&mut g, false);
+                crate::repr::mark_flat_nullable_fn(&mut g);
+                *f = g;
+                untaken.extend(run_fn(f, &mut stats, &arity, &writes));
+            }
+            // (the quiet first attempt stands: with LIN_RC_INSERT_WHY its lines are printed by analysing it again)
+            Some(g) if why_on() => {
+                *f = g;
+                untaken.extend(run_fn(f, &mut stats, &arity, &writes));
+            }
+            _ => {
+                stats.merge(trial);
+                untaken.extend(first);
+            }
         }
         if k.dump.as_ref().is_some_and(|w| nm.contains(w.as_str())) {
             eprintln!("=== rc_insert fn {nm} ===");
@@ -143,6 +181,11 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             }
         }
     }
+    // The pass is the only source of RC (ADR-126, stage 9 item 8): a class it does not model has no RC at all, so
+    // the driver fails the compilation with an internal compiler error (`Stats::untaken`, `untaken_error`), not a
+    // silent leak or use after free, whatever the knobs (`LIN_RC_INSERT_STATS` only adds the stats line below first).
+    // (`scripts/rc-untaken-check.sh` keeps the repository's corpus at zero of them.) Classes cut off by the
+    // `LIN_RC_INSERT_CLASSES` bisecting knob are not reported: leaving them unmanaged is what the knob is for.
     if box_audit_on() {
         for (k, n) in &stats.boxes {
             eprintln!("[box-audit] {n:6} {k}");
@@ -153,48 +196,116 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             "[rc-insert] classes {} taken {} (unions {} taken {}) (inserted {} retain / {} release, stripped {}); untaken: {:?}",
             stats.classes, stats.taken, stats.union_classes, stats.union_taken, stats.retains, stats.releases, stats.stripped, stats.reasons
         );
-        let (pass_rc, lowerer_rc, tco_fns, tco_heuristic) = residual;
-        // Counted right after the pass, BEFORE `rc_elide` removes pairs. A parameter slot whose class is taken but
-        // immortal (a literal) is not an exact slot, so codegen does drive it through the heuristic back edge and it
-        // is counted as such.
-        eprintln!("[rc-residual] (before rc_elide) rc instructions on taken classes {pass_rc}, on untaken (the lowerer's hand-placed RC) {lowerer_rc}; self-tail-calling functions {tco_fns}, of which on the heuristic back edge {tco_heuristic}");
     }
+    stats.untaken = untaken;
     stats
 }
 
-/// What of the lowerer's hand-placed RC survives the pass, for one function: (RC instructions on temps of taken
-/// classes, RC instructions on every other temp, 1 if it has a self tail call, 1 if it also has a parameter slot the
-/// pass does not drive).
-fn residual_counts(f: &LinFunction) -> (usize, usize, usize, usize) {
-    let (mut taken, mut left, mut tco, mut heur) = (0, 0, 0, 0);
-    for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
-        let subject = match i {
-            Instruction::Retain { val, .. }
-            | Instruction::Release { val, .. }
-            | Instruction::ReleaseIfDistinct { val, .. }
-            | Instruction::ReleaseRawIfDistinct { val, .. }
-            | Instruction::FreeBoxShell { val }
-            | Instruction::FreeBoxShellIfDistinct { val, .. } => *val,
-            Instruction::CloneBox { src, .. } => *src,
-            _ => continue,
-        };
-        if f.rc_taken.contains(&subject) {
-            taken += 1;
-        } else {
-            left += 1;
+impl Stats {
+    fn merge(&mut self, o: Stats) {
+        self.classes += o.classes;
+        self.taken += o.taken;
+        self.retains += o.retains;
+        self.releases += o.releases;
+        self.stripped += o.stripped;
+        self.union_classes += o.union_classes;
+        self.union_taken += o.union_taken;
+        for (k, v) in o.reasons {
+            *self.reasons.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in o.boxes {
+            *self.boxes.entry(k).or_insert(0) += v;
         }
     }
-    if f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
-        tco += 1;
-        let driven = f.user_params().iter().enumerate().all(|(idx, (p, _))| !f.rc_taken.contains(p) && !is_class_temp(f, *p) || f.tco_exact_slots.contains(&idx));
-        if !driven {
-            if why_on() {
-                eprintln!("[rc-why] heuristic back edge: {}", f.name.as_deref().unwrap_or("?"));
+}
+
+/// The borrowed reads of a boxed union (`TaggedVal*`) out of a container, a cell or a module slot, by (block index,
+/// instruction index): a pointer to a box someone else owns, valid only until that owner changes. A read the tables
+/// call fresh (`rc_exact::index_instr_fresh` / `field_get_fresh`) owns its box and is not one.
+/// `variables`: the reads of a mutable module slot or a cell only; otherwise the reads out of a container only.
+fn union_read_sites(func: &LinFunction, variables: bool) -> Vec<(usize, usize, Temp)> {
+    let mut out = Vec::new();
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for (ii, i) in b.instructions.iter().enumerate() {
+            let dst = match i {
+                Instruction::CellGet { dst, .. } | Instruction::GlobalValGet { dst, immutable: false, .. } if variables => *dst,
+                _ if variables => continue,
+                Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. } if !crate::rc_exact::index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => *dst,
+                Instruction::FieldGet { dst, object, obj_ty, field, .. } if !crate::rc_exact::field_get_fresh(func, *object, obj_ty, field) => *dst,
+                Instruction::SealedArrayFieldGet { dst, .. } | Instruction::BoxedArrayFieldGet { dst, .. } => *dst,
+                _ => continue,
+            };
+            if is_union(func, dst) && matches!(func.repr_of(dst), crate::repr::Repr::Boxed(_)) {
+                out.push((bi, ii, dst));
             }
-            heur += 1;
         }
     }
-    (taken, left, tco, heur)
+    out
+}
+
+/// Give every borrowed boxed-union read ([`union_read_sites`]) a `CloneBox` of its own right after the read, and point
+/// every later use at the clone. This is the shape the tables model for a read that is consumed, live across a store
+/// or call, or merged: the clone is the reader's own box (`Def::Owned`), or, when it is only ever borrowed and its
+/// container cannot change under it, a view the pass turns back into a plain `Copy` (`Cx::clone_views`), so a read
+/// that needs nothing costs nothing. The lowerer used to emit these clones itself (`own_for_read`, deleted with the
+/// rest of its RC in stage 9 item 8); the pass now adds them only to the functions it could not take as lowered.
+/// Returns whether anything changed.
+fn materialize_union_reads(func: &mut LinFunction, variables: bool) -> bool {
+    let sites = union_read_sites(func, variables);
+    if sites.is_empty() {
+        return false;
+    }
+    let mut next = func.temp_count;
+    let mut renames: Vec<(Temp, Temp)> = Vec::new();
+    // insert back to front so the recorded indices stay valid
+    for &(bi, ii, read) in sites.iter().rev() {
+        let clone = Temp(next);
+        next += 1;
+        let ty = ty_of(func, read);
+        let b = &mut func.blocks[bi];
+        b.instructions.insert(ii + 1, Instruction::CloneBox { dst: clone, src: read, ty: ty.clone() });
+        if b.instr_spans.len() + 1 == b.instructions.len() && ii < b.instr_spans.len() {
+            let span = b.instr_spans[ii];
+            b.instr_spans.insert(ii + 1, span);
+        }
+        func.temp_types.insert(clone, ty);
+        renames.push((read, clone));
+    }
+    func.temp_count = next;
+    if func.repr.len() < next as usize {
+        func.repr.resize(next as usize, crate::repr::Repr::boxed_opaque());
+    }
+    for &(read, clone) in &renames {
+        func.repr[clone.0 as usize] = func.repr_of(read);
+    }
+    let map: HashMap<Temp, Temp> = renames.into_iter().collect();
+    let clones: HashSet<Temp> = map.values().copied().collect();
+    for b in &mut func.blocks {
+        for i in &mut b.instructions {
+            // the clone itself reads the original; a debug declaration names it
+            if matches!(i, Instruction::CloneBox { dst, .. } if clones.contains(dst)) || matches!(i, Instruction::DebugDeclare { .. }) {
+                continue;
+            }
+            for old in crate::liveness::instr_use_def(i).0 {
+                if let Some(&new) = map.get(&old) {
+                    crate::rc_elide::substitute_temp_in_instr(i, old, new);
+                }
+            }
+        }
+        let sub = |t: &mut Temp| {
+            if let Some(n) = map.get(t) {
+                *t = *n;
+            }
+        };
+        match &mut b.terminator {
+            Terminator::Return(Some(t)) => sub(t),
+            Terminator::CondJump { cond, .. } => sub(cond),
+            Terminator::Switch { val, .. } => sub(val),
+            Terminator::TailCall { args, .. } => args.iter_mut().for_each(sub),
+            _ => {}
+        }
+    }
+    true
 }
 
 /// The temps `repr::mark_flat_nullable` holds as a flat `{ i1, i64 }` (decided before this pass runs).
@@ -202,62 +313,15 @@ fn flat_temps(func: &LinFunction) -> HashSet<Temp> {
     (0..func.temp_count).map(Temp).filter(|t| func.repr_of(*t).is_flat_nullable()).collect()
 }
 
-/// Whether the lowerer's hand-placed RC is dropped after the pass (stage 9, the flip): the default. `LIN_LOWERER_RC=1`
-/// (exactly the value `1`) keeps it on the classes the pass did not take, the pre-flip behaviour, for bisecting only.
-/// (`LIN_NO_LOWERER_RC=1`, the measurement switch the flip made the default, is accepted and changes nothing.)
-fn no_lowerer_rc() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LIN_LOWERER_RC").is_ok_and(|v| v == "1"))
-}
-
-/// Drop every RC instruction the lowerer placed on a temp the pass did not take in a function the pass ran on (an
-/// untaken `CloneBox` becomes a plain `Copy`, so the consumers share the one box): the pass's own RC is the whole of a
-/// function's RC. Done after the analysis, which still reads those instructions as evidence.
-///
-/// The one exception is `untaken` (#708): the temps of the classes the pass left UNTAKEN (and the shells of the boxes
-/// that borrow their payload from one). Their ownership is not modelled, so stripping the lowerer's RC there would
-/// leave the value unmanaged; it is kept instead, exactly as `LIN_LOWERER_RC=1` keeps it, and `run_fn` reports each
-/// such class (`untaken_warn_on`). This fallback goes when the lowerer's RC emission is deleted (stage 9 item 8): an
-/// untaken class then has nothing to fall back to and must become a compile error (ADR-126, the #708 addendum).
-pub(crate) fn strip_lowerer_rc(f: &mut LinFunction, untaken: &HashSet<Temp>) {
-    let taken = f.rc_taken.clone();
-    let flat = flat_temps(f);
-    let drop_it = |i: &Instruction| {
-        let subject = match i {
-            Instruction::Retain { val, .. }
-            | Instruction::Release { val, .. }
-            | Instruction::ReleaseIfDistinct { val, .. }
-            | Instruction::ReleaseRawIfDistinct { val, .. }
-            | Instruction::FreeBoxShell { val }
-            | Instruction::FreeBoxShellIfDistinct { val, .. } => *val,
-            _ => return false,
-        };
-        !taken.contains(&subject) && !untaken.contains(&subject)
-    };
-    for b in &mut f.blocks {
-        if b.instr_spans.len() == b.instructions.len() {
-            let keep: Vec<bool> = b.instructions.iter().map(|i| !drop_it(i)).collect();
-            let mut k = 0;
-            b.instr_spans.retain(|_| {
-                k += 1;
-                keep[k - 1]
-            });
-        }
-        b.instructions.retain(|i| !drop_it(i));
-        for i in &mut b.instructions {
-            // only when the clone's result is untaken too: a taken `dst` is released by the pass, which would free the box
-            if let Instruction::CloneBox { dst, src, .. } = i {
-                if !taken.contains(src) && !taken.contains(dst) && !untaken.contains(src) && !untaken.contains(dst) && flat.contains(dst) == flat.contains(src) {
-                    *i = Instruction::Copy { dst: *dst, src: *src };
-                }
-            }
-        }
-    }
-}
-
 fn why_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LIN_RC_INSERT_WHY").is_some())
+    !QUIET.with(|q| q.get()) && *ON.get_or_init(|| std::env::var_os("LIN_RC_INSERT_WHY").is_some())
+}
+
+thread_local! {
+    /// Set while `run` analyses a function as lowered before materialising its union reads: the `[rc-why]` /
+    /// `[rc-bad]` lines of that first attempt would describe classes the second one takes.
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `LIN_RC_INSERT_WHY=all`: the `[rc-why]` use lines of every class, not only the unions.
@@ -555,10 +619,11 @@ fn is_sum_class(ty: &Type) -> bool {
     matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Sum | lin_check::classify::TypeClass::NullableSum)
 }
 
-/// A read of a sum (or nullable sum) out of a TAGGED slot of a record (or of the records of an array): the lowerer
-/// registers the result as a FRESH +1 (`own_tagged_field_read`; codegen projects a new node with
-/// `sumnode_project_from_boxed`). The pass does not model that definition, so the read stays with the lowerer. A sum
-/// held in a RAW slot (an ordinary sealed record field, or a sum node's child slot) is a borrowed read.
+/// A read of a sum (or nullable sum) out of a TAGGED slot of a record (or of the records of an array): codegen
+/// projects it out of the slot's box (`tagged_slot_read_as` → `unbox_tagged_val_to_type`: a keep-packed node is
+/// unwrapped and retained, a map is projected into a new node, a null stays null), so the result is a FRESH +1 the
+/// reader owns and the record is only read. A sum held in a RAW slot (an ordinary sealed record field, or a sum node's
+/// child slot) is a borrowed read.
 fn sum_read_out_of_non_sum(result_ty: &Type, container_ty: &Type, field: &str) -> bool {
     let record = match container_ty {
         Type::Array(e) => &**e,
@@ -669,6 +734,9 @@ pub(crate) struct Cx<'a> {
     quiet_reads: HashSet<Temp>,
     /// [`fresh_box_merges`] of the function.
     fresh_merges: HashMap<Temp, Vec<Temp>>,
+    /// Temps defined once, by a `null` literal: the null pointer, whatever their static type. Any crossing of one into
+    /// a boxed form is the null box (`lin_box_null` is the null pointer), which a release ignores.
+    null_consts: HashSet<Temp>,
 }
 
 impl Cx<'_> {
@@ -738,8 +806,7 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
         (Unbox, Borrowed) => None,
         (AnonObjectProject | SealedRecordReproject | FlatArrayRestride | NestedArrayReproject, Fresh) if managed_ty(from) => Some(Def::Owned),
         // A packed record of a DIFFERENT layout into a `T | Null` slot is re-projected into a fresh struct
-        // (the sealed-source half of `NullableRecordProject`; a boxed source is the lowerer's, via
-        // `register_nr_projection`).
+        // (the sealed-source half of `NullableRecordProject`; a boxed source is the arm below).
         (NullableRecordProject, Fresh) if crate::lower::is_sealed_scalar_repr(from) => Some(Def::Owned),
         // A nullable record of one layout into a nullable record of another is re-projected into a fresh
         // struct (or stays null), never the source pointer (#490).
@@ -751,7 +818,9 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
         // builds a new +1 value (retaining whatever it copies, `sumnode_project_from_boxed` retains a kept-packed node it
         // unwraps) and only reads its source. Gated on the source's repr the way codegen picks its executor: a same-layout
         // packed struct into a nullable record, or a sum carried as is, is the SAME pointer (`conv::repr_projection_is_fresh`)
-        (SealedRecordBox | NullableRecordProject | SumReproject, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
+        // (`NamedNullableBox` out of a box: a boxed value projected into the raw `Named("T") | Null` record pointer, the
+        // projection is a fresh +1 like the others)
+        (SealedRecordBox | NullableRecordProject | NamedNullableBox | SumReproject, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
         // a nullable sum projected out of an unsealed object / a boxed value / a node of another layout (`conv_nullable_sum_target`)
         (NullableSumConv, Fresh) if (managed_ty(from) || src_is_union) && conv::repr_projection_is_fresh(src_repr, from, to) => Some(Def::Owned),
         _ => None,
@@ -1107,7 +1176,11 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Wr
     }
     let temps: Vec<Temp> = uf.parent.keys().copied().collect();
     let alias_root: HashMap<Temp, Temp> = temps.into_iter().map(|t| (t, uf.find(t))).collect();
-    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: HashMap::new(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone() };
+    let null_consts: HashSet<Temp> = func.blocks.iter().flat_map(|b| b.instructions.iter()).filter_map(|i| match i {
+        Instruction::Const { dst, val: crate::ir::Const::Null } if def_count.get(dst) == Some(&1) => Some(*dst),
+        _ => None,
+    }).collect();
+    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: HashMap::new(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone(), null_consts: null_consts.clone() };
     // Union boxes of a string / array / map that are classes of their own: every use is in the union use table
     // (borrowing calls, a payload store, a return, a phi, ...), none is a guarded or unaudited one.
     let mut ubox_payload: HashMap<Temp, Temp> = HashMap::new();
@@ -1321,7 +1394,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Wr
     owner_boxes.retain(|b| !ubox_payload.contains_key(b));
     // clones of a modelled read that are only borrowed
     let mut clone_views: HashMap<Temp, Temp> = HashMap::new();
-    let cx1 = Cx { arity, box_parent: box_parent.clone(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: ubox_payload.clone(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone() };
+    let cx1 = Cx { arity, box_parent: box_parent.clone(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: ubox_payload.clone(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone(), null_consts: null_consts.clone() };
     'cv: for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         let Instruction::CloneBox { dst, src, .. } = i else { continue };
         let (Some(container), true) = (box_parent.get(dst).copied(), is_union(func, *dst) && is_union(func, *src) && box_parent.contains_key(src)) else { continue };
@@ -1346,7 +1419,7 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Wr
         }
         clone_views.insert(*dst, container);
     }
-    Cx { arity, box_parent, shelled, alias_root, owner_boxes, ubox_payload, clone_views, quiet_reads, fresh_merges }
+    Cx { arity, box_parent, shelled, alias_root, owner_boxes, ubox_payload, clone_views, quiet_reads, fresh_merges, null_consts }
 }
 
 /// What the definition of a boxed-union temp gives the function.
@@ -1378,6 +1451,8 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
             _ if sum_materialised_box(func, *src, from_ty, to_ty) => Def::Owned,
             // a raw nullable record / sum node boxed into a new box of its own (`conv::repr_box_is_fresh`)
             _ if conv::repr_box_is_fresh(&func.repr_of(*src), from_ty, to_ty) => Def::Owned,
+            // the null literal crosses into the null box (see `Cx::null_consts`)
+            _ if cx.null_consts.contains(src) => Def::Owned,
             _ => Def::Unknown("union conversion"),
         },
         Call { callee, args, .. } => match callee {
@@ -1458,12 +1533,12 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
         EnvCapture { .. } => Def::Stable,
         GlobalValGet { immutable: true, .. } => Def::Stable,
         // A mutable module slot holds its own box, like a cell (codegen releases the old box on every store): a read is a
-        // borrowed view of it, valid until the slot is assigned, which the lowerer clones at the read (`slot view`
-        // below; `rc_elide` keeps the clone across anything that may assign the slot)
+        // borrowed view of it, valid until the slot is assigned. `run` gives every such read a `CloneBox` of its own
+        // (`materialize_union_reads(.., true)`; the clone is a class of its own) and `rc_elide` keeps the clone only across
+        // something that may assign the slot.
         GlobalValGet { immutable: false, .. } => Def::Stable,
-        // A union cell holds its own box: a read is a borrowed view of it, valid until the cell is assigned or freed. The
-        // lowerer clones it before anything that could do so (the clone is a class of its own); a read that is only
-        // compared or tested needs nothing held.
+        // A union cell holds its own box: a read is a borrowed view of it, valid until the cell is assigned or freed. It
+        // is cloned at the read exactly like a mutable slot's.
         CellGet { .. } => Def::Stable,
         _ => Def::Unknown("union read"),
     }
@@ -1545,10 +1620,10 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             }
         }
         FieldGet { dst, object, obj_ty, result_ty, field, .. } => {
-            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) || sum_read_out_of_non_sum(result_ty, obj_ty, field) {
+            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) {
                 return vec![];
             }
-            if crate::rc_exact::field_get_fresh(func, *object, obj_ty, field) || crate::rc_exact::tagged_open_object_field_read(obj_ty, field, result_ty) {
+            if crate::rc_exact::field_get_fresh(func, *object, obj_ty, field) || crate::rc_exact::tagged_open_object_field_read(obj_ty, field, result_ty) || sum_read_out_of_non_sum(result_ty, obj_ty, field) {
                 one(*dst, Def::Owned)
             } else if is_rc(func, *object) {
                 one(*dst, Def::View(*object))
@@ -1557,10 +1632,12 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
             }
         }
         SealedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } | BoxedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } => {
-            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *array)) || sum_read_out_of_non_sum(result_ty, arr_ty, field) {
+            if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *array)) {
                 return vec![];
             }
-            if is_rc(func, *array) { one(*dst, Def::View(*array)) } else { one(*dst, Def::RetainAtDef) }
+            if sum_read_out_of_non_sum(result_ty, arr_ty, field) {
+                one(*dst, Def::Owned)
+            } else if is_rc(func, *array) { one(*dst, Def::View(*array)) } else { one(*dst, Def::RetainAtDef) }
         }
         EnvCapture { dst, ty, .. } => {
             if managed_ty(ty) { one(*dst, Def::Stable) } else { vec![] }
@@ -1729,11 +1806,15 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &C
         IndexSet { value, obj_ty, .. } if *value == t => {
             if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) && base == Use::Consume {
                 Use::ConsumeP
-            } else if matches!(obj_ty, Type::Map { .. } | Type::Object { sealed: false, .. })
+            } else if matches!(obj_ty, Type::Map { .. } | Type::Object { .. } | Type::Named(_))
                 && matches!(func.repr_of(t), crate::repr::Repr::Boxed(_))
             {
                 // a boxed union stored into a map / open object goes to `lin_map_set{,_int,_tagged_key}`
-                // as is, which copies the tag and retains the payload: the caller keeps its box
+                // as is, which copies the tag and retains the payload: the caller keeps its box. A record
+                // written through `IndexSet` (one with a recursive-sum field, say, which is not lowered to
+                // `FieldSet`) does the same: `emit_record_set_by_name` hands the box as is to
+                // `lin_record_set_field`, which stores into the slot like `store_field_slot`, and an unpacked
+                // record is a map (`emit_map_set`)
                 Use::Borrow
             } else if matches!(obj_ty, Type::TypeVar(_) | Type::Union(_)) && matches!(func.repr_of(t), crate::repr::Repr::Boxed(_)) {
                 // a boxed union stored into a dynamic (`AnyVal` / union) container: codegen dispatches on the key and
@@ -1745,6 +1826,12 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &C
                 Use::Unknown("union stored by an element store")
             }
         }
+        // A record field store copies: `compile_ir_field_set` stores with `SlotStore { owned: false }`, so a tagged slot
+        // takes its own reference to the payload (`lin_tagged_slot_set` retains it), an IntLit slot unboxes the scalar, a
+        // nullable-record or sum-node slot gets a fresh projection, and the caller keeps its box (the base table's
+        // borrow of a sealed record's slot)
+        FieldSet { value, .. } if *value == t && base == Use::Borrow => Use::Borrow,
+        FieldSet { object, .. } if *object == t => base,
         FieldSet { .. } => Use::Unknown("union stored by a field store"),
         // runtime symbols audited to only read their (union) arguments
         Call { callee: CallTarget::Named(n), .. } if RUNTIME_BORROWS_UNION_ARGS.contains(&n.as_str()) => Use::Borrow,
@@ -1778,7 +1865,10 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                     // a crossing into `Null` produces the null constant, and a `Null` source is the null constant: the source
                     // is only read either way
                     || matches!(to_ty, Type::Null)
-                    || matches!(from_ty, Type::Null);
+                    || matches!(from_ty, Type::Null)
+                    || cx.null_consts.contains(src)
+                    // nothing has type `Never` (the element of `[]`): a crossing into it is dead code that holds nothing
+                    || matches!(to_ty, Type::Never);
                 if modelled {
                     v.push((*src, Use::Borrow));
                 } else if cx.owning_box(dst, from_ty, to_ty) {
@@ -1810,8 +1900,9 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                 let u = if consumed.contains(&i) || matches!(callee, CallTarget::Named(n) if n == "lin_box_sumnode") {
                     Use::Consume
                 } else if matches!(ty_of(func, *a), Type::Function { .. }) {
-                    // (`lin_stream_for` retains the body closure it calls: `retain_closure`, stream.rs)
-                    if runtime && !matches!(callee, CallTarget::Named(n) if n == "lin_stream_for") { Use::Unknown("function arg of a runtime symbol") } else { Use::Borrow }
+                    // (`lin_stream_for` retains the body closure it calls: `retain_closure`, stream.rs; `lin_immortalize`
+                    // seals a closure-valued module `val` in place, see `RUNTIME_BORROWS_UNION_ARGS`)
+                    if runtime && !matches!(callee, CallTarget::Named(n) if n == "lin_stream_for" || n == "lin_immortalize") { Use::Unknown("function arg of a runtime symbol") } else { Use::Borrow }
                 } else {
                     Use::Borrow
                 };
@@ -1934,6 +2025,10 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         // a retaining clone is an alias of its source (one class); the pass rewrites it to a `Copy` when it takes the class
         CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => {}
         CloneBox { src, .. } => v.push((*src, Use::Unknown("clone box"))),
+        // A `*SumNode` (or nullable one) has no shell: codegen's `FreeBoxShell` of it is the temp's end (a
+        // `lin_sumnode_release` of a fresh projection, nothing for an identity one), so it is a borrow the pass strips and
+        // replaces with the class's own end (#723: a sum value assigned through a `var`).
+        FreeBoxShell { val } if func.repr_of(*val).sumnode_sum_ty().is_some() || func.repr_of(*val).nullable_sumnode_sum_ty().is_some() => v.push((*val, Use::Borrow)),
         FreeBoxShell { val } => v.push((*val, Use::Unknown("box shell"))),
         // codegen emits nothing for a guarded release of a value that is not a pointer (a scalar element of a combinator
         // loop): not a use of either operand
@@ -2189,12 +2284,12 @@ impl Eff {
     }
 }
 
-/// Returns the temps whose RC the pass leaves to the lowerer (see [`untaken_temps`] and [`strip_lowerer_rc`]); empty
-/// when every class was taken.
-pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, writes: &crate::rc_elide::Writes) -> HashSet<Temp> {
+/// Returns one line per class the pass could not take (function, type, reason; see [`untaken_line`]): empty when every
+/// class was taken. With no other source of RC such a class is unmanaged, so [`run`] makes it an internal compiler error.
+pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, writes: &crate::rc_elide::Writes) -> Vec<String> {
     let cx = &build_cx(func, arity, writes);
     if func.blocks.is_empty() {
-        return HashSet::new();
+        return Vec::new();
     }
     if box_audit_on() {
         box_audit(func, &mut stats.boxes);
@@ -2236,16 +2331,14 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             _ => None,
         })
         .collect();
-    // A temp no instruction names (its definition was rewritten away, e.g. a self call turned into a `TailCall`) is not a
-    // value: it would be a class with no definition.
+    // A temp nothing defines (its definition was rewritten away, e.g. a self call turned into a `TailCall`, or a generic
+    // function `val f = id` whose value is never materialised, only its specialisations) is not a value: it would be a
+    // class with no definition, and holds nothing to count.
     let mut named: HashSet<Temp> = func.params.iter().map(|(t, _)| *t).collect();
     for b in &func.blocks {
         for i in &b.instructions {
-            let (u, d) = crate::liveness::instr_use_def(i);
-            named.extend(u);
-            named.extend(d);
+            named.extend(crate::liveness::instr_use_def(i).1);
         }
-        named.extend(crate::liveness::terminator_uses(&b.terminator));
     }
     let mut rc_temps: Vec<Temp> = func.temp_types.keys().copied().filter(|t| named.contains(t) && is_class_temp(func, *t) && !cell_temps.contains(t)).collect();
     // A `null` literal flowing straight into a phi of a managed class is a null pointer: a class of its own that is immortal
@@ -2282,7 +2375,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     rc_temps.sort_unstable_by_key(|t| t.0);
     rc_temps.dedup();
     if rc_temps.is_empty() {
-        return HashSet::new();
+        return Vec::new();
     }
     let mut cls_of: HashMap<Temp, usize> = HashMap::new();
     let mut root_id: HashMap<Temp, usize> = HashMap::new();
@@ -2384,11 +2477,15 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 {
                     vec![]
                 }
-                // a sum read out of a record the pass does not model (left to the lowerer, see `sum_read_out_of_non_sum`): the
-                // container must outlive it, and only the lowerer's scope-exit release knows how long that is
-                Instruction::FieldGet { obj_ty, result_ty, field, .. } if crate::rc_exact::tagged_open_object_field_read(obj_ty, field, result_ty) => vec![],
-                Instruction::FieldGet { object, obj_ty, result_ty, field, .. } if sum_read_out_of_non_sum(result_ty, obj_ty, field) => vec![*object],
-                Instruction::SealedArrayFieldGet { array, arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { array, arr_ty, result_ty, field, .. } if sum_read_out_of_non_sum(result_ty, arr_ty, field) => vec![*array],
+                // a `Scalar | Null` read held as the flat `{ i1, i64 }` copies the scalar out: it points into nothing
+                Instruction::Index { dst, .. } | Instruction::FieldGet { dst, .. } | Instruction::SealedArrayFieldGet { dst, .. } | Instruction::BoxedArrayFieldGet { dst, .. }
+                    if matches!(func.repr_of(*dst), crate::repr::Repr::FlatScalar(_) | crate::repr::Repr::FlatNullable { .. }) =>
+                {
+                    vec![]
+                }
+                // a fresh read (`tagged_open_object_field_read`, `sum_read_out_of_non_sum`) points into nothing
+                Instruction::FieldGet { obj_ty, result_ty, field, .. } if crate::rc_exact::tagged_open_object_field_read(obj_ty, field, result_ty) || sum_read_out_of_non_sum(result_ty, obj_ty, field) => vec![],
+                Instruction::SealedArrayFieldGet { arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { arr_ty, result_ty, field, .. } if sum_read_out_of_non_sum(result_ty, arr_ty, field) => vec![],
                 Instruction::Index { object, result_ty, .. } | Instruction::FieldGet { object, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*object],
                 Instruction::SealedArrayFieldGet { array, result_ty, .. } | Instruction::BoxedArrayFieldGet { array, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*array],
                 Instruction::CallIntrinsic { args, ret_ty, .. }
@@ -2498,6 +2595,11 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
         }
     }
+    if knobs().force_untaken.as_ref().is_some_and(|w| func.name.as_deref().unwrap_or("").contains(w.as_str())) {
+        for c in classes.iter_mut() {
+            mark(c, "forced by LIN_RC_INSERT_FORCE_UNTAKEN");
+        }
+    }
     // (diagnostics only) the reason each class was ineligible on its own, before propagation
     let own_bad: Vec<Option<&'static str>> = if knobs().stats { classes.iter().map(|c| c.bad).collect() } else { Vec::new() };
     // Propagate ineligibility across phi and view links until stable.
@@ -2602,11 +2704,11 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         }
     }
     stats.classes += n;
-    let untaken = untaken_temps(func, &mut uf, &root_id, &classes, cx);
+    let untaken: Vec<String> = classes
+        .iter()
+        .filter_map(|c| c.bad.filter(|why| *why != "limit").map(|why| untaken_line(func, why, c.rep.and_then(|r| func.temp_types.get(&r)))))
+        .collect();
     for c in &classes {
-        if let (Some(why), true) = (c.bad, untaken_warn_on()) {
-            warn_untaken(func, why, c.rep.and_then(|r| func.temp_types.get(&r)));
-        }
         if why_on() {
             // which classes the pass leaves to the lowerer, and why: the array ones with
             // `LIN_RC_INSERT_WHY=1`, every one with `LIN_RC_INSERT_WHY=bad`
@@ -3396,36 +3498,12 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     untaken
 }
 
-/// The temps whose RC stays the lowerer's (#708): every temp whose alias root is the root of an untaken class (the class
-/// members and their unmanaged aliases), and every unmanaged box whose payload is one of those (`box_parent`: the
-/// lowerer frees its shell on its own).
-fn untaken_temps(func: &LinFunction, uf: &mut Uf, root_id: &HashMap<Temp, usize>, classes: &[Class], cx: &Cx) -> HashSet<Temp> {
-    if classes.iter().all(|c| c.ok()) {
-        return HashSet::new();
-    }
-    let mut out: HashSet<Temp> = (0..func.temp_count).map(Temp).filter(|t| root_id.get(&uf.find(*t)).is_some_and(|&c| !classes[c].ok())).collect();
-    let shells: Vec<Temp> = cx.box_parent.iter().filter(|(_, p)| out.contains(p)).map(|(b, _)| *b).collect();
-    out.extend(shells);
-    out
-}
-
-/// Whether each class `rc_insert` leaves untaken is reported on stderr (#708): on in a debug build of the compiler and
-/// with `LIN_RC_UNTAKEN_WARN=1` in any build; `LIN_RC_UNTAKEN_WARN=0` turns it off.
-fn untaken_warn_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LIN_RC_UNTAKEN_WARN") {
-        Ok(v) => v != "0",
-        Err(_) => cfg!(debug_assertions),
-    })
-}
-
-/// One `[rc-untaken]` line: the function, the type of the class's representative and why the class was not taken.
-fn warn_untaken(func: &LinFunction, why: &str, ty: Option<&Type>) {
+/// One line of the untaken-class internal compiler error: the function, the type of the class's representative and why
+/// the pass could not take the class.
+fn untaken_line(func: &LinFunction, why: &str, ty: Option<&Type>) -> String {
     let ty = ty.map_or_else(|| "?".to_string(), |t| t.to_string());
-    eprintln!(
-        "warning: [rc-untaken] function `{}`: rc_insert does not model the ownership of a `{ty}` value ({why}); keeping the lowerer's RC for it",
-        func.name.as_deref().unwrap_or("?")
-    );
+    let name = func.name.clone().unwrap_or_else(|| format!("fn#{}", func.id.0));
+    format!("  function `{name}`: a `{ty}` value ({why})")
 }
 
 /// Point the consuming operands of `instr` that name `old` at `clones`, leaving the first `keep` of them alone.

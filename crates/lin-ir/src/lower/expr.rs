@@ -116,46 +116,9 @@ pub(crate) fn literal_union_narrowing(stored: &Type, want: &Type) -> bool {
 /// fresh shell too (only small integers come from the immortal cache), so the box is registered
 /// owned for a scalar source as well, or every narrowed read of a large integer leaks its shell.
 pub(crate) fn box_literal_narrowed_read(t: Temp, stored: &Type, want: &Type, builder: &mut FuncBuilder) -> Temp {
-    if is_rc_type(stored) {
-        builder.emit(Instruction::Retain { val: t, ty: stored.clone() });
-    }
     let d = builder.alloc_temp(want.clone());
     builder.emit(Instruction::Coerce { dst: d, src: t, from_ty: stored.clone(), to_ty: want.clone() });
-    builder.register_owned(d, want.clone());
     d
-}
-
-pub(crate) fn own_ns_narrowed(d: Temp, stored: &Type, want: &Type, builder: &mut FuncBuilder) -> Temp {
-    if matches!(want, Type::Null) {
-        return d;
-    }
-    if type_repr_differs(stored, want) {
-        builder.register_owned(d, want.clone());
-    } else {
-        builder.emit(Instruction::Retain { val: d, ty: want.clone() });
-        builder.register_owned(d, want.clone());
-    }
-    d
-}
-
-/// Ownership of the result of reading a TAGGED record slot (stage 7 / D2), mirroring what codegen's
-/// `tagged_slot_read_as` hands back: a projection into a packed form (record, record array, sum,
-/// nullable sum, nullable record) is a FRESH +1 registered as is; anything else is a borrowed read
-/// (a boxed union interior, an unboxed string/array/closure) that takes the owning read its type
-/// implies (`CloneBox` / `Retain` / nothing).
-pub(crate) fn own_tagged_field_read(dst: Temp, result_type: &Type, builder: &mut FuncBuilder) -> Temp {
-    let fresh = crate::repr::sum_type_eligible(result_type)
-        || is_nullable_sum(result_type)
-        || is_nullable_sealed_record(result_type)
-        || is_sealed_scalar_repr(result_type)
-        || is_sealed_scalar_array(result_type)
-        // an open object is unboxed into a fresh +1 map (`rc_exact::tagged_open_object_field_read`)
-        || (matches!(result_type, Type::Object { sealed: false, .. }) && !crate::repr::sum_type_eligible(result_type));
-    if fresh {
-        builder.register_owned(dst, result_type.clone());
-        return dst;
-    }
-    own_for_read(dst, result_type, builder)
 }
 
 /// The receiver expression and its physical sum type for an un-narrowed sum field read
@@ -325,7 +288,6 @@ pub(crate) fn try_lower_sum_field_read(
     } else {
         let d = builder.alloc_temp(recv_ty.clone());
         builder.emit(Instruction::Coerce { dst: d, src: recv_t, from_ty: phys, to_ty: recv_ty.clone() });
-        builder.register_owned(d, recv_ty.clone());
         d
     };
 
@@ -394,12 +356,10 @@ pub(crate) fn try_lower_sum_field_read(
         } else if packed_ptr(&fty) && !type_repr_differs(&fty, result_type) {
             // The same pointer in the result: take the arm's own reference.
             let o = coerce_to_slot_type(v, &fty, result_type, builder);
-            builder.emit(Instruction::Retain { val: o, ty: result_type.clone() });
             o
         } else if is_rc_type(&fty) {
             // A heap field (String / Array / sealed record) is a borrowed interior pointer: retain
             // it; a box into a union result wraps that reference without another retain.
-            builder.emit(Instruction::Retain { val: v, ty: fty.clone() });
             coerce_to_slot_type(v, &fty, result_type, builder)
         } else {
             // A scalar (boxed fresh into a union result), or a packed pointer converted (boxed /
@@ -417,9 +377,6 @@ pub(crate) fn try_lower_sum_field_read(
     }
     builder.switch_to(merge_bb);
     builder.emit(Instruction::Phi { dst: result_dst, ty: result_type.clone(), incomings });
-    if !borrowed {
-        builder.register_owned(result_dst, result_type.clone());
-    }
     Some(result_dst)
 }
 
@@ -587,7 +544,6 @@ fn lower_nullable_array_container(
     let mut incomings: Vec<(Temp, BlockId)> = Vec::new();
 
     builder.switch_to(create_block);
-    builder.push_scope();
     let empty_expr = if matches!(obj_ty, Type::Array(_)) {
         TypedExpr::MakeArray { elements: Vec::new(), spreads: Vec::new(), ty: obj_ty.clone(), span: object.span() }
     } else {
@@ -601,25 +557,19 @@ fn lower_nullable_array_container(
         }
     };
     let empty = lower_expr(&empty_expr, builder, ctx);
-    builder.pop_scope_releasing_keep(&[empty]);
     incomings.push((empty, builder.current_block));
     builder.terminate(Terminator::Jump(merge_block));
 
     builder.switch_to(have_block);
-    builder.push_scope();
     let cloned = builder.alloc_temp(oty.clone());
-    builder.emit(Instruction::CloneBox { dst: cloned, src: cur, ty: oty.clone() });
+    builder.emit(Instruction::Copy { dst: cloned, src: cur });
     let arr = builder.alloc_temp(obj_ty.clone());
     builder.emit(Instruction::Coerce { dst: arr, src: cloned, from_ty: oty.clone(), to_ty: obj_ty.clone() });
-    builder.emit(Instruction::FreeBoxShell { val: cloned });
-    builder.register_owned(arr, obj_ty.clone());
-    builder.pop_scope_releasing_keep(&[arr]);
     incomings.push((arr, builder.current_block));
     builder.terminate(Terminator::Jump(merge_block));
 
     builder.switch_to(merge_block);
     builder.emit(Instruction::Phi { dst: result_dst, ty: obj_ty.clone(), incomings });
-    builder.register_owned(result_dst, obj_ty.clone());
     Some(result_dst)
 }
 
@@ -727,7 +677,6 @@ fn lower_index_get_or_create(
 
     // --- create branch: build an empty map, store it back, box it to the read's union repr ---
     builder.switch_to(create_block);
-    builder.push_scope();
     // Fresh empty map of THIS level's map type — its key-kind (int vs string) and nested value
     // type come straight from `level_map_ty`, so deeper writes target the right shape.
     let fresh = builder.alloc_temp(level_map_ty.clone());
@@ -740,14 +689,11 @@ fn lower_index_get_or_create(
         ty: level_map_ty.clone(),
         stack: false,
     });
-    builder.register_owned(fresh, level_map_ty.clone());
     // RC: a CONCRETE-value map store (`emit_map_set` general path) is RC-NEUTRAL on the inner — it
     // boxes the pointer, `lin_map_set` retains it, then the transient box is released (retain +1 then
-    // release -1 net zero). So the slot's owning reference must come from an explicit IR `Retain`
-    // here, exactly as the generic `IndexSet` lowering's `transfer_into_container` does for a stored
-    // value. Retain `fresh` (rc 1 → 2): one reference for the parent slot, one kept for the merge
-    // value (moved into the union box below).
-    builder.emit(Instruction::Retain { val: fresh, ty: level_map_ty.clone() });
+    // release -1 net zero). So the slot's owning reference is the one `rc_insert` hands over at the
+    // `IndexSet` (a consume of `fresh`'s class), as for any stored value; `fresh` stays live for the
+    // merge value (moved into the union box below), so the pass retains it first.
     // Store it back into parent[key] (re-using the SAME borrowed parent temp and a fresh key temp).
     let store_key = lower_expr(key, builder, ctx);
     builder.emit(Instruction::IndexSet {
@@ -765,14 +711,9 @@ fn lower_index_get_or_create(
     // `fresh`'s construction +1. Transfer ownership: unregister `fresh`, register the box. The map's
     // two references are now the parent slot (from the Retain above) and this merge box.
     let boxed = coerce_to_slot_type(fresh, &level_map_ty, &read_ty, builder);
-    if boxed != fresh {
-        builder.unregister_owned(fresh);
-    }
-    builder.register_owned(boxed, read_ty.clone());
     let create_val = boxed;
     // The boxed value transfers its single +1 up to the enclosing scope (the Phi result); keep it
     // across the branch-scope pop.
-    builder.pop_scope_releasing_keep(&[create_val]);
     let create_pred = builder.current_block;
     incomings.push((create_val, create_pred));
     builder.terminate(Terminator::Jump(merge_block));
@@ -780,12 +721,9 @@ fn lower_index_get_or_create(
     // --- have branch: the existing map; take an independent owned reference (CloneBox), exactly
     // as the generic union read path does, so the merge owns a +1 box not a borrowed interior. ---
     builder.switch_to(have_block);
-    builder.push_scope();
     let owned = builder.alloc_temp(read_ty.clone());
-    builder.emit(Instruction::CloneBox { dst: owned, src: cur, ty: read_ty.clone() });
-    builder.register_owned(owned, read_ty.clone());
+    builder.emit(Instruction::Copy { dst: owned, src: cur });
     let have_val = owned;
-    builder.pop_scope_releasing_keep(&[have_val]);
     let have_pred = builder.current_block;
     incomings.push((have_val, have_pred));
     builder.terminate(Terminator::Jump(merge_block));
@@ -797,7 +735,6 @@ fn lower_index_get_or_create(
         ty: read_ty.clone(),
         incomings,
     });
-    builder.register_owned(result_dst, read_ty.clone());
     Some((result_dst, read_ty))
 }
 
@@ -1013,7 +950,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         TypedExpr::StringLit(s, _, _) => {
             // StrLit is Str at runtime (ADR-034): always lower to an owned Str temp.
             let t = builder.const_temp(Const::Str(s.clone()));
-            builder.register_owned(t, Type::Str);
             t
         }
         TypedExpr::BoolLit(b, _) => {
@@ -1041,7 +977,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 nonneg: false,
                 proven_inbounds: false,
                 });
-                builder.register_owned(dst, elem_ty.clone());
                 return dst;
             }
             // Top-level mutable `var` (module global): ALWAYS load via GlobalValGet, never a
@@ -1065,34 +1000,33 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 if is_nullable_sum(&gty) && &gty != ty {
                     let d = builder.alloc_temp(ty.clone());
                     builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: gty.clone(), to_ty: ty.clone() });
-                    return own_ns_narrowed(d, &gty, ty, builder);
+                    return d;
                 }
                 if sum_read_narrowed(&gty, ty) {
                     let d = builder.alloc_temp(ty.clone());
                     builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: gty.clone(), to_ty: ty.clone() });
-                    builder.register_owned(d, ty.clone());
                     return d;
                 }
                 if narrowed {
                     // Narrow the loaded box to the requested concrete type. Unboxing (Coerce)
                     // does not add a reference, so the narrowed concrete value aliases the
                     // box's inner payload. Owning read at the CONCRETE representation: retain
-                    // the inner in place + register, so it survives a later global reassignment
-                    // (release-old) and is freed at scope exit. (`own_for_read` with the
-                    // concrete `ty` retains in place — not a box clone.)
+                    // the inner in place, so it survives a later global reassignment
+                    // (release-old) and is freed at scope exit (`rc_insert` adds the retain —
+                    // not a box clone).
                     let d = builder.alloc_temp(ty.clone());
                     builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: gty.clone(), to_ty: ty.clone() });
-                    return own_for_read(d, ty, builder);
+                    return d;
                 }
                 if narrowed_from_nullable {
                     // Identity ptr cast (NullableRecord → PackedStruct): retain and own.
                     let d = builder.alloc_temp(ty.clone());
                     builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: gty.clone(), to_ty: ty.clone() });
-                    return own_for_read(d, ty, builder);
+                    return d;
                 }
                 // Not narrowed: the loaded value is the global's box. Owning read clones it so
                 // the reader owns its own box (concrete rc globals retain in place).
-                return own_for_read(dst, &gty, builder);
+                return dst;
             }
             // Heap-cell slot (mutably-captured var): load the current value through the cell.
             if let Some(cell_ty) = builder.cell_slots.get(slot).cloned() {
@@ -1114,12 +1048,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     if is_nullable_sum(&cell_ty) && &cell_ty != ty {
                         let d = builder.alloc_temp(ty.clone());
                         builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: cell_ty.clone(), to_ty: ty.clone() });
-                        return own_ns_narrowed(d, &cell_ty, ty, builder);
+                        return d;
                     }
                     if sum_read_narrowed(&cell_ty, ty) {
                         let d = builder.alloc_temp(ty.clone());
                         builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: cell_ty.clone(), to_ty: ty.clone() });
-                        builder.register_owned(d, ty.clone());
                         return d;
                     }
                     if narrowed || narrowed_from_nullable {
@@ -1127,20 +1060,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         builder.emit(Instruction::Coerce {
                             dst: d, src: dst, from_ty: cell_ty.clone(), to_ty: ty.clone(),
                         });
-                        // A union narrowed to a SEALED scalar record is a fresh +1 projection
-                        // (register owned, no retain); a nullable-record identity cast or a
-                        // borrowed-unbox of a heap payload aliases the box's inner and must be
-                        // retained. A scalar (non-rc) narrowing needs neither. (Same distinctions
-                        // as the local-slot branch below.)
-                        if narrowed && (is_sealed_scalar_repr(ty) || is_sealed_scalar_array(ty) || matches!(ty, Type::Object { .. })) {
-                            builder.register_owned(d, ty.clone());
-                        } else if narrowed_from_nullable {
-                            builder.emit(Instruction::Retain { val: d, ty: ty.clone() });
-                            builder.register_owned(d, ty.clone());
-                        } else if is_rc_type(ty) {
-                            builder.emit(Instruction::Retain { val: d, ty: ty.clone() });
-                            builder.register_owned(d, ty.clone());
-                        }
                         return d;
                     }
                     // Owning read: take an independently-owned copy of the loaded value so it
@@ -1148,7 +1067,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // released at scope exit. Concrete rc: retain in place. Union: clone the box
                     // (the reader owns its OWN TaggedVal*, so releasing it at scope exit never
                     // frees the cell's box).
-                    return own_for_read(dst, &cell_ty, builder);
+                    return dst;
                 }
             }
             if let Some(&t) = builder.slots.get(slot) {
@@ -1189,12 +1108,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 if (is_nullable_sum(&stored_ty) || is_nullable_sum(ty)) && &stored_ty != ty {
                     let d = builder.alloc_temp(ty.clone());
                     builder.emit(Instruction::Coerce { dst: d, src: t, from_ty: stored_ty.clone(), to_ty: ty.clone() });
-                    return own_ns_narrowed(d, &stored_ty, ty, builder);
+                    return d;
                 }
                 if sum_read_narrowed(&stored_ty, ty) {
                     let d = builder.alloc_temp(ty.clone());
                     builder.emit(Instruction::Coerce { dst: d, src: t, from_ty: stored_ty.clone(), to_ty: ty.clone() });
-                    builder.register_owned(d, ty.clone());
                     return d;
                 }
                 // A boxed union (`Ex | Error`, `Ex | Null`) read at a narrower SUM-eligible union (`Ex`,
@@ -1216,26 +1134,19 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     t
                 };
                 if narrowed_to_sum {
-                    builder.register_owned(t, ty.clone());
                 } else if narrowed_to_sealed {
                     // Fresh +1 projection: register for scope-exit release, no retain.
-                    builder.register_owned(t, ty.clone());
                 } else if narrowed && is_fresh_nr_projection(&stored_ty_for_proj, ty) {
                     // A boxed union read at a `T | Null` sealed-record type is a FRESH +1 `nr_proj`
                     // projection, exactly like `narrowed_to_sealed`: register it, no extra retain.
-                    builder.register_owned(t, ty.clone());
                 } else if narrowed_from_nullable {
                     // Identity ptr cast (NullableRecord → PackedStruct); retain the underlying
                     // struct so the owning read balances against the scope-exit release.
-                    builder.emit(Instruction::Retain { val: t, ty: ty.clone() });
-                    builder.register_owned(t, ty.clone());
                 } else if is_rc_type(ty) || is_nullable_sealed_record(ty) || is_nullable_sum(ty) {
                     // Pessimistically retain heap values on every read — rc_elide removes redundant pairs.
                     // A `T | Null` sealed record is a raw nullable heap pointer: it needs the same owning
                     // read, else returning a param (`(r: P | Null): P | Null => r`) hands the caller an
                     // unretained pointer it then releases (#136).
-                    builder.emit(Instruction::Retain { val: t, ty: ty.clone() });
-                    builder.register_owned(t, ty.clone());
                 }
                 t
             } else if let Some((sym, _)) = ctx.import_fn_slots.get(slot).cloned() {
@@ -1257,7 +1168,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     sym,
                     ty: closure_ty.clone(),
                 });
-                builder.register_owned(dst, closure_ty);
                 dst
             } else if let Some((wrapper, val_ty)) = ctx.import_val_slots.get(slot).cloned() {
                 // Imported non-function val: call its zero-arg wrapper to compute the value.
@@ -1271,10 +1181,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 if ctx.import_val_borrowed.contains(slot) {
                     // Borrowed from the entry's global: take a reference only where this read needs
                     // one (retain-on-escape; `rc_elide` drops it for a borrowing consumer).
-                    return own_for_read(dst, &val_ty, builder);
-                }
-                if is_rc_type(&val_ty) {
-                    builder.register_owned(dst, val_ty);
+                    return dst;
                 }
                 dst
             } else if let Some(gty) = ctx.global_val_slots.get(slot).cloned() {
@@ -1291,7 +1198,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 if literal_union_narrowing(&gty, ty) {
                     return box_literal_narrowed_read(dst, &gty, ty, builder);
                 }
-                own_for_read(dst, &gty, builder)
+                dst
             } else if let Some(&fid) = ctx.global_fn_slots.get(slot) {
                 // A top-level NAMED function referenced as a VALUE (not in call position):
                 // e.g. passed as a `Function`-typed argument `combine(t, l, p, leaf)`, or stored
@@ -1313,7 +1220,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     capture_kinds: vec![],
                     ret_ty: closure_ty.clone(),
                 });
-                builder.register_owned(dst, closure_ty);
                 dst
             } else {
                 // Slot not yet in scope — emit a placeholder null temp.
@@ -1341,51 +1247,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // Heap-cell slot: write through the cell so captured closures see the update.
             if let Some(cell_ty) = builder.cell_slots.get(slot).cloned() {
                 if let Some(&cell) = builder.slots.get(slot) {
+                    // The cell owns an independent reference to its value, and the assignment
+                    // expression's result is another; both are the ownership pass's to take.
                     let v = coerce_to_slot_type(val_temp, &value.ty(), &cell_ty, builder);
-                    let nr_registered = register_nr_projection(val_temp, v, &value.ty(), &cell_ty, builder)
-                        || register_sealed_array_projection(val_temp, v, &value.ty(), &cell_ty, builder);
-                    // When the slot is a union and the value was concrete, `coerce_to_slot_type`
-                    // allocated a FRESH transient `TaggedVal*` box `v` wrapping the raw value (the
-                    // raw value keeps its own +1, released at scope exit). We clone `v` once for the
-                    // cell's owned reference and once for the assignment result, then free the
-                    // orphaned `v` shell (its inner is owned by the raw value's scope-exit release).
-                    // Mirrors the Var-init path's `coerce_and_own_store` and the global path below.
-                    let made_fresh_box = crate::ownership_verify::box_shell_reclaim(
-                        &value.ty(),
-                        &cell_ty,
-                        type_repr_differs(&value.ty(), &cell_ty),
-                    );
-                    // The cell owns an INDEPENDENT reference to its value: take an owned copy on
-                    // store so it survives the producing scope's own release, and codegen
-                    // releases the cell's OLD reference on reassignment (fixing the
-                    // per-reassignment leak). Concrete rc: retain `v` in place (the stored
-                    // pointer is `v` with rc+1). Union: clone the box (`stored` is a fresh
-                    // TaggedVal* the cell exclusively owns) so release-old never frees a
-                    // borrowed box.
-                    let stored = own_for_store(v, &cell_ty, builder);
-                    builder.emit(Instruction::CellSet { cell, value: stored, ty: cell_ty.clone() });
-                    // The assignment EXPRESSION result must be an INDEPENDENTLY-owned value (not the
-                    // transient box `v`): a discarding caller (e.g. the `for` callback-return
-                    // release) can then reclaim it without touching the cell's distinct reference.
-                    // `own_for_read` clones the box (union) / retains (concrete rc) and registers it
-                    // for scope-exit release.
-                    if needs_owning(&cell_ty) {
-                        let was_owned = builder.is_owned_in_scope(v);
-                        let result = own_for_read(v, &cell_ty, builder);
-                        if result == v && was_owned && is_rc_type(&cell_ty) {
-                            builder.double_registered.insert(v);
-                        }
-                        // Free the transient coercion box shell AFTER both clones read it (freeing
-                        // earlier would be a use-after-free of the shell). A fresh box implies a
-                        // union slot, so this only runs on the owning path. `result` is a distinct
-                        // box, so freeing `v`'s shell can't touch it.
-                        if made_fresh_box && !nr_registered {
-                            builder.emit(Instruction::FreeBoxShell { val: v });
-                        }
-                        return result;
-                    }
-                    // Non-owning cell: `made_fresh_box` is impossible (it requires a union slot),
-                    // so there is no transient box to free and `v` is the raw value itself.
+                    builder.emit(Instruction::CellSet { cell, value: v, ty: cell_ty.clone() });
                     return v;
                 }
             }
@@ -1394,52 +1259,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // to the global's declared representation first.
             if let Some(gty) = ctx.global_val_slots.get(slot).cloned() {
                 let v = coerce_to_slot_type(val_temp, &value.ty(), &gty, builder);
-                let nr_registered = register_nr_projection(val_temp, v, &value.ty(), &gty, builder)
-                    || register_sealed_array_projection(val_temp, v, &value.ty(), &gty, builder);
-                // When the slot is a union and the value was concrete, `coerce_to_slot_type`
-                // allocated a FRESH transient `TaggedVal*` box `v` wrapping the raw value (the
-                // raw value keeps its own +1, released at scope exit). Below we clone `v` once for
-                // the global's owned reference and once for the assignment result; the original
-                // `v` shell is then an orphan and must have its 16-byte shell freed (its inner is
-                // owned by the raw value's scope-exit release, NOT by `v`). Mirrors the Var-init
-                // path's `coerce_and_own_store`. When no fresh box was made (already-union value,
-                // or non-union slot), nothing extra is freed.
-                let made_fresh_box = crate::ownership_verify::box_shell_reclaim(
-                    &value.ty(),
-                    &gty,
-                    type_repr_differs(&value.ty(), &gty),
-                );
-                // The global owns an INDEPENDENT reference to its value (symmetric owning model,
-                // mirroring the captured-cell path above). For unions this CLONES the box
-                // (`own_for_store` → `CloneBox`/`lin_tagged_clone`) so the global gets its OWN
-                // `TaggedVal*` shell — NOT an alias of the producer's/return's shell. (The old
-                // code used `Retain`, which shared the shell: a discarding caller releasing the
-                // assignment result then freed the global's shell → use-after-free.)
                 ensure_entry_init(*slot, builder, ctx);
-                let stored = own_for_store(v, &gty, builder);
                 // A LocalSet to a module-global slot is a `var` REASSIGNMENT (an immutable
                 // `val` is single-store and never reaches LocalSet). Mutable → `immutable: false`.
-                builder.emit(Instruction::GlobalValSet { slot: *slot, value: stored, ty: gty.clone(), immutable: false });
+                builder.emit(Instruction::GlobalValSet { slot: *slot, value: v, ty: gty.clone(), immutable: false });
                 builder.slots.insert(*slot, v);
-                // The assignment EXPRESSION result must itself be an independently-owned value so
-                // a discarding caller (e.g. the `for` callback-return release below) can release
-                // it without touching the global's distinct reference. `own_for_read` clones the
-                // box (union) / retains (concrete rc) and registers it for scope-exit release, so
-                // when the result is NOT discarded by a loop it is still reclaimed at teardown.
-                if needs_owning(&gty) {
-                    let result = own_for_read(v, &gty, builder);
-                    // Free the transient coercion box shell AFTER cloning it for both the store
-                    // (`own_for_store`) and the result (`own_for_read`) — freeing it earlier would
-                    // be a use-after-free of the shell those clones read. A fresh box implies a
-                    // union slot, so this only runs on the owning path here. (`result` is a
-                    // distinct, independently-owned box, so freeing `v`'s shell can't touch it.)
-                    if made_fresh_box && !nr_registered {
-                        builder.emit(Instruction::FreeBoxShell { val: v });
-                    }
-                    return result;
-                }
-                // Non-owning slot: `made_fresh_box` is impossible (it requires a union slot), so
-                // there is no transient box to free and `v` is the raw value itself.
                 return v;
             }
             // Plain SSA-temp slot (a `var` neither captured into a heap cell nor a module global).
@@ -1466,8 +1290,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // `for` callback-return release, which only act on the BLOCK's final expression),
                 // so the slot and the result safely share the single +1. The slot's single live
                 // owner is reconciled across a branch at the join (`merge_var_slots`).
-                let stored = coerce_and_own_store(val_temp, &value.ty(), ty, builder);
-                builder.register_owned(stored, ty.clone());
+                let stored = coerce_to_slot_type(val_temp, &value.ty(), ty, builder);
                 builder.slots.insert(*slot, stored);
                 return stored;
             }
@@ -1568,24 +1391,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 operand_ty,
                 ty: result_type.clone(),
             });
-            // Reclaim any operand box shell freshly created to dispatch a tagged-arith op (the op
-            // only READ its operands). Shell-only (`FreeBoxShell`) — the inner is a scalar or a
-            // separately owned value. MUST come after the Binary so the operand is still live.
-            for shell in fresh_operand_boxes {
-                builder.emit(Instruction::FreeBoxShell { val: shell });
-            }
-            // A UNION-typed Binary result is a FRESHLY boxed `TaggedVal*` (+1): the dynamic-arith
-            // path (`lin_tagged_arith`) and the bitwise-on-union path (`box_value` of the concrete
-            // result) both ALLOCATE a new box; the eq/cmp paths return a concrete `Bool` and never
-            // reach here. Register it owned so scope exit releases it (or the move/escape machinery
-            // transfers it when it's stored/returned). Without this, a dynamic `acc = acc + x` whose
-            // result stays `Json` orphaned the arith result box every iteration — its consumers
-            // (cell store, return) each `CloneBox` a fresh +1 and never consumed the original (the
-            // residual after the leak-#4b operand-box fix). Concrete-result arithmetic returns an
-            // unboxed scalar (not rc) and is unaffected.
-            if is_union_ty(result_type) {
-                builder.register_owned(dst, result_type.clone());
-            }
             dst
         }
 
@@ -1654,18 +1459,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // result temp's (object/union) type. Only the sealed-target case needs registering here
             // because `Coerce` does not otherwise register its result.
             if is_sealed_scalar_repr(to) {
-                builder.register_owned(dst, to.clone());
             } else if is_sealed_scalar_array(from) && needs_owning(to) {
                 // A sealed-record ARRAY coerced to Json/Object[] (Stage 3 boundary) MATERIALIZES a
                 // FRESH +1 tagged `LinArray*` (`sealed_array_to_tagged`). Register the result so the
                 // owning model releases the materialized temp at scope exit (else it leaks — e.g.
                 // `length(sealedArr)` whose `Json` param coerces the array each call). The source
                 // sealed array keeps its own ownership.
-                builder.register_owned(dst, to.clone());
             } else if is_sealed_scalar_array(to) && needs_owning(to) {
                 // A Json/Object[] PROJECTED into a sealed-record array (the reverse boundary) is a
                 // fresh +1 sealed array — register it for scope-exit release.
-                builder.register_owned(dst, to.clone());
             } else if nested_sealed_repr_change(from, to) && needs_owning(to) {
                 // A NESTED sealed structure projected from the boxed `Json` view (Problem A / Stage
                 // 3b): `partition`/`chunk` (`T[][]`) routed through the type-erased boxed fallback
@@ -1674,7 +1476,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // model releases the whole structure at scope exit (else it leaks, ASan-confirmed).
                 // Gated (matching codegen) on the SOURCE inner being a boxed view — a same-repr array
                 // (e.g. a `Neighbor[]` literal) is NOT rebuilt and must not be double-registered.
-                builder.register_owned(dst, to.clone());
             }
             dst
         }
@@ -1697,7 +1498,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
 
         TypedExpr::Block { stmts, expr, .. } => {
             let outer_slots = builder.slots.clone();
-            builder.push_scope();
             let cells_before = builder.created_cells.len();
             let block_start = builder.current_block;
             let view_slots = lower_block_stmts(stmts, Some(expr), builder, ctx);
@@ -1748,7 +1548,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 .collect();
             let mut keep = kept_slot_temps;
             keep.push(result);
-            builder.pop_scope_releasing_keep_transfer(&keep);
             // Restore outer scope (block-local bindings don't leak), but PRESERVE outer slots
             // the block mutated: a `var` REASSIGNED inside the block (a `LocalSet`, e.g. `if c
             // then sts = e`) must keep its new value after the block — restoring the pre-block
@@ -1838,7 +1637,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             builder.emit(Instruction::Coerce {
                                 dst, src: t, from_ty: vty.clone(), to_ty: to.clone(),
                             });
-                            builder.register_owned(dst, to);
                             lowered_fields_opt[fi] = Some((k.clone(), dst));
                         } else {
                             lowered_fields_opt[fi] = Some((k.clone(), t));
@@ -1865,7 +1663,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                                 from_ty: sty.clone(),
                                 to_ty: to.clone(),
                             });
-                            builder.register_owned(dst, to);
                             lowered_spreads_opt[si] = Some(dst);
                         } else if crate::repr::sum_type_eligible(&sty) || is_nullable_sum(&sty) {
                             // A `*SumNode` (or `S | Null`) spread source is not a LinObject either:
@@ -1873,7 +1670,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             let to = Type::TypeVar(u32::MAX);
                             let dst = builder.alloc_temp(to.clone());
                             builder.emit(Instruction::Coerce { dst, src: st, from_ty: sty.clone(), to_ty: to.clone() });
-                            builder.register_owned(dst, to);
                             lowered_spreads_opt[si] = Some(dst);
                         } else {
                             lowered_spreads_opt[si] = Some(st);
@@ -1897,7 +1693,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             builder.emit(Instruction::Coerce {
                                 dst, src: vt, from_ty: vty.clone(), to_ty: to.clone(),
                             });
-                            builder.register_owned(dst, to);
                             dst
                         } else {
                             vt
@@ -1924,7 +1719,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // an all-scalar sealed record it PROVES non-escaping.
                 stack: false,
             });
-            builder.register_owned(dst, ty.clone());
             dst
         }
 
@@ -2020,7 +1814,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // `coerce_to_slot_type`'s Coerce — `compile_ir_coerce` builds a FRESH `LinObject`,
                     // retaining the struct's HEAP FIELDS into it, and leaves the source struct fully
                     // INDEPENDENT (its pointer never enters the array; the array owns the fresh box).
-                    // So the container-insert ownership rule must NOT fire: a `transfer_into_container`
+                    // So the container-insert ownership rule must NOT fire: a container-insert
                     // Retain on the source struct has no balancing release (the array releases the
                     // fresh box, never the struct), so it leaks the whole struct — and with it the
                     // `id` String / `stops` array it recursively owns — every iteration (the
@@ -2030,8 +1824,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // across the insertion boundary. The original `t` keeps its own +1 (released at
                     // scope exit). The fresh projected copy (RC=1 from codegen) is transferred
                     // directly into the array — NO additional retain is needed (it's a Move).
-                    // This replaces the element before `transfer_into_container`, which we skip for
-                    // the original `t` (it's not going into the array).
+                    // This replaces the element before the container insert, which the original `t`
+                    // does not take part in (it's not going into the array).
                     let (t, ety, d3b_projected) = if anon_object_slot_repr_differs(&ety, &elem_ty) {
                         let proj = builder.alloc_temp(elem_ty.clone());
                         builder.emit(Instruction::Coerce {
@@ -2042,7 +1836,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         });
                         // `proj` is fresh (RC=1); the array's MakeArray takes sole ownership.
                         // Do NOT register for scope-exit (it's transferred into the array).
-                        // Do NOT call transfer_into_container (d3b_projected skips it below).
+                        // No container-insert retain (d3b_projected skips it below).
                         (proj, elem_ty.clone(), true)
                     } else {
                         (t, ety, false)
@@ -2077,8 +1871,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             && !crate::repr::sum_type_eligible(&elem_ty)
                             && !is_nullable_sum(&elem_ty)
                             && !matches!(elem_ty, Type::Named(_)));
-                    // D3b-projected element is already fresh (RC=1) — skip the retain/transfer that
-                    // `transfer_into_container` would emit; the MakeArray takes sole ownership as-is.
+                    // D3b-projected element is already fresh (RC=1) — no container-insert retain;
+                    // the MakeArray takes sole ownership as-is.
                     // A FRESH opaque-handle element (`Promise`/`Shared`/`Stream`/`Opaque` call result) is
                     // MOVED into the array: the push raw-copies its 16-byte box and the array owns the
                     // inner reference, so the now-unregistered SOURCE shell is an orphan — reclaim it
@@ -2096,7 +1890,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // `lin_array_push_tagged` raw-copies the element's TaggedVal struct without
                         // retaining its inner (a MOVE), so a union element is CONSUMED here too —
                         // pass `op_consumes_union = true` so a fresh union element is unregistered.
-                        builder.transfer_into_container(t, e, true);
                     }
                     let boxed = coerce_to_slot_type(t, &ety, &elem_ty, builder);
                     // A CONCRETE element boxed into a UNION/Json element slot just produced a FRESH
@@ -2149,14 +1942,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 spreads: lowered_spreads,
                 elem_ty,
             });
-            // Reclaim the freshly-boxed element shells now that their 16 bytes are copied into the
-            // array (the inner payload's ownership stays with the array's copy / the raw value's
-            // own scope-exit release — shell-only, never the inner). Done AFTER MakeArray so the
-            // push has read each shell.
-            for shell in fresh_box_shells {
-                builder.emit(Instruction::FreeBoxShell { val: shell });
-            }
-            builder.register_owned(dst, ty.clone());
             dst
         }
 
@@ -2230,7 +2015,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // Heap-field SumNode Stage 3: an RC heap field (String/Array) in a heap-field SumNode
                 // can be read directly with a Retain (same discipline as sealed record heap field reads).
                 // Detect: the scrutinee's stored sum type is now sum-eligible (gate widened), AND the
-                // result type is an RC heap type (String/Array). We emit FieldGet then Retain+register_owned.
+                // result type is an RC heap type (String/Array). We emit FieldGet; `rc_insert` adds the Retain.
                 let heap_field_in_sumnode = is_rc_type(result_type)
                     && !recursive_child
                     && {
@@ -2269,8 +2054,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             // Heap field: the FieldGet yields a BORROWED interior pointer; Retain to
                             // give the caller an independent owned +1. The descriptor drop walk releases
                             // the node's copy; the Retain here gives the consumer its own reference.
-                            builder.emit(Instruction::Retain { val: dst, ty: res_ty.clone() });
-                            builder.register_owned(dst, res_ty);
                         }
                         // Recursive-child: BORROWED interior *SumNode — no retain (parent owns it via
                         // KIND_SUMNODE drop walk). Scalar: value type — no RC. Neither needs an owned ref.
@@ -2346,17 +2129,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
 
                     // Null branch: field of a null record is Null.
                     builder.switch_to(null_bb);
-                    builder.push_scope();
                     let null_val = builder.const_temp(Const::Null);
-                    let (null_out, null_keep, _null_owned) =
-                        coerce_if_branch(null_val, &Type::Null, result_type, builder);
-                    builder.pop_scope_releasing_keep(&null_keep);
+                    let null_out = coerce_if_branch(null_val, &Type::Null, result_type, builder);
                     incomings.push((null_out, builder.current_block));
                     builder.terminate(Terminator::Jump(merge_bb));
 
                     // Hit branch: obj_temp is non-null; read field by constant offset.
                     builder.switch_to(hit_bb);
-                    builder.push_scope();
                     // Read at the concrete field type first so codegen uses the precise offset.
                     let field_dst = builder.alloc_temp(field_ty.clone());
                     builder.emit(Instruction::FieldGet {
@@ -2366,18 +2145,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         obj_ty: inner_ty,
                         result_ty: field_ty.clone(),
                     });
-                    // RC: a heap-field read (String/Array/nested-record) is a BORROWED interior
-                    // pointer. Retain so the caller owns an independent +1 that survives the parent
-                    // struct's release at scope exit.
-                    if is_rc_type(&field_ty) {
-                        builder.emit(Instruction::Retain { val: field_dst, ty: field_ty.clone() });
-                        builder.register_owned(field_dst, field_ty.clone());
-                    }
                     // coerce_if_branch handles boxing (e.g. Int32 → Int32|Null via lin_box_int32)
                     // and transfers ownership across the scope boundary correctly, mirroring lower_if.
-                    let (hit_out, hit_keep, merge_owned) =
-                        coerce_if_branch(field_dst, &field_ty, result_type, builder);
-                    builder.pop_scope_releasing_keep(&hit_keep);
+                    let hit_out = coerce_if_branch(field_dst, &field_ty, result_type, builder);
                     incomings.push((hit_out, builder.current_block));
                     builder.terminate(Terminator::Jump(merge_bb));
 
@@ -2388,9 +2158,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         ty: result_type.clone(),
                         incomings,
                     });
-                    if merge_owned {
-                        builder.register_owned(result_dst, result_type.clone());
-                    }
                     return result_dst;
                 }
                 } // closes is_raw_nullable_ptr_expr
@@ -2437,16 +2204,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // unboxed out of it), exactly like a `lin_map_get` of the same field was: take
                     // the owning read the type implies (CloneBox / Retain / nothing).
                     if field_is_tagged {
-                        return own_tagged_field_read(dst, result_type, builder);
+                        return dst;
                     }
                     if is_rc_type(result_type) {
-                        builder.emit(Instruction::Retain { val: dst, ty: result_type.clone() });
-                        builder.register_owned(dst, result_type.clone());
                     } else if result_type.is_pure_int_lit_union() {
                         // A pure-IntLit-union sealed field is read as i32 and BOXED to a fresh
                         // +1 TaggedVal*(TAG_INT32) by codegen. Register it owned so the scope-exit
                         // release (lin_tagged_release) is emitted. No Retain: the box is fresh.
-                        builder.register_owned(dst, result_type.clone());
                     }
                     return dst;
                 }
@@ -2475,33 +2239,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     (obj_temp, key_temp)
                 }
             };
-            // #224: the intermediate of a chain `e["meta"]["file"]` is a +1 BOX (codegen's union read)
-            // typed as a nullable record, which nothing registered for release.
-            if is_nullable_sealed_record(&obj_ty)
-                && matches!(object.as_ref(), TypedExpr::Index { .. })
-                && matches!(key.as_ref(), TypedExpr::StringLit(..))
-                && !is_raw_nullable_ptr_expr(object)
-            {
-                builder.register_owned(obj_temp, Type::TypeVar(u32::MAX));
-            }
             let dst = builder.alloc_temp(result_type.clone());
             let obj_ty_is_sealed = is_sealed_scalar_repr(&obj_ty);
             let recv_is_map = index_receiver_is_map(&obj_ty);
             let obj_ty_for_nr = obj_ty.clone();
             let key_ty_for_open = key_ty.clone();
-            // Whether codegen's array path (`lin_array_get_tagged`) produces a FRESH +1 box for
-            // this index — if so, the union relocation below must NOT clone it again (that leaks
-            // the original box, once per evaluation). Read the ownership fact from the ownership
-            // authority (`Own` = fresh +1; `Borrow` = interior pointer into the container) rather
-            // than re-deriving it from type shape here. Computed before `obj_ty`/`key_ty` are moved
-            // into the `Index` instruction.
-            // A union/`Named` receiver indexed by a STRING key: codegen's tag-dispatch path (TAG_MAP /
-            // TAG_RECORD) hands back a CONCRETE heap result (array/string/object) at +1 on every arm
-            // (it retains the borrowed map interior and the record arm's box-owned field), so the
-            // result is registered owned WITHOUT the usual extra retain.
-            let union_str_key_owned = is_union_ty(&obj_ty)
-                && crate::rc_exact::open_object_key_ty(&key_ty)
-                && !obj_ty_is_sealed;
             // #224: a `(T | Null)["field"]` whose receiver is a BOXED value (a union / sum read such as
             // `e["meta"]`, not a raw nullable struct pointer — those took the `nr_fld_*` offset path
             // above) goes through codegen's tag-dispatch union read, which hands back a +1 BOX on every
@@ -2545,7 +2287,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // Register it owned directly (the usual borrowed-interior CloneBox relocation does not
             // apply: there is no live container to dangle off of).
             if obj_ty_is_sealed && is_union_ty(result_type) {
-                builder.register_owned(dst, result_type.clone());
                 return dst;
             }
             // A projection has VALUE (snapshot) semantics (ADR: projection is a value, not a
@@ -2578,18 +2319,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // ADR-099: an `S | Null` result is likewise a FRESH +1 node (or null) on every codegen
             // path (`unbox_tagged_val_to_type` / `finish_owned_box_result` project it).
             if crate::repr::sum_type_eligible(result_type) || is_nullable_sum(result_type) {
-                builder.register_owned(dst, result_type.clone());
                 return dst;
             }
             if ns_receiver && (is_union_ty(result_type) || is_rc_type(result_type)) {
-                builder.register_owned(dst, result_type.clone());
                 return dst;
             }
             // #265: a sealed-record-ARRAY field read off a map-backed (boxed) object: codegen returns an
             // OWNED +1 packed array (retained slot buffer, or a fresh repack of a tagged `fromJson`
             // array) and never mutates the slot, so register it owned without a second retain.
             if boxed_obj_sealed_array_read(&obj_ty_for_nr, key.as_ref(), result_type) {
-                builder.register_owned(dst, result_type.clone());
                 return dst;
             }
             if is_union_ty(result_type) {
@@ -2600,12 +2338,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // evaluation. Register it owned directly (mirrors the sealed-by-dynamic-key fresh
                 // box above). The object/map path falls through to the borrowed-interior CloneBox.
                 if result_is_fresh_owned {
-                    builder.register_owned(dst, result_type.clone());
                     return dst;
                 }
                 let owned = builder.alloc_temp(result_type.clone());
-                builder.emit(Instruction::CloneBox { dst: owned, src: dst, ty: result_type.clone() });
-                builder.register_owned(owned, result_type.clone());
+                builder.emit(Instruction::Copy { dst: owned, src: dst });
                 return owned;
             }
             // Indexing a BOXED array (or any numeric-keyed container) whose ELEMENT is a sealed
@@ -2620,7 +2356,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // skipping the spurious retain. (Gated on `result_is_fresh_owned` so a sealed value read
             // through a borrowed path — were one to reach here — still takes the retain.)
             if result_is_fresh_owned && is_sealed_scalar_repr(result_type) {
-                builder.register_owned(dst, result_type.clone());
                 return dst;
             }
             // `m[k]` over a typed Map (or a `Map | Null` union) whose value type is a nullable sealed
@@ -2637,7 +2372,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if (is_nullable_sealed_record(result_type) && (recv_is_map || recv_is_array || recv_is_open_obj || recv_is_union_str))
                 || (recv_is_array && crate::repr::is_named_nullable_union(result_type))
             {
-                builder.register_owned(dst, result_type.clone());
                 return dst;
             }
             // #338: an inner PACKED sealed-record array read out of a string-keyed MAP receiver (`m[k]` over
@@ -2645,20 +2379,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // `read_sealed_array_slot_owned` retains or rebuilds): the generic retain below was a second reference
             // that nothing released, leaking the array once per read (`m[k].push(x)` in RAPTOR's gtfs loader).
             if is_sealed_scalar_array(result_type) && matches!(&obj_ty_for_nr, Type::Map { key: mk, .. } if mk.is_string_ish()) {
-                builder.register_owned(dst, result_type.clone());
                 return dst;
             }
             // An open-object element read out of an array is unboxed into a FRESH +1 map
             // (`rc_exact::array_open_object_elem_read`): no retain of its own.
             if is_rc_type(result_type) && crate::rc_exact::array_open_object_elem_read(&obj_ty_for_nr, result_type) {
-                builder.register_owned(dst, result_type.clone());
                 return dst;
-            }
-            if is_rc_type(result_type) {
-                if !(union_str_key_owned && !is_sealed_scalar_repr(result_type)) {
-                    builder.emit(Instruction::Retain { val: dst, ty: result_type.clone() });
-                }
-                builder.register_owned(dst, result_type.clone());
             }
             dst
         }
@@ -2703,23 +2429,21 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             });
             if boxed_sarr_read {
                 // Same +1 contract as the Index read (#265): codegen returns an owned packed array.
-                builder.register_owned(dst, result_type.clone());
                 return dst;
             }
             // Stage 7 / D2: a read of a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...).
             if matches!(&obj_ty_for_tagged, Type::Object { fields, .. }
                 if fields.get(field.as_str()).is_some_and(|t| t.is_sealed_tagged_field()))
             {
-                return own_tagged_field_read(dst, result_type, builder);
+                return dst;
             }
             // Projection has VALUE (snapshot) semantics — materialize an owned value. See the
             // Index case above for the full rationale. A union/Json field is an INTERIOR
             // `*TaggedVal` into the (movable) container storage, so relocate it into a fresh
             // owned box (`CloneBox` → `lin_tagged_clone`); a concrete heap field is a stable
-            // pointer, dup it (retain + register owned); a scalar needs nothing. This is exactly
-            // the owning-read trichotomy — route it through `own_for_read` (→ the ownership
-            // authority `owning_strategy`) rather than re-deriving the union/rc/scalar split here.
-            own_for_read(dst, result_type, builder)
+            // pointer, dup it (retain); a scalar needs nothing (the owning-read trichotomy,
+            // `owning_strategy`; `rc_insert` adds the clone or retain).
+            dst
         }
 
         TypedExpr::StringInterp { parts, .. } => {
@@ -2801,11 +2525,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
-                if let Some(boxed) = sum_box {
+                if sum_box.is_some() {
                     builder.sum_scrut_box.remove(&raw);
-                    free_transient_test_box(raw, boxed, &val_ty, builder);
-                } else {
-                    free_transient_test_box(raw, scrut, &val_ty, builder);
                 }
                 return r;
             }
@@ -2845,7 +2566,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
-                free_transient_test_box(raw, val_temp, &val_ty, builder);
                 return r;
             }
             if matches!(pattern, TypedPattern::Object { .. }) {
@@ -2853,7 +2573,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
-                free_transient_test_box(raw, val_temp, &val_ty, builder);
                 return r;
             }
             // A literal pattern or a literal type (`x is "r"`, `x is StopId` with
@@ -2877,7 +2596,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
-                free_transient_test_box(raw, val_temp, &val_ty, builder);
                 return r;
             }
             let dst = builder.alloc_temp(Type::Bool);
@@ -2887,7 +2605,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 val: val_temp,
                 ty: check_ty,
             });
-            free_transient_test_box(raw, val_temp, &val_ty, builder);
             dst
         }
 
@@ -2913,7 +2630,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
-                free_transient_test_box(raw, val_temp, &val_ty, builder);
                 return r;
             }
             let dst = builder.alloc_temp(Type::Bool);
@@ -2923,7 +2639,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 val: val_temp,
                 pattern: HasDesc { required_fields, require_object: matches!(pattern, TypedPattern::Object { .. }) },
             });
-            free_transient_test_box(raw, val_temp, &val_ty, builder);
             dst
         }
 
@@ -3025,8 +2740,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // generic path, `FieldSet` does NOT transfer/consume the source (codegen
                         // retains its own field reference and releases the old), so `val_temp` is
                         // still the scope-owned value `lower_expr` produced — return it directly as
-                        // the (already independently-owned) result. Adding another `own_for_read`
-                        // here would leave an unbalanced +1 (a per-write leak).
+                        // the result (`rc_insert` borrows it for the store).
                         return val_temp;
                     }
                 }
@@ -3102,8 +2816,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         to_ty: narrow_ty.clone(),
                     });
                     // Fresh — transfer (not retain): unregister so the map's retain is the sole ref.
-                    builder.register_owned(proj, narrow_ty.clone());
-                    builder.unregister_owned(proj);
                     (proj, narrow_ty)
                 } else {
                     (val_temp, val_ty)
@@ -3122,7 +2834,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             //     adds a `lin_tagged_retain` on the array branch so both branches are retain-
             //     style) store via `lin_object_set`, which RETAINS the inner ⇒ no consume.
             // A concrete heap value is consumed by every store regardless of this flag.
-            let op_consumes_union = matches!(obj_ty, Type::Array(_) | Type::FixedArray(_));
             // UNBOXED SUM TYPE (#194): a `Shape[]` / `(Shape | Null)[]` is a BOXED array (the element
             // slot is the dynamic Json wildcard, see the MakeArray lowering), but a sum-typed VALUE is
             // a raw `*SumNode` (or nullable one) — not a `TaggedVal*`. Storing it raw made the array
@@ -3156,31 +2867,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // LinObject from the sealed struct (retaining its heap fields into the new object) and
             // stores THAT — it does NOT store the source struct pointer. So the source must STAY
             // OWNED (released at scope exit, dropping its heap fields, balancing the materialization's
-            // per-field retains). A `transfer_into_container` Retain here would add a reference the
+            // per-field retains). A container-insert Retain here would add a reference the
             // array never holds → a per-set leak of the source struct (ASan-confirmed once the
-            // materialization crash was fixed). Skip the transfer for this case too.
-            let set_sealed_elem_into_tagged = is_sealed_scalar_repr(&val_ty) && !is_sealed_scalar_array(&obj_ty);
-            let source_stays_owned = index_set_source_stays_owned(&obj_ty, &val_ty);
-            // A raw nullable sealed record (`Z | Null`) stored into a DYNAMIC slot (AnyVal[] / AnyVal
-            // container / tuple / open object) is boxed by codegen into a fresh TAG_RECORD box that
-            // carries the SLOT's own struct reference (and whether the slot keeps it — tagged move vs
-            // flat / sealed copy / out-of-range — is only known at runtime). So no container-insert
-            // reference is taken on the source struct: it stays owned by its temp (released at scope
-            // exit), and codegen's box fully accounts for the slot (#130).
-            let nr_into_dynamic_slot = source_stays_owned && !set_sealed_elem_into_tagged;
-            // A PACKED RECORD written through a runtime key (`lin_record_set_field`, which retains the new
-            // value itself) or through an absent literal key (a no-op: a record cannot gain a field)
-            // takes no container-insert reference: the source stays owned by its scope.
-            let packed_record_receiver = is_sealed_scalar_repr(&obj_ty);
-            if !is_sealed_scalar_array(&obj_ty) && !set_sealed_elem_into_tagged && !nr_into_dynamic_slot && !sum_slot_store
-                && !packed_record_receiver
-            {
-                builder.transfer_into_container(val_temp, value, op_consumes_union);
-            }
-            let free_shell = sum_slot_store
-                || (op_consumes_union
-                    && is_union_ty(&val_ty)
-                    && expr_is_fresh_alloc(value));
+            // materialization crash was fixed); `rc_insert` borrows the source for this store.
             // Unlike the read path (which is positive-only since ADR-XXX), writes preserve
             // negative-index wrap semantics: `arr[-1] = x` stores to the last element.
             // Only set nonneg when the key is a provably-nonneg range IV — never unconditionally.
@@ -3196,25 +2885,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 proven_inbounds: false,
             });
             // The assignment EXPRESSION evaluates to the assigned value (spec §8 / §27 rule 8).
-            // The container now owns ONE reference to the value (supplied by `transfer_into_container`
-            // / the runtime store). The result must be an INDEPENDENTLY-owned value so a consuming
-            // caller (block tail, `if` merge, `return`) can release it without touching the
-            // container's distinct reference — exactly the `LocalSet` model. `own_for_read` retains
-            // (concrete rc) / clones the box (union) / is a no-op (scalar) and registers the result
-            // for scope-exit release. Done BEFORE `FreeBoxShell` so a union clone reads the box
-            // before its orphaned shell is reclaimed.
+            // The container now owns ONE reference to the value (handed over by `rc_insert` at the
+            // store, or taken by the runtime store). The result is the same temp: `rc_insert` keeps it
+            // live past the store and gives a consuming caller (block tail, `if` merge, `return`) its
+            // own reference, distinct from the container's — exactly the `LocalSet` model.
             let result = if sum_slot_store {
-                own_for_read(orig_val.0, &orig_val.1, builder)
+                orig_val.0
             } else {
-                own_for_read(val_temp, &val_ty, builder)
+                val_temp
             };
-            // A fresh union box consumed by `lin_array_set` leaves an orphaned 16-byte shell
-            // (the slot owns the inner; the source box header is unreferenced) — free it after
-            // the set has read from it. Mirrors the `ArraySetDyn` intrinsic path. (`result` is a
-            // DISTINCT box for the union case, so freeing `val_temp`'s shell cannot touch it.)
-            if free_shell {
-                builder.emit(Instruction::FreeBoxShell { val: val_temp });
-            }
             result
         }
     }
@@ -3275,7 +2954,6 @@ fn lower_boxed_elem_chain(e: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut Lo
             nonneg: false,
             proven_inbounds: false,
         });
-        builder.register_owned(elem, any);
         return Some(elem);
     }
     let parent = lower_boxed_elem_chain(base, builder, ctx)?;
@@ -3291,7 +2969,6 @@ fn lower_boxed_elem_chain(e: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut Lo
         nonneg: false,
         proven_inbounds: false,
     });
-    builder.register_owned(child, any);
     Some(child)
 }
 
@@ -3328,27 +3005,6 @@ pub(crate) fn index_set_dynamic_container(t: &Type) -> bool {
         Type::Object { sealed: false, .. } | Type::TypeVar(_) => true,
         Type::Union(vs) => vs.iter().filter(|v| !matches!(v, Type::Null)).any(index_set_dynamic_container),
         _ => false,
-    }
-}
-
-/// The box a type/shape test (`is` / `has`) made to inspect a concrete value (`box_to_json`, or the
-/// sum -> Json materialisation) is transient: the test only reads it. A plain `Box` aliases the
-/// payload the source temp still owns, so only the 16-byte shell goes; a conversion that built an
-/// independent value (a packed record or sum materialised to an object) owns what it made, so the
-/// box is released in full. It leaked one box per `x is T` over a concrete `x` (found by the exact
-/// ownership verifier).
-pub(crate) fn free_transient_test_box(raw: Temp, val_temp: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
-    if val_temp == raw {
-        return;
-    }
-    match crate::lower::plan(val_ty, &Type::TypeVar(u32::MAX)) {
-        // `lin_box_record` RETAINS the packed record it boxes, so that box owns a reference of its own
-        // and is released in full even though the conversion is classed `Box`.
-        Some(crate::lower::ConvKind::Box) if !is_sealed_scalar_repr(val_ty) => {
-            builder.emit(Instruction::FreeBoxShell { val: val_temp })
-        }
-        Some(_) => builder.emit(Instruction::Release { val: val_temp, ty: Type::TypeVar(u32::MAX) }),
-        None => {}
     }
 }
 

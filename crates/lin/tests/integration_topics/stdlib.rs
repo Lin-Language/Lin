@@ -59,3 +59,20 @@ print(toString(viaRd(["a"])))
     );
     assert_eq!(run(&main), vec!["41", "s", "103"]);
 }
+
+/// Serialising an array through `tagged_to_json` (yaml, jq, fs writeJson, template) releases the element box `lin_array_get_tagged` hands out.
+#[test]
+fn test_array_to_json_serialisation_releases_its_element_boxes() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { stringifyAll } from "std/yaml"
+import { jq } from "std/jq"
+print(stringifyAll([{ "a": 1 }, { "b": 2 }]))
+val data = { "users": [{ "name": "Ada" }, { "name": "Bob" }] }
+print(toString(jq(data, ".users[] | .name")))
+print(stringifyAll([[1.5, 2.5, 3.5]]))
+"##;
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output.join("\n"), "---\na: 1\n---\nb: 2\n\n[\"Ada\", \"Bob\"]\n---\n- 1.5\n- 2.5\n- 3.5\n");
+    }
+}

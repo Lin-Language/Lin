@@ -1684,6 +1684,7 @@ fn monomorphize_inner(
         anon_worklist: Vec::new(),
         anon_per_fn_count: HashMap::new(),
         in_anon_spec: false,
+        node_only: false,
     };
 
     // 2. Walk the whole module, rewriting calls to generic functions and queuing specializations.
@@ -1698,6 +1699,7 @@ fn monomorphize_inner(
     let mut materialized: Vec<TypedStmt> = Vec::new();
     // Coverage attribution for cross-module specializations: spec slot → origin module path.
     let mut spec_origins: HashMap<usize, String> = HashMap::new();
+    let mut templated: HashSet<usize> = HashSet::new();
     // Steps 3 and 3a run to a JOINT fixpoint: an anon-layout specialisation's body can call a generic
     // at the caller's packed layout (`(o: { "b": Int32 }) => gen(o)`), which queues a native
     // specialisation after step 3 has drained (#507). (Not re-indented, to keep the diff small.)
@@ -1867,6 +1869,12 @@ fn monomorphize_inner(
         });
     }
     if state.worklist.is_empty() && state.anon_worklist.is_empty() {
+        // The kept originals are only known once the specialisation fixpoint has drained; specialise
+        // concrete calls in each newly kept one (import compilation does this up front) and drain
+        // again, since that can queue further specialisations or keep further originals.
+        if !keep_all_originals && specialise_kept_originals(&mut stmts, &mut state, &mut templated) {
+            continue;
+        }
         break;
     }
     }
@@ -2835,6 +2843,9 @@ struct MonoState<'a> {
     anon_per_fn_count: HashMap<usize, usize>,
     /// Set while the call rewriter runs over an anon-layout specialisation's body.
     in_anon_spec: bool,
+    /// Set by `specialise_concrete_calls_in_template`: the next `rewrite_expr` handles only the node
+    /// itself, its children having been rewritten already.
+    node_only: bool,
 }
 
 struct SpecInfo {
@@ -3092,24 +3103,56 @@ fn max_slot_expr(expr: &TypedExpr, m: &mut usize) {
 // ---------------------------------------------------------------------------
 
 /// Inside a kept generic original, specialise the calls to generic functions whose result type and
-/// whole argument subtrees (nested calls and lambda bodies included) are free of the original's type
-/// parameters (`ident(5)` in `<T>(xs: T[]) => ident(5)`): the boxed callee would hand back a boxed
-/// value where the call is typed as a scalar. Calls that depend on a type parameter stay as they are.
-/// The specialisations share keys with real instantiations of the same generic.
+/// argument types are free of the original's type parameters (`ident(5)` in `<T>(xs: T[]) => ident(5)`,
+/// `ident(xs.map(x => 1).length())`): the boxed callee would hand back a boxed value where the call is
+/// typed as a scalar. Calls whose types depend on a type parameter stay as they are. Children are
+/// specialised first and the call itself is then rewritten alone (`node_only`), so nothing is rewritten
+/// twice. The specialisations share keys with real instantiations of the same generic.
 fn specialise_concrete_calls_in_template(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
+    for_each_child_mut(expr, &mut |c| specialise_concrete_calls_in_template(c, state));
     if let TypedExpr::Call { func, args, result_type, .. } = expr {
         if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
             let generic = state.generics.contains_key(slot) || state.aliases.contains_key(slot);
             if generic
                 && !mentions_generic_tv(result_type)
-                && !args.iter().any(expr_mentions_generic_tv)
+                && !args.iter().any(|a| mentions_generic_tv(&a.ty()) || is_generic_function_expr(a))
             {
+                state.node_only = true;
                 rewrite_expr(expr, state);
-                return;
+                state.node_only = false;
             }
         }
     }
-    for_each_child_mut(expr, &mut |c| specialise_concrete_calls_in_template(c, state));
+}
+
+/// A function literal whose parameter or return types mention a type parameter.
+fn is_generic_function_expr(expr: &TypedExpr) -> bool {
+    matches!(expr, TypedExpr::Function { params, ret_type, .. }
+        if params.iter().any(|p| mentions_generic_tv(&p.ty)) || mentions_generic_tv(ret_type))
+}
+
+/// Specialise concrete calls in every this-module generic original that the fixpoint kept (still
+/// used as a value, or the target of a boxed-fallback call) and not yet processed. Returns whether any
+/// original was processed.
+fn specialise_kept_originals(stmts: &mut [TypedStmt], state: &mut MonoState<'_>, done: &mut HashSet<usize>) -> bool {
+    let kept: HashSet<usize> = state
+        .used_generic_slots
+        .union(&state.boxed_fallback_used)
+        .copied()
+        .filter(|s| !done.contains(s) && state.generics.get(s).is_some_and(|g| g.origin.is_none()))
+        .collect();
+    if kept.is_empty() {
+        return false;
+    }
+    for stmt in stmts.iter_mut() {
+        if let TypedStmt::Val { slot, value: value @ TypedExpr::Function { .. }, .. } = stmt {
+            if kept.contains(slot) {
+                specialise_concrete_calls_in_template(value, state);
+            }
+        }
+    }
+    done.extend(kept);
+    true
 }
 
 fn rewrite_stmt(stmt: &mut TypedStmt, state: &mut MonoState<'_>) {
@@ -3256,7 +3299,9 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     // rewritten before we handle this node. Doing it first also means that after we (possibly) wrap
     // a generic call in a `Coerce` for the boxed fallback, we do NOT re-descend into the wrapped
     // call — which would otherwise re-trigger the rewrite and loop forever.
-    for_each_child_mut(expr, &mut |c| rewrite_expr(c, state));
+    if !std::mem::take(&mut state.node_only) {
+        for_each_child_mut(expr, &mut |c| rewrite_expr(c, state));
+    }
 
     // A call `subst_expr_anon` kept at its declared type inside an anon-layout specialisation, and
     // wrapped in a `Coerce` to the substituted type, that has now been re-specialised: the call

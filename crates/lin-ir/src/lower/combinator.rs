@@ -206,7 +206,6 @@ pub(crate) fn is_range_spec_name(name: &str) -> bool {
     base == "range"
 }
 
-
 /// A capture-less literal lambda usable for INLINING into a combinator loop (ADR-044): a
 /// `TypedExpr::Function` with no captures. Returns its params + body so the caller can bind each
 /// param to a loop temp and lower the body inline — no closure alloc, no boxed indirect call. A
@@ -343,41 +342,6 @@ pub(crate) fn inline_lambda_body(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> (Temp, Type) {
-    let (raw, body_ty, boxes) = inline_lambda_body_tracking_elem_boxes(params, body, arg_temps, builder, ctx);
-    // Objective C (uniform): reclaim each per-iteration SCALAR→union param-bind box SHELL, distinct
-    // from the body result (which the caller owns/consumes). This covers EVERY inline combinator
-    // (`for`/`map`/`filter`/`reduce`/`while`/…) where a flat-scalar element is bound to a Json/union
-    // lambda param — the bind boxes the scalar (`lin_box_int32`) and the shell was never reclaimed,
-    // leaking ~16 B/iter for any value outside the small-int cache. `FreeBoxShellIfDistinct` is
-    // shell-only (the payload is a scalar — no inner heap) and cached-box-safe (a cached small-int box
-    // is skipped at runtime), and the `IfDistinct(result)` guard prevents freeing a box the body
-    // returned AS its result (which the caller still owns). The range-for caller frees these itself
-    // (it needs the raw boxes for its own latch placement), so it uses the `_tracking_` variant
-    // directly; all other callers get the reclaim here.
-    for ebox in &boxes {
-        builder.emit(Instruction::FreeBoxShellIfDistinct { val: *ebox, other: raw });
-    }
-    (raw, body_ty)
-}
-
-/// As `inline_lambda_body`, but ALSO returns the SCALAR→union element boxes freshly created by
-/// `coerce_arg_to_param_repr` when binding the params. Objective C: when a scalar element (e.g. the
-/// `range(0,N).for(n => …)` i32 counter) is bound to a Json/union param, the bind emits a `Coerce`
-/// that codegen lowers to `lin_box_int32`/etc — a FRESH +1 TaggedVal SHELL for any value outside the
-/// small-int cache. That shell is otherwise never reclaimed (the param bind is deliberately not
-/// registered owned, since the temp belongs to the loop), so a body that uses `n` dynamically leaked
-/// ~16 B/iter (the documented inline-for element-box leak). The caller frees each returned box's
-/// SHELL after the iteration (mirroring the NON-inline `elem_boxes` + `FreeBoxShellIfDistinct` path).
-/// Only SCALAR→union coercions are tracked: the payload is a scalar (no inner heap) so freeing the
-/// 16-byte shell is sound, and a cached small-int box is skipped by the runtime free (no double-free).
-pub(crate) fn inline_lambda_body_tracking_elem_boxes(
-    params: &[TypedParam],
-    body: &TypedExpr,
-    arg_temps: &[(Temp, Type)],
-    builder: &mut FuncBuilder,
-    ctx: &mut LowerCtx,
-) -> (Temp, Type, Vec<Temp>) {
-    builder.push_scope();
     // Snapshot: remember which cells already existed before this inline body runs, and which block
     // we start in. Cells created DURING the body (indices >= snapshot) that were created in the
     // current (pre-body) block are freed here at the body scope exit — they are scoped to this
@@ -392,56 +356,12 @@ pub(crate) fn inline_lambda_body_tracking_elem_boxes(
     // purely defensive.
     let cells_before = builder.created_cells.len();
     let body_start_block = builder.current_block;
-    let mut elem_boxes: Vec<Temp> = Vec::new();
     for (i, param) in params.iter().enumerate() {
         if let Some((t, arg_ty)) = arg_temps.get(i) {
             // Coerce the argument to the param's declared representation (e.g. unbox a Json
             // element into a concrete scalar param, or box a scalar into a Json param). For the
             // common monomorphic-scalar case the representations already match and this is a no-op.
             let bound = coerce_arg_to_param_repr(*t, arg_ty, &param.ty, builder);
-            // A boxed element bound to a `T | Null` sealed-record param is a FRESH +1 `nr_proj` projection
-            // that the inline body scope must release (no other owner).
-            let _ = register_nr_projection(*t, bound, arg_ty, &param.ty, builder);
-            // An unsealed object / boxed value bound to a SEALED-record param (`(acc: Rec, k) => …`)
-            // is PROJECTED into a fresh +1 packed struct that nothing else owns: the inline body
-            // scope releases it (kept if the body returns the param itself) — #201.
-            if bound != *t && is_sealed_scalar_repr(&param.ty) {
-                builder.register_owned(bound, param.ty.clone());
-            }
-            // A SCALAR→union bind allocated a fresh box shell (`bound != *t`, arg is a flat scalar,
-            // param is a union). Track it so the caller reclaims the shell after the body. Excludes
-            // the no-op case (`bound == *t`, same repr) and heap-element coercions (handled elsewhere).
-            if bound != *t
-                && (arg_ty.is_flat_scalar() || matches!(arg_ty, Type::Bool))
-                && is_union_ty(&param.ty)
-            {
-                elem_boxes.push(bound);
-            }
-            // A BORROWED concrete heap element (String / Array / boxed Object — NOT a packed sealed
-            // record, whose box RETAINS the struct) bound to a union/Json param (a generic `T` lambda
-            // param left un-substituted in an anon-struct specialization, e.g. `reverse$Obj_..`'s
-            // `arr.for(item => …)`): codegen's box wraps the pointer WITHOUT bumping its rc, so the
-            // 16-byte shell is the only fresh allocation and nothing reclaimed it (#240).
-            if bound != *t
-                && is_union_ty(&param.ty)
-                && !is_union_ty(arg_ty)
-                && !is_sealed_scalar_repr(arg_ty)
-                && matches!(arg_ty, Type::Str | Type::Array(_) | Type::Object { .. })
-                && !crate::repr::sum_type_eligible(arg_ty)
-            {
-                elem_boxes.push(bound);
-            }
-            // A PACKED sealed-record element bound to a union/Json param is boxed by a fresh
-            // `lin_box_record` (+1, RETAINS the struct): shell-only reclaim would leak the box AND the
-            // retained struct (#262: `scan`/`takeWhile`/`groupBy`/… over sealed elements). Nothing else
-            // owns it, so the inline body scope releases it fully (kept if the body returns it).
-            if bound != *t
-                && is_union_ty(&param.ty)
-                && !is_union_ty(arg_ty)
-                && is_sealed_scalar_repr(arg_ty)
-            {
-                builder.register_owned(bound, param.ty.clone());
-            }
             builder.slots.insert(param.slot, bound);
         }
     }
@@ -464,14 +384,7 @@ pub(crate) fn inline_lambda_body_tracking_elem_boxes(
             builder.emit(Instruction::FreeCell { cell, ty, stack: false });
         }
     }
-    // Release this body scope's own locals, KEEPING the result temp AND the tracked element boxes
-    // (the caller frees their shells explicitly after the iteration). The bound param temps were
-    // never registered owned here (they belong to the loop), so they are not double-released.
-    let mut keep: Vec<Temp> = Vec::with_capacity(1 + elem_boxes.len());
-    keep.push(raw);
-    keep.extend_from_slice(&elem_boxes);
-    builder.pop_scope_releasing_keep(&keep);
-    (raw, body_ty, elem_boxes)
+    (raw, body_ty)
 }
 
 /// PATH-1 in-place packed iteration eligibility: true iff EVERY use of the element param `slot` in
@@ -561,7 +474,6 @@ pub(crate) fn elem_used_only_for_scalar_fields(slot: usize, body: &TypedExpr) ->
     walk(slot, body)
 }
 
-
 /// PATH-1 in-place packed iteration: inline a lambda body whose ELEMENT param (index 0) is bound to
 /// a BORROWED packed-array element VIEW — the recorded `(array, index)` — instead of a materialized
 /// struct. `param["field"]` reads inside the body lower to const-offset `SealedArrayFieldGet`
@@ -582,7 +494,6 @@ pub(crate) fn inline_lambda_body_packed_view(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> (Temp, Type) {
-    builder.push_scope();
     let elem_slot = params.first().map(|p| p.slot);
     if let Some(slot) = elem_slot {
         ctx.packed_elem_slots.insert(slot, (array, index, elem_ty.clone()));
@@ -594,7 +505,6 @@ pub(crate) fn inline_lambda_body_packed_view(
     }
     let raw = lower_expr(body, builder, ctx);
     let body_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| body.ty());
-    builder.pop_scope_releasing_keep(&[raw]);
     if let Some(slot) = elem_slot {
         ctx.packed_elem_slots.remove(&slot);
     }
@@ -635,32 +545,17 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
     // (The checker normally PADS a shorter callback to the expected arity, but this stays correct
     // even for a callback value that reached here un-padded.)
     let n = param_tys.len();
-    // Args that `coerce_arg_to_param` BOXED here (a concrete element passed to a union/Json
-    // callback param) are fresh per-call `TaggedVal*` shells nothing else tracks: reclaim them
-    // after the call (#202/#185: one leaked shell per element per call).
-    let mut fresh_boxes: Vec<(Temp, Type)> = Vec::new();
     let call_args: Vec<Temp> = raw_args
         .iter()
         .take(n)
         .enumerate()
-        .map(|(i, (t, ty))| {
-            let pty = param_tys.get(i);
-            let arg = coerce_arg_to_param(*t, ty, pty, builder);
-            if arg != *t {
-                fresh_boxes.push((arg, ty.clone()));
-            }
-            arg
-        })
+        .map(|(i, (t, ty))| coerce_arg_to_param(*t, ty, param_tys.get(i), builder))
         .collect();
     // #270: a closure ALWAYS returns a boxed `TaggedVal*`. A declared `R | Null` (raw nullable `*R`
     // repr) result must go through the same boxed->raw bridge `lower_call`'s indirect path uses
     // (call as Json, register the +1 box, `Coerce` to the raw nullable); a `Call` typed `R | Null`
     // would seed the result `Packed(NullableRecord)` over a boxed pointer (garbage `{}` / segfault).
     let bridge_nr = is_nullable_sealed_record(ret_ty) || is_nullable_sum(ret_ty);
-    // The temp the closure's RESULT BOX lives in (what an arg box can alias): the Json `call_dst` when
-    // bridged, else `dst` itself. The arg-box reclaim below must compare against THIS, not the projected
-    // raw value (a closure returning its own arg box would otherwise be released twice).
-    let mut result_box: Option<Temp> = None;
     let dst = if bridge_nr {
         let json_ty = Type::TypeVar(u32::MAX);
         let call_dst = builder.alloc_temp(json_ty.clone());
@@ -674,7 +569,6 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
         // away (a scope-exit release would land outside the combinator loop body).
         let raw = builder.alloc_temp(ret_ty.clone());
         builder.emit(Instruction::Coerce { dst: raw, src: call_dst, from_ty: json_ty.clone(), to_ty: ret_ty.clone() });
-        result_box = Some(call_dst);
         raw
     } else {
         let dst = builder.alloc_temp(ret_ty.clone());
@@ -686,72 +580,19 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
         });
         dst
     };
-    // A plain scalar result (a predicate's Bool) cannot alias an arg box: free unconditionally.
-    // Any other result may BE the arg box (`x => x` over a union param returns it), so the free is
-    // guarded against `dst` (#214: a non-inline `map` with a union-param callback leaked one box,
-    // and for a sealed element the retained struct, per element).
-    let unconditional = matches!(ret_ty, Type::Bool);
-    for (bx, orig_ty) in fresh_boxes {
-        // A box that OWNS its payload (sealed record / sum node: `lin_box_record` retains,
-        // sum boxing materializes a fresh map) needs a full release; a borrowing shell
-        // (String/Array/Map/scalar: `lin_box_str` etc. take no reference) only its shell freed.
-        let owns = is_sealed_scalar_repr(&orig_ty)
-            || is_nullable_sealed_record(&orig_ty)
-            || is_nullable_sum(&orig_ty)
-            || crate::repr::sum_type_eligible(&orig_ty);
-        match (owns, unconditional) {
-            (true, true) => builder.emit(Instruction::Release { val: bx, ty: Type::TypeVar(u32::MAX) }),
-            (true, false) => builder.emit(Instruction::ReleaseIfDistinct { val: bx, other: result_box.unwrap_or(dst) }),
-            (false, true) => builder.emit(Instruction::FreeBoxShell { val: bx }),
-            (false, false) => builder.emit(Instruction::FreeBoxShellIfDistinct { val: bx, other: result_box.unwrap_or(dst) }),
-        }
-    }
-    // Drop the closure's result box AFTER the arg-box reclaim (it may BE an arg box, released once).
-    if let Some(rb) = result_box {
-        builder.emit(Instruction::Release { val: rb, ty: Type::TypeVar(u32::MAX) });
-    }
     dst
 }
 
-/// Like `call_body_closure`, but also returns each argument that is passed to the callback as
-/// a boxed `TaggedVal*` (a union/Json value): the per-iteration ELEMENT BOX. This is either the
-/// fresh box from `lin_array_get_tagged` (the array is statically Json, e.g. the stdlib `for`
-/// wrapper) or a fresh `box_to_json` of a concrete element. Used ONLY by `for`/`while` to
-/// reclaim that box's 16-byte SHELL via `FreeBoxShell` (`lin_tagged_free_box`).
-///
-/// SAFETY: `FreeBoxShell` frees only the box shell (NOT its inner heap payload), and is a no-op
-/// on cached small-int/bool boxes and non-pointer args. The element box is ALWAYS a freshly
-/// allocated, unshared shell (`lin_array_get_tagged` always allocs; `box_to_json` allocs or
-/// returns an immutable cache), so freeing the shell can never double-free or corrupt — even if
-/// the callback MOVED the inner into a result via `push`/`set` (those move the inner and leave
-/// the shell behind; the inner stays owned by the result). For scalar elements (no inner) this
-/// reclaims the whole box — the ~36 B/iter `range(...).for(...)` leak. For heap-inner elements
-/// it reclaims the shell and leaves the inner's existing ownership untouched (the residual inner
-/// leak is unchanged from before — provably reclaiming it needs the runtime move-vs-retain
-/// conventions to change, out of scope). `map`/`filter`/`reduce` use the plain
-/// `call_body_closure` and never reach this path, so their element-into-result moves are intact.
-pub(crate) fn call_body_closure_with_elem_boxes(body: Temp, raw_args: &[(Temp, Type)], param_tys: &[Type], ret_ty: &Type, builder: &mut FuncBuilder) -> (Temp, Vec<Temp>) {
+/// `call_body_closure` without the `R | Null` result bridge: the call is typed at `ret_ty` as is.
+pub(crate) fn call_body_closure_unbridged(body: Temp, raw_args: &[(Temp, Type)], param_tys: &[Type], ret_ty: &Type, builder: &mut FuncBuilder) -> Temp {
     // TRUNCATE to the closure's REAL arity (see `call_body_closure`): never pass surplus
     // combinator args (e.g. the trailing index) to a callback that declares fewer parameters.
     let n = param_tys.len();
-    let mut elem_boxes = Vec::new();
     let call_args: Vec<Temp> = raw_args
         .iter()
         .take(n)
         .enumerate()
-        .map(|(i, (t, ty))| {
-            let pty = param_tys.get(i);
-            let arg = coerce_arg_to_param(*t, ty, pty, builder);
-            // The callback receives a boxed `TaggedVal*` element exactly when the parameter is a
-            // union (the element arrived already-union from `lin_array_get_tagged`, or was boxed
-            // from a concrete scalar by `coerce_arg_to_param`). Concrete-param callbacks get a raw
-            // scalar — nothing to free.
-            let boxed = matches!(pty, Some(p) if is_union_ty(p)) || is_union_ty(ty);
-            if boxed {
-                elem_boxes.push(arg);
-            }
-            arg
-        })
+        .map(|(i, (t, ty))| coerce_arg_to_param(*t, ty, param_tys.get(i), builder))
         .collect();
     let dst = builder.alloc_temp(ret_ty.clone());
     builder.emit(Instruction::Call {
@@ -760,7 +601,7 @@ pub(crate) fn call_body_closure_with_elem_boxes(body: Temp, raw_args: &[(Temp, T
         args: call_args,
         ret_ty: ret_ty.clone(),
     });
-    (dst, elem_boxes)
+    dst
 }
 
 /// Narrow the `Int64` combinator loop counter to the `Int32` the callback's index parameter
@@ -798,23 +639,13 @@ pub(crate) fn alloc_output_array(elem_ty: &Type, result_type: &Type, builder: &m
     builder.emit(Instruction::CallIntrinsic {
         dst: out, intrinsic, args: vec![], ret_ty: result_type.clone(),
     });
-    builder.register_owned(out, result_type.clone());
     (out, flat)
 }
 
 /// Push `val` (typed `val_ty`) into an output array allocated by `alloc_output_array`.
-/// Flat arrays take the raw scalar; tagged arrays take a Json-boxed value.
-///
-/// `borrowed` records whether `val` is a value this combinator BORROWS rather than freshly owns:
-/// `filter` pushes the very element it read from the SOURCE array (still owned by the source), so
-/// the result must take its OWN reference; `map` pushes the lambda's fresh result (+1 it owns), so
-/// the push MOVES it. The tagged push of a CONCRETE-rc element (`Push` → `lin_array_push_tagged`)
-/// raw-copies the TaggedVal WITHOUT bumping the inner refcount (move semantics), so a borrowed
-/// concrete element must be `Retain`ed first — otherwise both the source array and the result array
-/// reference the same object at refcount 1, and releasing both double-frees it (the `filter` over an
-/// object array UAF; ADR-044 R2). A UNION element pushes via the retaining `lin_push_dyn`, and a
-/// flat-scalar element carries no refcount, so neither needs the extra retain.
-pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type, val: Temp, val_ty: &Type, borrowed: bool, builder: &mut FuncBuilder) {
+/// Flat arrays take the raw scalar; tagged arrays take a Json-boxed value. The reference the
+/// output array holds is the ownership pass's to provide (ADR-126).
+pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type, val: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
     let push_dst = builder.alloc_temp(Type::Null);
     match flat {
         Some(kind) => {
@@ -842,39 +673,10 @@ pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type,
             });
         }
         None => {
-            // A borrowed CONCRETE-rc element pushed into a tagged result array via the MOVE
-            // intrinsic (`lin_array_push_tagged`, which does NOT bump the inner refcount) must be
-            // retained so the result array owns its own reference (else double-free with the
-            // source array at teardown — the `filter`-over-object-array UAF). Union elements push
-            // via the retaining `lin_push_dyn`; flat scalars carry no refcount — neither needs this.
-            if borrowed && is_rc_type(val_ty) && !is_union_ty(val_ty) {
-                builder.emit(Instruction::Retain { val, ty: val_ty.clone() });
-            }
             let boxed = box_to_json(val, val_ty, builder);
             builder.emit(Instruction::CallIntrinsic {
                 dst: push_dst, intrinsic: Intrinsic::Push, args: vec![out, boxed], ret_ty: Type::Null,
             });
-            // RECLAIM the fresh per-element box when `box_to_json` allocated one for a CONCRETE `val`
-            // (`boxed != val`; skipped when `val` was already a union — that box is owned/freed
-            // elsewhere, e.g. the map elem box reclaimed by `free_combinator_elem_box`).
-            //
-            // The reclaim DEPTH must match what codegen's `Intrinsic::Push` does with the inner:
-            //   - the MOVE push (`lin_array_push_tagged`) raw-copies the box's inner into the result
-            //     slot WITHOUT retaining — the inner now lives on in the array, so only the orphaned
-            //     16-byte shell is reclaimed (`FreeBoxShell`);
-            //   - the RETAINING push (`lin_push_dyn`) BUMPS the inner's refcount so the result array
-            //     owns its OWN reference — the fresh box still holds `val`'s original +1, which must be
-            //     FULLY released (inner decrement + shell) or every element's inner heap value leaks
-            //     (the ~88 B/elem `map(src, x => {…})`-into-`Object[]`/`Rec[]` leak).
-            // A freshly-boxed concrete `val` is a Json/union value pushed into an `Array`, which is
-            // exactly codegen's retaining-push condition (`union_elem_into_concrete`, and for a
-            // union/Named result-element type also `arr_elem_dynamic`). So `boxed != val` in this
-            // tagged-store branch ALWAYS takes the retaining `lin_push_dyn` → the fresh box still owns
-            // `val`'s original +1 after the push and must be FULLY released (inner + shell), NOT just
-            // the orphaned shell. `Release` on a Json temp lowers to `lin_tagged_release`.
-            if boxed != val {
-                builder.emit(Instruction::Release { val: boxed, ty: Type::TypeVar(u32::MAX) });
-            }
         }
     }
 }
@@ -943,7 +745,7 @@ pub(crate) fn flat_scalar_array_repr_differs(from: &Type, to: &Type) -> bool {
 /// `fromJson` decode (ADR-031). Lower the Json value, box it to the tagged representation if
 /// concrete, then emit `CallIntrinsic { FromJson(target) }`. The runtime borrows the input and
 /// returns either the SAME pointer retained (+1) on success or a fresh `Error` object — so the
-/// result is unconditionally +1 owned (register_owned), and the input keeps its own ownership
+/// result is unconditionally +1 owned, and the input keeps its own ownership
 /// (released later by normal liveness). `result_type` is `T | Error` (a boxed union), so the
 /// result temp is treated as a union box.
 pub(crate) fn lower_from_json(
@@ -967,7 +769,6 @@ pub(crate) fn lower_from_json(
         args: vec![boxed],
         ret_ty: result_type.clone(),
     });
-    builder.register_owned(dst, result_type.clone());
     // The runtime only borrows its input, so a box made here for a concrete value is the lowerer's to
     // reclaim (it leaked one box per decode of a literal: found by the exact ownership verifier). A
     // plain `Box` aliases the payload the source value still owns, so only the shell goes; a
@@ -977,9 +778,9 @@ pub(crate) fn lower_from_json(
         match crate::lower::plan(&value.ty(), &Type::TypeVar(u32::MAX)) {
             // `lin_box_record` RETAINS the packed record it boxes: release that box in full.
             Some(crate::lower::ConvKind::Box) if !is_sealed_scalar_repr(&value.ty()) => {
-                builder.emit(Instruction::FreeBoxShell { val: boxed })
+                ()
             }
-            Some(_) => builder.emit(Instruction::Release { val: boxed, ty: Type::TypeVar(u32::MAX) }),
+            Some(_) => (),
             None => {}
         }
     }
@@ -1021,7 +822,6 @@ pub(crate) fn lower_range(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
         args: vec![],
         ret_ty: arr_ty.clone(),
     });
-    builder.register_owned(arr, arr_ty.clone());
 
     let preheader = builder.current_block;
     let header = builder.alloc_block("range_header");
@@ -1082,7 +882,6 @@ pub(crate) fn lower_iter(args: &[TypedExpr], result_type: &Type, builder: &mut F
     builder.emit(Instruction::CallIntrinsic {
         dst: out, intrinsic: Intrinsic::ArrayAlloc, args: vec![], ret_ty: result_type.clone(),
     });
-    builder.register_owned(out, result_type.clone());
 
     // s0 = init()
     let s0 = builder.alloc_temp(json.clone());
@@ -1121,19 +920,16 @@ pub(crate) fn lower_iter(args: &[TypedExpr], result_type: &Type, builder: &mut F
         dst: push_dst, intrinsic: Intrinsic::Push, args: vec![out, cur], ret_ty: Type::Null,
     });
     // `Push` retains the payload, so the box `current` returned (an owned +1) is still the loop's.
-    builder.emit(Instruction::Release { val: cur, ty: json.clone() });
     // state_next = next(state)
     builder.emit(Instruction::Call {
         dst: state_next, callee: CallTarget::Indirect(next), args: vec![state], ret_ty: json.clone(),
     });
     // Each state box is an owned +1 (a call result): drop the old one once its successor exists,
     // unless `next` handed the same box back.
-    builder.emit(Instruction::ReleaseIfDistinct { val: state, other: state_next });
     builder.terminate(Terminator::Jump(header));
 
     builder.switch_to(exit);
     // The final state (the `cond` that ended the loop saw it) is released here.
-    builder.emit(Instruction::Release { val: state, ty: json.clone() });
     out
 }
 
@@ -1536,20 +1332,12 @@ pub(crate) fn apply_fuse_stages(
     stages: &[FuseStage],
     mut elem: Temp,
     mut elem_ty: Type,
-    iterable_ty: &Type,
+    _: &Type,
     idx: Temp,
     skip_block: BlockId,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Option<(Temp, Type)> {
-    let src_elem = elem;
-    let src_elem_ty = elem_ty.clone();
-    // OWNERSHIP of the per-iteration SOURCE materialize (`src_elem`): once an upstream map CONSUMES
-    // it (producing a fresh value that does not alias it), the map FREES it here and the source no
-    // longer owns it. A later stage that also tried to free `src_elem` would double-free (the
-    // `map.filter.reduce` UAF in `lin_sealed_release`). Track liveness so each `src_elem` reclaim
-    // happens exactly once.
-    let mut src_alive = true;
     for stage in stages {
         match stage {
             FuseStage::Filter { params, body } => {
@@ -1566,39 +1354,12 @@ pub(crate) fn apply_fuse_stages(
                 let drop_block = builder.alloc_block("fuse_drop");
                 builder.terminate(Terminator::CondJump { cond: keep, then_block: keep_block, else_block: drop_block });
                 builder.switch_to(drop_block);
-                // Reclaim the dropped element: the SOURCE materialize (only if an upstream map has
-                // not already consumed it), plus the CURRENT carried value when it is a distinct
-                // upstream-map output (a fresh value the map produced and the source no longer owns).
-                if src_alive {
-                    free_combinator_elem_box_full(src_elem, &src_elem_ty, builder);
-                    free_combinator_sealed_elem(src_elem, iterable_ty, &src_elem_ty, builder);
-                }
-                if elem != src_elem {
-                    builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
-                }
                 builder.terminate(Terminator::Jump(skip_block));
                 builder.switch_to(keep_block);
             }
             FuseStage::Map { params, body, out_elem_ty } => {
                 let (mapped, mapped_ty) =
                     inline_lambda_body(params, body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
-                // ALIAS GUARD: if the body returned its INPUT unchanged (`x => x` identity, or any
-                // body whose result temp IS the incoming `elem`/`src_elem`), ownership transfers to
-                // the carried value — releasing the incoming here would be a use-after-free (the
-                // hazard the scalar-only gate originally side-stepped). Reclaim the incoming only when
-                // the map produced a genuinely-fresh result that does NOT alias it.
-                let aliases_incoming = mapped == elem || mapped == src_elem;
-                if !aliases_incoming {
-                    if elem != src_elem {
-                        builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
-                    } else {
-                        // The map consumed the SOURCE materialize → reclaim it here, exactly once,
-                        // and mark it dead so no downstream stage frees it again.
-                        free_combinator_elem_box_full(src_elem, &src_elem_ty, builder);
-                        free_combinator_sealed_elem(src_elem, iterable_ty, &src_elem_ty, builder);
-                        src_alive = false;
-                    }
-                }
                 elem = mapped;
                 elem_ty = if matches!(mapped_ty, Type::TypeVar(_)) { out_elem_ty.clone() } else { mapped_ty };
             }
@@ -1692,14 +1453,6 @@ pub(crate) fn fm_next_index(counters: &[Option<Temp>], pos: usize, builder: &mut
     }
 }
 
-/// Fully reclaim a per-iteration combinator element materialize (the SAME discipline the single-
-/// combinator + linear-fused paths use): a union/Json box (shell + retained inner) and/or a sealed
-/// struct. A no-op for an inline scalar. Used at every CONSUMING site in `fm_process`.
-pub(crate) fn fm_reclaim_elem(elem: Temp, elem_ty: &Type, builder: &mut FuncBuilder) {
-    free_combinator_elem_box_full(elem, elem_ty, builder);
-    free_combinator_sealed_elem(elem, &Type::Null, elem_ty, builder);
-}
-
 /// Recursive CPS engine for a flatMap-bearing fused chain. Processes `stages[0]` over the carried
 /// `elem` (with output index `idx`), then recurses on `stages[1..]`; an empty `stages` runs the
 /// terminal. CONSUMES `elem` (see the module note). `pos` is the pipeline position of `stages[0]`
@@ -1741,7 +1494,6 @@ pub(crate) fn fm_process(
             builder.terminate(Terminator::CondJump { cond: keep, then_block: keep_block, else_block: drop_block });
             // DROP: reclaim the element, jump to this loop's latch.
             builder.switch_to(drop_block);
-            fm_reclaim_elem(elem, &elem_ty, builder);
             builder.terminate(Terminator::Jump(skip_block));
             // KEEP: pass the (unchanged, still-owned) element downstream at the next position.
             builder.switch_to(keep_block);
@@ -1751,13 +1503,6 @@ pub(crate) fn fm_process(
         FuseStage::Map { params, body, out_elem_ty } => {
             let (mapped, mapped_ty) =
                 inline_lambda_body(params, body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
-            // The map produced a fresh SCALAR output (gated in `extract_fuse_chain`); the input
-            // `elem` is superseded — reclaim it now (a no-op for a scalar input, a real free for a
-            // sealed/union materialize). `mapped != elem` always holds for a scalar output over a
-            // distinct input, but the guard keeps a scalar identity (`x => x`, scalar-gated) safe.
-            if mapped != elem {
-                fm_reclaim_elem(elem, &elem_ty, builder);
-            }
             let next_ty = if matches!(mapped_ty, Type::TypeVar(_)) { out_elem_ty.clone() } else { mapped_ty };
             let next_idx = fm_next_index(counters, pos + 1, builder);
             fm_process(&stages[1..], mapped, next_ty, next_idx, counters, pos + 1, skip_block, terminal, builder, ctx);
@@ -1766,11 +1511,6 @@ pub(crate) fn fm_process(
             // Evaluate `inner = f(elem, idx)` — a fresh, fully-owned `U[]`.
             let (inner, inner_arr_ty) =
                 inline_lambda_body(params, body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
-            // flatMap consumes its input element (it produced `inner` from it). `inner` is a freshly
-            // allocated array, never an alias of `elem` (different value/type), but guard anyway.
-            if inner != elem {
-                fm_reclaim_elem(elem, &elem_ty, builder);
-            }
             // Read the inner element at the inner array's PROVABLE repr (a `[x, x*2]` literal is a flat
             // scalar buffer; anything else reads tagged — sound for both). Reclaim uses that same type.
             let inner_read_ty = combinator_read_elem_ty(body, builder, ctx);
@@ -1790,7 +1530,6 @@ pub(crate) fn fm_process(
                 b.switch_to(cont);
             });
             // The inner array is fully consumed — release the fresh +1 owned `U[]`.
-            builder.emit(Instruction::Release { val: inner, ty: inner_arr_ty });
         }
     }
 }
@@ -1922,7 +1661,6 @@ fn call_body_direct(
     // arg projection/box registered here (e.g. a boxed value projected into a `T | Null` param)
     // would otherwise be released in a block that does not dominate it (or leak per iteration).
     // Release them right after the Call instead.
-    builder.push_scope();
     let mut arg_shell_boxes: Vec<Temp> = Vec::new();
     let call_args: Vec<Temp> = raw_args
         .iter()
@@ -1946,10 +1684,6 @@ fn call_body_direct(
         args: call_args,
         ret_ty: ret_ty.clone(),
     });
-    for shell in &arg_shell_boxes {
-        builder.emit(Instruction::FreeBoxShellIfDistinct { val: *shell, other: dst });
-    }
-    builder.pop_scope_releasing_keep(&[dst]);
     dst
 }
 
@@ -1971,7 +1705,6 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
             args: vec![stream, body],
             ret_ty: ret_ty.clone(),
         });
-        builder.register_owned(dst, ret_ty);
         return dst;
     }
     let (param_tys, _) = callback_signature(&args[1]);
@@ -2000,25 +1733,16 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
             if chain_has_flatmap(&stages) {
                 emit_flatmap_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, lam_params.len(),
                     builder, ctx, |val, val_ty, idx, b, c| {
-                        let (res, res_ty) =
+                        let _ =
                             inline_lambda_body(&lam_params, &lam_body, &[(val, val_ty.clone()), (idx, Type::Int32)], b, c);
-                        b.emit(Instruction::Release { val: res, ty: res_ty });
                         // The `for` body never moves `val` into a result — fully reclaim the survivor.
-                        fm_reclaim_elem(val, &val_ty, b);
                     });
                 return builder.const_temp(Const::Null);
             }
             emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, builder, ctx,
-                |val, val_ty, idx, src_elem, src_elem_ty, b, c| {
-                    let (res, res_ty) =
+                |val, val_ty, idx, _, _, b, c| {
+                    let _ =
                         inline_lambda_body(&lam_params, &lam_body, &[(val, val_ty.clone()), (idx, Type::Int32)], b, c);
-                    b.emit(Instruction::Release { val: res, ty: res_ty });
-                    if val == src_elem {
-                        free_combinator_elem_box_full(src_elem, src_elem_ty, b);
-                        free_combinator_sealed_elem(src_elem, &base_ty, src_elem_ty, b);
-                    } else {
-                        b.emit(Instruction::Release { val, ty: val_ty });
-                    }
                 });
             return builder.const_temp(Const::Null);
         }
@@ -2041,11 +1765,8 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
         let elem_ty = read_elem_ty.clone();
         emit_index_loop(iterable, &iterable_ty, &read_elem_ty, builder, ctx, |i, elem, b, _| {
             let idx = narrow_loop_index(i, b);
-            let res = call_body_direct(
+            let _ = call_body_direct(
                 target.clone(), &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &native_ret, b);
-            b.emit(Instruction::Release { val: res, ty: native_ret.clone() });
-            free_combinator_elem_box_full(elem, &elem_ty, b);
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         });
         return builder.const_temp(Const::Null);
     }
@@ -2072,9 +1793,8 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
             let static_elem = iter_elem_type(&iterable_ty);
             emit_packed_index_loop(iterable, &iterable_ty, builder, ctx, |i, array, b, c| {
                 let idx = narrow_loop_index(i, b);
-                let (res, res_ty) = inline_lambda_body_packed_view(
+                let _ = inline_lambda_body_packed_view(
                     &lam_params, &lam_body, array, i, &static_elem, idx, b, c);
-                b.emit(Instruction::Release { val: res, ty: res_ty });
             });
             return builder.const_temp(Const::Null);
         }
@@ -2082,20 +1802,17 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
             // Optional 0-based SOURCE index; narrowed Int64→Int32. `inline_lambda_body` binds by the
             // lambda's OWN param count, so a 1-param `x => …` simply ignores this surplus arg.
             let idx = narrow_loop_index(i, b);
-            let (res, res_ty) =
+            let _ =
                 inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
             // `for` discards the body result; release it if it owns a heap value (no-op for a scalar).
-            b.emit(Instruction::Release { val: res, ty: res_ty });
             // ELEMENT-BOX RC: a union/Json source read (`lin_array_get_tagged`) allocated a fresh +1
             // element box (shell + a retained inner). A side-effecting `for` body NEVER moves the
             // element into a result (no `push`/`set` of `elem` itself — those are `map`/`filter`/the
             // body's own owned values), so the element box is genuinely dropped: FULLY release it
             // (shell + inner) exactly as the filter-SKIP path does, else every element's inner leaks.
             // No-op for a flat-scalar read (no box was allocated).
-            free_combinator_elem_box_full(elem, &elem_ty, b);
             // A PACKED sealed-array source materialized a fresh +1 element struct; the body read a copy
             // out of it (side effect), so release it or it leaks per iteration.
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         });
         return builder.const_temp(Const::Null);
     }
@@ -2119,7 +1836,7 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
         // index-box leak, ASan-confirmed ~16 B/iter independent of source representation). Boxing here
         // makes it a tracked union temp that joins `elem_boxes` below and is reclaimed each iteration;
         // codegen sees an already-boxed ptr and passes it through (no double-box). When the callback
-        // declares only `(item)` the index arg is truncated away by `call_body_closure_with_elem_boxes`,
+        // declares only `(item)` the index arg is truncated away by `call_body_closure_unbridged`,
         // so we leave it a raw `Int32` (no orphan box to leak) — it is never passed.
         let idx_raw = narrow_loop_index(i, b);
         let (idx, idx_ty) = if param_tys.len() >= 2 {
@@ -2127,27 +1844,9 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
         } else {
             (idx_raw, Type::Int32)
         };
-        let (ret, elem_boxes) = call_body_closure_with_elem_boxes(body, &[(elem, elem_ty.clone()), (idx, idx_ty)], &param_tys, &boxed, b);
-        // Release the callback-RETURN box (a fresh, independently-owned +1; `for` discards it).
-        // This fully reclaims it (inner + shell). The callback CAN return (an alias of) the
-        // element box — e.g. `x => x`, or `acc = f(acc, x)` where `f` yields its element — in which
-        // case `ret` IS the element box and this single release already reclaimed it.
-        b.emit(Instruction::Release { val: ret, ty: boxed.clone() });
-        // FULLY reclaim the per-iteration element box (inner heap payload + shell) — but ONLY when it
-        // is DISTINCT from `ret` (the release above already reclaimed it otherwise; a second release
-        // would double-free). `lin_array_get_tagged` returns the element box as a fresh +1 WITH its
-        // inner heap payload RETAINED; a side-effecting `for` body never MOVES that inner anywhere, so
-        // it must be fully released, else every heap-bearing element's inner leaks (the String-packed
-        // sealed `for` leak AND the pre-existing genuine `Json[]`-of-objects `for` leak). For a
-        // flat-scalar element box there is no inner, so this degrades to a shell free (the old ~36 B/iter
-        // reclaim). Cached-box and non-pointer safe. for/while-only reclaim; map/filter/reduce use the
-        // plain `call_body_closure` (move-into-result) and never reach this path.
-        for ebox in &elem_boxes {
-            b.emit(Instruction::ReleaseIfDistinct { val: *ebox, other: ret });
-        }
+        call_body_closure_unbridged(body, &[(elem, elem_ty.clone()), (idx, idx_ty)], &param_tys, &boxed, b);
         // A PACKED sealed-array source materialized a fresh +1 element struct each iteration; `for`
         // discards it (a side-effecting body never moves the struct out), so release it or it leaks.
-        free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
     });
     builder.const_temp(Const::Null)
 }
@@ -2155,7 +1854,7 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
 /// Fused lowering for `range(start, end).for(body)`: an i32 counted loop
 /// `for (i = start; i < end; i++) body(i)` that calls the callback directly with the counter as the
 /// element — no materialized range array, no per-element `Index`/`lin_array_get_tagged`. The element
-/// is an unboxed `Int32` (the counter); `call_body_closure_with_elem_boxes` boxes it for the callback
+/// is an unboxed `Int32` (the counter); `call_body_closure_unbridged` boxes it for the callback
 /// ABI exactly as the generic `for` does over a flat-i32 source, and the per-iteration release /
 /// shell-reclaim sequence is byte-for-byte the generic-path logic — so RC behaviour (captured-`var`
 /// mutation, callback-return discard) is identical.
@@ -2267,18 +1966,11 @@ pub(crate) fn lower_range_for(
         // inline, then discard its (owned) result. Captured slots are NOT rebound — they resolve to the
         // enclosing function's live bindings. `inline_lambda_body` binds by the lambda's OWN param count
         // (a 1-param `i => …` ignores the surplus index arg).
-        let (res, res_ty, elem_boxes) = inline_lambda_body_tracking_elem_boxes(
+        let _ = inline_lambda_body(
             &lam_params, &lam_body, &[(i, elem_ty.clone()), (i, Type::Int32)], builder, ctx,
         );
         // Clean up: remove `i` from nonneg set after body inlining (its scope ends here).
         builder.nonneg_range_ivs.remove(&i);
-        // `for` discards the body result; release it if it's an owned heap value (no-op for a scalar).
-        builder.emit(Instruction::Release { val: res, ty: res_ty });
-        // Objective C: reclaim each per-iteration scalar→union element box SHELL (distinct from the
-        // result, which we just released). `FreeBoxShellIfDistinct` is shell-only + cached-box-safe.
-        for ebox in &elem_boxes {
-            builder.emit(Instruction::FreeBoxShellIfDistinct { val: *ebox, other: res });
-        }
     } else {
         let body = body.expect("non-inline range-for lowers the callback closure");
         // The callback receives `i` (Int32) as BOTH the element and the optional 0-based source index
@@ -2295,15 +1987,9 @@ pub(crate) fn lower_range_for(
         if param_tys.len() >= 2 {
             raw_args.push((box_to_json(i, &Type::Int32, builder), json.clone()));
         }
-        let (ret, elem_boxes) = call_body_closure_with_elem_boxes(
+        call_body_closure_unbridged(
             body, &raw_args, param_tys, &boxed, builder,
         );
-        // Release the callback-RETURN box, then reclaim each element box SHELL if distinct — identical
-        // to the generic `for` path (see `lower_for` for the full rationale).
-        builder.emit(Instruction::Release { val: ret, ty: boxed.clone() });
-        for ebox in &elem_boxes {
-            builder.emit(Instruction::FreeBoxShellIfDistinct { val: *ebox, other: ret });
-        }
     }
     // The inlined body may have switched basic blocks (an inner combinator / match / multi-branch if):
     // the increment + back-edge must originate from the CURRENT block (the true loop latch), and the
@@ -2367,8 +2053,6 @@ pub(crate) fn lower_while(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
                 // never alias the element box. A packed sealed-array source materialized a fresh
                 // struct — release it too. (The inlined body may have switched blocks; this runs in
                 // whatever block is now current, which the helper then `CondJump`s from.)
-                free_combinator_elem_box_full(elem, &elem_ty, b);
-                free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
                 LoopFlow::ContinueIf(keep)
             });
         return builder.const_temp(Const::Null);
@@ -2384,8 +2068,6 @@ pub(crate) fn lower_while(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
                 let keep = call_body_direct(
                     target.clone(), &[(elem, elem_ty.clone()), (idx, Type::Int32)],
                     &native_params, &Type::Bool, b);
-                free_combinator_elem_box_full(elem, &elem_ty, b);
-                free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
                 LoopFlow::ContinueIf(keep)
             });
         return builder.const_temp(Const::Null);
@@ -2397,20 +2079,9 @@ pub(crate) fn lower_while(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
             // keep = body(elem, i) : Bool — continue only while true. `i` (the 0-based SOURCE index) is
             // narrowed Int64→Int32; truncated away when the callback declares only `(item)`.
             let idx = narrow_loop_index(i, b);
-            let (keep, elem_boxes) = call_body_closure_with_elem_boxes(body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &param_tys, &Type::Bool, b);
-            // FULLY reclaim the per-iteration element box (inner + shell), same mechanism + safety as
-            // `lower_for`: `lin_array_get_tagged` returned a fresh +1 with its inner heap payload
-            // retained, and the predicate body never moves that inner anywhere, so it must be fully
-            // released or every heap-bearing element's inner leaks. The predicate's `Bool` return
-            // (`keep`) is an unboxed scalar, so it can NEVER alias the element box — codegen treats the
-            // non-pointer `other` as null and the release is unconditional. For a flat-scalar element
-            // box this degrades to a shell free.
-            for ebox in &elem_boxes {
-                b.emit(Instruction::ReleaseIfDistinct { val: *ebox, other: keep });
-            }
+            let keep = call_body_closure_unbridged(body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &param_tys, &Type::Bool, b);
             // A PACKED sealed-array source materialized a fresh +1 element struct; `while` discards it
             // (the predicate body never moves the struct out), so release it or it leaks per iteration.
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
             LoopFlow::ContinueIf(keep)
         });
     builder.const_temp(Const::Null)
@@ -2522,8 +2193,6 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
         });
         let idx = narrow_loop_index(i, builder);
         let pred = call_body_direct(target, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &Type::Bool, builder);
-        free_combinator_elem_box_full(elem, &elem_ty, builder);
-        free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, builder);
         let back_block = builder.current_block;
         builder.emit(Instruction::Binary {
             dst: found_next, op: BinOp::Or, lhs: found, rhs: pred, operand_ty: Type::Bool, ty: Type::Bool,
@@ -2690,8 +2359,6 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
             builder.emit(Instruction::Coerce { dst: d, src: pred_raw, from_ty: pred_ty, to_ty: Type::Bool });
             d
         };
-        free_combinator_elem_box_full(elem, &elem_ty, builder);
-        free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, builder);
         // Compute found_next = found || pred HERE (in back_block, after inline_lambda_body),
         // NOT in `latch`. `latch` is allocated BEFORE inline_lambda_body runs, so its internal
         // blocks (added during body lowering) may come AFTER `latch` in the builder's block list —
@@ -2733,13 +2400,8 @@ pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mu
             } else {
                 (idx, Type::Int32)
             };
-            let (pred, elem_boxes) = call_body_closure_with_elem_boxes(
+            let pred = call_body_closure_unbridged(
                 body, &[(elem, elem_ty.clone()), idx_box], &param_tys, &Type::Bool, b);
-            // Reclaim element boxes (predicate never moves the element).
-            for ebox in &elem_boxes {
-                b.emit(Instruction::ReleaseIfDistinct { val: *ebox, other: pred });
-            }
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
             // Write found=true to cell, then continue while !found.
             b.emit(Instruction::CellSet { cell: result_cell, value: pred, ty: Type::Bool });
             let not_found = b.alloc_temp(Type::Bool);
@@ -2803,8 +2465,6 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
         });
         let idx = narrow_loop_index(i, builder);
         let pred = call_body_direct(target, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &Type::Bool, builder);
-        free_combinator_elem_box_full(elem, &elem_ty, builder);
-        free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, builder);
         builder.emit(Instruction::Binary {
             dst: all_match_next, op: BinOp::And, lhs: all_match, rhs: pred, operand_ty: Type::Bool, ty: Type::Bool,
         });
@@ -2952,8 +2612,6 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
             builder.emit(Instruction::Coerce { dst: d, src: pred_raw, from_ty: pred_ty, to_ty: Type::Bool });
             d
         };
-        free_combinator_elem_box_full(elem, &elem_ty, builder);
-        free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, builder);
         // Compute all_match_next = all_match && pred HERE (in back_block, after inline_lambda_body),
         // NOT in `latch`. `latch` is allocated before inline_lambda_body runs; blocks added during
         // body lowering come AFTER `latch` in the builder's list — codegen would process `latch`
@@ -2994,12 +2652,8 @@ pub(crate) fn lower_every(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
             } else {
                 (idx, Type::Int32)
             };
-            let (pred_tv, elem_boxes) = call_body_closure_with_elem_boxes(
+            let pred_tv = call_body_closure_unbridged(
                 body, &[(elem, elem_ty.clone()), idx_box], &param_tys, &Type::Bool, b);
-            for ebox in &elem_boxes {
-                b.emit(Instruction::ReleaseIfDistinct { val: *ebox, other: pred_tv });
-            }
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
             // Write predicate result and continue while it holds.
             b.emit(Instruction::CellSet { cell: result_cell, value: pred_tv, ty: Type::Bool });
             LoopFlow::ContinueIf(pred_tv)
@@ -3080,8 +2734,6 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         let keep_end = builder.current_block;
         builder.terminate(Terminator::Jump(llvm_merge));
         builder.switch_to(llvm_skip);
-        free_combinator_elem_box_full(elem, &elem_ty, builder);
-        free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, builder);
         let skip_end = builder.current_block;
         builder.terminate(Terminator::Jump(llvm_merge));
         builder.switch_to(llvm_merge);
@@ -3102,19 +2754,14 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         builder.switch_to(exit);
         // A union/Json element read is a fresh +1 box (`lin_array_get_tagged`); the kept one is the
         // result, so the caller owns it — register it or every hit leaks the box + inner (#242).
-        let own = is_union_ty(&elem_ty);
         // A PACKED sealed-record element is kept as a `lin_box_record` box (+1, RETAINS the struct):
         // that fresh phi box is the caller's to release too, on top of the projection the coerce
         // below makes (#273: `find` leaked a box + a struct per hit).
-        let own_box = is_sealed_scalar_repr(&elem_ty);
-        if own_box { builder.register_owned(result, json.clone()); }
         if !matches!(result_type, Type::TypeVar(_)) {
             let dst = builder.alloc_temp(result_type.clone());
             builder.emit(Instruction::Coerce { dst, src: result, from_ty: json, to_ty: result_type.clone() });
-            if own || own_box { builder.register_owned(dst, result_type.clone()); }
             return dst;
         }
-        if own && !own_box { builder.register_owned(result, result_type.clone()); }
         return result;
     }
 
@@ -3209,8 +2856,6 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
 
         // pred_false: release element (not kept), keep previous result
         builder.switch_to(llvm_skip);
-        free_combinator_elem_box_full(elem, &elem_ty, builder);
-        free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, builder);
         let skip_end = builder.current_block;
         builder.terminate(Terminator::Jump(llvm_merge));
 
@@ -3240,19 +2885,14 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         // Coerce result to the declared return type (T | Null).
         // A union/Json element read is a fresh +1 box (`lin_array_get_tagged`); the kept one is the
         // result, so the caller owns it — register it or every hit leaks the box + inner (#242).
-        let own = is_union_ty(&elem_ty);
         // A PACKED sealed-record element is kept as a `lin_box_record` box (+1, RETAINS the struct):
         // that fresh phi box is the caller's to release too, on top of the projection the coerce
         // below makes (#273: `find` leaked a box + a struct per hit).
-        let own_box = is_sealed_scalar_repr(&elem_ty);
-        if own_box { builder.register_owned(result, json.clone()); }
         if !matches!(result_type, Type::TypeVar(_)) {
             let dst = builder.alloc_temp(result_type.clone());
             builder.emit(Instruction::Coerce { dst, src: result, from_ty: json, to_ty: result_type.clone() });
-            if own || own_box { builder.register_owned(dst, result_type.clone()); }
             return dst;
         }
-        if own && !own_box { builder.register_owned(result, result_type.clone()); }
         return result;
     }
 
@@ -3324,14 +2964,10 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let idx2 = narrow_loop_index(i2, builder);
     // Call the closure with (elem, idx): elem is already union so it's passed directly;
     // idx is boxed if the param expects union.
-    let (pred2_raw, elem_boxes) = call_body_closure_with_elem_boxes(
+    let pred2_raw = call_body_closure_unbridged(
         body, &[(elem2, ni_elem_ty.clone()), (idx2, Type::Int32)], &param_tys, &json, builder);
     let pred2 = builder.alloc_temp(Type::Bool);
     builder.emit(Instruction::Coerce { dst: pred2, src: pred2_raw, from_ty: json.clone(), to_ty: Type::Bool });
-    // Release idx box if it was boxed (but NOT the element box — we may keep it).
-    if elem_boxes.len() >= 2 {
-        builder.emit(Instruction::Release { val: elem_boxes[1], ty: json.clone() });
-    }
 
     // When pred=true: keep elem2 as the result (don't release it).
     // When pred=false: release elem2 (it's a fresh TaggedVal; we don't keep it).
@@ -3347,7 +2983,6 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
 
     // pred=false: release the materialized element (inner + shell via lin_tagged_release).
     builder.switch_to(ni_skip2);
-    builder.emit(Instruction::Release { val: elem2, ty: ni_elem_ty.clone() });
     let ni_skip2_end = builder.current_block;
     builder.terminate(Terminator::Jump(ni_merge2));
 
@@ -3376,149 +3011,9 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
     if !matches!(result_type, Type::TypeVar(_)) {
         let dst = builder.alloc_temp(result_type.clone());
         builder.emit(Instruction::Coerce { dst, src: result2, from_ty: json, to_ty: result_type.clone() });
-        builder.register_owned(dst, result_type.clone());
         return dst;
     }
-    builder.register_owned(result2, result_type.clone());
     result2
-}
-
-/// Reclaim the 16-byte SHELL of a `map`/`filter` per-element box after the loop body has consumed
-/// it (pushed it / built the mapped value from it).
-///
-/// When the source is a TAGGED (union/Json) array, `emit_index_loop`'s `Index` lowers to
-/// `lin_array_get_tagged`, which allocates a FRESH standalone `TaggedVal*` box per element. The
-/// result push (`Intrinsic::Push` → `lin_array_push_tagged`) MOVES the box's inner payload into the
-/// result slot WITHOUT bumping the inner refcount — so the inner's single +1 is now owned by the
-/// result array, and the per-element box's SHELL is orphaned (it leaked ~16 B/elem, ASan-confirmed
-/// in `map(src, x => x)` / `filter`).
-///
-/// We free ONLY the shell (`FreeBoxShell` → `lin_tagged_free_box`), never the inner — the inner
-/// pointer belongs to the result array (moved) or, for an identity map over interned/borrowed
-/// strings, to the source. A full `lin_tagged_release` here would DOUBLE-FREE the moved inner
-/// (the `filter$String`-over-`split` UAF: `lin_array_push_tagged` moves, then a full release of
-/// the elem box frees the very string the result array now owns). The shell is always a freshly
-/// allocated, unshared 16-byte `TaggedVal*`, so freeing it is sound; it is null/cached-box safe.
-///
-/// No-op for a flat-scalar element read (no box was allocated — the read produced a raw scalar).
-pub(crate) fn free_combinator_elem_box(elem: Temp, elem_ty: &Type, builder: &mut FuncBuilder) {
-    // A sum-typed element (`S`) is not a box: the read PROJECTED a fresh +1 `*SumNode` (and
-    // released the array's box). It is released by `free_combinator_sealed_elem`; a `FreeBoxShell` on it freed the node's memory without its
-    // children and leaked the box.
-    if crate::repr::sum_type_eligible(elem_ty) {
-        return;
-    }
-    // Only a union/Json read allocates a standalone box; flat-scalar reads carry no shell.
-    if is_union_ty(elem_ty) {
-        builder.emit(Instruction::FreeBoxShell { val: elem });
-    }
-}
-
-/// FULLY reclaim a `filter` per-element box for an element that is DROPPED (predicate false):
-/// the shell AND the inner +1 that `lin_array_get_tagged` retained, since nothing else owns it.
-/// `lin_tagged_release` is tag-aware (releases the inner heap value then frees the shell) and
-/// null/cached-box safe. Only fires for a union/Json read (a box was allocated). Used on the DROP
-/// path, and on the filter KEEP path too: a union element is pushed by the RETAINING `lin_push_dyn`,
-/// so the result array holds its own reference and the box still owns the +1 from
-/// `lin_array_get_tagged`, which must be released (shell-only freeing leaked it, #202). See
-/// `free_combinator_elem_box`, the shell-only counterpart (for a MOVING push).
-pub(crate) fn free_combinator_elem_box_full(elem: Temp, elem_ty: &Type, builder: &mut FuncBuilder) {
-    // A sum element is a projected node, released by `free_combinator_sealed_elem` (see
-    // `free_combinator_elem_box`).
-    if crate::repr::sum_type_eligible(elem_ty) {
-        return;
-    }
-    if is_union_ty(elem_ty) {
-        builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
-    }
-}
-
-/// Reclaim a combinator per-element value when the element TYPE is a SEALED scalar record
-/// (`is_sealed_scalar_repr`): the `Index` op materializes a FRESH +1 sealed struct each iteration,
-/// from EITHER source representation —
-///   - a PACKED sealed-scalar array → `Codegen::sealed_array_materialize_elem` (header + payload
-///     copied; for heap-field records — Stage 3b strings — also takes its OWN +1 on each heap field
-///     via `retain_sealed_payload_fields`); OR
-///   - a BOXED `Object[]` (a `[]`+push array of records that isn't packable, e.g. one with a
-///     String/Array/nested-record field) → `lin_array_get` + `unbox_tagged_val_to_type` →
-///     `sealed_project_from`, which projects the boxed `LinObject` into a fresh +1 sealed struct
-///     (likewise retaining its heap fields).
-/// Either way the element is a fully-owned, fully independent value that nothing else aliases. The
-/// combinator body CONSUMES it (reads a scalar field for `map`/`reduce`, a predicate for `filter`, a
-/// side effect for `for`/`while`) but never moves the STRUCT itself into the result:
-///   - a scalar/flat output array copies the read scalar by value (no aliasing);
-///   - a boxed `Object[]` output `Coerce`s the struct to a FRESH boxed `LinObject`
-///     (`sealed_materialize_to_object`) — again a copy, leaving this struct distinct;
-///   - a sealed-scalar output array copies the packed bytes by value.
-/// So the materialized struct is always genuinely DROPPED and must be released, else it leaks one
-/// fresh sealed struct per element, per combinator call (the `map(ts, x => x["a"])` per-element leak,
-/// ASan-confirmed across all sealed field shapes; mirrors `lower_for`'s per-iteration box reclaim).
-/// `Release` on a sealed `Object` routes to `lin_sealed_release` (rc-- + heap-field walk on zero), so
-/// the struct's own field references are reclaimed and the (separately owned) source/result
-/// references are untouched — never a double-free. No-op unless the element is a sealed scalar repr.
-pub(crate) fn free_combinator_sealed_elem(elem: Temp, _iterable_ty: &Type, elem_ty: &Type, builder: &mut FuncBuilder) {
-    // A `T | Null` sealed-record element read from a TAGGED array is likewise a FRESH +1 `nr_proj`
-    // projection of the boxed element (null-safe release), so it is reclaimed the same way.
-    // ADR-099: a `S | Null` element is likewise a FRESH +1 projected node (or null).
-    // A sum element (`S`) read from a boxed array is likewise a FRESH +1 projected node: every
-    // consumer (a field read, a push / box, a call) copies or retains what it keeps.
-    if is_sealed_scalar_repr(elem_ty)
-        || is_nullable_sealed_record(elem_ty)
-        || is_nullable_sum(elem_ty)
-        || crate::repr::sum_type_eligible(elem_ty)
-    {
-        builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
-    }
-}
-
-/// A moved `map` result whose box RETAINS (`lin_box_record`: a sealed record, `R | Null`, the independent
-/// copy of an `S | Null`) leaves the result's own reference with the loop after the push (the push released
-/// only the box's). An identity-ish body (`x => x`) returns the element's owning read, which is such a +1;
-/// a body returning a BORROWED child (a packed field read) has none to give up.
-pub(crate) fn release_pushed_retaining_result(mapped: Temp, mapped_ty: &Type, fresh: bool, builder: &mut FuncBuilder) {
-    // A fresh nullable-sum result is already released by `release_pushed_sum_result`.
-    if (is_sealed_scalar_repr(mapped_ty) || is_nullable_sealed_record(mapped_ty) || (is_nullable_sum(mapped_ty) && !fresh))
-        && !builder.borrowed_packed.contains(&mapped)
-    {
-        builder.emit(Instruction::Release { val: mapped, ty: mapped_ty.clone() });
-    }
-}
-
-/// A `map` callback that returns a boxed union / `AnyVal` hands the loop a fresh +1 box. The push into
-/// the output array (`lin_push_dyn`) RETAINS the payload and keeps its own reference, so the box the
-/// callback returned is still owned by the loop and must be released in full (payload reference and
-/// shell), else every element leaks one box. Found by the exact ownership verifier (`rc_exact`: an
-/// owned `Index` result pushed and never released). Not for the element itself (released by the
-/// element-box reclaim), a value some scope still owns, a value that is not provably a fresh +1 box (a
-/// borrowed parameter, a capture, a merge: releasing those is an over-release), or a flat output.
-pub(crate) fn release_pushed_union_result(mapped: Temp, mapped_ty: &Type, elem: Temp, flat_out: bool, builder: &mut FuncBuilder) {
-    if !flat_out
-        && mapped != elem
-        && is_union_ty(mapped_ty)
-        && !crate::repr::sum_type_eligible(mapped_ty)
-        && !is_nullable_sum(mapped_ty)
-        && !is_nullable_sealed_record(mapped_ty)
-        && !builder.is_owned_in_scope(mapped)
-        && builder.defines_owned_union_box(mapped)
-    {
-        builder.emit(Instruction::Release { val: mapped, ty: mapped_ty.clone() });
-    }
-}
-
-/// A `map` result value that is a FRESH (+1) `*SumNode` / `S | Null` (a call or literal in the
-/// callback) is never moved into the output array: `push_output` stores a MATERIALIZED copy, so
-/// the node is released here (it leaked one tree per `map(x => build(x))` element). `fresh` says
-/// the callback result carries its own +1 (a call result, or an inline body that is a fresh
-/// allocation): a BORROWED result (`x => t` returning a captured / local sum, or the element
-/// itself) has no reference to give up. A result still registered in a scope is released there.
-pub(crate) fn release_pushed_sum_result(mapped: Temp, mapped_ty: &Type, elem: Temp, fresh: bool, builder: &mut FuncBuilder) {
-    if fresh
-        && mapped != elem
-        && !builder.is_owned_in_scope(mapped)
-        && (crate::repr::sum_type_eligible(mapped_ty) || is_nullable_sum(mapped_ty))
-    {
-        builder.emit(Instruction::Release { val: mapped, ty: mapped_ty.clone() });
-    }
 }
 
 /// True when `func` resolves to a `flatMap` combinator (a monomorphized top-level spec tagged in
@@ -3595,8 +3090,6 @@ pub(crate) fn lower_flatmap_terminal(
                 let inner = call_body_direct(
                     target.clone(), &[(elem, read_elem_ty.clone()), (idx, Type::Int32)],
                     &native_params, &fm_ret, b);
-                free_combinator_elem_box(elem, &read_elem_ty, b);
-                free_combinator_sealed_elem(elem, &source_ty, &read_elem_ty, b);
                 // Inner loop: iterate the produced inner array and push each element.
                 let inner_len = emit_iterable_len(inner, &fm_ret, b);
                 let zero = b.const_temp(Const::Int(0, Type::Int64));
@@ -3628,9 +3121,7 @@ pub(crate) fn lower_flatmap_terminal(
                     nonneg: false,
                 proven_inbounds: false,
                 });
-                let borrowed = is_borrowed_heap_elem(&inner_elem_ty);
-                push_output(out, flat, &out_elem_ty, inner_elem, &json, borrowed, b);
-                if !borrowed { fm_reclaim_elem(inner_elem, &json, b); }
+                push_output(out, flat, &out_elem_ty, inner_elem, &json, b);
                 let one = b.const_temp(Const::Int(1, Type::Int64));
                 b.emit(Instruction::Binary {
                     dst: j_next, op: BinOp::Add, lhs: j, rhs: one,
@@ -3639,7 +3130,6 @@ pub(crate) fn lower_flatmap_terminal(
                 b.terminate(Terminator::Jump(inner_header));
                 b.switch_to(inner_exit);
                 // Release the inner array (we borrowed its elements; now done).
-                b.emit(Instruction::Release { val: inner, ty: fm_ret.clone() });
             });
             return Some(out);
         }
@@ -3676,11 +3166,9 @@ pub(crate) fn lower_flatmap_terminal(
     // The push terminal reads no output index → terminal_param_count = 1 (no counter cell allocated).
     emit_flatmap_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, 1, builder, ctx,
         |val, val_ty, _idx, b, _c| {
-            let borrowed = is_borrowed_heap_elem(&val_ty);
-            push_output(out, flat, &out_elem_ty, val, &val_ty, borrowed, b);
+            push_output(out, flat, &out_elem_ty, val, &val_ty, b);
             // Reclaim the survivor: a no-op for a scalar / borrowed-heap (push_output self-balanced
             // those), a full release for a fresh +1 union/sealed box (the result took its own ref).
-            fm_reclaim_elem(val, &val_ty, b);
         });
     Some(out)
 }
@@ -3726,32 +3214,16 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                     builder, ctx, |val, val_ty, idx, b, c| {
                         let (mapped, mapped_ty) =
                             inline_lambda_body(&lam_params, &lam_body, &[(val, val_ty.clone()), (idx, Type::Int32)], b, c);
-                        push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
-                        // The terminal map consumed the survivor `val` to produce a fresh scalar
-                        // `mapped` (gated scalar output ⇒ never an alias) — reclaim `val`.
-                        if mapped != val {
-                            fm_reclaim_elem(val, &val_ty, b);
-                        }
+                        push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, b);
                     });
                 return out;
             }
             emit_fused_loop(iterable, &base_ty, &read_elem_ty, &stages, builder, ctx,
-                |val, val_ty, idx, src_elem, src_elem_ty, b, c| {
+                |val, val_ty, idx, _, _, b, c| {
                     let (mapped, mapped_ty) =
                         inline_lambda_body(&lam_params, &lam_body, &[(val, val_ty.clone()), (idx, Type::Int32)], b, c);
                     // `mapped` is the terminal lambda's freshly-owned result (+1) — MOVE into `out`.
-                    push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
-                    // Reclaim the survivor the terminal consumed (mirrors the `for` terminal): the
-                    // source-element materialize when it IS the source struct, else the upstream-map
-                    // fresh value — unless the terminal returned it unchanged (`mapped` aliases it).
-                    if mapped != val && mapped != src_elem {
-                        if val == src_elem {
-                            free_combinator_elem_box_full(src_elem, src_elem_ty, b);
-                            free_combinator_sealed_elem(src_elem, &base_ty, src_elem_ty, b);
-                        } else {
-                            b.emit(Instruction::Release { val, ty: val_ty });
-                        }
-                    }
+                    push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, b);
                 });
             return out;
         }
@@ -3770,11 +3242,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
             let idx = narrow_loop_index(i, b);
             let mapped = call_body_direct(
                 target.clone(), &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &cb_ret, b);
-            push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
-            release_pushed_sum_result(mapped, &cb_ret, elem, true, b);
-            release_pushed_union_result(mapped, &cb_ret, elem, flat.is_some(), b);
-            free_combinator_elem_box_full(elem, &elem_ty, b);
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
+            push_output(out, flat, &out_elem_ty, mapped, &cb_ret, b);
         });
         return out;
     }
@@ -3800,10 +3268,9 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
                 let idx = narrow_loop_index(i, b);
                 let (mapped, mapped_ty) = inline_lambda_body_packed_view(
                     &lam_params, &lam_body, array, i, &static_elem, idx, b, c);
-                push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
+                push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, b);
                 // A tagged field read (`x => x["named"]`, a union) is a fresh +1 box the retaining push
                 // left with the loop: give it up (stage 7).
-                release_pushed_union_result(mapped, &mapped_ty, array, flat.is_some(), b);
             });
             return out;
         }
@@ -3814,14 +3281,9 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
             let (mapped, mapped_ty) =
                 inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
             // `mapped` is the lambda's freshly-owned result (+1) — MOVE it into the result array.
-            push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, false, b);
-            release_pushed_retaining_result(mapped, &mapped_ty, expr_is_fresh_alloc(&lam_body), b);
-            release_pushed_sum_result(mapped, &mapped_ty, elem, expr_is_fresh_alloc(&lam_body), b);
-            release_pushed_union_result(mapped, &mapped_ty, elem, flat.is_some(), b);
-            free_combinator_elem_box_full(elem, &elem_ty, b);
+            push_output(out, flat, &out_elem_ty, mapped, &mapped_ty, b);
             // A PACKED sealed-array source materialized a fresh +1 element struct; the body read a
             // copy out of it (scalar field / re-boxed object), so release it or it leaks per element.
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         });
         return out;
     }
@@ -3833,16 +3295,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         let idx = narrow_loop_index(i, b);
         let mapped = call_body_closure(f, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &param_tys, &cb_ret, b);
         // `mapped` is the callback's freshly-owned result (+1) — MOVE it into the result array.
-        push_output(out, flat, &out_elem_ty, mapped, &cb_ret, false, b);
-        release_pushed_sum_result(mapped, &cb_ret, elem, true, b);
-        release_pushed_union_result(mapped, &cb_ret, elem, flat.is_some(), b);
-        // The bridged `R | Null` result is a fresh +1 raw struct (`call_body_closure`); the push boxed
-        // it into its OWN reference, so give this one up (null-safe).
-        if is_nullable_sealed_record(&cb_ret) {
-            b.emit(Instruction::Release { val: mapped, ty: cb_ret.clone() });
-        }
-        free_combinator_elem_box_full(elem, &elem_ty, b);
-        free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
+        push_output(out, flat, &out_elem_ty, mapped, &cb_ret, b);
     });
     out
 }
@@ -3901,12 +3354,10 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
                             // KEEP: push the scalar by value (gated), then reclaim the survivor (no-op
                             // for a scalar — keeps the consume-site discipline uniform with the engine).
                             b.switch_to(keep_block);
-                            push_output(out, flat, &out_elem_ty, val, &val_ty, false, b);
-                            fm_reclaim_elem(val, &val_ty, b);
+                            push_output(out, flat, &out_elem_ty, val, &val_ty, b);
                             b.terminate(Terminator::Jump(join_block));
                             // DROP: reclaim the discarded survivor (no-op scalar).
                             b.switch_to(drop_block);
-                            fm_reclaim_elem(val, &val_ty, b);
                             b.terminate(Terminator::Jump(join_block));
                             b.switch_to(join_block);
                         });
@@ -3931,7 +3382,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
                         let join_block = b.alloc_block("ffilter_skip");
                         b.terminate(Terminator::CondJump { cond: keep, then_block: keep_block, else_block: join_block });
                         b.switch_to(keep_block);
-                        push_output(out, flat, &out_elem_ty, val, &val_ty, false, b);
+                        push_output(out, flat, &out_elem_ty, val, &val_ty, b);
                         b.terminate(Terminator::Jump(join_block));
                         b.switch_to(join_block);
                     });
@@ -3957,13 +3408,9 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             let join_block = b.alloc_block("filter_skip");
             b.terminate(Terminator::CondJump { cond: keep, then_block: keep_block, else_block: drop_block });
             b.switch_to(keep_block);
-            push_output(out, flat, &out_elem_ty, elem, &elem_ty, true, b);
-            free_combinator_elem_box_full(elem, &elem_ty, b);
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
+            push_output(out, flat, &out_elem_ty, elem, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(drop_block);
-            free_combinator_elem_box_full(elem, &elem_ty, b);
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(join_block);
         });
@@ -4003,16 +3450,12 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             // reference (retain on a tagged concrete-rc push; see `push_output`). A union element is
             // pushed by the retaining `lin_push_dyn`, so the per-element box still owns its +1:
             // release it fully (shell AND inner), exactly as on the drop path (#202).
-            push_output(out, flat, &out_elem_ty, elem, &elem_ty, true, b);
-            free_combinator_elem_box_full(elem, &elem_ty, b);
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
+            push_output(out, flat, &out_elem_ty, elem, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(drop_block);
             // SKIP: the element is dropped, nothing owns it — FULLY release the per-element box
             // (shell + the inner +1 that `lin_array_get_tagged` retained), else every skipped
             // element's inner leaks (the `filter`-over-`split` residual).
-            free_combinator_elem_box_full(elem, &elem_ty, b);
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(join_block);
         });
@@ -4030,14 +3473,10 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
         b.terminate(Terminator::CondJump { cond: keep, then_block: keep_block, else_block: drop_block });
         b.switch_to(keep_block);
         // KEEP: retain on the tagged concrete-rc push, then reclaim the box shell.
-        push_output(out, flat, &out_elem_ty, elem, &elem_ty, true, b);
-        free_combinator_elem_box_full(elem, &elem_ty, b);
-        free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
+        push_output(out, flat, &out_elem_ty, elem, &elem_ty, b);
         b.terminate(Terminator::Jump(join_block));
         b.switch_to(drop_block);
         // SKIP: fully release the dropped element's box.
-        free_combinator_elem_box_full(elem, &elem_ty, b);
-        free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         b.terminate(Terminator::Jump(join_block));
         b.switch_to(join_block);
     });
@@ -4084,7 +3523,6 @@ pub(crate) fn lower_fused_reduce_flatmap(
             let acc_next = coerce_arg_to_param_repr(acc_next_raw, &acc_next_ty, &acc_ty, b);
             b.emit(Instruction::CellSet { cell: acc_cell, value: acc_next, ty: acc_ty.clone() });
             // The reducer READ the survivor (a fold consumes by reference) — reclaim it (no-op scalar).
-            fm_reclaim_elem(sv, &sv_ty, b);
         });
     // The terminal counter (position = stages.len()) was allocated INSIDE emit_flatmap_fused_loop, but
     // the accumulator cell is ours — load the final value and free the cell.
@@ -4171,14 +3609,11 @@ pub(crate) fn lower_fused_reduce(
         );
         let acc_next = coerce_arg_to_param_repr(acc_next_raw, &acc_next_ty, &acc_ty, builder);
         if sv == elem {
-            free_combinator_elem_box_full(elem, &read_elem_ty, builder);
-            free_combinator_sealed_elem(elem, &iterable_ty, &read_elem_ty, builder);
         } else {
             // A map stage produced a FRESH survivor (e.g. a projected heap value) distinct from the
             // source element. The reducer READ it (a fold consumes by reference, producing the scalar
             // acc), so nothing else owns it — release it or it leaks one per element. A scalar
             // survivor `Release` is a no-op; a heap survivor (string/object) is reclaimed.
-            builder.emit(Instruction::Release { val: sv, ty: sv_ty.clone() });
         }
         let keep_latch_pred = builder.current_block;
         builder.terminate(Terminator::Jump(latch));
@@ -4206,7 +3641,7 @@ pub(crate) fn apply_fuse_stages_reduce(
     stages: &[FuseStage],
     mut elem: Temp,
     mut elem_ty: Type,
-    iterable_ty: &Type,
+    _: &Type,
     idx: Temp,
     acc: Temp,
     latch: BlockId,
@@ -4214,11 +3649,6 @@ pub(crate) fn apply_fuse_stages_reduce(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Option<(Temp, Type)> {
-    let src_elem = elem;
-    let src_elem_ty = elem_ty.clone();
-    // See `apply_fuse_stages`: track whether the per-iteration SOURCE materialize is still owned, so
-    // a map that consumed it followed by a filter drop does not double-free it (`lin_sealed_release`).
-    let mut src_alive = true;
     for stage in stages {
         match stage {
             FuseStage::Filter { params, body } => {
@@ -4235,13 +3665,6 @@ pub(crate) fn apply_fuse_stages_reduce(
                 let drop_block = builder.alloc_block("freduce_drop");
                 builder.terminate(Terminator::CondJump { cond: keep, then_block: keep_block, else_block: drop_block });
                 builder.switch_to(drop_block);
-                if src_alive {
-                    free_combinator_elem_box_full(src_elem, &src_elem_ty, builder);
-                    free_combinator_sealed_elem(src_elem, iterable_ty, &src_elem_ty, builder);
-                }
-                if elem != src_elem {
-                    builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
-                }
                 let drop_pred = builder.current_block;
                 builder.terminate(Terminator::Jump(latch));
                 acc_incomings.push((acc, drop_pred));
@@ -4250,18 +3673,6 @@ pub(crate) fn apply_fuse_stages_reduce(
             FuseStage::Map { params, body, out_elem_ty } => {
                 let (mapped, mapped_ty) =
                     inline_lambda_body(params, body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx);
-                // ALIAS GUARD (see `apply_fuse_stages`): don't release the incoming value when the
-                // map body returned it unchanged — ownership transfers to the carried survivor.
-                let aliases_incoming = mapped == elem || mapped == src_elem;
-                if !aliases_incoming {
-                    if elem != src_elem {
-                        builder.emit(Instruction::Release { val: elem, ty: elem_ty.clone() });
-                    } else {
-                        free_combinator_elem_box_full(src_elem, &src_elem_ty, builder);
-                        free_combinator_sealed_elem(src_elem, iterable_ty, &src_elem_ty, builder);
-                        src_alive = false;
-                    }
-                }
                 elem = mapped;
                 elem_ty = if matches!(mapped_ty, Type::TypeVar(_)) { out_elem_ty.clone() } else { mapped_ty };
             }
@@ -4356,10 +3767,8 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             let elem_param_only_fields = lam_params.get(1)
                 .map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false);
             let idx = narrow_loop_index(i, builder);
-            let mut elem_box_to_free: Option<Temp> = None;
             let (acc_next_raw, acc_next_ty) = if is_sealed_scalar_array(&iterable_ty) && elem_param_only_fields {
                 let static_elem = iter_elem_type(&iterable_ty);
-                builder.push_scope();
                 if let Some(p) = lam_params.first() { builder.slots.insert(p.slot, acc); }
                 if let Some(p) = lam_params.get(1) {
                     ctx.packed_elem_slots.insert(p.slot, (iterable, i, static_elem.clone()));
@@ -4370,7 +3779,6 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                 }
                 let raw = lower_expr(&lam_body, builder, ctx);
                 let bty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| lam_body.ty());
-                builder.pop_scope_releasing_keep(&[raw]);
                 if let Some(p) = lam_params.get(1) { ctx.packed_elem_slots.remove(&p.slot); }
                 (raw, bty)
             } else {
@@ -4384,37 +3792,12 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                 // acc_next = <lambda body>(acc, elem, i), inlined. The reducer params are (acc, elem)
                 // plus the OPTIONAL 0-based SOURCE index `i` (narrowed Int64→Int32). A 2-param
                 // `(acc, x) => …` reducer ignores the surplus index arg.
-                let r = inline_lambda_body(
+                inline_lambda_body(
                     &lam_params, &lam_body,
                     &[(acc, acc_ty.clone()), (elem, elem_ty.clone()), (idx, Type::Int32)], builder, ctx,
-                );
-                // A PACKED sealed-array source materialized a fresh +1 element struct; the reducer read
-                // a copy out of it into the scalar accumulator, so release it or it leaks per iteration.
-                free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, builder);
-                // A union/Json element read (`lin_array_get_tagged`) is a fresh +1 box the body only
-                // borrowed (an owning read of it clones): it is released AFTER the body result has
-                // been unboxed (a body that returns the element itself hands that very box on), or
-                // every element leaks a box (`max`/`min` over a generic `T[]`; found by the exact
-                // ownership verifier).
-                elem_box_to_free = Some(elem);
-                r
+                )
             };
             let acc_next = coerce_arg_to_param_repr(acc_next_raw, &acc_next_ty, &acc_ty, builder);
-            // The body result arrived boxed and was unboxed to the scalar accumulator: when it is a
-            // fresh box distinct from the element, the box it came in is garbage now (the scalar lives
-            // on in `acc_next`), so reclaim its shell every iteration. The element box (which a body
-            // that returns the element verbatim aliases) is released once, here, after the unbox.
-            if is_union_ty(&acc_next_ty)
-                && acc_next_raw != acc_next
-                && is_inline_scalar(&acc_ty)
-                && Some(acc_next_raw) != elem_box_to_free
-                && builder.defines_owned_union_box(acc_next_raw)
-            {
-                builder.emit(Instruction::FreeBoxShell { val: acc_next_raw });
-            }
-            if let Some(elem) = elem_box_to_free {
-                free_combinator_elem_box_full(elem, &elem_ty, builder);
-            }
             let one = builder.const_temp(Const::Int(1, Type::Int64));
             builder.emit(Instruction::Binary {
                 dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64,
@@ -4471,8 +3854,6 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // and registers a second +1 on the same temp, and that one is what moves into the
             // phi. Dropping every registration also dropped the binding's own, leaking the value
             // once per call (#290, `reduce` over a record init).
-            builder.unregister_owned_once(init);
-            if init != init_raw { builder.unregister_owned_once(init_raw); }
 
             let len = emit_iterable_len(iterable, &iterable_ty, builder);
             let zero = builder.const_temp(Const::Int(0, Type::Int64));
@@ -4516,35 +3897,6 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                 builder, ctx,
             );
             let acc_next = coerce_arg_to_param_repr(acc_next_raw, &acc_next_ty, &acc_ty, builder);
-            // Release per-iteration element: union/Json elements are fully released; sealed-struct
-            // elements from a packed source get their materialized-copy released. No-op for concrete
-            // raw elements that are borrowed refs (e.g. a concrete Map* from a typed array).
-            free_combinator_elem_box_full(elem, &elem_ty, builder);
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, builder);
-            // Release the OLD accumulator raw ptr only when the body returned a NEW one. For an
-            // identity reducer (body returns acc unchanged) this is a no-op. For a non-identity
-            // reducer, this frees the old accumulator via the correct type-dispatched release fn.
-            // When the body's result already has the accumulator's own type it is an independent +1
-            // reference (a fresh value, or an owning read of `acc` itself), so the phi's reference to
-            // the OLD accumulator is dropped unconditionally — for an identity reducer the owning read
-            // took a second reference on the same pointer, and this release cancels it. When the body
-            // result needed a representation coerce back to `acc_ty` (e.g. an `AnyVal`-typed
-            // accumulator param unboxed again), the coerced pointer is only BORROWED from the body's
-            // box, so keep the pointer-distinct guard (identity => no release, no double free).
-            if acc_next_ty == acc_ty {
-                builder.emit(Instruction::Release { val: acc, ty: acc_ty.clone() });
-            } else {
-                builder.emit(Instruction::ReleaseRawIfDistinct { val: acc, other: acc_next, ty: acc_ty.clone() });
-                // The body result was a boxed (union/AnyVal) value unboxed back to `acc_ty`: only the
-                // 16-byte box SHELL is garbage now (the inner pointer lives on as `acc_next`), so
-                // reclaim it or every iteration leaks a shell.
-                // A body returning the element itself aliases the element box, which
-                // `free_combinator_elem_box_full` above already released in full: freeing its shell
-                // again would be a double free (same guard as the scalar path).
-                if is_union_ty(&acc_next_ty) && acc_next_raw != acc_next && acc_next_raw != elem {
-                    builder.emit(Instruction::FreeBoxShell { val: acc_next_raw });
-                }
-            }
             let one = builder.const_temp(Const::Int(1, Type::Int64));
             builder.emit(Instruction::Binary {
                 dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64,
@@ -4559,7 +3911,6 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // The phi's single +1 (init, then each owned body result) becomes the result's owning
             // reference: register it so the enclosing scope releases it (otherwise the final
             // accumulator leaks once per reduce call).
-            builder.register_owned(acc, acc_ty.clone());
             return acc;
         }
     }
@@ -4618,7 +3969,6 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             &native_params, &native_ret, builder);
         // Coerce the direct-call result back to the phi's accumulator type.
         let new_acc_coerced = coerce_arg_to_param_repr(new_acc, &native_ret, &acc_ty, builder);
-        builder.emit(Instruction::ReleaseIfDistinct { val: elem, other: new_acc_coerced });
         let one = builder.const_temp(Const::Int(1, Type::Int64));
         builder.emit(Instruction::Binary {
             dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64,
@@ -4663,10 +4013,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             boxed
         } else {
             let owned = builder.alloc_temp(json.clone());
-            builder.emit(Instruction::CloneBox { dst: owned, src: boxed, ty: json.clone() });
-            if boxed != init_raw {
-                builder.emit(Instruction::FreeBoxShell { val: boxed });
-            }
+            builder.emit(Instruction::Copy { dst: owned, src: boxed });
             owned
         }
     };
@@ -4736,11 +4083,6 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     builder.emit(Instruction::Call {
         dst: acc_next, callee: CallTarget::Indirect(f), args: call_args, ret_ty: json.clone(),
     });
-    for (raw, boxed) in boxed_args {
-        if raw != boxed {
-            builder.emit(Instruction::FreeBoxShellIfDistinct { val: boxed, other: acc_next });
-        }
-    }
     // FULLY reclaim the per-iteration element box (inner + shell): `lin_array_get_tagged` returned it
     // as a fresh +1 with its inner heap payload retained, and the reducer BORROWS it (its return
     // `acc_next` is its own freshly-owned +1), so the element box is dropped each iteration — release
@@ -4748,10 +4090,8 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     // `if distinct` guard covers a reducer that returns the element verbatim (`(acc, x) => x`), where
     // `acc_next` would alias the element box and the phi/exit release already owns it. A flat-scalar
     // element box has no inner, so this degrades to a shell free.
-    builder.emit(Instruction::ReleaseIfDistinct { val: elem, other: acc_next });
     // The accumulator's Json box is owned solely by the phi (the init box above, then each callback
     // result), so the superseded one is dropped each iteration.
-    builder.emit(Instruction::ReleaseIfDistinct { val: acc, other: acc_next });
     let one = builder.const_temp(Const::Int(1, Type::Int64));
     builder.emit(Instruction::Binary {
         dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64,
@@ -4765,7 +4105,6 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         // The phi owns the final accumulator box (a fresh +1: the cloned init, or the last callback
         // result) and a union result hands it to the caller AS the value — register it so the
         // enclosing scope releases it (#273: `minBy`/`maxBy`'s `_reduceJ` leaked one box + pair per call).
-        builder.register_owned(acc, result_type.clone());
         acc
     } else {
         let out = builder.alloc_temp(result_type.clone());
@@ -4787,52 +4126,20 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
         // through every branch below, so neither the projection nor the phi's box was released
         // (#290, `P[]` via `reduce`).
         if is_sealed_scalar_repr(result_type) || flat_scalar_array || is_sealed_scalar_array(result_type) {
-            builder.register_owned(out, result_type.clone());
-            builder.emit(Instruction::Release { val: acc, ty: json });
         } else if is_nullable_sealed_record(result_type) || is_nullable_sum(result_type) {
             // `R | Null` / `S | Null`: the coerce projects the box into a raw nullable pointer (a
             // fresh +1 struct/node, or null); the phi-owned box is still live. Neither was released.
-            builder.register_owned(out, result_type.clone());
-            builder.emit(Instruction::Release { val: acc, ty: json });
         } else if crate::repr::sum_type_eligible(result_type) {
             // A sum result is projected out of the box as a fresh +1 `*SumNode` (a keep-packed box
             // is unwrapped and retained, a materialized map projected); the phi-owned box is still
             // live and must be dropped, or its node (and the whole tree) leaks per call.
-            builder.register_owned(out, result_type.clone());
-            builder.emit(Instruction::Release { val: acc, ty: json });
         } else if is_rc_type(result_type) && !is_sealed_scalar_array(result_type) {
-            builder.emit(Instruction::Retain { val: out, ty: result_type.clone() });
-            builder.register_owned(out, result_type.clone());
             // #251: `out` is an unboxed ALIAS of `acc`'s payload. Release the phi-owned box at
             // SCOPE EXIT (after every use of the alias), not here: an immediate Release let RC
             // elision pair `out`'s Retain with its last-use Release and drop both, leaving the
             // alias dangling once this Release freed the array.
-            builder.register_owned(acc, json);
         }
         out
-    }
-}
-
-/// `sort(arr, cmp)` over a flat NUMERIC scalar array OR sealed-record (struct-pointer) array with a
-/// CAPTURE-LESS literal comparator → an inline, STABLE, bottom-up merge sort with the comparator body
-/// spliced directly into the single comparison site (no per-comparison box/unbox/closure indirection).
-/// Routed here from monomorphize's `try_inline_scalar_sort`; every other `sort` (capturing/stored
-/// comparator, non-inlinable element, `sortBy`'s `AnyVal` pair array) keeps the generic boxed merge-sort.
-///
-/// Semantics are byte-identical to the pure-Lin `stdlib/array.lin` sort: a bottom-up merge of runs of
-/// doubling width, taking the LEFT run first on a tie (`cmp(a,b) <= 0`) → STABLE. We ping-pong by
-/// merging `out -> work` each pass then copying `work` back into `out`, so the result always lives in
-/// `out` (one extra O(n) copy per pass — O(n log n) total, negligible against the comparisons).
-///
-/// For scalar elements: flat buffers (`FlatArrayAlloc` + `FlatArrayPush`).
-/// For sealed-record elements: sealed-ptr buffers (`ArrayAllocateFilled` seeded from `arr[0]`,
-/// then overwritten element-by-element via `IndexSet`; merge and copy-back use `Index`/`IndexSet`
-/// which call `lin_sealed_ptr_array_set` — retain-before-release, RC-safe even when src == dst).
-/// Release the fresh +1 a packed-record-array `Index` read hands back (the sealed-record sort path
-/// reads elements with raw `Index` instructions, so nothing registered them for scope-exit release).
-fn release_sealed_elem_read(t: Temp, elem_ty: &Type, builder: &mut FuncBuilder) {
-    if is_sealed_scalar_repr(elem_ty) {
-        builder.emit(Instruction::Release { val: t, ty: elem_ty.clone() });
     }
 }
 
@@ -4863,12 +4170,10 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         builder.emit(Instruction::CallIntrinsic {
             dst: out, intrinsic: Intrinsic::FlatArrayAlloc(flat), args: vec![], ret_ty: result_type.clone(),
         });
-        builder.register_owned(out, result_type.clone());
         let work = builder.alloc_temp(result_type.clone());
         builder.emit(Instruction::CallIntrinsic {
             dst: work, intrinsic: Intrinsic::FlatArrayAlloc(flat), args: vec![], ret_ty: result_type.clone(),
         });
-        builder.register_owned(work, result_type.clone());
 
         // COPY-IN: out[i] = work[i] = arr[i] for i in 0..n
         {
@@ -4893,10 +4198,6 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
                 proven_inbounds: false,
             });
             let elem = coerce_arg_to_param_repr(elem_raw, &read_elem_ty, &elem_ty, builder);
-            // Reclaim tagged-read shell (see `lower_for` for the analogous reclaim).
-            if is_union_ty(&read_elem_ty) {
-                builder.emit(Instruction::FreeBoxShellIfDistinct { val: elem_raw, other: elem });
-            }
             let pd1 = builder.alloc_temp(Type::Null);
             builder.emit(Instruction::CallIntrinsic { dst: pd1, intrinsic: Intrinsic::FlatArrayPush(flat), args: vec![out, elem], ret_ty: Type::Null });
             let pd2 = builder.alloc_temp(Type::Null);
@@ -4955,16 +4256,13 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
             dst: out, intrinsic: Intrinsic::ArrayAllocateFilled,
             args: vec![n_i32, fill], ret_ty: result_type.clone(),
         });
-        builder.register_owned(out, result_type.clone());
         let work = builder.alloc_temp(result_type.clone());
         builder.emit(Instruction::CallIntrinsic {
             dst: work, intrinsic: Intrinsic::ArrayAllocateFilled,
             args: vec![n_i32, fill], ret_ty: result_type.clone(),
         });
-        builder.register_owned(work, result_type.clone());
         // The seed read (`arr[0]`, a fresh +1; or the null placeholder, a no-op release) was retained
         // into every slot by the allocation: drop its own reference.
-        release_sealed_elem_read(fill, &elem_ty, builder);
 
         // COPY-IN: out[i] = arr[i] and work[i] = arr[i] for i in 0..n.
         // IndexSet retains arr[i] and releases the fill value previously at that slot.
@@ -4992,7 +4290,6 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
             builder.emit(Instruction::IndexSet { object: out, key: i, value: elem, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
             builder.emit(Instruction::IndexSet { object: work, key: i, value: elem, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
             // The packed-array `Index` read is a fresh +1 (both slots took their own reference).
-            release_sealed_elem_read(elem, &elem_ty, builder);
             builder.emit(Instruction::Binary { dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
             builder.terminate(Terminator::Jump(header));
             builder.switch_to(exit);
@@ -5088,8 +4385,6 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     // The comparator returns an Int32 cmp value; coerce a boxed/widened result to a concrete Int32.
     let cmp_i32 = coerce_arg_to_param_repr(cmp_raw, &cmp_ty, &Type::Int32, builder);
     // The two element reads are fresh +1 (the comparator only borrowed them).
-    release_sealed_elem_read(a_val, &elem_ty, builder);
-    release_sealed_elem_read(b_val, &elem_ty, builder);
     let zero32 = builder.const_temp(Const::Int(0, Type::Int32));
     let take_left = builder.alloc_temp(Type::Bool);
     builder.emit(Instruction::Binary { dst: take_left, op: BinOp::LtEq, lhs: cmp_i32, rhs: zero32, operand_ty: Type::Int32, ty: Type::Bool });
@@ -5100,7 +4395,6 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let lv = builder.alloc_temp(elem_ty.clone());
     builder.emit(Instruction::Index { dst: lv, object: out, key: mi, obj_ty: result_type.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
     builder.emit(Instruction::IndexSet { object: work, key: mk, value: lv, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
-    release_sealed_elem_read(lv, &elem_ty, builder);
     let mi_inc = builder.alloc_temp(Type::Int64);
     builder.emit(Instruction::Binary { dst: mi_inc, op: BinOp::Add, lhs: mi, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
     builder.terminate(Terminator::Jump(m_advance));
@@ -5111,7 +4405,6 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let rv = builder.alloc_temp(elem_ty.clone());
     builder.emit(Instruction::Index { dst: rv, object: out, key: mj, obj_ty: result_type.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
     builder.emit(Instruction::IndexSet { object: work, key: mk, value: rv, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
-    release_sealed_elem_read(rv, &elem_ty, builder);
     let mj_inc = builder.alloc_temp(Type::Int64);
     builder.emit(Instruction::Binary { dst: mj_inc, op: BinOp::Add, lhs: mj, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
     builder.terminate(Terminator::Jump(m_advance));
@@ -5152,7 +4445,6 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         let wv = builder.alloc_temp(elem_ty.clone());
         builder.emit(Instruction::Index { dst: wv, object: work, key: i, obj_ty: result_type.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone() , nonneg: false, proven_inbounds: false});
         builder.emit(Instruction::IndexSet { object: out, key: i, value: wv, obj_ty: result_type.clone(), key_ty: Type::Int64, val_ty: elem_ty.clone(), nonneg: false, proven_inbounds: false });
-        release_sealed_elem_read(wv, &elem_ty, builder);
         builder.emit(Instruction::Binary { dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
         builder.terminate(Terminator::Jump(header));
         builder.switch_to(exit);
@@ -5375,17 +4667,13 @@ pub(crate) fn lower_entries_inline(
         });
         // `MakeArray` copies each box's tag+payload into the pair (the payload reference moves in);
         // the 16-byte `lin_map_raw_*_at` shells stay with us: reclaim them.
-        builder.emit(Instruction::FreeBoxShell { val: key_box });
-        builder.emit(Instruction::FreeBoxShell { val: val_box });
         let pair_box = builder.alloc_temp(json.clone());
         builder.emit(Instruction::Coerce {
             dst: pair_box, src: pair, from_ty: pair_ty, to_ty: json.clone(),
         });
         // Direct call to fn(pair_box): same pair_box ownership as the inline path.
-        let res = call_body_direct(
+        let _ = call_body_direct(
             target, &[(pair_box, json.clone())], &native_params, &fn_ret_ty, builder);
-        builder.emit(Instruction::Release { val: res, ty: fn_ret_ty });
-        builder.emit(Instruction::Release { val: pair_box, ty: json.clone() });
         if !builder.is_current_block_terminated() {
             builder.terminate(Terminator::Jump(latch));
         }
@@ -5473,8 +4761,7 @@ pub(crate) fn lower_entries_inline(
     // RC contract:
     //   - key_box and val_box are owned (RC=1 each) from lin_map_raw_key_at/value_at.
     //   - We bind them directly into the pair-element slots (NOT registered owned in body scope).
-    //   - The inlined body's LocalGet of an RC-typed slot emits Retain + register_owned, so
-    //     any RC read inside the body increments RC and scope-exit releases it.
+    //   - `rc_insert` gives any RC read inside the inlined body its own reference and releases it.
     //   - After the body we release key_box and val_box explicitly (RC->0->freed).
     if let Some((arr_slot, elem0_slot, elem0_ty, elem1_slot, elem1_ty, actual_body)) =
         try_extract_pair_destructure_body(&lam_params, &lam_body)
@@ -5492,11 +4779,8 @@ pub(crate) fn lower_entries_inline(
         builder.slots.insert(elem1_slot, val_bound);
         // Use inline_lambda_body with an empty params list — the slots are already bound above.
         // This gives us the FreeCell / pop_scope machinery for any `var` cells created in the body.
-        let (res, res_ty) = inline_lambda_body(&[], actual_body, &[], builder, ctx);
-        builder.emit(Instruction::Release { val: res, ty: res_ty });
+        let _ = inline_lambda_body(&[], actual_body, &[], builder, ctx);
         // Release our owned key_box and val_box now that the body is done with them.
-        builder.emit(Instruction::Release { val: key_box, ty: json.clone() });
-        builder.emit(Instruction::Release { val: val_box, ty: json.clone() });
         if !builder.is_current_block_terminated() {
             builder.terminate(Terminator::Jump(latch));
         }
@@ -5525,8 +4809,6 @@ pub(crate) fn lower_entries_inline(
         elem_ty: json.clone(),
     });
     // The pair took each box's payload (it moved in); only the 16-byte shells are still ours.
-    builder.emit(Instruction::FreeBoxShell { val: key_box });
-    builder.emit(Instruction::FreeBoxShell { val: val_box });
 
     // Box pair (LinArray*) into a TaggedVal* shell so inline_lambda_body can pass it to the
     // lambda param as AnyVal (TypeVar(MAX)) without a second boxing coerce happening inside
@@ -5551,7 +4833,7 @@ pub(crate) fn lower_entries_inline(
     // Inline the lambda body with `pair_box` (TaggedVal*) as the argument.
     // The body accesses pair_box[0]/pair_box[1] via Index { obj_ty: TypeVar(MAX) }:
     //   lin_unbox_ptr(pair_box) → pair (LinArray*) → lin_array_get_tagged(pair, 0) ✓
-    let (res, res_ty) = inline_lambda_body(
+    let _ = inline_lambda_body(
         &lam_params,
         &lam_body,
         &[(pair_box, json.clone())],
@@ -5559,10 +4841,8 @@ pub(crate) fn lower_entries_inline(
         ctx,
     );
     // `entries` callback is side-effecting; discard the body result.
-    builder.emit(Instruction::Release { val: res, ty: res_ty });
     // Release the pair box: lin_tagged_release(pair_box) → TAG_ARRAY → lin_array_release(pair)
     // → rc=0 → free pair + walk elements → release key/val payloads inside.
-    builder.emit(Instruction::Release { val: pair_box, ty: json.clone() });
 
     // Body may have switched blocks; jump to the latch from wherever we are.
     if !builder.is_current_block_terminated() {
@@ -5749,7 +5029,6 @@ fn emit_interp_parts_into_buf(
                         args: vec![val],
                         ret_ty: Type::Str,
                     });
-                    builder.unregister_owned(str_temp);
                     let void = builder.alloc_temp(Type::Null);
                     builder.emit(Instruction::Call {
                         dst: void,
@@ -5835,7 +5114,6 @@ pub(crate) fn lower_map_join(
         });
         b.terminate(Terminator::Jump(cont_block));
         b.switch_to(cont_block);
-        b.unregister_owned(s);
         let void1 = b.alloc_temp(Type::Null);
         b.emit(Instruction::Call {
             dst: void1,
@@ -5886,7 +5164,6 @@ pub(crate) fn lower_map_join(
             emit_packed_index_loop(iterable, &iterable_ty, builder, ctx, |i, array, b, c| {
                 let idx = narrow_loop_index(i, b);
                 // Bind params (packed-view style) and emit interp parts directly into buf.
-                b.push_scope();
                 let elem_slot = lam_params.first().map(|p| p.slot);
                 if let Some(slot) = elem_slot {
                     c.packed_elem_slots.insert(slot, (array, i, static_elem.clone()));
@@ -5897,7 +5174,6 @@ pub(crate) fn lower_map_join(
                 }
                 mj_sep(i, buf, sep, b);
                 emit_interp_parts_into_buf(&parts, buf, b, c);
-                b.pop_scope_releasing_keep(&[]);
                 if let Some(slot) = elem_slot {
                     c.packed_elem_slots.remove(&slot);
                 }
@@ -5917,8 +5193,7 @@ pub(crate) fn lower_map_join(
         let parts = parts.clone();
         emit_index_loop(iterable, &iterable_ty, &elem_ty, builder, ctx, |i, elem, b, c| {
             let idx = narrow_loop_index(i, b);
-            // Push scope + bind params (mirrors inline_lambda_body_tracking_elem_boxes).
-            b.push_scope();
+            // Push scope + bind params (mirrors inline_lambda_body).
             for (pi, param) in lam_params.iter().enumerate() {
                 let arg_pair = match pi {
                     0 => Some((elem, elem_ty.clone())),
@@ -5927,15 +5202,11 @@ pub(crate) fn lower_map_join(
                 };
                 if let Some((t, arg_ty)) = arg_pair {
                     let bound = coerce_arg_to_param_repr(t, &arg_ty, &param.ty, b);
-                    let _ = register_nr_projection(t, bound, &arg_ty, &param.ty, b);
                     b.slots.insert(param.slot, bound);
                 }
             }
             mj_sep(i, buf, sep, b);
             emit_interp_parts_into_buf(&parts, buf, b, c);
-            b.pop_scope_releasing_keep(&[]);
-            free_combinator_elem_box(elem, &elem_ty, b);
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         });
     } else {
         // Generic path: materialize each element, inline the lambda, reclaim the element box.
@@ -5944,8 +5215,6 @@ pub(crate) fn lower_map_join(
             let (s, _) = inline_lambda_body(&lam_params, &lam_body,
                 &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
             mj_push(i, s, buf, sep, b);
-            free_combinator_elem_box(elem, &elem_ty, b);
-            free_combinator_sealed_elem(elem, &iterable_ty, &elem_ty, b);
         });
     }
 
@@ -5957,6 +5226,5 @@ pub(crate) fn lower_map_join(
         args: vec![buf],
         ret_ty: Type::Str,
     });
-    builder.register_owned(result, Type::Str);
     Some(result)
 }

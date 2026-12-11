@@ -157,7 +157,6 @@ pub(crate) fn lower_adapter(spec: &AdapterSpec, ctx: &mut LowerCtx) {
     let mut host = FuncBuilder::new(
         ctx.alloc_func_id(), None, vec![], false, Type::Null, ctx.intrinsics.clone(),
     );
-    host.push_scope();
     lower_function_expr_with_id(
         Some(*adapter_fid),
         None,
@@ -169,7 +168,6 @@ pub(crate) fn lower_adapter(spec: &AdapterSpec, ctx: &mut LowerCtx) {
         &mut host,
         ctx,
     );
-    host.discard_scope();
 }
 
 /// ADR-046: lower each test `replace` body to a top-level definition under the export's
@@ -191,7 +189,6 @@ pub(crate) fn lower_replacements(replacements: &[Replacement], ctx: &mut LowerCt
             let mut host = FuncBuilder::new(
                 ctx.alloc_func_id(), None, vec![], false, Type::Null, ctx.intrinsics.clone(),
             );
-            host.push_scope();
             match value {
                 // Primary case: a lambda literal — lower its body directly under the symbol.
                 // Params were checked against the export signature, so their types match the
@@ -236,7 +233,6 @@ pub(crate) fn lower_replacements(replacements: &[Replacement], ctx: &mut LowerCt
                     );
                 }
             }
-            host.discard_scope();
         } else {
             // Non-function val mock: emit the `{sym}__val` zero-arg wrapper (mirrors the import
             // export path), so reads of the binding (a `Named` call to the wrapper) hit the mock.
@@ -245,10 +241,8 @@ pub(crate) fn lower_replacements(replacements: &[Replacement], ctx: &mut LowerCt
             let mut wb = FuncBuilder::new(
                 fid, Some(wrapper_name), vec![], false, ty.clone(), ctx.intrinsics.clone(),
             );
-            wb.push_scope();
             let t = lower_expr(value, &mut wb, ctx);
             let t = coerce_to_slot_type(t, &value.ty(), ty, &mut wb);
-            wb.pop_scope_releasing_keep(&[t]);
             if !wb.is_current_block_terminated() {
                 if matches!(ty, Type::Null | Type::Never) {
                     wb.terminate(Terminator::Return(None));
@@ -367,15 +361,9 @@ pub(crate) fn lower_function_expr_with_id(
         block_counter: 1,
         slots: slot_to_temp,
         intrinsic_slots: builder.intrinsic_slots.clone(),
-        scope_owned: Vec::new(),
-        scope_box_shells: Vec::new(),
         diverged_blocks: std::collections::HashSet::new(),
-        borrowed_packed: std::collections::HashSet::new(),
-        double_registered: std::collections::HashSet::new(),
-        null_consts: std::collections::HashSet::new(),
         cell_slots: HashMap::new(),
         created_cells: Vec::new(),
-        escape_alias: HashMap::new(),
         nonneg_range_ivs: std::collections::HashSet::new(),
         local_fn_exprs: HashMap::new(),
         self_call: None,
@@ -419,7 +407,7 @@ pub(crate) fn lower_function_expr_with_id(
         }
     }
 
-    inner_builder.push_scope(); // body scope
+     // body scope
     // DEBUG (Phase 3): record each parameter's source name + type as a DWARF formal-parameter, so
     // a `--debug` build shows function params by name in the debugger. Purely additive metadata
     // (see `Instruction::DebugDeclare`): it emits no machine code and is ignored by non-debug
@@ -446,7 +434,7 @@ pub(crate) fn lower_function_expr_with_id(
     // keeps `raw_ret` (the box) on the assumption it backs the return value, but the actual return
     // value is the FRESH sealed struct the Coerce materialized, so the box (+ its String field[s])
     // leaked on EVERY call. The fast path produces the sealed struct as `raw_ret` itself (already
-    // `register_owned`'d), so there is no box, no return-coercion, and no leak. Only fires when the
+    // a fresh +1), so there is no box, no return-coercion, and no leak. Only fires when the
     // effective return target IS the sealed record: anonymous closures use the boxed (TypeVar) ABI
     // and so fall through to the boxed path (where the boxed-object result is correct). The
     // `effective_ret` here MUST match the one recomputed below (same inputs, all known pre-body).
@@ -514,30 +502,6 @@ pub(crate) fn lower_function_expr_with_id(
     // surface type `Null`, but the cell (and the CellGet temp) is `Json`. Trusting the
     // stale `Null` would coerce the live Json value to a boxed null on return.
     let body_ty = inner_builder.temp_types.get(&raw_ret).cloned().unwrap_or_else(|| body.ty());
-    // A function result MUST be an OWNED (+1) reference — the uniform call convention has the
-    // caller `register_owned` the result and release it at scope exit. A BORROWED union/Json
-    // projection (`obj[k]` / `obj.field`) violates this: the lowerer deliberately does NOT own
-    // a union projection (`lin_object_get` returns an INTERIOR `*TaggedVal` into the container,
-    // not an ownable box — correct for transient in-place use), so if such a value ESCAPES as
-    // the body result, the callee hands back the interior pointer and the caller's release
-    // double-frees it once the container is released. Clone the borrowed box (`CloneBox` →
-    // `lin_tagged_clone`, the established "own a union value" primitive — see `own_for_read`)
-    // into a fresh owned +1 box so the result satisfies the convention. Only values NOT already
-    // owned in scope are cloned (a fresh alloc, a retained concrete projection, or an
-    // already-cloned cell/global read is left untouched — cloning it would leak). The transient
-    // read fast path (read a field, use it inline, don't escape) never reaches here, so it is
-    // not cloned. Skip when the block diverged (no live result temp).
-    let raw_ret = if !inner_builder.is_current_block_terminated()
-        && is_union_ty(&body_ty)
-        && !inner_builder.is_owned_in_scope(raw_ret)
-    {
-        let dst = inner_builder.alloc_temp(body_ty.clone());
-        inner_builder.emit(Instruction::CloneBox { dst, src: raw_ret, ty: body_ty.clone() });
-        inner_builder.register_owned(dst, body_ty.clone());
-        dst
-    } else {
-        raw_ret
-    };
     // Closure return ABI:
     // - `forced_ret` (set when this closure is a callback argument whose parameter declares
     //   a concrete return, e.g. groupBy's `keyFn: (Json) => String`): return exactly that
@@ -597,7 +561,6 @@ pub(crate) fn lower_function_expr_with_id(
         // hands its result to dynamic readers, which expect a materialized map.
         && crate::repr::sum_type_eligible(ret_type);
     let ret_temp = if keep_packed_sum_return {
-        inner_builder.emit(Instruction::Retain { val: raw_ret, ty: body_ty.clone() });
         let dst = inner_builder.alloc_temp(effective_ret.clone());
         inner_builder.emit(Instruction::Call {
             dst,
@@ -627,17 +590,6 @@ pub(crate) fn lower_function_expr_with_id(
         ret_coerced = false;
         raw_ret
     };
-    // A BORROWED packed-pointer body value (a nullable-record / sum child read straight off its
-    // parent, `(w: W): Meta | Null => w["meta"]`, ADR-101) returned as is: the caller takes the
-    // result as a +1 it releases, so the return takes its own reference (it over-released the
-    // child before — a use-after-free once the parent was dropped).
-    if !ret_coerced
-        && !inner_builder.is_current_block_terminated()
-        && inner_builder.borrowed_packed.contains(&raw_ret)
-        && !inner_builder.is_owned_in_scope(raw_ret)
-    {
-        inner_builder.emit(Instruction::Retain { val: raw_ret, ty: body_ty.clone() });
-    }
     // `raw_ret` is normally KEPT alongside `ret_temp`: when the return coercion BOXES a concrete
     // heap value into a union/Json (`lin_box_object`/`_array`/`_str`/…), the box borrows
     // `raw_ret`'s pointer WITHOUT bumping its rc, so releasing `raw_ret` would free what the
@@ -658,33 +610,6 @@ pub(crate) fn lower_function_expr_with_id(
         && is_union_ty(&body_ty)
         && !is_union_ty(&effective_ret)
         && !is_rc_type(&effective_ret);
-    // UNBOX-TO-HEAP shell leak fix: when a union/Named body is UNBOXED to a concrete HEAP type
-    // (Object/Array/String/Map), `ret_temp` holds the inner LinMap*/LinArray*/etc. pointer (the
-    // actual return value), and `raw_ret` is the 16-byte TaggedVal* shell whose inner IS `ret_temp`.
-    // The scope-exit Release for `raw_ret` would call `lin_tagged_release` — decrementing the inner's
-    // rc (UAF/double-free since `ret_temp` also holds that reference) and then freeing the shell.
-    // We must NOT release `raw_ret` via scope-exit; instead, emit `FreeBoxShell` after scope pop to
-    // free ONLY the 16-byte TaggedVal shell (not the inner). The `return_keep` set includes `raw_ret`
-    // (preventing scope-exit Release), and the FreeBoxShell is emitted just before `Return`.
-    //
-    // Root cause: `coerce_if_branch` boxes both branches to a union-typed phi (because
-    // `Named("Cursor")` is treated as union-ish by `is_union_ty`). The unbox coercion at the return
-    // site (`Named("Cursor") → Object{...}`) then calls `lin_unbox_ptr`, leaving the shell owned but
-    // unfreed. Without this fix, the shell leaked one 16-byte TaggedVal per call to every function
-    // whose `Named(T)` return type expands to a concrete Object/Array/String/Map.
-    let unboxes_to_concrete_heap = ret_coerced
-        && is_union_ty(&body_ty)
-        && !is_union_ty(&effective_ret)
-        && is_rc_type(&effective_ret)
-        // A union body returned as a sealed-record ARRAY is NOT a simple unbox-to-inner: the return
-        // coercion is `sealed_array_project_owned`, which OWNS the result (+1: retains the kept-packed
-        // buffer in the kp branch, fresh +1 in the rebuild branch) rather than aliasing the box's
-        // inner. So the FreeBoxShell-only path (which keeps `raw_ret` and frees just the 16-byte
-        // shell, assuming `ret_temp` IS the box's inner) would UNDER-release: the inner array keeps
-        // both its own ref AND project_owned's extra +1, leaking it (and the box shell's inner ref)
-        // every call. This case is handled by `sealed_array_projection_from_union` below, which fully
-        // releases `raw_ret` (shell + inner decrement) to balance project_owned's retain.
-        && !is_sealed_scalar_array(&effective_ret);
     // SEALED PROJECTION from a concrete heap object: when a concrete unsealed `LinObject*`
     // (`raw_ret`) is PROJECTED into a fresh sealed struct (`ret_temp`), the projection produces
     // an INDEPENDENT copy — it calls `lin_object_get` for each field and retains the heap values
@@ -813,7 +738,7 @@ pub(crate) fn lower_function_expr_with_id(
     // the cell allocation. Done at the single function-scope exit (this block, before the
     // scope-release Releases and the Return) — never inside the loop that uses it. Skipped when
     // the block already diverged (dead code). A cell pointer is never the return value (returns
-    // come from CellGet copies, which `own_for_read` clones/retains independently), but we still
+    // come from CellGet copies, which `rc_insert` clones/retains independently), but we still
     // exclude ret_temp/raw_ret defensively. A cell a surviving closure captured is refcounted
     // (`CaptureRelease::Cell`), so this only drops the creator's reference.
     if !inner_builder.is_current_block_terminated() {
@@ -833,18 +758,6 @@ pub(crate) fn lower_function_expr_with_id(
         for (cell, ty) in to_free {
             inner_builder.emit(Instruction::FreeCell { cell, ty, stack: false });
         }
-    }
-    // Release owned temps in body scope except the return value AND the raw pre-coercion
-    // temp: a box (e.g. lin_box_object) shares the underlying pointer, so releasing the
-    // original would free what the returned box wraps.
-    inner_builder.pop_scope_releasing_keep(&return_keep); // body scope
-    // UNBOX-TO-HEAP shell leak fix: `raw_ret` was kept in `return_keep` to prevent the scope-exit
-    // Release from calling `lin_tagged_release` (which would decrement the inner's rc and UAF).
-    // Now that the scope pops are done, free ONLY the 16-byte TaggedVal shell via FreeBoxShell.
-    // This is safe: the inner pointer lives on as `ret_temp` (the return value), and FreeBoxShell
-    // frees only the box struct without touching the inner payload.
-    if !inner_builder.is_current_block_terminated() && unboxes_to_concrete_heap && raw_ret != ret_temp {
-        inner_builder.emit(Instruction::FreeBoxShell { val: raw_ret });
     }
     if !inner_builder.is_current_block_terminated() {
         // Void-returning functions must Return(None) — codegen gives them a void LLVM
@@ -878,8 +791,8 @@ pub(crate) fn lower_function_expr_with_id(
     //   - a union/Json value is CLONED (`CloneBox` → `lin_tagged_clone`) so the env owns its OWN
     //     `TaggedVal*` box (never an alias of a borrowed caller box, whose free would double-free
     //     the shared box); `lin_closure_release` frees that owned box.
-    // Scalars need no ownership. This is the established store-side discipline (see `own_for_store`
-    // / `transfer_into_container`), applied to the closure env.
+    // Scalars need no ownership. This is the store-side discipline of `rc_insert`, applied to the
+    // closure env.
     let mut capture_temps: Vec<Temp> = Vec::with_capacity(captures.len());
     let mut capture_kinds: Vec<CaptureRelease> = Vec::with_capacity(captures.len());
     for cap in captures {
@@ -911,7 +824,6 @@ pub(crate) fn lower_function_expr_with_id(
                     nonneg: false,
                     proven_inbounds: false,
                 });
-                builder.register_owned(mat, elem_ty.clone());
                 mat
             } else {
                 builder.alloc_temp(cap.ty.clone())
@@ -959,46 +871,28 @@ pub(crate) fn lower_function_expr_with_id(
             continue;
         }
         if type_is_streamish_ir(&cap.ty) {
-            // MOVE capture (streams brief §9): a Stream is captured by MOVE into the closure. Hand
-            // the boxed-stream pointer to the env VERBATIM — NO CloneBox, NO Retain. The env takes
-            // the source's reference; the source's scope-exit release is SUPPRESSED (the slot is
-            // recorded as moved-out below). The closure owns that one reference and releases it
-            // when it is freed; a thread copy of the env (async thunk, worker) takes its OWN
-            // reference with a retain at spawn time, so the closure can be spawned again. The affine
-            // check (Stage 6) guarantees the source never touches the stream again.
-            // A source NOT owned in this scope (a borrowed param: its caller releases it) has no +1 to
-            // hand over — moving it verbatim would make the caller AND the worker release the same
-            // box (double free). Take the env its own reference with a CloneBox instead.
-            if builder.is_owned_in_scope(base) {
-                capture_temps.push(base);
-                capture_kinds.push(CaptureRelease::Move);
-                // Suppress the source's scope-exit release of this very temp — its +1 has been
-                // transferred to the env, so the source scope and the closure's release never both
-                // release the same boxed-stream pointer (double-free / double-close).
-                builder.unregister_owned(base);
-            } else {
-                let owned = builder.alloc_temp(cap.ty.clone());
-                builder.emit(Instruction::CloneBox { dst: owned, src: base, ty: cap.ty.clone() });
-                capture_temps.push(owned);
-                capture_kinds.push(CaptureRelease::Move);
-            }
+            // MOVE capture (streams brief §9): a Stream is captured by MOVE into the closure. The
+            // closure owns one reference and releases it when it is freed; a thread copy of the env
+            // (async thunk, worker) takes its OWN reference with a retain at spawn time, so the
+            // closure can be spawned again. The affine check (Stage 6) guarantees the source never
+            // touches the stream again. The env's reference is the ownership pass's to provide.
+            capture_temps.push(base);
+            capture_kinds.push(CaptureRelease::Move);
         } else if crate::repr::sum_type_eligible(&cap.ty) {
             // A `*SumNode` (ADR-064) is a raw refcounted node, not a box: retain it and release
             // it with the sumnode release (deep-copied across threads by `clone_sumnode`).
             // `CaptureRelease::Tagged` handed it to `lin_tagged_release` / `lin_transfer_clone`,
             // which read the node header as a `TaggedVal`.
-            builder.emit(Instruction::Retain { val: base, ty: cap.ty.clone() });
             capture_temps.push(base);
             capture_kinds.push(CaptureRelease::SumNode);
         } else if is_union_ty(&cap.ty) {
             // Env owns its own boxed TaggedVal*.
             let owned = builder.alloc_temp(cap.ty.clone());
-            builder.emit(Instruction::CloneBox { dst: owned, src: base, ty: cap.ty.clone() });
+            builder.emit(Instruction::Copy { dst: owned, src: base });
             capture_temps.push(owned);
             capture_kinds.push(CaptureRelease::Tagged);
         } else {
             // Concrete rc: take an independent reference; the env holds the same pointer +1.
-            builder.emit(Instruction::Retain { val: base, ty: cap.ty.clone() });
             capture_temps.push(base);
             capture_kinds.push(match &cap.ty {
                 Type::Str | Type::StrLit(_) => CaptureRelease::Str,
@@ -1038,7 +932,6 @@ pub(crate) fn lower_function_expr_with_id(
         capture_kinds,
         ret_ty: closure_ty.clone(),
     });
-    builder.register_owned(dst, closure_ty);
     dst
 }
 
@@ -1097,13 +990,7 @@ pub(crate) fn lower_string_interp(
         ret_ty: Type::Str,
     });
 
-    // Release the owned per-part ToString temps (now all borrowed by build_n; build_n copied them).
-    for pt in owned_parts {
-        builder.emit(Instruction::Release { val: pt, ty: Type::Str });
-    }
-
     // The final result is a fresh +1 string. Register it owned identically to the old path.
-    builder.register_owned(dst, Type::Str);
     dst
 }
 

@@ -146,7 +146,7 @@ const OBJ_ALLOC_FAMILY: &str = "lin_obj";
 // semantics in `lin-runtime/src/`:
 //
 //   lin_map_get(borrow map, borrow key)           -> borrow   (interior pointer; caller must clone
-//                                                              before it escapes — see own_for_read)
+//                                                              before it escapes; rc_insert does)
 //   lin_map_set(inout map, own key, own val)       -> own/void (map mutated in place; key+val stored)
 //   lin_map_has / lin_map_eq / lin_string_eq(borrow, borrow) -> scalar
 //   lin_array_get(borrow arr, own i)              -> borrow   (borrowed element; the `_tagged`
@@ -253,6 +253,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     /// `lin_map_upsert_slot_bytes(map, key_ptr, key_len, value_tag) -> *mut u8`
     /// Get-or-insert slot, return raw pointer to the slot (`key@+0, value@+8`).
     pub map_upsert_slot_bytes: FunctionValue<'ctx>,
+    /// `lin_map_upsert_slot(map, key: LinString*, value_tag, is_new_out) -> *mut u8`: the plain-key twin.
+    pub map_upsert_slot: FunctionValue<'ctx>,
     /// Cold path for the inline sealed-release when rc hits zero: walks heap fields and frees.
     /// `lin_sealed_drop_at_zero(ptr, size)`. Called after the inline dec reaches zero.
     pub sealed_drop_at_zero: FunctionValue<'ctx>,
@@ -561,6 +563,9 @@ impl<'ctx> RuntimeFns<'ctx> {
         let map_upsert_slot_bytes = decl("lin_map_upsert_slot_bytes", MemClass::Writer, module.add_function(
             "lin_map_upsert_slot_bytes",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into(), i8_type.into(), ptr_type.into()], false), None));
+        let map_upsert_slot = decl("lin_map_upsert_slot", MemClass::Writer, module.add_function(
+            "lin_map_upsert_slot",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i8_type.into(), ptr_type.into()], false), None));
 
         // lin_sealed_drop_at_zero(ptr, size: i64) -> void — heap-field walk + free after dec→0
         let sealed_drop_at_zero = decl("lin_sealed_drop_at_zero", MemClass::Opaque, module.add_function(
@@ -702,6 +707,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             map_get_bytes,
             map_set_bytes,
             map_upsert_slot_bytes,
+            map_upsert_slot,
             sealed_drop_at_zero,
             sealed_free,
             sealed_drop_at_zero_depth,

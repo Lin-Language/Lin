@@ -1683,24 +1683,31 @@ pub fn assert_flat_nullable(module: &LinModule) {
 /// `TaggedVal*`, produced once at its definition.
 pub fn mark_flat_nullable(module: &mut LinModule) {
     for func in &mut module.functions {
-        let flat = flat_nullable_temps(func);
-        if flat.is_empty() {
-            continue;
-        }
-        if func.repr.len() < func.temp_count as usize {
-            func.repr.resize(func.temp_count as usize, Repr::boxed_opaque());
-        }
-        for t in &flat {
-            let scalar = func.temp_types.get(t).and_then(flat_nullable_scalar).cloned().unwrap();
-            func.repr[t.0 as usize] = Repr::FlatNullable { scalar };
-        }
-        let violations = verify_flat_nullable(func);
-        assert!(
-            violations.is_empty(),
-            "flat-nullable verifier violation(s):\n{}",
-            violations.join("\n")
-        );
+        mark_flat_nullable_fn(func);
     }
+}
+
+/// [`mark_flat_nullable`] for one function. `rc_insert` re-runs it on a function it has rewritten
+/// (`materialize_union_reads`), so a `Scalar | Null` clone of a boxed read is held flat, as the same
+/// `CloneBox` emitted by the lowerer would have been.
+pub fn mark_flat_nullable_fn(func: &mut LinFunction) {
+    let flat = flat_nullable_temps(func);
+    if flat.is_empty() {
+        return;
+    }
+    if func.repr.len() < func.temp_count as usize {
+        func.repr.resize(func.temp_count as usize, Repr::boxed_opaque());
+    }
+    for t in &flat {
+        let scalar = func.temp_types.get(t).and_then(flat_nullable_scalar).cloned().unwrap();
+        func.repr[t.0 as usize] = Repr::FlatNullable { scalar };
+    }
+    let violations = verify_flat_nullable(func);
+    assert!(
+        violations.is_empty(),
+        "flat-nullable verifier violation(s):\n{}",
+        violations.join("\n")
+    );
 }
 
 /// The first instruction or terminator of `func` that is not flat-aware for the flat temp `t` (for the report).
