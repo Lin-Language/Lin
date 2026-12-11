@@ -12,14 +12,12 @@ val mk = (i: Int32, a: L): Node => {
   "v": i,
   "next": a
 }
-val head = (l: L): Int32 =>
-  match l
-    is Node => l["v"]
-    else => 0
 val build = (n: Int32): Int32 =>
   var acc: L = { "k": "leaf" }
   range(0, n).for(i => acc = mk(i, acc))
-  head(acc)
+  match acc
+    is Node => acc["v"]
+    else => 0
 var total: Int32 = 0
 range(0, 400).for(r => total = total + build(20000))
 print(toString(total))

@@ -427,7 +427,7 @@ impl<'ctx> Codegen<'ctx> {
         global.set_constant(true);
         // Build the materializer fn-ptr (it positions the builder elsewhere; the descriptor is a const
         // global so insertion point does not matter, but the materializer must exist).
-        let matfn = self.get_or_build_sumnode_materializer(sum_ty);
+        let matfn = self.get_or_build_sumnode_materializer(sum_ty, false);
         let matfn_ptr = matfn.as_global_value().as_pointer_value();
         // Per-variant payload field tables (a sealed NamedDesc whose offsets are the node's own
         // payload offsets), read by the runtime to get / set a payload field by name. A variant whose
@@ -2101,7 +2101,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Release the reference of a consumed sum-class operand (`*SumNode`, or the null-safe `S | Null`) that
     /// is not stored as-is (converted into another representation, or not stored at all).
-    fn release_consumed_sum_operand(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type) {
+    pub(crate) fn release_consumed_sum_operand(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type) {
         let sum_ty = if Self::is_sum_type(val_ty) { Some(val_ty.clone()) } else { Self::nullable_sum_type(val_ty) };
         if let (Some(sum_ty), true) = (sum_ty, val.is_pointer_value()) {
             let size = self.context.i64_type().const_int(Self::sumnode_total_size(&sum_ty), false);
@@ -2390,9 +2390,23 @@ impl<'ctx> Codegen<'ctx> {
         // per-sum-type materializer FUNCTION that calls ITSELF for recursive children (runtime
         // recursion, terminating), and call it. A non-recursive sum type uses the same function (no
         // self-call) — uniform and still O(1)-ish per node.
-        let func = self.get_or_build_sumnode_materializer(sum_ty);
+        let func = self.get_or_build_sumnode_materializer(sum_ty, false);
         self.builder
             .call(func, &[node.into()], "sumnode_mat")
+            .try_as_basic_value()
+            .unwrap_basic()
+    }
+
+    /// As `sumnode_materialize_to_map`, but a recursive child is stored as a retained `TAG_SUMNODE` slot
+    /// (O(1)) instead of being materialized recursively: only the one node's own fields are copied.
+    pub(crate) fn sumnode_materialize_shallow(
+        &mut self,
+        node: BasicValueEnum<'ctx>,
+        sum_ty: &Type,
+    ) -> BasicValueEnum<'ctx> {
+        let func = self.get_or_build_sumnode_materializer(sum_ty, true);
+        self.builder
+            .call(func, &[node.into()], "sumnode_mat1")
             .try_as_basic_value()
             .unwrap_basic()
     }
@@ -2415,14 +2429,14 @@ impl<'ctx> Codegen<'ctx> {
     /// (so the whole tree serialises). Returns a +1 `LinMap*`. Children are BORROWED (read by
     /// const offset, never released here); the per-field box shells are reclaimed after `map_set`
     /// retains. Memoized by the sum type's shape so it is emitted once.
-    pub(crate) fn get_or_build_sumnode_materializer(&mut self, sum_ty: &Type) -> inkwell::values::FunctionValue<'ctx> {
+    pub(crate) fn get_or_build_sumnode_materializer(&mut self, sum_ty: &Type, shallow: bool) -> inkwell::values::FunctionValue<'ctx> {
         let canon = Type::sum_canon(sum_ty);
         let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("sumnode_materialize: not a sum type");
         let self_name = Self::sum_recursive_self_name(sum_ty);
-        let key = format!("lin_summat_{:x}", Self::sum_layout_hash(sum_ty));
+        let key = format!("lin_summat{}_{:x}", if shallow { "1" } else { "" }, Self::sum_layout_hash(sum_ty));
         if let Some(f) = self.module.get_function(&key) {
             return f;
         }
@@ -2491,6 +2505,29 @@ impl<'ctx> Codegen<'ctx> {
                     // a fresh +1 that `map_set` retains, so we release our copy after.
                     let child = self.sumnode_recursive_child_get(node, k, sum_ty);
                     let nullable = self_name.as_deref().is_some_and(|n| Self::is_sum_nullable_child(fty, n));
+                    if shallow {
+                        let join_bb = self.context.append_basic_block(func, "sumnode_mat1_cjoin");
+                        if nullable {
+                            let i64_ty = self.context.i64_type();
+                            let pi = self.builder.ptr_to_int(child.into_pointer_value(), i64_ty, "sumnode_mat1_c2i");
+                            let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "sumnode_mat1_cnull");
+                            let null_bb = self.context.append_basic_block(func, "sumnode_mat1_cnull");
+                            let nn_bb = self.context.append_basic_block(func, "sumnode_mat1_cnn");
+                            self.builder.conditional_branch(is_null, null_bb, nn_bb);
+                            self.builder.position_at_end(null_bb);
+                            let nb = self.builder.call(self.rt.box_null, &[], "sumnode_mat1_nullbox").try_as_basic_value().unwrap_basic();
+                            self.builder.call(self.rt.map_set, &[obj.into(), key_str.into(), nb.into()], "");
+                            self.builder.call(self.rt.tagged_release, &[nb.into()], "");
+                            self.builder.unconditional_branch(join_bb);
+                            self.builder.position_at_end(nn_bb);
+                        }
+                        let kp = self.compile_ir_box_keep_sumnode(child);
+                        self.builder.call(self.rt.map_set, &[obj.into(), key_str.into(), kp.into()], "");
+                        self.builder.call(free_box_shell, &[kp.into()], "");
+                        self.builder.unconditional_branch(join_bb);
+                        self.builder.position_at_end(join_bb);
+                        continue;
+                    }
                     let boxed: BasicValueEnum<'ctx> = if nullable {
                         // Nullable child slot (ADR-100): null → the null box (a null pointer, so
                         // the release below is a no-op), else materialize as for a plain child.
