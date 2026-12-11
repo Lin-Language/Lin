@@ -2048,7 +2048,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Release the reference of a consumed sum-class operand (`*SumNode`, or the null-safe `S | Null`) that
     /// is not stored as-is (converted into another representation, or not stored at all).
-    fn release_consumed_sum_operand(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type) {
+    pub(crate) fn release_consumed_sum_operand(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type) {
         let sum_ty = if Self::is_sum_type(val_ty) { Some(val_ty.clone()) } else { Self::nullable_sum_type(val_ty) };
         if let (Some(sum_ty), true) = (sum_ty, val.is_pointer_value()) {
             let size = self.context.i64_type().const_int(Self::sumnode_total_size(&sum_ty), false);
