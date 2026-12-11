@@ -1323,6 +1323,13 @@ pub unsafe extern "C" fn lin_tagged_keys(tv: *const u8) -> *mut crate::array::Li
     }
 }
 
+/// A fresh box shell holding `tag` and `payload`; the caller's reference to the payload (if any) moves
+/// into the box.
+#[no_mangle]
+pub unsafe extern "C" fn lin_box_tagged(tag: u8, payload: u64) -> *mut u8 {
+    alloc_tagged(tag, payload)
+}
+
 /// Check if a boxed value (TaggedVal*) has a given string key. Returns 0/1.
 /// Dispatches: TAG_MAP → `lin_map_has`, TAG_RECORD → walk descriptor, else 0.
 #[no_mangle]
