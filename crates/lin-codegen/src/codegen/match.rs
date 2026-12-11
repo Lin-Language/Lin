@@ -865,6 +865,11 @@ impl<'ctx> Codegen<'ctx> {
         }
         // sum → Json / union / generic / unsealed object: materialize to a boxed LinMap, then
         // box as TAG_MAP if the target is a union/Json wildcard.
+        // A record target types its recursive child fields as sums, which read back by tag, so only this
+        // node's own fields are copied and the child stays a packed node.
+        if matches!(to_ty, Type::Object { .. }) && !Self::is_union_type(to_ty) {
+            return self.sumnode_materialize_shallow(val, &sum_ty);
+        }
         let obj = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
         if Self::is_union_type(to_ty) || matches!(to_ty, Type::TypeVar(_)) {
             return self.box_map_of(obj);
