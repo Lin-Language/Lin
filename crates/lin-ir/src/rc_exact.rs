@@ -466,6 +466,9 @@ struct Cx<'a> {
     local_containers: HashSet<Temp>,
     cls: std::cell::RefCell<Classes>,
     live: Liveness,
+    /// Liveness with each phi kept as a bare definition of its result (its operands are uses on their own edges):
+    /// what is live just after a block's phis, with the phi results themselves defined and not live around a loop.
+    live_phi: Liveness,
     phis_of: HashMap<BlockId, usize>,
     /// Boxes made by a `Box` conversion of an existing value: they alias that value's payload, so
     /// freeing the shell moves nothing to an unbox of it.
@@ -595,6 +598,18 @@ fn verify_fn_with(
             let mut f2 = func.clone();
             for b in &mut f2.blocks {
                 b.instructions.retain(|i| !matches!(i, Instruction::Phi { .. }));
+                b.instr_spans.clear();
+            }
+            Liveness::compute(&f2)
+        },
+        live_phi: {
+            let mut f2 = func.clone();
+            for b in &mut f2.blocks {
+                for i in b.instructions.iter_mut() {
+                    if let Instruction::Phi { dst, .. } = i {
+                        *i = Instruction::Const { dst: *dst, val: crate::ir::Const::Null };
+                    }
+                }
                 b.instr_spans.clear();
             }
             Liveness::compute(&f2)
@@ -752,7 +767,7 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
     }
     let mut st = exit.clone();
     let block = cx.func.block(succ).unwrap();
-    let live_after = cx.live.instr_live_before.get(&(succ, 0)).cloned().unwrap_or_default();
+    let live_after = cx.live_phi.instr_live_before.get(&(succ, nphi)).or_else(|| cx.live_phi.instr_live_before.get(&(succ, 0))).cloned().unwrap_or_default();
     // Read every incoming before writing any phi result (parallel-copy semantics).
     let mut results: Vec<(Temp, Option<Acct>, Option<Temp>)> = Vec::new();
     for i in &block.instructions[..nphi] {
@@ -1180,8 +1195,8 @@ fn view_links(func: &LinFunction, cls: &mut Classes) -> (Vec<(Temp, Temp)>, Hash
     let mut made: HashSet<Temp> = HashSet::new();
     for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         match i {
-            Instruction::FieldGet { dst, object, obj_ty, field, result_ty, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, obj_ty, field) && !tagged_open_object_field_read(obj_ty, field, result_ty) => views.push((*dst, *object)),
-            Instruction::SealedArrayFieldGet { dst, array, .. } | Instruction::BoxedArrayFieldGet { dst, array, .. } if is_tracked_temp(func, *dst) => views.push((*dst, *array)),
+            Instruction::FieldGet { dst, object, obj_ty, field, result_ty, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, obj_ty, field) && !tagged_open_object_field_read(obj_ty, field, result_ty) && !crate::rc_insert::sum_read_out_of_non_sum(result_ty, obj_ty, field) => views.push((*dst, *object)),
+            Instruction::SealedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } if is_tracked_temp(func, *dst) && !crate::rc_insert::sum_read_out_of_non_sum(result_ty, arr_ty, field) => views.push((*dst, *array)),
             Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. } if is_tracked_temp(func, *dst) && !index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => views.push((*dst, *object)),
             Instruction::MakeObject { dst, stack: false, .. } | Instruction::MakeArray { dst, .. } => {
                 made.insert(cls.find(*dst));
@@ -1236,7 +1251,7 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
             let cty = ty_of(func, c);
             cx.rep(*object) == rc || (!local && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
         }
-        Instruction::CellSet { .. } | Instruction::GlobalValSet { .. } => !local,
+        Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } => !local && !crate::rc_insert::scalar_only_slot(ty),
         Instruction::Call { args, .. } => {
             if cx.writes.call_leaves_heap(&func.temp_types, instr) {
                 return false;
@@ -1359,7 +1374,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 // consumes the operand's reference instead.
                 let _ = (spreads, computed_fields);
                 for (i, (_, t)) in fields.iter().enumerate() {
-                    if crate::rc_insert::record_literal_field_moves(func, *dst, fields, i) {
+                    if crate::rc_insert::record_literal_consumes_field(func, *dst, fields, i) {
                         consume_if_tracked(cx, &mut st, *t, block, sink, "a record literal field");
                     }
                 }
@@ -1367,11 +1382,13 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                 }
             }
-            Instruction::MakeArray { dst, elements, .. } => {
+            Instruction::MakeArray { dst, elements, elem_ty, .. } => {
+                // The array's element SLOT decides, as codegen stores it: a packed-record slot copies the
+                // element (the record keeps the caller's reference); every other slot (a raw nullable
+                // record `T | Null`, a boxed `Named`, `String`, ...) takes the element's reference over.
+                let copies = crate::lower::is_sealed_scalar_repr(elem_ty);
                 for t in elements {
-                    // A packed record element is stored by a retaining copy (the record keeps the
-                    // caller's reference); every other refcounted element is moved in.
-                    if !crate::lower::is_sealed_scalar_repr(&ty_of(func, *t)) {
+                    if !copies {
                         consume_if_tracked(cx, &mut st, *t, block, sink, "an array element store");
                     }
                 }
@@ -1514,7 +1531,14 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
 
             // ---- borrowed reads ----
             Instruction::FieldGet { dst, object, obj_ty, field, result_ty, .. }
-                if field_get_fresh(func, *object, obj_ty, field) || tagged_open_object_field_read(obj_ty, field, result_ty) =>
+                if field_get_fresh(func, *object, obj_ty, field) || tagged_open_object_field_read(obj_ty, field, result_ty) || crate::rc_insert::sum_read_out_of_non_sum(result_ty, obj_ty, field) =>
+            {
+                if is_tracked_temp(func, *dst) {
+                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                }
+            }
+            Instruction::SealedArrayFieldGet { dst, arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { dst, arr_ty, result_ty, field, .. }
+                if crate::rc_insert::sum_read_out_of_non_sum(result_ty, arr_ty, field) =>
             {
                 if is_tracked_temp(func, *dst) {
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
@@ -1645,6 +1669,11 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
 
 /// Entry point wired into `rc_verify::verify_if_enabled` for `LIN_VERIFY_RC=exact[-report]`.
 pub fn report(module: &LinModule, where_: &str, fail: bool) {
+    // The verifier models the plan `rc_insert` makes; with classes deliberately cut off
+    // (`LIN_RC_INSERT_CLASSES`) the lowerer's fallback RC runs instead and there is no plan to check.
+    if std::env::var_os("LIN_RC_INSERT_CLASSES").is_some() {
+        return;
+    }
     let (violations, cov) = verify_module_with_coverage(module);
     if std::env::var("LIN_VERIFY_RC_COVERAGE").is_ok() {
         eprintln!("[rc-exact] {where_}: tracked {}/{} refcounted temp classes", cov.tracked_classes, cov.heap_classes);
