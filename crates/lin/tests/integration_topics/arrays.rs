@@ -464,3 +464,24 @@ print(holder[2] ?? "none")
 "#);
     assert_eq!(output, vec!["x1", "c", "y1", "none"]);
 }
+
+#[test]
+fn test_flat_float_arrays_compare_by_value() {
+    // `==` over `Float32[]` / `Float64[]` called `lin_flat_array_eq_f32` / `_f64`, which the runtime did not define,
+    // so the program failed to link.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: Float64[] = [0.5, 0.25]
+val b: Float64[] = [0.5, 0.25]
+val c: Float64[] = [0.5, 0.75]
+val f: Float32[] = [0.5, 0.25]
+val g: Float32[] = [0.5, 0.25]
+val h: Float32[] = [0.5]
+val nan: Float64[] = [0.0 / 0.0]
+print("${toString(a == b)} ${toString(a == c)} ${toString(a == [0.5, 0.25])} ${toString(a != c)}")
+print("${toString(f == g)} ${toString(f == h)} ${toString(f != h)}")
+print(toString(nan == nan))
+"#);
+    assert_eq!(out, vec!["true false true true", "true false true", "false"]);
+}
