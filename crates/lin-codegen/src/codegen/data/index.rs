@@ -2137,6 +2137,13 @@ impl<'ctx> Codegen<'ctx> {
         obj_repr: &lin_ir::repr::Repr,
         val_repr: &lin_ir::repr::Repr,
     ) {
+        if Self::is_sum_type(obj_ty) {
+            if obj.is_pointer_value() {
+                let key_str = self.compile_string_lit(field);
+                self.emit_payload_set_by_name("lin_sumnode_set_field", obj, key_str, value, val_ty, val_repr);
+            }
+            return;
+        }
         // The fields come from the repr (the proven packed layout); fall back to the static type's
         // sealed fields if the repr did not carry them (should not happen — verifier asserts packed).
         let fields = obj_repr

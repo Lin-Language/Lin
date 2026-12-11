@@ -1993,7 +1993,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         FieldGet { object, .. } => v.push((*object, Use::Borrow)),
         FieldSet { object, value, obj_ty, .. } => {
             v.push((*object, Use::Borrow));
-            v.push((*value, if crate::lower::is_sealed_scalar_repr(obj_ty) { Use::Borrow } else { Use::Consume }));
+            v.push((*value, if crate::lower::field_set_borrows_value(obj_ty) { Use::Borrow } else { Use::Consume }));
         }
         SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
             v.push((*array, Use::Borrow));

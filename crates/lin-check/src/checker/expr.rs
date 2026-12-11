@@ -1816,6 +1816,22 @@ impl Checker {
     /// — the existing `match`/`is` narrowing.
     pub(crate) fn null_test_narrowing(&self, condition: &Expr) -> Option<NarrowTest> {
         // `x == null` / `x != null` against the `null` literal (either operand order).
+        // `x["k"] == "v"` over a sum-typed identifier: the variant carrying that discriminant value
+        // holds in THEN (in ELSE for `!=`), the remaining variants in the other branch.
+        if let Expr::BinaryOp { left, op, right, .. } = condition {
+            if matches!(op, lin_parse::ast::BinOp::Eq | lin_parse::ast::BinOp::NotEq) {
+                if let (Expr::Index { object, key, .. }, Expr::StringLit(disc_val, _)) = (left.as_ref(), right.as_ref()) {
+                    if let (Expr::Ident(name, _), Expr::StringLit(disc_key, _)) = (object.as_ref(), key.as_ref()) {
+                        let place_ty = self.narrow_place_type(&NarrowPlace::Ident(name.clone()))?;
+                        if let Some((variant, rest)) = self.sum_variant_split(&place_ty, Some(disc_key), disc_val) {
+                            let eq = matches!(op, lin_parse::ast::BinOp::Eq);
+                            let (then_ty, else_ty) = if eq { (Some(variant), rest) } else { (rest, Some(variant)) };
+                            return Some(NarrowTest { place: NarrowPlace::Ident(name.clone()), then_ty, else_ty });
+                        }
+                    }
+                }
+            }
+        }
         let (place, matched, then_gets_matched) = match condition {
             Expr::BinaryOp { left, op, right, .. }
                 if matches!(op, lin_parse::ast::BinOp::Eq | lin_parse::ast::BinOp::NotEq) =>
@@ -1844,7 +1860,8 @@ impl Checker {
                     // takes its arguments from the binding's matching union member.
                     lin_parse::ast::Pattern::TypeName(name, span) => {
                         let place_ty = self.narrow_place_type(&NarrowPlace::Ident(ident.clone()))?;
-                        self.resolve_is_type_name(name, *span, &place_ty).ok()?
+                        let r = self.resolve_is_type_name(name, *span, &place_ty);
+                        r.ok()?
                     }
                     lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                         Type::Null
@@ -1867,6 +1884,19 @@ impl Checker {
             let (then_ty, else_ty) = self.literal_test_narrowing(&place_ty, &matched)?;
             return Some(NarrowTest { place, then_ty, else_ty });
         }
+        // A sum-typed identifier narrows to the variant its discriminant names, even when the written
+        // variant type spells a recursive child differently from the union's own member.
+        if then_gets_matched {
+            if let Some(Type::Object { fields, .. }) = self.resolve_named_body(&matched).or_else(|| Some(matched.clone())).as_ref() {
+                if let Some(disc) = Type::sum_type_discriminant(&self.resolve_named_body(&place_ty).unwrap_or_else(|| place_ty.clone())) {
+                    if let Some(Type::StrLit(v)) = fields.get(&disc) {
+                        if let Some((variant, rest)) = self.sum_variant_split(&place_ty, None, v) {
+                            return Some(NarrowTest { place, then_ty: Some(variant), else_ty: rest });
+                        }
+                    }
+                }
+            }
+        }
         // The complement (union minus the matched member) — also confirms `matched` is an exact
         // member of the union, the precondition for narrowing in either direction.
         let complement = place_ty.without_variant(&matched)?;
@@ -1878,6 +1908,25 @@ impl Checker {
             (Some(complement), Some(matched))
         };
         Some(NarrowTest { place, then_ty, else_ty })
+    }
+
+    /// Split a sum-typed place type at the variant whose discriminant is `disc_val`: that variant and the
+    /// union of the others (`None` when it was the only one). `disc_key` must be the sum's own
+    /// discriminant when given. `None` for a place that is not a sum or has no such variant.
+    fn sum_variant_split(&self, place_ty: &Type, disc_key: Option<&str>, disc_val: &str) -> Option<(Type, Option<Type>)> {
+        let resolved = self.resolve_named_body(place_ty).unwrap_or_else(|| place_ty.clone());
+        if !Type::sum_type_eligible(&resolved) {
+            return None;
+        }
+        let disc = Type::sum_type_discriminant(&resolved)?;
+        if disc_key.is_some_and(|k| k != disc) {
+            return None;
+        }
+        let Type::Union(members) = &resolved else { return None };
+        let is_variant = |m: &Type| matches!(m, Type::Object { fields, .. } if matches!(fields.get(&disc), Some(Type::StrLit(v)) if v == disc_val));
+        let variant = members.iter().find(|m| is_variant(m))?.clone();
+        let rest: Vec<Type> = members.iter().filter(|m| !is_variant(m)).cloned().collect();
+        Some((variant, if rest.is_empty() { None } else { Some(Type::flatten_union(rest)) }))
     }
 
     /// The singleton literal type of a literal PATTERN expression: `"r"` → `StrLit("r")`,
@@ -2073,10 +2122,23 @@ impl Checker {
     /// `push_scope` for the branch and undone by the matching `pop_scope`.
     pub(crate) fn apply_null_narrowing(&mut self, narrowing: &Option<NarrowTest>, entering_then: bool) {
         if let Some(test) = narrowing {
-            let narrowed_ty = if entering_then { &test.then_ty } else { &test.else_ty };
+                let narrowed_ty = if entering_then { &test.then_ty } else { &test.else_ty };
             if let Some(narrowed_ty) = narrowed_ty {
                 match &test.place {
                     NarrowPlace::Ident(name) => {
+                        // A sum-typed identifier is one `*SumNode`: narrowing its static type to a
+                        // variant would need a projected copy at every read. Record the variant as a
+                        // hint instead, consulted only by a field write (`infer_index_assign`), and
+                        // leave reads at the whole sum.
+                        let info_ty = self.env.lookup(name).map(|i| i.declared_ty.clone().unwrap_or_else(|| i.ty.clone()));
+                        if let Some(sum_ty) = info_ty.as_ref().and_then(|t| self.resolve_named_body(t).or_else(|| Some(t.clone()))) {
+                                                if Type::sum_type_eligible(&sum_ty) {
+                                if matches!(narrowed_ty, Type::Object { .. }) {
+                                    self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone() });
+                                }
+                                return;
+                            }
+                        }
                         if let Some(info) = self.env.lookup(name) {
                             let slot = info.slot;
                             let mutable = info.mutable;
@@ -2118,7 +2180,13 @@ impl Checker {
     /// read that fed INTO the call (e.g. the `m[k]` receiver of `m[k].push(x)`) already captured
     /// its tightened type — the brief's required ordering for the `addLink` idiom.
     pub(crate) fn clear_index_narrowings_after_call(&mut self) {
-        self.index_narrowings.clear();
+        // A sum-variant hint on an immutable binding survives a call: the binding cannot be reassigned
+        // and a field write never changes the variant.
+        let kept: Vec<IndexNarrow> = std::mem::take(&mut self.index_narrowings)
+            .into_iter()
+            .filter(|n| matches!(&n.path, PlacePath::Root(name) if self.env.lookup(name).is_some_and(|i| !i.mutable)))
+            .collect();
+        self.index_narrowings = kept;
     }
 
     /// Look up an active index-narrowing for an index read. `infer_index` calls this with the
@@ -3686,7 +3754,8 @@ impl Checker {
         // Conservatively keyed on the ROOT identifier: clearing all narrowings under that root is
         // sound (over-clearing only re-widens), and avoids reasoning about index aliasing.
         if let Some(root) = expr_place_root(object) {
-            self.clear_index_narrowings_for(root);
+            // A field write never changes a sum value's variant, so the root's own variant hint survives.
+            self.index_narrowings.retain(|n| matches!(&n.path, PlacePath::Root(r) if r == root) || !place_path_mentions(&n.path, root));
         }
         let obj_ty = typed_obj.ty();
         // Only a nullable field of a RECORD parent (declared string-literal key) is rejected; map
@@ -3725,28 +3794,54 @@ impl Checker {
                 ),
             ));
         }
-        // A sum-typed value (a union of tagged record variants) is one `*SumNode`; a field write
-        // through it, whether the place is still the whole sum or has been narrowed to one variant
-        // by a flow test, has no variant record to write into. Reject it rather than let codegen
-        // treat the node as a map or write to a projected copy.
+        // A sum-typed value (a union of tagged record variants) is one `*SumNode`. A field write through
+        // a place still typed as the whole sum has no variant to write into and is rejected. Once a flow
+        // test has narrowed an identifier place to ONE variant, a write to a payload field that variant
+        // declares goes into the node itself (in place, shared like a record); the discriminant cannot be
+        // written, since it would change the variant.
+        let mut sum_write_ty: Option<Type> = None;
+        let obj_ty = match object {
+            Expr::Ident(name, _) if Type::sum_type_eligible(&obj_ty) => self
+                .index_narrowings
+                .iter()
+                .rev()
+                .find(|n| matches!(&n.path, PlacePath::Root(r) if r == name))
+                .map(|n| n.ty.clone())
+                .unwrap_or(obj_ty),
+            _ => obj_ty,
+        };
         {
             let declared_root_ty = match object {
                 Expr::Ident(name, _) => self.env.lookup(name).map(|i| i.declared_ty.clone().unwrap_or_else(|| i.ty.clone())),
                 _ => None,
             };
-            let is_sum = |t: &Type| {
+            let as_sum = |t: &Type| {
                 let t = self.resolve_named_body(t).unwrap_or_else(|| t.clone());
                 let t = t.without_null().unwrap_or(t);
-                Type::sum_type_eligible(&t)
+                Type::sum_type_eligible(&t).then_some(t)
             };
-            if is_sum(&obj_ty) || declared_root_ty.as_ref().is_some_and(|t| is_sum(t)) {
-                return Err(Diagnostic::error(
-                    span,
-                    format!(
-                        "cannot assign to a field of a sum-typed value (`{}`): a sum is an immutable tagged variant, so rebuild it instead (e.g. `x = {{ \"k\": .., .. }}`)",
-                        declared_root_ty.filter(|t| is_sum(t)).unwrap_or_else(|| obj_ty.clone())
-                    ),
-                ));
+            let declared_sum = declared_root_ty.as_ref().and_then(|t| as_sum(t));
+            if as_sum(&obj_ty).is_some() || declared_sum.is_some() {
+                let narrowed_key = match (&obj_ty, &typed_key) {
+                    (Type::Object { fields, .. }, TypedExpr::StringLit(k, _, _)) if fields.contains_key(k) => Some(k.clone()),
+                    _ => None,
+                };
+                let writable = match (&declared_sum, &narrowed_key, &typed_obj) {
+                    (Some(sum), Some(k), TypedExpr::LocalGet { .. }) => {
+                        Type::sum_type_discriminant(sum).is_some_and(|d| d != *k)
+                    }
+                    _ => false,
+                };
+                if !writable {
+                    return Err(Diagnostic::error(
+                        span,
+                        format!(
+                            "cannot assign to a field of a sum-typed value (`{}`): narrow it to one variant first (`if x is V then x[\"f\"] = ..`); the discriminant cannot be assigned, so rebuild the value instead (e.g. `x = {{ \"k\": .., .. }}`)",
+                            declared_sum.clone().unwrap_or_else(|| obj_ty.clone())
+                        ),
+                    ));
+                }
+                sum_write_ty = declared_sum;
             }
         }
         let typed_value = match &obj_ty {
@@ -3893,6 +3988,26 @@ impl Checker {
                 }
             }
         }
+        let typed_value = match (&sum_write_ty, &obj_ty, &typed_key) {
+            (Some(_), Type::Object { fields, .. }, TypedExpr::StringLit(k, _, _)) => match fields.get(k) {
+                Some(field_ty) if typed_value.ty() != *field_ty => {
+                    let from = typed_value.ty();
+                    TypedExpr::Coerce { expr: Box::new(typed_value), from, to: field_ty.clone(), span }
+                }
+                _ => typed_value,
+            },
+            _ => typed_value,
+        };
+        let (typed_obj, obj_ty) = match sum_write_ty {
+            Some(sum) => {
+                let typed_obj = match typed_obj {
+                    TypedExpr::LocalGet { slot, span, .. } => TypedExpr::LocalGet { slot, ty: sum.clone(), span },
+                    other => other,
+                };
+                (typed_obj, sum)
+            }
+            None => (typed_obj, obj_ty),
+        };
         Ok(TypedExpr::IndexSet {
             object: Box::new(typed_obj),
             key: Box::new(typed_key),
