@@ -106,6 +106,13 @@ pub(crate) fn is_provably_flat_producer(expr: &TypedExpr, builder: &FuncBuilder,
     }
 }
 
+/// Is `sym` an import of `std/iter`'s `range`? A symbol is `{module_key}_{export}` with an ADR-074
+/// overload suffix (`$Int32_Int32_84`) after the export name; a user module's own `range` has a
+/// different module key and must keep its own semantics.
+fn is_std_iter_range_symbol(sym: &str) -> bool {
+    sym.split('$').next() == Some("std_iter_range")
+}
+
 /// When `iterable` is a direct `range(...)` call, return its bounds and optional step.
 /// Used to FUSE `range(a, b[, step]).for(f)` into a counted i32 loop that drives the callback
 /// directly, skipping the materialized range array entirely (no array alloc, no N pushes, no N
@@ -137,14 +144,7 @@ pub(crate) fn range_for_bounds<'a>(
                     || ctx
                         .import_fn_slots
                         .get(slot)
-                        .map(|(sym, _)| {
-                            // Strip the overload-disambiguation suffix (`$Int32_Int32_84`) added by
-                            // ADR-074 before extracting the trailing export name; without this,
-                            // `std_iter_range$Int32_Int32_84`.rsplit('_').next() returns "84", not
-                            // "range", and fusion never fires for the 2-arg overload.
-                            let base = sym.split('$').next().unwrap_or(sym);
-                            base.rsplit('_').next() == Some("range")
-                        })
+                        .map(|(sym, _)| is_std_iter_range_symbol(sym))
                         .unwrap_or(false)
                     // 2-arg `range` spec rehomed to global_fn_slots after monomorphization.
                     || ctx.range2_spec_slots.contains(slot));
@@ -156,10 +156,7 @@ pub(crate) fn range_for_bounds<'a>(
                 let is_3arg_range = ctx
                     .import_fn_slots
                     .get(slot)
-                    .map(|(sym, _)| {
-                        let base = sym.split('$').next().unwrap_or(sym);
-                        base.rsplit('_').next() == Some("range")
-                    })
+                    .map(|(sym, _)| is_std_iter_range_symbol(sym))
                     .unwrap_or(false)
                     || ctx.range3_spec_slots.contains(slot);
                 if is_3arg_range {
@@ -630,6 +627,17 @@ pub(crate) fn coerce_arg_to_param(arg: Temp, arg_ty: &Type, param_ty: Option<&Ty
 /// Allocate an output array whose storage matches `elem_ty`: a flat scalar array for
 /// Int32/Int64/Float32/Float64, otherwise a tagged array. Returns (array_temp, is_flat).
 pub(crate) fn alloc_output_array(elem_ty: &Type, result_type: &Type, builder: &mut FuncBuilder) -> (Temp, Option<FlatElemKind>) {
+    alloc_output_array_with_capacity(elem_ty, result_type, None, builder)
+}
+
+/// [`alloc_output_array`] with the initial capacity (an `Int64` count) when the result length is
+/// known up front, so the pushes never regrow the buffer.
+pub(crate) fn alloc_output_array_with_capacity(
+    elem_ty: &Type,
+    result_type: &Type,
+    capacity: Option<Temp>,
+    builder: &mut FuncBuilder,
+) -> (Temp, Option<FlatElemKind>) {
     let flat = FlatElemKind::from_type(elem_ty);
     let out = builder.alloc_temp(result_type.clone());
     let intrinsic = match flat {
@@ -637,7 +645,7 @@ pub(crate) fn alloc_output_array(elem_ty: &Type, result_type: &Type, builder: &m
         None => Intrinsic::ArrayAlloc,
     };
     builder.emit(Instruction::CallIntrinsic {
-        dst: out, intrinsic, args: vec![], ret_ty: result_type.clone(),
+        dst: out, intrinsic, args: capacity.into_iter().collect(), ret_ty: result_type.clone(),
     });
     (out, flat)
 }
@@ -797,6 +805,43 @@ pub(crate) fn box_to_json(val: Temp, val_ty: &Type, builder: &mut FuncBuilder) -
         dst, src: val, from_ty: val_ty.clone(), to_ty: json,
     });
     dst
+}
+
+/// A 2-argument `range(a, b)` consumed by a counting loop: lowers the bounds and returns
+/// `(start: Int32, len: Int64)` so the loop reads element `k` as `start + k` instead of indexing a
+/// materialised `Int32[]`. `len` is `end - start` (negative for an empty range, which a `k < len` loop
+/// never enters). `None` when `base` is not such a call, or its elements are not read as `Int32`.
+pub(crate) fn range_counter_source(
+    base: &TypedExpr,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<(Temp, Temp)> {
+    let (a, b, step) = range_for_bounds(base, builder, ctx)?;
+    if step.is_some() || combinator_read_elem_ty(base, builder, ctx) != Type::Int32 {
+        return None;
+    }
+    let start_raw = lower_expr(a, builder, ctx);
+    let end_raw = lower_expr(b, builder, ctx);
+    let start = coerce_to_slot_type(start_raw, &a.ty(), &Type::Int32, builder);
+    let end = coerce_to_slot_type(end_raw, &b.ty(), &Type::Int32, builder);
+    let start64 = builder.alloc_temp(Type::Int64);
+    builder.emit(Instruction::Coerce { dst: start64, src: start, from_ty: Type::Int32, to_ty: Type::Int64 });
+    let end64 = builder.alloc_temp(Type::Int64);
+    builder.emit(Instruction::Coerce { dst: end64, src: end, from_ty: Type::Int32, to_ty: Type::Int64 });
+    let len = builder.alloc_temp(Type::Int64);
+    builder.emit(Instruction::Binary {
+        dst: len, op: BinOp::Sub, lhs: end64, rhs: start64, operand_ty: Type::Int64, ty: Type::Int64,
+    });
+    Some((start, len))
+}
+
+/// Element `k` of a [`range_counter_source`] loop: `start + k` as an `Int32`.
+pub(crate) fn range_counter_elem(start: Temp, idx: Temp, builder: &mut FuncBuilder) -> Temp {
+    let elem = builder.alloc_temp(Type::Int32);
+    builder.emit(Instruction::Binary {
+        dst: elem, op: BinOp::Add, lhs: start, rhs: idx, operand_ty: Type::Int32, ty: Type::Int32,
+    });
+    elem
 }
 
 /// `range(start, end)` → a flat Int32 array [start, start+1, ..., end-1].
@@ -986,8 +1031,26 @@ pub(crate) fn emit_combinator_loop<F>(
 ) where
     F: FnOnce(Temp, Temp, &mut FuncBuilder, &mut LowerCtx) -> LoopFlow,
 {
+    emit_combinator_loop_with_len(iterable, iterable_ty, None, access, builder, ctx, body_fn)
+}
+
+/// [`emit_combinator_loop`] with the iterable's length when the caller already computed it.
+pub(crate) fn emit_combinator_loop_with_len<F>(
+    iterable: Temp,
+    iterable_ty: &Type,
+    known_len: Option<Temp>,
+    access: ElemAccess,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+    body_fn: F,
+) where
+    F: FnOnce(Temp, Temp, &mut FuncBuilder, &mut LowerCtx) -> LoopFlow,
+{
     // len = length(iterable) — tag-checked (0 for a non-array Json) when the iterable is union.
-    let len = emit_iterable_len(iterable, iterable_ty, builder);
+    let len = match known_len {
+        Some(len) => len,
+        None => emit_iterable_len(iterable, iterable_ty, builder),
+    };
     let zero = builder.const_temp(Const::Int(0, Type::Int64));
 
     let preheader = builder.current_block;
@@ -1070,6 +1133,39 @@ pub(crate) fn emit_index_loop<F: FnOnce(Temp, Temp, &mut FuncBuilder, &mut Lower
     emit_combinator_loop(iterable, iterable_ty, ElemAccess::Materialize(elem_ty), builder, ctx,
         |i, elem, b, c| {
             body_fn(i, elem, b, c);
+            LoopFlow::Fallthrough
+        });
+}
+
+/// [`emit_index_loop`] over an iterable whose length the caller already computed (`len`, an `Int64`).
+pub(crate) fn emit_index_loop_with_len<F: FnOnce(Temp, Temp, &mut FuncBuilder, &mut LowerCtx)>(
+    iterable: Temp,
+    iterable_ty: &Type,
+    elem_ty: &Type,
+    len: Temp,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+    body_fn: F,
+) {
+    emit_combinator_loop_with_len(iterable, iterable_ty, Some(len), ElemAccess::Materialize(elem_ty), builder, ctx,
+        |i, elem, b, c| {
+            body_fn(i, elem, b, c);
+            LoopFlow::Fallthrough
+        });
+}
+
+/// [`emit_packed_index_loop`] over an iterable whose length the caller already computed.
+pub(crate) fn emit_packed_index_loop_with_len<F: FnOnce(Temp, Temp, &mut FuncBuilder, &mut LowerCtx)>(
+    iterable: Temp,
+    iterable_ty: &Type,
+    len: Temp,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+    body_fn: F,
+) {
+    emit_combinator_loop_with_len(iterable, iterable_ty, Some(len), ElemAccess::Packed, builder, ctx,
+        |i, array, b, c| {
+            body_fn(i, array, b, c);
             LoopFlow::Fallthrough
         });
 }
@@ -3231,14 +3327,15 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
     }
 
     let iterable = lower_expr(&args[0], builder, ctx);
+    let out_cap = emit_iterable_len(iterable, &iterable_ty, builder);
 
     // DEVIRTUALIZED FAST PATH (path-8-B): a BARE statically-known fn callback (`xs.map(square)`)
     // calls it DIRECTLY per element — no heap closure shell, no boxed-ABI wrapper, no indirect
     // dispatch — so LLVM can inline the body across the call. Args are coerced to the callee's
     // native param repr by `lower_coerce_arg` (same as any direct call).
     if let Some((target, native_params)) = bare_fn_call_target(&args[1], builder, ctx) {
-        let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
-        emit_index_loop(iterable, &iterable_ty, &elem_ty, builder, ctx, |i, elem, b, _| {
+        let (out, flat) = alloc_output_array_with_capacity(&out_elem_ty, result_type, Some(out_cap), builder);
+        emit_index_loop_with_len(iterable, &iterable_ty, &elem_ty, out_cap, builder, ctx, |i, elem, b, _| {
             let idx = narrow_loop_index(i, b);
             let mapped = call_body_direct(
                 target.clone(), &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &cb_ret, b);
@@ -3255,7 +3352,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
     if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[1], builder, ctx) {
         let lam_params = lam_params.to_vec();
         let lam_body = lam_body.clone();
-        let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
+        let (out, flat) = alloc_output_array_with_capacity(&out_elem_ty, result_type, Some(out_cap), builder);
         // PATH-1 in-place packed iteration: `map(ts, x => x["a"])` over a packed sealed-scalar array
         // reads the mapped field by const-offset, NO per-element materialize. Gated to bodies that
         // use the element ONLY for scalar field reads (`x => x["a"]`, `(x,i) => x["a"]+i`); a
@@ -3264,7 +3361,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
             && lam_params.first().map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false)
         {
             let static_elem = iter_elem_type(&iterable_ty);
-            emit_packed_index_loop(iterable, &iterable_ty, builder, ctx, |i, array, b, c| {
+            emit_packed_index_loop_with_len(iterable, &iterable_ty, out_cap, builder, ctx, |i, array, b, c| {
                 let idx = narrow_loop_index(i, b);
                 let (mapped, mapped_ty) = inline_lambda_body_packed_view(
                     &lam_params, &lam_body, array, i, &static_elem, idx, b, c);
@@ -3274,7 +3371,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
             });
             return out;
         }
-        emit_index_loop(iterable, &iterable_ty, &elem_ty, builder, ctx, |i, elem, b, c| {
+        emit_index_loop_with_len(iterable, &iterable_ty, &elem_ty, out_cap, builder, ctx, |i, elem, b, c| {
             // Optional 0-based SOURCE index; narrowed Int64→Int32. `inline_lambda_body` binds by the
             // lambda's OWN param count, so a 1-param `x => …` simply ignores this surplus arg.
             let idx = narrow_loop_index(i, b);
@@ -3289,9 +3386,9 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
     }
 
     let f = lower_callback_in_safe_ctx(&args[1], builder, ctx);
-    let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
+    let (out, flat) = alloc_output_array_with_capacity(&out_elem_ty, result_type, Some(out_cap), builder);
 
-    emit_index_loop(iterable, &iterable_ty, &elem_ty, builder, ctx, |i, elem, b, _| {
+    emit_index_loop_with_len(iterable, &iterable_ty, &elem_ty, out_cap, builder, ctx, |i, elem, b, _| {
         let idx = narrow_loop_index(i, b);
         let mapped = call_body_closure(f, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &param_tys, &cb_ret, b);
         // `mapped` is the callback's freshly-owned result (+1) — MOVE it into the result array.
@@ -3556,11 +3653,16 @@ pub(crate) fn lower_fused_reduce(
     let acc_ty = result_type.clone();
     let read_elem_ty = combinator_read_elem_ty(base, builder, ctx);
 
-    let iterable = lower_expr(base, builder, ctx);
+    let counter = range_counter_source(base, builder, ctx);
+    let iterable = if counter.is_none() { Some(lower_expr(base, builder, ctx)) } else { None };
     let init_raw = lower_expr(init_expr, builder, ctx);
     let init = coerce_arg_to_param_repr(init_raw, init_ty, &acc_ty, builder);
 
-    let len = emit_iterable_len(iterable, &iterable_ty, builder);
+    let len = match (&counter, iterable) {
+        (Some((_, len)), _) => *len,
+        (None, Some(it)) => emit_iterable_len(it, &iterable_ty, builder),
+        (None, None) => unreachable!("a non-counter source is lowered above"),
+    };
     let zero = builder.const_temp(Const::Int(0, Type::Int64));
 
     let preheader = builder.current_block;
@@ -3588,14 +3690,21 @@ pub(crate) fn lower_fused_reduce(
     builder.terminate(Terminator::CondJump { cond, then_block: body, else_block: exit });
 
     builder.switch_to(body);
-    let elem = builder.alloc_temp(read_elem_ty.clone());
-    builder.emit(Instruction::Index {
-        dst: elem, object: iterable, key: i,
-        obj_ty: iterable_ty.clone(), key_ty: Type::Int64, result_ty: read_elem_ty.clone(),
-    nonneg: false,
-                proven_inbounds: false,
-    });
     let idx = narrow_loop_index(i, builder);
+    let elem = match (&counter, iterable) {
+        (Some((start, _)), _) => range_counter_elem(*start, idx, builder),
+        (None, Some(it)) => {
+            let elem = builder.alloc_temp(read_elem_ty.clone());
+            builder.emit(Instruction::Index {
+                dst: elem, object: it, key: i,
+                obj_ty: iterable_ty.clone(), key_ty: Type::Int64, result_ty: read_elem_ty.clone(),
+                nonneg: false,
+                proven_inbounds: false,
+            });
+            elem
+        }
+        (None, None) => unreachable!("a non-counter source is lowered above"),
+    };
     // Every latch predecessor contributes (acc value, predecessor): a SKIPPED element carries the
     // unchanged `acc`; a KEPT element carries the folded `acc_next`.
     let mut acc_incomings: Vec<(Temp, BlockId)> = Vec::new();
@@ -3714,7 +3823,12 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     let elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
     let init_ty = args[1].ty();
 
-    let iterable = lower_expr(&args[0], builder, ctx);
+    let counter = if is_inline_scalar(result_type) && inlinable_local_fn(&args[2], builder, ctx).is_some() {
+        range_counter_source(&args[0], builder, ctx)
+    } else {
+        None
+    };
+    let iterable = if let Some((_, len)) = &counter { *len } else { lower_expr(&args[0], builder, ctx) };
 
     // INLINE FAST PATH (ADR-044): a capture-less literal reducer lambda with a CONCRETE SCALAR
     // accumulator carries the accumulator UNBOXED through the loop phi and inlines the lambda body
@@ -3731,7 +3845,10 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             let init = coerce_arg_to_param_repr(init_raw, &init_ty, &acc_ty, builder);
 
             // Tag-checked length (0 for a non-array Json) when union. See emit_iterable_len.
-            let len = emit_iterable_len(iterable, &iterable_ty, builder);
+            let len = match &counter {
+                Some((_, len)) => *len,
+                None => emit_iterable_len(iterable, &iterable_ty, builder),
+            };
             let zero = builder.const_temp(Const::Int(0, Type::Int64));
 
             let preheader = builder.current_block;
@@ -3767,7 +3884,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             let elem_param_only_fields = lam_params.get(1)
                 .map(|p| elem_used_only_for_scalar_fields(p.slot, &lam_body)).unwrap_or(false);
             let idx = narrow_loop_index(i, builder);
-            let (acc_next_raw, acc_next_ty) = if is_sealed_scalar_array(&iterable_ty) && elem_param_only_fields {
+            let (acc_next_raw, acc_next_ty) = if counter.is_none() && is_sealed_scalar_array(&iterable_ty) && elem_param_only_fields {
                 let static_elem = iter_elem_type(&iterable_ty);
                 if let Some(p) = lam_params.first() { builder.slots.insert(p.slot, acc); }
                 if let Some(p) = lam_params.get(1) {
@@ -3782,13 +3899,19 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
                 if let Some(p) = lam_params.get(1) { ctx.packed_elem_slots.remove(&p.slot); }
                 (raw, bty)
             } else {
-                let elem = builder.alloc_temp(elem_ty.clone());
-                builder.emit(Instruction::Index {
-                    dst: elem, object: iterable, key: i,
-                    obj_ty: iterable_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone(),
-                nonneg: false,
-                proven_inbounds: false,
-                });
+                let elem = match &counter {
+                    Some((start, _)) => range_counter_elem(*start, idx, builder),
+                    None => {
+                        let elem = builder.alloc_temp(elem_ty.clone());
+                        builder.emit(Instruction::Index {
+                            dst: elem, object: iterable, key: i,
+                            obj_ty: iterable_ty.clone(), key_ty: Type::Int64, result_ty: elem_ty.clone(),
+                            nonneg: false,
+                            proven_inbounds: false,
+                        });
+                        elem
+                    }
+                };
                 // acc_next = <lambda body>(acc, elem, i), inlined. The reducer params are (acc, elem)
                 // plus the OPTIONAL 0-based SOURCE index `i` (narrowed Int64→Int32). A 2-param
                 // `(acc, x) => …` reducer ignores the surplus index arg.
