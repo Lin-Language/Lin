@@ -5,8 +5,8 @@ use super::*;
 // NullableRecord ownership via `is_nullable_sealed_record` / `needs_owning` guards that fire
 // BEFORE any `is_rc_type` call site is reached (the `narrowed_from_nullable` branches).
 // Adding NullableRecord here would double-retain nullable-record reads → double-free.
-// Sum types are also excluded: a SumNode IS refcounted but ownership is tracked via
-// construction-site `register_owned` + the runtime KIND_SUMNODE drop walk, not here.
+// Sum types are also excluded: a SumNode IS refcounted but `rc_insert` gives it a class of its own
+// (`managed_ty`) and the runtime KIND_SUMNODE drop walk frees its children, not here.
 pub(crate) fn is_rc_type(ty: &Type) -> bool {
     lin_check::classify::classify(ty).is_plain_rc()
 }
@@ -159,61 +159,9 @@ pub(crate) fn param_elem_needs_materialize(param_ty: &Type) -> bool {
     }
 }
 
-/// True when a sealed packed array argument flowing into `param_ty` is MATERIALIZED to a fresh boxed
-/// tagged `Object[]` at the call boundary (the §3 fix): either the param is a bare Json/union (the
-/// existing `length(sealedArr)` case) OR a boxed-element array (the type-erased boxed-fallback
-/// combinator's `T[]` param). The materialized box is FULLY OWNED and the callee BORROWS it (a
-/// TypeVar/Json-array param is not released by the owning model), so the caller must fully release it
-/// right after the call — else it leaks every call (ASan-confirmed in a sort-in-loop). MUST mirror the
-/// materialize trigger in `lower_coerce_arg`.
-pub(crate) fn sealed_array_arg_materialized(arg_ty: &Type, param_ty: &Type) -> bool {
-    is_sealed_scalar_array(arg_ty)
-        && !is_sealed_scalar_array(param_ty)
-        // With keep-packed boxing (the `from_sealed_arr && !to_sealed_arr && is_union_type(to)`
-        // branch in `compile_ir_coerce`), a sealed array flowing into a bare union/Json param is
-        // boxed via `lin_box_array` BORROWING the inner — NOT materializing a fresh `Object[]`.
-        // The box shell is caller-owned and handled by `arg_box_is_caller_owned_shell`. Only
-        // `param_elem_is_boxed_repr` params (the type-erased boxed-fallback `T[]`) still trigger
-        // an O(n) materialize to a fresh `Object[]` that must be fully released post-call.
-        && param_elem_needs_materialize(param_ty)
-        // A sum-projected arg is handled by `lower_coerce_arg`'s sum arm (which runs BEFORE the
-        // union-boundary materialize), so it is NOT materialized to a boxed Object[] here.
-        && !sum_arg_projected(arg_ty, param_ty)
-}
-
-/// True when a SEALED SCALAR RECORD argument (packed struct, e.g. `cur: Trip`) flowing into a
-/// `Json`/union param is MATERIALIZED at the call boundary to a FRESH boxed `LinObject` wrapped in a
-/// `TaggedVal*` (`box_object(materialize(struct))`). Exactly the scalar analogue of
-/// `sealed_array_arg_materialized`: the materialized object is FULLY OWNED (its fields freshly
-/// retained out of the source struct) and the callee BORROWS the box, so the caller must FULLY
-/// release it right after the call (box shell + inner LinObject + its field references) — NOT just
-/// free the box shell. Freeing only the shell (the `arg_box_is_caller_owned_shell` path) leaks the
-/// materialized object every call — the `Trip | Null` (sealed-record-union) param leak, ASan-
-/// confirmed. This fires on the union-boundary Coerce in `lower_coerce_arg` (the `is_union_ty(param)
-/// != is_union_ty(arg)` arm), so it must mirror that trigger: arg is a sealed scalar record, param
-/// is a union and NOT itself a sealed record. (A sealed→`Named` pass-through is handled earlier and
-/// never reaches the union arm.)
-pub(crate) fn sealed_record_arg_materialized(arg_ty: &Type, param_ty: &Type) -> bool {
-    is_sealed_scalar_repr(arg_ty) && is_union_ty(param_ty) && !is_union_ty(arg_ty)
-        // A sum-eligible param takes `lower_coerce_arg`'s sum arm (project to a fresh `*SumNode`,
-        // registered owned), NOT the sealed-record→Json materialize-to-boxed-object path. Without
-        // this exclusion the projected SumNode is BOTH full-released right after the call AND
-        // released at scope exit → double `lin_sumnode_release` (the `{String:Expr}` map → `match`
-        // Num-arm `eval(back)` heap-use-after-free, ADR-062 Stage 3).
-        && !sum_arg_projected(arg_ty, param_ty)
-        // A `Named` param is treated as union-ish by `is_union_ty`, but `lower_coerce_arg` passes a
-        // sealed record THROUGH a `Named` param UNCHANGED (no box / no materialize — see the
-        // `matches!(param_ty, Type::Named(_))` pass-through arms there). So there is NO fresh owned
-        // box to full-release after the call: emitting one is an UNMATCHED post-call release of the
-        // borrowed sealed struct → over-release → use-after-free. This bit the RAPTOR scan whose
-        // `scanRoutes`/`scanTransfers` params are `Named("RaptorAlgorithm")`: the while-loop closure
-        // over-released the captured (projected) raptor each round → freed mid-scan → corrupt reads.
-        && !matches!(param_ty, Type::Named(_))
-}
-
 /// True when a concrete (non-sum, non-`Named`) argument flowing into a Stage-eligible SUM param is
 /// PROJECTED into a fresh `*SumNode` by `lower_coerce_arg`'s sum-coercion arm (which emits a `Coerce`
-/// boxed→sum and `register_owned`s the result). MUST mirror that trigger exactly. The projected node
+/// boxed→sum, whose result `rc_insert` defines owned). MUST mirror that trigger exactly. The projected node
 /// is a FULLY-OWNED +1 `*SumNode` released by the owning model's scope-exit `lin_sumnode_release` —
 /// it is NOT a borrowed-inner `TaggedVal*` shell, so it must be EXCLUDED from the
 /// `arg_box_is_caller_owned_shell` / `arg_box_is_caller_owned_scalar_shell` classification. Without
@@ -271,105 +219,13 @@ pub(crate) fn is_sealed_field_ty(ty: &Type) -> bool {
     ty.is_sealed_field()
 }
 
-/// A type that participates in the OWNING reference model for var cells / module globals:
-/// a cell/global holding such a value owns one independent reference to it. This covers
-/// both concrete reference-counted heap values (`is_rc_type`) AND boxed Json/union values
-/// (`is_union_ty`). For unions the retain/release carried `ty` causes codegen to dispatch
-/// the tag-aware `lin_tagged_retain`/`lin_tagged_release` (which bump/drop the boxed
-/// payload's refcount and are null/scalar/cached-box safe). Store, read, release-old and
-/// teardown must ALL use this predicate together — an asymmetry causes a double-free
-/// (release without matching retain) or a leak (retain without matching release).
-/// A raw packed-pointer value type that a field read hands out BORROWED from its parent: a SumNode
-/// (`*SumNode` recursive child), a nullable sealed record (`T | Null` / `Named | Null`), or a sealed
-/// record (a nested packed struct). See `FuncBuilder::retain_borrowed_tail_args`.
-pub(crate) fn is_packed_child_ty(ty: &Type) -> bool {
-    lin_check::classify::classify(ty).is_packed_child()
-}
-
 pub(crate) fn needs_owning(ty: &Type) -> bool {
     lin_check::classify::classify(ty).needs_owning()
 }
 
-/// STORE side of the owning model: produce a value the cell/global will OWN.
-/// - concrete rc (`is_rc_type`): take an independent reference in place (`Retain`); the
-///   stored temp is the same heap pointer, now with rc+1.
-/// - union (`is_union_ty`): clone the box (`CloneBox` → `lin_tagged_clone`) so the cell owns
-///   its OWN `TaggedVal*` (not an alias of a borrowed caller box); release-old can free it
-///   safely. Returns the cloned temp to store.
-/// - otherwise: no-op, returns the value unchanged.
-/// Mirrors `own_for_read`; together with codegen's release-old these keep the four sides
-/// (store/read/release-old/teardown) symmetric for both concrete and union slot types.
-pub(crate) fn own_for_store(t: Temp, ty: &Type, builder: &mut FuncBuilder) -> Temp {
-    match crate::ownership_verify::owning_strategy(ty) {
-        crate::ownership_verify::OwningStrategy::Clone => {
-            let dst = builder.alloc_temp(ty.clone());
-            builder.emit(Instruction::CloneBox { dst, src: t, ty: ty.clone() });
-            dst
-        }
-        crate::ownership_verify::OwningStrategy::Retain => {
-            builder.emit(Instruction::Retain { val: t, ty: ty.clone() });
-            t
-        }
-        crate::ownership_verify::OwningStrategy::Trivial => t,
-    }
-}
-
-/// Coerce a value to a (possibly union) slot type and produce a value the cell/global will
-/// OWN, reclaiming any transient box created by the coercion.
-///
-/// When `slot_ty` is a union and the coercion boxes a concrete value (`value_ty` concrete),
-/// the coercion allocates a FRESH transient `TaggedVal*` box `b` wrapping the raw value
-/// (which is itself separately owned and released at scope exit). `own_for_store` then clones
-/// `b` into the box the cell owns — so `b` is now an orphan whose inner is owned twice over
-/// (once by the raw value's scope-exit release, once by the cell's clone). We therefore free
-/// `b`'s 16-byte shell (NOT its inner) to avoid a per-store box leak. When no transient box
-/// was created (already-union value, or non-union slot), nothing extra is freed.
-pub(crate) fn coerce_and_own_store(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
-    // Box-shell-reclaim ownership fact (whether widening into the union slot made a fresh distinct
-    // shell that must be `FreeBoxShell`d) lives in the ownership authority; `type_repr_differs` is the
-    // lower-only repr predicate it requires, passed in.
-    let made_fresh_box = crate::ownership_verify::box_shell_reclaim(
-        value_ty,
-        slot_ty,
-        type_repr_differs(value_ty, slot_ty),
-    );
-    let coerced = coerce_to_slot_type(t, value_ty, slot_ty, builder);
-    let stored = own_for_store(coerced, slot_ty, builder);
-    // A fresh `P | Null` box registered for the scope (ADR-101) is released in full there: its
-    // shell must not also be freed here.
-    let registered = register_nr_projection(t, coerced, value_ty, slot_ty, builder);
-    if made_fresh_box && !registered {
-        builder.emit(Instruction::FreeBoxShell { val: coerced });
-    }
-    stored
-}
-
-/// READ side of the owning model: take an independently-owned copy of a value just loaded
-/// from a cell/global and register it for scope-exit release.
-/// - concrete rc: `Retain` in place + register the same temp.
-/// - union: `CloneBox` into a fresh temp (the reader owns its own box; releasing it at scope
-///   exit never frees the cell's box) + register the cloned temp.
-/// Returns the temp to use as the read result.
-pub(crate) fn own_for_read(t: Temp, ty: &Type, builder: &mut FuncBuilder) -> Temp {
-    match crate::ownership_verify::owning_strategy(ty) {
-        crate::ownership_verify::OwningStrategy::Clone => {
-            let dst = builder.alloc_temp(ty.clone());
-            builder.emit(Instruction::CloneBox { dst, src: t, ty: ty.clone() });
-            builder.register_owned(dst, ty.clone());
-            dst
-        }
-        crate::ownership_verify::OwningStrategy::Retain => {
-            builder.emit(Instruction::Retain { val: t, ty: ty.clone() });
-            builder.register_owned(t, ty.clone());
-            t
-        }
-        crate::ownership_verify::OwningStrategy::Trivial => t,
-    }
-}
-
 /// Borrowed lowering of an `Index`/`FieldGet` BASE — the array/object container is only read
 /// through (one element/field extracted), never stored, so it needs no owning reference. This
-/// skips the `own_for_read` Retain+scope-release that `lower_expr` of a `LocalGet` would emit
+/// skips the Retain+release pair an owning read of a `LocalGet` would get
 /// for a CONCRETE-RC container (Array/FixedArray/Object), eliminating a retain/release PAIR per
 /// element read — the dominant cost of tight index loops over a module-`var`/captured array
 /// (e.g. a linear-scan PQ: `pqDist[j] < pqDist[best]` was 2 retain + 2 release per element).

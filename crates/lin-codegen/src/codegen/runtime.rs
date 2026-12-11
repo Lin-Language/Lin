@@ -146,7 +146,7 @@ const OBJ_ALLOC_FAMILY: &str = "lin_obj";
 // semantics in `lin-runtime/src/`:
 //
 //   lin_map_get(borrow map, borrow key)           -> borrow   (interior pointer; caller must clone
-//                                                              before it escapes — see own_for_read)
+//                                                              before it escapes; rc_insert does)
 //   lin_map_set(inout map, own key, own val)       -> own/void (map mutated in place; key+val stored)
 //   lin_map_has / lin_map_eq / lin_string_eq(borrow, borrow) -> scalar
 //   lin_array_get(borrow arr, own i)              -> borrow   (borrowed element; the `_tagged`

@@ -2270,30 +2270,26 @@ fn a_borrowed_val_wrapper_returns_its_global_with_no_rc() {
     assert_eq!((count(&f, true), count(&f, false)), (1, 0), "an owned return retains: {f:#?}");
 }
 
-/// #708: a class the pass leaves untaken keeps the lowerer's RC through the strip (the fallback), while the lowerer's
-/// RC on a taken class is replaced by the pass's own.
+/// Stage 9 item 8: the pass is the only source of RC, so a class it cannot take is reported by function, type and
+/// reason, and `rc_insert::run` hands it to the driver as an internal compiler error (`Stats::untaken`) rather than leaving
+/// the value unmanaged silently.
 #[test]
-fn an_untaken_class_keeps_the_lowerers_rc_through_the_strip() {
+fn an_untaken_class_is_an_internal_compiler_error_naming_function_type_and_reason() {
     let mut t = temps(2, arr());
     t.push((Temp(2), Type::Int64));
-    let rel = |v: u32| Instruction::Release { val: Temp(v), ty: arr() };
     // t1 is defined twice (an untaken "not single-def" class); t0 is an ordinary owned array, taken
-    let body = vec![make(0), make(1), make(1), rel(1), len(2, 0), rel(0)];
+    let body = vec![make(0), make(1), make(1), len(2, 0)];
     let mut f = func(vec![blk(0, body, Terminator::Return(Some(Temp(2))))], vec![], t, Type::Int64);
+    f.name = Some("walk".into());
+    let mut probe = f.clone();
     let mut stats = Stats::default();
-    let untaken = run_fn(&mut f, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
+    let untaken = run_fn(&mut probe, &mut stats, &crate::rc_insert::Env::default(), &crate::rc_elide::Writes::default());
     assert_eq!(stats.reasons.get("not single-def"), Some(&1), "{:?}", stats.reasons);
-    assert!(untaken.contains(&Temp(1)) && !untaken.contains(&Temp(0)), "{untaken:?}");
-    crate::rc_insert::strip_lowerer_rc(&mut f, &untaken);
-    let releases: Vec<Temp> = f.blocks[0].instructions.iter().filter_map(|i| match i {
-        Instruction::Release { val, .. } => Some(*val),
-        _ => None,
-    }).collect();
-    // the lowerer's release of t1 survives; t0 has exactly the pass's one release
-    assert_eq!(releases.iter().filter(|v| **v == Temp(1)).count(), 1, "{f:#?}");
-    assert_eq!(releases.iter().filter(|v| **v == Temp(0)).count(), 1, "{f:#?}");
-    // with nothing untaken the strip drops the lowerer's RC as before
-    let mut g = func(vec![blk(0, vec![make(1), make(1), rel(1)], Terminator::Return(None))], vec![], temps(2, arr()), Type::Null);
-    crate::rc_insert::strip_lowerer_rc(&mut g, &HashSet::new());
-    assert!(!g.blocks[0].instructions.iter().any(|i| matches!(i, Instruction::Release { .. })), "{g:#?}");
+    assert_eq!(untaken.len(), 1, "{untaken:?}");
+    assert!(untaken[0].contains("function `walk`") && untaken[0].contains("(not single-def)"), "{untaken:?}");
+    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+    let stats = crate::rc_insert::run(&mut m, &HashMap::new(), true);
+    assert_eq!(stats.untaken.len(), 1, "an untaken class must be reported to the driver: {:?}", stats.untaken);
+    let msg = crate::rc_insert::untaken_error(&stats.untaken);
+    assert!(msg.starts_with("internal compiler error") && msg.contains("function `walk`") && msg.contains("(not single-def)"), "{msg}");
 }
