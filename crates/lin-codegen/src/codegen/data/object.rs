@@ -314,6 +314,8 @@ impl<'ctx> Codegen<'ctx> {
     /// both the SumDesc table and the generated per-type drop function. `None` when `sum_ty` is not
     /// a sum type.
     pub(crate) fn sumnode_variant_heap_slots(sum_ty: &Type) -> Option<Vec<Vec<(u64, u32, bool, Type)>>> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let disc_key = Self::sum_type_discriminant(sum_ty)?;
         let self_name = Self::sum_recursive_self_name(sum_ty);
         let variants = match sum_ty {
@@ -362,6 +364,8 @@ impl<'ctx> Codegen<'ctx> {
     /// drop walk recurses into). Variant order matches the union's declaration order (the inline tag
     /// indexes it). Cached by the sum type's `Debug` shape so identical sum types share one descriptor.
     pub(crate) fn sumnode_descriptor(&mut self, sum_ty: &Type) -> inkwell::values::PointerValue<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
         let per_variant: Vec<Vec<(u64, u32)>> = match Self::sumnode_variant_heap_slots(sum_ty) {
@@ -1837,6 +1841,8 @@ impl<'ctx> Codegen<'ctx> {
         disc: &str,
         field_vals: &[(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)],
     ) -> BasicValueEnum<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let total = Self::sumnode_total_size(sum_ty);
         let tag = Self::sumnode_variant_tag(sum_ty, disc).expect("sumnode_construct: unknown variant");
         let payload_fields = Self::sumnode_variant_by_disc(sum_ty, disc)
@@ -2033,6 +2039,8 @@ impl<'ctx> Codegen<'ctx> {
         sum_ty: &Type,
         result_ty: &Type,
     ) -> BasicValueEnum<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let disc_key = match Self::sum_type_discriminant(sum_ty) {
             Some(k) => k,
             None => return self.null_value_for(result_ty),
@@ -2174,6 +2182,8 @@ impl<'ctx> Codegen<'ctx> {
         field: &str,
         sum_ty: &Type,
     ) -> BasicValueEnum<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let disc_key = match Self::sum_type_discriminant(sum_ty) {
             Some(k) => k,
@@ -2307,6 +2317,8 @@ impl<'ctx> Codegen<'ctx> {
     /// const offset, never released here); the per-field box shells are reclaimed after `map_set`
     /// retains. Memoized by the sum type's shape so it is emitted once.
     pub(crate) fn get_or_build_sumnode_materializer(&mut self, sum_ty: &Type) -> inkwell::values::FunctionValue<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("sumnode_materialize: not a sum type");
@@ -2495,6 +2507,8 @@ impl<'ctx> Codegen<'ctx> {
         sum_ty: &Type,
         target_fields: &indexmap::IndexMap<String, Type>,
     ) -> BasicValueEnum<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("sumnode_project: not a sum type");
         // The target variant's discriminant value (its StrLit in target_fields).
         let disc_val = match target_fields.get(&disc_key) {
@@ -2844,6 +2858,8 @@ impl<'ctx> Codegen<'ctx> {
     /// object), and `sumnode_construct`s the +1 node. The reverse of the materializer. Memoized by the
     /// sum type's shape so it is emitted once and the recursion terminates at runtime.
     pub(crate) fn get_or_build_sumnode_projector(&mut self, sum_ty: &Type) -> inkwell::values::FunctionValue<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("project_from_boxed: not a sum type");
         let self_name = Self::sum_recursive_self_name(sum_ty);

@@ -1132,7 +1132,7 @@ impl Type {
                         _ => None,
                     })
                     .collect();
-                if !tags.is_some_and(|t| Type::sum_alias_matches(n, &t, ty)) {
+                if !tags.is_some_and(|t| Type::sum_alias_matches(n, &t, ty)) && Type::sum_layout_root(ty).is_none() {
                     return None;
                 }
             }
@@ -1488,6 +1488,67 @@ impl Type {
         })
     }
 
+    /// The registered recursive sum whose node layout `ty` shares: `ty` is a sub-union of it
+    /// (`Op = Neg | Add` of `Ex = Num | Neg | Add`) or the same variants in another order. Every node
+    /// built for `ty` is laid out as a node of that sum (its tags, size and descriptor), so a value of
+    /// `ty` is a valid value of the sum and the reverse after a match. `None` when `ty` is itself the
+    /// registered sum, is not a recursive sum, or no registered sum has all its variants.
+    pub fn sum_layout_root(ty: &Type) -> Option<Type> {
+        let Type::Union(subs) = ty else { return None };
+        let tags = Type::candidate_sum_tags(ty)?;
+        let mut names: Vec<String> = Vec::new();
+        Type::collect_named(ty, &mut names);
+        if names.is_empty() {
+            return None;
+        }
+        if names.iter().any(|n| Type::sum_alias_matches(n, &tags, ty)) {
+            return None;
+        }
+        SUM_ALIASES.with(|m| {
+            let m = m.borrow();
+            names
+                .iter()
+                .filter_map(|n| m.get(n))
+                .flatten()
+                .filter(|(_, full)| {
+                    let Type::Union(fvs) = full else { return false };
+                    subs.iter().all(|x| {
+                        fvs.iter().any(|y| {
+                            Type::same_sum_layout(&Type::Union(vec![x.clone()]), &Type::Union(vec![y.clone()]))
+                        })
+                    })
+                })
+                .max_by_key(|(t, _)| t.len())
+                .map(|(_, full)| full.clone())
+        })
+    }
+
+    /// Every `Named` reference in `ty`, at any depth, deduplicated (does not follow the names).
+    fn collect_named(ty: &Type, out: &mut Vec<String>) {
+        match ty {
+            Type::Named(n) => {
+                if !out.contains(n) {
+                    out.push(n.clone());
+                }
+            }
+            Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => {
+                Type::collect_named(t, out)
+            }
+            Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().for_each(|t| Type::collect_named(t, out)),
+            Type::Object { fields, .. } => fields.values().for_each(|t| Type::collect_named(t, out)),
+            Type::Map { key, value, .. } => {
+                Type::collect_named(key, out);
+                Type::collect_named(value, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// `ty` laid out as its root sum (see [`Type::sum_layout_root`]), or `ty` itself.
+    pub fn sum_canon(ty: &Type) -> Type {
+        Type::sum_layout_root(ty).unwrap_or_else(|| ty.clone())
+    }
+
     pub fn sum_alias_matches(name: &str, tags: &[String], sum: &Type) -> bool {
         SUM_ALIASES.with(|m| {
             m.borrow()
@@ -1621,6 +1682,7 @@ impl Type {
     /// `{k:"a", v:Int32}`) does not.
     pub fn same_sum_tags(a: &Type, b: &Type) -> bool {
         let (Some(sa), Some(sb)) = (Type::sum_of(a), Type::sum_of(b)) else { return false };
+        let (sa, sb) = (Type::sum_canon(&sa), Type::sum_canon(&sb));
         let (Some(ka), Some(kb)) = (Type::sum_type_discriminant(&sa), Type::sum_type_discriminant(&sb)) else {
             return false;
         };

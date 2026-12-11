@@ -322,6 +322,8 @@ impl<'ctx> Codegen<'ctx> {
     /// Self-recursive children recurse directly below `MAX_DROP_DEPTH` and finish in the runtime's
     /// iterative path beyond it.
     pub(crate) fn sumnode_drop_fn(&mut self, sum_ty: &Type) -> Option<FunctionValue<'ctx>> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let variants = Self::sumnode_variant_heap_slots(sum_ty)?;
         if variants.iter().all(|v| v.is_empty()) {
             return None;
