@@ -372,6 +372,33 @@ print(if await(t2) is Error then "t2-error" else "t2-ok")
 }
 
 #[test]
+fn test_unwind_cleanup_is_emitted_only_for_programs_that_reach_a_spawn() {
+    let imports_only = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length } from "std/array"
+
+val f = (n: Int32): Int32 =>
+  val xs = ["a${n}", "b"]
+  length(xs) + n
+print("${f(3)}")
+"#;
+    let spawns = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length } from "std/array"
+
+val f = (xs: Int32[], n: Int32): Int32 =>
+  val keep = ["a${n}", "b"]
+  xs[n] + length(keep)
+val p = async((): Int32 => f([1, 2], 5))
+print(if await(p) is Error then "error" else "ok")
+"#;
+    let a = build_ir(imports_only);
+    assert!(!a.contains("invoke ") && !a.contains("landingpad"), "a program that never spawns must not get cleanup blocks");
+    let b = build_ir(spawns);
+    assert!(b.contains("landingpad"), "a program that spawns an async boundary gets cleanup blocks");
+}
+
+#[test]
 fn test_async_fault_inside_a_tail_call_loop_releases_the_loop_owned_value() {
     let src = r#"import { print } from "std/io"
 import { async, await } from "std/async"
