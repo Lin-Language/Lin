@@ -215,3 +215,52 @@ print(hits)
     ) else { return };
     assert!(t240 <= t30 + 8, "dynamic record equality allocates per comparison: total_allocs {t30} -> {t240}");
 }
+
+#[test]
+fn test_object_pattern_string_discriminant_over_every_object_repr() {
+    let src = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+type Ok = { "kind": "ok", "n": Int64 }
+type Bad = { "kind": "bad", "why": String }
+type Res = Ok | Bad
+val pick = (i: Int64): Int64 | Error =>
+  if i % 3 == 0 then error("zero") else i
+val classify = (r: Int64 | Error): String =>
+  match r
+    is Error => "err"
+    else => "int"
+val sealed = (r: Res): String =>
+  match r
+    is { "kind": "ok", "n": n } => "ok${toString(n)}"
+    is { "kind": "bad", "why": w } => "bad ${w}"
+val loose = (m: { String: String } | Null): String =>
+  match m
+    is { "type": "error" } => "e"
+    else => "other"
+val named = (v: AnyVal): String =>
+  match v
+    is { "type": "error", "message": String } => "e"
+    else => "other"
+print(classify(pick(3)))
+print(classify(pick(4)))
+print(sealed({ "kind": "ok", "n": 7 }))
+print(sealed({ "kind": "bad", "why": "x" }))
+print(loose({ "type": "error" }))
+print(loose({ "type": "warn" }))
+print(loose(null))
+print(named({ "type": "error", "message": "m" }))
+print(named({ "type": "error", "message": 1 }))
+print(named({ "type": 1, "message": "m" }))
+print(named({ "message": "m" }))
+print(named("error"))
+print(named(null))
+print(named(5))
+print(named([1, 2]))
+"#;
+    assert_eq!(
+        run(src),
+        vec!["err", "int", "ok7", "bad x", "e", "other", "other", "e", "other", "other", "other", "other", "other", "other", "other"]
+    );
+}
