@@ -196,12 +196,14 @@ print(toString(saved["pos"]))
 fn test_fresh_record_sent_to_a_worker_stays_on_the_heap() {
     let src = dps_program(
         r#"
-val c = mk("w", 30)
-print(toString(await(async(() => c["pos"] + 1))))
+val viaWorker = (i: Int32) =>
+  val c = mk("w", i)
+  await(async(() => c["pos"] + 1))
+print(toString(viaWorker(30)))
 "#,
     );
     let ir = build_ir(&src);
-    assert!(!ir_function(&ir, "main").contains("mk$dps"), "a record a worker thunk captures must be heap-allocated:\n{ir}");
+    assert!(!ir_function(&ir, "viaWorker").contains("mk$dps"), "a record a worker thunk captures must be heap-allocated:\n{ir}");
     assert_eq!(run(&src), vec!["32"]);
 }
 
