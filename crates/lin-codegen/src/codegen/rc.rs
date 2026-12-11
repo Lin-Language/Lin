@@ -678,6 +678,15 @@ impl<'ctx> Codegen<'ctx> {
         }
         let sz_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(4, false)], "drop_sz_p") };
         let sz = self.builder.load(i32_ty, sz_p, "drop_sz").into_int_value();
+        // A stack-resident record (destination passing) has header size 0: its storage is the
+        // caller's frame, there is nothing to free.
+        let heap_bb = self.context.append_basic_block(f, "drop_free");
+        let stack_bb = self.context.append_basic_block(f, "drop_stack");
+        let on_stack = self.builder.int_compare(IntPredicate::EQ, sz, i32_ty.const_zero(), "drop_on_stack");
+        self.builder.conditional_branch(on_stack, stack_bb, heap_bb);
+        self.builder.position_at_end(stack_bb);
+        self.builder.r#return(None);
+        self.builder.position_at_end(heap_bb);
         let sz64 = self.builder.int_z_extend(sz, i64_ty, "drop_sz64");
         self.builder.call(self.rt.sealed_free, &[p.into(), sz64.into()], "");
         self.builder.r#return(None);

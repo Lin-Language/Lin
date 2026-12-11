@@ -1365,6 +1365,12 @@ Per section (setup 21.5M Ir included in each): heap-field record 88.2M -> 27.6M,
 
 **Measured** (release, callgrind Ir, vs master `3c69554e`): binarytrees (full size) 23.87G -> 19.69G (-17.5%; the zeroed-allocator step alone -6.9%); interp 21.10G -> 19.30G (-8.5%); `micro_tailrec_walk` 3111M -> 329M (-89%); bytecode and optres unchanged. Wall (min of 5, locked): `micro_match_nullable` 74 -> 2 ms, `micro_tailrec_walk` 129 -> 20 ms, binarytrees 1050 -> 979 ms, interp 817 -> 809 ms (noise).
 
+### 5.30 Destination-passing records with heap fields (issue #589) — 2026-12-11
+
+**Mechanism.** `lin_ir::dps` proves, for a whole program, which functions return a record they just built (`parse*` returning `Cursor { node, pos }`: the returned class is defined only by literals of that layout or by calls of other such functions, holds no parameter and is used only for field reads, reference counting and the return). Each gets a second entry `f$dps(dest, ...)` that builds the record into caller-provided storage. A caller whose result class is closed (single definition, no parameter, no `Phi`, only field reads and reference counting) keeps that storage in an entry-block alloca: `dst = MakeObject { fields: [], stack: true }` plus a `$dps` call. The record keeps its normal refcount (1), so the existing Retain/Release placement is unchanged; its header size is 0, which the generated drop reads as "stack-resident" and skips the free. Anything else (returned, stored, captured, passed to a call, pushed, sent to a worker, stored into a global) keeps the heap path. `LIN_NO_DPS=1` disables the rewrite for A/B.
+
+**Measured** (release, callgrind Ir, same base with and without `LIN_NO_DPS`): interp 19.368G -> 17.800G (-8.1%); closures 2790.6M -> 2790.6M (unchanged); every other benchmark's IR snapshot is unchanged. The no-Cursor ceiling measured by rewriting the parser to a module-level position was -18.1%.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the

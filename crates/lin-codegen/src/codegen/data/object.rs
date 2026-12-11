@@ -705,15 +705,21 @@ impl<'ctx> Codegen<'ctx> {
         named_desc: Option<inkwell::values::PointerValue<'ctx>>,
         plain_slots: &[(u64, u64)],
         name: &str,
+        dest: Option<inkwell::values::PointerValue<'ctx>>,
     ) -> inkwell::values::PointerValue<'ctx> {
         let i64_ty = self.context.i64_type();
         let i32_ty = self.context.i32_type();
         let i8_ty = self.context.i8_type();
-        let obj = self.builder.call(self.rt.obj_alloc, &[i64_ty.const_int(size, false).into()], name)
-            .try_as_basic_value().unwrap_basic().into_pointer_value();
+        // A `dest` is caller-provided stack storage (destination-passing records): its header size is 0,
+        // which marks the block as not freeable (the generated drop skips the free).
+        let obj = match dest {
+            Some(d) => d,
+            None => self.builder.call(self.rt.obj_alloc, &[i64_ty.const_int(size, false).into()], name)
+                .try_as_basic_value().unwrap_basic().into_pointer_value(),
+        };
         self.builder.store(obj, i32_ty.const_int(1, false));
         let size_p = unsafe { self.builder.gep(i8_ty, obj, &[i64_ty.const_int(4, false)], "obj_size_p") };
-        self.builder.store(size_p, i32_ty.const_int(size, false));
+        self.builder.store(size_p, i32_ty.const_int(if dest.is_some() { 0 } else { size }, false));
         let hd_p = unsafe { self.builder.gep(i8_ty, obj, &[i64_ty.const_int(8, false)], "obj_hdesc_p") };
         self.builder.store(hd_p, heap_desc);
         let mut covered: Vec<(u64, u64)> = vec![(0, 4), (4, 4), (8, 8)];
@@ -760,6 +766,53 @@ impl<'ctx> Codegen<'ctx> {
         fields: &indexmap::IndexMap<String, Type>,
         field_vals: &[(String, BasicValueEnum<'ctx>, Type, bool)],
     ) -> BasicValueEnum<'ctx> {
+        self.sealed_construct_at(fields, field_vals, None)
+    }
+
+    /// Construct a sealed record into caller-provided storage `dest` (a destination-passing entry's
+    /// result slot): the same stores as [`Self::sealed_construct`] with a stack-resident header.
+    pub(crate) fn sealed_construct_into(
+        &mut self,
+        dest: inkwell::values::PointerValue<'ctx>,
+        fields: &indexmap::IndexMap<String, Type>,
+        field_vals: &[(String, BasicValueEnum<'ctx>, Type, bool)],
+    ) -> BasicValueEnum<'ctx> {
+        self.sealed_construct_at(fields, field_vals, Some(dest))
+    }
+
+    /// An empty stack-resident shell of a heap-field record: an entry-block alloca with a full header
+    /// (refcount 1, size 0) and a zeroed payload, to be filled by a destination-passing call. Its
+    /// release at zero runs the generated drop of the (then set) heap fields and skips the free.
+    pub(crate) fn sealed_shell_stack(
+        &mut self,
+        fields: &indexmap::IndexMap<String, Type>,
+        llvm_fn: inkwell::values::FunctionValue<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let total = Self::sealed_struct_size(fields);
+        let i64_ty = self.context.i64_type();
+        let saved = self.builder.get_insert_block();
+        let entry = llvm_fn.get_first_basic_block().expect("function has an entry block");
+        match entry.get_first_instruction() {
+            Some(first) => self.builder.position_before(&first),
+            None => self.builder.position_at_end(entry),
+        }
+        let slot_ty = i64_ty.array_type((total / 8) as u32);
+        let obj = self.builder.alloca(slot_ty, "sealed_dps_shell");
+        if let Some(bb) = saved {
+            self.builder.position_at_end(bb);
+        }
+        let desc = self.sealed_descriptor(fields);
+        let named_desc = self.sealed_named_descriptor(fields);
+        self.alloc_obj_inline_header(total, desc, Some(named_desc), &[], "sealed_dps_shell", Some(obj));
+        obj.into()
+    }
+
+    fn sealed_construct_at(
+        &mut self,
+        fields: &indexmap::IndexMap<String, Type>,
+        field_vals: &[(String, BasicValueEnum<'ctx>, Type, bool)],
+        dest: Option<inkwell::values::PointerValue<'ctx>>,
+    ) -> BasicValueEnum<'ctx> {
         let total = Self::sealed_struct_size(fields);
         let i64_ty = self.context.i64_type();
         let desc = self.sealed_descriptor(fields);
@@ -773,7 +826,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
         }
-        let obj = self.alloc_obj_inline_header(total.max(Self::SEALED_HEADER), desc, Some(named_desc), &plain_slots, "sealed_obj");
+        let obj = self.alloc_obj_inline_header(total.max(Self::SEALED_HEADER), desc, Some(named_desc), &plain_slots, "sealed_obj", dest);
         for (name, val, val_ty, already_owned) in field_vals {
             // A literal may carry EXTRA fields beyond the declared sealed shape (width subtyping:
             // `val p: Pt = { x, y, extra }` is well-typed; extras are dropped on assignment). The
@@ -1860,7 +1913,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
         }
-        let node = self.alloc_obj_inline_header(total.max(Self::SUMNODE_HEADER), desc, None, &plain_slots, "sumnode");
+        let node = self.alloc_obj_inline_header(total.max(Self::SUMNODE_HEADER), desc, None, &plain_slots, "sumnode", None);
         // Inline tag @ 16.
         let tag_p = unsafe { self.builder.gep(i8_ty, node, &[i64_ty.const_int(Self::SUMNODE_TAG_OFFSET, false)], "sumnode_tag_p") };
         self.builder.store(tag_p, i32_ty.const_int(tag as u64, false));
