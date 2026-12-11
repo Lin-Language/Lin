@@ -25,6 +25,7 @@ use builder_ext::BuilderExt;
 mod builder_ext;
 mod runtime;
 mod types;
+mod flat_box;
 mod boxing;
 mod literals;
 mod arith;
@@ -548,6 +549,7 @@ impl<'ctx> Codegen<'ctx> {
         lin_ir::repr::run(&mut ir_module);
         // representation before ownership: the flat `Scalar | Null` temps are fixed here (see the main module)
         lin_ir::repr::mark_flat_nullable(&mut ir_module);
+        lin_ir::flat_box::mark_flat_box(&mut ir_module);
         ir_module
     }
 
@@ -1258,6 +1260,17 @@ impl<'ctx> Codegen<'ctx> {
                     }
                     f
                 }
+            } else if Self::flat_box_scalar_type(ret_ty).is_some() {
+                let fn_ty = self.fb_struct_type().fn_type(&param_types, false);
+                if let Some(existing) = self.module.get_function(&name) { existing }
+                else {
+                    let f = self.module.add_function(&name, fn_ty, None);
+                    self.mark_user_fn_nounwind(f);
+                    if name != "main" {
+                        f.set_linkage(inkwell::module::Linkage::Internal);
+                    }
+                    f
+                }
             } else if Self::flat_union_scalar_type(ret_ty).is_some() {
                 // VA.1 CPR: scalar-nullable union return → flat `{ i1, i64 }` struct ABI.
                 // No heap allocation at the return site; callers unpack in registers.
@@ -1566,7 +1579,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.position_at_end(tco_entry);
                 let bool_ty = self.context.bool_type();
                 for (i, (_temp, ty)) in func.params.iter().enumerate() {
-                    let llvm_ty = self.llvm_type(ty);
+                    let llvm_ty = self.slot_type(ty);
                     let slot = self.builder.alloca(llvm_ty, "tco_param");
                     if let Some(pv) = llvm_fn.get_nth_param(i as u32) {
                         self.builder.store(slot, pv);
@@ -1592,7 +1605,7 @@ impl<'ctx> Codegen<'ctx> {
                 if let Some(first_ir_bb) = func.blocks.first().and_then(|b| ir_block_to_llvm.get(&b.id)) {
                     self.builder.position_at_end(*first_ir_bb);
                     for (i, (temp, ty)) in func.params.iter().enumerate() {
-                        let llvm_ty = self.llvm_type(ty);
+                        let llvm_ty = self.slot_type(ty);
                         let loaded = self.builder.load(llvm_ty, param_allocs[i], "tco_pload");
                         temp_map.insert(*temp, loaded);
                     }
@@ -1783,7 +1796,9 @@ impl<'ctx> Codegen<'ctx> {
                             // instructions, but defer wiring the incoming edges until all
                             // blocks are compiled (a back-edge value may be defined later).
                             let phi_ty: inkwell::types::BasicTypeEnum<'ctx> =
-                                if func.repr_of(*dst).is_flat_nullable() {
+                                if func.repr_of(*dst).is_flat_box() {
+                                    self.fb_struct_type().into()
+                                } else if func.repr_of(*dst).is_flat_nullable() {
                                     self.flat_union_struct_type().into()
                                 } else {
                                     self.llvm_type(ty)
@@ -2019,6 +2034,10 @@ impl<'ctx> Codegen<'ctx> {
                             // Substring-key fusion: the fused temp is a null placeholder — never retain it.
                             if slice_byte_map.contains_key(val) { continue; }
                             if let Some(&v) = temp_map.get(val) {
+                                if let (lin_ir::repr::Repr::FlatBox { scalar }, true) = (func.repr_of(*val), v.is_struct_value()) {
+                                    self.fb_retain(v.into_struct_value(), &scalar);
+                                    continue;
+                                }
                                 // VA.1 CPR: a flat-union struct `{ i1, i64 }` has no heap allocation — no-op.
                                 if v.is_struct_value() { continue; }
                                 if v.is_pointer_value() {
@@ -2062,6 +2081,23 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::CloneBox { dst, src, ty } => {
                             if let Some(&v) = temp_map.get(src) {
+                                if let lin_ir::repr::Repr::FlatBox { scalar } = func.repr_of(*dst) {
+                                    let pair = if v.is_struct_value() {
+                                        let p = v.into_struct_value();
+                                        self.fb_retain(p, &scalar);
+                                        p
+                                    } else {
+                                        self.fb_from_box_clone(v.into_pointer_value(), &scalar)
+                                    };
+                                    temp_map.insert(*dst, pair.into());
+                                    continue;
+                                }
+                                if let (lin_ir::repr::Repr::FlatBox { scalar }, true) = (func.repr_of(*src), v.is_struct_value()) {
+                                    let p = v.into_struct_value();
+                                    self.fb_retain(p, &scalar);
+                                    temp_map.insert(*dst, self.fb_to_box(p).into());
+                                    continue;
+                                }
                                 // A flat `{ i1, i64 }` source has no heap allocation: cloning it is a
                                 // register copy. The classifier keeps the destination flat too.
                                 if v.is_struct_value() {
@@ -2380,12 +2416,49 @@ impl<'ctx> Codegen<'ctx> {
                             // the temps whose value exists, in step with `arg_vals` (a missing temp must not shift the
                             // temp / type / repr looked up for every later argument)
                             let arg_temps: Vec<lin_ir::Temp> = args.iter().copied().filter(|a| temp_map.contains_key(a)).collect();
-                            let arg_vals: Vec<BasicMetadataValueEnum> = args
+                            let mut arg_vals: Vec<BasicMetadataValueEnum> = args
                                 .iter()
                                 .filter_map(|a| temp_map.get(a).copied())
-                                .inspect(|v| debug_assert!(!v.is_struct_value(), "flat nullable temp passed as a call argument"))
+                                .inspect(|v| debug_assert!(!v.is_struct_value() || v.get_type() == self.fb_struct_type().into(), "flat nullable temp passed as a call argument"))
                                 .map(|v| v.into())
                                 .collect();
+                            // A pair meets a boxed parameter (or a box meets a pair parameter) at a call whose
+                            // callee the pair analysis could not see into: convert by the callee's convention.
+                            let mut fb_shells: Vec<PointerValue<'ctx>> = Vec::new();
+                            {
+                                let (callee_llvm, convs): (Option<FunctionValue<'ctx>>, Vec<lir::Convention>) = match callee {
+                                    CallTarget::Direct(fid) => (
+                                        ir_fn_to_llvm.get(fid).copied(),
+                                        module.functions.iter().find(|f| f.id == *fid).map(|f| f.param_conventions.clone()).unwrap_or_default(),
+                                    ),
+                                    CallTarget::Named(name) => (
+                                        self.module.get_function(name),
+                                        self.import_named_convs.get(name).cloned().unwrap_or_default(),
+                                    ),
+                                    CallTarget::Indirect(_) => (None, Vec::new()),
+                                };
+                                if let Some(cf) = callee_llvm {
+                                    let pair_ty: inkwell::types::BasicTypeEnum<'ctx> = self.fb_struct_type().into();
+                                    for (i, av) in arg_vals.iter_mut().enumerate() {
+                                        let Some(pt) = cf.get_nth_param(i as u32).map(|p| p.get_type()) else { continue };
+                                        let own = convs.get(i).copied().unwrap_or(lir::Convention::Own) != lir::Convention::Borrow;
+                                        match *av {
+                                            BasicMetadataValueEnum::StructValue(sv) if pt != pair_ty && sv.get_type() == self.fb_struct_type() => {
+                                                let b = self.fb_to_box(sv);
+                                                if !own {
+                                                    fb_shells.push(b);
+                                                }
+                                                *av = b.into();
+                                            }
+                                            BasicMetadataValueEnum::PointerValue(pv) if pt == pair_ty => {
+                                                let pair = if own { self.fb_from_box_consume(pv) } else { self.fb_from_box_view(pv) };
+                                                *av = pair.into();
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
                             // Detect under-application: fewer args than the callee's arity
                             // and a Function result type ⇒ build a partial-application closure.
                             let partial_app = |s: &mut Self, callee_fn: FunctionValue<'ctx>| -> Option<BasicValueEnum<'ctx>> {
@@ -2600,6 +2673,8 @@ impl<'ctx> Codegen<'ctx> {
                                             // Lin-internal flat-union convention.
                                             let fn_ty = if matches!(ret_ty, Type::Null | Type::Never) {
                                                 void_ty.fn_type(&param_types, false)
+                                            } else if Self::flat_box_scalar_type(ret_ty).is_some() && !name.starts_with("lin_") {
+                                                self.fb_struct_type().fn_type(&param_types, false)
                                             } else if Self::flat_union_scalar_type(ret_ty).is_some()
                                                 && !name.starts_with("lin_")
                                             {
@@ -2892,7 +2967,22 @@ impl<'ctx> Codegen<'ctx> {
                                     } else { ptr_ty.const_null().into() }
                                 }
                             };
+                            for b in fb_shells {
+                                let f = self.get_or_declare_fn(
+                                    "lin_tagged_free_box",
+                                    self.context.void_type().fn_type(&[ptr_ty.into()], false),
+                                );
+                                self.builder.call(f, &[b.into()], "");
+                            }
                             let result = match func.repr_of(*dst) {
+                                lin_ir::repr::Repr::FlatBox { scalar } if result.is_pointer_value() => {
+                                    let _ = scalar;
+                                    self.fb_from_box_consume(result.into_pointer_value()).into()
+                                }
+                                lin_ir::repr::Repr::FlatBox { .. } => result,
+                                _ if result.is_struct_value() && Self::flat_box_scalar_type(ret_ty).is_some() => {
+                                    self.fb_to_box(result.into_struct_value()).into()
+                                }
                                 lin_ir::repr::Repr::FlatNullable { scalar } if result.is_pointer_value() => {
                                     self.build_ptr_to_flat_union(result.into_pointer_value(), &scalar, llvm_fn)
                                 }
@@ -3971,6 +4061,7 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::IsType { dst, val, ty } => {
                             if let Some(&v) = temp_map.get(val) {
+                                let v = if func.repr_of(*val).is_flat_box() && v.is_struct_value() { self.fb_view(v.into_struct_value()).into() } else { v };
                                 let result = if v.is_struct_value() {
                                     // VA.1 CPR: flat-union struct `{ i1 is_null, i64 value }`.
                                     // `is Null` → extract field 0 (is_null=1 means null).
@@ -4070,12 +4161,14 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::HasPattern { dst, val, pattern } => {
                             if let Some(&v) = temp_map.get(val) {
+                                let v = if func.repr_of(*val).is_flat_box() && v.is_struct_value() { self.fb_view(v.into_struct_value()).into() } else { v };
                                 let result = self.compile_ir_has_pattern(v, pattern);
                                 temp_map.insert(*dst, result.into());
                             }
                         }
                         Instruction::MatchesSchema { dst, val, target, named_defs } => {
                             if let Some(&v) = temp_map.get(val) {
+                                let v = if func.repr_of(*val).is_flat_box() && v.is_struct_value() { self.fb_view(v.into_struct_value()).into() } else { v };
                                 let result = self.compile_ir_matches_schema(v, target, named_defs);
                                 temp_map.insert(*dst, result.into());
                             }
@@ -4083,6 +4176,20 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::Coerce { dst, .. } if lit_box_cmp.contains_key(dst) => {}
                         Instruction::Coerce { dst, src, from_ty, to_ty } => {
                             if let Some(&sv) = temp_map.get(src) {
+                                let mut sv = sv;
+                                if let lin_ir::repr::Repr::FlatBox { scalar } = func.repr_of(*dst) {
+                                    let out = if sv.is_struct_value() { sv } else { self.fb_from_scalar(sv, &scalar).into() };
+                                    temp_map.insert(*dst, out);
+                                    continue;
+                                }
+                                if let (lin_ir::repr::Repr::FlatBox { scalar }, true) = (func.repr_of(*src), sv.is_struct_value()) {
+                                    if *to_ty == scalar {
+                                        let r = self.fb_scalar_value(sv.into_struct_value(), &scalar);
+                                        temp_map.insert(*dst, r);
+                                        continue;
+                                    }
+                                    sv = self.fb_view(sv.into_struct_value()).into();
+                                }
                                 // VA.1 CPR: intercept coercions involving flat-union values.
                                 // (A) scalar → flat-union: wrap in `{ i1=0, i64=bits }` without boxing.
                                 // (B) Null → flat-union: produce `{ i1=1, i64=0 }` without boxing.
@@ -4304,6 +4411,11 @@ impl<'ctx> Codegen<'ctx> {
                                     self.build_ptr_to_flat_union(v.into_pointer_value(), &scalar_ty, llvm_fn)
                                 } else { v }
                             } else { v };
+                            let return_val = if Self::flat_box_scalar_type(&func.ret_ty).is_some() && return_val.is_pointer_value() {
+                                self.fb_from_box_consume(return_val.into_pointer_value()).into()
+                            } else {
+                                return_val
+                            };
                             self.builder.r#return(Some(&return_val));
                         } else {
                             self.builder.r#return(None);
@@ -4350,7 +4462,7 @@ impl<'ctx> Codegen<'ctx> {
                             let pi = i + env_offset;
                             if tco_owns.get(pi).copied().flatten().is_some() && param_allocs.get(pi).is_some() && !pass_through(i) {
                                 let (_t, ty) = &func.params[pi];
-                                let llvm_ty = self.llvm_type(ty);
+                                let llvm_ty = self.slot_type(ty);
                                 old_vals.push(Some(self.builder.load(llvm_ty, param_allocs[pi], "tco_old")));
                             } else {
                                 old_vals.push(None);
@@ -4359,10 +4471,10 @@ impl<'ctx> Codegen<'ctx> {
                         for i in 0..new_vals.len() {
                             let pi = i + env_offset;
                             if let (Some(old), Some(Some(owns))) = (old_vals[i], tco_owns.get(pi)) {
-                                if old.is_pointer_value() {
+                                if old.is_pointer_value() || old.is_struct_value() {
                                     let (t, ty) = &func.params[pi];
                                     let repr = func.repr_of(*t).clone();
-                                    self.emit_tco_release_owned(llvm_fn, *owns, old.into_pointer_value(), ty, &repr, "tco_rel");
+                                    self.emit_tco_release_owned(llvm_fn, *owns, old, ty, &repr, "tco_rel");
                                 }
                             }
                         }
