@@ -294,3 +294,26 @@ print(names.map(s => s)[4])
 "#;
     assert_eq!(run(src), vec!["0", "1100000", "1099999", "2199998", "n4"]);
 }
+
+#[test]
+fn test_user_defined_range_keeps_its_own_semantics_in_reduce_and_for() {
+    let proj = TempProject::new("user_range_fusion", &[(
+        "utils.lin",
+        "import { range as stdRange, map } from \"std/iter\"\n\
+         export val range = (a: Int32, b: Int32) => stdRange(a, b + 1)\n",
+    )]);
+    let main = format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ reduce, for, map }} from "std/iter"
+import {{ range }} from "{}"
+var seen = 0
+range(1, 3).for(i => seen = seen * 10 + i)
+print(toString(range(1, 4).reduce(0, (a, x) => a + x)))
+print(toString(range(1, 4).map(x => x * 2).reduce(0, (a, x) => a + x)))
+print(toString(seen))
+"#,
+        proj.path("utils")
+    );
+    assert_eq!(run(&main), vec!["10", "20", "123"]);
+}

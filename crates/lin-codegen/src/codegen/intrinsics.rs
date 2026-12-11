@@ -602,15 +602,8 @@ impl<'ctx> Codegen<'ctx> {
                 ptr_ty.const_null().into()
             }
             Intrinsic::ArrayAlloc => {
-                // An explicit capacity operand is clamped: the sealed pointer-array allocator faults
-                // above 1,000,000 initial slots, and growth takes over from there.
                 let cap = match args.first() {
-                    Some(c) => {
-                        let c = c.into_int_value();
-                        let max = self.context.i64_type().const_int(1_000_000, false);
-                        let over = self.builder.int_compare(inkwell::IntPredicate::UGT, c, max, "ir_cap_over");
-                        self.builder.select(over, max, c, "ir_cap").into_int_value()
-                    }
+                    Some(c) => c.into_int_value(),
                     None => self.context.i64_type().const_int(4, false),
                 };
                 // Sealed-record element: allocate a 0xFD pointer-backed array so that
