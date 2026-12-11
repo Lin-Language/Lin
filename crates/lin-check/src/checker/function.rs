@@ -1456,11 +1456,14 @@ impl Checker {
             expected_ret.clone()
         } else if Type::sum_type_eligible(expected_ret)
             && !expected_ret.contains_type_var()
+            && !body_ty.contains_type_var()
+            && !body_ty.is_any_val()
+            && (body_ty == *expected_ret || matches!(body_ty, Type::Object { .. }))
             && self.types_compatible(&body_ty, expected_ret)
         {
-            // The context fixes the return to a concrete sum type (`reduce`'s accumulator): record
-            // it, not the single variant the body literal happens to build, so lowering constructs
-            // the packed node directly instead of a variant record projected on every call.
+            // The context fixes the return to a concrete sum type (`reduce`'s accumulator) and the body
+            // is one of its variant records or the sum itself: the lambda returns the sum, so the packed
+            // node is built directly.
             expected_ret.clone()
         } else {
             body_ty

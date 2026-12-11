@@ -1243,12 +1243,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 None => value,
             };
-            let slot_ty = builder
-                .cell_slots
-                .get(slot)
-                .cloned()
-                .or_else(|| ctx.global_val_slots.get(slot).cloned())
-                .unwrap_or_else(|| ty.clone());
+            let slot_ty = match (builder.cell_slots.get(slot), builder.slots.get(slot)) {
+                (Some(cell_ty), Some(_)) => cell_ty.clone(),
+                _ => ctx.global_val_slots.get(slot).cloned().unwrap_or_else(|| ty.clone()),
+            };
             let (val_temp, val_ty) = match super::coerce::try_lower_sum_literal(value, &slot_ty, builder, ctx) {
                 Some(t) => (t, slot_ty.clone()),
                 None => (lower_expr(value, builder, ctx), value.ty()),

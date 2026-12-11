@@ -57100,12 +57100,35 @@ print(toString(viaVar({n}) + viaReduce({n})))
 "##
         )
     };
+    assert_eq!(run(&program(1000)), vec!["1998"]);
+    assert_eq!(run(&program(3000)), vec!["5998"]);
     let small = leak_counts_with_leak_runtime_env(&program(1000), "sumalloc_a", &[]);
     let big = leak_counts_with_leak_runtime_env(&program(3000), "sumalloc_b", &[]);
     let (Some((_, total_a)), Some((_, total_b))) = (small, big) else {
-        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh); set LIN_REQUIRE_LEAKCOUNT_RUNTIME=1 to make this fatal");
-        return;
+        panic!("leak-count runtime not built (scripts/build-leakcount-runtime.sh)");
     };
     let per_step = (total_b - total_a) as f64 / 2000.0;
-    assert!(per_step <= 4.0, "{per_step} allocations per step for two chains (expected about 3)");
+    assert!(per_step <= 3.5, "{per_step} allocations per step for two chains (expected about 3)");
+}
+
+/// #692 review: an un-annotated reduce callback whose body is not a variant record of the accumulator sum
+/// (a generic call, an `AnyVal` read, another variant) is left alone.
+#[test]
+fn test_reduce_callback_with_generic_or_anyval_body_keeps_its_own_return_type() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+val pick = <T>(x: T, i: Int32): T => x
+val nil: L = { "k": "nil" }
+val viaGeneric: L = range(0, 5).reduce(nil, (a, i) => pick(a, i))
+val viaAnyVal: L = range(0, 5).reduce(nil, (a: L, i: Int32): L => if i > 100 then { "k": "nil" } else a)
+val grown: L = range(0, 5).reduce(nil, (a, i) => { "k": "cons", "v": i, "rest": a })
+print(toString(viaGeneric["k"]))
+print(toString(viaAnyVal["k"]))
+print(toString(grown["v"]))
+"##);
+    assert_eq!(out, vec!["nil", "nil", "4"]);
 }
