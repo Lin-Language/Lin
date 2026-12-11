@@ -1173,8 +1173,14 @@ impl<'ctx> Codegen<'ctx> {
                 &[map_ptr.into(), int_key.into(), stack_tagged.into()], "");
             return;
         }
-        let val_is_fresh_box = !Self::is_union_type(val_ty);
-        let val_tagged = if val_is_fresh_box {
+        // A flat-nullable union (`Int64 | Null` as `{ i1, i64 }`) is not a `TaggedVal*`: materialise a
+        // fresh owned box for the call and release it afterwards, like a concrete value.
+        let flat_union = Self::is_union_type(val_ty) && value.is_struct_value();
+        let val_is_fresh_box = !Self::is_union_type(val_ty) || flat_union;
+        let val_tagged = if flat_union {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            self.materialize_flat_union_if_needed(value, val_ty, llvm_fn)
+        } else if val_is_fresh_box {
             self.box_for_slot(value, val_ty, elem_ty)
         } else { value };
         self.builder.call(self.rt.map_set_int,
@@ -1643,8 +1649,32 @@ impl<'ctx> Codegen<'ctx> {
                     // (clone of a union value, or the +1 the IR took for a concrete heap value), so
                     // the IR's uniform `op_consumes_union = false` holds on both branches.
                     let idx = self.array_index_to_i64(key, key_ty);
-                    self.emit_array_set_owned_box(container, idx, value, val_ty);
-                    self.builder.unconditional_branch(mrg);
+                    let int_map_elem = match obj_ty {
+                        Type::Union(vs) => vs.iter().find_map(|v| match v {
+                            Type::Map { key: k, value: e, .. } if k.is_integer() => Some(e.as_ref().clone()),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    let could_be_array = matches!(obj_ty, Type::Union(vs)
+                        if vs.iter().any(|v| matches!(v, Type::Array(_) | Type::FixedArray(_)) || v.is_any_val()));
+                    if let (Some(elem_ty), true) = (int_map_elem, could_be_array) {
+                        // An array or an int-keyed map at runtime: dispatch on the receiver's tag.
+                        let tag = self.builder.call(self.rt.get_tag, &[obj.into()], "iset_rtag").try_as_basic_value().unwrap_basic().into_int_value();
+                        let is_arr = self.builder.int_compare(IntPredicate::EQ, tag, i8t.const_int(TAG_ARRAY as u64, false), "iset_is_arr");
+                        let arr_b = self.context.append_basic_block(llvm_fn, "iset_ukey_arr");
+                        let imap_b = self.context.append_basic_block(llvm_fn, "iset_ukey_map");
+                        self.builder.conditional_branch(is_arr, arr_b, imap_b);
+                        self.builder.position_at_end(arr_b);
+                        self.emit_array_set_owned_box(container, idx, value, val_ty);
+                        self.builder.unconditional_branch(mrg);
+                        self.builder.position_at_end(imap_b);
+                        self.emit_map_set_int(container, idx.into(), value, val_ty, &elem_ty, val_repr);
+                        self.builder.unconditional_branch(mrg);
+                    } else {
+                        self.emit_array_set_owned_box(container, idx, value, val_ty);
+                        self.builder.unconditional_branch(mrg);
+                    }
                     self.builder.position_at_end(str_b);
                     let key_str = self.builder.call(self.rt.unbox_ptr, &[key.into()], "iset_key_unbox").try_as_basic_value().unwrap_basic();
                     self.emit_obj_or_map_set(obj, container, key_str, value, val_ty, obj_ty);

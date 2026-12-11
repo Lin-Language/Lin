@@ -293,6 +293,50 @@ print(toString(holder[1] ?? -1))
 }
 
 #[test]
+fn test_union_of_array_and_int_map_with_a_union_key_dispatches_on_the_receiver() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val emptyMap: { Int32: Int64 } = {}
+var holder: Int64[] | { Int32: Int64 } = emptyMap
+val key: Int32 | String = 3
+holder[key] = 9
+print(toString(holder[3] ?? -1))
+holder = [1, 2, 3, 4]
+holder[key] = 8
+print(toString(holder[3] ?? -1))
+print(toString(holder[0] ?? -1))
+"#);
+    assert_eq!(output, vec!["9", "8", "1"]);
+}
+
+#[test]
+fn test_union_of_nullable_array_and_int_map_accepts_a_nullable_scalar_value_in_both_states() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+val e: { Int32: Int64 | Null } = {}
+val arr: (Int64 | Null)[] = [null, null, null, null, null, null]
+var h: (Int64 | Null)[] | { Int32: Int64 | Null } = e
+range(0, 6).for(i =>
+  val v: Int64 | Null = if i % 2 == 0 then i * 10 else null
+  h[i] = v
+)
+print(toString(h[4] ?? -1))
+print(toString(h[5] ?? -1))
+h = arr
+range(0, 6).for(i =>
+  val v: Int64 | Null = if i % 2 == 0 then i * 10 else null
+  h[i] = v
+)
+print(toString(h[4] ?? -1))
+print(toString(h[5] ?? -1))
+"#);
+    assert_eq!(output, vec!["40", "-1", "40", "-1"]);
+}
+
+#[test]
 fn test_union_of_string_array_and_int_map_writes_by_runtime_shape() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
