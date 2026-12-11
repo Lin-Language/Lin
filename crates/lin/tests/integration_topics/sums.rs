@@ -3,6 +3,52 @@
 #[allow(unused_imports)]
 use super::*;
 
+// #813: a sum value stored into an integer-keyed map is materialised into a boxed map like a
+// string-keyed store; the raw node used to be stored as if it were a box and failed to read back.
+#[test]
+fn test_sum_value_in_an_integer_keyed_map_reads_back() {
+    let src = r##"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64, "name": String }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape =>
+  if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0, "name": "r${i}" }
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"]
+    is Rect => s["w"] * s["h"]
+var m: { Int32: Shape } = {}
+var wide: { Int64: Shape | Null } = {}
+var total: Float64 = 0.0
+range(0, 40).for(i =>
+  m[i % 5] = mk(i)
+  wide[i % 3] = if i % 4 == 0 then null else mk(i)
+  val s = m[i % 5]
+  match s
+    is Null => null
+    else => total = total + area(s)
+)
+val kept = mk(7)
+m[100] = kept
+print(m[1])
+print(m[100])
+print(kept)
+print(wide[2])
+print(wide[9])
+print(total)
+"##;
+    let expected = run(src);
+    assert_eq!(expected.len(), 6);
+    assert_eq!(expected[1], r#"{"k": "r", "w": 7.0, "h": 2.0, "name": "r7"}"#);
+    assert_eq!(expected[1], expected[2]);
+    assert_eq!(expected[4], "null");
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
 // #807: a local narrowed to ONE variant of a sum whose variants have nullable sum children, passed to
 // a parameter of the sum (or `S | Null`), is the same node. It used to be converted into the variant
 // record and back, which rc_insert could not model for a variant with nullable sum children.
