@@ -3,6 +3,82 @@
 #[allow(unused_imports)]
 use super::*;
 
+// #591: `arr[i] = node` into a `Shape[]` stores the node itself in a keep-packed box instead of
+// materialising a map, and a later read shares it. The stored node, the source variable, the
+// assignment's own value and an element read back keep distinct references.
+#[test]
+fn test_sum_array_element_assignment_stores_the_node_itself() {
+    let src = r##"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { push } from "std/array"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64, "name": String }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape =>
+  if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0, "name": "r${i}" }
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"]
+    is Rect => s["w"] * s["h"]
+val label = (s: Shape): String =>
+  match s
+    is Circle => "c"
+    is Rect => s["name"]
+val shapes: Shape[] = range(0, 4).map(mk)
+val fresh = mk(7)
+shapes[1] = fresh
+shapes[-1] = mk(8)
+val echoed = (shapes[2] = fresh)
+var total: Float64 = 0.0
+range(0, 50).for(r =>
+  range(0, 4).for(i =>
+    shapes[i] = mk(i + r)
+    total = total + area(shapes[i])
+  )
+)
+print(label(fresh))
+print(label(echoed))
+print(label(shapes[0]))
+print(area(fresh))
+print(total)
+print(shapes)
+"##;
+    let expected = run(src);
+    assert_eq!(expected.len(), 6);
+    assert_eq!(expected[0], "r7");
+    assert_eq!(expected[1], "r7");
+    assert_eq!(expected[3], "14.0");
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+    let prog = |reps: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ for, range, map }} from "std/iter"
+type Circle = {{ "k": "c", "r": Float64 }}
+type Rect = {{ "k": "r", "w": Float64, "h": Float64 }}
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape => if i % 2 == 0 then {{ "k": "c", "r": i * 1.0 }} else {{ "k": "r", "w": i * 1.0, "h": 2.0 }}
+val shapes: Shape[] = range(0, 8).map(mk)
+range(0, {reps}).for(r =>
+  range(0, 8).for(i =>
+    shapes[i] = mk(i + r)
+  )
+)
+print(shapes)
+"#
+        )
+    };
+    if let (Some((_, few)), Some((_, many))) = (
+        leak_counts_with_leak_runtime_env(&prog(2), "sumset_a", &[]),
+        leak_counts_with_leak_runtime_env(&prog(20), "sumset_b", &[]),
+    ) {
+        // The node `mk` builds plus the 16-byte keep-packed box are the only allocations per assignment.
+        assert!(many - few <= 18 * 8 * 2 + 8, "assignment allocated beyond the node itself ({few} vs {many})");
+    }
+}
+
 /// True when `ir` allocates a sum node: the raw `lin_obj_alloc` call whose
 /// result is named `%sumnode*` (sealed records share the allocator but name theirs `%sealed_obj*`).
 pub(crate) fn has_sumnode_alloc(ir: &str) -> bool {
