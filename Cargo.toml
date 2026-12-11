@@ -7,6 +7,7 @@ members = [
     "crates/lin-ir",
     "crates/lin-codegen",
     "crates/lin-runtime",
+    "crates/lin-runtime-shared",
     "crates/lin-compile",
     "crates/lin",
     "crates/lin-lsp",

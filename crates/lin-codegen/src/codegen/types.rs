@@ -967,8 +967,6 @@ impl<'ctx> Codegen<'ctx> {
     /// The total (max-variant-sized) node byte size for a whole sum type. Every variant fits in one
     /// fixed-size node. `ty` must be a sum type (`is_sum_type`).
     pub(crate) fn sumnode_total_size(ty: &Type) -> u64 {
-        let canon = Type::sum_canon(ty);
-        let ty = &canon;
         let key = Self::sum_type_discriminant(ty).expect("sumnode_total_size on non-sum type");
         let variants = match ty {
             Type::Union(vs) => vs,
@@ -986,8 +984,6 @@ impl<'ctx> Codegen<'ctx> {
 
     /// The dense variant tag (declaration order) for the variant whose discriminant value is `disc`.
     pub(crate) fn sumnode_variant_tag(ty: &Type, disc: &str) -> Option<u32> {
-        let canon = Type::sum_canon(ty);
-        let ty = &canon;
         let key = Self::sum_type_discriminant(ty)?;
         let variants = match ty {
             Type::Union(vs) => vs,
@@ -1010,8 +1006,6 @@ impl<'ctx> Codegen<'ctx> {
         ty: &Type,
         disc: &str,
     ) -> Option<indexmap::IndexMap<String, Type>> {
-        let canon = Type::sum_canon(ty);
-        let ty = &canon;
         let key = Self::sum_type_discriminant(ty)?;
         let variants = match ty {
             Type::Union(vs) => vs,

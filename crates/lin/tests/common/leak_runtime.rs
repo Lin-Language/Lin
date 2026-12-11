@@ -79,6 +79,16 @@ pub fn stamp_matches(archive: &Path, want: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The shared-refcount flavour a script builds next to `archive` (linked into programs that spawn
+/// threads); the one stamp covers both archives, so each must carry it.
+fn shared_sibling(archive: &Path) -> PathBuf {
+    archive.with_file_name("liblin_runtime_shared.a")
+}
+
+fn both_fresh(archive: &Path, want: &str) -> bool {
+    stamp_matches(archive, want) && stamp_matches(&shared_sibling(archive), want) && shared_sibling(archive).exists()
+}
+
 /// The default leak-count archive path, rebuilt first if it exists but is stale. `None` when it is not
 /// built (callers skip, or fail under `LIN_REQUIRE_LEAKCOUNT_RUNTIME`). Panics with a clear message when a
 /// stale archive cannot be rebuilt; the outcome is cached, so later callers fail fast.
@@ -109,7 +119,7 @@ fn ensure_fresh(kind: Kind) -> Result<Option<PathBuf>, String> {
     let Some(want) = current_stamp(&ws, kind) else {
         return Ok(Some(archive));
     };
-    if stamp_matches(&archive, &want) {
+    if both_fresh(&archive, &want) {
         return Ok(Some(archive));
     }
     // Serialise the rebuild across threads and test binaries; re-check after taking the lock.
@@ -122,15 +132,16 @@ fn ensure_fresh(kind: Kind) -> Result<Option<PathBuf>, String> {
     lock.lock()
         .map_err(|e| format!("lock {} rebuild: {e}", kind.name()))?;
     let want = current_stamp(&ws, kind).unwrap_or(want);
-    if !stamp_matches(&archive, &want) {
+    if !both_fresh(&archive, &want) {
         eprintln!("{} runtime is stale; rebuilding ({})", kind.name(), kind.script());
         let _ = fs::remove_file(stamp_path(&archive));
+        let _ = fs::remove_file(stamp_path(&shared_sibling(&archive)));
         let ok = Command::new("sh")
             .arg(ws.join(kind.script()))
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        if !(ok && stamp_matches(&archive, &want)) {
+        if !(ok && both_fresh(&archive, &want)) {
             return Err(format!(
                 "{} runtime is stale and could not be rebuilt; run {}",
                 kind.name(),

@@ -84,8 +84,6 @@ impl<'ctx> Codegen<'ctx> {
 
     /// True when every payload slot of every variant of `sum_ty` can be compared by a generated function.
     pub(crate) fn sum_eq_supported(sum_ty: &Type) -> bool {
-        let canon = Type::sum_canon(sum_ty);
-        let sum_ty = &canon;
         let Some(disc_key) = Self::sum_type_discriminant(sum_ty) else { return false };
         let self_name = Self::sum_recursive_self_name(sum_ty);
         let Type::Union(variants) = sum_ty else { return false };
@@ -308,8 +306,6 @@ impl<'ctx> Codegen<'ctx> {
     /// slots are compared. A self-recursive child recurses to `EQ_MAX_DEPTH`, then the remainder is
     /// compared through the materialising runtime path.
     pub(crate) fn get_or_build_sum_eq(&mut self, sum_ty: &Type) -> FunctionValue<'ctx> {
-        let canon = Type::sum_canon(sum_ty);
-        let sum_ty = &canon;
         let key = format!("sum:{:?}", sum_ty.erase_lambda_sets());
         if let Some(f) = self.eq_fn_lookup(&key) {
             return f;
