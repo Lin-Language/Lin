@@ -224,14 +224,23 @@ fn unwind_facts<'a>(cx: &'a Cx) -> &'a UnwindFacts {
     cx.unwind_facts.get_or_init(|| {
         let func = cx.func;
         let mut released = HashSet::new();
+        let mut boxed = Vec::new();
         for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
             match i {
                 Instruction::Release { val, .. } => {
                     released.insert(*val);
                 }
+                Instruction::Coerce { dst, from_ty, to_ty, .. }
+                    if (from_ty.is_numeric() || matches!(from_ty, Type::Bool))
+                        && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box))
+                        && matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown) =>
+                {
+                    boxed.push(*dst);
+                }
                 _ => {}
             }
         }
+        let scalar_boxes: Vec<Temp> = boxed.into_iter().filter(|t| released.contains(t)).collect();
         let mut members: HashMap<Temp, Vec<Temp>> = HashMap::new();
         let mut cls = cx.cls.borrow_mut();
         let keys: Vec<Temp> = cls.parent.keys().copied().collect();
@@ -239,7 +248,7 @@ fn unwind_facts<'a>(cx: &'a Cx) -> &'a UnwindFacts {
             let r = cls.find(t);
             members.entry(r).or_default().push(t);
         }
-        UnwindFacts { released, members }
+        UnwindFacts { released, scalar_boxes, members }
     })
 }
 
@@ -252,11 +261,20 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
             _ => {}
         }
     }
-    if held.is_empty() {
-        return;
-    }
     let func = cx.func;
     let facts = unwind_facts(cx);
+    let boxes: Vec<Temp> = facts
+        .scalar_boxes
+        .iter()
+        .copied()
+        .filter(|t| {
+            let r = cx.rep(*t);
+            !post.contains_key(&r) && !pre.iter().any(|(p, _)| *p == r) && cx.live.is_live_before(block.id, k, *t)
+        })
+        .collect();
+    if held.is_empty() && boxes.is_empty() {
+        return;
+    }
     // Liveness is computed without the phis, so a value whose only later use is a successor's phi input (read on
     // the edge out of this block) looks dead here. It is still held, if it is defined before this instruction.
     let defined_from_here: HashSet<Temp> = block.instructions[nphi + k..].iter().flat_map(|i| instr_use_def(i).1).collect();
@@ -281,6 +299,9 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
         if let Some(t) = pick {
             out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell });
         }
+    }
+    for t in boxes {
+        out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: 1, shell: false });
     }
     if !out.is_empty() {
         out.sort_by_key(|r| r.temp.0);
@@ -431,6 +452,9 @@ struct Cx<'a> {
 struct UnwindFacts {
     /// Temps some `Release` takes a reference from.
     released: HashSet<Temp>,
+    /// Boxes a `Coerce` makes of a scalar (an `AnyVal` operand) and a `Release` frees: the model keeps no count for
+    /// them, but while one is live the function owns that allocation.
+    scalar_boxes: Vec<Temp>,
     /// The members of each alias class, by representative.
     members: HashMap<Temp, Vec<Temp>>,
 }
@@ -1210,9 +1234,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                         _ => None,
                     })
                     .collect();
-                if !pre.is_empty() {
-                    pending = Some((k, pre));
-                }
+                pending = Some((k, pre));
             }
         }
         // A view that holds no reference of its own is only valid while its container is unchanged. (Only the views of
@@ -2020,6 +2042,30 @@ mod tests {
         );
         let sets = unwind_sets(&f);
         assert_eq!(sets[&(BlockId(0), 2)][0].count, 1);
+    }
+
+    #[test]
+    fn a_boxed_scalar_operand_is_released_on_unwind_though_the_model_keeps_no_count_for_it() {
+        let any = Type::TypeVar(u32::MAX);
+        let f = func(
+            vec![blk(
+                0,
+                vec![
+                    Instruction::Const { dst: Temp(0), val: Const::Int(123456, Type::Int32) },
+                    Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: Type::Int32, to_ty: any.clone() },
+                    call(2, vec![Temp(1)]),
+                    Instruction::Release { val: Temp(1), ty: any.clone() },
+                ],
+                Terminator::Return(Some(Temp(2))),
+            )],
+            vec![],
+            vec![(Temp(0), Type::Int32), (Temp(1), any), (Temp(2), Type::Int32)],
+            Type::Int32,
+        );
+        let sets = unwind_sets(&f);
+        let at_call = sets.get(&(BlockId(0), 2)).expect("the call unwinds with the box live");
+        assert_eq!((at_call[0].temp, at_call[0].count, at_call[0].shell), (Temp(1), 1, false));
+        assert!(!sets.contains_key(&(BlockId(0), 1)), "the box does not exist before its Coerce");
     }
 
     #[test]
