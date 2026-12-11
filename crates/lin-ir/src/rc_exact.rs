@@ -163,6 +163,9 @@ pub struct UnwindRelease {
     pub ty: Type,
     pub count: u32,
     pub shell: bool,
+    /// For a cell this frame made and has not freed: `Some(stack)`, and `ty` is the type of its contents. The cleanup
+    /// does what `FreeCell` would.
+    pub cell: Option<bool>,
 }
 
 /// For every instruction that may fault, the references its function still holds when the instruction unwinds: the
@@ -262,14 +265,21 @@ fn unwind_facts<'a>(cx: &'a Cx) -> &'a UnwindFacts {
     cx.unwind_facts.get_or_init(|| {
         let func = cx.func;
         let mut released = HashSet::new();
+        let mut made: Vec<(Temp, Type, bool)> = Vec::new();
+        let mut freed: HashSet<Temp> = HashSet::new();
         for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
             match i {
                 Instruction::Release { val, .. } => {
                     released.insert(*val);
                 }
+                Instruction::MakeCell { dst, ty, stack, .. } => made.push((*dst, ty.clone(), *stack)),
+                Instruction::FreeCell { cell, .. } => {
+                    freed.insert(*cell);
+                }
                 _ => {}
             }
         }
+        let cells: Vec<(Temp, Type, bool)> = made.into_iter().filter(|(c, _, _)| freed.contains(c)).collect();
         let mut members: HashMap<Temp, Vec<Temp>> = HashMap::new();
         let mut cls = cx.cls.borrow_mut();
         let keys: Vec<Temp> = cls.parent.keys().copied().collect();
@@ -277,7 +287,7 @@ fn unwind_facts<'a>(cx: &'a Cx) -> &'a UnwindFacts {
             let r = cls.find(t);
             members.entry(r).or_default().push(t);
         }
-        UnwindFacts { released, members }
+        UnwindFacts { released, cells, members }
     })
 }
 
@@ -292,7 +302,9 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
     }
     let func = cx.func;
     let facts = unwind_facts(cx);
-    if held.is_empty() {
+    let open_cells: Vec<(Temp, Type, bool)> =
+        facts.cells.iter().filter(|(c, _, _)| cx.live.is_live_before(block.id, k, *c)).cloned().collect();
+    if held.is_empty() && open_cells.is_empty() {
         return;
     }
     // Liveness is computed without the phis, so a value whose only later use is a successor's phi input (read on
@@ -317,8 +329,11 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
         let live: Vec<Temp> = cands.into_iter().filter(|t| cx.live.is_live_before(block.id, k, *t) || phi_inputs.contains(t)).collect();
         let pick = live.iter().copied().find(|t| facts.released.contains(t)).or_else(|| live.first().copied());
         if let Some(t) = pick {
-            out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell });
+            out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell, cell: None });
         }
+    }
+    for (c, ty, stack) in open_cells {
+        out.push(UnwindRelease { temp: c, ty, count: 1, shell: false, cell: Some(stack) });
     }
     if !out.is_empty() {
         out.sort_by_key(|r| r.temp.0);
@@ -451,6 +466,9 @@ struct Cx<'a> {
     local_containers: HashSet<Temp>,
     cls: std::cell::RefCell<Classes>,
     live: Liveness,
+    /// Liveness with each phi kept as a bare definition of its result (its operands are uses on their own edges):
+    /// what is live just after a block's phis, with the phi results themselves defined and not live around a loop.
+    live_phi: Liveness,
     phis_of: HashMap<BlockId, usize>,
     /// Boxes made by a `Box` conversion of an existing value: they alias that value's payload, so
     /// freeing the shell moves nothing to an unbox of it.
@@ -473,6 +491,8 @@ struct Cx<'a> {
 struct UnwindFacts {
     /// Temps some `Release` takes a reference from.
     released: HashSet<Temp>,
+    /// The cells a `MakeCell` makes and a `FreeCell` frees, with their content type and whether they are stack cells.
+    cells: Vec<(Temp, Type, bool)>,
     /// The members of each alias class, by representative.
     members: HashMap<Temp, Vec<Temp>>,
 }
@@ -578,6 +598,18 @@ fn verify_fn_with(
             let mut f2 = func.clone();
             for b in &mut f2.blocks {
                 b.instructions.retain(|i| !matches!(i, Instruction::Phi { .. }));
+                b.instr_spans.clear();
+            }
+            Liveness::compute(&f2)
+        },
+        live_phi: {
+            let mut f2 = func.clone();
+            for b in &mut f2.blocks {
+                for i in b.instructions.iter_mut() {
+                    if let Instruction::Phi { dst, .. } = i {
+                        *i = Instruction::Const { dst: *dst, val: crate::ir::Const::Null };
+                    }
+                }
                 b.instr_spans.clear();
             }
             Liveness::compute(&f2)
@@ -735,7 +767,7 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
     }
     let mut st = exit.clone();
     let block = cx.func.block(succ).unwrap();
-    let live_after = cx.live.instr_live_before.get(&(succ, 0)).cloned().unwrap_or_default();
+    let live_after = cx.live_phi.instr_live_before.get(&(succ, nphi)).or_else(|| cx.live_phi.instr_live_before.get(&(succ, 0))).cloned().unwrap_or_default();
     // Read every incoming before writing any phi result (parallel-copy semantics).
     let mut results: Vec<(Temp, Option<Acct>, Option<Temp>)> = Vec::new();
     for i in &block.instructions[..nphi] {
@@ -1163,8 +1195,8 @@ fn view_links(func: &LinFunction, cls: &mut Classes) -> (Vec<(Temp, Temp)>, Hash
     let mut made: HashSet<Temp> = HashSet::new();
     for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         match i {
-            Instruction::FieldGet { dst, object, obj_ty, field, result_ty, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, obj_ty, field) && !tagged_open_object_field_read(obj_ty, field, result_ty) => views.push((*dst, *object)),
-            Instruction::SealedArrayFieldGet { dst, array, .. } | Instruction::BoxedArrayFieldGet { dst, array, .. } if is_tracked_temp(func, *dst) => views.push((*dst, *array)),
+            Instruction::FieldGet { dst, object, obj_ty, field, result_ty, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, obj_ty, field) && !tagged_open_object_field_read(obj_ty, field, result_ty) && !crate::rc_insert::sum_read_out_of_non_sum(result_ty, obj_ty, field) => views.push((*dst, *object)),
+            Instruction::SealedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } if is_tracked_temp(func, *dst) && !crate::rc_insert::sum_read_out_of_non_sum(result_ty, arr_ty, field) => views.push((*dst, *array)),
             Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. } if is_tracked_temp(func, *dst) && !index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => views.push((*dst, *object)),
             Instruction::MakeObject { dst, stack: false, .. } | Instruction::MakeArray { dst, .. } => {
                 made.insert(cls.find(*dst));
@@ -1219,7 +1251,7 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
             let cty = ty_of(func, c);
             cx.rep(*object) == rc || (!local && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
         }
-        Instruction::CellSet { .. } | Instruction::GlobalValSet { .. } => !local,
+        Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } => !local && !crate::rc_insert::scalar_only_slot(ty),
         Instruction::Call { args, .. } => {
             if cx.writes.call_leaves_heap(&func.temp_types, instr) {
                 return false;
@@ -1342,7 +1374,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 // consumes the operand's reference instead.
                 let _ = (spreads, computed_fields);
                 for (i, (_, t)) in fields.iter().enumerate() {
-                    if crate::rc_insert::record_literal_field_moves(func, *dst, fields, i) {
+                    if crate::rc_insert::record_literal_consumes_field(func, *dst, fields, i) {
                         consume_if_tracked(cx, &mut st, *t, block, sink, "a record literal field");
                     }
                 }
@@ -1350,11 +1382,13 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                 }
             }
-            Instruction::MakeArray { dst, elements, .. } => {
+            Instruction::MakeArray { dst, elements, elem_ty, .. } => {
+                // The array's element SLOT decides, as codegen stores it: a packed-record slot copies the
+                // element (the record keeps the caller's reference); every other slot (a raw nullable
+                // record `T | Null`, a boxed `Named`, `String`, ...) takes the element's reference over.
+                let copies = crate::lower::is_sealed_scalar_repr(elem_ty);
                 for t in elements {
-                    // A packed record element is stored by a retaining copy (the record keeps the
-                    // caller's reference); every other refcounted element is moved in.
-                    if !crate::lower::is_sealed_scalar_repr(&ty_of(func, *t)) {
+                    if !copies {
                         consume_if_tracked(cx, &mut st, *t, block, sink, "an array element store");
                     }
                 }
@@ -1497,7 +1531,14 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
 
             // ---- borrowed reads ----
             Instruction::FieldGet { dst, object, obj_ty, field, result_ty, .. }
-                if field_get_fresh(func, *object, obj_ty, field) || tagged_open_object_field_read(obj_ty, field, result_ty) =>
+                if field_get_fresh(func, *object, obj_ty, field) || tagged_open_object_field_read(obj_ty, field, result_ty) || crate::rc_insert::sum_read_out_of_non_sum(result_ty, obj_ty, field) =>
+            {
+                if is_tracked_temp(func, *dst) {
+                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                }
+            }
+            Instruction::SealedArrayFieldGet { dst, arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { dst, arr_ty, result_ty, field, .. }
+                if crate::rc_insert::sum_read_out_of_non_sum(result_ty, arr_ty, field) =>
             {
                 if is_tracked_temp(func, *dst) {
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
@@ -1628,6 +1669,11 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
 
 /// Entry point wired into `rc_verify::verify_if_enabled` for `LIN_VERIFY_RC=exact[-report]`.
 pub fn report(module: &LinModule, where_: &str, fail: bool) {
+    // The verifier models the plan `rc_insert` makes; with classes deliberately cut off
+    // (`LIN_RC_INSERT_CLASSES`) the lowerer's fallback RC runs instead and there is no plan to check.
+    if std::env::var_os("LIN_RC_INSERT_CLASSES").is_some() {
+        return;
+    }
     let (violations, cov) = verify_module_with_coverage(module);
     if std::env::var("LIN_VERIFY_RC_COVERAGE").is_ok() {
         eprintln!("[rc-exact] {where_}: tracked {}/{} refcounted temp classes", cov.tracked_classes, cov.heap_classes);
@@ -2100,6 +2146,29 @@ mod tests {
         let at_call = sets.get(&(BlockId(0), 2)).expect("the call unwinds with the box live");
         assert_eq!((at_call[0].temp, at_call[0].count, at_call[0].shell), (Temp(1), 1, false));
         assert!(!sets.contains_key(&(BlockId(0), 1)), "the box does not exist before its Coerce");
+    }
+
+    #[test]
+    fn a_cell_the_frame_has_not_freed_is_released_on_unwind() {
+        let f = func(
+            vec![blk(
+                0,
+                vec![
+                    make(0),
+                    Instruction::MakeCell { dst: Temp(1), init: Temp(0), ty: arr_ty(), stack: false },
+                    call(2, vec![]),
+                    Instruction::FreeCell { cell: Temp(1), ty: arr_ty(), stack: false },
+                ],
+                Terminator::Return(Some(Temp(2))),
+            )],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Int64), (Temp(2), Type::Int32)],
+            Type::Int32,
+        );
+        let sets = unwind_sets(&f);
+        let at_call = &sets[&(BlockId(0), 2)];
+        assert!(at_call.iter().any(|r| r.temp == Temp(1) && r.cell == Some(false)), "the unfreed cell is in the set: {at_call:?}");
+        assert!(!sets.contains_key(&(BlockId(0), 3)), "a FreeCell does not fault");
     }
 
     #[test]

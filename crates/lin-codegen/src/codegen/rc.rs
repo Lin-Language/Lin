@@ -27,7 +27,7 @@ use lin_common::tags::MAX_DROP_DEPTH;
 /// The cleanup block of the instructions that unwind while holding the same references: it releases them and
 /// resumes the unwind. `used` is set when some `invoke` was routed to it; an unused block is deleted.
 pub(crate) struct UnwindPad<'ctx> {
-    pub key: Vec<(usize, u32, bool)>,
+    pub key: Vec<(usize, u32, bool, Option<bool>)>,
     pub block: inkwell::basic_block::BasicBlock<'ctx>,
     pub used: std::rc::Rc<std::cell::Cell<bool>>,
     pub items: Vec<UnwindItem<'ctx>>,
@@ -43,6 +43,8 @@ pub(crate) struct UnwindItem<'ctx> {
     pub repr: Repr,
     pub count: u32,
     pub shell: bool,
+    /// A cell the frame made and has not freed (`Some(stack)`; `ty` is its contents): released as `FreeCell` does.
+    pub cell: Option<bool>,
 }
 
 impl<'ctx> Codegen<'ctx> {
@@ -76,6 +78,19 @@ impl<'ctx> Codegen<'ctx> {
             let personality = self.eh_personality();
             let lp = self.builder.build_landing_pad(lp_ty, personality, &[], true, "unwind_lp").unwrap();
             for item in &pad.items {
+                if let Some(stack) = item.cell {
+                    if stack {
+                        if Self::ty_is_concrete_rc(&item.ty) || Self::is_union_type(&item.ty) {
+                            let llvm_ty = self.llvm_type(&item.ty);
+                            let old = self.builder.load(llvm_ty, item.val.into_pointer_value(), "unwind_cell_final");
+                            self.emit_release(old, &item.ty);
+                        }
+                    } else {
+                        let rel_fn = self.get_or_declare_fn("lin_cell_release", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                        self.builder.call(rel_fn, &[item.val.into_pointer_value().into()], "");
+                    }
+                    continue;
+                }
                 if let Some(f) = item.release_fn {
                     self.builder.call(f, &[item.val.into()], "");
                     continue;
@@ -107,7 +122,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         let outer = super::builder_ext::unwind_site();
         // `ty` and `repr` are never read: an item with a `release_fn` is released by calling it, not by type.
-        let mut items = vec![UnwindItem { val, release_fn: Some(release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false }];
+        let mut items = vec![UnwindItem { val, release_fn: Some(release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false, cell: None }];
         items.extend(self.unwind_items.iter().cloned());
         let block = self.context.append_basic_block(llvm_fn, "unwind");
         let used = std::rc::Rc::new(std::cell::Cell::new(false));

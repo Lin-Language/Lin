@@ -1739,11 +1739,11 @@ impl<'ctx> Codegen<'ctx> {
                                     && !v.into_pointer_value().is_const()
                                     && !slice_byte_map.contains_key(&r.temp)
                                     && (!r.shell || matches!(repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown));
-                                owned.then(|| UnwindItem { val: v, release_fn: None, ty: r.ty.clone(), repr, count: r.count, shell: r.shell })
+                                owned.then(|| UnwindItem { val: v, release_fn: None, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell })
                             })
                             .collect();
                         if !items.is_empty() {
-                            let key: Vec<(usize, u32, bool)> = items.iter().map(|i| (inkwell::values::AsValueRef::as_value_ref(&i.val) as usize, i.count, i.shell)).collect();
+                            let key: Vec<(usize, u32, bool, Option<bool>)> = items.iter().map(|i| (inkwell::values::AsValueRef::as_value_ref(&i.val) as usize, i.count, i.shell, i.cell)).collect();
                             let at = match unwind_pads.iter().position(|p| p.key == key) {
                                 Some(i) => i,
                                 None => {
