@@ -111,7 +111,7 @@ fn mentions_sealed(ty: &Type) -> bool {
 /// re-coerce cannot reconstruct.
 fn combinator_unsound_over_sealed(name: &str) -> bool {
     matches!(name,
-        "sort" | "sortBy" | "minBy" | "maxBy" | "partition"
+        "sort"
         | "reverse" | "unique" | "take" | "drop" | "filter"
         | "slice" | "chunk" | "zip")
 }
