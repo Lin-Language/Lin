@@ -322,6 +322,8 @@ impl<'ctx> Codegen<'ctx> {
     /// both the SumDesc table and the generated per-type drop function. `None` when `sum_ty` is not
     /// a sum type.
     pub(crate) fn sumnode_variant_heap_slots(sum_ty: &Type) -> Option<Vec<Vec<(u64, u32, bool, Type)>>> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let disc_key = Self::sum_type_discriminant(sum_ty)?;
         let self_name = Self::sum_recursive_self_name(sum_ty);
         let variants = match sum_ty {
@@ -370,6 +372,8 @@ impl<'ctx> Codegen<'ctx> {
     /// drop walk recurses into). Variant order matches the union's declaration order (the inline tag
     /// indexes it). Cached by the sum type's `Debug` shape so identical sum types share one descriptor.
     pub(crate) fn sumnode_descriptor(&mut self, sum_ty: &Type) -> inkwell::values::PointerValue<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
         let per_variant: Vec<Vec<(u64, u32)>> = match Self::sumnode_variant_heap_slots(sum_ty) {
@@ -1883,6 +1887,8 @@ impl<'ctx> Codegen<'ctx> {
         disc: &str,
         field_vals: &[(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)],
     ) -> BasicValueEnum<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let total = Self::sumnode_total_size(sum_ty);
         let tag = Self::sumnode_variant_tag(sum_ty, disc).expect("sumnode_construct: unknown variant");
         let payload_fields = Self::sumnode_variant_by_disc(sum_ty, disc)
@@ -2079,6 +2085,8 @@ impl<'ctx> Codegen<'ctx> {
         sum_ty: &Type,
         result_ty: &Type,
     ) -> BasicValueEnum<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let disc_key = match Self::sum_type_discriminant(sum_ty) {
             Some(k) => k,
             None => return self.null_value_for(result_ty),
@@ -2220,6 +2228,8 @@ impl<'ctx> Codegen<'ctx> {
         field: &str,
         sum_ty: &Type,
     ) -> BasicValueEnum<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let disc_key = match Self::sum_type_discriminant(sum_ty) {
             Some(k) => k,
@@ -2353,6 +2363,8 @@ impl<'ctx> Codegen<'ctx> {
     /// const offset, never released here); the per-field box shells are reclaimed after `map_set`
     /// retains. Memoized by the sum type's shape so it is emitted once.
     pub(crate) fn get_or_build_sumnode_materializer(&mut self, sum_ty: &Type) -> inkwell::values::FunctionValue<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("sumnode_materialize: not a sum type");
@@ -2541,6 +2553,8 @@ impl<'ctx> Codegen<'ctx> {
         sum_ty: &Type,
         target_fields: &indexmap::IndexMap<String, Type>,
     ) -> BasicValueEnum<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("sumnode_project: not a sum type");
         // The target variant's discriminant value (its StrLit in target_fields).
         let disc_val = match target_fields.get(&disc_key) {
@@ -2633,7 +2647,11 @@ impl<'ctx> Codegen<'ctx> {
             // map, materialised for a record); the projector reads it by key, then we drop it.
             let container = self.builder.call(self.rt.map_force, &[src.into()], "sumnode_pfb_unbox").try_as_basic_value().unwrap_basic();
             let func = self.get_or_build_sumnode_projector(sum_ty);
-            let proj = self.builder.call(func, &[container.into()], "sumnode_pfb").try_as_basic_value().unwrap_basic();
+            let map_release = self.rt.map_release;
+            let proj = self
+                .with_unwind_release(container, map_release, |cg| cg.builder.call(func, &[container.into()], "sumnode_pfb"))
+                .try_as_basic_value()
+                .unwrap_basic();
             self.builder.call(self.rt.map_release, &[container.into()], "");
             let proj_pred = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(merge_bb);
@@ -2890,6 +2908,8 @@ impl<'ctx> Codegen<'ctx> {
     /// object), and `sumnode_construct`s the +1 node. The reverse of the materializer. Memoized by the
     /// sum type's shape so it is emitted once and the recursion terminates at runtime.
     pub(crate) fn get_or_build_sumnode_projector(&mut self, sum_ty: &Type) -> inkwell::values::FunctionValue<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("project_from_boxed: not a sum type");
         let self_name = Self::sum_recursive_self_name(sum_ty);
@@ -3096,12 +3116,10 @@ impl<'ctx> Codegen<'ctx> {
         // No source location: the projector is shared by every narrowing site of this sum type, so
         // there is no single span to report (`lin_panic`'s `0:0` was a fake one).
         //
-        // LEAK NOTE: a fault inside an async/worker/server boundary unwinds through compiled frames
-        // that have no cleanups, so EVERY refcounted value owned by every unwound Lin frame leaks when
-        // the fault is caught as an `Error`: the callers' forced map and this and ancestor projector
-        // frames' already-projected fields, but equally anything else those frames held (it is not
-        // specific to this projector, #439). Faults at the top level exit the process, so nothing
-        // leaks there.
+        // LEAK NOTE: this projector is emitted by hand, not lowered from IR, so it has no unwind cleanup
+        // (#439): when the fault is caught at an async/worker/server boundary, the fields this and the
+        // ancestor projector frames already projected are not released. The lowered frames that called it
+        // do release what they own.
         self.builder.call(self.rt.type_fault, &[nomatch_msg.into()], "");
         self.builder.unreachable();
         self.builder.position_at_end(merge_bb);

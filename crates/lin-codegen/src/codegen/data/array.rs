@@ -583,7 +583,8 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn sealed_ptr_array_alloc(&mut self, cap: inkwell::values::IntValue<'ctx>, fields: &indexmap::IndexMap<String, Type>, name: &str) -> BasicValueEnum<'ctx> {
         let named_desc = self.sealed_named_descriptor(fields);
         let heap_desc = self.sealed_descriptor(fields);
-        self.builder.call(self.rt.sealed_ptr_array_alloc_d, &[cap.into(), named_desc.into(), heap_desc.into()], name)
+        let elem_drop = self.sealed_array_drop_fn(fields).as_global_value().as_pointer_value();
+        self.builder.call(self.rt.sealed_ptr_array_alloc_d, &[cap.into(), named_desc.into(), heap_desc.into(), elem_drop.into()], name)
             .try_as_basic_value().unwrap_basic()
     }
 

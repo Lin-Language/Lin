@@ -23098,6 +23098,7 @@ fn build_ir(source: &str) -> String {
         .env("LIN_NO_OPT", "1")
         // IR-shape assertions are about the un-instrumented IR (ASan adds allocas/calls).
         .env_remove("LIN_SANITIZE")
+        .env_remove("LIN_UNWIND_PADS")
         .current_dir(&ws)
         .output()
         .expect("failed to invoke lin binary");
@@ -44485,7 +44486,8 @@ print(f())
     assert_eq!(out, vec!["world2"]);
 }
 
-/// A closure stored in the `var` it captures: the call works.
+/// A closure stored in the `var` it captures: the call works. The cycle (cell -> closure -> env -> cell, ADR-114) is
+/// broken before the function returns so the program is leak-free under the sanitizer.
 #[test]
 fn test_recursive_closure_through_captured_var_works() {
     let out = run(r##"import { print } from "std/io"
@@ -44493,7 +44495,9 @@ import { toString } from "std/string"
 val total = (n: Int32): Int32 =>
   var f = (k: Int32): Int32 => 0
   f = (k: Int32): Int32 => if k == 0 then 0 else k + f(k - 1)
-  f(n)
+  val r = f(n)
+  f = (k: Int32): Int32 => 0
+  r
 print(toString(total(10)))
 "##);
     assert_eq!(out, vec!["55"]);
@@ -53037,6 +53041,14 @@ val leftOfRight = (t: T | Null): Int32 =>
     if r == null then -2 else
       val l = r["l"]
       if l == null then -3 else l["k"]
+val cut = (n: Node | Null): Null =>
+  if n == null then null else
+    n["next"] = null
+    null
+val cutT = (t: T | Null): Null =>
+  if t == null then null else
+    t["r"] = null
+    null
 val bump = (n: Node | Null): Null =>
   if n == null then null else
     val nx = n["next"]
@@ -53049,13 +53061,21 @@ val main = (): Null =>
   a["next"] = b
   val ca = conv(a)
   print(walk(ca, 5, ""))
+  cut(ca)
+  a["next"] = null
   var s: NodeR = { "name": "s", "next": null, "v": 1 }
   s["next"] = s
-  print(walk(conv(s), 3, ""))
+  val cs = conv(s)
+  print(walk(cs, 3, ""))
+  cut(cs)
+  s["next"] = null
   var t: TR = { "k": 1, "r": null, "l": null }
   val u: TR = { "k": 2, "r": null, "l": t }
   t["r"] = u
-  print(leftOfRight(convT(t)))
+  val ct = convT(t)
+  print(leftOfRight(ct))
+  cutT(ct)
+  t["r"] = null
   val tail: Node2 = { "next": null, "name": "y", "v": 2 }
   val h: Node2 = { "next": tail, "name": "x", "v": 1 }
   bump(conv2(h))
@@ -55820,7 +55840,7 @@ fn test_formerly_untaken_shapes_are_managed_by_the_pass_alone() {
 }
 
 #[test]
-fn test_field_write_through_sum_typed_var_is_a_compile_error() {
+fn test_field_write_through_sum_typed_var_needs_a_narrowed_variant() {
     let prelude = r#"type Nil = { "k": "nil" }
 type Cons = { "k": "cons", "v": Int64, "rest": L }
 type L = Nil | Cons
@@ -55829,12 +55849,130 @@ var a: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
     let msg = "cannot assign to a field of a sum-typed value";
     for body in [
         "a[\"v\"] = 99\n",
-        "if a is Cons then\n  a[\"v\"] = 99\n",
-        "if a[\"k\"] == \"cons\" then\n  a[\"v\"] = 99\n",
         "if a is Cons then\n  a[\"rest\"][\"k\"] = \"nil\"\n",
+        "if a is Cons then\n  a[\"k\"] = \"nil\"\n",
+        "if a is Cons then\n  a[\"nope\"] = 1\n",
+        "if a is Nil then\n  a[\"v\"] = 1\n",
     ] {
         let err = run_expect_err(&format!("{prelude}{body}"));
         assert!(err.contains(msg), "{body}: got: {err}");
+    }
+    let err = run_expect_err(&format!("{prelude}if a is Cons then\n  a[\"v\"] = \"x\"\n"));
+    assert!(!err.contains(msg) && err.contains("Int64"), "wrong value type: {err}");
+}
+
+/// #699 review: a closure made while a `var`'s variant hint is active must not keep the hint, since the
+/// var can be reassigned before the closure runs. An immutable binding keeps it (it cannot change variant).
+#[test]
+fn test_sum_variant_hint_does_not_cross_into_a_closure_over_a_var() {
+    let prelude = r#"type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+"#;
+    let err = run_expect_err(&format!(
+        "{prelude}var a: L = {{ \"k\": \"cons\", \"v\": 1, \"rest\": {{ \"k\": \"nil\" }} }}
+var setter = () => null
+if a is Cons then
+  setter = () => a[\"v\"] = 5
+a = {{ \"k\": \"nil\" }}
+setter()
+"
+    ));
+    assert!(err.contains("cannot assign to a field of a sum-typed value"), "got: {err}");
+    let out = run(&format!(
+        "import {{ print }} from \"std/io\"
+import {{ toString }} from \"std/string\"
+{prelude}val a: L = {{ \"k\": \"cons\", \"v\": 1, \"rest\": {{ \"k\": \"nil\" }} }}
+var setter = () => null
+if a is Cons then
+  setter = () => a[\"v\"] = 5
+setter()
+print(toString(a[\"v\"]))
+"
+    ));
+    assert_eq!(out, vec!["5"]);
+}
+
+/// #699: a field write to a sum-typed place narrowed to one variant (by `is`, a `match` arm or a
+/// discriminant test) writes into the node itself; the write is visible through the place and through
+/// any other binding of the same value, exactly like a record field write.
+#[test]
+fn test_narrowed_sum_field_write_is_in_place_and_shared_like_a_record() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "name": String, "rest": L }
+type L = Nil | Cons
+type R = { "v": Int64, "name": String }
+val run = (): Null =>
+  var a: L = { "k": "cons", "v": 1, "name": "a", "rest": { "k": "nil" } }
+  val b: L = a
+  if a is Cons then
+    a["v"] = 5
+    a["name"] = "renamed"
+  print(toString(b["v"]))
+  print(toString(b["name"]))
+  val r: R = { "v": 1, "name": "a" }
+  val r2: R = r
+  r["v"] = 5
+  r["name"] = "renamed"
+  print(toString(r2["v"]))
+  print(toString(r2["name"]))
+  match a
+    is Cons => a["v"] = 100
+    else => null
+  print(toString(a["v"]))
+  if a["k"] == "cons" then a["v"] = 101
+  print(toString(a["v"]))
+  if a is Cons then a["rest"] = { "k": "cons", "v": 7, "name": "tail", "rest": { "k": "nil" } }
+  match a
+    is Cons =>
+      match a["rest"]
+        is Cons => print(toString(a["rest"]["v"]))
+        else => print("nil")
+    else => print("none")
+  range(0, 3).for(i =>
+    if a is Cons then a["v"] = (a["v"] ?? 0) + i
+  )
+  print(toString(a["v"]))
+  null
+run()
+"##);
+    assert_eq!(out, vec!["5", "renamed", "5", "renamed", "100", "101", "7", "104"]);
+}
+
+/// #699: repeated field writes to a node, with the old heap values released, do not leak.
+#[test]
+fn test_narrowed_sum_field_write_does_not_leak() {
+    let program = |n: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range }} from "std/iter"
+type Nil = {{ "k": "nil" }}
+type Cons = {{ "k": "cons", "v": Int64, "name": String, "rest": L }}
+type L = Nil | Cons
+val once = (i: Int32): Int64 =>
+  var a: L = {{ "k": "cons", "v": 1, "name": "n${{i}}", "rest": {{ "k": "nil" }} }}
+  if a is Cons then
+    a["name"] = "m${{i}}"
+    a["rest"] = {{ "k": "cons", "v": i, "name": "t", "rest": {{ "k": "nil" }} }}
+    a["v"] = a["v"] ?? 0
+  match a
+    is Cons => a["v"]
+    else => 0
+var total: Int64 = 0
+range(0, {n}).for(i => total = total + once(i))
+print(toString(total))
+"##
+        )
+    };
+    let small = live_allocs_with_leak_runtime(&program(1000), "sumwrite_a");
+    let big = live_allocs_with_leak_runtime(&program(3000), "sumwrite_b");
+    match (small, big) {
+        (Some(a), Some(b)) => assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})"),
+        _ => eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)"),
     }
 }
 
@@ -57068,6 +57206,124 @@ fn test_recursive_record_array_field_writes_through_packed_params_and_aliases_ar
             return;
         };
         assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+/// #692: a sum literal assigned to a sum-typed `var`, or returned from an un-annotated `reduce`
+/// callback whose accumulator is a sum, is built straight into a packed node. Each step costs about one
+/// allocation (the node), not a sealed record plus a materialized and re-projected chain.
+#[test]
+fn test_sum_literal_through_var_and_reduce_allocates_one_node_per_step() {
+    let program = |n: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range, reduce }} from "std/iter"
+type Nil = {{ "k": "nil" }}
+type Cons = {{ "k": "cons", "v": Int64, "rest": L }}
+type L = Nil | Cons
+val viaVar = (n: Int32): Int64 =>
+  var acc: L = {{ "k": "nil" }}
+  range(0, n).for(i => acc = {{ "k": "cons", "v": i, "rest": acc }})
+  match acc
+    is Cons => acc["v"]
+    else => 0
+val viaReduce = (n: Int32): Int64 =>
+  val nil: L = {{ "k": "nil" }}
+  val r: L = range(0, n).reduce(nil, (a, i) => {{ "k": "cons", "v": i, "rest": a }})
+  match r
+    is Cons => r["v"]
+    else => 0
+print(toString(viaVar({n}) + viaReduce({n})))
+"##
+        )
+    };
+    assert_eq!(run(&program(1000)), vec!["1998"]);
+    assert_eq!(run(&program(3000)), vec!["5998"]);
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let small = leak_counts_with_leak_runtime_env(&program(1000), "sumalloc_a", &[]);
+    let big = leak_counts_with_leak_runtime_env(&program(3000), "sumalloc_b", &[]);
+    let (Some((_, total_a)), Some((_, total_b))) = (small, big) else {
+        panic!("leak-count runtime not built (scripts/build-leakcount-runtime.sh)");
+    };
+    let per_step = (total_b - total_a) as f64 / 2000.0;
+    assert!(per_step <= 3.5, "{per_step} allocations per step for two chains (expected about 3)");
+}
+
+/// #692 review: an un-annotated reduce callback whose body is not a variant record of the accumulator sum
+/// (a generic call, an `AnyVal` read, another variant) is left alone.
+#[test]
+fn test_reduce_callback_with_generic_or_anyval_body_keeps_its_own_return_type() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+val pick = <T>(x: T, i: Int32): T => x
+val nil: L = { "k": "nil" }
+val viaGeneric: L = range(0, 5).reduce(nil, (a, i) => pick(a, i))
+val viaAnyVal: L = range(0, 5).reduce(nil, (a: L, i: Int32): L => if i > 100 then { "k": "nil" } else a)
+val grown: L = range(0, 5).reduce(nil, (a, i) => { "k": "cons", "v": i, "rest": a })
+print(toString(viaGeneric["k"]))
+print(toString(viaAnyVal["k"]))
+print(toString(grown["v"]))
+"##);
+    assert_eq!(out, vec!["nil", "nil", "4"]);
+}
+
+const DROP_RECORD_ARRAYS: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, slice, length } from "std/array"
+type Tok = { "kind": String, "text": String }
+type Pt = { "x": Int32, "y": Int32 }
+type Line = { "name": String, "from": Pt, "to": Pt }
+val mkTok = (i: Int32): Tok => { "kind": "k${i}", "text": "t${i}" }
+val mkLine = (i: Int32): Line => { "name": "n${i}", "from": { "x": i, "y": 0 }, "to": { "x": 0, "y": i } }
+var kept = 0
+range(0, COUNT).for(r =>
+  val toks: Tok[] = []
+  val pts: Pt[] = []
+  val lines: Line[] = []
+  range(0, 20).for(i =>
+    push(toks, mkTok(i))
+    push(pts, { "x": i, "y": r })
+    push(lines, mkLine(i))
+  )
+  val shared = mkTok(r)
+  val again: Tok[] = []
+  push(again, shared)
+  push(again, shared)
+  val part = toks.slice(2, 9)
+  kept = kept + length(part) + length(again) + length(pts) + length(lines)
+)
+print(kept)
+"#;
+
+#[test]
+fn test_generated_array_elem_drop_does_not_leak() {
+    let prog = |n: u32| DROP_RECORD_ARRAYS.replace("COUNT", &n.to_string());
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(1), "drop_arr_a"),
+        live_allocs_with_leak_runtime(&prog(40), "drop_arr_b"),
+    ) else {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none(),
+            "LIN_REQUIRE_LEAKCOUNT_RUNTIME is set but the leak-count runtime is not built"
+        );
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with iteration count ({a} -> {b}): an array element drop leaks");
+}
+
+#[test]
+fn test_generated_array_elem_drop_under_asan() {
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(&DROP_RECORD_ARRAYS.replace("COUNT", "30"), asan, asan) {
+            assert_eq!(out, vec!["1470"]);
+        }
     }
 }
 

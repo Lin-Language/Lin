@@ -13,7 +13,111 @@ pub(crate) const IMMORTAL_RC: u32 = 0x8000_0000;
 
 use lin_common::tags::MAX_DROP_DEPTH;
 
+/// The cleanup block of the instructions that unwind while holding the same references: it releases them and
+/// resumes the unwind. `used` is set when some `invoke` was routed to it; an unused block is deleted.
+pub(crate) struct UnwindPad<'ctx> {
+    pub key: Vec<(usize, u32, bool)>,
+    pub block: inkwell::basic_block::BasicBlock<'ctx>,
+    pub used: std::rc::Rc<std::cell::Cell<bool>>,
+    pub items: Vec<UnwindItem<'ctx>>,
+}
+
+/// One reference-holding value a cleanup block drops: released `count` times, or, for `shell`, only its box freed.
+#[derive(Clone)]
+pub(crate) struct UnwindItem<'ctx> {
+    pub val: BasicValueEnum<'ctx>,
+    /// Release by calling this function on `val` (a value codegen itself holds, with no IR temp).
+    pub release_fn: Option<FunctionValue<'ctx>>,
+    pub ty: Type,
+    pub repr: Repr,
+    pub count: u32,
+    pub shell: bool,
+}
+
 impl<'ctx> Codegen<'ctx> {
+    /// Fill the cleanup blocks of one function: each releases what its instructions hold, then resumes the
+    /// unwind to the async boundary that catches it. Blocks no `invoke` unwinds to are removed.
+    pub(crate) fn emit_unwind_pads(
+        &mut self,
+        llvm_fn: FunctionValue<'ctx>,
+        func: &lin_ir::ir::LinFunction,
+        pads: Vec<UnwindPad<'ctx>>,
+        tco_owns: &[Option<PointerValue<'ctx>>],
+        param_allocs: &[PointerValue<'ctx>],
+    ) {
+        super::builder_ext::set_unwind_site(None);
+        let mut any = false;
+        for pad in pads {
+            if !pad.used.get() {
+                let _ = unsafe { pad.block.delete() };
+                continue;
+            }
+            any = true;
+            if let Some(last) = llvm_fn.get_last_basic_block() {
+                if last != pad.block {
+                    let _ = pad.block.move_after(last);
+                }
+            }
+            self.builder.position_at_end(pad.block);
+            self.set_fallback_debug_location(func.id);
+            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+            let lp_ty = self.context.struct_type(&[ptr_ty.into(), self.context.i32_type().into()], false);
+            let personality = self.eh_personality();
+            let lp = self.builder.build_landing_pad(lp_ty, personality, &[], true, "unwind_lp").unwrap();
+            for item in &pad.items {
+                if let Some(f) = item.release_fn {
+                    self.builder.call(f, &[item.val.into()], "");
+                    continue;
+                }
+                if item.shell {
+                    let free_box = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                    self.builder.call(free_box, &[item.val.into()], "");
+                    continue;
+                }
+                for _ in 0..item.count {
+                    self.emit_release_repr(item.val, &item.ty, &item.repr);
+                }
+            }
+            // A tail-call slot the loop owns holds a reference nothing else releases.
+            self.emit_tco_release_exit(func, llvm_fn, tco_owns, param_allocs);
+            self.builder.build_resume(lp).unwrap();
+        }
+        if any {
+            llvm_fn.set_personality_function(self.eh_personality());
+        }
+    }
+
+    /// Run `body` with an unwind of its calls that also releases `val` with `release_fn`: a value codegen holds for
+    /// the duration of the call (a forced map, a clone) that has no IR temp and so is not in the instruction's set.
+    pub(crate) fn with_unwind_release<R>(&mut self, val: BasicValueEnum<'ctx>, release_fn: FunctionValue<'ctx>, body: impl FnOnce(&mut Self) -> R) -> R {
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        if !(self.uses_async && self.unwind_pads) || !val.is_pointer_value() || self.unwind_owner != Some(llvm_fn) {
+            return body(self);
+        }
+        let outer = super::builder_ext::unwind_site();
+        // `ty` and `repr` are never read: an item with a `release_fn` is released by calling it, not by type.
+        let mut items = vec![UnwindItem { val, release_fn: Some(release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false }];
+        items.extend(self.unwind_items.iter().cloned());
+        let block = self.context.append_basic_block(llvm_fn, "unwind");
+        let used = std::rc::Rc::new(std::cell::Cell::new(false));
+        super::builder_ext::set_unwind_site(Some((block, llvm_fn, used.clone())));
+        let result = body(self);
+        super::builder_ext::set_unwind_site(outer);
+        if used.get() {
+            self.extra_unwind_pads.push(UnwindPad { key: Vec::new(), block, used, items });
+        } else {
+            let _ = unsafe { block.delete() };
+        }
+        result
+    }
+
+    fn eh_personality(&self) -> FunctionValue<'ctx> {
+        let i32_ty = self.context.i32_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let ty = i32_ty.fn_type(&[i32_ty.into(), i32_ty.into(), self.context.i64_type().into(), ptr_ty.into(), ptr_ty.into()], false);
+        self.get_or_declare_fn("rust_eh_personality", ty)
+    }
+
     // ── Inline RC retain ───────────────────────────────────────────────────────────────────────────
     //
     // Emits the retain body inline (single-instruction inc + IMMORTAL guard) so that LLVM's
@@ -322,6 +426,8 @@ impl<'ctx> Codegen<'ctx> {
     /// Self-recursive children recurse directly below `MAX_DROP_DEPTH` and finish in the runtime's
     /// iterative path beyond it.
     pub(crate) fn sumnode_drop_fn(&mut self, sum_ty: &Type) -> Option<FunctionValue<'ctx>> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let variants = Self::sumnode_variant_heap_slots(sum_ty)?;
         if variants.iter().all(|v| v.is_empty()) {
             return None;
@@ -477,6 +583,59 @@ impl<'ctx> Codegen<'ctx> {
         }
         self.leave_helper_fn_dbg(saved_dbg);
         Some(f)
+    }
+
+    /// The generated element-drop loop `void(slots: ptr, len: i64)` of a pointer-backed record array
+    /// whose element layout is `fields`: releases one reference to each of the `len` records in
+    /// `slots` (null-safe), running the record's generated drop function at zero. Stored in the array
+    /// header (`elem_drop`) so `lin_array_release` needs no per-element descriptor walk.
+    pub(crate) fn sealed_array_drop_fn(&mut self, fields: &indexmap::IndexMap<String, Type>) -> FunctionValue<'ctx> {
+        let name = format!("__dropA_{}", Self::sealed_drop_key(fields));
+        if let Some(f) = self.module.get_function(&name) {
+            return f;
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let void_ty = self.context.void_type();
+        let f = self.module.add_function(
+            &name,
+            void_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false),
+            Some(inkwell::module::Linkage::Internal),
+        );
+        self.mark_user_fn_nounwind(f);
+        let saved_bb = self.builder.get_insert_block();
+        let saved_dbg = self.enter_helper_fn_dbg();
+        let child_fn = self.sealed_drop_fn(fields);
+
+        let entry = self.context.append_basic_block(f, "entry");
+        let head_bb = self.context.append_basic_block(f, "dropA_head");
+        let body_bb = self.context.append_basic_block(f, "dropA_body");
+        let exit_bb = self.context.append_basic_block(f, "dropA_exit");
+        let slots = f.get_nth_param(0).unwrap().into_pointer_value();
+        let len = f.get_nth_param(1).unwrap().into_int_value();
+        self.builder.position_at_end(entry);
+        self.builder.unconditional_branch(head_bb);
+        self.builder.position_at_end(head_bb);
+        let i = self.builder.phi(i64_ty, "dropA_i");
+        let more = self.builder.int_compare(IntPredicate::ULT, i.as_basic_value().into_int_value(), len, "dropA_more");
+        self.builder.conditional_branch(more, body_bb, exit_bb);
+        self.builder.position_at_end(body_bb);
+        let slot_p = unsafe { self.builder.gep(ptr_ty, slots, &[i.as_basic_value().into_int_value()], "dropA_slot") };
+        let c = self.builder.load(ptr_ty, slot_p, "dropA_c").into_pointer_value();
+        self.emit_sealed_child_release_at(f, c, i32_ty.const_zero(), child_fn);
+        let next = self.builder.int_add(i.as_basic_value().into_int_value(), i64_ty.const_int(1, false), "dropA_next");
+        let latch = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(head_bb);
+        i.add_incoming(&[(&i64_ty.const_zero(), entry), (&next, latch)]);
+        self.builder.position_at_end(exit_bb);
+        self.builder.r#return(None);
+
+        if let Some(bb) = saved_bb {
+            self.builder.position_at_end(bb);
+        }
+        self.leave_helper_fn_dbg(saved_dbg);
+        f
     }
 
     /// Key identifying a generated drop function: the heap slots in layout order, with a resolved

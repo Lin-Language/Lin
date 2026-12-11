@@ -335,7 +335,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
             uses_async = true;
         }
     }
-    cg.set_uses_async(uses_async);
+    // `LIN_UNWIND_PADS=1` emits the unwind cleanup for every program, so the whole test corpus can exercise it.
+    let force_pads = std::env::var("LIN_UNWIND_PADS").is_ok_and(|v| v == "1");
+    cg.set_uses_async(uses_async || force_pads);
 
     // Point coverage at the main module's source (canonical absolute path so llvm-cov can
     // locate the file when reporting).
@@ -435,6 +437,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // Representation is settled before ownership, by one authority: which `Scalar | Null` temps are held flat
         // is decided here, and every later pass (shell-free resolution, insertion, elision) reads it.
         lin_ir::repr::mark_flat_nullable(&mut ir_module);
+        // A fault is only caught (and so only needs its frames' cleanup) where the program really spawns an
+        // async boundary, not merely where a library that could is imported.
+        cg.set_unwind_pads(force_pads || lin_ir::ir::program_spawns_threads(&std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect::<Vec<_>>()));
         // Phase 2: with the whole program lowered, compute the return-alias facts once and finish every module.
         cg.import_ret_alias = {
             let mods: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();

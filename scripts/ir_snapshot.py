@@ -31,8 +31,9 @@ ROOT = Path(__file__).resolve().parent.parent
 SNAP_DIR = ROOT / "benchmarks" / "ir-snapshots"
 LIN = Path(os.environ.get("LIN", ROOT / "target" / "debug" / "lin"))
 
+LABEL = re.compile(r'^([\w.$-]+):')
 DEFINE = re.compile(r'^define .*?@("[^"]+"|[\w.$]+)\(')
-CALL = re.compile(r'\bcall\b[^@\n]*@("lin_[^"]+"|lin_[\w.$]+)\(')
+CALL = re.compile(r'\b(?:call|invoke)\b[^@\n]*@("lin_[^"]+"|lin_[\w.$]+)\(')
 
 
 def benchmarks():
@@ -77,9 +78,11 @@ def summarise(ll_text):
     ll_text = normalise_names(ll_text)
     funcs = {}
     cur = None
+    cleanup = False
     for line in ll_text.splitlines():
         m = DEFINE.match(line)
         if m:
+            cleanup = False
             cur = m.group(1).strip('"')
             if not is_user_function(cur):
                 cur = None
@@ -89,7 +92,12 @@ def summarise(ll_text):
         if line.startswith("}"):
             cur = None
             continue
-        if cur is not None:
+        label = LABEL.match(line)
+        if label:
+            # cleanup blocks (and the helper blocks their inline releases create) are emitted last
+            cleanup = cleanup or label.group(1).startswith("unwind")
+            continue
+        if cur is not None and not cleanup:
             for c in CALL.finditer(line):
                 name = c.group(1).strip('"')
                 funcs[cur][name] = funcs[cur].get(name, 0) + 1

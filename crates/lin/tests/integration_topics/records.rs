@@ -26,6 +26,10 @@ print(toString(total))
 
 #[test]
 fn test_record_allocation_dead_after_inlining_is_deleted() {
+    // Sanitizer instrumentation keeps every allocation call alive, so this optimisation check is meaningless there.
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
     let Some((live, total)) = leak_counts_with_leak_runtime_env(DEAD_RECORD_LOOP, "dead_rec_alloc", &[]) else {
         eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
         return;
