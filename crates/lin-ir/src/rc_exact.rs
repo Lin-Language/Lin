@@ -171,13 +171,17 @@ pub struct UnwindRelease {
 /// instruction's own results excluded (a faulting instruction defines nothing). A callee's own references are the
 /// callee's to drop. Keyed by function, block and instruction index.
 pub fn unwind_cleanup_sets(module: &LinModule) -> HashMap<(FuncId, BlockId, usize), Vec<UnwindRelease>> {
+    unwind_cleanup_sets_capped(module, None)
+}
+
+fn unwind_cleanup_sets_capped(module: &LinModule, cap: Option<usize>) -> HashMap<(FuncId, BlockId, usize), Vec<UnwindRelease>> {
     let writes = crate::rc_elide::Writes::build(module);
     let mut all = HashMap::new();
     for func in &module.functions {
         let mut sets = HashMap::new();
         let mut out = Vec::new();
         let mut cov = Coverage::default();
-        verify_fn_with(func, &writes, &mut out, &mut cov, Some(&mut sets));
+        verify_fn_with(func, &writes, &mut out, &mut cov, Some(&mut sets), cap);
         for ((b, i), v) in sets {
             all.insert((func.id, b, i), v);
         }
@@ -240,12 +244,8 @@ fn unwind_facts<'a>(cx: &'a Cx) -> &'a UnwindFacts {
 }
 
 fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Temp, Acct)], post: &State, instr: &Instruction) {
-    let defs: HashSet<Temp> = instr_use_def(instr).1.into_iter().map(|d| cx.rep(d)).collect();
     let mut held: Vec<(Temp, i32, bool)> = Vec::new();
     for (rep, before) in pre {
-        if defs.contains(rep) {
-            continue;
-        }
         match (before, post.get(rep).copied()) {
             (Acct::Held(n) | Acct::View(n), Some(Acct::Held(m) | Acct::View(m))) if (*n).min(m) >= 1 => held.push((*rep, (*n).min(m), false)),
             (Acct::Shell, Some(Acct::Shell)) => held.push((*rep, 1, true)),
@@ -257,13 +257,26 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
     }
     let func = cx.func;
     let facts = unwind_facts(cx);
+    // Liveness is computed without the phis, so a value whose only later use is a successor's phi input (read on
+    // the edge out of this block) looks dead here. It is still held, if it is defined before this instruction.
+    let defined_from_here: HashSet<Temp> = block.instructions[nphi + k..].iter().flat_map(|i| instr_use_def(i).1).collect();
+    let mut phi_inputs: HashSet<Temp> = HashSet::new();
+    for succ in successors(&block.terminator) {
+        if let Some(sb) = func.block(succ) {
+            for i in &sb.instructions {
+                if let Instruction::Phi { incomings, .. } = i {
+                    phi_inputs.extend(incomings.iter().filter(|(_, p)| *p == block.id).map(|(t, _)| *t).filter(|t| !defined_from_here.contains(t)));
+                }
+            }
+        }
+    }
     let mut out = Vec::new();
     for (rep, n, shell) in held {
         let mut cands = facts.members.get(&rep).cloned().unwrap_or_default();
         cands.push(rep);
         cands.sort_by_key(|t| t.0);
         cands.dedup();
-        let live: Vec<Temp> = cands.into_iter().filter(|t| cx.live.is_live_before(block.id, k, *t)).collect();
+        let live: Vec<Temp> = cands.into_iter().filter(|t| cx.live.is_live_before(block.id, k, *t) || phi_inputs.contains(t)).collect();
         let pick = live.iter().copied().find(|t| facts.released.contains(t)).or_else(|| live.first().copied());
         if let Some(t) = pick {
             out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell });
@@ -480,7 +493,7 @@ fn successors(term: &Terminator) -> Vec<BlockId> {
 }
 
 fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec<ExactViolation>, cov: &mut Coverage) {
-    verify_fn_with(func, writes, out, cov, None);
+    verify_fn_with(func, writes, out, cov, None, None);
 }
 
 fn verify_fn_with(
@@ -489,6 +502,7 @@ fn verify_fn_with(
     out: &mut Vec<ExactViolation>,
     cov: &mut Coverage,
     mut unwind_out: Option<&mut HashMap<(BlockId, usize), Vec<UnwindRelease>>>,
+    cap_override: Option<usize>,
 ) {
     if func.blocks.is_empty() {
         return;
@@ -590,10 +604,12 @@ fn verify_fn_with(
     let mut work: VecDeque<BlockId> = VecDeque::new();
     work.push_back(entry);
     let mut guard = 0usize;
-    let cap = order.len().saturating_mul(64).max(256);
+    let cap = cap_override.unwrap_or_else(|| order.len().saturating_mul(64).max(256));
+    let mut converged = true;
     while let Some(bid) = work.pop_front() {
         guard += 1;
         if guard > cap {
+            converged = false;
             break;
         }
         let st = entry_state.get(&bid).cloned().unwrap_or_default();
@@ -625,6 +641,11 @@ fn verify_fn_with(
     }
 
     if let Some(sets) = unwind_out.as_deref_mut() {
+        // Counts from a fixpoint that did not settle may be too high, and releasing a reference the frame does not
+        // hold is a double free: such a function gets no cleanup (a leak is safer).
+        if !converged || order.iter().any(|b| !entry_state.contains_key(b)) {
+            return;
+        }
         cx.unwind_on.set(true);
         for &bid in &order {
             let st = entry_state.get(&bid).cloned().unwrap_or_default();
@@ -1933,6 +1954,55 @@ mod tests {
         let by_temp: HashMap<Temp, u32> = second.iter().map(|r| (r.temp, r.count)).collect();
         assert_eq!(by_temp.get(&Temp(0)), Some(&1));
         assert_eq!(by_temp.get(&Temp(1)), Some(&1));
+    }
+
+    fn module_of(f: &LinFunction) -> LinModule {
+        LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None }
+    }
+
+    #[test]
+    fn a_fixpoint_that_hits_its_cap_yields_no_cleanup() {
+        let f = func(
+            vec![blk(0, vec![make(0), call(1, vec![Temp(0)]), release(0)], Terminator::Return(Some(Temp(1))))],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Int32)],
+            Type::Int32,
+        );
+        assert!(!unwind_cleanup_sets_capped(&module_of(&f), None).is_empty());
+        assert!(unwind_cleanup_sets_capped(&module_of(&f), Some(0)).is_empty(), "an unconverged state must not produce releases");
+    }
+
+    #[test]
+    fn a_value_whose_only_later_use_is_a_phi_input_is_still_held() {
+        let f = func(
+            vec![
+                blk(0, vec![make(0), call(1, vec![]), ], Terminator::Jump(BlockId(1))),
+                blk(
+                    1,
+                    vec![Instruction::Phi { dst: Temp(2), ty: arr_ty(), incomings: vec![(Temp(0), BlockId(0))] }, release(2)],
+                    Terminator::Return(Some(Temp(1))),
+                ),
+            ],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Int32), (Temp(2), arr_ty())],
+            Type::Int32,
+        );
+        let sets = unwind_sets(&f);
+        let at_call = sets.get(&(BlockId(0), 1)).expect("the call unwinds with the phi input held");
+        assert_eq!((at_call[0].temp, at_call[0].count), (Temp(0), 1));
+    }
+
+    #[test]
+    fn an_operand_whose_class_the_result_joins_is_still_held() {
+        // `t1 = Copy t0` puts both in one class; the copy faults nothing, but the call after it must still release it.
+        let f = func(
+            vec![blk(0, vec![make(0), Instruction::Copy { dst: Temp(1), src: Temp(0) }, call(2, vec![Temp(1)]), release(0)], Terminator::Return(Some(Temp(2))))],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), arr_ty()), (Temp(2), Type::Int32)],
+            Type::Int32,
+        );
+        let sets = unwind_sets(&f);
+        assert_eq!(sets[&(BlockId(0), 2)][0].count, 1);
     }
 
     #[test]

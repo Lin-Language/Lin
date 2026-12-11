@@ -161,6 +161,13 @@ pub struct Codegen<'ctx> {
     /// any function reachable from a thunk — and any function can be (ADR-027, doc §2.4.3
     /// option a). Conservatively program-wide; the non-async hot path keeps `nounwind`.
     uses_async: bool,
+    /// Emit unwind cleanup blocks: the program really calls an intrinsic that spawns an async boundary.
+    unwind_pads: bool,
+    /// The references the instruction being emitted holds, and the cleanup blocks of its call sites that hold more.
+    unwind_items: Vec<UnwindItem<'ctx>>,
+    extra_unwind_pads: Vec<UnwindPad<'ctx>>,
+    /// The lowered function whose instructions are being emitted: the only one cleanup blocks are filled for.
+    unwind_owner: Option<FunctionValue<'ctx>>,
     /// `--debug`: emit DWARF line tables for source-level debugging. When false (the default) no
     /// debug metadata is produced and codegen output is byte-identical to a normal build.
     debug: bool,
@@ -238,6 +245,10 @@ impl<'ctx> Codegen<'ctx> {
             foreign_lib_paths: Vec::new(),
             ir_anon_prefix: String::new(),
             uses_async: false,
+            unwind_pads: false,
+            unwind_items: Vec::new(),
+            extra_unwind_pads: Vec::new(),
+            unwind_owner: None,
             coverage: if coverage_enabled {
                 // Source path is set by set_main_source; start with empty path.
                 Some(CoverageEmitter::new(String::new()))
@@ -443,6 +454,10 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Set by the driver before any module is compiled, once it has scanned the whole program
     /// (main + all imports) for any concurrency intrinsic. See `uses_async`.
+    pub fn set_unwind_pads(&mut self, v: bool) {
+        self.unwind_pads = v;
+    }
+
     pub fn set_uses_async(&mut self, v: bool) {
         self.uses_async = v;
     }
@@ -1174,7 +1189,7 @@ impl<'ctx> Codegen<'ctx> {
 
         // An async boundary catches a fault that unwound through this frame: the cleanup of each instruction that
         // can fault releases the references the frame still holds there.
-        let unwind_sets = if self.uses_async { Some(lin_ir::rc_exact::unwind_cleanup_sets(module)) } else { None };
+        let unwind_sets = if self.uses_async && self.unwind_pads { Some(lin_ir::rc_exact::unwind_cleanup_sets(module)) } else { None };
 
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
@@ -1656,6 +1671,7 @@ impl<'ctx> Codegen<'ctx> {
             let tested = anyval_tested_in_block(func);
             let statically_typed = boxed_temps_of_static_type(func);
             let mut unwind_pads: Vec<UnwindPad<'ctx>> = Vec::new();
+            self.unwind_owner = Some(llvm_fn);
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -1678,6 +1694,7 @@ impl<'ctx> Codegen<'ctx> {
 
                 for (instr_idx, instr) in block.instructions.iter().enumerate() {
                     builder_ext::set_unwind_site(None);
+                    self.unwind_items.clear();
                     if let Some(releases) = unwind_sets.as_ref().and_then(|m| m.get(&(func.id, block.id, instr_idx))) {
                         let items: Vec<UnwindItem<'ctx>> = releases
                             .iter()
@@ -1688,7 +1705,7 @@ impl<'ctx> Codegen<'ctx> {
                                     && !v.into_pointer_value().is_const()
                                     && !slice_byte_map.contains_key(&r.temp)
                                     && (!r.shell || matches!(repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown));
-                                owned.then(|| UnwindItem { val: v, ty: r.ty.clone(), repr, count: r.count, shell: r.shell })
+                                owned.then(|| UnwindItem { val: v, release_fn: None, ty: r.ty.clone(), repr, count: r.count, shell: r.shell })
                             })
                             .collect();
                         if !items.is_empty() {
@@ -1703,6 +1720,7 @@ impl<'ctx> Codegen<'ctx> {
                             };
                             let pad = &unwind_pads[at];
                             builder_ext::set_unwind_site(Some((pad.block, llvm_fn, pad.used.clone())));
+                            self.unwind_items = pad.items.clone();
                         }
                     }
                     // DWARF (--debug): attach this instruction's source line. The lowerer stamped a
@@ -4203,6 +4221,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
 
                 builder_ext::set_unwind_site(None);
+                self.unwind_items.clear();
                 // Record the block's actual exit LLVM block (may differ from its entry if
                 // an instruction emitted internal branches). The terminator below is emitted
                 // here, at the current position.
@@ -4370,7 +4389,9 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 }
             }
-            self.emit_unwind_pads(llvm_fn, func.id, unwind_pads);
+            unwind_pads.append(&mut self.extra_unwind_pads);
+            self.unwind_owner = None;
+            self.emit_unwind_pads(llvm_fn, func, unwind_pads, &tco_owns, &param_allocs);
         }
         // Don't leak the last function's `DILocation` into whatever the builder emits next.
         if self.debug_info.is_some() {

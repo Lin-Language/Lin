@@ -23,8 +23,11 @@ pub(crate) struct UnwindPad<'ctx> {
 }
 
 /// One reference-holding value a cleanup block drops: released `count` times, or, for `shell`, only its box freed.
+#[derive(Clone)]
 pub(crate) struct UnwindItem<'ctx> {
     pub val: BasicValueEnum<'ctx>,
+    /// Release by calling this function on `val` (a value codegen itself holds, with no IR temp).
+    pub release_fn: Option<FunctionValue<'ctx>>,
     pub ty: Type,
     pub repr: Repr,
     pub count: u32,
@@ -34,7 +37,14 @@ pub(crate) struct UnwindItem<'ctx> {
 impl<'ctx> Codegen<'ctx> {
     /// Fill the cleanup blocks of one function: each releases what its instructions hold, then resumes the
     /// unwind to the async boundary that catches it. Blocks no `invoke` unwinds to are removed.
-    pub(crate) fn emit_unwind_pads(&mut self, llvm_fn: FunctionValue<'ctx>, func_id: lin_ir::ir::FuncId, pads: Vec<UnwindPad<'ctx>>) {
+    pub(crate) fn emit_unwind_pads(
+        &mut self,
+        llvm_fn: FunctionValue<'ctx>,
+        func: &lin_ir::ir::LinFunction,
+        pads: Vec<UnwindPad<'ctx>>,
+        tco_owns: &[Option<PointerValue<'ctx>>],
+        param_allocs: &[PointerValue<'ctx>],
+    ) {
         super::builder_ext::set_unwind_site(None);
         let mut any = false;
         for pad in pads {
@@ -49,12 +59,16 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
             self.builder.position_at_end(pad.block);
-            self.set_fallback_debug_location(func_id);
+            self.set_fallback_debug_location(func.id);
             let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
             let lp_ty = self.context.struct_type(&[ptr_ty.into(), self.context.i32_type().into()], false);
             let personality = self.eh_personality();
             let lp = self.builder.build_landing_pad(lp_ty, personality, &[], true, "unwind_lp").unwrap();
             for item in &pad.items {
+                if let Some(f) = item.release_fn {
+                    self.builder.call(f, &[item.val.into()], "");
+                    continue;
+                }
                 if item.shell {
                     let free_box = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
                     self.builder.call(free_box, &[item.val.into()], "");
@@ -64,11 +78,36 @@ impl<'ctx> Codegen<'ctx> {
                     self.emit_release_repr(item.val, &item.ty, &item.repr);
                 }
             }
+            // A tail-call slot the loop owns holds a reference nothing else releases.
+            self.emit_tco_release_exit(func, llvm_fn, tco_owns, param_allocs);
             self.builder.build_resume(lp).unwrap();
         }
         if any {
             llvm_fn.set_personality_function(self.eh_personality());
         }
+    }
+
+    /// Run `body` with an unwind of its calls that also releases `val` with `release_fn`: a value codegen holds for
+    /// the duration of the call (a forced map, a clone) that has no IR temp and so is not in the instruction's set.
+    pub(crate) fn with_unwind_release<R>(&mut self, val: BasicValueEnum<'ctx>, release_fn: FunctionValue<'ctx>, body: impl FnOnce(&mut Self) -> R) -> R {
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        if !(self.uses_async && self.unwind_pads) || !val.is_pointer_value() || self.unwind_owner != Some(llvm_fn) {
+            return body(self);
+        }
+        let outer = super::builder_ext::unwind_site();
+        let mut items = vec![UnwindItem { val, release_fn: Some(release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false }];
+        items.extend(self.unwind_items.iter().cloned());
+        let block = self.context.append_basic_block(llvm_fn, "unwind");
+        let used = std::rc::Rc::new(std::cell::Cell::new(false));
+        super::builder_ext::set_unwind_site(Some((block, llvm_fn, used.clone())));
+        let result = body(self);
+        super::builder_ext::set_unwind_site(outer);
+        if used.get() {
+            self.extra_unwind_pads.push(UnwindPad { key: Vec::new(), block, used, items });
+        } else {
+            let _ = unsafe { block.delete() };
+        }
+        result
     }
 
     fn eh_personality(&self) -> FunctionValue<'ctx> {

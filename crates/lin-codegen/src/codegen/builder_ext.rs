@@ -48,6 +48,19 @@ pub fn set_unwind_site<'ctx>(site: Option<(BasicBlock<'ctx>, FunctionValue<'ctx>
     UNWIND_SITE.with(|s| *s.borrow_mut() = site);
 }
 
+/// The active unwind site, to restore after a nested one.
+pub fn unwind_site<'ctx>() -> Option<(BasicBlock<'ctx>, FunctionValue<'ctx>, std::rc::Rc<std::cell::Cell<bool>>)> {
+    UNWIND_SITE.with(|s| {
+        s.borrow().as_ref().map(|site| unsafe {
+            (
+                std::mem::transmute::<BasicBlock<'static>, BasicBlock<'ctx>>(site.pad),
+                std::mem::transmute::<FunctionValue<'static>, FunctionValue<'ctx>>(site.func),
+                site.used.clone(),
+            )
+        })
+    })
+}
+
 /// Whether a call to `f` can unwind. Runtime functions are listed by their ABI; anything else that is not
 /// `nounwind` (a Lin function, a foreign symbol) may.
 fn callee_may_unwind(f: FunctionValue<'_>) -> bool {
@@ -59,10 +72,14 @@ fn callee_may_unwind(f: FunctionValue<'_>) -> bool {
     if name.starts_with("llvm.") {
         return false;
     }
+    // Helpers codegen emits itself (sum projectors and materializers call the type fault).
+    if name.starts_with("lin_sumproj_") || name.starts_with("lin_summat_") {
+        return true;
+    }
     if name.starts_with("lin_") {
         return UNWINDING_RUNTIME_FNS.binary_search(&&*name).is_ok();
     }
-    true
+    !matches!(&*name, "memcmp" | "memcpy" | "memmove" | "exit" | "abort" | "retain_sealed_payload_fields")
 }
 
 /// The cleanup block a call emitted at the builder's position must unwind to, if one is active.
@@ -728,5 +745,42 @@ impl<'ctx> BuilderExt<'ctx> for Builder<'ctx> {
         name: &str,
     ) -> BasicValueEnum<'ctx> {
         self.build_extract_value(agg, index, name).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UNWINDING_RUNTIME_FNS;
+
+    #[test]
+    fn the_unwinding_list_includes_macro_generated_runtime_functions() {
+        for name in ["lin_flat_array_get_u8", "lin_flat_array_set_u8", "lin_flat_array_get_i32", "lin_flat_array_set_i32", "lin_flat_array_get_f64"] {
+            assert!(UNWINDING_RUNTIME_FNS.binary_search(&name).is_ok(), "{name} can fault but is not in the list");
+        }
+    }
+
+    #[test]
+    fn every_literal_c_unwind_runtime_function_is_listed() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lin-runtime/src");
+        let mut stack = vec![src];
+        let mut missing = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    for (i, _) in text.match_indices("extern \"C-unwind\" fn lin_") {
+                        let rest = &text[i + "extern \"C-unwind\" fn ".len()..];
+                        let n: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                        if UNWINDING_RUNTIME_FNS.binary_search(&n.as_str()).is_err() {
+                            missing.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "C-unwind runtime functions missing from the list: {missing:?}");
     }
 }

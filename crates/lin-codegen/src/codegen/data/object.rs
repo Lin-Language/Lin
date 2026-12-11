@@ -2587,7 +2587,11 @@ impl<'ctx> Codegen<'ctx> {
             // map, materialised for a record); the projector reads it by key, then we drop it.
             let container = self.builder.call(self.rt.map_force, &[src.into()], "sumnode_pfb_unbox").try_as_basic_value().unwrap_basic();
             let func = self.get_or_build_sumnode_projector(sum_ty);
-            let proj = self.builder.call(func, &[container.into()], "sumnode_pfb").try_as_basic_value().unwrap_basic();
+            let map_release = self.rt.map_release;
+            let proj = self
+                .with_unwind_release(container, map_release, |cg| cg.builder.call(func, &[container.into()], "sumnode_pfb"))
+                .try_as_basic_value()
+                .unwrap_basic();
             self.builder.call(self.rt.map_release, &[container.into()], "");
             let proj_pred = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(merge_bb);
