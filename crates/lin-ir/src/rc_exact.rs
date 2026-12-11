@@ -748,6 +748,12 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         if crate::repr::sum_type_eligible(obj_ty) || is_nullable_sum(obj_ty) {
             return true;
         }
+        // A sum-typed field read out of a record held as a boxed map (`cursor["node"]`): codegen's
+        // `sumnode_project_from_boxed` hands back a new +1 node on both arms (it retains a stored keep-packed
+        // node and projects a fresh one from a materialised map).
+        if matches!(obj_ty, Type::Object { .. }) && crate::repr::sum_type_eligible(result_ty) && open_object_key_ty(key_ty) {
+            return true;
+        }
         return index_result_convention(obj_ty, key_ty) == Convention::Own;
     }
     (is_sealed_scalar_repr(result_ty) && index_result_convention(obj_ty, key_ty) == Convention::Own)
