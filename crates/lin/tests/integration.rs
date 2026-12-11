@@ -57413,4 +57413,39 @@ print(toString(build({n})))
     assert_eq!(live_a, live_b, "live allocations grew with chain length: {live_a} -> {live_b}");
     let per_step = (total_b - total_a) as f64 / 2000.0;
     assert!(per_step <= 16.0, "{per_step} allocations per step (a re-projected chain costs hundreds)");
+const IMPORTED_REPEATED_READ_LIB: &str = r#"import { length } from "std/array"
+export type Item = { "n": Int32, "s": String }
+export val pick = (m: { String: Item }, k: String): Int32 =>
+  val a = m[k]
+  val b = m[k]
+  match a
+    is Null => 0
+    else =>
+      match b
+        is Null => 0
+        else => a["n"] + b["n"] + length(a["s"])
+export val sumKeys = (m: { String: Int32 }, n: Int32): Int32 =>
+  val x = m["a"]
+  val y = m["b"]
+  val x2 = m["a"]
+  val y2 = m["b"]
+  (x ?? 0) + (y ?? 0) + (x2 ?? 0) + (y2 ?? 0) + n
+"#;
+
+const IMPORTED_REPEATED_READ_MAIN: &str = r#"import { print } from "std/io"
+import { pick, sumKeys, Item } from "./{LIB}"
+val m: { String: Item } = { "one": { "n": 5, "s": "abc" } }
+val c: { String: Int32 } = { "a": 1, "b": 2 }
+print(pick(m, "one"))
+print(pick(m, "none"))
+print(sumKeys(c, 10))
+"#;
+
+#[test]
+fn test_imported_module_repeated_map_reads_are_owned() {
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case_lib(IMPORTED_REPEATED_READ_MAIN, Some(IMPORTED_REPEATED_READ_LIB), asan, asan) {
+            assert_eq!(out, vec!["13", "0", "16"]);
+        }
+    }
 }
