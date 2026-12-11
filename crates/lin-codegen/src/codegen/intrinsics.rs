@@ -1002,10 +1002,9 @@ impl<'ctx> Codegen<'ctx> {
                             self.builder.call(free_shell, &[boxed.into()], "");
                         }
                     }
-                    // The result is an independent owner of the same value. Freezing seals a string /
-                    // array / map graph IMMORTAL (so a second release is a no-op), but a closure is not
-                    // sealed: give the result its own reference, or the caller's binding and the result
-                    // both release the one the closure has (refcount underflow in a loop).
+                    // The result is an independent owner of the same value. Freezing seals the graph,
+                    // a closure included, IMMORTAL, so the retain below and every later release of
+                    // the caller's binding or the result are no-ops.
                     if matches!(v_ty, Type::Function { .. }) {
                         self.emit_rc_retain_inline(v.into_pointer_value());
                     }
