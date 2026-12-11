@@ -669,6 +669,9 @@ pub struct HasDesc {
     /// An object pattern: the value must be an object even when no field is required (`has {}`, or
     /// `is { "f": f }` over nullable fields only), so a `String` does not match it (#571).
     pub require_object: bool,
+    /// `(key, literal)` string-valued discriminants (`{ "type": "error" }`): the field must be present and
+    /// equal to the literal. Folded into the object test so no boxed literal or field read is built.
+    pub str_fields: Vec<(String, String)>,
 }
 
 /// Unary operators.

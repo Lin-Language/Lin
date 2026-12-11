@@ -416,6 +416,30 @@ print(if await(t) is Error then "t-error" else "t-ok")
 }
 
 #[test]
+fn test_async_fault_in_dynamic_arithmetic_releases_the_boxed_scalar_operand() {
+    // The literal operand of a dynamic `AnyVal` operation is boxed into a real allocation (outside the small-int
+    // cache); the fault unwinds before the operation releases it.
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+
+val bad: AnyVal = "text"
+val addInt = (a: AnyVal): AnyVal => a + 123456
+val mulFloat = (a: AnyVal): AnyVal => a * 3.5
+val subBig = (a: AnyVal): AnyVal => a - 9999999999
+
+val p1 = async((): AnyVal => addInt(bad))
+val p2 = async((): AnyVal => mulFloat(bad))
+val p3 = async((): AnyVal => subBig(bad))
+print(if await(p1) is Error then "e1" else "ok1")
+print(if await(p2) is Error then "e2" else "ok2")
+print(if await(p3) is Error then "e3" else "ok3")
+"#;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, vec!["e1", "e2", "e3"]);
+    }
+}
+
+#[test]
 fn test_sum_read_back_from_an_untyped_object_does_not_leak_per_call() {
     // `cursor["node"]` reads a sum out of a record held as a boxed map: a new +1 node per read.
     assert_no_per_call_leak(|n| format!(r#"import {{ range, for }} from "std/iter"

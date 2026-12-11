@@ -2660,7 +2660,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             builder.emit(Instruction::HasPattern {
                 dst,
                 val: val_temp,
-                pattern: HasDesc { required_fields, require_object: matches!(pattern, TypedPattern::Object { .. }) },
+                pattern: HasDesc { required_fields, require_object: matches!(pattern, TypedPattern::Object { .. }), str_fields: vec![] },
             });
             dst
         }
@@ -2894,7 +2894,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 _ => false,
             };
             let orig_val = (val_temp, val_ty.clone());
-            let (val_temp, val_ty) = if sum_slot_store {
+            // A sum value stored into an array of the same sum goes in as the node itself: codegen
+            // wraps it in a keep-packed `TAG_SUMNODE` box that takes over the consumed reference.
+            let keep_packed_sum_store = sum_slot_store
+                && matches!(&obj_ty, Type::Array(inner)
+                    if crate::repr::sum_type_eligible(inner)
+                        && crate::repr::sum_type_eligible(&val_ty)
+                        && Type::same_sum_tags(inner, &val_ty));
+            let (val_temp, val_ty) = if sum_slot_store && !keep_packed_sum_store {
                 let dyn_ty = Type::TypeVar(u32::MAX);
                 let boxed = coerce_to_slot_type(val_temp, &val_ty, &dyn_ty, builder);
                 (boxed, dyn_ty)
