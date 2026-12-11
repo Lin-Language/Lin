@@ -376,7 +376,7 @@ pub(crate) fn is_tracked_temp(func: &LinFunction, t: Temp) -> bool {
     // A boxed union of only scalars, literals and `Null` is tracked too: its payload needs no release, but its box is a
     // fresh 16-byte shell unless the scalar is in the small-int cache (`lin_box_int32`). A flat `Scalar | Null`
     // (`Repr::FlatNullable`) has no box at all.
-    is_tracked_ty(&ty) && matches!(func.repr_of(t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)
+    is_tracked_ty(&ty) && matches!(func.repr_of(t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown | crate::repr::Repr::FlatBox { .. })
 }
 
 fn is_heap(func: &LinFunction, t: Temp) -> bool {
@@ -682,7 +682,7 @@ fn verify_fn_with(
     // reference across the call; a callee that keeps a callback retains it first).
     let mut init = State::new();
     for (t, ty) in &func.params {
-        if is_tracked_ty(ty) && (counted_rc_ty(ty) || matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown)) {
+        if is_tracked_ty(ty) && (counted_rc_ty(ty) || matches!(func.repr_of(*t), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown | crate::repr::Repr::FlatBox { .. })) {
             init.insert(cx.rep(*t), Acct::View(0));
         }
     }

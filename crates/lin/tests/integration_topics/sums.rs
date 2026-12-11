@@ -3,6 +3,44 @@
 #[allow(unused_imports)]
 use super::*;
 
+const SUM_ELEMENT_READ_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push, length, at } from "std/array"
+type Circle = { "kind": "circle", "r": Int32 }
+type Rect = { "kind": "rect", "w": Int32, "h": Int32 }
+type Shape = Circle | Rect
+val area = (s: Shape): Int32 =>
+  match s
+    is Circle => s["r"] * 3
+    is Rect => s["w"] * s["h"]
+val lit: Shape[] = [{ "kind": "circle", "r": 2 }, { "kind": "rect", "w": 3, "h": 4 }]
+val pushed: Shape[] = []
+range(0, 5).for(i => push(pushed, if i % 2 == 0 then { "kind": "circle", "r": i } else { "kind": "rect", "w": i, "h": 2 }))
+val mapped: Shape[] = [1, 2, 3].map((i: Int32): Shape => if i == 2 then { "kind": "rect", "w": i, "h": i } else { "kind": "circle", "r": i })
+val empty: Shape[] = []
+var total: Int32 = 0
+range(0, 300).for(i =>
+  total = total + area(lit[i % 2]) + area(pushed[i % 5]) + area(mapped[i % 3])
+)
+print(toString(total))
+print(toString(empty.length()))
+print(toString(lit[1]["kind"] == "rect"))
+"#;
+
+#[test]
+fn test_sum_element_reads_cover_keep_packed_materialised_and_empty_arrays() {
+    let out = run(SUM_ELEMENT_READ_SRC);
+    assert_eq!(out, vec!["5860", "0", "true"]);
+}
+
+#[test]
+fn test_sum_element_read_out_of_bounds_still_faults() {
+    let src = SUM_ELEMENT_READ_SRC.replace(r#"print(toString(lit[1]["kind"] == "rect"))"#, "print(toString(area(lit[7 + length(lit)])))");
+    let err = run_expecting_fault(&src);
+    assert!(!err.is_empty(), "an out-of-bounds sum element read must fault");
+}
+
 const DISCARDED_MATCH_RESULT_SRC: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { for, range } from "std/iter"
