@@ -5,6 +5,7 @@ use inkwell::{AddressSpace, IntPredicate};
 use lin_check::types::Type;
 use lin_ir::ir as lir;
 use super::Codegen;
+use super::data::KeepSum;
 use lin_common::tags::{TAG_NULL, TAG_RECORD, TAG_MAP, TAG_SUMNODE, TAG_FLOAT32, TAG_FLOAT64, TAG_BIGNUM, TAG_DECIMAL, TAG_TAR_ENTRY};
 
 impl<'ctx> Codegen<'ctx> {
@@ -843,7 +844,7 @@ impl<'ctx> Codegen<'ctx> {
         if Self::sealed_scalar_fields(from_ty).is_some() {
             if let Some(sf) = Self::sealed_scalar_fields(from_ty) {
                 let sf = sf.clone();
-                let obj = self.sealed_materialize_to_map_opt(val, &sf, Some(to_ty));
+                let obj = self.sealed_materialize_to_map_opt(val, &sf, KeepSum::IntoSum(to_ty));
                 let boxed = self.box_value(obj, &Type::object(sf));
                 let node = self.sumnode_project_from_boxed(boxed, &Type::TypeVar(u32::MAX), to_ty, llvm_fn);
                 // Release the transient boxed materialization (its inner object + shell).
@@ -1121,8 +1122,12 @@ impl<'ctx> Codegen<'ctx> {
                     let obj = self.sealed_materialize_to_map(val, &sf);
                     return self.box_value(obj, &Type::object(sf));
                 }
-                // sealed → unsealed object (non-union target): materialize to LinMap.
-                let obj = self.sealed_materialize_to_map(val, &sf);
+                // sealed → unsealed object (non-union target): materialize to LinMap. A field the target
+                // types as a sum (or `S | Null`) keeps its node packed instead of being materialized.
+                let obj = match to_ty {
+                    Type::Object { fields: target, .. } => self.sealed_materialize_to_map_opt(val, &sf, KeepSum::IntoRecord(target)),
+                    _ => self.sealed_materialize_to_map(val, &sf),
+                };
                 return obj;
             }
         }
