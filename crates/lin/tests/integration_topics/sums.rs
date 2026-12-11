@@ -889,3 +889,42 @@ print(total(step(4)))
         assert_eq!(out, vec!["20"]);
     }
 }
+
+#[test]
+fn test_a_different_union_with_child_shaped_fields_is_not_canonicalised_onto_the_sum() {
+    // `Bin2`'s right child is a different union (`P | Q`), not the sum itself: the sum-descriptor sharing must
+    // only apply to the exact one-level expansion of a registered sum.
+    let src = r#"import { print } from "std/io"
+type Num = { "kind": "num", "value": Int32 }
+type Bin = { "kind": "bin", "l": Ast, "r": Ast }
+type Ast = Num | Bin
+type P = { "kind": "p", "x": Int32 }
+type Q = { "kind": "q", "y": String }
+type PQ = P | Q
+type Bin2 = { "kind": "bin", "l": Ast, "r": PQ }
+type Mix = Num | Bin2
+val mkAst = (d: Int32): Ast =>
+  if d == 0 then { "kind": "num", "value": 1 } else { "kind": "bin", "l": mkAst(d - 1), "r": mkAst(d - 1) }
+val ev = (e: Ast): Int32 =>
+  match e
+    is Num => e["value"]
+    is Bin => ev(e["l"]) + ev(e["r"])
+val showPQ = (x: PQ): String =>
+  match x
+    is P => "P${x["x"]}"
+    is Q => "Q${x["y"]}"
+val use = (m: Mix): String =>
+  match m
+    is Num => "num"
+    is Bin2 => "${ev(m["l"])} ${showPQ(m["r"])}"
+val a: Mix = { "kind": "bin", "l": mkAst(3), "r": { "kind": "q", "y": "hello" } }
+val b: Mix = { "kind": "bin", "l": mkAst(2), "r": { "kind": "p", "x": 42 } }
+print(use(a))
+print(use(b))
+"#;
+    assert_eq!(run(src), vec!["8 Qhello", "4 P42"]);
+    assert_eq!(run_rc_exact(src), vec!["8 Qhello", "4 P42"]);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, vec!["8 Qhello", "4 P42"]);
+    }
+}
