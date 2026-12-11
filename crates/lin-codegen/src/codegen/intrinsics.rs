@@ -413,9 +413,10 @@ impl<'ctx> Codegen<'ctx> {
                         let elem_is_packed = arg_reprs.get(1)
                             .map_or(false, |r| r.packed_struct_fields().is_some());
                         if arr_repr.packed_sealed_array_layout().is_some() && elem_is_packed {
-                            // 0xFD pointer-backed array: retain the struct pointer (+1).
+                            // 0xFD pointer-backed array: the array takes over the element's reference (the pass
+                            // consumes the operand; `push_takes_over_packed_elem`).
                             let push_fn = self.get_or_declare_fn(
-                                "lin_sealed_ptr_array_push",
+                                "lin_sealed_ptr_array_push_owned",
                                 self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                             self.builder.call(push_fn, &[arr.into(), elem.into()], "");
                             return ptr_ty.const_null().into();

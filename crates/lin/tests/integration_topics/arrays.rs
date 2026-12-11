@@ -3,6 +3,51 @@
 #[allow(unused_imports)]
 use super::*;
 
+const PUSH_RECORD_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { push, length } from "std/array"
+type Tok = { "kind": Int32, "text": String }
+val mk = (i: Int32): Tok => { "kind": i % 5, "text": "t${toString(i)}" }
+val build = (n: Int32): Tok[] =>
+  val toks: Tok[] = []
+  range(0, n).for(i => push(toks, mk(i)))
+  toks
+val usedAfter = (n: Int32): Int32 =>
+  val toks: Tok[] = []
+  val t = mk(n)
+  push(toks, t)
+  push(toks, t)
+  toks.length() + t["text"].length() + toks[1]["kind"]
+val viaLocal = (n: Int32): Int32 =>
+  val toks: Tok[] = []
+  range(0, n).for(i =>
+    val t = mk(i)
+    if i % 2 == 0 then push(toks, t) else push(toks, mk(i + 1))
+  )
+  toks.length() + toks[0]["text"].length()
+var total: Int64 = 0
+range(0, 600).for(i =>
+  val a = build(5)
+  total = total + a.length() + a[4]["text"].length() + usedAfter(i) + viaLocal(4)
+)
+print(toString(total))
+print(build(3)[2]["text"])
+"#;
+
+#[test]
+fn test_push_of_a_last_use_record_into_a_record_array_takes_over_the_reference() {
+    let out = run(PUSH_RECORD_SRC);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0], "12490");
+    assert_eq!(out[1], "t2");
+    let few = leak_counts_with_leak_runtime_env(PUSH_RECORD_SRC, "push_rec_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&PUSH_RECORD_SRC.replace("range(0, 600)", "range(0, 1200)"), "push_rec_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "pushed records leaked per iteration");
+    }
+}
+
 const CONST_EMPTY_DEFAULT_SRC: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { range, for } from "std/iter"

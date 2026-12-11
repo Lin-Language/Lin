@@ -1211,6 +1211,12 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
             Instruction::CallIntrinsic { dst, intrinsic, args, ret_ty } => {
                 let conv_ = intrinsic_conventions(intrinsic);
+                if matches!(intrinsic, Intrinsic::Push)
+                    && args.len() >= 2
+                    && crate::rc_insert::push_takes_over_packed_elem(&func.repr_of(args[0]), &func.repr_of(args[1]))
+                {
+                    consume_if_tracked(cx, &mut st, args[1], block, sink, "a packed record array push");
+                }
                 if let Some(c) = &conv_ {
                     for (i, a) in args.iter().enumerate() {
                         if !crate::lower::is_sealed_scalar_repr(&ty_of(func, *a)) && c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
