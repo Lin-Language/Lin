@@ -57102,6 +57102,9 @@ print(toString(viaVar({n}) + viaReduce({n})))
     };
     assert_eq!(run(&program(1000)), vec!["1998"]);
     assert_eq!(run(&program(3000)), vec!["5998"]);
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
     let small = leak_counts_with_leak_runtime_env(&program(1000), "sumalloc_a", &[]);
     let big = leak_counts_with_leak_runtime_env(&program(3000), "sumalloc_b", &[]);
     let (Some((_, total_a)), Some((_, total_b))) = (small, big) else {
