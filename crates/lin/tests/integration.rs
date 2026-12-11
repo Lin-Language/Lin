@@ -44485,7 +44485,8 @@ print(f())
     assert_eq!(out, vec!["world2"]);
 }
 
-/// A closure stored in the `var` it captures: the call works.
+/// A closure stored in the `var` it captures: the call works. The cycle (cell -> closure -> env -> cell, ADR-114) is
+/// broken before the function returns so the program is leak-free under the sanitizer.
 #[test]
 fn test_recursive_closure_through_captured_var_works() {
     let out = run(r##"import { print } from "std/io"
@@ -44493,7 +44494,9 @@ import { toString } from "std/string"
 val total = (n: Int32): Int32 =>
   var f = (k: Int32): Int32 => 0
   f = (k: Int32): Int32 => if k == 0 then 0 else k + f(k - 1)
-  f(n)
+  val r = f(n)
+  f = (k: Int32): Int32 => 0
+  r
 print(toString(total(10)))
 "##);
     assert_eq!(out, vec!["55"]);
@@ -53037,6 +53040,14 @@ val leftOfRight = (t: T | Null): Int32 =>
     if r == null then -2 else
       val l = r["l"]
       if l == null then -3 else l["k"]
+val cut = (n: Node | Null): Null =>
+  if n == null then null else
+    n["next"] = null
+    null
+val cutT = (t: T | Null): Null =>
+  if t == null then null else
+    t["r"] = null
+    null
 val bump = (n: Node | Null): Null =>
   if n == null then null else
     val nx = n["next"]
@@ -53049,13 +53060,21 @@ val main = (): Null =>
   a["next"] = b
   val ca = conv(a)
   print(walk(ca, 5, ""))
+  cut(ca)
+  a["next"] = null
   var s: NodeR = { "name": "s", "next": null, "v": 1 }
   s["next"] = s
-  print(walk(conv(s), 3, ""))
+  val cs = conv(s)
+  print(walk(cs, 3, ""))
+  cut(cs)
+  s["next"] = null
   var t: TR = { "k": 1, "r": null, "l": null }
   val u: TR = { "k": 2, "r": null, "l": t }
   t["r"] = u
-  print(leftOfRight(convT(t)))
+  val ct = convT(t)
+  print(leftOfRight(ct))
+  cutT(ct)
+  t["r"] = null
   val tail: Node2 = { "next": null, "name": "y", "v": 2 }
   val h: Node2 = { "next": tail, "name": "x", "v": 1 }
   bump(conv2(h))
