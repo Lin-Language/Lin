@@ -3,6 +3,119 @@
 #[allow(unused_imports)]
 use super::*;
 
+// #807: a local narrowed to ONE variant of a sum whose variants have nullable sum children, passed to
+// a parameter of the sum (or `S | Null`), is the same node. It used to be converted into the variant
+// record and back, which rc_insert could not model for a variant with nullable sum children.
+#[test]
+fn test_narrowed_single_variant_with_nullable_children_passes_as_the_sum() {
+    let src = r##"import { print } from "std/io"
+type Leaf = { "k": "leaf", "v": Int32 }
+type Bin = { "k": "bin", "l": Tr | Null, "r": Tr | Null }
+type Tr = Leaf | Bin
+val size = (t: Tr | Null): Int32 =>
+  match t
+    is Null => 0
+    is Leaf => 1
+    is Bin => 1 + size(t["l"]) + size(t["r"])
+val sizeNN = (t: Tr): Int32 => size(t)
+val f = (t: Tr): Int32 =>
+  match t
+    is Bin => size(t)
+    else => 0
+val g = (t: Tr): Int32 =>
+  match t
+    is Bin => sizeNN(t)
+    is Leaf => sizeNN(t)
+val x: Tr = { "k": "bin", "l": { "k": "leaf", "v": 1 }, "r": { "k": "bin", "l": null, "r": { "k": "leaf", "v": 2 } } }
+val y: Tr = { "k": "leaf", "v": 3 }
+print(f(x))
+print(f(y))
+print(g(x))
+print(g(y))
+"##;
+    let expected = vec!["4", "0", "4", "1"];
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// #591: `arr[i] = node` into a `Shape[]` stores the node itself in a keep-packed box instead of
+// materialising a map, and a later read shares it. The stored node, the source variable, the
+// assignment's own value and an element read back keep distinct references.
+#[test]
+fn test_sum_array_element_assignment_stores_the_node_itself() {
+    let src = r##"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { push } from "std/array"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64, "name": String }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape =>
+  if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0, "name": "r${i}" }
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"]
+    is Rect => s["w"] * s["h"]
+val label = (s: Shape): String =>
+  match s
+    is Circle => "c"
+    is Rect => s["name"]
+val shapes: Shape[] = range(0, 4).map(mk)
+val fresh = mk(7)
+shapes[1] = fresh
+shapes[-1] = mk(8)
+val echoed = (shapes[2] = fresh)
+var total: Float64 = 0.0
+range(0, 50).for(r =>
+  range(0, 4).for(i =>
+    shapes[i] = mk(i + r)
+    total = total + area(shapes[i])
+  )
+)
+print(label(fresh))
+print(label(echoed))
+print(label(shapes[0]))
+print(area(fresh))
+print(total)
+print(shapes)
+"##;
+    let expected = run(src);
+    assert_eq!(expected.len(), 6);
+    assert_eq!(expected[0], "r7");
+    assert_eq!(expected[1], "r7");
+    assert_eq!(expected[3], "14.0");
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+    let prog = |reps: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ for, range, map }} from "std/iter"
+type Circle = {{ "k": "c", "r": Float64 }}
+type Rect = {{ "k": "r", "w": Float64, "h": Float64 }}
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape => if i % 2 == 0 then {{ "k": "c", "r": i * 1.0 }} else {{ "k": "r", "w": i * 1.0, "h": 2.0 }}
+val shapes: Shape[] = range(0, 8).map(mk)
+range(0, {reps}).for(r =>
+  range(0, 8).for(i =>
+    shapes[i] = mk(i + r)
+  )
+)
+print(shapes)
+"#
+        )
+    };
+    if let (Some((_, few)), Some((_, many))) = (
+        leak_counts_with_leak_runtime_env(&prog(2), "sumset_a", &[]),
+        leak_counts_with_leak_runtime_env(&prog(20), "sumset_b", &[]),
+    ) {
+        // The node `mk` builds plus the 16-byte keep-packed box are the only allocations per assignment.
+        assert!(many - few <= 18 * 8 * 2 + 8, "assignment allocated beyond the node itself ({few} vs {many})");
+    }
+}
+
 /// True when `ir` allocates a sum node: the raw `lin_obj_alloc` call whose
 /// result is named `%sumnode*` (sealed records share the allocator but name theirs `%sealed_obj*`).
 pub(crate) fn has_sumnode_alloc(ir: &str) -> bool {
@@ -153,6 +266,593 @@ keep.for(k => print(toString(k)))
     for asan in [false, true] {
         if let Some(out) = run_asan_case(src, asan, asan) {
             assert_eq!(out, expect, "asan={asan}");
+        }
+    }
+}
+
+// Sum variants carrying tagged-slot fields (`T | Null`, unions, function types) are packed
+// `SumNode`s: build, match, field read, equality, print, `toJson`/`fromJson` (including rejection of
+// a wrongly typed field), records/arrays/maps holding them, worker transfer, freeze, async, and a
+// recursive sum with a tagged field. The expected output is what the boxed representation
+// (`LIN_NO_SUM_TAGGED=1`) produces.
+#[test]
+fn test_sum_variants_with_tagged_slot_fields() {
+    let out = run(r##"import { print } from "std/io"
+import { toJson, fromJson } from "std/json"
+import { for, range, map } from "std/iter"
+import { push } from "std/array"
+import { worker, request, frozen, async, await } from "std/async"
+
+type A = { "k": "a", "label": String | Null, "n": Int32 }
+type B = { "k": "b", "opt": Int32 | Null, "f": Float64 | Null }
+type C = { "k": "c", "any": Int32 | String[] | Null, "tail": Int32 }
+type D = { "k": "d", "u": Int64 | String, "name": String }
+type E = { "k": "e", "fn": (Int32) => Int32, "base": Int32 }
+type G = { "k": "g", "n": Int32 }
+type S = A | B | C | D
+type F = E | G
+
+val mk = (i: Int32): S =>
+  val r = i % 5
+  if r == 0 then { "k": "a", "label": if i % 2 == 0 then "L${i}" else null, "n": i }
+  else if r == 1 then { "k": "b", "opt": if i % 3 == 0 then null else i, "f": if i % 2 == 0 then 1.5 else null }
+  else if r == 2 then { "k": "c", "any": if i % 2 == 0 then ["a${i}", "b"] else if i % 3 == 0 then i else null, "tail": i }
+  else { "k": "d", "u": if i % 2 == 0 then 7i64 else "s${i}", "name": "nm${i}" }
+
+val mkF = (i: Int32): F =>
+  if i % 2 == 0 then { "k": "e", "fn": (x: Int32) => x + i, "base": i } else { "k": "g", "n": i }
+
+val showF = (f: F): String =>
+  match f
+    is E => "E ${f["fn"](10)} ${f["base"]}"
+    is G => "G ${f["n"]}"
+
+val show = (s: S): String =>
+  match s
+    is A => "A ${s["label"]} ${s["n"]}"
+    is B => "B ${s["opt"]} ${s["f"]}"
+    is C => "C ${s["any"]} ${s["tail"]}"
+    is D => "D ${s["u"]} ${s["name"]}"
+
+range(0, 10).for(i => print(show(mk(i))))
+range(0, 4).for(i => print(showF(mkF(i))))
+
+type Holder = { "a": S, "b": S[] }
+val h: Holder = { "a": mk(0), "b": [mk(0), mk(1), mk(2), mk(3), mk(4)] }
+print(show(h["a"]))
+h["b"].for(x => print(show(x)))
+
+val m = { "p": mk(5), "q": mk(6) }
+print(show(m["p"]))
+print(show(m["q"]))
+
+print(mk(0) == mk(0))
+print(mk(0) == mk(10))
+print(mk(0) == mk(1))
+print(toJson(mk(0)))
+print(toJson(mk(1)))
+print(toJson(mk(3)))
+print(mk(2))
+print(mk(0))
+
+val back = (j: AnyVal): String =>
+  val r = S.fromJson(j)
+  match r
+    is Error => "ERR"
+    else => show(r)
+print(back(mk(0)))
+print(back(mk(1)))
+print(back({ "k": "a", "label": "x", "n": 1 }))
+print(back({ "k": "a", "n": 2 }))
+print(back({ "k": "b", "opt": 4, "f": 2.5 }))
+print(back({ "k": "c", "any": ["z", "y"], "tail": 3 }))
+print(back({ "k": "c", "any": { "z": 1 }, "tail": 3 }))
+print(back({ "k": "d", "u": "str", "name": "q" }))
+print(back({ "k": "d", "u": 12, "name": "q" }))
+print(back({ "k": "a", "label": 5, "n": 1 }))
+print(back({ "k": "b", "opt": "x", "f": null }))
+print(back({ "k": "d", "u": true, "name": "q" }))
+
+val w = worker((msg: S) => show(msg), () => null)
+print(request(w, mk(0)))
+print(request(w, mk(1)))
+print(request(w, mk(3)))
+print(await(async(() => show(mk(4)))))
+
+val fz = frozen(mk(1))
+print(show(fz))
+val fz2 = frozen([mk(0), mk(2), mk(3)])
+fz2.for(x => print(show(x)))
+
+val p = async(() => show(mk(2)))
+print(await(p))
+
+type Leaf = { "k": "leaf", "tag": String | Null, "v": Int32 }
+type Node = { "k": "node", "meta": Int32[] | Null, "l": Tree, "r": Tree | Null }
+type Tree = Leaf | Node
+val build = (d: Int32): Tree =>
+  if d == 0 then { "k": "leaf", "tag": if true then "t" else null, "v": d }
+  else { "k": "node", "meta": [d], "l": build(d - 1), "r": if d % 2 == 0 then build(d - 1) else null }
+val sum = (t: Tree): Int32 =>
+  match t
+    is Leaf => t["v"] + 1
+    is Node =>
+      val r = t["r"]
+      sum(t["l"]) + (if r == null then 0 else sum(r))
+print(sum(build(6)))
+print(build(2))
+print(build(3) == build(3))
+"##);
+    assert_eq!(
+        out,
+        vec![
+            "A L0 0",
+            "B 1 null",
+            "C [\"a2\", \"b\"] 2",
+            "D s3 nm3",
+            "D 7 nm4",
+            "A null 5",
+            "B null 1.5",
+            "C null 7",
+            "D 7 nm8",
+            "D s9 nm9",
+            "E 10 0",
+            "G 1",
+            "E 12 2",
+            "G 3",
+            "A L0 0",
+            "A L0 0",
+            "B 1 null",
+            "C [\"a2\", \"b\"] 2",
+            "D s3 nm3",
+            "D 7 nm4",
+            "A null 5",
+            "B null 1.5",
+            "true",
+            "false",
+            "false",
+            "{\"k\":\"a\",\"label\":\"L0\",\"n\":0}",
+            "{\"k\":\"b\",\"opt\":1,\"f\":null}",
+            "{\"k\":\"d\",\"u\":\"s3\",\"name\":\"nm3\"}",
+            "{\"k\": \"c\", \"any\": [\"a2\", \"b\"], \"tail\": 2}",
+            "{\"k\": \"a\", \"label\": \"L0\", \"n\": 0}",
+            "A L0 0",
+            "B 1 null",
+            "A x 1",
+            "A null 2",
+            "B 4 2.5",
+            "C [\"z\", \"y\"] 3",
+            "ERR",
+            "D str q",
+            "D 12 q",
+            "ERR",
+            "ERR",
+            "ERR",
+            "A L0 0",
+            "B 1 null",
+            "D s3 nm3",
+            "D 7 nm4",
+            "B 1 null",
+            "A L0 0",
+            "C [\"a2\", \"b\"] 2",
+            "D s3 nm3",
+            "C [\"a2\", \"b\"] 2",
+            "8",
+            "{\"k\": \"node\", \"meta\": [2], \"l\": {\"k\": \"node\", \"meta\": [1], \"l\": {\"k\": \"leaf\", \"tag\": \"t\", \"v\": 0}, \"r\": null}, \"r\": {\"k\": \"node\", \"meta\": [1], \"l\": {\"k\": \"leaf\", \"tag\": \"t\", \"v\": 0}, \"r\": null}}",
+            "true",
+        ]
+    );
+}
+
+// An un-narrowed read of a tagged field (`f["expected"]` on the whole sum) hands back an owned copy.
+#[test]
+fn test_sum_tagged_field_read_without_narrowing_is_owned() {
+    let out = run(r##"import { print } from "std/io"
+import { for } from "std/iter"
+import { toJson } from "std/json"
+type Pass = { "type": "pass" }
+type Fail = { "type": "fail", "message": String, "expected": Int32 | String | Null, "actual": Int32 | String | Null }
+type Assertion = Pass | Fail
+val mk = (message: String, expected: Int32 | String | Null, actual: Int32 | String | Null): Assertion =>
+  { "type": "fail", "message": message, "expected": expected, "actual": actual }
+val a = mk("m", 3, "two")
+val arr: Assertion[] = [a, { "type": "pass" }]
+arr.for(f =>
+  print("${toJson(f["expected"])} ${toJson(f["actual"])}")
+)
+print("${toJson(a["expected"])} ${toJson(a["actual"])}")
+val passed: Assertion = { "type": "pass" }
+print(toJson(passed["expected"]))
+"##);
+    assert_eq!(out, vec!["3 \"two\"", "null null", "3 \"two\"", "null"]);
+}
+
+#[test]
+fn test_sum_with_tagged_field_matches_without_map_lookups() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_sumtag_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_sumtag_{}", id));
+    let ll_path = bin_path.with_extension("ll");
+    fs::write(
+        &src_path,
+        r#"import { print } from "std/io"
+type Circle = { "k": "c", "r": Float64, "label": String | Null }
+type Rect = { "k": "r", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"] * s["r"] * 3.0
+    is Rect => s["w"] * s["h"]
+val c: Shape = { "k": "c", "r": 2.0, "label": null }
+val r: Shape = { "k": "r", "w": 2.0, "h": 3.0 }
+print(area(c) + area(r))
+"#,
+    )
+    .unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(&ll_path).expect("LLVM IR not emitted");
+    let run_out = Command::new(&bin_path).output().expect("run built binary");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(&ll_path);
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "18.0");
+    let start = ll.find("define internal double @area").or_else(|| ll.find("define double @area")).expect("area function");
+    let body = &ll[start..];
+    let body = &body[..body.find("\n}").unwrap_or(body.len())];
+    assert!(body.contains("sumnode_tag"), "area must switch on the inline tag:\n{body}");
+    assert!(!body.contains("lin_map_get"), "area must not look fields up in a map:\n{body}");
+}
+
+fn emitted_ir(src: &str, tag: &str) -> String {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_{tag}_{id}.lin"));
+    let bin_path = ws.join(format!("target/lin_test_{tag}_{id}"));
+    let ll_path = bin_path.with_extension("ll");
+    fs::write(&src_path, src).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(&ll_path).expect("LLVM IR not emitted");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(&ll_path);
+    ll
+}
+
+// A recursive sum with a tagged field and a nullable child is a packed node; the same sum with an
+// `AnyVal` nested anywhere in a field type (array, record, function) stays boxed.
+#[test]
+fn test_recursive_sum_with_tagged_field_is_packed_and_nested_anyval_stays_boxed() {
+    let packed = |field: &str| {
+        let src = format!(
+            r##"import {{ print }} from "std/io"
+type Leaf = {{ "k": "leaf", "v": Int32 }}
+type Node = {{ "k": "node", "meta": {field}, "l": Tree, "r": Tree | Null }}
+type Tree = Leaf | Node
+val build = (d: Int32): Tree =>
+  if d == 0 then {{ "k": "leaf", "v": d }}
+  else {{ "k": "node", "meta": null, "l": build(d - 1), "r": null }}
+val depth = (t: Tree): Int32 =>
+  match t
+    is Leaf => 0
+    is Node => 1 + depth(t["l"])
+print(depth(build(3)))
+"##
+        );
+        emitted_ir(&src, "sumpk").contains("@__sumdesc_")
+    };
+    assert!(packed("Int32[] | Null"), "a recursive sum with a tagged field must be packed");
+    for field in ["AnyVal[] | Null", "{ \"x\": AnyVal } | Int32 | Null", "((AnyVal) => Int32) | Null"] {
+        assert!(!packed(field), "a field `{field}` mentioning AnyVal must keep the sum boxed");
+    }
+}
+
+// A function-typed variant field survives a sub-union conversion (materialise then project): the
+// projector hands the node the boxed copy of the entry, so the closure itself is stored and called.
+#[test]
+fn test_sum_function_field_survives_sub_union_conversion() {
+    let src = r##"import { print } from "std/io"
+type Leaf = { "t": "leaf", "s": String }
+type Wrap = { "t": "wrap", "n": Int32, "f": (Int32) => Int32 }
+type Pair = { "t": "pair", "a": Val, "b": Val }
+type Val = Leaf | Wrap | Pair
+val name = (v: Val): String => match v
+  is Leaf => v["s"]
+  else =>
+    val w = v
+    "w(${inner(w)})"
+val inner = (v: Val): String => match v
+  is Wrap => "wrap ${v["f"](v["n"])}"
+  is Pair => "${name(v["a"])},${name(v["b"])}"
+  else => "?"
+val v: Val = { "t": "wrap", "n": 2, "f": (n: Int32): Int32 => n + 40 }
+print(name(v))
+val p: Val = { "t": "pair", "a": v, "b": { "t": "leaf", "s": "x" } }
+print(name(p))
+"##;
+    let expected = vec!["w(wrap 42)", "w(w(wrap 42),x)"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// calc's shape: a recursive AST sum whose variant has a union-of-literals field (a tagged slot), read
+// without narrowing through a `Success<Ast> | Failure` result. The un-narrowed string-key read of a
+// sum node is a fresh owned box, and the exact RC model must say so.
+#[test]
+fn test_sum_unnarrowed_key_read_through_result_sum_is_owned() {
+    let src = r##"import { print } from "std/io"
+type Failure = { "type": "failure", "error": String }
+type Success<T> = { "type": "success", "value": T }
+type Operator = "+" | "-" | "*" | "/"
+type Num = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "binop", "op": Operator, "left": Ast, "right": Ast }
+type Ast = Num | BinOp
+type Parsed = Success<Ast> | Failure
+val mk = (o: Operator, a: Int32, b: Int32): Parsed =>
+  { "type": "success", "value": { "kind": "binop", "op": o, "left": { "kind": "num", "value": a }, "right": { "kind": "num", "value": b } } }
+val ast = mk("+", 1, 2)["value"]
+print(ast["kind"])
+print(ast["op"])
+print(ast["left"]["value"])
+print(ast["right"]["value"])
+"##;
+    let expected = vec!["binop", "+", "1", "2"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// `lin_obj_alloc` does not zero its block: a sum node's tagged slots must be zeroed before the slot
+// store, which reads the old content to release it. The debug runtime fills new blocks with
+// `LIN_POISON_BYTE`; filling with a live tag byte (TAG_STR = 6, TAG_ARRAY = 8) turns any slot that
+// is read before it is written into a wild release. Every variant shape: a tagged field, several,
+// next to plain fields, built directly and through the sub-union projector.
+#[test]
+fn test_sum_tagged_slots_are_zeroed_on_construction_under_poisoned_allocator() {
+    let src = r##"import { print } from "std/io"
+type A = { "k": "a", "label": String | Null, "n": Int32 }
+type B = { "k": "b", "opt": Int32 | Null, "g": Float64 | Null, "s": String }
+type W = { "k": "w", "n": Int32, "f": (Int32) => Int32, "tail": Int32[] | Null }
+type P = { "k": "p", "a": S, "b": S }
+type S = A | B | W | P
+val show = (s: S): String =>
+  match s
+    is A => "A ${s["label"]} ${s["n"]}"
+    is B => "B ${s["opt"]} ${s["g"]} ${s["s"]}"
+    is W => "W ${s["f"](s["n"])} ${s["tail"]}"
+    is P => "P(${show(s["a"])},${show(s["b"])})"
+val wrap = (s: S): String =>
+  match s
+    is A => show(s)
+    else =>
+      val w = s
+      "w:${show(w)}"
+val a: S = { "k": "a", "label": "x", "n": 1 }
+val b: S = { "k": "b", "opt": 2, "g": null, "s": "q" }
+val w: S = { "k": "w", "n": 3, "f": (n: Int32): Int32 => n + 1, "tail": [1, 2] }
+val p: S = { "k": "p", "a": a, "b": w }
+print(wrap(a))
+print(wrap(b))
+print(wrap(w))
+print(wrap(p))
+"##;
+    let expected = ["A x 1", "w:B 2 null q", "w:W 4 [1, 2]", "w:P(A x 1,W 4 [1, 2])"];
+    let ir = emitted_ir(src, "poisonpk");
+    assert!(ir.contains("@__sumdesc_"), "the sum must be packed for this test to mean anything");
+    for poison in ["6", "8", "165"] {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let ws = workspace_root();
+        let src_path = ws.join(format!("target/lin_test_poison_{id}.lin"));
+        let bin_path = ws.join(format!("target/lin_test_poison_{id}"));
+        fs::write(&src_path, src).unwrap();
+        let compile = lin_cmd()
+            .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+        let _ = fs::remove_file(&src_path);
+        assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+        let out = Command::new(&bin_path).env("LIN_POISON_BYTE", poison).output().expect("run built binary");
+        let _ = fs::remove_file(&bin_path);
+        assert!(
+            out.status.success(),
+            "poison {poison}: the binary died ({:?}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+        assert_eq!(lines, expected, "poison {poison}");
+    }
+}
+
+/// #682: an int-literal-union field has a 4-byte slot, so a following smaller field does not overlap it and a literal-union field last in the largest variant stays inside the node.
+#[test]
+fn test_sum_variant_int_literal_union_field_does_not_overlap_neighbours() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+type E = { "k": "a", "lvl": 1 | 2, "ok": Boolean } | { "k": "b", "flag": Boolean, "mode": 1 | 2 } | { "k": "c" }
+val show = (e: E): String =>
+  match e
+    is { "k": "a", "lvl": l, "ok": o } => "a ${toString(l)} ${toString(o)}"
+    is { "k": "b", "mode": l, "flag": o } => "b ${toString(l)} ${toString(o)}"
+    else => "c"
+val a: E = { "k": "a", "lvl": 2, "ok": true }
+val b: E = { "k": "b", "flag": true, "mode": 2 }
+val c: E = { "k": "a", "lvl": 1, "ok": false }
+print(show(a))
+print(show(b))
+print(show(c))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(output, vec!["a 2 true", "b 2 true", "a 1 false"]);
+    }
+}
+
+#[test]
+fn test_anyval_sealed_array_in_sum_variant_field_reads_back_packed_without_leak() {
+    // An `AnyVal` array stored in a `Cfg[]` field of a sum variant must be a packed sealed array (a
+    // packed reader indexes it by element offset) and the projection must be released exactly once.
+    let prog = |body: &str| format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ length }} from "std/array"
+type Cfg = {{ "host": String, "port": Int32 }}
+type Ok = {{ "type": "success", "value": Cfg[] }}
+type Bad = {{ "type": "failure", "error": String }}
+type Res = Ok | Bad
+val mk = (raw: AnyVal): AnyVal => raw
+val check = (raw: AnyVal): Int32 => 0
+val tag = (r: Res): Int32 =>
+  match r
+    is Ok => 1
+    is Bad => 2
+val first = (r: Res): String =>
+  match r
+    is Ok => "${{r["value"][0]["host"]}}:${{r["value"][1]["port"]}}:${{r["value"].length()}}"
+    is Bad => r["error"]
+{body}
+range(0, 3).for(i =>
+  val r = load([{{ "host": "h${{i}}", "port": i }}, {{ "host": "k", "port": i + 10 }}])
+  val t = tag(r)
+  print("${{t}} ${{first(r)}}")
+)
+"#);
+    let construct = prog(r#"val load = (raw: AnyVal): Res =>
+  val cfg = mk(raw)
+  val c = check(cfg)
+  if c == 0 then
+    { "type": "success", "value": cfg }
+  else
+    { "type": "failure", "error": "bad" }"#);
+    let projector = prog(r#"val load = (raw: AnyVal): Res =>
+  val cfg = mk(raw)
+  { "type": "success", "value": cfg }"#);
+    let expect = vec!["1 h0:10:2", "1 h1:11:2", "1 h2:12:2"];
+    for src in [&construct, &projector] {
+        if let Some(out) = run_asan_case(src, true, true) {
+            assert_eq!(out, expect);
+        }
+    }
+}
+
+const SUB_UNION_PRELUDE: &str = r#"type Num = { "k": "num", "v": Int64 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+type Op = Neg | Add
+val build = (d: Int32): Ex =>
+  if d <= 0 then { "k": "num", "v": 1 }
+  else if d % 5 == 0 then { "k": "neg", "x": build(d - 1) }
+  else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
+val evalOp = (e: Op): Int64 =>
+  match e
+    is Neg => 0 - eval(e["x"])
+    is Add => eval(e["l"]) + eval(e["r"])
+val eval = (e: Ex): Int64 =>
+  match e
+    is Num => e["v"]
+    else => evalOp(e)
+"#;
+
+// #607: a recursive sub-union (`Op = Neg | Add` of `Ex = Num | Neg | Add`) is laid out as a node of
+// its parent sum, so passing a value narrowed out of the parent to a parameter of the sub-union is an
+// alias. It used to re-project the whole subtree on every call; the allocation count must not grow
+// with the number of narrowings.
+#[test]
+fn test_recursive_sub_union_narrowing_does_not_convert_the_subtree() {
+    let prog = |reps: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+{SUB_UNION_PRELUDE}val t = build(10)
+var total: Int64 = 0
+range(0, {reps}).for(i =>
+  total = total + eval(t)
+)
+print(total)
+"#
+        )
+    };
+    let expected = run(&prog(3));
+    assert_eq!(expected.len(), 1);
+    if let (Some((_, few)), Some((_, many))) = (
+        leak_counts_with_leak_runtime_env(&prog(3), "subunion_alias_a", &[]),
+        leak_counts_with_leak_runtime_env(&prog(30), "subunion_alias_b", &[]),
+    ) {
+        assert_eq!(few, many, "narrowing allocated per evaluation ({few} vs {many} total allocations)");
+    }
+}
+
+// #607: every way a sub-union value is used shares the parent sum's node layout: a declared parameter,
+// a `Sub | Null` parameter and return, a binding, a store into `Sub[]` and `{ String: Sub }`, `==`,
+// printing, widening back to the parent, and a literal built at the sub-union type with nested
+// children. Under the exact verifier and ASan with leak detection, with the allocator poisoned.
+#[test]
+fn test_recursive_sub_union_shares_the_parent_node_layout() {
+    let src = format!(
+        r##"import {{ print }} from "std/io"
+import {{ for, map }} from "std/iter"
+import {{ push }} from "std/array"
+{SUB_UNION_PRELUDE}val opN = (o: Op | Null): Int64 =>
+  match o
+    is Null => 0
+    else => evalOp(o)
+val pick = (e: Ex): Op | Null =>
+  match e
+    is Num => null
+    else => e
+val widen = (o: Op): Ex => o
+val t = build(7)
+val lit: Op = {{ "k": "add", "l": {{ "k": "neg", "x": {{ "k": "num", "v": 3 }} }}, "r": {{ "k": "num", "v": 9 }} }}
+val ops: Op[] = []
+match t
+  is Num => null
+  else => ops.push(t)
+ops.push(lit)
+val m: {{ String: Op }} = {{ "lit": lit }}
+val bound = pick(t)
+print(eval(t))
+print(opN(pick(t)))
+print(opN(pick({{ "k": "num", "v": 5 }})))
+print(ops.map(o => evalOp(o)))
+print(evalOp(lit))
+print(eval(widen(lit)))
+print(m["lit"] == lit)
+print(lit == ops[0])
+print(lit)
+print(opN(bound))
+"##
+    );
+    let expected = run(&src);
+    assert_eq!(expected.len(), 10);
+    assert_eq!(expected[0], expected[1]);
+    assert_eq!(expected[2], "0");
+    assert_eq!(expected[4], "6");
+    assert_eq!(expected[5], "6");
+    assert_eq!(expected[6], "true");
+    assert_eq!(expected[8], r#"{"k": "add", "l": {"k": "neg", "x": {"k": "num", "v": 3}}, "r": {"k": "num", "v": 9}}"#);
+    assert_eq!(run_rc_exact(&src), expected);
+    for poison in ["6", "8", "165"] {
+        if let Some(out) = run_asan_case_full_env(&src, None, true, true, true, &[("LIN_POISON_BYTE", poison)]) {
+            assert_eq!(out, expected, "LIN_POISON_BYTE={poison}");
         }
     }
 }

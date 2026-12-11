@@ -1053,8 +1053,8 @@ impl<'ctx> Codegen<'ctx> {
     ///
     /// Otherwise (a heap value `T`, or a union/Json value): identical ownership contract to
     /// `emit_object_set` — a concrete heap value is freshly heap-boxed and the box shell released
-    /// after the set (net zero on the inner; the slot's reference comes from the IR
-    /// `transfer_into_container`), a union value (already a `TaggedVal*`) passes straight through.
+    /// after the set (net zero on the inner; the slot's reference is the one `rc_insert` hands over at
+    /// the store), a union value (already a `TaggedVal*`) passes straight through.
     pub(crate) fn emit_map_set(&mut self, map_ptr: BasicValueEnum<'ctx>, key_ptr: BasicValueEnum<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type, elem_ty: &Type, val_repr: &lin_ir::repr::Repr) {
         // KEEP-PACKED: when the value is a PACKED sealed array / sealed record (proven by the pass:
         // `val_repr` is `Packed(L)`), store it into the map slot by WRAPPING the still-packed pointer
@@ -1110,15 +1110,13 @@ impl<'ctx> Codegen<'ctx> {
             // the index-cap underflow crash / silent corruption). Bare records fall through to the
             // GENERAL path below: `box_value` MATERIALIZES the sealed struct to a fresh boxed
             // `LinMap` (`sealed_materialize_to_map`), the slot owns the fresh box, and the
-            // source struct stays owned by its scope — the IndexSet lowering's
-            // `set_sealed_elem_into_tagged` carve-out already skips `transfer_into_container` for
-            // exactly this materialize contract (same as the sealed-elem-into-tagged-array store).
+            // source struct stays owned by its class — `rc_insert` treats this store as a borrow of the
+            // source (`index_set_source_stays_owned`) for exactly this materialize contract (same as the sealed-elem-into-tagged-array store).
             if packed_arr {
                 // keep-packed store: wrap the still-packed pointer (O(1) — `lin_box_array`
                 // stores the pointer verbatim, NO inner retain, NO `sealed_array_to_tagged` copy).
-                // OWNERSHIP: the slot's single owning reference is supplied by the IR
-                // `transfer_into_container` retain emitted in `IndexSet` lowering (identical to the
-                // materialize path's contract). `lin_map_set` ALSO retains the inner into the slot, so
+                // OWNERSHIP: the slot's single owning reference is the one `rc_insert` hands over at
+                // the `IndexSet` (a consume of the array's class). `lin_map_set` ALSO retains the inner into the slot, so
                 // that DUPLICATE retain is undone by releasing the inner when we free the shell
                 // (`lin_tagged_release` = drop inner + free shell). Net codegen effect on the inner is
                 // ZERO (retain then release), leaving exactly the IR transfer's +1 as the slot's
@@ -1175,8 +1173,14 @@ impl<'ctx> Codegen<'ctx> {
                 &[map_ptr.into(), int_key.into(), stack_tagged.into()], "");
             return;
         }
-        let val_is_fresh_box = !Self::is_union_type(val_ty);
-        let val_tagged = if val_is_fresh_box {
+        // A flat-nullable union (`Int64 | Null` as `{ i1, i64 }`) is not a `TaggedVal*`: materialise a
+        // fresh owned box for the call and release it afterwards, like a concrete value.
+        let flat_union = Self::is_union_type(val_ty) && value.is_struct_value();
+        let val_is_fresh_box = !Self::is_union_type(val_ty) || flat_union;
+        let val_tagged = if flat_union {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            self.materialize_flat_union_if_needed(value, val_ty, llvm_fn)
+        } else if val_is_fresh_box {
             self.box_for_slot(value, val_ty, elem_ty)
         } else { value };
         self.builder.call(self.rt.map_set_int,
@@ -1186,9 +1190,9 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// Get-set fusion: emit `lin_map_upsert_slot_bytes` for the Index half of a fused pair.
+    /// Get-set fusion: emit `lin_map_upsert_slot_bytes` / `lin_map_upsert_slot` for the Index half of a fused pair.
     ///
-    /// Called at Index-emit time when `dst ∈ func.getset_fuse` AND the key is a byte-slice temp.
+    /// Called at Index-emit time when `dst ∈ func.getset_fuse`; the key is a byte-slice temp or a `LinString*`.
     /// Emits ONE probe that finds-or-inserts the slot and returns the old value as a `TaggedVal*`.
     /// Stores `(object, key, slot_ptr, is_new_alloca)` in `upsert_slot_map` for the matching IndexSet.
     ///
@@ -1197,13 +1201,15 @@ impl<'ctx> Codegen<'ctx> {
     ///   - Pointer to an entry-block TaggedVal alloca holding `{tag: value_tag, payload: old_payload}`
     ///     when the key already existed.
     ///
-    /// Only safe when `is_flat_scalar_map(obj_ty)` (guaranteed by the IR pass).
+    /// Only safe when the container is a flat-scalar map (guaranteed by the IR pass). When the runtime
+    /// declines the slot (null: MIXED layout, another value tag, a null container) the read is the
+    /// ordinary get produced by `plain_get`, and `upsert_slot_map` holds the null slot so the
+    /// matching IndexSet falls back to the ordinary set.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_upsert_index(
         &mut self,
         map_v: BasicValueEnum<'ctx>,
-        data_ptr: BasicValueEnum<'ctx>,
-        key_len: inkwell::values::IntValue<'ctx>,
+        key: UpsertKey<'ctx>,
         obj_ty: &lin_check::types::Type,
         result_ty: &lin_check::types::Type,
         key_temp: lin_ir::Temp,
@@ -1237,42 +1243,90 @@ impl<'ctx> Codegen<'ctx> {
         // The old_tv alloca holds a `{tag: i8, _pad: [0;7], payload: i64}` = 16 bytes.
         // We use two adjacent stores: tag@+0, payload@+8.
         let old_tv_alloca: inkwell::values::PointerValue<'ctx> = self.entry_block_alloca(
-            self.context.i8_type().array_type(16), "gs_old_tv");
+            self.context.struct_type(&[self.context.i8_type().array_type(8).into(), i64_ty.into()], false),
+            "gs_old_tv");
 
         // Emit the single probe.
-        let slot_ptr = self.builder.call(
-            self.rt.map_upsert_slot_bytes,
-            &[map_ptr.into(), data_ptr.into(), key_len.into(),
-              i8_ty.const_int(value_tag as u64, false).into(),
-              is_new_alloca.into()],
-            "gs_slot",
-        ).try_as_basic_value().unwrap_basic().into_pointer_value();
+        let tag_v = i8_ty.const_int(value_tag as u64, false);
+        let slot_ptr = match key {
+            UpsertKey::Bytes(data_ptr, key_len) => self.builder.call(
+                self.rt.map_upsert_slot_bytes,
+                &[map_ptr.into(), data_ptr.into(), key_len.into(), tag_v.into(), is_new_alloca.into()],
+                "gs_slot",
+            ),
+            UpsertKey::Str(key_ptr) => self.builder.call(
+                self.rt.map_upsert_slot,
+                &[map_ptr.into(), key_ptr.into(), tag_v.into(), is_new_alloca.into()],
+                "gs_slot",
+            ),
+            UpsertKey::Int(key_i64) => self.builder.call(
+                self.rt.map_upsert_slot_int,
+                &[map_ptr.into(), key_i64.into(), tag_v.into(), is_new_alloca.into()],
+                "gs_slot",
+            ),
+        }.try_as_basic_value().unwrap_basic().into_pointer_value();
 
         // Store keyed by key_temp: the IndexSet will look up by its own key temp.
         upsert_slot_map.insert(key_temp, (dst, slot_ptr, is_new_alloca));
 
-        // Build the `cur` result: null ptr when is_new==1, else a TaggedVal pointing to old_tv_alloca.
-        let is_new_val = self.builder.load(i8_ty, is_new_alloca, "gs_isnewv").into_int_value();
-        let is_new_bool = self.builder.int_compare(
-            IntPredicate::NE, is_new_val, i8_ty.const_zero(), "gs_isnew_bool");
+        // The runtime declines a slot (null) for a map it cannot hold as bare payloads (MIXED layout,
+        // another value tag, a null container). The read is then an ordinary get whose result is
+        // copied into the same `is_new` / `old_tv` allocas the fast path fills, so `cur` is built
+        // identically below; the write falls back to an ordinary set.
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let fast_b = self.context.append_basic_block(llvm_fn, "gs_fast");
+        let slow_b = self.context.append_basic_block(llvm_fn, "gs_plain");
+        let slow_has_b = self.context.append_basic_block(llvm_fn, "gs_plain_has");
+        let slow_none_b = self.context.append_basic_block(llvm_fn, "gs_plain_none");
+        let tail_b = self.context.append_basic_block(llvm_fn, "gs_tail");
+        let tv_tag_p = unsafe {
+            self.builder.gep(i8_ty, old_tv_alloca, &[i64_ty.const_zero()], "gs_tvtag_p")
+        };
+        let tv_pay_p = unsafe {
+            self.builder.gep(i8_ty, old_tv_alloca, &[i64_ty.const_int(8, false)], "gs_tvpay_p")
+        };
 
-        // Load old payload from slot+SLOT_VAL_OFF (8 bytes).
+        let slot_i = self.builder.ptr_to_int(slot_ptr, i64_ty, "gs_slot_i");
+        let slot_null = self.builder.int_compare(IntPredicate::EQ, slot_i, i64_ty.const_zero(), "gs_slot_null");
+        self.builder.conditional_branch(slot_null, slow_b, fast_b);
+
+        self.builder.position_at_end(slow_b);
+        let got = match key {
+            UpsertKey::Bytes(data_ptr, key_len) => self.builder.call(
+                self.rt.map_get_bytes, &[map_ptr.into(), data_ptr.into(), key_len.into()], "gs_plain_get"),
+            UpsertKey::Str(key_ptr) => self.builder.call(
+                self.rt.map_get, &[map_ptr.into(), key_ptr.into()], "gs_plain_get"),
+            UpsertKey::Int(key_i64) => self.emit_map_get_int(map_ptr, key_i64, "gs_plain_get"),
+        }.try_as_basic_value().unwrap_basic().into_pointer_value();
+        let got_i = self.builder.ptr_to_int(got, i64_ty, "gs_got_i");
+        let got_null = self.builder.int_compare(IntPredicate::EQ, got_i, i64_ty.const_zero(), "gs_got_null");
+        self.builder.conditional_branch(got_null, slow_none_b, slow_has_b);
+        self.builder.position_at_end(slow_none_b);
+        self.builder.store(is_new_alloca, i8_ty.const_int(1, false));
+        self.builder.unconditional_branch(tail_b);
+        self.builder.position_at_end(slow_has_b);
+        self.builder.store(is_new_alloca, i8_ty.const_zero());
+        let got_tag = self.builder.load(i8_ty, got, "gs_got_tag");
+        self.builder.store(tv_tag_p, got_tag);
+        let got_pay_p = unsafe { self.builder.gep(i8_ty, got, &[i64_ty.const_int(8, false)], "gs_got_pp") };
+        let got_pay = self.builder.load(i64_ty, got_pay_p, "gs_got_pay");
+        self.builder.store(tv_pay_p, got_pay);
+        self.builder.unconditional_branch(tail_b);
+
+        self.builder.position_at_end(fast_b);
         let slot_val_p = unsafe {
             self.builder.gep(i8_ty, slot_ptr, &[i64_ty.const_int(8, false)], "gs_slot_vp")
         };
         let old_payload = self.builder.load(i64_ty, slot_val_p, "gs_old_pl").into_int_value();
-
-        // Write {tag, payload} into old_tv_alloca (tag @+0 as i8, payload @+8 as i64).
-        let tv_tag_p = unsafe {
-            self.builder.gep(i8_ty, old_tv_alloca, &[i64_ty.const_zero()], "gs_tvtag_p")
-        };
         self.builder.store(tv_tag_p, i8_ty.const_int(value_tag as u64, false));
-        let tv_pay_p = unsafe {
-            self.builder.gep(i8_ty, old_tv_alloca, &[i64_ty.const_int(8, false)], "gs_tvpay_p")
-        };
         self.builder.store(tv_pay_p, old_payload);
+        self.builder.unconditional_branch(tail_b);
 
-        // Select: if is_new → null ptr (caller sees TAG_NULL / absent key); else → &old_tv_alloca.
+        self.builder.position_at_end(tail_b);
+        // `cur`: null ptr when the key was absent, else the old value in `old_tv_alloca`.
+        let is_new_val = self.builder.load(i8_ty, is_new_alloca, "gs_isnewv").into_int_value();
+        let is_new_bool = self.builder.int_compare(
+            IntPredicate::NE, is_new_val, i8_ty.const_zero(), "gs_isnew_bool");
         let null_ptr_v: BasicValueEnum<'ctx> = ptr_ty.const_null().into();
         let old_tv_ptr: BasicValueEnum<'ctx> = old_tv_alloca.into();
         let cur_tv = self.builder.select(is_new_bool, null_ptr_v, old_tv_ptr, "gs_cur_tv");
@@ -1402,6 +1456,21 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         let dyn_dest = dyn_container(obj_ty);
+        // A raw `*SumNode` stored into an array of the same sum: wrap the node in a keep-packed
+        // `TAG_SUMNODE` box (O(1), no materialised map). The IR consumes the node's reference, which the
+        // box takes over; `lin_array_set_owned` then moves the box into the slot.
+        if let (Type::Array(inner), true, true) = (obj_ty, value.is_pointer_value(), val_repr.sumnode_sum_ty().is_some()) {
+            if Self::is_sum_type(inner) && Type::same_sum_tags(inner, val_ty) {
+                let boxed = self.compile_ir_box_keep_sumnode(value);
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let i64_ty = self.context.i64_type();
+                let owned_set = self.get_or_declare_fn("lin_array_set_owned",
+                    self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+                let idx = self.array_index_to_i64(key, key_ty);
+                self.builder.call(owned_set, &[obj.into(), idx.into(), boxed.into()], "");
+                return;
+            }
+        }
         // A `T | Null`-typed value whose repr is BOXED (a union-object index result, ...) is already
         // a `TaggedVal*`: the IR took no container-insert reference for a dynamic slot, so CLONE it
         // (fresh +1 box, retaining the inner) instead of re-boxing it as a raw struct (#3 review).
@@ -1602,8 +1671,32 @@ impl<'ctx> Codegen<'ctx> {
                     // (clone of a union value, or the +1 the IR took for a concrete heap value), so
                     // the IR's uniform `op_consumes_union = false` holds on both branches.
                     let idx = self.array_index_to_i64(key, key_ty);
-                    self.emit_array_set_owned_box(container, idx, value, val_ty);
-                    self.builder.unconditional_branch(mrg);
+                    let int_map_elem = match obj_ty {
+                        Type::Union(vs) => vs.iter().find_map(|v| match v {
+                            Type::Map { key: k, value: e, .. } if k.is_integer() => Some(e.as_ref().clone()),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    let could_be_array = matches!(obj_ty, Type::Union(vs)
+                        if vs.iter().any(|v| matches!(v, Type::Array(_) | Type::FixedArray(_)) || v.is_any_val()));
+                    if let (Some(elem_ty), true) = (int_map_elem, could_be_array) {
+                        // An array or an int-keyed map at runtime: dispatch on the receiver's tag.
+                        let tag = self.builder.call(self.rt.get_tag, &[obj.into()], "iset_rtag").try_as_basic_value().unwrap_basic().into_int_value();
+                        let is_arr = self.builder.int_compare(IntPredicate::EQ, tag, i8t.const_int(TAG_ARRAY as u64, false), "iset_is_arr");
+                        let arr_b = self.context.append_basic_block(llvm_fn, "iset_ukey_arr");
+                        let imap_b = self.context.append_basic_block(llvm_fn, "iset_ukey_map");
+                        self.builder.conditional_branch(is_arr, arr_b, imap_b);
+                        self.builder.position_at_end(arr_b);
+                        self.emit_array_set_owned_box(container, idx, value, val_ty);
+                        self.builder.unconditional_branch(mrg);
+                        self.builder.position_at_end(imap_b);
+                        self.emit_map_set_int(container, idx.into(), value, val_ty, &elem_ty, val_repr);
+                        self.builder.unconditional_branch(mrg);
+                    } else {
+                        self.emit_array_set_owned_box(container, idx, value, val_ty);
+                        self.builder.unconditional_branch(mrg);
+                    }
                     self.builder.position_at_end(str_b);
                     let key_str = self.builder.call(self.rt.unbox_ptr, &[key.into()], "iset_key_unbox").try_as_basic_value().unwrap_basic();
                     self.emit_obj_or_map_set(obj, container, key_str, value, val_ty, obj_ty);
@@ -1634,7 +1727,31 @@ impl<'ctx> Codegen<'ctx> {
                             Type::Map { value: e, .. } => (**e).clone(),
                             _ => Type::TypeVar(u32::MAX),
                         };
-                        self.emit_map_set_int(container, i64_key.into(), value, val_ty, &elem_ty, val_repr);
+                        // A union that ALSO has an array member holds an array or a map at runtime: dispatch
+                        // on the receiver's tag, as the read (`emit_union_get_int`) does, instead of
+                        // writing an array as if it were a `LinMap`.
+                        let could_be_array = matches!(obj_ty, Type::Union(vs)
+                            if vs.iter().any(|v| matches!(v, Type::Array(_) | Type::FixedArray(_)) || v.is_any_val()));
+                        if could_be_array {
+                            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                            let i8t = self.context.i8_type();
+                            let tag = self.builder.call(self.rt.get_tag, &[obj.into()], "iset_rtag").try_as_basic_value().unwrap_basic().into_int_value();
+                            let is_arr = self.builder.int_compare(IntPredicate::EQ, tag, i8t.const_int(TAG_ARRAY as u64, false), "iset_is_arr");
+                            let arr_b = self.context.append_basic_block(llvm_fn, "iset_union_arr");
+                            let map_b = self.context.append_basic_block(llvm_fn, "iset_union_map");
+                            let mrg = self.context.append_basic_block(llvm_fn, "iset_union_mrg");
+                            self.builder.conditional_branch(is_arr, arr_b, map_b);
+                            self.builder.position_at_end(arr_b);
+                            let idx = self.array_index_to_i64(key, key_ty);
+                            self.emit_array_set_owned_box(container, idx, value, val_ty);
+                            self.builder.unconditional_branch(mrg);
+                            self.builder.position_at_end(map_b);
+                            self.emit_map_set_int(container, i64_key.into(), value, val_ty, &elem_ty, val_repr);
+                            self.builder.unconditional_branch(mrg);
+                            self.builder.position_at_end(mrg);
+                        } else {
+                            self.emit_map_set_int(container, i64_key.into(), value, val_ty, &elem_ty, val_repr);
+                        }
                     } else {
                         // Concrete int key on a dynamic (AnyVal / union) container: the destination may
                         // be tagged, flat, sealed or out of range, so let the runtime decide ownership.
@@ -1652,7 +1769,7 @@ impl<'ctx> Codegen<'ctx> {
     /// - union value: `lin_tagged_clone` (a new shell, retaining the inner) — the source box stays
     ///   with its owner, so the IR takes no container-insert reference for it;
     /// - sealed-record value: materialised to a fresh map (the source struct stays owned);
-    /// - other concrete value: boxed, MOVING the +1 the IR took (`transfer_into_container`).
+    /// - other concrete value: boxed, MOVING the +1 `rc_insert` hands over at the store.
     pub(crate) fn emit_array_set_owned_box(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type) {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i64_ty = self.context.i64_type();
@@ -1850,6 +1967,11 @@ impl<'ctx> Codegen<'ctx> {
         self.emit_payload_set_by_name("lin_sumnode_set_field", container, key_str, value, val_ty, &lin_ir::repr::Repr::boxed_opaque());
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(none_b);
+        // The receiver holds no object (a string, a number, null): the write is dropped, and the store's +1 on a
+        // concrete heap value would otherwise never be released.
+        if value.is_pointer_value() && !Self::is_union_type(val_ty) {
+            self.emit_release(value, val_ty);
+        }
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(mrg);
     }
@@ -2042,6 +2164,13 @@ impl<'ctx> Codegen<'ctx> {
         obj_repr: &lin_ir::repr::Repr,
         val_repr: &lin_ir::repr::Repr,
     ) {
+        if Self::is_sum_type(obj_ty) {
+            if obj.is_pointer_value() {
+                let key_str = self.compile_string_lit(field);
+                self.emit_payload_set_by_name("lin_sumnode_set_field", obj, key_str, value, val_ty, val_repr);
+            }
+            return;
+        }
         // The fields come from the repr (the proven packed layout); fall back to the static type's
         // sealed fields if the repr did not carry them (should not happen — verifier asserts packed).
         let fields = obj_repr
@@ -2923,4 +3052,12 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.tagged_release, &[val_tagged.into()], "");
         }
     }
+}
+
+/// The key of a fused get-set pair: raw substring bytes, or a `LinString*`.
+#[derive(Clone, Copy)]
+pub(crate) enum UpsertKey<'ctx> {
+    Bytes(BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>),
+    Str(BasicValueEnum<'ctx>),
+    Int(inkwell::values::IntValue<'ctx>),
 }

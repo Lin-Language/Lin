@@ -162,20 +162,20 @@ RC is inserted, optimised, and lowered entirely through the **LinIR pipeline** �
 
 ```
 TypedModule
-  → lower_module_with_imports (lin-ir/src/lower) : scope-frame ownership inserts
-                                                   pessimistic Retain/Release/CloneBox/FreeBoxShell
+  → lower_module_with_imports (lin-ir/src/lower) : flat IR with no RC instructions
+  → rc_insert::run (lin-ir/src/rc_insert)        : derives every Retain/Release/CloneBox/shell free
   → ownership_verify::infer_conventions          : per-param/per-return ownership annotation
   → rc_elide::elide_rc (lin-ir/src/rc_elide)     : liveness-driven elision of redundant pairs
   → compile_module_from_ir (lin-codegen)         : each Retain/Release → a repr-dispatched runtime call
 ```
 
-All four stages run on every build; the elision pass is **always** invoked (`rc_elide::elide_rc(&mut ir_module)` in `lib.rs`), not gated or optional.
+All five stages run on every build; the elision pass is **always** invoked (`rc_elide::elide_rc(&mut ir_module)` in `lib.rs`), not gated or optional.
 
-### Lowering (`lin-ir/src/lower`)
+### Lowering (`lin-ir/src/lower`) and the ownership pass (`lin-ir/src/rc_insert.rs`)
 
-Lowering inserts RC **pessimistically** — `elide_rc` removes provably-redundant pairs afterward. Ownership is tracked by a stack of **scope frames** (`scope_owned: Vec<Vec<(Temp, Type)>>`): every freshly-owned heap/union temp is `register_owned`-ed at its origin and released when its scope pops (`pop_scope_releasing_keep`, which transfers — rather than releases — temps named in the `keep` set so a returned value's obligation moves to the caller). Container inserts, call-argument boxing, var/global stores, index/field projections, and tail calls each adjust ownership at their site. The model: each owned reference has exactly one releasing owner; transfers move the obligation; borrows net to zero.
+The lowerer emits no reference counting (ADR-126, stage 9 items 8-9; a `debug_assert` in `FuncBuilder::emit` enforces it). The scope-frame model it used to run (`scope_owned`, `register_owned`, `pop_scope_releasing_keep`, `transfer_into_container`, `release_owned_for_tail_call`, `retain_borrowed_tail_args`) is deleted. `rc_insert` derives every RC instruction from what each definition gives the function and what each use does with its operand. It works per alias class, Perceus style. A value it does not model (an *untaken* class) is an internal compiler error that names the function, the type and the reason. There is no fallback, and `scripts/rc-untaken-check.sh` keeps the corpus at zero. See `docs/COMPILER.md` (Ownership insertion pass) for the model.
 
-The **tail-call path** is special: scope-exit releases emitted *after* a `TailCall` would land in the dead `tco_post` block and never run (leaking once per iteration), so owned temps are drained on the *live* block before the back-edge (`release_owned_for_tail_call`), distinguishing pass-through args (release the registration) from transferring args (keep the transferred +1).
+Self tail calls follow the same protocol. `rc_insert` lists the parameter slots whose class it takes (`tco_exact_slots`) and the tail arguments that carry their own +1 (`TailCall::fresh`). Codegen keeps an ownership flag only for those slots. The flag says whether the loop owns the slot's current value, which is released on the next back-edge or at loop exit.
 
 **RC-related IR instructions** (`lin-ir/src/ir.rs`):
 
@@ -234,7 +234,7 @@ Lin's RC is **non-atomic** on the single-threaded hot path — the refcounts are
 
 **Catchable faults.** A runtime fault (`runtime_fault` in `fault.rs`) branches on a thread-local async-boundary depth (`ASYNC_DEPTH`): inside an async boundary it `panic!`s and unwinds to the boundary's `catch_unwind` (`with_async_boundary`), becoming an `Error` at `await` (spec §24.2.2); outside, it keeps the top-level `process::exit(1)` (spec §20.1). The faulting runtime functions and the thunk-call transmutes are `extern "C-unwind"`, and codegen drops `nounwind` from user functions whenever the program uses async (`Codegen::module_uses_async`) so the unwind can cross back through Lin frames. See ADR-028.
 
-**Known leak: a caught fault does not release what the unwound frames own (#439).** The unwind is a Rust panic travelling through compiled Lin frames, and those frames have no landing pads or cleanups, so the unwinder skips them. When a fault is caught at an async, worker or server boundary, every refcounted value owned by every Lin frame between the fault site and the boundary leaks (a local array, a string, a record, a projected node; whatever the thunk had allocated and not yet released), not only the objects of the faulting runtime function. The leak is per caught fault, bounded by what those frames held, and does not corrupt anything; a fault at the top level exits the process, so nothing leaks there. The sound fix is landing pads in codegen (an `invoke` with a cleanup block releasing the live owned temps at each call, gated on modules that use async); see issue #439 for the options considered.
+**A caught fault releases what the unwound frames own (#439).** The unwind is a Rust panic travelling through compiled Lin frames. In a program that uses async (a concurrency intrinsic anywhere in the program or its imports), every instruction that can reach a runtime fault emits its calls as an LLVM `invoke` whose unwind edge goes to a cleanup block, and the block releases the references the frame still holds at that point (then `resume`s the unwind to the boundary's `catch_unwind`, using the runtime's `rust_eh_personality`). The set of references comes from the exact ownership model (`rc_exact::unwind_cleanup_sets`): the held counts of each alias class around the instruction (the smaller of the counts before and after it, so a consumed or newly retained reference is never over-released), plus a box shell the frame still owns; borrowed parameters are the caller's and are not released. Only calls to functions that can unwind get an `invoke`: the runtime functions declared `extern "C-unwind"` (listed by `lin-codegen`'s `build.rs`, which the `unwind_abi` test keeps complete) and Lin functions; other runtime calls stay plain calls. Cleanup blocks are shared between instructions that hold the same references and are removed when no `invoke` reaches them. Frames that codegen emits by hand rather than lowering from IR (the sum projectors, the boxed-ABI wrappers) have no cleanup. A program without async has no cleanup blocks and compiles exactly as before. Values a callee owns when it faults are the callee's cleanup (a runtime function that takes ownership releases its argument before faulting, e.g. `lin_array_set_owned`). `LIN_UNWIND_PADS=1` emits the cleanup for every program so the whole test corpus exercises it.
 
 Atomic-RC-everywhere (Option A), dynamic shared-flag RC (Option D), and copy-on-write were rejected (ADR-028) — they tax the non-threaded hot path. **TSan** is the right tool for the RC-race class; **ASan** covers leaks/use-after-free across the transfer + box machinery and is wired in CI.
 

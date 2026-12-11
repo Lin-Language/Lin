@@ -175,6 +175,7 @@ impl<'ctx> Codegen<'ctx> {
                 i64_ty.const_zero().into(),
                 ptr_ty.const_null().into(),
                 ptr_ty.const_null().into(),
+                ptr_ty.const_null().into(),
             ],
             false,
         );
@@ -201,14 +202,14 @@ mod tests {
         let i32_ty = ctx.i32_type();
         let i64_ty = ctx.i64_type();
         let ptr_ty = ctx.ptr_type(inkwell::AddressSpace::default());
-        let fields: [inkwell::types::BasicTypeEnum; 9] = [
+        let fields: [inkwell::types::BasicTypeEnum; 10] = [
             i32_ty.into(), i8_ty.into(), i8_ty.array_type(3).into(), i64_ty.into(), i64_ty.into(),
-            ptr_ty.into(), i64_ty.into(), ptr_ty.into(), ptr_ty.into(),
+            ptr_ty.into(), i64_ty.into(), ptr_ty.into(), ptr_ty.into(), ptr_ty.into(),
         ];
         let st = ctx.struct_type(&fields, false);
         let td = inkwell::targets::TargetData::create("e-m:e-i64:64-n8:16:32:64-S128");
-        let offs: Vec<u64> = (0..9).map(|i| td.offset_of_element(&st, i).unwrap()).collect();
-        assert_eq!(offs, [0, 4, 5, 8, 16, 24, 32, 40, 48]);
-        assert_eq!(td.get_abi_size(&st), 56);
+        let offs: Vec<u64> = (0..10).map(|i| td.offset_of_element(&st, i).unwrap()).collect();
+        assert_eq!(offs, [0, 4, 5, 8, 16, 24, 32, 40, 48, 56]);
+        assert_eq!(td.get_abi_size(&st), 64);
     }
 }

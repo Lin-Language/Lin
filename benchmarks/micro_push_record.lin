@@ -1,0 +1,16 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { push, length } from "std/array"
+
+type Tok = { "kind": Int32, "text": String }
+
+val mk = (i: Int32): Tok => { "kind": i % 5, "text": "t${toString(i % 100)}" }
+
+var total: Int64 = 0
+range(0, 300).for(_ =>
+  val toks: Tok[] = []
+  range(0, 1000).for(i => push(toks, mk(i)))
+  total = total + toks.length()
+)
+print(toString(total))

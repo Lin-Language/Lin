@@ -1903,7 +1903,7 @@ fn find_clonebox_release_cross_block(
 /// (which are outputs / destinations). This is safe because elision removes
 /// the instruction that defined `old_temp`, so no instruction after the
 /// CloneBox should define it — but we guard conservatively anyway.
-fn substitute_temp_in_instr(instr: &mut Instruction, old: Temp, new: Temp) {
+pub(crate) fn substitute_temp_in_instr(instr: &mut Instruction, old: Temp, new: Temp) {
     macro_rules! sub {
         ($t:expr) => { if *$t == old { *$t = new; } };
     }

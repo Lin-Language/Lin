@@ -15,6 +15,14 @@ pub(crate) enum FieldSource<'a, 'ctx> {
     /// A `LinMap*` / boxed object read through `getter` (`lin_map_get` / `lin_object_get`).
     Map { container: BasicValueEnum<'ctx>, getter: inkwell::values::FunctionValue<'ctx> },
 }
+/// Where a sealed record's sum-typed fields are headed when it is materialized to a map: see
+/// `sealed_materialize_to_map_opt`.
+pub(crate) enum KeepSum<'a> {
+    No,
+    IntoSum(&'a Type),
+    IntoRecord(&'a indexmap::IndexMap<String, Type>),
+}
+
 impl<'ctx> Codegen<'ctx> {
     // ───────────────────────── Sealed records (Stages 1–2) ─────────────────────────
     //
@@ -314,6 +322,8 @@ impl<'ctx> Codegen<'ctx> {
     /// both the SumDesc table and the generated per-type drop function. `None` when `sum_ty` is not
     /// a sum type.
     pub(crate) fn sumnode_variant_heap_slots(sum_ty: &Type) -> Option<Vec<Vec<(u64, u32, bool, Type)>>> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let disc_key = Self::sum_type_discriminant(sum_ty)?;
         let self_name = Self::sum_recursive_self_name(sum_ty);
         let variants = match sum_ty {
@@ -362,6 +372,8 @@ impl<'ctx> Codegen<'ctx> {
     /// drop walk recurses into). Variant order matches the union's declaration order (the inline tag
     /// indexes it). Cached by the sum type's `Debug` shape so identical sum types share one descriptor.
     pub(crate) fn sumnode_descriptor(&mut self, sum_ty: &Type) -> inkwell::values::PointerValue<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
         let per_variant: Vec<Vec<(u64, u32)>> = match Self::sumnode_variant_heap_slots(sum_ty) {
@@ -1097,19 +1109,20 @@ impl<'ctx> Codegen<'ctx> {
         obj: BasicValueEnum<'ctx>,
         fields: &indexmap::IndexMap<String, Type>,
     ) -> BasicValueEnum<'ctx> {
-        self.sealed_materialize_to_map_opt(obj, fields, None)
+        self.sealed_materialize_to_map_opt(obj, fields, KeepSum::No)
     }
 
-    /// As `sealed_materialize_to_map`; with `keep_sum_into` a sum-typed field whose target variant slot
-    /// is the sum's own recursive child is stored as a retained `TAG_SUMNODE` slot (O(1)) instead of
-    /// being materialized to a nested map (O(depth)). Only valid when the map is consumed by that
-    /// sum's projector, which reads such a slot zero-copy; any other field (a record, `AnyVal`, a
-    /// generic, a plain union) is materialized so no dynamic consumer sees a raw node.
+    /// As `sealed_materialize_to_map`; with `keep` a sum-typed field whose destination slot is itself a
+    /// (possibly nullable) sum is stored as a retained `TAG_SUMNODE` slot (O(1)) instead of being
+    /// materialized to a nested map (O(depth)). The destination is either a sum's own recursive child
+    /// slot (read by that sum's projector) or a field of an unsealed record typed as a sum (read back by
+    /// the keep-packed tag dispatch); any other field (a record, `AnyVal`, a generic, a plain union)
+    /// is materialized so no dynamic consumer sees a raw node.
     pub(crate) fn sealed_materialize_to_map_opt(
         &mut self,
         obj: BasicValueEnum<'ctx>,
         fields: &indexmap::IndexMap<String, Type>,
-        keep_sum_into: Option<&Type>,
+        keep: KeepSum<'_>,
     ) -> BasicValueEnum<'ctx> {
         let i32_ty = self.context.i32_type();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -1134,12 +1147,45 @@ impl<'ctx> Codegen<'ctx> {
             }
             let is_heap = Self::field_slot(&fld_ty).is_heap();
             let v = self.sealed_field_get(obj, k, fields, &fld_ty);
-            if keep_sum_into.is_some_and(|t| Self::sum_slot_is_recursive_child(t, k)) && Self::is_sum_type(&fld_ty) && v.is_pointer_value() {
-                let boxed = self.compile_ir_box_keep_sumnode(v);
-                let key_str = self.compile_string_lit(k).into_pointer_value();
-                self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), boxed.into()], "");
-                self.builder.call(free_box_shell, &[boxed.into()], "");
-                continue;
+            if v.is_pointer_value() {
+                let src_sum = Self::is_sum_type(&fld_ty);
+                let src_nullable = Self::nullable_sum_type(&fld_ty).is_some();
+                let slot = match &keep {
+                    KeepSum::No => None,
+                    KeepSum::IntoSum(sum) => Self::sum_slot_recursive_child(sum, k),
+                    KeepSum::IntoRecord(target) => target.get(k).and_then(|ft| {
+                        if Self::is_sum_type(ft) { Some(false) } else { Self::nullable_sum_type(ft).map(|_| true) }
+                    }),
+                };
+                if (slot == Some(false) && src_sum) || (slot == Some(true) && (src_sum || src_nullable)) {
+                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    let key_str = self.compile_string_lit(k).into_pointer_value();
+                    if src_nullable {
+                        let i64_ty = self.context.i64_type();
+                        let pi = self.builder.ptr_to_int(v.into_pointer_value(), i64_ty, "kp_nsum_p2i");
+                        let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "kp_nsum_isnull");
+                        let null_bb = self.context.append_basic_block(llvm_fn, "kp_nsum_null");
+                        let nn_bb = self.context.append_basic_block(llvm_fn, "kp_nsum_nn");
+                        let join_bb = self.context.append_basic_block(llvm_fn, "kp_nsum_join");
+                        self.builder.conditional_branch(is_null, null_bb, nn_bb);
+                        self.builder.position_at_end(null_bb);
+                        let nb = self.builder.call(self.rt.box_null, &[], "kp_nsum_nullbox").try_as_basic_value().unwrap_basic();
+                        self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), nb.into()], "");
+                        self.builder.call(self.rt.tagged_release, &[nb.into()], "");
+                        self.builder.unconditional_branch(join_bb);
+                        self.builder.position_at_end(nn_bb);
+                        let boxed = self.compile_ir_box_keep_sumnode(v);
+                        self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), boxed.into()], "");
+                        self.builder.call(free_box_shell, &[boxed.into()], "");
+                        self.builder.unconditional_branch(join_bb);
+                        self.builder.position_at_end(join_bb);
+                    } else {
+                        let boxed = self.compile_ir_box_keep_sumnode(v);
+                        self.builder.call(self.rt.map_set, &[new_map.into(), key_str.into(), boxed.into()], "");
+                        self.builder.call(free_box_shell, &[boxed.into()], "");
+                    }
+                    continue;
+                }
             }
             // box_value(heap) wraps the BORROWED pointer (no retain); box_value(scalar) wraps the
             // scalar (cached/heap box). For a nested sealed field, box_value materializes it to its
@@ -1205,20 +1251,24 @@ impl<'ctx> Codegen<'ctx> {
         new_map.into()
     }
 
-    /// True when every variant of `sum_ty` that declares `key` declares it as the sum's own
-    /// non-nullable recursive child, and at least one does.
-    fn sum_slot_is_recursive_child(sum_ty: &Type, key: &str) -> bool {
+    /// `Some(nullable)` when every variant of `sum_ty` that declares `key` declares it as the sum's own
+    /// recursive child (`Named(self)`, or `Named(self) | Null` for `nullable`), and at least one does.
+    fn sum_slot_recursive_child(sum_ty: &Type, key: &str) -> Option<bool> {
         let (Some(self_name), Type::Union(variants)) = (Self::sum_recursive_self_name(sum_ty), sum_ty) else {
-            return false;
+            return None;
         };
-        let mut seen = false;
+        let mut seen: Option<bool> = None;
         for v in variants {
             if let Type::Object { fields, .. } = v {
                 if let Some(fty) = fields.get(key) {
-                    if !matches!(fty, Type::Named(n) if *n == self_name) {
-                        return false;
+                    let nullable = Self::is_sum_nullable_child(fty, &self_name);
+                    if !nullable && !matches!(fty, Type::Named(n) if *n == self_name) {
+                        return None;
                     }
-                    seen = true;
+                    if seen.is_some_and(|prev| prev != nullable) {
+                        return None;
+                    }
+                    seen = Some(nullable);
                 }
             }
         }
@@ -1837,6 +1887,8 @@ impl<'ctx> Codegen<'ctx> {
         disc: &str,
         field_vals: &[(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)],
     ) -> BasicValueEnum<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let total = Self::sumnode_total_size(sum_ty);
         let tag = Self::sumnode_variant_tag(sum_ty, disc).expect("sumnode_construct: unknown variant");
         let payload_fields = Self::sumnode_variant_by_disc(sum_ty, disc)
@@ -1853,7 +1905,10 @@ impl<'ctx> Codegen<'ctx> {
         for (name, _, _, _) in field_vals {
             if name != &disc_key {
                 if let Some(fld_ty) = payload_fields.get(name) {
-                    plain_slots.push((Self::sumnode_field_offset(&payload_fields, name), Self::sumnode_slot_size(fld_ty)));
+                    // A tagged slot reads its old content on store, so it is zeroed, not left to the store.
+                    if !Self::field_slot(fld_ty).is_tagged() {
+                        plain_slots.push((Self::sumnode_field_offset(&payload_fields, name), Self::sumnode_slot_size(fld_ty)));
+                    }
                 }
             }
         }
@@ -1887,9 +1942,9 @@ impl<'ctx> Codegen<'ctx> {
             );
             if is_recursive {
                 // A recursive child is an owned `*SumNode` slot: the node owns +1 of the child. The
-                // lowerer TRANSFERS the child's existing +1 into the node (it `unregister_owned`s a
-                // fresh-alloc child literal, or `Retain`s a borrowed child) — exactly the
-                // `transfer_into_container` discipline — so codegen must NOT add another retain here
+                // child's existing +1 moves into the node (`rc_insert` consumes the child's class: the last
+                // use of a fresh literal moves it, a borrowed child is retained first), so codegen must NOT
+                // add another retain here
                 // (that would double-count the child, never balanced by the single drop-walk release).
                 self.builder.store(p, *val);
             } else if Self::field_slot(&fld_ty).heap_kind() == Some(Self::KIND_SUMNODE_FIELD) {
@@ -1914,6 +1969,19 @@ impl<'ctx> Codegen<'ctx> {
                 } else if !consumed_sum && stored.is_pointer_value() {
                     self.emit_rc_retain_inline(stored.into_pointer_value());
                 }
+            } else if Self::field_slot(&fld_ty).is_tagged() {
+                // An inline 16-byte `TaggedVal` slot: the slot copies and retains its payload, so the
+                // value stays the caller's, except a sum operand `rc_insert` consumed, which is released.
+                let slot_p = p;
+                let raw_nr = val.is_pointer_value()
+                    && Self::nullable_sealed_record_type(val_ty).is_some()
+                    && val_repr.as_ref().is_some_and(|r| r.nullable_record_fields().is_some());
+                if raw_nr {
+                    let boxed = self.box_value_repr(*val, val_ty, true);
+                    self.store_field_slot(slot_p, &fld_ty, boxed, &fld_ty, SlotStore { owned: true, replace_old: false, raw_nullable_record: false });
+                } else {
+                    self.store_field_slot(slot_p, &fld_ty, *val, val_ty, SlotStore { owned: consumed_sum, replace_old: false, raw_nullable_record: false });
+                }
             } else if Self::field_slot(&fld_ty).is_heap() && !Self::is_sum_scalar_field(&fld_ty) {
                 // Heap field (String/Array/nested-sealed): store the heap pointer and RETAIN so the node
                 // owns an independent +1 that the descriptor's drop walk releases when the node is freed;
@@ -1933,13 +2001,30 @@ impl<'ctx> Codegen<'ctx> {
                     // slot's resolved record type first, so reaching here is a lowering bug.
                     panic!("sumnode_construct: a `{val_ty}` value reached the nullable record slot `{name}` unconverted");
                 }
-                let stored = if val_ty == &fld_ty || raw_nr { *val } else { self.compile_ir_coerce(*val, val_ty, &fld_ty) };
+                // A boxed value read as a record slot is projected out of its box (`unbox_tagged_val_to_type`)
+                // into a fresh +1 the node adopts. Every other conversion keeps the retain below.
+                let project_from_box = !raw_nr
+                    && val_ty != &fld_ty
+                    && val.is_pointer_value()
+                    && Self::is_union_type(val_ty)
+                    && !Self::raw_union_repr_result(val_ty)
+                    && (matches!(fld_ty, Type::Object { .. }) || Self::sealed_array_elem(&fld_ty).is_some());
+                let (stored, converted_fresh) = if val_ty == &fld_ty || raw_nr {
+                    (*val, false)
+                } else if project_from_box && Self::sealed_array_elem(&fld_ty).is_some() {
+                    let any = Type::TypeVar(u32::MAX);
+                    (self.sealed_array_project_owned(*val, &any, &fld_ty, false), true)
+                } else if project_from_box {
+                    (self.unbox_tagged_val_to_type(*val, &fld_ty), true)
+                } else {
+                    (self.compile_ir_coerce(*val, val_ty, &fld_ty), false)
+                };
                 self.builder.store(p, stored);
                 if consumed_sum {
                     if stored != *val {
                         self.release_consumed_sum_operand(*val, val_ty);
                     }
-                } else if stored.is_pointer_value() {
+                } else if stored.is_pointer_value() && !converted_fresh {
                     self.emit_rc_retain_inline(stored.into_pointer_value());
                 }
             } else if fld_ty.is_pure_int_lit_union() {
@@ -2000,6 +2085,8 @@ impl<'ctx> Codegen<'ctx> {
         sum_ty: &Type,
         result_ty: &Type,
     ) -> BasicValueEnum<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let disc_key = match Self::sum_type_discriminant(sum_ty) {
             Some(k) => k,
             None => return self.null_value_for(result_ty),
@@ -2141,6 +2228,8 @@ impl<'ctx> Codegen<'ctx> {
         field: &str,
         sum_ty: &Type,
     ) -> BasicValueEnum<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let disc_key = match Self::sum_type_discriminant(sum_ty) {
             Some(k) => k,
@@ -2205,6 +2294,10 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         let i8_ty = self.context.i8_type();
         let base = node.into_pointer_value();
+        if Self::field_slot(&fld_ty).is_tagged() {
+            let p = unsafe { self.builder.gep(i8_ty, base, &[i64_ty.const_int(offset, false)], "sumnode_tag_slot") };
+            return self.tagged_slot_read_as(p.into(), result_ty);
+        }
         let is_ilu = fld_ty.is_pure_int_lit_union();
         // A pure-IntLit-union slot is an inline i32 (4 bytes), not the 8-byte pointer `llvm_type`
         // reports for a Union.
@@ -2270,6 +2363,8 @@ impl<'ctx> Codegen<'ctx> {
     /// const offset, never released here); the per-field box shells are reclaimed after `map_set`
     /// retains. Memoized by the sum type's shape so it is emitted once.
     pub(crate) fn get_or_build_sumnode_materializer(&mut self, sum_ty: &Type) -> inkwell::values::FunctionValue<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("sumnode_materialize: not a sum type");
@@ -2401,6 +2496,13 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
                     continue;
                 }
+                if Self::field_slot(fty).is_tagged() {
+                    // The inline slot is a borrowed `TaggedVal*`: `map_set` copies it and retains the payload.
+                    let off = self.context.i64_type().const_int(Self::sumnode_field_offset(payload, k), false);
+                    let slot = unsafe { self.builder.gep(self.context.i8_type(), node.into_pointer_value(), &[off], "sumnode_mat_tslot") };
+                    self.builder.call(self.rt.map_set, &[obj.into(), key_str.into(), slot.into()], "");
+                    continue;
+                }
                 if Self::field_slot(fty).is_heap() && !Self::is_sum_scalar_field(fty) {
                     let v = self.sumnode_field_get(node, k, payload, fty);
                     let boxed = self.box_value(v, fty);
@@ -2451,6 +2553,8 @@ impl<'ctx> Codegen<'ctx> {
         sum_ty: &Type,
         target_fields: &indexmap::IndexMap<String, Type>,
     ) -> BasicValueEnum<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("sumnode_project: not a sum type");
         // The target variant's discriminant value (its StrLit in target_fields).
         let disc_val = match target_fields.get(&disc_key) {
@@ -2543,7 +2647,11 @@ impl<'ctx> Codegen<'ctx> {
             // map, materialised for a record); the projector reads it by key, then we drop it.
             let container = self.builder.call(self.rt.map_force, &[src.into()], "sumnode_pfb_unbox").try_as_basic_value().unwrap_basic();
             let func = self.get_or_build_sumnode_projector(sum_ty);
-            let proj = self.builder.call(func, &[container.into()], "sumnode_pfb").try_as_basic_value().unwrap_basic();
+            let map_release = self.rt.map_release;
+            let proj = self
+                .with_unwind_release(container, map_release, |cg| cg.builder.call(func, &[container.into()], "sumnode_pfb"))
+                .try_as_basic_value()
+                .unwrap_basic();
             self.builder.call(self.rt.map_release, &[container.into()], "");
             let proj_pred = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(merge_bb);
@@ -2800,6 +2908,8 @@ impl<'ctx> Codegen<'ctx> {
     /// object), and `sumnode_construct`s the +1 node. The reverse of the materializer. Memoized by the
     /// sum type's shape so it is emitted once and the recursion terminates at runtime.
     pub(crate) fn get_or_build_sumnode_projector(&mut self, sum_ty: &Type) -> inkwell::values::FunctionValue<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("project_from_boxed: not a sum type");
         let self_name = Self::sum_recursive_self_name(sum_ty);
@@ -2864,6 +2974,9 @@ impl<'ctx> Codegen<'ctx> {
             // `*SumNode` child (recursive, or a sum-typed field) is adopted: its fresh +1 becomes the
             // node's, and is not released here.
             let mut fresh_records: Vec<BasicValueEnum<'ctx>> = Vec::new();
+            let mut fresh_tagged: Vec<BasicValueEnum<'ctx>> = Vec::new();
+            let mut fresh_maps: Vec<BasicValueEnum<'ctx>> = Vec::new();
+            let mut fresh_arrays: Vec<(BasicValueEnum<'ctx>, Type)> = Vec::new();
             let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)> = {
                 let mut v = Vec::new();
                 v.push((disc_key.clone(), self.compile_string_lit(disc_val), Type::StrLit(disc_val.clone()), None));
@@ -2934,14 +3047,51 @@ impl<'ctx> Codegen<'ctx> {
                         let child = self.project_named_nullable_field(tagged, &rn, &rf);
                         fresh_records.push(child);
                         child
+                    } else if Self::field_slot(fty).is_tagged() {
+                        // The map entry may be a pointer into a thread-local scratch ring that later reads
+                        // overwrite: take an owned copy for the construct to copy from.
+                        let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                        let owned = self.builder.call(clone_fn, &[tagged.into()], "sumnode_pfb_tclone").try_as_basic_value().unwrap_basic();
+                        fresh_tagged.push(owned);
+                        owned
                     } else {
-                        self.unbox_tagged_val_to_type(tagged, fty)
+                        let sealed_array = Self::sealed_array_elem(fty).is_some();
+                        let projected = if sealed_array {
+                            let any = Type::TypeVar(u32::MAX);
+                            self.sealed_array_project_owned(tagged, &any, fty, false)
+                        } else {
+                            self.unbox_tagged_val_to_type(tagged, fty)
+                        };
+                        if sealed_array && projected.is_pointer_value() {
+                            fresh_arrays.push((projected, fty.clone()));
+                        }
+                        // A sealed record is projected out of the box into a fresh +1 struct, but
+                        // `sumnode_construct` retains the heap field it stores: drop the projection's own.
+                        if matches!(fty, Type::Object { .. }) && projected.is_pointer_value() {
+                            if Self::sealed_scalar_fields(fty).is_some() {
+                                fresh_records.push(projected);
+                            } else {
+                                fresh_maps.push(projected);
+                            }
+                        }
+                        projected
                     };
-                    v.push((k.clone(), val, fty.clone(), None));
+                    // A tagged field's value is the boxed `TaggedVal*` clone, whatever the slot type is.
+                    let val_ty = if Self::field_slot(fty).is_tagged() { Type::TypeVar(u32::MAX) } else { fty.clone() };
+                    v.push((k.clone(), val, val_ty, None));
                 }
                 v
             };
             let node = self.sumnode_construct(sum_ty, disc_val, &field_vals);
+            for (arr, aty) in fresh_arrays {
+                self.emit_release(arr, &aty);
+            }
+            for t in fresh_tagged {
+                self.builder.call(self.rt.tagged_release, &[t.into()], "");
+            }
+            for m in fresh_maps {
+                self.builder.call(self.rt.map_release, &[m.into()], "");
+            }
             if !fresh_records.is_empty() {
                 let rel = self.get_or_declare_fn(
                     "lin_sealed_release_self",
@@ -2966,12 +3116,10 @@ impl<'ctx> Codegen<'ctx> {
         // No source location: the projector is shared by every narrowing site of this sum type, so
         // there is no single span to report (`lin_panic`'s `0:0` was a fake one).
         //
-        // LEAK NOTE: a fault inside an async/worker/server boundary unwinds through compiled frames
-        // that have no cleanups, so EVERY refcounted value owned by every unwound Lin frame leaks when
-        // the fault is caught as an `Error`: the callers' forced map and this and ancestor projector
-        // frames' already-projected fields, but equally anything else those frames held (it is not
-        // specific to this projector, #439). Faults at the top level exit the process, so nothing
-        // leaks there.
+        // LEAK NOTE: this projector is emitted by hand, not lowered from IR, so it has no unwind cleanup
+        // (#439): when the fault is caught at an async/worker/server boundary, the fields this and the
+        // ancestor projector frames already projected are not released. The lowered frames that called it
+        // do release what they own.
         self.builder.call(self.rt.type_fault, &[nomatch_msg.into()], "");
         self.builder.unreachable();
         self.builder.position_at_end(merge_bb);

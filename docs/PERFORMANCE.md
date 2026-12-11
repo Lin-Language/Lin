@@ -1365,6 +1365,12 @@ Per section (setup 21.5M Ir included in each): heap-field record 88.2M -> 27.6M,
 
 **Measured** (release, callgrind Ir, vs master `3c69554e`): binarytrees (full size) 23.87G -> 19.69G (-17.5%; the zeroed-allocator step alone -6.9%); interp 21.10G -> 19.30G (-8.5%); `micro_tailrec_walk` 3111M -> 329M (-89%); bytecode and optres unchanged. Wall (min of 5, locked): `micro_match_nullable` 74 -> 2 ms, `micro_tailrec_walk` 129 -> 20 ms, binarytrees 1050 -> 979 ms, interp 817 -> 809 ms (noise).
 
+### 5.30 `is Error` as one fused object test, narrow-then-rebox cancelled (issue #594, stage 3 boxed path) — 2026-12-11
+
+**Mechanism.** An object pattern with string-literal discriminants (`is Error` is `{ "type": "error", "message": String }`) used to build a boxed literal, read the field through a union `Index`, compare with `lin_tagged_eq` and AND that with one `lin_value_has_field` call per key, for every value including the `Int64` ones. `HasDesc` now carries the `(key, literal)` pairs and codegen emits an inline tag test (record, map or sum node) that skips the rest for any other tag, then one allocation-free `lin_value_field_is_str` per discriminant. Separately, `union_roundtrip` (before the ownership passes) rewrites `match v is Error => v` over unions of scalars, strings and unsealed objects: the unbox of the member and its re-box into the result union become one same-representation `Coerce`, so the error is no longer materialised as a map and re-boxed.
+
+**Measured** (release, callgrind Ir, vs master `e099f1f4`, reduced sizes): optres (200k events) 154.4M -> 68.0M (-56%); `micro_is_error` 2037M -> 1431M (-30%); bytecode, analytics and interp unchanged (+/-0.02%). What remains in optres is the heap shell of every `Int64 | Error` value (#594 stage 2, a pair representation).
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the

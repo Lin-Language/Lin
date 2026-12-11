@@ -54,7 +54,7 @@ unsafe fn clone_string(s: *const LinString) -> *mut LinString {
 /// Every other tag keeps its tag with a deep-cloned payload via `transfer_payload` (scalars
 /// verbatim; string/array/map deep-copy; Shared/TarEntry retained). Used by `clone_map`,
 /// `clone_array`, and the CAP_OBJECT env clone so they share one correct implementation.
-unsafe fn transfer_clone_value(src: &TaggedVal) -> TaggedVal {
+pub(crate) unsafe fn transfer_clone_value(src: &TaggedVal) -> TaggedVal {
     use crate::tagged::{TAG_MAP, TAG_RECORD, TAG_SUMNODE};
     if src.tag == TAG_RECORD {
         // Deep-copy the sealed struct directly via clone_sealed (descriptor-walk, no intermediate LinMap).
@@ -150,6 +150,10 @@ pub(crate) unsafe fn clone_sumnode(src: *mut u8) -> *mut u8 {
     crate::sumnode::for_each_variant_slot(fresh, desc, false, |slot| {
         use crate::sumnode::VariantSlot;
         let (p, f): (*mut *mut u8, unsafe fn(*mut u8) -> *mut u8) = match slot {
+            VariantSlot::Tagged(tv) => {
+                *tv = transfer_clone_value(&*tv);
+                return;
+            }
             VariantSlot::Str(p) => (p, |x| clone_string(x as *const LinString) as *mut u8),
             VariantSlot::Array(p) => (p, |x| clone_array(x as *const LinArray) as *mut u8),
             VariantSlot::Sealed(p) => (p, |x| clone_sealed(x as *const u8)),
@@ -559,6 +563,30 @@ unsafe fn clone_closure(src: *const u8) -> *mut u8 {
     let env_bytes = if env_copy.is_null() { 0 } else { *(env_copy as *const u64) };
     *(fresh.add(24) as *mut u64) = env_bytes;
     fresh
+}
+
+/// Give `closure` a private deep copy of its captured env and release the old one, so sealing the
+/// env immortal afterwards cannot freeze data other owners still mutate. `false` (nothing changed)
+/// when the closure captures a `var` or another value that cannot be copied.
+pub(crate) unsafe fn privatize_closure_env(closure: *mut u8) -> bool {
+    if !closure_is_transferable(closure) {
+        return false;
+    }
+    let env = *(closure.add(16) as *const *mut u8);
+    let env_size = *(closure.add(24) as *const u64);
+    let desc = *(closure.add(40) as *const *const u8);
+    if env.is_null() || desc.is_null() {
+        return true;
+    }
+    let fresh = clone_env_with(env, desc, EnvMode::Nested);
+    *(closure.add(16) as *mut *mut u8) = fresh;
+    // The copy is always its own allocation; an inline env (`env_size == 0`) stays in the closure's block.
+    *(closure.add(24) as *mut u64) = if fresh.is_null() { 0 } else { *(fresh as *const u64) };
+    crate::memory::release_captures(env, desc);
+    if env_size > 0 {
+        std::alloc::dealloc(env, std::alloc::Layout::from_size_align_unchecked(env_size as usize, 8));
+    }
+    true
 }
 
 /// True if a captured closure value can be safely deep-copied for cross-thread transfer: its env

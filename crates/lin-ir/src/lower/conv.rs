@@ -68,9 +68,8 @@ pub enum ConvKind {
     Unbox,
 }
 
-/// What the RESULT of a conversion owns, in the lowerer's reference-counting terms. This is the
-/// fact the lowerer's per-site registrations (`coerce_to_slot_type_owning_bind`, `coerce_if_branch`,
-/// `register_nr_projection`, ...) each re-decide; here it is stated once per row.
+/// What the RESULT of a conversion owns, in reference-counting terms, stated once per row (`rc_insert`'s
+/// `conv_def` reads it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ownership {
     /// An unboxed scalar / no reference involved.
@@ -116,6 +115,10 @@ impl ConvKind {
                     // the box may hold a packed `TAG_RECORD` (every anonymous record literal is packed,
                     // stage 7 / D2) or a `TAG_MAP`; `lin_to_map` hands back a +1 `LinMap` either way
                     // (a retain for the map, a materialisation for the record), never an alias.
+                    Ownership::Fresh
+                } else if matches!(to, Type::Map { .. }) {
+                    // A typed-map target: a `TAG_MAP` box is unboxed and retained, any other (a packed record held
+                    // in an `AnyVal`) is materialised by `lin_to_map`: a +1 map on every path.
                     Ownership::Fresh
                 } else if is_nullable_narrowing(from, to) {
                     // `X | Null -> X`: the box already holds an `X`; the result is that payload.
@@ -384,11 +387,10 @@ pub(crate) fn anon_object(from: &Type, to: &Type) -> Option<ConvKind> {
     }
 }
 
-/// `M | Null` -> `M` (a null-narrowing of a map the type already says is a map): codegen does a bare
-/// payload `unbox_ptr` (a borrow of the box's map) for a `TAG_MAP` box. Any other source reaches a typed
-/// map through `lin_to_map`, which hands back a +1 map. This is the single predicate codegen and the
-/// insertion pass share (it compares the member types structurally, so a map `name` is part of the test
-/// exactly as it is for codegen).
+/// `M | Null` -> `M` (a null-narrowing of a map the type already says is a map): codegen unboxes the payload
+/// of a `TAG_MAP` box and retains it, so the result is +1 like the map `lin_to_map` materialises for any other
+/// source. The predicate only selects codegen's tag-dispatching arm (it compares the member types structurally,
+/// so a map `name` is part of the test exactly as it is for codegen); ownership does not depend on it.
 pub fn map_narrowing_is_bare_unbox(from: &Type, to: &Type) -> bool {
     match (to, from) {
         (Type::Map { .. }, Type::Union(members)) => {
@@ -627,31 +629,7 @@ fn is_flat_union_scalar_nullable(ty: &Type) -> bool {
     crate::repr::flat_nullable_scalar(ty).is_some()
 }
 
-/// Cross-check of the table's ownership against what `coerce_to_slot_type_owning_bind` actually did.
-/// `converted` = a `Coerce` was emitted; `registered_fresh` = the site registered the result as an
-/// owned value / box shell. Prints `LIN_CONV_OWN <mismatch> <kind> <from> -> <to>` with
-/// `LIN_CONV_TRACE`; report only: the integration suite exercises record projections whose registration happens at the caller, so a mismatch here is a lead to check with the leak-count oracle, not yet an error.
-pub(crate) fn ownership_drift_check(from: &Type, to: &Type, converted: bool, registered_fresh: bool) {
-    if !converted || (!drift_enabled() && !trace_enabled()) {
-        return;
-    }
-    let Some(p) = convert(from, to) else { return };
-    let table_fresh = p.result == Ownership::Fresh;
-    if table_fresh == registered_fresh {
-        return;
-    }
-    let what = if registered_fresh { "site-owns-table-doesnt" } else { "table-owns-site-doesnt" };
-    if trace_enabled() {
-        eprintln!("LIN_CONV_OWN {what} {:?} {:?} -> {:?}", p.kind, from, to);
-    }
-}
-
 // ---- the drift gate -------------------------------------------------------------------------
-
-fn drift_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LIN_CONV_DRIFT").is_some())
-}
 
 fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

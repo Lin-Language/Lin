@@ -351,8 +351,8 @@ impl<'ctx> Codegen<'ctx> {
     ///     covers union values), leaking 16 bytes per store.
     ///   - a UNION value is already a heap box: pass it straight through to be consumed; a
     ///     fresh source box's orphaned shell is freed by the `FreeBoxShell` the IR emits.
-    /// The slot's owning reference is supplied by the IR `transfer_into_container` emitted in
-    /// `IndexSet`/`ArraySetDyn` lowering. Shared by `compile_ir_index_set` and `ArraySetDyn`.
+    /// The slot's owning reference is the one `rc_insert` hands over at the store (a consume of the
+    /// value's class). Shared by `compile_ir_index_set` and `ArraySetDyn`.
     /// Store a scalar into a flat unboxed array slot, INLINED.
     ///
     /// The symmetric write twin of `flat_array_get`: the generic `emit_array_set` always boxes the
@@ -583,7 +583,8 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn sealed_ptr_array_alloc(&mut self, cap: inkwell::values::IntValue<'ctx>, fields: &indexmap::IndexMap<String, Type>, name: &str) -> BasicValueEnum<'ctx> {
         let named_desc = self.sealed_named_descriptor(fields);
         let heap_desc = self.sealed_descriptor(fields);
-        self.builder.call(self.rt.sealed_ptr_array_alloc_d, &[cap.into(), named_desc.into(), heap_desc.into()], name)
+        let elem_drop = self.sealed_array_drop_fn(fields).as_global_value().as_pointer_value();
+        self.builder.call(self.rt.sealed_ptr_array_alloc_d, &[cap.into(), named_desc.into(), heap_desc.into(), elem_drop.into()], name)
             .try_as_basic_value().unwrap_basic()
     }
 

@@ -3,6 +3,93 @@
 #[allow(unused_imports)]
 use super::*;
 
+const STRING_RETURN_CLOSURE_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { async, await } from "std/async"
+val mk = (prefix: String): (Int64) => String => (x: Int64): String => "${prefix}${toString(x % 10)}"
+val echo = (s: String): () => String => (): String => s
+val pick = (a: String, b: String): (Boolean) => String => (c: Boolean): String => if c then a else b
+val fs: ((Int64) => String)[] = [mk("a"), mk("bb")]
+val opaque = (g: Function, v: Int64): Int64 => g(v).length()
+val e = echo("kept")
+val p = pick("yes", "no")
+var total: Int64 = 0
+range(0, 600).for(i =>
+  total = total + fs[i % 2](i).length() + e().length() + p(i % 2 == 0).length()
+)
+print(toString(total))
+print(e())
+print(fs[1](37))
+print(toString(opaque(fs[0], 5)))
+print(await(async(() => fs[1](9))))
+print(toString(e() == "kept"))
+"#;
+
+#[test]
+fn test_string_returning_anonymous_closure_returns_the_owned_string() {
+    let out = run(STRING_RETURN_CLOSURE_SRC);
+    assert_eq!(out.len(), 6);
+    assert_eq!(out[0], "5400");
+    assert_eq!(&out[1..], ["kept", "bb7", "2", "bb9", "true"]);
+}
+
+#[test]
+fn test_string_returning_anonymous_closure_does_not_allocate_or_leak_per_call() {
+    let src = STRING_RETURN_CLOSURE_SRC;
+    let ir = build_ir(src);
+    assert!(!ir.contains("__cls_typedu_"), "the typed entry should be the body itself");
+    let few = leak_counts_with_leak_runtime_env(src, "str_ret_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&src.replace("range(0, 600)", "range(0, 1200)"), "str_ret_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "string-returning closures leaked per call");
+    }
+}
+
+// A capturing closure held in a `frozen` record is sealed, so a worker calling it never frees it
+// under the main thread (checked under ASan).
+#[test]
+fn test_frozen_capturing_closure_called_from_async_thunk() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await, frozen } from "std/async"
+
+type R = { "name": String, "run": (Int32) => Int32 }
+val mk = (name: String, k: Int32): R => { "name": name, "run": (x: Int32): Int32 => x + k }
+val fz = frozen([mk("a", 1)])
+val p = async(() => fz[0]["run"](10))
+print(toString(await(p)))
+print(toString(fz[0]["run"](30)))
+print(toString(fz[0]["run"](40)))
+"#);
+    assert_eq!(output, vec!["11", "31", "41"]);
+}
+
+// Freezing a closure gives it a private copy of its captures: the owner's array stays mutable and
+// the frozen closure keeps reading the snapshot.
+#[test]
+fn test_frozen_closure_captures_are_a_private_copy() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { frozen } from "std/async"
+
+val run = (): Null =>
+  val data = [1, 2, 3]
+  val g = (): Int32 => data[0]
+  val fg = frozen(g)
+  data[0] = 99
+  print(toString(data[0]))
+  print(toString(fg()))
+run()
+"#;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, vec!["99", "1"], "asan={asan}");
+        }
+    }
+}
+
 const STATIC_CLOSURE_SRC: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { for, range, map } from "std/iter"
@@ -58,6 +145,19 @@ print(toString(total))
         assert_eq!(live_a, live_b, "function values leaked per use");
         assert!(total_b <= total_a + 100, "function values allocated per use: {total_a} vs {total_b}");
     }
+}
+
+#[test]
+fn test_frozen_closure_capturing_a_var_is_rejected() {
+    let err = run_expect_err(
+        r#"import { frozen } from "std/async"
+var n = 0
+val g = () => n
+val bump = () => frozen(() => n)
+bump()
+"#,
+    );
+    assert!(err.contains("captures mutable variable 'n'"), "{err}");
 }
 
 #[test]

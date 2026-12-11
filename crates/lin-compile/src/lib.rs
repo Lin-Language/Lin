@@ -65,6 +65,9 @@ pub enum CompileError {
     },
     /// The entry source file passed on the command line does not exist.
     SourceFileNotFound(PathBuf),
+    /// An internal compiler error that stops this compilation (and only it): e.g. a value whose ownership
+    /// `rc_insert` does not model (`lin_ir::rc_insert::untaken_error`). The text is complete.
+    Internal(String),
 }
 
 impl std::fmt::Display for CompileError {
@@ -78,6 +81,7 @@ impl std::fmt::Display for CompileError {
                 Ok(())
             }
             CompileError::Codegen(msg) => write!(f, "codegen error: {}", msg),
+            CompileError::Internal(msg) => write!(f, "{}", msg),
             CompileError::Link(msg) => write!(f, "build error: {}", msg),
             CompileError::ImportCycle(chain) => {
                 write!(f, "circular import detected: {}", chain)
@@ -331,7 +335,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
             uses_async = true;
         }
     }
-    cg.set_uses_async(uses_async);
+    // `LIN_UNWIND_PADS=1` emits the unwind cleanup for every program, so the whole test corpus can exercise it.
+    let force_pads = std::env::var("LIN_UNWIND_PADS").is_ok_and(|v| v == "1");
+    cg.set_uses_async(uses_async || force_pads);
 
     // Point coverage at the main module's source (canonical absolute path so llvm-cov can
     // locate the file when reporting).
@@ -420,13 +426,10 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // table on each `func.repr` for codegen to consume at every packed-vs-boxed DECIDE / ASSUME
         // site; in debug builds also asserts the Stage-2 oracle (new analysis == old type
         // predicates) + the soundness verifier.
-        // Ownership conventions — `ownership_verify` is the load-bearing RC authority. `infer_conventions`
-        // annotates each IR function with per-param/per-return owning strategy, escape-alias maps, and
-        // container-insert conventions; lower.rs consumes these at 12+ call sites (owning_strategy,
-        // container_insert_convention, escape_alias_convention, box_shell_reclaim, …) to decide actual
-        // Retain/Release emission. When `LIN_OWNERSHIP_SHADOW` is set, the verifier runs over the
-        // lowered IR and hard-rejects UnauditedIntrinsic violations (also enforced by codegen verify_module).
-        // Both calls are load-bearing: removing either changes RC output or drops the soundness check.
+        // Ownership conventions: `infer_conventions` annotates each IR function with its per-param /
+        // per-return conventions. When `LIN_OWNERSHIP_SHADOW` is set, the verifier runs over the lowered
+        // IR and hard-rejects UnauditedIntrinsic violations (also enforced by codegen verify_module).
+        lin_ir::union_roundtrip::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);
         if std::env::var("LIN_OWNERSHIP_SHADOW").is_ok() {
             emit_ownership_shadow_report(&ir_module, &opts.source_path.to_string_lossy());
@@ -435,6 +438,9 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // Representation is settled before ownership, by one authority: which `Scalar | Null` temps are held flat
         // is decided here, and every later pass (shell-free resolution, insertion, elision) reads it.
         lin_ir::repr::mark_flat_nullable(&mut ir_module);
+        // A fault is only caught (and so only needs its frames' cleanup) where the program really spawns an
+        // async boundary, not merely where a library that could is imported.
+        cg.set_unwind_pads(force_pads || lin_ir::ir::program_spawns_threads(&std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect::<Vec<_>>()));
         // Phase 2: with the whole program lowered, compute the return-alias facts once and finish every module.
         cg.import_ret_alias = {
             let mods: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();
@@ -447,7 +453,12 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
             cg.finish_import_from_ir(path, ir, imp_module, src, replaced);
         }
         lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &cg.import_ret_alias, true);
-        lin_ir::rc_insert::run(&mut ir_module, &cg.import_ret_alias, true);
+        let rc = lin_ir::rc_insert::run(&mut ir_module, &cg.import_ret_alias, true);
+        let mut untaken = std::mem::take(&mut cg.rc_untaken);
+        untaken.extend(rc.untaken);
+        if !untaken.is_empty() {
+            return Err(CompileError::Internal(lin_ir::rc_insert::untaken_error(&untaken)));
+        }
         rc_elide::elide_rc(&mut ir_module, &cg.import_named_convs);
         // Sealed-records Stage 4: mark non-escaping all-scalar sealed-record constructions for
         // stack allocation AND suppress their Retain/Release emission (see lin_ir::escape). Runs

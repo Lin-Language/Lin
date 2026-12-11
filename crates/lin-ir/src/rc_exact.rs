@@ -155,6 +155,160 @@ pub fn verify_module_with_coverage(module: &LinModule) -> (Vec<ExactViolation>, 
     (out, cov)
 }
 
+/// What a frame still owns when an instruction unwinds: release `temp` (a member of the alias class that is live
+/// there) `count` times, or, for `shell`, free the 16-byte box `temp` alone (its payload is owned elsewhere).
+#[derive(Debug, Clone)]
+pub struct UnwindRelease {
+    pub temp: Temp,
+    pub ty: Type,
+    pub count: u32,
+    pub shell: bool,
+}
+
+/// For every instruction that may fault, the references its function still holds when the instruction unwinds: the
+/// exact model's `Held`/`View` counts around the instruction, minimum of before and after (an instruction that
+/// consumes a reference may fault before or after consuming it, one that retains may fault before retaining), with the
+/// instruction's own results excluded (a faulting instruction defines nothing). A callee's own references are the
+/// callee's to drop. Keyed by function, block and instruction index.
+pub fn unwind_cleanup_sets(module: &LinModule) -> HashMap<(FuncId, BlockId, usize), Vec<UnwindRelease>> {
+    unwind_cleanup_sets_capped(module, None)
+}
+
+fn unwind_cleanup_sets_capped(module: &LinModule, cap: Option<usize>) -> HashMap<(FuncId, BlockId, usize), Vec<UnwindRelease>> {
+    let writes = crate::rc_elide::Writes::build(module);
+    let mut all = HashMap::new();
+    for func in &module.functions {
+        let mut sets = HashMap::new();
+        let mut out = Vec::new();
+        let mut cov = Coverage::default();
+        verify_fn_with(func, &writes, &mut out, &mut cov, Some(&mut sets), cap);
+        for ((b, i), v) in sets {
+            all.insert((func.id, b, i), v);
+        }
+    }
+    all
+}
+
+/// An instruction that never reaches a runtime call that can unwind.
+fn never_faults(i: &Instruction) -> bool {
+    matches!(
+        i,
+        Instruction::Const { .. }
+            | Instruction::Copy { .. }
+            | Instruction::Phi { .. }
+            | Instruction::Unary { .. }
+            | Instruction::Retain { .. }
+            | Instruction::Release { .. }
+            | Instruction::ReleaseIfDistinct { .. }
+            | Instruction::ReleaseRawIfDistinct { .. }
+            | Instruction::FreeBoxShell { .. }
+            | Instruction::FreeBoxShellIfDistinct { .. }
+            | Instruction::FreeCell { .. }
+            | Instruction::Bind { .. }
+            | Instruction::DebugDeclare { .. }
+            | Instruction::EnvCapture { .. }
+            | Instruction::CellGet { .. }
+            | Instruction::CellSet { .. }
+            | Instruction::MakeCell { .. }
+            | Instruction::GlobalValGet { .. }
+            | Instruction::GlobalValSet { .. }
+            | Instruction::IsType { .. }
+            | Instruction::SumTagEq { .. }
+            | Instruction::CloneBox { .. }
+            | Instruction::MakeClosure { .. }
+            | Instruction::MakeNamedClosure { .. }
+    )
+}
+
+fn unwind_facts<'a>(cx: &'a Cx) -> &'a UnwindFacts {
+    cx.unwind_facts.get_or_init(|| {
+        let func = cx.func;
+        let mut released = HashSet::new();
+        let mut boxed = Vec::new();
+        for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            match i {
+                Instruction::Release { val, .. } => {
+                    released.insert(*val);
+                }
+                Instruction::Coerce { dst, from_ty, to_ty, .. }
+                    if (from_ty.is_numeric() || matches!(from_ty, Type::Bool))
+                        && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box))
+                        && matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown) =>
+                {
+                    boxed.push(*dst);
+                }
+                _ => {}
+            }
+        }
+        let scalar_boxes: Vec<Temp> = boxed.into_iter().filter(|t| released.contains(t)).collect();
+        let mut members: HashMap<Temp, Vec<Temp>> = HashMap::new();
+        let mut cls = cx.cls.borrow_mut();
+        let keys: Vec<Temp> = cls.parent.keys().copied().collect();
+        for t in keys {
+            let r = cls.find(t);
+            members.entry(r).or_default().push(t);
+        }
+        UnwindFacts { released, scalar_boxes, members }
+    })
+}
+
+fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Temp, Acct)], post: &State, instr: &Instruction) {
+    let mut held: Vec<(Temp, i32, bool)> = Vec::new();
+    for (rep, before) in pre {
+        match (before, post.get(rep).copied()) {
+            (Acct::Held(n) | Acct::View(n), Some(Acct::Held(m) | Acct::View(m))) if (*n).min(m) >= 1 => held.push((*rep, (*n).min(m), false)),
+            (Acct::Shell, Some(Acct::Shell)) => held.push((*rep, 1, true)),
+            _ => {}
+        }
+    }
+    let func = cx.func;
+    let facts = unwind_facts(cx);
+    let boxes: Vec<Temp> = facts
+        .scalar_boxes
+        .iter()
+        .copied()
+        .filter(|t| {
+            let r = cx.rep(*t);
+            !post.contains_key(&r) && !pre.iter().any(|(p, _)| *p == r) && cx.live.is_live_before(block.id, k, *t)
+        })
+        .collect();
+    if held.is_empty() && boxes.is_empty() {
+        return;
+    }
+    // Liveness is computed without the phis, so a value whose only later use is a successor's phi input (read on
+    // the edge out of this block) looks dead here. It is still held, if it is defined before this instruction.
+    let defined_from_here: HashSet<Temp> = block.instructions[nphi + k..].iter().flat_map(|i| instr_use_def(i).1).collect();
+    let mut phi_inputs: HashSet<Temp> = HashSet::new();
+    for succ in successors(&block.terminator) {
+        if let Some(sb) = func.block(succ) {
+            for i in &sb.instructions {
+                if let Instruction::Phi { incomings, .. } = i {
+                    phi_inputs.extend(incomings.iter().filter(|(_, p)| *p == block.id).map(|(t, _)| *t).filter(|t| !defined_from_here.contains(t)));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (rep, n, shell) in held {
+        let mut cands = facts.members.get(&rep).cloned().unwrap_or_default();
+        cands.push(rep);
+        cands.sort_by_key(|t| t.0);
+        cands.dedup();
+        let live: Vec<Temp> = cands.into_iter().filter(|t| cx.live.is_live_before(block.id, k, *t) || phi_inputs.contains(t)).collect();
+        let pick = live.iter().copied().find(|t| facts.released.contains(t)).or_else(|| live.first().copied());
+        if let Some(t) = pick {
+            out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell });
+        }
+    }
+    for t in boxes {
+        out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: 1, shell: false });
+    }
+    if !out.is_empty() {
+        out.sort_by_key(|r| r.temp.0);
+        cx.unwind.borrow_mut().insert((block.id, nphi + k), out);
+    }
+}
+
 /// A temp the model gives a count: a concrete refcounted value or a boxed union / `AnyVal` box.
 fn is_tracked_ty(ty: &Type) -> bool {
     counted_rc_ty(ty)
@@ -287,6 +441,22 @@ struct Cx<'a> {
     /// Boxed unions the function `Retain`s directly: a retain on a box retains its payload, which an
     /// unbox alias of that box may then consume, so such an alias is not followed.
     retained_boxes: HashSet<Temp>,
+    /// Set while the final per-block pass runs for [`unwind_cleanup_sets`]: `run_block` then records, at each
+    /// instruction that may fault, the references the function still holds if that instruction unwinds.
+    unwind_on: std::cell::Cell<bool>,
+    unwind: std::cell::RefCell<HashMap<(BlockId, usize), Vec<UnwindRelease>>>,
+    unwind_facts: std::cell::OnceCell<UnwindFacts>,
+}
+
+/// Per-function facts [`record_unwind`] looks up at every instruction.
+struct UnwindFacts {
+    /// Temps some `Release` takes a reference from.
+    released: HashSet<Temp>,
+    /// Boxes a `Coerce` makes of a scalar (an `AnyVal` operand) and a `Release` frees: the model keeps no count for
+    /// them, but while one is live the function owns that allocation.
+    scalar_boxes: Vec<Temp>,
+    /// The members of each alias class, by representative.
+    members: HashMap<Temp, Vec<Temp>>,
 }
 
 impl<'a> Cx<'a> {
@@ -347,6 +517,17 @@ fn successors(term: &Terminator) -> Vec<BlockId> {
 }
 
 fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec<ExactViolation>, cov: &mut Coverage) {
+    verify_fn_with(func, writes, out, cov, None, None);
+}
+
+fn verify_fn_with(
+    func: &LinFunction,
+    writes: &crate::rc_elide::Writes,
+    out: &mut Vec<ExactViolation>,
+    cov: &mut Coverage,
+    mut unwind_out: Option<&mut HashMap<(BlockId, usize), Vec<UnwindRelease>>>,
+    cap_override: Option<usize>,
+) {
     if func.blocks.is_empty() {
         return;
     }
@@ -410,6 +591,9 @@ fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec
                 _ => None,
             })
             .collect(),
+        unwind_on: std::cell::Cell::new(false),
+        unwind: std::cell::RefCell::new(HashMap::new()),
+        unwind_facts: std::cell::OnceCell::new(),
     };
 
     let entry = func.blocks[0].id;
@@ -444,10 +628,12 @@ fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec
     let mut work: VecDeque<BlockId> = VecDeque::new();
     work.push_back(entry);
     let mut guard = 0usize;
-    let cap = order.len().saturating_mul(64).max(256);
+    let cap = cap_override.unwrap_or_else(|| order.len().saturating_mul(64).max(256));
+    let mut converged = true;
     while let Some(bid) = work.pop_front() {
         guard += 1;
         if guard > cap {
+            converged = false;
             break;
         }
         let st = entry_state.get(&bid).cloned().unwrap_or_default();
@@ -476,6 +662,22 @@ fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec
                 work.push_back(s);
             }
         }
+    }
+
+    if let Some(sets) = unwind_out.as_deref_mut() {
+        // Counts from a fixpoint that did not settle may be too high, and releasing a reference the frame does not
+        // hold is a double free: such a function gets no cleanup (a leak is safer).
+        if !converged || order.iter().any(|b| !entry_state.contains_key(b)) {
+            return;
+        }
+        cx.unwind_on.set(true);
+        for &bid in &order {
+            let st = entry_state.get(&bid).cloned().unwrap_or_default();
+            let mut sink = Sink { out: &mut Vec::new(), collect: false };
+            let _ = run_block(&cx, func.block(bid).unwrap(), st, &mut sink);
+        }
+        *sets = cx.unwind.take();
+        return;
     }
 
     let trace_fn = std::env::var("LIN_RC_EXACT_TRACE").ok();
@@ -743,6 +945,17 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         if is_sealed_scalar_repr(obj_ty) {
             return true;
         }
+        // A sum node (or `S | Null`) read at a string key: codegen materialises the node, looks the key up
+        // and clones the entry into a fresh +1 box.
+        if crate::repr::sum_type_eligible(obj_ty) || is_nullable_sum(obj_ty) {
+            return true;
+        }
+        // A sum-typed field read out of a record held as a boxed map (`cursor["node"]`): codegen's
+        // `sumnode_project_from_boxed` hands back a new +1 node on both arms (it retains a stored keep-packed
+        // node and projects a fresh one from a materialised map).
+        if matches!(obj_ty, Type::Object { .. }) && crate::repr::sum_type_eligible(result_ty) && open_object_key_ty(key_ty) {
+            return true;
+        }
         return index_result_convention(obj_ty, key_ty) == Convention::Own;
     }
     (is_sealed_scalar_repr(result_ty) && index_result_convention(obj_ty, key_ty) == Convention::Own)
@@ -775,8 +988,7 @@ pub(crate) fn array_open_object_elem_read(obj_ty: &Type, result_ty: &Type) -> bo
 
 /// An OPEN-object read out of a record's TAGGED slot (`r["x"]` over `{ "x": { "b": Int32 } }` with an unsealed `x`):
 /// codegen unboxes the slot through `lin_union_force_to_map` (`tagged_slot_read_as` → `unbox_tagged_val_to_type`),
-/// a FRESH +1 map, exactly like [`array_open_object_elem_read`]. The lowerer registers it owned
-/// (`own_tagged_field_read`), `rc_insert` defines it owned and the exact model holds it.
+/// a FRESH +1 map, exactly like [`array_open_object_elem_read`]. `rc_insert` defines it owned and the exact model holds it.
 pub(crate) fn tagged_open_object_field_read(obj_ty: &Type, field: &str, result_ty: &Type) -> bool {
     matches!(obj_ty, Type::Object { fields, .. } if fields.get(field).is_some_and(|t| t.is_sealed_tagged_field()))
         && open_object_result(result_ty)
@@ -885,13 +1097,11 @@ fn conv_result(cx: &Cx, st: &State, src: Temp, from: &Type, to: &Type) -> Option
     }
     match conv::convert(from, to) {
         None => None, // identity: handled as an alias class
-        // The table says `Borrowed` for any `M | X -> M`, but only an exact `M | Null` source is a bare payload
-        // unbox; every other source reaches the map through `lin_to_map`, which returns a +1 map (as `rc_insert`'s
-        // `conv_def` models it).
+        // The table says `Borrowed` for any `M | X -> M`, but codegen returns a +1 map for every source (a retained
+        // `TAG_MAP` payload, or a map `lin_to_map` materialises), as `rc_insert`'s `conv_def` models it.
         Some(p) if matches!(to, Type::Map { .. })
             && p.kind == conv::ConvKind::Unbox
-            && p.result == conv::Ownership::Borrowed
-            && !conv::map_narrowing_is_bare_unbox(from, to) =>
+            && p.result == conv::Ownership::Borrowed =>
         {
             Some(Acct::Held(1))
         }
@@ -1008,7 +1218,25 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
     let func = cx.func;
     let mut st = entry;
     let nphi = cx.phis_of.get(&block.id).copied().unwrap_or(0);
+    let recording = cx.unwind_on.get();
+    let mut pending: Option<(usize, Vec<(Temp, Acct)>)> = None;
     for (k, instr) in block.instructions[nphi..].iter().enumerate() {
+        if recording {
+            if let Some((pk, pre)) = pending.take() {
+                record_unwind(cx, block, pk, nphi, &pre, &st, &block.instructions[nphi + pk]);
+            }
+            if !never_faults(instr) {
+                let pre: Vec<(Temp, Acct)> = st
+                    .iter()
+                    .filter_map(|(t, a)| match a {
+                        Acct::Held(n) | Acct::View(n) if *n >= 1 => Some((*t, *a)),
+                        Acct::Shell => Some((*t, *a)),
+                        _ => None,
+                    })
+                    .collect();
+                pending = Some((k, pre));
+            }
+        }
         // A view that holds no reference of its own is only valid while its container is unchanged. (Only the views of
         // the classes the insertion pass took: the lowerer's hand placement of the rest is not held to this rule, and
         // goes once every class is taken.)
@@ -1028,6 +1256,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             | Instruction::Retain { .. } => {}
             // A conversion to `Null` never looks inside its source (the value is the constant null).
             Instruction::Coerce { to_ty: Type::Null, .. } => {}
+            // A `Copy` / `Bind` only names the same pointer again (one class): it touches no memory, and a use of the
+            // new name is checked where it happens. (A dead copy can follow the class's end: `rc_insert` ends a class
+            // after its last real use.)
+            Instruction::Copy { .. } | Instruction::Bind { .. } => {}
             other => {
                 let (uses, _) = instr_use_def(other);
                 for u in uses {
@@ -1076,7 +1308,14 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             // and not others), so they are deliberately not tracked.
             Instruction::MakeObject { dst, fields, spreads, computed_fields, stack: false, .. } => {
                 // A record/map literal retains each field value it stores; the creator releases its own.
-                let _ = (fields, spreads, computed_fields);
+                // A packed-record field whose slot takes the same pointer over (`record_literal_field_moves`)
+                // consumes the operand's reference instead.
+                let _ = (spreads, computed_fields);
+                for (i, (_, t)) in fields.iter().enumerate() {
+                    if crate::rc_insert::record_literal_field_moves(func, *dst, fields, i) {
+                        consume_if_tracked(cx, &mut st, *t, block, sink, "a record literal field");
+                    }
+                }
                 if is_tracked_temp(func, *dst) {
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                 }
@@ -1107,18 +1346,32 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                                 take(cx, &mut st, *t, block, sink, "a moved closure capture", false);
                             }
                         }
-                        _ => consume_if_heap(cx, &mut st, *t, block, sink, "a closure capture"),
+                        // Any other capture takes over a reference (`rc_insert` consumes it): a concrete heap
+                        // value, or a boxed union whole, shell and payload (the env's release frees the box).
+                        // The lowerer used to hand a union capture a `CloneBox` this model did not track.
+                        _ if is_heap(func, *t) => consume_if_heap(cx, &mut st, *t, block, sink, "a closure capture"),
+                        _ if is_tracked_temp(func, *t) => take(cx, &mut st, *t, block, sink, "a closure capture", false),
+                        _ => {}
                     }
                 }
                 define(cx, &mut st, *dst, Acct::Held(1), block, sink);
             }
-            Instruction::MakeCell { init, .. } => consume_if_heap(cx, &mut st, *init, block, sink, "a cell init"),
-            Instruction::CellSet { value, .. } => consume_if_heap(cx, &mut st, *value, block, sink, "a cell store"),
+            // A cell takes over the value it is given; a boxed union whole, shell and payload (codegen stores the box
+            // pointer and releases the old box on the next store and at `FreeCell`), like a module slot below. (The
+            // lowerer used to hand a union cell a `CloneBox` this model did not track; `rc_insert` consumes the value.)
+            Instruction::MakeCell { init: t, .. } | Instruction::CellSet { value: t, .. } => {
+                let what = if matches!(instr, Instruction::MakeCell { .. }) { "a cell init" } else { "a cell store" };
+                if is_heap(func, *t) {
+                    consume_if_heap(cx, &mut st, *t, block, sink, what);
+                } else if is_tracked_temp(func, *t) {
+                    take(cx, &mut st, *t, block, sink, what, false);
+                }
+            }
             // A write into a PACKED record retains the new field value and releases the old one
             // (codegen `FieldSet`), so the source stays owned and is released at scope exit; only the
             // map-backed setter takes the reference over.
             Instruction::FieldSet { value, obj_ty, .. } => {
-                if !crate::lower::is_sealed_scalar_repr(obj_ty) {
+                if !crate::lower::field_set_borrows_value(obj_ty) {
                     consume_if_heap(cx, &mut st, *value, block, sink, "a field store")
                 }
             }
@@ -1187,6 +1440,12 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
             Instruction::CallIntrinsic { dst, intrinsic, args, ret_ty } => {
                 let conv_ = intrinsic_conventions(intrinsic);
+                if matches!(intrinsic, Intrinsic::Push)
+                    && args.len() >= 2
+                    && crate::rc_insert::push_takes_over_packed_elem(&func.repr_of(args[0]), &func.repr_of(args[1]))
+                {
+                    consume_if_tracked(cx, &mut st, args[1], block, sink, "a packed record array push");
+                }
                 if let Some(c) = &conv_ {
                     for (i, a) in args.iter().enumerate() {
                         if !crate::lower::is_sealed_scalar_repr(&ty_of(func, *a)) && c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
@@ -1277,6 +1536,9 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             }
             _ => {}
         }
+    }
+    if let Some((pk, pre)) = pending.take() {
+        record_unwind(cx, block, pk, nphi, &pre, &st, &block.instructions[nphi + pk]);
     }
 
     // ---- terminator ----
@@ -1674,5 +1936,146 @@ mod tests {
             Type::Null,
         );
         assert!(run(&ok).is_empty(), "{:?}", run(&ok));
+    }
+
+    fn unwind_sets(f: &LinFunction) -> HashMap<(BlockId, usize), Vec<UnwindRelease>> {
+        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+        unwind_cleanup_sets(&m).into_iter().map(|((_, b, i), v)| ((b, i), v)).collect()
+    }
+
+    fn call(dst: u32, args: Vec<Temp>) -> Instruction {
+        Instruction::Call { dst: Temp(dst), callee: CallTarget::Named("f".into()), args, ret_ty: Type::Int32 }
+    }
+
+    #[test]
+    fn a_faulting_call_unwinds_with_what_the_frame_holds() {
+        // t0 is owned across the call and released after it: an unwind at the call must release it once.
+        // The call's own result (t1) is not held there, and the release itself cannot fault.
+        let f = func(
+            vec![blk(0, vec![make(0), call(1, vec![Temp(0)]), release(0)], Terminator::Return(Some(Temp(1))))],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Int32)],
+            Type::Int32,
+        );
+        let sets = unwind_sets(&f);
+        let at_call = sets.get(&(BlockId(0), 1)).expect("the call has a cleanup set");
+        assert_eq!(at_call.len(), 1);
+        assert_eq!((at_call[0].temp, at_call[0].count, at_call[0].shell), (Temp(0), 1, false));
+        assert!(!sets.contains_key(&(BlockId(0), 0)), "nothing is held before the array exists");
+        assert!(!sets.contains_key(&(BlockId(0), 2)), "a release does not fault");
+    }
+
+    #[test]
+    fn a_retained_reference_is_released_on_unwind_and_a_consumed_one_is_not() {
+        // t0 is retained (two references held) across the first call; the array store then consumes one.
+        let f = func(
+            vec![blk(
+                0,
+                vec![
+                    make(0),
+                    retain(0),
+                    call(2, vec![Temp(0)]),
+                    Instruction::MakeArray { dst: Temp(1), elements: vec![Temp(0)], spreads: vec![], elem_ty: arr_ty() },
+                    call(3, vec![Temp(1)]),
+                    release(0),
+                    release(1),
+                ],
+                Terminator::Return(Some(Temp(3))),
+            )],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Array(Box::new(arr_ty()))), (Temp(2), Type::Int32), (Temp(3), Type::Int32)],
+            Type::Int32,
+        );
+        let sets = unwind_sets(&f);
+        let first = &sets[&(BlockId(0), 2)];
+        assert_eq!((first[0].temp, first[0].count), (Temp(0), 2));
+        let second = &sets[&(BlockId(0), 4)];
+        let by_temp: HashMap<Temp, u32> = second.iter().map(|r| (r.temp, r.count)).collect();
+        assert_eq!(by_temp.get(&Temp(0)), Some(&1));
+        assert_eq!(by_temp.get(&Temp(1)), Some(&1));
+    }
+
+    fn module_of(f: &LinFunction) -> LinModule {
+        LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None }
+    }
+
+    #[test]
+    fn a_fixpoint_that_hits_its_cap_yields_no_cleanup() {
+        let f = func(
+            vec![blk(0, vec![make(0), call(1, vec![Temp(0)]), release(0)], Terminator::Return(Some(Temp(1))))],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Int32)],
+            Type::Int32,
+        );
+        assert!(!unwind_cleanup_sets_capped(&module_of(&f), None).is_empty());
+        assert!(unwind_cleanup_sets_capped(&module_of(&f), Some(0)).is_empty(), "an unconverged state must not produce releases");
+    }
+
+    #[test]
+    fn a_value_whose_only_later_use_is_a_phi_input_is_still_held() {
+        let f = func(
+            vec![
+                blk(0, vec![make(0), call(1, vec![]), ], Terminator::Jump(BlockId(1))),
+                blk(
+                    1,
+                    vec![Instruction::Phi { dst: Temp(2), ty: arr_ty(), incomings: vec![(Temp(0), BlockId(0))] }, release(2)],
+                    Terminator::Return(Some(Temp(1))),
+                ),
+            ],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Int32), (Temp(2), arr_ty())],
+            Type::Int32,
+        );
+        let sets = unwind_sets(&f);
+        let at_call = sets.get(&(BlockId(0), 1)).expect("the call unwinds with the phi input held");
+        assert_eq!((at_call[0].temp, at_call[0].count), (Temp(0), 1));
+    }
+
+    #[test]
+    fn an_operand_whose_class_the_result_joins_is_still_held() {
+        // `t1 = Copy t0` puts both in one class; the copy faults nothing, but the call after it must still release it.
+        let f = func(
+            vec![blk(0, vec![make(0), Instruction::Copy { dst: Temp(1), src: Temp(0) }, call(2, vec![Temp(1)]), release(0)], Terminator::Return(Some(Temp(2))))],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), arr_ty()), (Temp(2), Type::Int32)],
+            Type::Int32,
+        );
+        let sets = unwind_sets(&f);
+        assert_eq!(sets[&(BlockId(0), 2)][0].count, 1);
+    }
+
+    #[test]
+    fn a_boxed_scalar_operand_is_released_on_unwind_though_the_model_keeps_no_count_for_it() {
+        let any = Type::TypeVar(u32::MAX);
+        let f = func(
+            vec![blk(
+                0,
+                vec![
+                    Instruction::Const { dst: Temp(0), val: Const::Int(123456, Type::Int32) },
+                    Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: Type::Int32, to_ty: any.clone() },
+                    call(2, vec![Temp(1)]),
+                    Instruction::Release { val: Temp(1), ty: any.clone() },
+                ],
+                Terminator::Return(Some(Temp(2))),
+            )],
+            vec![],
+            vec![(Temp(0), Type::Int32), (Temp(1), any), (Temp(2), Type::Int32)],
+            Type::Int32,
+        );
+        let sets = unwind_sets(&f);
+        let at_call = sets.get(&(BlockId(0), 2)).expect("the call unwinds with the box live");
+        assert_eq!((at_call[0].temp, at_call[0].count, at_call[0].shell), (Temp(1), 1, false));
+        assert!(!sets.contains_key(&(BlockId(0), 1)), "the box does not exist before its Coerce");
+    }
+
+    #[test]
+    fn a_borrowed_parameter_is_not_released_on_unwind() {
+        let f = func(
+            vec![blk(0, vec![call(1, vec![Temp(0)])], Terminator::Return(Some(Temp(1))))],
+            vec![(Temp(0), arr_ty())],
+            vec![(Temp(1), Type::Int32)],
+            Type::Int32,
+        );
+        assert!(unwind_sets(&f).is_empty());
     }
 }

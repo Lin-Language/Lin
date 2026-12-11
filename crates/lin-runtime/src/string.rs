@@ -623,7 +623,29 @@ pub unsafe extern "C" fn lin_string_length(s: *const LinString) -> i32 {
         return (*s).len as i32;
     }
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
-    bytes.iter().map(|&b| ((b & 0xC0) != 0x80) as u32).sum::<u32>() as i32
+    // `is_ascii` checks a word at a time, so an ASCII string (the common case) costs a few instructions.
+    if bytes.is_ascii() {
+        return bytes.len() as i32;
+    }
+    count_codepoints(bytes) as i32
+}
+
+/// Number of UTF-8 codepoints in `bytes`: every byte that is not a continuation byte (`10xxxxxx`),
+/// counted eight at a time.
+#[inline]
+fn count_codepoints(bytes: &[u8]) -> usize {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let mut chunks = bytes.chunks_exact(8);
+    let mut cont = 0usize;
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        // bit 7 set and bit 6 clear marks a continuation byte
+        cont += (((w >> 7) & !(w >> 6)) & LOW).count_ones() as usize;
+    }
+    for &b in chunks.remainder() {
+        cont += ((b & 0xC0) == 0x80) as usize;
+    }
+    bytes.len() - cont
 }
 
 /// Number of UTF-8 bytes in `s`, O(1).
@@ -847,8 +869,18 @@ unsafe impl Send for IntStrCache {}
 
 static INT_STR_CACHE: OnceLock<IntStrCache> = OnceLock::new();
 
+#[cfg(feature = "leak-count")]
+fn immortal_scope<R>(f: impl FnOnce() -> R) -> R {
+    crate::leak_count::immortal(f)
+}
+#[cfg(not(feature = "leak-count"))]
+#[inline(always)]
+fn immortal_scope<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 fn int_str_cache() -> &'static IntStrCache {
-    INT_STR_CACHE.get_or_init(|| {
+    INT_STR_CACHE.get_or_init(|| immortal_scope(|| {
         let len = (crate::tagged::SMALL_INT_MAX - crate::tagged::SMALL_INT_MIN) as usize;
         let mut v = Vec::with_capacity(len);
         for i in 0..len {
@@ -867,7 +899,7 @@ fn int_str_cache() -> &'static IntStrCache {
             }
         }
         IntStrCache(v)
-    })
+    }))
 }
 
 // Immortal one-byte ASCII strings for `charAt`/`at`: same safety contract as `IntStrCache`
@@ -898,7 +930,7 @@ fn build_ascii_str_cache() -> AsciiStrCache {
 /// The shared immortal one-character string for ASCII byte `b` (`b < 128`).
 #[inline]
 fn ascii_char_str(b: u8) -> *mut LinString {
-    ASCII_STR_CACHE.get_or_init(build_ascii_str_cache).0[(b & 0x7f) as usize]
+    ASCII_STR_CACHE.get_or_init(|| immortal_scope(build_ascii_str_cache)).0[(b & 0x7f) as usize]
 }
 
 #[no_mangle]
@@ -2236,6 +2268,32 @@ pub unsafe extern "C" fn lin_strbuf_push_bool(buf: *mut LinStrBuf, b: bool) {
 #[cfg(test)]
 mod ascii_state_tests {
     use super::*;
+
+    #[test]
+    fn codepoint_count_matches_chars_over_every_length_and_alignment() {
+        let sample = "aé€😀zZ0 üñ𝒳!";
+        let mut text = String::new();
+        for _ in 0..12 {
+            text.push_str(sample);
+        }
+        for start in 0..text.len() {
+            if !text.is_char_boundary(start) {
+                continue;
+            }
+            for end in start..=text.len() {
+                if !text.is_char_boundary(end) {
+                    continue;
+                }
+                let sub = &text[start..end];
+                assert_eq!(count_codepoints(sub.as_bytes()), sub.chars().count(), "{sub:?}");
+                unsafe {
+                    let s = lin_string_from_bytes(sub.as_ptr(), sub.len() as u32);
+                    assert_eq!(lin_string_length(s) as usize, sub.chars().count());
+                    lin_string_release(s);
+                }
+            }
+        }
+    }
 
     #[test]
     fn long_ascii_string_caches_its_state() {

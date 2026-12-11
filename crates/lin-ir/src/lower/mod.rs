@@ -296,7 +296,6 @@ pub fn lower_entry_module_with_imports(
     // Build the top-level "main" function containing module-level statements.
     let mut builder = FuncBuilder::new(main_id, None, vec![], false, Type::Int32, ctx.intrinsics.clone());
 
-    builder.push_scope();
     for (i, stmt) in module.statements.iter().enumerate() {
         if let Some((sym, bound)) = ctx.entry_stmt_init.get(&i).cloned() {
             emit_entry_init_fn(stmt, i as u32, i as u64, &sym, &bound, &mut ctx);
@@ -314,9 +313,6 @@ pub fn lower_entry_module_with_imports(
         }
         lower_stmt(stmt, &mut builder, &mut ctx);
     }
-    // Release module-level owned temps (main exits, nothing to return).
-    let sentinel = Temp(u32::MAX);
-    builder.pop_scope_releasing(sentinel);
 
     // Return 0 from main.
     let zero = builder.const_temp(Const::Int(0, Type::Int32));
@@ -384,10 +380,8 @@ fn emit_global_val_wrappers(module: &TypedModule, mk: &str, ctx: &mut LowerCtx) 
                         register_borrowed_val_wrapper(&sym);
                     }
                     let mut wb = FuncBuilder::new(fid, Some(sym), vec![], false, ty.clone(), ctx.intrinsics.clone());
-                    wb.push_scope();
                     let t = lower_expr(value, &mut wb, ctx);
                     let t = coerce_to_slot_type(t, &value.ty(), ty, &mut wb);
-                    wb.pop_scope_releasing_keep(&[t]);
                     wb.terminate(Terminator::Return(Some(t)));
                     wb.seal();
                     ctx.functions.push(wb.finish());
@@ -404,7 +398,6 @@ fn emit_global_val_wrappers(module: &TypedModule, mk: &str, ctx: &mut LowerCtx) 
                     register_borrowed_val_wrapper(&sym);
                 }
                 let mut wb = FuncBuilder::new(fid, Some(sym), vec![], false, ty.clone(), ctx.intrinsics.clone());
-                wb.push_scope();
                 let t = if borrowed {
                     ensure_entry_init(*slot, &mut wb, ctx);
                     let g = wb.alloc_temp(ty.clone());
@@ -414,7 +407,6 @@ fn emit_global_val_wrappers(module: &TypedModule, mk: &str, ctx: &mut LowerCtx) 
                     let read = TypedExpr::LocalGet { slot: *slot, ty: ty.clone(), span: Span::dummy() };
                     lower_expr(&read, &mut wb, ctx)
                 };
-                wb.pop_scope_releasing_keep(&[t]);
                 if matches!(ty, Type::Null | Type::Never) {
                     wb.terminate(Terminator::Return(None));
                 } else {
@@ -538,9 +530,7 @@ fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, bound: &
     ib.emit(Instruction::Binary { dst: run, op: BinOp::NotEq, lhs: go, rhs: zero, operand_ty: Type::Int32, ty: Type::Bool });
     ib.terminate(Terminator::CondJump { cond: run, then_block: do_init, else_block: done });
     ib.switch_to(do_init);
-    ib.push_scope();
     lower_stmt(stmt, &mut ib, ctx);
-    ib.pop_scope_releasing(Temp(u32::MAX));
     if !matches!(stmt, TypedStmt::Var { .. }) {
         for (slot, ty) in bound {
             let kind = cell_content_kind(ty).code();
@@ -870,7 +860,6 @@ pub fn lower_import_module_with_imports(
     let mut host = FuncBuilder::new(
         ctx.alloc_func_id(), None, vec![], false, Type::Null, ctx.intrinsics.clone(),
     );
-    host.push_scope();
     for stmt in &module.statements {
         if let TypedStmt::Val {
             slot,
@@ -892,7 +881,6 @@ pub fn lower_import_module_with_imports(
             }
         }
     }
-    host.discard_scope();
 
     emit_global_val_wrappers(module, module_key, &mut ctx);
 
@@ -1147,27 +1135,10 @@ pub(crate) struct FuncBuilder {
     /// Lin slot → temp mapping for the current scope.
     slots: HashMap<usize, Temp>,
     intrinsic_slots: HashMap<usize, String>,
-    /// Stack of owned-temp frames for scope-exit release.
-    /// Each frame holds (temp, type) pairs for freshly-allocated heap values
-    /// introduced in the current scope that must be released on exit.
-    scope_owned: Vec<Vec<(Temp, Type)>>,
-    /// Stack of box-shell frames for scope-exit shell-only free (FreeBoxShell).
-    /// Used for shell-only (keep-packed) boxes whose inner is owned by a SEPARATE temp in
-    /// `scope_owned` (e.g. a sealed-scalar-array or sealed-record boxed into an AnyVal/union
-    /// slot: the source keeps its own scope ownership; the box wrapping it is a SHELL-ONLY
-    /// that must be freed without touching the inner).
-    scope_box_shells: Vec<Vec<Temp>>,
     /// Blocks that are dead continuations after a diverging TailCall. They carry a fresh
     /// temp so `lower_expr` can return one, but control never reaches them; they must not
     /// become phi predecessors of an enclosing if/match merge.
     diverged_blocks: std::collections::HashSet<BlockId>,
-    /// Borrowed packed-pointer temps (`note_borrowed`), for the tail-call retain.
-    borrowed_packed: std::collections::HashSet<Temp>,
-    /// Concrete-rc temps registered owned TWICE by a captured-`var` assignment (the producing call's +1 and the
-    /// assignment expression's `own_for_read` retain): a tail-call pre-release must release both (#338).
-    double_registered: std::collections::HashSet<Temp>,
-    /// Temps holding a `null` constant (a neutral `Phi` incoming for `borrowed_packed`).
-    null_consts: std::collections::HashSet<Temp>,
     /// Slots stored as heap cells (mutably-captured `var`s): slot → stored value type.
     /// `slots[slot]` holds the cell-pointer temp; LocalGet/LocalSet go through the cell.
     cell_slots: HashMap<usize, Type>,
@@ -1179,18 +1150,6 @@ pub(crate) struct FuncBuilder {
     /// conditional/loop branch (e.g. `_qsort`'s `var i` inside `if lo < hi`) are NOT in the
     /// entry block, would fail dominance at the merge exit, and are left leaking (sound).
     created_cells: Vec<(Temp, Type, BlockId)>,
-    /// Transfer-on-escape aliasing: a call-result `dst` → the RAW fresh-alloc heap-literal
-    /// temps whose payload that result aliases (because the literal was boxed into a
-    /// Json/union parameter and the callee borrows + returns it, e.g. `(acc) => acc`).
-    ///
-    /// The literal is `register_owned` in this scope and would normally be released at
-    /// scope exit. That is correct when the call result is TRANSIENT (consumed/discarded —
-    /// the single release balances the single +1). But when the result ESCAPES (is kept in
-    /// the return keep-set), releasing the literal frees the payload the escaping result
-    /// still aliases → use-after-free. So `pop_scope_releasing_keep` transitively expands
-    /// the keep-set through this map: keeping a result also keeps the literals it aliases,
-    /// transferring ownership into the escaping value (its eventual owner does the release).
-    escape_alias: HashMap<Temp, Vec<Temp>>,
     /// Temps that are provably non-negative range induction variables (range-for IVs whose
     /// start expression is a non-negative literal). `lower_expr` sets `nonneg: true` on any
     /// `Instruction::Index` whose `key` temp is in this set, enabling the flat-array read
@@ -1245,15 +1204,9 @@ impl FuncBuilder {
             block_counter: 1,
             slots: HashMap::new(),
             intrinsic_slots,
-            scope_owned: Vec::new(),
-            scope_box_shells: Vec::new(),
             diverged_blocks: std::collections::HashSet::new(),
-            borrowed_packed: std::collections::HashSet::new(),
-            double_registered: std::collections::HashSet::new(),
-            null_consts: std::collections::HashSet::new(),
             cell_slots: HashMap::new(),
             created_cells: Vec::new(),
-            escape_alias: HashMap::new(),
             nonneg_range_ivs: std::collections::HashSet::new(),
             local_fn_exprs: HashMap::new(),
         }
@@ -1312,6 +1265,20 @@ impl FuncBuilder {
     }
 
     fn emit(&mut self, mut instr: Instruction) {
+        // The lowerer emits no reference counting (ADR-126, stage 9 item 8): `rc_insert` derives all of it.
+        debug_assert!(
+            !matches!(
+                instr,
+                Instruction::Retain { .. }
+                    | Instruction::Release { .. }
+                    | Instruction::FreeBoxShell { .. }
+                    | Instruction::FreeBoxShellIfDistinct { .. }
+                    | Instruction::ReleaseIfDistinct { .. }
+                    | Instruction::ReleaseRawIfDistinct { .. }
+                    | Instruction::CloneBox { .. }
+            ),
+            "the lowerer emitted RC: {instr:?}"
+        );
         // ADR-099 boundary: an intrinsic / dynamic type test dispatches on its operands' boxed
         // (`TaggedVal*`) form, but a `S | Null` operand is a raw nullable `*SumNode`. Box it (a fresh
         // +1 materialized map, or the null box) for the duration of the scope.
@@ -1335,7 +1302,6 @@ impl FuncBuilder {
                 let ty = self.temp_types.get(&t).cloned().unwrap_or(Type::Null);
                 let b = self.alloc_temp(json.clone());
                 self.emit(Instruction::Coerce { dst: b, src: t, from_ty: ty, to_ty: json.clone() });
-                self.register_owned(b, json.clone());
                 boxed.push((t, b));
             }
             let swap = |t: &mut Temp| {
@@ -1351,7 +1317,6 @@ impl FuncBuilder {
                 _ => {}
             }
         }
-        self.note_borrowed(&instr);
         let span = self.current_span;
         let block = self.current_block_mut();
         block.instructions.push(instr);
@@ -1484,537 +1449,10 @@ impl FuncBuilder {
         dst
     }
 
-    /// Push a new ownership scope frame.
-    fn push_scope(&mut self) {
-        self.scope_owned.push(Vec::new());
-        self.scope_box_shells.push(Vec::new());
-    }
-
-    /// Register a temp for shell-only reclaim (FreeBoxShell) at scope exit.
-    /// Used for keep-packed boxes (sealed-scalar-array or sealed-record → AnyVal/union) whose
-    /// inner is owned separately: only the 16-byte shell is freed, NOT the inner payload.
-    pub(crate) fn register_box_shell(&mut self, t: Temp) {
-        if let Some(frame) = self.scope_box_shells.last_mut() {
-            frame.push(t);
-        }
-    }
-
-    /// Register an owned temp in the current scope frame.
-    ///
-    /// Uses `needs_owning` (concrete rc OR boxed union/Json), not just `is_rc_type`: an owned
-    /// boxed-union value (e.g. the result of a `map`/`filter`/`reduce`/`concat`/`keys` call,
-    /// which all return `Json`) is a freshly-allocated `TaggedVal*` (+1) that the scope must
-    /// release at exit, exactly like a concrete rc value. The scope-exit `Release { ty: <union> }`
-    /// dispatches the tag-aware `lin_tagged_release` (null/scalar/cached-box safe; frees the box
-    /// shell and drops the inner payload's rc). Restricting to `is_rc_type` silently dropped
-    /// union registrations (the historic source of the per-call Json leak).
-    fn register_owned(&mut self, t: Temp, ty: Type) {
-        if needs_owning(&ty) {
-            if let Some(frame) = self.scope_owned.last_mut() {
-                frame.push((t, ty));
-            }
-        }
-    }
-
-    /// Remove a temp from the owned set across all live scope frames. Used when ownership
-    /// of a freshly-allocated heap value is *transferred* into a container (array/object)
-    /// or a consuming callee: the container now holds the +1, so the originating scope must
-    /// NOT also release it (that would double-free, since the container releases it on drop).
-    fn unregister_owned(&mut self, t: Temp) {
-        for frame in self.scope_owned.iter_mut() {
-            frame.retain(|(owned, _)| *owned != t);
-        }
-    }
-
-    /// Drop only the MOST RECENT registration of `t` (innermost frame, last entry), leaving any
-    /// earlier registrations (e.g. a `val` binding's own +1 under a later read-retain) intact.
-    fn unregister_owned_once(&mut self, t: Temp) {
-        for frame in self.scope_owned.iter_mut().rev() {
-            if let Some(pos) = frame.iter().rposition(|(owned, _)| *owned == t) {
-                frame.remove(pos);
-                return;
-            }
-        }
-    }
-
-    /// True if `t` is registered as owned (holds an independent +1) in any live scope frame.
-    /// Used at the function return boundary to distinguish a value the scope already owns
-    /// (fresh alloc, retained projection, cloned cell/global read — return it as-is) from a
-    /// BORROWED interior pointer (e.g. a union/Json `obj[k]` projection — `lin_object_get`
-    /// hands back a `*TaggedVal` pointing INTO the container, which the lowerer deliberately
-    /// does NOT own). The latter must be cloned before it escapes as the result, or the
-    /// caller's uniform "result is owned +1, release it" convention double-frees the interior
-    /// value when the container is also released.
-    fn is_owned_in_scope(&self, t: Temp) -> bool {
-        self.scope_owned
-            .iter()
-            .any(|frame| frame.iter().any(|(owned, _)| *owned == t))
-    }
-
-    /// True if `t` is registered owned in the INNERMOST (current) scope frame only — i.e. a
-    /// value freshly produced and owned by THIS scope (a +1 the scope will release on pop),
-    /// as opposed to one owned by an enclosing frame (e.g. a `val r = …` local read inside a
-    /// branch: `r`'s +1 lives in the function-body scope, not the branch scope). Used by an
-    /// `if`/match branch to decide whether a union value flowing into the merge can TRANSFER
-    /// its branch-scope +1 (current-frame owned) or must be CLONED (owned elsewhere / borrowed),
-    /// so the merge ends up with an independently-owned box that an enclosing release can't free.
-    /// True when `t` is defined, in the function built so far, by an instruction that hands back a
-    /// fresh +1 boxed union (a call, a clone, an owned `Index` read, a `Coerce` of `Null` / a sealed record /
-    /// a fresh `MakeObject` into a union, or a merge of those). A parameter, capture, borrowed-object coerce or
-    /// borrowed read has no such definition, so a caller that wants to give up "the callback's +1"
-    /// must not assume one.
-    fn defines_owned_union_box(&self, t: Temp) -> bool {
-        self.owned_union_box_def(t, 0)
-    }
-
-    fn owned_union_box_def(&self, t: Temp, depth: u32) -> bool {
-        if depth > 4 {
-            return false;
-        }
-        for b in &self.blocks {
-            for i in &b.instructions {
-                match i {
-                    Instruction::Call { dst, .. } | Instruction::CloneBox { dst, .. } | Instruction::CallIntrinsic { dst, .. }
-                        if *dst == t => return true,
-                    Instruction::Index { dst, obj_ty, key_ty, result_ty, .. } if *dst == t => {
-                        return crate::rc_exact::index_result_fresh(obj_ty, key_ty, result_ty);
-                    }
-                    // A box built by coercing `Null` or a record into a union (`R` / `Null` -> `R | Null`; a
-                    // String may alias, so is excluded) is a fresh +1 box when the box takes its own
-                    // reference: the cached Null box is immortal; a SEALED record boxes via `lin_box_record`
-                    // (retains) or a materialized copy; an UNSEALED object boxes via `lin_box_map`, which
-                    // does NOT retain, so it is fresh only when the object itself is a fresh `MakeObject`
-                    // (a captured / parameter / element object would be over-released).
-                    Instruction::Coerce { dst, src, from_ty, to_ty, .. } if *dst == t && is_union_ty(to_ty) => {
-                        return match from_ty {
-                            Type::Null => true,
-                            Type::Object { sealed: true, .. } => true,
-                            Type::Object { .. } => self.blocks.iter().flat_map(|b| &b.instructions)
-                                .any(|i| matches!(i, Instruction::MakeObject { dst: d, .. } if d == src)),
-                            _ => false,
-                        };
-                    }
-                    // A merge of boxes is a fresh +1 when every incoming one is.
-                    Instruction::Phi { dst, incomings, .. } if *dst == t => {
-                        return !incomings.is_empty() && incomings.iter().all(|(x, _)| self.owned_union_box_def(*x, depth + 1));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        false
-    }
-
     /// Is `t` a freshly materialised constant (a `Null` literal)? A value that is not (a parameter, a slot read) carries its
     /// own count in the exact ownership model.
     fn is_const_def(&self, t: Temp) -> bool {
         self.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Const { dst, .. } if *dst == t))
-    }
-
-    fn is_owned_in_current_scope(&self, t: Temp) -> bool {
-        self.scope_owned
-            .last()
-            .is_some_and(|frame| frame.iter().any(|(owned, _)| *owned == t))
-    }
-
-    /// THE container-insert ownership rule, in one place.
-    ///
-    /// When a value is stored into a container that takes ownership of one reference
-    /// (array element, object field, `push`/`set`), the source's refcount must end up
-    /// balanced so that exactly one owner frees it:
-    ///   - a **fresh allocation** (`expr_is_fresh_alloc`) already holds the only +1; transfer
-    ///     it by dropping the temp from the owning scope so scope-exit won't also release it
-    ///     (the container's drop accounts for it);
-    ///   - a **borrowed** heap value (e.g. a `LocalGet`) is shared, so retain it — the
-    ///     container's copy and the original owner can then each release independently.
-    /// Non-RC values need nothing. Centralising this means a new container-insert site can't
-    /// silently get the rule half-right (the historical source of double-free / leak bugs).
-    ///
-    /// `temp` is the RAW underlying heap value (for concrete rc, never a boxed TaggedVal —
-    /// retaining a box bumps the wrong refcount; for unions it IS the boxed TaggedVal). `source`
-    /// is the expression that produced it. `op_consumes_union` records whether the container op,
-    /// for a UNION element, MOVES the box into the slot (raw struct copy, no inner retain) rather
-    /// than retaining the inner — see the runtime semantics below.
-    ///
-    /// Union elements need op-specific handling because the runtime is NOT uniform:
-    ///   - `Push` (tagged array, `lin_push_dyn`) and `object_set` RETAIN the boxed value's inner
-    ///     payload — the slot gets its own reference. The source box keeps its own reference and
-    ///     is released by its owner (scope-exit for a fresh call result, the original owner for a
-    ///     borrowed value). So we do NOTHING: leave it registered, do not retain.
-    ///   - `lin_array_set` into a tagged array does a raw `copy_nonoverlapping` of the TaggedVal
-    ///     struct and does NOT bump the inner rc — it CONSUMES the box. A fresh source must be
-    ///     unregistered (else scope-exit + the slot both free the same inner → double-free); a
-    ///     borrowed source must be retained (so the slot owns its own inner reference, mirroring
-    ///     the concrete-rc rule).
-    /// For CONCRETE rc elements every op consumes (codegen never retains a concrete element on
-    /// insert), so the original fresh-vs-borrowed rule applies regardless of `op_consumes_union`.
-    fn transfer_into_container(&mut self, temp: Temp, source: &TypedExpr, op_consumes_union: bool) {
-        let ty = source.ty();
-        // The fresh-vs-borrowed (move vs +1-retain) decision now lives in the single ownership
-        // authority `container_insert_convention`, which encodes the exact same three-way branch
-        // (not-owning / retain-semantics-union ⇒ nothing; fresh ⇒ transfer; borrowed ⇒ retain).
-        // `expr_is_fresh_alloc` is the one `lower`-only AST predicate, computed here and passed in
-        // (mirroring how `escape_alias_convention` takes `is_sealed_scalar_repr`); the lowerer
-        // performs the matching action, so the emitted IR — and the RC — is byte-identical.
-        match crate::ownership_verify::container_insert_convention(&ty, op_consumes_union, expr_is_fresh_alloc(source)) {
-            crate::ownership_verify::ContainerInsert::Nothing => {}
-            crate::ownership_verify::ContainerInsert::Transfer => self.unregister_owned(temp),
-            crate::ownership_verify::ContainerInsert::Retain => self.emit(Instruction::Retain { val: temp, ty }),
-        }
-    }
-
-    /// Pop the current scope frame and emit Release for all owned temps except those in the kept
-    /// set. The kept set is `keep` expanded through `escape_alias` — the fresh literals whose
-    /// ownership transfers into `keep` when it escapes this scope (e.g. a block whose result is
-    /// `id([1,2])` must keep the `[1,2]` literal alive, not just the result temp). Each kept temp
-    /// transfers EXACTLY ONE owned reference: a temp registered more than once in this scope
-    /// (e.g. `val r = [..]; r`, where the block result `r` is registered at the array allocation
-    /// AND again by the `LocalGet` read-retain of the trailing expression) leaks every reference
-    /// beyond the first unless the extras are released — so keep each temp's FIRST occurrence and
-    /// RELEASE the rest. (Mirrors `pop_scope_releasing_keep`.)
-    fn pop_scope_releasing(&mut self, keep: Temp) {
-        self.pop_scope_releasing_keep_transfer(&[keep]);
-    }
-
-    /// Like `pop_scope_releasing` but keeps SEVERAL survivors (the block result PLUS any outer
-    /// `var` slots reassigned inside the block, whose freshly-owned temp must transfer up to the
-    /// enclosing scope rather than be released at the block boundary). Each kept temp transfers
-    /// EXACTLY ONE reference (the first occurrence) and is re-registered owned in the parent
-    /// scope so the parent — or a containing `if`/match merge — releases it exactly once.
-    fn pop_scope_releasing_keep_transfer(&mut self, keep: &[Temp]) {
-        let keep = self.expand_keep_for_escape(keep);
-        if let Some(frame) = self.scope_owned.pop() {
-            let mut kept: Vec<(Temp, Type)> = Vec::new();
-            for (t, ty) in frame {
-                if keep.contains(&t) && !kept.iter().any(|(k, _)| *k == t) {
-                    kept.push((t, ty));
-                } else {
-                    self.emit(Instruction::Release { val: t, ty });
-                }
-            }
-            // The kept survivors' +1 references TRANSFER UP to the now-current (parent) scope:
-            // re-register them so the parent owns and releases them (or keeps them again if the
-            // value is the parent's own survivor). Without this, a block whose result is an
-            // owned +1 (e.g. an `if`/match merge value, a fresh call result) would be seen as
-            // unowned by the enclosing function-return path — which then takes a SECOND +1 via
-            // CloneBox/Retain, leaking one reference per evaluation (a per-iteration leak inside
-            // a loop). Mirrors `pop_scope_releasing_keep`.
-            for (t, ty) in kept {
-                self.register_owned(t, ty);
-            }
-        }
-        // Box shells are always freed at pop (never kept — the inner is owned separately).
-        if let Some(shells) = self.scope_box_shells.pop() {
-            for t in shells {
-                self.emit(Instruction::FreeBoxShell { val: t });
-            }
-        }
-    }
-
-    /// Record that the call result `dst` aliases the payload of the raw fresh-alloc literal
-    /// `lit` (see `escape_alias`). Used by `lower_call` when a fresh heap literal is boxed
-    /// into a Json/union parameter; ownership of `lit` transfers into `dst` if `dst` escapes.
-    fn record_escape_alias(&mut self, dst: Temp, lit: Temp) {
-        self.escape_alias.entry(dst).or_default().push(lit);
-    }
-
-    /// Expand a return keep-set transitively through `escape_alias`: if a kept temp is a
-    /// call result that aliases fresh literal(s), those literals must be kept too (their
-    /// ownership transfers into the escaping result). Follows chains (e.g. `wrap` returning
-    /// `mid([1,2])` where `mid` returns `id(acc)`).
-    fn expand_keep_for_escape(&self, keep: &[Temp]) -> Vec<Temp> {
-        let mut out: Vec<Temp> = keep.to_vec();
-        let mut i = 0;
-        while i < out.len() {
-            let t = out[i];
-            if let Some(lits) = self.escape_alias.get(&t) {
-                for &lit in lits {
-                    if !out.contains(&lit) {
-                        out.push(lit);
-                    }
-                }
-            }
-            i += 1;
-        }
-        out
-    }
-
-    /// Pop the current scope frame, releasing all owned temps except those in `keep`.
-    ///
-    /// A kept temp transfers EXACTLY ONE owned reference to the survivor (the function return,
-    /// or an if/match branch value flowing into the merge phi). The same temp can be registered
-    /// MULTIPLE times in one scope: e.g. `val r = [..]; r` registers `r` once at the array
-    /// allocation and again at the `LocalGet` read-retain of the return expression. Keeping ALL
-    /// registrations would leak every reference beyond the first (the classic concrete-rc
-    /// return-retain leak: the array is freed by the caller's single release but stays at the
-    /// extra refcount). So we keep only the FIRST occurrence of each kept temp and RELEASE the
-    /// rest, leaving the survivor at exactly +1 for the caller.
-    fn pop_scope_releasing_keep(&mut self, keep: &[Temp]) {
-        let keep = self.expand_keep_for_escape(keep);
-        if let Some(frame) = self.scope_owned.pop() {
-            let mut kept_seen: Vec<Temp> = Vec::new();
-            for (t, ty) in frame {
-                if keep.contains(&t) && !kept_seen.contains(&t) {
-                    // Transfer this single reference to the survivor.
-                    kept_seen.push(t);
-                } else {
-                    // Either not kept at all, or a redundant extra registration of a kept temp
-                    // (a leaked read-retain) — release it.
-                    self.emit(Instruction::Release { val: t, ty });
-                }
-            }
-        }
-        // Box shells are always freed at pop (never kept — the inner is owned separately).
-        if let Some(shells) = self.scope_box_shells.pop() {
-            for t in shells {
-                self.emit(Instruction::FreeBoxShell { val: t });
-            }
-        }
-    }
-
-    /// Pop the current ownership scope without emitting releases. Used when the block
-    /// is already terminated (e.g. ends in a tail call or return), so any cleanup
-    /// would be unreachable / handled by the terminating construct.
-    fn discard_scope(&mut self) {
-        self.scope_owned.pop();
-        self.scope_box_shells.pop();
-    }
-
-    /// Release every owned temp live in ANY scope frame, EXCEPT the temps passed as
-    /// tail-call arguments (which are consumed by the back-edge: they become the next
-    /// iteration's param-slot values, and codegen's TCO release-old machinery frees the
-    /// PREVIOUS slot value). This MUST run on the live block immediately before a `TailCall`
-    /// terminator is emitted.
-    ///
-    /// Why this exists: a self-tail-call diverges, so `lower_call` switches to a dead
-    /// `tco_post` block afterwards. Every enclosing scope-exit `Release` (block scopes, `if`
-    /// branch scopes, the function body scope) is then emitted into that unreachable block
-    /// (or a chain of dead blocks) and NEVER RUNS. For a tail-recursive function whose body
-    /// allocates fresh owned temps each iteration — e.g. the projections/`lin_tagged_clone`s
-    /// of `routeScanner.scanBack` (`scanner["tripsByRoute"][routeId]`, `routeTrips[i]`,
-    /// `trip["stopTimes"]`, the route-id/key string literals) — every one of those clones
-    /// leaks once per iteration (the dominant RAPTOR per-scan leak, ~190 MB/scan). Releasing
-    /// them here, on the live back-edge block, balances the per-iteration allocation.
-    ///
-    /// The frames are left in place (`discard_scope`/`pop_scope_releasing_keep` still pop them
-    /// afterwards, but into the dead post block where any further Release is unreachable and
-    /// harmless). A temp registered owned MORE THAN ONCE across frames is released ONCE here
-    /// (the runtime release decrements one reference per call; the redundant registrations are
-    /// read-retains the single-pop logic also collapses to one). A tail-call arg temp is
-    /// skipped even when it is also owned in scope (e.g. the `if cond then trip else lastFound`
-    /// merge value threaded as the next `lastFound`): its +1 transfers into the param slot.
-    /// Give every BORROWED interior-pointer tail-call argument its own +1 (issue #87).
-    ///
-    /// A self tail call stores each arg into its param slot and marks the slot LOOP-OWNED: the next
-    /// back-edge releases the old slot value (codegen's `emit_tco_release_old`). An arg must
-    /// therefore carry a +1 the slot can own. A recursive-child read off a SumNode (`e["l"]`, a
-    /// `*SumNode` slot) or a nullable-record child read (`t["c"]`, a raw `*sealed` slot) is a
-    /// BORROWED pointer into its parent: nothing owns a reference for it, so the walk
-    /// `len(e["l"], acc + 1)` released the child on the next back-edge while the parent still
-    /// pointed at it (heap-use-after-free on the second iteration, then a double free).
-    /// Retaining such an arg here transfers a genuine +1 into the slot (`Retain` on a packed
-    /// pointer is the null-safe `lin_rc_retain`, ADR-083). Only packed-pointer `FieldGet` results
-    /// that are neither registered owned nor a param temp are affected — every other arg class
-    /// is already balanced by `release_owned_for_tail_call` / the caller-owned-shell retain.
-    pub(crate) fn retain_borrowed_tail_args(&mut self, args: &[Temp]) -> Vec<usize> {
-        let mut fresh = Vec::new();
-        let param_temps: Vec<Temp> = self.params.iter().map(|(t, _)| *t).collect();
-        for (i, &a) in args.iter().enumerate() {
-            // A pass-through param transfers nothing (codegen's release-old skips old == new).
-            if param_temps.contains(&a) {
-                continue;
-            }
-            // An arg is `fresh` only when it demonstrably carries its own +1 into the slot: it
-            // is registered owned (a transferred value) or retained below. A borrowed value with
-            // no +1 must stay under the codegen alias guard (#158).
-            if self.is_owned_in_scope(a) {
-                fresh.push(i);
-            }
-            let ty = self.temp_types.get(&a).cloned().unwrap_or(Type::Null);
-            if !is_packed_child_ty(&ty) {
-                continue;
-            }
-            // Every slot the value lands in is released once by a later back-edge, so each
-            // OCCURRENCE needs its own +1 (`w(c, c, n + 1)` fills two slots). An owned arg's
-            // first occurrence is covered by its registration (`release_owned_for_tail_call`
-            // keeps it); a borrowed arg's is not.
-            let first = !args[..i].contains(&a);
-            let owned = self.is_owned_in_scope(a);
-            let borrowed = self.borrowed_packed.contains(&a);
-            let needs = if first { borrowed && !owned } else { borrowed || owned };
-            if !needs {
-                continue;
-            }
-            self.emit(Instruction::Retain { val: a, ty });
-            if !fresh.contains(&i) {
-                fresh.push(i);
-            }
-        }
-        fresh
-    }
-
-    /// Track BORROWED packed-pointer values (see `retain_borrowed_tail_args`): a packed child
-    /// `FieldGet` result, and any `Copy`/`Coerce` of one, and a `Phi` whose every incoming is
-    /// borrowed or a `null` constant. Called from `emit` for every instruction.
-    fn note_borrowed(&mut self, instr: &Instruction) {
-        match instr {
-            // (An ADR-099 `S | Null` read off a boxed object is a fresh +1 projection, not borrowed;
-            // a nullable child slot read off a SumNode — `obj_ty` the sum itself — is borrowed,
-            // ADR-100.)
-            Instruction::FieldGet { dst, result_ty, obj_ty, .. }
-                if is_packed_child_ty(result_ty)
-                    && (!is_nullable_sum(result_ty) || crate::repr::sum_type_eligible(obj_ty)) =>
-            {
-                self.borrowed_packed.insert(*dst);
-            }
-            Instruction::Const { dst, val: Const::Null } => {
-                self.null_consts.insert(*dst);
-            }
-            Instruction::Copy { dst, src } if self.borrowed_packed.contains(src) => {
-                self.borrowed_packed.insert(*dst);
-            }
-            Instruction::Coerce { dst, src, to_ty, .. }
-                if self.borrowed_packed.contains(src) && is_packed_child_ty(to_ty) =>
-            {
-                self.borrowed_packed.insert(*dst);
-            }
-            Instruction::Phi { dst, ty, incomings } if is_packed_child_ty(ty) => {
-                let any_borrowed = incomings.iter().any(|(t, _)| self.borrowed_packed.contains(t));
-                let all_ok = incomings
-                    .iter()
-                    .all(|(t, _)| self.borrowed_packed.contains(t) || self.null_consts.contains(t));
-                if any_borrowed && all_ok {
-                    self.borrowed_packed.insert(*dst);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn release_owned_for_tail_call(&mut self, args: &[Temp]) {
-        // Tail-call arg temps fall into two ownership classes — distinguished by whether the arg
-        // temp is one of THIS function's PARAMETER temps (a borrowed value the caller owns) or a
-        // value the body freshly owns:
-        //
-        //  - TRANSFERRING args (a freshly-owned value: a literal/call/closure alloc, a `val`
-        //    local read, a union box clone — NOT a bare param temp): the body holds exactly one
-        //    transferable +1, which moves into the param slot (codegen's release-old frees the
-        //    PRIOR slot value on the next back-edge; the final value is freed at teardown / is the
-        //    accepted single residual). Keep the FIRST owned registration of such a temp and
-        //    release the rest, exactly like `pop_scope_releasing_keep` (a redundant extra
-        //    registration — e.g. a fresh value also read back via `LocalGet` — would otherwise
-        //    leak). Also keep any temp transitively kept through `escape_alias` (an owned union box
-        //    whose UNBOXED inner is the arg, e.g. `concat(b,b)`): fully releasing it would free the
-        //    array now threaded into the slot.
-        //
-        //  - PASS-THROUGH args (the arg temp IS one of this function's param temps — a bare
-        //    `LocalGet` of a parameter threaded UNCHANGED): NO +1 transfers. The value stored into
-        //    the slot is the same borrowed pointer the caller still owns, so codegen's release-old
-        //    correctly skips it (its alias guard sees old == new). The body's read-retains on such
-        //    a param (e.g. `is_rc_type` reads `Retain` in place for a concrete-rc Array/Object) are
-        //    pure borrows that must net to ZERO — exactly like the Json/union param path, which
-        //    takes no read-retain at all. RELEASE every registration. Otherwise each read leaks one
-        //    reference per iteration: the typed sealed-record array threaded through a tail param
-        //    (`Transfer[]` grown via `push`) leaked ~2 refs/iteration because both the `push`
-        //    receiver read and the tail-call-arg read retained the array and neither release ran on
-        //    the live back-edge (the scope-exit releases land in the dead `tco_post` block).
-        let keep = self.expand_keep_for_escape(args);
-        // The set of param temps the args alias as PASS-THROUGH (borrowed, no +1 transfers). A param
-        // threaded unchanged reads back as its own param temp; releasing all its registrations nets
-        // to zero against the caller's owned reference.
-        let param_temps: Vec<Temp> = self.params.iter().map(|(t, _)| *t).collect();
-        let mut kept_seen: Vec<Temp> = Vec::new();
-        let mut to_release: Vec<(Temp, Type)> = Vec::new();
-        for frame in &self.scope_owned {
-            for (t, ty) in frame {
-                // A pass-through param arg transfers no +1 — release every registration.
-                if args.contains(t) && param_temps.contains(t) {
-                    to_release.push((*t, ty.clone()));
-                    continue;
-                }
-                // A kept (transferring) arg, or a temp kept only through escape-aliasing: keep the
-                // FIRST registration (transfers into the slot / is the survivor) and release any
-                // redundant extra registration.
-                if keep.contains(t) {
-                    if kept_seen.contains(t) {
-                        // Redundant extra registration of a kept temp — release it (a leaked
-                        // read-retain), matching `pop_scope_releasing_keep`.
-                        to_release.push((*t, ty.clone()));
-                    } else {
-                        kept_seen.push(*t);
-                    }
-                    continue;
-                }
-                // A non-arg owned temp (per-iteration body allocation) — release once (dedup below).
-                to_release.push((*t, ty.clone()));
-            }
-        }
-        // Release each scheduled temp. Non-arg owned temps are released ONCE (dedup), preserving
-        // prior behavior — EXCEPT temps whose every scope registration corresponds to a GENUINE,
-        // non-elide-able Retain. Two classes qualify:
-        //
-        // 1. SEALED SCALAR RECORD: a fresh `val cur: Trip = {…}` / `= arr[i]` source struct
-        //    threaded into a `Trip | Null` tail param accrues TWO genuine owned references — the
-        //    alloc/projection (+1) AND `coerce_and_own_store`'s `own_for_store` RETAIN at the
-        //    binding (+1) — each with its own scope registration. In straight-line code both are
-        //    released at scope exit (balanced); on a TCO back-edge the dedup released only ONE,
-        //    leaking the surplus packed struct (and its heap fields) every iteration. Both of a
-        //    sealed record's retains are GENUINE (`own_for_store`/field retains, never rc_elide
-        //    read-retain pairs on the tail path), so releasing per registration is balanced.
-        //
-        // 2. STRING (Str / StrLit): a `val op = tokens[pos]["text"]` sealed-field read registers
-        //    the string once (field-read retain). If `op` is then used as the LEFT operand of a
-        //    `&&` short-circuit, `lower_short_circuit` calls `lower_cond_as_bool(left)` in the
-        //    OUTER scope (no push_scope/pop_scope wrapper) — the LocalGet emits a second Retain
-        //    and a second scope registration. Because the `&&` branch terminates in a TailCall
-        //    back-edge, the enclosing scope never pops: both registrations remain in `scope_owned`
-        //    when `release_owned_for_tail_call` fires, but the dedup emitted only ONE Release,
-        //    leaking one reference per operator consumed. A String LocalGet registration in
-        //    `scope_owned` at TailCall time is ALWAYS genuine: if the Retain and its Release had
-        //    been in the same block (pop_scope_releasing_keep), the registration would already have
-        //    been removed from `scope_owned` — so every remaining registration maps 1-to-1 to a
-        //    surviving, cross-block Retain that needs exactly one Release.
-        //
-        // The gate EXCLUDES BOXED (union/object/Json) temps: their registrations CAN be phantom
-        // (e.g. a union narrowed to a sealed record via `narrowed_to_sealed` registers owned
-        // WITHOUT a Retain; per-registration release would over-release — the use-after-free in
-        // calc's `parseTermLoop` that originally motivated the dedup). Those keep the dedup.
-        let mut non_arg_seen: Vec<Temp> = Vec::new();
-        for (t, ty) in to_release {
-            // 3. CONCRETE-RC ARRAY: a `val results: R[] = f(…)` whose element type is a concrete
-            //    record/scalar accrues genuine cross-block retains the same way a sealed record or
-            //    String does — the call result's +1 (the `val` binding) PLUS an `own_for_read`
-            //    Retain when the array is read (e.g. `results.length()` in an `if`-condition whose
-            //    else branch tail-calls). On a TailCall back-edge the dedup released only ONE,
-            //    leaking the surplus every recursion (the searchDay/RAPTOR leak the RC verifier
-            //    caught). A surviving Array registration at TailCall time is genuine for the same
-            //    reason the String comment gives: a same-block Retain/Release would already have
-            //    cleared the registration. (Unlike a UNION temp, whose `narrowed_to_sealed`
-            //    registration can be phantom — those are excluded: `Type::Array` is concrete-rc.)
-            let per_registration = is_sealed_scalar_repr(&ty)
-                || is_nullable_sealed_record(&ty)
-                || is_nullable_sum(&ty)
-                || matches!(ty, Type::Str | Type::StrLit(_))
-                || matches!(ty, Type::Array(_) | Type::FixedArray(_))
-                // 4. A captured-`var` assignment's value (#338): `origins = f(kc, ba)` registers the call result (+1) and
-                //    the assignment expression's own read (+1) for the same temp; the dedup released one and the exact
-                //    verifier saw the other leak once per iteration (RAPTOR's group-station `searchDay`).
-                || self.double_registered.contains(&t)
-                || matches!(ty, Type::Map { .. });
-            if !args.contains(&t) && !per_registration {
-                if non_arg_seen.contains(&t) {
-                    continue;
-                }
-                non_arg_seen.push(t);
-            }
-            self.emit(Instruction::Release { val: t, ty });
-        }
-        // Box shells are freed here too (shell-only, safe at tail-call pre-release site). The
-        // frames themselves are left in place (discard_scope will pop them into the dead post block).
-        let shells: Vec<Temp> = self.scope_box_shells.iter().flat_map(|f| f.iter().copied()).collect();
-        for t in shells {
-            self.emit(Instruction::FreeBoxShell { val: t });
-        }
     }
 
     /// Snapshot the plain SSA var-slot → (temp, type) bindings before lowering a branch. Excludes

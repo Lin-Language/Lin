@@ -3,4 +3,6 @@ mod coerce;
 mod const_data;
 mod eq;
 mod index;
+pub(crate) use index::UpsertKey;
 mod object;
+pub(crate) use object::KeepSum;

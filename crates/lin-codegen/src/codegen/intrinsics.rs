@@ -174,7 +174,7 @@ impl<'ctx> Codegen<'ctx> {
             // ALWAYS returns an OWNED (+1) string. The numeric/bool/null/Array/Object arms below
             // allocate a FRESH string (already +1); the Str arm would otherwise hand back the input
             // BORROWED (+0), so RETAIN it here to match. This lets the IR treat the `ToString`
-            // result uniformly (`lower_intrinsic_call` already `register_owned`s it, and
+            // result uniformly (`rc_insert` defines it owned, and
             // `lower_string_interp` releases each per-part temp after the concat). Without the
             // retain, the IR-level release of the (assumed-owned) result would over-decrement a
             // borrowed string → use-after-free. `lin_rc_retain` is immortal-safe (interned literals
@@ -409,13 +409,12 @@ impl<'ctx> Codegen<'ctx> {
                     // Fall through to `lin_push_dyn`, which handles TAG_RECORD→0xFD correctly.
                     // This case arises inside the monomorphized stdlib flatMap body, where the inner
                     // `x` param retains an unresolved inference TypeVar from the stdlib AST.
-                    if let Some(arr_repr) = arg_reprs.first() {
-                        let elem_is_packed = arg_reprs.get(1)
-                            .map_or(false, |r| r.packed_struct_fields().is_some());
-                        if arr_repr.packed_sealed_array_layout().is_some() && elem_is_packed {
-                            // 0xFD pointer-backed array: retain the struct pointer (+1).
+                    if let (Some(arr_repr), Some(elem_repr)) = (arg_reprs.first(), arg_reprs.get(1)) {
+                        if lin_ir::rc_insert::push_takes_over_packed_elem(arr_repr, elem_repr) {
+                            // 0xFD pointer-backed array: the array takes over the element's reference (the pass
+                            // consumes the operand; `push_takes_over_packed_elem`).
                             let push_fn = self.get_or_declare_fn(
-                                "lin_sealed_ptr_array_push",
+                                "lin_sealed_ptr_array_push_owned",
                                 self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                             self.builder.call(push_fn, &[arr.into(), elem.into()], "");
                             return ptr_ty.const_null().into();
@@ -500,9 +499,8 @@ impl<'ctx> Codegen<'ctx> {
                     let arr_elem_dynamic = matches!(&arr_ty, Type::Array(e) if Self::is_union_type(e));
                     // A UNION/Json element pushed into a CONCRETE heap `T[]` (e.g. a `Json`-typed
                     // loop element flowing into a `String[]` accumulator — flatMap's inner
-                    // `inner.for(x => push(result, x))`). The lin-ir `transfer_into_container`
-                    // ownership accounting assumes `Push` RETAINS a union element's inner (it skips
-                    // the balancing retain for a union arg), so the move push (`lin_array_push_tagged`,
+                    // `inner.for(x => push(result, x))`). `rc_insert` models `Push` of a union
+                    // element as a borrow (it RETAINS the element's inner, `union_use`), so the move push (`lin_array_push_tagged`,
                     // no retain) would leave the result holding a borrowed inner that the source frees
                     // → UAF. Route through the retaining `lin_push_dyn` to honour that contract. The
                     // element is already a boxed TaggedVal (union), so no fresh box / extra release.
@@ -603,7 +601,10 @@ impl<'ctx> Codegen<'ctx> {
                 ptr_ty.const_null().into()
             }
             Intrinsic::ArrayAlloc => {
-                let cap = self.context.i64_type().const_int(4, false);
+                let cap = match args.first() {
+                    Some(c) => c.into_int_value(),
+                    None => self.context.i64_type().const_int(4, false),
+                };
                 // Sealed-record element: allocate a 0xFD pointer-backed array so that
                 // Push and field-read ops see a uniform 0xFD layout. lin_array_alloc
                 // yields a 0xFF tagged array which mismatches the 0xFD read path and
@@ -614,7 +615,10 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr_alloc").try_as_basic_value().unwrap_basic()
             }
             Intrinsic::FlatArrayAlloc(kind) => {
-                let cap = self.context.i64_type().const_int(4, false);
+                let cap = match args.first() {
+                    Some(c) => c.into_int_value(),
+                    None => self.context.i64_type().const_int(4, false),
+                };
                 let alloc_fn = self.get_or_declare_fn(
                     &format!("lin_flat_array_alloc_{}", kind.suffix()),
                     ptr_ty.fn_type(&[self.context.i64_type().into()], false));
@@ -1002,10 +1006,9 @@ impl<'ctx> Codegen<'ctx> {
                             self.builder.call(free_shell, &[boxed.into()], "");
                         }
                     }
-                    // The result is an independent owner of the same value. Freezing seals a string /
-                    // array / map graph IMMORTAL (so a second release is a no-op), but a closure is not
-                    // sealed: give the result its own reference, or the caller's binding and the result
-                    // both release the one the closure has (refcount underflow in a loop).
+                    // The result is an independent owner of the same value. Freezing seals the graph,
+                    // a closure included, IMMORTAL, so the retain below and every later release of
+                    // the caller's binding or the result are no-ops.
                     if matches!(v_ty, Type::Function { .. }) {
                         self.emit_rc_retain_inline(v.into_pointer_value());
                     }
