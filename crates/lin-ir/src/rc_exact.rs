@@ -1079,7 +1079,14 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             // and not others), so they are deliberately not tracked.
             Instruction::MakeObject { dst, fields, spreads, computed_fields, stack: false, .. } => {
                 // A record/map literal retains each field value it stores; the creator releases its own.
-                let _ = (fields, spreads, computed_fields);
+                // A packed-record field whose slot takes the same pointer over (`record_literal_field_moves`)
+                // consumes the operand's reference instead.
+                let _ = (spreads, computed_fields);
+                for (k, t) in fields {
+                    if crate::rc_insert::record_literal_field_moves(func, *dst, k, *t) {
+                        consume_if_tracked(cx, &mut st, *t, block, sink, "a record literal field");
+                    }
+                }
                 if is_tracked_temp(func, *dst) {
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                 }

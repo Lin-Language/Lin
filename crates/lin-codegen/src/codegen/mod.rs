@@ -3049,7 +3049,8 @@ impl<'ctx> Codegen<'ctx> {
                                                 let boxed = self.box_value_repr(*v, &vty, true);
                                                 return (k.clone(), boxed, sf.get(k).cloned().unwrap_or(Type::TypeVar(u32::MAX)), true);
                                             }
-                                            (k.clone(), *v, vty, false)
+                                            let moved = lin_ir::rc_insert::record_literal_field_moves(func, *dst, k, *t);
+                                            (k.clone(), *v, vty, moved)
                                         })
                                     }).collect();
                                     // Sealed-records Stage 4: the escape analysis proved this

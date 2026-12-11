@@ -1772,6 +1772,33 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_yaml_stringify_all",
 ];
 
+/// True iff the packed-record literal defining `dst` stores field `field`'s operand `t` by taking over
+/// the operand's reference: the slot is a plain heap pointer slot (`String`, array, map, nested sealed
+/// record, nullable sealed record) and the operand already has the slot's exact representation, so
+/// codegen stores the pointer verbatim with no retain (`SlotStore { owned: true }`). Anything that
+/// converts (a projection, a union unbox, a tagged slot) keeps the borrowing store.
+/// The pass and codegen both call this, so they cannot disagree.
+pub fn record_literal_field_moves(func: &LinFunction, dst: Temp, field: &str, t: Temp) -> bool {
+    let repr = func.repr_of(dst);
+    let Some(sf) = repr.packed_struct_fields() else { return false };
+    let (Some(fty), Some(vty)) = (sf.get(field), func.temp_types.get(&t)) else { return false };
+    let raw_record = |r: &crate::repr::Repr| r.packed_struct_fields().is_some();
+    let same = |a: &indexmap::IndexMap<String, Type>, b: &indexmap::IndexMap<String, Type>| Type::same_layout(a, b);
+    match fty {
+        Type::Str | Type::StrLit(_) => matches!(vty, Type::Str | Type::StrLit(_)),
+        Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } => fty == vty,
+        Type::Object { .. } => match (Type::sealed_fields(fty), Type::sealed_fields(vty)) {
+            (Some(a), Some(b)) => same(a, b) && raw_record(&func.repr_of(t)),
+            _ => false,
+        },
+        Type::Union(_) => match (Type::nullable_record_fields(fty), Type::sealed_fields(vty)) {
+            (Some(a), Some(b)) => same(&a, b) && raw_record(&func.repr_of(t)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &Cx) -> Use {
     use Instruction::*;
     if let Use::Unknown(_) = base {
@@ -1950,13 +1977,16 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             // (the same decision as `repr::make_object_repr`: an eligible sum and no spreads; on the boxed fallback the literal
             // retains what it stores)
             let builds_sum_node = func.repr_of(*dst).sumnode_sum_ty().is_some();
-            for (_, t) in fields {
+            for (k, t) in fields {
                 let child = builds_sum_node
                     && matches!(
                         func.temp_types.get(t).map(lin_check::classify::classify),
                         Some(lin_check::classify::TypeClass::Sum | lin_check::classify::TypeClass::NullableSum)
                     );
-                v.push((*t, if child { Use::Consume } else { Use::Borrow }));
+                // A packed-record literal takes over a field value whose slot holds the same pointer
+                // (`record_literal_field_moves`); the pass retains first when the value is used again.
+                let moved = !builds_sum_node && record_literal_field_moves(func, *dst, k, *t);
+                v.push((*t, if child || moved { Use::Consume } else { Use::Borrow }));
             }
             for t in spreads {
                 v.push((*t, Use::Borrow));
