@@ -2968,10 +2968,13 @@ fn lower_boxed_elem_chain(e: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut Lo
 ///  - `set_sealed_elem_into_tagged`: a packed record into a boxed (map / object / tagged-array) slot is
 ///    materialised into a fresh box;
 ///  - `nr_into_dynamic_slot`: a raw nullable sealed record into a dynamic slot is boxed by codegen.
+///  - a sum node into a map is materialised and boxed (`emit_map_set`, sum arm).
 /// (The third carve-out, `sum_slot_store`, rewrites the stored value into a fresh box that the array MOVES in, so
 /// the IR's `IndexSet` already consumes its own temp: nothing to share there.)
 pub(crate) fn index_set_source_stays_owned(obj_ty: &Type, val_ty: &Type) -> bool {
     (is_sealed_scalar_repr(val_ty) && !is_sealed_scalar_array(obj_ty))
+        // a sum node stored into a map is materialised into a map and boxed (`emit_map_set`'s sum arm); the node stays owned
+        || (matches!(obj_ty, Type::Map { .. }) && crate::repr::sum_type_eligible(val_ty))
         || ((is_nullable_sealed_record(val_ty) || crate::repr::is_named_nullable_union(val_ty))
             && index_set_dynamic_container(obj_ty))
 }
