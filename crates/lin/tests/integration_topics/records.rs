@@ -107,6 +107,11 @@ val branchOnly = (i: Int64, c: Boolean): Int64 =>
     r["leaf"]["n"]
   else
     leaf["n"] + 1
+val dupKey = (i: Int64): Int64 =>
+  val first = "a${toString(i)}"
+  val second = "b${toString(i)}"
+  val r: Rec = { "name": first, "tags": [], "leaf": mkLeaf(i), "name": second, "next": null }
+  r["name"].length() + r["leaf"]["n"]
 val chain = (i: Int64): Int64 =>
   val inner = lastUse(i)
   val outer: Rec = { "name": "outer", "tags": [], "leaf": inner["leaf"], "next": inner }
@@ -114,7 +119,7 @@ val chain = (i: Int64): Int64 =>
 var total: Int64 = 0
 range(0, 600).for(i =>
   val a = lastUse(i)
-  total = total + a["leaf"]["n"] + a["tags"].length() + usedAgain(i) + twoFields(i) + branchOnly(i, i % 2 == 0) + chain(i)
+  total = total + a["leaf"]["n"] + a["tags"].length() + usedAgain(i) + twoFields(i) + branchOnly(i, i % 2 == 0) + chain(i) + dupKey(i)
 )
 print(toString(total))
 print(lastUse(7)["name"])
@@ -125,6 +130,7 @@ print(lastUse(3)["leaf"]["label"])
 fn test_record_literal_takes_over_last_use_field_values() {
     let out = run(MOVE_INTO_LITERAL_SRC);
     assert_eq!(out.len(), 3);
+    assert_eq!(out[0], "1452460");
     assert_eq!(out[1], "n7");
     assert_eq!(out[2], "L3");
     let few = leak_counts_with_leak_runtime_env(MOVE_INTO_LITERAL_SRC, "move_lit_a", &[]);

@@ -1082,8 +1082,8 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 // A packed-record field whose slot takes the same pointer over (`record_literal_field_moves`)
                 // consumes the operand's reference instead.
                 let _ = (spreads, computed_fields);
-                for (k, t) in fields {
-                    if crate::rc_insert::record_literal_field_moves(func, *dst, k, *t) {
+                for (i, (_, t)) in fields.iter().enumerate() {
+                    if crate::rc_insert::record_literal_field_moves(func, *dst, fields, i) {
                         consume_if_tracked(cx, &mut st, *t, block, sink, "a record literal field");
                     }
                 }
