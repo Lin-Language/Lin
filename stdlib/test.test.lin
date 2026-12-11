@@ -14,9 +14,9 @@ val fxTeardown = (fixture: Conn): Null =>
   null
 val withConn = withFixture(fxSetup, fxTeardown,)
 
-// A custom matcher: take the `Asserter`, return an `Assertion`. A pass is `{ "type": "pass" }`; a fail is
+// A custom matcher: take the `Asserter<T>` (here `Asserter<Int32>`), return an `Assertion`. A pass is `{ "type": "pass" }`; a fail is
 // a `Fail` record and passes `null` for `expected`/`actual` when it has no pair to show.
-val toBePositive = (asserter: Asserter): Assertion =>
+val toBePositive = (asserter: Asserter<Int32>): Assertion =>
   if asserter["value"] > 0 then
     { "type": "pass" }
   else

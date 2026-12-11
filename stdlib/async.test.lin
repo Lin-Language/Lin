@@ -142,8 +142,10 @@ val s = suite("std/async", [
 
   test("await flattens a nested promise (§32.2.3)", () =>
     val p = async(() => async(() => 42))
+    // `await` flattens at runtime; its static type still names the inner promise, so read it as `AnyVal`.
+    val flat: AnyVal = await(p)
     val checks = [
-      expect(await(p)).toBe(42)
+      expect(flat).toBe(42)
     ]
     checks
   ),
