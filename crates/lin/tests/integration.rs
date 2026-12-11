@@ -34059,7 +34059,7 @@ print("${shape({ "kind": "a", "n": 1 })}${shape({ "kind": "b", "n": 1 })}${shape
     );
     let shape = ir_function(&ir, "shape");
     assert!(
-        shape.contains("@lin_value_has_field") && !shape.contains("@lin_box_str") && !shape.contains("@lin_tagged_eq"),
+        shape.contains("@lin_value_field_is_str") && !shape.contains("@lin_box_str") && !shape.contains("@lin_tagged_eq"),
         "an object-shape match tests the field inline without boxing the literal:\n{shape}"
     );
     let out = run(src);

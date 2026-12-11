@@ -252,10 +252,9 @@ impl<'ctx> Codegen<'ctx> {
         if !val.is_pointer_value() { return bool_ty.const_zero(); }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i8_ty = self.context.i8_type();
-        // BRANCHLESS: lin_value_has_field does the tag check + unbox + presence test in the
-        // runtime, returning 0 for null/non-object values. Emitting no LLVM branches keeps
-        // this IR instruction within a single basic block (avoids out-of-order block
-        // creation that breaks SSA dominance when used inside match arms).
+        // The field probes run behind one inline object-tag guard (a branch plus a phi); the block
+        // this leaves the builder in is the IR block's exit, tracked by `ir_block_exit`. The runtime
+        // calls themselves return 0 for null and non-object values.
         let has_fn = self.get_or_declare_fn("lin_value_has_field",
             i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         // No required field (`has {}`, or an `is { "f": f }` whose every field is nullable and so
@@ -270,8 +269,35 @@ impl<'ctx> Codegen<'ctx> {
             let rec_or_map = self.builder.or(eq_rec, eq_map, "has_is_rec_map");
             return self.builder.or(rec_or_map, eq_sum, "has_is_obj");
         }
+        let probe_bb = if pattern.require_object {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let tag = self.builder.call(self.rt.get_tag, &[val.into()], "ir_has_tag").try_as_basic_value().unwrap_basic().into_int_value();
+            let eq_rec = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_RECORD as u64, false), "has_is_rec");
+            let eq_map = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_MAP as u64, false), "has_is_map");
+            let eq_sum = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_SUMNODE as u64, false), "has_is_sum");
+            let rec_or_map = self.builder.or(eq_rec, eq_map, "has_is_rec_map");
+            let is_obj = self.builder.or(rec_or_map, eq_sum, "has_is_obj");
+            let entry_bb = self.builder.get_insert_block().unwrap();
+            let probe = self.context.append_basic_block(llvm_fn, "has_probe");
+            let merge = self.context.append_basic_block(llvm_fn, "has_merge");
+            self.builder.conditional_branch(is_obj, probe, merge);
+            self.builder.position_at_end(probe);
+            Some((entry_bb, merge))
+        } else {
+            None
+        };
         let mut all_present = bool_ty.const_int(1, false);
+        for (key, lit) in &pattern.str_fields {
+            let key_str = self.compile_string_lit(key).into_pointer_value();
+            let lit_str = self.compile_string_lit(lit).into_pointer_value();
+            let is_fn = self.get_or_declare_fn("lin_value_field_is_str",
+                i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+            let hit_i8 = self.builder.call(is_fn, &[val.into(), key_str.into(), lit_str.into()], "ir_has_str").try_as_basic_value().unwrap_basic().into_int_value();
+            let hit = self.builder.int_truncate_or_bit_cast(hit_i8, bool_ty, "has_str_b");
+            all_present = self.builder.and(all_present, hit, "has_acc");
+        }
         for field in &pattern.required_fields {
+            if pattern.str_fields.iter().any(|(k, _)| k == field) { continue; }
             let key_str = self.compile_string_lit(field).into_pointer_value();
             let has_i8 = self.builder.call(has_fn, &[val.into(), key_str.into()], "ir_has").try_as_basic_value().unwrap_basic().into_int_value();
             // No string_release: compile_string_lit returns an immortal interned key
@@ -279,7 +305,17 @@ impl<'ctx> Codegen<'ctx> {
             let has_bool = self.builder.int_truncate_or_bit_cast(has_i8, bool_ty, "has_b");
             all_present = self.builder.and(all_present, has_bool, "has_acc");
         }
-        all_present
+        match probe_bb {
+            Some((entry_bb, merge)) => {
+                let probe_exit = self.builder.get_insert_block().unwrap();
+                self.builder.unconditional_branch(merge);
+                self.builder.position_at_end(merge);
+                let phi = self.builder.phi(bool_ty, "has_phi");
+                phi.add_incoming(&[(&bool_ty.const_zero(), entry_bb), (&all_present, probe_exit)]);
+                phi.as_basic_value().into_int_value()
+            }
+            None => all_present,
+        }
     }
 
     /// `is <ObjectType>` deep type validation (ADR-036). Emits the SAME schema descriptor the
