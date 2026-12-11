@@ -1547,7 +1547,29 @@ impl Type {
 
     /// `ty` laid out as its root sum (see [`Type::sum_layout_root`]), or `ty` itself.
     pub fn sum_canon(ty: &Type) -> Type {
-        Type::sum_layout_root(ty).unwrap_or_else(|| ty.clone())
+        Type::sum_layout_root(ty)
+            .or_else(|| Type::registered_sum_form(ty))
+            .unwrap_or_else(|| ty.clone())
+    }
+
+    /// The registered form of the recursive sum `ty` is another spelling of: a record field typed `Ast` is one level
+    /// expanded (its children are the union itself, not `Named`), while every other site spells the same node layout
+    /// with `Named` children. Both build identical nodes, so they must share one descriptor, drop function and
+    /// materialiser; `None` when `ty` is not a recursive sum or is already the registered form.
+    fn registered_sum_form(ty: &Type) -> Option<Type> {
+        let Type::Union(_) = ty else { return None };
+        let tags = Type::candidate_sum_tags(ty)?;
+        let mut names: Vec<String> = Vec::new();
+        Type::collect_named(ty, &mut names);
+        SUM_ALIASES.with(|m| {
+            let m = m.borrow();
+            names
+                .iter()
+                .filter_map(|n| m.get(n))
+                .flatten()
+                .find(|(t, u)| *t == tags && u != ty && Type::same_sum_layout(u, ty))
+                .map(|(_, u)| u.clone())
+        })
     }
 
     pub fn sum_alias_matches(name: &str, tags: &[String], sum: &Type) -> bool {

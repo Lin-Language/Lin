@@ -856,3 +856,36 @@ print(opN(bound))
         }
     }
 }
+
+#[test]
+fn test_record_field_typed_as_the_sum_shares_the_sum_descriptor() {
+    // A record field typed `Ast` carries the sum one level expanded (its children are the union, not `Named`),
+    // while every other site spells it with `Named` children. Both build the same node layout, so they must
+    // share one descriptor: with two, the record's generated drop saw a foreign descriptor on the root node and
+    // handed the whole tree to the runtime's iterative walk.
+    let src = r#"import { print } from "std/io"
+type Num = { "kind": "num", "value": Int32 }
+type Bin = { "kind": "bin", "left": Ast, "right": Ast }
+type Ast = Num | Bin
+type Cursor = { "node": Ast, "pos": Int32 }
+val mk = (d: Int32): Ast =>
+  if d == 0 then { "kind": "num", "value": 1 } else { "kind": "bin", "left": mk(d - 1), "right": mk(d - 1) }
+val ev = (e: Ast): Int32 =>
+  match e
+    is Num => e["value"]
+    is Bin => ev(e["left"]) + ev(e["right"])
+val step = (d: Int32): Cursor => { "node": mk(d), "pos": d }
+val total = (c: Cursor): Int32 => ev(c["node"]) + c["pos"]
+print(total(step(4)))
+"#;
+    let ir = build_ir(src);
+    let descs = ir
+        .lines()
+        .filter(|l| l.starts_with("@__sumdesc_") && !l.contains("_vf =") && l.contains(" = constant"))
+        .count();
+    assert_eq!(descs, 1, "one sum descriptor per layout expected:\n{}", ir.lines().filter(|l| l.starts_with("@__sumdesc_")).collect::<Vec<_>>().join("\n"));
+    assert_eq!(run(src), vec!["20"]);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, vec!["20"]);
+    }
+}
