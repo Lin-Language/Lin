@@ -405,3 +405,22 @@ val run = (i: Int32): Int32 =>
 range(0, {n}).for(i => run(i))
 "#), "sum_untyped_obj");
 }
+
+#[test]
+fn test_sum_node_stored_into_a_map_does_not_leak_per_call() {
+    // `m[k] = node` materialises the node into a map; the node itself stays owned by the caller.
+    assert_no_per_call_leak(|n| format!(r#"import {{ range, for }} from "std/iter"
+type Sh = {{ "k": "c", "r": Int32 }} | {{ "k": "s", "w": Int32, "h": Int32 }}
+val mkSh = (i: Int32): Sh => if i % 2 == 0 then {{ "k": "c", "r": i }} else {{ "k": "s", "w": i, "h": 2 }}
+val area = (s: Sh | Null): Int32 =>
+  match s
+    is {{ "k": "c" }} => 1
+    else => 2
+var m: {{ String: Sh }} = {{ "a": mkSh(1) }}
+range(0, {n}).for(i =>
+  m["a"] = mkSh(i)
+  val back = m["a"]
+  area(back)
+)
+"#), "sum_into_map");
+}
