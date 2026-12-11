@@ -220,6 +220,39 @@ pub struct Codegen<'ctx> {
     pub rc_untaken: Vec<String>,
 }
 
+/// The CPU the object code is tuned for: the host's, or `x86-64-v3` (AVX2) under `LIN_NO_AVX512=1`, so a
+/// binary can run under valgrind, which cannot decode AVX-512.
+fn target_cpu(host: &str) -> String {
+    if std::env::var_os("LIN_NO_AVX512").is_some_and(|v| v == "1") { "x86-64-v3".to_string() } else { host.to_string() }
+}
+
+/// The CPU feature string: the host's, minus every AVX-512 feature under `LIN_NO_AVX512=1`.
+fn target_features(host: &str) -> String {
+    if std::env::var_os("LIN_NO_AVX512").is_some_and(|v| v == "1") {
+        strip_avx512(host)
+    } else {
+        host.to_string()
+    }
+}
+
+/// `features` (a comma-separated LLVM feature list, each entry `+name` / `-name`) without any AVX-512 entry.
+fn strip_avx512(features: &str) -> String {
+    features.split(',').filter(|f| !f.contains("avx512") && !f.contains("evex")).collect::<Vec<_>>().join(",")
+}
+
+#[cfg(test)]
+mod target_feature_tests {
+    use super::strip_avx512;
+
+    #[test]
+    fn avx512_entries_are_removed_and_the_rest_kept() {
+        let host = "+sse4.2,+avx,+avx2,+avx512f,+avx512bw,+avx512vl,+bmi2,-avx512er,+fma";
+        assert_eq!(strip_avx512(host), "+sse4.2,+avx,+avx2,+bmi2,+fma");
+        assert_eq!(strip_avx512("+avx2,+bmi2"), "+avx2,+bmi2");
+        assert_eq!(strip_avx512(""), "");
+    }
+}
+
 impl<'ctx> Codegen<'ctx> {
     pub fn new(context: &'ctx Context, module_name: &str, coverage_enabled: bool, debug: bool) -> Self {
         let module = context.create_module(module_name);
@@ -660,8 +693,8 @@ impl<'ctx> Codegen<'ctx> {
         let machine = target
             .create_target_machine(
                 &triple,
-                TargetMachine::get_host_cpu_name().to_str().unwrap_or("generic"),
-                TargetMachine::get_host_cpu_features().to_str().unwrap_or(""),
+                &target_cpu(TargetMachine::get_host_cpu_name().to_str().unwrap_or("generic")),
+                &target_features(TargetMachine::get_host_cpu_features().to_str().unwrap_or("")),
                 OptimizationLevel::Aggressive,
                 RelocMode::PIC,
                 CodeModel::Default,
@@ -685,8 +718,8 @@ impl<'ctx> Codegen<'ctx> {
         let machine = target
             .create_target_machine(
                 &triple,
-                cpu.to_str().unwrap_or("generic"),
-                features.to_str().unwrap_or(""),
+                &target_cpu(cpu.to_str().unwrap_or("generic")),
+                &target_features(features.to_str().unwrap_or("")),
                 OptimizationLevel::Aggressive,
                 RelocMode::PIC,
                 CodeModel::Default,
@@ -745,8 +778,8 @@ impl<'ctx> Codegen<'ctx> {
         let machine = target
             .create_target_machine(
                 &triple,
-                cpu.to_str().unwrap_or("generic"),
-                features.to_str().unwrap_or(""),
+                &target_cpu(cpu.to_str().unwrap_or("generic")),
+                &target_features(features.to_str().unwrap_or("")),
                 OptimizationLevel::Aggressive,
                 RelocMode::PIC,
                 CodeModel::Default,
