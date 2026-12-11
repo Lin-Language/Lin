@@ -126,7 +126,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
             };
             if named_fn.get_nth_param(llvm_param_index as u32).unwrap().get_type() == self.fb_struct_type().into() {
-                let view = self.fb_from_box_view(boxed_arg.into_pointer_value());
+                let view = self.fb_from_box_view(boxed_arg.into_pointer_value(), Self::flat_box_scalar_type(&lin_ty).as_ref());
                 fwd_args.push(view.into());
                 continue;
             }

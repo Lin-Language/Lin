@@ -2452,7 +2452,8 @@ impl<'ctx> Codegen<'ctx> {
                                                 *av = b.into();
                                             }
                                             BasicMetadataValueEnum::PointerValue(pv) if pt == pair_ty => {
-                                                let pair = if own { self.fb_from_box_consume(pv) } else { self.fb_from_box_view(pv) };
+                                                let arg_s = arg_temps.get(i).and_then(|t| func.temp_types.get(t)).and_then(|t| Self::flat_box_scalar_type(t));
+                                                let pair = if own { self.fb_from_box_consume(pv, arg_s.as_ref()) } else { self.fb_from_box_view(pv, arg_s.as_ref()) };
                                                 *av = pair.into();
                                             }
                                             _ => {}
@@ -2977,8 +2978,7 @@ impl<'ctx> Codegen<'ctx> {
                             }
                             let result = match func.repr_of(*dst) {
                                 lin_ir::repr::Repr::FlatBox { scalar } if result.is_pointer_value() => {
-                                    let _ = scalar;
-                                    self.fb_from_box_consume(result.into_pointer_value()).into()
+                                    self.fb_from_box_consume(result.into_pointer_value(), Some(&scalar)).into()
                                 }
                                 lin_ir::repr::Repr::FlatBox { .. } => result,
                                 _ if result.is_struct_value() && Self::flat_box_scalar_type(ret_ty).is_some() => {
@@ -4413,7 +4413,7 @@ impl<'ctx> Codegen<'ctx> {
                                 } else { v }
                             } else { v };
                             let return_val = if Self::flat_box_scalar_type(&func.ret_ty).is_some() && return_val.is_pointer_value() {
-                                self.fb_from_box_consume(return_val.into_pointer_value()).into()
+                                self.fb_from_box_consume(return_val.into_pointer_value(), Self::flat_box_scalar_type(&func.ret_ty).as_ref()).into()
                             } else {
                                 return_val
                             };

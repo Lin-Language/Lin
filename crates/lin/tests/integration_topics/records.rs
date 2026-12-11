@@ -647,3 +647,40 @@ fn test_scalar_or_error_pair_crosses_calls_tail_loops_closures_and_arrays() {
         assert_eq!(live_a, live_b, "the Int64 | Error pair leaked per iteration");
     }
 }
+
+#[test]
+fn test_integer_widened_into_a_float_or_error_pair_keeps_its_value() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+val showf = (v: Float64 | Error): String =>
+  match v
+    is Error => "E:${v["message"]}"
+    else => "F:${toString(v)}"
+val showi = (v: Int64 | Error): String =>
+  match v
+    is Error => "E:${v["message"]}"
+    else => "I:${toString(v)}"
+val i64v: Int64 = 9
+print(showf(i64v))
+val i32v: Int32 = 7
+print(showf(i32v))
+val h = (x: Int64): Float64 | Error => x
+print(showf(h(i64v)))
+val h32 = (x: Int32): Float64 | Error => x
+print(showf(h32(3)))
+val hi = (x: Int32): Int64 | Error => x
+print(showi(hi(5)))
+print(showf(error("boom")))
+val xs: Int64[] = [4, 5, 6]
+print(showf(xs[1]))
+val f: (Float64 | Error) => String = showf
+print(f(i64v))
+val g = (x: Int64): (Float64 | Error) => Float64 | Error => (y: Float64 | Error): Float64 | Error => y
+print(showf(g(1)(i32v)))
+"#;
+    assert_eq!(
+        run(src),
+        vec!["F:9.0", "F:7.0", "F:9.0", "F:3.0", "I:5", "E:boom", "F:5.0", "F:9.0", "F:7.0"]
+    );
+}

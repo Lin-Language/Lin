@@ -108,8 +108,8 @@ impl<'ctx> Codegen<'ctx> {
 
     /// The pair held by the owned box `p`; the box's +1 on its payload moves into the pair and the
     /// shell is freed.
-    pub(crate) fn fb_from_box_consume(&mut self, p: PointerValue<'ctx>) -> StructValue<'ctx> {
-        let pair = self.fb_from_box_view(p);
+    pub(crate) fn fb_from_box_consume(&mut self, p: PointerValue<'ctx>, s: Option<&Type>) -> StructValue<'ctx> {
+        let pair = self.fb_from_box_view(p, s);
         self.builder.call(self.get_or_declare_fn(
             "lin_tagged_free_box",
             self.context.void_type().fn_type(&[self.context.ptr_type(inkwell::AddressSpace::default()).into()], false),
@@ -118,19 +118,55 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// The pair read out of the box `p` without taking a reference: a borrowed view.
-    pub(crate) fn fb_from_box_view(&mut self, p: PointerValue<'ctx>) -> StructValue<'ctx> {
+    pub(crate) fn fb_from_box_view(&mut self, p: PointerValue<'ctx>, s: Option<&Type>) -> StructValue<'ctx> {
         let i8_ty = self.context.i8_type();
         let i64_ty = self.context.i64_type();
         let safe = self.tagged_or_null_box(p);
         let tag = self.builder.load(i8_ty, safe, "fb_ld_tag").into_int_value();
         let payload_p = unsafe { self.builder.gep(i8_ty, safe, &[i64_ty.const_int(8, false)], "fb_ld_payload_p") };
         let payload = self.builder.load(i64_ty, payload_p, "fb_ld_payload").into_int_value();
-        self.fb_make(tag, payload)
+        match s {
+            Some(s) => self.fb_normalise(tag, payload, s),
+            None => self.fb_make(tag, payload),
+        }
+    }
+
+    /// The pair for a box whose scalar may carry a different numeric tag than the pair's scalar `s`
+    /// (an `Int64` widened into `Float64 | Error` is boxed with the integer tag). Integer tags are
+    /// converted by value; object tags pass through.
+    fn fb_normalise(&mut self, tag: IntValue<'ctx>, payload: IntValue<'ctx>, s: &Type) -> StructValue<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let c = |v: u8| i8_ty.const_int(v as u64, false);
+        let is_i32 = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, c(TAG_INT32), "fb_n_i32");
+        let is_i64 = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, c(TAG_INT64), "fb_n_i64");
+        let is_int = self.builder.or(is_i32, is_i64, "fb_n_int");
+        match s {
+            Type::Float64 => {
+                let f64_ty = self.context.f64_type();
+                let as_f = self.builder.signed_int_to_float(payload, f64_ty, "fb_n_sitofp");
+                let from_int = self.builder.bit_cast(as_f, i64_ty, "fb_n_ibits").into_int_value();
+                let is_f32 = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, c(TAG_FLOAT32), "fb_n_f32");
+                let lo = self.builder.int_truncate_or_bit_cast(payload, self.context.i32_type(), "fb_n_lo");
+                let f32v = self.builder.bit_cast(lo, self.context.f32_type(), "fb_n_f32v").into_float_value();
+                let widened = self.builder.float_ext(f32v, f64_ty, "fb_n_fext");
+                let from_f32 = self.builder.bit_cast(widened, i64_ty, "fb_n_fbits").into_int_value();
+                let p1 = self.builder.select(is_f32, from_f32, payload, "fb_n_p1").into_int_value();
+                let p2 = self.builder.select(is_int, from_int, p1, "fb_n_p2").into_int_value();
+                let t1 = self.builder.select(is_f32, c(TAG_FLOAT64), tag, "fb_n_t1").into_int_value();
+                let t2 = self.builder.select(is_int, c(TAG_FLOAT64), t1, "fb_n_t2").into_int_value();
+                self.fb_make(t2, p2)
+            }
+            _ => {
+                let t = self.builder.select(is_int, c(Self::fb_scalar_tag(s)), tag, "fb_n_t").into_int_value();
+                self.fb_make(t, payload)
+            }
+        }
     }
 
     /// The pair owning its own +1, cloned from the box `p`.
     pub(crate) fn fb_from_box_clone(&mut self, p: PointerValue<'ctx>, s: &Type) -> StructValue<'ctx> {
-        let pair = self.fb_from_box_view(p);
+        let pair = self.fb_from_box_view(p, Some(s));
         self.fb_retain(pair, s);
         pair
     }
