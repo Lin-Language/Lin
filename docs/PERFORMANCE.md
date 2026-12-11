@@ -64,7 +64,7 @@ There are two harnesses, deliberately separate:
   `async_io` (latency-bound bounded concurrency).
 
 > **⚠ Measure perf in RELEASE, never debug.** `compare.sh` builds `target/release/lin` +
-> `cargo build --release -p lin-runtime -p lin` (it forces a fresh *release* runtime archive). A/B
+> `cargo build --release -p lin-runtime -p lin-runtime-shared -p lin` (it forces a fresh *release* runtime archive). A/B
 > testing with `target/debug/lin` links the *unoptimized* debug `liblin_runtime.a`, where every
 > runtime-call (the bounds `_oob` accessor, `lin_map_get`, RC ops, string ops) is ~8× costlier than
 > release. That inverts the signal for any change that inlines/elides runtime-calls: it looks like a
@@ -285,7 +285,9 @@ preserve.
   per-thread scratch ring + record-materializers born MIXED) *shipped* this
   session — but it's **neutral on RAPTOR** precisely because those dominant maps
   are heterogeneous; it wins on genuinely homogeneous scalar maps (`{_:UInt32}`).
-  The cheap structural win (`INITIAL_CAP` 8→4, −1.4 GB, byte-identical IR) shipped.
+  The cheap structural win (`INITIAL_CAP` 8→4, −1.4 GB, byte-identical IR) shipped, and was later
+  reverted to 8 with the SwissTable layout (4 slots hold three entries at the 7/8 limit, so a four-field
+  literal map grew on its last insert).
   See §5.7 for the full memory deep-dive.
 - **No reference-cycle collection** (ADR-024). Cycles between long-lived heap
   objects leak; documented, the fix is to null a field to break the cycle.
@@ -410,7 +412,7 @@ changing what the program *allocates*.
   whole record a value struct; this seals one *field* and keeps reference semantics + removes the map.)
 - **Interp leak fix.** Interp leaked ~34 MB / 1.49 M allocs *per run* (a String-TCO under-release in
   `lin_string_slice`/`char_at`) → **424 B / 27 allocs** (residual = intentional string-interning).
-- **LinMap `INITIAL_CAP` 8→4** (−1.4 GB, byte-identical) — the one cheap structural memory win.
+- **LinMap `INITIAL_CAP` 8→4** (−1.4 GB, byte-identical) — the one cheap structural memory win (current value: 8; see §5.7).
 
 **Sound but ~0 % (the pattern is the point):**
 
@@ -1111,7 +1113,7 @@ The nullable tree now costs the same as the non-nullable one. Still boxed: a var
 About 40 correctness PRs merged on 2026-12-02 (`git log --first-parent f15d2198..origin/master`,
 41 merges), many adding retains/releases/conversions/runtime checks. This audit compares master at
 `cd9182bd` against `f15d2198` (master that morning). Method: both compilers are release builds
-(`cargo build --release -p lin-runtime -p lin`, fresh runtime archive per tree), every program built
+(`cargo build --release -p lin-runtime -p lin-runtime-shared -p lin`, fresh runtime archive per tree), every program built
 first and timed afterwards by `benchmarks/ab.sh` (min wall ms of 5 runs, max RSS from `/usr/bin/time`,
 `ulimit -v 8000000`); anything that moved more than ~5% was re-run interleaved at 15 runs and
 bisected over the merge list. The machine was shared with other builds, so differences under ~15 ms on
@@ -1188,7 +1190,7 @@ visible above).
 
 Reproduce with `benchmarks/ab.sh <lin-binary> <out.tsv> [name-filter]` (set `SRCS="..."` to point it at
 other sources, e.g. `benchmarks/compare/*/*.lin`). Build the runtime archive in the same tree
-(`cargo build --release -p lin-runtime -p lin`) or `lin build` links nothing. Timing programs that
+(`cargo build --release -p lin-runtime -p lin-runtime-shared -p lin`) or `lin build` links nothing. Timing programs that
 other agents may be building next to is noisy at the 10-30 ms scale; always repeat and take the min.
 
 ### 5.21 Sub-unions of a sum narrowed out of a match (issue #163, ADR-099 item 8) — 2026-12-03
@@ -1238,7 +1240,7 @@ Before, the first two shapes made the whole sum a boxed union (ADR-095 rule 4), 
 
 ### 5.24 Perf re-audit of the 2026-12-02/03 correctness merges, `cd9182bd` .. `b0cc138f` (27 merges) — 2026-12-03
 
-Baseline is the §5.20 point `cd9182bd`; current is `origin/master` `b0cc138f`. Both are release builds (`cargo build --release -p lin-runtime -p lin`, own runtime archive per tree), every benchmark in `benchmarks/*.lin` and `benchmarks/compare/*/*.lin` built from the *current* sources with each compiler and timed by `benchmarks/ab.sh` (min of 5, `ulimit -v 8000000`, all builds before any timing). Candidates moving >5% were re-run interleaved (15 runs, min) and bisected over the first-parent merges.
+Baseline is the §5.20 point `cd9182bd`; current is `origin/master` `b0cc138f`. Both are release builds (`cargo build --release -p lin-runtime -p lin-runtime-shared -p lin`, own runtime archive per tree), every benchmark in `benchmarks/*.lin` and `benchmarks/compare/*/*.lin` built from the *current* sources with each compiler and timed by `benchmarks/ab.sh` (min of 5, `ulimit -v 8000000`, all builds before any timing). Candidates moving >5% were re-run interleaved (15 runs, min) and bisected over the first-parent merges.
 
 | Benchmark | base ms | cur ms | base RSS KB | cur RSS KB | Note |
 |---|---:|---:|---:|---:|---|
@@ -1354,6 +1356,26 @@ Per section (setup 21.5M Ir included in each): heap-field record 88.2M -> 27.6M,
 **Mechanism.** The at-zero path of a sealed-record or sum-node release now calls a straight-line `__drop_*` / `__dropS_*` function emitted per layout instead of the runtime's descriptor walk (`drop_rec`, `for_each_variant_slot`). Each generated function first compares the block's header descriptor with the static type's and falls back to the descriptor walk on mismatch. Measured with callgrind Ir, release build, vs master `23531b2e`, guards included: binarytrees (MAX_DEPTH 12) 149.3M -> 116.2M (-22.2%); `sum_nullable_child` 1532M -> 1218M (-20.5%); `micro_match_nullable` 2022M -> 1702M (-15.8%); `micro_tailrec_walk` 3687M -> 3111M (-15.6%); `micro_sum_variant_self_alias` 1621M -> 1247M (-23.1%); `micro_sum_nullable_record` 620M -> 492M (-20.6%); interp (REPS=300) 28.0M -> 25.9M (-7.7%). Wall (min of 5, locked, before the guards were added): binarytrees 144 -> 113 ms, interp 41 -> 38 ms.
 
 **Limit.** interp's remaining drop cost is array-element drops (`lin_array_drop` -> `lin_sealed_release_self` -> `drop_rec`) and release of nodes behind type-erased slots; those have no static type at the release site and still walk the descriptor.
+
+### 5.29 Record and sum-node allocation visible to LLVM, no zeroing (issues #583, #584) — 2026-12-10
+
+**Mechanism.** A record or sum-node construction no longer calls `lin_sealed_alloc` / `lin_sumnode_alloc`. Codegen calls the raw allocator `lin_obj_alloc(size)` (an LLVM allocation family `lin_obj`: `noalias nonnull`, `allockind("alloc,uninitialized")`, `allocsize(0)`; `lin_sealed_free` / `lin_sumnode_free` are its `allockind("free")` members) and writes the header (rc = 1, size, descriptors) inline. LLVM forwards the rc = 1 store through the release's load, folds the at-zero branch and deletes an allocation whose only uses are stores and the matching free, so a record that is dead once its constructor is inlined costs nothing. The allocator also stops zeroing: construction stores zero over every byte that no plain field store covers (omitted fields, padding, a sum variant's unused tail, every tagged slot, which reads its old content on store). Runtime-side constructors (JSON decode, transfer, freeze) keep the zeroing `lin_sealed_alloc`. Debug runtimes fill `lin_obj_alloc` blocks with `0xA5`, so the whole test corpus doubles as an uninitialised-read check.
+
+**Construction window invariant.** Between `lin_obj_alloc` and the last slot store a construction may retain or release other objects and convert the incoming values, but the new block itself is never read, released or walked, so no drop sees an unwritten slot.
+
+**Measured** (release, callgrind Ir, vs master `3c69554e`): binarytrees (full size) 23.87G -> 19.69G (-17.5%; the zeroed-allocator step alone -6.9%); interp 21.10G -> 19.30G (-8.5%); `micro_tailrec_walk` 3111M -> 329M (-89%); bytecode and optres unchanged. Wall (min of 5, locked): `micro_match_nullable` 74 -> 2 ms, `micro_tailrec_walk` 129 -> 20 ms, binarytrees 1050 -> 979 ms, interp 817 -> 809 ms (noise).
+
+### 5.30 `is Error` as one fused object test, narrow-then-rebox cancelled (issue #594, stage 3 boxed path) — 2026-12-11
+
+**Mechanism.** An object pattern with string-literal discriminants (`is Error` is `{ "type": "error", "message": String }`) used to build a boxed literal, read the field through a union `Index`, compare with `lin_tagged_eq` and AND that with one `lin_value_has_field` call per key, for every value including the `Int64` ones. `HasDesc` now carries the `(key, literal)` pairs and codegen emits an inline tag test (record, map or sum node) that skips the rest for any other tag, then one allocation-free `lin_value_field_is_str` per discriminant. Separately, `union_roundtrip` (before the ownership passes) rewrites `match v is Error => v` over unions of scalars, strings and unsealed objects: the unbox of the member and its re-box into the result union become one same-representation `Coerce`, so the error is no longer materialised as a map and re-boxed.
+
+**Measured** (release, callgrind Ir, vs master `e099f1f4`, reduced sizes): optres (200k events) 154.4M -> 68.0M (-56%); `micro_is_error` 2037M -> 1431M (-30%); bytecode, analytics and interp unchanged (+/-0.02%). What remains in optres is the heap shell of every `Int64 | Error` value (#594 stage 2, a pair representation).
+
+### 5.31 Destination-passing records with heap fields (issue #589) — 2026-12-11
+
+**Mechanism.** `lin_ir::dps` proves, for a whole program, which functions return a record they just built (`parse*` returning `Cursor { node, pos }`: the returned class is defined only by literals of that layout or by calls of other such functions, holds no parameter and is used only for field reads, reference counting and the return). Each gets a second entry `f$dps(dest, ...)` that builds the record into caller-provided storage. A caller whose result class is closed (single definition, no parameter, no `Phi`, only field reads and reference counting) keeps that storage in an entry-block alloca: `dst = MakeObject { fields: [], stack: true }` plus a `$dps` call. The record keeps its normal refcount (1), so the existing Retain/Release placement is unchanged; its header size is 0, which the generated drop reads as "stack-resident" and skips the free. Anything else (returned, stored, captured, passed to a call, pushed, sent to a worker, stored into a global) keeps the heap path. `LIN_NO_DPS=1` disables the rewrite for A/B.
+
+**Measured** (release, callgrind Ir, same base with and without `LIN_NO_DPS`): interp 19.368G -> 17.800G (-8.1%); closures 2790.6M -> 2790.6M (unchanged); every other benchmark's IR snapshot is unchanged. The no-Cursor ceiling measured by rewriting the parser to a module-level position was -18.1%.
 
 ## 6. Guidance for writing fast Lin
 

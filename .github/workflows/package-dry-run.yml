@@ -25,6 +25,7 @@ on:
       - crates/lin/Cargo.toml
       - crates/lin-compile/src/toolchain.rs
       - crates/lin-runtime/Cargo.toml
+      - crates/lin-runtime-shared/Cargo.toml
 
 permissions:
   contents: read

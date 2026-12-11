@@ -123,7 +123,7 @@ pub unsafe extern "C" fn lin_array_get_sumnode(
     if node.is_null() || desc_of(node) != want_desc {
         return std::ptr::null_mut();
     }
-    crate::memory::lin_rc_retain(node as *mut u32);
+    crate::memory::rc_retain_inline(node as *mut u32);
     node
 }
 
@@ -268,9 +268,11 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
     if node.is_null() || key.is_null() {
         return;
     }
-    if *(node as *const u32) >= crate::string::IMMORTAL_RC {
+    if *(node as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
     }
+    #[cfg(feature = "shared-rc")]
+    crate::sealed::seal_stored_into_global_record(node, val);
     let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
     let nd = variant_named_desc(node);
     match crate::sealed::record_find_field(nd, key_bytes) {
@@ -386,12 +388,19 @@ pub(crate) unsafe fn drain_pending(pending: &mut DropStack) {
             crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let rc = p as *mut u32;
-        if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
+        #[cfg(feature = "shared-rc")]
+        if !crate::string::rc_release_raw_zero_safe(rc) {
             continue;
         }
-        *rc -= 1;
-        if *rc != 0 {
-            continue;
+        #[cfg(not(feature = "shared-rc"))]
+        {
+            if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
+                continue;
+            }
+            *rc -= 1;
+            if *rc != 0 {
+                continue;
+            }
         }
         let size = *((p as *const u32).add(1)) as usize;
         if is_sum {
@@ -416,6 +425,8 @@ pub enum VariantSlot {
     Child(*mut *mut u8),
     /// A `{ String: T }` map (`KIND_VARIANT_MAP`).
     Map(*mut *mut u8),
+    /// A 16-byte inline `TaggedVal` slot (`sealed::KIND_TAGGED`), its payload owned by tag.
+    Tagged(*mut crate::tagged::TaggedVal),
 }
 
 /// THE variant-descriptor walk: calls `f` for every heap slot of `node`'s CURRENT variant (selected by
@@ -458,6 +469,7 @@ pub unsafe fn for_each_variant_slot(node: *mut u8, desc: *const u8, reverse: boo
             crate::sealed::KIND_SEALED => f(VariantSlot::Sealed(slot)),
             KIND_SUMNODE => f(VariantSlot::Child(slot)),
             KIND_VARIANT_MAP => f(VariantSlot::Map(slot)),
+            crate::sealed::KIND_TAGGED => f(VariantSlot::Tagged(slot as *mut crate::tagged::TaggedVal)),
             _ => debug_assert!(false, "sumnode descriptor: unknown kind {kind} — possible namespace violation"),
         }
     };
@@ -508,6 +520,7 @@ unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(DropChild))
                 crate::map::lin_map_release(*p as *mut crate::map::LinMap)
             }
         }
+        VariantSlot::Tagged(tv) => crate::tagged::release_tagged_payload_pub(&*tv),
     });
 }
 
@@ -519,15 +532,16 @@ unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(DropChild))
 /// too or it stays mortal and is freeable while shared read-only across threads (cross-thread UAF).
 /// Idempotent (inert once IMMORTAL_RC). Null-safe.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sumnode_freeze(ptr: *mut u8) {
+pub unsafe extern "C-unwind" fn lin_sumnode_freeze(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
     let rc = ptr as *mut u32;
-    if *rc >= crate::string::IMMORTAL_RC {
+    if crate::frozen::already_sealed(*rc) {
         return; // already frozen — also breaks any accidental sharing/cycle
     }
-    *rc = crate::string::IMMORTAL_RC;
+    crate::frozen::note_global_node(ptr as usize);
+    crate::frozen::set_sealed_rc(rc, crate::frozen::seal_rc_for(*rc));
     for_each_variant_slot(ptr, desc_of(ptr), false, |slot| match slot {
         VariantSlot::Str(p) => {
             if !(*p).is_null() {
@@ -554,6 +568,7 @@ pub unsafe extern "C" fn lin_sumnode_freeze(ptr: *mut u8) {
                 crate::frozen::freeze_map(*p as *mut crate::map::LinMap)
             }
         }
+        VariantSlot::Tagged(tv) => crate::frozen::freeze_payload((*tv).tag, (*tv).payload),
     });
 }
 
@@ -575,11 +590,7 @@ unsafe fn release_rec(cur: *mut u8, size: usize, depth: u32) {
     }
     let rc = cur as *mut u32;
     // Zero-rc and IMMORTAL_RC (stack/immortal sentinel) nodes are inert to RC.
-    if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
-        return;
-    }
-    *rc -= 1;
-    if *rc == 0 {
+    crate::string::rc_release_zero_safe_then!(rc, {
         release_heap_fields(cur, |c| match c {
             DropChild::Sum(c) => lin_sumnode_release_depth(c, depth + 1),
             DropChild::Sealed(c) => crate::sealed::lin_sealed_release_depth(c, depth + 1),
@@ -587,7 +598,7 @@ unsafe fn release_rec(cur: *mut u8, size: usize, depth: u32) {
         let sz = size.max(SUMNODE_HEADER);
         let layout = Layout::from_size_align_unchecked(sz, 8);
         dealloc(cur, layout);
-    }
+    });
 }
 
 /// Deep path: one owned reference, finished iteratively over every child, so an arbitrarily deep or
@@ -598,6 +609,13 @@ unsafe fn release_iter(ptr: *mut u8) {
     let mut pending = DropStack::new();
     pending.push(DropChild::Sum(ptr));
     drain_pending(&mut pending);
+}
+
+/// Out-of-line half of an inline sum-node release for a count at or above `SHARED_FLAG`.
+#[cfg(feature = "shared-rc")]
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_shared_release(ptr: *mut u8, depth: u32) {
+    lin_sumnode_release_depth(ptr, depth)
 }
 
 /// Release one reference to a sum node that sits at drop depth `depth` inside a generated drop walk,
@@ -788,6 +806,41 @@ mod tests {
             *((frozen.add(SUMNODE_HEADER)) as *mut *mut u8) = crate::map::lin_map_alloc(4, 0) as *mut u8;
             lin_sumnode_freeze(frozen);
             assert!(*(frozen as *const u32) >= crate::string::IMMORTAL_RC);
+        }
+    }
+
+    /// A variant's inline `TaggedVal` slot (`sealed::KIND_TAGGED`) owns its payload by tag: release
+    /// drops it, deep clone gives the copy its own, freeze seals it, and a zeroed slot is a null.
+    #[test]
+    fn variant_tagged_slot_is_released_cloned_and_frozen_by_tag() {
+        use crate::tagged::{TaggedVal, TAG_STR};
+        let mut desc = vec![0u8; SUMDESC_TABLE_OFFSET];
+        for w in [1u32, 1, SUMNODE_HEADER as u32, crate::sealed::KIND_TAGGED] {
+            desc.extend_from_slice(&w.to_le_bytes());
+        }
+        let size = SUMNODE_HEADER + 16;
+        unsafe {
+            let node = lin_sumnode_alloc(size, desc.as_ptr());
+            let slot = node.add(SUMNODE_HEADER) as *mut TaggedVal;
+            assert_eq!((*slot).tag, crate::tagged::TAG_NULL, "a fresh slot is null");
+            let s = crate::string::lin_string_from_bytes(b"hello".as_ptr(), 5);
+            *slot = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: s as u64 };
+
+            let copy = crate::transfer::clone_sumnode(node);
+            let cslot = copy.add(SUMNODE_HEADER) as *const TaggedVal;
+            assert_eq!((*cslot).tag, TAG_STR);
+            assert_ne!((*cslot).payload, s as u64, "the string is deep-cloned");
+            lin_sumnode_release(copy, size);
+
+            lin_sumnode_release(node, size);
+
+            let frozen = lin_sumnode_alloc(size, desc.as_ptr());
+            let fslot = frozen.add(SUMNODE_HEADER) as *mut TaggedVal;
+            let fs = crate::string::lin_string_from_bytes(b"x".as_ptr(), 1);
+            *fslot = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: fs as u64 };
+            lin_sumnode_freeze(frozen);
+            assert!(*(frozen as *const u32) >= crate::string::IMMORTAL_RC);
+            assert!(*(fs as *const u32) >= crate::string::IMMORTAL_RC, "the tagged payload is sealed too");
         }
     }
 

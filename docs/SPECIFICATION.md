@@ -443,7 +443,7 @@ The last form above is informal shorthand: an `AnyVal`-valued object is any obje
 
 `AnyVal` is **JSON-shaped and cannot smuggle an opaque handle**: `Stream<T>`, `Promise<T>`, `Shared<T>`, and `TarEntry` are rejected from widening into it (a live handle has RC/identity/serialization semantics a dynamic value type cannot honour). Code that must hold or forward an opaque or shape-agnostic value uses a **generic `<T>`** (a real type parameter *does* carry handles) or a **union** for a closed set — not `AnyVal`. There is intentionally no universal `Any` top type. (`Function`/`Iterator` currently still widen into `AnyVal`; tightening that is an open coherence question.)
 
-`Error` is a built-in structural alias for the conventional error value `{ "type": String, "message": String }` (§20). It composes in unions and is discriminated with `is Error`. As a structural alias it is **not** a sealed named record (§5.9.1): an `Error`-typed value may carry extra fields, and `is Error` permits them.
+`Error` is a built-in structural alias for the conventional error value `{ "type": "error", "message": String }` (§20). It composes in unions and is discriminated with `is Error`. As a structural alias it is **not** a sealed named record (§5.9.1): an `Error`-typed value may carry extra fields, and `is Error` permits them. Its `"type"` field is the literal `"error"`, the tag `is Error` tests at runtime, so a record with any other tag (`{ "type": "parse", "message": ... }`) is not an `Error` and is a compile error where one is expected. Annotate a record bound to a `val` (`val e: Error = { "type": "error", ... }`) so its tag keeps the literal type instead of widening to `String`.
 
 `Function` is an opaque type that accepts a function of any arity. `Iterator<T>` is the opaque runtime traversal type (§18). `Shared<T>` is the opt-in shared-mutable-state box used with the concurrency accessors (§24.5). `TarEntry` is a generation-stamped, refcounted handle to a single tar archive entry, minted by `std/archive.entries` (§27 / ADR-068). It is non-transferable across thread boundaries.
 
@@ -2265,11 +2265,31 @@ val message = match divide(10.0, 2.0)
     "Error: ${error}"
 ```
 
+### 19.1 Writing a field of a tagged-union value
+
+A tagged union is a reference value like a record: a field write is visible through every binding of
+the same value. A write `x["f"] = v` to an identifier `x` is accepted when `x` has been narrowed to one
+variant that declares `f` (by `x is V`, by a `match` arm `is V`, or by a discriminant test
+`x["tag"] == "v"`) and `v` has the type `f` declares. The write goes into the value itself:
+
+```txt
+var a: List = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+if a is Cons then a["v"] = 99    // a["v"] is now 99, as seen through any alias of a
+```
+
+The discriminant field cannot be written (it would change the variant), nor a field the narrowed
+variant does not declare; to change the variant, rebuild the value (`a = { "k": "nil" }`). A write
+through a place that is still the whole union, or through a nested place (`a["rest"]["v"] = ..`), is a
+compile-time error. The narrowing used for a write is dropped when the identifier is reassigned and,
+for a `var`, after any call (a call could reassign it); re-test the variant after the call. It does not
+carry into a function body for a `var` (the body may run after the `var` is reassigned); a `val` or
+parameter keeps it, since it cannot be reassigned.
+
 ## 20. Errors
 
 There are no exceptions and no throwing in user code. Errors are ordinary values. A function that may fail should return a union type.
 
-The built-in `Error` type is the conventional error value (§4): the structural object `{ "type": String, "message": String }`. It has no special control-flow behaviour; it is detected with `is Error`. Fallible standard-library operations return `T | Error` (§25.1).
+The built-in `Error` type is the conventional error value (§4): the structural object `{ "type": "error", "message": String }`. It has no special control-flow behaviour; it is detected with `is Error`. Fallible standard-library operations return `T | Error` (§25.1).
 
 ### 20.1 Runtime Errors
 
@@ -2533,6 +2553,20 @@ val p = async(() =>
 
 A thunk may capture `val` bindings freely, including functions, provided the function itself does not close over `var` bindings. Functions that close over no `var` bindings are safe to share across threads.
 
+A thunk also may not reach shared mutable module state. If the thunk, or any function of the same module it calls (directly or transitively), reads a module-level `var`, or a module-level `val` whose value is a heap aggregate (an array, record, object or map) that is not `frozen(...)`, it is a compile-time error. The same rule applies to every function that runs on another thread: the thunks of `async`, `parallel`, `retry` and `poolAsync`, and the handlers of `worker`. A module-level value that every thread reads is one program-wide value (§24.7.4), and its reference counts are not thread-safe, so two threads reading it can corrupt it.
+
+```txt
+val tree: Tree[] = loadTree()
+val work = () => sumT(tree)
+val p = async(work)          // error: this function runs on another thread but uses
+                             // module-level `val tree` (`Tree[]`) through `work`
+
+val tree2: Tree[] = frozen(loadTree())
+val q = async(() => sumT(tree2))   // ok: a frozen value is immortal and read-only
+```
+
+Module-level scalars, strings, functions, `Shared<T>` and `Promise` values, and `frozen(...)` values are allowed. To share other state, `frozen(...)` it when it is read-only, put it in a `Shared<T>` when threads update it, or bind it to a local `val` and capture that (the thunk then gets its own reference). Calls into other modules are not followed.
+
 ```txt
 val multiplier = 3
 val p = async(() => multiplier * 10)   // ok: multiplier is a val
@@ -2764,7 +2798,7 @@ When `worker(...)` is called, the worker is given its **own deep copy** of every
 - A `var` the handler reassigns (or an array it pushes onto) changes only the worker's copy. The creating thread's `var` keeps its own value, and a change the creating thread makes after `worker(...)` returns is invisible to the worker. In the example above, `count` in `makeCounter` stays `0` in the factory's frame no matter how many requests are served.
 - The handler and the shutdown handler of one worker share a single private copy of any `var` both capture, so `onShutdown` sees the handler's final state.
 - The worker owns its copies and releases them at `close`. A worker that is never closed is closed for you when the last reference to its handle is dropped: the thread drains its queue, runs the shutdown handler and exits in the background (the drop does not wait for it), and the worker's private state is released. If the program ends before that background thread finishes, the shutdown handler may not run; call `close` to run it for certain; a handle shared with another thread keeps the worker alive until every holder has dropped it. Closing the same worker from several threads at once is safe: the first closes it, the rest wait for that to finish.
-- Only state captured by the handler closures is copied. A module-level `val`/`var` is a program global, not a capture, and is not copied.
+- Only state captured by the handler closures is copied. A module-level `val`/`var` is a program global, not a capture, and is not copied, so a handler may not use a module-level `var` or a non-frozen module-level aggregate (§24.2.1).
 
 A captured `Stream` that can cross threads (§24.6.6) is shared with a reference count, not moved: the parent keeps its own reference, and several workers built from one handler each hold theirs. Every capture must be transferable (§24.6.6). If a captured function value itself closes over a `var` (or a captured value holds a `Stream` composed with a closure), it cannot be copied to another thread, and `worker(...)` fails at creation with a runtime error (`worker(...): cannot give the worker a copy of its handler's captured state: ...`). Hoist that state into the handler's own `var`s, or into messages.
 
@@ -2875,7 +2909,7 @@ Rule of thumb: reach for `Worker` when the state has logic or a lifecycle; `Shar
 
 #### 24.7.4 Module-level values read from several threads
 
-A top-level `val` is one program-lifetime value shared by every thread that reads it: the value built by its initialiser is made immortal (its reference counts are never changed), so concurrent reads are safe. Values stored into a shared aggregate (a map or array held by a module-level `val`) after initialisation are ordinary values and are not protected; mutating a module-level aggregate from several threads is a data race the program must avoid (issue #673).
+A top-level `val` is one program-lifetime value shared by every thread that reads it: the value built by its initialiser is made immortal (its reference counts are never changed), so concurrent reads are safe. Values stored into a shared aggregate (a map or array held by a module-level `val`) after initialisation are ordinary values and are not protected; mutating a module-level aggregate from several threads is a data race the program must avoid (issue #673). Because the compiler cannot prove which values a module-level aggregate holds after initialisation, a function that runs on another thread may only reach a module-level aggregate that is `frozen(...)` (§24.2.1); a module-level `var` is never reachable from one.
 
 ### 24.8 `print` Ordering
 

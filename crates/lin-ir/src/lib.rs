@@ -2,6 +2,7 @@ pub mod bounds_elide;
 pub mod box_shell;
 pub mod box_unbox_elide;
 pub mod carry;
+pub mod dps;
 pub mod escape;
 pub mod ir;
 pub mod lower;
@@ -19,6 +20,9 @@ pub mod redundant_read;
 pub mod repr;
 pub mod sink_pure_val;
 pub mod substr_map_fuse;
+pub mod dead_union_result;
+pub mod union_roundtrip;
+pub mod unbox_closure_ret;
 pub mod getset_map_fuse;
 
 pub use ir::*;

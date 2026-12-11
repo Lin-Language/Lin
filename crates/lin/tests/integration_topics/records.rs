@@ -2,3 +2,609 @@
 
 #[allow(unused_imports)]
 use super::*;
+
+const DEAD_RECORD_LOOP: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type P = { "x": Int64, "y": Int64 }
+val mk = (i: Int64): P | Null =>
+  if i % 3 == 0 then
+    null
+  else
+    { "x": i, "y": i * 2 }
+val score = (p: P | Null): Int64 =>
+  match p
+    is P => p["x"] + p["y"]
+    else => 1
+var total: Int64 = 0
+range(0, 3000).for(i =>
+  total = total + score(mk(i))
+)
+print(toString(total))
+"#;
+
+#[test]
+fn test_record_allocation_dead_after_inlining_is_deleted() {
+    // Sanitizer instrumentation keeps every allocation call alive, so this optimisation check is meaningless there.
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let Some((live, total)) = leak_counts_with_leak_runtime_env(DEAD_RECORD_LOOP, "dead_rec_alloc", &[]) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    let (live_big, _) = leak_counts_with_leak_runtime_env(&DEAD_RECORD_LOOP.replace("3000", "30000"), "dead_rec_alloc_big", &[]).unwrap();
+    assert_eq!(live, live_big, "records leaked");
+    // 2000 of the 3000 iterations build a record; with the allocator visible to LLVM none of them is
+    // heap-allocated once `mk` and `score` are inlined.
+    assert!(total < 500, "dead record allocations were not removed: total_allocs={total}");
+    assert_eq!(run(DEAD_RECORD_LOOP), vec!["9001000"]);
+}
+
+#[test]
+fn test_escaping_records_are_still_allocated_and_freed() {
+    let src = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { push } from "std/array"
+type P = { "x": Int64, "y": Int64 }
+var keep: P[] = []
+range(0, 1000).for(i =>
+  keep.push({ "x": i, "y": i + 1 })
+)
+var sum: Int64 = 0
+keep.for(p =>
+  sum = sum + p["x"] + p["y"]
+)
+print(toString(sum))
+keep = []
+"#;
+    let Some((live, total)) = leak_counts_with_leak_runtime_env(src, "escaping_rec_alloc", &[]) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    assert!(live < 100, "escaping records were not freed: live_allocs={live}");
+    assert!(total >= 1000, "an escaping record must stay heap-allocated: total_allocs={total}");
+    assert_eq!(run(src), vec!["1000000"]);
+}
+
+#[test]
+fn test_aliased_record_keeps_reference_semantics_with_visible_allocation() {
+    let out = run(r#"
+import { print } from "std/io"
+val main = () =>
+  val a = { "x": 1, "y": 2 }
+  val b = a
+  a["x"] = 10
+  print(b["x"])
+  print(a["y"])
+main()
+"#);
+    assert_eq!(out, vec!["10", "2"]);
+}
+
+const DPS_PRELUDE: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { push } from "std/array"
+import { async, await } from "std/async"
+type Cur = { "node": String, "pos": Int32 }
+val mk = (s: String, p: Int32): Cur =>
+  if p > 100 then
+    { "node": s, "pos": p }
+  else
+    { "node": s, "pos": p + 1 }
+"#;
+
+fn dps_program(body: &str) -> String {
+    format!("{DPS_PRELUDE}{body}")
+}
+
+#[test]
+fn test_fresh_record_return_read_by_caller_uses_the_destination_entry() {
+    let src = dps_program(
+        r#"
+val sumIt = (n: Int32): Int32 =>
+  var total = 0
+  range(0, n).for(i =>
+    val c = mk("ab", i)
+    total = total + c["pos"] + (if c["node"] == "ab" then 1 else 0)
+  )
+  total
+print(toString(sumIt(10)))
+"#,
+    );
+    let ir = build_ir(&src);
+    assert!(ir_function(&ir, "sumIt").contains("mk$dps"), "a record only read by its caller must be built into caller storage:\n{ir}");
+    assert_eq!(run(&src), vec!["65"]);
+}
+
+#[test]
+fn test_fresh_record_returned_by_the_caller_is_forwarded_the_destination() {
+    let src = dps_program(
+        r#"
+val relay = (i: Int32): Cur => mk("r", i)
+val c = relay(4)
+val d = relay(7)
+print(toString(c["pos"] + d["pos"]))
+print(c["node"])
+"#,
+    );
+    assert_eq!(run(&src), vec!["13", "r"]);
+}
+
+#[test]
+fn test_fresh_record_stored_into_an_array_stays_on_the_heap() {
+    let src = dps_program(
+        r#"
+val collect = (n: Int32): Cur[] =>
+  var out: Cur[] = []
+  range(0, n).for(i =>
+    val c = mk("k", i)
+    out.push(c)
+  )
+  out
+val items = collect(5)
+var total = 0
+items.for(c => total = total + c["pos"])
+print(toString(total))
+"#,
+    );
+    let ir = build_ir(&src);
+    assert!(!ir_function(&ir, "collect").contains("mk$dps"), "a record pushed into an array must be heap-allocated:\n{ir}");
+    assert_eq!(run(&src), vec!["15"]);
+}
+
+#[test]
+fn test_fresh_record_captured_by_a_closure_stays_on_the_heap() {
+    let src = dps_program(
+        r#"
+val capture = (i: Int32): () => Int32 =>
+  val c = mk("c", i)
+  () => c["pos"]
+val f = capture(8)
+print(toString(f()))
+"#,
+    );
+    let ir = build_ir(&src);
+    assert!(!ir_function(&ir, "capture").contains("mk$dps"), "a captured record must be heap-allocated:\n{ir}");
+    assert_eq!(run(&src), vec!["9"]);
+}
+
+#[test]
+fn test_fresh_record_stored_into_a_global_stays_on_the_heap() {
+    let src = dps_program(
+        r#"
+var saved: Cur = mk("g", 0)
+val remember = (i: Int32): Int32 =>
+  val c = mk("g", i)
+  saved = c
+  c["pos"]
+print(toString(remember(20)))
+print(toString(saved["pos"]))
+"#,
+    );
+    let ir = build_ir(&src);
+    assert!(!ir_function(&ir, "remember").contains("mk$dps"), "a record stored into a global must be heap-allocated:\n{ir}");
+    assert_eq!(run(&src), vec!["21", "21"]);
+}
+
+#[test]
+fn test_fresh_record_sent_to_a_worker_stays_on_the_heap() {
+    let src = dps_program(
+        r#"
+val viaWorker = (i: Int32) =>
+  val c = mk("w", i)
+  await(async(() => c["pos"] + 1))
+print(toString(viaWorker(30)))
+"#,
+    );
+    let ir = build_ir(&src);
+    assert!(!ir_function(&ir, "viaWorker").contains("mk$dps"), "a record a worker thunk captures must be heap-allocated:\n{ir}");
+    assert_eq!(run(&src), vec!["32"]);
+}
+
+#[test]
+fn test_fresh_record_passed_to_a_call_stays_on_the_heap() {
+    let src = dps_program(
+        r#"
+val keep = (c: Cur): Cur => c
+val viaCall = (i: Int32): Int32 =>
+  val c = mk("p", i)
+  keep(c)["pos"]
+print(toString(viaCall(40)))
+"#,
+    );
+    let ir = build_ir(&src);
+    assert!(!ir_function(&ir, "viaCall").contains("mk$dps"), "a record passed to a call must be heap-allocated:\n{ir}");
+    assert_eq!(run(&src), vec!["41"]);
+}
+
+#[test]
+fn test_fresh_record_aliased_and_mutated_keeps_reference_semantics() {
+    let src = dps_program(
+        r#"
+val aliased = (i: Int32): Int32 =>
+  val c = mk("a", i)
+  val d = c
+  c["pos"] = 500
+  d["pos"]
+print(toString(aliased(3)))
+"#,
+    );
+    assert_eq!(run(&src), vec!["500"]);
+}
+
+#[test]
+fn test_fresh_record_destination_entry_does_not_leak() {
+    let src = dps_program(
+        r#"
+val sumIt = (n: Int32): Int32 =>
+  var total = 0
+  range(0, n).for(i =>
+    val c = mk("a longer string than the inline buffer holds", i)
+    total = total + c["pos"]
+  )
+  total
+print(toString(sumIt(50)))
+"#,
+    );
+    let small = leak_counts_with_leak_runtime_env(&src, "dps_leak_small", &[]);
+    let big = leak_counts_with_leak_runtime_env(&src.replace("sumIt(50)", "sumIt(5000)"), "dps_leak_big", &[]);
+    let (Some((live_small, _)), Some((live_big, _))) = (small, big) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    assert_eq!(live_small, live_big, "records built into caller storage leaked: {live_small} -> {live_big}");
+}
+
+const MOVE_INTO_LITERAL_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+type Leaf = { "n": Int64, "label": String }
+type Rec = { "name": String, "tags": String[], "leaf": Leaf, "next": Rec | Null }
+val mkLeaf = (i: Int64): Leaf => { "n": i, "label": "L${toString(i)}" }
+val mkTags = (i: Int64): String[] => ["t${toString(i)}", "u"]
+val lastUse = (i: Int64): Rec => { "name": "n${toString(i)}", "tags": mkTags(i), "leaf": mkLeaf(i), "next": null }
+val usedAgain = (i: Int64): Int64 =>
+  val leaf = mkLeaf(i)
+  val tags = mkTags(i)
+  val r: Rec = { "name": leaf["label"], "tags": tags, "leaf": leaf, "next": null }
+  r["leaf"]["n"] + tags.length() + leaf["label"].length() + r["name"].length()
+val twoFields = (i: Int64): Int64 =>
+  val leaf = mkLeaf(i)
+  val a: Rec = { "name": leaf["label"], "tags": [], "leaf": leaf, "next": null }
+  val b: Rec = { "name": a["name"], "tags": a["tags"], "leaf": leaf, "next": a }
+  b["leaf"]["n"] + a["leaf"]["n"] + b["name"].length()
+val branchOnly = (i: Int64, c: Boolean): Int64 =>
+  val leaf = mkLeaf(i)
+  if c then
+    val r: Rec = { "name": "x", "tags": [], "leaf": leaf, "next": null }
+    r["leaf"]["n"]
+  else
+    leaf["n"] + 1
+val dupKey = (i: Int64): Int64 =>
+  val first = "a${toString(i)}"
+  val second = "b${toString(i)}"
+  val r: Rec = { "name": first, "tags": [], "leaf": mkLeaf(i), "name": second, "next": null }
+  r["name"].length() + r["leaf"]["n"]
+val chain = (i: Int64): Int64 =>
+  val inner = lastUse(i)
+  val outer: Rec = { "name": "outer", "tags": [], "leaf": inner["leaf"], "next": inner }
+  outer["leaf"]["n"] + inner["leaf"]["n"] + outer["name"].length()
+var total: Int64 = 0
+range(0, 600).for(i =>
+  val a = lastUse(i)
+  total = total + a["leaf"]["n"] + a["tags"].length() + usedAgain(i) + twoFields(i) + branchOnly(i, i % 2 == 0) + chain(i) + dupKey(i)
+)
+print(toString(total))
+print(lastUse(7)["name"])
+print(lastUse(3)["leaf"]["label"])
+"#;
+
+#[test]
+fn test_record_literal_takes_over_last_use_field_values() {
+    let out = run(MOVE_INTO_LITERAL_SRC);
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0], "1452460");
+    assert_eq!(out[1], "n7");
+    assert_eq!(out[2], "L3");
+    let few = leak_counts_with_leak_runtime_env(MOVE_INTO_LITERAL_SRC, "move_lit_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&MOVE_INTO_LITERAL_SRC.replace("range(0, 600)", "range(0, 1200)"), "move_lit_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "record literals leaked per iteration");
+    }
+}
+
+#[test]
+fn test_fresh_record_with_two_simultaneously_live_literals_is_not_destination_passed() {
+    let src = dps_program(
+        r#"
+val pick = (i: Int32, s: String): Cur =>
+  val a = { "node": "${s}-A", "pos": 1 }
+  val b = { "node": "${s}-B", "pos": 2 }
+  print("a=${a["node"]}/${a["pos"]} b=${b["node"]}/${b["pos"]}")
+  if i > 0 then a else b
+val use = (i: Int32): Int32 =>
+  val c = pick(i, "a long string to avoid small-string opts")
+  c["pos"]
+print(toString(use(1)))
+print(toString(use(0)))
+"#,
+    );
+    let ir = build_ir(&src);
+    assert!(!ir.contains("pick$dps"), "two literals live at once cannot share one destination:\n{ir}");
+    let a = "a=a long string to avoid small-string opts-A/1 b=a long string to avoid small-string opts-B/2";
+    assert_eq!(run(&src), vec![a, "1", a, "2"]);
+}
+
+#[test]
+fn test_fresh_record_literals_on_disjoint_branches_share_the_destination() {
+    let src = dps_program(
+        r#"
+val pick = (i: Int32, s: String): Cur =>
+  if i > 0 then
+    { "node": "${s}-A", "pos": 1 }
+  else
+    { "node": "${s}-B", "pos": 2 }
+val use = (i: Int32): String =>
+  val c = pick(i, "a long string to avoid small-string opts")
+  "${c["node"]}/${c["pos"]}"
+print(use(1))
+print(use(0))
+"#,
+    );
+    let ir = build_ir(&src);
+    assert!(ir.contains("pick$dps"), "literals on disjoint branches are destination passed:\n{ir}");
+    assert_eq!(
+        run(&src),
+        vec!["a long string to avoid small-string opts-A/1", "a long string to avoid small-string opts-B/2"]
+    );
+}
+
+#[test]
+fn test_fault_after_a_destination_passed_record_is_built_does_not_leak() {
+    let src = dps_program(
+        r#"
+val mk3 = (s: String, i: Int32): Cur =>
+  val r = mk(s, i)
+  val a = [1, 2]
+  val x = a[i + 10]
+  if x > 5 then r else mk("other", 1)
+val use = (i: Int32): Int32 =>
+  val c = mk3("a long string to avoid small-string opts", i)
+  c["pos"]
+print(toString(await(async(() => use(3)))))
+"#,
+    );
+    let on = leak_counts_with_leak_runtime_env(&src, "dps_fault_on", &[]);
+    let off = leak_counts_with_leak_runtime_env(&src, "dps_fault_off", &[("LIN_NO_DPS", "1")]);
+    let (Some((live_on, _)), Some((live_off, _))) = (on, off) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    assert_eq!(live_on, live_off, "a fault after the destination record was built leaked its fields");
+}
+
+#[test]
+fn test_anyval_record_equality_compares_packed_slots_in_place() {
+    // Two `AnyVal` values holding packed records of one layout are compared slot by slot (no map or box per
+    // field); equal, one-field-different, nested, NaN, nullable (tagged slot) and array (dynamic fallback)
+    // cases all agree with the structural result.
+    let src = r#"import { print } from "std/io"
+type In = { "k": String, "n": Int32 }
+type R = { "a": Int32, "b": Int64, "c": UInt8, "d": Boolean, "e": Float64, "f": Float32, "s": String, "in": In }
+type Q = { "id": Int32, "nick": String | Null }
+type W = { "id": Int32, "xs": Int32[] }
+val r = (a: Int32, b: Int64, c: UInt8, d: Boolean, e: Float64, f: Float32, s: String, k: String, n: Int32): AnyVal =>
+  val v: R = { "a": a, "b": b, "c": c, "d": d, "e": e, "f": f, "s": s, "in": { "k": k, "n": n } }
+  v
+val q = (id: Int32, nick: String | Null): AnyVal =>
+  val v: Q = { "id": id, "nick": nick }
+  v
+val w = (id: Int32, xs: Int32[]): AnyVal =>
+  val v: W = { "id": id, "xs": xs }
+  v
+val show = (x: AnyVal, y: AnyVal): String => if x == y then "eq" else "ne"
+val nan: Float64 = 0.0 / 0.0
+val base = r(1, 2, 3, true, 1.5, 2.5, "s", "k", 4)
+print(show(base, r(1, 2, 3, true, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(9, 2, 3, true, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 9, 3, true, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 2, 9, true, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 2, 3, false, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 2, 3, true, 9.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 2, 3, true, 1.5, 9.5, "s", "k", 4)))
+print(show(base, r(1, 2, 3, true, 1.5, 2.5, "t", "k", 4)))
+print(show(base, r(1, 2, 3, true, 1.5, 2.5, "s", "z", 4)))
+print(show(base, r(1, 2, 3, true, 1.5, 2.5, "s", "k", 9)))
+val withNan = r(1, 2, 3, true, nan, 2.5, "s", "k", 4)
+print(show(withNan, withNan))
+print(show(r(1, 2, 3, true, 1.5, 2.5, "s", "k", 4), r(1, 2, 3, true, 1.5, 2.5, "s", "k", 4)))
+print(show(q(1, null), q(1, null)))
+print(show(q(1, "a"), q(1, "a")))
+print(show(q(1, "a"), q(1, null)))
+print(show(q(1, null), q(1, "a")))
+print(show(w(1, [1, 2]), w(1, [1, 2])))
+print(show(w(1, [1, 2]), w(1, [1, 3])))
+"#;
+    let expected = vec![
+        "eq", "ne", "ne", "ne", "ne", "ne", "ne", "ne", "ne", "ne", "ne", "eq", "eq", "eq", "ne", "ne", "eq", "ne",
+    ];
+    assert_eq!(run(src), expected);
+}
+
+#[test]
+fn test_anyval_record_equality_allocates_nothing_per_comparison() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+type In = {{ "k": String, "n": Int32 }}
+type R = {{ "a": Int32, "e": Float64, "s": String, "in": In }}
+val mk = (i: Int32): AnyVal =>
+  val v: R = {{ "a": i, "e": 1.5, "s": "str${{i}}", "in": {{ "k": "k", "n": i }} }}
+  v
+val a = mk(5)
+val b = mk(5)
+var hits = 0
+range(0, {n}).for(r =>
+  hits = hits + (if a == b then 1 else 0)
+)
+print(hits)
+"#);
+    let (Some((_, t30)), Some((_, t240))) = (
+        leak_counts_with_leak_runtime_env(&prog(30), "anyval_rec_eq_a", &[]),
+        leak_counts_with_leak_runtime_env(&prog(240), "anyval_rec_eq_b", &[]),
+    ) else { return };
+    assert!(t240 <= t30 + 8, "dynamic record equality allocates per comparison: total_allocs {t30} -> {t240}");
+}
+
+#[test]
+fn test_object_pattern_string_discriminant_over_every_object_repr() {
+    let src = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+type Ok = { "kind": "ok", "n": Int64 }
+type Bad = { "kind": "bad", "why": String }
+type Res = Ok | Bad
+val pick = (i: Int64): Int64 | Error =>
+  if i % 3 == 0 then error("zero") else i
+val classify = (r: Int64 | Error): String =>
+  match r
+    is Error => "err"
+    else => "int"
+val sealed = (r: Res): String =>
+  match r
+    is { "kind": "ok", "n": n } => "ok${toString(n)}"
+    is { "kind": "bad", "why": w } => "bad ${w}"
+val loose = (m: { String: String } | Null): String =>
+  match m
+    is { "type": "error" } => "e"
+    else => "other"
+val named = (v: AnyVal): String =>
+  match v
+    is { "type": "error", "message": String } => "e"
+    else => "other"
+print(classify(pick(3)))
+print(classify(pick(4)))
+print(sealed({ "kind": "ok", "n": 7 }))
+print(sealed({ "kind": "bad", "why": "x" }))
+print(loose({ "type": "error" }))
+print(loose({ "type": "warn" }))
+print(loose(null))
+print(named({ "type": "error", "message": "m" }))
+print(named({ "type": "error", "message": 1 }))
+print(named({ "type": 1, "message": "m" }))
+print(named({ "message": "m" }))
+print(named("error"))
+print(named(null))
+print(named(5))
+print(named([1, 2]))
+"#;
+    assert_eq!(
+        run(src),
+        vec!["err", "int", "ok7", "bad x", "e", "other", "other", "e", "other", "other", "other", "other", "other", "other", "other"]
+    );
+}
+
+const NARROW_REBOX: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+import { for, range } from "std/iter"
+val divide = (a: Int64, b: Int64): Int64 | Error =>
+  if b == 0 then error("division by zero") else a / b
+val forward = (v: Int64 | Error): Int64 | Error =>
+  match v
+    is Error => v
+    else => v + 1
+val widen = (r: Int64 | Error): AnyVal | Error =>
+  match r
+    is Error => r
+    else => r + 1
+var errs: Int64 = 0
+var sum: Int64 = 0
+match widen(divide(1, 0))
+  is Error => errs = errs + 100
+  else => sum = sum + 100
+match widen(divide(8, 2))
+  is Error => errs = errs + 100
+  else => sum = sum + 100
+range(0, 3000).for(i =>
+  match forward(divide(i, i % 7))
+    is Error => errs = errs + 1
+    else => sum = sum + 1
+)
+print("${toString(errs)} ${toString(sum)}")
+"#;
+
+#[test]
+fn test_narrowed_union_member_reboxed_into_union_keeps_one_box() {
+    let Some((live, total)) = leak_counts_with_leak_runtime_env(NARROW_REBOX, "narrow_rebox", &[]) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    let (live_big, total_big) = leak_counts_with_leak_runtime_env(&NARROW_REBOX.replace("3000", "30000"), "narrow_rebox_big", &[]).unwrap();
+    assert_eq!(live, live_big, "narrowing a union and re-boxing it leaked");
+    assert!(total_big - total < 20000, "per-iteration allocations: {total} -> {total_big}");
+    assert_eq!(run(NARROW_REBOX), vec!["529 2671"]);
+}
+
+#[test]
+fn test_fresh_record_whose_borrowed_read_outlives_a_second_call_compiles_and_runs() {
+    let src = dps_program(
+        r#"
+val nest = (i: Int32, s: String): Cur =>
+  val x = mk(s, i)
+  val y = mk(x["node"], i + 1)
+  if i > 0 then y else x
+val u = (i: Int32): Int32 => nest(i, "a long string to avoid small-string opts")["pos"]
+print(toString(u(0)))
+print(toString(u(5)))
+"#,
+    );
+    let ir = build_ir(&src);
+    assert!(!ir.contains("nest$dps"), "two records alive across the second call cannot share one destination:\n{ir}");
+    assert_eq!(run(&src), vec!["1", "7"]);
+}
+
+#[test]
+fn test_a_destination_passing_mismatch_falls_back_to_the_heap_path() {
+    let src = dps_program(
+        r#"
+val sumIt = (n: Int32): Int32 =>
+  var total = 0
+  range(0, n).for(i =>
+    val c = mk("ab", i)
+    total = total + c["pos"]
+  )
+  total
+print(toString(sumIt(10)))
+"#,
+    );
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_dps_fb_{id}.lin"));
+    let bin_path = ws.join(format!("target/lin_test_dps_fb_{id}"));
+    fs::write(&src_path, &src).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_DPS_FORCE_MISMATCH", "1")
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "a mismatch must not fail the build: {}", String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(ws.join(format!("target/lin_test_dps_fb_{id}.ll"))).unwrap_or_default();
+    let out = Command::new(&bin_path).output().expect("run");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(ws.join(format!("target/lin_test_dps_fb_{id}.ll")));
+    assert!(!ll.contains("mk$dps"), "the fallback build must not use destination passing");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "55");
+}

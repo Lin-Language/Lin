@@ -104,7 +104,14 @@ pub unsafe fn lin_cell_kind(cell: *mut u8) -> u8 {
 #[no_mangle]
 pub unsafe extern "C" fn lin_cell_retain(cell: *mut u8) {
     if !cell.is_null() {
-        *(cell.sub(16) as *mut u32) += 1;
+        // A shared (module-global) closure's env and a thread-local closure can hold the same `var`
+        // cell, so in the shared runtime the cell count is atomic.
+        #[cfg(feature = "shared-rc")]
+        std::sync::atomic::AtomicU32::from_ptr(cell.sub(16) as *mut u32).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(feature = "shared-rc"))]
+        {
+            *(cell.sub(16) as *mut u32) += 1;
+        }
     }
 }
 
@@ -115,8 +122,14 @@ pub unsafe extern "C" fn lin_cell_release(cell: *mut u8) {
     }
     let base = cell.sub(16);
     let rc = base as *mut u32;
-    *rc -= 1;
-    if *rc == 0 {
+    #[cfg(feature = "shared-rc")]
+    let last = std::sync::atomic::AtomicU32::from_ptr(rc).fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1;
+    #[cfg(not(feature = "shared-rc"))]
+    let last = {
+        *rc -= 1;
+        *rc == 0
+    };
+    if last {
         let kind = *(base.add(8) as *const u64) as u8;
         // A scalar cell (kind 0) may be narrower than a word: read the value only when it owns one.
         if kind != crate::transfer::CAP_NONE {
@@ -135,7 +148,8 @@ pub unsafe extern "C" fn lin_cell_release(cell: *mut u8) {
 ///   offset  4: u32  signature id of the typed entry (0 = none)
 ///   offset  8: ptr  fn_ptr   (LLVM function pointer)
 ///   offset 16: ptr  env_ptr  (heap env struct, or null for non-capturing)
-///   offset 24: u64  env_size (byte-size of env allocation; 0 when env_ptr is null)
+///   offset 24: u64  env_size (byte-size of a separately allocated env; 0 when env_ptr is null or the
+///                   env lives in the same allocation, immediately after the 56-byte header)
 ///   offset 32: ptr  default_descriptor (static global, or null; never freed here)
 ///   offset 40: ptr  capture_descriptor (static global, or null; never freed here)
 ///   offset 48: ptr  typed_fn `(env, T...) -> R`, valid when the signature id is non-zero
@@ -153,11 +167,8 @@ pub unsafe extern "C" fn lin_closure_release(ptr: *mut u8) {
         return;
     }
     let rc_ptr = ptr as *mut u32;
-    // Zero refcount ⇒ double-release (ownership bug); the decrement below would wrap u32.
-    // Debug/ASan-only guard, no release-build cost.
-    debug_assert!(*rc_ptr > 0, "lin_closure_release: refcount underflow (double free)");
-    *rc_ptr -= 1;
-    if *rc_ptr == 0 {
+    debug_assert!(*rc_ptr > 0 || *rc_ptr >= crate::string::IMMORTAL_RC, "lin_closure_release: refcount underflow (double free)");
+    crate::string::rc_dec_then!(rc_ptr, {
         // Read env_ptr (offset 16), env_size (offset 24), capture descriptor (offset 40).
         let env_ptr = *(ptr.add(16) as *const *mut u8);
         let env_size = *(ptr.add(24) as *const u64);
@@ -167,23 +178,30 @@ pub unsafe extern "C" fn lin_closure_release(ptr: *mut u8) {
         if !env_ptr.is_null() && !cap_desc.is_null() {
             release_captures(env_ptr, cap_desc);
         }
-        // Free the env allocation if present.
-        if !env_ptr.is_null() && env_size > 0 {
-            let env_layout = std::alloc::Layout::from_size_align_unchecked(env_size as usize, 8);
-            std::alloc::dealloc(env_ptr, env_layout);
+        // A closure built with its env in the same allocation points `env_ptr` just past the 56-byte
+        // header and records `env_size == 0` (a separate env always records its non-zero size, so an
+        // env that merely sits next to the closure is never mistaken for an inline one); the env's own offset-0 word holds the env byte size, so
+        // the one block is `56 + env bytes`. Otherwise the env is a separate allocation.
+        let mut total = 56usize;
+        if !env_ptr.is_null() {
+            if env_size == 0 && env_ptr == ptr.add(56) {
+                total += *(env_ptr as *const u64) as usize;
+            } else if env_size > 0 {
+                let env_layout = std::alloc::Layout::from_size_align_unchecked(env_size as usize, 8);
+                std::alloc::dealloc(env_ptr, env_layout);
+            }
         }
-        // Free the closure struct itself (CLOSURE_SIZE = 56 bytes, align 8). Both descriptors
-        // (offsets 32, 40) are static globals and are not freed.
-        let cls_layout = std::alloc::Layout::from_size_align_unchecked(56, 8);
+        // Both descriptors (offsets 32, 40) are static globals and are not freed.
+        let cls_layout = std::alloc::Layout::from_size_align_unchecked(total, 8);
         std::alloc::dealloc(ptr, cls_layout);
-    }
+    });
 }
 
 /// Release each owning capture in `env_ptr` per the capture descriptor `{u32 count, u8 kinds[]}`.
 /// Kind codes mirror `lin_ir::ir::CaptureRelease::code()`:
 ///   0 None (scalar / borrowed var-cell pointer — skip), 1 Str, 2 Array, 3 Object,
 ///   4 Closure, 5 Tagged (boxed TaggedVal*).
-unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
+pub(crate) unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
     let count = *(cap_desc as *const u32) as usize;
     let kinds = cap_desc.add(std::mem::size_of::<u32>());
     for i in 0..count {
@@ -217,6 +235,26 @@ unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
 /// Atomic init-flag: 0=unchecked, 1=checked.
 static RC_COUNT_CHECKED: AtomicBool = AtomicBool::new(false);
 
+/// Out-of-line half of an inline retain for a count at or above `SHARED_FLAG`: atomic for a shared
+/// value, inert for an immortal one.
+#[cfg(feature = "shared-rc")]
+#[no_mangle]
+pub unsafe extern "C" fn lin_rc_shared_retain(ptr: *mut u32) {
+    crate::string::rc_retain_raw(ptr);
+}
+
+/// `lin_rc_retain` for runtime callers: the same effect without the call, the lazy-init check once
+/// it has run, or the statistics store unless `LIN_RC_COUNT` is on.
+#[inline(always)]
+pub(crate) unsafe fn rc_retain_inline(ptr: *mut u32) {
+    if !RC_COUNT_CHECKED.load(Ordering::Relaxed) || RC_COUNT_ENABLED.load(Ordering::Relaxed) {
+        return lin_rc_retain(ptr);
+    }
+    if !ptr.is_null() {
+        crate::string::rc_inc!(ptr);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn lin_rc_retain(ptr: *mut u32) {
     // Lazy init: check env var exactly once.
@@ -232,10 +270,7 @@ pub extern "C" fn lin_rc_retain(ptr: *mut u32) {
             // u32::MAX. Arrays/objects/closures (the other users of this offset-0 refcount) can
             // never reach 2^31 live owners, so the guard never affects them. Mirror of the
             // sentinel guard in lin_string_release.
-            if *ptr >= crate::string::IMMORTAL_RC {
-                return;
-            }
-            *ptr += 1;
+            crate::string::rc_inc!(ptr);
         }
     }
     if RC_COUNT_ENABLED.load(Ordering::Relaxed) {
@@ -255,14 +290,10 @@ pub extern "C" fn lin_rc_release(ptr: *mut u32, size: usize, align: usize) {
         // are released here got decremented out of the immortal range and eventually freed while
         // still referenced → use-after-free (silent heap corruption: e.g. freezing RAPTOR's
         // tripsByRoute Trip graph zeroed the scan). Mirror the retain/sealed-release guard.
-        if *ptr >= crate::string::IMMORTAL_RC {
-            return;
-        }
-        *ptr -= 1;
-        if *ptr == 0 {
+        crate::string::rc_dec_then!(ptr, {
             let layout = std::alloc::Layout::from_size_align_unchecked(size, align);
             std::alloc::dealloc(ptr as *mut u8, layout);
-        }
+        });
     }
 }
 

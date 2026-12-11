@@ -832,10 +832,10 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // A string-keyed read of a UNION receiver (`person["addr"]` over `NP | Err`) is projected the same way
                 // (codegen's tag-dispatch union read finishes with the raw nullable struct, #384), so it is a
                 // NullableRecord too — never a boxed value that a packed record could meet at a phi unconverted.
-                if index_receiver_is_map(obj_ty) || matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_nullable_record_read(obj_ty, key_ty, result_ty) || anyval_int_nullable_record_read(obj_ty, key_ty, result_ty) {
+                if index_receiver_is_map(obj_ty) || array_like_container(obj_ty) || (matches!(obj_ty, Type::Object { sealed: false, .. }) && crate::rc_exact::open_object_key_ty(key_ty)) || union_nullable_record_read(obj_ty, key_ty, result_ty) || anyval_int_nullable_record_read(obj_ty, key_ty, result_ty) {
                     set(seeds, *dst, Repr::Packed(Layout::NullableRecord { fields: nrfields.clone() }));
                 }
-            } else if is_named_nullable_union(result_ty) && matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
+            } else if is_named_nullable_union(result_ty) && array_like_container(obj_ty) {
                 set(seeds, *dst, type_seed(result_ty));
             } else if let Some(f) = sealed_fields(result_ty) {
                 set(seeds, *dst, Repr::Packed(Layout::PackedStruct { fields: f.clone() }));
@@ -1683,24 +1683,31 @@ pub fn assert_flat_nullable(module: &LinModule) {
 /// `TaggedVal*`, produced once at its definition.
 pub fn mark_flat_nullable(module: &mut LinModule) {
     for func in &mut module.functions {
-        let flat = flat_nullable_temps(func);
-        if flat.is_empty() {
-            continue;
-        }
-        if func.repr.len() < func.temp_count as usize {
-            func.repr.resize(func.temp_count as usize, Repr::boxed_opaque());
-        }
-        for t in &flat {
-            let scalar = func.temp_types.get(t).and_then(flat_nullable_scalar).cloned().unwrap();
-            func.repr[t.0 as usize] = Repr::FlatNullable { scalar };
-        }
-        let violations = verify_flat_nullable(func);
-        assert!(
-            violations.is_empty(),
-            "flat-nullable verifier violation(s):\n{}",
-            violations.join("\n")
-        );
+        mark_flat_nullable_fn(func);
     }
+}
+
+/// [`mark_flat_nullable`] for one function. `rc_insert` re-runs it on a function it has rewritten
+/// (`materialize_union_reads`), so a `Scalar | Null` clone of a boxed read is held flat, as the same
+/// `CloneBox` emitted by the lowerer would have been.
+pub fn mark_flat_nullable_fn(func: &mut LinFunction) {
+    let flat = flat_nullable_temps(func);
+    if flat.is_empty() {
+        return;
+    }
+    if func.repr.len() < func.temp_count as usize {
+        func.repr.resize(func.temp_count as usize, Repr::boxed_opaque());
+    }
+    for t in &flat {
+        let scalar = func.temp_types.get(t).and_then(flat_nullable_scalar).cloned().unwrap();
+        func.repr[t.0 as usize] = Repr::FlatNullable { scalar };
+    }
+    let violations = verify_flat_nullable(func);
+    assert!(
+        violations.is_empty(),
+        "flat-nullable verifier violation(s):\n{}",
+        violations.join("\n")
+    );
 }
 
 /// The first instruction or terminator of `func` that is not flat-aware for the flat temp `t` (for the report).
@@ -2239,7 +2246,7 @@ mod tests {
     }
 
     #[test]
-    fn sum_type_gate_rejects_recursive_sub_union() {
+    fn sum_type_gate_admits_recursive_sub_union() {
         // #163: a sub-union whose `Named` children name a DIFFERENT sum (`Neg | Add` of
         // `Ex = Num | Neg | Add`) is not a sum of its own layout: it stays boxed.
         let leaf = |k: &str| {
@@ -2259,7 +2266,8 @@ mod tests {
         assert!(Type::register_sum_alias("Ex163", &ex));
         assert!(super::sum_type_eligible(&ex));
         let op = Type::Union(vec![obj(neg), obj(add)]);
-        assert!(!super::sum_type_eligible(&op), "a recursive sub-union must be boxed");
+        assert!(super::sum_type_eligible(&op), "a recursive sub-union shares its sum layout");
+        assert!(Type::same_sum_tags(&op, &ex));
     }
 
     #[test]
@@ -2745,6 +2753,33 @@ pub fn anyval_int_nullable_record_read(obj_ty: &Type, key_ty: &Type, result_ty: 
         && !lin_check::classify::classify(key_ty).is_boxed_union()
         && key_ty.is_numeric()
         && nullable_sealed_record(result_ty).is_some()
+}
+
+/// An array (or fixed array) `Index` receiver, also behind a union whose only other member is `Null`
+/// (`t["children"]` over a `Tree | Error`, #713). Codegen's array arm reads an element of such a
+/// receiver at its result type (projecting a `T | Null` element box into the raw nullable struct),
+/// so the repr seed, the lowerer's `is_raw_nullable_ptr_expr` and codegen share this predicate.
+pub fn array_like_container(ty: &Type) -> bool {
+    match ty {
+        Type::Array(_) | Type::FixedArray(_) => true,
+        Type::Union(vs) => vs.iter().any(|v| matches!(v, Type::Array(_))) && vs.iter().all(|v| matches!(v, Type::Array(_) | Type::Null)),
+        _ => false,
+    }
+}
+
+/// A recursive record's own array field (`Array(Named(n))`) crossing into a packed array of `n`'s
+/// layout (#710). The field's storage is not fixed by its type (a literal / `fromJson` builds a
+/// tagged 0xFF array, a combinator result keeps its pointer-backed 0xFD form), so the boundary is a
+/// `SealedArrayBox` conversion; codegen converts a tagged source IN PLACE so the field and the packed
+/// param / alias keep one buffer (a write through either is visible through both).
+pub fn named_record_array_into_packed(from: &Type, to: &Type) -> bool {
+    match from {
+        Type::Array(e) => match e.as_ref() {
+            Type::Named(n) => matches!(Type::sealed_array_elem(to), Some(f) if Type::record_alias_has_layout(n, f)),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// True when an `Index` receiver of this static type is a typed `{ K: V }` map, or a union made only

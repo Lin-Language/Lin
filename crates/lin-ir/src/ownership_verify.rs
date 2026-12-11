@@ -88,8 +88,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
     let conv = match intr {
         // ---- Pure reads of a heap value, returning a scalar / borrowed interior ----
         // lin_object_get(obj, key) -> *TaggedVal: reads `obj`, returns a BORROWED pointer INTO the
-        // container (not a fresh +1 — this is exactly why the lowerer must clone before it escapes;
-        // see `own_for_read`). Both operands are read-only. CONFIDENT.
+        // container (not a fresh +1 — this is exactly why `rc_insert` clones it before it escapes).
+        // Both operands are read-only. CONFIDENT.
         ObjectGet => IntrinsicConv::new(vec![Borrow, Borrow], Borrow),
         // lin_object_has(obj, key) -> bool: read-only membership test. CONFIDENT.
         ObjectHas => IntrinsicConv::new(vec![Borrow, Borrow], Own),
@@ -365,7 +365,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // ownership of the running accumulator, releasing the previous one each step and on error
         // (stream.rs:2013 "the caller hands us an owned +1 ref … we own the running accumulator").
         // So init = Own (CONSUMED). s Borrow; retain_closure(f) → Borrow. Fresh boxed U|Error out (Own).
-        // NOTE: the lowerer does NOT `unregister_owned` the init temp — it relies on init being a fresh
+        // NOTE: nothing hands the init temp's reference over explicitly — this relies on init being a fresh
         // transient box (a scalar boxed by codegen, or a fresh-alloc) so there is no scope-registered
         // owner to double-free. See FINDINGS: a NON-fresh heap init (e.g. an owned `var` passed to
         // reduce) would be released by BOTH the runtime and the caller's scope. CONFIDENT on the
@@ -420,6 +420,12 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
 /// fact now lives in the ownership authority alongside the intrinsic table it mirrors
 /// (`ArrayGet` ret `Borrow` for the plain get, fresh +1 for the `_tagged` variant), rather than being
 /// re-derived inline at the RC-insertion site.
+///
+/// A `Borrow` result from an integer-keyed map read points either into the map slot (MIXED values) or
+/// at a per-call-site stack slot that `lin_map_get_int_into` rebuilds a homogeneous scalar into. That
+/// slot is overwritten the next time the same site executes, so the borrowed pointer must not be
+/// consumed after its defining Index instruction runs again (it is read within the instruction
+/// sequence that follows the Index, never carried across a loop back-edge).
 pub fn index_result_convention(obj_ty: &Type, key_ty: &Type) -> Convention {
     if matches!(obj_ty, Type::Map { .. }) {
         return Borrow;
@@ -467,8 +473,7 @@ pub fn index_result_convention(obj_ty: &Type, key_ty: &Type) -> Convention {
 }
 
 /// How codegen takes an INDEPENDENT owning reference to a value of a given slot/cell type — the
-/// single decision the lowerer's owning-read (`own_for_read`) and owning-store (`own_for_store`)
-/// model needs, and which today each re-derives inline from the type shape. A `var` cell / module
+/// single decision an owning read or owning store of a slot needs. A `var` cell / module
 /// global / scope-exit register owns ONE reference to its value; producing that reference depends
 /// only on the value's repr kind:
 ///
@@ -481,11 +486,8 @@ pub fn index_result_convention(obj_ty: &Type, key_ty: &Type) -> Convention {
 /// - `Trivial` — a scalar (`Int`/`Bool`/`Float`/`Null`/sum-node/…): no heap reference exists, so
 ///   owning is a no-op and the value is used unchanged.
 ///
-/// Relocated verbatim (same `is_union_ty` / `is_rc_type` trichotomy, in the same priority order)
-/// from the inline classification in `own_for_read` / `own_for_store` in `lower.rs`, so the
-/// "how do I own a value of this type" fact lives in the ownership authority instead of being
-/// re-derived at each RC-insertion site. The lowerer reads this and emits the matching op, so the
-/// produced IR — and therefore the RC — is byte-identical.
+/// The `is_union_ty` / `is_rc_type` trichotomy, so the "how do I own a value of this type" fact lives
+/// in the ownership authority instead of being re-derived at each site that needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwningStrategy {
     /// Boxed union/Json value: own via `CloneBox`.
@@ -496,9 +498,8 @@ pub enum OwningStrategy {
     Trivial,
 }
 
-/// THE authority for `OwningStrategy` — see the enum doc. Mirrors `lower::own_for_read` /
-/// `lower::own_for_store`: union check FIRST (the two type sets are disjoint, so priority is not
-/// load-bearing, but it is preserved verbatim), then concrete-rc, else trivial.
+/// THE authority for `OwningStrategy` — see the enum doc. Union check FIRST (the two type sets are
+/// disjoint, so priority is not load-bearing), then concrete-rc, else trivial.
 pub fn owning_strategy(ty: &Type) -> OwningStrategy {
     if is_union_owning_ty(ty) {
         OwningStrategy::Clone
@@ -519,185 +520,6 @@ fn is_union_owning_ty(ty: &Type) -> bool {
 // Delegates to the shared `ir::is_concrete_rc_ty`; the alias keeps call-site names stable.
 fn is_concrete_rc_ty(ty: &Type) -> bool {
     crate::ir::is_concrete_rc_ty(ty)
-}
-
-/// Whether the box/unbox `Coerce` emitted across the union boundary produces a `dst` that ALIASES the
-/// source `arg`'s inner heap payload — i.e. whether `lower::record_escape_alias(dst, arg)` must fire.
-/// This is the single ownership fact the lowerer's union-boundary `Coerce` arm needs: when the coerced
-/// box and the source share the SAME inner heap pointer, that source must be treated as KEPT whenever
-/// the box is threaded into a self-tail-call param slot (releasing it on the back-edge would free the
-/// inner pointer the slot now holds → double-free); when they do NOT share an inner pointer, the
-/// source is a genuine orphan after the `Coerce` and must be released before the back-edge (aliasing it
-/// would leak it every iteration).
-///
-/// Two directions, exactly one of which applies inside the `is_union_ty(param) != is_union_ty(arg)`
-/// arm (the boolean inequality guarantees exactly one operand is a union):
-///
-/// - **UNBOX** (union `arg` → concrete `param`): alias iff the unboxed payload is a HEAP pointer
-///   (`is_rc_type(param)`) — that pointer is what lands in the param slot, so the source box is kept.
-///   A SCALAR unbox (`param` not rc) reads the value OUT of the box, leaving the box a genuine orphan
-///   → do NOT alias (else a 16-byte `TaggedVal` leaks per loop iteration).
-/// - **WIDEN** (concrete `arg` → union `param`): the `box_*` wraps the inner WITHOUT bumping its rc, so
-///   the box `dst` aliases `arg`'s inner — alias it so the inner survives a back-edge. EXCEPTION: a
-///   SEALED scalar record arg is materialized to a FRESH independent `LinObject` (its heap fields
-///   retained), so the box does NOT alias the source struct; the source is a genuine orphan and must be
-///   released → do NOT alias (else the whole packed struct + its String/array fields leak per iteration,
-///   the RAPTOR `Trip | Null` RANGE-phase scaling leak).
-///
-/// Relocated VERBATIM from the two inline `record_escape_alias` gates in `lower::lower_coerce_arg`
-/// (the box/unbox arm). `is_union_ty` / `is_rc_type` are mirrored here as `is_union_owning_ty` /
-/// `is_concrete_rc_ty`; the one predicate that lives only in `lower` — `is_sealed_scalar_repr`, a
-/// recursive sealed-field tree that must stay codegen's single source of truth — is passed in by the
-/// caller as `arg_is_sealed_scalar_repr` rather than re-derived here (re-deriving it would fork that
-/// gate). The lowerer reads this and emits (or skips) the same `record_escape_alias`, so the resulting
-/// IR — and therefore the RC — is byte-identical.
-pub fn escape_alias_convention(arg_ty: &Type, param_ty: &Type, arg_is_sealed_scalar_repr: bool) -> bool {
-    let arg_union = is_union_owning_ty(arg_ty);
-    let param_union = is_union_owning_ty(param_ty);
-    // UNBOX: union arg → concrete heap param.
-    if arg_union && !param_union && is_concrete_rc_ty(param_ty) {
-        return true;
-    }
-    // WIDEN: concrete heap arg → union param, excluding the sealed-record materialize case.
-    if !arg_union && param_union && is_concrete_rc_ty(arg_ty) && !arg_is_sealed_scalar_repr {
-        return true;
-    }
-    false
-}
-
-/// How the lowerer must balance the refcount of a value being STORED into a container that takes
-/// ownership of one reference (an array element, an object field, a `push` / `set`). This is the
-/// single ownership fact the lowerer's `transfer_into_container` site needs: when a value flows into
-/// a slot, does it flow in BY MOVE (the source already holds the only +1 — drop it from the owning
-/// scope so scope-exit does not also free it, the container's drop accounts for it), does it need a
-/// fresh +1 RETAIN (a shared/borrowed heap value — so the slot's copy and the original owner each
-/// release independently), or is there NOTHING to balance (a scalar, or a retain-semantics union op
-/// whose runtime already took its own inner reference)?
-///
-/// Three outcomes, decided in this priority order (preserved verbatim from the inline gate):
-///
-/// - **`Nothing`** — either the value is not refcounted (`!needs_owning`: a scalar / sum node),
-///   OR it is a UNION element flowing into a RETAIN-semantics op (`is_union && !op_consumes`):
-///   `Push` (`lin_push_dyn`) / `object_set` RETAIN the boxed value's inner payload, so the slot
-///   gets its own reference and the source box stays owned by its current owner — there is nothing
-///   to balance at this site.
-/// - **`Transfer`** — the source is a FRESH allocation (`source_is_fresh_alloc`) that already holds
-///   the only +1: MOVE it into the slot by un-registering the temp from the owning scope so
-///   scope-exit will not double-free it (the container's drop now accounts for that reference).
-/// - **`Retain`** — a BORROWED / shared heap value (e.g. a `LocalGet`): take an independent +1 so
-///   the container's copy and the original owner can each release exactly once.
-///
-/// `op_consumes_union` records whether the container op, for a UNION element, MOVES the box into the
-/// slot (raw struct copy, no inner retain — `lin_array_set`) rather than retaining the inner
-/// (`Push` / `object_set`). For a CONCRETE rc element every op consumes (codegen never retains a
-/// concrete element on insert), so `op_consumes_union` is irrelevant there and the fresh-vs-borrowed
-/// split applies regardless.
-///
-/// Relocated VERBATIM from the inline three-way branch in `lower::transfer_into_container`.
-/// `needs_owning` / `is_union_ty` are mirrored here as `needs_owning_insert` (= `is_concrete_rc_ty`
-/// ∨ `is_union_owning_ty`) / `is_union_owning_ty`; the one predicate that lives only in `lower` —
-/// `expr_is_fresh_alloc`, a recursive walk over the SOURCE AST that has no business in `lin-ir`'s
-/// ownership authority — is computed by the caller and passed in as `source_is_fresh_alloc` (exactly
-/// as `escape_alias_convention` takes `is_sealed_scalar_repr` by argument). The lowerer reads this
-/// and performs the matching action (un-register / `Retain` / nothing), so the resulting IR — and
-/// therefore the RC — is byte-identical.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContainerInsert {
-    /// Nothing to balance: a scalar, or a union element a retain-semantics op already +1'd.
-    Nothing,
-    /// Fresh +1 source: MOVE it in by un-registering the temp from the owning scope.
-    Transfer,
-    /// Borrowed/shared heap value: take an independent `Retain` (+1) so each owner frees once.
-    Retain,
-}
-
-/// THE authority for `ContainerInsert` — see the enum doc. Mirrors `lower::transfer_into_container`
-/// branch-for-branch: not-owning OR retain-semantics-union ⇒ `Nothing`; else fresh ⇒ `Transfer`,
-/// else borrowed ⇒ `Retain`.
-pub fn container_insert_convention(elem_ty: &Type, op_consumes_union: bool, source_is_fresh_alloc: bool) -> ContainerInsert {
-    if !needs_owning_insert(elem_ty) {
-        return ContainerInsert::Nothing;
-    }
-    if is_union_owning_ty(elem_ty) && !op_consumes_union {
-        // Retain-semantics op (Push / object_set): the runtime took its own inner reference; the
-        // source box stays owned by its current owner. Nothing to balance here.
-        return ContainerInsert::Nothing;
-    }
-    if source_is_fresh_alloc {
-        ContainerInsert::Transfer
-    } else {
-        ContainerInsert::Retain
-    }
-}
-
-/// A type that participates in container-insert ownership balancing — concrete rc OR boxed union.
-/// Mirrors `lower::needs_owning` (= `is_rc_type` ∨ `is_union_ty`).
-fn needs_owning_insert(ty: &Type) -> bool {
-    is_concrete_rc_ty(ty) || is_union_owning_ty(ty)
-}
-
-/// Whether widening a value of `value_ty` into a `slot_ty` cell/slot (a `var` init, a captured-heap
-/// `CellSet`, a module-global `GlobalValSet`) produces a FRESH, DISTINCT 16-byte `TaggedVal*` shell
-/// whose inner payload's ownership lives ELSEWHERE — so the shell must be reclaimed (`FreeBoxShell`
-/// → `lin_tagged_free_box`) once its bytes have been move-copied/cloned into the owned store(s).
-///
-/// This is the single ownership fact the lowerer's box-shell-reclaim sites need. When a CONCRETE
-/// value is stored into a UNION/Json slot whose representation differs, `coerce_to_slot_type`
-/// allocates a fresh transient box wrapping the raw value; the raw value keeps its OWN +1 (released
-/// at scope exit), and the owning-store / owning-read clones produce the slot's and the result's
-/// independent references. The transient box is then an ORPHAN: its 16-byte shell is unreferenced,
-/// its inner is owned by the raw value's scope-exit release — so freeing ONLY the shell
-/// (`lin_tagged_free_box` never touches the inner) exactly balances it, and without it the shell
-/// leaks per store (`var x: Json = 1_000_000` / a `var`/global reassignment to a concrete value).
-///
-/// True iff the slot is a boxed union (`is_union_owning_ty`), the value is NOT already a union (so a
-/// new box really is allocated rather than the existing box forwarded), AND their representations
-/// differ (`repr_differs`). When the slot is concrete (no union box made) or the value is already a
-/// boxed union (the box is a clone/forward owned elsewhere) the result is `false` — nothing to free.
-///
-/// Relocated VERBATIM from the three identical inline `made_fresh_box` gates that drive the
-/// `FreeBoxShell` reclaim in `lower.rs` (`coerce_and_own_store`, the captured-cell `LocalSet`, and
-/// the module-global `LocalSet`): `is_union_ty(slot) && !is_union_ty(value) && type_repr_differs(value, slot)`.
-/// `is_union_ty` is mirrored here as `is_union_owning_ty`; the one predicate that lives only in
-/// `lower` — `type_repr_differs`, a deep recursive walk entangled with `is_sealed_scalar_repr` /
-/// `repr::sum_type_eligible` / `param_elem_is_boxed_repr` that must stay codegen's single source of
-/// truth — is computed by the caller and passed in as `repr_differs` (exactly as
-/// `escape_alias_convention` takes `is_sealed_scalar_repr` and `container_insert_convention` takes
-/// `source_is_fresh_alloc` by argument). The lowerer reads this and emits (or skips) the same
-/// `FreeBoxShell`, so the resulting IR — and therefore the RC — is byte-identical.
-pub fn box_shell_reclaim(value_ty: &Type, slot_ty: &Type, repr_differs: bool) -> bool {
-    is_union_owning_ty(slot_ty) && !is_union_owning_ty(value_ty) && repr_differs
-}
-
-/// Whether widening a value of `value_ty` into a UNION/Json `slot_ty` slot that a BINDING owns
-/// directly (the box IS the value the slot holds — no clone) produces a fresh union box that takes
-/// over the source's +1 inner reference, so the lowerer must MOVE that reference: `unregister_owned`
-/// the raw source (its single +1 transfers INTO the box) and `register_owned` the box for the
-/// binding's scope-exit release.
-///
-/// This is the BINDING sibling of `box_shell_reclaim` (the CELL/global case). There the slot owns a
-/// CLONE of the box, so the transient shell is reclaimed (`FreeBoxShell`) and the raw keeps its own
-/// reference. Here the slot owns the box ITSELF, so there is no shell to reclaim — instead the box
-/// becomes the union representation and the inner's single +1 is moved from the raw into the box
-/// (`coerce_to_slot_type_owning_bind`'s `made_fresh_box` arm: `unregister_owned(raw)` +
-/// `register_owned(box)`). Without the move the inner is owned twice (raw scope-exit AND the box's
-/// `lin_tagged_release`) → double-free; without the register the box's shell + inner leak.
-///
-/// True iff the slot is a boxed union (`is_union_owning_ty`), the value is a CONCRETE refcounted heap
-/// value (`is_concrete_rc_ty` — this is the load-bearing difference from `box_shell_reclaim`, which
-/// also fires on a SCALAR value whose box carries no inner heap +1 to move), the value is NOT already
-/// a union (so a new box really is allocated rather than the existing box forwarded), AND their
-/// representations differ (`repr_differs`).
-///
-/// Relocated VERBATIM from the inline `made_fresh_box` gate in `coerce_to_slot_type_owning_bind`:
-/// `is_union_ty(slot) && !is_union_ty(value) && is_rc_type(value) && type_repr_differs(value, slot)`.
-/// `is_union_ty` / `is_rc_type` are mirrored here as `is_union_owning_ty` / `is_concrete_rc_ty`; the
-/// lower-only `type_repr_differs` is computed by the caller and passed in as `repr_differs` (exactly
-/// as `box_shell_reclaim` and `escape_alias_convention` take their lower-only predicates by argument).
-/// The lowerer reads this and performs the same `unregister_owned`/`register_owned` move, so the
-/// resulting IR — and therefore the RC — is byte-identical.
-pub fn bound_box_moves_inner(value_ty: &Type, slot_ty: &Type, repr_differs: bool) -> bool {
-    is_union_owning_ty(slot_ty) && !is_union_owning_ty(value_ty) && is_concrete_rc_ty(value_ty) && repr_differs
 }
 
 // ===========================================================================
@@ -813,7 +635,7 @@ fn infer_fn(func: &mut LinFunction) {
     func.param_conventions = convs;
 
     // Return convention: today's lowering always normalizes an escaping result to an owned +1
-    // (interior pointers are cloned via `own_for_read`/`CloneBox` before they escape; fresh allocs
+    // (`rc_insert` clones interior pointers with `CloneBox` before they escape; fresh allocs
     // are +1). So the honest inference is `Own` for every function — and that is also the
     // conservative default that keeps behaviour unchanged. We KEEP it Own and document (FINDINGS)
     // that genuine borrow-returns do not arise in the current IR because the lowerer pre-clones.
@@ -1059,9 +881,8 @@ fn verify_fn(func: &LinFunction, out: &mut Vec<Violation>) {
     // (`b2e6d35`, `9a1a735`): the lowerer emitted the only release of a per-iteration allocation
     // into the dead `tco_post` continuation after a diverging TailCall, so it never ran → leak.
     //
-    // CRUCIAL refinement: post-fix, the lowerer STILL pops scopes into the dead post block (those
-    // releases are now harmless DUPLICATES because `release_owned_for_tail_call` emits the real
-    // release on the LIVE back-edge block first). A naive "any RC in a dead block" check would flag
+    // CRUCIAL refinement: a release can still land in the dead post block as a harmless DUPLICATE of
+    // the real release on the LIVE back-edge block. A naive "any RC in a dead block" check would flag
     // every tail-recursive function. So we only flag a dead-block release whose temp has NO
     // reachable release — exactly the unbalanced-allocation leak, not the harmless duplicate.
     // A Retain in a dead block is pure dead code (never runs ⇒ never over-retains) and is ignored.
@@ -1087,12 +908,11 @@ fn verify_fn(func: &LinFunction, out: &mut Vec<Violation>) {
     // A temp passed as a self-`TailCall` argument has its ownership TRANSFERRED into the next
     // iteration's parameter slot. Codegen's TCO release-old machinery (the `tco_owns` alias-compare)
     // frees the PRIOR slot value before the back-edge store, and the final iteration's value is
-    // freed at teardown — so there is intentionally NO reachable `Release` instruction for it, and
-    // the lowerer's scope-exit Release lands (harmlessly) in the dead `tco_post` block. Treating a
+    // freed at teardown — so there is intentionally NO reachable `Release` instruction for it. Treating a
     // tail-call arg as "released via slot transfer" is what makes Check 1 precise: without this it
     // false-positives on EVERY tail-recursive function that threads an owned value (e.g. RAPTOR's
     // `scanBack` lastFound, `scanRounds` markedStops). These are NOT leaks; the transfer + release-old
-    // balances them. See `lower::release_owned_for_tail_call`.
+    // balances them.
     for block in &func.blocks {
         if let Terminator::TailCall { args, .. } = &block.terminator {
             for a in args {
@@ -1496,87 +1316,4 @@ mod tests {
         assert_eq!(intrinsic_conventions(&Intrinsic::ToJson).unwrap().params, vec![Convention::Borrow]);
     }
 
-    /// `escape_alias_convention` mirrors the two former inline `record_escape_alias` gates in
-    /// `lower::lower_coerce_arg`'s box/unbox arm. Pin each decision so a future edit cannot drift it.
-    #[test]
-    fn escape_alias_unbox_and_widen_gates() {
-        let arr = Type::Array(Box::new(Type::Int32));
-        let json = Type::TypeVar(u32::MAX); // a union/boxed view
-        // UNBOX union arg → concrete HEAP param: alias.
-        assert!(escape_alias_convention(&json, &arr, false));
-        // UNBOX union arg → concrete SCALAR param: do NOT alias (box is orphaned).
-        assert!(!escape_alias_convention(&json, &Type::Int32, false));
-        // WIDEN concrete heap arg → union param, non-sealed: alias.
-        assert!(escape_alias_convention(&arr, &json, false));
-        // WIDEN concrete heap arg → union param, SEALED record source: do NOT alias (materialized).
-        assert!(!escape_alias_convention(&arr, &json, true));
-        // Same-side (both concrete / both union): not in the box/unbox arm → never alias.
-        assert!(!escape_alias_convention(&arr, &arr, false));
-        assert!(!escape_alias_convention(&json, &json, false));
-    }
-
-    /// `container_insert_convention` mirrors the three-way branch in `lower::transfer_into_container`.
-    /// Pin each outcome so a future edit cannot drift the fresh-vs-retain (move-vs-+1) decision.
-    #[test]
-    fn container_insert_three_way() {
-        let arr = Type::Array(Box::new(Type::Int32));
-        let json = Type::TypeVar(u32::MAX); // a union/boxed view
-        // Non-owning scalar: nothing to balance, regardless of op/fresh.
-        assert_eq!(container_insert_convention(&Type::Int32, true, true), ContainerInsert::Nothing);
-        assert_eq!(container_insert_convention(&Type::Int32, false, false), ContainerInsert::Nothing);
-        // Union element into a RETAIN-semantics op (op_consumes=false): nothing — runtime +1'd inner.
-        assert_eq!(container_insert_convention(&json, false, true), ContainerInsert::Nothing);
-        assert_eq!(container_insert_convention(&json, false, false), ContainerInsert::Nothing);
-        // Union element into a CONSUMING op: fresh ⇒ transfer, borrowed ⇒ retain.
-        assert_eq!(container_insert_convention(&json, true, true), ContainerInsert::Transfer);
-        assert_eq!(container_insert_convention(&json, true, false), ContainerInsert::Retain);
-        // Concrete rc element: op_consumes irrelevant; fresh ⇒ transfer, borrowed ⇒ retain.
-        assert_eq!(container_insert_convention(&arr, false, true), ContainerInsert::Transfer);
-        assert_eq!(container_insert_convention(&arr, false, false), ContainerInsert::Retain);
-        assert_eq!(container_insert_convention(&arr, true, true), ContainerInsert::Transfer);
-        assert_eq!(container_insert_convention(&arr, true, false), ContainerInsert::Retain);
-    }
-
-    /// `box_shell_reclaim` mirrors the three identical inline `made_fresh_box` gates that drive the
-    /// `FreeBoxShell` reclaim in `lower.rs` (`coerce_and_own_store`, the captured-cell + global
-    /// `LocalSet`): `is_union_ty(slot) && !is_union_ty(value) && type_repr_differs`. Pin each outcome
-    /// so a future edit cannot drift the fresh-distinct-shell-must-be-reclaimed decision.
-    #[test]
-    fn box_shell_reclaim_widen_gate() {
-        let arr = Type::Array(Box::new(Type::Int32));
-        let json = Type::TypeVar(u32::MAX); // a union/boxed slot view
-        // Concrete value → union slot, repr differs (a fresh box really made): reclaim the shell.
-        assert!(box_shell_reclaim(&arr, &json, true));
-        assert!(box_shell_reclaim(&Type::Int32, &json, true));
-        // Same case but repr does NOT differ (no box made — caller's type_repr_differs said so):
-        // nothing to free.
-        assert!(!box_shell_reclaim(&arr, &json, false));
-        // Slot is concrete (not a union): no union box is ever made → never reclaim.
-        assert!(!box_shell_reclaim(&arr, &arr, true));
-        // Value is ALREADY a union (the box is a clone/forward owned elsewhere): never reclaim here.
-        assert!(!box_shell_reclaim(&json, &json, true));
-    }
-
-    /// `bound_box_moves_inner` mirrors the inline `made_fresh_box` gate in
-    /// `lower::coerce_to_slot_type_owning_bind`:
-    /// `is_union_ty(slot) && !is_union_ty(value) && is_rc_type(value) && type_repr_differs`. Pin each
-    /// outcome — in particular the SCALAR difference from `box_shell_reclaim` (the load-bearing
-    /// `is_rc_type` conjunct) — so a future edit cannot drift the inner-+1-move decision.
-    #[test]
-    fn bound_box_moves_inner_gate() {
-        let arr = Type::Array(Box::new(Type::Int32));
-        let json = Type::TypeVar(u32::MAX); // a union/boxed slot view
-        // Concrete RC value → union slot, repr differs: the box takes the inner +1 → move it.
-        assert!(bound_box_moves_inner(&arr, &json, true));
-        // SCALAR value → union slot: box_shell_reclaim fires here, but bound_box_moves_inner does NOT
-        // (no inner heap +1 to move — the box wraps copied scalar bytes). THE load-bearing difference.
-        assert!(!bound_box_moves_inner(&Type::Int32, &json, true));
-        assert!(box_shell_reclaim(&Type::Int32, &json, true)); // contrast
-        // repr does NOT differ (no box made): nothing to move.
-        assert!(!bound_box_moves_inner(&arr, &json, false));
-        // Slot is concrete (not a union): no union box ever made → never move.
-        assert!(!bound_box_moves_inner(&arr, &arr, true));
-        // Value is ALREADY a union (box is a clone/forward owned elsewhere): never move here.
-        assert!(!bound_box_moves_inner(&json, &json, true));
-    }
 }

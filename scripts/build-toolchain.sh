@@ -97,9 +97,13 @@ say "building lin-runtime for $TARGET (release)"
 # inline across the whole crate: the archive shrinks ~20% with no behaviour change. Do NOT add
 # `lto` (fat LTO roughly doubles the archive) or `panic=abort` (the runtime unwinds faults to the
 # async boundary's catch_unwind).
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release -p lin-runtime --target "$TARGET"
+# `lin-runtime-shared` is the same sources with atomic shared refcounts: `lin build` links it only for
+# programs that spawn threads, so every other program runs on the plain archive unchanged.
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 cargo build --release -p lin-runtime -p lin-runtime-shared --target "$TARGET"
 RUNTIME="$TARGET_DIR/$TARGET/release/liblin_runtime.a"
+RUNTIME_SHARED="$TARGET_DIR/$TARGET/release/liblin_runtime_shared.a"
 [ -f "$RUNTIME" ] || die "cargo did not produce $RUNTIME"
+[ -f "$RUNTIME_SHARED" ] || die "cargo did not produce $RUNTIME_SHARED"
 
 # ---- 4. assemble -------------------------------------------------------------------------------
 say "assembling toolchain in $OUT"
@@ -110,15 +114,18 @@ for f in crt1.o crti.o crtn.o crtbegin.o crtend.o libc.a libunwind.a; do
   cp "$src" "$OUT/sysroot/$f"
 done
 cp "$RUNTIME" "$OUT/sysroot/liblin_runtime.a"
+cp "$RUNTIME_SHARED" "$OUT/sysroot/liblin_runtime_shared.a"
 # Trim size (best-effort). The prebuilt musl std/compiler_builtins members carry ~10 MB of embedded
 # LLVM bitcode (.llvmbc) that a non-LTO native link never reads; drop it, plus the DWARF.
-if command -v objcopy >/dev/null 2>&1; then
-  objcopy --remove-section=.llvmbc --strip-debug "$OUT/sysroot/liblin_runtime.a" \
-    || { command -v strip >/dev/null 2>&1 && strip --strip-debug "$OUT/sysroot/liblin_runtime.a"; } \
-    || printf 'warning: could not shrink the runtime archive\n' >&2
-elif command -v strip >/dev/null 2>&1; then
-  strip --strip-debug "$OUT/sysroot/liblin_runtime.a" || printf 'warning: could not strip the runtime archive\n' >&2
-fi
+for archive in "$OUT/sysroot/liblin_runtime.a" "$OUT/sysroot/liblin_runtime_shared.a"; do
+  if command -v objcopy >/dev/null 2>&1; then
+    objcopy --remove-section=.llvmbc --strip-debug "$archive" \
+      || { command -v strip >/dev/null 2>&1 && strip --strip-debug "$archive"; } \
+      || printf 'warning: could not shrink %s\n' "$archive" >&2
+  elif command -v strip >/dev/null 2>&1; then
+    strip --strip-debug "$archive" || printf 'warning: could not strip %s\n' "$archive" >&2
+  fi
+done
 
 # ---- 5. licences + stamp -----------------------------------------------------------------------
 cp scripts/toolchain-NOTICE.txt "$OUT/LICENSES/NOTICE.txt"

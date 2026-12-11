@@ -2,3 +2,465 @@
 
 #[allow(unused_imports)]
 use super::*;
+
+const PUSH_RECORD_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { push, length } from "std/array"
+type Tok = { "kind": Int32, "text": String }
+val mk = (i: Int32): Tok => { "kind": i % 5, "text": "t${toString(i)}" }
+val build = (n: Int32): Tok[] =>
+  val toks: Tok[] = []
+  range(0, n).for(i => push(toks, mk(i)))
+  toks
+val usedAfter = (n: Int32): Int32 =>
+  val toks: Tok[] = []
+  val t = mk(n)
+  push(toks, t)
+  push(toks, t)
+  toks.length() + t["text"].length() + toks[1]["kind"]
+val viaLocal = (n: Int32): Int32 =>
+  val toks: Tok[] = []
+  range(0, n).for(i =>
+    val t = mk(i)
+    if i % 2 == 0 then push(toks, t) else push(toks, mk(i + 1))
+  )
+  toks.length() + toks[0]["text"].length()
+var total: Int64 = 0
+range(0, 600).for(i =>
+  val a = build(5)
+  total = total + a.length() + a[4]["text"].length() + usedAfter(i) + viaLocal(4)
+)
+print(toString(total))
+print(build(3)[2]["text"])
+"#;
+
+#[test]
+fn test_push_of_a_last_use_record_into_a_record_array_takes_over_the_reference() {
+    let out = run(PUSH_RECORD_SRC);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0], "12490");
+    assert_eq!(out[1], "t2");
+    let few = leak_counts_with_leak_runtime_env(PUSH_RECORD_SRC, "push_rec_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&PUSH_RECORD_SRC.replace("range(0, 600)", "range(0, 1200)"), "push_rec_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "pushed records leaked per iteration");
+    }
+}
+
+const CONST_EMPTY_DEFAULT_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+
+type Row = { "id": Int64, "tags": String[] | Null }
+
+val rows: Row[] = [{ "id": 1, "tags": null }, { "id": 2, "tags": ["a", "b"] }, { "id": 3, "tags": null }]
+var sum: Int64 = 0
+range(0, 200).for(i =>
+  val r = rows[i % 3]
+  val t: String[] = r["tags"] ?? []
+  sum = sum + t.length()
+)
+print(toString(sum))
+"#;
+
+#[test]
+fn test_empty_array_default_read_only_is_a_shared_constant() {
+    assert_eq!(run(CONST_EMPTY_DEFAULT_SRC), vec!["134"]);
+    let ws = workspace_root();
+    let src = ws.join("target/lin_const_empty_default.lin");
+    let bin = ws.join("target/lin_const_empty_default");
+    let ll_path = ws.join("target/lin_const_empty_default.ll");
+    fs::write(&src, CONST_EMPTY_DEFAULT_SRC).unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ll = fs::read_to_string(&ll_path).unwrap();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_file(&ll_path);
+    assert!(ll.contains("__imm_empty_arr_255"), "the read-only `?? []` default must use the immortal constant");
+}
+
+#[test]
+fn test_empty_array_default_read_only_allocates_nothing_per_iteration() {
+    let few = CONST_EMPTY_DEFAULT_SRC.replace("range(0, 200)", "range(0, 30)");
+    let many = CONST_EMPTY_DEFAULT_SRC.replace("range(0, 200)", "range(0, 3000)");
+    let (Some((_, t_few)), Some((_, t_many))) = (
+        leak_counts_with_leak_runtime_env(&few, "const_empty_few", &[]),
+        leak_counts_with_leak_runtime_env(&many, "const_empty_many", &[]),
+    ) else {
+        return;
+    };
+    assert_eq!(t_few, t_many, "iterations must not allocate: {t_few} vs {t_many}");
+}
+
+#[test]
+fn test_empty_array_default_that_is_pushed_to_stays_a_fresh_array() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+
+val grow = (xs: String[] | Null): Int32 =>
+  val t: String[] = xs ?? []
+  push(t, "x")
+  push(t, "y")
+  t.length()
+
+val a = grow(null)
+val b = grow(null)
+val c = grow(["q"])
+print(toString(a))
+print(toString(b))
+print(toString(c))
+"#;
+    assert_eq!(run(src), vec!["2", "2", "3"]);
+}
+
+#[test]
+fn test_empty_array_default_copy_mutation_does_not_touch_the_constant() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+
+val dflt = (xs: Int32[] | Null): Int32[] => xs ?? []
+val a = dflt(null)
+push(a, 5)
+val b = dflt(null)
+print(toString(a.length()))
+print(toString(b.length()))
+"#;
+    assert_eq!(run(src), vec!["1", "0"]);
+}
+
+#[test]
+fn test_empty_array_default_escaping_to_a_worker_stays_a_heap_array() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+import { length } from "std/array"
+
+val sizer = worker((xs: String[]): Int32 => xs.length(), () => null)
+val pick = (tags: String[] | Null): Int32 | Error =>
+  val t: String[] = tags ?? []
+  request(sizer, t)
+print(toString(pick(null)))
+print(toString(pick(["a", "b"])))
+print(toString(pick(null)))
+close(sizer)
+"#;
+    assert_eq!(run(src), vec!["0", "2", "0"]);
+}
+
+const CONST_TABLE_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+val daysIn = (m: Int32): Int32 =>
+  val table = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  table[m]
+
+val scale = (i: Int32): Float64 =>
+  val t: Float64[] = [0.5, 1.5, 2.25]
+  t[i % 3]
+
+val small = (i: Int32): UInt8 =>
+  val t: UInt8[] = [7, 200, 255]
+  t[i % 3]
+
+var sum: Int64 = 0
+var fsum: Float64 = 0.0
+var bsum: Int64 = 0
+range(0, 3000).for(i =>
+  sum = sum + daysIn(i % 12)
+  fsum = fsum + scale(i)
+  bsum = bsum + small(i)
+)
+print(toString(sum))
+print(toString(fsum))
+print(toString(bsum))
+"#;
+
+#[test]
+fn test_constant_scalar_table_read_by_index_is_a_shared_constant() {
+    assert_eq!(run(CONST_TABLE_SRC), vec!["91250", "4250.0", "462000"]);
+    let ws = workspace_root();
+    let src = ws.join("target/lin_const_table.lin");
+    let bin = ws.join("target/lin_const_table");
+    let ll_path = ws.join("target/lin_const_table.ll");
+    fs::write(&src, CONST_TABLE_SRC).unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ll = fs::read_to_string(&ll_path).unwrap();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_file(&ll_path);
+    for (tag, what) in [(lin_common::tags::TAG_INT32, "Int32"), (lin_common::tags::TAG_FLOAT64, "Float64"), (lin_common::tags::TAG_UINT8, "UInt8")] {
+        assert!(ll.contains(&format!("@__imm_arr_{tag}_")), "the {what} table must be an immortal constant");
+    }
+}
+
+#[test]
+fn test_constant_scalar_table_allocates_nothing_per_call() {
+    let few = CONST_TABLE_SRC.replace("range(0, 3000)", "range(0, 30)");
+    let many = CONST_TABLE_SRC.replace("range(0, 3000)", "range(0, 1000)");
+    let (Some((_, t_few)), Some((_, t_many))) = (
+        leak_counts_with_leak_runtime_env(&few, "const_table_few", &[]),
+        leak_counts_with_leak_runtime_env(&many, "const_table_many", &[]),
+    ) else {
+        return;
+    };
+    assert!(t_many <= t_few + 4, "calls must not allocate: {t_few} vs {t_many}");
+}
+
+#[test]
+fn test_constant_scalar_table_that_is_written_stays_a_fresh_array() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+
+val grown = (): Int32 =>
+  val t = [1, 2, 3]
+  push(t, 4)
+  t.length()
+
+val setFirst = (): Int32 =>
+  val t = [10, 20, 30]
+  t[0] = t[0] + 5
+  t[0]
+
+val aliased = (): Int32 =>
+  val t = [1, 2, 3]
+  val u = t
+  u[2] = 99
+  t[2]
+
+val bump = (xs: Int32[]): Int32 =>
+  xs[1] = xs[1] + 1
+  xs[1]
+
+val viaCall = (): Int32 =>
+  val t = [5, 6, 7]
+  bump(t)
+
+print(toString(grown()))
+print(toString(grown()))
+print(toString(setFirst()))
+print(toString(setFirst()))
+print(toString(aliased()))
+print(toString(aliased()))
+print(toString(viaCall()))
+print(toString(viaCall()))
+"#;
+    assert_eq!(run(src), vec!["4", "4", "15", "15", "99", "99", "7", "7"]);
+}
+
+#[test]
+fn test_constant_scalar_table_out_of_bounds_index_still_faults() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val pick = (i: Int32): Int32 =>
+  val t = [1, 2, 3]
+  t[i]
+
+print(toString(pick(1)))
+print(toString(pick(3)))
+"#;
+    let err = run_expect_err(src);
+    assert!(err.to_lowercase().contains("index") || err.to_lowercase().contains("bounds"), "{err}");
+}
+
+#[test]
+fn test_constant_scalar_table_escaping_to_a_worker_stays_a_heap_array() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { worker, request, close } from "std/async"
+
+val total = worker((xs: Int32[]): Int32 => xs[0] + xs[1] + xs[2], () => null)
+val go = (): Int32 | Error =>
+  val t = [1, 2, 3]
+  request(total, t)
+print(toString(go()))
+print(toString(go()))
+close(total)
+"#;
+    assert_eq!(run(src), vec!["6", "6"]);
+}
+
+#[test]
+fn test_range_reduce_counts_without_materialising_the_range() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, reduce } from "std/iter"
+val lo: Int64 = 3
+val hi: Int64 = 8
+val r = range(0, 5)
+print(toString(range(0, 5).reduce(0, (a, x) => a + x)))
+print(toString(range(5, 0).reduce(0, (a, x) => a + x)))
+print(toString(range(-3, 2).reduce(0, (a, x) => a + x)))
+print(toString(range(2, 2).reduce(7, (a, x) => a + x)))
+print(toString(range(lo, hi).reduce(0i64, (a, x) => a + x)))
+print(toString(range(0, 6).map(x => x * 2).filter(x => x % 4 == 0).reduce(0i64, (a, x) => a + x)))
+print(toString(range(10, 14).reduce(0, (a, x, i) => a + x * i)))
+print(toString(range(10, 14).map((x, i) => x + i).reduce(0, (a, x) => a + x)))
+print(toString(r.reduce(0, (a, x) => a + x) + r.reduce(0, (a, x) => a + x)))
+print(toString(range(0, 5).map(x => x * x).reduce(0.5, (a, x) => a + x)))
+"#;
+    assert_eq!(run(src), vec!["10", "0", "-5", "7", "25", "12", "74", "52", "20", "30.5"]);
+}
+
+#[test]
+fn test_map_preallocates_the_result_without_changing_it() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map } from "std/iter"
+import { length } from "std/array"
+type P = { "id": Int32, "w": Int32 }
+val empty: Int32[] = []
+val big: Int32[] = range(0, 1100000).map(i => i)
+val recs: P[] = big.map(i => { "id": i, "w": i % 7 })
+val names: String[] = range(0, 5).map(i => "n${toString(i)}")
+print(toString(length(empty.map(x => x + 1))))
+print(toString(length(recs)))
+print(toString(recs[1099999]["id"]))
+print(toString(big.map(x => x * 2)[1099999]))
+print(names.map(s => s)[4])
+"#;
+    assert_eq!(run(src), vec!["0", "1100000", "1099999", "2199998", "n4"]);
+}
+
+#[test]
+fn test_user_defined_range_keeps_its_own_semantics_in_reduce_and_for() {
+    let proj = TempProject::new("user_range_fusion", &[(
+        "utils.lin",
+        "import { range as stdRange, map } from \"std/iter\"\n\
+         export val range = (a: Int32, b: Int32) => stdRange(a, b + 1)\n",
+    )]);
+    let main = format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ reduce, for, map }} from "std/iter"
+import {{ range }} from "{}"
+var seen = 0
+range(1, 3).for(i => seen = seen * 10 + i)
+print(toString(range(1, 4).reduce(0, (a, x) => a + x)))
+print(toString(range(1, 4).map(x => x * 2).reduce(0, (a, x) => a + x)))
+print(toString(seen))
+"#,
+        proj.path("utils")
+    );
+    assert_eq!(run(&main), vec!["10", "20", "123"]);
+}
+
+#[test]
+fn test_union_of_array_and_int_map_writes_and_reads_by_runtime_shape() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+val emptyMap: { Int32: Int64 } = {}
+var holder: Int64[] | { Int32: Int64 } = [0, 0, 0]
+val k = 1
+print(toString(holder[k] ?? -1))
+holder[k] = 5
+print(toString(holder[k] ?? -1))
+print(toString(holder[0] ?? -1))
+range(0, 5).for(i =>
+  val j = i % 2
+  val cur = holder[j]
+  match cur
+    is Int64 => holder[j] = cur + 1
+    else => holder[j] = 1
+)
+print(toString(holder[0] ?? -1))
+print(toString(holder[1] ?? -1))
+holder = emptyMap
+print(toString(holder[k] ?? -1))
+holder[k] = 7
+print(toString(holder[k] ?? -1))
+range(0, 5).for(i =>
+  val j = i % 2
+  val cur = holder[j]
+  match cur
+    is Int64 => holder[j] = cur + 1
+    else => holder[j] = 1
+)
+print(toString(holder[0] ?? -1))
+print(toString(holder[1] ?? -1))
+"#);
+    assert_eq!(output, vec!["0", "5", "0", "3", "7", "-1", "7", "3", "9"]);
+}
+
+#[test]
+fn test_union_of_array_and_int_map_with_a_union_key_dispatches_on_the_receiver() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val emptyMap: { Int32: Int64 } = {}
+var holder: Int64[] | { Int32: Int64 } = emptyMap
+val key: Int32 | String = 3
+holder[key] = 9
+print(toString(holder[3] ?? -1))
+holder = [1, 2, 3, 4]
+holder[key] = 8
+print(toString(holder[3] ?? -1))
+print(toString(holder[0] ?? -1))
+"#);
+    assert_eq!(output, vec!["9", "8", "1"]);
+}
+
+#[test]
+fn test_union_of_nullable_array_and_int_map_accepts_a_nullable_scalar_value_in_both_states() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+val e: { Int32: Int64 | Null } = {}
+val arr: (Int64 | Null)[] = [null, null, null, null, null, null]
+var h: (Int64 | Null)[] | { Int32: Int64 | Null } = e
+range(0, 6).for(i =>
+  val v: Int64 | Null = if i % 2 == 0 then i * 10 else null
+  h[i] = v
+)
+print(toString(h[4] ?? -1))
+print(toString(h[5] ?? -1))
+h = arr
+range(0, 6).for(i =>
+  val v: Int64 | Null = if i % 2 == 0 then i * 10 else null
+  h[i] = v
+)
+print(toString(h[4] ?? -1))
+print(toString(h[5] ?? -1))
+"#);
+    assert_eq!(output, vec!["40", "-1", "40", "-1"]);
+}
+
+#[test]
+fn test_union_of_string_array_and_int_map_writes_by_runtime_shape() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val emptyMap: { Int32: String } = {}
+var holder: String[] | { Int32: String } = ["a", "b", "c"]
+val k = 1
+holder[k] = "x${toString(k)}"
+print(holder[k] ?? "none")
+print(holder[2] ?? "none")
+holder = emptyMap
+holder[k] = "y${toString(k)}"
+print(holder[k] ?? "none")
+print(holder[2] ?? "none")
+"#);
+    assert_eq!(output, vec!["x1", "c", "y1", "none"]);
+}

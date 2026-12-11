@@ -351,8 +351,8 @@ impl<'ctx> Codegen<'ctx> {
     ///     covers union values), leaking 16 bytes per store.
     ///   - a UNION value is already a heap box: pass it straight through to be consumed; a
     ///     fresh source box's orphaned shell is freed by the `FreeBoxShell` the IR emits.
-    /// The slot's owning reference is supplied by the IR `transfer_into_container` emitted in
-    /// `IndexSet`/`ArraySetDyn` lowering. Shared by `compile_ir_index_set` and `ArraySetDyn`.
+    /// The slot's owning reference is the one `rc_insert` hands over at the store (a consume of the
+    /// value's class). Shared by `compile_ir_index_set` and `ArraySetDyn`.
     /// Store a scalar into a flat unboxed array slot, INLINED.
     ///
     /// The symmetric write twin of `flat_array_get`: the generic `emit_array_set` always boxes the
@@ -516,6 +516,20 @@ impl<'ctx> Codegen<'ctx> {
     /// site's own scope-exit Release and the `rc_elide` pass cancels them (RSS-flat over millions of
     /// narrowings), so a single always-owned method serves both.
     pub(crate) fn sealed_array_project_owned(&mut self, src: BasicValueEnum<'ctx>, src_ty: &Type, arr_ty: &Type, strict: bool) -> BasicValueEnum<'ctx> {
+        self.sealed_array_project(src, src_ty, arr_ty, strict, false)
+    }
+
+    /// [`Self::sealed_array_project_owned`] for a source whose storage is the SAME value as the
+    /// target, only not yet packed: a recursive record's `Array(Named(n))` field (a tagged 0xFF
+    /// literal / `fromJson` buffer) crossing into a packed `n[]` slot. The rebuild converts the
+    /// source array IN PLACE (`lin_array_adopt_contents`), so the param / alias and the field keep
+    /// one buffer: a `push` / `set` / index write through either is visible through the other, and
+    /// the next crossing is the O(1) keep-packed retain.
+    pub(crate) fn sealed_array_project_aliased(&mut self, src: BasicValueEnum<'ctx>, src_ty: &Type, arr_ty: &Type, strict: bool) -> BasicValueEnum<'ctx> {
+        self.sealed_array_project(src, src_ty, arr_ty, strict, true)
+    }
+
+    fn sealed_array_project(&mut self, src: BasicValueEnum<'ctx>, src_ty: &Type, arr_ty: &Type, strict: bool, in_place: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         if Self::sealed_array_elem(arr_ty).is_none() {
@@ -551,7 +565,11 @@ impl<'ctx> Codegen<'ctx> {
         // Rebuild: a genuinely-boxed `Object[]` (e.g. a Json literal field) → element-wise rebuild into
         // a fresh +1 pointer-backed (0xFD) buffer.
         self.builder.position_at_end(rebuild_b);
-        let rebuilt = self.sealed_array_rebuild_from_boxed(src_raw, arr_ty, strict);
+        let mut rebuilt = self.sealed_array_rebuild_from_boxed(src_raw, arr_ty, strict);
+        if in_place {
+            rebuilt = self.builder.call(self.rt.array_adopt_contents, &[src_raw.into(), rebuilt.into()], "sarrpo_adopt")
+                .try_as_basic_value().unwrap_basic();
+        }
         let rebuild_exit = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_b);
         self.builder.position_at_end(merge_b);
@@ -565,7 +583,8 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn sealed_ptr_array_alloc(&mut self, cap: inkwell::values::IntValue<'ctx>, fields: &indexmap::IndexMap<String, Type>, name: &str) -> BasicValueEnum<'ctx> {
         let named_desc = self.sealed_named_descriptor(fields);
         let heap_desc = self.sealed_descriptor(fields);
-        self.builder.call(self.rt.sealed_ptr_array_alloc_d, &[cap.into(), named_desc.into(), heap_desc.into()], name)
+        let elem_drop = self.sealed_array_drop_fn(fields).as_global_value().as_pointer_value();
+        self.builder.call(self.rt.sealed_ptr_array_alloc_d, &[cap.into(), named_desc.into(), heap_desc.into(), elem_drop.into()], name)
             .try_as_basic_value().unwrap_basic()
     }
 
@@ -794,7 +813,7 @@ impl<'ctx> Codegen<'ctx> {
         let i32_ty = self.context.i32_type();
         let arr_rc = self.builder.load(i32_ty, arr_ptr, "smat_fe_rc").into_int_value();
         let immortal_val = i32_ty.const_int(0x8000_0000u64, false);
-        let arr_is_immortal = self.builder.int_compare(IntPredicate::UGE, arr_rc, immortal_val, "smat_fe_imm");
+        let arr_is_immortal = self.builder.int_compare(IntPredicate::EQ, arr_rc, immortal_val, "smat_fe_imm");
         let retain_bb = self.context.append_basic_block(llvm_fn, "smat_fe_ret");
         let after_retain_bb = self.context.append_basic_block(llvm_fn, "smat_fe_noret");
         self.builder.conditional_branch(arr_is_immortal, after_retain_bb, retain_bb);

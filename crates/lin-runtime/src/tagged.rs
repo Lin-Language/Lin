@@ -250,7 +250,7 @@ pub unsafe extern "C" fn lin_box_sumnode(p: *mut u8) -> *mut u8 {
 ///     coercion — codegen `match.rs`), where the SOURCE struct stays a live owner in its own scope and
 ///     the box is an ADDITIONAL independent owner → it must take its own +1.
 ///   * `lin_box_sumnode` is called only on the keep-packed MOVE-into-a-container path
-///     (`compile_ir_box_keep_sumnode`), where the IR's `transfer_into_container` MOVES the single +1
+///     (`compile_ir_box_keep_sumnode`), where `rc_insert`'s consume at the store MOVES the single +1
 ///     into the slot and suppresses the source release → the box must NOT add a second +1.
 /// (The keep-packed record-into-container MOVE goes through `lin_box_map`/`lin_box_array`, not this
 /// function — see `compile_ir_box_keep_packed` — so `lin_box_record` never participates in a move.)
@@ -529,6 +529,13 @@ pub unsafe extern "C-unwind" fn lin_tagged_eq(a: *const u8, b: *const u8) -> u8 
         crate::map::lin_map_release(bm);
         return eq;
     }
+    // Two packed records of one layout compare slot by slot with no map or box (`None` = a slot kind or a
+    // layout this cannot decide, which takes the materialising path below).
+    if at == TAG_RECORD && bt == TAG_RECORD {
+        if let Some(eq) = crate::sealed::records_eq_same_layout((*av).payload as *const u8, (*bv).payload as *const u8) {
+            return eq as u8;
+        }
+    }
     // KEEP-PACKED-THROUGH-RECORD-FIELDS boundary: a kept-packed `*SumNode` (TAG_SUMNODE) or a
     // sealed-record pointer (TAG_RECORD) escaped into a dynamic equality. Normalize both operands
     // to LinMap and compare structurally (order-independent). Transient maps released.
@@ -674,6 +681,17 @@ fn cmp_int_float(i: i128, f: f64) -> std::cmp::Ordering {
     }
 }
 
+/// Total order on two floats: NaN after every number (all NaNs equal), `-0.0 == 0.0`.
+fn sort_cmp_floats(x: f64, y: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering::*;
+    match (x.is_nan(), y.is_nan()) {
+        (true, true) => Equal,
+        (true, false) => Greater,
+        (false, true) => Less,
+        (false, false) => x.partial_cmp(&y).unwrap_or(Equal),
+    }
+}
+
 /// Exact total order on primitive numbers for `sortBy` keys: integers and floats compare by
 /// mathematical value with no lossy conversion (so `2^53 + 1` sorts after the float `2^53`), and
 /// NaN sorts after every other number (all NaNs equal). `-0.0` equals `0.0`.
@@ -681,12 +699,7 @@ unsafe fn sort_cmp_numbers(at: u8, ap: u64, bt: u8, bp: u64) -> std::cmp::Orderi
     use std::cmp::Ordering::*;
     match (sort_num(at, ap), sort_num(bt, bp)) {
         (SortNum::Int(x), SortNum::Int(y)) => x.cmp(&y),
-        (SortNum::Float(x), SortNum::Float(y)) => match (x.is_nan(), y.is_nan()) {
-            (true, true) => Equal,
-            (true, false) => Greater,
-            (false, true) => Less,
-            (false, false) => x.partial_cmp(&y).unwrap_or(Equal),
-        },
+        (SortNum::Float(x), SortNum::Float(y)) => sort_cmp_floats(x, y),
         (SortNum::Int(x), SortNum::Float(y)) => {
             if y.is_nan() { Less } else { cmp_int_float(x, y) }
         }
@@ -764,6 +777,43 @@ pub unsafe extern "C" fn lin_tagged_sort_cmp(a: *const u8, b: *const u8) -> i32 
     }
 }
 
+/// Stable permutation for keys that are all `Int32`, all `Int64` or all `Float64`: sorts `(key, index)`
+/// pairs with a direct comparison (same order as `lin_tagged_sort_cmp`: NaN after every number, all NaNs
+/// equal, `-0.0 == 0.0`). `None` for any other key mix.
+unsafe fn sort_perm_uniform_numeric(views: &[TaggedVal]) -> Option<Vec<u32>> {
+    let first = views.first()?.tag;
+    if !views.iter().all(|v| v.tag == first) {
+        return None;
+    }
+    match first {
+        TAG_INT32 | TAG_INT64 => {
+            let mut keyed: Vec<(i64, u32)> = views
+                .iter()
+                .enumerate()
+                .map(|(i, v)| match sort_num(v.tag, v.payload) {
+                    SortNum::Int(k) => (k as i64, i as u32),
+                    SortNum::Float(_) => unreachable!("integer tag decoded as float"),
+                })
+                .collect();
+            keyed.sort_by_key(|&(k, _)| k);
+            Some(keyed.into_iter().map(|(_, i)| i).collect())
+        }
+        TAG_FLOAT64 => {
+            let mut keyed: Vec<(f64, u32)> = views
+                .iter()
+                .enumerate()
+                .map(|(i, v)| match sort_num(v.tag, v.payload) {
+                    SortNum::Float(k) => (k, i as u32),
+                    SortNum::Int(_) => unreachable!("float tag decoded as integer"),
+                })
+                .collect();
+            keyed.sort_by(|a, b| sort_cmp_floats(a.0, b.0));
+            Some(keyed.into_iter().map(|(_, i)| i).collect())
+        }
+        _ => None,
+    }
+}
+
 /// `sortBy` permutation (std/array, via a `lin-runtime` FFI import): the stable ascending order of the
 /// indices `0..keys.len()` by `keys[i]`, as a fresh flat `Int32[]`. Orders with `lin_tagged_sort_cmp`
 /// (ADR-127) over borrowed views of the keys, so there is no closure call or allocation per comparison.
@@ -787,6 +837,13 @@ pub unsafe extern "C-unwind" fn lin_sort_perm(arr: *const crate::array::LinArray
         crate::fault::runtime_fault("sortBy: too many elements to sort");
     }
     let views: Vec<TaggedVal> = (0..n).map(|i| sort_elem(arr, i)).collect();
+    if let Some(order) = sort_perm_uniform_numeric(&views) {
+        let out = crate::array::lin_flat_array_alloc_i32(n as u64);
+        for i in order {
+            crate::array::lin_flat_array_push_i32(out, i as i32);
+        }
+        return out;
+    }
     let mut order: Vec<u32> = (0..n as u32).collect();
     // `sort_by` may panic on a comparator that is not a total order; a panic must not cross the C ABI.
     let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1087,19 +1144,19 @@ pub(crate) unsafe fn retain_tagged_payload(tv: &TaggedVal) {
         }
         TAG_ARRAY => {
             let a = payload as *mut crate::array::LinArray;
-            if !a.is_null() && (*a).refcount < crate::string::IMMORTAL_RC { (*a).refcount += 1; }
+            if !a.is_null() { crate::string::rc_inc!(a as *mut u32); }
         }
         TAG_MAP => {
             let m = payload as *mut crate::map::LinMap;
-            if !m.is_null() && (*m).refcount < crate::string::IMMORTAL_RC { (*m).refcount += 1; }
+            if !m.is_null() { crate::string::rc_inc!(m as *mut u32); }
         }
         TAG_SUMNODE => {
             let s = payload as *mut u32;
-            if !s.is_null() && *s < crate::string::IMMORTAL_RC { *s += 1; }
+            if !s.is_null() { crate::string::rc_inc!(s); }
         }
         TAG_RECORD => {
             let s = payload as *mut u32;
-            if !s.is_null() && *s < crate::string::IMMORTAL_RC { *s += 1; }
+            if !s.is_null() { crate::string::rc_inc!(s); }
         }
         TAG_FUNCTION => {
             let c = payload as *mut u32;
@@ -1131,13 +1188,35 @@ pub(crate) unsafe fn retain_tagged_payload(tv: &TaggedVal) {
 }
 
 /// Public wrapper for retain_tagged_payload, used by array.rs and map.rs.
+#[inline(always)]
 pub unsafe fn retain_tagged_payload_pub(tv: &TaggedVal) {
-    retain_tagged_payload(tv);
+    if !is_scalar_tag(tv.tag) {
+        retain_tagged_payload_cold(tv);
+    }
+}
+
+/// True for a tag that never owns a heap payload (null, bool, every int and float width, and the
+/// retired `TAG_OBJECT`).
+#[inline(always)]
+pub(crate) fn is_scalar_tag(tag: u8) -> bool {
+    const SCALARS: u32 = (1 << TAG_NULL) | (1 << TAG_BOOL) | (1 << TAG_INT32) | (1 << TAG_INT64)
+        | (1 << TAG_FLOAT32) | (1 << TAG_FLOAT64) | (1 << TAG_OBJECT) | (1 << TAG_UINT8)
+        | (1 << TAG_INT8) | (1 << TAG_UINT16) | (1 << TAG_INT16) | (1 << TAG_UINT64)
+        | (1 << TAG_UINT32);
+    tag < 32 && (SCALARS >> tag) & 1 != 0
 }
 
 /// Public wrapper for release_tagged_payload, used by map.rs (the typed-map container reuses the
 /// exact object value RC discipline; see ADR-055).
+#[inline(always)]
 pub unsafe fn release_tagged_payload_pub(tv: &TaggedVal) {
+    if !is_scalar_tag(tv.tag) {
+        release_tagged_payload_cold(tv);
+    }
+}
+
+#[inline(never)]
+unsafe fn release_tagged_payload_cold(tv: &TaggedVal) {
     // release_tagged_payload is the body of lin_tagged_release (without the shell free).
     // For simplicity, box the value, release it (which frees the payload), then rebuild — but
     // this would double-free the shell. Instead: inline the payload-only release here.
@@ -1277,6 +1356,54 @@ pub unsafe extern "C" fn lin_value_has_field(tagged: *const u8, key: *const crat
             crate::map::lin_map_release(m);
             r
         }
+        _ => 0,
+    }
+}
+
+/// 1 iff the boxed object `tagged` has the string field `key` equal to the string `lit`. Allocation-free
+/// for a sealed record's string field and a map; 0 for null, non-objects and absent or non-string fields.
+#[no_mangle]
+pub unsafe extern "C" fn lin_value_field_is_str(
+    tagged: *const u8,
+    key: *const crate::string::LinString,
+    lit: *const crate::string::LinString,
+) -> u8 {
+    if tagged.is_null() || key.is_null() || lit.is_null() { return 0; }
+    let lit_bytes = std::slice::from_raw_parts((*lit).data.as_ptr(), (*lit).len as usize);
+    let owned_is_lit = |boxed: *mut u8| -> u8 {
+        if boxed.is_null() { return 0; }
+        let tv = boxed as *const TaggedVal;
+        let hit = (*tv).tag == TAG_STR && {
+            let s = (*tv).payload as *const crate::string::LinString;
+            !s.is_null() && std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize) == lit_bytes
+        };
+        lin_tagged_release(boxed);
+        hit as u8
+    };
+    let tv = tagged as *const TaggedVal;
+    match (*tv).tag {
+        TAG_MAP => {
+            let map = (*tv).payload as *const crate::map::LinMap;
+            let v = crate::map::lin_map_get(map, key);
+            if v.is_null() || (*v).tag != TAG_STR { return 0; }
+            let s = (*v).payload as *const crate::string::LinString;
+            (!s.is_null() && std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize) == lit_bytes) as u8
+        }
+        TAG_RECORD => {
+            let sealed = (*tv).payload as *const u8;
+            if sealed.is_null() { return 0; }
+            let named_desc = *((sealed.add(16)) as *const *const u8);
+            let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
+            match crate::sealed::record_find_field(named_desc, key_bytes) {
+                Some((offset, nkind, _)) if nkind == lin_common::tags::NKIND_STRING => {
+                    let s = *(sealed.add(offset as usize) as *const *const crate::string::LinString);
+                    (!s.is_null() && std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize) == lit_bytes) as u8
+                }
+                Some(_) => owned_is_lit(crate::sealed::record_get_field_bytes(sealed, key_bytes)),
+                None => 0,
+            }
+        }
+        TAG_SUMNODE => owned_is_lit(crate::sumnode::lin_sumnode_get_field((*tv).payload as *mut u8, key)),
         _ => 0,
     }
 }

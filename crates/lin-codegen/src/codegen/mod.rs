@@ -30,8 +30,10 @@ mod literals;
 mod arith;
 mod call;
 mod data;
+use data::UpsertKey;
 mod intrinsics;
 mod rc;
+use rc::{UnwindItem, UnwindPad};
 mod r#match;
 mod debug_info;
 
@@ -159,6 +161,16 @@ pub struct Codegen<'ctx> {
     /// any function reachable from a thunk — and any function can be (ADR-027, doc §2.4.3
     /// option a). Conservatively program-wide; the non-async hot path keeps `nounwind`.
     uses_async: bool,
+    /// Emit unwind cleanup blocks: the program really calls an intrinsic that spawns an async boundary.
+    unwind_pads: bool,
+    /// The references the instruction being emitted holds, and the cleanup blocks of its call sites that hold more.
+    unwind_items: Vec<UnwindItem<'ctx>>,
+    extra_unwind_pads: Vec<UnwindPad<'ctx>>,
+    /// The lowered function whose instructions are being emitted: the only one cleanup blocks are filled for.
+    unwind_owner: Option<FunctionValue<'ctx>>,
+    /// The program can run Lin code on other threads, so every top-level `val` it defines is sealed
+    /// immortal as it is stored (see `GlobalValSet`).
+    seal_globals: bool,
     /// `--debug`: emit DWARF line tables for source-level debugging. When false (the default) no
     /// debug metadata is produced and codegen output is byte-identical to a normal build.
     debug: bool,
@@ -179,6 +191,8 @@ pub struct Codegen<'ctx> {
     /// evaluated ~457M string literals/run (constant object keys in hot scan loops); this turns
     /// each into a constant pointer the optimiser can hoist and CSE. See `compile_string_lit`.
     str_literal_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
+    /// Immortal constant array globals keyed by (element tag, element bytes); see `const_array_global`.
+    const_array_globals: std::cell::RefCell<HashMap<(u8, Vec<u8>), inkwell::values::PointerValue<'ctx>>>,
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
     /// compare against a constant operand.
     str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
@@ -201,6 +215,9 @@ pub struct Codegen<'ctx> {
     /// Per exported symbol of the already-compiled import modules: may its result alias one of its arguments?
     /// (`lin_ir::box_shell`). Absent means unknown.
     pub import_ret_alias: HashMap<String, bool>,
+    /// Ownership classes `rc_insert` left unmodelled in the imports finished so far (`Stats::untaken`): the driver
+    /// fails the compilation on any (`lin_ir::rc_insert::untaken_error`).
+    pub rc_untaken: Vec<String>,
 }
 
 impl<'ctx> Codegen<'ctx> {
@@ -231,6 +248,11 @@ impl<'ctx> Codegen<'ctx> {
             foreign_lib_paths: Vec::new(),
             ir_anon_prefix: String::new(),
             uses_async: false,
+            unwind_pads: false,
+            unwind_items: Vec::new(),
+            extra_unwind_pads: Vec::new(),
+            unwind_owner: None,
+            seal_globals: false,
             coverage: if coverage_enabled {
                 // Source path is set by set_main_source; start with empty path.
                 Some(CoverageEmitter::new(String::new()))
@@ -245,12 +267,14 @@ impl<'ctx> Codegen<'ctx> {
             current_dbg_loc: std::cell::Cell::new(None),
             nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
+            const_array_globals: std::cell::RefCell::new(HashMap::new()),
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             eq_fns: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
             import_ret_alias: HashMap::new(),
+            rc_untaken: Vec::new(),
         }
     }
 
@@ -432,8 +456,17 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Set by the driver before any module is compiled. See `seal_globals`.
+    pub fn set_seal_globals(&mut self, v: bool) {
+        self.seal_globals = v;
+    }
+
     /// Set by the driver before any module is compiled, once it has scanned the whole program
     /// (main + all imports) for any concurrency intrinsic. See `uses_async`.
+    pub fn set_unwind_pads(&mut self, v: bool) {
+        self.unwind_pads = v;
+    }
+
     pub fn set_uses_async(&mut self, v: bool) {
         self.uses_async = v;
     }
@@ -492,6 +525,8 @@ impl<'ctx> Codegen<'ctx> {
         // Ownership conventions (Path-10/11 Leg 1) — SHADOW MODE for imported/stdlib modules too,
         // so the corpus run covers std/* and example imports. Inference is pure data; the verifier
         // (gated by LIN_OWNERSHIP_SHADOW) is report-only. Neither changes codegen output.
+        lin_ir::union_roundtrip::run(&mut ir_module);
+        lin_ir::dead_union_result::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);
         // Collect name→convention map for this import's exported functions and merge into the
         // accumulator so the main module's elide_rc can treat Named calls to these functions
@@ -534,14 +569,17 @@ impl<'ctx> Codegen<'ctx> {
         // Pass the import conventions: an import can call functions from other imports (e.g. route_scanner calls
         // timetable.departureTime). Every import was lowered in `lower_import_ir` (which extends
         // `self.import_named_convs`) before any module is finished, so they are all present.
-        lin_ir::rc_insert::run(&mut ir_module, &self.import_ret_alias, true);
+        let rc = lin_ir::rc_insert::run(&mut ir_module, &self.import_ret_alias, true);
+        self.rc_untaken.extend(rc.untaken);
         lin_ir::rc_elide::elide_rc(&mut ir_module, &self.import_named_convs);
         // Sealed-records Stage 4: stack-allocate non-escaping all-scalar sealed records and suppress
         // their Retain/Release emission (imports get the same analysis as the main module).
+        lin_ir::dps::run(&mut ir_module, &self.import_ret_alias);
         lin_ir::escape::analyze(&mut ir_module);
         // Stack-allocate non-escaping `var` cells (entry-block alloca instead of lin_alloc) so
         // mem2reg/LICM/bounds_elide are not defeated by an opaque heap pointer in hot loops.
         lin_ir::escape::analyze_cells(&mut ir_module);
+        lin_ir::unbox_closure_ret::run(&mut ir_module);
         lin_ir::repr::assert_flat_nullable(&ir_module);
         lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,
@@ -1161,6 +1199,10 @@ impl<'ctx> Codegen<'ctx> {
         }
         use std::collections::HashMap as StdMap;
 
+        // An async boundary catches a fault that unwound through this frame: the cleanup of each instruction that
+        // can fault releases the references the frame still holds there.
+        let unwind_sets = if self.uses_async && self.unwind_pads { Some(lin_ir::rc_exact::unwind_cleanup_sets(module)) } else { None };
+
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
@@ -1431,6 +1473,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 set
             };
+            let const_arrays = Self::const_array_temps(func);
             // A string literal boxed only to be compared (`Coerce` of a literal to a union whose sole
             // uses are `==`/`!=` operands and `FreeBoxShell`) is never materialised: the compare is
             // done inline against the literal (`emit_tagged_eq_str_literal`) and the shell free is a
@@ -1488,6 +1531,7 @@ impl<'ctx> Codegen<'ctx> {
             // the (data_ptr, key_len_i32) LLVM values produced inline from the source string,
             // skipping the actual lin_string_byte_slice heap allocation.
             let mut slice_byte_map: StdMap<lir::Temp, (BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>)> = StdMap::new();
+            let interp_scalar = intrinsics::interp_scalar_parts(func);
             // Get-set fusion (getset_map_fuse pass): for each fused Index, stores the raw slot
             // pointer and `is_new` alloca produced by the upsert call at Index-emit time.
             // Used at IndexSet-emit time to write the new value directly into the already-located slot.
@@ -1502,18 +1546,15 @@ impl<'ctx> Codegen<'ctx> {
             // function's first IR block (the loop header) instead of recursing on the stack.
             let has_tail_call = func.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }));
             let mut param_allocs: Vec<PointerValue<'ctx>> = Vec::new();
-            // Per owned param: a bool slot tracking whether the CURRENT value in `param_allocs[i]`
-            // is owned by the TCO loop (i.e. it was produced and stored by a prior tail iteration)
-            // rather than borrowed from the caller. Params are BORROWED under Lin's calling
-            // convention (the lowerer never releases them — see lin_ir::lower `free_arg_box_shells`
-            // doc), so the original ENTRY value must NOT be released here (the caller owns and frees
-            // it; doing so is a use-after-free at the caller). Only values the loop itself stored on
-            // a back-edge are loop-owned and must be released before the next overwrite. We start
-            // each flag at 0 (entry value = borrowed) and set it to 1 after the first back-edge store.
+            // Per parameter slot the ownership pass drives (`func.tco_exact_slots`, ADR-126): a bool slot that is
+            // true exactly when the CURRENT value in `param_allocs[i]` is owned by the TCO loop, i.e. a back edge
+            // stored a `fresh` argument (its own +1) into it. Parameters are borrowed, so the entry value is never
+            // released here; nor is a parameter passed straight through. Every other slot holds a value nothing
+            // reference-counts (a scalar, a non-class temp) and gets no flag. There are no alias guards: the pass
+            // gives every consumed argument its own reference, so a loop-owned value is released unconditionally
+            // (stage 9 item 9 deleted the pointer-comparison heuristic that guessed this for the lowerer's RC).
             let mut tco_owns: Vec<Option<PointerValue<'ctx>>> = Vec::new();
-            // Per owned param: the slot's current value arrived as a `fresh` argument (its own +1, #337), so the
-            // entry-pointer guard does not apply to it.
-            let mut tco_def: Vec<Option<PointerValue<'ctx>>> = Vec::new();
+            let tco_env_offset = if func.is_closure { 1 } else { 0 };
             if has_tail_call {
                 // Emit allocas + initial stores in a dedicated entry block that branches to
                 // the first IR block (which becomes the loop header).
@@ -1531,17 +1572,13 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.store(slot, pv);
                     }
                     param_allocs.push(slot);
-                    // Only owned/refcounted (and non-sealed) params can leak / need release tracking.
-                    if Self::tco_param_needs_release(ty) {
+                    let exact = i.checked_sub(tco_env_offset).is_some_and(|u| func.tco_exact_slots.contains(&u));
+                    if exact && Self::tco_param_needs_release(ty) {
                         let owns = self.builder.alloca(bool_ty, "tco_owns");
                         self.builder.store(owns, bool_ty.const_zero());
                         tco_owns.push(Some(owns));
-                        let def = self.builder.alloca(bool_ty, "tco_def");
-                        self.builder.store(def, bool_ty.const_zero());
-                        tco_def.push(Some(def));
                     } else {
                         tco_owns.push(None);
-                        tco_def.push(None);
                     }
                 }
                 if let Some(first_ir_bb) = func.blocks.first().and_then(|b| ir_block_to_llvm.get(&b.id)) {
@@ -1645,9 +1682,20 @@ impl<'ctx> Codegen<'ctx> {
             self.set_fallback_debug_location(func.id);
             let tested = anyval_tested_in_block(func);
             let statically_typed = boxed_temps_of_static_type(func);
+            let mut unwind_pads: Vec<UnwindPad<'ctx>> = Vec::new();
+            self.unwind_owner = Some(llvm_fn);
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
+
+                if self.seal_globals
+                    && func.id == lir::FuncId(0)
+                    && self.ir_anon_prefix.is_empty()
+                    && block.id == func.blocks[0].id
+                {
+                    let enable_fn = self.get_or_declare_fn("lin_enable_store_sealing", void_ty.fn_type(&[], false));
+                    self.builder.build_call(enable_fn, &[], "").unwrap();
+                }
 
                 // Coverage: increment this block's counter on entry.
                 if let (Some(profc), Some(&k)) = (profc, block_counter.get(&block.id)) {
@@ -1666,6 +1714,36 @@ impl<'ctx> Codegen<'ctx> {
                 }
 
                 for (instr_idx, instr) in block.instructions.iter().enumerate() {
+                    builder_ext::set_unwind_site(None);
+                    self.unwind_items.clear();
+                    if let Some(releases) = unwind_sets.as_ref().and_then(|m| m.get(&(func.id, block.id, instr_idx))) {
+                        let items: Vec<UnwindItem<'ctx>> = releases
+                            .iter()
+                            .filter_map(|r| {
+                                let v = *temp_map.get(&r.temp)?;
+                                let repr = func.repr_of(r.temp).clone();
+                                let owned = v.is_pointer_value()
+                                    && !v.into_pointer_value().is_const()
+                                    && !slice_byte_map.contains_key(&r.temp)
+                                    && (!r.shell || matches!(repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown));
+                                owned.then(|| UnwindItem { val: v, release_fn: None, ty: r.ty.clone(), repr, count: r.count, shell: r.shell })
+                            })
+                            .collect();
+                        if !items.is_empty() {
+                            let key: Vec<(usize, u32, bool)> = items.iter().map(|i| (inkwell::values::AsValueRef::as_value_ref(&i.val) as usize, i.count, i.shell)).collect();
+                            let at = match unwind_pads.iter().position(|p| p.key == key) {
+                                Some(i) => i,
+                                None => {
+                                    let block = self.context.append_basic_block(llvm_fn, "unwind");
+                                    unwind_pads.push(UnwindPad { key, block, used: std::rc::Rc::new(std::cell::Cell::new(false)), items });
+                                    unwind_pads.len() - 1
+                                }
+                            };
+                            let pad = &unwind_pads[at];
+                            builder_ext::set_unwind_site(Some((pad.block, llvm_fn, pad.used.clone())));
+                            self.unwind_items = pad.items.clone();
+                        }
+                    }
                     // DWARF (--debug): attach this instruction's source line. The lowerer stamped a
                     // span per instruction in `instr_spans` (parallel to `instructions`); convert it
                     // to a DILocation scoped to this function's subprogram and set it as current so
@@ -2827,6 +2905,23 @@ impl<'ctx> Codegen<'ctx> {
                             temp_map.insert(*dst, result);
                         }
                         Instruction::CallIntrinsic { dst, intrinsic, args, ret_ty } => {
+                            if matches!(intrinsic, lir::Intrinsic::ToString) && interp_scalar.contains_key(dst) {
+                                continue;
+                            }
+                            if matches!(intrinsic, lir::Intrinsic::StringBuildN) && args.iter().any(|a| interp_scalar.contains_key(a)) {
+                                let parts: Option<Vec<(BasicValueEnum<'ctx>, Option<&Type>)>> = args
+                                    .iter()
+                                    .map(|a| match interp_scalar.get(a) {
+                                        Some(src) => temp_map.get(src).map(|v| (*v, func.temp_types.get(src))),
+                                        None => temp_map.get(a).map(|v| (*v, None)),
+                                    })
+                                    .collect();
+                                if let Some(parts) = parts {
+                                    let result = self.compile_string_build_typed(&parts);
+                                    temp_map.insert(*dst, result);
+                                    continue;
+                                }
+                            }
                             // Recover each argument's static type so intrinsics can
                             // dispatch correctly (e.g. ToString of Str vs tagged ptr).
                             let arg_tys: Vec<Type> = args
@@ -3012,7 +3107,18 @@ impl<'ctx> Codegen<'ctx> {
                             }
                             if let Some(sf) = repr.packed_struct_fields() {
                                 {
-                                    let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = fields.iter().filter_map(|(k, t)| {
+                                    let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, bool)> = fields.iter().enumerate().filter_map(|(fi, (k, t))| {
+                                        // A key written twice keeps its last value (the earlier operand stays
+                                        // owned by the pass and is never stored).
+                                        if fields[fi + 1..].iter().any(|(k2, _)| k2 == k) {
+                                            return None;
+                                        }
+                                        if temp_map.get(t).is_none() {
+                                            debug_assert!(
+                                                !lin_ir::rc_insert::record_literal_field_moves(func, *dst, fields, fi),
+                                                "a record literal field the pass treats as moved has no value to store"
+                                            );
+                                        }
                                         temp_map.get(t).map(|v| {
                                             let vty = func.temp_types.get(t).cloned().unwrap_or(Type::Null);
                                             // Stage 7 / D2: a RAW nullable sealed record bound for a tagged slot
@@ -3027,7 +3133,8 @@ impl<'ctx> Codegen<'ctx> {
                                                 let boxed = self.box_value_repr(*v, &vty, true);
                                                 return (k.clone(), boxed, sf.get(k).cloned().unwrap_or(Type::TypeVar(u32::MAX)), true);
                                             }
-                                            (k.clone(), *v, vty, false)
+                                            let moved = lin_ir::rc_insert::record_literal_field_moves(func, *dst, fields, fi);
+                                            (k.clone(), *v, vty, moved)
                                         })
                                     }).collect();
                                     // Sealed-records Stage 4: the escape analysis proved this
@@ -3039,6 +3146,15 @@ impl<'ctx> Codegen<'ctx> {
                                     // can never reach the alloca path.
                                     let obj = if *stack && sf.values().all(Self::is_sealed_scalar_field) {
                                         self.sealed_construct_stack(sf, &field_vals, llvm_fn)
+                                    } else if *stack && fields.is_empty() {
+                                        // Destination-passing shell: stack storage a `$dps` call fills in.
+                                        self.sealed_shell_stack(sf, llvm_fn)
+                                    } else if *stack {
+                                        // Inside a `$dps` entry: the returned record is built into the caller's
+                                        // destination, its leading parameter.
+                                        debug_assert!(func.name.as_deref().is_some_and(lin_ir::dps::is_dps_name));
+                                        let dest = llvm_fn.get_nth_param(0).expect("a $dps entry has a destination").into_pointer_value();
+                                        self.sealed_construct_into(dest, sf, &field_vals)
                                     } else {
                                         self.sealed_construct(sf, &field_vals)
                                     };
@@ -3171,6 +3287,15 @@ impl<'ctx> Codegen<'ctx> {
                             temp_map.insert(*dst, obj_ptr.into());
                         }
                         Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
+                            if let Some(data) = const_arrays.get(dst) {
+                                let (tag, width) = if Self::is_flat_scalar(elem_ty) {
+                                    (self.flat_elem_tag(elem_ty), Self::flat_elem_bytes(elem_ty))
+                                } else {
+                                    (0xFF, 1)
+                                };
+                                temp_map.insert(*dst, self.const_array_global(tag, width, data).into());
+                                continue;
+                            }
                             let cap = i64_ty.const_int(elements.len().max(4) as u64, false);
                             // Sealed-record array: always 0xFD POINTER-BACKED --
                             //   lin_sealed_ptr_array_alloc_d(cap, named_desc, heap_desc); each slot is an 8-byte
@@ -3358,8 +3483,16 @@ impl<'ctx> Codegen<'ctx> {
                                     let param_tys: Option<Vec<Type>> = module
                                         .function(*fid)
                                         .map(|f| f.params.iter().map(|(_, t)| t.clone()).collect());
-                                    self.wrap_named_fn_as_closure_boxed_desc_ret(
-                                        callee_fn, descriptor, ret.as_ref(), param_tys.as_deref())
+                                    let typed = module.function(*fid).and_then(|body| {
+                                        let (ptys, declared_ret): (Vec<Type>, Type) = match closure_ty {
+                                            Type::Function { params, ret, .. } => (params.clone(), (**ret).clone()),
+                                            _ => (body.params.clone().into_iter().map(|(_, t)| t).collect(), body.ret_ty.clone()),
+                                        };
+                                        let body_params: Vec<Type> = body.params.iter().map(|(_, t)| t.clone()).collect();
+                                        self.typed_closure_entry(callee_fn, false, &ptys, &declared_ret, &body_params, &body.ret_ty)
+                                    });
+                                    self.wrap_named_fn_as_static_closure(
+                                        callee_fn, descriptor, ret.as_ref(), param_tys.as_deref(), typed)
                                 } else {
                                     // Captures present ⇒ the closure body has an env param 0.
                                     // Its real args are still compiled with CONCRETE param types,
@@ -3401,7 +3534,7 @@ impl<'ctx> Codegen<'ctx> {
                                         Some(&kinds),
                                     )
                                 };
-                                if let (Some(body), true) = (module.function(*fid), cls.is_pointer_value()) {
+                                if let (Some(body), true) = (module.function(*fid), cls.is_pointer_value() && !captures.is_empty()) {
                                     let skip = if captures.is_empty() { 0 } else { 1 };
                                     let (ptys, declared_ret): (Vec<Type>, Type) = match closure_ty {
                                         Type::Function { params, ret, .. } => (params.clone(), (**ret).clone()),
@@ -3439,8 +3572,8 @@ impl<'ctx> Codegen<'ctx> {
                                     self.module.add_function(sym, fn_ty, None)
                                 }
                             };
-                            let cls = self.wrap_named_fn_as_closure_boxed_desc_ret(
-                                named_fn, None, Some(&ret_ty), Some(&param_tys));
+                            let cls = self.wrap_named_fn_as_static_closure(
+                                named_fn, None, Some(&ret_ty), Some(&param_tys), None);
                             temp_map.insert(*dst, cls);
                         }
                         Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, nonneg, proven_inbounds } => {
@@ -3449,13 +3582,22 @@ impl<'ctx> Codegen<'ctx> {
                                 // Get-set fusion: if this Index is part of a get-set pair, emit
                                 // lin_map_upsert_slot_bytes now and defer the actual value read;
                                 // the IndexSet emitter will write the new value to the slot directly.
-                                if func.getset_fuse.contains(dst) {
+                                let upsert_key = if func.getset_fuse.contains(dst) {
                                     if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
-                                        result = Some(self.emit_upsert_index(
-                                            obj_v, data_ptr, key_len, obj_ty, result_ty,
-                                            *key, &mut upsert_slot_map, *dst,
-                                        ));
+                                        Some(UpsertKey::Bytes(data_ptr, key_len))
+                                    } else if key_ty.is_integer() {
+                                        temp_map.get(key).map(|&k| UpsertKey::Int(self.int_map_key_to_i64(k, key_ty)))
+                                    } else {
+                                        temp_map.get(key).map(|&k| UpsertKey::Str(k))
                                     }
+                                } else {
+                                    None
+                                };
+                                if let Some(upsert_key) = upsert_key {
+                                    result = Some(self.emit_upsert_index(
+                                        obj_v, upsert_key, obj_ty, result_ty,
+                                        *key, &mut upsert_slot_map, *dst,
+                                    ));
                                 }
                                 // Substring-key fusion (non-getset): if key is a fused slice temp, use the
                                 // byte-keyed map get (lin_map_get_bytes) instead of the normal string path.
@@ -3486,7 +3628,26 @@ impl<'ctx> Codegen<'ctx> {
                                 let fused_slot = upsert_slot_map.get(key).map(|&(_, slot_ptr, _)| slot_ptr);
                                 if let Some(slot_ptr) = fused_slot {
                                     let val_repr = func.repr_of(*value);
+                                    // The slot is null when the runtime declined it at the read: plain set.
+                                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                                    let fused_b = self.context.append_basic_block(llvm_fn, "gs_setf");
+                                    let plain_b = self.context.append_basic_block(llvm_fn, "gs_setp");
+                                    let done_b = self.context.append_basic_block(llvm_fn, "gs_setd");
+                                    let i64_ty = self.context.i64_type();
+                                    let slot_i = self.builder.ptr_to_int(slot_ptr, i64_ty, "gs_set_slot_i");
+                                    let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, slot_i, i64_ty.const_zero(), "gs_set_null");
+                                    self.builder.conditional_branch(is_null, plain_b, fused_b);
+                                    self.builder.position_at_end(fused_b);
                                     self.emit_upsert_index_set(slot_ptr, val_v, obj_ty, val_ty, &val_repr);
+                                    self.builder.unconditional_branch(done_b);
+                                    self.builder.position_at_end(plain_b);
+                                    if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
+                                        self.emit_map_set_bytes_fused(obj_v, data_ptr, key_len, val_v, obj_ty, val_ty, &val_repr);
+                                    } else if let Some(&key_v) = temp_map.get(key) {
+                                        self.compile_ir_index_set(obj_v, key_v, val_v, obj_ty, key_ty, val_ty, &val_repr, *nonneg, *proven_inbounds);
+                                    }
+                                    self.builder.unconditional_branch(done_b);
+                                    self.builder.position_at_end(done_b);
                                 }
                                 // Substring-key fusion (non-getset): if key is a fused slice temp, use
                                 // lin_map_set_bytes to avoid a per-iteration string allocation.
@@ -3655,6 +3816,21 @@ impl<'ctx> Codegen<'ctx> {
                                 debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a global");
                                 let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);
                                 self.builder.store(glob.as_pointer_value(), v);
+                                // In a program that can spawn threads, a top-level `val` is a program-lifetime
+                                // global every thread can read: seal its graph so concurrent reads never touch
+                                // a mortal, non-atomic count. A once-guarded module's initialiser seals the
+                                // same value right after this store, which is then a no-op.
+                                if *immutable && self.seal_globals && v.is_pointer_value() {
+                                    let kind = lin_ir::lower::cell_content_kind(ty).code();
+                                    if kind != 0 && kind != 6 {
+                                        let imm_fn = self.get_or_declare_fn(
+                                            "lin_immortalize",
+                                            self.context.void_type().fn_type(&[ptr_ty.into(), self.context.i8_type().into()], false),
+                                        );
+                                        let kind_v = self.context.i8_type().const_int(kind as u64, false);
+                                        self.builder.build_call(imm_fn, &[v.into(), kind_v.into()], "").unwrap();
+                                    }
+                                }
                             }
                         }
                         Instruction::GlobalValGet { dst, slot, ty, immutable } => {
@@ -4101,6 +4277,8 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 }
 
+                builder_ext::set_unwind_site(None);
+                self.unwind_items.clear();
                 // Record the block's actual exit LLVM block (may differ from its entry if
                 // an instruction emitted internal branches). The terminator below is emitted
                 // here, at the current position.
@@ -4110,40 +4288,9 @@ impl<'ctx> Codegen<'ctx> {
                 match &block.terminator {
                     Terminator::Return(Some(t)) => {
                         let ret_val = temp_map.get(t).copied();
-                        // TCO LOOP-EXIT release (Leak B fix): when this function is a TCO loop,
-                        // each owned param slot may hold a value the loop PRODUCED on a prior
-                        // back-edge (tracked by `tco_owns[i]`). The back-edge machinery releases
-                        // INTERMEDIATE owned values when they are overwritten, but the FINAL value
-                        // left in the slot when the loop returns was never released — it leaks once
-                        // per outer call (e.g. the `cur: T|Null` threaded through `scanRouteAt`).
-                        // Release it here, gated on the runtime owns-flag and the slot not being a borrowed
-                        // entry param. NO return-alias guard: a returned param is `Retain`ed by the
-                        // lowerer (the caller gets its own +1), so a slot equal to the returned
-                        // pointer still owes its own release (#158). Done BEFORE the `ret`.
-                        // ALL pointer-typed entry params (the borrowed caller-owned values). A TCO
-                        // loop may PERMUTE borrowed array params between slots (the merge-sort
-                        // ping-pong), so an exit slot must be guarded against EVERY entry, not just
-                        // its own — see emit_tco_release_final.
-                        let tco_entry_ptrs: Vec<inkwell::values::PointerValue<'ctx>> = (0..func.params.len())
-                            .filter_map(|i| llvm_fn.get_nth_param(i as u32))
-                            .filter_map(|p| if p.is_pointer_value() { Some(p.into_pointer_value()) } else { None })
-                            .collect();
-                        for (i, (_t, ty)) in func.params.iter().enumerate() {
-                            if let Some(Some(owns)) = tco_owns.get(i) {
-                                if let Some(slot) = param_allocs.get(i) {
-                                    let llvm_ty = self.llvm_type(ty);
-                                    let slot_val = self.builder.load(llvm_ty, *slot, "tco_fslot");
-                                    if slot_val.is_pointer_value() {
-                                        let repr = func.repr_of(*_t).clone();
-                                        // an EXACT slot (rc_insert) owns exactly when its flag is set: a loop-owned
-                                        // value may legitimately equal a borrowed entry pointer (a swap), so no guard
-                                        let exact = i.checked_sub(if func.is_closure { 1 } else { 0 }).is_some_and(|u| func.tco_exact_slots.contains(&u));
-                                        let entries: &[inkwell::values::PointerValue<'ctx>] = if exact { &[] } else { &tco_entry_ptrs };
-                                        self.emit_tco_release_final(llvm_fn, *owns, tco_def.get(i).copied().flatten(), slot_val.into_pointer_value(), entries, ty, &repr);
-                                    }
-                                }
-                            }
-                        }
+                        // TCO LOOP-EXIT release: a slot whose flag is set holds a value a back edge stored with its own
+                        // reference, which nothing else releases. Done BEFORE the `ret`.
+                        self.emit_tco_release_exit(func, llvm_fn, &tco_owns, &param_allocs);
                         if let Some(v) = ret_val {
                             // VA.1 CPR: a flat-union function must return a `{ i1, i64 }` struct.
                             // If the value is already a struct (from Coerce/Phi intercepts above),
@@ -4163,28 +4310,8 @@ impl<'ctx> Codegen<'ctx> {
                         }
                     }
                     Terminator::Return(None) => {
-                        // TCO LOOP-EXIT release (Leak B fix): see Return(Some) above. No return
-                        // value, so no return-alias guard needed.
-                        let tco_entry_ptrs: Vec<inkwell::values::PointerValue<'ctx>> = (0..func.params.len())
-                            .filter_map(|i| llvm_fn.get_nth_param(i as u32))
-                            .filter_map(|p| if p.is_pointer_value() { Some(p.into_pointer_value()) } else { None })
-                            .collect();
-                        for (i, (_t, ty)) in func.params.iter().enumerate() {
-                            if let Some(Some(owns)) = tco_owns.get(i) {
-                                if let Some(slot) = param_allocs.get(i) {
-                                    let llvm_ty = self.llvm_type(ty);
-                                    let slot_val = self.builder.load(llvm_ty, *slot, "tco_fslot");
-                                    if slot_val.is_pointer_value() {
-                                        let repr = func.repr_of(*_t).clone();
-                                        // an EXACT slot (rc_insert) owns exactly when its flag is set: a loop-owned
-                                        // value may legitimately equal a borrowed entry pointer (a swap), so no guard
-                                        let exact = i.checked_sub(if func.is_closure { 1 } else { 0 }).is_some_and(|u| func.tco_exact_slots.contains(&u));
-                                        let entries: &[inkwell::values::PointerValue<'ctx>] = if exact { &[] } else { &tco_entry_ptrs };
-                                        self.emit_tco_release_final(llvm_fn, *owns, tco_def.get(i).copied().flatten(), slot_val.into_pointer_value(), entries, ty, &repr);
-                                    }
-                                }
-                            }
-                        }
+                        // TCO LOOP-EXIT release: see Return(Some) above.
+                        self.emit_tco_release_exit(func, llvm_fn, &tco_owns, &param_allocs);
                         self.builder.r#return(None);
                     }
                     Terminator::Jump(target) => {
@@ -4205,61 +4332,23 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.conditional_branch(cond_i1, then_bb, else_bb);
                     }
                     Terminator::TailCall { args, fresh } => {
-                        // TCO: store the new argument values into the param allocas and
-                        // branch back to the loop header (the function's first IR block).
-                        //
-                        // Per-iteration owned-value release (fixes the dominant TCO loop leak):
-                        // each owned (refcounted) param slot holds a reference that the function
-                        // owns under the calling convention. Storing the next iteration's value
-                        // OVER it without releasing the OLD value leaks one reference every
-                        // iteration — e.g. a tail-recursive function whose recurring arg is a
-                        // FRESH array/object/string/map/union built each round (RAPTOR's
-                        // `scanRounds`/`getMarkedStops`). The scope-exit release the lowerer emits
-                        // for these lands in the unreachable `tco_post` block (the back-edge means
-                        // scope exit is never reached), so it never runs. Release the old value
-                        // here instead.
-                        //
-                        // ALIAS HAZARD: the new value for a slot may BE the old value (a
-                        // pass-through param threaded unchanged, e.g. a large borrowed `raptor`
-                        // arg) or some OTHER new arg may alias this slot's old value. Releasing an
-                        // old pointer that any new arg still references is a use-after-free /
-                        // double-free. Guard with a runtime pointer compare: release `old_i` only
-                        // if it differs from EVERY new arg value being stored this iteration.
-                        //
-                        // Capture every new value FIRST (they are already computed in temp_map),
-                        // then load+conditionally-release each owned old value, then store. We do
-                        // the release before the store so the slot still holds the old value when
-                        // we load it; loads happen for all slots up front so a later store can't
-                        // clobber an earlier old-value load.
-                        // CLOSURE ENV OFFSET: a closure's physical param 0 is the implicit env
-                        // pointer (`func.is_closure`), so the user-level TailCall `args` line up with
-                        // `func.params[1..]`, not `func.params[0..]`. The env pointer is loop-invariant
-                        // (the same closure runs every iteration) — it is never updated nor released by
-                        // the back-edge. Map user arg `i` to physical param slot `i + env_offset`.
-                        // Without this offset, a self-tail-recursive LOCAL/nested function (which is a
-                        // closure) stored its decremented counter into the env slot instead of the
-                        // counter slot, leaving the counter unchanged → infinite loop (ADR-082).
-                        let env_offset = if func.is_closure { 1 } else { 0 };
+                        // TCO: store the new argument values into the param allocas and branch back to the loop
+                        // header (the function's first IR block). The protocol is the ownership pass's (ADR-126,
+                        // `tco_exact_slots`): an argument that is the slot's own parameter temp is passed through
+                        // (the slot keeps what it has); every other argument of a driven slot is stored over the old
+                        // value, which is released first when the loop owns it; the slot then owns the new value
+                        // exactly when it is `fresh` (it carries its own +1; anything else is an immortal literal).
+                        // CLOSURE ENV OFFSET: a closure's physical param 0 is the implicit env pointer, so user arg
+                        // `i` lines up with physical slot `i + env_offset`; the env slot is loop-invariant (ADR-082).
+                        let env_offset = tco_env_offset;
                         let new_vals: Vec<Option<BasicValueEnum<'ctx>>> =
                             args.iter().map(|t| temp_map.get(t).copied()).collect();
-                        // Pointer-typed new values that an old value could alias (skip non-pointers).
-                        // A `fresh` arg carries its own +1 (a retained borrowed child, #158), so it
-                        // may equal an old slot value without taking over that slot's reference:
-                        // the old +1 must still be dropped. Exclude it from the alias guard.
-                        let new_ptrs: Vec<inkwell::values::PointerValue<'ctx>> = new_vals
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| !fresh.contains(i) && !func.tco_exact_slots.contains(i))
-                            .map(|(_, v)| v)
-                            .filter_map(|v| v.and_then(|v| if v.is_pointer_value() { Some(v.into_pointer_value()) } else { None }))
-                            .collect();
-                        // Load all old values (for the USER param slots only) before storing any new
-                        // value. `old_vals[i]` is the old value of the slot that user arg `i` targets
-                        // (`param_allocs[i + env_offset]`). The env slot is never touched here.
+                        let pass_through = |i: usize| func.tco_exact_slots.contains(&i) && args[i] == func.params[i + env_offset].0;
+                        // Load every old value before storing any new one, so a later store cannot clobber a load.
                         let mut old_vals: Vec<Option<BasicValueEnum<'ctx>>> = Vec::with_capacity(new_vals.len());
                         for i in 0..new_vals.len() {
                             let pi = i + env_offset;
-                            if tco_owns.get(pi).copied().flatten().is_some() && param_allocs.get(pi).is_some() {
+                            if tco_owns.get(pi).copied().flatten().is_some() && param_allocs.get(pi).is_some() && !pass_through(i) {
                                 let (_t, ty) = &func.params[pi];
                                 let llvm_ty = self.llvm_type(ty);
                                 old_vals.push(Some(self.builder.load(llvm_ty, param_allocs[pi], "tco_old")));
@@ -4267,42 +4356,16 @@ impl<'ctx> Codegen<'ctx> {
                                 old_vals.push(None);
                             }
                         }
-                        // Conditionally release each LOOP-OWNED old value (guarded against aliasing).
-                        // Only release when this slot's value was stored by a prior tail iteration
-                        // (`tco_owns[pi]` is true) — never the borrowed entry param — AND the old
-                        // pointer differs from every new arg value being stored this iteration.
-                        // An EXACT slot (rc_insert, `tco_exact_slots`) follows the pass's protocol: its own parameter
-                        // passed through is untouched; anything else drops the slot's loop-owned old value
-                        // unconditionally (a `fresh` argument carries its own +1, so aliasing is not a reason to skip).
-                        let exact = |i: usize| func.tco_exact_slots.contains(&i);
-                        let pass_through = |i: usize| exact(i) && args[i] == func.params[i + env_offset].0;
-                        // #337: a heuristic (non-exact) slot flags itself loop-owned after ANY back-edge store, including
-                        // one that merely moved a BORROWED entry value into it (a swap/rotation, or a pass-through next
-                        // to a replaced slot). Releasing that value on a later back-edge frees the caller's array, so the
-                        // release also skips every entry pointer, unless the slot's value arrived as a `fresh` argument
-                        // (its own +1; the `tco_def` flag), which may legitimately equal an entry pointer.
-                        let entry_ptr_list: Vec<inkwell::values::PointerValue<'ctx>> = (0..func.params.len())
-                            .filter_map(|i| llvm_fn.get_nth_param(i as u32))
-                            .filter(|p| p.is_pointer_value())
-                            .map(|p| p.into_pointer_value())
-                            .collect();
                         for i in 0..new_vals.len() {
                             let pi = i + env_offset;
-                            if pass_through(i) {
-                                continue;
-                            }
                             if let (Some(old), Some(Some(owns))) = (old_vals[i], tco_owns.get(pi)) {
                                 if old.is_pointer_value() {
                                     let (t, ty) = &func.params[pi];
                                     let repr = func.repr_of(*t).clone();
-                                    let guard: &[inkwell::values::PointerValue<'ctx>] = if exact(i) { &[] } else { &new_ptrs };
-                                    let entry_guard: &[inkwell::values::PointerValue<'ctx>] = if exact(i) { &[] } else { &entry_ptr_list };
-                                    self.emit_tco_release_old(llvm_fn, *owns, tco_def.get(pi).copied().flatten(), old.into_pointer_value(), guard, entry_guard, ty, &repr);
+                                    self.emit_tco_release_owned(llvm_fn, *owns, old.into_pointer_value(), ty, &repr, "tco_rel");
                                 }
                             }
                         }
-                        // Now store the new values into the USER param slots, and mark every owned
-                        // slot as loop-owned (the value we just stored was produced by this iteration).
                         let bool_ty = self.context.bool_type();
                         for (i, &v) in new_vals.iter().enumerate() {
                             let pi = i + env_offset;
@@ -4313,12 +4376,7 @@ impl<'ctx> Codegen<'ctx> {
                                 self.builder.store(*slot, v);
                             }
                             if let Some(Some(owns)) = tco_owns.get(pi) {
-                                // an exact slot is loop-owned only when it was handed a `fresh` +1
-                                let owned = !exact(i) || fresh.contains(&i);
-                                self.builder.store(*owns, bool_ty.const_int(owned as u64, false));
-                                if let Some(Some(def)) = tco_def.get(pi) {
-                                    self.builder.store(*def, bool_ty.const_int(fresh.contains(&i) as u64, false));
-                                }
+                                self.builder.store(*owns, bool_ty.const_int(fresh.contains(&i) as u64, false));
                             }
                         }
                         if let Some(first_ir_bb) = func.blocks.first().and_then(|b| ir_block_to_llvm.get(&b.id)) {
@@ -4388,6 +4446,9 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 }
             }
+            unwind_pads.append(&mut self.extra_unwind_pads);
+            self.unwind_owner = None;
+            self.emit_unwind_pads(llvm_fn, func, unwind_pads, &tco_owns, &param_allocs);
         }
         // Don't leak the last function's `DILocation` into whatever the builder emits next.
         if self.debug_info.is_some() {

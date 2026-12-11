@@ -19,7 +19,7 @@ use crate::tagged::{TaggedVal, TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLO
 pub struct LinString {
     pub refcount: u32,
     pub len: u32,
-    pub hash: u64,   // `lin_common::hash::hash_word` of data (FNV-1a, ASCII state in bits 55-56); 0 = not yet computed
+    pub hash: u64,   // `lin_common::hash::hash_word` of data (multiply-fold, ASCII state in bits 55-56); 0 = not yet computed
     pub data: [u8; 0],
 }
 
@@ -44,6 +44,205 @@ pub struct LinString {
 /// owners to reach it, which is impossible (each owner is a distinct pointer into a far smaller
 /// address space), so a normal string can never be mistaken for immortal.
 pub const IMMORTAL_RC: u32 = 0x8000_0000;
+
+/// Retain the count at `$p`. The shared runtime goes through `rc_retain_raw`; the plain runtime spells
+/// out the plain increment, with no shared-count test.
+#[cfg(feature = "shared-rc")]
+macro_rules! rc_inc {
+    ($p:expr) => {
+        crate::string::rc_retain_raw($p)
+    };
+}
+
+#[cfg(not(feature = "shared-rc"))]
+macro_rules! rc_inc {
+    ($p:expr) => {{
+        let p = $p;
+        if *p < crate::string::IMMORTAL_RC {
+            *p += 1;
+        }
+    }};
+}
+
+/// Release the count at `$p`; run `$body` when it was the last reference (see [`rc_inc`]).
+#[cfg(feature = "shared-rc")]
+macro_rules! rc_dec_then {
+    ($p:expr, $body:block) => {
+        if crate::string::rc_release_raw($p) $body
+    };
+}
+
+#[cfg(not(feature = "shared-rc"))]
+macro_rules! rc_dec_then {
+    ($p:expr, $body:block) => {{
+        let p = $p;
+        if *p < crate::string::IMMORTAL_RC {
+            *p -= 1;
+            if *p == 0 $body
+        }
+    }};
+}
+pub(crate) use {rc_dec_then, rc_inc};
+
+/// Refcount words with the sign bit set are not plain. Exactly `IMMORTAL_RC` is frozen (never
+/// changed); `SHARED_FLAG | count` is a value reachable from a module global, whose count is changed
+/// atomically (`rc_retain_raw`, `rc_release_raw`). A plain count is positive, so the hot path of every
+/// retain and release is a single signed test. Shared counts exist only in the `shared-rc` runtime
+/// flavour (`lin-runtime-shared`, linked into programs that spawn threads); the plain flavour never
+/// sees one and keeps the single immortal test.
+pub const SHARED_FLAG: u32 = 0xC000_0000;
+
+/// Retain through the refcount word at `rc`: plain for a positive count, atomic for a shared value,
+/// untouched for an immortal one.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub unsafe fn rc_retain_raw(rc: *mut u32) {
+    let v = *rc;
+    if (v as i32) >= 0 {
+        *rc = v + 1;
+    } else if v >= SHARED_FLAG {
+        rc_retain_atomic(rc);
+    }
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub unsafe fn rc_retain_raw(rc: *mut u32) {
+    let v = *rc;
+    if v < IMMORTAL_RC {
+        *rc = v + 1;
+    }
+}
+
+#[cfg(feature = "shared-rc")]
+#[cold]
+#[inline(never)]
+unsafe fn rc_retain_atomic(rc: *mut u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let a = std::sync::atomic::AtomicU32::from_ptr(rc);
+    let mut v = a.load(Relaxed);
+    // A word that stopped being shared (`frozen()` made it immortal) is left alone.
+    while v >= SHARED_FLAG {
+        match a.compare_exchange_weak(v, v + 1, Relaxed, Relaxed) {
+            Ok(_) => return,
+            Err(now) => v = now,
+        }
+    }
+}
+
+/// Release through the refcount word at `rc`; true when this was the last reference and the caller
+/// must free. Zero and immortal words are inert.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub unsafe fn rc_release_raw(rc: *mut u32) -> bool {
+    let v = *rc;
+    if (v as i32) > 0 {
+        *rc = v - 1;
+        v == 1
+    } else if v >= SHARED_FLAG {
+        rc_release_atomic(rc)
+    } else {
+        false
+    }
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub unsafe fn rc_release_raw(rc: *mut u32) -> bool {
+    let v = *rc;
+    if v >= IMMORTAL_RC {
+        false
+    } else {
+        *rc = v.wrapping_sub(1);
+        v == 1
+    }
+}
+
+/// [`rc_release_raw`] for a count that may already be zero (a sealed record or sum node released
+/// after its last reference went): a zero count is left alone.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub unsafe fn rc_release_raw_zero_safe(rc: *mut u32) -> bool {
+    rc_release_raw(rc)
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub unsafe fn rc_release_raw_zero_safe(rc: *mut u32) -> bool {
+    let v = *rc;
+    if v == 0 || v >= IMMORTAL_RC {
+        false
+    } else {
+        *rc -= 1;
+        *rc == 0
+    }
+}
+
+#[cfg(feature = "shared-rc")]
+#[cold]
+#[inline(never)]
+unsafe fn rc_release_atomic(rc: *mut u32) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let a = std::sync::atomic::AtomicU32::from_ptr(rc);
+    let mut v = a.load(Acquire);
+    // A word at exactly `SHARED_FLAG` has count zero: decrementing it would land in the immortal range.
+    while v > SHARED_FLAG {
+        match a.compare_exchange_weak(v, v - 1, AcqRel, Acquire) {
+            Ok(_) => return v == SHARED_FLAG + 1,
+            Err(now) => v = now,
+        }
+    }
+    false
+}
+
+/// Run `$last` when the zero-safe release of the count at `$rc` was the last reference. The plain
+/// flavour spells out the plain decrement, with no shared-count test; the shared flavour goes through
+/// `rc_release_raw_zero_safe`.
+#[cfg(feature = "shared-rc")]
+macro_rules! rc_release_zero_safe_then {
+    ($rc:expr, $last:block) => {
+        if crate::string::rc_release_raw_zero_safe($rc) $last
+    };
+}
+
+#[cfg(not(feature = "shared-rc"))]
+macro_rules! rc_release_zero_safe_then {
+    ($rc:expr, $last:block) => {{
+        let rc = $rc;
+        if !(*rc == 0 || *rc >= crate::string::IMMORTAL_RC) {
+            *rc -= 1;
+            if *rc == 0 $last
+        }
+    }};
+}
+pub(crate) use rc_release_zero_safe_then;
+
+/// The refcount of a frozen value, which is never written. In the plain runtime every count at or above
+/// `IMMORTAL_RC` is frozen.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub fn rc_is_frozen(rc: u32) -> bool {
+    rc == IMMORTAL_RC
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub fn rc_is_frozen(rc: u32) -> bool {
+    rc >= IMMORTAL_RC
+}
+
+/// `!rc_is_frozen(rc)` for a count a retain may still change.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub fn rc_not_frozen(rc: u32) -> bool {
+    rc != IMMORTAL_RC
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub fn rc_not_frozen(rc: u32) -> bool {
+    rc < IMMORTAL_RC
+}
 
 /// A fast, non-cryptographic hasher for INTERNAL runtime caches keyed by unique pointers / small
 /// ints (the literal-intern cache, descriptor memos). The standard library's default hasher is
@@ -150,7 +349,7 @@ pub(crate) unsafe fn intern_csv_field_in(
     if len > 0 {
         std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len as usize);
     }
-    LinString::store_hash(ptr, fnv1a_bytes_str(bytes));
+    LinString::store_hash(ptr, string_hash_word(bytes));
     map.insert(bytes.to_vec().into_boxed_slice(), ptr);
     #[cfg(feature = "lsan-roots")]
     CSV_INTERNED_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).push(ptr as usize);
@@ -214,10 +413,7 @@ pub unsafe fn lin_string_inc_ref(s: *mut LinString) {
     if s.is_null() {
         return;
     }
-    if (*s).refcount >= IMMORTAL_RC {
-        return;
-    }
-    (*s).refcount += 1;
+    rc_inc!(s as *mut u32);
 }
 
 /// Return a cached, immortal `LinString` for the bytes at `data` with length `len`. First call for
@@ -266,7 +462,7 @@ pub unsafe extern "C" fn lin_string_literal(data: *const u8, len: u32) -> *mut L
                 }
                 // Precompute and cache the hash so lin_map_get/set can use it without recomputing.
                 let bytes = std::slice::from_raw_parts(data, len as usize);
-                LinString::store_hash(ptr, fnv1a_bytes_str(bytes));
+                LinString::store_hash(ptr, string_hash_word(bytes));
                 g.insert(key, ptr as usize);
                 ptr
             }
@@ -327,7 +523,7 @@ impl LinString {
         (*Self::hash_cell(this)).store(word, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Return the cached hash word of this string's bytes (`lin_common::hash::hash_word`: FNV-1a
+    /// Return the cached hash word of this string's bytes (`lin_common::hash::hash_word`: multiply-fold
     /// with the ASCII state in bits 55-56), computing it if absent.
     /// A zero `hash` field means "not yet computed"; this writes the computed value back.
     /// SAFETY: as `hash_cell`; must not be called on a string stored in read-only memory (rodata)
@@ -341,7 +537,7 @@ impl LinString {
             return cached;
         }
         let bytes = std::slice::from_raw_parts((*this).data.as_ptr(), (*this).len as usize);
-        let h = fnv1a_bytes_str(bytes);
+        let h = string_hash_word(bytes);
         Self::store_hash(this, h);
         h
     }
@@ -361,7 +557,7 @@ impl LinString {
                 return None;
             }
             let bytes = std::slice::from_raw_parts((*this).data.as_ptr(), (*this).len as usize);
-            word = fnv1a_bytes_str(bytes);
+            word = string_hash_word(bytes);
             Self::store_hash(this, word);
         }
         Some(lin_common::hash::ascii_state(word) == lin_common::hash::ASCII_STATE_ASCII)
@@ -410,7 +606,7 @@ const ASCII_PROBE_THRESHOLD: usize = 32;
 
 /// Cached hash word for a string's bytes; see `lin_common::hash::hash_word`.
 #[inline]
-pub(crate) fn fnv1a_bytes_str(bytes: &[u8]) -> u64 {
+pub(crate) fn string_hash_word(bytes: &[u8]) -> u64 {
     lin_common::hash::hash_word(bytes)
 }
 
@@ -436,6 +632,20 @@ pub unsafe extern "C" fn lin_string_alloc(len: u32) -> *mut LinString {
     ptr
 }
 
+/// Allocate a string whose payload the caller overwrites completely before it is observed.
+#[inline]
+unsafe fn string_alloc_uninit(len: u32) -> *mut LinString {
+    let layout = Layout::from_size_align_unchecked(HEADER_SIZE + len as usize, HEADER_ALIGN);
+    let ptr = std::alloc::alloc(layout) as *mut LinString;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    (*ptr).refcount = 1;
+    (*ptr).len = len;
+    LinString::store_hash(ptr, 0);
+    ptr
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_free(s: *mut LinString) {
     let layout = Layout::from_size_align_unchecked(HEADER_SIZE + (*s).len as usize, HEADER_ALIGN);
@@ -452,23 +662,16 @@ pub unsafe extern "C" fn lin_string_release(s: *mut LinString) {
     // decremented — they are shared, allocated once, and outlive every container that borrows
     // them. Return before the underflow assert and the decrement. Single predictable branch on
     // the hot release path (the sentinel comparison); ordinary strings fall through unchanged.
-    if (*s).refcount >= IMMORTAL_RC {
-        return;
-    }
-    // A zero refcount here means a double-release (ownership bug in codegen/lowering): the
-    // next decrement would wrap u32 and leak instead of freeing. Catch it in debug/ASan
-    // builds; release builds keep the original (silent) behaviour to avoid a runtime cost.
     debug_assert!((*s).refcount > 0, "lin_string_release: refcount underflow (double free)");
-    (*s).refcount -= 1;
-    if (*s).refcount == 0 {
+    rc_dec_then!(s as *mut u32, {
         lin_string_free(s);
-    }
+    });
 }
 
 /// Create a LinString from a raw byte pointer + length. Copies the bytes.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_from_bytes(data: *const u8, len: u32) -> *mut LinString {
-    let ptr = lin_string_alloc(len);
+    let ptr = string_alloc_uninit(len);
     if len > 0 {
         std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len as usize);
     }
@@ -497,11 +700,104 @@ pub unsafe extern "C-unwind" fn lin_string_build_n(parts: *const *const LinStrin
     let total_len: u32 = parts.iter().try_fold(0u32, |acc, &s| acc.checked_add((*s).len)).unwrap_or_else(|| {
         crate::fault::runtime_fault("string build_n overflow: combined length exceeds 4 GB")
     });
-    let ptr = lin_string_alloc(total_len);
+    let ptr = string_alloc_uninit(total_len);
     let mut dst = (*ptr).data.as_mut_ptr();
     for &s in parts {
         let len = (*s).len as usize;
         std::ptr::copy_nonoverlapping((*s).data.as_ptr(), dst, len);
+        dst = dst.add(len);
+    }
+    ptr
+}
+
+use lin_common::tags::{PART_BOOL, PART_F32, PART_F64, PART_I64, PART_STR, PART_U64};
+
+/// Bytes of formatted scalar parts that `lin_string_build_parts` keeps on the stack.
+const PARTS_SCRATCH: usize = 512;
+const PARTS_INLINE: usize = 16;
+
+struct PartsScratch {
+    base: *mut u8,
+    used: usize,
+    spill: Vec<Vec<u8>>,
+}
+
+impl PartsScratch {
+    /// Keep `bytes` alive until the build finishes and return where they live.
+    #[inline(always)]
+    unsafe fn put(&mut self, bytes: &[u8]) -> (*const u8, usize) {
+        if self.used + bytes.len() <= PARTS_SCRATCH {
+            let p = self.base.add(self.used);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            self.used += bytes.len();
+            (p as *const u8, bytes.len())
+        } else {
+            self.spill.push(bytes.to_vec());
+            (self.spill.last().unwrap().as_ptr(), bytes.len())
+        }
+    }
+}
+
+/// Concatenate `n` typed parts in a single allocation. `kinds[i]` is a `PART_*` tag and `vals[i]`
+/// the part's raw 64 bits: a borrowed `*const LinString`, an `i64`/`u64`, `f64` bits, `f32` bits
+/// in the low half, or a bool. Scalars render exactly as their `toString`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *const u64, n: u32) -> *mut LinString {
+    use std::mem::MaybeUninit;
+    let n = n as usize;
+    let mut scratch_buf = MaybeUninit::<[u8; PARTS_SCRATCH]>::uninit();
+    let mut scratch = PartsScratch { base: scratch_buf.as_mut_ptr() as *mut u8, used: 0, spill: Vec::new() };
+    let mut inline_slots = MaybeUninit::<[MaybeUninit<(*const u8, usize)>; PARTS_INLINE]>::uninit();
+    let mut heap_slots: Vec<MaybeUninit<(*const u8, usize)>>;
+    let slots: *mut MaybeUninit<(*const u8, usize)> = if n <= PARTS_INLINE {
+        inline_slots.as_mut_ptr() as *mut MaybeUninit<(*const u8, usize)>
+    } else {
+        heap_slots = vec![MaybeUninit::uninit(); n];
+        heap_slots.as_mut_ptr()
+    };
+    let mut total = 0usize;
+    for i in 0..n {
+        let v = *vals.add(i);
+        let kind = *kinds.add(i);
+        let slot = match kind {
+            PART_STR => {
+                let s = v as *const LinString;
+                ((*s).data.as_ptr(), (*s).len as usize)
+            }
+            PART_I64 => (std::ptr::null(), dec_len_i64(v as i64)),
+            PART_U64 => (std::ptr::null(), dec_len_u64(v)),
+            PART_F64 | PART_F32 => {
+                let f = if kind == PART_F64 { f64::from_bits(v) } else { f32_display_f64(f32::from_bits(v as u32)) };
+                let mut buf = StackBuf::new();
+                fmt_f64_into(&mut buf, f);
+                scratch.put(buf.as_bytes())
+            }
+            PART_BOOL => {
+                let t: &'static str = if v & 1 != 0 { "true" } else { "false" };
+                (t.as_ptr(), t.len())
+            }
+            _ => ("null".as_ptr(), 4),
+        };
+        (*slots.add(i)).write(slot);
+        total += slot.1;
+    }
+    let total_len = u32::try_from(total).unwrap_or_else(|_| {
+        crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
+    });
+    let ptr = string_alloc_uninit(total_len);
+    let mut dst = (*ptr).data.as_mut_ptr();
+    for i in 0..n {
+        let (p, len) = (*slots.add(i)).assume_init();
+        if p.is_null() {
+            let v = *vals.add(i);
+            if *kinds.add(i) == PART_I64 {
+                write_i64_at(dst, len, v as i64);
+            } else {
+                write_u64_at(dst, len, v);
+            }
+        } else {
+            std::ptr::copy_nonoverlapping(p, dst, len);
+        }
         dst = dst.add(len);
     }
     ptr
@@ -516,7 +812,29 @@ pub unsafe extern "C" fn lin_string_length(s: *const LinString) -> i32 {
         return (*s).len as i32;
     }
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
-    bytes.iter().map(|&b| ((b & 0xC0) != 0x80) as u32).sum::<u32>() as i32
+    // `is_ascii` checks a word at a time, so an ASCII string (the common case) costs a few instructions.
+    if bytes.is_ascii() {
+        return bytes.len() as i32;
+    }
+    count_codepoints(bytes) as i32
+}
+
+/// Number of UTF-8 codepoints in `bytes`: every byte that is not a continuation byte (`10xxxxxx`),
+/// counted eight at a time.
+#[inline]
+fn count_codepoints(bytes: &[u8]) -> usize {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let mut chunks = bytes.chunks_exact(8);
+    let mut cont = 0usize;
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        // bit 7 set and bit 6 clear marks a continuation byte
+        cont += (((w >> 7) & !(w >> 6)) & LOW).count_ones() as usize;
+    }
+    for &b in chunks.remainder() {
+        cont += ((b & 0xC0) == 0x80) as usize;
+    }
+    bytes.len() - cont
 }
 
 /// Number of UTF-8 bytes in `s`, O(1).
@@ -740,8 +1058,18 @@ unsafe impl Send for IntStrCache {}
 
 static INT_STR_CACHE: OnceLock<IntStrCache> = OnceLock::new();
 
+#[cfg(feature = "leak-count")]
+fn immortal_scope<R>(f: impl FnOnce() -> R) -> R {
+    crate::leak_count::immortal(f)
+}
+#[cfg(not(feature = "leak-count"))]
+#[inline(always)]
+fn immortal_scope<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 fn int_str_cache() -> &'static IntStrCache {
-    INT_STR_CACHE.get_or_init(|| {
+    INT_STR_CACHE.get_or_init(|| immortal_scope(|| {
         let len = (crate::tagged::SMALL_INT_MAX - crate::tagged::SMALL_INT_MIN) as usize;
         let mut v = Vec::with_capacity(len);
         for i in 0..len {
@@ -755,12 +1083,12 @@ fn int_str_cache() -> &'static IntStrCache {
                     std::ptr::copy_nonoverlapping(s.as_ptr(), (*ptr).data.as_mut_ptr(), s.len());
                 }
                 // Precompute hash so these strings are instantly usable as map keys.
-                LinString::store_hash(ptr, fnv1a_bytes_str(s.as_bytes()));
+                LinString::store_hash(ptr, string_hash_word(s.as_bytes()));
                 v.push(ptr);
             }
         }
         IntStrCache(v)
-    })
+    }))
 }
 
 // Immortal one-byte ASCII strings for `charAt`/`at`: same safety contract as `IntStrCache`
@@ -781,7 +1109,7 @@ fn build_ascii_str_cache() -> AsciiStrCache {
             let ptr = lin_string_alloc(1);
             (*ptr).refcount = IMMORTAL_RC;
             *(*ptr).data.as_mut_ptr() = i as u8;
-            LinString::store_hash(ptr, fnv1a_bytes_str(&[i as u8]));
+            LinString::store_hash(ptr, string_hash_word(&[i as u8]));
             *slot = ptr;
         }
     }
@@ -791,7 +1119,7 @@ fn build_ascii_str_cache() -> AsciiStrCache {
 /// The shared immortal one-character string for ASCII byte `b` (`b < 128`).
 #[inline]
 fn ascii_char_str(b: u8) -> *mut LinString {
-    ASCII_STR_CACHE.get_or_init(build_ascii_str_cache).0[(b & 0x7f) as usize]
+    ASCII_STR_CACHE.get_or_init(|| immortal_scope(build_ascii_str_cache)).0[(b & 0x7f) as usize]
 }
 
 #[no_mangle]
@@ -799,14 +1127,16 @@ pub extern "C" fn lin_int_to_string(n: i64) -> *mut LinString {
     if n >= crate::tagged::SMALL_INT_MIN && n < crate::tagged::SMALL_INT_MAX {
         return int_str_cache().0[(n - crate::tagged::SMALL_INT_MIN) as usize];
     }
-    let s = n.to_string();
-    unsafe { lin_string_from_bytes(s.as_ptr(), s.len() as u32) }
+    let mut tmp = [0u8; 24];
+    let start = fmt_i64_into(n, &mut tmp);
+    unsafe { lin_string_from_bytes(tmp.as_ptr().add(start), (tmp.len() - start) as u32) }
 }
 
 #[no_mangle]
 pub extern "C" fn lin_uint_to_string(n: u64) -> *mut LinString {
-    let s = n.to_string();
-    unsafe { lin_string_from_bytes(s.as_ptr(), s.len() as u32) }
+    let mut tmp = [0u8; 24];
+    let start = fmt_u64_into(n, &mut tmp);
+    unsafe { lin_string_from_bytes(tmp.as_ptr().add(start), (tmp.len() - start) as u32) }
 }
 
 /// Capacity of `StackBuf`. Rust's `Display` for `f64` emits the FULL decimal expansion (not
@@ -819,19 +1149,21 @@ const STACK_BUF_CAP: usize = 384;
 /// A fixed-capacity stack buffer that implements `core::fmt::Write`, so `write!(buf, "{}", f)`
 /// formats into it with no heap allocation. On the (impossible-for-the-numeric-inputs-here)
 /// overflow path it silently stops appending; callers only feed integer/float formats that fit.
+#[repr(C)]
 struct StackBuf {
-    buf: [u8; STACK_BUF_CAP],
     len: usize,
+    buf: std::mem::MaybeUninit<[u8; STACK_BUF_CAP]>,
 }
 
 impl StackBuf {
     #[inline]
     fn new() -> Self {
-        StackBuf { buf: [0; STACK_BUF_CAP], len: 0 }
+        StackBuf { buf: std::mem::MaybeUninit::uninit(), len: 0 }
     }
     #[inline]
     fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
+        // SAFETY: `buf[..len]` is exactly the prefix `write_str` has initialised.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr() as *const u8, self.len) }
     }
 }
 
@@ -840,8 +1172,11 @@ impl std::fmt::Write for StackBuf {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         let bytes = s.as_bytes();
         let end = self.len + bytes.len();
-        if end <= self.buf.len() {
-            self.buf[self.len..end].copy_from_slice(bytes);
+        if end <= STACK_BUF_CAP {
+            // SAFETY: `end <= buf.len()`, so the destination range is in bounds.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.buf.as_mut_ptr() as *mut u8).add(self.len), bytes.len());
+            }
             self.len = end;
         }
         Ok(())
@@ -860,6 +1195,94 @@ pub fn f32_display_f64(f: f32) -> f64 {
     std::str::from_utf8(buf.as_bytes()).ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(f as f64)
 }
 
+/// The `toString` rendering of an `f64`: integral values below 1e15 keep a `.0`.
+#[inline]
+fn fmt_f64_into(w: &mut impl std::fmt::Write, f: f64) {
+    if f.fract() == 0.0 && f.abs() < 1e15 {
+        if f == 0.0 {
+            let _ = w.write_str(if f.is_sign_negative() { "-0.0" } else { "0.0" });
+            return;
+        }
+        let mut tmp = [0u8; 24];
+        let start = fmt_i64_into(f as i64, &mut tmp);
+        // SAFETY: the buffer holds only ASCII digits and an optional sign.
+        let _ = w.write_str(unsafe { std::str::from_utf8_unchecked(&tmp[start..]) });
+        let _ = w.write_str(".0");
+    } else {
+        let _ = write!(w, "{}", f);
+    }
+}
+
+/// Decimal digits of `n` written right-aligned into `out`; returns the start index.
+#[inline]
+fn fmt_u64_into(mut n: u64, out: &mut [u8; 24]) -> usize {
+    let mut i = out.len();
+    loop {
+        i -= 1;
+        out[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return i;
+        }
+    }
+}
+
+#[inline]
+fn fmt_i64_into(n: i64, out: &mut [u8; 24]) -> usize {
+    let mut i = fmt_u64_into(n.unsigned_abs(), out);
+    if n < 0 {
+        i -= 1;
+        out[i] = b'-';
+    }
+    i
+}
+
+#[inline(always)]
+fn dec_len_u64(n: u64) -> usize {
+    n.checked_ilog10().map_or(1, |l| l as usize + 1)
+}
+
+#[inline(always)]
+fn dec_len_i64(n: i64) -> usize {
+    dec_len_u64(n.unsigned_abs()) + (n < 0) as usize
+}
+
+const DIGIT_PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Write the `len`-byte decimal form of `n` (as sized by `dec_len_u64`) at `dst`.
+#[inline(always)]
+unsafe fn write_u64_at(dst: *mut u8, len: usize, mut n: u64) {
+    let mut i = len;
+    while n >= 100 {
+        let r = (n % 100) as usize * 2;
+        n /= 100;
+        i -= 2;
+        *dst.add(i) = DIGIT_PAIRS[r];
+        *dst.add(i + 1) = DIGIT_PAIRS[r + 1];
+    }
+    if n >= 10 {
+        let r = n as usize * 2;
+        *dst.add(i - 2) = DIGIT_PAIRS[r];
+        *dst.add(i - 1) = DIGIT_PAIRS[r + 1];
+    } else {
+        *dst.add(i - 1) = b'0' + n as u8;
+    }
+}
+
+#[inline(always)]
+unsafe fn write_i64_at(dst: *mut u8, len: usize, n: i64) {
+    if n < 0 {
+        *dst = b'-';
+        write_u64_at(dst.add(1), len - 1, n.unsigned_abs());
+    } else {
+        write_u64_at(dst, len, n as u64);
+    }
+}
+
 /// `toString` of a statically-typed Float32: shortest f32 round-trip decimal, `.0` kept.
 #[no_mangle]
 pub extern "C-unwind" fn lin_float32_to_string(f: f32) -> *mut LinString {
@@ -868,13 +1291,8 @@ pub extern "C-unwind" fn lin_float32_to_string(f: f32) -> *mut LinString {
 
 #[no_mangle]
 pub extern "C" fn lin_float_to_string(f: f64) -> *mut LinString {
-    use std::fmt::Write as _;
     let mut buf = StackBuf::new();
-    if f.fract() == 0.0 && f.abs() < 1e15 {
-        let _ = write!(buf, "{:.1}", f);
-    } else {
-        let _ = write!(buf, "{}", f);
-    }
+    fmt_f64_into(&mut buf, f);
     let bytes = buf.as_bytes();
     unsafe { lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32) }
 }
@@ -2041,6 +2459,32 @@ mod ascii_state_tests {
     use super::*;
 
     #[test]
+    fn codepoint_count_matches_chars_over_every_length_and_alignment() {
+        let sample = "aé€😀zZ0 üñ𝒳!";
+        let mut text = String::new();
+        for _ in 0..12 {
+            text.push_str(sample);
+        }
+        for start in 0..text.len() {
+            if !text.is_char_boundary(start) {
+                continue;
+            }
+            for end in start..=text.len() {
+                if !text.is_char_boundary(end) {
+                    continue;
+                }
+                let sub = &text[start..end];
+                assert_eq!(count_codepoints(sub.as_bytes()), sub.chars().count(), "{sub:?}");
+                unsafe {
+                    let s = lin_string_from_bytes(sub.as_ptr(), sub.len() as u32);
+                    assert_eq!(lin_string_length(s) as usize, sub.chars().count());
+                    lin_string_release(s);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn long_ascii_string_caches_its_state() {
         unsafe {
             let bytes = vec![b'a'; 100];
@@ -2117,7 +2561,7 @@ mod hash_cache_tests {
             let h = LinString::get_or_init_hash(s);
             assert_ne!(h, 0);
             assert_eq!(LinString::load_hash(s), h);
-            assert_eq!(h, fnv1a_bytes_str(b"hash me please"));
+            assert_eq!(h, string_hash_word(b"hash me please"));
             assert_eq!(LinString::get_or_init_hash(s), h);
             lin_string_release(s);
         }
@@ -2153,6 +2597,54 @@ mod hash_cache_tests {
             assert!(hs.iter().all(|&h| h == hs[0] && h != 0));
             assert_eq!(LinString::load_hash(s), hs[0]);
             lin_string_release(s);
+        }
+    }
+}
+
+#[cfg(test)]
+mod build_parts_tests {
+    use super::*;
+
+    fn reference_f64(f: f64) -> String {
+        if f.fract() == 0.0 && f.abs() < 1e15 { format!("{:.1}", f) } else { format!("{}", f) }
+    }
+
+    unsafe fn build_one(kind: u8, val: u64) -> String {
+        let kinds = [kind];
+        let vals = [val];
+        let s = lin_string_build_parts(kinds.as_ptr(), vals.as_ptr(), 1);
+        let out = (*s).as_str().to_string();
+        lin_string_release(s);
+        out
+    }
+
+    #[test]
+    fn scalar_formatters_match_std_formatting() {
+        let ints = [0i64, 1, -1, 9, 10, -10, 99, 100, 101, -100, 999, 10000, 12345, i64::MAX, i64::MIN, i64::MIN + 1];
+        let floats = [0.0, -0.0, 1.0, -1.0, 0.5, 2.5e-5, 1e14, 999999999999999.0, 1e15, 1e21, 123456.789, f64::MAX, f64::MIN, 5e-324, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        unsafe {
+            for &n in &ints {
+                assert_eq!(build_one(PART_I64, n as u64), n.to_string());
+                let t = lin_int_to_string(n);
+                assert_eq!((*t).as_str(), n.to_string());
+                lin_string_release(t);
+            }
+            for &u in &[0u64, 7, u64::MAX, u64::MAX / 3] {
+                assert_eq!(build_one(PART_U64, u), u.to_string());
+                let t = lin_uint_to_string(u);
+                assert_eq!((*t).as_str(), u.to_string());
+                lin_string_release(t);
+            }
+            for &f in &floats {
+                let want = if f.is_nan() || f.is_infinite() { format!("{}", f) } else { reference_f64(f) };
+                assert_eq!(build_one(PART_F64, f.to_bits()), want);
+                let t = lin_float_to_string(f);
+                assert_eq!((*t).as_str(), want);
+                lin_string_release(t);
+            }
+            assert_eq!(build_one(PART_BOOL, 1), "true");
+            assert_eq!(build_one(PART_BOOL, 0), "false");
+            assert_eq!(build_one(PART_F32, 0.1f32.to_bits() as u64), "0.1");
         }
     }
 }

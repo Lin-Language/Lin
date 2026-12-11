@@ -244,9 +244,9 @@ jobs:
           LIN_VERIFY_RC: exact
         run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
 
-      - name: No ownership class is left to the lowerer's RC
-        # The lowerer's hand-placed RC is stripped after rc_insert (ADR-126), so a class rc_insert
-        # does not take is unmanaged, not merely unoptimised. The gate must stay at zero.
+      - name: No ownership class is left unmodelled by rc_insert
+        # rc_insert is the sole source of RC (ADR-126); a class it does not take is an internal
+        # compiler error. The gate counts them over the whole corpus and must stay at zero.
         run: scripts/rc-untaken-check.sh ./target/debug/lin
 
       - name: Type-check the RAPTOR port (every module and entry point)
@@ -448,7 +448,7 @@ jobs:
           # rebuild it, and the cached target/debug/liblin_runtime.a goes stale (missing newer
           # symbols such as lin_cell_alloc). Un-instrumented builds (e.g. the IR-shape tests,
           # which drop LIN_SANITIZE) link against it.
-          cargo build -p lin -p lin-runtime
+          cargo build -p lin -p lin-runtime -p lin-runtime-shared
           # `scripts/build-asan-runtime.sh` builds lin-runtime with -Zsanitizer=address and
           # `--no-default-features` (no mimalloc, so heap ops go through ASan's allocator and a
           # use-after-free is reported instead of silently reusing mimalloc memory) into
@@ -478,7 +478,7 @@ jobs:
       - name: Rebuild the workspace after pruning
         if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
         run: |
-          cargo build -p lin -p lin-runtime
+          cargo build -p lin -p lin-runtime -p lin-runtime-shared
           rm -rf target/asan-runtime
           scripts/build-asan-runtime.sh
 
@@ -503,7 +503,8 @@ jobs:
             --skip test_range_for_fusion_no_tagged_array \
             --skip test_scalar_match_literal_union_result_uses_native_compare \
             --skip test_sealed_stack_tco_loop_ir_has_no_rc_or_heap_alloc \
-            --skip test_string_interpolation_parts_alloca_only_in_entry_block
+            --skip test_string_interpolation_parts_alloca_only_in_entry_block \
+            --skip test_record_allocation_dead_after_inlining_is_deleted
 
       - name: Run stdlib + example suites with generated code instrumented
         env:
@@ -527,6 +528,10 @@ jobs:
           RUSTDOCFLAGS: "-Zsanitizer=address"
         run: |
           cargo +nightly test -p lin-runtime \
+            --target x86_64-unknown-linux-gnu
+          # The shared-refcount flavour (atomic counts for values reachable from module globals) runs
+          # the same unit tests plus its own.
+          cargo +nightly test -p lin-runtime-shared --lib \
             --target x86_64-unknown-linux-gnu
 
   # ThreadSanitizer leg: the right tool for the concurrency RC-race class (async/parallel/
@@ -604,6 +609,9 @@ jobs:
           # synchronization and report only genuine races. The RC/atomic code under test is
           # allocator-agnostic, so this changes nothing about what the leg actually guards.
           cargo +nightly test -p lin-runtime --no-default-features -Zbuild-std --lib \
+            --target x86_64-unknown-linux-gnu
+          # The shared-refcount runtime's atomic retain/release (and its multi-threaded balance test).
+          cargo +nightly test -p lin-runtime-shared --no-default-features --features shared-rc -Zbuild-std --lib \
             --target x86_64-unknown-linux-gnu
 
       # Only master saves the cache (a PR-branch cache is invisible to other PRs and each upload eats

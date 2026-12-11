@@ -139,7 +139,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Inline `lin_string_eq(p, lit)` for a constant literal: pointer identity, null, length, then a
     /// constant-width byte compare (one or two integer loads up to 16 bytes, `memcmp` beyond).
     /// `p` may be null (a null never equals a string), exactly as in `lin_string_eq`.
-    fn emit_string_eq_literal(
+    pub(crate) fn emit_string_eq_literal(
         &mut self,
         p: inkwell::values::PointerValue<'ctx>,
         lit: inkwell::values::PointerValue<'ctx>,

@@ -1,2 +1,2 @@
 __drop_24_1,32_1: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1 lin_string_release=2
-main: lin_array_release=7 lin_box_int32=1 lin_box_str=1 lin_get_tag=2 lin_map_get=2 lin_record_get_field=2 lin_string_eq=2 lin_string_release=1 lin_sumnode_get_field=2 lin_tagged_clone=3 lin_tagged_free_box=1 lin_tagged_release=7 lin_unbox_int64=1 lin_unbox_ptr=4 lin_value_has_field=4
+main: lin_array_release=7 lin_box_int32=1 lin_box_str=1 lin_get_tag=2 lin_string_release=1 lin_tagged_clone=1 lin_tagged_free_box=1 lin_tagged_release=5 lin_unbox_int64=1 lin_value_field_is_str=2 lin_value_has_field=2

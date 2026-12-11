@@ -54,6 +54,12 @@ enum MemClass {
     RC,
     /// Full effects (IO, arbitrary memory, may panic/unwind). No attribute emitted.
     Opaque,
+    /// Raw allocator of the `lin_obj` allocation family: `noalias nonnull` result,
+    /// `allockind("alloc,uninitialized")`, `allocsize(0)`. LLVM may delete an allocation whose only
+    /// uses are stores and the matching free.
+    ObjAlloc,
+    /// The matching deallocator of the `lin_obj` family (`allockind("free")`, arg 0 `allocptr`).
+    ObjFree,
 }
 
 // LLVM 22 `memory` attribute kind ID (verified by probe: Attribute::get_named_enum_kind_id("memory") = 95).
@@ -98,8 +104,34 @@ fn apply_mem_class(ctx: &Context, f: FunctionValue<'_>, class: MemClass) {
         MemClass::Opaque => {
             // No attribute — conservative default.
         }
+        MemClass::ObjAlloc => {
+            add_memory(12);         // memory(inaccessiblemem: readwrite)
+            add_enum("nounwind", 0);
+            f.add_attribute(AttributeLoc::Return, ctx.create_enum_attribute(
+                inkwell::attributes::Attribute::get_named_enum_kind_id("noalias"), 0));
+            f.add_attribute(AttributeLoc::Return, ctx.create_enum_attribute(
+                inkwell::attributes::Attribute::get_named_enum_kind_id("nonnull"), 0));
+            add_enum("allockind", ALLOCKIND_ALLOC | ALLOCKIND_UNINITIALIZED);
+            // allocsize(0): size argument index 0, no element-count argument (~0u).
+            add_enum("allocsize", 0xFFFF_FFFF);
+            f.add_attribute(AttributeLoc::Function, ctx.create_string_attribute("alloc-family", OBJ_ALLOC_FAMILY));
+        }
+        MemClass::ObjFree => {
+            add_memory(15);         // memory(argmem: readwrite, inaccessiblemem: readwrite)
+            add_enum("nounwind", 0);
+            add_enum("willreturn", 0);
+            add_enum("allockind", ALLOCKIND_FREE);
+            f.add_attribute(AttributeLoc::Function, ctx.create_string_attribute("alloc-family", OBJ_ALLOC_FAMILY));
+            f.add_attribute(AttributeLoc::Param(0), ctx.create_enum_attribute(
+                inkwell::attributes::Attribute::get_named_enum_kind_id("allocptr"), 0));
+        }
     }
 }
+
+const ALLOCKIND_ALLOC: u64 = 1;
+const ALLOCKIND_FREE: u64 = 4;
+const ALLOCKIND_UNINITIALIZED: u64 = 8;
+const OBJ_ALLOC_FAMILY: &str = "lin_obj";
 
 // ---------------------------------------------------------------------------
 // Ownership conventions of the runtime intrinsics (Path-10/11 Leg 1) — CROSS-CHECK ANCHOR.
@@ -114,7 +146,7 @@ fn apply_mem_class(ctx: &Context, f: FunctionValue<'_>, class: MemClass) {
 // semantics in `lin-runtime/src/`:
 //
 //   lin_map_get(borrow map, borrow key)           -> borrow   (interior pointer; caller must clone
-//                                                              before it escapes — see own_for_read)
+//                                                              before it escapes; rc_insert does)
 //   lin_map_set(inout map, own key, own val)       -> own/void (map mutated in place; key+val stored)
 //   lin_map_has / lin_map_eq / lin_string_eq(borrow, borrow) -> scalar
 //   lin_array_get(borrow arr, own i)              -> borrow   (borrowed element; the `_tagged`
@@ -145,6 +177,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub type_fault: FunctionValue<'ctx>,
     pub array_alloc: FunctionValue<'ctx>,
     pub array_push: FunctionValue<'ctx>,
+    /// `lin_rc_shared_retain(ptr)`: out-of-line atomic retain for a count at or above `SHARED_FLAG`.
+    pub rc_shared_retain: FunctionValue<'ctx>,
     pub array_get: FunctionValue<'ctx>,
     pub int_to_string: FunctionValue<'ctx>,
     pub uint_to_string: FunctionValue<'ctx>,
@@ -178,7 +212,11 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub unbox_ptr: FunctionValue<'ctx>,
     pub tagged_to_string: FunctionValue<'ctx>,
     pub string_release: FunctionValue<'ctx>,
+    pub string_build_parts: FunctionValue<'ctx>,
     pub array_release: FunctionValue<'ctx>,
+    /// `lin_array_adopt_contents(src, fresh) -> src|fresh`: convert `src` in place to `fresh`'s
+    /// representation (aliases keep one buffer) and return it +1; a frozen `src` returns `fresh`.
+    pub array_adopt_contents: FunctionValue<'ctx>,
     pub closure_release: FunctionValue<'ctx>,
     pub tagged_release: FunctionValue<'ctx>,
     /// `lin_sealed_array_elem_fault(partial_out, elem_box)`: cold, diverging fault for an element that
@@ -186,20 +224,15 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub sealed_array_elem_fault: FunctionValue<'ctx>,
     /// `lin_tagged_payload_release(tag: u64, payload: u64)`: release the heap payload an inline tagged-slot store overwrote.
     pub tagged_payload_release: FunctionValue<'ctx>,
-    /// Sealed-record (sealed-records Stages 1–2): `lin_sealed_alloc(size: i64, heap_desc: ptr, named_desc: ptr) -> ptr`
-    /// allocates a zeroed, refcount-1 packed struct carrying the static heap descriptor `heap_desc`
-    /// (NULL for a scalar-only record) and the named descriptor `named_desc` (NULL when not needed for
-    /// TAG_RECORD lookup; non-NULL stores the named desc at offset 16 of the header for Stage 6a);
-    /// `lin_sealed_release(ptr, size: i64)` decrements its refcount and, on zero, releases each HEAP
-    /// field per the descriptor then frees the struct.
-    pub sealed_alloc: FunctionValue<'ctx>,
-    /// `lin_sealed_ptr_array_alloc_d(cap: i64, named_desc: ptr, heap_desc: ptr) -> ptr`: pointer-backed record array with a static heap descriptor (NULL for scalar-only records).
+    /// `lin_sealed_release(ptr, size: i64)` decrements a sealed record's refcount and, on zero, releases each HEAP
+    /// field per the descriptor then frees the struct. Compiled construction uses `obj_alloc` (below), not
+    /// `lin_sealed_alloc`/`lin_sumnode_alloc`, which only runtime-side constructors call.
+    /// `lin_obj_alloc(size: i64) -> ptr`: raw UNINITIALISED block of the `lin_obj` allocation family;
+    /// the caller initialises every byte inline. Paired by LLVM with `lin_sealed_free` / `lin_sumnode_free`.
+    pub obj_alloc: FunctionValue<'ctx>,
+    /// `lin_sealed_ptr_array_alloc_d(cap: i64, named_desc: ptr, heap_desc: ptr, elem_drop: ptr) -> ptr`: pointer-backed record array with a static heap descriptor (NULL for scalar-only records).
     pub sealed_ptr_array_alloc_d: FunctionValue<'ctx>,
-    /// Unboxed tagged sum type (unboxed-sumtype Stage 1): `lin_sumnode_alloc(size: i64, desc: ptr) ->
-    /// ptr` allocates a zeroed, refcount-1 `SumNode` (header `[rc|size|desc|tag|pad]`, payload sized
-    /// to the max variant); `lin_sumnode_release(ptr, size: i64)` decrements its refcount and frees on
-    /// zero (Stage 1 scalar-only → no per-field release, desc may be NULL).
-    pub sumnode_alloc: FunctionValue<'ctx>,
+    /// `lin_sumnode_release(ptr, size: i64)` decrements a `SumNode`'s refcount and frees on zero.
     pub sumnode_release: FunctionValue<'ctx>,
     /// Typed index-signature map `{ K: V }` (ADR-055 + numeric-key): the hashed `LinMap` container.
     pub map_alloc: FunctionValue<'ctx>,
@@ -212,7 +245,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     /// `lin_map_eq(a: ptr, b: ptr) -> i8` — structural, order-independent equality for two maps.
     pub map_eq: FunctionValue<'ctx>,
     /// Int-keyed map entry points (key_kind = 1).
-    pub map_get_int: FunctionValue<'ctx>,
+    pub map_get_int_into: FunctionValue<'ctx>,
     pub map_set_int: FunctionValue<'ctx>,
     /// Byte-slice keyed map ops for substring-key fusion: avoids heap-allocating a temporary
     /// `LinString` when the substring is used only as a map key.
@@ -222,6 +255,10 @@ pub(crate) struct RuntimeFns<'ctx> {
     /// `lin_map_upsert_slot_bytes(map, key_ptr, key_len, value_tag) -> *mut u8`
     /// Get-or-insert slot, return raw pointer to the slot (`key@+0, value@+8`).
     pub map_upsert_slot_bytes: FunctionValue<'ctx>,
+    /// `lin_map_upsert_slot(map, key: LinString*, value_tag, is_new_out) -> *mut u8`: the plain-key twin.
+    pub map_upsert_slot: FunctionValue<'ctx>,
+    /// `lin_map_upsert_slot_int(map, key: i64, value_tag, is_new_out) -> *mut u8`: the integer-key twin.
+    pub map_upsert_slot_int: FunctionValue<'ctx>,
     /// Cold path for the inline sealed-release when rc hits zero: walks heap fields and frees.
     /// `lin_sealed_drop_at_zero(ptr, size)`. Called after the inline dec reaches zero.
     pub sealed_drop_at_zero: FunctionValue<'ctx>,
@@ -303,8 +340,8 @@ impl<'ctx> RuntimeFns<'ctx> {
     /// | lin_array_release       | RC             | dec refcount + recursive element releases — array.rs:219 |
     /// | lin_closure_release     | RC             | dec refcount + env walk + free — memory.rs:95 |
     /// | lin_tagged_release      | RC             | dec inner refcount + free TaggedVal box — tagged.rs:644 |
-    /// | lin_sealed_alloc        | AllocatorNoRead| alloc+zero+write header, no meaningful arg ptr read — sealed.rs:107 |
-    /// | lin_sumnode_alloc       | AllocatorNoRead| alloc+zero+write header — sumnode.rs:102 |
+    /// | lin_obj_alloc           | ObjAlloc       | raw uninitialised block, `lin_obj` alloc family; header written inline by codegen |
+    /// | lin_sealed_free / lin_sumnode_free | ObjFree | free member of the `lin_obj` family |
     /// | lin_sumnode_release     | RC             | dec refcount + field walk + free — sumnode.rs:242 |
     /// | lin_map_alloc           | AllocatorNoRead| alloc map header, no meaningful arg ptr read — map.rs:631 |
     /// | lin_map_set             | Writer         | mutates map slots, keys, order array — map.rs:655 |
@@ -312,7 +349,7 @@ impl<'ctx> RuntimeFns<'ctx> {
     /// | lin_map_release         | RC             | dec refcount + key/value release + free — map.rs:900 |
     /// | lin_union_force_to_map  | Opaque         | may allocate new LinMap, touches multiple arg types |
     /// | lin_map_eq              | Opaque         | calls lin_map_get (writes TLS scratch) |
-    /// | lin_map_get_int         | Opaque         | writes thread-local GET_SCRATCH ring — map.rs:236 |
+    /// | lin_map_get_int_into    | Opaque         | writes the caller's `out` TaggedVal on homogeneous maps |
     /// | lin_map_set_int         | Writer         | mutates map slots — map.rs:710 |
     /// | lin_sealed_drop_at_zero | RC             | field walk + free (called from inline dec-to-zero path) — sealed.rs:275 |
     pub(crate) fn new(context: &'ctx Context, module: &Module<'ctx>) -> Self {
@@ -332,6 +369,11 @@ impl<'ctx> RuntimeFns<'ctx> {
         let string_length = decl("lin_string_length", MemClass::Reader, module.add_function(
             "lin_string_length",
             i32_type.fn_type(&[string_ptr_type.into()], false),
+            None,
+        ));
+        let rc_shared_retain = decl("lin_rc_shared_retain", MemClass::Writer, module.add_function(
+            "lin_rc_shared_retain",
+            void_type.fn_type(&[ptr_type.into()], false),
             None,
         ));
         let string_eq = decl("lin_string_eq", MemClass::Reader, module.add_function(
@@ -466,8 +508,15 @@ impl<'ctx> RuntimeFns<'ctx> {
         // Retain / release: adjust refcount, free if zero.
         let string_release = decl("lin_string_release", MemClass::RC, module.add_function(
             "lin_string_release", void_type.fn_type(&[ptr_type.into()], false), None));
+        // Reads its kind/value arrays and part strings, allocates, and may fault on overflow → Opaque.
+        let string_build_parts = module.add_function(
+            "lin_string_build_parts",
+            string_ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), context.i32_type().into()], false), None);
         let array_release = decl("lin_array_release", MemClass::RC, module.add_function(
             "lin_array_release", void_type.fn_type(&[ptr_type.into()], false), None));
+        // Writes through both args and frees `fresh`'s old contents → Opaque.
+        let array_adopt_contents = decl("lin_array_adopt_contents", MemClass::Opaque, module.add_function(
+            "lin_array_adopt_contents", ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None));
         let closure_release = decl("lin_closure_release", MemClass::RC, module.add_function(
             "lin_closure_release", void_type.fn_type(&[ptr_type.into()], false), None));
         let tagged_release = decl("lin_tagged_release", MemClass::RC, module.add_function(
@@ -476,14 +525,10 @@ impl<'ctx> RuntimeFns<'ctx> {
             "lin_sealed_array_elem_fault", void_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None));
         let tagged_payload_release = module.add_function(
             "lin_tagged_payload_release", void_type.fn_type(&[i64_type.into(), i64_type.into()], false), None);
-        // lin_sealed_alloc: alloc+zero, reads desc pointers only to store them → AllocatorNoRead
-        let sealed_alloc = decl("lin_sealed_alloc", MemClass::AllocatorNoRead, module.add_function(
-            "lin_sealed_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
+        let obj_alloc = decl("lin_obj_alloc", MemClass::ObjAlloc, module.add_function(
+            "lin_obj_alloc", ptr_type.fn_type(&[i64_type.into()], false), None));
         let sealed_ptr_array_alloc_d = decl("lin_sealed_ptr_array_alloc_d", MemClass::Opaque, module.add_function(
-            "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
-        // lin_sumnode_alloc: alloc+zero, reads desc pointer only to store it → AllocatorNoRead
-        let sumnode_alloc = decl("lin_sumnode_alloc", MemClass::AllocatorNoRead, module.add_function(
-            "lin_sumnode_alloc", ptr_type.fn_type(&[i64_type.into(), ptr_type.into()], false), None));
+            "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None));
         let sumnode_release = decl("lin_sumnode_release", MemClass::Opaque, module.add_function(
             "lin_sumnode_release", void_type.fn_type(&[ptr_type.into(), i64_type.into()], false), None));
         // Typed index-signature map (ADR-055 + numeric-key).
@@ -507,9 +552,9 @@ impl<'ctx> RuntimeFns<'ctx> {
         let map_eq = module.add_function(
             "lin_map_eq", i8_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         // Int-keyed map entry points
-        // lin_map_get_int: writes thread-local GET_SCRATCH ring → Opaque
-        let map_get_int = module.add_function(
-            "lin_map_get_int", ptr_type.fn_type(&[ptr_type.into(), i64_type.into()], false), None);
+        // lin_map_get_int_into(map, key, out): rebuilds a homogeneous value into `out` → Opaque
+        let map_get_int_into = module.add_function(
+            "lin_map_get_int_into", ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), ptr_type.into()], false), None);
         let map_set_int = decl("lin_map_set_int", MemClass::Writer, module.add_function(
             "lin_map_set_int", void_type.fn_type(&[ptr_type.into(), i64_type.into(), ptr_type.into()], false), None));
         // lin_map_get_bytes / lin_map_set_bytes: byte-slice keyed variants for substring-fusion.
@@ -527,6 +572,12 @@ impl<'ctx> RuntimeFns<'ctx> {
         let map_upsert_slot_bytes = decl("lin_map_upsert_slot_bytes", MemClass::Writer, module.add_function(
             "lin_map_upsert_slot_bytes",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into(), i8_type.into(), ptr_type.into()], false), None));
+        let map_upsert_slot = decl("lin_map_upsert_slot", MemClass::Writer, module.add_function(
+            "lin_map_upsert_slot",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i8_type.into(), ptr_type.into()], false), None));
+        let map_upsert_slot_int = decl("lin_map_upsert_slot_int", MemClass::Writer, module.add_function(
+            "lin_map_upsert_slot_int",
+            ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), i8_type.into(), ptr_type.into()], false), None));
 
         // lin_sealed_drop_at_zero(ptr, size: i64) -> void — heap-field walk + free after dec→0
         let sealed_drop_at_zero = decl("lin_sealed_drop_at_zero", MemClass::Opaque, module.add_function(
@@ -535,7 +586,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             None,
         ));
 
-        let sealed_free = decl("lin_sealed_free", MemClass::RC, module.add_function(
+        let sealed_free = decl("lin_sealed_free", MemClass::ObjFree, module.add_function(
             "lin_sealed_free",
             void_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
             None,
@@ -556,7 +607,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             None,
         ));
 
-        let sumnode_free = decl("lin_sumnode_free", MemClass::RC, module.add_function(
+        let sumnode_free = decl("lin_sumnode_free", MemClass::ObjFree, module.add_function(
             "lin_sumnode_free",
             void_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
             None,
@@ -617,6 +668,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             type_fault,
             array_alloc,
             array_push,
+            rc_shared_retain,
             array_get,
             int_to_string,
             uint_to_string,
@@ -647,14 +699,15 @@ impl<'ctx> RuntimeFns<'ctx> {
             unbox_ptr,
             tagged_to_string,
             string_release,
+            string_build_parts,
             array_release,
+            array_adopt_contents,
             closure_release,
             tagged_release,
             sealed_array_elem_fault,
             tagged_payload_release,
-            sealed_alloc,
+            obj_alloc,
             sealed_ptr_array_alloc_d,
-            sumnode_alloc,
             sumnode_release,
             map_alloc,
             map_set,
@@ -662,11 +715,13 @@ impl<'ctx> RuntimeFns<'ctx> {
             map_release,
             map_force,
             map_eq,
-            map_get_int,
+            map_get_int_into,
             map_set_int,
             map_get_bytes,
             map_set_bytes,
             map_upsert_slot_bytes,
+            map_upsert_slot,
+            map_upsert_slot_int,
             sealed_drop_at_zero,
             sealed_free,
             sealed_drop_at_zero_depth,

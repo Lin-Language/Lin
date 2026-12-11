@@ -45,7 +45,7 @@
 //!   - Thread transfer: `clone_sealed` (in transfer.rs) deep-copies each heap field per the
 //!     descriptor (share-nothing); release frees them via the same descriptor walk.
 
-use std::alloc::{alloc_zeroed, dealloc, Layout};
+use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -231,6 +231,37 @@ pub extern "C" fn lin_sealed_alloc(size: usize, heap_desc: *const u8, named_desc
     }
 }
 
+/// Raw UNINITIALISED, 8-aligned block for a sealed record or sum node: the caller initialises every
+/// byte inline (header, fields, and zero for anything not stored). Same allocator as
+/// `lin_sealed_alloc`, so the block is freed by `lin_sealed_free` / `lin_sumnode_free` (an LLVM
+/// allocation family: a block whose only uses are stores and that free is deleted). Debug builds
+/// fill the block with 0xA5 so a read of an unwritten slot yields a wild pointer immediately.
+/// Aborts on allocation failure.
+#[no_mangle]
+pub extern "C" fn lin_obj_alloc(size: usize) -> *mut u8 {
+    unsafe {
+        let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
+        let ptr = alloc(layout);
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        #[cfg(debug_assertions)]
+        std::ptr::write_bytes(ptr, poison_byte(), layout.size());
+        ptr
+    }
+}
+
+/// The debug fill byte of `lin_obj_alloc`: 0xA5 (a wild pointer when read as one), or the byte in
+/// `LIN_POISON_BYTE` so a test can make unwritten memory look like a live tagged value.
+#[cfg(debug_assertions)]
+fn poison_byte() -> u8 {
+    static BYTE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *BYTE.get_or_init(|| match std::env::var_os("LIN_POISON_BYTE") {
+        Some(v) => v.as_encoded_bytes().iter().filter(|b| b.is_ascii_digit()).fold(0u32, |n, b| n * 10 + (*b - b'0') as u32) as u8,
+        None => 0xA5,
+    })
+}
+
 /// Release one owned pointer slot's payload. A NULL payload is a no-op (an unwritten/cleared slot).
 #[inline]
 unsafe fn release_ptr_slot(kind: PtrKind, payload: *mut u8) {
@@ -276,18 +307,14 @@ unsafe fn drop_rec(ptr: *mut u8, size: usize, depth: u32) {
                 crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let rc = c as *mut u32;
-            if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
-                return;
-            }
-            *rc -= 1;
-            if *rc == 0 {
+            crate::string::rc_release_zero_safe_then!(rc, {
                 let csize = *((c as *const u32).add(1)) as usize;
                 if depth < crate::sumnode::MAX_DROP_DEPTH {
                     drop_rec(c, csize, depth + 1);
                 } else {
                     release_deep(c, csize);
                 }
-            }
+            });
         }
     });
     let layout = Layout::from_size_align_unchecked(size.max(SEALED_HEADER), 8);
@@ -329,13 +356,9 @@ pub unsafe extern "C" fn lin_sealed_release(ptr: *mut u8, size: usize) {
     // so any Retain/Release the codegen owning model emits on it (RC suppression should remove these
     // in the hot path, but this is defense-in-depth) is a safe no-op. The escape analysis (lin-ir
     // `escape.rs`) is what guarantees such a value never outlives its frame.
-    if *rc >= crate::string::IMMORTAL_RC {
-        return;
-    }
-    *rc -= 1;
-    if *rc == 0 {
+    crate::string::rc_release_zero_safe_then!(rc, {
         drop_rec(ptr, size, 0);
-    }
+    });
 }
 
 /// Walk a field descriptor over an element PAYLOAD (header-less: a sealed-record array element,
@@ -399,6 +422,13 @@ pub unsafe extern "C" fn lin_sealed_drop_at_zero(ptr: *mut u8, size: usize) {
     drop_rec(ptr, size, 0);
 }
 
+/// Out-of-line half of an inline sealed-record release for a count at or above `SHARED_FLAG`.
+#[cfg(feature = "shared-rc")]
+#[no_mangle]
+pub unsafe extern "C" fn lin_sealed_shared_release(ptr: *mut u8, depth: u32) {
+    lin_sealed_release_depth(ptr, depth)
+}
+
 /// Release one reference to a sealed record that sits at drop depth `depth` inside a generated drop
 /// walk, continuing the depth count so a chain alternating records and sum nodes stays bounded.
 #[no_mangle]
@@ -410,18 +440,14 @@ pub unsafe extern "C" fn lin_sealed_release_depth(ptr: *mut u8, depth: u32) {
         crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let rc = ptr as *mut u32;
-    if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
-        return;
-    }
-    *rc -= 1;
-    if *rc == 0 {
+    crate::string::rc_release_zero_safe_then!(rc, {
         let size = *((ptr as *const u32).add(1)) as usize;
         if depth <= crate::sumnode::MAX_DROP_DEPTH {
             drop_rec(ptr, size, depth);
         } else {
             release_deep(ptr, size);
         }
-    }
+    });
 }
 
 /// `lin_sealed_drop_at_zero` for a block found at drop `depth` inside a generated drop walk: the
@@ -1333,6 +1359,61 @@ pub unsafe extern "C" fn lin_named_desc_same(a: *const u8, b: *const u8) -> u8 {
     named_desc_same(a, b) as u8
 }
 
+/// Structural equality of two packed records that carry the same named descriptor, read straight off the
+/// slots (no map, no boxes). `None` when the pair cannot be decided this way (different layouts, or a slot kind
+/// that needs the dynamic compare: an array, map, sum node or tagged slot), so the caller falls back to the
+/// materialising path. Every slot kind is compared exactly as the boxed path does: integers by value (the same
+/// descriptor means the same width on both sides), floats with `==` (so NaN is unequal to itself), strings by
+/// content, nested records recursively, a null heap slot equal only to a null heap slot.
+pub(crate) unsafe fn records_eq_same_layout(a: *const u8, b: *const u8) -> Option<bool> {
+    if a.is_null() || b.is_null() {
+        return None;
+    }
+    let da = *((a.add(16)) as *const *const u8);
+    let db = *((b.add(16)) as *const *const u8);
+    if da.is_null() || db.is_null() || (da != db && !named_desc_same(da, db)) {
+        return None;
+    }
+    let mut verdict = Some(true);
+    record_walk_fields(da, |_, offset, nkind, _| {
+        if verdict != Some(true) {
+            return;
+        }
+        let sa = a.add(offset as usize);
+        let sb = b.add(offset as usize);
+        let eq = match NKind::from_u32(nkind) {
+            Some(NKind::Int32) | Some(NKind::UInt32) => Some(*(sa as *const u32) == *(sb as *const u32)),
+            Some(NKind::Int64) | Some(NKind::UInt64) => Some(*(sa as *const u64) == *(sb as *const u64)),
+            Some(NKind::Int16) | Some(NKind::UInt16) => Some(*(sa as *const u16) == *(sb as *const u16)),
+            Some(NKind::Int8) | Some(NKind::UInt8) => Some(*sa == *sb),
+            Some(NKind::Bool) => Some((*sa != 0) == (*sb != 0)),
+            Some(NKind::Float64) => Some(*(sa as *const f64) == *(sb as *const f64)),
+            Some(NKind::Float32) => Some(*(sa as *const f32) == *(sb as *const f32)),
+            Some(NKind::Str) => {
+                let pa = *(sa as *const *const crate::string::LinString);
+                let pb = *(sb as *const *const crate::string::LinString);
+                if pa.is_null() || pb.is_null() {
+                    Some(pa.is_null() && pb.is_null())
+                } else {
+                    Some(crate::string::lin_string_eq(pa, pb))
+                }
+            }
+            Some(NKind::Sealed) => {
+                let pa = *(sa as *const *const u8);
+                let pb = *(sb as *const *const u8);
+                if pa.is_null() || pb.is_null() {
+                    Some(pa.is_null() && pb.is_null())
+                } else {
+                    records_eq_same_layout(pa, pb)
+                }
+            }
+            _ => None,
+        };
+        verdict = eq;
+    });
+    verdict
+}
+
 /// Walk every field in a named descriptor, invoking `f(name_bytes, offset, nkind, nested_desc)`
 /// once per field in descriptor order. `named_desc` may be NULL (→ no iterations).
 ///
@@ -1585,11 +1666,23 @@ pub unsafe extern "C-unwind" fn lin_record_set_field(sealed: *mut u8, key: *cons
     record_set_field_desc(sealed, named_desc, key_bytes, val);
 }
 
+/// A value written into a record sealed because a global holds it is sealed too: every thread can
+/// reach the record, so the value must not carry a plain refcount.
+#[cfg(feature = "shared-rc")]
+pub(crate) unsafe fn seal_stored_into_global_record(rec: *const u8, val: *const u8) {
+    if crate::frozen::is_shared_rc(*(rec as *const u32)) && !val.is_null() {
+        let tv = val as *const crate::tagged::TaggedVal;
+        crate::frozen::immortalize_stored((*tv).tag, (*tv).payload);
+    }
+}
+
 /// [`lin_record_set_field`] over an explicit NamedDesc (see [`record_get_field_found_desc`]).
 pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
-    if *(sealed as *const u32) >= crate::string::IMMORTAL_RC {
+    if *(sealed as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
     }
+    #[cfg(feature = "shared-rc")]
+    seal_stored_into_global_record(sealed, val);
     let total = struct_size_from_named_desc(named_desc);
     // The kind of the target row (and its slot offset) decides how to store.
     let mut target: Option<(u32, u32)> = None;

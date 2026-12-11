@@ -44,52 +44,57 @@ fn lin_bin() -> PathBuf {
 /// fall back to the full-debug archive (correct, just slower). Built once via `OnceLock`.
 fn stripped_runtime_lib() -> Option<&'static Path> {
     static STRIPPED: OnceLock<Option<PathBuf>> = OnceLock::new();
-    STRIPPED
-        .get_or_init(|| {
-            let canonical = workspace_root().join("target/debug/liblin_runtime.a");
-            if !canonical.exists() {
-                return None;
-            }
-            // Keyed on the canonical archive's size and mtime, so a copy stripped from an older
-            // archive (e.g. one restored from a build cache with a newer mtime) is never reused.
-            let meta = fs::metadata(&canonical).ok()?;
-            let stamp = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-            let stripped = workspace_root().join(format!("target/debug/liblin_runtime.stripped.{}.{}.a", meta.len(), stamp));
-            let needs_rebuild = !stripped.exists();
+    STRIPPED.get_or_init(|| strip_archive_copy("liblin_runtime")).as_deref()
+}
 
-            if needs_rebuild {
-                // Build into a process-unique temp, then atomically rename into place. This keeps
-                // the rebuild safe when more than one test process runs at once (e.g. `cargo test
-                // --workspace` alongside another invocation): each writes its own temp and the
-                // rename is atomic, so no reader ever observes a half-written archive.
-                let pid = std::process::id();
-                let tmp = workspace_root()
-                    .join(format!("target/debug/.liblin_runtime.stripped.{}.a", pid));
-                if fs::copy(&canonical, &tmp).is_err() {
-                    return None;
-                }
-                // GNU strip (Linux) takes --strip-debug; Apple's strip (macOS) spells it -S. Pick
-                // via host cfg — the test process runs on its own host.
-                let strip_flag = if cfg!(target_os = "macos") { "-S" } else { "--strip-debug" };
-                let ok = Command::new("strip")
-                    .arg(strip_flag)
-                    .arg(&tmp)
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if !ok {
-                    // strip unavailable/failed: drop the temp and use the canonical archive.
-                    let _ = fs::remove_file(&tmp);
-                    return None;
-                }
-                if fs::rename(&tmp, &stripped).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                    return None;
-                }
-            }
-            Some(stripped)
-        })
-        .as_deref()
+// A program that spawns threads links `liblin_runtime_shared.a`, found next to the archive named by
+// `LIN_RUNTIME_LIB`: the canonical one in `target/debug`, or the leak-count / ASan flavour beside the
+// leak-count / ASan archive a test selects. It is deliberately not overridden here, so each runtime
+// override gets its own matching shared flavour.
+
+fn strip_archive_copy(stem: &str) -> Option<PathBuf> {
+    let canonical = workspace_root().join(format!("target/debug/{stem}.a"));
+    if !canonical.exists() {
+        return None;
+    }
+    // Keyed on the canonical archive's size and mtime, so a copy stripped from an older
+    // archive (e.g. one restored from a build cache with a newer mtime) is never reused.
+    let meta = fs::metadata(&canonical).ok()?;
+    let stamp = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let stripped = workspace_root().join(format!("target/debug/{stem}.stripped.{}.{}.a", meta.len(), stamp));
+    let needs_rebuild = !stripped.exists();
+
+    if needs_rebuild {
+        // Build into a process-unique temp, then atomically rename into place. This keeps
+        // the rebuild safe when more than one test process runs at once (e.g. `cargo test
+        // --workspace` alongside another invocation): each writes its own temp and the
+        // rename is atomic, so no reader ever observes a half-written archive.
+        let pid = std::process::id();
+        let tmp = workspace_root()
+            .join(format!("target/debug/.{stem}.stripped.{}.a", pid));
+        if fs::copy(&canonical, &tmp).is_err() {
+            return None;
+        }
+        // GNU strip (Linux) takes --strip-debug; Apple's strip (macOS) spells it -S. Pick
+        // via host cfg — the test process runs on its own host.
+        let strip_flag = if cfg!(target_os = "macos") { "-S" } else { "--strip-debug" };
+        let ok = Command::new("strip")
+            .arg(strip_flag)
+            .arg(&tmp)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            // strip unavailable/failed: drop the temp and use the canonical archive.
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+        if fs::rename(&tmp, &stripped).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+    }
+    Some(stripped)
 }
 
 /// A `lin` Command pre-armed with the `LIN_ALLOW_INTRINSICS` escape hatch (ADR-060) so the
@@ -303,6 +308,8 @@ mod strings;
 mod stdlib;
 #[path = "integration_topics/checker.rs"]
 mod checker;
+#[path = "integration_topics/generics.rs"]
+mod generics;
 #[path = "integration_topics/misc.rs"]
 mod misc;
 
@@ -1378,8 +1385,7 @@ print(toString(total))
 
 // Regression (dynamic-arith union result released): a `Binary` op whose RESULT type is a union
 // (`AnyVal`) — the dynamic `lin_tagged_arith` path, or bitwise-on-union — produces a FRESHLY boxed
-// `TaggedVal*` (+1). The lowerer now `register_owned`s it so scope exit (or the move/escape
-// machinery) reclaims it; previously its consumers (a cell store, a return) each `CloneBox`'d a
+// `TaggedVal*` (+1). `rc_insert` defines it owned so scope exit (or a move) reclaims it; previously its consumers (a cell store, a return) each `CloneBox`'d a
 // fresh +1 and the original arith-result box was orphaned (the residual after the operand-box
 // leak-#4b fix — `acc = acc + x` with a `AnyVal` `acc` leaked one box/iteration). The accumulator
 // must still compute correctly; an over-eager free would corrupt or crash it.
@@ -1462,8 +1468,7 @@ print(toString(total))
 // only BORROWS; (b) the final accumulator, which the container `set` RETAINS internally (so the
 // interp string's own +1 was never reclaimed). The fix makes `ToString` UNIFORMLY return an owned
 // (+1) string (the codegen Str arm now retains, matching the fresh numeric/json arms), then
-// `lower_string_interp` releases each per-part temp after the concat and `register_owned`s the
-// final result — so transient uses release at scope exit while moves (val binding / return /
+// each per-part temp is released after the concat and the final result is owned — so transient uses release at scope exit while moves (val binding / return /
 // stored VALUE) transfer the single +1 through the existing escape machinery. A wrong (over-eager)
 // free of a key the map still holds would be a use-after-free corrupting the map / crashing; ASan
 // (the stdlib+examples leg) guards the no-leak / no-double-free halves. This test guards that
@@ -9894,13 +9899,15 @@ print(toString(reply))
 fn test_worker_scalar_and_forwarded_replies_cross_without_leaks() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 import { for, range } from "std/iter"
 
-var total = 0
-val acc = worker((n: Int32): Int32 =>
-  total = total + n
-  total, () => null)
+val mkAcc = (): Worker<Int32, Int32> =>
+  var total = 0
+  worker((n: Int32): Int32 =>
+    total = total + n
+    total, () => null)
+val acc = mkAcc()
 val echo = worker((m: AnyVal): AnyVal => m, () => null)
 val flag = worker((n: Int32): Boolean => n > 100, () => null)
 val half = worker((n: Int32): Float64 => n * 0.5, () => null)
@@ -9974,13 +9981,15 @@ fn test_worker_stateful_var_capture() {
 import { toString } from "std/string"
 import { worker, request, close, Worker } from "std/async"
 
-var total = 0
-val acc = worker(
-  n =>
-    total = total + n
-    total,
-  () => print("final ${toString(total)}")
-)
+val mkAcc = (): Worker<Int32, Int32> =>
+  var total = 0
+  worker(
+    (n: Int32): Int32 =>
+      total = total + n
+      total,
+    () => print("final ${toString(total)}")
+  )
+val acc = mkAcc()
 print(toString(request(acc, 10)))
 print(toString(request(acc, 5)))
 print(toString(request(acc, 100)))
@@ -10105,8 +10114,7 @@ val run = (path: String): String =>
 print(run("{CSV}"))
 "#;
     let require = std::env::var_os("LIN_REQUIRE_ASAN_RUNTIME").is_some();
-    let asan_rt = workspace_root().join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a");
-    assert!(!require || asan_rt.exists(), "LIN_REQUIRE_ASAN_RUNTIME is set but the ASan runtime is not built");
+    assert!(!require || leak_runtime::fresh_asan_runtime().is_some(), "LIN_REQUIRE_ASAN_RUNTIME is set but the ASan runtime is not built");
     let csv = workspace_root().join(format!("target/lin_csv_intern_leak_{}.csv", TEST_COUNTER.fetch_add(1, Ordering::SeqCst)));
     let result = run_asan_case(&src.replace("{CSV}", csv.to_str().unwrap()), true, true);
     let _ = fs::remove_file(&csv);
@@ -10142,8 +10150,7 @@ val records = (): Int32 =>
 print("${records()}")
 "#;
     let require = std::env::var_os("LIN_REQUIRE_ASAN_RUNTIME").is_some();
-    let asan_rt = workspace_root().join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a");
-    assert!(!require || asan_rt.exists(), "LIN_REQUIRE_ASAN_RUNTIME is set but the ASan runtime is not built");
+    assert!(!require || leak_runtime::fresh_asan_runtime().is_some(), "LIN_REQUIRE_ASAN_RUNTIME is set but the ASan runtime is not built");
     for asan in [false, true] {
         if let Some(output) = run_asan_case(src, asan, asan) {
             assert_eq!(output, vec!["1"]);
@@ -10549,16 +10556,18 @@ run()
 fn test_worker_message_fire_and_forget() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, message, close } from "std/async"
+import { worker, request, message, close, Worker } from "std/async"
 import { push, length } from "std/array"
 
-var log: Int32[] = []
-val w = worker(
-  n =>
-    push(log, n)
-    length(log),
-  () => null
-)
+val mk = (): Worker<Int32, Int32> =>
+  var log: Int32[] = []
+  worker(
+    (n: Int32): Int32 =>
+      push(log, n)
+      length(log),
+    () => null
+  )
+val w = mk()
 message(w, 1)
 message(w, 2)
 val count = request(w, 3)
@@ -10575,17 +10584,19 @@ fn test_worker_reply_is_independent_copy_of_worker_state() {
     // deep-copied on the worker side, so mutating it must not touch the worker's state.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
-import { worker, request, close } from "std/async"
+import { worker, request, close, Worker } from "std/async"
 import { push, length } from "std/array"
 import { range, for } from "std/iter"
 
-var cache: Int32[] = []
-val w = worker(
-  (n: Int32): Int32[] =>
-    push(cache, n)
-    cache,
-  () => null
-)
+val mk = (): Worker<Int32, Int32[]> =>
+  var cache: Int32[] = []
+  worker(
+    (n: Int32): Int32[] =>
+      push(cache, n)
+      cache,
+    () => null
+  )
+val w = mk()
 range(0, 50).for(i =>
   val r = request(w, i)
   match r
@@ -10673,7 +10684,7 @@ fn live_allocs_with_leak_runtime(source: &str, tag: &str) -> Option<u64> {
     live_allocs_with_leak_runtime_env(source, tag, &[])
 }
 
-/// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_LOWERER_RC=1`).
+/// [`live_allocs_with_leak_runtime`] with extra environment for the compiler (e.g. `LIN_RC_INSERT_ONLY=...`).
 fn live_allocs_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str)]) -> Option<u64> {
     leak_counts_with_leak_runtime_env(source, tag, env).map(|(live, _)| live)
 }
@@ -10699,8 +10710,7 @@ fn leak_counts_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
         .env("LIN_RUNTIME_LIB", &rt)
-        // each leg sets its own mode: an inherited `LIN_LOWERER_RC` must not leak into the default leg
-        .env_remove("LIN_LOWERER_RC")
+        .env_remove("LIN_NO_OPT")
         .envs(env.iter().copied())
         .current_dir(&ws)
         .output()
@@ -12422,8 +12432,10 @@ fn test_async_fault_isolation_oob() {
     let output = run(r#"import { print } from "std/io"
 import { async, await } from "std/async"
 
-val arr = [1, 2, 3]
-val p = async(() => arr[99])
+val p = async(() =>
+  val arr = [1, 2, 3]
+  arr[99]
+)
 val r = await(p)
 print(r["type"])
 print("ok")
@@ -12438,8 +12450,8 @@ fn test_async_fault_flat_conversion_null_element() {
     let output = run(r#"import { print } from "std/io"
 import { async, await } from "std/async"
 
-val src: AnyVal = [1, null, 3]
 val p = async((): Int32 =>
+  val src: AnyVal = [1, null, 3]
   val xs: Int32[] = src
   xs[0]
 )
@@ -12455,8 +12467,8 @@ fn test_async_fault_flat_conversion_string_element() {
     let output = run(r#"import { print } from "std/io"
 import { async, await } from "std/async"
 
-val src: AnyVal = ["a", "b"]
 val p = async((): UInt8 =>
+  val src: AnyVal = ["a", "b"]
   val xs: UInt8[] = src
   xs[0]
 )
@@ -12472,8 +12484,8 @@ fn test_async_fault_float_into_flat_int_array() {
     let output = run(r#"import { print } from "std/io"
 import { async, await } from "std/async"
 
-val src: AnyVal = [1.5, 2.5]
 val p = async((): Int64 =>
+  val src: AnyVal = [1.5, 2.5]
   val xs: Int64[] = src
   xs[0]
 )
@@ -12490,8 +12502,8 @@ fn test_async_fault_flat_array_set_wrong_type() {
     let output = run(r#"import { print } from "std/io"
 import { async, await } from "std/async"
 
-val bad: AnyVal = "x"
 val p = async((): Int32 =>
+  val bad: AnyVal = "x"
   val xs: Int32[] = [1, 2, 3]
   val a: AnyVal = xs
   a[0] = bad
@@ -13986,7 +13998,7 @@ print(toString(f(5)))
 // Reading a PACKED sealed-record array through a `AnyVal` view, then unboxing a scalar field out of
 // the dynamic index read, used to leak ~104 B/call (a LINEAR per-call leak, exit 0, no UAF):
 //   (1) `val j: AnyVal = ps` materialized a fresh tagged `Object[]` view of the packed `P[]` but the
-//       binding-coercion ALSO `unregister_owned`'d the source sealed array (assuming the box took
+//       binding-coercion ALSO dropped the source sealed array's ownership (assuming the box took
 //       its +1), orphaning the packed array's header + element buffer (~88 B/call).
 //   (2) the function-body return path KEPT the raw pre-coercion box (`raw_ret`) unconditionally,
 //       which is correct only for a concrete→union SHELL-box (the box wraps `raw_ret`); for the
@@ -14917,9 +14929,9 @@ main()
 #[test]
 fn test_rc_balance_tail_call_else_branch_array_release() {
     // Regression for the tail-call/else-branch RC under-release the RC verifier caught in the RAPTOR
-    // searchDay recursion. `release_owned_for_tail_call` deduped non-arg owned temps to a SINGLE
+    // searchDay recursion. The former lowerer's tail-call release deduped non-arg owned temps to a SINGLE
     // Release, but a concrete-rc `Array` from a call accrues genuine multi-retains — the call's +1
-    // (the `val` binding) PLUS an `own_for_read` Retain when read (`results.length()` in the
+    // (the `val` binding) PLUS an owning-read Retain when read (`results.length()` in the
     // condition). On a tail-call (recursive) else branch the dedup released only one, leaking the
     // surplus each recursion (the `Return` then-branch released per-registration). Fix: concrete-rc
     // arrays release per-registration like sealed records / Strings.
@@ -17830,8 +17842,8 @@ print(classify({ "kind": "z" }))
 #[test]
 fn test_discarded_map_result_in_loop_correct() {
     // Regression for the AnyVal call-result leak: a `map` call returns a `AnyVal` (boxed `TaggedVal*`)
-    // that is bound to a per-iteration `val m` and DISCARDED. `register_owned`'s old `is_rc_type`
-    // gate excluded unions, so the owned box (and its inner array) was never released — a per-
+    // that is bound to a per-iteration `val m` and DISCARDED. The former lowerer's owned-registration
+    // `is_rc_type` gate excluded unions, so the owned box (and its inner array) was never released — a per-
     // iteration leak. The fix registers union import-fn call results so scope exit tag-releases
     // them. Correctness gate: over 20000 iterations, summing the lengths must stay exact and the
     // process must not abort (a wrong release would double-free the map result). 20000 * 3 = 60000.
@@ -22667,9 +22679,11 @@ fn test_sealed_transferred_across_async_boundary() {
 import { print } from "std/io"
 import { async, await } from "std/async"
 type Point = { "x": Int32, "y": Int32 }
-val p: Point = { "x": 5, "y": 6 }
-val job = async(() => p["x"] + p["y"])
-print("${await(job)}")
+val go = (): String =>
+  val p: Point = { "x": 5, "y": 6 }
+  val job = async(() => p["x"] + p["y"])
+  "${await(job)}"
+print(go())
 "#);
     assert_eq!(out, vec!["11"]);
 }
@@ -22879,9 +22893,11 @@ fn test_sealed_heap_transferred_across_async() {
 import { print } from "std/io"
 import { async, await } from "std/async"
 type Msg = { "n": Int32, "text": String }
-val m: Msg = { "n": 3, "text": "hello" }
-val t = async((): String => "${m["n"]}:${m["text"]}")
-print(await(t))
+val go = (): String | Error =>
+  val m: Msg = { "n": 3, "text": "hello" }
+  val t = async((): String => "${m["n"]}:${m["text"]}")
+  await(t)
+print(go())
 "#);
     assert_eq!(out, vec!["3:hello"]);
 }
@@ -23111,6 +23127,7 @@ fn build_ir(source: &str) -> String {
         .env("LIN_NO_OPT", "1")
         // IR-shape assertions are about the un-instrumented IR (ASan adds allocas/calls).
         .env_remove("LIN_SANITIZE")
+        .env_remove("LIN_UNWIND_PADS")
         .current_dir(&ws)
         .output()
         .expect("failed to invoke lin binary");
@@ -23441,7 +23458,7 @@ fn test_tco_typed_record_array_param_no_per_iteration_leak() {
     // threaded UNCHANGED through a TAIL-recursive parameter and grown via `push` must not leak a
     // reference per iteration. The concrete-rc param read takes a `Retain`-in-place on every use
     // (the `push` receiver AND the tail-call arg), and the matching scope-exit releases land in the
-    // dead `tco_post` block — so without `release_owned_for_tail_call` releasing every read-retain
+    // dead `tco_post` block — so without releasing every read-retain on the live back-edge block
     // of a PASS-THROUGH param, the array (header + element buffer + ~20 element records) leaked
     // once per outer `build()` call (~2800 B/call; 8.4 MB at n=3000). A `AnyVal[]` tail-param is fine
     // (no read-retain) and a non-tail typed array is fine (scope-exit release runs) — the leak fired
@@ -23481,8 +23498,8 @@ fn test_sealed_record_union_tail_param_no_per_iteration_leak() {
     // exercised by the second function) and passes it as the union arg, which codegen MATERIALIZES
     // into a boxed object. The per-iteration `cur` source packed struct must be released on the live
     // back-edge — it accrues TWO genuine owned references (the alloc/projection +1 AND
-    // `coerce_and_own_store`'s `own_for_store` retain at the `val` binding +1), and the prior
-    // one-per-temp dedup in `release_owned_for_tail_call` released it ONCE, leaking the surplus
+    // the owning-store retain at the `val` binding +1), and the former lowerer's
+    // one-per-temp tail-call dedup released it ONCE, leaking the surplus
     // packed struct (+ its heap "id" string) every tail iteration. Releasing sealed-record temps
     // per registration balances it. (The `match trip is Trip => trip["dep"]` arm-narrowing
     // projection — a fresh `sealed_project_from` struct — also leaked every base-case read until the
@@ -23572,7 +23589,7 @@ print("${p["x"] + q["x"]}")
 
 #[test]
 fn test_sealed_escaping_returned_ir_uses_heap_alloc() {
-    // The returned-record escape case must STILL heap-allocate (lin_sealed_alloc present) — verify
+    // The returned-record escape case must STILL heap-allocate (a named `%sealed_obj` lin_obj_alloc present) — verify
     // the suppression did not over-reach and stack-allocate an escaping value.
     let ir = build_ir(r#"
 import { print } from "std/io"
@@ -23582,7 +23599,7 @@ val p = make(11, 22)
 print("${p["x"]} ${p["y"]}")
 "#);
     assert!(
-        ir.contains("@lin_sealed_alloc"),
+        ir.contains("%sealed_obj = call ptr @lin_obj_alloc("),
         "a RETURNED sealed record must remain heap-allocated:\n{ir}"
     );
 }
@@ -25611,7 +25628,7 @@ print(applyFn([10, 20, 30], (x: Int32) => x * 2))
 // pass-through and the `if new != null then scan(.., new, ..)` arms both re-box a match-narrowed
 // concrete record into the `T | Null` union for the tail call; the resulting box must OWN its inner
 // (the threaded slot keeps it across the back-edge), so the caller-owned-shell box arg is retained
-// before `release_owned_for_tail_call` releases its source temp. Without the retain the box's inner
+// before its source temp is released. Without the retain the box's inner
 // is freed out from under the next iteration (ASan: heap-use-after-free in lin_rc_retain inside the
 // recursive callee). This is the RAPTOR `scanRouteAt`/`Trip | Null` shape. Output 190000 verified
 // against the equivalent non-recursive evaluation and ASan-clean (leaks-on + leaks-off).
@@ -26098,10 +26115,10 @@ main()
         !main_ir.contains("retain_sealed_payload_fields"),
         "expected no retain_sealed_payload_fields in @main (view-only bind should bypass materialization):\n{main_ir}"
     );
-    // And no heap allocation of the element struct (lin_sealed_alloc) either.
+    // And no heap allocation of the element struct (lin_obj_alloc) either.
     assert!(
-        !main_ir.contains("lin_sealed_alloc"),
-        "expected no lin_sealed_alloc in @main (view-only bind should bypass materialization):\n{main_ir}"
+        !main_ir.contains("lin_obj_alloc"),
+        "expected no lin_obj_alloc in @main (view-only bind should bypass materialization):\n{main_ir}"
     );
 }
 
@@ -26109,8 +26126,8 @@ main()
 // `String` and a sealed-`ST[]` field) threaded through a self-tail-recursive parameter slot, with a
 // FRESH record built each iteration, must release the PRIOR slot value before the back-edge
 // overwrites it. `Codegen::tco_param_needs_release` formerly carved out ALL sealed records
-// (`sealed_fields(ty).is_none()`), gating off both the back-edge `emit_tco_release_old` and the
-// loop-exit `emit_tco_release_final` — so each iteration overwrote the slot with a fresh packed
+// (`sealed_fields(ty).is_none()`), gating off both the back-edge release of the old value and the
+// loop-exit release — so each iteration overwrote the slot with a fresh packed
 // struct and leaked the old struct + its heap fields (linear scaling: ASan-measured ~367 B/iter on
 // this shape, going CONSTANT after the fix). The carve-out is now narrowed to PURELY-scalar sealed
 // records (stack-resident, RC-suppressed); a heap-bearing sealed record participates in TCO param
@@ -29832,9 +29849,10 @@ print(kids(add(null, null)))
 print(kids(neg(null)))
 val f = () => ev(t) + ev(lit)
 print(f())
-val p = async(() => ev(t))
+val spawnEv = (e: Ex) => async(() => ev(e))
+val p = spawnEv(t)
 print(await(p))
-val q = async(() => ev(neg(t)))
+val q = spawnEv(neg(t))
 print(await(q))
 val swap = (e: Ex): Ex => match e
   is Add => { "k": "add", "l": e["r"], "r": e["l"] }
@@ -30477,7 +30495,7 @@ print(sumN(build(3)))
     let start = ir.lines().take(start).map(|l| l.len() + 1).sum::<usize>();
     let body = &ir[start..];
     let body = &body[..body.find("\n}\n").unwrap()];
-    assert!(ir.contains("call ptr @lin_sumnode_alloc("), "nullable-child sum must be a SumNode");
+    assert!(sums::has_sumnode_alloc(&ir), "nullable-child sum must be a SumNode");
     assert!(!body.contains("lin_map_get") && !body.contains("lin_object_get") && !body.contains("lin_summat"),
         "the walk must read children off the node, not a boxed map:\n{body}");
     let ir2 = build_ir(r#"import { print } from "std/io"
@@ -30488,7 +30506,7 @@ val e1: E = { "k": "b", "c": { "k": "b", "c": null, "n": 1 }, "n": 2 }
 print(e1)
 "#);
     // Stage 3 (ADR-101): the variant's own `B | Null` is a nullable RECORD slot, so the sum is a SumNode.
-    assert!(ir2.contains("call ptr @lin_sumnode_alloc("), "a variant's own nullable alias is a nullable record slot");
+    assert!(sums::has_sumnode_alloc(&ir2), "a variant's own nullable alias is a nullable record slot");
 }
 
 #[test]
@@ -30521,7 +30539,7 @@ export val total = (d: Int32): Int64 => sumN(build(d))
             .expect("failed to invoke lin");
         assert!(b.status.success(), "build {round} failed: {}", String::from_utf8_lossy(&b.stderr));
         let ll = fs::read_to_string(dir.join("mainbin.ll")).unwrap_or_default();
-        assert!(ll.contains("call ptr @lin_sumnode_alloc("), "round {round}: the imported sum must stay unboxed");
+        assert!(sums::has_sumnode_alloc(&ll), "round {round}: the imported sum must stay unboxed");
         let out = std::process::Command::new(&bin).output().expect("run");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "8", "round {round}");
     }
@@ -30615,7 +30633,8 @@ match rt
 // closures and async
 val f = () => lines(a)
 print(f())
-val p = async(() => lines(a) + lines(b))
+val spawnLines = (x: Expr, y: Expr) => async(() => lines(x) + lines(y))
+val p = spawnLines(a, b)
 print(await(p))
 "#);
     assert_eq!(
@@ -30714,7 +30733,8 @@ match parsed
     print(tot(parsed))
 val f = () => tot(lit)
 print(f())
-val p = async(() => tot(lit) + tot(mk(4)))
+val spawnTot = (e: E) => async(() => tot(e) + tot(mk(4)))
+val p = spawnTot(lit)
 print(await(p))
 // deep chain, tail-recursive walk
 print(tot(mk(20000)))
@@ -30834,7 +30854,8 @@ val xs: Ex[] = [t, build(3), build(0)]
 print(xs.map(x => idOf(x)))
 val m: { String: Ex } = { "t": t }
 print(m["t"]["id"])
-val p = async(() => sumIds(t))
+val spawnIds = (e: Ex) => async(() => sumIds(e))
+val p = spawnIds(t)
 print(await(p))
 "#);
     assert_eq!(
@@ -30979,7 +31000,7 @@ val ids = (e: Expr | Null): Int64 =>
     here + ids(e["l"])
 print(lines(mk(3)) + ids(mk(3)))
 "#);
-    assert!(ir.contains("call ptr @lin_sumnode_alloc("), "a sum with a nullable record field must be a SumNode");
+    assert!(sums::has_sumnode_alloc(&ir), "a sum with a nullable record field must be a SumNode");
     for f in ["lines", "ids"] {
         let body = fn_body(&ir, f);
         assert!(!body.contains("lin_map_get") && !body.contains("lin_object_get") && !body.contains("lin_summat"),
@@ -30998,7 +31019,7 @@ val tot = (e: E): Int64 => match e
 val e1: E = { "k": "b", "c": { "k": "b", "c": null, "n": 1 }, "n": 2 }
 print(tot(e1))
 "#);
-    assert!(ir2.contains("call ptr @lin_sumnode_alloc("), "a variant's own nullable alias keeps the sum a SumNode");
+    assert!(sums::has_sumnode_alloc(&ir2), "a variant's own nullable alias keeps the sum a SumNode");
     let body = fn_body(&ir2, "tot");
     assert!(!body.contains("lin_map_get") && !body.contains("lin_summat"), "tot must read the child slot:\n{body}");
 }
@@ -31034,7 +31055,7 @@ export val total = (n: Int64): Int64 => match mk(n)
             .expect("failed to invoke lin");
         assert!(b.status.success(), "build {round} failed: {}", String::from_utf8_lossy(&b.stderr));
         let ll = fs::read_to_string(dir.join("mainbin.ll")).unwrap_or_default();
-        assert!(ll.contains("call ptr @lin_sumnode_alloc("), "round {round}: the imported sum must stay unboxed");
+        assert!(sums::has_sumnode_alloc(&ll), "round {round}: the imported sum must stay unboxed");
         let out = std::process::Command::new(&bin).output().expect("run");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "21", "round {round}");
     }
@@ -33464,15 +33485,15 @@ print(out["value"])
 }
 
 // Regression: `coerce_if_branch` concrete-concrete arm returned `owned=false` unconditionally,
-// so a narrowed-union LocalGet in an `if` branch (emits Coerce+Retain+register_owned in branch
-// scope) was never `register_owned`'d in the parent scope — the kept Retain was orphaned, leaking
+// so a narrowed-union LocalGet in an `if` branch (emitted Coerce+Retain, owned in the branch
+// scope) was never owned in the parent scope — the kept Retain was orphaned, leaking
 // +1 per branch-taken iteration. At extreme iteration counts (u32 wrap) this causes a premature
 // free → UAF. Fix: return `owned=is_rc_type(result_type)` so RC types register the phi result in
 // the enclosing scope, balancing the branch Retain via the normal scope-exit Release.
 //
 // This test exercises the exact `String | Null` narrowed-LocalGet path that triggered the leak:
 // `val current: String | Null = acc[key]` → then-branch reads `current` narrowed to String
-// (Coerce+Retain+register_owned) and uses it as the `if` result. In a hot loop the +1 orphan
+// (Coerce+Retain) and uses it as the `if` result. In a hot loop the +1 orphan
 // accumulates; output is correct regardless (the leak just inflates the refcount — objects are
 // never freed), so this test guards behavioral correctness while the coerce.rs fix guards the
 // actual leak. Verified: LIN_VERIFY_RC=strict clean before AND after the fix (the static verifier
@@ -34071,7 +34092,7 @@ print("${shape({ "kind": "a", "n": 1 })}${shape({ "kind": "b", "n": 1 })}${shape
     );
     let shape = ir_function(&ir, "shape");
     assert!(
-        shape.contains("@lin_value_has_field") && !shape.contains("@lin_box_str") && !shape.contains("@lin_tagged_eq"),
+        shape.contains("@lin_value_field_is_str") && !shape.contains("@lin_box_str") && !shape.contains("@lin_tagged_eq"),
         "an object-shape match tests the field inline without boxing the literal:\n{shape}"
     );
     let out = run(src);
@@ -44504,7 +44525,8 @@ print(f())
     assert_eq!(out, vec!["world2"]);
 }
 
-/// A closure stored in the `var` it captures: the call works.
+/// A closure stored in the `var` it captures: the call works. The cycle (cell -> closure -> env -> cell, ADR-114) is
+/// broken before the function returns so the program is leak-free under the sanitizer.
 #[test]
 fn test_recursive_closure_through_captured_var_works() {
     let out = run(r##"import { print } from "std/io"
@@ -44512,7 +44534,9 @@ import { toString } from "std/string"
 val total = (n: Int32): Int32 =>
   var f = (k: Int32): Int32 => 0
   f = (k: Int32): Int32 => if k == 0 then 0 else k + f(k - 1)
-  f(n)
+  val r = f(n)
+  f = (k: Int32): Int32 => 0
+  r
 print(toString(total(10)))
 "##);
     assert_eq!(out, vec!["55"]);
@@ -47283,10 +47307,10 @@ fn run_asan_case_full(source: &str, lib: Option<&str>, asan: bool, leaks: bool, 
     run_asan_case_full_env(source, lib, asan, leaks, exact, &[])
 }
 
-/// [`run_asan_case_full`] with extra compiler environment (e.g. `LIN_LOWERER_RC=1`).
+/// [`run_asan_case_full`] with extra compiler environment.
 fn run_asan_case_full_env(source: &str, lib: Option<&str>, asan: bool, leaks: bool, exact: bool, env: &[(&str, &str)]) -> Option<Vec<String>> {
     let ws = workspace_root();
-    if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
+    if asan && !leak_runtime::fresh_asan_runtime().is_some() {
         eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
         return None;
     }
@@ -47303,8 +47327,7 @@ fn run_asan_case_full_env(source: &str, lib: Option<&str>, asan: bool, leaks: bo
     if exact {
         cmd.env("LIN_VERIFY_RC", "exact");
     }
-    // each mode sets its own RC mode: an inherited `LIN_LOWERER_RC` must not leak into the default one
-    cmd.env_remove("LIN_LOWERER_RC").envs(env.iter().copied());
+    cmd.envs(env.iter().copied());
     if asan {
         // `lin_cmd()` points `LIN_RUNTIME_LIB` at the mimalloc runtime, which `lin build` prefers over the
         // ASan one: drop it so the ASan runtime (mimalloc-free, instrumented) is what gets linked.
@@ -49302,7 +49325,7 @@ viaIndex({ "name": "n", "addr": { "street": "main" } })
     let want2: Vec<String> = ["2", "true"].iter().map(|s| s.to_string()).collect();
     for (src, want) in [(src, want), (src2, want2)] {
         for asan in [false, true] {
-            if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
+            if asan && !leak_runtime::fresh_asan_runtime().is_some() {
                 eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
                 continue;
             }
@@ -49578,7 +49601,7 @@ chain({ "name": "n", "addr": null })
     for asan in [false, true] {
         // Exact ownership verifier and (under ASan) the leak detector: the union-receiver read is a fresh +1 raw nullable struct.
         let ws = workspace_root();
-        if asan && !ws.join("target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a").exists() {
+        if asan && !leak_runtime::fresh_asan_runtime().is_some() {
             continue;
         }
         let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -53568,6 +53591,14 @@ val leftOfRight = (t: T | Null): Int32 =>
     if r == null then -2 else
       val l = r["l"]
       if l == null then -3 else l["k"]
+val cut = (n: Node | Null): Null =>
+  if n == null then null else
+    n["next"] = null
+    null
+val cutT = (t: T | Null): Null =>
+  if t == null then null else
+    t["r"] = null
+    null
 val bump = (n: Node | Null): Null =>
   if n == null then null else
     val nx = n["next"]
@@ -53580,13 +53611,21 @@ val main = (): Null =>
   a["next"] = b
   val ca = conv(a)
   print(walk(ca, 5, ""))
+  cut(ca)
+  a["next"] = null
   var s: NodeR = { "name": "s", "next": null, "v": 1 }
   s["next"] = s
-  print(walk(conv(s), 3, ""))
+  val cs = conv(s)
+  print(walk(cs, 3, ""))
+  cut(cs)
+  s["next"] = null
   var t: TR = { "k": 1, "r": null, "l": null }
   val u: TR = { "k": 2, "r": null, "l": t }
   t["r"] = u
-  print(leftOfRight(convT(t)))
+  val ct = convT(t)
+  print(leftOfRight(ct))
+  cutT(ct)
+  t["r"] = null
   val tail: Node2 = { "next": null, "name": "y", "v": 2 }
   val h: Node2 = { "next": tail, "name": "x", "v": 1 }
   bump(conv2(h))
@@ -54106,8 +54145,6 @@ fn test_anon_layout_specialisation_fresh_object_result() {
     ];
     assert_eq!(run(ANON_SPEC_FRESH_RESULT_507), expected);
     assert_eq!(run_env(ANON_SPEC_FRESH_RESULT_507, &[("LIN_VERIFY_RC", "exact")]), expected);
-    assert_eq!(run_env(ANON_SPEC_FRESH_RESULT_507, &[("LIN_LOWERER_RC", "1")]), expected);
-    assert_eq!(run_env(ANON_SPEC_FRESH_RESULT_507, &[("LIN_LOWERER_RC", "1"), ("LIN_VERIFY_RC", "exact")]), expected);
     if let Some(output) = run_asan_case(ANON_SPEC_FRESH_RESULT_507, true, true) {
         assert_eq!(output, expected);
     }
@@ -54340,12 +54377,13 @@ print("done")
 // Stage 9 (ADR-126): the three shapes the insertion pass now owns: an object rest (`{ a, ...rest }`, a new boxed map
 // that only reads its source), a boxed union stored into an `AnyVal` container by an int key (the runtime clones it,
 // the caller keeps its box) and the generic `max` / `min` merge (a guarded shell free against a merge of fresh
-// clones). Live allocations must not grow with the iteration count, with or without the lowerer's RC.
+// clones). Live allocations must not grow with the iteration count.
 #[test]
 fn test_rest_anyval_union_store_and_generic_max_min_do_not_leak_per_iteration() {
     let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
 import {{ range, for }} from "std/iter"
-import {{ max, min }} from "std/array"
+import {{ max, min, length }} from "std/array"
+import {{ toString }} from "std/string"
 
 // (`...others` alone: a field bound next to it, `{{ "a": x, ...others }}`, is a borrowed union read of its own that
 // the lowerer does not release either, a separate leak)
@@ -54355,6 +54393,7 @@ val rest = (o: AnyVal): AnyVal =>
 val mk = (b: Boolean): String | Int32 => if b then "a payload string long enough to be heap allocated" else 5
 var j: AnyVal = [1, "x"]
 var t = 0
+val warm = toString(length(j))
 range(0, {n}).for(i =>
   val r = rest({{ "a": i, "b": "kept", "c": [i] }})
   j[0] = mk(true)
@@ -54366,7 +54405,7 @@ range(0, {n}).for(i =>
 print(t)
 print(j)
 "#);
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_max_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(400), &format!("rest_max_b_{mode}"), env),
@@ -54379,7 +54418,7 @@ print(j)
 
 // Stage 9 (ADR-126): a read of an int-literal union field out of a record (`mk(i)["status"]`) is a fresh
 // `lin_box_int32` box (`rc_exact::field_get_fresh`), whether the record is packed, a non-null nullable record or a
-// sealed record held boxed. The insertion pass and the exact model must both own it, with or without the lowerer's RC.
+// sealed record held boxed. The insertion pass and the exact model must both own it.
 #[test]
 fn test_int_literal_union_field_read_is_an_owned_box_per_iteration() {
     let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
@@ -54397,7 +54436,7 @@ range(0, {n}).for(i =>
 )
 print(t)
 "#);
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("ilu_fg_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("ilu_fg_b_{mode}"), env),
@@ -54411,7 +54450,7 @@ print(t)
 // #575 review: an element read out of a boxed `T[] | Null` (`tr["children"][0]`) is a fresh `TaggedVal*`
 // (`lin_array_get_tagged`) whose static type is the nullable record `T | Null`. Its release must follow the repr
 // (a tagged release), not the type (the raw nullable-record release decremented the box's tag word and freed
-// nothing). Live allocations must not grow with the iteration count, with or without the lowerer's RC.
+// nothing). Live allocations must not grow with the iteration count.
 #[test]
 fn test_boxed_nullable_record_element_read_is_released_as_a_box() {
     let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
@@ -54425,7 +54464,7 @@ range(0, {n}).for(i =>
 )
 print(t)
 "#);
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("bnr_elem_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("bnr_elem_b_{mode}"), env),
@@ -54437,7 +54476,7 @@ print(t)
 }
 
 /// #554: a field destructured or matched out of an `AnyVal` value is the fresh +1 box codegen's
-/// tag-dispatch read hands back; it must be released (it leaked one box per read, in both RC modes).
+/// tag-dispatch read hands back; it must be released (it leaked one box per read).
 #[test]
 fn test_anyval_destructure_and_match_fields_do_not_leak() {
     let src = r#"import { print } from "std/io"
@@ -54456,7 +54495,6 @@ range(0, 3).for(i =>
 "#;
     let expected = vec!["0s0", "0s0", "1s1", "1s1", "2s2", "2s2"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, expected);
     }
@@ -54465,7 +54503,7 @@ range(0, 3).for(i =>
 // #561: `m[k] ?? { "b": 0 }` merges the record read out of the map with a fallback literal in one phi. Escape analysis
 // put both in one carry class, stack-allocated the literal and deleted every retain/release on the class, including the
 // release the map read needs: one record leaked per hit. A class with a member some other instruction defined now
-// escapes. Live allocations must not grow with the iteration count, with or without the lowerer's RC.
+// escapes. Live allocations must not grow with the iteration count.
 #[test]
 fn test_nullable_record_read_with_literal_fallback_does_not_leak() {
     let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
@@ -54481,7 +54519,7 @@ range(0, {n}).for(i =>
 print(t)
 "#);
     assert_eq!(run_rc_exact(&prog(3)), vec!["21"]);
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("nr_fallback_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("nr_fallback_b_{mode}"), env),
@@ -54494,7 +54532,7 @@ print(t)
 
 // `it[1][2]` over `type ITree = { Int32: ITree }`: the inner read goes through the `{ Int32: ITree } | Null` box to the
 // map's slot (`lin_map_get_int`, borrowed: `index_result_convention`). Codegen cloned that slot and the lowerer cloned
-// it again, leaking one box per read. With the lowerer's RC stripped, the outer read's clone was never released.
+// it again, leaking one box per read. With only the pass's RC, the outer read's clone was never released.
 #[test]
 fn test_int_keyed_map_read_through_union_box_does_not_leak() {
     let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
@@ -54511,7 +54549,7 @@ print(t)
 print(it[1][3])
 "#);
     assert_eq!(run_rc_exact(&prog(3)), vec!["6", r#"{"4": {}}"#]);
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("itree_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("itree_b_{mode}"), env),
@@ -54525,7 +54563,7 @@ print(it[1][3])
 // #578: an element read out of a boxed `R[] | Null` (`f(i)[0]`) or out of a union's array field (`g(i)["rs"][0]`) is a
 // fresh box typed `R | Null`. Narrowed into `R`, codegen projects a fresh struct (`sealed_project_from_hint`) and the
 // box keeps its own reference, but the type table calls the crossing the identity, so the box was never released
-// (`nullable_record_projection_is_fresh`). Live allocations must not grow, with or without the lowerer's RC.
+// (`nullable_record_projection_is_fresh`). Live allocations must not grow.
 #[test]
 fn test_boxed_nullable_record_narrowed_to_record_does_not_leak() {
     let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
@@ -54544,7 +54582,7 @@ range(0, {n}).for(i =>
 print(t)
 "#);
     assert_eq!(run_rc_exact(&prog(6)), vec!["24"]);
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("bnr_narrow_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("bnr_narrow_b_{mode}"), env),
@@ -54558,7 +54596,7 @@ print(t)
 // #613: a `Tree | Null` element read out of a boxed `Tree[]` (a fresh box) stored into a global `var` (r1: the slot is
 // read back as the raw nullable pointer, so the box is projected on the store), read through twice (r2), put into an
 // array literal twice and read back (r3: the slots copy the payload, the shell is freed) and narrowed by a match (q3).
-// The output and live allocations must not change with the iteration count, with or without the lowerer's RC.
+// The output and live allocations must not change with the iteration count.
 #[test]
 fn test_boxed_tree_element_reads_stored_nested_and_narrowed_do_not_leak() {
     let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
@@ -54588,7 +54626,7 @@ print(last)
     // allocations alive on purpose (a trivial `range(0, 10).for(i => t = t + i)` keeps the same ones), and the
     // leak-count oracle only cancels what BOTH runs keep (see `leak_count.rs`), so straddling that point compares
     // two different baselines. A per-iteration leak still shows: it would grow by 300 between these two.
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(300), &format!("tree613_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(600), &format!("tree613_b_{mode}"), env),
@@ -54648,8 +54686,8 @@ import { arrayAllocateFilled } from "std/array"
 
 type P = { "a": Int64, "b": Int64 }
 val n = 0 - 5
-val fill: P = { "a": 1, "b": 2 }
-val p = async(() => arrayAllocateFilled(n, fill))
+val spawnFill = (f: P) => async(() => arrayAllocateFilled(n, f))
+val p = spawnFill({ "a": 1, "b": 2 })
 val r = await(p)
 print(r["type"])
 print("continued")
@@ -54666,8 +54704,8 @@ import { arrayAllocateFilled } from "std/array"
 
 type P = { "a": Int64, "b": Int64 }
 val n = 0 - 5
-val fill: P = { "a": 1, "b": 2 }
-val r = await(async(() => arrayAllocateFilled(n, fill)))
+val spawnFill = (f: P) => async(() => arrayAllocateFilled(n, f))
+val r = await(spawnFill({ "a": 1, "b": 2 }))
 print(r["message"])
 "#;
     let out = run(src);
@@ -54820,7 +54858,8 @@ val w1 = ws2[0](w0)
 print(toString(w1["z"]))
 
 val job = (a: P): Int64 => a["x"] * 2
-val th = async(() => job(p0))
+val spawnJob = (q: P) => async(() => job(q))
+val th = spawnJob(p0)
 print(toString(await(th)))
 
 val anyf = (a: AnyVal): Int64 => 1
@@ -54867,6 +54906,7 @@ val fs: ((P) => Int64)[] = [sum, dbl, bump]
 val rs: ((P) => P)[] = [ident, mk, getcap]
 val gs: ((N) => String)[] = [nm]
 val ps: ((Int64, P) => Int64)[] = [add3]
+val warm = toString(length(gs))
 var acc: Int64 = 0
 range(0, {n}).for(i =>
   val q: P = {{ "x": i, "y": 2 }}
@@ -55529,7 +55569,6 @@ print(toString(nextDes(tail)))
 "#;
     let expected = vec![r#"{"v": 2, "next": null, "s": "b"}"#, r#"{"v": 2, "next": null, "s": "b"}"#, "b", "null"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
     assert_eq!(run_rc_exact(src), expected);
 }
 
@@ -55562,7 +55601,6 @@ print(firstKid(kidAt(t, 1))["kids"].reduce(0, (a, kid) => a + kid["v"]))
 "#;
     let expected = vec!["15", "4", "2", "5", "2", "2", "5", "[6, 7]", "0"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
 
     // The issue's shape with the tree built by `fromJson`, also under the exact ownership verifier.
     // (A main-module recursive `Tree` LITERAL trips the exact verifier independently of this fix,
@@ -55580,14 +55618,13 @@ if r is Tree then
 "#;
     let expected = vec!["15", "4", "4"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
     assert_eq!(run_rc_exact(src), expected);
 }
 
 // #612: a function returning `Tree | Null` out of `tr["children"][0]` (the same bare-`Named`
 // recursive array element as #569, now flowing into a nullable-record return) handed the element's
 // box back as the raw nullable sealed pointer — ASan reported a heap-buffer-overflow reading past
-// the 16-byte box. Checked in both RC modes, and for leak growth, since the projection is a fresh
+// the 16-byte box. Checked under ASan and for leak growth, since the projection is a fresh
 // allocation the caller owns.
 #[test]
 fn test_recursive_array_element_returned_as_nullable_record() {
@@ -55611,7 +55648,6 @@ print(if gc is Null then "none" else gc["value"].toString())
 "#;
     let expected = vec!["2", "3", "none", "1", "4"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
 
     // The issue's exact shape: the tree comes from `fromJson`, and the unguarded
     // `tr["children"][0]` is returned as `Tree | Null`. Also under the exact ownership verifier
@@ -55628,7 +55664,6 @@ if r is Tree then
 "#;
     let expected = vec!["2", "7"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
     assert_eq!(run_rc_exact(src), expected);
 
     let prog = |n: u32| {
@@ -55650,7 +55685,7 @@ print(t + 1000000)
         )
     };
     // (prints a value past the runtime's small-int string cache, so both legs have the same baseline)
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_elem_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_elem_b_{mode}"), env),
@@ -55702,7 +55737,6 @@ print(sum(firstKid(firstKid(deep))))
 "#;
     let expected = vec!["1", "2", "2", "30", "101", r#"{"v": 1, "kids": []}"#, "2", "1", "20", "32", "8", "7"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
 
     let prog = |n: u32| {
         format!(
@@ -55720,7 +55754,7 @@ print(s + 1000000)
 "#
         )
     };
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_map_kids_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_map_kids_b_{mode}"), env),
@@ -55751,7 +55785,6 @@ print(if next is Null then "null" else next["s"])
 "#;
     let expected = vec!["b", "b", "b"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
     assert_eq!(run_rc_exact(src), expected);
 }
 
@@ -55788,7 +55821,6 @@ print(sum(firstM(secondM(t))))
 "#;
     let expected = vec!["2", "12", "4", "2", "2", "12", "4"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
 
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -55807,7 +55839,6 @@ print(length(n["ks"]))
 "#;
     let expected = vec!["[2, 1, -1, 3]", "[-1, 1, 2, 3]", r#"{"v": 2, "ks": []}"#, "4"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
 }
 
 // Stage 9 (ADR-126): `rc_insert` owns the result of a stream TERMINAL whose boxed `U | Error` outcome is
@@ -55836,7 +55867,7 @@ print(t)
 "#
         )
     };
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("sreduce_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(400), &format!("sreduce_b_{mode}"), env),
@@ -55870,7 +55901,7 @@ print(t)
 "#
         )
     };
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("sfind_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(400), &format!("sfind_b_{mode}"), env),
@@ -55884,7 +55915,7 @@ print(t)
 // Stage 9 (ADR-126): a boxed union handed to a runtime FFI symbol audited to only READ it
 // (`rc_insert::RUNTIME_BORROWS_UNION_ARGS`): the `Decimal` / `BigInt` operators read their operands through
 // `borrow` and return a new box, and `sortBy`'s key comparison (`lin_array_elem_sort_cmp`) only reads the key
-// array. The operand classes are the pass's, with or without the lowerer's RC.
+// array. The operand classes are the pass's.
 #[test]
 fn test_union_arguments_of_audited_runtime_symbols_do_not_leak() {
     let prog = |n: u32| {
@@ -55924,7 +55955,7 @@ print(t)
 "#
         )
     };
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("ffiunion_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(400), &format!("ffiunion_b_{mode}"), env),
@@ -55969,7 +56000,7 @@ print(toString(zero))
 "#
         )
     };
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("valref_a_{mode}"), env),
             live_allocs_with_leak_runtime_env(&prog(400), &format!("valref_b_{mode}"), env),
@@ -56009,7 +56040,6 @@ range(0, 2).for(i =>
 "#;
     let expected = vec!["0", "0", "0", "0", "0", "1", "1", "1", "1", "1"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
     if let Some(output) = run_asan_case_full(src, None, true, true, false) {
         assert_eq!(output, expected);
     }
@@ -56037,7 +56067,6 @@ print(ev(h["e"]))
 "#;
     let expected = vec!["9", "0", "6"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, expected);
     }
@@ -56060,7 +56089,6 @@ range(0, 4).for(i =>
 "#;
     let expected = vec!["null -1 pnull", "x1 1 x1", "null -1 pnull", "x3 3 x3"];
     assert_eq!(run(src), expected);
-    assert_eq!(run_env(src, &[("LIN_LOWERER_RC", "1")]), expected);
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, expected);
     }
@@ -56140,7 +56168,7 @@ range(0, {n}).for(i =>
     + h5(e) + h5(null))
 print(t)
 "#);
-    for (mode, envs) in [("default", &[][..]), ("lowerer_rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, envs) in [("default", &[] as &[(&str, &str)])] {
         let (Some(a), Some(b)) = (
             live_allocs_with_leak_runtime_env(&prog(10), &format!("rest_has_{mode}_a"), envs),
             live_allocs_with_leak_runtime_env(&prog(200), &format!("rest_has_{mode}_b"), envs),
@@ -56154,10 +56182,10 @@ print(t)
 
 // ---- PR #615 review: the four regressions the #563/#567 pattern change introduced ----
 
-/// Run `src` in both RC modes (default, `LIN_LOWERER_RC=1`), checking its output plainly and, where the
+/// Run `src`, checking its output plainly and, where the
 /// ASan runtime is built, under ASan with the leak detector (and the exact ownership verifier when `exact`).
 fn assert_pattern_review_both_modes(src: &str, expected: &[&str], exact: bool) {
-    for (mode, env) in [("default", &[][..]), ("lowerer-rc", &[("LIN_LOWERER_RC", "1")][..])] {
+    for (mode, env) in [("default", &[] as &[(&str, &str)])] {
         assert_eq!(run_env(src, env), expected, "{mode}");
         if let Some(out) = run_asan_case_full_env(src, None, true, true, exact, env) {
             assert_eq!(out, expected, "{mode} (ASan)");
@@ -56310,13 +56338,12 @@ fn test_anon_layout_specialisation_nested_write_into_result() {
     }
 }
 
-// #708: a class `rc_insert` leaves untaken keeps the lowerer's hand-placed RC instead of losing all of it (the flip
-// stripped every RC instruction off an untaken class, leaving the value unmanaged). `LIN_RC_INSERT_CLASSES=k` makes the
-// pass take only the first k classes of each function, so every other class of these shapes (a match over a union
-// and a nullable record, a self-tail-recursive walk with a string accumulator, a module-level array literal of a
-// string) is untaken. The output must not change and live allocations must not grow with the iteration count, in the
-// default mode, with any mix of taken and untaken classes.
-fn untaken_fallback_prog(n: u32) -> String {
+// #707 / #708: the shapes #703's review found `rc_insert` leaving untaken (a match over a union and a nullable record,
+// a self-tail-recursive walk over a sum, a string accumulator threaded through a tail call, a module-level array
+// literal of a string). With the lowerer's RC deleted (stage 9 item 8) the pass's RC is all there is: the program must
+// build (an untaken class is an internal compiler error), print the same, keep live allocations flat with the
+// iteration count and run clean under ASan with leak detection and the exact verifier.
+fn untaken_shapes_prog(n: u32) -> String {
     format!(r#"import {{ print }} from "std/io"
 import {{ range, for }} from "std/iter"
 import {{ length }} from "std/array"
@@ -56350,54 +56377,21 @@ print(gs)
 }
 
 #[test]
-fn test_untaken_classes_keep_the_lowerers_rc() {
-    let expected = run(&untaken_fallback_prog(5));
-    for k in ["0", "2", "5"] {
-        let env = [("LIN_RC_INSERT_CLASSES", k)];
-        assert_eq!(run_env(&untaken_fallback_prog(5), &env), expected, "LIN_RC_INSERT_CLASSES={k}");
-        let (Some(a), Some(b)) = (
-            live_allocs_with_leak_runtime_env(&untaken_fallback_prog(300), &format!("untaken708_a_{k}"), &env),
-            live_allocs_with_leak_runtime_env(&untaken_fallback_prog(600), &format!("untaken708_b_{k}"), &env),
-        ) else {
-            continue;
-        };
-        assert_eq!(a, b, "LIN_RC_INSERT_CLASSES={k}: live allocations grew with the iteration count ({a} -> {b})");
+fn test_formerly_untaken_shapes_are_managed_by_the_pass_alone() {
+    assert_eq!(run(&untaken_shapes_prog(5)), vec!["195", r#"["global-2", "global-2", "global-2x"]"#]);
+    if let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&untaken_shapes_prog(300), "untaken708_a"),
+        live_allocs_with_leak_runtime(&untaken_shapes_prog(600), "untaken708_b"),
+    ) {
+        assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
     }
-    if let Some(out) = run_asan_case_full_env(&untaken_fallback_prog(20), None, true, true, false, &[("LIN_RC_INSERT_CLASSES", "0")]) {
-        assert_eq!(out, run(&untaken_fallback_prog(20)));
+    if let Some(out) = run_asan_case_full(&untaken_shapes_prog(20), None, true, true, true) {
+        assert_eq!(out, run(&untaken_shapes_prog(20)));
     }
 }
 
-/// #708: every untaken class is reported with its function, type and reason (`LIN_RC_UNTAKEN_WARN=1`), and nothing is
-/// reported for a program whose classes are all taken.
 #[test]
-fn test_untaken_classes_are_reported_by_function_and_type() {
-    let ws = workspace_root();
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let src = ws.join(format!("target/lin_test_untaken_{id}.lin"));
-    let bin = ws.join(format!("target/lin_test_untaken_{id}"));
-    fs::write(&src, untaken_fallback_prog(3)).unwrap();
-    let build = |env: &[(&str, &str)]| {
-        let out = lin_cmd()
-            .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
-            .env("LIN_RC_UNTAKEN_WARN", "1")
-            .envs(env.iter().copied())
-            .current_dir(&ws)
-            .output()
-            .expect("failed to invoke lin");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.contains("[rc-untaken]")).map(str::to_string).collect::<Vec<_>>()
-    };
-    let none = build(&[]);
-    let forced = build(&[("LIN_RC_INSERT_CLASSES", "0")]);
-    let _ = fs::remove_file(&src);
-    let _ = fs::remove_file(&bin);
-    assert!(none.is_empty(), "{none:?}");
-    assert!(forced.iter().any(|l| l.contains("function `walk`") && l.contains("(limit)")), "{forced:?}");
-}
-
-#[test]
-fn test_field_write_through_sum_typed_var_is_a_compile_error() {
+fn test_field_write_through_sum_typed_var_needs_a_narrowed_variant() {
     let prelude = r#"type Nil = { "k": "nil" }
 type Cons = { "k": "cons", "v": Int64, "rest": L }
 type L = Nil | Cons
@@ -56406,12 +56400,130 @@ var a: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
     let msg = "cannot assign to a field of a sum-typed value";
     for body in [
         "a[\"v\"] = 99\n",
-        "if a is Cons then\n  a[\"v\"] = 99\n",
-        "if a[\"k\"] == \"cons\" then\n  a[\"v\"] = 99\n",
         "if a is Cons then\n  a[\"rest\"][\"k\"] = \"nil\"\n",
+        "if a is Cons then\n  a[\"k\"] = \"nil\"\n",
+        "if a is Cons then\n  a[\"nope\"] = 1\n",
+        "if a is Nil then\n  a[\"v\"] = 1\n",
     ] {
         let err = run_expect_err(&format!("{prelude}{body}"));
         assert!(err.contains(msg), "{body}: got: {err}");
+    }
+    let err = run_expect_err(&format!("{prelude}if a is Cons then\n  a[\"v\"] = \"x\"\n"));
+    assert!(!err.contains(msg) && err.contains("Int64"), "wrong value type: {err}");
+}
+
+/// #699 review: a closure made while a `var`'s variant hint is active must not keep the hint, since the
+/// var can be reassigned before the closure runs. An immutable binding keeps it (it cannot change variant).
+#[test]
+fn test_sum_variant_hint_does_not_cross_into_a_closure_over_a_var() {
+    let prelude = r#"type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+"#;
+    let err = run_expect_err(&format!(
+        "{prelude}var a: L = {{ \"k\": \"cons\", \"v\": 1, \"rest\": {{ \"k\": \"nil\" }} }}
+var setter = () => null
+if a is Cons then
+  setter = () => a[\"v\"] = 5
+a = {{ \"k\": \"nil\" }}
+setter()
+"
+    ));
+    assert!(err.contains("cannot assign to a field of a sum-typed value"), "got: {err}");
+    let out = run(&format!(
+        "import {{ print }} from \"std/io\"
+import {{ toString }} from \"std/string\"
+{prelude}val a: L = {{ \"k\": \"cons\", \"v\": 1, \"rest\": {{ \"k\": \"nil\" }} }}
+var setter = () => null
+if a is Cons then
+  setter = () => a[\"v\"] = 5
+setter()
+print(toString(a[\"v\"]))
+"
+    ));
+    assert_eq!(out, vec!["5"]);
+}
+
+/// #699: a field write to a sum-typed place narrowed to one variant (by `is`, a `match` arm or a
+/// discriminant test) writes into the node itself; the write is visible through the place and through
+/// any other binding of the same value, exactly like a record field write.
+#[test]
+fn test_narrowed_sum_field_write_is_in_place_and_shared_like_a_record() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "name": String, "rest": L }
+type L = Nil | Cons
+type R = { "v": Int64, "name": String }
+val run = (): Null =>
+  var a: L = { "k": "cons", "v": 1, "name": "a", "rest": { "k": "nil" } }
+  val b: L = a
+  if a is Cons then
+    a["v"] = 5
+    a["name"] = "renamed"
+  print(toString(b["v"]))
+  print(toString(b["name"]))
+  val r: R = { "v": 1, "name": "a" }
+  val r2: R = r
+  r["v"] = 5
+  r["name"] = "renamed"
+  print(toString(r2["v"]))
+  print(toString(r2["name"]))
+  match a
+    is Cons => a["v"] = 100
+    else => null
+  print(toString(a["v"]))
+  if a["k"] == "cons" then a["v"] = 101
+  print(toString(a["v"]))
+  if a is Cons then a["rest"] = { "k": "cons", "v": 7, "name": "tail", "rest": { "k": "nil" } }
+  match a
+    is Cons =>
+      match a["rest"]
+        is Cons => print(toString(a["rest"]["v"]))
+        else => print("nil")
+    else => print("none")
+  range(0, 3).for(i =>
+    if a is Cons then a["v"] = (a["v"] ?? 0) + i
+  )
+  print(toString(a["v"]))
+  null
+run()
+"##);
+    assert_eq!(out, vec!["5", "renamed", "5", "renamed", "100", "101", "7", "104"]);
+}
+
+/// #699: repeated field writes to a node, with the old heap values released, do not leak.
+#[test]
+fn test_narrowed_sum_field_write_does_not_leak() {
+    let program = |n: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range }} from "std/iter"
+type Nil = {{ "k": "nil" }}
+type Cons = {{ "k": "cons", "v": Int64, "name": String, "rest": L }}
+type L = Nil | Cons
+val once = (i: Int32): Int64 =>
+  var a: L = {{ "k": "cons", "v": 1, "name": "n${{i}}", "rest": {{ "k": "nil" }} }}
+  if a is Cons then
+    a["name"] = "m${{i}}"
+    a["rest"] = {{ "k": "cons", "v": i, "name": "t", "rest": {{ "k": "nil" }} }}
+    a["v"] = a["v"] ?? 0
+  match a
+    is Cons => a["v"]
+    else => 0
+var total: Int64 = 0
+range(0, {n}).for(i => total = total + once(i))
+print(toString(total))
+"##
+        )
+    };
+    let small = live_allocs_with_leak_runtime(&program(1000), "sumwrite_a");
+    let big = live_allocs_with_leak_runtime(&program(3000), "sumwrite_b");
+    match (small, big) {
+        (Some(a), Some(b)) => assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})"),
+        _ => eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)"),
     }
 }
 
@@ -56730,11 +56842,10 @@ print(toString(hits))
 "#);
     let total = |src: &str, tag: &str| -> Option<u64> {
         let ws = workspace_root();
-        let rt = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
-        if !rt.exists() {
+        let Some(rt) = leak_runtime::fresh_default_runtime() else {
             eprintln!("skipped: leak-count runtime not built");
             return None;
-        }
+        };
         let src_path = ws.join(format!("target/lin_leak_{tag}.lin"));
         let bin = ws.join(format!("target/lin_leak_{tag}"));
         fs::write(&src_path, src).unwrap();
@@ -57175,9 +57286,10 @@ print(rebuild(xs).map(y => ev(y)))
 print(anyv(num(5)))
 "#;
 
-// The push drops the caller's reference only when the ownership pass took the element's class. A function the pass
-// leaves to the lowerer (`LIN_RC_INSERT_SKIP`) keeps its scope-exit Release, so the push must not also release.
-// The `AnyVal[]` array stores a materialized copy, so a consumed node must be released there too.
+// The push drops the caller's reference to a sum node the ownership pass consumes into it. (The legs that skipped
+// the pass for `push` / `rebuild` to exercise the lowerer's scope-exit Release went with the lowerer's RC: a skipped
+// function now has no RC at all, ADR-126.) The `AnyVal[]` array stores a materialized copy, so a consumed node must
+// be released there too.
 #[test]
 fn test_push_of_sum_node_matches_the_ownership_passs_accounting_under_asan() {
     let src = format!("{SUM_PUSH_DECLS}{SUM_PUSH_REBUILD_PROG}");
@@ -57185,9 +57297,1106 @@ fn test_push_of_sum_node_matches_the_ownership_passs_accounting_under_asan() {
         "[1, 7]".to_string(),
         r#"[{"k": "num", "v": 5}, {"k": "add", "l": {"k": "num", "v": 5}, "r": null}]"#.to_string(),
     ];
-    for env in [&[][..], &[("LIN_RC_INSERT_SKIP", "push")][..], &[("LIN_RC_INSERT_SKIP", "rebuild")][..]] {
-        if let Some(output) = run_asan_case_full_env(&src, None, true, true, false, env) {
-            assert_eq!(output, expected, "env {env:?}");
+    if let Some(output) = run_asan_case_full_env(&src, None, true, true, false, &[]) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// PR #726 review: a value `rc_insert` does not model is an internal compiler error that fails ONLY the file it is in
+/// (a `CompileError`, not a panic): `lin build` exits 1 with the function, type and reason, and `lin test` over a
+/// directory still runs and reports the other files. (`LIN_RC_INSERT_FORCE_UNTAKEN` makes every class of the matching
+/// functions unmodelled, which stands in for a real gap in the tables.)
+#[test]
+fn test_an_untaken_ownership_class_fails_only_its_own_file() {
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = Dir(std::env::temp_dir().join(format!("lin_untaken_ice_{}_{}", std::process::id(), id)));
+    fs::create_dir_all(&dir.0).unwrap();
+    let case = |name: &str| {
+        format!(
+            "import {{ expect, toBe, test, suite, run }} from \"std/test\"\n\
+             val {name} = (s: String): String => \"<${{s}}>\"\n\
+             val s = suite(\"{name}\", [\n  test(\"wraps\", () => [expect({name}(\"a\")).toBe(\"<a>\")])\n])\nrun(s)\n"
+        )
+    };
+    fs::write(dir.0.join("good.test.lin"), case("goodWrap")).unwrap();
+    fs::write(dir.0.join("bad.test.lin"), case("badWrap")).unwrap();
+    let build = lin_cmd()
+        .env("LIN_RC_INSERT_FORCE_UNTAKEN", "badWrap")
+        .args(["build", dir.0.join("bad.test.lin").to_str().unwrap(), "-o", dir.0.join("bad").to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&build.stderr);
+    assert_eq!(build.status.code(), Some(1), "an ICE is a compile error, not a panic:\n{err}");
+    assert!(!err.contains("panicked"), "{err}");
+    assert!(err.contains("internal compiler error") && err.contains("function `badWrap`") && err.contains("forced by LIN_RC_INSERT_FORCE_UNTAKEN"), "{err}");
+    let test = lin_cmd()
+        .env("LIN_RC_INSERT_FORCE_UNTAKEN", "badWrap")
+        .args(["test", dir.0.to_str().unwrap()])
+        .current_dir(workspace_root())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let all = format!("{}{}", String::from_utf8_lossy(&test.stdout), String::from_utf8_lossy(&test.stderr));
+    assert_ne!(test.status.code(), Some(101), "`lin test` must not die on one file's ICE:\n{all}");
+    assert!(!test.status.success(), "the bad file fails the run:\n{all}");
+    assert!(all.contains("PASS") && all.contains("good.test.lin") && all.contains("FAIL (compile)") && all.contains("function `badWrap`"), "the good file still runs and the bad one is reported:\n{all}");
+}
+
+// #724 item 1: a call inside an anon-layout specialisation is param-derived only when it is
+// re-specialised at a param-derived layout and its own result is packed. `k(o, { "b": 9 })`
+// returns its unspecialised second param, a plain `{ "b": Int32 }`; it must not be returned as
+// the caller's `{ "b", "a" }` layout (which invented `"a": null`).
+#[test]
+fn test_anon_spec_call_result_packed_only_when_callee_returns_packed_param() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { keys } from "std/object"
+val k = (o: { "b": Int32 }, p: { "b": Int32 }) => p
+val h = (o: { "b": Int32 }) => k(o, { "b": 9 })
+val h3 = (o: { "b": Int32 }) => k(o, o)
+val idd = (o: { "b": Int32 }) => o
+val h4 = (o: { "b": Int32 }) => idd(o)
+val pick = (o: { "b": Int32 }, c: Boolean) => if c then idd(o) else k(o, { "b": 1 })
+val r = h({ "b": 5, "a": "s" })
+print(toString(r))
+print(toString(r == { "b": 9 }))
+print(toString(keys(r)))
+print(toString(h3({ "b": 6, "a": "t" })))
+print(toString(h4({ "c": 2.5, "b": 7, "a": "u" })))
+print(toString(pick({ "b": 8, "a": "v" }, false)))
+print(toString(pick({ "b": 8, "a": "v" }, true)))
+print(toString(h({ "b": 4 })))
+val gen = <T>(x: T): T => x
+val viaGen = (o: { "b": Int32 }) => gen(o)
+val gk = <T>(x: T, y: { "b": Int32 }): { "b": Int32 } => y
+val viaGk = (o: { "b": Int32 }) => gk(o, { "b": 2 })
+print(toString(viaGen({ "b": 3, "a": "w" })))
+print(toString(viaGk({ "b": 3, "a": "w" })))
+"#;
+    let expected = vec![
+        r#"{"b": 9}"#,
+        "true",
+        r#"["b"]"#,
+        r#"{"b": 6, "a": "t"}"#,
+        r#"{"c": 2.5, "b": 7, "a": "u"}"#,
+        r#"{"b": 1}"#,
+        r#"{"b": 8, "a": "v"}"#,
+        r#"{"b": 9}"#,
+        r#"{"b": 3, "a": "w"}"#,
+        r#"{"b": 2}"#,
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}
+
+// #724 item 2 (#516 follow-up): closures created in an anon-layout specialisation that escape it
+// keep their declared signatures. Returned through a `val` alias, inside an array or record
+// literal, from an `if`, or passed to a function compiled at its declared signature, they took
+// or returned the packed layout where the consumer reads the open one (segfaults).
+const ANON_ESCAPING_CLOSURES_DECLS: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, range, for } from "std/iter"
+val app = (o: { "b": Int32 }, f: ({ "b": Int32 }) => { "b": Int32 }) => f(o)
+val run = (o: { "b": Int32 }) => app(o, x => x)
+val runAlias = (o: { "b": Int32 }) =>
+  val f = (x: { "b": Int32 }) => x
+  app(o, f)
+val mkVal = (o: { "b": Int32 }) =>
+  val g = () => [o]
+  g
+val mkArr = (o: { "b": Int32 }) => [() => [o]]
+val mkP = (o: { "b": Int32 }) => (x: { "b": Int32 }) => [o, x]
+val mkObj = (o: { "b": Int32 }) => { "f": () => [o], "n": 1 }
+val local = (o: { "b": Int32 }) =>
+  val g = () => o
+  g()["b"]
+val viaMap = (o: { "b": Int32 }) => [o].map(x => x["b"])
+val mkIf = (o: { "b": Int32 }, c: Boolean) =>
+  val g = () => [o]
+  val h = () => [o, o]
+  if c then g else h
+val w = { "b": 11, "a": "s" }
+val w3 = { "c": 2.5, "b": 13, "a": "t" }
+val n = { "b": 15 }
+"#;
+
+#[test]
+fn test_anon_spec_escaping_closures_keep_declared_signatures() {
+    let body = r#"range(0, 2).for(i =>
+  print(run(w)["b"])
+  print(runAlias(w3)["b"])
+  print(run(n)["b"])
+  print(app(w, x => x)["b"])
+  print(mkVal(w)()[0]["b"])
+  print(mkArr(w3)[0]()[0]["b"])
+  print(mkP(w)({ "b": 3 })[1]["b"])
+  print(mkP(w3)(n)[0]["b"])
+  print(mkObj(w)["f"]()[0]["b"])
+  print(local(w3))
+  print(viaMap(w)[0])
+  print(mkIf(w, true)()[0]["b"])
+  print(mkIf(w3, false)()[1]["b"])
+  print(toString(mkVal(w3)()[0]))
+)
+"#;
+    let src = format!("{ANON_ESCAPING_CLOSURES_DECLS}{body}");
+    let once = vec!["11", "13", "15", "11", "11", "13", "3", "13", "11", "13", "11", "11", "13", r#"{"c": 2.5, "b": 13, "a": "t"}"#];
+    let expected: Vec<&str> = once.iter().chain(once.iter()).copied().collect();
+    assert_eq!(run(&src), expected);
+    assert_eq!(run_rc_exact(&src), expected);
+    let prog = |k: u32| format!("{ANON_ESCAPING_CLOSURES_DECLS}var t = 0\nrange(0, {k}).for(i =>\n  t = t + run(w)[\"b\"] + mkVal(w)()[0][\"b\"] + mkArr(w3)[0]()[0][\"b\"] + mkP(w3)(n)[1][\"b\"] + mkObj(w)[\"f\"]()[0][\"b\"] + mkIf(w3, false)()[1][\"b\"]\n)\nprint(t + 1000000)\n");
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "anon_escape_a"),
+        live_allocs_with_leak_runtime(&prog(300), "anon_escape_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
+}
+
+// #710: a recursive record's own array field (`Array(Named("Tree"))`, a tagged 0xFF array for a
+// literal or `fromJson`, a pointer-backed 0xFD one for a combinator result) crossing into a packed
+// `Tree[]` slot is converted at the boundary: a call argument (including a self-recursive and a
+// mutually recursive call, whose callee type still names the alias), a return and an annotated
+// `val`. The callee read the tagged slots as packed rows (segfault).
+const RECURSIVE_ARRAY_BOUNDARY_DECLS: &str = r#"import { print } from "std/io"
+import { map, filter, range, for, reduce } from "std/iter"
+import { length } from "std/array"
+type Tree = { "v": Int32, "kids": Tree[] }
+val leaf = (v: Int32): Tree => { "v": v, "kids": [] }
+val fi = (ks: Tree[]): Int32 => ks[0]["v"]
+val sumAll = (ks: Tree[]): Int32 => ks.reduce(0, (a, k) => a + k["v"] + sumAll(k["kids"]))
+val kidsOf = (t: Tree): Tree[] => t["kids"]
+val countT = (t: Tree): Int32 => 1 + countF(t["kids"])
+val countF = (ks: Tree[]): Int32 => ks.reduce(0, (a, k) => a + countT(k))
+type Pair = { "name": String, "items": Pair[], "w": Float64 }
+val firstName = (ps: Pair[]): String => if length(ps) > 0 then ps[0]["name"] else "-"
+"#;
+
+#[test]
+fn test_recursive_record_array_field_crosses_into_packed_array_slots() {
+    let body = r#"range(0, 2).for(i =>
+  val t: Tree = { "v": 1, "kids": [{ "v": 2, "kids": [leaf(5)] }, leaf(3)] }
+  print(fi(t["kids"]))
+  print(sumAll(t["kids"]))
+  val ks: Tree[] = t["kids"]
+  print(ks[1]["v"])
+  print(fi(kidsOf(t)))
+  print(countT(t))
+  val m: Tree = { "v": 7, "kids": range(0, 3).map(j => leaf(j + 10)) }
+  print(fi(m["kids"]))
+  print(sumAll(m["kids"]))
+  val f: Tree = { "v": 8, "kids": m["kids"].filter(k => k["v"] > 10) }
+  print(fi(f["kids"]))
+  print(fi(t["kids"][0]["kids"]))
+  val p: Pair = { "name": "a", "items": [{ "name": "b", "items": [], "w": 1.5 }], "w": 0.5 }
+  print(firstName(p["items"]))
+  print(firstName(p["items"][0]["items"]))
+)
+"#;
+    let src = format!("{RECURSIVE_ARRAY_BOUNDARY_DECLS}{body}");
+    let once = ["2", "10", "3", "2", "4", "10", "33", "11", "5", "b", "-"];
+    let expected: Vec<&str> = once.iter().chain(once.iter()).copied().collect();
+    assert_eq!(run(&src), expected);
+
+    // Exact ownership verifier: the tree comes from `fromJson` (a nested recursive literal trips
+    // the verifier independently, #704).
+    let src = format!(
+        "{RECURSIVE_ARRAY_BOUNDARY_DECLS}{}",
+        r#"val r = Tree.fromJson({ "v": 1, "kids": [{ "v": 2, "kids": [{ "v": 5, "kids": [] }] }, { "v": 3, "kids": [] }] })
+if r is Tree then
+  print(fi(r["kids"]))
+  print(sumAll(r["kids"]))
+  val ks: Tree[] = r["kids"]
+  print(ks[1]["v"])
+  print(fi(kidsOf(r)))
+  print(countT(r))
+"#
+    );
+    assert_eq!(run_rc_exact(&src), vec!["2", "10", "3", "2", "4"]);
+
+    let prog = |n: u32| {
+        format!(
+            "{RECURSIVE_ARRAY_BOUNDARY_DECLS}var tot = 0\nrange(0, {n}).for(i =>\n  val t: Tree = {{ \"v\": i, \"kids\": [{{ \"v\": 2, \"kids\": [leaf(5)] }}, leaf(3)] }}\n  val m: Tree = {{ \"v\": 7, \"kids\": range(0, 3).map(j => leaf(j + 10)) }}\n  val ks: Tree[] = t[\"kids\"]\n  tot = tot + fi(t[\"kids\"]) + sumAll(t[\"kids\"]) + ks[1][\"v\"] + fi(kidsOf(t)) + countT(t) + sumAll(m[\"kids\"])\n)\nprint(tot + 1000000)\n"
+        )
+    };
+    for (mode, env) in [("default", &[][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_arr_bnd_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_arr_bnd_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// #714: `push` onto a recursive record's own array field mutates the stored (boxed) array through
+// the dynamic path instead of writing a struct pointer into its tagged slots; and an element read
+// off a `(N | Null)[]` field and narrowed to the bare `Named` alias is read at the record's layout,
+// not as a map (`filter` returned the wrong element and `for` aborted with "null reference produced").
+const RECURSIVE_ARRAY_PUSH_NULLABLE_DECLS: &str = r#"import { print } from "std/io"
+import { map, filter, range, for, reduce } from "std/iter"
+import { push, length } from "std/array"
+type N = { "s": String, "ks": (N | Null)[] }
+type Tree = { "v": Int32, "kids": Tree[] }
+val ln = (s: String): N => { "s": s, "ks": [] }
+val leaf = (v: Int32): Tree => { "v": v, "kids": [] }
+val name = (x: N | Null): String => if x is Null then "N" else x["s"]
+val addKid = (t: Tree, v: Int32): Null => push(t["kids"], leaf(v))
+"#;
+
+#[test]
+fn test_recursive_record_array_field_push_and_nullable_elem_reads() {
+    let body = r#"range(0, 2).for(i =>
+  val n: N = { "s": "root", "ks": [ln("k0"), null, ln("k2"), ln("k3")] }
+  print(name(n["ks"].filter(x => x is Null || x["s"] != "k2")[2]))
+  n["ks"].for(x => print(if x is Null then "N" else x["s"]))
+  val m: N = { "s": "m", "ks": range(0, 4).map(j => if j == 1 then null else ln("m${j}")) }
+  print(name(m["ks"].filter(x => x is Null || x["s"] != "m2")[2]))
+  print(m["ks"].map(x => name(x)))
+  print(m["ks"].reduce(0, (a, x) => a + (if x is Null then 1 else 10)))
+  push(n["ks"], ln("k4"))
+  push(n["ks"], null)
+  print(length(n["ks"]))
+  print(name(n["ks"][4]))
+  print(name(n["ks"][5]))
+  val t: Tree = { "v": 1, "kids": [leaf(2), leaf(3)] }
+  push(t["kids"], leaf(4))
+  addKid(t, 5)
+  print(t["kids"][2]["v"])
+  print(t["kids"][3]["v"])
+  print(length(t["kids"]))
+  val mt: Tree = { "v": 1, "kids": range(0, 2).map(j => leaf(j)) }
+  push(mt["kids"], leaf(9))
+  print(mt["kids"][2]["v"])
+  push(t["kids"][0]["kids"], leaf(7))
+  print(t["kids"][0]["kids"][0]["v"])
+)
+"#;
+    let src = format!("{RECURSIVE_ARRAY_PUSH_NULLABLE_DECLS}{body}");
+    let once = [
+        "k3", "k0", "N", "k2", "k3", "m3", r#"["m0", "N", "m2", "m3"]"#, "31", "6", "k4", "N", "4", "5", "4", "9", "7",
+    ];
+    let expected: Vec<&str> = once.iter().chain(once.iter()).copied().collect();
+    assert_eq!(run(&src), expected);
+
+    // Exact ownership verifier over `fromJson`-built trees (#704: nested recursive literals trip it).
+    let src = format!(
+        "{RECURSIVE_ARRAY_PUSH_NULLABLE_DECLS}{}",
+        r#"val n = N.fromJson({ "s": "root", "ks": [{ "s": "k0", "ks": [] }, null, { "s": "k2", "ks": [] }, { "s": "k3", "ks": [] }] })
+val t = Tree.fromJson({ "v": 1, "kids": [{ "v": 2, "kids": [] }, { "v": 3, "kids": [] }] })
+if n is N then
+  print(name(n["ks"].filter(x => x is Null || x["s"] != "k2")[2]))
+  n["ks"].for(x => print(if x is Null then "N" else x["s"]))
+if t is Tree then
+  push(t["kids"], leaf(4))
+  print(t["kids"][2]["v"])
+"#
+    );
+    assert_eq!(run_rc_exact(&src), vec!["k3", "k0", "N", "k2", "k3", "4"]);
+
+    let prog = |k: u32| {
+        format!(
+            "{RECURSIVE_ARRAY_PUSH_NULLABLE_DECLS}var tot = 0\nrange(0, {k}).for(i =>\n  val n: N = {{ \"s\": \"root\", \"ks\": [ln(\"k0\"), null, ln(\"k2\"), ln(\"k3\")] }}\n  val f = n[\"ks\"].filter(x => x is Null || x[\"s\"] != \"k2\")\n  push(n[\"ks\"], ln(\"k4\"))\n  val t: Tree = {{ \"v\": 1, \"kids\": [leaf(2), leaf(3)] }}\n  push(t[\"kids\"], leaf(4))\n  addKid(t, 5)\n  tot = tot + length(f) + length(n[\"ks\"]) + t[\"kids\"][3][\"v\"]\n)\nprint(tot + 1000000)\n"
+        )
+    };
+    for (mode, env) in [("default", &[][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_arr_push_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_arr_push_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// #713 items 2-3: an element read off `t["children"]` where `t: Tree | Error` (the array behind a
+// nullable union) and returned as `Tree | Null` is projected into the raw nullable record, like the
+// same read off a plain `Tree[]`: the box was returned as the struct (wrong values).
+const UNION_ARRAY_NR_DECLS: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type Tree = { "value": Int32, "children": Tree[] }
+val first = (t: Tree | Error): Tree | Null => t["children"][0]
+val second = (t: Tree | Error): Tree | Null => t["children"][1]
+val pick = (a: Tree | Null, b: Tree | Null): Tree | Null => if a is Null then b else a
+val apply = (g: (Tree | Null, Tree | Null) => Tree | Null, x: Tree | Null, y: Tree | Null): Tree | Null => g(x, y)
+val bad: Tree | Error = { "type": "error", "message": "m" }
+"#;
+
+#[test]
+fn test_recursive_elem_read_off_union_array_projects_nullable_record() {
+    let prog = |n: u32| {
+        format!(
+            r#"{UNION_ARRAY_NR_DECLS}var tot = 0
+range(0, {n}).for(i =>
+  val tr = Tree.fromJson({{ "value": i, "children": [{{ "value": i + 1, "children": [{{ "value": 50, "children": [] }}] }}, {{ "value": 100, "children": [] }}] }})
+  val c = if tr is Error then null else tr["children"][0]
+  val d = if tr is Error then null else tr["children"][1]
+  val p = pick(c, d)
+  val q = apply(pick, null, d)
+  val r = apply((a, b) => if b is Null then a else b, c, null)
+  val s = second(tr)
+  val g = first(tr)
+  val gg = if g is Null then null else g["children"][0]
+  tot = tot + (if g is Null then 0 else g["value"]) + (if p is Null then 0 else p["value"]) + (if q is Null then 0 else q["value"])
+  tot = tot + (if r is Null then 0 else r["value"]) + (if s is Null then 0 else s["value"]) + (if gg is Null then 0 else gg["value"])
+  tot = tot + (if first(bad) is Null then 0 else 1000)
+)
+print(tot + 1000000)
+"#
+        )
+    };
+    // Each iteration adds 3 * (i + 1) + 100 + 100 + 50.
+    let src = prog(5);
+    let expected = vec!["1001295"];
+    assert_eq!(run(&src), expected);
+    assert_eq!(run_rc_exact(&src), expected);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(10), "union_arr_nr_a"),
+        live_allocs_with_leak_runtime(&prog(300), "union_arr_nr_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
+}
+
+// #710 follow-up: a recursive record's tagged `Tree[]` field (a literal or `fromJson` buffer) crossing
+// into a packed `Tree[]` param / annotated alias / return is converted IN PLACE, so the field and the
+// packed value keep one buffer: a `push`, `set`, index write or field write through the param or
+// alias is visible through the field and every other alias (mutation through a parameter is visible
+// to all aliases). The conversion used to build a fresh packed copy, which dropped the write.
+const RECURSIVE_ARRAY_ALIAS_DECLS: &str = r#"import { print } from "std/io"
+import { map, range, for, reduce } from "std/iter"
+import { push, length, set } from "std/array"
+type Tree = { "v": Int32, "kids": Tree[] }
+val leaf = (v: Int32): Tree => { "v": v, "kids": [] }
+val addP = (ks: Tree[]): Null => push(ks, leaf(9))
+val setP = (ks: Tree[]): Null => set(ks, 0, leaf(77))
+val writeP = (ks: Tree[]): Null =>
+  ks[0]["v"] = 55
+  null
+val retK = (t: Tree): Tree[] => t["kids"]
+val sumT = (ks: Tree[]): Int32 => ks.reduce(0, (a, k) => a + k["v"] + sumT(k["kids"]))
+"#;
+
+const RECURSIVE_ARRAY_ALIAS_LITERAL_BODY: &str = r#"  val t: Tree = { "v": 1, "kids": [leaf(2), leaf(3)] }
+  addP(t["kids"])
+  print(length(t["kids"]))
+  val ks: Tree[] = t["kids"]
+  push(ks, leaf(10))
+  print(length(t["kids"]))
+  print(length(ks))
+  val r = retK(t)
+  push(r, leaf(11))
+  print(length(t["kids"]))
+  print(length(r))
+  setP(t["kids"])
+  print(t["kids"][0]["v"])
+  ks[1] = leaf(42)
+  print(t["kids"][1]["v"])
+  print(r[1]["v"])
+  writeP(t["kids"])
+  print(ks[0]["v"])
+  print(sumT(t["kids"]))
+  val m: Tree = { "v": 0, "kids": range(0, 2).map(j => leaf(j)) }
+  addP(m["kids"])
+  print(length(m["kids"]))
+  val c: Tree = { "v": 0, "kids": [{ "v": 5, "kids": [leaf(6)] }] }
+  addP(c["kids"][0]["kids"])
+  print(length(c["kids"][0]["kids"]))
+  print(sumT(c["kids"]))
+"#;
+
+const RECURSIVE_ARRAY_ALIAS_JSON_BODY: &str = r#"  val j = Tree.fromJson({ "v": 1, "kids": [{ "v": 2, "kids": [] }] })
+  if j is Tree then
+    addP(j["kids"])
+    print(length(j["kids"]))
+    setP(j["kids"])
+    print(j["kids"][0]["v"])
+    val jk: Tree[] = j["kids"]
+    jk[1] = leaf(43)
+    print(j["kids"][1]["v"])
+    print(sumT(j["kids"]))
+"#;
+
+#[test]
+fn test_recursive_record_array_field_writes_through_packed_params_and_aliases_are_visible() {
+    let prog = |k: u32| {
+        format!("{RECURSIVE_ARRAY_ALIAS_DECLS}range(0, {k}).for(i =>\n{RECURSIVE_ARRAY_ALIAS_LITERAL_BODY}{RECURSIVE_ARRAY_ALIAS_JSON_BODY})\n")
+    };
+    let lit = ["3", "4", "4", "5", "5", "77", "42", "42", "55", "127", "3", "2", "20"];
+    let json = ["2", "77", "43", "120"];
+    let once: Vec<&str> = lit.iter().chain(json.iter()).copied().collect();
+    let expected: Vec<&str> = once.iter().chain(once.iter()).copied().collect();
+    let src = prog(2);
+    assert_eq!(run(&src), expected);
+    // ASan with the leak detector (not the exact verifier: nested recursive literals trip it, #704).
+    if let Some(out) = run_asan_case_full(&src, None, true, true, false) {
+        assert_eq!(out, expected);
+    }
+
+    // The exact ownership verifier over the `fromJson`-built tree.
+    let src = format!("{RECURSIVE_ARRAY_ALIAS_DECLS}range(0, 2).for(i =>\n{RECURSIVE_ARRAY_ALIAS_JSON_BODY})\n");
+    let json2: Vec<&str> = json.iter().chain(json.iter()).copied().collect();
+    assert_eq!(run_rc_exact(&src), json2);
+
+    for (mode, env) in [("default", &[][..])] {
+        let (Some(a), Some(b)) = (
+            live_allocs_with_leak_runtime_env(&prog(10), &format!("rec_arr_alias_a_{mode}"), env),
+            live_allocs_with_leak_runtime_env(&prog(300), &format!("rec_arr_alias_b_{mode}"), env),
+        ) else {
+            return;
+        };
+        assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
+    }
+}
+
+// ── #736 / #737 ──────────────────────────────────────────────────────────────────────────────
+
+/// Checks `prog(2)` prints `expected` plainly, under the exact ownership verifier and under ASan +
+/// LeakSanitizer, then that the live-allocation count is flat from 10 to 300 iterations.
+fn assert_looped_program_sound(prog: &dyn Fn(u32) -> String, expected: &[&str], tag: &str) {
+    let src = prog(2);
+    assert_eq!(run(&src), expected, "{tag}: plain run");
+    assert_eq!(run_rc_exact(&src), expected, "{tag}: LIN_VERIFY_RC=exact");
+    if let Some(out) = run_asan_case_full(&src, None, true, true, false) {
+        assert_eq!(out, expected, "{tag}: ASan");
+    }
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime_env(&prog(10), &format!("{tag}_a"), &[]),
+        live_allocs_with_leak_runtime_env(&prog(300), &format!("{tag}_b"), &[]),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "{tag}: live allocations grew with the iteration count ({a} -> {b})");
+}
+
+const P_OR_ERROR_DECLS: &str = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type P = { "x": Int32, "name": String }
+val parseP = (s: String): P | Error =>
+  if s == "bad" then
+    { "type": "error", "message": "bad ${s}" }
+  else
+    { "x": 1, "name": s }
+val step2 = (p: P | Error): String | Error =>
+  match p
+    is Error => p
+    else => p["name"]
+"#;
+
+#[test]
+fn test_p_or_error_literal_error_branch_matches_and_narrows_736() {
+    let prog = |k: u32| {
+        format!(
+            "{P_OR_ERROR_DECLS}range(0, {k}).for(i =>
+  val s = if i % 2 == 0 then \"bad\" else \"ok${{i}}\"
+  val r = parseP(s)
+  match r
+    is Error => print(\"E:${{r[\"message\"]}}\")
+    else => print(r[\"name\"])
+  val q = step2(parseP(s))
+  match q
+    is Error => print(\"F:${{q[\"message\"]}}\")
+    is String => print(q)
+)
+"
+        )
+    };
+    assert_looped_program_sound(&prog, &["E:bad bad", "F:bad bad", "ok1", "ok1"], "p_or_error_736");
+}
+
+#[test]
+fn test_error_literal_needs_the_error_tag_736() {
+    // `is Error` tests `"type" == "error"` at runtime, so a record with any other tag is not an
+    // `Error` (it used to type-check and then take the wrong arm / crash).
+    let err = run_expect_err(
+        r#"type P = { "x": Int32, "name": String }
+val parseP = (s: String): P | Error =>
+  if s == "bad" then { "type": "parse", "message": "bad" } else { "x": 1, "name": s }
+"#,
+    );
+    assert!(err.contains("must be the literal \"error\""), "{err}");
+    let err = run_expect_err("val e: Error = { \"type\": \"parse\", \"message\": \"bad\" }\n");
+    assert!(err.contains("Expected literal type \"error\", got \"parse\""), "{err}");
+}
+
+#[test]
+fn test_nested_sum_literal_inside_sum_array_literal_736() {
+    let prog = |k: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ join }} from "std/string"
+import {{ map, for, range }} from "std/iter"
+type Circle = {{ "kind": "circle", "r": Float64 }}
+type Group = {{ "kind": "group", "items": Shape[], "name": String }}
+type Shape = Circle | Group
+val describe = (s: Shape): String =>
+  match s
+    is Circle => "C"
+    is Group => "G(${{s["name"]}}:[${{join(s["items"].map(describe), ",")}}])"
+val mkC = (i: Int32): Shape => {{ "kind": "circle", "r": 1.0 }}
+range(0, {k}).for(i =>
+  val g: Shape = {{ "kind": "group", "name": "g${{i}}", "items": [mkC(1), {{ "kind": "group", "name": "inner", "items": [mkC(3), {{ "kind": "circle", "r": 2.0 }}] }}] }}
+  print(describe(g))
+)
+"#
+        )
+    };
+    assert_looped_program_sound(&prog, &["G(g0:[C,G(inner:[C,C])])", "G(g1:[C,G(inner:[C,C])])"], "nested_sum_lit_736");
+}
+
+#[test]
+fn test_local_recursive_closure_over_sum_and_other_returns_736() {
+    let prog = |k: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+type Nil = {{ "k": "nil" }}
+type Cons = {{ "k": "cons", "v": String, "rest": L }}
+type L = Nil | Cons
+type P = {{ "a": Int32, "s": String }}
+val count = (l: L): Int32 =>
+  val lenL = (q: L): Int32 =>
+    match q
+      is Cons => 1 + lenL(q["rest"])
+      is Nil => 0
+  lenL(l)
+val run = (l: L, pre: String): String =>
+  var calls = 0
+  val cat = (q: L): String =>
+    calls = calls + 1
+    match q
+      is Cons => "${{pre}}${{q["v"]}},${{cat(q["rest"])}}"
+      is Nil => "."
+  val r = cat(l)
+  "${{r}}#${{calls}}"
+val opt = (n: Int32): Int32 | Null =>
+  val g = (k: Int32): Int32 | Null =>
+    if k == 0 then null
+    else
+      val x = g(k - 1)
+      if x is Null then k else x + k
+  g(n)
+val rec = (n: Int32): P =>
+  val h = (k: Int32): P =>
+    if k == 0 then {{ "a": 0, "s": "" }}
+    else
+      val p = h(k - 1)
+      {{ "a": p["a"] + k, "s": "${{p["s"]}}${{k}}" }}
+  h(n)
+range(0, {k}).for(i =>
+  val l: L = {{ "k": "cons", "v": "a${{i}}", "rest": {{ "k": "cons", "v": "b", "rest": {{ "k": "nil" }} }} }}
+  print(toString(count(l)))
+  print(run(l, "p"))
+  print(toString(opt(i + 1)))
+  print(rec(i + 1)["s"])
+)
+"#
+        )
+    };
+    let expected = ["2", "pa0,pb,.#3", "1", "1", "2", "pa1,pb,.#3", "3", "12"];
+    assert_looped_program_sound(&prog, &expected, "local_rec_closure_736");
+}
+
+#[test]
+fn test_generic_call_into_wider_union_keeps_the_value_736() {
+    let prog = |k: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+val pick = <T>(c: Boolean, a: T, b: T): T => if c then a else b
+range(0, {k}).for(i =>
+  val u: String | Null = pick(true, "u${{i}}", null)
+  print(toString(u))
+  val w: String | Int32 | Null = pick(true, "w${{i}}", null)
+  print(toString(w))
+  val x: String | Int32 | Null = pick(false, "x", 3)
+  print(toString(x))
+  val z: Int32 | Null = pick(true, 5, null)
+  print(toString(z))
+)
+"#
+        )
+    };
+    assert_looped_program_sound(&prog, &["u0", "w0", "3", "5", "u1", "w1", "3", "5"], "generic_wider_union_736");
+}
+
+#[test]
+fn test_iter_of_local_heap_arrays_keeps_its_elements_737() {
+    let prog = |k: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ iterOf, for, range }} from "std/iter"
+import {{ length }} from "std/array"
+type P = {{ "s": String, "n": Int32 }}
+type Tree = {{ "v": Int32, "kids": Tree[] }}
+val sumKids = (x: Tree): Int32 =>
+  var s = 0
+  iterOf(x["kids"]).for(k => s = s + k["v"] + length(k["kids"]))
+  s
+range(0, {k}).for(i =>
+  val ss: String[] = ["a${{i}}", "b${{i}}"]
+  iterOf(ss).for(p => print(p))
+  val ps: P[] = [{{ "s": "p${{i}}", "n": i }}]
+  iterOf(ps).for(p => print(p["s"]))
+  val t = Tree.fromJson({{ "v": i, "kids": [{{ "v": 2, "kids": [] }}, {{ "v": 3, "kids": [{{ "v": 4, "kids": [] }}] }}] }})
+  if t is Tree then print(sumKids(t))
+)
+"#
+        )
+    };
+    assert_looped_program_sound(&prog, &["a0", "b0", "p0", "6", "a1", "b1", "p1", "6"], "iter_of_local_737");
+}
+
+const NARROWED_TREE_DECLS: &str = r#"import { print } from "std/io"
+import { for, range, map, reduce } from "std/iter"
+import { length, push } from "std/array"
+type Tree = { "v": Int32, "kids": Tree[] }
+type P = { "s": String, "n": Int32 }
+val lenP = (ks: Tree[]): Int32 => length(ks)
+val sumT = (ks: Tree[]): Int32 => ks.reduce(0, (a, k) => a + k["v"] + sumT(k["kids"]))
+val leaf = (v: Int32): Tree => { "v": v, "kids": [] }
+"#;
+
+#[test]
+fn test_closure_capturing_a_narrowed_union_binding_737() {
+    // Top level: `r` is the `Tree | Error` global narrowed by `is Tree`, captured by the callbacks.
+    let src = format!(
+        r#"{NARROWED_TREE_DECLS}val r = Tree.fromJson({{ "v": 1, "kids": [{{ "v": 2, "kids": [] }}, {{ "v": 3, "kids": [{{ "v": 4, "kids": [] }}] }}] }})
+if r is Tree then
+  for(r["kids"], k => print("${{k["v"]}} ${{lenP(r["kids"])}} ${{length(k["kids"])}}"))
+  r["kids"].for(k => print(sumT(r["kids"])))
+  push(r["kids"], leaf(5))
+  print(sumT(r["kids"]))
+"#
+    );
+    let expected = vec!["2 2 0", "3 2 1", "9", "9", "14"];
+    assert_eq!(run(&src), expected);
+    assert_eq!(run_rc_exact(&src), expected);
+    if let Some(out) = run_asan_case_full(&src, None, true, true, false) {
+        assert_eq!(out, expected);
+    }
+
+    // Function-local narrowings (`is Tree`, a `match` else arm, a `T | Null` check), in a loop.
+    let prog = |k: u32| {
+        format!(
+            r#"{NARROWED_TREE_DECLS}val f = (i: Int32): Int32 =>
+  val r = Tree.fromJson({{ "v": i, "kids": [{{ "v": 2, "kids": [] }}, {{ "v": 3, "kids": [] }}] }})
+  var s = 0
+  if r is Tree then r["kids"].for(k => s = s + k["v"] + length(r["kids"]) + r["v"])
+  s
+val g = (x: P | Error): String[] => match x
+  is Error => []
+  else => [1, 2].map(n => "${{x["s"]}}${{n}}")
+val h = (x: P | Null): String[] => if x is P then [1, 2].map(n => "${{x["s"]}}${{n}}") else []
+range(0, {k}).for(i =>
+  print(f(i))
+  print(g({{ "s": "q${{i}}", "n": 1 }}))
+  print(h({{ "s": "z", "n": i }}))
+)
+"#
+        )
+    };
+    let expected = ["9", "[\"q01\", \"q02\"]", "[\"z1\", \"z2\"]", "11", "[\"q11\", \"q12\"]", "[\"z1\", \"z2\"]"];
+    assert_looped_program_sound(&prog, &expected, "narrowed_capture_737");
+}
+
+const THREAD_GLOBAL_DECLS: &str = r#"import { print } from "std/io"
+import { async, await, frozen, worker, request, close, parallel } from "std/async"
+import { length } from "std/array"
+import { reduce, range, map } from "std/iter"
+type Tree = { "v": Int32, "kids": Tree[] }
+val leaf = (v: Int32): Tree => { "v": v, "kids": [] }
+val mk = (d: Int32): Tree => if d == 0 then leaf(1) else { "v": d, "kids": range(0, 3).map(i => mk(d - 1)) }
+val sumT = (ks: Tree[]): Int32 => ks.reduce(0, (a, k) => a + k["v"] + sumT(k["kids"]))
+"#;
+
+#[test]
+fn test_thread_thunks_reject_shared_module_globals_737() {
+    // Directly, through a called function, from `parallel` / `worker`, and a module-level `var`.
+    let cases = [
+        ("val g: Tree[] = [mk(2)]\nval p = async(() => sumT(g))\nprint(await(p))\n", "module-level `val g`"),
+        (
+            "val g: Tree[] = [mk(2)]\nval work = (n: Int32): Int32 => sumT(g) + n\nval p = async(() => work(1))\nprint(await(p))\n",
+            "through `work`",
+        ),
+        ("val g: Tree[] = [mk(2)]\nval ps = parallel([() => sumT(g), () => 1])\n", "module-level `val g`"),
+        (
+            "val g: Tree[] = [mk(2)]\nval w = worker((n: Int32): Int32 => sumT(g) + n, () => null)\nprint(request(w, 1))\nclose(w)\n",
+            "module-level `val g`",
+        ),
+        (
+            "var hits = 0\nval bump = (): Int32 =>\n  hits = hits + 1\n  hits\nval p = async(() => bump())\nprint(await(p))\n",
+            "module-level `var hits`",
+        ),
+    ];
+    for (body, want) in cases {
+        let err = run_expect_err(&format!("{THREAD_GLOBAL_DECLS}{body}"));
+        assert!(err.contains("runs on another thread") && err.contains(want), "{body}\n{err}");
+    }
+
+    // Allowed: a `frozen` global read from 4 tasks + main, scalar/string globals, and a local capture.
+    let src = format!(
+        r#"{THREAD_GLOBAL_DECLS}val kidsOf = (t: Tree): Tree[] => t["kids"]
+val g: Tree[] = frozen([mk(3), mk(2)])
+val n = 7
+val label = "t"
+val work = (k: Int32): Int32 => range(0, k).reduce(0, (acc, i) => acc + sumT(g) + sumT(kidsOf(g[i % 2])) + length(g[0]["kids"]) + n)
+val local = (): Int32 =>
+  val t: Tree[] = [mk(1)]
+  val v = await(async(() => sumT(t)))
+  if v is Error then 0 else v
+val ps = range(0, 4).map(i => async(() => work(20)))
+val mine = work(20)
+val got = ps.map(p => await(p))
+print(mine)
+got.map(r => if r is Error then print(r["message"]) else print(r))
+print("${{label}}${{local()}}")
+"#
+    );
+    let out = run(&src);
+    assert_eq!(out.len(), 6, "{out:?}");
+    assert!(out[1..5].iter().all(|l| *l == out[0]), "{out:?}");
+    assert_eq!(out[5], "t4");
+    if let Some(asan) = run_asan_case_full(&src, None, true, true, false) {
+        assert_eq!(asan, out);
+    }
+}
+
+/// #692: a sum literal assigned to a sum-typed `var`, or returned from an un-annotated `reduce`
+/// callback whose accumulator is a sum, is built straight into a packed node. Each step costs about one
+/// allocation (the node), not a sealed record plus a materialized and re-projected chain.
+#[test]
+fn test_sum_literal_through_var_and_reduce_allocates_one_node_per_step() {
+    let program = |n: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range, reduce }} from "std/iter"
+type Nil = {{ "k": "nil" }}
+type Cons = {{ "k": "cons", "v": Int64, "rest": L }}
+type L = Nil | Cons
+val viaVar = (n: Int32): Int64 =>
+  var acc: L = {{ "k": "nil" }}
+  range(0, n).for(i => acc = {{ "k": "cons", "v": i, "rest": acc }})
+  match acc
+    is Cons => acc["v"]
+    else => 0
+val viaReduce = (n: Int32): Int64 =>
+  val nil: L = {{ "k": "nil" }}
+  val r: L = range(0, n).reduce(nil, (a, i) => {{ "k": "cons", "v": i, "rest": a }})
+  match r
+    is Cons => r["v"]
+    else => 0
+print(toString(viaVar({n}) + viaReduce({n})))
+"##
+        )
+    };
+    assert_eq!(run(&program(1000)), vec!["1998"]);
+    assert_eq!(run(&program(3000)), vec!["5998"]);
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let small = leak_counts_with_leak_runtime_env(&program(1000), "sumalloc_a", &[]);
+    let big = leak_counts_with_leak_runtime_env(&program(3000), "sumalloc_b", &[]);
+    let (Some((_, total_a)), Some((_, total_b))) = (small, big) else {
+        panic!("leak-count runtime not built (scripts/build-leakcount-runtime.sh)");
+    };
+    let per_step = (total_b - total_a) as f64 / 2000.0;
+    assert!(per_step <= 3.5, "{per_step} allocations per step for two chains (expected about 3)");
+}
+
+/// #692 review: an un-annotated reduce callback whose body is not a variant record of the accumulator sum
+/// (a generic call, an `AnyVal` read, another variant) is left alone.
+#[test]
+fn test_reduce_callback_with_generic_or_anyval_body_keeps_its_own_return_type() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+val pick = <T>(x: T, i: Int32): T => x
+val nil: L = { "k": "nil" }
+val viaGeneric: L = range(0, 5).reduce(nil, (a, i) => pick(a, i))
+val viaAnyVal: L = range(0, 5).reduce(nil, (a: L, i: Int32): L => if i > 100 then { "k": "nil" } else a)
+val grown: L = range(0, 5).reduce(nil, (a, i) => { "k": "cons", "v": i, "rest": a })
+print(toString(viaGeneric["k"]))
+print(toString(viaAnyVal["k"]))
+print(toString(grown["v"]))
+"##);
+    assert_eq!(out, vec!["nil", "nil", "4"]);
+}
+
+const DROP_RECORD_ARRAYS: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, slice, length } from "std/array"
+type Tok = { "kind": String, "text": String }
+type Pt = { "x": Int32, "y": Int32 }
+type Line = { "name": String, "from": Pt, "to": Pt }
+val mkTok = (i: Int32): Tok => { "kind": "k${i}", "text": "t${i}" }
+val mkLine = (i: Int32): Line => { "name": "n${i}", "from": { "x": i, "y": 0 }, "to": { "x": 0, "y": i } }
+var kept = 0
+range(0, COUNT).for(r =>
+  val toks: Tok[] = []
+  val pts: Pt[] = []
+  val lines: Line[] = []
+  range(0, 20).for(i =>
+    push(toks, mkTok(i))
+    push(pts, { "x": i, "y": r })
+    push(lines, mkLine(i))
+  )
+  val shared = mkTok(r)
+  val again: Tok[] = []
+  push(again, shared)
+  push(again, shared)
+  val part = toks.slice(2, 9)
+  kept = kept + length(part) + length(again) + length(pts) + length(lines)
+)
+print(kept)
+"#;
+
+#[test]
+fn test_generated_array_elem_drop_does_not_leak() {
+    let prog = |n: u32| DROP_RECORD_ARRAYS.replace("COUNT", &n.to_string());
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(1), "drop_arr_a"),
+        live_allocs_with_leak_runtime(&prog(40), "drop_arr_b"),
+    ) else {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none(),
+            "LIN_REQUIRE_LEAKCOUNT_RUNTIME is set but the leak-count runtime is not built"
+        );
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with iteration count ({a} -> {b}): an array element drop leaks");
+}
+
+#[test]
+fn test_generated_array_elem_drop_under_asan() {
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(&DROP_RECORD_ARRAYS.replace("COUNT", "30"), asan, asan) {
+            assert_eq!(out, vec!["1470"]);
+        }
+    }
+}
+
+/// A named variant record whose recursive child is `L | Null`, returned from a function and stored into
+/// a sum-typed var, keeps the child as a packed node. Every consumer of the record sees the same value
+/// as before: print, `==`, JSON, a worker transfer, a map slot, `keys`.
+#[test]
+fn test_named_variant_record_with_nullable_sum_child_keeps_the_child_packed() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, while } from "std/iter"
+import { keys } from "std/object"
+import { toJson } from "std/json"
+import { async, await } from "std/async"
+type Leaf = { "k": "leaf" }
+type Node = { "k": "node", "v": Int32, "next": L | Null }
+type L = Leaf | Node
+val mk = (i: Int32, a: L): Node => { "k": "node", "v": i, "next": a }
+val sumList = (l: L): Int32 =>
+  var cur: L | Null = l
+  var total: Int32 = 0
+  while(() =>
+    match cur
+      is Node =>
+        total = total + cur["v"]
+        cur = cur["next"]
+        true
+      else => false
+  )
+  total
+val build = (n: Int32): L =>
+  var acc: L = { "k": "leaf" }
+  range(0, n).for(i => acc = mk(i, acc))
+  acc
+val a = build(3)
+print(toString(a))
+print(toString(a == build(3)))
+print(toString(sumList(build(1000))))
+val n: Node = mk(7, a)
+print(toString(n["next"]))
+val any: AnyVal = n
+print(toString(any["next"]))
+print(toJson(n))
+val nStr = toString(n)
+print(await(async(() => nStr)))
+val m: { String: Node } = { "x": n }
+print(toString(m["x"]["v"]))
+print(toString(keys(n)))
+"##);
+    let a = r##"{"k": "node", "v": 2, "next": {"k": "node", "v": 1, "next": {"k": "node", "v": 0, "next": {"k": "leaf"}}}}"##;
+    let n = r##"{"k": "node", "v": 7, "next": {"k": "node", "v": 2, "next": {"k": "node", "v": 1, "next": {"k": "node", "v": 0, "next": {"k": "leaf"}}}}}"##;
+    let j = r##"{"k":"node","v":7,"next":{"k":"node","v":2,"next":{"k":"node","v":1,"next":{"k":"node","v":0,"next":{"k":"leaf"}}}}}"##;
+    assert_eq!(out, vec![a, "true", "499500", a, a, j, n, "7", r##"["k", "v", "next"]"##]);
+}
+
+#[test]
+fn test_named_variant_record_with_nullable_sum_child_chain_is_linear_in_allocations() {
+    let program = |n: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range }} from "std/iter"
+type Leaf = {{ "k": "leaf" }}
+type Node = {{ "k": "node", "v": Int32, "next": L | Null }}
+type L = Leaf | Node
+val mk = (i: Int32, a: L): Node => {{ "k": "node", "v": i, "next": a }}
+val head = (l: L): Int32 =>
+  match l
+    is Node => l["v"]
+    else => 0
+val build = (n: Int32): Int32 =>
+  var acc: L = {{ "k": "leaf" }}
+  range(0, n).for(i => acc = mk(i, acc))
+  head(acc)
+print(toString(build({n})))
+"##
+        )
+    };
+    assert_eq!(run(&program(1000)), vec!["999"]);
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let small = leak_counts_with_leak_runtime_env(&program(1000), "namedchain_a", &[]);
+    let big = leak_counts_with_leak_runtime_env(&program(3000), "namedchain_b", &[]);
+    let (Some((live_a, total_a)), Some((live_b, total_b))) = (small, big) else {
+        panic!("leak-count runtime not built (scripts/build-leakcount-runtime.sh)");
+    };
+    assert_eq!(live_a, live_b, "live allocations grew with chain length: {live_a} -> {live_b}");
+    let per_step = (total_b - total_a) as f64 / 2000.0;
+    assert!(per_step <= 16.0, "{per_step} allocations per step (a re-projected chain costs hundreds)");
+}
+
+/// #809: a `match` on a captured-cell `var` of a recursive sum whose variant has an `L | Null` child
+/// narrows the cell's node to the variant record. The conversion materialises the node into a fresh map
+/// (a fresh reference, like the other sum-to-record narrowings); the ownership pass modelled it as an
+/// unknown conversion and refused to compile. Run in a loop so a leak or a double release shows.
+#[test]
+fn test_match_on_a_captured_cell_sum_var_with_a_nullable_child_compiles_and_balances() {
+    let program = |n: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range }} from "std/iter"
+type Leaf = {{ "k": "leaf" }}
+type Node = {{ "k": "node", "v": Int32, "next": L | Null }}
+type L = Leaf | Node
+val mk = (i: Int32, a: L): Node => {{ "k": "node", "v": i, "next": a }}
+val build = (n: Int32): Int32 =>
+  var acc: L = {{ "k": "leaf" }}
+  range(0, n).for(i => acc = mk(i, acc))
+  match acc
+    is Node => acc["v"]
+    else => 0
+var total: Int32 = 0
+range(0, {n}).for(r => total = total + build(5))
+print(toString(total))
+"##
+        )
+    };
+    assert_eq!(run(&program(1)), vec!["4"]);
+    assert_eq!(run_rc_exact(&program(1)), vec!["4"]);
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let small = live_allocs_with_leak_runtime(&program(500), "capmatch_a");
+    let big = live_allocs_with_leak_runtime(&program(2000), "capmatch_b");
+    let (Some(a), Some(b)) = (small, big) else {
+        panic!("leak-count runtime not built (scripts/build-leakcount-runtime.sh)");
+    };
+    assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
+}
+
+/// #809 review: the sum-node to PACKABLE sealed record narrowing (a match arm over a captured-cell `var`
+/// whose variant is a packable record) is a fresh projection too; a mismatch with the ownership model
+/// would show as a leak or a double release.
+#[test]
+fn test_match_on_a_captured_cell_sum_var_with_a_packable_variant_balances() {
+    let program = |n: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range }} from "std/iter"
+type Nil = {{ "k": "nil" }}
+type Cons = {{ "k": "cons", "v": Int32, "name": String, "rest": L }}
+type L = Nil | Cons
+val build = (n: Int32): Int32 =>
+  var acc: L = {{ "k": "nil" }}
+  range(0, n).for(i => acc = {{ "k": "cons", "v": i, "name": "n${{i}}", "rest": acc }})
+  match acc
+    is Cons => if acc["name"] == "n4" then acc["v"] else 0
+    else => 0
+var total: Int32 = 0
+range(0, {n}).for(r => total = total + build(5))
+print(toString(total))
+"##
+        )
+    };
+    assert_eq!(run(&program(1)), vec!["4"]);
+    assert_eq!(run_rc_exact(&program(1)), vec!["4"]);
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let small = live_allocs_with_leak_runtime(&program(500), "capmatchp_a");
+    let big = live_allocs_with_leak_runtime(&program(2000), "capmatchp_b");
+    let (Some(a), Some(b)) = (small, big) else {
+        panic!("leak-count runtime not built (scripts/build-leakcount-runtime.sh)");
+    };
+    assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
+}
+
+/// #809 review: the narrowed record a match arm binds keeps its recursive child as a packed node; every use
+/// of the whole record (print, `==`, a field read of the child, a nested walk) sees the full chain.
+#[test]
+fn test_match_arm_record_over_a_captured_cell_sum_var_reads_its_child() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type Leaf = { "k": "leaf" }
+type Node = { "k": "node", "v": Int32, "next": L | Null }
+type L = Leaf | Node
+val mk = (i: Int32, a: L): Node => { "k": "node", "v": i, "next": a }
+val build = (n: Int32): String =>
+  var acc: L = { "k": "leaf" }
+  range(0, n).for(i => acc = mk(i, acc))
+  match acc
+    is Node => toString(acc)
+    else => "leaf"
+val second = (n: Int32): Int32 =>
+  var acc: L = { "k": "leaf" }
+  range(0, n).for(i => acc = mk(i, acc))
+  match acc
+    is Node =>
+      val nx = acc["next"]
+      match nx
+        is Node => nx["v"]
+        else => -1
+    else => -2
+print(build(3))
+print(toString(second(3)))
+print(toString(second(1)))
+"##);
+    assert_eq!(
+        out,
+        vec![
+            r##"{"k": "node", "v": 2, "next": {"k": "node", "v": 1, "next": {"k": "node", "v": 0, "next": {"k": "leaf"}}}}"##,
+            "1",
+            "-1",
+        ]
+    );
 }

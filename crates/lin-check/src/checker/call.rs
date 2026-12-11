@@ -58,6 +58,22 @@ fn numeric_conv_cost(arg: &Type, param: &Type) -> Option<u32> {
 
 /// Render a function type as a readable `(P1, P2) => Ret` signature for overload diagnostics
 /// (ADR-074). Non-function types fall back to their plain display.
+/// True when `t` mentions a quantified generic parameter (a `TypeVar` numbered from the generic
+/// base, not an inference variable or the Json wildcard).
+fn mentions_quantified_tv(t: &Type) -> bool {
+    match t {
+        Type::TypeVar(id) => *id >= 9000 && *id != u32::MAX,
+        Type::Array(inner) | Type::Iterator(inner) | Type::Stream(inner) | Type::Shared(inner) | Type::Promise(inner) => {
+            mentions_quantified_tv(inner)
+        }
+        Type::FixedArray(elems) | Type::Opaque(_, elems) | Type::Union(elems) => elems.iter().any(mentions_quantified_tv),
+        Type::Object { fields, .. } => fields.values().any(mentions_quantified_tv),
+        Type::Map { key, value, .. } => mentions_quantified_tv(key) || mentions_quantified_tv(value),
+        Type::Function { params, ret, .. } => params.iter().any(mentions_quantified_tv) || mentions_quantified_tv(ret),
+        _ => false,
+    }
+}
+
 fn overload_signature(ty: &Type) -> String {
     match ty {
         Type::Function { params, ret, .. } => {
@@ -1807,6 +1823,21 @@ impl Checker {
         } else {
             false
         };
+        let is_freeze = matches!(func, Expr::Ident(name, _) if name == "lin_freeze" || name == "frozen");
+        if is_freeze {
+            let globals = self.mutable_global_slots.clone();
+            for arg in &typed_args {
+                if let Some(var_name) = first_mutable_capture(arg, &globals) {
+                    self.diagnostics.push(Diagnostic::error(
+                        span,
+                        format!(
+                            "frozen value holds a closure that captures mutable variable '{}' — a frozen value is shared read-only across threads",
+                            var_name
+                        ),
+                    ).with_help("capture an immutable copy: `val snap = n; frozen(() => snap)`".to_string()));
+                }
+            }
+        }
         if is_async_spawn {
             let globals = self.mutable_global_slots.clone();
             for arg in &typed_args {
@@ -2076,6 +2107,21 @@ impl Checker {
                     !matches!(t, Type::Function { params, .. }
                         if matches!(params.get(i), Some(Type::Stream(e)) if !e.contains_type_var()))
                 });
+            }
+        }
+
+        // An argument whose type mentions a quantified generic parameter (`T`, `T[]`, `T | Null`
+        // inside `<T>(...)`) stands for every type the body is later specialised at, so it cannot
+        // select a concrete parameter (`String`, `String[]`) over a generic one: that member would be bound for specialisations
+        // where `T` is not a `String`. Prefer the candidates that accept it generically.
+        for (i, arg) in arg_tys.iter().enumerate() {
+            if !arg.as_ref().is_some_and(mentions_quantified_tv) {
+                continue;
+            }
+            let generic_at = |t: &Type| matches!(t, Type::Function { params, .. }
+                if params.get(i).is_some_and(|p| p.contains_type_var() || p.is_any_val()));
+            if applicable.iter().any(|(_, t)| generic_at(t)) {
+                applicable.retain(|(_, t)| generic_at(t));
             }
         }
 

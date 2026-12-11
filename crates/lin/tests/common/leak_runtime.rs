@@ -1,10 +1,10 @@
-//! Locating the leak-count runtime for the integration tests and keeping it fresh (issue #700).
+//! Locating the leak-count and ASan runtimes for the tests and keeping them fresh (issues #700, #763).
 //!
-//! `scripts/build-leakcount-runtime.sh` stamps its archive with a hash of the `crates/lin-runtime`
-//! sources (`--stamp` prints the current one). A missing or mismatched stamp means the archive was
-//! built from different runtime sources (it fails with `undefined symbol ...` or `no LEAK_COUNT
-//! line`), so the harness rebuilds it once, under a file lock so parallel test threads (and test
-//! binaries) do not all rebuild at once.
+//! `scripts/build-leakcount-runtime.sh` and `scripts/build-asan-runtime.sh` stamp their archives with
+//! a hash of the `crates/lin-runtime` sources (`--stamp` prints the current one). A missing or
+//! mismatched stamp means the archive was built from different runtime sources (it fails with
+//! `undefined symbol ...` or `no LEAK_COUNT line`), so the harness rebuilds it once, under a file
+//! lock so parallel test threads (and test binaries) do not all rebuild at once.
 
 #![allow(dead_code)]
 
@@ -22,13 +22,42 @@ fn root() -> PathBuf {
         .to_path_buf()
 }
 
-fn script(ws: &Path) -> PathBuf {
-    ws.join("scripts/build-leakcount-runtime.sh")
+#[derive(Clone, Copy)]
+enum Kind {
+    Leak,
+    Asan,
 }
 
-fn current_stamp(ws: &Path) -> Option<String> {
+impl Kind {
+    fn script(self) -> &'static str {
+        match self {
+            Kind::Leak => "scripts/build-leakcount-runtime.sh",
+            Kind::Asan => "scripts/build-asan-runtime.sh",
+        }
+    }
+    fn archive(self) -> &'static str {
+        match self {
+            Kind::Leak => "target/leakcount-runtime/debug/liblin_runtime.a",
+            Kind::Asan => "target/asan-runtime/x86_64-unknown-linux-gnu/debug/liblin_runtime.a",
+        }
+    }
+    fn lock(self) -> &'static str {
+        match self {
+            Kind::Leak => "target/leakcount-runtime/.rebuild.lock",
+            Kind::Asan => "target/asan-runtime/.rebuild.lock",
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Leak => "leak-count",
+            Kind::Asan => "ASan",
+        }
+    }
+}
+
+fn current_stamp(ws: &Path, kind: Kind) -> Option<String> {
     let out = Command::new("sh")
-        .arg(script(ws))
+        .arg(ws.join(kind.script()))
         .arg("--stamp")
         .output()
         .ok()?;
@@ -50,27 +79,47 @@ pub fn stamp_matches(archive: &Path, want: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The default archive path, rebuilt first if it exists but is stale. `None` when it is not built
-/// (callers skip, or fail under `LIN_REQUIRE_LEAKCOUNT_RUNTIME`). Panics with a clear message when a
+/// The shared-refcount flavour a script builds next to `archive` (linked into programs that spawn
+/// threads); the one stamp covers both archives, so each must carry it.
+fn shared_sibling(archive: &Path) -> PathBuf {
+    archive.with_file_name("liblin_runtime_shared.a")
+}
+
+fn both_fresh(archive: &Path, want: &str) -> bool {
+    stamp_matches(archive, want) && stamp_matches(&shared_sibling(archive), want) && shared_sibling(archive).exists()
+}
+
+/// The default leak-count archive path, rebuilt first if it exists but is stale. `None` when it is not
+/// built (callers skip, or fail under `LIN_REQUIRE_LEAKCOUNT_RUNTIME`). Panics with a clear message when a
 /// stale archive cannot be rebuilt; the outcome is cached, so later callers fail fast.
 pub fn fresh_default_runtime() -> Option<PathBuf> {
     static RESULT: OnceLock<Result<Option<PathBuf>, String>> = OnceLock::new();
-    match RESULT.get_or_init(ensure_fresh) {
+    match RESULT.get_or_init(|| ensure_fresh(Kind::Leak)) {
         Ok(p) => p.clone(),
         Err(msg) => panic!("{msg}"),
     }
 }
 
-fn ensure_fresh() -> Result<Option<PathBuf>, String> {
+/// The ASan runtime archive path under the same contract as [`fresh_default_runtime`]: `None` when not
+/// built, rebuilt when stale, a panic when it cannot be refreshed.
+pub fn fresh_asan_runtime() -> Option<PathBuf> {
+    static RESULT: OnceLock<Result<Option<PathBuf>, String>> = OnceLock::new();
+    match RESULT.get_or_init(|| ensure_fresh(Kind::Asan)) {
+        Ok(p) => p.clone(),
+        Err(msg) => panic!("{msg}"),
+    }
+}
+
+fn ensure_fresh(kind: Kind) -> Result<Option<PathBuf>, String> {
     let ws = root();
-    let archive = ws.join("target/leakcount-runtime/debug/liblin_runtime.a");
+    let archive = ws.join(kind.archive());
     if !archive.exists() {
         return Ok(None);
     }
-    let Some(want) = current_stamp(&ws) else {
+    let Some(want) = current_stamp(&ws, kind) else {
         return Ok(Some(archive));
     };
-    if stamp_matches(&archive, &want) {
+    if both_fresh(&archive, &want) {
         return Ok(Some(archive));
     }
     // Serialise the rebuild across threads and test binaries; re-check after taking the lock.
@@ -78,23 +127,26 @@ fn ensure_fresh() -> Result<Option<PathBuf>, String> {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(ws.join("target/leakcount-runtime/.rebuild.lock"))
-        .map_err(|e| format!("open leak-count rebuild lock: {e}"))?;
+        .open(ws.join(kind.lock()))
+        .map_err(|e| format!("open {} rebuild lock: {e}", kind.name()))?;
     lock.lock()
-        .map_err(|e| format!("lock leak-count rebuild: {e}"))?;
-    let want = current_stamp(&ws).unwrap_or(want);
-    if !stamp_matches(&archive, &want) {
-        eprintln!("leak-count runtime is stale; rebuilding (scripts/build-leakcount-runtime.sh)");
+        .map_err(|e| format!("lock {} rebuild: {e}", kind.name()))?;
+    let want = current_stamp(&ws, kind).unwrap_or(want);
+    if !both_fresh(&archive, &want) {
+        eprintln!("{} runtime is stale; rebuilding ({})", kind.name(), kind.script());
         let _ = fs::remove_file(stamp_path(&archive));
+        let _ = fs::remove_file(stamp_path(&shared_sibling(&archive)));
         let ok = Command::new("sh")
-            .arg(script(&ws))
+            .arg(ws.join(kind.script()))
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
-        if !(ok && stamp_matches(&archive, &want)) {
-            return Err(
-                "leak-count runtime is stale; run scripts/build-leakcount-runtime.sh".into(),
-            );
+        if !(ok && both_fresh(&archive, &want)) {
+            return Err(format!(
+                "{} runtime is stale and could not be rebuilt; run {}",
+                kind.name(),
+                kind.script()
+            ));
         }
     }
     Ok(Some(archive))
@@ -121,7 +173,14 @@ fn leak_runtime_stamp_mismatch_is_detected() {
         .iter()
         .any(|c| Command::new(c).arg("--version").output().is_ok());
     if have_sha {
-        let s = current_stamp(&root()).expect("build-leakcount-runtime.sh --stamp");
-        assert_eq!(s.len(), 64);
+        for kind in [Kind::Leak, Kind::Asan] {
+            let s = current_stamp(&root(), kind).expect("--stamp");
+            assert_eq!(s.len(), 64, "{} stamp", kind.name());
+        }
+        assert_ne!(
+            current_stamp(&root(), Kind::Leak),
+            current_stamp(&root(), Kind::Asan),
+            "the two runtimes are built with different flags, so their stamps differ"
+        );
     }
 }

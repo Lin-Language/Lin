@@ -1,6 +1,5 @@
 use super::*;
 
-
 // -------------------------------------------------------------------------
 // Call lowering
 // -------------------------------------------------------------------------
@@ -81,7 +80,8 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &m
 /// `S | Null`).
 fn widen_narrowed_sum_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &FuncBuilder) -> Option<TypedExpr> {
     let param_ty = param_ty?;
-    let w = crate::lower::expr::widen_narrowed_sum_local(a, builder)?;
+    let w = crate::lower::expr::widen_narrowed_sum_local(a, builder)
+        .or_else(|| crate::lower::expr::widen_narrowed_variant_local(a, builder))?;
     let stored = w.ty();
     let same_node = match param_ty {
         // The `Named` alias must be THIS sum (its self-name, registered with this layout).
@@ -99,7 +99,7 @@ fn widen_narrowed_sum_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &Func
 ///      the captured-cell safe-context (`safe_callback_depth`, a counter so nested combinator
 ///      callbacks stay safe) so a closure lowered there keeps its captured cells freeable.
 ///   2. Capture the RAW (pre-coercion) temp when the argument is a fresh-alloc heap literal
-///      boxed into a Json/union parameter — the temp `register_owned` tracks — so `lower_call`
+///      boxed into a Json/union parameter — the fresh temp — so `lower_call`
 ///      can transfer its ownership on escape (see `escape_alias`). Returns `None` otherwise.
 /// The two are mutually exclusive in practice (the combinator-callback path lowers a closure,
 /// which is never a boxed fresh heap literal), but composing them keeps the call site uniform.
@@ -144,28 +144,48 @@ pub(crate) fn lower_call_arg_tracked(
     cb_idx: Option<usize>,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
-) -> (Temp, Option<Temp>) {
+) -> Temp {
     // Sealed record literal → `Named` param: construct the sealed struct directly (see helper).
     // Checked BEFORE the boxed-shell branch below, which would otherwise box the literal as Json.
     if let Some(t) = try_lower_sealed_literal_into_named(a, param_ty, builder, ctx) {
-        return (t, None);
+        return t;
     }
-    // Fresh-alloc heap literal boxed into a Json/union param: capture the raw temp for
-    // transfer-on-escape tracking. (This path never coincides with a combinator callback.)
+    // Fresh-alloc heap literal boxed into a Json/union param. (This path never coincides with a
+    // combinator callback.)
     if arg_box_is_caller_owned_shell(&a.ty(), param_ty) && expr_is_fresh_alloc(a) {
         let raw = lower_expr(a, builder, ctx);
-        let coerced = lower_coerce_arg(raw, &a.ty(), param_ty, builder);
-        let tracked = if coerced != raw { Some(raw) } else { None };
-        return (coerced, tracked);
+        return lower_coerce_arg(raw, &a.ty(), param_ty, builder);
     }
     // Combinator callback position: enable the safe captured-cell context while lowering.
     if cb_idx == Some(i) {
         ctx.safe_callback_depth += 1;
         let t = lower_call_arg(a, param_ty, builder, ctx);
         ctx.safe_callback_depth -= 1;
-        return (t, None);
+        return t;
     }
-    (lower_call_arg(a, param_ty, builder, ctx), None)
+    lower_call_arg(a, param_ty, builder, ctx)
+}
+
+/// A non-tail self-call of a local function `val` (see [`SelfCall`]): a direct call of the function
+/// with its declared parameter types, passing its own env parameter on (`Temp(0)` of a closure),
+/// then the closure-ABI return (a box, unless it returns exactly `result_type`) converted to the
+/// declared result like the indirect-call bridges below.
+fn lower_self_call(sc: &SelfCall, args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    let mut lowered: Vec<Temp> = if sc.is_closure { vec![Temp(0)] } else { Vec::new() };
+    for (i, a) in args.iter().enumerate() {
+        lowered.push(lower_call_arg_tracked(a, sc.params.get(i), i, None, builder, ctx));
+    }
+    let same = sc.ret == *result_type || matches!(sc.ret, Type::Null | Type::Never) || conv::aliases_source(&sc.ret, result_type);
+    let call_ty = if same { result_type.clone() } else { sc.ret.clone() };
+    let call_dst = builder.alloc_temp(call_ty.clone());
+    builder.emit(Instruction::Call { dst: call_dst, callee: CallTarget::Direct(sc.fid), args: lowered, ret_ty: call_ty.clone() });
+    if same {
+        return call_dst;
+    }
+    // The closure-ABI return (a box) converted to the declared result; `rc_insert` owns the RC.
+    let out = builder.alloc_temp(result_type.clone());
+    builder.emit(Instruction::Coerce { dst: out, src: call_dst, from_ty: call_ty, to_ty: result_type.clone() });
+    out
 }
 
 pub(crate) fn lower_call(
@@ -310,33 +330,11 @@ pub(crate) fn lower_call(
                     return out;
                 }
             }
-            let mut shell_boxes: Vec<Temp> = Vec::new();
-            // Fully-owned arg boxes (sealed-record array materialized to Json) released right after
-            // the call.
-            let mut full_release_boxes: Vec<(Temp, Type)> = Vec::new();
-            let mut escape_lits: Vec<Temp> = Vec::new();
             let mut lowered_args: Vec<Temp> = args
                 .iter()
                 .enumerate()
                 .map(|(i, a)| {
-                    let (arg, raw_lit) = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
-                    // A sealed-record array boxed into a Json param is a FRESH fully-owned tagged
-                    // array (not a borrowed-inner shell): FULLY release it RIGHT AFTER the call (box
-                    // + inner array + element objects), not at function scope exit — the call may be
-                    // in a tail-recursive (loop) body where a scope-exit release would leak every
-                    // iteration. Other heap args boxed to Json are shell-only (borrowed inner).
-                    if param_tys.get(i).map(|p| sealed_array_arg_materialized(&a.ty(), p)
-                        || sealed_record_arg_materialized(&a.ty(), p)).unwrap_or(false)
-                    {
-                        full_release_boxes.push((arg, param_tys[i].clone()));
-                    } else if arg_box_is_caller_owned_shell(&a.ty(), param_tys.get(i))
-                        || arg_box_is_caller_owned_scalar_shell(&a.ty(), param_tys.get(i))
-                    {
-                        shell_boxes.push(arg);
-                    }
-                    if let Some(lit) = raw_lit {
-                        escape_lits.push(lit);
-                    }
+                    let arg = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
                     arg
                 })
                 .collect();
@@ -361,20 +359,6 @@ pub(crate) fn lower_call(
                 args: lowered_args,
                 ret_ty: result_type.clone(),
             });
-            free_arg_box_shells(&shell_boxes, dst, builder);
-            for (b, bty) in &full_release_boxes {
-                builder.emit(Instruction::Release { val: *b, ty: bty.clone() });
-            }
-            builder.register_owned(dst, result_type.clone());
-            // No transfer-on-escape aliasing for the boxed fresh-literal args: a callee returning a
-            // borrowed Json/union param does so by CLONE (the function-return path clones a borrowed
-            // union body-result into a fresh +1 box — `lower_function_expr_with_id`'s `is_union_ty &&
-            // !is_owned_in_scope` clone, added in da9ec08, AFTER the original escape-alias of 2af264a
-            // assumed a by-REFERENCE return). The result therefore never aliases the arg literal's
-            // inner payload, so the literal's own +1 must be released normally at the arg scope exit
-            // (its shell was freed by `free_arg_box_shells`). Keeping it alive via escape-alias here
-            // leaked the literal every call (the `firstOr([1,2,3], d)` / accumulator-threading shape).
-            let _ = &escape_lits;
             return dst;
         }
         // Check global function slots.
@@ -400,43 +384,25 @@ pub(crate) fn lower_call(
             };
             // A forward / recursive reference's signature may still name a `Named` alias where the
             // callee body was lowered with the resolved type (a recursive sum is a `*SumNode`
-            // param): convert args against the DECLARED param type (#163).
+            // param): convert args against the DECLARED param type (#163). Likewise a recursive
+            // record's `Tree[]` param, still `Array(Named)` in a self-reference, is a packed array
+            // in the body: an `Array(Named)` field read passed to it is converted (#710).
             if let Some(declared) = ctx.global_fn_params.get(slot) {
                 for (p, d) in param_tys.iter_mut().zip(declared.iter()) {
-                    if matches!(p, Type::Named(_))
-                        && (crate::repr::sum_type_eligible(d) || is_nullable_sum(d))
+                    let named_record_array = matches!(p, Type::Array(e) if matches!(e.as_ref(), Type::Named(_)));
+                    if (matches!(p, Type::Named(_))
+                        && (crate::repr::sum_type_eligible(d) || is_nullable_sum(d)))
+                        || (named_record_array && is_sealed_scalar_array(d))
                     {
                         *p = d.clone();
                     }
                 }
             }
-            let mut shell_boxes: Vec<Temp> = Vec::new();
-            // Fully-owned arg boxes (sealed-record array materialized to Json) released right after
-            // the call.
-            let mut full_release_boxes: Vec<(Temp, Type)> = Vec::new();
-            let mut escape_lits: Vec<Temp> = Vec::new();
             let lowered_args: Vec<Temp> = args
                 .iter()
                 .enumerate()
                 .map(|(i, a)| {
-                    let (arg, raw_lit) = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
-                    // A sealed-record array boxed into a Json param is a FRESH fully-owned tagged
-                    // array (not a borrowed-inner shell): FULLY release it RIGHT AFTER the call (box
-                    // + inner array + element objects), not at function scope exit — the call may be
-                    // in a tail-recursive (loop) body where a scope-exit release would leak every
-                    // iteration. Other heap args boxed to Json are shell-only (borrowed inner).
-                    if param_tys.get(i).map(|p| sealed_array_arg_materialized(&a.ty(), p)
-                        || sealed_record_arg_materialized(&a.ty(), p)).unwrap_or(false)
-                    {
-                        full_release_boxes.push((arg, param_tys[i].clone()));
-                    } else if arg_box_is_caller_owned_shell(&a.ty(), param_tys.get(i))
-                        || arg_box_is_caller_owned_scalar_shell(&a.ty(), param_tys.get(i))
-                    {
-                        shell_boxes.push(arg);
-                    }
-                    if let Some(lit) = raw_lit {
-                        escape_lits.push(lit);
-                    }
+                    let arg = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
                     // D3b: cross-module monomorphized spec (e.g. push$Obj_type_String) receiving a
                     // wider unsealed boxed-object arg — project into a fresh narrower copy so the
                     // extra fields are not visible inside the callee or through the stored element.
@@ -452,7 +418,6 @@ pub(crate) fn lower_call(
                                     from_ty: a.ty(),
                                     to_ty: param_ty.clone(),
                                 });
-                                builder.register_owned(proj, param_ty.clone());
                                 return proj;
                             }
                         }
@@ -474,36 +439,9 @@ pub(crate) fn lower_call(
             // path (which jumps to the current function's entry expecting all parameters).
             if is_tail && !is_default_fill {
                 // A tail call has no "after" block in which to free arg-box shells; the box is
-                // consumed by the jump and BECOMES the next iteration's param-slot value.
-                //
-                // OWNERSHIP FIX (the `Trip|Null` tail-recursive-param UAF): a CALLER-OWNED-SHELL
-                // box arg (`arg_box_is_caller_owned_shell`: a concrete heap value boxed into a
-                // union/Json param, e.g. a `match`-narrowed `Trip` threaded back into the `Trip |
-                // Null` param) wraps an inner heap pointer it does NOT own — the inner is owned by
-                // the SOURCE temp (the narrowed unbox+retain), which `release_owned_for_tail_call`
-                // releases below. In a NON-tail call the box shell is freed after the call and the
-                // source release balances it. But in a TAIL call the box LIVES ON in the param
-                // slot, so releasing the source frees the box's inner out from under the slot — the
-                // next iteration's read (and codegen's release-old) then touches freed memory
-                // (ASan: heap-use-after-free in `lin_rc_retain` inside the recursive callee). So
-                // the threaded box must take its OWN inner reference: retain it here so the +1 the
-                // source held TRANSFERS into the box (source release nets it to zero; the slot now
-                // owns a genuine +1, freed by the eventual release-old / teardown). For a union box
-                // `Retain` lowers to `lin_tagged_retain` (bumps the inner payload's rc, tag-aware).
-                for &shell in &shell_boxes {
-                    let sty = builder.temp_types.get(&shell).cloned().unwrap_or(Type::Null);
-                    builder.emit(Instruction::Retain { val: shell, ty: sty });
-                }
-                //
-                // Release every per-iteration owned temp the body allocated (projections, clones,
-                // string literals) on THIS live block before the diverging jump — otherwise their
-                // scope-exit releases land in the unreachable `tco_post` chain and leak once per
-                // iteration (the dominant RAPTOR scanBack leak). A transferring arg keeps its
-                // single +1 (it moves into the param slot); a PASS-THROUGH param arg (threaded
-                // unchanged) is fully released — its value is the same borrowed pointer the caller
-                // owns and codegen's release-old skips it.
-                let fresh = builder.retain_borrowed_tail_args(&lowered_args);
-                builder.release_owned_for_tail_call(&lowered_args);
+                // consumed by the jump and BECOMES the next iteration's param-slot value. `rc_insert`
+                // owns the RC on both sides of the back-edge (`box_shell` for a caller-owned shell).
+                let fresh = Vec::new();
                 builder.terminate(Terminator::TailCall { args: lowered_args.clone(), fresh });
                 // Dead block to keep IR valid.
                 let post = builder.alloc_block("tco_post");
@@ -518,19 +456,19 @@ pub(crate) fn lower_call(
                 args: lowered_args,
                 ret_ty: result_type.clone(),
             });
-            free_arg_box_shells(&shell_boxes, dst, builder);
-            for (b, bty) in &full_release_boxes {
-                builder.emit(Instruction::Release { val: *b, ty: bty.clone() });
-            }
-            builder.register_owned(dst, result_type.clone());
-            // No transfer-on-escape aliasing — see the imported-call path above: union param
-            // returns CLONE (da9ec08), so the result never aliases the arg literal's inner; the
-            // literal's +1 is released normally at the arg scope exit (shell already freed).
-            let _ = &escape_lits;
             return dst;
         }
     }
 
+    // A local function `val` calling itself outside tail position: it is not in its own env, so call
+    // it directly (#736). A self TAIL call is the TCO jump below.
+    if let TypedExpr::LocalGet { slot, .. } = func {
+        if let Some(sc) = builder.self_call.clone() {
+            if sc.slot == *slot && !partial && !is_tail && args.len() == sc.params.len() && !builder.slots.contains_key(slot) {
+                return lower_self_call(&sc, args, result_type, builder, ctx);
+            }
+        }
+    }
     let fn_temp = lower_expr(func, builder, ctx);
     // Box concrete args to Json/union params (a Function-typed argument is only borrowed), matching the
     // closure's declared parameter types — exactly as the named/imported call paths above.
@@ -541,37 +479,13 @@ pub(crate) fn lower_call(
         Type::Function { params, .. } => params,
         _ => vec![],
     };
-    let mut escape_lits: Vec<Temp> = Vec::new();
-    let mut shell_boxes: Vec<Temp> = Vec::new();
-    // Fully-owned arg boxes (sealed-record array/scalar materialized to Json) released right after
-    // the call — matching the named/imported call paths above.
-    let mut full_release_boxes: Vec<(Temp, Type)> = Vec::new();
     let lowered_args: Vec<Temp> = args
         .iter()
         .enumerate()
         .map(|(i, a)| {
             // Indirect call through a closure value: the callee is not a known synchronous
             // combinator, so cb_idx is None (no safe captured-cell context — conservative).
-            let (arg, raw_lit) = lower_call_arg_tracked(a, param_tys.get(i), i, None, builder, ctx);
-            // A sealed-record array OR sealed scalar record boxed into a Json/union param MATERIALIZES
-            // a FRESH fully-owned inner heap value (not a borrowed-inner shell): FULLY release it
-            // (box + inner + element/field refs) right after the call, like the named/imported paths.
-            if param_tys.get(i).map(|p| sealed_array_arg_materialized(&a.ty(), p)
-                || sealed_record_arg_materialized(&a.ty(), p)).unwrap_or(false)
-            {
-                full_release_boxes.push((arg, param_tys[i].clone()));
-            } else if arg_box_is_caller_owned_shell(&a.ty(), param_tys.get(i))
-                || arg_box_is_caller_owned_scalar_shell(&a.ty(), param_tys.get(i))
-            {
-                // A concrete heap value (or a non-cached scalar) boxed into a Json/union closure param
-                // is a caller-owned SHELL the closure never releases. Free the shell after the call,
-                // like the named/imported paths. Without this, a fresh literal / large-int / float
-                // passed to a Json closure param leaked its 16-byte box shell every call.
-                shell_boxes.push(arg);
-            }
-            if let Some(lit) = raw_lit {
-                escape_lits.push(lit);
-            }
+            let arg = lower_call_arg_tracked(a, param_tys.get(i), i, None, builder, ctx);
             // D3b: indirect (stored-closure) call with a WIDER unsealed object arg — project into
             // a fresh narrower copy so extra fields are not visible inside the callee and the
             // caller's mutation can't affect the closure's copy after the call.
@@ -584,7 +498,6 @@ pub(crate) fn lower_call(
                         from_ty: a.ty(),
                         to_ty: param_ty.clone(),
                     });
-                    builder.register_owned(proj, param_ty.clone());
                     return proj;
                 }
             }
@@ -609,7 +522,6 @@ pub(crate) fn lower_call(
                         from_ty: aty,
                         to_ty: json_ty.clone(),
                     });
-                    builder.register_owned(boxed, json_ty);
                     return boxed;
                 }
             }
@@ -618,12 +530,9 @@ pub(crate) fn lower_call(
         .collect();
 
     if is_tail {
-        // Release per-iteration body-owned temps on the live block before the diverging jump
-        // (see release_owned_for_tail_call); their scope-exit releases would otherwise land in
-        // the unreachable post block and leak each iteration. A transferring arg keeps its +1
-        // (moves into the param slot); a pass-through param arg is fully released.
-        let fresh = builder.retain_borrowed_tail_args(&lowered_args);
-        builder.release_owned_for_tail_call(&lowered_args);
+        // `rc_insert` releases the per-iteration temps on the live block before the jump; an
+        // owned arg's +1 moves into the param slot.
+        let fresh = Vec::new();
         builder.terminate(Terminator::TailCall { args: lowered_args.clone(), fresh });
         let post = builder.alloc_block("tco_post");
         builder.diverged_blocks.insert(post);
@@ -658,14 +567,9 @@ pub(crate) fn lower_call(
             args: lowered_args,
             ret_ty: json_ty.clone(),
         });
-        free_arg_box_shells(&shell_boxes, call_dst, builder);
-        for (b, bty) in &full_release_boxes {
-            builder.emit(Instruction::Release { val: *b, ty: bty.clone() });
-        }
         // The closure returns a fresh +1 boxed TaggedVal for SumNode result types (the SumNode
         // is always materialized before returning in anonymous-closure ABI). Register the box
         // as owned so scope-exit releases it after the Coerce consumes it.
-        builder.register_owned(call_dst, json_ty.clone());
         // Coerce from boxed → SumNode; codegen compiles this to `sumnode_project_from_boxed`,
         // producing a fresh +1 *SumNode the caller uses. The intermediate box is owned (above)
         // and released at scope-exit. The Coerce result is a `Fresh` projection
@@ -678,8 +582,6 @@ pub(crate) fn lower_call(
             from_ty: json_ty,
             to_ty: result_type.clone(),
         });
-        builder.register_owned(coerce_dst, result_type.clone());
-        let _ = &escape_lits;
         return coerce_dst;
     }
     // STAGE 3 NullableRecord (indirect-call ABI bridge) — the closure-return analogue of the
@@ -716,11 +618,6 @@ pub(crate) fn lower_call(
             args: lowered_args,
             ret_ty: json_ty.clone(),
         });
-        free_arg_box_shells(&shell_boxes, call_dst, builder);
-        for (b, bty) in &full_release_boxes {
-            builder.emit(Instruction::Release { val: *b, ty: bty.clone() });
-        }
-        builder.register_owned(call_dst, json_ty.clone());
         let coerce_dst = builder.alloc_temp(result_type.clone());
         builder.emit(Instruction::Coerce {
             dst: coerce_dst,
@@ -728,8 +625,6 @@ pub(crate) fn lower_call(
             from_ty: json_ty,
             to_ty: result_type.clone(),
         });
-        builder.register_owned(coerce_dst, result_type.clone());
-        let _ = &escape_lits;
         return coerce_dst;
     }
     let dst = builder.alloc_temp(result_type.clone());
@@ -739,21 +634,6 @@ pub(crate) fn lower_call(
         args: lowered_args,
         ret_ty: result_type.clone(),
     });
-    free_arg_box_shells(&shell_boxes, dst, builder);
-    for (b, bty) in &full_release_boxes {
-        builder.emit(Instruction::Release { val: *b, ty: bty.clone() });
-    }
-    // Every closure result is an owned (+1) reference. A closure body that yields a BORROWED
-    // union box (a param/local/interior projection) CLONES it at the return boundary
-    // (`lower_function_expr_with_id`, da9ec08), so a union result is a fresh box here too and
-    // scope-exit releases it (#232: `match f() is Error` on a closure call leaked the 16-byte box).
-    if is_rc_type(result_type) || is_union_ty(result_type) {
-        builder.register_owned(dst, result_type.clone());
-    }
-    // No transfer-on-escape aliasing — see the named/imported call paths above: union param
-    // returns CLONE (da9ec08), so the result never aliases the arg literal's inner payload; the
-    // literal's +1 is released normally at the arg scope exit (its shell already freed).
-    let _ = &escape_lits;
     dst
 }
 
@@ -872,7 +752,6 @@ pub(crate) fn lower_intrinsic_call(
                 args: lowered_args,
                 ret_ty: result_type.clone(),
             });
-            builder.register_owned(dst, result_type.clone());
             return dst;
         }
     };
@@ -883,7 +762,6 @@ pub(crate) fn lower_intrinsic_call(
     // map (or the null box) INDEPENDENT of the source, which keeps its own registration. The
     // retaining stores (`Push` / `ObjectSetDyn`) take their own inner reference, so the box is fully
     // released at scope exit; the moving `ArraySetDyn` consumes the inner, so only its shell is freed.
-    let mut ns_elem_boxed = false;
     if matches!(intrinsic, Intrinsic::Push | Intrinsic::ArraySetDyn | Intrinsic::ObjectSetDyn) {
         if let (Some(elem_expr), Some(last)) = (args.last(), lowered_args.last_mut()) {
             let ety = elem_expr.ty();
@@ -891,12 +769,7 @@ pub(crate) fn lower_intrinsic_call(
                 let json_ty = Type::TypeVar(u32::MAX);
                 let boxed = builder.alloc_temp(json_ty.clone());
                 builder.emit(Instruction::Coerce { dst: boxed, src: *last, from_ty: ety, to_ty: json_ty.clone() });
-                // (A moving `ArraySetDyn` box is shell-freed after the set, below.)
-                if !matches!(intrinsic, Intrinsic::ArraySetDyn) {
-                    builder.register_owned(boxed, json_ty);
-                }
                 *last = boxed;
-                ns_elem_boxed = true;
             }
         }
     }
@@ -907,58 +780,6 @@ pub(crate) fn lower_intrinsic_call(
     // value, calls lin_object_set (which retains the inner), then releases the box (undoing
     // that retain) — net effect is also a transfer. So the standard container-insert ownership
     // rule applies to the element in every case.
-    // A fresh UNION box consumed by `lin_array_set` (raw struct move, no inner retain) leaves an
-    // orphaned 16-byte box SHELL: the array slot owns the inner, but the source box header is no
-    // longer referenced and must be freed (shell only — freeing the inner would corrupt the slot).
-    // Freed AFTER the set (the set reads from the box), via FreeBoxShell (`lin_tagged_free_box`,
-    // null/cached-box safe). This is the per-element box leak inside `map`'s
-    // `lin_array_set(result, i, f(item))`.
-    let mut shell_to_free: Option<Temp> = None;
-    // `push(arr, elem)` ownership accounting — three sealed cases:
-    //
-    // A. `elem` is sealed-repr AND `arr` is a sealed-record array (0xFD pointer-backed; compiled
-    //    code never builds a 0xFE inline array): RC is balanced WITHOUT any extra transfer here.
-    //      `lin_sealed_ptr_array_push` internally retains the struct pointer (+1). Caller
-    //      keeps its own +1; scope-exit release reclaims it. Net: array owns +1, caller
-    //      releases +1 at scope exit. Do NOT emit a retain here -> would cause leak.
-    //
-    // B. `elem` is sealed-repr AND `arr` is a TAGGED array (the `push$Object` materialization
-    //    path): codegen MATERIALIZES the sealed struct into a fresh boxed LinObject and stores
-    //    THAT — it does NOT store the sealed struct pointer. The source struct must STAY OWNED
-    //    (released at scope exit) — skip transfer to avoid double-retain.
-    //
-    // C. All other cases: standard `transfer_into_container` ownership.
-    let push_sealed_elem_into_ptr_array = matches!(intrinsic, Intrinsic::Push)
-        && args.last().map(|a| is_sealed_scalar_repr(&a.ty())).unwrap_or(false)
-        && args.first().map(|a| is_sealed_scalar_array(&a.ty())).unwrap_or(false);
-    let push_sealed_elem_into_tagged = matches!(intrinsic, Intrinsic::Push)
-        && args.last().map(|a| is_sealed_scalar_repr(&a.ty())).unwrap_or(false)
-        && args.first().map(|a| !is_sealed_scalar_array(&a.ty())).unwrap_or(false);
-    if matches!(intrinsic, Intrinsic::Push | Intrinsic::ArraySetDyn | Intrinsic::ObjectSetDyn)
-        && !push_sealed_elem_into_tagged
-        && !push_sealed_elem_into_ptr_array
-        && !ns_elem_boxed
-    {
-        if let (Some(elem_expr), Some(&elem_temp)) = (args.last(), lowered_args.last()) {
-            // For a UNION element, only `lin_array_set` (ArraySetDyn) moves the box (raw struct
-            // copy, no inner retain); `Push`/`object_set` retain the inner. Concrete elements are
-            // always consumed regardless of this flag.
-            let op_consumes_union = matches!(intrinsic, Intrinsic::ArraySetDyn);
-            builder.transfer_into_container(elem_temp, elem_expr, op_consumes_union);
-            if op_consumes_union
-                && is_union_ty(&elem_expr.ty())
-                && expr_is_fresh_alloc(elem_expr)
-            {
-                shell_to_free = Some(elem_temp);
-            }
-        }
-    }
-
-    let ns_set_shell = if ns_elem_boxed && matches!(intrinsic, Intrinsic::ArraySetDyn) {
-        lowered_args.last().copied()
-    } else {
-        None
-    };
     let dst = builder.alloc_temp(result_type.clone());
     builder.emit(Instruction::CallIntrinsic {
         dst,
@@ -966,13 +787,6 @@ pub(crate) fn lower_intrinsic_call(
         args: lowered_args,
         ret_ty: result_type.clone(),
     });
-    if let Some(shell) = ns_set_shell {
-        builder.emit(Instruction::FreeBoxShell { val: shell });
-    }
-    if let Some(shell) = shell_to_free {
-        builder.emit(Instruction::FreeBoxShell { val: shell });
-    }
-    builder.register_owned(dst, result_type.clone());
     dst
 }
 
@@ -1205,7 +1019,6 @@ pub(crate) fn callback_signature(expr: &TypedExpr) -> (Vec<Type>, Type) {
         _ => (vec![], Type::TypeVar(u32::MAX)),
     }
 }
-
 
 #[cfg(test)]
 mod inline_lowered_tests {

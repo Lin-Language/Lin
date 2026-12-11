@@ -1114,6 +1114,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "lin-runtime-shared"
+version = "1.3.0"
+dependencies = [
+ "digest",
+ "flate2",
+ "getrandom 0.2.17",
+ "glob",
+ "hmac",
+ "jaq-core",
+ "jaq-json",
+ "jaq-std",
+ "libc",
+ "libmimalloc-sys",
+ "lin-common",
+ "md-5",
+ "mimalloc",
+ "minijinja",
+ "num-bigint",
+ "num-traits",
+ "regex",
+ "rust_decimal",
+ "serde_json",
+ "serde_yml",
+ "sha1",
+ "sha2",
+ "subtle",
+ "sysinfo",
+ "tempfile",
+ "ureq",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

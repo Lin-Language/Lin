@@ -708,6 +708,19 @@ fn explain_walk(
         return;
     }
 
+    // An `Error` is tagged by the literal `"type": "error"` (that tag is what `is Error` tests at
+    // runtime, #736): say so when an error-shaped record carries any other (or a widened) tag.
+    if let Type::Object { fields: vf, .. } = value {
+        let err = crate::resolve::error_type();
+        let wants_error = *target == err || matches!(target, Type::Union(ts) if ts.contains(&err));
+        if wants_error && vf.contains_key("message") && vf.get("type").is_some_and(|t| *t != Type::StrLit("error".to_string())) {
+            out.push(
+                "an `Error` value's \"type\" field must be the literal \"error\" (the tag `is Error` tests); write `\"type\": \"error\"`, and annotate a record bound to a `val` first (`val e: Error = ...`) so the tag is not widened to `String`"
+                    .to_string(),
+            );
+        }
+    }
+
     match (value, target) {
         // Value is a union: find the first variant that is NOT compatible with the target.
         (Type::Union(vs), target) => {

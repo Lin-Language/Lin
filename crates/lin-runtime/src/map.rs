@@ -3,8 +3,8 @@
 //! lookup/insert, in contrast to `LinObject`'s O(n) association-list scan.
 //!
 //! Two key kinds are supported, selected by `LinMap::key_kind`:
-//!   - `KEY_KIND_STRING` (0) — String-keyed: arbitrary string keys. Hash = FNV-1a over bytes.
-//!   - `KEY_KIND_INT` (1) — Int-keyed: arbitrary i64 integer keys. Hash = fmix64 mixer.
+//!   - `KEY_KIND_STRING` (0) — String-keyed: arbitrary string keys. Hash = `lin_common::hash::hash_word` over bytes.
+//!   - `KEY_KIND_INT` (1) — Int-keyed: arbitrary i64 integer keys. Hash = folded-multiply mixer.
 //!
 //! ## SwissTable-style control-byte layout (perf spike)
 //!
@@ -28,7 +28,7 @@
 //! Slot stride = 16B (homogeneous) or 24B (mixed), down from 24B / 32B.
 //! This is a secondary win: more slots per data cache line once we DO load the slots array.
 //!
-//! `grow` recomputes the hash from the key (string: cached `LinString.hash`; int: fast fmix64)
+//! `grow` recomputes the hash from the key (string: cached `LinString.hash`; int: folded-multiply hash)
 //! so it doesn't need to store the full hash per slot.
 //!
 //! ## Value-unboxed slots (Wave R memory lever)
@@ -62,8 +62,8 @@
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::string::{LinString, lin_string_inc_ref, lin_string_release, IMMORTAL_RC};
-use crate::tagged::{TaggedVal, TAG_NULL};
+use crate::string::{LinString, lin_string_inc_ref, lin_string_release};
+use crate::tagged::{TaggedVal, TAG_NULL, is_scalar_tag};
 
 // Key-kind constants.
 pub const KEY_KIND_STRING: u32 = 0;
@@ -94,6 +94,8 @@ const VKIND_MIXED: u32 = u32::MAX - 1;
 // Slot byte offsets (SwissTable layout — no hash in slot).
 const SLOT_KEY_OFF: usize = 0;
 pub const SLOT_VAL_OFF: usize = 8;
+/// Slot stride of a homogeneous (non-MIXED) map; the scalar set fast paths rely on it.
+const HOMO_STRIDE: usize = SLOT_VAL_OFF + 8;
 
 // Control-byte sentinels.
 const CTRL_EMPTY: u8 = 0x00;
@@ -449,6 +451,24 @@ unsafe fn dense_init_first(map: *mut LinMap, vk: u32, key: u64) {
 
 /// Get a borrowed `*const TaggedVal` for key in a dense map. Returns null if absent.
 unsafe fn dense_get(map: *const LinMap, key: u64) -> *const TaggedVal {
+    dense_get_with(map, key, || ring_slot())
+}
+
+/// A scratch-ring `TaggedVal` to rebuild a homogeneous value into.
+#[inline]
+unsafe fn ring_slot() -> *mut TaggedVal {
+    GET_SCRATCH.with(|ring| {
+        let idx = GET_SCRATCH_IDX.with(|c| {
+            let n = (c.get() + 1) & 7;
+            c.set(n);
+            n
+        });
+        (*ring.get()).as_mut_ptr().add(idx)
+    })
+}
+
+#[inline(always)]
+unsafe fn dense_get_with(map: *const LinMap, key: u64, out: impl FnOnce() -> *mut TaggedVal) -> *const TaggedVal {
     let cap = (*map).cap;
     if cap == 0 || (*map).ctrl.is_null() || key >= cap as u64 {
         return std::ptr::null();
@@ -460,19 +480,11 @@ unsafe fn dense_get(map: *const LinMap, key: u64) -> *const TaggedVal {
     if vk == VKIND_MIXED {
         ((*map).slots as *const TaggedVal).add(key as usize)
     } else {
-        // Reconstruct from 8-byte payload into scratch ring.
         let payload = *((*map).slots.add(key as usize * 8) as *const u64);
-        GET_SCRATCH.with(|ring| {
-            let idx = GET_SCRATCH_IDX.with(|c| {
-                let n = (c.get() + 1) & 7;
-                c.set(n);
-                n
-            });
-            let p = (*ring.get()).as_mut_ptr().add(idx);
-            (*p).tag = vk as u8;
-            (*p).payload = payload;
-            p as *const TaggedVal
-        })
+        let p = out();
+        (*p).tag = vk as u8;
+        (*p).payload = payload;
+        p as *const TaggedVal
     }
 }
 
@@ -675,9 +687,10 @@ unsafe fn slots_layout(cap: u32, stride: usize) -> Layout {
     Layout::from_size_align_unchecked(stride * cap as usize, 8)
 }
 
-/// Allocate a zeroed slot table of `cap` slots at `stride` bytes each.
+/// Allocate an uninitialised slot table of `cap` slots at `stride` bytes each. Every reader checks
+/// the slot's control byte before touching it, and every insert writes the whole slot.
 unsafe fn alloc_slots(cap: u32, stride: usize) -> *mut u8 {
-    alloc_zeroed(slots_layout(cap, stride))
+    alloc(slots_layout(cap, stride))
 }
 
 unsafe fn ctrl_layout(cap: u32) -> Layout {
@@ -717,11 +730,11 @@ unsafe fn order_push(map: *mut LinMap, key: u64) {
 // ── Hash functions ───────────────────────────────────────────────────────────────────────────
 
 #[inline]
-fn fnv1a_bytes(bytes: &[u8]) -> u64 {
-    crate::string::fnv1a_bytes_str(bytes)
+fn string_hash_word(bytes: &[u8]) -> u64 {
+    crate::string::string_hash_word(bytes)
 }
 
-/// FNV-1a hash for String keys. Uses `LinString.hash` cache when available.
+/// Hash word for String keys. Uses `LinString.hash` cache when available.
 #[inline]
 unsafe fn hash_string_key(key: *const LinString) -> u64 {
     if key.is_null() {
@@ -734,15 +747,15 @@ unsafe fn hash_string_key(key: *const LinString) -> u64 {
     LinString::get_or_init_hash(key)
 }
 
-/// Murmurhash3 finalizer (fmix64) for Int keys. Guarantees nonzero output.
-#[inline]
-fn fmix64(mut k: u64) -> u64 {
-    k ^= k >> 33;
-    k = k.wrapping_mul(0xff51afd7ed558ccd);
-    k ^= k >> 33;
-    k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
-    k ^= k >> 33;
-    if k == 0 { 1 } else { k }
+/// Hash for Int keys: a folded 64x64->128 multiply plus one xor-shift (one `mul`, no dependent
+/// multiply chain). The low bits pick the slot and the top seven the control byte; both are well
+/// mixed for sequential, strided and clustered keys. `0` is a possible output (no caller treats
+/// it specially: occupancy lives in the control bytes).
+#[inline(always)]
+fn int_key_hash(k: u64) -> u64 {
+    let m = ((k ^ 0x9E37_79B9_7F4A_7C15) as u128).wrapping_mul(0xA076_1D64_78BD_642F_u128);
+    let h = (m as u64) ^ ((m >> 64) as u64);
+    h ^ (h >> 32)
 }
 
 /// Compute the h2 control byte for a given full hash.
@@ -753,6 +766,29 @@ fn h2_of(hash: u64) -> u8 {
 }
 
 // ── Key equality ─────────────────────────────────────────────────────────────────────────────
+
+/// Equality of two byte slices of the same length, with the short cases (up to 16 bytes, which is
+/// nearly every map key) done as two overlapping word compares instead of a `memcmp` call.
+#[inline(always)]
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    // SAFETY: both slices hold `n` bytes and every read below stays within `n`.
+    unsafe {
+        if n >= 8 && n <= 16 {
+            let r = |p: *const u8, at: usize| (p.add(at) as *const u64).read_unaligned();
+            r(pa, 0) == r(pb, 0) && r(pa, n - 8) == r(pb, n - 8)
+        } else if n >= 4 && n < 8 {
+            let r = |p: *const u8, at: usize| (p.add(at) as *const u32).read_unaligned();
+            r(pa, 0) == r(pb, 0) && r(pa, n - 4) == r(pb, n - 4)
+        } else {
+            a == b
+        }
+    }
+}
 
 #[inline]
 unsafe fn string_key_eq(a: *const LinString, b: *const LinString) -> bool {
@@ -773,7 +809,7 @@ unsafe fn string_key_eq(a: *const LinString, b: *const LinString) -> bool {
     }
     let aa = std::slice::from_raw_parts((*a).data.as_ptr(), al as usize);
     let bb = std::slice::from_raw_parts((*b).data.as_ptr(), bl as usize);
-    aa == bb
+    bytes_eq(aa, bb)
 }
 
 // ── Slot finder (String kind) — SwissTable ctrl-byte probe ──────────────────────────────────
@@ -870,7 +906,7 @@ unsafe fn find_slot_int(map: *const LinMap, key_bits: u64, khash: u64) -> usize 
 // ── grow / mixed-upgrade ───────────────────────────────────────────────────────────────────────
 
 /// Double the table size and re-insert all live entries.
-/// Recomputes the hash from the key (string: cached hash; int: fmix64) — no hash stored in slot.
+/// Recomputes the hash from the key (string: cached hash; int: int_key_hash) — no hash stored in slot.
 unsafe fn grow(map: *mut LinMap) {
     let old_cap = (*map).cap;
     let old_ctrl = (*map).ctrl;
@@ -893,7 +929,7 @@ unsafe fn grow(map: *mut LinMap) {
         let src = slot_at(old_slots, i, stride);
         let key = slot_key(src);
         // Recompute hash from key (strings have it cached; ints are a fast mixer).
-        let h = if is_int { fmix64(key) } else { hash_string_key(key as *const LinString) };
+        let h = if is_int { int_key_hash(key) } else { hash_string_key(key as *const LinString) };
         let h2 = h2_of(h);
         let mut dst_idx = (h as usize) & mask;
         loop {
@@ -1092,10 +1128,75 @@ pub(crate) unsafe fn lin_map_alloc_mixed(hint: u32, key_kind: u32) -> *mut LinMa
     m
 }
 
+/// A store into an immortal map (a module global's container) immortalises the stored value.
+#[cfg(feature = "shared-rc")]
+#[inline]
+unsafe fn store_into_immortal(map: *const LinMap, val: *const TaggedVal) {
+    if (*map).refcount >= crate::string::IMMORTAL_RC && !val.is_null() {
+        crate::frozen::immortalize_stored((*val).tag, (*val).payload);
+    }
+}
+
 /// Insert / overwrite `key -> *val` (String map).
+///
+/// A scalar value stored into a map already committed to that scalar tag, under a key whose hash is
+/// cached, needs no RC and no layout change: an overwrite stores the payload and a fresh insert
+/// fills the empty slot (when the table has room). Everything else takes `lin_map_set_slow`.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
+    if !map.is_null() && !val.is_null() && !key.is_null()
+        && (*map).key_kind == KEY_KIND_STRING
+        && !(*map).ctrl.is_null()
+    {
+        let tag = (*val).tag;
+        let payload = (*val).payload;
+        let vk = (*map).value_kind;
+        let khash = LinString::load_hash(key);
+        if vk == tag as u32 && khash != 0 && is_scalar_tag(tag) {
+            debug_assert_eq!(slot_stride(vk), HOMO_STRIDE);
+            let h2 = h2_of(khash);
+            let ctrl = (*map).ctrl;
+            let base = (*map).slots;
+            let mask = (*map).cap as usize - 1;
+            let mut idx = (khash as usize) & mask;
+            for _ in 0..=mask {
+                let c = *ctrl.add(idx);
+                if c == CTRL_EMPTY {
+                    if !over_load((*map).len + 1, (*map).cap) && (*map).len < (*map).cap_order {
+                        let slot = slot_at(base, idx, HOMO_STRIDE);
+                        *(*map).order.add((*map).len as usize) = key as u64;
+                        *ctrl.add(idx) = h2;
+                        #[cfg(feature = "shared-rc")]
+                        if (*map).refcount >= crate::string::IMMORTAL_RC {
+                            crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
+                        }
+                        lin_string_inc_ref(key);
+                        set_slot_key(slot, key as u64);
+                        *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
+                        (*map).len += 1;
+                        return;
+                    }
+                    break;
+                }
+                if c == h2 {
+                    let slot = slot_at(base, idx, HOMO_STRIDE);
+                    if string_key_eq(slot_key(slot) as *const LinString, key) {
+                        *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
+                        return;
+                    }
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    }
+    lin_map_set_slow(map, key, val);
+}
+
+#[inline(never)]
+unsafe fn lin_map_set_slow(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if map.is_null() { return; }
+    #[cfg(feature = "shared-rc")]
+    store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
@@ -1110,6 +1211,10 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
     let slot = slot_at((*map).slots, idx, stride);
     if *ctrl_byte == CTRL_EMPTY {
         // Fresh insert.
+        #[cfg(feature = "shared-rc")]
+        if (*map).refcount >= crate::string::IMMORTAL_RC {
+            crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
+        }
         order_push(map, key as u64);
         *ctrl_byte = h2;
         lin_string_inc_ref(key);
@@ -1150,10 +1255,58 @@ pub unsafe extern "C" fn lin_map_get(map: *const LinMap, key: *const LinString) 
     }
 }
 
-/// Insert / overwrite `key -> *val` (Int map, or dense map).
+/// Insert / overwrite `key -> *val` (Int map, or dense map). Scalar values into a map already
+/// committed to that tag take the RC-free fast path described on `lin_map_set`.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    if !map.is_null() && !val.is_null()
+        && (*map).key_kind == KEY_KIND_INT
+        && !(*map).ctrl.is_null()
+    {
+        let tag = (*val).tag;
+        let payload = (*val).payload;
+        if (*map).value_kind == tag as u32 && is_scalar_tag(tag) {
+            debug_assert_eq!(slot_stride((*map).value_kind), HOMO_STRIDE);
+            let key_bits = key as u64;
+            let khash = int_key_hash(key_bits);
+            let h2 = h2_of(khash);
+            let ctrl = (*map).ctrl;
+            let base = (*map).slots;
+            let mask = (*map).cap as usize - 1;
+            let mut idx = (khash as usize) & mask;
+            for _ in 0..=mask {
+                let c = *ctrl.add(idx);
+                if c == CTRL_EMPTY {
+                    if !over_load((*map).len + 1, (*map).cap) && (*map).len < (*map).cap_order {
+                        let slot = slot_at(base, idx, HOMO_STRIDE);
+                        *(*map).order.add((*map).len as usize) = key_bits;
+                        *ctrl.add(idx) = h2;
+                        set_slot_key(slot, key_bits);
+                        *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
+                        (*map).len += 1;
+                        return;
+                    }
+                    break;
+                }
+                if c == h2 {
+                    let slot = slot_at(base, idx, HOMO_STRIDE);
+                    if slot_key(slot) == key_bits {
+                        *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
+                        return;
+                    }
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    }
+    lin_map_set_int_slow(map, key, val);
+}
+
+#[inline(never)]
+unsafe fn lin_map_set_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if map.is_null() { return; }
+    #[cfg(feature = "shared-rc")]
+    store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
@@ -1173,7 +1326,7 @@ pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const
     let vk = (*map).value_kind;
     let stride = slot_stride(vk);
     let key_bits = key as u64;
-    let khash = fmix64(key_bits);
+    let khash = int_key_hash(key_bits);
     let h2 = h2_of(khash);
     let idx = find_slot_int(map, key_bits, khash);
     let ctrl_byte = (*map).ctrl.add(idx);
@@ -1196,24 +1349,45 @@ pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const
 /// Look up `key` (Int map, or dense map). Returns borrowed pointer or null if absent.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_get_int(map: *const LinMap, key: i64) -> *const TaggedVal {
+    get_int_with(map, key, || ring_slot())
+}
+
+/// `lin_map_get_int` for compiled code: a homogeneous value is rebuilt into the 16-byte `out`
+/// (an entry-block stack slot at the call site) instead of the thread-local scratch ring, so the
+/// lookup touches no thread-local storage. The result is valid until the same call site runs again.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_get_int_into(map: *const LinMap, key: i64, out: *mut TaggedVal) -> *const TaggedVal {
+    get_int_with(map, key, || out)
+}
+
+#[inline(always)]
+unsafe fn get_int_with(map: *const LinMap, key: i64, out: impl FnOnce() -> *mut TaggedVal) -> *const TaggedVal {
     if map.is_null() { return std::ptr::null(); }
     // Dense path: O(1) flat-array lookup (no hash, no probe, no branch-on-ctrl-byte).
     if (*map).key_kind == KEY_KIND_DENSE {
         if key < 0 { return std::ptr::null(); }
-        return dense_get(map, key as u64);
+        return dense_get_with(map, key as u64, out);
     }
     if (*map).ctrl.is_null() || (*map).len == 0 {
         return std::ptr::null();
     }
     let key_bits = key as u64;
-    let khash = fmix64(key_bits);
+    let khash = int_key_hash(key_bits);
     let idx = find_slot_int(map, key_bits, khash);
     let vk = (*map).value_kind;
     let ctrl_byte = *(*map).ctrl.add(idx);
     if ctrl_byte == CTRL_EMPTY {
         std::ptr::null()
     } else {
-        slot_value_ptr(vk, slot_at((*map).slots, idx, slot_stride(vk)))
+        let slot = slot_at((*map).slots, idx, slot_stride(vk));
+        if vk == VKIND_MIXED {
+            slot.add(SLOT_VAL_OFF) as *const TaggedVal
+        } else {
+            let p = out();
+            (*p).tag = vk as u8;
+            (*p).payload = *(slot.add(SLOT_VAL_OFF) as *const u64);
+            p as *const TaggedVal
+        }
     }
 }
 
@@ -1303,7 +1477,7 @@ pub unsafe extern "C" fn lin_map_get_bytes(
         return std::ptr::null();
     }
     let bytes = std::slice::from_raw_parts(key_ptr, key_len as usize);
-    let h = fnv1a_bytes(bytes);
+    let h = string_hash_word(bytes);
     let h2 = h2_of(h);
     let cap = (*map).cap as usize;
     let mask = cap - 1;
@@ -1323,7 +1497,7 @@ pub unsafe extern "C" fn lin_map_get_bytes(
             let kl = (*slot_key_ptr).len as usize;
             if kl == bytes.len() {
                 let kb = std::slice::from_raw_parts((*slot_key_ptr).data.as_ptr(), kl);
-                if kb == bytes {
+                if bytes_eq(kb, bytes) {
                     return slot_value_ptr(vk, slot);
                 }
             }
@@ -1348,13 +1522,15 @@ pub unsafe extern "C" fn lin_map_set_bytes(
     val: *const TaggedVal,
 ) {
     if map.is_null() { return; }
+    #[cfg(feature = "shared-rc")]
+    store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
     note_value_tag(map, val_ref.tag);
     ensure_capacity(map);
     let bytes = std::slice::from_raw_parts(key_ptr, key_len as usize);
-    let khash = fnv1a_bytes(bytes);
+    let khash = string_hash_word(bytes);
     let h2 = h2_of(khash);
     let vk = (*map).value_kind;
     let stride = slot_stride(vk);
@@ -1369,6 +1545,10 @@ pub unsafe extern "C" fn lin_map_set_bytes(
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             // Store the cached hash so subsequent lin_map_get fast-paths can reuse it.
             LinString::store_hash(key_str, khash);
+            #[cfg(feature = "shared-rc")]
+            if (*map).refcount >= crate::string::IMMORTAL_RC {
+                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
+            }
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             set_slot_key(slot_at((*map).slots, idx, stride), key_str as u64);
@@ -1383,7 +1563,7 @@ pub unsafe extern "C" fn lin_map_set_bytes(
             let kl = (*slot_key_ptr).len as usize;
             if kl == bytes.len() {
                 let kb = std::slice::from_raw_parts((*slot_key_ptr).data.as_ptr(), kl);
-                if kb == bytes {
+                if bytes_eq(kb, bytes) {
                     // Hit: overwrite value, no string alloc.
                     let old = slot_value_owned(slot, vk);
                     crate::tagged::retain_tagged_payload_pub(val_ref);
@@ -1431,10 +1611,14 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
         return std::ptr::null_mut();
     }
     normalize_float_kind(map, value_tag);
+    if !upsert_slot_usable(map, KEY_KIND_STRING, value_tag) {
+        *is_new_out = 0;
+        return std::ptr::null_mut();
+    }
     note_value_tag(map, value_tag);
     ensure_capacity(map);
     let bytes = std::slice::from_raw_parts(key_ptr, key_len as usize);
-    let khash = fnv1a_bytes(bytes);
+    let khash = string_hash_word(bytes);
     let h2 = h2_of(khash);
     let vk = (*map).value_kind;
     let stride = slot_stride(vk);
@@ -1449,6 +1633,10 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
             // New key: materialise the LinString, insert the slot.
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             LinString::store_hash(key_str, khash);
+            #[cfg(feature = "shared-rc")]
+            if (*map).refcount >= crate::string::IMMORTAL_RC {
+                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
+            }
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             let slot = slot_at((*map).slots, idx, stride);
@@ -1465,7 +1653,7 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
             let kl = (*slot_key_ptr).len as usize;
             if kl == bytes.len() {
                 let kb = std::slice::from_raw_parts((*slot_key_ptr).data.as_ptr(), kl);
-                if kb == bytes {
+                if bytes_eq(kb, bytes) {
                     *is_new_out = 0;
                     return slot;
                 }
@@ -1475,6 +1663,129 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
     }
     // Full table (unreachable after ensure_capacity).
     *is_new_out = 0;
+    std::ptr::null_mut()
+}
+
+/// Whether a fused read-modify-write may hold a raw slot of `map` for a value of `value_tag`: the
+/// map must be a hash table of `want_kind` keys whose values are stored as bare 8-byte payloads of
+/// exactly that tag (or not yet committed). A MIXED map stores 16-byte tagged values and a map of
+/// another tag would be converted by the first write, so the caller falls back to the plain
+/// get/set instead. Changes nothing.
+unsafe fn upsert_slot_usable(map: *const LinMap, want_kind: u32, value_tag: u8) -> bool {
+    if map.is_null() || (*map).key_kind != want_kind {
+        return false;
+    }
+    let vk = (*map).value_kind;
+    vk == VKIND_UNINIT || vk == value_tag as u32
+}
+
+/// `lin_map_upsert_slot_bytes` for a `LinString` key: get-or-insert the slot of `key`, returning the
+/// raw slot pointer and writing `1` / `0` into `*is_new_out` for fresh / existing. Returns null
+/// (changing nothing) when the map cannot hand out a bare-payload slot for `value_tag` (see
+/// `upsert_slot_usable`); the caller then does an ordinary get and set. A fresh slot
+/// retains `key` (as `lin_map_set` does), has its value region zeroed and is appended to the
+/// insertion order. The slot pointer stays valid until the next mutation of the map.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_upsert_slot(
+    map: *mut LinMap,
+    key: *mut LinString,
+    value_tag: u8,
+    is_new_out: *mut u8,
+) -> *mut u8 {
+    *is_new_out = 0;
+    if key.is_null() || map.is_null() {
+        return std::ptr::null_mut();
+    }
+    normalize_float_kind(map, value_tag);
+    if !upsert_slot_usable(map, KEY_KIND_STRING, value_tag) {
+        return std::ptr::null_mut();
+    }
+    note_value_tag(map, value_tag);
+    ensure_capacity(map);
+    let khash = hash_string_key(key);
+    let h2 = h2_of(khash);
+    let vk = (*map).value_kind;
+    let stride = slot_stride(vk);
+    let mask = (*map).cap as usize - 1;
+    let mut idx = (khash as usize) & mask;
+    for _ in 0..=mask {
+        let ctrl_byte = (*map).ctrl.add(idx);
+        let c = *ctrl_byte;
+        if c == CTRL_EMPTY {
+            #[cfg(feature = "shared-rc")]
+            if (*map).refcount >= crate::string::IMMORTAL_RC {
+                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
+            }
+            order_push(map, key as u64);
+            *ctrl_byte = h2;
+            lin_string_inc_ref(key);
+            let slot = slot_at((*map).slots, idx, stride);
+            set_slot_key(slot, key as u64);
+            std::ptr::write_bytes(slot.add(SLOT_VAL_OFF), 0, value_bytes(vk));
+            (*map).len += 1;
+            *is_new_out = 1;
+            return slot;
+        }
+        if c == h2 {
+            let slot = slot_at((*map).slots, idx, stride);
+            let sk = slot_key(slot) as *const LinString;
+            if sk == key as *const LinString || string_key_eq(sk, key) {
+                *is_new_out = 0;
+                return slot;
+            }
+        }
+        idx = (idx + 1) & mask;
+    }
+    *is_new_out = 0;
+    std::ptr::null_mut()
+}
+
+/// `lin_map_upsert_slot` for an integer-keyed (non-dense) map, with the same decline rules.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_upsert_slot_int(
+    map: *mut LinMap,
+    key: i64,
+    value_tag: u8,
+    is_new_out: *mut u8,
+) -> *mut u8 {
+    *is_new_out = 0;
+    if map.is_null() {
+        return std::ptr::null_mut();
+    }
+    normalize_float_kind(map, value_tag);
+    if !upsert_slot_usable(map, KEY_KIND_INT, value_tag) {
+        return std::ptr::null_mut();
+    }
+    note_value_tag(map, value_tag);
+    ensure_capacity(map);
+    let key_bits = key as u64;
+    let khash = int_key_hash(key_bits);
+    let h2 = h2_of(khash);
+    let vk = (*map).value_kind;
+    let stride = slot_stride(vk);
+    let mask = (*map).cap as usize - 1;
+    let mut idx = (khash as usize) & mask;
+    for _ in 0..=mask {
+        let ctrl_byte = (*map).ctrl.add(idx);
+        let c = *ctrl_byte;
+        if c == CTRL_EMPTY {
+            order_push(map, key_bits);
+            *ctrl_byte = h2;
+            let slot = slot_at((*map).slots, idx, stride);
+            set_slot_key(slot, key_bits);
+            std::ptr::write_bytes(slot.add(SLOT_VAL_OFF), 0, value_bytes(vk));
+            (*map).len += 1;
+            *is_new_out = 1;
+            return slot;
+        }
+        if c == h2 {
+            let slot = slot_at((*map).slots, idx, stride);
+            if slot_key(slot) == key_bits {
+                return slot;
+            }
+        }
+        idx = (idx + 1) & mask;
+    }
     std::ptr::null_mut()
 }
 
@@ -1586,14 +1897,9 @@ pub unsafe extern "C" fn lin_map_release(map: *mut LinMap) {
     if map.is_null() {
         return;
     }
-    if (*map).refcount >= IMMORTAL_RC {
-        return;
-    }
-    (*map).refcount -= 1;
-    if (*map).refcount != 0 {
-        return;
-    }
-    lin_map_drop(map);
+    crate::string::rc_dec_then!(map as *mut u32, {
+        lin_map_drop(map);
+    });
 }
 
 /// The refcount-hit-zero half of `lin_map_release`, out of line so the common "still shared"
@@ -1637,8 +1943,8 @@ unsafe fn lin_map_drop(map: *mut LinMap) {
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_retain(map: *mut LinMap) {
-    if !map.is_null() && (*map).refcount < IMMORTAL_RC {
-        (*map).refcount += 1;
+    if !map.is_null() {
+        crate::string::rc_inc!(map as *mut u32);
     }
 }
 
@@ -1975,18 +2281,14 @@ pub unsafe extern "C" fn lin_map_get_or_insert_array(obj: *const u8, key: *const
         let existing = lin_map_get(lin_map, key_str);
         if !existing.is_null() && (*existing).tag == TAG_ARRAY {
             let arr = (*existing).payload as *mut crate::array::LinArray;
-            if !arr.is_null() && (*arr).refcount < crate::string::IMMORTAL_RC {
-                (*arr).refcount += 1;
-            }
+            if !arr.is_null() { crate::string::rc_inc!(arr as *mut u32); }
             return alloc_tagged(TAG_ARRAY, arr as u64);
         }
         let arr = crate::array::lin_array_alloc(4);
         let val = TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: arr as u64 };
         lin_map_set(lin_map, key_str as *mut LinString, &val);
         crate::array::lin_array_release(arr);
-        if (*arr).refcount < crate::string::IMMORTAL_RC {
-            (*arr).refcount += 1;
-        }
+        crate::string::rc_inc!(arr as *mut u32);
         return alloc_tagged(TAG_ARRAY, arr as u64);
     }
     alloc_tagged(TAG_ARRAY, crate::array::lin_array_alloc(4) as u64)
@@ -2724,6 +3026,205 @@ mod tests {
             let got = lin_map_get_bytes(m, b"a".as_ptr(), 1);
             assert_eq!(f64::from_bits((*got).payload), 2.5f64);
             lin_map_release(m);
+        }
+    }
+    /// The scalar fast paths of `lin_map_set` / `lin_map_set_int` insert, overwrite and cross the
+    /// growth threshold (falling back to the general path) without disturbing insertion order.
+    #[test]
+    fn scalar_fast_paths_keep_order_and_cross_growth() {
+        unsafe {
+            let m = lin_map_alloc(0, KEY_KIND_STRING);
+            let mut keys = Vec::new();
+            for i in 0..200 {
+                let k = str_key(&format!("key{i}"));
+                LinString::get_or_init_hash(k);
+                lin_map_set(m, k, &int_val(i));
+                keys.push(k);
+            }
+            for (i, &k) in keys.iter().enumerate() {
+                lin_map_set(m, k, &int_val(i as i32 + 1000));
+            }
+            assert_eq!((*m).len, 200);
+            for (i, &k) in keys.iter().enumerate() {
+                assert_eq!((*lin_map_get(m, k)).payload, i as u64 + 1000);
+                assert_eq!(*(*m).order.add(i), k as u64);
+            }
+            lin_map_release(m);
+            for k in keys {
+                crate::string::lin_string_release(k);
+            }
+
+            let m = lin_map_alloc(0, KEY_KIND_INT);
+            for i in 0..300i64 {
+                lin_map_set_int(m, i * 7 - 50, &int_val(i as i32));
+            }
+            for i in 0..300i64 {
+                lin_map_set_int(m, i * 7 - 50, &int_val(i as i32 + 5));
+            }
+            assert_eq!((*m).len, 300);
+            for i in 0..300i64 {
+                assert_eq!((*lin_map_get_int(m, i * 7 - 50)).payload, i as u64 + 5);
+                assert_eq!(*(*m).order.add(i as usize), (i * 7 - 50) as u64);
+            }
+            assert!(lin_map_get_int(m, 1).is_null());
+            lin_map_release(m);
+        }
+    }
+
+    /// A scalar of another tag, or a heap value, into a homogeneous scalar map still upgrades the
+    /// map to MIXED through the general path.
+    #[test]
+    fn scalar_fast_path_declines_mismatched_tags() {
+        unsafe {
+            let m = lin_map_alloc(0, KEY_KIND_INT);
+            lin_map_set_int(m, 1, &int_val(1));
+            lin_map_set_int(m, 2, &int_val(2));
+            let (s, sv) = str_tagged_val("x");
+            lin_map_set_int(m, 3, &sv);
+            assert_eq!((*m).value_kind, VKIND_MIXED);
+            assert_eq!((*lin_map_get_int(m, 1)).tag, TAG_INT32);
+            assert_eq!((*lin_map_get_int(m, 3)).tag, TAG_STR);
+            lin_map_set_int(m, 3, &int_val(9));
+            assert_eq!((*lin_map_get_int(m, 3)).payload, 9);
+            lin_map_release(m);
+            crate::string::lin_string_release(s);
+        }
+    }
+
+    #[test]
+    fn get_int_into_matches_get_int_for_every_layout() {
+        unsafe {
+            for kind in [KEY_KIND_INT, KEY_KIND_DENSE] {
+                let m = lin_map_alloc(0, kind);
+                for i in 0..40i64 {
+                    lin_map_set_int(m, i * 3, &int_val(i as i32));
+                }
+                let mut out = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
+                for i in 0..130i64 {
+                    let a = lin_map_get_int(m, i);
+                    let b = lin_map_get_int_into(m, i, &mut out);
+                    assert_eq!(a.is_null(), b.is_null(), "key {i}");
+                    if !a.is_null() {
+                        assert_eq!(((*a).tag, (*a).payload), ((*b).tag, (*b).payload));
+                    }
+                }
+                let (s, sv) = str_tagged_val("mix");
+                lin_map_set_int(m, 1, &sv);
+                let b = lin_map_get_int_into(m, 3, &mut out);
+                assert_eq!((*b).payload, 1);
+                assert!(!std::ptr::eq(b, &out));
+                lin_map_release(m);
+                crate::string::lin_string_release(s);
+            }
+        }
+    }
+
+    /// The fused read-modify-write holds a bare 8-byte payload slot, so a MIXED map, a map of another
+    /// value tag, or a map of the wrong key kind gets no slot and is left untouched.
+    #[test]
+    fn upsert_slot_declines_maps_it_cannot_hold_as_bare_payloads() {
+        use crate::tagged::TAG_INT64;
+        unsafe {
+            let mut is_new = 7u8;
+            let mixed = lin_map_alloc(0, KEY_KIND_STRING);
+            let ka = str_key("a");
+            let (s, sv) = str_tagged_val("x");
+            lin_map_set(mixed, ka, &int_val(1));
+            lin_map_set(mixed, ka, &sv);
+            assert_eq!((*mixed).value_kind, VKIND_MIXED);
+            assert!(lin_map_upsert_slot(mixed, ka, TAG_INT32, &mut is_new).is_null());
+            assert_eq!(is_new, 0);
+            assert_eq!((*mixed).len, 1);
+
+            let other = lin_map_alloc(0, KEY_KIND_STRING);
+            lin_map_set(other, ka, &int_val(1));
+            assert!(lin_map_upsert_slot(other, ka, TAG_INT64, &mut is_new).is_null());
+            assert_eq!((*other).value_kind, TAG_INT32 as u32);
+            assert_eq!((*other).len, 1);
+
+            let int_keyed = lin_map_alloc(0, KEY_KIND_INT);
+            assert!(lin_map_upsert_slot(int_keyed, ka, TAG_INT32, &mut is_new).is_null());
+            assert!(lin_map_upsert_slot(std::ptr::null_mut(), ka, TAG_INT32, &mut is_new).is_null());
+
+            let fresh = lin_map_alloc(0, KEY_KIND_STRING);
+            let slot = lin_map_upsert_slot(fresh, ka, TAG_INT32, &mut is_new);
+            assert!(!slot.is_null());
+            assert_eq!(is_new, 1);
+            assert_eq!((*fresh).len, 1);
+            let again = lin_map_upsert_slot(fresh, ka, TAG_INT32, &mut is_new);
+            assert_eq!((again, is_new), (slot, 0));
+
+            lin_map_release(mixed);
+            lin_map_release(other);
+            lin_map_release(int_keyed);
+            lin_map_release(fresh);
+            crate::string::lin_string_release(ka);
+            crate::string::lin_string_release(s);
+        }
+    }
+
+    #[test]
+    fn upsert_slot_int_declines_what_it_cannot_hold_and_fuses_the_rest() {
+        use crate::tagged::TAG_INT64;
+        unsafe {
+            let mut is_new = 7u8;
+            let (s, sv) = str_tagged_val("x");
+            let mixed = lin_map_alloc(0, KEY_KIND_INT);
+            lin_map_set_int(mixed, 1, &int_val(1));
+            lin_map_set_int(mixed, 2, &sv);
+            assert_eq!((*mixed).value_kind, VKIND_MIXED);
+            assert!(lin_map_upsert_slot_int(mixed, 1, TAG_INT32, &mut is_new).is_null());
+            assert_eq!((is_new, (*mixed).len), (0, 2));
+
+            let other = lin_map_alloc(0, KEY_KIND_INT);
+            lin_map_set_int(other, 1, &int_val(1));
+            assert!(lin_map_upsert_slot_int(other, 1, TAG_INT64, &mut is_new).is_null());
+            assert_eq!((*other).value_kind, TAG_INT32 as u32);
+
+            let string_keyed = lin_map_alloc(0, KEY_KIND_STRING);
+            assert!(lin_map_upsert_slot_int(string_keyed, 1, TAG_INT32, &mut is_new).is_null());
+            let dense = lin_map_alloc(0, KEY_KIND_DENSE);
+            assert!(lin_map_upsert_slot_int(dense, 1, TAG_INT32, &mut is_new).is_null());
+            assert!(lin_map_upsert_slot_int(std::ptr::null_mut(), 1, TAG_INT32, &mut is_new).is_null());
+
+            let fresh = lin_map_alloc(0, KEY_KIND_INT);
+            let mut slots = Vec::new();
+            for k in [-5i64, 0, 9, 1 << 40] {
+                let slot = lin_map_upsert_slot_int(fresh, k, TAG_INT32, &mut is_new);
+                assert!(!slot.is_null());
+                assert_eq!(is_new, 1);
+                slots.push((k, slot));
+            }
+            assert_eq!((*fresh).len, 4);
+            for k in [-5i64, 0, 9, 1 << 40] {
+                let slot = lin_map_upsert_slot_int(fresh, k, TAG_INT32, &mut is_new);
+                assert_eq!(is_new, 0);
+                let pos = slots.iter().position(|(kk, _)| *kk == k).unwrap();
+                assert_eq!(*(*fresh).order.add(pos), k as u64);
+                assert_eq!(slot, slots[pos].1);
+            }
+
+            lin_map_release(mixed);
+            lin_map_release(other);
+            lin_map_release(string_keyed);
+            lin_map_release(dense);
+            lin_map_release(fresh);
+            crate::string::lin_string_release(s);
+        }
+    }
+
+    #[test]
+    fn int_key_hash_spreads_sequential_and_strided_keys() {
+        for stride in [1u64, 5, 16, 1024] {
+            let mut idx = std::collections::HashSet::new();
+            let mut ctl = std::collections::HashSet::new();
+            for i in 0..4096u64 {
+                let h = int_key_hash(i * stride);
+                idx.insert(h & 0x1fff);
+                ctl.insert(h >> 57);
+            }
+            assert!(idx.len() > 2950, "stride {stride}: index bits cluster ({})", idx.len());
+            assert_eq!(ctl.len(), 128, "stride {stride}");
         }
     }
 }
