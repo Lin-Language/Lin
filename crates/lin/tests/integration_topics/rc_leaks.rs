@@ -204,3 +204,89 @@ var h: String[] | {{ Int32: String }} = e
 range(0, {n}).for(i => h[0] = "y${{toString(i)}}")
 "#), "union_arr_heap_write_map");
 }
+
+const ASYNC_FAULT_SHAPES_SRC: &str = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { map, for, range } from "std/iter"
+import { push, length } from "std/array"
+
+val depth3 = (xs: Int32[], tag: String): Int32 =>
+  val label = "depth3-${tag}"
+  val pts = [{ "x": 1, "y": 2 }, { "x": 3, "y": 4 }]
+  val bag = { "k": label, "n": tag }
+  xs[50] + length(label) + pts[0]["x"] + length(bag["k"])
+
+val depth2 = (xs: Int32[], tag: String): Int32 =>
+  val label = "depth2-${tag}"
+  val names = [label, tag, "z"]
+  depth3(xs, label) + length(names)
+
+val depth1 = (xs: Int32[]): Int32 =>
+  val tag = "t-${xs[0]}"
+  val m = xs.map(v => v * 2)
+  depth2(m, tag) + length(m)
+
+val a = async(() => depth1([1, 2, 3, 4]))
+val b = async(() =>
+  val f = (i: Int32): Int32 => [i, i + 1][i + 5]
+  val parts = ["a", "b", "c"]
+  val out = [1, 2, 3].map(i => f(i) + length(parts))
+  length(out)
+)
+val c = async(() =>
+  val acc: String[] = []
+  range(0, 10).for(i =>
+    val s = "item-${i}"
+    acc.push(s)
+    if i == 7 then
+      val w: Int32[] = [1]
+      print("${w[9]}")
+  )
+  length(acc)
+)
+print(if await(a) is Error then "a-error" else "a-ok")
+print(if await(b) is Error then "b-error" else "b-ok")
+print(if await(c) is Error then "c-error" else "c-ok")
+print("done")
+"#;
+
+#[test]
+fn test_async_fault_releases_the_owned_values_of_every_unwound_frame() {
+    // A fault deep in a call chain, inside a closure called through a combinator and inside a loop body
+    // unwinds through frames that own strings, arrays, records and maps: the cleanup of each frame releases them
+    // (LeakSanitizer on).
+    if let Some(out) = run_asan_case(ASYNC_FAULT_SHAPES_SRC, true, true) {
+        assert_eq!(out, vec!["a-error", "b-error", "c-error", "done"]);
+    }
+}
+
+#[test]
+fn test_async_fault_cleanup_does_not_leak_per_fault() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+
+val inner = (xs: Int32[], tag: String): Int32 =>
+  val label = "inner-${tag}"
+  val parts = [label, tag]
+  xs[100] + length(parts)
+
+range(0, {N}).for(i =>
+  val p = async(() =>
+    val big = [1, 2, 3, 4, 5, 6, 7, 8]
+    val s = "tag-${i}"
+    inner(big, s)
+  )
+  val r = await(p)
+  if !(r is Error) then print("no fault")
+)
+print("done")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "async_fault_cleanup",
+    );
+}
