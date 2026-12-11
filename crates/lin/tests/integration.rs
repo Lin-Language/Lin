@@ -57946,3 +57946,120 @@ print(toString(second(1)))
         ]
     );
 }
+
+/// Programs the exact ownership verifier used to reject although the generated code is correct (verifier model gaps,
+/// #742 #743 #764 #765 #766 #626). Each runs normally and under `LIN_VERIFY_RC=exact`.
+fn exact_precision_case(src: &str, expected: &[&str]) {
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}
+
+#[test]
+fn test_exact_scalar_global_store_does_not_clobber_a_view_into_a_container() {
+    exact_precision_case(
+        r##"import { print } from "std/io"
+import { for } from "std/iter"
+type St = { "arr": Int32 }
+type Trip = { "sts": St[] }
+val trips: Trip[] = [{ "sts": [{ "arr": 1 }, { "arr": 2 }] }, { "sts": [{ "arr": 4 }] }]
+var total: Int32 = 0
+trips.for(t => t["sts"].for(st => total = total + st["arr"]))
+print(total)
+"##,
+        &["7"],
+    );
+}
+
+#[test]
+fn test_exact_record_stored_into_a_nullable_record_array_literal_moves() {
+    exact_precision_case(
+        r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type T = { "v": Int32, "kids": (T | Null)[] }
+range(0, 3).for(i =>
+  val leaf: T = { "v": i, "kids": [] }
+  val n: T = { "v": 100, "kids": [leaf, null] }
+  print("${n["v"]}"))
+"##,
+        &["100", "100", "100"],
+    );
+}
+
+#[test]
+fn test_exact_sum_constructor_adopts_nullable_sum_params() {
+    exact_precision_case(
+        r##"import { print } from "std/io"
+type Num = { "k": "num", "v": Int32 }
+type Add = { "k": "add", "l": Ex | Null, "r": Ex | Null }
+type Ex = Num | Add
+val add = (l: Ex | Null, r: Ex | Null): Ex => { "k": "add", "l": l, "r": r }
+val e = add({ "k": "num", "v": 1 }, null)
+print(e["k"])
+"##,
+        &["add"],
+    );
+}
+
+#[test]
+fn test_exact_binding_pattern_over_an_index_read() {
+    exact_precision_case(
+        r##"import { print } from "std/io"
+val classify = (req: AnyVal): String =>
+  match req["kind"]
+    is "a" => "is-a"
+    is other => "bound-other"
+print(classify({ "kind": "a" }))
+print(classify({ "kind": "z" }))
+"##,
+        &["is-a", "bound-other"],
+    );
+}
+
+#[test]
+fn test_exact_loop_carried_map_returned_or_spread_by_a_reduce_callback() {
+    exact_precision_case(
+        r##"import { print } from "std/io"
+import { reduce } from "std/iter"
+val nums: Int32[] = [5, 3, 5]
+val f = nums.reduce({}, (acc: { Int32: UInt8 }, id) =>
+  if id > 3 then { ...acc, [id]: 1 } else acc)
+print(f[5])
+"##,
+        &["1"],
+    );
+}
+
+#[test]
+fn test_exact_tagged_sum_field_read_is_owned() {
+    exact_precision_case(
+        r##"import { print } from "std/io"
+type Z1 = { "k": "a", "z": Int32 }
+type Z2 = { "k": "b", "w": Int32 }
+type U = { "i": Z1 | Z2 | Null }
+val u: U = { "i": { "k": "a", "z": 1 } }
+if u["i"] != null then
+  match u["i"]
+    is Z1 => print(u["i"]["z"])
+    else => print("other")
+"##,
+        &["1"],
+    );
+}
+
+#[test]
+fn test_exact_is_not_run_when_rc_insert_classes_are_cut_off() {
+    let ws = workspace_root();
+    let src = ws.join("target/lin_exact_classes.lin");
+    let bin = ws.join("target/lin_exact_classes");
+    fs::write(&src, "import { print } from \"std/io\"\nimport { find } from \"std/iter\"\nprint(find([1, 2, 3], x => x > 1))\n").unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_RC_INSERT_CLASSES", "0")
+        .env("LIN_VERIFY_RC", "exact")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}

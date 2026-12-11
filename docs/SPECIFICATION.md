@@ -1170,7 +1170,7 @@ Precedence follows the standard convention used by C-family languages, from high
 13. ??                 (null-coalescing; lowest binary rung — see §8.3)
 ```
 
-All binary arithmetic, comparison, and bitwise operators are left-associative. `&&` and `||` are left-associative and short-circuiting. The unary operators `~` and `!` are right-associative and bind tighter than `*` but looser than postfix, so `!a == b` parses as `(!a) == b`.
+All binary arithmetic, comparison, and bitwise operators are left-associative. `&&` and `||` are left-associative and short-circuiting, and take `Boolean` (or `Boolean | Null`) operands only: there is no truthiness for strings, numbers or arrays, so `s && x` is a compile error (test `s != ""`, `n != 0` or `is String` instead). The unary operators `~` and `!` are right-associative and bind tighter than `*` but looser than postfix, so `!a == b` parses as `(!a) == b`.
 
 `??` is the lowest-precedence binary operator (rung 13, below `||`), left-associative, and short-circuiting — so `x ?? y ?? z` parses as `(x ?? y) ?? z`, and `a ?? b == c` parses as `a ?? (b == c)` (the same grouping JavaScript gives). To avoid the well-known ambiguity, an **unparenthesised mix of `??` directly with `&&` or `||` is a parse error** in either direction (`a || b ?? c` and `a ?? b || c`); wrap the logical sub-expression in parentheses — `(a || b) ?? c` or `a ?? (b || c)`.
 
