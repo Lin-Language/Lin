@@ -61,3 +61,24 @@ print(toString(s == t))
 "#);
     assert_eq!(output, vec!["true"]);
 }
+
+#[test]
+fn test_single_character_substrings_behave_as_ordinary_strings() {
+    let out = run(r#"
+import { print } from "std/io"
+import { toString, substring, at } from "std/string"
+val s = "12+345 é"
+val a = s.substring(0, 1)
+val b = s.substring(2, 3)
+val c = s.substring(3, 6)
+print(a)
+print(b)
+print(c)
+print("${a}${b}${c}")
+print(toString(a == s.at(0)))
+print(toString(substring(s, 1, 2) == "2"))
+print(toString(s.substring(3, 3) == ""))
+print(substring(s, 7, 8))
+"#);
+    assert_eq!(out, vec!["1", "+", "345", "1+345", "true", "true", "true", "é"]);
+}
