@@ -263,24 +263,63 @@ fn collect_global_array_lengths_with_globals(
 // ---------------------------------------------------------------------------
 
 fn collect_initial_nonneg_params(module: &LinModule) -> HashMap<FuncId, Vec<bool>> {
-    // A function whose value escapes (a closure is built for it, or it is reachable through a
-    // default-argument descriptor) can be called from anywhere with any argument, so the `Direct`
+    // A function whose value escapes can be called from anywhere with any argument, so the `Direct`
     // calls seen here say nothing about its parameters: another module's higher-order function, or a
-    // closure stored in a record or array, may call it with a negative index.
+    // closure stored in a record or array, may call it with a negative index. A top-level function's
+    // closure is also built once for its global slot; that alone is not an escape, but a read of the
+    // slot (`GlobalValGet`) or any other use of the closure temp is.
     let indirect_targets: HashSet<FuncId> = {
         let mut targets = HashSet::new();
+        let mut slot_of: HashMap<usize, FuncId> = HashMap::new();
+        for func in &module.functions {
+            let mut closure_of: HashMap<Temp, FuncId> = HashMap::new();
+            for block in &func.blocks {
+                for instr in &block.instructions {
+                    if let Instruction::MakeClosure { dst, func: fid, .. } = instr {
+                        closure_of.insert(*dst, *fid);
+                    }
+                }
+            }
+            if closure_of.is_empty() {
+                continue;
+            }
+            for block in &func.blocks {
+                for instr in &block.instructions {
+                    if let Instruction::GlobalValSet { slot, value, .. } = instr {
+                        if let Some(fid) = closure_of.get(value) {
+                            slot_of.insert(*slot, *fid);
+                            continue;
+                        }
+                    }
+                    if matches!(instr, Instruction::DebugDeclare { .. } | Instruction::Release { .. } | Instruction::Retain { .. }) {
+                        continue;
+                    }
+                    let (uses, _) = crate::liveness::instr_use_def(instr);
+                    for u in uses {
+                        if let Some(fid) = closure_of.get(&u) {
+                            targets.insert(*fid);
+                        }
+                    }
+                }
+            }
+        }
+        for func in &module.functions {
+            for block in &func.blocks {
+                for instr in &block.instructions {
+                    if let Instruction::GlobalValGet { slot, .. } = instr {
+                        if let Some(fid) = slot_of.get(slot) {
+                            targets.insert(*fid);
+                        }
+                    }
+                }
+            }
+        }
         let mut named: HashSet<&str> = HashSet::new();
         for func in &module.functions {
             for block in &func.blocks {
                 for instr in &block.instructions {
-                    match instr {
-                        Instruction::MakeClosure { func: fid, .. } => {
-                            targets.insert(*fid);
-                        }
-                        Instruction::MakeNamedClosure { sym, .. } => {
-                            named.insert(sym.as_str());
-                        }
-                        _ => {}
+                    if let Instruction::MakeNamedClosure { sym, .. } = instr {
+                        named.insert(sym.as_str());
                     }
                 }
             }
