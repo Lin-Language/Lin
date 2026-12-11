@@ -1933,13 +1933,27 @@ impl<'ctx> Codegen<'ctx> {
                     // slot's resolved record type first, so reaching here is a lowering bug.
                     panic!("sumnode_construct: a `{val_ty}` value reached the nullable record slot `{name}` unconverted");
                 }
-                let stored = if val_ty == &fld_ty || raw_nr { *val } else { self.compile_ir_coerce(*val, val_ty, &fld_ty) };
+                // A boxed value read as a record slot is projected out of its box (`unbox_tagged_val_to_type`)
+                // into a fresh +1 the node adopts. Every other conversion keeps the retain below.
+                let project_from_box = !raw_nr
+                    && val_ty != &fld_ty
+                    && val.is_pointer_value()
+                    && Self::is_union_type(val_ty)
+                    && !Self::raw_union_repr_result(val_ty)
+                    && matches!(fld_ty, Type::Object { .. });
+                let (stored, converted_fresh) = if val_ty == &fld_ty || raw_nr {
+                    (*val, false)
+                } else if project_from_box {
+                    (self.unbox_tagged_val_to_type(*val, &fld_ty), true)
+                } else {
+                    (self.compile_ir_coerce(*val, val_ty, &fld_ty), false)
+                };
                 self.builder.store(p, stored);
                 if consumed_sum {
                     if stored != *val {
                         self.release_consumed_sum_operand(*val, val_ty);
                     }
-                } else if stored.is_pointer_value() {
+                } else if stored.is_pointer_value() && !converted_fresh {
                     self.emit_rc_retain_inline(stored.into_pointer_value());
                 }
             } else if fld_ty.is_pure_int_lit_union() {
@@ -2864,6 +2878,7 @@ impl<'ctx> Codegen<'ctx> {
             // `*SumNode` child (recursive, or a sum-typed field) is adopted: its fresh +1 becomes the
             // node's, and is not released here.
             let mut fresh_records: Vec<BasicValueEnum<'ctx>> = Vec::new();
+            let mut fresh_maps: Vec<BasicValueEnum<'ctx>> = Vec::new();
             let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)> = {
                 let mut v = Vec::new();
                 v.push((disc_key.clone(), self.compile_string_lit(disc_val), Type::StrLit(disc_val.clone()), None));
@@ -2935,13 +2950,26 @@ impl<'ctx> Codegen<'ctx> {
                         fresh_records.push(child);
                         child
                     } else {
-                        self.unbox_tagged_val_to_type(tagged, fty)
+                        let projected = self.unbox_tagged_val_to_type(tagged, fty);
+                        // A sealed record is projected out of the box into a fresh +1 struct, but
+                        // `sumnode_construct` retains the heap field it stores: drop the projection's own.
+                        if matches!(fty, Type::Object { .. }) && projected.is_pointer_value() {
+                            if Self::sealed_scalar_fields(fty).is_some() {
+                                fresh_records.push(projected);
+                            } else {
+                                fresh_maps.push(projected);
+                            }
+                        }
+                        projected
                     };
                     v.push((k.clone(), val, fty.clone(), None));
                 }
                 v
             };
             let node = self.sumnode_construct(sum_ty, disc_val, &field_vals);
+            for m in fresh_maps {
+                self.builder.call(self.rt.map_release, &[m.into()], "");
+            }
             if !fresh_records.is_empty() {
                 let rel = self.get_or_declare_fn(
                     "lin_sealed_release_self",
