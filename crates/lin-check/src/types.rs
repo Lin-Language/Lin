@@ -258,6 +258,13 @@ impl PartialEq for Type {
     }
 }
 
+/// Whether sum variants may carry tagged-slot fields (`T | Null`, `AnyVal`, function types, unions).
+/// `LIN_NO_SUM_TAGGED=1` keeps such sums boxed, for bisecting.
+fn sum_tagged_fields_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| !std::env::var_os("LIN_NO_SUM_TAGGED").is_some_and(|v| !v.is_empty()))
+}
+
 impl Type {
     /// Construct an UNSEALED structural object type (the default: anonymous literals, inferred
     /// shapes, built-in aliases). See the `Object` variant docs for the `sealed` semantics.
@@ -804,6 +811,23 @@ impl Type {
         )
     }
 
+    /// True when `AnyVal` appears anywhere in `self`'s structure.
+    fn mentions_any_val(&self) -> bool {
+        match self {
+            Type::TypeVar(n) => *n == u32::MAX,
+            Type::Array(inner)
+            | Type::Iterator(inner)
+            | Type::Stream(inner)
+            | Type::Shared(inner)
+            | Type::Promise(inner) => inner.mentions_any_val(),
+            Type::FixedArray(elems) | Type::Union(elems) | Type::Opaque(_, elems) => elems.iter().any(|t| t.mentions_any_val()),
+            Type::Object { fields, .. } => fields.values().any(|t| t.mentions_any_val()),
+            Type::Map { key, value, .. } => key.mentions_any_val() || value.mentions_any_val(),
+            Type::Function { params, ret, .. } => params.iter().any(|t| t.mentions_any_val()) || ret.mentions_any_val(),
+            _ => false,
+        }
+    }
+
     /// True when `self` mentions a generic `TypeVar` (any index except the `AnyVal` marker
     /// `u32::MAX`) or a `Named` cycle-breaker, anywhere in its structure.
     pub fn mentions_generic_or_named(&self) -> bool {
@@ -1082,8 +1106,23 @@ impl Type {
                         }
                         continue;
                     }
-                    if !fty.is_sealed_field_legacy() && !is_recursive_child {
+                    if !fty.is_sealed_field_legacy() && !is_recursive_child && !(sum_tagged_fields_enabled() && fty.is_sealed_tagged_field() && !fty.mentions_any_val()) {
                         return None;
+                    }
+                }
+            }
+            // A tagged field name shared by several variants must have one type: an un-narrowed read by
+            // name (`is { "v": v }`) takes the first carrier's slot layout for all of them.
+            let mut shared: std::collections::HashMap<&str, &Type> = std::collections::HashMap::new();
+            for rec in &recs {
+                for (fk, fty) in rec.iter() {
+                    if fk == key {
+                        continue;
+                    }
+                    if let Some(prev) = shared.insert(fk.as_str(), fty) {
+                        if sum_tagged_fields_enabled() && prev != fty && (prev.is_sealed_tagged_field() || fty.is_sealed_tagged_field()) {
+                            return None;
+                        }
                     }
                 }
             }

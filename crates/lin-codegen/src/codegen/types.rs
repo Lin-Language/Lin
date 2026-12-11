@@ -916,6 +916,8 @@ impl<'ctx> Codegen<'ctx> {
             // slot — `Named(self) | Null` (KIND_SEALED below would agree) or, in a narrowed
             // variant whose child the checker unrolled, the `S | Null` union itself.
             8
+        } else if Self::field_slot(fty).is_tagged() {
+            16 // inline `TaggedVal` slot (8-aligned)
         } else if Self::field_slot(fty).is_heap() && !Self::is_sum_scalar_field(fty) {
             8 // heap field (String/Array/nested-sealed): owned heap pointer slot (Stage 3)
         } else if fty.is_pure_int_lit_union() || matches!(fty, Type::IntLit(_)) {
@@ -923,6 +925,13 @@ impl<'ctx> Codegen<'ctx> {
         } else {
             fty.bit_width().map(|b| (b as u64) / 8).unwrap_or(1).max(1)
         }
+    }
+
+    /// `offset` rounded up to the alignment of a `size`-byte slot: natural alignment, capped at 8
+    /// (a 16-byte tagged slot is 8-aligned).
+    fn sumnode_align_to_slot(offset: u64, size: u64) -> u64 {
+        let al = size.min(8);
+        (offset + al - 1) / al * al
     }
 
     /// Byte offset (from the node base, INCLUDING the 24-byte header) of `field` within a variant's
@@ -935,7 +944,7 @@ impl<'ctx> Codegen<'ctx> {
         let mut offset = Self::SUMNODE_HEADER;
         for (k, fty) in payload_fields.iter() {
             let sz = Self::sumnode_slot_size(fty);
-            offset = (offset + sz - 1) / sz * sz;
+            offset = Self::sumnode_align_to_slot(offset, sz);
             if k == field {
                 return offset;
             }
@@ -949,7 +958,7 @@ impl<'ctx> Codegen<'ctx> {
         let mut offset = Self::SUMNODE_HEADER;
         for fty in payload_fields.values() {
             let sz = Self::sumnode_slot_size(fty);
-            offset = (offset + sz - 1) / sz * sz;
+            offset = Self::sumnode_align_to_slot(offset, sz);
             offset += sz;
         }
         (offset + 7) / 8 * 8

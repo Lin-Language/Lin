@@ -30,7 +30,7 @@ pub(crate) enum EqKind {
 type SumEqCtx<'ctx> = Option<(Type, FunctionValue<'ctx>, IntValue<'ctx>)>;
 
 impl<'ctx> Codegen<'ctx> {
-    fn eq_kind(fty: &Type, self_name: Option<&str>, in_sum: bool) -> Option<EqKind> {
+    fn eq_kind(fty: &Type, self_name: Option<&str>) -> Option<EqKind> {
         if let Some(n) = self_name {
             if Self::is_sum_recursive_child(fty, n) {
                 return Some(EqKind::SelfChild { nullable: Self::is_sum_nullable_child(fty, n) });
@@ -63,7 +63,7 @@ impl<'ctx> Codegen<'ctx> {
                     Self::nullable_sum_type(fty).map(EqKind::NullableSum)
                 }
             }
-            FieldSlot::Tagged => if in_sum { None } else { Some(EqKind::Tagged) },
+            FieldSlot::Tagged => Some(EqKind::Tagged),
         }
     }
 
@@ -78,7 +78,7 @@ impl<'ctx> Codegen<'ctx> {
     /// True when every slot of the record `fields` can be compared by a generated function.
     pub(crate) fn record_eq_supported(fields: &indexmap::IndexMap<String, Type>) -> bool {
         fields.values().all(|fty| {
-            Self::eq_kind(fty, None, false).is_some_and(|k| Self::eq_kind_supported(&k))
+            Self::eq_kind(fty, None).is_some_and(|k| Self::eq_kind_supported(&k))
         })
     }
 
@@ -91,7 +91,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Object { fields, .. } => Self::sumnode_variant_payload_fields(fields, &disc_key)
                 .values()
                 .all(|fty| {
-                    Self::eq_kind(fty, self_name.as_deref(), true)
+                    Self::eq_kind(fty, self_name.as_deref())
                         .is_some_and(|k| Self::eq_kind_supported(&k))
                 }),
             _ => false,
@@ -265,7 +265,7 @@ impl<'ctx> Codegen<'ctx> {
         let b: BasicValueEnum<'ctx> = func.get_nth_param(1).unwrap();
         let mut order: Vec<(&String, &Type, EqKind)> = fields
             .iter()
-            .map(|(k, t)| (k, t, Self::eq_kind(t, None, false).expect("unsupported record equality slot")))
+            .map(|(k, t)| (k, t, Self::eq_kind(t, None).expect("unsupported record equality slot")))
             .collect();
         order.sort_by_key(|(_, _, kind)| !matches!(kind, EqKind::Int | EqKind::Float));
         for (k, fty, kind) in order {
@@ -363,7 +363,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.position_at_end(*bb);
             let mut order: Vec<(&String, &Type, EqKind)> = payload
                 .iter()
-                .map(|(k, t)| (k, t, Self::eq_kind(t, self_name.as_deref(), true).expect("unsupported sum equality slot")))
+                .map(|(k, t)| (k, t, Self::eq_kind(t, self_name.as_deref()).expect("unsupported sum equality slot")))
                 .collect();
             order.sort_by_key(|(_, _, kind)| match kind {
                 EqKind::Int | EqKind::Float => 0,
@@ -378,6 +378,12 @@ impl<'ctx> Codegen<'ctx> {
                         self.sumnode_field_get(a, k, payload, fty),
                         self.sumnode_field_get(b, k, payload, fty),
                     ),
+                    EqKind::Tagged => {
+                        let off = i64_ty.const_int(Self::sumnode_field_offset(payload, k), false);
+                        let pa = unsafe { self.builder.gep(i8_ty, a.into_pointer_value(), &[off], "eq_tslot_a") };
+                        let pb = unsafe { self.builder.gep(i8_ty, b.into_pointer_value(), &[off], "eq_tslot_b") };
+                        (pa.into(), pb.into())
+                    }
                     _ => {
                         let off = i64_ty.const_int(Self::sumnode_field_offset(payload, k), false);
                         let pa = unsafe { self.builder.gep(i8_ty, a.into_pointer_value(), &[off], "eq_sslot_a") };
