@@ -1280,7 +1280,9 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             // ---- producers ----
             // String literals are immortal (a `Release` of one is a no-op and the lowerer releases some
             // and not others), so they are deliberately not tracked.
-            Instruction::MakeObject { dst, fields, spreads, computed_fields, stack: false, .. } => {
+            // A destination-passing shell (`stack` with no fields) is the owned +1 the replaced call returned: it is
+            // released like a heap record and must be released on unwind (its callee fills it in).
+            Instruction::MakeObject { dst, fields, spreads, computed_fields, stack, .. } if !*stack || fields.is_empty() => {
                 // A record/map literal retains each field value it stores; the creator releases its own.
                 // A packed-record field whose slot takes the same pointer over (`record_literal_field_moves`)
                 // consumes the operand's reference instead.

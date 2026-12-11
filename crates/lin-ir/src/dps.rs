@@ -245,7 +245,124 @@ fn returns_fresh(func: &LinFunction, id_name: &HashMap<FuncId, String>, fresh: &
             }
         }
     }
-    !(has_phi && cfg_has_cycle(func))
+    if has_phi && cfg_has_cycle(func) {
+        return false;
+    }
+    class_values_never_coexist(func, &mut uf, &roots)
+}
+
+/// The members of the returned classes all share one destination, so no member may still be live when
+/// another is built into it (`{ a } ... { b } ... use(a)` would overwrite `a`). Liveness over the member
+/// temps only, with a `Phi` operand live at the end of its own predecessor: at every instruction that
+/// defines a member from scratch (a literal or a forwarded call), nothing else of the class is live
+/// after it.
+fn class_values_never_coexist(func: &LinFunction, uf: &mut UnionFind, roots: &HashSet<u32>) -> bool {
+    let index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let n = func.blocks.len();
+    let member = |uf: &mut UnionFind, t: Temp| roots.contains(&uf.find(t));
+    let mut uses: Vec<HashSet<Temp>> = vec![HashSet::new(); n];
+    let mut defs: Vec<HashSet<Temp>> = vec![HashSet::new(); n];
+    let mut edge_uses: Vec<HashSet<Temp>> = vec![HashSet::new(); n];
+    for (bi, b) in func.blocks.iter().enumerate() {
+        for instr in &b.instructions {
+            if let Instruction::Phi { dst, incomings, .. } = instr {
+                if member(uf, *dst) {
+                    defs[bi].insert(*dst);
+                }
+                for (t, pred) in incomings {
+                    if member(uf, *t) {
+                        if let Some(&pi) = index.get(pred) {
+                            edge_uses[pi].insert(*t);
+                        }
+                    }
+                }
+                continue;
+            }
+            let (us, ds) = instr_use_def(instr);
+            for u in us {
+                if member(uf, u) && !defs[bi].contains(&u) {
+                    uses[bi].insert(u);
+                }
+            }
+            for d in ds {
+                if member(uf, d) {
+                    defs[bi].insert(d);
+                }
+            }
+        }
+        for u in crate::liveness::terminator_uses(&b.terminator) {
+            if member(uf, u) && !defs[bi].contains(&u) {
+                uses[bi].insert(u);
+            }
+        }
+    }
+    let succs = |t: &Terminator| -> Vec<BlockId> {
+        match t {
+            Terminator::Jump(b) => vec![*b],
+            Terminator::CondJump { then_block, else_block, .. } => vec![*then_block, *else_block],
+            Terminator::Switch { cases, default, .. } => {
+                let mut v: Vec<BlockId> = cases.iter().map(|(_, b)| *b).collect();
+                v.push(*default);
+                v
+            }
+            _ => vec![],
+        }
+    };
+    let mut live_in: Vec<HashSet<Temp>> = vec![HashSet::new(); n];
+    let mut live_out: Vec<HashSet<Temp>> = vec![HashSet::new(); n];
+    loop {
+        let mut changed = false;
+        for bi in (0..n).rev() {
+            let mut out: HashSet<Temp> = edge_uses[bi].clone();
+            for s in succs(&func.blocks[bi].terminator) {
+                if let Some(&si) = index.get(&s) {
+                    out.extend(live_in[si].iter().copied());
+                }
+            }
+            let mut inn = uses[bi].clone();
+            inn.extend(out.iter().copied().filter(|t| !defs[bi].contains(t)));
+            if out != live_out[bi] {
+                live_out[bi] = out;
+                changed = true;
+            }
+            if inn != live_in[bi] {
+                live_in[bi] = inn;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (bi, b) in func.blocks.iter().enumerate() {
+        let mut live = live_out[bi].clone();
+        for u in crate::liveness::terminator_uses(&b.terminator) {
+            if member(uf, u) {
+                live.insert(u);
+            }
+        }
+        for instr in b.instructions.iter().rev() {
+            if let Instruction::Phi { dst, .. } = instr {
+                live.remove(dst);
+                continue;
+            }
+            let (us, ds) = instr_use_def(instr);
+            let from_scratch = matches!(instr, Instruction::MakeObject { .. } | Instruction::Call { .. })
+                && ds.iter().any(|d| member(uf, *d));
+            if from_scratch && live.iter().any(|t| !ds.contains(t)) {
+                return false;
+            }
+            for d in &ds {
+                live.remove(d);
+            }
+            for u in us {
+                if member(uf, u) {
+                    live.insert(u);
+                }
+            }
+        }
+    }
+    true
 }
 
 /// The fresh-record facts of a whole program (every module): `DPS_FACT_PREFIX + name -> true` for

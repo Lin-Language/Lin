@@ -257,6 +257,7 @@ print(toString(sumIt(50)))
         return;
     };
     assert_eq!(live_small, live_big, "records built into caller storage leaked: {live_small} -> {live_big}");
+}
 
 const MOVE_INTO_LITERAL_SRC: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -315,4 +316,74 @@ fn test_record_literal_takes_over_last_use_field_values() {
     if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
         assert_eq!(live_a, live_b, "record literals leaked per iteration");
     }
+}
+
+#[test]
+fn test_fresh_record_with_two_simultaneously_live_literals_is_not_destination_passed() {
+    let src = dps_program(
+        r#"
+val pick = (i: Int32, s: String): Cur =>
+  val a = { "node": "${s}-A", "pos": 1 }
+  val b = { "node": "${s}-B", "pos": 2 }
+  print("a=${a["node"]}/${a["pos"]} b=${b["node"]}/${b["pos"]}")
+  if i > 0 then a else b
+val use = (i: Int32): Int32 =>
+  val c = pick(i, "a long string to avoid small-string opts")
+  c["pos"]
+print(toString(use(1)))
+print(toString(use(0)))
+"#,
+    );
+    let ir = build_ir(&src);
+    assert!(!ir.contains("pick$dps"), "two literals live at once cannot share one destination:\n{ir}");
+    let a = "a=a long string to avoid small-string opts-A/1 b=a long string to avoid small-string opts-B/2";
+    assert_eq!(run(&src), vec![a, "1", a, "2"]);
+}
+
+#[test]
+fn test_fresh_record_literals_on_disjoint_branches_share_the_destination() {
+    let src = dps_program(
+        r#"
+val pick = (i: Int32, s: String): Cur =>
+  if i > 0 then
+    { "node": "${s}-A", "pos": 1 }
+  else
+    { "node": "${s}-B", "pos": 2 }
+val use = (i: Int32): String =>
+  val c = pick(i, "a long string to avoid small-string opts")
+  "${c["node"]}/${c["pos"]}"
+print(use(1))
+print(use(0))
+"#,
+    );
+    let ir = build_ir(&src);
+    assert!(ir.contains("pick$dps"), "literals on disjoint branches are destination passed:\n{ir}");
+    assert_eq!(
+        run(&src),
+        vec!["a long string to avoid small-string opts-A/1", "a long string to avoid small-string opts-B/2"]
+    );
+}
+
+#[test]
+fn test_fault_after_a_destination_passed_record_is_built_does_not_leak() {
+    let src = dps_program(
+        r#"
+val mk3 = (s: String, i: Int32): Cur =>
+  val r = mk(s, i)
+  val a = [1, 2]
+  val x = a[i + 10]
+  if x > 5 then r else mk("other", 1)
+val use = (i: Int32): Int32 =>
+  val c = mk3("a long string to avoid small-string opts", i)
+  c["pos"]
+print(toString(await(async(() => use(3)))))
+"#,
+    );
+    let on = leak_counts_with_leak_runtime_env(&src, "dps_fault_on", &[]);
+    let off = leak_counts_with_leak_runtime_env(&src, "dps_fault_off", &[("LIN_NO_DPS", "1")]);
+    let (Some((live_on, _)), Some((live_off, _))) = (on, off) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    assert_eq!(live_on, live_off, "a fault after the destination record was built leaked its fields");
 }
