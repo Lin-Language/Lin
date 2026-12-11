@@ -263,32 +263,37 @@ fn collect_global_array_lengths_with_globals(
 // ---------------------------------------------------------------------------
 
 fn collect_initial_nonneg_params(module: &LinModule) -> HashMap<FuncId, Vec<bool>> {
-    // Collect all INDIRECT call targets (called via a temp, not a Direct FuncId).
-    // If a function is ever called indirectly, we can't guarantee the args are nonneg.
+    // A function whose value escapes (a closure is built for it, or it is reachable through a
+    // default-argument descriptor) can be called from anywhere with any argument, so the `Direct`
+    // calls seen here say nothing about its parameters: another module's higher-order function, or a
+    // closure stored in a record or array, may call it with a negative index.
     let indirect_targets: HashSet<FuncId> = {
-        // Find temps that hold a function value that is then called via Indirect.
-        // We approximate: a FuncId is "indirectly called" if it appears in a MakeClosure
-        // AND there is an Indirect call anywhere that could reach it.
-        // For simplicity: if ANY indirect calls exist in a function, treat all of that
-        // function's local MakeClosure targets as potentially indirectly called.
-        // This is conservative but correct.
         let mut targets = HashSet::new();
+        let mut named: HashSet<&str> = HashSet::new();
         for func in &module.functions {
-            // Find all Indirect calls in this function.
-            let has_indirect = func.blocks.iter()
-                .flat_map(|b| b.instructions.iter())
-                .any(|i| matches!(i, Instruction::Call { callee: CallTarget::Indirect(_), .. }));
-            if has_indirect {
-                // Any MakeClosure FuncId in this function could be the indirect callee.
-                for block in &func.blocks {
-                    for instr in &block.instructions {
-                        if let Instruction::MakeClosure { func: fid, .. } = instr {
+            for block in &func.blocks {
+                for instr in &block.instructions {
+                    match instr {
+                        Instruction::MakeClosure { func: fid, .. } => {
                             targets.insert(*fid);
                         }
+                        Instruction::MakeNamedClosure { sym, .. } => {
+                            named.insert(sym.as_str());
+                        }
+                        _ => {}
                     }
                 }
             }
         }
+        for func in &module.functions {
+            if func.name.as_deref().is_some_and(|n| named.contains(n)) {
+                targets.insert(func.id);
+            }
+        }
+        for desc in module.default_descriptors.values() {
+            targets.extend(desc.entries.iter().copied());
+        }
+        targets.extend(module.default_descriptors.keys().copied());
         targets
     };
 
