@@ -43,6 +43,11 @@ impl<'ctx> Codegen<'ctx> {
                 continue;
             }
             any = true;
+            if let Some(last) = llvm_fn.get_last_basic_block() {
+                if last != pad.block {
+                    let _ = pad.block.move_after(last);
+                }
+            }
             self.builder.position_at_end(pad.block);
             self.set_fallback_debug_location(func_id);
             let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());

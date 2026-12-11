@@ -150,7 +150,7 @@ pub fn verify_module_with_coverage(module: &LinModule) -> (Vec<ExactViolation>, 
     let mut cov = Coverage::default();
     let writes = crate::rc_elide::Writes::build(module);
     for func in &module.functions {
-        verify_fn(func, &writes, &mut out, &mut cov, None);
+        verify_fn(func, &writes, &mut out, &mut cov);
     }
     (out, cov)
 }
@@ -177,7 +177,7 @@ pub fn unwind_cleanup_sets(module: &LinModule) -> HashMap<(FuncId, BlockId, usiz
         let mut sets = HashMap::new();
         let mut out = Vec::new();
         let mut cov = Coverage::default();
-        verify_fn(func, &writes, &mut out, &mut cov, Some(&mut sets));
+        verify_fn_with(func, &writes, &mut out, &mut cov, Some(&mut sets));
         for ((b, i), v) in sets {
             all.insert((func.id, b, i), v);
         }
@@ -479,7 +479,11 @@ fn successors(term: &Terminator) -> Vec<BlockId> {
     }
 }
 
-fn verify_fn(
+fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec<ExactViolation>, cov: &mut Coverage) {
+    verify_fn_with(func, writes, out, cov, None);
+}
+
+fn verify_fn_with(
     func: &LinFunction,
     writes: &crate::rc_elide::Writes,
     out: &mut Vec<ExactViolation>,
@@ -1872,5 +1876,73 @@ mod tests {
             Type::Null,
         );
         assert!(run(&ok).is_empty(), "{:?}", run(&ok));
+    }
+
+    fn unwind_sets(f: &LinFunction) -> HashMap<(BlockId, usize), Vec<UnwindRelease>> {
+        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+        unwind_cleanup_sets(&m).into_iter().map(|((_, b, i), v)| ((b, i), v)).collect()
+    }
+
+    fn call(dst: u32, args: Vec<Temp>) -> Instruction {
+        Instruction::Call { dst: Temp(dst), callee: CallTarget::Named("f".into()), args, ret_ty: Type::Int32 }
+    }
+
+    #[test]
+    fn a_faulting_call_unwinds_with_what_the_frame_holds() {
+        // t0 is owned across the call and released after it: an unwind at the call must release it once.
+        // The call's own result (t1) is not held there, and the release itself cannot fault.
+        let f = func(
+            vec![blk(0, vec![make(0), call(1, vec![Temp(0)]), release(0)], Terminator::Return(Some(Temp(1))))],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Int32)],
+            Type::Int32,
+        );
+        let sets = unwind_sets(&f);
+        let at_call = sets.get(&(BlockId(0), 1)).expect("the call has a cleanup set");
+        assert_eq!(at_call.len(), 1);
+        assert_eq!((at_call[0].temp, at_call[0].count, at_call[0].shell), (Temp(0), 1, false));
+        assert!(!sets.contains_key(&(BlockId(0), 0)), "nothing is held before the array exists");
+        assert!(!sets.contains_key(&(BlockId(0), 2)), "a release does not fault");
+    }
+
+    #[test]
+    fn a_retained_reference_is_released_on_unwind_and_a_consumed_one_is_not() {
+        // t0 is retained (two references held) across the first call; the array store then consumes one.
+        let f = func(
+            vec![blk(
+                0,
+                vec![
+                    make(0),
+                    retain(0),
+                    call(2, vec![Temp(0)]),
+                    Instruction::MakeArray { dst: Temp(1), elements: vec![Temp(0)], spreads: vec![], elem_ty: arr_ty() },
+                    call(3, vec![Temp(1)]),
+                    release(0),
+                    release(1),
+                ],
+                Terminator::Return(Some(Temp(3))),
+            )],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Array(Box::new(arr_ty()))), (Temp(2), Type::Int32), (Temp(3), Type::Int32)],
+            Type::Int32,
+        );
+        let sets = unwind_sets(&f);
+        let first = &sets[&(BlockId(0), 2)];
+        assert_eq!((first[0].temp, first[0].count), (Temp(0), 2));
+        let second = &sets[&(BlockId(0), 4)];
+        let by_temp: HashMap<Temp, u32> = second.iter().map(|r| (r.temp, r.count)).collect();
+        assert_eq!(by_temp.get(&Temp(0)), Some(&1));
+        assert_eq!(by_temp.get(&Temp(1)), Some(&1));
+    }
+
+    #[test]
+    fn a_borrowed_parameter_is_not_released_on_unwind() {
+        let f = func(
+            vec![blk(0, vec![call(1, vec![Temp(0)])], Terminator::Return(Some(Temp(1))))],
+            vec![(Temp(0), arr_ty())],
+            vec![(Temp(1), Type::Int32)],
+            Type::Int32,
+        );
+        assert!(unwind_sets(&f).is_empty());
     }
 }
