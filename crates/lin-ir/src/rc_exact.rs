@@ -163,6 +163,9 @@ pub struct UnwindRelease {
     pub ty: Type,
     pub count: u32,
     pub shell: bool,
+    /// For a cell this frame made and has not freed: `Some(stack)`, and `ty` is the type of its contents. The cleanup
+    /// does what `FreeCell` would.
+    pub cell: Option<bool>,
 }
 
 /// For every instruction that may fault, the references its function still holds when the instruction unwinds: the
@@ -262,14 +265,21 @@ fn unwind_facts<'a>(cx: &'a Cx) -> &'a UnwindFacts {
     cx.unwind_facts.get_or_init(|| {
         let func = cx.func;
         let mut released = HashSet::new();
+        let mut made: Vec<(Temp, Type, bool)> = Vec::new();
+        let mut freed: HashSet<Temp> = HashSet::new();
         for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
             match i {
                 Instruction::Release { val, .. } => {
                     released.insert(*val);
                 }
+                Instruction::MakeCell { dst, ty, stack, .. } => made.push((*dst, ty.clone(), *stack)),
+                Instruction::FreeCell { cell, .. } => {
+                    freed.insert(*cell);
+                }
                 _ => {}
             }
         }
+        let cells: Vec<(Temp, Type, bool)> = made.into_iter().filter(|(c, _, _)| freed.contains(c)).collect();
         let mut members: HashMap<Temp, Vec<Temp>> = HashMap::new();
         let mut cls = cx.cls.borrow_mut();
         let keys: Vec<Temp> = cls.parent.keys().copied().collect();
@@ -277,7 +287,7 @@ fn unwind_facts<'a>(cx: &'a Cx) -> &'a UnwindFacts {
             let r = cls.find(t);
             members.entry(r).or_default().push(t);
         }
-        UnwindFacts { released, members }
+        UnwindFacts { released, cells, members }
     })
 }
 
@@ -292,7 +302,9 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
     }
     let func = cx.func;
     let facts = unwind_facts(cx);
-    if held.is_empty() {
+    let open_cells: Vec<(Temp, Type, bool)> =
+        facts.cells.iter().filter(|(c, _, _)| cx.live.is_live_before(block.id, k, *c)).cloned().collect();
+    if held.is_empty() && open_cells.is_empty() {
         return;
     }
     // Liveness is computed without the phis, so a value whose only later use is a successor's phi input (read on
@@ -317,8 +329,11 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
         let live: Vec<Temp> = cands.into_iter().filter(|t| cx.live.is_live_before(block.id, k, *t) || phi_inputs.contains(t)).collect();
         let pick = live.iter().copied().find(|t| facts.released.contains(t)).or_else(|| live.first().copied());
         if let Some(t) = pick {
-            out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell });
+            out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell, cell: None });
         }
+    }
+    for (c, ty, stack) in open_cells {
+        out.push(UnwindRelease { temp: c, ty, count: 1, shell: false, cell: Some(stack) });
     }
     if !out.is_empty() {
         out.sort_by_key(|r| r.temp.0);
@@ -473,6 +488,8 @@ struct Cx<'a> {
 struct UnwindFacts {
     /// Temps some `Release` takes a reference from.
     released: HashSet<Temp>,
+    /// The cells a `MakeCell` makes and a `FreeCell` frees, with their content type and whether they are stack cells.
+    cells: Vec<(Temp, Type, bool)>,
     /// The members of each alias class, by representative.
     members: HashMap<Temp, Vec<Temp>>,
 }
@@ -2100,6 +2117,29 @@ mod tests {
         let at_call = sets.get(&(BlockId(0), 2)).expect("the call unwinds with the box live");
         assert_eq!((at_call[0].temp, at_call[0].count, at_call[0].shell), (Temp(1), 1, false));
         assert!(!sets.contains_key(&(BlockId(0), 1)), "the box does not exist before its Coerce");
+    }
+
+    #[test]
+    fn a_cell_the_frame_has_not_freed_is_released_on_unwind() {
+        let f = func(
+            vec![blk(
+                0,
+                vec![
+                    make(0),
+                    Instruction::MakeCell { dst: Temp(1), init: Temp(0), ty: arr_ty(), stack: false },
+                    call(2, vec![]),
+                    Instruction::FreeCell { cell: Temp(1), ty: arr_ty(), stack: false },
+                ],
+                Terminator::Return(Some(Temp(2))),
+            )],
+            vec![],
+            vec![(Temp(0), arr_ty()), (Temp(1), Type::Int64), (Temp(2), Type::Int32)],
+            Type::Int32,
+        );
+        let sets = unwind_sets(&f);
+        let at_call = &sets[&(BlockId(0), 2)];
+        assert!(at_call.iter().any(|r| r.temp == Temp(1) && r.cell == Some(false)), "the unfreed cell is in the set: {at_call:?}");
+        assert!(!sets.contains_key(&(BlockId(0), 3)), "a FreeCell does not fault");
     }
 
     #[test]
