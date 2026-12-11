@@ -187,3 +187,20 @@ fn test_leak_count_excludes_immortal_int_string_cache() {
         assert!(few < 100, "the immortal cache is counted as live: {few}");
     }
 }
+
+#[test]
+fn test_union_array_or_int_map_heap_writes_do_not_leak_per_call_in_either_state() {
+    assert_no_per_call_leak_with_slack(|n| format!(r#"import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+
+var h: String[] | {{ Int32: String }} = ["a", "b"]
+range(0, {n}).for(i => h[0] = "x${{toString(i)}}")
+"#), "union_arr_heap_write_array");
+    assert_no_per_call_leak_with_slack(|n| format!(r#"import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+
+val e: {{ Int32: String }} = {{}}
+var h: String[] | {{ Int32: String }} = e
+range(0, {n}).for(i => h[0] = "y${{toString(i)}}")
+"#), "union_arr_heap_write_map");
+}

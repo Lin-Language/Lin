@@ -252,3 +252,105 @@ close(total)
 "#;
     assert_eq!(run(src), vec!["6", "6"]);
 }
+
+#[test]
+fn test_union_of_array_and_int_map_writes_and_reads_by_runtime_shape() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+val emptyMap: { Int32: Int64 } = {}
+var holder: Int64[] | { Int32: Int64 } = [0, 0, 0]
+val k = 1
+print(toString(holder[k] ?? -1))
+holder[k] = 5
+print(toString(holder[k] ?? -1))
+print(toString(holder[0] ?? -1))
+range(0, 5).for(i =>
+  val j = i % 2
+  val cur = holder[j]
+  match cur
+    is Int64 => holder[j] = cur + 1
+    else => holder[j] = 1
+)
+print(toString(holder[0] ?? -1))
+print(toString(holder[1] ?? -1))
+holder = emptyMap
+print(toString(holder[k] ?? -1))
+holder[k] = 7
+print(toString(holder[k] ?? -1))
+range(0, 5).for(i =>
+  val j = i % 2
+  val cur = holder[j]
+  match cur
+    is Int64 => holder[j] = cur + 1
+    else => holder[j] = 1
+)
+print(toString(holder[0] ?? -1))
+print(toString(holder[1] ?? -1))
+"#);
+    assert_eq!(output, vec!["0", "5", "0", "3", "7", "-1", "7", "3", "9"]);
+}
+
+#[test]
+fn test_union_of_array_and_int_map_with_a_union_key_dispatches_on_the_receiver() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val emptyMap: { Int32: Int64 } = {}
+var holder: Int64[] | { Int32: Int64 } = emptyMap
+val key: Int32 | String = 3
+holder[key] = 9
+print(toString(holder[3] ?? -1))
+holder = [1, 2, 3, 4]
+holder[key] = 8
+print(toString(holder[3] ?? -1))
+print(toString(holder[0] ?? -1))
+"#);
+    assert_eq!(output, vec!["9", "8", "1"]);
+}
+
+#[test]
+fn test_union_of_nullable_array_and_int_map_accepts_a_nullable_scalar_value_in_both_states() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+val e: { Int32: Int64 | Null } = {}
+val arr: (Int64 | Null)[] = [null, null, null, null, null, null]
+var h: (Int64 | Null)[] | { Int32: Int64 | Null } = e
+range(0, 6).for(i =>
+  val v: Int64 | Null = if i % 2 == 0 then i * 10 else null
+  h[i] = v
+)
+print(toString(h[4] ?? -1))
+print(toString(h[5] ?? -1))
+h = arr
+range(0, 6).for(i =>
+  val v: Int64 | Null = if i % 2 == 0 then i * 10 else null
+  h[i] = v
+)
+print(toString(h[4] ?? -1))
+print(toString(h[5] ?? -1))
+"#);
+    assert_eq!(output, vec!["40", "-1", "40", "-1"]);
+}
+
+#[test]
+fn test_union_of_string_array_and_int_map_writes_by_runtime_shape() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val emptyMap: { Int32: String } = {}
+var holder: String[] | { Int32: String } = ["a", "b", "c"]
+val k = 1
+holder[k] = "x${toString(k)}"
+print(holder[k] ?? "none")
+print(holder[2] ?? "none")
+holder = emptyMap
+holder[k] = "y${toString(k)}"
+print(holder[k] ?? "none")
+print(holder[2] ?? "none")
+"#);
+    assert_eq!(output, vec!["x1", "c", "y1", "none"]);
+}
