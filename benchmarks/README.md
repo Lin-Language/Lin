@@ -37,7 +37,7 @@ in milliseconds. Results land in `benchmarks/results/<LABEL>.txt`.
 `benchmarks/ab.sh <lin-binary> <out.tsv> [name-filter]` builds every benchmark with the given `lin`
 (all builds first, then timing) and writes `name  min_ms  max_rss_kb  binary_bytes` (`RUNS=5` by default,
 runs under `ulimit -v 8000000`). Run it once per compiler and compare the TSVs; `SRCS="a.lin b.lin"` overrides
-the benchmark list (e.g. `benchmarks/compare/*/*.lin`). Build `-p lin-runtime -p lin` in each tree first.
+the benchmark list (e.g. `benchmarks/compare/*/*.lin`). Build `-p lin-runtime -p lin-runtime-shared -p lin` in each tree first.
 
 Two programs share a basename (`benchmarks/recursion.lin` and `benchmarks/compare/recursion/recursion.lin`), so
 build them into separate output paths when scripting by hand. A few-percent difference on a call-bound program

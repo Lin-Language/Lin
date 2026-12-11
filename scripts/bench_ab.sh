@@ -121,7 +121,7 @@ for side in A B; do
     echo "Building $side = $ref ($(git rev-parse --short "$ref")) ..." >&2
     # Force a fresh runtime archive: cargo staleness across worktrees/commits once linked a stale one.
     rm -f "$wt"/target/release/liblin_runtime.a "$wt"/target/release/deps/liblin_runtime-*.a
-    (cd "$wt" && wrap_heavy cargo build --release -p lin-runtime -p lin >&2) || { echo "build of $ref failed" >&2; exit 2; }
+    (cd "$wt" && wrap_heavy cargo build --release -p lin-runtime -p lin-runtime-shared -p lin >&2) || { echo "build of $ref failed" >&2; exit 2; }
   fi
 done
 
