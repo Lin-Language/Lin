@@ -602,7 +602,10 @@ impl<'ctx> Codegen<'ctx> {
                 ptr_ty.const_null().into()
             }
             Intrinsic::ArrayAlloc => {
-                let cap = self.context.i64_type().const_int(4, false);
+                let cap = match args.first() {
+                    Some(c) => c.into_int_value(),
+                    None => self.context.i64_type().const_int(4, false),
+                };
                 // Sealed-record element: allocate a 0xFD pointer-backed array so that
                 // Push and field-read ops see a uniform 0xFD layout. lin_array_alloc
                 // yields a 0xFF tagged array which mismatches the 0xFD read path and
@@ -613,7 +616,10 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.array_alloc, &[cap.into()], "ir_arr_alloc").try_as_basic_value().unwrap_basic()
             }
             Intrinsic::FlatArrayAlloc(kind) => {
-                let cap = self.context.i64_type().const_int(4, false);
+                let cap = match args.first() {
+                    Some(c) => c.into_int_value(),
+                    None => self.context.i64_type().const_int(4, false),
+                };
                 let alloc_fn = self.get_or_declare_fn(
                     &format!("lin_flat_array_alloc_{}", kind.suffix()),
                     ptr_ty.fn_type(&[self.context.i64_type().into()], false));

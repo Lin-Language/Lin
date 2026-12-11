@@ -167,3 +167,40 @@ range(0, 3).for(i =>
         assert_eq!(out, vec!["1 h0", "1 h1", "1 h2"]);
     }
 }
+
+// Immortal caches (the small-int string cache) are excluded from the leak counts, so the live
+// count of a program that stringifies a few ints equals that of one that stringifies many.
+#[test]
+fn test_leak_count_excludes_immortal_int_string_cache() {
+    let prog = |n: u32| {
+        format!(
+            "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nimport {{ range, for }} from \"std/iter\"\nrange(0, {n}).for(i =>\n  print(toString(i))\n)\n"
+        )
+    };
+    let few = live_allocs_with_leak_runtime(&prog(6), "immortal_cache_a");
+    let many = live_allocs_with_leak_runtime(&prog(600), "immortal_cache_b");
+    if std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_some() {
+        assert!(few.is_some() && many.is_some(), "LIN_REQUIRE_LEAKCOUNT_RUNTIME is set but the leak-count runtime is not built");
+    }
+    if let (Some(few), Some(many)) = (few, many) {
+        assert_eq!(few, many);
+        assert!(few < 100, "the immortal cache is counted as live: {few}");
+    }
+}
+
+#[test]
+fn test_union_array_or_int_map_heap_writes_do_not_leak_per_call_in_either_state() {
+    assert_no_per_call_leak_with_slack(|n| format!(r#"import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+
+var h: String[] | {{ Int32: String }} = ["a", "b"]
+range(0, {n}).for(i => h[0] = "x${{toString(i)}}")
+"#), "union_arr_heap_write_array");
+    assert_no_per_call_leak_with_slack(|n| format!(r#"import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+
+val e: {{ Int32: String }} = {{}}
+var h: String[] | {{ Int32: String }} = e
+range(0, {n}).for(i => h[0] = "y${{toString(i)}}")
+"#), "union_arr_heap_write_map");
+}
