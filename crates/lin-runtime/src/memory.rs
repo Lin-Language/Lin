@@ -135,7 +135,8 @@ pub unsafe extern "C" fn lin_cell_release(cell: *mut u8) {
 ///   offset  4: u32  signature id of the typed entry (0 = none)
 ///   offset  8: ptr  fn_ptr   (LLVM function pointer)
 ///   offset 16: ptr  env_ptr  (heap env struct, or null for non-capturing)
-///   offset 24: u64  env_size (byte-size of env allocation; 0 when env_ptr is null)
+///   offset 24: u64  env_size (byte-size of a separately allocated env; 0 when env_ptr is null or the
+///                   env lives in the same allocation, immediately after the 56-byte header)
 ///   offset 32: ptr  default_descriptor (static global, or null; never freed here)
 ///   offset 40: ptr  capture_descriptor (static global, or null; never freed here)
 ///   offset 48: ptr  typed_fn `(env, T...) -> R`, valid when the signature id is non-zero
@@ -153,6 +154,9 @@ pub unsafe extern "C" fn lin_closure_release(ptr: *mut u8) {
         return;
     }
     let rc_ptr = ptr as *mut u32;
+    if *rc_ptr >= crate::string::IMMORTAL_RC {
+        return;
+    }
     // Zero refcount ⇒ double-release (ownership bug); the decrement below would wrap u32.
     // Debug/ASan-only guard, no release-build cost.
     debug_assert!(*rc_ptr > 0, "lin_closure_release: refcount underflow (double free)");
@@ -167,14 +171,21 @@ pub unsafe extern "C" fn lin_closure_release(ptr: *mut u8) {
         if !env_ptr.is_null() && !cap_desc.is_null() {
             release_captures(env_ptr, cap_desc);
         }
-        // Free the env allocation if present.
-        if !env_ptr.is_null() && env_size > 0 {
-            let env_layout = std::alloc::Layout::from_size_align_unchecked(env_size as usize, 8);
-            std::alloc::dealloc(env_ptr, env_layout);
+        // A closure built with its env in the same allocation points `env_ptr` just past the 56-byte
+        // header and records `env_size == 0` (a separate env always records its non-zero size, so an
+        // env that merely sits next to the closure is never mistaken for an inline one); the env's own offset-0 word holds the env byte size, so
+        // the one block is `56 + env bytes`. Otherwise the env is a separate allocation.
+        let mut total = 56usize;
+        if !env_ptr.is_null() {
+            if env_size == 0 && env_ptr == ptr.add(56) {
+                total += *(env_ptr as *const u64) as usize;
+            } else if env_size > 0 {
+                let env_layout = std::alloc::Layout::from_size_align_unchecked(env_size as usize, 8);
+                std::alloc::dealloc(env_ptr, env_layout);
+            }
         }
-        // Free the closure struct itself (CLOSURE_SIZE = 56 bytes, align 8). Both descriptors
-        // (offsets 32, 40) are static globals and are not freed.
-        let cls_layout = std::alloc::Layout::from_size_align_unchecked(56, 8);
+        // Both descriptors (offsets 32, 40) are static globals and are not freed.
+        let cls_layout = std::alloc::Layout::from_size_align_unchecked(total, 8);
         std::alloc::dealloc(ptr, cls_layout);
     }
 }

@@ -180,6 +180,8 @@ pub struct Codegen<'ctx> {
     /// evaluated ~457M string literals/run (constant object keys in hot scan loops); this turns
     /// each into a constant pointer the optimiser can hoist and CSE. See `compile_string_lit`.
     str_literal_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
+    /// Immortal constant array globals keyed by (element tag, element bytes); see `const_array_global`.
+    const_array_globals: std::cell::RefCell<HashMap<(u8, Vec<u8>), inkwell::values::PointerValue<'ctx>>>,
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
     /// compare against a constant operand.
     str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
@@ -246,6 +248,7 @@ impl<'ctx> Codegen<'ctx> {
             current_dbg_loc: std::cell::Cell::new(None),
             nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
+            const_array_globals: std::cell::RefCell::new(HashMap::new()),
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             eq_fns: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
@@ -543,6 +546,7 @@ impl<'ctx> Codegen<'ctx> {
         // Stack-allocate non-escaping `var` cells (entry-block alloca instead of lin_alloc) so
         // mem2reg/LICM/bounds_elide are not defeated by an opaque heap pointer in hot loops.
         lin_ir::escape::analyze_cells(&mut ir_module);
+        lin_ir::unbox_closure_ret::run(&mut ir_module);
         lin_ir::repr::assert_flat_nullable(&ir_module);
         lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,
@@ -1432,7 +1436,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 set
             };
-            let const_empty_arrays = Self::const_empty_array_temps(func);
+            let const_arrays = Self::const_array_temps(func);
             // A string literal boxed only to be compared (`Coerce` of a literal to a union whose sole
             // uses are `==`/`!=` operands and `FreeBoxShell`) is never materialised: the compare is
             // done inline against the literal (`emit_tagged_eq_str_literal`) and the shell free is a
@@ -3191,9 +3195,13 @@ impl<'ctx> Codegen<'ctx> {
                             temp_map.insert(*dst, obj_ptr.into());
                         }
                         Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
-                            if const_empty_arrays.contains(dst) {
-                                let tag = if Self::is_flat_scalar(elem_ty) { self.flat_elem_tag(elem_ty) } else { 0xFF };
-                                temp_map.insert(*dst, self.const_empty_array_global(tag).into());
+                            if let Some(data) = const_arrays.get(dst) {
+                                let (tag, width) = if Self::is_flat_scalar(elem_ty) {
+                                    (self.flat_elem_tag(elem_ty), Self::flat_elem_bytes(elem_ty))
+                                } else {
+                                    (0xFF, 1)
+                                };
+                                temp_map.insert(*dst, self.const_array_global(tag, width, data).into());
                                 continue;
                             }
                             let cap = i64_ty.const_int(elements.len().max(4) as u64, false);
@@ -3383,8 +3391,16 @@ impl<'ctx> Codegen<'ctx> {
                                     let param_tys: Option<Vec<Type>> = module
                                         .function(*fid)
                                         .map(|f| f.params.iter().map(|(_, t)| t.clone()).collect());
-                                    self.wrap_named_fn_as_closure_boxed_desc_ret(
-                                        callee_fn, descriptor, ret.as_ref(), param_tys.as_deref())
+                                    let typed = module.function(*fid).and_then(|body| {
+                                        let (ptys, declared_ret): (Vec<Type>, Type) = match closure_ty {
+                                            Type::Function { params, ret, .. } => (params.clone(), (**ret).clone()),
+                                            _ => (body.params.clone().into_iter().map(|(_, t)| t).collect(), body.ret_ty.clone()),
+                                        };
+                                        let body_params: Vec<Type> = body.params.iter().map(|(_, t)| t.clone()).collect();
+                                        self.typed_closure_entry(callee_fn, false, &ptys, &declared_ret, &body_params, &body.ret_ty)
+                                    });
+                                    self.wrap_named_fn_as_static_closure(
+                                        callee_fn, descriptor, ret.as_ref(), param_tys.as_deref(), typed)
                                 } else {
                                     // Captures present ⇒ the closure body has an env param 0.
                                     // Its real args are still compiled with CONCRETE param types,
@@ -3426,7 +3442,7 @@ impl<'ctx> Codegen<'ctx> {
                                         Some(&kinds),
                                     )
                                 };
-                                if let (Some(body), true) = (module.function(*fid), cls.is_pointer_value()) {
+                                if let (Some(body), true) = (module.function(*fid), cls.is_pointer_value() && !captures.is_empty()) {
                                     let skip = if captures.is_empty() { 0 } else { 1 };
                                     let (ptys, declared_ret): (Vec<Type>, Type) = match closure_ty {
                                         Type::Function { params, ret, .. } => (params.clone(), (**ret).clone()),
@@ -3464,8 +3480,8 @@ impl<'ctx> Codegen<'ctx> {
                                     self.module.add_function(sym, fn_ty, None)
                                 }
                             };
-                            let cls = self.wrap_named_fn_as_closure_boxed_desc_ret(
-                                named_fn, None, Some(&ret_ty), Some(&param_tys));
+                            let cls = self.wrap_named_fn_as_static_closure(
+                                named_fn, None, Some(&ret_ty), Some(&param_tys), None);
                             temp_map.insert(*dst, cls);
                         }
                         Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, nonneg, proven_inbounds } => {
