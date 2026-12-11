@@ -619,7 +619,7 @@ impl Type {
     ///   - `T | Null`  minus `Null`  = `T`
     ///   - `Int32 | String` minus `Int32` = `String`
     ///   - `A | B | C` minus `B` = `A | C`
-    ///   - `String | Error` minus `Error` (`{ "type": String, "message": String }`) = `String`
+    ///   - `String | Error` minus `Error` (`{ "type": "error", "message": String }`) = `String`
     ///
     /// SOUNDNESS / no-guessing rule: returns `None` (leave the type untouched, narrow nothing)
     /// unless `self` is a union that contains `excluded` as an EXACTLY-matching member and the
@@ -1028,6 +1028,17 @@ impl Type {
         let self_name = Type::sum_recursive_self_name(ty);
         let mut recs: Vec<&IndexMap<String, Type>> = Vec::with_capacity(variants.len());
         for v in variants {
+            // The built-in `Error` is a structural alias that may carry extra fields (a decode
+            // error's `"path"`), so it is never a packed sum variant, even though its `"type"` tag
+            // is a literal (ADR-144): `T | Error` over a tagged sum `T` stays a boxed union.
+            if let Type::Object { fields, .. } = v {
+                if fields.len() == 2
+                    && fields.get("type") == Some(&Type::StrLit("error".to_string()))
+                    && fields.get("message") == Some(&Type::Str)
+                {
+                    return None;
+                }
+            }
             match v {
                 Type::Object { fields, .. } if !fields.is_empty() => recs.push(fields),
                 _ => return None,
@@ -1423,6 +1434,22 @@ impl Type {
     /// module's recursive record `name` would make the reference ambiguous — then the old record
     /// reading stands). A non-recursive same-named record (`std/datetime`'s `Duration`) can never
     /// produce `Named("Duration")`, so it neither matches nor conflicts.
+    /// The eligible sum registered under the declaration id `name`, when exactly one layout is
+    /// (an ambiguous or unregistered name yields `None`). Used to resolve the `Named(name)` element
+    /// of a recursive sum's own `S[]` field (#736).
+    pub fn unique_sum_alias_body(name: &str) -> Option<Type> {
+        if !Type::is_sum_alias_name(name) {
+            return None;
+        }
+        SUM_ALIASES.with(|m| {
+            let m = m.borrow();
+            match m.get(name).map(|v| v.as_slice()) {
+                Some([(_, body)]) if Type::sum_type_eligible(body) => Some(body.clone()),
+                _ => None,
+            }
+        })
+    }
+
     pub fn is_sum_alias_name(name: &str) -> bool {
         // (`name` is a declaration id; see `decl_id`.)
         let union_hit = UNION_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| !v.is_empty()))
