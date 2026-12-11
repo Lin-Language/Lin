@@ -1,3 +1,5 @@
+__dropA_: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1
+__dropA_24_1: lin_sealed_release_deep=1
 __dropS_H_|32_1: lin_string_release=1 lin_sumnode_free=1 lin_sumnode_release_deep=1
 __drop_24_1: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1 lin_string_release=1
 __eqA_1: lin_array_eq=1
