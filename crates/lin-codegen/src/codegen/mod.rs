@@ -2426,7 +2426,8 @@ impl<'ctx> Codegen<'ctx> {
                             // callee the pair analysis could not see into: convert by the callee's convention.
                             let mut fb_shells: Vec<PointerValue<'ctx>> = Vec::new();
                             {
-                                let (callee_llvm, convs): (Option<FunctionValue<'ctx>>, Vec<lir::Convention>) = match callee {
+                                // Every parameter is borrowed (ADR-126): the caller keeps its reference across the call.
+                                let (callee_llvm, _convs): (Option<FunctionValue<'ctx>>, Vec<lir::Convention>) = match callee {
                                     CallTarget::Direct(fid) => (
                                         ir_fn_to_llvm.get(fid).copied(),
                                         module.functions.iter().find(|f| f.id == *fid).map(|f| f.param_conventions.clone()).unwrap_or_default(),
@@ -2441,7 +2442,7 @@ impl<'ctx> Codegen<'ctx> {
                                     let pair_ty: inkwell::types::BasicTypeEnum<'ctx> = self.fb_struct_type().into();
                                     for (i, av) in arg_vals.iter_mut().enumerate() {
                                         let Some(pt) = cf.get_nth_param(i as u32).map(|p| p.get_type()) else { continue };
-                                        let own = convs.get(i).copied().unwrap_or(lir::Convention::Own) != lir::Convention::Borrow;
+                                        let own = false;
                                         match *av {
                                             BasicMetadataValueEnum::StructValue(sv) if pt != pair_ty && sv.get_type() == self.fb_struct_type() => {
                                                 let b = self.fb_to_box(sv);

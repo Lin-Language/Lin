@@ -229,6 +229,9 @@ pub fn mark_flat_box(module: &mut LinModule) {
 }
 
 pub fn mark_flat_box_fn(func: &mut LinFunction) {
+    for (t, ty) in &func.params {
+        func.temp_types.entry(*t).or_insert_with(|| ty.clone());
+    }
     if !func.temp_types.values().any(|t| flat_box_scalar(t).is_some()) {
         return;
     }

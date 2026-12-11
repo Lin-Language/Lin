@@ -608,3 +608,42 @@ print(toString(sumIt(10)))
     assert!(!ll.contains("mk$dps"), "the fallback build must not use destination passing");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "55");
 }
+
+const PAIR_ABI_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+import { for, range } from "std/iter"
+val half = (x: Int64): Int64 | Error =>
+  if x % 4 == 0 then error("bad") else x / 2
+val bump = (v: Int64 | Error): Int64 | Error =>
+  match v
+    is Error => v
+    else => v + 1
+val walk = (v: Int64 | Error, n: Int64): Int64 | Error =>
+  if n == 0 then v else walk(bump(v), n - 1)
+val viaClosure = (f: (Int64 | Error) => Int64 | Error, v: Int64 | Error): Int64 | Error => f(v)
+var errs: Int64 = 0
+var sum: Int64 = 0
+range(0, 2000).for(i =>
+  val a = walk(half(i), 3)
+  val b = viaClosure(bump, half(i))
+  val c = [a, b]
+  match c[0]
+    is Error => errs = errs + 1
+    else => sum = sum + 1
+  match b
+    is Error => errs = errs + 1
+    else => sum = sum + 1
+)
+print("${toString(errs)} ${toString(sum)}")
+"#;
+
+#[test]
+fn test_scalar_or_error_pair_crosses_calls_tail_loops_closures_and_arrays() {
+    assert_eq!(run(PAIR_ABI_SRC), vec!["1000 3000"]);
+    let few = leak_counts_with_leak_runtime_env(PAIR_ABI_SRC, "pair_abi_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&PAIR_ABI_SRC.replace("range(0, 2000)", "range(0, 8000)"), "pair_abi_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "the Int64 | Error pair leaked per iteration");
+    }
+}
