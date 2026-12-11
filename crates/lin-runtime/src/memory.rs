@@ -243,6 +243,18 @@ pub unsafe extern "C" fn lin_rc_shared_retain(ptr: *mut u32) {
     crate::string::rc_retain_raw(ptr);
 }
 
+/// `lin_rc_retain` for runtime callers: the same effect without the call, the lazy-init check once
+/// it has run, or the statistics store unless `LIN_RC_COUNT` is on.
+#[inline(always)]
+pub(crate) unsafe fn rc_retain_inline(ptr: *mut u32) {
+    if !RC_COUNT_CHECKED.load(Ordering::Relaxed) || RC_COUNT_ENABLED.load(Ordering::Relaxed) {
+        return lin_rc_retain(ptr);
+    }
+    if !ptr.is_null() {
+        crate::string::rc_inc!(ptr);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn lin_rc_retain(ptr: *mut u32) {
     // Lazy init: check env var exactly once.

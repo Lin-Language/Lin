@@ -526,6 +526,7 @@ impl<'ctx> Codegen<'ctx> {
         // so the corpus run covers std/* and example imports. Inference is pure data; the verifier
         // (gated by LIN_OWNERSHIP_SHADOW) is report-only. Neither changes codegen output.
         lin_ir::union_roundtrip::run(&mut ir_module);
+        lin_ir::dead_union_result::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);
         // Collect name→convention map for this import's exported functions and merge into the
         // accumulator so the main module's elide_rc can treat Named calls to these functions
