@@ -21,6 +21,79 @@ use inkwell::values::{
 };
 use inkwell::{FloatPredicate, IntPredicate};
 
+include!(concat!(env!("OUT_DIR"), "/unwinding_runtime_fns.rs"));
+
+/// Where a call emitted right now unwinds to, so the frame can release what it owns before the unwind
+/// continues: the cleanup block of the instruction being emitted, and the function that block is in.
+struct UnwindSite {
+    pad: BasicBlock<'static>,
+    func: FunctionValue<'static>,
+    used: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+thread_local! {
+    static UNWIND_SITE: std::cell::RefCell<Option<UnwindSite>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Route the calls emitted from now on, until cleared, through `invoke` to `pad` (a cleanup block of `func`).
+/// `used` is set when a call was actually routed there.
+pub fn set_unwind_site<'ctx>(site: Option<(BasicBlock<'ctx>, FunctionValue<'ctx>, std::rc::Rc<std::cell::Cell<bool>>)>) {
+    // The lifetime is erased only for storage: a site is read back solely while its context is alive and the
+    // builder is positioned inside `func`, which `unwind_target` checks.
+    let site = site.map(|(pad, func, used)| UnwindSite {
+        pad: unsafe { std::mem::transmute::<BasicBlock<'ctx>, BasicBlock<'static>>(pad) },
+        func: unsafe { std::mem::transmute::<FunctionValue<'ctx>, FunctionValue<'static>>(func) },
+        used,
+    });
+    UNWIND_SITE.with(|s| *s.borrow_mut() = site);
+}
+
+/// Whether a call to `f` can unwind. Runtime functions are listed by their ABI; anything else that is not
+/// `nounwind` (a Lin function, a foreign symbol) may.
+fn callee_may_unwind(f: FunctionValue<'_>) -> bool {
+    let nounwind = inkwell::attributes::Attribute::get_named_enum_kind_id("nounwind");
+    if f.get_enum_attribute(inkwell::attributes::AttributeLoc::Function, nounwind).is_some() {
+        return false;
+    }
+    let name = f.get_name().to_string_lossy();
+    if name.starts_with("llvm.") {
+        return false;
+    }
+    if name.starts_with("lin_") {
+        return UNWINDING_RUNTIME_FNS.binary_search(&&*name).is_ok();
+    }
+    true
+}
+
+/// The cleanup block a call emitted at the builder's position must unwind to, if one is active.
+fn unwind_target<'ctx>(b: &Builder<'ctx>, callee: Option<FunctionValue<'ctx>>) -> Option<BasicBlock<'ctx>> {
+    if let Some(f) = callee {
+        if !callee_may_unwind(f) {
+            return None;
+        }
+    }
+    UNWIND_SITE.with(|s| {
+        let s = s.borrow();
+        let site = s.as_ref()?;
+        let here = b.get_insert_block()?.get_parent()?;
+        if here != site.func {
+            return None;
+        }
+        site.used.set(true);
+        Some(unsafe { std::mem::transmute::<BasicBlock<'static>, BasicBlock<'ctx>>(site.pad) })
+    })
+}
+
+fn basic_args<'ctx>(args: &[BasicMetadataValueEnum<'ctx>]) -> Option<Vec<BasicValueEnum<'ctx>>> {
+    args.iter().map(|a| BasicValueEnum::try_from(*a).ok()).collect()
+}
+
+/// A fresh block placed right after the one the builder is in: where an `invoke` continues on success.
+fn next_block<'ctx>(b: &Builder<'ctx>, name: &str) -> BasicBlock<'ctx> {
+    let cur = b.get_insert_block().unwrap();
+    cur.get_context().insert_basic_block_after(cur, name)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub trait BuilderExt<'ctx> {
     // --- Calls ---
@@ -276,6 +349,14 @@ impl<'ctx> BuilderExt<'ctx> for Builder<'ctx> {
         args: &[BasicMetadataValueEnum<'ctx>],
         name: &str,
     ) -> CallSiteValue<'ctx> {
+        if let Some(pad) = unwind_target(self, Some(function)) {
+            if let Some(args) = basic_args(args) {
+                let cont = next_block(self, "invoke_cont");
+                let site = self.build_invoke(function, &args, cont, pad, name).unwrap();
+                self.position_at_end(cont);
+                return site;
+            }
+        }
         self.build_call(function, args, name).unwrap()
     }
 
@@ -286,6 +367,16 @@ impl<'ctx> BuilderExt<'ctx> for Builder<'ctx> {
         args: &[BasicMetadataValueEnum<'ctx>],
         name: &str,
     ) -> CallSiteValue<'ctx> {
+        if let Some(pad) = unwind_target(self, None) {
+            if let Some(args) = basic_args(args) {
+                let cont = next_block(self, "invoke_cont");
+                let site = self
+                    .build_indirect_invoke(function_type, function_pointer, &args, cont, pad, name)
+                    .unwrap();
+                self.position_at_end(cont);
+                return site;
+            }
+        }
         self.build_indirect_call(function_type, function_pointer, args, name)
             .unwrap()
     }

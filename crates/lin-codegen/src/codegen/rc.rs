@@ -13,7 +13,66 @@ pub(crate) const IMMORTAL_RC: u32 = 0x8000_0000;
 
 use lin_common::tags::MAX_DROP_DEPTH;
 
+/// The cleanup block of the instructions that unwind while holding the same references: it releases them and
+/// resumes the unwind. `used` is set when some `invoke` was routed to it; an unused block is deleted.
+pub(crate) struct UnwindPad<'ctx> {
+    pub key: Vec<(usize, u32, bool)>,
+    pub block: inkwell::basic_block::BasicBlock<'ctx>,
+    pub used: std::rc::Rc<std::cell::Cell<bool>>,
+    pub items: Vec<UnwindItem<'ctx>>,
+}
+
+/// One reference-holding value a cleanup block drops: released `count` times, or, for `shell`, only its box freed.
+pub(crate) struct UnwindItem<'ctx> {
+    pub val: BasicValueEnum<'ctx>,
+    pub ty: Type,
+    pub repr: Repr,
+    pub count: u32,
+    pub shell: bool,
+}
+
 impl<'ctx> Codegen<'ctx> {
+    /// Fill the cleanup blocks of one function: each releases what its instructions hold, then resumes the
+    /// unwind to the async boundary that catches it. Blocks no `invoke` unwinds to are removed.
+    pub(crate) fn emit_unwind_pads(&mut self, llvm_fn: FunctionValue<'ctx>, func_id: lin_ir::ir::FuncId, pads: Vec<UnwindPad<'ctx>>) {
+        super::builder_ext::set_unwind_site(None);
+        let mut any = false;
+        for pad in pads {
+            if !pad.used.get() {
+                let _ = unsafe { pad.block.delete() };
+                continue;
+            }
+            any = true;
+            self.builder.position_at_end(pad.block);
+            self.set_fallback_debug_location(func_id);
+            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+            let lp_ty = self.context.struct_type(&[ptr_ty.into(), self.context.i32_type().into()], false);
+            let personality = self.eh_personality();
+            let lp = self.builder.build_landing_pad(lp_ty, personality, &[], true, "unwind_lp").unwrap();
+            for item in &pad.items {
+                if item.shell {
+                    let free_box = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                    self.builder.call(free_box, &[item.val.into()], "");
+                    continue;
+                }
+                for _ in 0..item.count {
+                    self.emit_release_repr(item.val, &item.ty, &item.repr);
+                }
+            }
+            self.builder.build_resume(lp).unwrap();
+        }
+        if any {
+            llvm_fn.set_personality_function(self.eh_personality());
+        }
+    }
+
+    fn eh_personality(&self) -> FunctionValue<'ctx> {
+        let i32_ty = self.context.i32_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let ty = i32_ty.fn_type(&[i32_ty.into(), i32_ty.into(), self.context.i64_type().into(), ptr_ty.into(), ptr_ty.into()], false);
+        self.get_or_declare_fn("rust_eh_personality", ty)
+    }
+
     // ── Inline RC retain ───────────────────────────────────────────────────────────────────────────
     //
     // Emits the retain body inline (single-instruction inc + IMMORTAL guard) so that LLVM's

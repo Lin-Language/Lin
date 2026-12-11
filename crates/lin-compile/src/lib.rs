@@ -335,7 +335,8 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
             uses_async = true;
         }
     }
-    cg.set_uses_async(uses_async);
+    // `LIN_UNWIND_PADS=1` emits the unwind cleanup for every program, so the whole test corpus can exercise it.
+    cg.set_uses_async(uses_async || std::env::var_os("LIN_UNWIND_PADS").is_some());
 
     // Point coverage at the main module's source (canonical absolute path so llvm-cov can
     // locate the file when reporting).

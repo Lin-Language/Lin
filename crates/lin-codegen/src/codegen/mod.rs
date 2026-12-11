@@ -33,6 +33,7 @@ mod data;
 use data::UpsertKey;
 mod intrinsics;
 mod rc;
+use rc::{UnwindItem, UnwindPad};
 mod r#match;
 mod debug_info;
 
@@ -1171,6 +1172,10 @@ impl<'ctx> Codegen<'ctx> {
         }
         use std::collections::HashMap as StdMap;
 
+        // An async boundary catches a fault that unwound through this frame: the cleanup of each instruction that
+        // can fault releases the references the frame still holds there.
+        let unwind_sets = if self.uses_async { Some(lin_ir::rc_exact::unwind_cleanup_sets(module)) } else { None };
+
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
@@ -1650,6 +1655,7 @@ impl<'ctx> Codegen<'ctx> {
             self.set_fallback_debug_location(func.id);
             let tested = anyval_tested_in_block(func);
             let statically_typed = boxed_temps_of_static_type(func);
+            let mut unwind_pads: Vec<UnwindPad<'ctx>> = Vec::new();
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -1671,6 +1677,34 @@ impl<'ctx> Codegen<'ctx> {
                 }
 
                 for (instr_idx, instr) in block.instructions.iter().enumerate() {
+                    builder_ext::set_unwind_site(None);
+                    if let Some(releases) = unwind_sets.as_ref().and_then(|m| m.get(&(func.id, block.id, instr_idx))) {
+                        let items: Vec<UnwindItem<'ctx>> = releases
+                            .iter()
+                            .filter_map(|r| {
+                                let v = *temp_map.get(&r.temp)?;
+                                let repr = func.repr_of(r.temp).clone();
+                                let owned = v.is_pointer_value()
+                                    && !v.into_pointer_value().is_const()
+                                    && !slice_byte_map.contains_key(&r.temp)
+                                    && (!r.shell || matches!(repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown));
+                                owned.then(|| UnwindItem { val: v, ty: r.ty.clone(), repr, count: r.count, shell: r.shell })
+                            })
+                            .collect();
+                        if !items.is_empty() {
+                            let key: Vec<(usize, u32, bool)> = items.iter().map(|i| (inkwell::values::AsValueRef::as_value_ref(&i.val) as usize, i.count, i.shell)).collect();
+                            let at = match unwind_pads.iter().position(|p| p.key == key) {
+                                Some(i) => i,
+                                None => {
+                                    let block = self.context.append_basic_block(llvm_fn, "unwind");
+                                    unwind_pads.push(UnwindPad { key, block, used: std::rc::Rc::new(std::cell::Cell::new(false)), items });
+                                    unwind_pads.len() - 1
+                                }
+                            };
+                            let pad = &unwind_pads[at];
+                            builder_ext::set_unwind_site(Some((pad.block, llvm_fn, pad.used.clone())));
+                        }
+                    }
                     // DWARF (--debug): attach this instruction's source line. The lowerer stamped a
                     // span per instruction in `instr_spans` (parallel to `instructions`); convert it
                     // to a DILocation scoped to this function's subprogram and set it as current so
@@ -4168,6 +4202,7 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 }
 
+                builder_ext::set_unwind_site(None);
                 // Record the block's actual exit LLVM block (may differ from its entry if
                 // an instruction emitted internal branches). The terminator below is emitted
                 // here, at the current position.
@@ -4335,6 +4370,7 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 }
             }
+            self.emit_unwind_pads(llvm_fn, func.id, unwind_pads);
         }
         // Don't leak the last function's `DILocation` into whatever the builder emits next.
         if self.debug_info.is_some() {
