@@ -255,6 +255,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub map_upsert_slot_bytes: FunctionValue<'ctx>,
     /// `lin_map_upsert_slot(map, key: LinString*, value_tag, is_new_out) -> *mut u8`: the plain-key twin.
     pub map_upsert_slot: FunctionValue<'ctx>,
+    /// `lin_map_upsert_slot_int(map, key: i64, value_tag, is_new_out) -> *mut u8`: the integer-key twin.
+    pub map_upsert_slot_int: FunctionValue<'ctx>,
     /// Cold path for the inline sealed-release when rc hits zero: walks heap fields and frees.
     /// `lin_sealed_drop_at_zero(ptr, size)`. Called after the inline dec reaches zero.
     pub sealed_drop_at_zero: FunctionValue<'ctx>,
@@ -566,6 +568,9 @@ impl<'ctx> RuntimeFns<'ctx> {
         let map_upsert_slot = decl("lin_map_upsert_slot", MemClass::Writer, module.add_function(
             "lin_map_upsert_slot",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i8_type.into(), ptr_type.into()], false), None));
+        let map_upsert_slot_int = decl("lin_map_upsert_slot_int", MemClass::Writer, module.add_function(
+            "lin_map_upsert_slot_int",
+            ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), i8_type.into(), ptr_type.into()], false), None));
 
         // lin_sealed_drop_at_zero(ptr, size: i64) -> void — heap-field walk + free after dec→0
         let sealed_drop_at_zero = decl("lin_sealed_drop_at_zero", MemClass::Opaque, module.add_function(
@@ -708,6 +713,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             map_set_bytes,
             map_upsert_slot_bytes,
             map_upsert_slot,
+            map_upsert_slot_int,
             sealed_drop_at_zero,
             sealed_free,
             sealed_drop_at_zero_depth,
