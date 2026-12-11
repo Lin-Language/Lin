@@ -252,3 +252,45 @@ close(total)
 "#;
     assert_eq!(run(src), vec!["6", "6"]);
 }
+
+#[test]
+fn test_range_reduce_counts_without_materialising_the_range() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, filter, reduce } from "std/iter"
+val lo: Int64 = 3
+val hi: Int64 = 8
+val r = range(0, 5)
+print(toString(range(0, 5).reduce(0, (a, x) => a + x)))
+print(toString(range(5, 0).reduce(0, (a, x) => a + x)))
+print(toString(range(-3, 2).reduce(0, (a, x) => a + x)))
+print(toString(range(2, 2).reduce(7, (a, x) => a + x)))
+print(toString(range(lo, hi).reduce(0i64, (a, x) => a + x)))
+print(toString(range(0, 6).map(x => x * 2).filter(x => x % 4 == 0).reduce(0i64, (a, x) => a + x)))
+print(toString(range(10, 14).reduce(0, (a, x, i) => a + x * i)))
+print(toString(range(10, 14).map((x, i) => x + i).reduce(0, (a, x) => a + x)))
+print(toString(r.reduce(0, (a, x) => a + x) + r.reduce(0, (a, x) => a + x)))
+print(toString(range(0, 5).map(x => x * x).reduce(0.5, (a, x) => a + x)))
+"#;
+    assert_eq!(run(src), vec!["10", "0", "-5", "7", "25", "12", "74", "52", "20", "30.5"]);
+}
+
+#[test]
+fn test_map_preallocates_the_result_without_changing_it() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map } from "std/iter"
+import { length } from "std/array"
+type P = { "id": Int32, "w": Int32 }
+val empty: Int32[] = []
+val big: Int32[] = range(0, 1100000).map(i => i)
+val recs: P[] = big.map(i => { "id": i, "w": i % 7 })
+val names: String[] = range(0, 5).map(i => "n${toString(i)}")
+print(toString(length(empty.map(x => x + 1))))
+print(toString(length(recs)))
+print(toString(recs[1099999]["id"]))
+print(toString(big.map(x => x * 2)[1099999]))
+print(names.map(s => s)[4])
+"#;
+    assert_eq!(run(src), vec!["0", "1100000", "1099999", "2199998", "n4"]);
+}
