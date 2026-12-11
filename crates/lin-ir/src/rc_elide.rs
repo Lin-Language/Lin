@@ -1311,7 +1311,9 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Ve
             };
             // substituting `src` for `dst` must not put a boxed temp where a flat `Scalar | Null` is expected (or the
             // reverse): the flat decision is made before this pass, and a clone between the two is a representation change
-            if func.repr_of(dst).is_flat_nullable() != func.repr_of(src).is_flat_nullable() {
+            if func.repr_of(dst).is_flat_nullable() != func.repr_of(src).is_flat_nullable()
+                || func.repr_of(dst).is_flat_box() != func.repr_of(src).is_flat_box()
+            {
                 continue;
             }
 

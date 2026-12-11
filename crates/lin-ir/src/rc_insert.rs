@@ -1441,7 +1441,12 @@ fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Wr
 /// What the definition of a boxed-union temp gives the function.
 fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
     use Instruction::*;
+    let pair = |t: &Temp| matches!(func.repr_of(*t), crate::repr::Repr::FlatBox { .. });
     match instr {
+        Coerce { dst, src, .. } if pair(dst) => {
+            if pair(src) { Def::Alias } else { Def::Owned }
+        }
+        CloneBox { dst, .. } if pair(dst) => Def::Owned,
         Copy { .. } | Bind { .. } => Def::Alias,
         Phi { .. } => Def::Phi,
         Coerce { dst, src, from_ty, to_ty } => match conv::plan(from_ty, to_ty) {
@@ -1519,7 +1524,7 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
             }
         }
         CloneBox { dst, src, .. } => {
-            if is_union(func, *src) && matches!(func.repr_of(*src), crate::repr::Repr::Boxed(_)) {
+            if is_union(func, *src) && matches!(func.repr_of(*src), crate::repr::Repr::Boxed(_) | crate::repr::Repr::FlatBox { .. }) {
                 match cx.clone_views.get(dst) {
                     Some(container) => Def::View(*container),
                     None => Def::Owned,

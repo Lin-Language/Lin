@@ -671,16 +671,63 @@ impl<'ctx> Codegen<'ctx> {
                 // general read below.
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                 let want_desc = self.sumnode_descriptor(result_ty);
-                let fast_fn = self.get_or_declare_fn("lin_array_get_sumnode",
-                    ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into(), ptr_ty.into()], false));
-                let fast = self.builder.call(fast_fn, &[container.into(), idx.into(), want_desc.into()], "ir_aget_kp")
-                    .try_as_basic_value().unwrap_basic();
-                let fast_bb = self.builder.get_insert_block().unwrap();
-                let fast_i = self.builder.ptr_to_int(fast.into_pointer_value(), self.context.i64_type(), "ir_aget_kp_i");
-                let hit = self.builder.int_compare(IntPredicate::NE, fast_i, self.context.i64_type().const_zero(), "ir_aget_kp_hit");
+                // The keep-packed hit is checked inline (`lin_array_get_sumnode`'s test: a non-null tagged
+                // `0xFF` array, an in-bounds slot holding a `TAG_SUMNODE` node of this descriptor), so the hot
+                // read is a handful of loads and one retain with no call. Any failed check takes the general
+                // read below.
+                let i64_ty = self.context.i64_type();
+                let i8_ty = self.context.i8_type();
                 let slow_bb = self.context.append_basic_block(llvm_fn, "ir_aget_slow");
                 let merge_bb = self.context.append_basic_block(llvm_fn, "ir_aget_merge");
-                self.builder.conditional_branch(hit, merge_bb, slow_bb);
+                let hdr_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_hdr");
+                let slot_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_slot");
+                let node_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_node");
+                let desc_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_desc");
+                let hit_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_hit");
+                let cont_p = container.into_pointer_value();
+                let arr_i = self.builder.ptr_to_int(cont_p, i64_ty, "ir_aget_kp_arr");
+                let arr_null = self.builder.int_compare(IntPredicate::EQ, arr_i, i64_ty.const_zero(), "ir_aget_kp_null");
+                self.builder.conditional_branch(arr_null, slow_bb, hdr_bb);
+                self.builder.position_at_end(hdr_bb);
+                let off = |n: u64| i64_ty.const_int(n, false);
+                let elem_tag_p = unsafe { self.builder.gep(i8_ty, cont_p, &[off(4)], "ir_aget_kp_etp") };
+                let elem_tag = self.builder.load(i8_ty, elem_tag_p, "ir_aget_kp_et").into_int_value();
+                let tagged_arr = self.builder.int_compare(IntPredicate::EQ, elem_tag, i8_ty.const_int(0xFF, false), "ir_aget_kp_tagged");
+                let len_p = unsafe { self.builder.gep(i8_ty, cont_p, &[off(8)], "ir_aget_kp_lenp") };
+                let len = self.builder.load(i64_ty, len_p, "ir_aget_kp_len").into_int_value();
+                let data_p = unsafe { self.builder.gep(i8_ty, cont_p, &[off(24)], "ir_aget_kp_datap") };
+                let data = self.builder.load(ptr_ty, data_p, "ir_aget_kp_data").into_pointer_value();
+                let idx_iv = idx;
+                let is_neg = self.builder.int_compare(IntPredicate::SLT, idx_iv, i64_ty.const_zero(), "ir_aget_kp_neg");
+                let wrapped = self.builder.int_add(len, idx_iv, "ir_aget_kp_wrap");
+                let at = self.builder.select(is_neg, wrapped, idx_iv, "ir_aget_kp_at").into_int_value();
+                let in_bounds = self.builder.int_compare(IntPredicate::ULT, at, len, "ir_aget_kp_inb");
+                let ok1 = self.builder.and(tagged_arr, in_bounds, "ir_aget_kp_ok1");
+                self.builder.conditional_branch(ok1, slot_bb, slow_bb);
+                self.builder.position_at_end(slot_bb);
+                let byte_off = self.builder.int_mul(at, off(16), "ir_aget_kp_boff");
+                let slot = unsafe { self.builder.gep(i8_ty, data, &[byte_off], "ir_aget_kp_slot") };
+                let slot_tag = self.builder.load(i8_ty, slot, "ir_aget_kp_st").into_int_value();
+                let is_sum = self.builder.int_compare(IntPredicate::EQ, slot_tag, i8_ty.const_int(lin_common::tags::TAG_SUMNODE as u64, false), "ir_aget_kp_issum");
+                self.builder.conditional_branch(is_sum, node_bb, slow_bb);
+                self.builder.position_at_end(node_bb);
+                let node_p = unsafe { self.builder.gep(i8_ty, slot, &[off(8)], "ir_aget_kp_nodep") };
+                let node = self.builder.load(ptr_ty, node_p, "ir_aget_kp_node").into_pointer_value();
+                let node_i = self.builder.ptr_to_int(node, i64_ty, "ir_aget_kp_node_i");
+                let node_nn = self.builder.int_compare(IntPredicate::NE, node_i, i64_ty.const_zero(), "ir_aget_kp_nn");
+                self.builder.conditional_branch(node_nn, desc_bb, slow_bb);
+                self.builder.position_at_end(desc_bb);
+                let desc_p = unsafe { self.builder.gep(i8_ty, node, &[off(8)], "ir_aget_kp_descp") };
+                let desc = self.builder.load(ptr_ty, desc_p, "ir_aget_kp_desc").into_pointer_value();
+                let desc_i = self.builder.ptr_to_int(desc, i64_ty, "ir_aget_kp_desc_i");
+                let want_i = self.builder.ptr_to_int(want_desc, i64_ty, "ir_aget_kp_want_i");
+                let same_desc = self.builder.int_compare(IntPredicate::EQ, desc_i, want_i, "ir_aget_kp_same");
+                self.builder.conditional_branch(same_desc, hit_bb, slow_bb);
+                self.builder.position_at_end(hit_bb);
+                self.emit_rc_retain_inline(node);
+                let fast: BasicValueEnum<'ctx> = node.into();
+                let fast_bb = self.builder.get_insert_block().unwrap();
+                self.builder.unconditional_branch(merge_bb);
                 self.builder.position_at_end(slow_bb);
                 let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
