@@ -57541,6 +57541,8 @@ print("${{label}}${{local()}}")
     if let Some(asan) = run_asan_case_full(&src, None, true, true, false) {
         assert_eq!(asan, out);
     }
+}
+
 /// #692: a sum literal assigned to a sum-typed `var`, or returned from an un-annotated `reduce`
 /// callback whose accumulator is a sum, is built straight into a packed node. Each step costs about one
 /// allocation (the node), not a sealed record plus a materialized and re-projected chain.
