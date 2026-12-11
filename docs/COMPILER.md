@@ -21,7 +21,7 @@ source.lin
   └─ cc link       Linker          .o + liblin_runtime.a → native binary
 ```
 
-The orchestration lives in `crates/lin-compile/src/lib.rs`. **`LinIR` (`lin-ir`) is the sole lowering path**: `lin-codegen` consumes the flat `LinModule`, never `TypedModule` directly. (A legacy TypedAST-direct backend existed behind `LIN_USE_IR=0`; it was removed once the IR path reached parity, shrinking `codegen.rs` from ~7,700 lines to a module tree — see Stage 5.)
+The orchestration lives in `crates/lin-compile/src/lib.rs`. Once every module of the program is lowered, the entry module and each imported module (stdlib included) go through one post-lowering pass list, `lin_ir::pipeline::run`: shell-free resolution, ownership insertion, RC elision, escape analysis, redundant-read elimination, box/unbox cancellation, closure-return unboxing, bounds-check elision, the two map fusions, and the flat-nullable assertion. There is no per-module reduced list; a pass that cannot run on imports would be switched off inside `pipeline::run` with the reason written there. **`LinIR` (`lin-ir`) is the sole lowering path**: `lin-codegen` consumes the flat `LinModule`, never `TypedModule` directly. (A legacy TypedAST-direct backend existed behind `LIN_USE_IR=0`; it was removed once the IR path reached parity, shrinking `codegen.rs` from ~7,700 lines to a module tree — see Stage 5.)
 
 ---
 

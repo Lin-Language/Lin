@@ -427,8 +427,8 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // site; in debug builds also asserts the Stage-2 oracle (new analysis == old type
         // predicates) + the soundness verifier.
         // Ownership conventions: `infer_conventions` annotates each IR function with its per-param /
-        // per-return conventions. When `LIN_OWNERSHIP_SHADOW` is set, the verifier runs over the lowered
-        // IR and hard-rejects UnauditedIntrinsic violations (also enforced by codegen verify_module).
+        // per-return conventions, which `rc_elide` (via `lin_ir::pipeline::run`) reads. When
+        // `LIN_OWNERSHIP_SHADOW` is set, the verifier runs over the lowered IR and hard-rejects UnauditedIntrinsic violations (also enforced by codegen verify_module).
         lin_ir::union_roundtrip::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);
         if std::env::var("LIN_OWNERSHIP_SHADOW").is_ok() {
