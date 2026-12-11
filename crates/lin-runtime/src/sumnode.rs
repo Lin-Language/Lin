@@ -523,7 +523,7 @@ unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(DropChild))
 /// too or it stays mortal and is freeable while shared read-only across threads (cross-thread UAF).
 /// Idempotent (inert once IMMORTAL_RC). Null-safe.
 #[no_mangle]
-pub unsafe extern "C" fn lin_sumnode_freeze(ptr: *mut u8) {
+pub unsafe extern "C-unwind" fn lin_sumnode_freeze(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }

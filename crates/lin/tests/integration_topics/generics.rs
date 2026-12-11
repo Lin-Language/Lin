@@ -78,3 +78,40 @@ print(toString(f(["a"])))
     let (_, out) = run_with_spec_budget(src, "1");
     assert_eq!(out, vec!["s", "5", "5"]);
 }
+
+#[test]
+fn test_boxed_generic_original_with_concrete_fused_chain_builds_and_runs() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, reduce, range } from "std/iter"
+import { length } from "std/array"
+val f = <T>(xs: T[]): Int32 => range(0, 4).map(i => i * 2).reduce(0, (a, b) => a + b)
+val g = <T>(xs: T[]): Int32 => range(0, 4).map(i => i * 2).reduce(0, (a, b) => a + b) + xs.map(x => 1).length()
+print(toString(f([1])))
+print(toString(f(["a", "b"])))
+print(toString(g([1])))
+print(toString(g(["a", "b"])))
+print(toString(g([1.5])))
+"#;
+    let (_, out) = run_with_spec_budget(src, "1");
+    assert_eq!(out, vec!["12", "12", "13", "14", "13"]);
+}
+
+#[test]
+fn test_boxed_original_calls_depending_on_type_params_and_boxed_fallback_children() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { length } from "std/array"
+val ident = <T>(x: T): T => x
+val dep = <T>(xs: T[]): Int32 => ident(xs.map(x => 1).length())
+val inner = <T>(xs: T[]): Int32 => ident(ident(5)) + ident(ident(7))
+print(toString(dep([1])))
+print(toString(dep(["a", "b"])))
+print(toString(inner([1])))
+print(toString(inner(["a"])))
+print(toString(inner([true])))
+"#;
+    let (_, out) = run_with_spec_budget(src, "1");
+    assert_eq!(out, vec!["1", "2", "12", "12", "12"]);
+}
