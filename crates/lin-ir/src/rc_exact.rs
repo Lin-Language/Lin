@@ -1345,7 +1345,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             // (codegen `FieldSet`), so the source stays owned and is released at scope exit; only the
             // map-backed setter takes the reference over.
             Instruction::FieldSet { value, obj_ty, .. } => {
-                if !crate::lower::is_sealed_scalar_repr(obj_ty) {
+                if !crate::lower::field_set_borrows_value(obj_ty) {
                     consume_if_heap(cx, &mut st, *value, block, sink, "a field store")
                 }
             }

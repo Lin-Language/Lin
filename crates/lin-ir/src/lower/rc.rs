@@ -121,6 +121,12 @@ pub(crate) fn is_sealed_scalar_repr(ty: &Type) -> bool {
     crate::repr::sealed_fields(ty).is_some()
 }
 
+/// True when a `FieldSet` into `obj_ty` leaves the stored value owned by its source: a packed record
+/// retains the new field and releases the old, and a sum node's setter retains likewise.
+pub(crate) fn field_set_borrows_value(obj_ty: &Type) -> bool {
+    is_sealed_scalar_repr(obj_ty) || crate::repr::sum_type_eligible(obj_ty)
+}
+
 /// True when `ty` is `Array(elem)` whose element is a packed-sealed record (the PackedSealedArray
 /// gate). Delegates to the canonical `Type::sealed_array_elem` via `crate::repr`.
 /// The function name is kept for call-site stability.
