@@ -3,6 +3,50 @@
 #[allow(unused_imports)]
 use super::*;
 
+const STRING_RETURN_CLOSURE_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { async, await } from "std/async"
+val mk = (prefix: String): (Int64) => String => (x: Int64): String => "${prefix}${toString(x % 10)}"
+val echo = (s: String): () => String => (): String => s
+val pick = (a: String, b: String): (Boolean) => String => (c: Boolean): String => if c then a else b
+val fs: ((Int64) => String)[] = [mk("a"), mk("bb")]
+val opaque = (g: Function, v: Int64): Int64 => g(v).length()
+val e = echo("kept")
+val p = pick("yes", "no")
+var total: Int64 = 0
+range(0, 600).for(i =>
+  total = total + fs[i % 2](i).length() + e().length() + p(i % 2 == 0).length()
+)
+print(toString(total))
+print(e())
+print(fs[1](37))
+print(toString(opaque(fs[0], 5)))
+print(await(async(() => fs[1](9))))
+print(toString(e() == "kept"))
+"#;
+
+#[test]
+fn test_string_returning_anonymous_closure_returns_the_owned_string() {
+    let out = run(STRING_RETURN_CLOSURE_SRC);
+    assert_eq!(out.len(), 6);
+    assert_eq!(out[0], "5400");
+    assert_eq!(&out[1..], ["kept", "bb7", "2", "bb9", "true"]);
+}
+
+#[test]
+fn test_string_returning_anonymous_closure_does_not_allocate_or_leak_per_call() {
+    let src = STRING_RETURN_CLOSURE_SRC;
+    let ir = build_ir(src);
+    assert!(!ir.contains("__cls_typedu_"), "the typed entry should be the body itself");
+    let few = leak_counts_with_leak_runtime_env(src, "str_ret_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&src.replace("range(0, 600)", "range(0, 1200)"), "str_ret_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "string-returning closures leaked per call");
+    }
+}
+
 // A capturing closure held in a `frozen` record is sealed, so a worker calling it never frees it
 // under the main thread (checked under ASan).
 #[test]
