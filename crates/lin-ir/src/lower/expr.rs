@@ -91,6 +91,33 @@ pub(crate) fn widen_narrowed_sum_local(a: &TypedExpr, builder: &FuncBuilder) -> 
     Some(w)
 }
 
+/// `Some(a')` — `a` re-typed at its slot's STORED sum type — when `a` is a local read of a `*SumNode`
+/// slot narrowed to ONE variant record of that sum (an `is V` arm). A consumer that takes the whole
+/// sum's node as is (a call param of the sum or `S | Null`) reuses the node instead of converting it
+/// into the variant record and back, which a variant with nullable sum children cannot do at all
+/// (it has no sealed layout).
+pub(crate) fn widen_narrowed_variant_local(a: &TypedExpr, builder: &FuncBuilder) -> Option<TypedExpr> {
+    let TypedExpr::LocalGet { slot, ty, .. } = a else { return None };
+    let stored = builder.temp_types.get(builder.slots.get(slot)?)?;
+    if !crate::repr::sum_type_eligible(stored) {
+        return None;
+    }
+    let key = crate::repr::sum_type_discriminant_of(stored)?;
+    let (Type::Object { fields, .. }, Type::Union(variants)) = (ty, stored) else { return None };
+    let Some(Type::StrLit(d)) = fields.get(&key) else { return None };
+    let is_variant = variants.iter().any(|v| {
+        matches!(v, Type::Object { fields: vf, .. } if matches!(vf.get(&key), Some(Type::StrLit(x)) if x == d))
+    });
+    if !is_variant {
+        return None;
+    }
+    let mut w = a.clone();
+    if let TypedExpr::LocalGet { ty, .. } = &mut w {
+        *ty = stored.clone();
+    }
+    Some(w)
+}
+
 /// ADR-128: a raw `String` / `Int32` slot read at a literal union it was flow-narrowed to
 /// (`if c is StopId then c` with `c: String` and `StopId = "r" | "o"`). A literal union is a boxed
 /// union while its base type is unboxed, so the narrowed read must box (`Box` in the conversion
@@ -2633,7 +2660,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             builder.emit(Instruction::HasPattern {
                 dst,
                 val: val_temp,
-                pattern: HasDesc { required_fields, require_object: matches!(pattern, TypedPattern::Object { .. }) },
+                pattern: HasDesc { required_fields, require_object: matches!(pattern, TypedPattern::Object { .. }), str_fields: vec![] },
             });
             dst
         }
@@ -3002,10 +3029,13 @@ fn lower_boxed_elem_chain(e: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut Lo
 ///  - `set_sealed_elem_into_tagged`: a packed record into a boxed (map / object / tagged-array) slot is
 ///    materialised into a fresh box;
 ///  - `nr_into_dynamic_slot`: a raw nullable sealed record into a dynamic slot is boxed by codegen.
+///  - a sum node into a map is materialised and boxed (`emit_map_set`, sum arm).
 /// (The third carve-out, `sum_slot_store`, rewrites the stored value into a fresh box that the array MOVES in, so
 /// the IR's `IndexSet` already consumes its own temp: nothing to share there.)
 pub(crate) fn index_set_source_stays_owned(obj_ty: &Type, val_ty: &Type) -> bool {
     (is_sealed_scalar_repr(val_ty) && !is_sealed_scalar_array(obj_ty))
+        // a sum node stored into a map is materialised into a map and boxed (`emit_map_set`'s sum arm); the node stays owned
+        || (matches!(obj_ty, Type::Map { .. }) && crate::repr::sum_type_eligible(val_ty))
         || ((is_nullable_sealed_record(val_ty) || crate::repr::is_named_nullable_union(val_ty))
             && index_set_dynamic_container(obj_ty))
 }

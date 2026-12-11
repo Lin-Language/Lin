@@ -669,6 +669,9 @@ pub struct HasDesc {
     /// An object pattern: the value must be an object even when no field is required (`has {}`, or
     /// `is { "f": f }` over nullable fields only), so a `String` does not match it (#571).
     pub require_object: bool,
+    /// `(key, literal)` string-valued discriminants (`{ "type": "error" }`): the field must be present and
+    /// equal to the literal. Folded into the object test so no boxed literal or field read is built.
+    pub str_fields: Vec<(String, String)>,
 }
 
 /// Unary operators.
@@ -890,12 +893,6 @@ pub struct LinModule {
 }
 
 impl LinModule {
-    /// Some function of the module calls an intrinsic that spawns an async boundary.
-    pub fn spawns_threads(&self) -> bool {
-        self.functions.iter().any(|f| {
-            f.blocks.iter().any(|b| b.instructions.iter().any(|i| matches!(i, Instruction::CallIntrinsic { intrinsic, .. } if intrinsic.spawns_threads())))
-        })
-    }
 
     pub fn function(&self, id: FuncId) -> Option<&LinFunction> {
         self.functions.iter().find(|f| f.id == id)
@@ -917,4 +914,52 @@ impl LinModule {
 /// via this predicate (adding them would double-retain match scrutinees and leak the tree).
 pub fn is_concrete_rc_ty(ty: &Type) -> bool {
     lin_check::classify::classify(ty).is_concrete_rc()
+}
+
+/// Whether the program really spawns an async boundary: some function reachable from the entry module's top level
+/// (through direct calls, closures, named imports, and the init of every module whose code is reached) calls an
+/// intrinsic that does. Merely importing a library that can spawn does not count. `modules` is the entry module
+/// first, then the imports.
+pub fn program_spawns_threads(modules: &[&LinModule]) -> bool {
+    use std::collections::{HashSet, VecDeque};
+    let mut by_name: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (m, module) in modules.iter().enumerate() {
+        for (f, func) in module.functions.iter().enumerate() {
+            if let Some(n) = &func.name {
+                by_name.entry(n.as_str()).or_insert((m, f));
+            }
+        }
+    }
+    let init_of = |m: usize| modules[m].functions.iter().position(|f| f.id == FuncId(0));
+    let mut seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut reached_modules: HashSet<usize> = HashSet::new();
+    let mut work: VecDeque<(usize, usize)> = VecDeque::new();
+    if let Some(f) = init_of(0) {
+        work.push_back((0, f));
+    }
+    while let Some((m, f)) = work.pop_front() {
+        if !seen.insert((m, f)) {
+            continue;
+        }
+        if reached_modules.insert(m) {
+            if let Some(init) = init_of(m) {
+                work.push_back((m, init));
+            }
+        }
+        let module = modules[m];
+        let local = |id: FuncId| module.functions.iter().position(|g| g.id == id).map(|g| (m, g));
+        for instr in modules[m].functions[f].blocks.iter().flat_map(|b| b.instructions.iter()) {
+            match instr {
+                Instruction::CallIntrinsic { intrinsic, .. } if intrinsic.spawns_threads() => return true,
+                Instruction::Call { callee: CallTarget::Direct(id), .. } | Instruction::MakeClosure { func: id, .. } => {
+                    work.extend(local(*id));
+                }
+                Instruction::Call { callee: CallTarget::Named(n), .. } | Instruction::MakeNamedClosure { sym: n, .. } => {
+                    work.extend(by_name.get(n.as_str()).copied());
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }

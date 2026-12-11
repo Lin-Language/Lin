@@ -5,3 +5,4 @@ mod eq;
 mod index;
 pub(crate) use index::UpsertKey;
 mod object;
+pub(crate) use object::KeepSum;

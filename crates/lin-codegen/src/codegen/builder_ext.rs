@@ -79,7 +79,22 @@ fn callee_may_unwind(f: FunctionValue<'_>) -> bool {
     if name.starts_with("lin_") {
         return UNWINDING_RUNTIME_FNS.binary_search(&&*name).is_ok();
     }
-    !matches!(&*name, "memcmp" | "memcpy" | "memmove" | "exit" | "abort" | "retain_sealed_payload_fields")
+    !matches!(
+        &*name,
+        "memcmp"
+            | "memcpy"
+            | "memmove"
+            | "memset"
+            | "malloc"
+            | "calloc"
+            | "realloc"
+            | "free"
+            | "strlen"
+            | "exit"
+            | "abort"
+            | "rust_eh_personality"
+            | "retain_sealed_payload_fields"
+    )
 }
 
 /// The cleanup block a call emitted at the builder's position must unwind to, if one is active.
