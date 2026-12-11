@@ -389,6 +389,24 @@ print(if await(t) is Error then "t-error" else "t-ok")
 }
 
 #[test]
+fn test_sum_read_back_from_an_untyped_object_does_not_leak_per_call() {
+    // `cursor["node"]` reads a sum out of a record held as a boxed map: a new +1 node per read.
+    assert_no_per_call_leak(|n| format!(r#"import {{ range, for }} from "std/iter"
+type Num = {{ "kind": "num", "value": Int32 }}
+type Add = {{ "kind": "add", "l": Expr, "r": Expr }}
+type Expr = Num | Add
+val run = (i: Int32): Int32 =>
+  val tree: Expr = {{ "kind": "add", "l": {{ "kind": "num", "value": i }}, "r": {{ "kind": "num", "value": 1 }} }}
+  val cursor = {{ "node": tree, "pos": i }}
+  val back: Expr = cursor["node"]
+  match back
+    is Num => back["value"]
+    is Add => 2
+range(0, {n}).for(i => run(i))
+"#), "sum_untyped_obj");
+}
+
+#[test]
 fn test_sum_node_stored_into_a_map_does_not_leak_per_call() {
     // `m[k] = node` materialises the node into a map; the node itself stays owned by the caller.
     assert_no_per_call_leak(|n| format!(r#"import {{ range, for }} from "std/iter"

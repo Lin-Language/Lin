@@ -200,7 +200,7 @@ pub(crate) fn try_lower_sum_field_read(
     let recv = sum_field_read_receiver(object, builder, ctx)?;
     let recv_ty = recv.ty();
     let nullable_recv = is_nullable_sum(&recv_ty);
-    let sum_ty = crate::repr::nullable_sum(&recv_ty).unwrap_or_else(|| recv_ty.clone());
+    let sum_ty = Type::sum_canon(&crate::repr::nullable_sum(&recv_ty).unwrap_or_else(|| recv_ty.clone()));
     let disc_key = crate::repr::sum_type_discriminant_of(&sum_ty)?;
     let self_name = crate::repr::sum_recursive_self_name(&sum_ty);
     let Type::Union(variants) = &sum_ty else { return None };
@@ -2657,6 +2657,26 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             };
             let key_ty = key.ty();
             let val_ty = value.ty();
+            // SUM-NODE FIELD WRITE: `a["f"] = v` with `a` a sum-typed place the checker narrowed to one
+            // variant. The write goes into the node's own payload slot (the setter retains the new value
+            // and releases the old), so the source stays owned like a packed-record field write.
+            if crate::repr::sum_type_eligible(obj_ty) {
+                if let TypedExpr::StringLit(name, _, _) = key.as_ref() {
+                    let obj_temp = lower_expr(object, builder, ctx);
+                    let (val_temp, val_ty) = match value.as_ref() {
+                        TypedExpr::Coerce { expr, to, .. } => (lower_value_into_slot(expr, to, builder, ctx), to.clone()),
+                        other => (lower_expr(value, builder, ctx), other.ty()),
+                    };
+                    builder.emit(Instruction::FieldSet {
+                        object: obj_temp,
+                        field: name.clone(),
+                        value: val_temp,
+                        obj_ty: obj_ty.clone(),
+                        val_ty,
+                    });
+                    return val_temp;
+                }
+            }
             // SEALED-RECORD FIELD WRITE (the write counterpart of the FieldGet fast path above):
             // `rec["field"] = value` over a sealed-scalar record with a compile-time string key that
             // names a STATICALLY PRESENT field → a constant-offset packed-struct store (codegen
