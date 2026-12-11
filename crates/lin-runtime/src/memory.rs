@@ -228,6 +228,18 @@ pub(crate) unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
 /// Atomic init-flag: 0=unchecked, 1=checked.
 static RC_COUNT_CHECKED: AtomicBool = AtomicBool::new(false);
 
+/// `lin_rc_retain` for runtime callers: the same effect without the call, the lazy-init check once
+/// it has run, or the statistics store unless `LIN_RC_COUNT` is on.
+#[inline(always)]
+pub(crate) unsafe fn rc_retain_inline(ptr: *mut u32) {
+    if !RC_COUNT_CHECKED.load(Ordering::Relaxed) || RC_COUNT_ENABLED.load(Ordering::Relaxed) {
+        return lin_rc_retain(ptr);
+    }
+    if !ptr.is_null() && *ptr < crate::string::IMMORTAL_RC {
+        *ptr += 1;
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn lin_rc_retain(ptr: *mut u32) {
     // Lazy init: check env var exactly once.
