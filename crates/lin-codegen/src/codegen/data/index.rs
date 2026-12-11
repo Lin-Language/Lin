@@ -1173,8 +1173,14 @@ impl<'ctx> Codegen<'ctx> {
                 &[map_ptr.into(), int_key.into(), stack_tagged.into()], "");
             return;
         }
-        let val_is_fresh_box = !Self::is_union_type(val_ty);
-        let val_tagged = if val_is_fresh_box {
+        // A flat-nullable union (`Int64 | Null` as `{ i1, i64 }`) is not a `TaggedVal*`: materialise a
+        // fresh owned box for the call and release it afterwards, like a concrete value.
+        let flat_union = Self::is_union_type(val_ty) && value.is_struct_value();
+        let val_is_fresh_box = !Self::is_union_type(val_ty) || flat_union;
+        let val_tagged = if flat_union {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            self.materialize_flat_union_if_needed(value, val_ty, llvm_fn)
+        } else if val_is_fresh_box {
             self.box_for_slot(value, val_ty, elem_ty)
         } else { value };
         self.builder.call(self.rt.map_set_int,
@@ -1237,7 +1243,8 @@ impl<'ctx> Codegen<'ctx> {
         // The old_tv alloca holds a `{tag: i8, _pad: [0;7], payload: i64}` = 16 bytes.
         // We use two adjacent stores: tag@+0, payload@+8.
         let old_tv_alloca: inkwell::values::PointerValue<'ctx> = self.entry_block_alloca(
-            self.context.i8_type().array_type(16), "gs_old_tv");
+            self.context.struct_type(&[self.context.i8_type().array_type(8).into(), i64_ty.into()], false),
+            "gs_old_tv");
 
         // Emit the single probe.
         let tag_v = i8_ty.const_int(value_tag as u64, false);
@@ -1250,6 +1257,11 @@ impl<'ctx> Codegen<'ctx> {
             UpsertKey::Str(key_ptr) => self.builder.call(
                 self.rt.map_upsert_slot,
                 &[map_ptr.into(), key_ptr.into(), tag_v.into(), is_new_alloca.into()],
+                "gs_slot",
+            ),
+            UpsertKey::Int(key_i64) => self.builder.call(
+                self.rt.map_upsert_slot_int,
+                &[map_ptr.into(), key_i64.into(), tag_v.into(), is_new_alloca.into()],
                 "gs_slot",
             ),
         }.try_as_basic_value().unwrap_basic().into_pointer_value();
@@ -1284,6 +1296,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.rt.map_get_bytes, &[map_ptr.into(), data_ptr.into(), key_len.into()], "gs_plain_get"),
             UpsertKey::Str(key_ptr) => self.builder.call(
                 self.rt.map_get, &[map_ptr.into(), key_ptr.into()], "gs_plain_get"),
+            UpsertKey::Int(key_i64) => self.emit_map_get_int(map_ptr, key_i64, "gs_plain_get"),
         }.try_as_basic_value().unwrap_basic().into_pointer_value();
         let got_i = self.builder.ptr_to_int(got, i64_ty, "gs_got_i");
         let got_null = self.builder.int_compare(IntPredicate::EQ, got_i, i64_ty.const_zero(), "gs_got_null");
@@ -1643,8 +1656,32 @@ impl<'ctx> Codegen<'ctx> {
                     // (clone of a union value, or the +1 the IR took for a concrete heap value), so
                     // the IR's uniform `op_consumes_union = false` holds on both branches.
                     let idx = self.array_index_to_i64(key, key_ty);
-                    self.emit_array_set_owned_box(container, idx, value, val_ty);
-                    self.builder.unconditional_branch(mrg);
+                    let int_map_elem = match obj_ty {
+                        Type::Union(vs) => vs.iter().find_map(|v| match v {
+                            Type::Map { key: k, value: e, .. } if k.is_integer() => Some(e.as_ref().clone()),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    let could_be_array = matches!(obj_ty, Type::Union(vs)
+                        if vs.iter().any(|v| matches!(v, Type::Array(_) | Type::FixedArray(_)) || v.is_any_val()));
+                    if let (Some(elem_ty), true) = (int_map_elem, could_be_array) {
+                        // An array or an int-keyed map at runtime: dispatch on the receiver's tag.
+                        let tag = self.builder.call(self.rt.get_tag, &[obj.into()], "iset_rtag").try_as_basic_value().unwrap_basic().into_int_value();
+                        let is_arr = self.builder.int_compare(IntPredicate::EQ, tag, i8t.const_int(TAG_ARRAY as u64, false), "iset_is_arr");
+                        let arr_b = self.context.append_basic_block(llvm_fn, "iset_ukey_arr");
+                        let imap_b = self.context.append_basic_block(llvm_fn, "iset_ukey_map");
+                        self.builder.conditional_branch(is_arr, arr_b, imap_b);
+                        self.builder.position_at_end(arr_b);
+                        self.emit_array_set_owned_box(container, idx, value, val_ty);
+                        self.builder.unconditional_branch(mrg);
+                        self.builder.position_at_end(imap_b);
+                        self.emit_map_set_int(container, idx.into(), value, val_ty, &elem_ty, val_repr);
+                        self.builder.unconditional_branch(mrg);
+                    } else {
+                        self.emit_array_set_owned_box(container, idx, value, val_ty);
+                        self.builder.unconditional_branch(mrg);
+                    }
                     self.builder.position_at_end(str_b);
                     let key_str = self.builder.call(self.rt.unbox_ptr, &[key.into()], "iset_key_unbox").try_as_basic_value().unwrap_basic();
                     self.emit_obj_or_map_set(obj, container, key_str, value, val_ty, obj_ty);
@@ -1675,7 +1712,31 @@ impl<'ctx> Codegen<'ctx> {
                             Type::Map { value: e, .. } => (**e).clone(),
                             _ => Type::TypeVar(u32::MAX),
                         };
-                        self.emit_map_set_int(container, i64_key.into(), value, val_ty, &elem_ty, val_repr);
+                        // A union that ALSO has an array member holds an array or a map at runtime: dispatch
+                        // on the receiver's tag, as the read (`emit_union_get_int`) does, instead of
+                        // writing an array as if it were a `LinMap`.
+                        let could_be_array = matches!(obj_ty, Type::Union(vs)
+                            if vs.iter().any(|v| matches!(v, Type::Array(_) | Type::FixedArray(_)) || v.is_any_val()));
+                        if could_be_array {
+                            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                            let i8t = self.context.i8_type();
+                            let tag = self.builder.call(self.rt.get_tag, &[obj.into()], "iset_rtag").try_as_basic_value().unwrap_basic().into_int_value();
+                            let is_arr = self.builder.int_compare(IntPredicate::EQ, tag, i8t.const_int(TAG_ARRAY as u64, false), "iset_is_arr");
+                            let arr_b = self.context.append_basic_block(llvm_fn, "iset_union_arr");
+                            let map_b = self.context.append_basic_block(llvm_fn, "iset_union_map");
+                            let mrg = self.context.append_basic_block(llvm_fn, "iset_union_mrg");
+                            self.builder.conditional_branch(is_arr, arr_b, map_b);
+                            self.builder.position_at_end(arr_b);
+                            let idx = self.array_index_to_i64(key, key_ty);
+                            self.emit_array_set_owned_box(container, idx, value, val_ty);
+                            self.builder.unconditional_branch(mrg);
+                            self.builder.position_at_end(map_b);
+                            self.emit_map_set_int(container, i64_key.into(), value, val_ty, &elem_ty, val_repr);
+                            self.builder.unconditional_branch(mrg);
+                            self.builder.position_at_end(mrg);
+                        } else {
+                            self.emit_map_set_int(container, i64_key.into(), value, val_ty, &elem_ty, val_repr);
+                        }
                     } else {
                         // Concrete int key on a dynamic (AnyVal / union) container: the destination may
                         // be tagged, flat, sealed or out of range, so let the runtime decide ownership.
@@ -2971,4 +3032,5 @@ impl<'ctx> Codegen<'ctx> {
 pub(crate) enum UpsertKey<'ctx> {
     Bytes(BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>),
     Str(BasicValueEnum<'ctx>),
+    Int(inkwell::values::IntValue<'ctx>),
 }

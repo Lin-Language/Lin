@@ -1956,9 +1956,12 @@ impl<'ctx> Codegen<'ctx> {
                     && val.is_pointer_value()
                     && Self::is_union_type(val_ty)
                     && !Self::raw_union_repr_result(val_ty)
-                    && matches!(fld_ty, Type::Object { .. });
+                    && (matches!(fld_ty, Type::Object { .. }) || Self::sealed_array_elem(&fld_ty).is_some());
                 let (stored, converted_fresh) = if val_ty == &fld_ty || raw_nr {
                     (*val, false)
+                } else if project_from_box && Self::sealed_array_elem(&fld_ty).is_some() {
+                    let any = Type::TypeVar(u32::MAX);
+                    (self.sealed_array_project_owned(*val, &any, &fld_ty, false), true)
                 } else if project_from_box {
                     (self.unbox_tagged_val_to_type(*val, &fld_ty), true)
                 } else {
@@ -2907,6 +2910,7 @@ impl<'ctx> Codegen<'ctx> {
             let mut fresh_records: Vec<BasicValueEnum<'ctx>> = Vec::new();
             let mut fresh_tagged: Vec<BasicValueEnum<'ctx>> = Vec::new();
             let mut fresh_maps: Vec<BasicValueEnum<'ctx>> = Vec::new();
+            let mut fresh_arrays: Vec<(BasicValueEnum<'ctx>, Type)> = Vec::new();
             let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)> = {
                 let mut v = Vec::new();
                 v.push((disc_key.clone(), self.compile_string_lit(disc_val), Type::StrLit(disc_val.clone()), None));
@@ -2985,7 +2989,16 @@ impl<'ctx> Codegen<'ctx> {
                         fresh_tagged.push(owned);
                         owned
                     } else {
-                        let projected = self.unbox_tagged_val_to_type(tagged, fty);
+                        let sealed_array = Self::sealed_array_elem(fty).is_some();
+                        let projected = if sealed_array {
+                            let any = Type::TypeVar(u32::MAX);
+                            self.sealed_array_project_owned(tagged, &any, fty, false)
+                        } else {
+                            self.unbox_tagged_val_to_type(tagged, fty)
+                        };
+                        if sealed_array && projected.is_pointer_value() {
+                            fresh_arrays.push((projected, fty.clone()));
+                        }
                         // A sealed record is projected out of the box into a fresh +1 struct, but
                         // `sumnode_construct` retains the heap field it stores: drop the projection's own.
                         if matches!(fty, Type::Object { .. }) && projected.is_pointer_value() {
@@ -3004,6 +3017,9 @@ impl<'ctx> Codegen<'ctx> {
                 v
             };
             let node = self.sumnode_construct(sum_ty, disc_val, &field_vals);
+            for (arr, aty) in fresh_arrays {
+                self.emit_release(arr, &aty);
+            }
             for t in fresh_tagged {
                 self.builder.call(self.rt.tagged_release, &[t.into()], "");
             }
