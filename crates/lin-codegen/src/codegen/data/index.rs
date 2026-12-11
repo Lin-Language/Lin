@@ -1237,7 +1237,8 @@ impl<'ctx> Codegen<'ctx> {
         // The old_tv alloca holds a `{tag: i8, _pad: [0;7], payload: i64}` = 16 bytes.
         // We use two adjacent stores: tag@+0, payload@+8.
         let old_tv_alloca: inkwell::values::PointerValue<'ctx> = self.entry_block_alloca(
-            self.context.i8_type().array_type(16), "gs_old_tv");
+            self.context.struct_type(&[self.context.i8_type().array_type(8).into(), i64_ty.into()], false),
+            "gs_old_tv");
 
         // Emit the single probe.
         let tag_v = i8_ty.const_int(value_tag as u64, false);
@@ -1284,14 +1285,12 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(slot_null, slow_b, fast_b);
 
         self.builder.position_at_end(slow_b);
-        let int_out = self.entry_block_alloca(self.context.i8_type().array_type(16), "gs_int_out");
         let got = match key {
             UpsertKey::Bytes(data_ptr, key_len) => self.builder.call(
                 self.rt.map_get_bytes, &[map_ptr.into(), data_ptr.into(), key_len.into()], "gs_plain_get"),
             UpsertKey::Str(key_ptr) => self.builder.call(
                 self.rt.map_get, &[map_ptr.into(), key_ptr.into()], "gs_plain_get"),
-            UpsertKey::Int(key_i64) => self.builder.call(
-                self.rt.map_get_int_into, &[map_ptr.into(), key_i64.into(), int_out.into()], "gs_plain_get"),
+            UpsertKey::Int(key_i64) => self.emit_map_get_int(map_ptr, key_i64, "gs_plain_get"),
         }.try_as_basic_value().unwrap_basic().into_pointer_value();
         let got_i = self.builder.ptr_to_int(got, i64_ty, "gs_got_i");
         let got_null = self.builder.int_compare(IntPredicate::EQ, got_i, i64_ty.const_zero(), "gs_got_null");

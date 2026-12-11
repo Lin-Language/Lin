@@ -390,3 +390,30 @@ print(toString(counts[1199] ?? -1))
 "#);
     assert_eq!(output, vec!["250", "4", "1"]);
 }
+
+#[test]
+fn test_map_integer_read_modify_write_on_a_decoded_map_the_runtime_declines() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { fromJson } from "std/json"
+
+type Counts = { Int32: Int64 }
+var counts: Counts = {}
+val decoded = Counts.fromJson({ "1": 5, "2": 7 })
+match decoded
+  is Counts => counts = decoded
+  else => print("decode failed")
+range(0, 5).for(i =>
+  val k = if i % 2 == 0 then 1 else 3
+  val cur = counts[k]
+  match cur
+    is Int64 => counts[k] = cur + 1
+    else => counts[k] = 1
+)
+print(toString(counts[1] ?? -1))
+print(toString(counts[2] ?? -1))
+print(toString(counts[3] ?? -1))
+"#);
+    assert_eq!(output, vec!["8", "7", "2"]);
+}

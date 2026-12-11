@@ -3173,8 +3173,9 @@ mod tests {
             for k in [-5i64, 0, 9, 1 << 40] {
                 let slot = lin_map_upsert_slot_int(fresh, k, TAG_INT32, &mut is_new);
                 assert_eq!(is_new, 0);
-                assert_eq!(*(*fresh).order.add(slots.iter().position(|(kk, _)| *kk == k).unwrap()), k as u64);
-                assert!(!slot.is_null());
+                let pos = slots.iter().position(|(kk, _)| *kk == k).unwrap();
+                assert_eq!(*(*fresh).order.add(pos), k as u64);
+                assert_eq!(slot, slots[pos].1);
             }
 
             lin_map_release(mixed);
