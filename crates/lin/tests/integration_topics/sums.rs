@@ -639,3 +639,107 @@ range(0, 3).for(i =>
         }
     }
 }
+
+const SUB_UNION_PRELUDE: &str = r#"type Num = { "k": "num", "v": Int64 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+type Op = Neg | Add
+val build = (d: Int32): Ex =>
+  if d <= 0 then { "k": "num", "v": 1 }
+  else if d % 5 == 0 then { "k": "neg", "x": build(d - 1) }
+  else { "k": "add", "l": build(d - 1), "r": build(d - 1) }
+val evalOp = (e: Op): Int64 =>
+  match e
+    is Neg => 0 - eval(e["x"])
+    is Add => eval(e["l"]) + eval(e["r"])
+val eval = (e: Ex): Int64 =>
+  match e
+    is Num => e["v"]
+    else => evalOp(e)
+"#;
+
+// #607: a recursive sub-union (`Op = Neg | Add` of `Ex = Num | Neg | Add`) is laid out as a node of
+// its parent sum, so passing a value narrowed out of the parent to a parameter of the sub-union is an
+// alias. It used to re-project the whole subtree on every call; the allocation count must not grow
+// with the number of narrowings.
+#[test]
+fn test_recursive_sub_union_narrowing_does_not_convert_the_subtree() {
+    let prog = |reps: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+{SUB_UNION_PRELUDE}val t = build(10)
+var total: Int64 = 0
+range(0, {reps}).for(i =>
+  total = total + eval(t)
+)
+print(total)
+"#
+        )
+    };
+    let expected = run(&prog(3));
+    assert_eq!(expected.len(), 1);
+    if let (Some((_, few)), Some((_, many))) = (
+        leak_counts_with_leak_runtime_env(&prog(3), "subunion_alias_a", &[]),
+        leak_counts_with_leak_runtime_env(&prog(30), "subunion_alias_b", &[]),
+    ) {
+        assert_eq!(few, many, "narrowing allocated per evaluation ({few} vs {many} total allocations)");
+    }
+}
+
+// #607: every way a sub-union value is used shares the parent sum's node layout: a declared parameter,
+// a `Sub | Null` parameter and return, a binding, a store into `Sub[]` and `{ String: Sub }`, `==`,
+// printing, widening back to the parent, and a literal built at the sub-union type with nested
+// children. Under the exact verifier and ASan with leak detection, with the allocator poisoned.
+#[test]
+fn test_recursive_sub_union_shares_the_parent_node_layout() {
+    let src = format!(
+        r##"import {{ print }} from "std/io"
+import {{ for, map }} from "std/iter"
+import {{ push }} from "std/array"
+{SUB_UNION_PRELUDE}val opN = (o: Op | Null): Int64 =>
+  match o
+    is Null => 0
+    else => evalOp(o)
+val pick = (e: Ex): Op | Null =>
+  match e
+    is Num => null
+    else => e
+val widen = (o: Op): Ex => o
+val t = build(7)
+val lit: Op = {{ "k": "add", "l": {{ "k": "neg", "x": {{ "k": "num", "v": 3 }} }}, "r": {{ "k": "num", "v": 9 }} }}
+val ops: Op[] = []
+match t
+  is Num => null
+  else => ops.push(t)
+ops.push(lit)
+val m: {{ String: Op }} = {{ "lit": lit }}
+val bound = pick(t)
+print(eval(t))
+print(opN(pick(t)))
+print(opN(pick({{ "k": "num", "v": 5 }})))
+print(ops.map(o => evalOp(o)))
+print(evalOp(lit))
+print(eval(widen(lit)))
+print(m["lit"] == lit)
+print(lit == ops[0])
+print(lit)
+print(opN(bound))
+"##
+    );
+    let expected = run(&src);
+    assert_eq!(expected.len(), 10);
+    assert_eq!(expected[0], expected[1]);
+    assert_eq!(expected[2], "0");
+    assert_eq!(expected[4], "6");
+    assert_eq!(expected[5], "6");
+    assert_eq!(expected[6], "true");
+    assert_eq!(expected[8], r#"{"k": "add", "l": {"k": "neg", "x": {"k": "num", "v": 3}}, "r": {"k": "num", "v": 9}}"#);
+    assert_eq!(run_rc_exact(&src), expected);
+    for poison in ["6", "8", "165"] {
+        if let Some(out) = run_asan_case_full_env(&src, None, true, true, true, &[("LIN_POISON_BYTE", poison)]) {
+            assert_eq!(out, expected, "LIN_POISON_BYTE={poison}");
+        }
+    }
+}
