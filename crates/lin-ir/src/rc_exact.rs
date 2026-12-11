@@ -810,6 +810,12 @@ fn take(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &mut Sink, w
         Some(Acct::Alias(b, n)) if n >= 1 => {
             st.insert(r, Acct::Alias(b, n - 1));
         }
+        // A `$dps` entry releases a record it never owned a reference to: the destination the caller provided is
+        // the caller's reference, which the entry may drop and rebuild into (the caller's frame owns the storage).
+        Some(Acct::View(_)) | Some(Acct::Alias(_, _)) | Some(Acct::Shell)
+            if release
+                && cx.func.name.as_deref().is_some_and(crate::dps::is_dps_name)
+                && crate::dps::is_dps_record_type(&ty_of(cx.func, t)) => {}
         Some(Acct::View(_)) | Some(Acct::Alias(_, _)) | Some(Acct::Shell) => {
             let kind = if release { ExactKind::ReleaseUnowned } else { ExactKind::ConsumeUnowned };
             sink.push(
@@ -1282,7 +1288,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             // and not others), so they are deliberately not tracked.
             // A destination-passing shell (`stack` with no fields) is the owned +1 the replaced call returned: it is
             // released like a heap record and must be released on unwind (its callee fills it in).
-            Instruction::MakeObject { dst, fields, spreads, computed_fields, stack, .. } if !*stack || fields.is_empty() => {
+            // A destination-passing literal (`stack` with fields, in a `$dps` entry) stores its fields exactly as a heap
+            // literal does, but builds into the caller's storage: the caller owns the record, so nothing is defined here.
+            Instruction::MakeObject { dst, fields, spreads, computed_fields, stack, ty, .. }
+                if !*stack || fields.is_empty() || crate::dps::is_dps_record_type(ty) => {
                 // A record/map literal retains each field value it stores; the creator releases its own.
                 // A packed-record field whose slot takes the same pointer over (`record_literal_field_moves`)
                 // consumes the operand's reference instead.
@@ -1292,7 +1301,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                         consume_if_tracked(cx, &mut st, *t, block, sink, "a record literal field");
                     }
                 }
-                if is_tracked_temp(func, *dst) {
+                if (!*stack || fields.is_empty()) && is_tracked_temp(func, *dst) {
                     define(cx, &mut st, *dst, Acct::Held(1), block, sink);
                 }
             }
