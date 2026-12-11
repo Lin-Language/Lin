@@ -7,8 +7,11 @@ evalNode: lin_panic=2
 kindAt: lin_sealed_ptr_array_get_ptr=1
 main: lin_array_alloc=1 lin_array_get=1 lin_array_push=8 lin_array_release=2 lin_box_int64=1 lin_box_str=1 lin_closure_release=15 lin_string_build_n=1 lin_string_release=4 lin_tagged_free_box=1 lin_tagged_release=1 lin_unbox_ptr=1
 parseExprLoop: lin_array_release=1 lin_obj_alloc=3 lin_sealed_ptr_array_get_ptr=1 lin_string_release=1
+parseExprLoop$dps: lin_array_release=1 lin_obj_alloc=1 lin_sealed_ptr_array_get_ptr=1 lin_string_release=1
 parseFactor: lin_obj_alloc=3 lin_sealed_ptr_array_get_ptr=1 lin_string_release=1
+parseFactor$dps: lin_obj_alloc=1 lin_sealed_ptr_array_get_ptr=1 lin_string_release=1
 parseTermLoop: lin_array_release=1 lin_obj_alloc=3 lin_sealed_ptr_array_get_ptr=1 lin_string_release=1
+parseTermLoop$dps: lin_array_release=1 lin_obj_alloc=1 lin_sealed_ptr_array_get_ptr=1 lin_string_release=1
 push$SObj_kind_String_text_String: lin_sealed_ptr_array_push_owned=1
 scan: lin_array_release=1 lin_obj_alloc=4 lin_string_release=1
 scanNumberEnd: lin_string_release=1

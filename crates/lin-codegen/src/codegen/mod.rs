@@ -565,6 +565,7 @@ impl<'ctx> Codegen<'ctx> {
         lin_ir::rc_elide::elide_rc(&mut ir_module, &self.import_named_convs);
         // Sealed-records Stage 4: stack-allocate non-escaping all-scalar sealed records and suppress
         // their Retain/Release emission (imports get the same analysis as the main module).
+        lin_ir::dps::run(&mut ir_module, &self.import_ret_alias);
         lin_ir::escape::analyze(&mut ir_module);
         // Stack-allocate non-escaping `var` cells (entry-block alloca instead of lin_alloc) so
         // mem2reg/LICM/bounds_elide are not defeated by an opaque heap pointer in hot loops.
@@ -3127,6 +3128,15 @@ impl<'ctx> Codegen<'ctx> {
                                     // can never reach the alloca path.
                                     let obj = if *stack && sf.values().all(Self::is_sealed_scalar_field) {
                                         self.sealed_construct_stack(sf, &field_vals, llvm_fn)
+                                    } else if *stack && fields.is_empty() {
+                                        // Destination-passing shell: stack storage a `$dps` call fills in.
+                                        self.sealed_shell_stack(sf, llvm_fn)
+                                    } else if *stack {
+                                        // Inside a `$dps` entry: the returned record is built into the caller's
+                                        // destination, its leading parameter.
+                                        debug_assert!(func.name.as_deref().is_some_and(lin_ir::dps::is_dps_name));
+                                        let dest = llvm_fn.get_nth_param(0).expect("a $dps entry has a destination").into_pointer_value();
+                                        self.sealed_construct_into(dest, sf, &field_vals)
                                     } else {
                                         self.sealed_construct(sf, &field_vals)
                                     };

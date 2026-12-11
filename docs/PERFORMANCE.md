@@ -1371,6 +1371,12 @@ Per section (setup 21.5M Ir included in each): heap-field record 88.2M -> 27.6M,
 
 **Measured** (release, callgrind Ir, vs master `e099f1f4`, reduced sizes): optres (200k events) 154.4M -> 68.0M (-56%); `micro_is_error` 2037M -> 1431M (-30%); bytecode, analytics and interp unchanged (+/-0.02%). What remains in optres is the heap shell of every `Int64 | Error` value (#594 stage 2, a pair representation).
 
+### 5.31 Destination-passing records with heap fields (issue #589) — 2026-12-11
+
+**Mechanism.** `lin_ir::dps` proves, for a whole program, which functions return a record they just built (`parse*` returning `Cursor { node, pos }`: the returned class is defined only by literals of that layout or by calls of other such functions, holds no parameter and is used only for field reads, reference counting and the return). Each gets a second entry `f$dps(dest, ...)` that builds the record into caller-provided storage. A caller whose result class is closed (single definition, no parameter, no `Phi`, only field reads and reference counting) keeps that storage in an entry-block alloca: `dst = MakeObject { fields: [], stack: true }` plus a `$dps` call. The record keeps its normal refcount (1), so the existing Retain/Release placement is unchanged; its header size is 0, which the generated drop reads as "stack-resident" and skips the free. Anything else (returned, stored, captured, passed to a call, pushed, sent to a worker, stored into a global) keeps the heap path. `LIN_NO_DPS=1` disables the rewrite for A/B.
+
+**Measured** (release, callgrind Ir, same base with and without `LIN_NO_DPS`): interp 19.368G -> 17.800G (-8.1%); closures 2790.6M -> 2790.6M (unchanged); every other benchmark's IR snapshot is unchanged. The no-Cursor ceiling measured by rewriting the parser to a module-level position was -18.1%.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the
