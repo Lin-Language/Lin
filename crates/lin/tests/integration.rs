@@ -57070,3 +57070,42 @@ fn test_recursive_record_array_field_writes_through_packed_params_and_aliases_ar
         assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
     }
 }
+
+/// #692: a sum literal assigned to a sum-typed `var`, or returned from an un-annotated `reduce`
+/// callback whose accumulator is a sum, is built straight into a packed node. Each step costs about one
+/// allocation (the node), not a sealed record plus a materialized and re-projected chain.
+#[test]
+fn test_sum_literal_through_var_and_reduce_allocates_one_node_per_step() {
+    let program = |n: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range, reduce }} from "std/iter"
+type Nil = {{ "k": "nil" }}
+type Cons = {{ "k": "cons", "v": Int64, "rest": L }}
+type L = Nil | Cons
+val viaVar = (n: Int32): Int64 =>
+  var acc: L = {{ "k": "nil" }}
+  range(0, n).for(i => acc = {{ "k": "cons", "v": i, "rest": acc }})
+  match acc
+    is Cons => acc["v"]
+    else => 0
+val viaReduce = (n: Int32): Int64 =>
+  val nil: L = {{ "k": "nil" }}
+  val r: L = range(0, n).reduce(nil, (a, i) => {{ "k": "cons", "v": i, "rest": a }})
+  match r
+    is Cons => r["v"]
+    else => 0
+print(toString(viaVar({n}) + viaReduce({n})))
+"##
+        )
+    };
+    let small = leak_counts_with_leak_runtime_env(&program(1000), "sumalloc_a", &[]);
+    let big = leak_counts_with_leak_runtime_env(&program(3000), "sumalloc_b", &[]);
+    let (Some((_, total_a)), Some((_, total_b))) = (small, big) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh); set LIN_REQUIRE_LEAKCOUNT_RUNTIME=1 to make this fatal");
+        return;
+    };
+    let per_step = (total_b - total_a) as f64 / 2000.0;
+    assert!(per_step <= 4.0, "{per_step} allocations per step for two chains (expected about 3)");
+}
