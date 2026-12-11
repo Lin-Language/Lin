@@ -84,6 +84,8 @@ impl<'ctx> Codegen<'ctx> {
 
     /// True when every payload slot of every variant of `sum_ty` can be compared by a generated function.
     pub(crate) fn sum_eq_supported(sum_ty: &Type) -> bool {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let Some(disc_key) = Self::sum_type_discriminant(sum_ty) else { return false };
         let self_name = Self::sum_recursive_self_name(sum_ty);
         let Type::Union(variants) = sum_ty else { return false };
@@ -152,7 +154,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Compare the remaining subtree of two sum nodes through the runtime path (materialise both,
     /// structural map compare, release), used at the depth bound.
     fn emit_sum_eq_materialized(&mut self, sum_ty: &Type, a: BasicValueEnum<'ctx>, b: BasicValueEnum<'ctx>) -> IntValue<'ctx> {
-        let mat = self.get_or_build_sumnode_materializer(sum_ty);
+        let mat = self.get_or_build_sumnode_materializer(sum_ty, false);
         let ma = self.builder.call(mat, &[a.into()], "eq_mat_a").try_as_basic_value().unwrap_basic();
         let mb = self.builder.call(mat, &[b.into()], "eq_mat_b").try_as_basic_value().unwrap_basic();
         let eq = self.emit_u8_call_is_true(self.rt.map_eq, ma, mb, "eq_mat_eq");
@@ -306,6 +308,8 @@ impl<'ctx> Codegen<'ctx> {
     /// slots are compared. A self-recursive child recurses to `EQ_MAX_DEPTH`, then the remainder is
     /// compared through the materialising runtime path.
     pub(crate) fn get_or_build_sum_eq(&mut self, sum_ty: &Type) -> FunctionValue<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
         let key = format!("sum:{:?}", sum_ty.erase_lambda_sets());
         if let Some(f) = self.eq_fn_lookup(&key) {
             return f;

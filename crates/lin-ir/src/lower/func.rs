@@ -8,6 +8,13 @@ use super::*;
 /// `required ..total` and queue an `AdapterSpec` to be lowered after the main pass. `real_fid`
 /// is the real function's id; `real_slot` is its binding slot (so the adapter body can issue a
 /// `Direct` call through `global_fn_slots`). Returns immediately if there are no defaults.
+/// An anonymous function declared to return `String` returns the owned `LinString*` itself, like a
+/// named function, instead of through the uniform boxed (`TypeVar`) return: its typed closure entry
+/// is then the body, and the boxed wrapper boxes the string for runtime callers.
+fn returns_raw_string(ret_type: &Type) -> bool {
+    matches!(ret_type, Type::Str)
+}
+
 pub(crate) fn register_default_adapters(
     real_fid: FuncId,
     real_slot: usize,
@@ -441,7 +448,7 @@ pub(crate) fn lower_function_expr_with_id(
     let void_ret_pre = matches!(ret_type, Type::Null | Type::Never);
     let effective_ret_pre = if let Some(fr) = forced_ret {
         fr.clone()
-    } else if forced_fid.is_none() && !void_ret_pre {
+    } else if forced_fid.is_none() && !void_ret_pre && !returns_raw_string(ret_type) {
         Type::TypeVar(u32::MAX)
     } else {
         ret_type.clone()
@@ -519,7 +526,7 @@ pub(crate) fn lower_function_expr_with_id(
     let void_ret = matches!(ret_type, Type::Null | Type::Never);
     let effective_ret = if let Some(fr) = forced_ret {
         fr.clone()
-    } else if is_anonymous && !void_ret {
+    } else if is_anonymous && !void_ret && !returns_raw_string(ret_type) {
         Type::TypeVar(u32::MAX)
     } else {
         ret_type.clone()

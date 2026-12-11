@@ -80,7 +80,8 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &m
 /// `S | Null`).
 fn widen_narrowed_sum_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &FuncBuilder) -> Option<TypedExpr> {
     let param_ty = param_ty?;
-    let w = crate::lower::expr::widen_narrowed_sum_local(a, builder)?;
+    let w = crate::lower::expr::widen_narrowed_sum_local(a, builder)
+        .or_else(|| crate::lower::expr::widen_narrowed_variant_local(a, builder))?;
     let stored = w.ty();
     let same_node = match param_ty {
         // The `Named` alias must be THIS sum (its self-name, registered with this layout).

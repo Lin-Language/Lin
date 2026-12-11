@@ -451,6 +451,9 @@ impl Checker {
                     continue;
                 }
                 let h = &hazards[&slot];
+                // ADR-022's own check (`first_mutable_capture`, which also looks inside lambdas nested
+                // in the thunk since #819) reports a module `var` the `async` thunk names itself; this
+                // pass reports the rest (reached through module functions, other spawns, aggregates).
                 if adr022 && h.is_var && via.is_empty() {
                     continue;
                 }

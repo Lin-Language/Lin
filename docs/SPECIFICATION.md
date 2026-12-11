@@ -2220,6 +2220,26 @@ val message = match divide(10.0, 2.0)
     "Error: ${error}"
 ```
 
+### 19.1 Writing a field of a tagged-union value
+
+A tagged union is a reference value like a record: a field write is visible through every binding of
+the same value. A write `x["f"] = v` to an identifier `x` is accepted when `x` has been narrowed to one
+variant that declares `f` (by `x is V`, by a `match` arm `is V`, or by a discriminant test
+`x["tag"] == "v"`) and `v` has the type `f` declares. The write goes into the value itself:
+
+```txt
+var a: List = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
+if a is Cons then a["v"] = 99    // a["v"] is now 99, as seen through any alias of a
+```
+
+The discriminant field cannot be written (it would change the variant), nor a field the narrowed
+variant does not declare; to change the variant, rebuild the value (`a = { "k": "nil" }`). A write
+through a place that is still the whole union, or through a nested place (`a["rest"]["v"] = ..`), is a
+compile-time error. The narrowing used for a write is dropped when the identifier is reassigned and,
+for a `var`, after any call (a call could reassign it); re-test the variant after the call. It does not
+carry into a function body for a `var` (the body may run after the `var` is reassigned); a `val` or
+parameter keeps it, since it cannot be reassigned.
+
 ## 20. Errors
 
 There are no exceptions and no throwing in user code. Errors are ordinary values. A function that may fail should return a union type.

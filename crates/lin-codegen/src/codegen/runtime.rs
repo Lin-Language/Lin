@@ -228,7 +228,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     /// `lin_obj_alloc(size: i64) -> ptr`: raw UNINITIALISED block of the `lin_obj` allocation family;
     /// the caller initialises every byte inline. Paired by LLVM with `lin_sealed_free` / `lin_sumnode_free`.
     pub obj_alloc: FunctionValue<'ctx>,
-    /// `lin_sealed_ptr_array_alloc_d(cap: i64, named_desc: ptr, heap_desc: ptr) -> ptr`: pointer-backed record array with a static heap descriptor (NULL for scalar-only records).
+    /// `lin_sealed_ptr_array_alloc_d(cap: i64, named_desc: ptr, heap_desc: ptr, elem_drop: ptr) -> ptr`: pointer-backed record array with a static heap descriptor (NULL for scalar-only records).
     pub sealed_ptr_array_alloc_d: FunctionValue<'ctx>,
     /// `lin_sumnode_release(ptr, size: i64)` decrements a `SumNode`'s refcount and frees on zero.
     pub sumnode_release: FunctionValue<'ctx>,
@@ -255,6 +255,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub map_upsert_slot_bytes: FunctionValue<'ctx>,
     /// `lin_map_upsert_slot(map, key: LinString*, value_tag, is_new_out) -> *mut u8`: the plain-key twin.
     pub map_upsert_slot: FunctionValue<'ctx>,
+    /// `lin_map_upsert_slot_int(map, key: i64, value_tag, is_new_out) -> *mut u8`: the integer-key twin.
+    pub map_upsert_slot_int: FunctionValue<'ctx>,
     /// Cold path for the inline sealed-release when rc hits zero: walks heap fields and frees.
     /// `lin_sealed_drop_at_zero(ptr, size)`. Called after the inline dec reaches zero.
     pub sealed_drop_at_zero: FunctionValue<'ctx>,
@@ -519,7 +521,7 @@ impl<'ctx> RuntimeFns<'ctx> {
         let obj_alloc = decl("lin_obj_alloc", MemClass::ObjAlloc, module.add_function(
             "lin_obj_alloc", ptr_type.fn_type(&[i64_type.into()], false), None));
         let sealed_ptr_array_alloc_d = decl("lin_sealed_ptr_array_alloc_d", MemClass::Opaque, module.add_function(
-            "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
+            "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None));
         let sumnode_release = decl("lin_sumnode_release", MemClass::Opaque, module.add_function(
             "lin_sumnode_release", void_type.fn_type(&[ptr_type.into(), i64_type.into()], false), None));
         // Typed index-signature map (ADR-055 + numeric-key).
@@ -566,6 +568,9 @@ impl<'ctx> RuntimeFns<'ctx> {
         let map_upsert_slot = decl("lin_map_upsert_slot", MemClass::Writer, module.add_function(
             "lin_map_upsert_slot",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i8_type.into(), ptr_type.into()], false), None));
+        let map_upsert_slot_int = decl("lin_map_upsert_slot_int", MemClass::Writer, module.add_function(
+            "lin_map_upsert_slot_int",
+            ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), i8_type.into(), ptr_type.into()], false), None));
 
         // lin_sealed_drop_at_zero(ptr, size: i64) -> void — heap-field walk + free after dec→0
         let sealed_drop_at_zero = decl("lin_sealed_drop_at_zero", MemClass::Opaque, module.add_function(
@@ -708,6 +713,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             map_set_bytes,
             map_upsert_slot_bytes,
             map_upsert_slot,
+            map_upsert_slot_int,
             sealed_drop_at_zero,
             sealed_free,
             sealed_drop_at_zero_depth,

@@ -952,6 +952,8 @@ pub(crate) fn try_lower_sum_literal(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Option<Temp> {
+    let canon = Type::sum_canon(slot_ty);
+    let slot_ty = &canon;
     if !crate::repr::sum_type_eligible(slot_ty) {
         return None;
     }
@@ -987,6 +989,8 @@ pub(crate) fn try_lower_sum_literal(
     // whose CHILD SUM TYPE is `slot_ty` itself (direct self-recursion). Used to push a nested literal
     // into the right child sum slot so it constructs a `SumNode`.
     let self_name = crate::repr::sum_recursive_self_name(slot_ty);
+    // A recursive child is a node of the ROOT sum (a sub-union's children are nodes of the full sum).
+    let child_sum = Type::sum_canon(slot_ty);
     let lowered_fields: Vec<(String, Temp)> = fields
         .iter()
         .map(|(k, v)| {
@@ -1041,12 +1045,12 @@ pub(crate) fn try_lower_sum_literal(
                 };
                 coerce_to_slot_type(t_raw, &raw_ty, &nr_ty, builder)
             } else if is_nullable_child {
-                let ns_ty = nullable_sum_slot_ty(slot_ty);
+                let ns_ty = nullable_sum_slot_ty(&child_sum);
                 // A nested literal is built straight into the child sum (`slot_ty`): its temp is
                 // already a `*SumNode`, so the coerce into `S | Null` is the identity (no
                 // projection of the variant-record-typed value, no second owned registration).
-                let (t_raw, raw_ty) = if let Some(inner) = try_lower_sum_literal(v, slot_ty, builder, ctx) {
-                    (inner, slot_ty.clone())
+                let (t_raw, raw_ty) = if let Some(inner) = try_lower_sum_literal(v, &child_sum, builder, ctx) {
+                    (inner, child_sum.clone())
                 } else {
                     (lower_expr(v, builder, ctx), v.ty())
                 };
@@ -1060,12 +1064,12 @@ pub(crate) fn try_lower_sum_literal(
                     // variant (`{ "k": "neg", "x": build(d) }`) it neither moved nor retained, so the
                     // scope released the node the parent still referenced (use-after-free).
                     (inner, slot_ty.clone())
-                } else if let Some(inner) = try_lower_sealed_literal(v, slot_ty, builder, ctx) {
+                } else if let Some(inner) = try_lower_sealed_literal(v, &child_sum, builder, ctx) {
                     (inner, v.ty())
                 } else {
                     (lower_expr(v, builder, ctx), v.ty())
                 };
-                coerce_to_slot_type(t_raw, &raw_ty, slot_ty, builder)
+                coerce_to_slot_type(t_raw, &raw_ty, &child_sum, builder)
             } else {
                 lower_expr(v, builder, ctx)
             };

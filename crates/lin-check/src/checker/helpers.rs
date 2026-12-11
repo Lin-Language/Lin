@@ -568,7 +568,7 @@ pub(crate) fn first_non_transferable_capture(
 
 /// Returns the name of the first mutable capture (or global var reference) found in a
 /// directly-nested `TypedExpr::Function`, or `None` if there are none.
-/// Does NOT recurse into inner functions.
+/// A global reference inside an inner lambda counts; a mutable capture of the thunk's own locals does not.
 pub(crate) fn first_mutable_capture(
     expr: &TypedExpr,
     mutable_globals: &std::collections::HashMap<usize, String>,
@@ -590,7 +590,8 @@ pub(crate) fn first_mutable_capture(
 }
 
 /// Walk a `TypedExpr` body looking for a `LocalGet` that references a mutable global slot.
-/// Stops at nested function boundaries (does not recurse into `TypedExpr::Function`).
+/// Recurses into nested functions: a lambda inside a thunk (a `for` or `map` callback) runs on the
+/// thunk's thread.
 pub(crate) fn first_mutable_global_in_body(
     expr: &TypedExpr,
     mutable_globals: &std::collections::HashMap<usize, String>,
@@ -601,7 +602,7 @@ pub(crate) fn first_mutable_global_in_body(
             mutable_globals.get(slot).cloned()
                 .or_else(|| first_mutable_global_in_body(value, mutable_globals))
         }
-        TypedExpr::Function { .. } => None, // don't recurse into nested functions
+        TypedExpr::Function { body, .. } => first_mutable_global_in_body(body, mutable_globals),
         TypedExpr::BinaryOp { left, right, .. } => {
             first_mutable_global_in_body(left, mutable_globals)
                 .or_else(|| first_mutable_global_in_body(right, mutable_globals))

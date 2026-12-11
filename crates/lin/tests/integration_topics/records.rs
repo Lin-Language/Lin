@@ -26,6 +26,10 @@ print(toString(total))
 
 #[test]
 fn test_record_allocation_dead_after_inlining_is_deleted() {
+    // Sanitizer instrumentation keeps every allocation call alive, so this optimisation check is meaningless there.
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
     let Some((live, total)) = leak_counts_with_leak_runtime_env(DEAD_RECORD_LOOP, "dead_rec_alloc", &[]) else {
         eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
         return;
@@ -79,4 +83,227 @@ val main = () =>
 main()
 "#);
     assert_eq!(out, vec!["10", "2"]);
+}
+
+const MOVE_INTO_LITERAL_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+type Leaf = { "n": Int64, "label": String }
+type Rec = { "name": String, "tags": String[], "leaf": Leaf, "next": Rec | Null }
+val mkLeaf = (i: Int64): Leaf => { "n": i, "label": "L${toString(i)}" }
+val mkTags = (i: Int64): String[] => ["t${toString(i)}", "u"]
+val lastUse = (i: Int64): Rec => { "name": "n${toString(i)}", "tags": mkTags(i), "leaf": mkLeaf(i), "next": null }
+val usedAgain = (i: Int64): Int64 =>
+  val leaf = mkLeaf(i)
+  val tags = mkTags(i)
+  val r: Rec = { "name": leaf["label"], "tags": tags, "leaf": leaf, "next": null }
+  r["leaf"]["n"] + tags.length() + leaf["label"].length() + r["name"].length()
+val twoFields = (i: Int64): Int64 =>
+  val leaf = mkLeaf(i)
+  val a: Rec = { "name": leaf["label"], "tags": [], "leaf": leaf, "next": null }
+  val b: Rec = { "name": a["name"], "tags": a["tags"], "leaf": leaf, "next": a }
+  b["leaf"]["n"] + a["leaf"]["n"] + b["name"].length()
+val branchOnly = (i: Int64, c: Boolean): Int64 =>
+  val leaf = mkLeaf(i)
+  if c then
+    val r: Rec = { "name": "x", "tags": [], "leaf": leaf, "next": null }
+    r["leaf"]["n"]
+  else
+    leaf["n"] + 1
+val dupKey = (i: Int64): Int64 =>
+  val first = "a${toString(i)}"
+  val second = "b${toString(i)}"
+  val r: Rec = { "name": first, "tags": [], "leaf": mkLeaf(i), "name": second, "next": null }
+  r["name"].length() + r["leaf"]["n"]
+val chain = (i: Int64): Int64 =>
+  val inner = lastUse(i)
+  val outer: Rec = { "name": "outer", "tags": [], "leaf": inner["leaf"], "next": inner }
+  outer["leaf"]["n"] + inner["leaf"]["n"] + outer["name"].length()
+var total: Int64 = 0
+range(0, 600).for(i =>
+  val a = lastUse(i)
+  total = total + a["leaf"]["n"] + a["tags"].length() + usedAgain(i) + twoFields(i) + branchOnly(i, i % 2 == 0) + chain(i) + dupKey(i)
+)
+print(toString(total))
+print(lastUse(7)["name"])
+print(lastUse(3)["leaf"]["label"])
+"#;
+
+#[test]
+fn test_record_literal_takes_over_last_use_field_values() {
+    let out = run(MOVE_INTO_LITERAL_SRC);
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0], "1452460");
+    assert_eq!(out[1], "n7");
+    assert_eq!(out[2], "L3");
+    let few = leak_counts_with_leak_runtime_env(MOVE_INTO_LITERAL_SRC, "move_lit_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&MOVE_INTO_LITERAL_SRC.replace("range(0, 600)", "range(0, 1200)"), "move_lit_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "record literals leaked per iteration");
+    }
+}
+
+#[test]
+fn test_anyval_record_equality_compares_packed_slots_in_place() {
+    // Two `AnyVal` values holding packed records of one layout are compared slot by slot (no map or box per
+    // field); equal, one-field-different, nested, NaN, nullable (tagged slot) and array (dynamic fallback)
+    // cases all agree with the structural result.
+    let src = r#"import { print } from "std/io"
+type In = { "k": String, "n": Int32 }
+type R = { "a": Int32, "b": Int64, "c": UInt8, "d": Boolean, "e": Float64, "f": Float32, "s": String, "in": In }
+type Q = { "id": Int32, "nick": String | Null }
+type W = { "id": Int32, "xs": Int32[] }
+val r = (a: Int32, b: Int64, c: UInt8, d: Boolean, e: Float64, f: Float32, s: String, k: String, n: Int32): AnyVal =>
+  val v: R = { "a": a, "b": b, "c": c, "d": d, "e": e, "f": f, "s": s, "in": { "k": k, "n": n } }
+  v
+val q = (id: Int32, nick: String | Null): AnyVal =>
+  val v: Q = { "id": id, "nick": nick }
+  v
+val w = (id: Int32, xs: Int32[]): AnyVal =>
+  val v: W = { "id": id, "xs": xs }
+  v
+val show = (x: AnyVal, y: AnyVal): String => if x == y then "eq" else "ne"
+val nan: Float64 = 0.0 / 0.0
+val base = r(1, 2, 3, true, 1.5, 2.5, "s", "k", 4)
+print(show(base, r(1, 2, 3, true, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(9, 2, 3, true, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 9, 3, true, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 2, 9, true, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 2, 3, false, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 2, 3, true, 9.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 2, 3, true, 1.5, 9.5, "s", "k", 4)))
+print(show(base, r(1, 2, 3, true, 1.5, 2.5, "t", "k", 4)))
+print(show(base, r(1, 2, 3, true, 1.5, 2.5, "s", "z", 4)))
+print(show(base, r(1, 2, 3, true, 1.5, 2.5, "s", "k", 9)))
+val withNan = r(1, 2, 3, true, nan, 2.5, "s", "k", 4)
+print(show(withNan, withNan))
+print(show(r(1, 2, 3, true, 1.5, 2.5, "s", "k", 4), r(1, 2, 3, true, 1.5, 2.5, "s", "k", 4)))
+print(show(q(1, null), q(1, null)))
+print(show(q(1, "a"), q(1, "a")))
+print(show(q(1, "a"), q(1, null)))
+print(show(q(1, null), q(1, "a")))
+print(show(w(1, [1, 2]), w(1, [1, 2])))
+print(show(w(1, [1, 2]), w(1, [1, 3])))
+"#;
+    let expected = vec![
+        "eq", "ne", "ne", "ne", "ne", "ne", "ne", "ne", "ne", "ne", "ne", "eq", "eq", "eq", "ne", "ne", "eq", "ne",
+    ];
+    assert_eq!(run(src), expected);
+}
+
+#[test]
+fn test_anyval_record_equality_allocates_nothing_per_comparison() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+type In = {{ "k": String, "n": Int32 }}
+type R = {{ "a": Int32, "e": Float64, "s": String, "in": In }}
+val mk = (i: Int32): AnyVal =>
+  val v: R = {{ "a": i, "e": 1.5, "s": "str${{i}}", "in": {{ "k": "k", "n": i }} }}
+  v
+val a = mk(5)
+val b = mk(5)
+var hits = 0
+range(0, {n}).for(r =>
+  hits = hits + (if a == b then 1 else 0)
+)
+print(hits)
+"#);
+    let (Some((_, t30)), Some((_, t240))) = (
+        leak_counts_with_leak_runtime_env(&prog(30), "anyval_rec_eq_a", &[]),
+        leak_counts_with_leak_runtime_env(&prog(240), "anyval_rec_eq_b", &[]),
+    ) else { return };
+    assert!(t240 <= t30 + 8, "dynamic record equality allocates per comparison: total_allocs {t30} -> {t240}");
+}
+
+#[test]
+fn test_object_pattern_string_discriminant_over_every_object_repr() {
+    let src = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+type Ok = { "kind": "ok", "n": Int64 }
+type Bad = { "kind": "bad", "why": String }
+type Res = Ok | Bad
+val pick = (i: Int64): Int64 | Error =>
+  if i % 3 == 0 then error("zero") else i
+val classify = (r: Int64 | Error): String =>
+  match r
+    is Error => "err"
+    else => "int"
+val sealed = (r: Res): String =>
+  match r
+    is { "kind": "ok", "n": n } => "ok${toString(n)}"
+    is { "kind": "bad", "why": w } => "bad ${w}"
+val loose = (m: { String: String } | Null): String =>
+  match m
+    is { "type": "error" } => "e"
+    else => "other"
+val named = (v: AnyVal): String =>
+  match v
+    is { "type": "error", "message": String } => "e"
+    else => "other"
+print(classify(pick(3)))
+print(classify(pick(4)))
+print(sealed({ "kind": "ok", "n": 7 }))
+print(sealed({ "kind": "bad", "why": "x" }))
+print(loose({ "type": "error" }))
+print(loose({ "type": "warn" }))
+print(loose(null))
+print(named({ "type": "error", "message": "m" }))
+print(named({ "type": "error", "message": 1 }))
+print(named({ "type": 1, "message": "m" }))
+print(named({ "message": "m" }))
+print(named("error"))
+print(named(null))
+print(named(5))
+print(named([1, 2]))
+"#;
+    assert_eq!(
+        run(src),
+        vec!["err", "int", "ok7", "bad x", "e", "other", "other", "e", "other", "other", "other", "other", "other", "other", "other"]
+    );
+}
+
+const NARROW_REBOX: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+import { for, range } from "std/iter"
+val divide = (a: Int64, b: Int64): Int64 | Error =>
+  if b == 0 then error("division by zero") else a / b
+val forward = (v: Int64 | Error): Int64 | Error =>
+  match v
+    is Error => v
+    else => v + 1
+val widen = (r: Int64 | Error): AnyVal | Error =>
+  match r
+    is Error => r
+    else => r + 1
+var errs: Int64 = 0
+var sum: Int64 = 0
+match widen(divide(1, 0))
+  is Error => errs = errs + 100
+  else => sum = sum + 100
+match widen(divide(8, 2))
+  is Error => errs = errs + 100
+  else => sum = sum + 100
+range(0, 3000).for(i =>
+  match forward(divide(i, i % 7))
+    is Error => errs = errs + 1
+    else => sum = sum + 1
+)
+print("${toString(errs)} ${toString(sum)}")
+"#;
+
+#[test]
+fn test_narrowed_union_member_reboxed_into_union_keeps_one_box() {
+    let Some((live, total)) = leak_counts_with_leak_runtime_env(NARROW_REBOX, "narrow_rebox", &[]) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    let (live_big, total_big) = leak_counts_with_leak_runtime_env(&NARROW_REBOX.replace("3000", "30000"), "narrow_rebox_big", &[]).unwrap();
+    assert_eq!(live, live_big, "narrowing a union and re-boxing it leaked");
+    assert!(total_big - total < 20000, "per-iteration allocations: {total} -> {total_big}");
+    assert_eq!(run(NARROW_REBOX), vec!["529 2671"]);
 }
