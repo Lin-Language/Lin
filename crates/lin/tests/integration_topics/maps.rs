@@ -275,3 +275,118 @@ print(toString(counts["c"] ?? -1))
 "#);
     assert_eq!(output, vec!["4", "2", "2"]);
 }
+
+#[test]
+fn test_map_read_modify_write_with_integer_keys() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { keys } from "std/object"
+
+val hits: { Int32: Int32 } = {}
+val dense: { UInt32: Int32 } = {}
+val signed: { Int64: Int64 } = {}
+range(0, 12).for(i =>
+  val b = (i % 4) - 2
+  val cur = hits[b]
+  match cur
+    is Int32 => hits[b] = cur + 1
+    else => hits[b] = 1
+  val d = i % 3
+  val dc = dense[d]
+  match dc
+    is Int32 => dense[d] = dc + 10
+    else => dense[d] = 10
+  val s: Int64 = i * 1000000000i64
+  val sc = signed[s % 3000000000i64]
+  match sc
+    is Int64 => signed[s % 3000000000i64] = sc + 1
+    else => signed[s % 3000000000i64] = 1
+)
+print(toString(hits[-2] ?? -1))
+print(toString(hits[1] ?? -1))
+print(toString(keys(hits)))
+print(toString(dense[0] ?? -1))
+print(toString(signed[0] ?? -1))
+"#);
+    assert_eq!(output, vec!["3", "3", r#"[-2, -1, 0, 1]"#, "40", "4"]);
+}
+
+#[test]
+fn test_map_integer_read_without_write_on_every_path_does_not_insert() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { keys } from "std/object"
+
+val seen: { Int32: Int32 } = {}
+range(0, 5).for(i =>
+  val b = i % 2
+  val cur = seen[b]
+  match cur
+    is Int32 => seen[b] = cur + 1
+    else => null
+)
+print(toString(length(keys(seen))))
+"#);
+    assert_eq!(output, vec!["0"]);
+}
+
+#[test]
+fn test_map_integer_second_read_of_the_key_in_the_window_still_sees_absent() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val counts: { Int32: Int64 } = {}
+val k = 7
+counts[k] = (counts[k] ?? 10) + (counts[k] ?? 10)
+print(toString(counts[7] ?? -1))
+counts[k] = (counts[k] ?? 10) + (counts[k] ?? 10)
+print(toString(counts[7] ?? -1))
+"#);
+    assert_eq!(output, vec!["20", "40"]);
+}
+
+#[test]
+fn test_map_integer_read_value_returned_out_of_the_window_is_not_fused() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val counts: { Int32: Int64 } = {}
+val bump = (k: Int32): Int64 | Null =>
+  val cur = counts[k]
+  counts[k] = (cur ?? 0) + 1
+  cur
+print(toString(bump(3) ?? -1))
+print(toString(bump(3) ?? -1))
+print(toString(bump(3) ?? -1))
+print(toString(counts[3] ?? -1))
+"#);
+    assert_eq!(output, vec!["-1", "1", "2", "3"]);
+}
+
+#[test]
+fn test_map_integer_read_modify_write_through_an_alias_write_in_the_window() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { keys } from "std/object"
+
+val counts: { Int32: Int64 } = {}
+val alias = counts
+range(0, 200).for(i =>
+  val k = i % 50
+  val cur = counts[k]
+  alias[1000 + i] = 1
+  match cur
+    is Int64 => counts[k] = cur + 1
+    else => counts[k] = 1
+)
+print(toString(length(keys(counts))))
+print(toString(counts[7] ?? -1))
+print(toString(counts[1199] ?? -1))
+"#);
+    assert_eq!(output, vec!["250", "4", "1"]);
+}

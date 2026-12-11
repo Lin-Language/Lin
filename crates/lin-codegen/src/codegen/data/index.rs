@@ -1252,6 +1252,11 @@ impl<'ctx> Codegen<'ctx> {
                 &[map_ptr.into(), key_ptr.into(), tag_v.into(), is_new_alloca.into()],
                 "gs_slot",
             ),
+            UpsertKey::Int(key_i64) => self.builder.call(
+                self.rt.map_upsert_slot_int,
+                &[map_ptr.into(), key_i64.into(), tag_v.into(), is_new_alloca.into()],
+                "gs_slot",
+            ),
         }.try_as_basic_value().unwrap_basic().into_pointer_value();
 
         // Store keyed by key_temp: the IndexSet will look up by its own key temp.
@@ -1279,11 +1284,14 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(slot_null, slow_b, fast_b);
 
         self.builder.position_at_end(slow_b);
+        let int_out = self.entry_block_alloca(self.context.i8_type().array_type(16), "gs_int_out");
         let got = match key {
             UpsertKey::Bytes(data_ptr, key_len) => self.builder.call(
                 self.rt.map_get_bytes, &[map_ptr.into(), data_ptr.into(), key_len.into()], "gs_plain_get"),
             UpsertKey::Str(key_ptr) => self.builder.call(
                 self.rt.map_get, &[map_ptr.into(), key_ptr.into()], "gs_plain_get"),
+            UpsertKey::Int(key_i64) => self.builder.call(
+                self.rt.map_get_int_into, &[map_ptr.into(), key_i64.into(), int_out.into()], "gs_plain_get"),
         }.try_as_basic_value().unwrap_basic().into_pointer_value();
         let got_i = self.builder.ptr_to_int(got, i64_ty, "gs_got_i");
         let got_null = self.builder.int_compare(IntPredicate::EQ, got_i, i64_ty.const_zero(), "gs_got_null");
@@ -2971,4 +2979,5 @@ impl<'ctx> Codegen<'ctx> {
 pub(crate) enum UpsertKey<'ctx> {
     Bytes(BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>),
     Str(BasicValueEnum<'ctx>),
+    Int(inkwell::values::IntValue<'ctx>),
 }

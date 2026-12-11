@@ -1,15 +1,17 @@
 //! Get-set map fusion pass.
 //!
-//! Identifies an `Index` on `{ String: T }` (T a flat scalar) whose key temp is later written back
+//! Identifies an `Index` on `{ String: T }` or `{ Int: T }` (T a flat scalar) whose key temp is later written back
 //! by an `IndexSet` of the same key to the same map, and marks the `Index` dst in
 //! `func.getset_fuse`. Codegen then emits ONE find-or-insert probe (`lin_map_upsert_slot_bytes` for a
-//! substring-fused key, `lin_map_upsert_slot` for a plain `String` key) at the Index and writes the
+//! substring-fused key, `lin_map_upsert_slot` for a plain `String` key, `lin_map_upsert_slot_int` for an
+//! integer key) at the Index and writes the
 //! new value straight through the returned slot at each matching `IndexSet`.
 //!
 //! # Soundness contract
 //!
 //! An `Index { dst: cur, object: m, key: k }` is eligible only in this strictly narrow shape:
-//!   1. `k` is a substring-fused byte key, or the Index's key type is a plain `String`.
+//!   1. `k` is a substring-fused byte key, or the Index's key type is a plain `String` or an integer type
+//!      (a map keyed by an unsigned 8/16/32-bit integer is dense and never fused).
 //!   2. `m` is a fresh `GlobalValGet` of slot S in the Index's block, with nothing that could
 //!      reassign S or grow a map between that load and the Index.
 //!   3. The WINDOW (every instruction on any path from the Index up to the write that ends that path)
@@ -81,8 +83,12 @@ fn run_fn(func: &mut LinFunction) {
             let (cur, m, k) = match &func.blocks[bi].instructions[ii] {
                 Instruction::Index { dst, object, key, obj_ty, key_ty, .. } => {
                     let byte_key = func.substr_fuse.contains_key(key);
-                    if !byte_key && !matches!(key_ty, Type::Str) { continue; }
-                    if !is_flat_scalar_map(obj_ty) { continue; }
+                    let fusable = if byte_key || matches!(key_ty, Type::Str) {
+                        is_flat_scalar_map(obj_ty)
+                    } else {
+                        key_ty.is_integer() && is_flat_scalar_int_map(obj_ty)
+                    };
+                    if !fusable { continue; }
                     (*dst, *object, *key)
                 }
                 _ => continue,
@@ -231,7 +237,7 @@ fn paths_reach_set(
             win.positions.insert((b, pos));
             match &instrs[pos] {
                 Instruction::IndexSet { key: k2, object: m2, obj_ty, .. }
-                    if *k2 == key && gvg_slot.get(m2).copied() == Some(slot_s) && is_flat_scalar_map(obj_ty) =>
+                    if *k2 == key && gvg_slot.get(m2).copied() == Some(slot_s) && (is_flat_scalar_map(obj_ty) || is_flat_scalar_int_map(obj_ty)) =>
                 {
                     win.reached.insert((b, pos));
                     return Some(true);
@@ -353,6 +359,21 @@ fn collect_use_sites(func: &LinFunction) -> HashMap<Temp, Vec<(usize, usize)>> {
         }
     }
     map
+}
+
+/// True when `ty` is an integer-keyed hash-table map `{ Int: T }` (T a flat scalar). Unsigned 8/16/32-bit
+/// keys use the dense layout, which has no hashed slot to hold, so they are excluded.
+fn is_flat_scalar_int_map(ty: &Type) -> bool {
+    let ok = |key: &Type, value: &Type| {
+        key.is_integer() && !key.is_dense_int_key() && is_flat_scalar_type(value)
+    };
+    match ty {
+        Type::Map { key, value, .. } => ok(key, value),
+        Type::Union(members) => members.iter().any(|m| matches!(m,
+            Type::Map { key, value, .. } if ok(key, value)
+        )),
+        _ => false,
+    }
 }
 
 /// True when `ty` is a `{ String: T }` map where T is a flat scalar.

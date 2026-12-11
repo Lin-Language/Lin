@@ -1705,6 +1705,55 @@ pub unsafe extern "C" fn lin_map_upsert_slot(
     std::ptr::null_mut()
 }
 
+/// `lin_map_upsert_slot` for an integer-keyed (non-dense) map, with the same decline rules.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_upsert_slot_int(
+    map: *mut LinMap,
+    key: i64,
+    value_tag: u8,
+    is_new_out: *mut u8,
+) -> *mut u8 {
+    *is_new_out = 0;
+    if map.is_null() {
+        return std::ptr::null_mut();
+    }
+    normalize_float_kind(map, value_tag);
+    if !upsert_slot_usable(map, KEY_KIND_INT, value_tag) {
+        return std::ptr::null_mut();
+    }
+    note_value_tag(map, value_tag);
+    ensure_capacity(map);
+    let key_bits = key as u64;
+    let khash = int_key_hash(key_bits);
+    let h2 = h2_of(khash);
+    let vk = (*map).value_kind;
+    let stride = slot_stride(vk);
+    let mask = (*map).cap as usize - 1;
+    let mut idx = (khash as usize) & mask;
+    for _ in 0..=mask {
+        let ctrl_byte = (*map).ctrl.add(idx);
+        let c = *ctrl_byte;
+        if c == CTRL_EMPTY {
+            order_push(map, key_bits);
+            *ctrl_byte = h2;
+            let slot = slot_at((*map).slots, idx, stride);
+            set_slot_key(slot, key_bits);
+            std::ptr::write_bytes(slot.add(SLOT_VAL_OFF), 0, value_bytes(vk));
+            (*map).len += 1;
+            *is_new_out = 1;
+            return slot;
+        }
+        if c == h2 {
+            let slot = slot_at((*map).slots, idx, stride);
+            if slot_key(slot) == key_bits {
+                return slot;
+            }
+        }
+        idx = (idx + 1) & mask;
+    }
+    std::ptr::null_mut()
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_has(map: *const LinMap, key: *const LinString) -> u8 {
     if lin_map_get(map, key).is_null() { 0 } else { 1 }
@@ -3084,6 +3133,55 @@ mod tests {
             lin_map_release(int_keyed);
             lin_map_release(fresh);
             crate::string::lin_string_release(ka);
+            crate::string::lin_string_release(s);
+        }
+    }
+
+    #[test]
+    fn upsert_slot_int_declines_what_it_cannot_hold_and_fuses_the_rest() {
+        use crate::tagged::TAG_INT64;
+        unsafe {
+            let mut is_new = 7u8;
+            let (s, sv) = str_tagged_val("x");
+            let mixed = lin_map_alloc(0, KEY_KIND_INT);
+            lin_map_set_int(mixed, 1, &int_val(1));
+            lin_map_set_int(mixed, 2, &sv);
+            assert_eq!((*mixed).value_kind, VKIND_MIXED);
+            assert!(lin_map_upsert_slot_int(mixed, 1, TAG_INT32, &mut is_new).is_null());
+            assert_eq!((is_new, (*mixed).len), (0, 2));
+
+            let other = lin_map_alloc(0, KEY_KIND_INT);
+            lin_map_set_int(other, 1, &int_val(1));
+            assert!(lin_map_upsert_slot_int(other, 1, TAG_INT64, &mut is_new).is_null());
+            assert_eq!((*other).value_kind, TAG_INT32 as u32);
+
+            let string_keyed = lin_map_alloc(0, KEY_KIND_STRING);
+            assert!(lin_map_upsert_slot_int(string_keyed, 1, TAG_INT32, &mut is_new).is_null());
+            let dense = lin_map_alloc(0, KEY_KIND_DENSE);
+            assert!(lin_map_upsert_slot_int(dense, 1, TAG_INT32, &mut is_new).is_null());
+            assert!(lin_map_upsert_slot_int(std::ptr::null_mut(), 1, TAG_INT32, &mut is_new).is_null());
+
+            let fresh = lin_map_alloc(0, KEY_KIND_INT);
+            let mut slots = Vec::new();
+            for k in [-5i64, 0, 9, 1 << 40] {
+                let slot = lin_map_upsert_slot_int(fresh, k, TAG_INT32, &mut is_new);
+                assert!(!slot.is_null());
+                assert_eq!(is_new, 1);
+                slots.push((k, slot));
+            }
+            assert_eq!((*fresh).len, 4);
+            for k in [-5i64, 0, 9, 1 << 40] {
+                let slot = lin_map_upsert_slot_int(fresh, k, TAG_INT32, &mut is_new);
+                assert_eq!(is_new, 0);
+                assert_eq!(*(*fresh).order.add(slots.iter().position(|(kk, _)| *kk == k).unwrap()), k as u64);
+                assert!(!slot.is_null());
+            }
+
+            lin_map_release(mixed);
+            lin_map_release(other);
+            lin_map_release(string_keyed);
+            lin_map_release(dense);
+            lin_map_release(fresh);
             crate::string::lin_string_release(s);
         }
     }
