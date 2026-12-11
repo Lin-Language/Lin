@@ -5,6 +5,7 @@ use inkwell::{AddressSpace, IntPredicate};
 use lin_check::types::Type;
 use lin_ir::ir as lir;
 use super::Codegen;
+use super::data::KeepSum;
 use lin_common::tags::{TAG_NULL, TAG_RECORD, TAG_MAP, TAG_SUMNODE, TAG_FLOAT32, TAG_FLOAT64, TAG_BIGNUM, TAG_DECIMAL, TAG_TAR_ENTRY};
 
 impl<'ctx> Codegen<'ctx> {
@@ -251,10 +252,9 @@ impl<'ctx> Codegen<'ctx> {
         if !val.is_pointer_value() { return bool_ty.const_zero(); }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i8_ty = self.context.i8_type();
-        // BRANCHLESS: lin_value_has_field does the tag check + unbox + presence test in the
-        // runtime, returning 0 for null/non-object values. Emitting no LLVM branches keeps
-        // this IR instruction within a single basic block (avoids out-of-order block
-        // creation that breaks SSA dominance when used inside match arms).
+        // The field probes run behind one inline object-tag guard (a branch plus a phi); the block
+        // this leaves the builder in is the IR block's exit, tracked by `ir_block_exit`. The runtime
+        // calls themselves return 0 for null and non-object values.
         let has_fn = self.get_or_declare_fn("lin_value_has_field",
             i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         // No required field (`has {}`, or an `is { "f": f }` whose every field is nullable and so
@@ -269,8 +269,35 @@ impl<'ctx> Codegen<'ctx> {
             let rec_or_map = self.builder.or(eq_rec, eq_map, "has_is_rec_map");
             return self.builder.or(rec_or_map, eq_sum, "has_is_obj");
         }
+        let probe_bb = if pattern.require_object {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let tag = self.builder.call(self.rt.get_tag, &[val.into()], "ir_has_tag").try_as_basic_value().unwrap_basic().into_int_value();
+            let eq_rec = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_RECORD as u64, false), "has_is_rec");
+            let eq_map = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_MAP as u64, false), "has_is_map");
+            let eq_sum = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_SUMNODE as u64, false), "has_is_sum");
+            let rec_or_map = self.builder.or(eq_rec, eq_map, "has_is_rec_map");
+            let is_obj = self.builder.or(rec_or_map, eq_sum, "has_is_obj");
+            let entry_bb = self.builder.get_insert_block().unwrap();
+            let probe = self.context.append_basic_block(llvm_fn, "has_probe");
+            let merge = self.context.append_basic_block(llvm_fn, "has_merge");
+            self.builder.conditional_branch(is_obj, probe, merge);
+            self.builder.position_at_end(probe);
+            Some((entry_bb, merge))
+        } else {
+            None
+        };
         let mut all_present = bool_ty.const_int(1, false);
+        for (key, lit) in &pattern.str_fields {
+            let key_str = self.compile_string_lit(key).into_pointer_value();
+            let lit_str = self.compile_string_lit(lit).into_pointer_value();
+            let is_fn = self.get_or_declare_fn("lin_value_field_is_str",
+                i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+            let hit_i8 = self.builder.call(is_fn, &[val.into(), key_str.into(), lit_str.into()], "ir_has_str").try_as_basic_value().unwrap_basic().into_int_value();
+            let hit = self.builder.int_truncate_or_bit_cast(hit_i8, bool_ty, "has_str_b");
+            all_present = self.builder.and(all_present, hit, "has_acc");
+        }
         for field in &pattern.required_fields {
+            if pattern.str_fields.iter().any(|(k, _)| k == field) { continue; }
             let key_str = self.compile_string_lit(field).into_pointer_value();
             let has_i8 = self.builder.call(has_fn, &[val.into(), key_str.into()], "ir_has").try_as_basic_value().unwrap_basic().into_int_value();
             // No string_release: compile_string_lit returns an immortal interned key
@@ -278,7 +305,17 @@ impl<'ctx> Codegen<'ctx> {
             let has_bool = self.builder.int_truncate_or_bit_cast(has_i8, bool_ty, "has_b");
             all_present = self.builder.and(all_present, has_bool, "has_acc");
         }
-        all_present
+        match probe_bb {
+            Some((entry_bb, merge)) => {
+                let probe_exit = self.builder.get_insert_block().unwrap();
+                self.builder.unconditional_branch(merge);
+                self.builder.position_at_end(merge);
+                let phi = self.builder.phi(bool_ty, "has_phi");
+                phi.add_incoming(&[(&bool_ty.const_zero(), entry_bb), (&all_present, probe_exit)]);
+                phi.as_basic_value().into_int_value()
+            }
+            None => all_present,
+        }
     }
 
     /// `is <ObjectType>` deep type validation (ADR-036). Emits the SAME schema descriptor the
@@ -843,7 +880,7 @@ impl<'ctx> Codegen<'ctx> {
         if Self::sealed_scalar_fields(from_ty).is_some() {
             if let Some(sf) = Self::sealed_scalar_fields(from_ty) {
                 let sf = sf.clone();
-                let obj = self.sealed_materialize_to_map_opt(val, &sf, Some(to_ty));
+                let obj = self.sealed_materialize_to_map_opt(val, &sf, KeepSum::IntoSum(to_ty));
                 let boxed = self.box_value(obj, &Type::object(sf));
                 let node = self.sumnode_project_from_boxed(boxed, &Type::TypeVar(u32::MAX), to_ty, llvm_fn);
                 // Release the transient boxed materialization (its inner object + shell).
@@ -1121,8 +1158,12 @@ impl<'ctx> Codegen<'ctx> {
                     let obj = self.sealed_materialize_to_map(val, &sf);
                     return self.box_value(obj, &Type::object(sf));
                 }
-                // sealed → unsealed object (non-union target): materialize to LinMap.
-                let obj = self.sealed_materialize_to_map(val, &sf);
+                // sealed → unsealed object (non-union target): materialize to LinMap. A field the target
+                // types as a sum (or `S | Null`) keeps its node packed instead of being materialized.
+                let obj = match to_ty {
+                    Type::Object { fields: target, .. } => self.sealed_materialize_to_map_opt(val, &sf, KeepSum::IntoRecord(target)),
+                    _ => self.sealed_materialize_to_map(val, &sf),
+                };
                 return obj;
             }
         }
@@ -1281,18 +1322,14 @@ impl<'ctx> Codegen<'ctx> {
         // Skip when the source is already a map (`from_ty` is `Type::Map`): that is a verbatim
         // pointer pass-through. The source may arrive boxed (union/Json TaggedVal*) — unbox to the
         // raw pointer first. The fresh map is +1 owned (`rc_insert` defines the Coerce result owned).
-        // `M | Null` -> `M` (a null-narrowing of a map the type already says is a map) is a bare
-        // payload unbox, a BORROW of the box's map: the conversion table says so (`Unbox`,
-        // `Borrowed`), and the lowerer's narrowed read retains it itself. `lin_to_map` retains too,
-        // so going through it took a second reference nothing released (#290: `m[k] ?? v` over a
-        // map of maps leaked both maps per evaluation).
+        // `M | Null` -> `M` (a null-narrowing of a map the type already says is a map): a `TAG_MAP` box is a
+        // payload unbox plus a retain, so the result is +1 on every path, like `lin_to_map`'s.
         {
             if val.is_pointer_value() && lin_ir::conv_map_narrowing_is_bare_unbox(from_ty, to_ty) {
                 // The box may hold a SEALED RECORD (`TAG_RECORD`: an `AnyVal` that was a packed
                 // struct reaching a `{ K: V } | Null` slot), which is not a `LinMap`: only a
-                // `TAG_MAP` box is a bare unbox; anything else is materialised by `lin_to_map` (a
-                // fresh map, as before; the narrowed read's retain then leaves that one map
-                // unreleased, the pre-existing behaviour for this rare shape).
+                // `TAG_MAP` box is a payload unbox (retained below); anything else is materialised
+                // by `lin_to_map`, which is already +1.
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                 let i8_ty = self.context.i8_type();
                 let tag = self.builder.load(i8_ty, val.into_pointer_value(), "map_narrow_tag").into_int_value();
@@ -1305,6 +1342,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.position_at_end(map_bb);
                 let unboxed = self.builder.call(self.rt.unbox_ptr, &[val.into()], "map_narrow_unbox")
                     .try_as_basic_value().unwrap_basic();
+                self.emit_rc_retain_inline(unboxed.into_pointer_value());
                 self.builder.unconditional_branch(merge_bb);
                 let map_end = self.builder.get_insert_block().unwrap();
                 self.builder.position_at_end(other_bb);

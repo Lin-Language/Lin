@@ -34059,7 +34059,7 @@ print("${shape({ "kind": "a", "n": 1 })}${shape({ "kind": "b", "n": 1 })}${shape
     );
     let shape = ir_function(&ir, "shape");
     assert!(
-        shape.contains("@lin_value_has_field") && !shape.contains("@lin_box_str") && !shape.contains("@lin_tagged_eq"),
+        shape.contains("@lin_value_field_is_str") && !shape.contains("@lin_box_str") && !shape.contains("@lin_tagged_eq"),
         "an object-shape match tests the field inline without boxing the literal:\n{shape}"
     );
     let out = run(src);
@@ -57325,4 +57325,92 @@ fn test_generated_array_elem_drop_under_asan() {
             assert_eq!(out, vec!["1470"]);
         }
     }
+}
+
+/// A named variant record whose recursive child is `L | Null`, returned from a function and stored into
+/// a sum-typed var, keeps the child as a packed node. Every consumer of the record sees the same value
+/// as before: print, `==`, JSON, a worker transfer, a map slot, `keys`.
+#[test]
+fn test_named_variant_record_with_nullable_sum_child_keeps_the_child_packed() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, while } from "std/iter"
+import { keys } from "std/object"
+import { toJson } from "std/json"
+import { async, await } from "std/async"
+type Leaf = { "k": "leaf" }
+type Node = { "k": "node", "v": Int32, "next": L | Null }
+type L = Leaf | Node
+val mk = (i: Int32, a: L): Node => { "k": "node", "v": i, "next": a }
+val sumList = (l: L): Int32 =>
+  var cur: L | Null = l
+  var total: Int32 = 0
+  while(() =>
+    match cur
+      is Node =>
+        total = total + cur["v"]
+        cur = cur["next"]
+        true
+      else => false
+  )
+  total
+val build = (n: Int32): L =>
+  var acc: L = { "k": "leaf" }
+  range(0, n).for(i => acc = mk(i, acc))
+  acc
+val a = build(3)
+print(toString(a))
+print(toString(a == build(3)))
+print(toString(sumList(build(1000))))
+val n: Node = mk(7, a)
+print(toString(n["next"]))
+val any: AnyVal = n
+print(toString(any["next"]))
+print(toJson(n))
+print(toString(await(async(() => toString(n)))))
+val m: { String: Node } = { "x": n }
+print(toString(m["x"]["v"]))
+print(toString(keys(n)))
+"##);
+    let a = r##"{"k": "node", "v": 2, "next": {"k": "node", "v": 1, "next": {"k": "node", "v": 0, "next": {"k": "leaf"}}}}"##;
+    let n = r##"{"k": "node", "v": 7, "next": {"k": "node", "v": 2, "next": {"k": "node", "v": 1, "next": {"k": "node", "v": 0, "next": {"k": "leaf"}}}}}"##;
+    let j = r##"{"k":"node","v":7,"next":{"k":"node","v":2,"next":{"k":"node","v":1,"next":{"k":"node","v":0,"next":{"k":"leaf"}}}}}"##;
+    assert_eq!(out, vec![a, "true", "499500", a, a, j, n, "7", r##"["k", "v", "next"]"##]);
+}
+
+#[test]
+fn test_named_variant_record_with_nullable_sum_child_chain_is_linear_in_allocations() {
+    let program = |n: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range }} from "std/iter"
+type Leaf = {{ "k": "leaf" }}
+type Node = {{ "k": "node", "v": Int32, "next": L | Null }}
+type L = Leaf | Node
+val mk = (i: Int32, a: L): Node => {{ "k": "node", "v": i, "next": a }}
+val head = (l: L): Int32 =>
+  match l
+    is Node => l["v"]
+    else => 0
+val build = (n: Int32): Int32 =>
+  var acc: L = {{ "k": "leaf" }}
+  range(0, n).for(i => acc = mk(i, acc))
+  head(acc)
+print(toString(build({n})))
+"##
+        )
+    };
+    assert_eq!(run(&program(1000)), vec!["999"]);
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let small = leak_counts_with_leak_runtime_env(&program(1000), "namedchain_a", &[]);
+    let big = leak_counts_with_leak_runtime_env(&program(3000), "namedchain_b", &[]);
+    let (Some((live_a, total_a)), Some((live_b, total_b))) = (small, big) else {
+        panic!("leak-count runtime not built (scripts/build-leakcount-runtime.sh)");
+    };
+    assert_eq!(live_a, live_b, "live allocations grew with chain length: {live_a} -> {live_b}");
+    let per_step = (total_b - total_a) as f64 / 2000.0;
+    assert!(per_step <= 16.0, "{per_step} allocations per step (a re-projected chain costs hundreds)");
 }
