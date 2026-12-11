@@ -451,3 +451,44 @@ range(0, {n}).for(i =>
 )
 "#), "sum_into_map");
 }
+
+#[test]
+fn test_anyval_record_narrowed_into_a_typed_map_does_not_leak_per_call() {
+    // A packed record held in an `AnyVal` reaches a `{ String: Int32 } | Null` parameter through `lin_to_map`,
+    // a fresh map the narrowed read must own; a real map payload is retained, not borrowed.
+    assert_no_per_call_leak(|n| format!(r#"import {{ range, for }} from "std/iter"
+type Q = {{ "a": Int32, "b": Int32 }}
+val q: Q = {{ "a": 1, "b": 2 }}
+val j: AnyVal = q
+val f = (mm: {{ String: Int32 }} | Null): Int32 =>
+  val m = mm ?? {{}}
+  m["a"] ?? 0
+range(0, {n}).for(i => f(j))
+"#), "anyval_to_map");
+}
+
+#[test]
+fn test_keyed_store_into_a_non_object_anyval_releases_the_value() {
+    // The receiver of `a["k"] = v` is a string or a number at runtime: the write is dropped, and the store's
+    // reference on a concrete heap value must still be released. A real map receiver and a borrowed string value
+    // keep their behaviour.
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val text: AnyVal = "text"
+val num: AnyVal = 5
+val obj: AnyVal = { "a": 1 }
+
+val setk = (a: AnyVal, s: String, n: Int32): Int32 =>
+  a["k"] = s
+  a["j"] = "v${n}"
+  a["l"] = ["x${n}", "y"]
+  n
+
+print("${setk(text, "borrowed", 3)} ${setk(num, "borrowed", 4)} ${setk(obj, "borrowed", 5)}")
+print(toString(obj["j"]))
+"#;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, vec!["3 4 5", "v5"]);
+    }
+}

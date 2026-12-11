@@ -1286,18 +1286,14 @@ impl<'ctx> Codegen<'ctx> {
         // Skip when the source is already a map (`from_ty` is `Type::Map`): that is a verbatim
         // pointer pass-through. The source may arrive boxed (union/Json TaggedVal*) — unbox to the
         // raw pointer first. The fresh map is +1 owned (`rc_insert` defines the Coerce result owned).
-        // `M | Null` -> `M` (a null-narrowing of a map the type already says is a map) is a bare
-        // payload unbox, a BORROW of the box's map: the conversion table says so (`Unbox`,
-        // `Borrowed`), and the lowerer's narrowed read retains it itself. `lin_to_map` retains too,
-        // so going through it took a second reference nothing released (#290: `m[k] ?? v` over a
-        // map of maps leaked both maps per evaluation).
+        // `M | Null` -> `M` (a null-narrowing of a map the type already says is a map): a `TAG_MAP` box is a
+        // payload unbox plus a retain, so the result is +1 on every path, like `lin_to_map`'s.
         {
             if val.is_pointer_value() && lin_ir::conv_map_narrowing_is_bare_unbox(from_ty, to_ty) {
                 // The box may hold a SEALED RECORD (`TAG_RECORD`: an `AnyVal` that was a packed
                 // struct reaching a `{ K: V } | Null` slot), which is not a `LinMap`: only a
-                // `TAG_MAP` box is a bare unbox; anything else is materialised by `lin_to_map` (a
-                // fresh map, as before; the narrowed read's retain then leaves that one map
-                // unreleased, the pre-existing behaviour for this rare shape).
+                // `TAG_MAP` box is a payload unbox (retained below); anything else is materialised
+                // by `lin_to_map`, which is already +1.
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                 let i8_ty = self.context.i8_type();
                 let tag = self.builder.load(i8_ty, val.into_pointer_value(), "map_narrow_tag").into_int_value();
@@ -1310,6 +1306,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.position_at_end(map_bb);
                 let unboxed = self.builder.call(self.rt.unbox_ptr, &[val.into()], "map_narrow_unbox")
                     .try_as_basic_value().unwrap_basic();
+                self.emit_rc_retain_inline(unboxed.into_pointer_value());
                 self.builder.unconditional_branch(merge_bb);
                 let map_end = self.builder.get_insert_block().unwrap();
                 self.builder.position_at_end(other_bb);
