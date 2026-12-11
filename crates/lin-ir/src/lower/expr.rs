@@ -1243,13 +1243,20 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 None => value,
             };
-            let val_temp = lower_expr(value, builder, ctx);
+            let slot_ty = match (builder.cell_slots.get(slot), builder.slots.get(slot)) {
+                (Some(cell_ty), Some(_)) => cell_ty.clone(),
+                _ => ctx.global_val_slots.get(slot).cloned().unwrap_or_else(|| ty.clone()),
+            };
+            let (val_temp, val_ty) = match super::coerce::try_lower_sum_literal(value, &slot_ty, builder, ctx) {
+                Some(t) => (t, slot_ty.clone()),
+                None => (lower_expr(value, builder, ctx), value.ty()),
+            };
             // Heap-cell slot: write through the cell so captured closures see the update.
             if let Some(cell_ty) = builder.cell_slots.get(slot).cloned() {
                 if let Some(&cell) = builder.slots.get(slot) {
                     // The cell owns an independent reference to its value, and the assignment
                     // expression's result is another; both are the ownership pass's to take.
-                    let v = coerce_to_slot_type(val_temp, &value.ty(), &cell_ty, builder);
+                    let v = coerce_to_slot_type(val_temp, &val_ty, &cell_ty, builder);
                     builder.emit(Instruction::CellSet { cell, value: v, ty: cell_ty.clone() });
                     return v;
                 }
@@ -1258,7 +1265,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // is visible to closures and to later reads (which load via GlobalValGet). Coerce
             // to the global's declared representation first.
             if let Some(gty) = ctx.global_val_slots.get(slot).cloned() {
-                let v = coerce_to_slot_type(val_temp, &value.ty(), &gty, builder);
+                let v = coerce_to_slot_type(val_temp, &val_ty, &gty, builder);
                 ensure_entry_init(*slot, builder, ctx);
                 // A LocalSet to a module-global slot is a `var` REASSIGNMENT (an immutable
                 // `val` is single-store and never reaches LocalSet). Mutable → `immutable: false`.
@@ -1290,12 +1297,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // `for` callback-return release, which only act on the BLOCK's final expression),
                 // so the slot and the result safely share the single +1. The slot's single live
                 // owner is reconciled across a branch at the join (`merge_var_slots`).
-                let stored = coerce_to_slot_type(val_temp, &value.ty(), ty, builder);
+                let stored = coerce_to_slot_type(val_temp, &val_ty, ty, builder);
                 builder.slots.insert(*slot, stored);
                 return stored;
             }
             // Non-owning (scalar) slot: store the coerced value directly.
-            let v = coerce_to_slot_type(val_temp, &value.ty(), ty, builder);
+            let v = coerce_to_slot_type(val_temp, &val_ty, ty, builder);
             builder.slots.insert(*slot, v);
             v
         }
@@ -2650,6 +2657,26 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             };
             let key_ty = key.ty();
             let val_ty = value.ty();
+            // SUM-NODE FIELD WRITE: `a["f"] = v` with `a` a sum-typed place the checker narrowed to one
+            // variant. The write goes into the node's own payload slot (the setter retains the new value
+            // and releases the old), so the source stays owned like a packed-record field write.
+            if crate::repr::sum_type_eligible(obj_ty) {
+                if let TypedExpr::StringLit(name, _, _) = key.as_ref() {
+                    let obj_temp = lower_expr(object, builder, ctx);
+                    let (val_temp, val_ty) = match value.as_ref() {
+                        TypedExpr::Coerce { expr, to, .. } => (lower_value_into_slot(expr, to, builder, ctx), to.clone()),
+                        other => (lower_expr(value, builder, ctx), other.ty()),
+                    };
+                    builder.emit(Instruction::FieldSet {
+                        object: obj_temp,
+                        field: name.clone(),
+                        value: val_temp,
+                        obj_ty: obj_ty.clone(),
+                        val_ty,
+                    });
+                    return val_temp;
+                }
+            }
             // SEALED-RECORD FIELD WRITE (the write counterpart of the FieldGet fast path above):
             // `rec["field"] = value` over a sealed-scalar record with a compile-time string key that
             // names a STATICALLY PRESENT field → a constant-offset packed-struct store (codegen

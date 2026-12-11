@@ -2,7 +2,7 @@ use std::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
 
 /// Heap-allocated growable array.
 /// Layout: refcount (u32) | elem_tag (u8) | _pad3 ([u8;3]) | len (u64) | cap (u64) | data (*mut LinArrayElem)
-///         | elem_stride (u64) | elem_desc (*const u8) | elem_named_desc (*const u8)
+///         | elem_stride (u64) | elem_desc (*const u8) | elem_named_desc (*const u8) | elem_drop (*const u8)
 /// elem_tag == 0xFF → tagged elements (LinArrayElem 16-byte layout).
 /// elem_tag == TAG_INT32/INT64/FLOAT32/FLOAT64 → flat scalar elements (raw T-sized layout).
 /// elem_tag == 0xFE (SEALED_ARRAY_TAG) → inline contiguous HEADER-LESS sealed-record payloads of
@@ -33,6 +33,10 @@ pub struct LinArray {
     /// name + offset + kind, used ONLY by `lin_array_get_tagged`'s 0xFE materialize-on-read branch
     /// (ADR-063 mechanism (i)). NULL when the array is not a sealed-record array.
     pub elem_named_desc: *const u8,
+    /// Generated element-drop loop `void(slots: *mut *mut u8, len: u64)` of a pointer-backed (0xFD)
+    /// record array whose element type was static where it was allocated, or NULL (runtime-built
+    /// arrays, every other element tag). It releases one reference to each of `len` records.
+    pub elem_drop: *const u8,
 }
 
 /// `elem_tag` sentinel for an array of inline contiguous sealed-record payloads (Stage 3). Distinct
@@ -228,6 +232,7 @@ pub unsafe extern "C" fn lin_array_adopt_contents(src: *mut LinArray, fresh: *mu
     core::mem::swap(&mut (*src).elem_stride, &mut (*fresh).elem_stride);
     core::mem::swap(&mut (*src).elem_desc, &mut (*fresh).elem_desc);
     core::mem::swap(&mut (*src).elem_named_desc, &mut (*fresh).elem_named_desc);
+    core::mem::swap(&mut (*src).elem_drop, &mut (*fresh).elem_drop);
     lin_array_release(fresh);
     (*src).refcount += 1;
     src
@@ -313,10 +318,15 @@ unsafe fn lin_array_drop(arr: *mut LinArray) {
             // Release each one (decrement rc; free if rc reaches 0).
             let len = (*arr).len as usize;
             let slots = (*arr).data as *const *mut u8;
-            for i in 0..len {
-                let sptr = *slots.add(i);
-                if !sptr.is_null() {
-                    crate::sealed::lin_sealed_release_self(sptr);
+            if !(*arr).elem_drop.is_null() {
+                let drop_elems: unsafe extern "C-unwind" fn(*const *mut u8, u64) = std::mem::transmute((*arr).elem_drop);
+                drop_elems(slots, len as u64);
+            } else {
+                for i in 0..len {
+                    let sptr = *slots.add(i);
+                    if !sptr.is_null() {
+                        crate::sealed::lin_sealed_release_self(sptr);
+                    }
                 }
             }
         }
@@ -479,8 +489,10 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_alloc(initial_cap: u64, nam
 /// `lin_sealed_ptr_array_alloc` with a statically emitted heap descriptor (NULL for a scalar-only
 /// record), so no per-call derivation from `named_desc` is needed.
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_alloc_d(initial_cap: u64, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
-    lin_sealed_ptr_array_alloc_with(initial_cap, named_desc, heap_desc)
+pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_alloc_d(initial_cap: u64, named_desc: *const u8, heap_desc: *const u8, elem_drop: *const u8) -> *mut LinArray {
+    let arr = lin_sealed_ptr_array_alloc_with(initial_cap, named_desc, heap_desc);
+    (*arr).elem_drop = elem_drop;
+    arr
 }
 
 /// Cold fault for an element that cannot be converted into a record array while a sealed record
@@ -528,6 +540,7 @@ pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *con
     (*ptr).elem_stride = 8;
     (*ptr).elem_desc = heap_desc;
     (*ptr).elem_named_desc = named_desc;
+    (*ptr).elem_drop = std::ptr::null();
     ptr
 }
 
@@ -588,6 +601,7 @@ unsafe fn sealed_ptr_array_with_room(count: u64, named_desc: *const u8, heap_des
 unsafe fn sealed_ptr_array_copy_range(src: *const LinArray, start: u64, end: u64) -> *mut LinArray {
     let count = end - start;
     let out = sealed_ptr_array_with_room(count, (*src).elem_named_desc, (*src).elem_desc);
+    (*out).elem_drop = (*src).elem_drop;
     let from = ((*src).data as *const *mut u8).add(start as usize);
     let to = (*out).data as *mut *mut u8;
     std::ptr::copy_nonoverlapping(from, to, count as usize);
@@ -1302,7 +1316,16 @@ unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const
 /// The runtime decides, so the caller never has to guess from the static type whether the set moved.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
+    // The caller handed over `tagged`; a fault from the check unwinds before anything consumes it.
+    struct ReleaseOnUnwind(*mut u8);
+    impl Drop for ReleaseOnUnwind {
+        fn drop(&mut self) {
+            unsafe { crate::tagged::lin_tagged_release(self.0) }
+        }
+    }
+    let guard = ReleaseOnUnwind(tagged);
     check_flat_set_compatible(arr, idx, tagged as *const crate::tagged::TaggedVal);
+    std::mem::forget(guard);
     let moved = if arr.is_null() {
         false
     } else {
@@ -2036,7 +2059,11 @@ unsafe fn alloc_like(src: *const LinArray, extra: u64) -> *mut LinArray {
     // sealed `push` and `IndexSet` always use the pointer-backed (8-byte slot) write paths, which
     // would corrupt a fresh 0xFE (stride-sized slot) buffer.
     if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
-        return lin_sealed_ptr_array_alloc_with(cap, (*src).elem_named_desc, (*src).elem_desc);
+        let out = lin_sealed_ptr_array_alloc_with(cap, (*src).elem_named_desc, (*src).elem_desc);
+        if et == SEALED_PTR_ARRAY_TAG {
+            (*out).elem_drop = (*src).elem_drop;
+        }
+        return out;
     }
     match et {
         TAG_INT32   => lin_flat_array_alloc_i32(cap.max(1)),
@@ -3407,9 +3434,9 @@ mod header_layout_tests {
     #[test]
     fn lin_array_header_layout_matches_codegen_constant() {
         assert_eq!(
-            [offset_of!(LinArray, refcount), offset_of!(LinArray, elem_tag), offset_of!(LinArray, len), offset_of!(LinArray, cap), offset_of!(LinArray, data), offset_of!(LinArray, elem_stride), offset_of!(LinArray, elem_desc), offset_of!(LinArray, elem_named_desc)],
-            [0, 4, 8, 16, 24, 32, 40, 48]
+            [offset_of!(LinArray, refcount), offset_of!(LinArray, elem_tag), offset_of!(LinArray, len), offset_of!(LinArray, cap), offset_of!(LinArray, data), offset_of!(LinArray, elem_stride), offset_of!(LinArray, elem_desc), offset_of!(LinArray, elem_named_desc), offset_of!(LinArray, elem_drop)],
+            [0, 4, 8, 16, 24, 32, 40, 48, 56]
         );
-        assert_eq!(size_of::<LinArray>(), 56);
+        assert_eq!(size_of::<LinArray>(), 64);
     }
 }

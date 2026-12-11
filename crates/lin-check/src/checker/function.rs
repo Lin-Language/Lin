@@ -479,6 +479,7 @@ impl Checker {
         let entry_scope_depth = self.env.scope_depth();
         self.function_scope_depths.push(entry_scope_depth);
         self.capture_stack.push(std::collections::HashMap::new());
+        let outer_narrowings = self.enter_function_narrowings();
 
         self.env.push_scope();
 
@@ -897,6 +898,7 @@ impl Checker {
 
         self.function_scope_depths.pop();
         let captures_map = self.capture_stack.pop().unwrap_or_default();
+        self.index_narrowings = outer_narrowings;
         let mut captures: Vec<Capture> = captures_map.into_values().collect();
         // Stable ordering by outer_slot for deterministic codegen.
         captures.sort_by_key(|c| c.outer_slot);
@@ -994,6 +996,7 @@ impl Checker {
         let entry_scope_depth = self.env.scope_depth();
         self.function_scope_depths.push(entry_scope_depth);
         self.capture_stack.push(std::collections::HashMap::new());
+        let outer_narrowings = self.enter_function_narrowings();
 
         self.env.push_scope();
 
@@ -1378,6 +1381,7 @@ impl Checker {
 
         self.function_scope_depths.pop();
         let captures_map = self.capture_stack.pop().unwrap_or_default();
+        self.index_narrowings = outer_narrowings;
         let mut captures: Vec<Capture> = captures_map.into_values().collect();
         captures.sort_by_key(|c| c.outer_slot);
 
@@ -1453,6 +1457,17 @@ impl Checker {
             // materialises the zext/sext/fpext on the return path (`lower_function_expr_with_id`'s
             // return coercion). Recording the narrower body type left the closure returning an
             // `i8` where the caller reads an `i32` (`lin_box_int32(i8)` — invalid LLVM).
+            expected_ret.clone()
+        } else if Type::sum_type_eligible(expected_ret)
+            && !expected_ret.contains_type_var()
+            && !body_ty.contains_type_var()
+            && !body_ty.is_any_val()
+            && (body_ty == *expected_ret || matches!(body_ty, Type::Object { .. }))
+            && self.types_compatible(&body_ty, expected_ret)
+        {
+            // The context fixes the return to a concrete sum type (`reduce`'s accumulator) and the body
+            // is one of its variant records or the sum itself: the lambda returns the sum, so the packed
+            // node is built directly.
             expected_ret.clone()
         } else {
             body_ty
