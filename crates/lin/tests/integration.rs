@@ -57413,6 +57413,8 @@ print(toString(build({n})))
     assert_eq!(live_a, live_b, "live allocations grew with chain length: {live_a} -> {live_b}");
     let per_step = (total_b - total_a) as f64 / 2000.0;
     assert!(per_step <= 16.0, "{per_step} allocations per step (a re-projected chain costs hundreds)");
+}
+
 const IMPORTED_REPEATED_READ_LIB: &str = r#"import { length } from "std/array"
 export type Item = { "n": Int32, "s": String }
 export val pick = (m: { String: Item }, k: String): Int32 =>
