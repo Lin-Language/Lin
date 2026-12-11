@@ -902,3 +902,75 @@ print(opN(bound))
         }
     }
 }
+
+#[test]
+fn test_record_field_typed_as_the_sum_shares_the_sum_descriptor() {
+    // A record field typed `Ast` carries the sum one level expanded (its children are the union, not `Named`),
+    // while every other site spells it with `Named` children. Both build the same node layout, so they must
+    // share one descriptor: with two, the record's generated drop saw a foreign descriptor on the root node and
+    // handed the whole tree to the runtime's iterative walk.
+    let src = r#"import { print } from "std/io"
+type Num = { "kind": "num", "value": Int32 }
+type Bin = { "kind": "bin", "left": Ast, "right": Ast }
+type Ast = Num | Bin
+type Cursor = { "node": Ast, "pos": Int32 }
+val mk = (d: Int32): Ast =>
+  if d == 0 then { "kind": "num", "value": 1 } else { "kind": "bin", "left": mk(d - 1), "right": mk(d - 1) }
+val ev = (e: Ast): Int32 =>
+  match e
+    is Num => e["value"]
+    is Bin => ev(e["left"]) + ev(e["right"])
+val step = (d: Int32): Cursor => { "node": mk(d), "pos": d }
+val total = (c: Cursor): Int32 => ev(c["node"]) + c["pos"]
+print(total(step(4)))
+"#;
+    let ir = build_ir(src);
+    let descs = ir
+        .lines()
+        .filter(|l| l.starts_with("@__sumdesc_") && !l.contains("_vf =") && l.contains(" = constant"))
+        .count();
+    assert_eq!(descs, 1, "one sum descriptor per layout expected:\n{}", ir.lines().filter(|l| l.starts_with("@__sumdesc_")).collect::<Vec<_>>().join("\n"));
+    assert_eq!(run(src), vec!["20"]);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, vec!["20"]);
+    }
+}
+
+#[test]
+fn test_a_different_union_with_child_shaped_fields_is_not_canonicalised_onto_the_sum() {
+    // `Bin2`'s right child is a different union (`P | Q`), not the sum itself: the sum-descriptor sharing must
+    // only apply to the exact one-level expansion of a registered sum.
+    let src = r#"import { print } from "std/io"
+type Num = { "kind": "num", "value": Int32 }
+type Bin = { "kind": "bin", "l": Ast, "r": Ast }
+type Ast = Num | Bin
+type P = { "kind": "p", "x": Int32 }
+type Q = { "kind": "q", "y": String }
+type PQ = P | Q
+type Bin2 = { "kind": "bin", "l": Ast, "r": PQ }
+type Mix = Num | Bin2
+val mkAst = (d: Int32): Ast =>
+  if d == 0 then { "kind": "num", "value": 1 } else { "kind": "bin", "l": mkAst(d - 1), "r": mkAst(d - 1) }
+val ev = (e: Ast): Int32 =>
+  match e
+    is Num => e["value"]
+    is Bin => ev(e["l"]) + ev(e["r"])
+val showPQ = (x: PQ): String =>
+  match x
+    is P => "P${x["x"]}"
+    is Q => "Q${x["y"]}"
+val use = (m: Mix): String =>
+  match m
+    is Num => "num"
+    is Bin2 => "${ev(m["l"])} ${showPQ(m["r"])}"
+val a: Mix = { "kind": "bin", "l": mkAst(3), "r": { "kind": "q", "y": "hello" } }
+val b: Mix = { "kind": "bin", "l": mkAst(2), "r": { "kind": "p", "x": 42 } }
+print(use(a))
+print(use(b))
+"#;
+    assert_eq!(run(src), vec!["8 Qhello", "4 P42"]);
+    assert_eq!(run_rc_exact(src), vec!["8 Qhello", "4 P42"]);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, vec!["8 Qhello", "4 P42"]);
+    }
+}
