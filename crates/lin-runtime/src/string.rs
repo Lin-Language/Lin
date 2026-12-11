@@ -59,8 +59,14 @@ pub unsafe fn rc_retain_raw(rc: *mut u32) {
     if v < SHARED_FLAG {
         *rc = v + 1;
     } else if v < IMMORTAL_RC {
-        std::sync::atomic::AtomicU32::from_ptr(rc).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        rc_retain_atomic(rc);
     }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn rc_retain_atomic(rc: *mut u32) {
+    std::sync::atomic::AtomicU32::from_ptr(rc).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Release through the refcount word at `rc`; true when this was the last reference and the caller
@@ -68,14 +74,20 @@ pub unsafe fn rc_retain_raw(rc: *mut u32) {
 #[inline]
 pub unsafe fn rc_release_raw(rc: *mut u32) -> bool {
     let v = *rc;
-    if v == 0 || v >= IMMORTAL_RC {
-        false
-    } else if v < SHARED_FLAG {
+    if v.wrapping_sub(1) < SHARED_FLAG - 1 {
         *rc = v - 1;
         v == 1
+    } else if v >= SHARED_FLAG && v < IMMORTAL_RC {
+        rc_release_atomic(rc)
     } else {
-        std::sync::atomic::AtomicU32::from_ptr(rc).fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == SHARED_FLAG + 1
+        false
     }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn rc_release_atomic(rc: *mut u32) -> bool {
+    std::sync::atomic::AtomicU32::from_ptr(rc).fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == SHARED_FLAG + 1
 }
 
 /// A fast, non-cryptographic hasher for INTERNAL runtime caches keyed by unique pointers / small

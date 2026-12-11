@@ -25,7 +25,8 @@ pub(crate) enum SharedSlow<'ctx> {
 use lin_common::tags::MAX_DROP_DEPTH;
 
 impl<'ctx> Codegen<'ctx> {
-    /// Branch on `rc >= SHARED_FLAG`: such a count is atomic or immortal, so the runtime function does
+    /// Branch on `rc >= SHARED_FLAG` (in a program that can run Lin code on other threads; otherwise on
+    /// `rc >= IMMORTAL_RC`): such a count is atomic or immortal, so the runtime function does
     /// the retain or release (it is inert for an immortal count) and control continues at `cont`;
     /// every other count continues at `live` (the plain inline path). The builder is left in the
     /// shared block's successor-less position; callers position at `live` next.
@@ -38,6 +39,13 @@ impl<'ctx> Codegen<'ctx> {
         slow: SharedSlow<'ctx>,
     ) {
         let i32_ty = self.context.i32_type();
+        if !self.seal_globals {
+            // No value can carry a shared count in a program that never spawns a thread.
+            let imm = i32_ty.const_int(IMMORTAL_RC as u64, false);
+            let is_imm = self.builder.int_compare(IntPredicate::UGE, rc, imm, "rc_is_imm");
+            self.builder.conditional_branch(is_imm, cont, live);
+            return;
+        }
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let shared_bb = self.context.append_basic_block(llvm_fn, "rc_shared");
         let flag = i32_ty.const_int(SHARED_FLAG as u64, false);
@@ -51,11 +59,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(slow_bb);
         match slow {
             SharedSlow::Retain => {
-                let f = self.get_or_declare_fn(
-                    "lin_rc_shared_retain",
-                    self.context.void_type().fn_type(&[self.context.ptr_type(inkwell::AddressSpace::default()).into()], false),
-                );
-                self.builder.call(f, &[ptr.into()], "");
+                self.builder.call(self.rt.rc_shared_retain, &[ptr.into()], "");
             }
             SharedSlow::SealedRelease(d) => {
                 let d = d.unwrap_or_else(|| i32_ty.const_zero());
