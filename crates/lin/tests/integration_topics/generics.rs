@@ -46,3 +46,35 @@ print(toString(viaLambda([1, 2])))
     );
     assert_eq!(run(&main), vec!["3", "2"]);
 }
+
+#[test]
+fn test_main_module_boxed_original_specialises_calls_to_generic_siblings() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val ident = <T>(x: T): T => x
+val twice = <T>(xs: T[]): Int32 => ident(5) + ident(7)
+val label = <T>(xs: T[]): String => ident("n")
+print(toString(twice([1])))
+print(toString(twice(["a"])))
+print(toString(twice([1.5])))
+print(label([1]))
+print(label(["a"]))
+print(label([true]))
+"#;
+    let (_, out) = run_with_spec_budget(src, "1");
+    assert_eq!(out, vec!["12", "12", "12", "n", "n", "n"]);
+}
+
+#[test]
+fn test_kept_generic_original_specialisations_ignore_the_exhausted_budget() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val ident = <T>(x: T): T => x
+print(ident("s"))
+val f = <T>(xs: T[]): Int32 => ident(5)
+print(toString(f([1])))
+print(toString(f(["a"])))
+"#;
+    let (_, out) = run_with_spec_budget(src, "1");
+    assert_eq!(out, vec!["s", "5", "5"]);
+}

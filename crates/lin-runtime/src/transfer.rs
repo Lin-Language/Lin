@@ -540,6 +540,11 @@ unsafe fn clone_closure(src: *const u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
+    // A static closure (immortal, no env) is shared as is; a closure `frozen()` made immortal still
+    // owns an env that must be deep-copied.
+    if *(src as *const u32) >= IMMORTAL_RC && (*(src.add(16) as *const *const u8)).is_null() {
+        return src as *mut u8;
+    }
     const CLOSURE_SIZE: usize = 56;
     let fresh = crate::memory::lin_alloc(CLOSURE_SIZE);
     // Copy the whole struct verbatim first (gets fn_ptr, env_size, both descriptors right), then
@@ -550,7 +555,34 @@ unsafe fn clone_closure(src: *const u8) -> *mut u8 {
     let inner_desc = *(src.add(40) as *const *const u8);
     let env_copy = clone_env_with(src_env, inner_desc, EnvMode::Nested);
     *(fresh.add(16) as *mut *mut u8) = env_copy;
+    // The copy's env is always its own allocation, whatever shape the source used.
+    let env_bytes = if env_copy.is_null() { 0 } else { *(env_copy as *const u64) };
+    *(fresh.add(24) as *mut u64) = env_bytes;
     fresh
+}
+
+/// Give `closure` a private deep copy of its captured env and release the old one, so sealing the
+/// env immortal afterwards cannot freeze data other owners still mutate. `false` (nothing changed)
+/// when the closure captures a `var` or another value that cannot be copied.
+pub(crate) unsafe fn privatize_closure_env(closure: *mut u8) -> bool {
+    if !closure_is_transferable(closure) {
+        return false;
+    }
+    let env = *(closure.add(16) as *const *mut u8);
+    let env_size = *(closure.add(24) as *const u64);
+    let desc = *(closure.add(40) as *const *const u8);
+    if env.is_null() || desc.is_null() {
+        return true;
+    }
+    let fresh = clone_env_with(env, desc, EnvMode::Nested);
+    *(closure.add(16) as *mut *mut u8) = fresh;
+    // The copy is always its own allocation; an inline env (`env_size == 0`) stays in the closure's block.
+    *(closure.add(24) as *mut u64) = if fresh.is_null() { 0 } else { *(fresh as *const u64) };
+    crate::memory::release_captures(env, desc);
+    if env_size > 0 {
+        std::alloc::dealloc(env, std::alloc::Layout::from_size_align_unchecked(env_size as usize, 8));
+    }
+    true
 }
 
 /// True if a captured closure value can be safely deep-copied for cross-thread transfer: its env
@@ -1007,6 +1039,37 @@ mod tests {
             // cell has its single creator reference, released once.
             lin_cell_release(cell);
             std::alloc::dealloc(env, std::alloc::Layout::from_size_align_unchecked(24, 8));
+        }
+    }
+
+    #[test]
+    fn clone_closure_shares_static_closures_but_copies_immortal_closures_with_an_env() {
+        use crate::string::{lin_string_from_bytes, lin_string_release, LinString};
+        unsafe {
+            let mut statik = [0u64; 7];
+            *(statik.as_mut_ptr() as *mut u32) = IMMORTAL_RC;
+            assert_eq!(clone_closure(statik.as_ptr() as *const u8), statik.as_mut_ptr() as *mut u8);
+
+            let s = lin_string_from_bytes(b"hello".as_ptr(), 5);
+            let desc: [u8; 8] = [1, 0, 0, 0, CAP_STR, 0, 0, 0];
+            let env = crate::memory::lin_alloc(16);
+            *(env as *mut u64) = 16;
+            *(env.add(8) as *mut *mut LinString) = s;
+            let mut frozen = [0u64; 7];
+            *(frozen.as_mut_ptr() as *mut u32) = IMMORTAL_RC;
+            *((frozen.as_mut_ptr() as *mut u8).add(16) as *mut *mut u8) = env;
+            *((frozen.as_mut_ptr() as *mut u8).add(40) as *mut *const u8) = desc.as_ptr();
+
+            let copy = clone_closure(frozen.as_ptr() as *const u8);
+            assert_ne!(copy, frozen.as_mut_ptr() as *mut u8);
+            assert_eq!(*(copy as *const u32), 1);
+            let copy_env = *(copy.add(16) as *const *mut u8);
+            assert_ne!(copy_env, env, "the copy must own a private env");
+            assert_ne!(*(copy_env.add(8) as *const *mut LinString), s);
+            release_env_copy(copy_env, desc.as_ptr(), 16);
+            std::alloc::dealloc(copy, std::alloc::Layout::from_size_align_unchecked(56, 8));
+            lin_string_release(s);
+            std::alloc::dealloc(env, std::alloc::Layout::from_size_align_unchecked(16, 8));
         }
     }
 }

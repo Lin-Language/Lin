@@ -40,6 +40,147 @@ print(toString(total({ "k": "b", "n": 7 })))
 }
 
 #[test]
+fn test_sum_shared_field_name_with_different_types() {
+    let output = run(r#"import { print } from "std/io"
+
+type A = { "type": "a", "v": Int32 }
+type B = { "type": "b", "v": String }
+type C = { "type": "c", "w": Float64, "v": Int64 }
+type S = A | B | C
+
+val show = (s: S): String =>
+  match s
+    has { "v": v } => "v=${v}"
+    else => "none"
+
+val x: S = { "type": "a", "v": 42 }
+val y: S = { "type": "b", "v": "hi" }
+val z: S = { "type": "c", "w": 1.5, "v": 7 }
+print(show(x))
+print(show(y))
+print(show(z))
+"#);
+    assert_eq!(output, vec!["v=42", "v=hi", "v=7"]);
+}
+
+#[test]
+fn test_sum_shared_field_same_type_at_different_offsets() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type A = { "type": "a", "v": Int32 }
+type C = { "type": "c", "w": Float64, "v": Int32 }
+type S = A | C
+
+val get = (s: S): Int32 => s["v"] + 1
+
+val x: S = { "type": "a", "v": 41 }
+val z: S = { "type": "c", "w": 1.5, "v": 99 }
+print(toString(get(x)))
+print(toString(get(z)))
+"#);
+    assert_eq!(output, vec!["42", "100"]);
+}
+
+#[test]
+fn test_sum_shared_field_array_and_recursive_child() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type P = { "type": "p", "v": Int32[] }
+type Q = { "type": "q", "v": String }
+type R = P | Q
+val show = (r: R): String =>
+  match r
+    has { "v": v } => toString(v)
+    else => "none"
+val p: R = { "type": "p", "v": [1, 2, 3] }
+val q: R = { "type": "q", "v": "hi" }
+print(show(p))
+print(show(q))
+
+type L = { "k": "leaf", "v": Int32 }
+type N = { "k": "node", "v": T }
+type T = L | N
+val inner = (t: T): String =>
+  match t
+    has { "v": v } => toString(v)
+    else => "none"
+val leaf: T = { "k": "leaf", "v": 5 }
+val node: T = { "k": "node", "v": leaf }
+print(inner(leaf))
+print(inner(node))
+"#);
+    assert_eq!(output, vec!["[1, 2, 3]", "hi", "5", r#"{"k": "leaf", "v": 5}"#]);
+}
+
+#[test]
+fn test_sum_shared_field_value_escapes_the_read() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { range, for } from "std/iter"
+
+type A = { "type": "a", "v": Int32 }
+type B = { "type": "b", "v": String }
+type S = A | B
+
+val direct = (s: S): Int32 | String => s["v"]
+val viaVal = (s: S): Int32 | String =>
+  val x = s["v"]
+  x
+val boxed = (s: S): { "w": Int32 | String } => { "w": s["v"] }
+val capt = (s: S): () => Int32 | String =>
+  val x = s["v"]
+  () => x
+
+val mk = (i: Int32): S =>
+  if i % 2 == 0 then { "type": "a", "v": i } else { "type": "b", "v": "s${i}" }
+
+val keep: (Int32 | String)[] = []
+range(0, 4).for(i =>
+  push(keep, direct(mk(i)))
+  push(keep, viaVal(mk(i)))
+  push(keep, boxed(mk(i))["w"])
+  push(keep, capt(mk(i))())
+)
+keep.for(k => print(toString(k)))
+"#;
+    let expect: Vec<String> = ["0", "s1", "2", "s3"]
+        .iter()
+        .flat_map(|s| std::iter::repeat(s.to_string()).take(4))
+        .collect();
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, asan) {
+            assert_eq!(out, expect, "asan={asan}");
+        }
+    }
+}
+
+/// #682: an int-literal-union field has a 4-byte slot, so a following smaller field does not overlap it and a literal-union field last in the largest variant stays inside the node.
+#[test]
+fn test_sum_variant_int_literal_union_field_does_not_overlap_neighbours() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+type E = { "k": "a", "lvl": 1 | 2, "ok": Boolean } | { "k": "b", "flag": Boolean, "mode": 1 | 2 } | { "k": "c" }
+val show = (e: E): String =>
+  match e
+    is { "k": "a", "lvl": l, "ok": o } => "a ${toString(l)} ${toString(o)}"
+    is { "k": "b", "mode": l, "flag": o } => "b ${toString(l)} ${toString(o)}"
+    else => "c"
+val a: E = { "k": "a", "lvl": 2, "ok": true }
+val b: E = { "k": "b", "flag": true, "mode": 2 }
+val c: E = { "k": "a", "lvl": 1, "ok": false }
+print(show(a))
+print(show(b))
+print(show(c))
+"##;
+    if let Some(output) = run_rc_insert(src, true) {
+        assert_eq!(output, vec!["a 2 true", "b 2 true", "a 1 false"]);
+    }
+}
+
+#[test]
 fn test_anyval_sealed_array_in_sum_variant_field_reads_back_packed_without_leak() {
     // An `AnyVal` array stored in a `Cfg[]` field of a sum variant must be a packed sealed array (a
     // packed reader indexes it by element offset) and the projection must be released exactly once.

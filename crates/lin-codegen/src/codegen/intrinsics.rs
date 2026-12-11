@@ -234,7 +234,8 @@ impl<'ctx> Codegen<'ctx> {
             Type::Array(elem_box) => {
                 let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
                 // For flat scalar arrays, convert to tagged format first.
-                let arr_val = if Self::is_flat_scalar(elem_box) {
+                let converted = Self::is_flat_scalar(elem_box);
+                let arr_val = if converted {
                     let suffix = Self::flat_suffix(elem_box);
                     let conv_fn = self.get_or_declare_fn(
                         &format!("lin_flat_to_tagged_{}", suffix),
@@ -246,7 +247,11 @@ impl<'ctx> Codegen<'ctx> {
                 };
                 let f = self.get_or_declare_fn("lin_array_to_string",
                     ptr_ty.fn_type(&[ptr_ty.into()], false));
-                self.builder.call(f, &[arr_val.into()], "atos").try_as_basic_value().unwrap_basic()
+                let s = self.builder.call(f, &[arr_val.into()], "atos").try_as_basic_value().unwrap_basic();
+                if converted {
+                    self.builder.call(self.rt.array_release, &[arr_val.into()], "");
+                }
+                s
             }
             Type::FixedArray(_) => {
                 let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
@@ -997,10 +1002,9 @@ impl<'ctx> Codegen<'ctx> {
                             self.builder.call(free_shell, &[boxed.into()], "");
                         }
                     }
-                    // The result is an independent owner of the same value. Freezing seals a string /
-                    // array / map graph IMMORTAL (so a second release is a no-op), but a closure is not
-                    // sealed: give the result its own reference, or the caller's binding and the result
-                    // both release the one the closure has (refcount underflow in a loop).
+                    // The result is an independent owner of the same value. Freezing seals the graph,
+                    // a closure included, IMMORTAL, so the retain below and every later release of
+                    // the caller's binding or the result are no-ops.
                     if matches!(v_ty, Type::Function { .. }) {
                         self.emit_rc_retain_inline(v.into_pointer_value());
                     }
