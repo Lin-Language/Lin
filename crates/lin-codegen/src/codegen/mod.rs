@@ -4454,8 +4454,19 @@ impl<'ctx> Codegen<'ctx> {
                         // CLOSURE ENV OFFSET: a closure's physical param 0 is the implicit env pointer, so user arg
                         // `i` lines up with physical slot `i + env_offset`; the env slot is loop-invariant (ADR-082).
                         let env_offset = tco_env_offset;
-                        let new_vals: Vec<Option<BasicValueEnum<'ctx>>> =
+                        let mut new_vals: Vec<Option<BasicValueEnum<'ctx>>> =
                             args.iter().map(|t| temp_map.get(t).copied()).collect();
+                        // A boxed argument for a pair slot becomes a pair (numeric tag normalised); a fresh one
+                        // hands its reference to the slot and frees its shell.
+                        for (i, nv) in new_vals.iter_mut().enumerate() {
+                            let Some((_, pty)) = func.params.get(i + env_offset) else { continue };
+                            let Some(sc) = Self::flat_box_scalar_type(pty) else { continue };
+                            if let Some(v) = nv.filter(|v| v.is_pointer_value()) {
+                                let p = v.into_pointer_value();
+                                let pair = if fresh.contains(&i) { self.fb_from_box_consume(p, Some(&sc)) } else { self.fb_from_box_view(p, Some(&sc)) };
+                                *nv = Some(pair.into());
+                            }
+                        }
                         let pass_through = |i: usize| func.tco_exact_slots.contains(&i) && args[i] == func.params[i + env_offset].0;
                         // Load every old value before storing any new one, so a later store cannot clobber a load.
                         let mut old_vals: Vec<Option<BasicValueEnum<'ctx>>> = Vec::with_capacity(new_vals.len());

@@ -678,9 +678,13 @@ val f: (Float64 | Error) => String = showf
 print(f(i64v))
 val g = (x: Int64): (Float64 | Error) => Float64 | Error => (y: Float64 | Error): Float64 | Error => y
 print(showf(g(1)(i32v)))
+val tl = (v: Float64 | Error, n: Int64): Float64 | Error =>
+  if n == 0 then v else tl(i64v, n - 1)
+print(showf(tl(error("start"), 3)))
+print(showf(tl(error("start"), 0)))
 "#;
     assert_eq!(
         run(src),
-        vec!["F:9.0", "F:7.0", "F:9.0", "F:3.0", "I:5", "E:boom", "F:5.0", "F:9.0", "F:7.0"]
+        vec!["F:9.0", "F:7.0", "F:9.0", "F:3.0", "I:5", "E:boom", "F:5.0", "F:9.0", "F:7.0", "F:9.0", "E:start"]
     );
 }
