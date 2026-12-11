@@ -220,22 +220,37 @@ fn never_faults(i: &Instruction) -> bool {
     )
 }
 
-/// The temps a `Coerce` boxes from a scalar into a boxed `AnyVal`/union value.
+/// The owned boxes of an untyped (`AnyVal`) value the model counts: a `Coerce` that boxes a scalar, and a phi merging
+/// only such boxes. (A `CloneBox` of an `AnyVal` is not counted: following it changes the verifier's verdicts.)
 fn scalar_box_temps(func: &LinFunction) -> HashSet<Temp> {
-    func.blocks
-        .iter()
-        .flat_map(|b| b.instructions.iter())
-        .filter_map(|i| match i {
+    let any = Type::TypeVar(u32::MAX);
+    let mut set: HashSet<Temp> = HashSet::new();
+    let mut phis: Vec<(Temp, Vec<Temp>)> = Vec::new();
+    for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        match i {
             Instruction::Coerce { dst, from_ty, to_ty, .. }
                 if (from_ty.is_numeric() || matches!(from_ty, Type::Bool))
                     && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box))
                     && matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown) =>
             {
-                Some(*dst)
+                set.insert(*dst);
             }
-            _ => None,
-        })
-        .collect()
+            Instruction::Phi { dst, ty, incomings } if *ty == any => phis.push((*dst, incomings.iter().map(|(t, _)| *t).collect())),
+            _ => {}
+        }
+    }
+    loop {
+        let before = set.len();
+        for (dst, ins) in &phis {
+            if !set.contains(dst) && ins.iter().all(|t| set.contains(t)) {
+                set.insert(*dst);
+            }
+        }
+        if set.len() == before {
+            break;
+        }
+    }
+    set
 }
 
 /// A temp the model counts: a tracked temp or a scalar box.
@@ -767,7 +782,7 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
                     // A merged boxed union is not followed through the merge: codegen forwards or clones
                     // the box per path (the lowerer then clones before returning), so the count of the
                     // merge box is not an IR fact. The incoming that was moved in is simply dropped.
-                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst));
+                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst)) && !cx.scalar_boxes.contains(dst);
                     results.push((*dst, if merge_box { None } else { given }, if moved { Some(r) } else { None }));
                 }
                 None => results.push((*dst, None, None)),
@@ -923,7 +938,7 @@ fn lenient_drop(st: &mut State, r: Temp) {
 }
 
 fn consume_if_heap(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &mut Sink, what: &str) {
-    if is_heap(cx.func, t) || cx.scalar_boxes.contains(&t) {
+    if is_heap(cx.func, t) {
         take(cx, st, t, block, sink, what, false);
     }
 }
@@ -2074,6 +2089,29 @@ mod tests {
         let at_call = sets.get(&(BlockId(0), 2)).expect("the call unwinds with the box live");
         assert_eq!((at_call[0].temp, at_call[0].count, at_call[0].shell), (Temp(1), 1, false));
         assert!(!sets.contains_key(&(BlockId(0), 1)), "the box does not exist before its Coerce");
+    }
+
+    #[test]
+    fn a_returned_scalar_box_is_owned_until_the_return() {
+        // No `Release` anywhere: the box is handed to the caller by the `Return`, so a fault before it frees the box.
+        let any = Type::TypeVar(u32::MAX);
+        let f = func(
+            vec![blk(
+                0,
+                vec![
+                    Instruction::Const { dst: Temp(0), val: Const::Int(123456, Type::Int32) },
+                    Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: Type::Int32, to_ty: any.clone() },
+                    call(2, vec![]),
+                ],
+                Terminator::Return(Some(Temp(1))),
+            )],
+            vec![],
+            vec![(Temp(0), Type::Int32), (Temp(1), any), (Temp(2), Type::Int32)],
+            Type::TypeVar(u32::MAX),
+        );
+        let sets = unwind_sets(&f);
+        assert_eq!(sets[&(BlockId(0), 2)][0].temp, Temp(1));
+        assert!(run(&f).is_empty(), "the model balances the returned box: {:?}", run(&f));
     }
 
     #[test]
