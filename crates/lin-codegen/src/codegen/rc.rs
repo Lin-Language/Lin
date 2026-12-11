@@ -95,6 +95,7 @@ impl<'ctx> Codegen<'ctx> {
             return body(self);
         }
         let outer = super::builder_ext::unwind_site();
+        // `ty` and `repr` are never read: an item with a `release_fn` is released by calling it, not by type.
         let mut items = vec![UnwindItem { val, release_fn: Some(release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false }];
         items.extend(self.unwind_items.iter().cloned());
         let block = self.context.append_basic_block(llvm_fn, "unwind");
