@@ -251,10 +251,9 @@ impl<'ctx> Codegen<'ctx> {
         if !val.is_pointer_value() { return bool_ty.const_zero(); }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i8_ty = self.context.i8_type();
-        // BRANCHLESS: lin_value_has_field does the tag check + unbox + presence test in the
-        // runtime, returning 0 for null/non-object values. Emitting no LLVM branches keeps
-        // this IR instruction within a single basic block (avoids out-of-order block
-        // creation that breaks SSA dominance when used inside match arms).
+        // The field probes run behind one inline object-tag guard (a branch plus a phi); the block
+        // this leaves the builder in is the IR block's exit, tracked by `ir_block_exit`. The runtime
+        // calls themselves return 0 for null and non-object values.
         let has_fn = self.get_or_declare_fn("lin_value_has_field",
             i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         // No required field (`has {}`, or an `is { "f": f }` whose every field is nullable and so
