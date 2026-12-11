@@ -101,3 +101,22 @@ print(toString(substringBytes(s, 3, 5) == "é"))
 "#);
     assert_eq!(out, vec!["+", "2+3", "true", "0", "true"]);
 }
+
+#[test]
+fn test_single_byte_substring_bytes_behave_as_ordinary_strings() {
+    let out = run(r#"
+import { print } from "std/io"
+import { toString, substringBytes } from "std/string"
+import { length } from "std/array"
+val s = "2+3é"
+val plus = s.substringBytes(1, 2)
+val two = s.substringBytes(0, 1)
+val empty = s.substringBytes(2, 2)
+print(plus)
+print("${two}${plus}${s.substringBytes(2, 3)}")
+print(toString(plus == "+"))
+print(toString(length(empty)))
+print(toString(substringBytes(s, 3, 5) == "é"))
+"#);
+    assert_eq!(out, vec!["+", "2+3", "true", "0", "true"]);
+}
