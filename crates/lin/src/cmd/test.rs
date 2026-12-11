@@ -289,6 +289,9 @@ fn test_bins_dir(src: &Path) -> PathBuf {
 
 const RUN_LOCK_FILE: &str = "lock";
 
+/// Suffix of the directory a run builds and locks before publishing it (`.<name>.staging`).
+const STAGING_SUFFIX: &str = ".staging";
+
 /// The per-run binary directories of one `lin test` invocation: one `<pid>-<nonce>` subdirectory
 /// per `.lin-cache/test-bins` the test files live under, holding a lock file this run keeps locked
 /// for its whole lifetime. Concurrent runs therefore never share a path, and a sweep can tell a
@@ -309,16 +312,7 @@ impl RunBinDirs {
                 continue;
             }
             let name = format!("{}-{:x}", std::process::id(), nonce);
-            let run_dir = bins.join(&name);
-            // Built and locked under a dot-prefixed staging name the sweep ignores, then renamed into
-            // place: a concurrent run's sweep never sees the directory before its lock is held, when
-            // it would look finished and be deleted from under this run.
-            let staging = bins.join(format!(".{name}.staging"));
-            std::fs::create_dir_all(&staging).expect("failed to create the test run directory");
-            let lock = std::fs::File::create(staging.join(RUN_LOCK_FILE))
-                .expect("failed to create the test run lock file");
-            lock.lock().expect("failed to lock the test run directory");
-            std::fs::rename(&staging, &run_dir).expect("failed to publish the test run directory");
+            let (run_dir, lock) = publish_run_dir(&bins, &name);
             sweep_finished_runs(&bins);
             dirs.insert(bins, (run_dir, lock));
         }
@@ -338,8 +332,34 @@ impl Drop for RunBinDirs {
     }
 }
 
+/// Create `bins/<name>` holding a lock file this run keeps locked. The directory is built and locked
+/// under a dot-prefixed staging name, then renamed into place, so a concurrent run's sweep never
+/// finds a published directory whose lock is not yet held. A sweep may still reach the staging
+/// directory in the instant between creating the lock file and locking it and delete it; every step
+/// then fails or the lock file is gone, and the attempt is repeated.
+fn publish_run_dir(bins: &Path, name: &str) -> (PathBuf, std::fs::File) {
+    let run_dir = bins.join(name);
+    let staging = bins.join(format!(".{name}{STAGING_SUFFIX}"));
+    for _ in 0..16 {
+        if std::fs::create_dir_all(&staging).is_err() {
+            continue;
+        }
+        let Ok(lock) = std::fs::File::create(staging.join(RUN_LOCK_FILE)) else {
+            continue;
+        };
+        if lock.lock().is_err() || !staging.join(RUN_LOCK_FILE).exists() {
+            continue;
+        }
+        if std::fs::rename(&staging, &run_dir).is_ok() {
+            return (run_dir, lock);
+        }
+    }
+    panic!("failed to publish the test run directory {}", run_dir.display());
+}
+
 /// Remove what finished or killed runs left under `bins`: run subdirectories whose lock can be
-/// taken (their owner is gone), and the pid-less `<stem>.bin` files an older `lin test` wrote
+/// taken (their owner is gone, including a run killed before publishing its `.<name>.staging`
+/// directory), and the pid-less `<stem>.bin` files an older `lin test` wrote
 /// straight into this directory. A directory whose lock is held belongs to a live run and is left
 /// alone, in any pid namespace.
 fn sweep_finished_runs(bins: &Path) {
@@ -348,7 +368,10 @@ fn sweep_finished_runs(bins: &Path) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if entry.file_name().to_string_lossy().starts_with('.') {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // A dot-prefixed entry is only a run in the middle of publishing (or killed there): swept below
+        // like a published run once its lock is free. Anything else dot-prefixed is not ours.
+        if name.starts_with('.') && !name.ends_with(STAGING_SUFFIX) {
             continue;
         }
         if path.is_file() {
@@ -979,4 +1002,60 @@ fn is_test_lin(p: &std::path::Path) -> bool {
             .and_then(|s| s.to_str())
             .map(|s| s.ends_with(".test"))
             .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    fn run_dir_with_lock(parent: &Path, name: &str) -> (PathBuf, std::fs::File) {
+        let dir = parent.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = std::fs::File::create(dir.join(RUN_LOCK_FILE)).unwrap();
+        (dir, lock)
+    }
+
+    #[test]
+    fn sweep_removes_finished_runs_and_abandoned_staging_but_not_locked_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bins = tmp.path();
+
+        // A published run whose owner is gone (lock free) is swept.
+        let (published, _unlocked) = run_dir_with_lock(bins, "100-aa");
+        // A staging directory a killed run left behind (lock free) is swept too.
+        let (abandoned, _unlocked2) = run_dir_with_lock(bins, ".101-bb.staging");
+        // A staging directory a live run is about to publish (lock held) is left alone.
+        let (live_staging, live_lock) = run_dir_with_lock(bins, ".x.staging");
+        live_lock.lock().unwrap();
+        // A published directory of a live run is left alone.
+        let (live, live_lock2) = run_dir_with_lock(bins, "102-cc");
+        live_lock2.lock().unwrap();
+        // A staging directory with no lock file yet (just created) and an unrelated dot directory stay.
+        let no_lock_yet = bins.join(".103-dd.staging");
+        std::fs::create_dir_all(&no_lock_yet).unwrap();
+        let other_dot = bins.join(".keep");
+        std::fs::create_dir_all(&other_dot).unwrap();
+
+        sweep_finished_runs(bins);
+
+        assert!(!published.exists(), "a finished run is swept");
+        assert!(!abandoned.exists(), "an abandoned staging directory is swept");
+        assert!(live_staging.exists(), "a locked staging directory is left");
+        assert!(live.exists(), "a locked run directory is left");
+        assert!(no_lock_yet.exists(), "a staging directory without a lock file is left");
+        assert!(other_dot.exists(), "an unrelated dot directory is left");
+    }
+
+    #[test]
+    fn a_published_run_dir_is_locked_and_not_swept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, lock) = publish_run_dir(tmp.path(), "7-abc");
+        assert!(dir.join(RUN_LOCK_FILE).exists());
+        assert!(!tmp.path().join(".7-abc.staging").exists());
+        sweep_finished_runs(tmp.path());
+        assert!(dir.exists(), "the run holding its lock is not swept");
+        drop(lock);
+        sweep_finished_runs(tmp.path());
+        assert!(!dir.exists(), "once the lock is released the run is swept");
+    }
 }
