@@ -57454,3 +57454,82 @@ print(toString(total))
     };
     assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
 }
+
+/// #809 review: the sum-node to PACKABLE sealed record narrowing (a match arm over a captured-cell `var`
+/// whose variant is a packable record) is a fresh projection too; a mismatch with the ownership model
+/// would show as a leak or a double release.
+#[test]
+fn test_match_on_a_captured_cell_sum_var_with_a_packable_variant_balances() {
+    let program = |n: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range }} from "std/iter"
+type Nil = {{ "k": "nil" }}
+type Cons = {{ "k": "cons", "v": Int32, "name": String, "rest": L }}
+type L = Nil | Cons
+val build = (n: Int32): Int32 =>
+  var acc: L = {{ "k": "nil" }}
+  range(0, n).for(i => acc = {{ "k": "cons", "v": i, "name": "n${{i}}", "rest": acc }})
+  match acc
+    is Cons => if acc["name"] == "n4" then acc["v"] else 0
+    else => 0
+var total: Int32 = 0
+range(0, {n}).for(r => total = total + build(5))
+print(toString(total))
+"##
+        )
+    };
+    assert_eq!(run(&program(1)), vec!["4"]);
+    assert_eq!(run_rc_exact(&program(1)), vec!["4"]);
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let small = live_allocs_with_leak_runtime(&program(500), "capmatchp_a");
+    let big = live_allocs_with_leak_runtime(&program(2000), "capmatchp_b");
+    let (Some(a), Some(b)) = (small, big) else {
+        panic!("leak-count runtime not built (scripts/build-leakcount-runtime.sh)");
+    };
+    assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
+}
+
+/// #809 review: the narrowed record a match arm binds keeps its recursive child as a packed node; every use
+/// of the whole record (print, `==`, a field read of the child, a nested walk) sees the full chain.
+#[test]
+fn test_match_arm_record_over_a_captured_cell_sum_var_reads_its_child() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type Leaf = { "k": "leaf" }
+type Node = { "k": "node", "v": Int32, "next": L | Null }
+type L = Leaf | Node
+val mk = (i: Int32, a: L): Node => { "k": "node", "v": i, "next": a }
+val build = (n: Int32): String =>
+  var acc: L = { "k": "leaf" }
+  range(0, n).for(i => acc = mk(i, acc))
+  match acc
+    is Node => toString(acc)
+    else => "leaf"
+val second = (n: Int32): Int32 =>
+  var acc: L = { "k": "leaf" }
+  range(0, n).for(i => acc = mk(i, acc))
+  match acc
+    is Node =>
+      val nx = acc["next"]
+      match nx
+        is Node => nx["v"]
+        else => -1
+    else => -2
+print(build(3))
+print(toString(second(3)))
+print(toString(second(1)))
+"##);
+    assert_eq!(
+        out,
+        vec![
+            r##"{"k": "node", "v": 2, "next": {"k": "node", "v": 1, "next": {"k": "node", "v": 0, "next": {"k": "leaf"}}}}"##,
+            "1",
+            "-1",
+        ]
+    );
+}
