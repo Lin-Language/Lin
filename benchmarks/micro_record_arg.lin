@@ -1,0 +1,14 @@
+import { print } from "std/io"
+import { for, range } from "std/iter"
+type V = { "x": Int64, "y": Int64 }
+val walk = (v: V, n: Int64): Int64 =>
+  if n == 0 then
+    v["x"] + v["y"]
+  else
+    walk(v, n - 1) + (v["x"] % 7)
+var total: Int64 = 0
+range(0, 1000000).for(i =>
+  val a: V = { "x": i, "y": 2 }
+  total = total + walk(a, 3)
+)
+print(total)

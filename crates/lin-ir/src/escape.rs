@@ -74,9 +74,112 @@ use crate::carry::{self, UnionFind};
 use crate::ir::*;
 
 /// Run the escape-analysis pass on all functions in a module, mutating `MakeObject.stack` in place.
-pub fn analyze(module: &mut LinModule) {
+///
+/// `facts` is the whole-program fact map (`box_shell::whole_program_alias_facts`); it carries the
+/// per-parameter non-escape summaries ([`param_noescape_facts`]) that let a call argument count as a
+/// read when the callee provably never lets that parameter outlive the call.
+pub fn analyze(module: &mut LinModule, facts: &HashMap<String, bool>) {
+    let id_name = id_names(module);
     for func in &mut module.functions {
-        analyze_fn(func);
+        analyze_fn(func, &CallFacts { id_name: &id_name, facts });
+    }
+}
+
+/// Key prefix of the per-parameter non-escape facts in the whole-program fact map:
+/// `NOESC_PREFIX + function name + "#" + parameter index`.
+pub const NOESC_PREFIX: &str = "\0noesc:";
+
+/// What a call-argument classification needs to know about callees.
+struct CallFacts<'a> {
+    id_name: &'a HashMap<FuncId, String>,
+    facts: &'a HashMap<String, bool>,
+}
+
+impl CallFacts<'_> {
+    /// True iff argument `i` of a direct or named call provably does not outlive the call.
+    fn arg_is_read_only(&self, callee: &CallTarget, i: usize) -> bool {
+        let name = match callee {
+            CallTarget::Direct(id) => match self.id_name.get(id) {
+                Some(n) => n,
+                None => return false,
+            },
+            CallTarget::Named(n) => n,
+            CallTarget::Indirect(_) => return false,
+        };
+        self.facts.get(&format!("{NOESC_PREFIX}{name}#{i}")).copied().unwrap_or(false)
+    }
+}
+
+fn id_names(module: &LinModule) -> HashMap<FuncId, String> {
+    module.functions.iter().filter_map(|f| f.name.clone().map(|n| (f.id, n))).collect()
+}
+
+/// Per-parameter non-escape summaries of a whole program (every module): for each uniquely named
+/// function and each parameter whose type is a stack-eligible record, `true` when, in the function's
+/// body, the parameter's carry class is never returned, stored, captured, boxed, mutated or passed to
+/// a position that is not itself non-escaping. The calling convention is uniformly borrowed, so such
+/// a parameter cannot outlive the call and the caller may keep the record in a stack slot.
+///
+/// A greatest fixed point over the direct/named call graph: every eligible parameter starts
+/// non-escaping and is demoted when its class escapes, until nothing changes. A name two functions
+/// share, an indirect call, an intrinsic or any use the escape classifier does not list as read-only
+/// demotes the parameter, so unknown always means "escapes".
+pub fn param_noescape_facts(modules: &[&LinModule]) -> HashMap<String, bool> {
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    for m in modules {
+        for f in &m.functions {
+            if let Some(n) = &f.name {
+                *count.entry(n.as_str()).or_default() += 1;
+            }
+        }
+    }
+    let mut facts: HashMap<String, bool> = HashMap::new();
+    let mut work: Vec<(usize, usize)> = Vec::new();
+    for (mi, m) in modules.iter().enumerate() {
+        for (fi, f) in m.functions.iter().enumerate() {
+            let Some(name) = &f.name else { continue };
+            if count[name.as_str()] != 1 {
+                continue;
+            }
+            let mut any = false;
+            for (i, (_, ty)) in f.user_params().iter().enumerate() {
+                if is_stack_eligible_type(ty) {
+                    facts.insert(format!("{NOESC_PREFIX}{name}#{i}"), true);
+                    any = true;
+                }
+            }
+            if any {
+                work.push((mi, fi));
+            }
+        }
+    }
+    let names: Vec<HashMap<FuncId, String>> = modules.iter().map(|m| id_names(m)).collect();
+    loop {
+        let mut changed = false;
+        for &(mi, fi) in &work {
+            let func = &modules[mi].functions[fi];
+            let name = func.name.as_ref().unwrap();
+            let demote: Vec<usize> = {
+                let cf = CallFacts { id_name: &names[mi], facts: &facts };
+                let (mut uf, class_escapes) = classify_function(func, &cf, &std::collections::HashSet::new());
+                func.user_params()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, (t, _))| {
+                        facts.get(&format!("{NOESC_PREFIX}{name}#{i}")).copied().unwrap_or(false)
+                            && class_escapes.get(&uf.find(*t)).copied().unwrap_or(false)
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            for i in demote {
+                facts.insert(format!("{NOESC_PREFIX}{name}#{i}"), false);
+                changed = true;
+            }
+        }
+        if !changed {
+            return facts;
+        }
     }
 }
 
@@ -249,30 +352,15 @@ fn is_stack_eligible_type(ty: &Type) -> bool {
     carry::is_stack_eligible_type(ty)
 }
 
-fn analyze_fn(func: &mut LinFunction) {
+/// Build the carry classes of `func` and the set of class roots that escape. `candidate_dsts` are the
+/// stack-candidate literal definitions, which (unlike any other non-carry definition) do not make their
+/// class escape.
+fn classify_function(
+    func: &LinFunction,
+    cf: &CallFacts,
+    candidate_dsts: &std::collections::HashSet<Temp>,
+) -> (UnionFind, HashMap<u32, bool>) {
     let n = func.temp_count;
-    if n == 0 {
-        return;
-    }
-
-    // Collect candidate MakeObject sites (block index, instr index, dst). A candidate is a sealed
-    // all-scalar record literal with NO spreads (a spread could add fields / change shape — keep
-    // those heap; codegen also only stack-allocs the exact-field no-spread literal).
-    let mut candidates: Vec<(usize, usize, Temp)> = Vec::new();
-    for (bi, block) in func.blocks.iter().enumerate() {
-        for (ii, instr) in block.instructions.iter().enumerate() {
-            if let Instruction::MakeObject { dst, spreads, ty, .. } = instr {
-                if spreads.is_empty() && is_stack_eligible_type(ty) {
-                    candidates.push((bi, ii, *dst));
-                }
-            }
-        }
-    }
-    if candidates.is_empty() {
-        return;
-    }
-
-    // Build carry classes (union-find) and the per-temp escape flag in a single walk.
     let mut uf = UnionFind::new(n);
     // `escaping[t]` = temp t (specifically) is used by an escaping consumer. Folded into classes
     // after the union-find is complete.
@@ -289,10 +377,9 @@ fn analyze_fn(func: &mut LinFunction) {
     // (`m[k] ?? { "b": 0 }`, a phi of the read and the fallback literal, leaked the read's record once per call; #561).
     // Such a class is treated as escaping. A literal candidate and the carry edges (Copy / Bind / Phi / carry Coerce)
     // are not such sources; a parameter (the self-tail-call slot) is not defined by an instruction.
-    let candidate_dsts: std::collections::HashSet<Temp> = candidates.iter().map(|(_, _, d)| *d).collect();
     for block in &func.blocks {
         for instr in &block.instructions {
-            classify_instr(instr, &mut uf, &mut escaping, &mark);
+            classify_instr(instr, &mut uf, &mut escaping, &mark, cf);
             let carries = match instr {
                 Instruction::Copy { .. } | Instruction::Bind { .. } | Instruction::Phi { .. } => true,
                 Instruction::Coerce { from_ty, to_ty, .. } => carry::coerce_is_carry(from_ty, to_ty),
@@ -309,11 +396,7 @@ fn analyze_fn(func: &mut LinFunction) {
         // Terminator handling.
         match &block.terminator {
             Terminator::Return(Some(t)) => mark(&mut escaping, *t),
-            Terminator::CondJump { cond, .. } => {
-                // A cond is a scalar bool read; not an escape for a sealed record (a sealed record
-                // is never a branch condition). Harmless to ignore.
-                let _ = cond;
-            }
+            Terminator::CondJump { .. } => {}
             Terminator::Switch { val, .. } => {
                 // The switch scrutinee is a tag/boxed value; a raw sealed struct is never switched
                 // on directly. Treat as escape to be safe (it's read by the runtime switch).
@@ -342,6 +425,34 @@ fn analyze_fn(func: &mut LinFunction) {
             class_escapes.insert(r, true);
         }
     }
+    (uf, class_escapes)
+}
+
+fn analyze_fn(func: &mut LinFunction, cf: &CallFacts) {
+    let n = func.temp_count;
+    if n == 0 {
+        return;
+    }
+
+    // Collect candidate MakeObject sites (block index, instr index, dst). A candidate is a sealed
+    // all-scalar record literal with NO spreads (a spread could add fields / change shape — keep
+    // those heap; codegen also only stack-allocs the exact-field no-spread literal).
+    let mut candidates: Vec<(usize, usize, Temp)> = Vec::new();
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (ii, instr) in block.instructions.iter().enumerate() {
+            if let Instruction::MakeObject { dst, spreads, ty, .. } = instr {
+                if spreads.is_empty() && is_stack_eligible_type(ty) {
+                    candidates.push((bi, ii, *dst));
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    let candidate_dsts: std::collections::HashSet<Temp> = candidates.iter().map(|(_, _, d)| *d).collect();
+    let (mut uf, class_escapes) = classify_function(func, cf, &candidate_dsts);
 
     // A candidate is stack-eligible iff its dst's class does NOT escape. `stack_class_roots` is the
     // set of union-find ROOTS of the classes we are about to stack-allocate — every temp in such a
@@ -423,6 +534,7 @@ fn classify_instr(
     uf: &mut UnionFind,
     escaping: &mut Vec<bool>,
     mark: &impl Fn(&mut Vec<bool>, Temp),
+    cf: &CallFacts,
 ) {
     // Carry edges first (Copy/Bind/Phi/Coerce-carry unify; everything else no-ops here).
     carry::classify_carry_edges(instr, uf);
@@ -509,6 +621,19 @@ fn classify_instr(
         // is what lets the owning model's per-read Retain+Release pairs on the param `s` coexist
         // with stack allocation (records.lin reads each field via an owning read that retains `s`).
         Instruction::Retain { .. } => {}
+
+        // A direct or named call reads an argument the callee provably never lets outlive the call
+        // (`param_noescape_facts`); every other argument escapes.
+        Instruction::Call { callee, args, .. } => {
+            for (i, a) in args.iter().enumerate() {
+                if !cf.arg_is_read_only(callee, i) {
+                    mark(escaping, *a);
+                }
+            }
+            if let CallTarget::Indirect(c) = callee {
+                mark(escaping, *c);
+            }
+        }
 
         // ---- Everything else: mark EVERY used temp as escaping (fail-safe) ----
         other => {

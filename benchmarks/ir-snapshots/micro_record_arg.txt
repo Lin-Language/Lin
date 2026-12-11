@@ -1,0 +1,2 @@
+main: lin_box_int64=1 lin_closure_release=1 lin_tagged_release=1
+walk: lin_panic=1

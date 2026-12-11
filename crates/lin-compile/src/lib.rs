@@ -457,7 +457,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // Sealed-records Stage 4: mark non-escaping all-scalar sealed-record constructions for
         // stack allocation AND suppress their Retain/Release emission (see lin_ir::escape). Runs
         // after RC elision so it sees and removes the surviving Retain/Release on stack values.
-        lin_ir::escape::analyze(&mut ir_module);
+        lin_ir::escape::analyze(&mut ir_module, &cg.import_ret_alias);
         // Stack-allocate non-escaping `var` cells (entry-block alloca instead of lin_alloc) so
         // mem2reg/LICM/bounds_elide are not defeated by an opaque heap pointer in hot loops.
         lin_ir::escape::analyze_cells(&mut ir_module);

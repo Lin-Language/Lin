@@ -547,7 +547,7 @@ impl<'ctx> Codegen<'ctx> {
         lin_ir::rc_elide::elide_rc(&mut ir_module, &self.import_named_convs);
         // Sealed-records Stage 4: stack-allocate non-escaping all-scalar sealed records and suppress
         // their Retain/Release emission (imports get the same analysis as the main module).
-        lin_ir::escape::analyze(&mut ir_module);
+        lin_ir::escape::analyze(&mut ir_module, &self.import_ret_alias);
         // Stack-allocate non-escaping `var` cells (entry-block alloca instead of lin_alloc) so
         // mem2reg/LICM/bounds_elide are not defeated by an opaque heap pointer in hot loops.
         lin_ir::escape::analyze_cells(&mut ir_module);
