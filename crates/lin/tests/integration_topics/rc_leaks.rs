@@ -457,8 +457,6 @@ import { async, await } from "std/async"
 import { length, push } from "std/array"
 import { range, for } from "std/iter"
 
-val bad: AnyVal = "text"
-
 val boxed = (a: AnyVal, n: Int32): AnyVal =>
   var acc: AnyVal = 0
   range(0, n).for(i =>
@@ -478,7 +476,10 @@ val strings = (n: Int32, xs: Int32[]): Int32 =>
   )
   length(s) + length(parts)
 
-print(if await(async((): AnyVal => boxed(bad, 3))) is Error then "e1" else "ok1")
+print(if await(async((): AnyVal =>
+  val bad: AnyVal = "text"
+  boxed(bad, 3)
+)) is Error then "e1" else "ok1")
 print(if await(async((): Int32 => strings(4, [1, 2, 3]))) is Error then "e2" else "ok2")
 "#;
     if let Some(out) = run_asan_case(src, true, true) {
