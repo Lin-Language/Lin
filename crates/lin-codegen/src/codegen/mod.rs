@@ -554,7 +554,7 @@ impl<'ctx> Codegen<'ctx> {
         replaced_exports: &std::collections::HashSet<String>,
     ) {
         let module_key = lin_ir::mangle_module_key(path);
-        let rc = lin_ir::pipeline::run(&mut ir_module, &self.import_ret_alias, &self.import_named_convs, lin_ir::pipeline::PassSet::ALL);
+        let rc = lin_ir::pipeline::run(&mut ir_module, &self.import_ret_alias, &self.import_named_convs, lin_ir::pipeline::PassSet::IMPORTED);
         self.rc_untaken.extend(rc.untaken);
         lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,

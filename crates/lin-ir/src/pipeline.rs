@@ -4,8 +4,9 @@
 use crate::ir::{Convention, LinModule};
 use std::collections::HashMap;
 
-/// Which of the optional passes run. The ownership core (shell-free resolution, ownership insertion,
-/// RC elision, escape analysis, flat-nullable assertion) always runs.
+/// Which of the optional passes run, and what a pass may assume about the module's callers.
+/// The ownership core (shell-free resolution, ownership insertion, RC elision, escape analysis,
+/// flat-nullable assertion) always runs.
 #[derive(Clone, Copy)]
 pub struct PassSet {
     pub redundant_read: bool,
@@ -13,24 +14,22 @@ pub struct PassSet {
     pub bounds_elide: bool,
     pub substr_map_fuse: bool,
     pub getset_map_fuse: bool,
+    /// Every call of every function is in this module's IR. True only for the entry module: an
+    /// imported module's exported functions are also called from other modules, so facts derived
+    /// from the calls it contains (argument signs) do not hold for them.
+    pub callers_visible: bool,
 }
 
 impl PassSet {
-    /// The set an imported module ran before the pipelines were unified.
-    pub const IMPORT: PassSet = PassSet {
-        redundant_read: false,
-        box_unbox_elide: false,
-        bounds_elide: false,
-        substr_map_fuse: false,
-        getset_map_fuse: false,
-    };
-    pub const ALL: PassSet = PassSet {
+    pub const ENTRY: PassSet = PassSet {
         redundant_read: true,
         box_unbox_elide: true,
         bounds_elide: true,
         substr_map_fuse: true,
         getset_map_fuse: true,
+        callers_visible: true,
     };
+    pub const IMPORTED: PassSet = PassSet { callers_visible: false, ..PassSet::ENTRY };
 }
 
 /// Run the post-lowering pipeline over `module`. `import_ret_alias` and `import_named_convs` are the
@@ -68,7 +67,7 @@ pub fn run(
     // Mark flat-scalar-array Index instructions `proven_inbounds` when `0 <= key < len` is proven.
     // Runs after the other rewrites so it sees the final IR.
     if passes.bounds_elide {
-        crate::bounds_elide::elide_bounds(module);
+        crate::bounds_elide::elide_bounds(module, passes.callers_visible);
     }
     if passes.substr_map_fuse {
         crate::substr_map_fuse::run(module);

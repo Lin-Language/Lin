@@ -452,7 +452,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
             let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
             cg.finish_import_from_ir(path, ir, imp_module, src, replaced);
         }
-        let rc = lin_ir::pipeline::run(&mut ir_module, &cg.import_ret_alias, &cg.import_named_convs, lin_ir::pipeline::PassSet::ALL);
+        let rc = lin_ir::pipeline::run(&mut ir_module, &cg.import_ret_alias, &cg.import_named_convs, lin_ir::pipeline::PassSet::ENTRY);
         let mut untaken = std::mem::take(&mut cg.rc_untaken);
         untaken.extend(rc.untaken);
         if !untaken.is_empty() {
