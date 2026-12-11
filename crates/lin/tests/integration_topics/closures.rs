@@ -23,7 +23,8 @@ print(toString(total))
 print(e())
 print(fs[1](37))
 print(toString(opaque(fs[0], 5)))
-print(await(async(() => fs[1](9))))
+val f1 = fs[1]
+print(await(async(() => f1(9))))
 print(toString(e() == "kept"))
 "#;
 

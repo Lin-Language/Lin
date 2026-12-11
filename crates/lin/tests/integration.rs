@@ -57701,7 +57701,8 @@ print(toString(n["next"]))
 val any: AnyVal = n
 print(toString(any["next"]))
 print(toJson(n))
-print(toString(await(async(() => toString(n)))))
+val nStr = toString(n)
+print(await(async(() => nStr)))
 val m: { String: Node } = { "x": n }
 print(toString(m["x"]["v"]))
 print(toString(keys(n)))
