@@ -1675,7 +1675,31 @@ impl<'ctx> Codegen<'ctx> {
                             Type::Map { value: e, .. } => (**e).clone(),
                             _ => Type::TypeVar(u32::MAX),
                         };
-                        self.emit_map_set_int(container, i64_key.into(), value, val_ty, &elem_ty, val_repr);
+                        // A union that ALSO has an array member holds an array or a map at runtime: dispatch
+                        // on the receiver's tag, as the read (`emit_union_get_int`) does, instead of
+                        // writing an array as if it were a `LinMap`.
+                        let could_be_array = matches!(obj_ty, Type::Union(vs)
+                            if vs.iter().any(|v| matches!(v, Type::Array(_) | Type::FixedArray(_)) || v.is_any_val()));
+                        if could_be_array {
+                            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                            let i8t = self.context.i8_type();
+                            let tag = self.builder.call(self.rt.get_tag, &[obj.into()], "iset_rtag").try_as_basic_value().unwrap_basic().into_int_value();
+                            let is_arr = self.builder.int_compare(IntPredicate::EQ, tag, i8t.const_int(TAG_ARRAY as u64, false), "iset_is_arr");
+                            let arr_b = self.context.append_basic_block(llvm_fn, "iset_union_arr");
+                            let map_b = self.context.append_basic_block(llvm_fn, "iset_union_map");
+                            let mrg = self.context.append_basic_block(llvm_fn, "iset_union_mrg");
+                            self.builder.conditional_branch(is_arr, arr_b, map_b);
+                            self.builder.position_at_end(arr_b);
+                            let idx = self.array_index_to_i64(key, key_ty);
+                            self.emit_array_set_owned_box(container, idx, value, val_ty);
+                            self.builder.unconditional_branch(mrg);
+                            self.builder.position_at_end(map_b);
+                            self.emit_map_set_int(container, i64_key.into(), value, val_ty, &elem_ty, val_repr);
+                            self.builder.unconditional_branch(mrg);
+                            self.builder.position_at_end(mrg);
+                        } else {
+                            self.emit_map_set_int(container, i64_key.into(), value, val_ty, &elem_ty, val_repr);
+                        }
                     } else {
                         // Concrete int key on a dynamic (AnyVal / union) container: the destination may
                         // be tagged, flat, sealed or out of range, so let the runtime decide ownership.
