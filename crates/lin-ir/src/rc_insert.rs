@@ -624,7 +624,7 @@ fn is_sum_class(ty: &Type) -> bool {
 /// unwrapped and retained, a map is projected into a new node, a null stays null), so the result is a FRESH +1 the
 /// reader owns and the record is only read. A sum held in a RAW slot (an ordinary sealed record field, or a sum node's
 /// child slot) is a borrowed read.
-fn sum_read_out_of_non_sum(result_ty: &Type, container_ty: &Type, field: &str) -> bool {
+pub(crate) fn sum_read_out_of_non_sum(result_ty: &Type, container_ty: &Type, field: &str) -> bool {
     let record = match container_ty {
         Type::Array(e) => &**e,
         t => t,
@@ -1069,6 +1069,15 @@ pub(crate) fn local_container(func: &LinFunction, container: Temp) -> bool {
 /// type, or a type too loose to tell); a store into a cell or a module slot, or a call that may write the heap, unless
 /// the container is local to the function and not handed to the call. Calls proven to leave the heap alone
 /// (`Writes::call_leaves_heap`) and read-only intrinsics change nothing.
+/// A slot of this type holds only scalars and `Null`: storing into it overwrites the slot and releases nothing a
+/// container could be, so the store cannot change a container a borrowed read points into.
+pub(crate) fn scalar_only_slot(ty: &Type) -> bool {
+    match ty {
+        Type::Union(ms) => ms.iter().all(scalar_only_slot),
+        t => t.is_numeric() || matches!(t, Type::Bool | Type::Null),
+    }
+}
+
 pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide::Writes, container: Temp, local: bool, instr: &Instruction) -> bool {
     use Instruction::*;
     let loose = |t: &Type| matches!(t, Type::TypeVar(_) | Type::Named(_) | Type::Union(_));
@@ -1077,7 +1086,7 @@ pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide:
             let cty = ty_of(func, container);
             pointer_aliases(func, container).contains(object) || (!local && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
         }
-        CellSet { .. } | GlobalValSet { .. } => !local,
+        CellSet { ty, .. } | GlobalValSet { ty, .. } => !local && !scalar_only_slot(ty),
         Call { args, .. } => {
             if writes.call_leaves_heap(&func.temp_types, instr) {
                 return false;
@@ -1780,6 +1789,20 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
 /// projection, a union unbox) keeps the borrowing store. An earlier duplicate of a key is not stored
 /// at all (codegen keeps the last), so it is never a move.
 /// The pass, the verifier and codegen all call this, so they cannot disagree.
+/// Does the literal `dst = { fields }` take over the reference of its `i`th operand (the pass retains first when the
+/// operand is used again)? A sum node adopts the sum / nullable-sum children it is given (no retain at the store); a
+/// packed record takes over a value whose slot holds the same pointer (`record_literal_field_moves`); anything else
+/// (a map, a boxed object, the other fields) retains what it stores. Shared by the pass and the exact verifier.
+pub fn record_literal_consumes_field(func: &LinFunction, dst: Temp, fields: &[(String, Temp)], i: usize) -> bool {
+    if func.repr_of(dst).sumnode_sum_ty().is_some() {
+        return matches!(
+            func.temp_types.get(&fields[i].1).map(lin_check::classify::classify),
+            Some(lin_check::classify::TypeClass::Sum | lin_check::classify::TypeClass::NullableSum)
+        );
+    }
+    record_literal_field_moves(func, dst, fields, i)
+}
+
 pub fn record_literal_field_moves(func: &LinFunction, dst: Temp, fields: &[(String, Temp)], i: usize) -> bool {
     let (field, t) = (&fields[i].0, fields[i].1);
     if fields[i + 1..].iter().any(|(k, _)| k == field) {
@@ -2002,17 +2025,8 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             // store (the lowerer's transfer), unlike a record or map literal, which retains what it stores.
             // (the same decision as `repr::make_object_repr`: an eligible sum and no spreads; on the boxed fallback the literal
             // retains what it stores)
-            let builds_sum_node = func.repr_of(*dst).sumnode_sum_ty().is_some();
             for (i, (_, t)) in fields.iter().enumerate() {
-                let child = builds_sum_node
-                    && matches!(
-                        func.temp_types.get(t).map(lin_check::classify::classify),
-                        Some(lin_check::classify::TypeClass::Sum | lin_check::classify::TypeClass::NullableSum)
-                    );
-                // A packed-record literal takes over a field value whose slot holds the same pointer
-                // (`record_literal_field_moves`); the pass retains first when the value is used again.
-                let moved = !builds_sum_node && record_literal_field_moves(func, *dst, fields, i);
-                v.push((*t, if child || moved { Use::Consume } else { Use::Borrow }));
+                v.push((*t, if record_literal_consumes_field(func, *dst, fields, i) { Use::Consume } else { Use::Borrow }));
             }
             for t in spreads {
                 v.push((*t, Use::Borrow));
