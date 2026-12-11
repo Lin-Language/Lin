@@ -595,11 +595,11 @@ under_plus/UInt32	ERR
 under_plus/UInt64	OK 1001 | 5 | 1410065409
 under_plus/UInt8	OK 1001 | 5 | 256
 x4/-	OK 600
-xmod/Float32	ERR
-xmod/Float64	ERR
-xmod/Int16	ERR
-xmod/Int64	ERR
-xmod/Int8	ERR
+xmod/Float32	OK [600, 600, 301] | [600, 600, 301] | [4, 4, 3]
+xmod/Float64	OK [600, 600, 301] | [600, 600, 301] | [4, 4, 3]
+xmod/Int16	OK [600, 600, 301] | [600, 600, 301] | [65534, 65534, 32768]
+xmod/Int64	OK [600, 600, 301] | [600, 600, 301] | [820130816, 820130816, 410065409]
+xmod/Int8	OK [600, 600, 301] | [600, 600, 301] | [254, 254, 128]
 xmod/UInt32	ERR
-xmod/UInt64	ERR
-xmod/UInt8	ERR
+xmod/UInt64	OK [600, 600, 301] | [8, 8, 5] | [-1474836480, -1474836480, 1410065409]
+xmod/UInt8	OK [600, 600, 301] | [8, 8, 5] | [510, 510, 256]
