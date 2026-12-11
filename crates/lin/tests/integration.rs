@@ -57826,6 +57826,8 @@ print(get(-1))
     assert!(!run_out.status.success(), "get(-1) must fault, not read out of bounds");
     let stderr = String::from_utf8_lossy(&run_out.stderr);
     assert!(stderr.contains("out of bounds"), "expected an out-of-bounds fault, got stderr:\n{stderr}");
+}
+
 /// #809: a `match` on a captured-cell `var` of a recursive sum whose variant has an `L | Null` child
 /// narrows the cell's node to the variant record. The conversion materialises the node into a fresh map
 /// (a fresh reference, like the other sum-to-record narrowings); the ownership pass modelled it as an
