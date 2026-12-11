@@ -361,6 +361,10 @@ pub(crate) fn try_lower_sum_field_read(
             // A heap field (String / Array / sealed record) is a borrowed interior pointer: retain
             // it; a box into a union result wraps that reference without another retain.
             coerce_to_slot_type(v, &fty, result_type, builder)
+        } else if lin_check::classify::classify(&fty).is_boxed_union() {
+            let c = builder.alloc_temp(fty.clone());
+            builder.emit(Instruction::CloneBox { dst: c, src: v, ty: fty.clone() });
+            coerce_to_slot_type(c, &fty, result_type, builder)
         } else {
             // A scalar (boxed fresh into a union result), or a packed pointer converted (boxed /
             // materialized) into a wider union: a fresh value.

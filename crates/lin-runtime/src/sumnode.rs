@@ -416,6 +416,8 @@ pub enum VariantSlot {
     Child(*mut *mut u8),
     /// A `{ String: T }` map (`KIND_VARIANT_MAP`).
     Map(*mut *mut u8),
+    /// A 16-byte inline `TaggedVal` slot (`sealed::KIND_TAGGED`), its payload owned by tag.
+    Tagged(*mut crate::tagged::TaggedVal),
 }
 
 /// THE variant-descriptor walk: calls `f` for every heap slot of `node`'s CURRENT variant (selected by
@@ -458,6 +460,7 @@ pub unsafe fn for_each_variant_slot(node: *mut u8, desc: *const u8, reverse: boo
             crate::sealed::KIND_SEALED => f(VariantSlot::Sealed(slot)),
             KIND_SUMNODE => f(VariantSlot::Child(slot)),
             KIND_VARIANT_MAP => f(VariantSlot::Map(slot)),
+            crate::sealed::KIND_TAGGED => f(VariantSlot::Tagged(slot as *mut crate::tagged::TaggedVal)),
             _ => debug_assert!(false, "sumnode descriptor: unknown kind {kind} — possible namespace violation"),
         }
     };
@@ -508,6 +511,7 @@ unsafe fn release_heap_fields(ptr: *mut u8, mut on_child: impl FnMut(DropChild))
                 crate::map::lin_map_release(*p as *mut crate::map::LinMap)
             }
         }
+        VariantSlot::Tagged(tv) => crate::tagged::release_tagged_payload_pub(&*tv),
     });
 }
 
@@ -554,6 +558,7 @@ pub unsafe extern "C-unwind" fn lin_sumnode_freeze(ptr: *mut u8) {
                 crate::frozen::freeze_map(*p as *mut crate::map::LinMap)
             }
         }
+        VariantSlot::Tagged(tv) => crate::frozen::freeze_payload((*tv).tag, (*tv).payload),
     });
 }
 
@@ -788,6 +793,41 @@ mod tests {
             *((frozen.add(SUMNODE_HEADER)) as *mut *mut u8) = crate::map::lin_map_alloc(4, 0) as *mut u8;
             lin_sumnode_freeze(frozen);
             assert!(*(frozen as *const u32) >= crate::string::IMMORTAL_RC);
+        }
+    }
+
+    /// A variant's inline `TaggedVal` slot (`sealed::KIND_TAGGED`) owns its payload by tag: release
+    /// drops it, deep clone gives the copy its own, freeze seals it, and a zeroed slot is a null.
+    #[test]
+    fn variant_tagged_slot_is_released_cloned_and_frozen_by_tag() {
+        use crate::tagged::{TaggedVal, TAG_STR};
+        let mut desc = vec![0u8; SUMDESC_TABLE_OFFSET];
+        for w in [1u32, 1, SUMNODE_HEADER as u32, crate::sealed::KIND_TAGGED] {
+            desc.extend_from_slice(&w.to_le_bytes());
+        }
+        let size = SUMNODE_HEADER + 16;
+        unsafe {
+            let node = lin_sumnode_alloc(size, desc.as_ptr());
+            let slot = node.add(SUMNODE_HEADER) as *mut TaggedVal;
+            assert_eq!((*slot).tag, crate::tagged::TAG_NULL, "a fresh slot is null");
+            let s = crate::string::lin_string_from_bytes(b"hello".as_ptr(), 5);
+            *slot = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: s as u64 };
+
+            let copy = crate::transfer::clone_sumnode(node);
+            let cslot = copy.add(SUMNODE_HEADER) as *const TaggedVal;
+            assert_eq!((*cslot).tag, TAG_STR);
+            assert_ne!((*cslot).payload, s as u64, "the string is deep-cloned");
+            lin_sumnode_release(copy, size);
+
+            lin_sumnode_release(node, size);
+
+            let frozen = lin_sumnode_alloc(size, desc.as_ptr());
+            let fslot = frozen.add(SUMNODE_HEADER) as *mut TaggedVal;
+            let fs = crate::string::lin_string_from_bytes(b"x".as_ptr(), 1);
+            *fslot = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: fs as u64 };
+            lin_sumnode_freeze(frozen);
+            assert!(*(frozen as *const u32) >= crate::string::IMMORTAL_RC);
+            assert!(*(fs as *const u32) >= crate::string::IMMORTAL_RC, "the tagged payload is sealed too");
         }
     }
 
