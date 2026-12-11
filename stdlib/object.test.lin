@@ -872,8 +872,8 @@ val resultSuite = suite("std/object", [
   ),
 
   // ── predicate use in a filter callback ────────────────────────────────────
-  test("isOk filters successes out of a mixed AnyVal array", () =>
-    val xs: AnyVal = [
+  test("isOk filters successes out of a mixed array", () =>
+    val xs: (Int32 | Error)[] = [
       parsePort("80"),
       parsePort(""),
       parsePort("443")
@@ -882,8 +882,8 @@ val resultSuite = suite("std/object", [
     [expect(oks.length()).toBe(2)]
   ),
 
-  test("isError filters failures out of a mixed AnyVal array", () =>
-    val xs: AnyVal = [
+  test("isError filters failures out of a mixed array", () =>
+    val xs: (Int32 | Error)[] = [
       parsePort("80"),
       parsePort(""),
       parsePort("443")
