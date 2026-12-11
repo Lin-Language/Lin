@@ -246,9 +246,20 @@ pub extern "C" fn lin_obj_alloc(size: usize) -> *mut u8 {
             std::alloc::handle_alloc_error(layout);
         }
         #[cfg(debug_assertions)]
-        std::ptr::write_bytes(ptr, 0xA5, layout.size());
+        std::ptr::write_bytes(ptr, poison_byte(), layout.size());
         ptr
     }
+}
+
+/// The debug fill byte of `lin_obj_alloc`: 0xA5 (a wild pointer when read as one), or the byte in
+/// `LIN_POISON_BYTE` so a test can make unwritten memory look like a live tagged value.
+#[cfg(debug_assertions)]
+fn poison_byte() -> u8 {
+    static BYTE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *BYTE.get_or_init(|| match std::env::var_os("LIN_POISON_BYTE") {
+        Some(v) => v.as_encoded_bytes().iter().filter(|b| b.is_ascii_digit()).fold(0u32, |n, b| n * 10 + (*b - b'0') as u32) as u8,
+        None => 0xA5,
+    })
 }
 
 /// Release one owned pointer slot's payload. A NULL payload is a no-op (an unwritten/cleared slot).

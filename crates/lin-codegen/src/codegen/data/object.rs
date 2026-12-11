@@ -1853,7 +1853,10 @@ impl<'ctx> Codegen<'ctx> {
         for (name, _, _, _) in field_vals {
             if name != &disc_key {
                 if let Some(fld_ty) = payload_fields.get(name) {
-                    plain_slots.push((Self::sumnode_field_offset(&payload_fields, name), Self::sumnode_slot_size(fld_ty)));
+                    // A tagged slot reads its old content on store, so it is zeroed, not left to the store.
+                    if !Self::field_slot(fld_ty).is_tagged() {
+                        plain_slots.push((Self::sumnode_field_offset(&payload_fields, name), Self::sumnode_slot_size(fld_ty)));
+                    }
                 }
             }
         }

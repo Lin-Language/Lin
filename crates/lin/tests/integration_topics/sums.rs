@@ -507,3 +507,66 @@ print(ast["right"]["value"])
         assert_eq!(out, expected);
     }
 }
+
+// `lin_obj_alloc` does not zero its block: a sum node's tagged slots must be zeroed before the slot
+// store, which reads the old content to release it. The debug runtime fills new blocks with
+// `LIN_POISON_BYTE`; filling with a live tag byte (TAG_STR = 6, TAG_ARRAY = 8) turns any slot that
+// is read before it is written into a wild release. Every variant shape: a tagged field, several,
+// next to plain fields, built directly and through the sub-union projector.
+#[test]
+fn test_sum_tagged_slots_are_zeroed_on_construction_under_poisoned_allocator() {
+    let src = r##"import { print } from "std/io"
+type A = { "k": "a", "label": String | Null, "n": Int32 }
+type B = { "k": "b", "opt": Int32 | Null, "g": Float64 | Null, "s": String }
+type W = { "k": "w", "n": Int32, "f": (Int32) => Int32, "tail": Int32[] | Null }
+type P = { "k": "p", "a": S, "b": S }
+type S = A | B | W | P
+val show = (s: S): String =>
+  match s
+    is A => "A ${s["label"]} ${s["n"]}"
+    is B => "B ${s["opt"]} ${s["g"]} ${s["s"]}"
+    is W => "W ${s["f"](s["n"])} ${s["tail"]}"
+    is P => "P(${show(s["a"])},${show(s["b"])})"
+val wrap = (s: S): String =>
+  match s
+    is A => show(s)
+    else =>
+      val w = s
+      "w:${show(w)}"
+val a: S = { "k": "a", "label": "x", "n": 1 }
+val b: S = { "k": "b", "opt": 2, "g": null, "s": "q" }
+val w: S = { "k": "w", "n": 3, "f": (n: Int32): Int32 => n + 1, "tail": [1, 2] }
+val p: S = { "k": "p", "a": a, "b": w }
+print(wrap(a))
+print(wrap(b))
+print(wrap(w))
+print(wrap(p))
+"##;
+    let expected = ["A x 1", "w:B 2 null q", "w:W 4 [1, 2]", "w:P(A x 1,W 4 [1, 2])"];
+    let ir = emitted_ir(src, "poisonpk");
+    assert!(ir.contains("@__sumdesc_"), "the sum must be packed for this test to mean anything");
+    for poison in ["6", "8", "165"] {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let ws = workspace_root();
+        let src_path = ws.join(format!("target/lin_test_poison_{id}.lin"));
+        let bin_path = ws.join(format!("target/lin_test_poison_{id}"));
+        fs::write(&src_path, src).unwrap();
+        let compile = lin_cmd()
+            .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+        let _ = fs::remove_file(&src_path);
+        assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+        let out = Command::new(&bin_path).env("LIN_POISON_BYTE", poison).output().expect("run built binary");
+        let _ = fs::remove_file(&bin_path);
+        assert!(
+            out.status.success(),
+            "poison {poison}: the binary died ({:?}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect();
+        assert_eq!(lines, expected, "poison {poison}");
+    }
+}
