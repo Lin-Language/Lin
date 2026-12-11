@@ -57070,3 +57070,56 @@ fn test_recursive_record_array_field_writes_through_packed_params_and_aliases_ar
         assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
     }
 }
+
+const DROP_RECORD_ARRAYS: &str = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, slice, length } from "std/array"
+type Tok = { "kind": String, "text": String }
+type Pt = { "x": Int32, "y": Int32 }
+type Line = { "name": String, "from": Pt, "to": Pt }
+val mkTok = (i: Int32): Tok => { "kind": "k${i}", "text": "t${i}" }
+val mkLine = (i: Int32): Line => { "name": "n${i}", "from": { "x": i, "y": 0 }, "to": { "x": 0, "y": i } }
+var kept = 0
+range(0, COUNT).for(r =>
+  val toks: Tok[] = []
+  val pts: Pt[] = []
+  val lines: Line[] = []
+  range(0, 20).for(i =>
+    push(toks, mkTok(i))
+    push(pts, { "x": i, "y": r })
+    push(lines, mkLine(i))
+  )
+  val shared = mkTok(r)
+  val again: Tok[] = []
+  push(again, shared)
+  push(again, shared)
+  val part = toks.slice(2, 9)
+  kept = kept + length(part) + length(again) + length(pts) + length(lines)
+)
+print(kept)
+"#;
+
+#[test]
+fn test_generated_array_elem_drop_does_not_leak() {
+    let prog = |n: u32| DROP_RECORD_ARRAYS.replace("COUNT", &n.to_string());
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(1), "drop_arr_a"),
+        live_allocs_with_leak_runtime(&prog(40), "drop_arr_b"),
+    ) else {
+        assert!(
+            std::env::var_os("LIN_REQUIRE_LEAKCOUNT_RUNTIME").is_none(),
+            "LIN_REQUIRE_LEAKCOUNT_RUNTIME is set but the leak-count runtime is not built"
+        );
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with iteration count ({a} -> {b}): an array element drop leaks");
+}
+
+#[test]
+fn test_generated_array_elem_drop_under_asan() {
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(&DROP_RECORD_ARRAYS.replace("COUNT", "30"), asan, asan) {
+            assert_eq!(out, vec!["1470"]);
+        }
+    }
+}

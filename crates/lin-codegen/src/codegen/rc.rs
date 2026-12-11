@@ -479,6 +479,59 @@ impl<'ctx> Codegen<'ctx> {
         Some(f)
     }
 
+    /// The generated element-drop loop `void(slots: ptr, len: i64)` of a pointer-backed record array
+    /// whose element layout is `fields`: releases one reference to each of the `len` records in
+    /// `slots` (null-safe), running the record's generated drop function at zero. Stored in the array
+    /// header (`elem_drop`) so `lin_array_release` needs no per-element descriptor walk.
+    pub(crate) fn sealed_array_drop_fn(&mut self, fields: &indexmap::IndexMap<String, Type>) -> FunctionValue<'ctx> {
+        let name = format!("__dropA_{}", Self::sealed_drop_key(fields));
+        if let Some(f) = self.module.get_function(&name) {
+            return f;
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let void_ty = self.context.void_type();
+        let f = self.module.add_function(
+            &name,
+            void_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false),
+            Some(inkwell::module::Linkage::Internal),
+        );
+        self.mark_user_fn_nounwind(f);
+        let saved_bb = self.builder.get_insert_block();
+        let saved_dbg = self.enter_helper_fn_dbg();
+        let child_fn = self.sealed_drop_fn(fields);
+
+        let entry = self.context.append_basic_block(f, "entry");
+        let head_bb = self.context.append_basic_block(f, "dropA_head");
+        let body_bb = self.context.append_basic_block(f, "dropA_body");
+        let exit_bb = self.context.append_basic_block(f, "dropA_exit");
+        let slots = f.get_nth_param(0).unwrap().into_pointer_value();
+        let len = f.get_nth_param(1).unwrap().into_int_value();
+        self.builder.position_at_end(entry);
+        self.builder.unconditional_branch(head_bb);
+        self.builder.position_at_end(head_bb);
+        let i = self.builder.phi(i64_ty, "dropA_i");
+        let more = self.builder.int_compare(IntPredicate::ULT, i.as_basic_value().into_int_value(), len, "dropA_more");
+        self.builder.conditional_branch(more, body_bb, exit_bb);
+        self.builder.position_at_end(body_bb);
+        let slot_p = unsafe { self.builder.gep(ptr_ty, slots, &[i.as_basic_value().into_int_value()], "dropA_slot") };
+        let c = self.builder.load(ptr_ty, slot_p, "dropA_c").into_pointer_value();
+        self.emit_sealed_child_release_at(f, c, i32_ty.const_zero(), child_fn);
+        let next = self.builder.int_add(i.as_basic_value().into_int_value(), i64_ty.const_int(1, false), "dropA_next");
+        let latch = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(head_bb);
+        i.add_incoming(&[(&i64_ty.const_zero(), entry), (&next, latch)]);
+        self.builder.position_at_end(exit_bb);
+        self.builder.r#return(None);
+
+        if let Some(bb) = saved_bb {
+            self.builder.position_at_end(bb);
+        }
+        self.leave_helper_fn_dbg(saved_dbg);
+        f
+    }
+
     /// Key identifying a generated drop function: the heap slots in layout order, with a resolved
     /// nested record contributing its own key and an unresolved self-reference contributing `?`.
     fn sealed_drop_key(fields: &indexmap::IndexMap<String, Type>) -> String {

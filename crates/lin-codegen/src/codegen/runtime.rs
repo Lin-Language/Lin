@@ -228,7 +228,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     /// `lin_obj_alloc(size: i64) -> ptr`: raw UNINITIALISED block of the `lin_obj` allocation family;
     /// the caller initialises every byte inline. Paired by LLVM with `lin_sealed_free` / `lin_sumnode_free`.
     pub obj_alloc: FunctionValue<'ctx>,
-    /// `lin_sealed_ptr_array_alloc_d(cap: i64, named_desc: ptr, heap_desc: ptr) -> ptr`: pointer-backed record array with a static heap descriptor (NULL for scalar-only records).
+    /// `lin_sealed_ptr_array_alloc_d(cap: i64, named_desc: ptr, heap_desc: ptr, elem_drop: ptr) -> ptr`: pointer-backed record array with a static heap descriptor (NULL for scalar-only records).
     pub sealed_ptr_array_alloc_d: FunctionValue<'ctx>,
     /// `lin_sumnode_release(ptr, size: i64)` decrements a `SumNode`'s refcount and frees on zero.
     pub sumnode_release: FunctionValue<'ctx>,
@@ -521,7 +521,7 @@ impl<'ctx> RuntimeFns<'ctx> {
         let obj_alloc = decl("lin_obj_alloc", MemClass::ObjAlloc, module.add_function(
             "lin_obj_alloc", ptr_type.fn_type(&[i64_type.into()], false), None));
         let sealed_ptr_array_alloc_d = decl("lin_sealed_ptr_array_alloc_d", MemClass::Opaque, module.add_function(
-            "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into()], false), None));
+            "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None));
         let sumnode_release = decl("lin_sumnode_release", MemClass::Opaque, module.add_function(
             "lin_sumnode_release", void_type.fn_type(&[ptr_type.into(), i64_type.into()], false), None));
         // Typed index-signature map (ADR-055 + numeric-key).
