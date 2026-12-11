@@ -106,14 +106,14 @@ fi
 
 info "extracting"
 tar -xzf "$tmp/lin.tar.gz" -C "$tmp"
-for f in lin lin-lsp liblin_runtime.a; do
+for f in lin lin-lsp liblin_runtime.a liblin_runtime_shared.a; do
   [ -f "$tmp/$f" ] || error "archive is missing '$f' — it may be corrupt; try again"
 done
 
 # ---- install --------------------------------------------------------------
 info "installing to $LIB_DIR"
 $SUDO mkdir -p "$LIB_DIR"
-$SUDO cp "$tmp/lin" "$tmp/lin-lsp" "$tmp/liblin_runtime.a" "$LIB_DIR/"
+$SUDO cp "$tmp/lin" "$tmp/lin-lsp" "$tmp/liblin_runtime.a" "$tmp/liblin_runtime_shared.a" "$LIB_DIR/"
 $SUDO chmod +x "$LIB_DIR/lin" "$LIB_DIR/lin-lsp"
 # Linux releases bundle a self-contained link toolchain (lld + static musl, ADR-089) so programs
 # can be built without a system C compiler. Replace any previous copy wholesale.

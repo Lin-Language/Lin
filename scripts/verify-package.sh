@@ -40,8 +40,9 @@ check_layout() {
     [ -x "$dir/$f" ] || fail "[$label] $f is not executable ($(ls -l "$dir/$f"))"
   done
   [ -f "$dir/liblin_runtime.a" ] || fail "[$label] missing liblin_runtime.a"
+  [ -f "$dir/liblin_runtime_shared.a" ] || fail "[$label] missing liblin_runtime_shared.a"
   [ -f "$dir/toolchain/STAMP" ] || fail "[$label] missing toolchain/STAMP"
-  for f in crt1.o crti.o crtn.o crtbegin.o crtend.o libc.a libunwind.a liblin_runtime.a; do
+  for f in crt1.o crti.o crtn.o crtbegin.o crtend.o libc.a libunwind.a liblin_runtime.a liblin_runtime_shared.a; do
     [ -f "$dir/toolchain/sysroot/$f" ] || fail "[$label] missing toolchain/sysroot/$f"
   done
   [ -f "$dir/toolchain/LICENSES/NOTICE.txt" ] || fail "[$label] missing toolchain/LICENSES/NOTICE.txt"

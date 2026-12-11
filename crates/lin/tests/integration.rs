@@ -44,52 +44,57 @@ fn lin_bin() -> PathBuf {
 /// fall back to the full-debug archive (correct, just slower). Built once via `OnceLock`.
 fn stripped_runtime_lib() -> Option<&'static Path> {
     static STRIPPED: OnceLock<Option<PathBuf>> = OnceLock::new();
-    STRIPPED
-        .get_or_init(|| {
-            let canonical = workspace_root().join("target/debug/liblin_runtime.a");
-            if !canonical.exists() {
-                return None;
-            }
-            // Keyed on the canonical archive's size and mtime, so a copy stripped from an older
-            // archive (e.g. one restored from a build cache with a newer mtime) is never reused.
-            let meta = fs::metadata(&canonical).ok()?;
-            let stamp = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-            let stripped = workspace_root().join(format!("target/debug/liblin_runtime.stripped.{}.{}.a", meta.len(), stamp));
-            let needs_rebuild = !stripped.exists();
+    STRIPPED.get_or_init(|| strip_archive_copy("liblin_runtime")).as_deref()
+}
 
-            if needs_rebuild {
-                // Build into a process-unique temp, then atomically rename into place. This keeps
-                // the rebuild safe when more than one test process runs at once (e.g. `cargo test
-                // --workspace` alongside another invocation): each writes its own temp and the
-                // rename is atomic, so no reader ever observes a half-written archive.
-                let pid = std::process::id();
-                let tmp = workspace_root()
-                    .join(format!("target/debug/.liblin_runtime.stripped.{}.a", pid));
-                if fs::copy(&canonical, &tmp).is_err() {
-                    return None;
-                }
-                // GNU strip (Linux) takes --strip-debug; Apple's strip (macOS) spells it -S. Pick
-                // via host cfg — the test process runs on its own host.
-                let strip_flag = if cfg!(target_os = "macos") { "-S" } else { "--strip-debug" };
-                let ok = Command::new("strip")
-                    .arg(strip_flag)
-                    .arg(&tmp)
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if !ok {
-                    // strip unavailable/failed: drop the temp and use the canonical archive.
-                    let _ = fs::remove_file(&tmp);
-                    return None;
-                }
-                if fs::rename(&tmp, &stripped).is_err() {
-                    let _ = fs::remove_file(&tmp);
-                    return None;
-                }
-            }
-            Some(stripped)
-        })
-        .as_deref()
+// A program that spawns threads links `liblin_runtime_shared.a`, found next to the archive named by
+// `LIN_RUNTIME_LIB`: the canonical one in `target/debug`, or the leak-count / ASan flavour beside the
+// leak-count / ASan archive a test selects. It is deliberately not overridden here, so each runtime
+// override gets its own matching shared flavour.
+
+fn strip_archive_copy(stem: &str) -> Option<PathBuf> {
+    let canonical = workspace_root().join(format!("target/debug/{stem}.a"));
+    if !canonical.exists() {
+        return None;
+    }
+    // Keyed on the canonical archive's size and mtime, so a copy stripped from an older
+    // archive (e.g. one restored from a build cache with a newer mtime) is never reused.
+    let meta = fs::metadata(&canonical).ok()?;
+    let stamp = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let stripped = workspace_root().join(format!("target/debug/{stem}.stripped.{}.{}.a", meta.len(), stamp));
+    let needs_rebuild = !stripped.exists();
+
+    if needs_rebuild {
+        // Build into a process-unique temp, then atomically rename into place. This keeps
+        // the rebuild safe when more than one test process runs at once (e.g. `cargo test
+        // --workspace` alongside another invocation): each writes its own temp and the
+        // rename is atomic, so no reader ever observes a half-written archive.
+        let pid = std::process::id();
+        let tmp = workspace_root()
+            .join(format!("target/debug/.{stem}.stripped.{}.a", pid));
+        if fs::copy(&canonical, &tmp).is_err() {
+            return None;
+        }
+        // GNU strip (Linux) takes --strip-debug; Apple's strip (macOS) spells it -S. Pick
+        // via host cfg — the test process runs on its own host.
+        let strip_flag = if cfg!(target_os = "macos") { "-S" } else { "--strip-debug" };
+        let ok = Command::new("strip")
+            .arg(strip_flag)
+            .arg(&tmp)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            // strip unavailable/failed: drop the temp and use the canonical archive.
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+        if fs::rename(&tmp, &stripped).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
+    }
+    Some(stripped)
 }
 
 /// A `lin` Command pre-armed with the `LIN_ALLOW_INTRINSICS` escape hatch (ADR-060) so the

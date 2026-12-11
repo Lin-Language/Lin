@@ -177,6 +177,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub type_fault: FunctionValue<'ctx>,
     pub array_alloc: FunctionValue<'ctx>,
     pub array_push: FunctionValue<'ctx>,
+    /// `lin_rc_shared_retain(ptr)`: out-of-line atomic retain for a count at or above `SHARED_FLAG`.
+    pub rc_shared_retain: FunctionValue<'ctx>,
     pub array_get: FunctionValue<'ctx>,
     pub int_to_string: FunctionValue<'ctx>,
     pub uint_to_string: FunctionValue<'ctx>,
@@ -367,6 +369,11 @@ impl<'ctx> RuntimeFns<'ctx> {
         let string_length = decl("lin_string_length", MemClass::Reader, module.add_function(
             "lin_string_length",
             i32_type.fn_type(&[string_ptr_type.into()], false),
+            None,
+        ));
+        let rc_shared_retain = decl("lin_rc_shared_retain", MemClass::Writer, module.add_function(
+            "lin_rc_shared_retain",
+            void_type.fn_type(&[ptr_type.into()], false),
             None,
         ));
         let string_eq = decl("lin_string_eq", MemClass::Reader, module.add_function(
@@ -661,6 +668,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             type_fault,
             array_alloc,
             array_push,
+            rc_shared_retain,
             array_get,
             int_to_string,
             uint_to_string,

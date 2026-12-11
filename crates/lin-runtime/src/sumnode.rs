@@ -268,9 +268,11 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
     if node.is_null() || key.is_null() {
         return;
     }
-    if *(node as *const u32) >= crate::string::IMMORTAL_RC {
+    if *(node as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
     }
+    #[cfg(feature = "shared-rc")]
+    crate::sealed::seal_stored_into_global_record(node, val);
     let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
     let nd = variant_named_desc(node);
     match crate::sealed::record_find_field(nd, key_bytes) {
@@ -386,12 +388,19 @@ pub(crate) unsafe fn drain_pending(pending: &mut DropStack) {
             crate::memory::SEALED_RELEASE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let rc = p as *mut u32;
-        if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
+        #[cfg(feature = "shared-rc")]
+        if !crate::string::rc_release_raw_zero_safe(rc) {
             continue;
         }
-        *rc -= 1;
-        if *rc != 0 {
-            continue;
+        #[cfg(not(feature = "shared-rc"))]
+        {
+            if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
+                continue;
+            }
+            *rc -= 1;
+            if *rc != 0 {
+                continue;
+            }
         }
         let size = *((p as *const u32).add(1)) as usize;
         if is_sum {
@@ -528,10 +537,11 @@ pub unsafe extern "C-unwind" fn lin_sumnode_freeze(ptr: *mut u8) {
         return;
     }
     let rc = ptr as *mut u32;
-    if *rc >= crate::string::IMMORTAL_RC {
+    if crate::frozen::already_sealed(*rc) {
         return; // already frozen — also breaks any accidental sharing/cycle
     }
-    *rc = crate::string::IMMORTAL_RC;
+    crate::frozen::note_global_node(ptr as usize);
+    crate::frozen::set_sealed_rc(rc, crate::frozen::seal_rc_for(*rc));
     for_each_variant_slot(ptr, desc_of(ptr), false, |slot| match slot {
         VariantSlot::Str(p) => {
             if !(*p).is_null() {
@@ -580,11 +590,7 @@ unsafe fn release_rec(cur: *mut u8, size: usize, depth: u32) {
     }
     let rc = cur as *mut u32;
     // Zero-rc and IMMORTAL_RC (stack/immortal sentinel) nodes are inert to RC.
-    if *rc == 0 || *rc >= crate::string::IMMORTAL_RC {
-        return;
-    }
-    *rc -= 1;
-    if *rc == 0 {
+    crate::string::rc_release_zero_safe_then!(rc, {
         release_heap_fields(cur, |c| match c {
             DropChild::Sum(c) => lin_sumnode_release_depth(c, depth + 1),
             DropChild::Sealed(c) => crate::sealed::lin_sealed_release_depth(c, depth + 1),
@@ -592,7 +598,7 @@ unsafe fn release_rec(cur: *mut u8, size: usize, depth: u32) {
         let sz = size.max(SUMNODE_HEADER);
         let layout = Layout::from_size_align_unchecked(sz, 8);
         dealloc(cur, layout);
-    }
+    });
 }
 
 /// Deep path: one owned reference, finished iteratively over every child, so an arbitrarily deep or
@@ -603,6 +609,13 @@ unsafe fn release_iter(ptr: *mut u8) {
     let mut pending = DropStack::new();
     pending.push(DropChild::Sum(ptr));
     drain_pending(&mut pending);
+}
+
+/// Out-of-line half of an inline sum-node release for a count at or above `SHARED_FLAG`.
+#[cfg(feature = "shared-rc")]
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_shared_release(ptr: *mut u8, depth: u32) {
+    lin_sumnode_release_depth(ptr, depth)
 }
 
 /// Release one reference to a sum node that sits at drop depth `depth` inside a generated drop walk,

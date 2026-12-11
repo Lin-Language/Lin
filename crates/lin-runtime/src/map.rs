@@ -62,7 +62,7 @@
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::string::{LinString, lin_string_inc_ref, lin_string_release, IMMORTAL_RC};
+use crate::string::{LinString, lin_string_inc_ref, lin_string_release};
 use crate::tagged::{TaggedVal, TAG_NULL, is_scalar_tag};
 
 // Key-kind constants.
@@ -1128,6 +1128,15 @@ pub(crate) unsafe fn lin_map_alloc_mixed(hint: u32, key_kind: u32) -> *mut LinMa
     m
 }
 
+/// A store into an immortal map (a module global's container) immortalises the stored value.
+#[cfg(feature = "shared-rc")]
+#[inline]
+unsafe fn store_into_immortal(map: *const LinMap, val: *const TaggedVal) {
+    if (*map).refcount >= crate::string::IMMORTAL_RC && !val.is_null() {
+        crate::frozen::immortalize_stored((*val).tag, (*val).payload);
+    }
+}
+
 /// Insert / overwrite `key -> *val` (String map).
 ///
 /// A scalar value stored into a map already committed to that scalar tag, under a key whose hash is
@@ -1157,6 +1166,10 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
                         let slot = slot_at(base, idx, HOMO_STRIDE);
                         *(*map).order.add((*map).len as usize) = key as u64;
                         *ctrl.add(idx) = h2;
+                        #[cfg(feature = "shared-rc")]
+                        if (*map).refcount >= crate::string::IMMORTAL_RC {
+                            crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
+                        }
                         lin_string_inc_ref(key);
                         set_slot_key(slot, key as u64);
                         *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
@@ -1182,6 +1195,8 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
 #[inline(never)]
 unsafe fn lin_map_set_slow(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if map.is_null() { return; }
+    #[cfg(feature = "shared-rc")]
+    store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
@@ -1196,6 +1211,10 @@ unsafe fn lin_map_set_slow(map: *mut LinMap, key: *mut LinString, val: *const Ta
     let slot = slot_at((*map).slots, idx, stride);
     if *ctrl_byte == CTRL_EMPTY {
         // Fresh insert.
+        #[cfg(feature = "shared-rc")]
+        if (*map).refcount >= crate::string::IMMORTAL_RC {
+            crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
+        }
         order_push(map, key as u64);
         *ctrl_byte = h2;
         lin_string_inc_ref(key);
@@ -1286,6 +1305,8 @@ pub unsafe extern "C" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const
 #[inline(never)]
 unsafe fn lin_map_set_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if map.is_null() { return; }
+    #[cfg(feature = "shared-rc")]
+    store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
@@ -1501,6 +1522,8 @@ pub unsafe extern "C" fn lin_map_set_bytes(
     val: *const TaggedVal,
 ) {
     if map.is_null() { return; }
+    #[cfg(feature = "shared-rc")]
+    store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
@@ -1522,6 +1545,10 @@ pub unsafe extern "C" fn lin_map_set_bytes(
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             // Store the cached hash so subsequent lin_map_get fast-paths can reuse it.
             LinString::store_hash(key_str, khash);
+            #[cfg(feature = "shared-rc")]
+            if (*map).refcount >= crate::string::IMMORTAL_RC {
+                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
+            }
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             set_slot_key(slot_at((*map).slots, idx, stride), key_str as u64);
@@ -1606,6 +1633,10 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
             // New key: materialise the LinString, insert the slot.
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             LinString::store_hash(key_str, khash);
+            #[cfg(feature = "shared-rc")]
+            if (*map).refcount >= crate::string::IMMORTAL_RC {
+                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
+            }
             order_push(map, key_str as u64);
             *ctrl_byte = h2;
             let slot = slot_at((*map).slots, idx, stride);
@@ -1681,6 +1712,10 @@ pub unsafe extern "C" fn lin_map_upsert_slot(
         let ctrl_byte = (*map).ctrl.add(idx);
         let c = *ctrl_byte;
         if c == CTRL_EMPTY {
+            #[cfg(feature = "shared-rc")]
+            if (*map).refcount >= crate::string::IMMORTAL_RC {
+                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
+            }
             order_push(map, key as u64);
             *ctrl_byte = h2;
             lin_string_inc_ref(key);
@@ -1862,14 +1897,9 @@ pub unsafe extern "C" fn lin_map_release(map: *mut LinMap) {
     if map.is_null() {
         return;
     }
-    if (*map).refcount >= IMMORTAL_RC {
-        return;
-    }
-    (*map).refcount -= 1;
-    if (*map).refcount != 0 {
-        return;
-    }
-    lin_map_drop(map);
+    crate::string::rc_dec_then!(map as *mut u32, {
+        lin_map_drop(map);
+    });
 }
 
 /// The refcount-hit-zero half of `lin_map_release`, out of line so the common "still shared"
@@ -1913,8 +1943,8 @@ unsafe fn lin_map_drop(map: *mut LinMap) {
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_retain(map: *mut LinMap) {
-    if !map.is_null() && (*map).refcount < IMMORTAL_RC {
-        (*map).refcount += 1;
+    if !map.is_null() {
+        crate::string::rc_inc!(map as *mut u32);
     }
 }
 
@@ -2251,18 +2281,14 @@ pub unsafe extern "C" fn lin_map_get_or_insert_array(obj: *const u8, key: *const
         let existing = lin_map_get(lin_map, key_str);
         if !existing.is_null() && (*existing).tag == TAG_ARRAY {
             let arr = (*existing).payload as *mut crate::array::LinArray;
-            if !arr.is_null() && (*arr).refcount < crate::string::IMMORTAL_RC {
-                (*arr).refcount += 1;
-            }
+            if !arr.is_null() { crate::string::rc_inc!(arr as *mut u32); }
             return alloc_tagged(TAG_ARRAY, arr as u64);
         }
         let arr = crate::array::lin_array_alloc(4);
         let val = TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: arr as u64 };
         lin_map_set(lin_map, key_str as *mut LinString, &val);
         crate::array::lin_array_release(arr);
-        if (*arr).refcount < crate::string::IMMORTAL_RC {
-            (*arr).refcount += 1;
-        }
+        crate::string::rc_inc!(arr as *mut u32);
         return alloc_tagged(TAG_ARRAY, arr as u64);
     }
     alloc_tagged(TAG_ARRAY, crate::array::lin_array_alloc(4) as u64)
