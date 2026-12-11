@@ -449,6 +449,44 @@ print(if await(async((): AnyVal => toObject(mkBad()))) is Error then "e5" else "
 }
 
 #[test]
+fn test_async_fault_releases_the_contents_of_a_captured_var_cell() {
+    // A `var` a closure captures lives in a heap cell owned by the declaring frame: a fault inside the closure
+    // unwinds through that frame, which must drop its reference to the cell and so the value the cell holds.
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length, push } from "std/array"
+import { range, for } from "std/iter"
+
+val bad: AnyVal = "text"
+
+val boxed = (a: AnyVal, n: Int32): AnyVal =>
+  var acc: AnyVal = 0
+  range(0, n).for(i =>
+    val x: AnyVal = 123456
+    acc = acc + x
+    acc = acc + a
+  )
+  acc
+
+val strings = (n: Int32, xs: Int32[]): Int32 =>
+  var s = "start${n}"
+  val parts: String[] = ["a${n}"]
+  range(0, 3).for(i =>
+    s = "${s}-${i}"
+    parts.push(s)
+    val oob = xs[i + 5]
+  )
+  length(s) + length(parts)
+
+print(if await(async((): AnyVal => boxed(bad, 3))) is Error then "e1" else "ok1")
+print(if await(async((): Int32 => strings(4, [1, 2, 3]))) is Error then "e2" else "ok2")
+"#;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, vec!["e1", "e2"]);
+    }
+}
+
+#[test]
 fn test_async_fault_inside_a_tail_call_loop_releases_the_loop_owned_value() {
     let src = r#"import { print } from "std/io"
 import { async, await } from "std/async"
