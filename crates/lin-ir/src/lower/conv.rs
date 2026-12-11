@@ -569,7 +569,7 @@ fn sumnode_source_is_fresh(src: &crate::repr::Repr, to: &Type) -> bool {
     if crate::repr::sealed_fields(to).is_some() {
         return true;
     }
-    matches!(to, Type::Map { .. } | Type::Object { sealed: false, .. } | Type::TypeVar(_))
+    matches!(to, Type::Map { .. } | Type::Object { .. } | Type::TypeVar(_))
         || lin_check::classify::classify(to).is_boxed_union_codegen()
         || (crate::repr::sum_type_eligible(to) && !Type::same_sum_tags(sum, to))
 }

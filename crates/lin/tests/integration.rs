@@ -57326,3 +57326,43 @@ fn test_generated_array_elem_drop_under_asan() {
         }
     }
 }
+
+/// #809: a `match` on a captured-cell `var` of a recursive sum whose variant has an `L | Null` child
+/// narrows the cell's node to the variant record. The conversion materialises the node into a fresh map
+/// (a fresh reference, like the other sum-to-record narrowings); the ownership pass modelled it as an
+/// unknown conversion and refused to compile. Run in a loop so a leak or a double release shows.
+#[test]
+fn test_match_on_a_captured_cell_sum_var_with_a_nullable_child_compiles_and_balances() {
+    let program = |n: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range }} from "std/iter"
+type Leaf = {{ "k": "leaf" }}
+type Node = {{ "k": "node", "v": Int32, "next": L | Null }}
+type L = Leaf | Node
+val mk = (i: Int32, a: L): Node => {{ "k": "node", "v": i, "next": a }}
+val build = (n: Int32): Int32 =>
+  var acc: L = {{ "k": "leaf" }}
+  range(0, n).for(i => acc = mk(i, acc))
+  match acc
+    is Node => acc["v"]
+    else => 0
+var total: Int32 = 0
+range(0, {n}).for(r => total = total + build(5))
+print(toString(total))
+"##
+        )
+    };
+    assert_eq!(run(&program(1)), vec!["4"]);
+    assert_eq!(run_rc_exact(&program(1)), vec!["4"]);
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let small = live_allocs_with_leak_runtime(&program(500), "capmatch_a");
+    let big = live_allocs_with_leak_runtime(&program(2000), "capmatch_b");
+    let (Some(a), Some(b)) = (small, big) else {
+        panic!("leak-count runtime not built (scripts/build-leakcount-runtime.sh)");
+    };
+    assert_eq!(a, b, "live allocations grew with the iteration count ({a} -> {b})");
+}
