@@ -8,6 +8,7 @@ pub mod lower;
 pub mod liveness;
 pub mod monomorphize;
 pub mod ownership_verify;
+pub mod pipeline;
 pub mod rc_elide;
 pub mod rc_exact;
 pub mod rc_insert;
