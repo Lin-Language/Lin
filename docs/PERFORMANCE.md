@@ -64,7 +64,7 @@ There are two harnesses, deliberately separate:
   `async_io` (latency-bound bounded concurrency).
 
 > **⚠ Measure perf in RELEASE, never debug.** `compare.sh` builds `target/release/lin` +
-> `cargo build --release -p lin-runtime -p lin` (it forces a fresh *release* runtime archive). A/B
+> `cargo build --release -p lin-runtime -p lin-runtime-shared -p lin` (it forces a fresh *release* runtime archive). A/B
 > testing with `target/debug/lin` links the *unoptimized* debug `liblin_runtime.a`, where every
 > runtime-call (the bounds `_oob` accessor, `lin_map_get`, RC ops, string ops) is ~8× costlier than
 > release. That inverts the signal for any change that inlines/elides runtime-calls: it looks like a
@@ -1113,7 +1113,7 @@ The nullable tree now costs the same as the non-nullable one. Still boxed: a var
 About 40 correctness PRs merged on 2026-12-02 (`git log --first-parent f15d2198..origin/master`,
 41 merges), many adding retains/releases/conversions/runtime checks. This audit compares master at
 `cd9182bd` against `f15d2198` (master that morning). Method: both compilers are release builds
-(`cargo build --release -p lin-runtime -p lin`, fresh runtime archive per tree), every program built
+(`cargo build --release -p lin-runtime -p lin-runtime-shared -p lin`, fresh runtime archive per tree), every program built
 first and timed afterwards by `benchmarks/ab.sh` (min wall ms of 5 runs, max RSS from `/usr/bin/time`,
 `ulimit -v 8000000`); anything that moved more than ~5% was re-run interleaved at 15 runs and
 bisected over the merge list. The machine was shared with other builds, so differences under ~15 ms on
@@ -1190,7 +1190,7 @@ visible above).
 
 Reproduce with `benchmarks/ab.sh <lin-binary> <out.tsv> [name-filter]` (set `SRCS="..."` to point it at
 other sources, e.g. `benchmarks/compare/*/*.lin`). Build the runtime archive in the same tree
-(`cargo build --release -p lin-runtime -p lin`) or `lin build` links nothing. Timing programs that
+(`cargo build --release -p lin-runtime -p lin-runtime-shared -p lin`) or `lin build` links nothing. Timing programs that
 other agents may be building next to is noisy at the 10-30 ms scale; always repeat and take the min.
 
 ### 5.21 Sub-unions of a sum narrowed out of a match (issue #163, ADR-099 item 8) — 2026-12-03
@@ -1240,7 +1240,7 @@ Before, the first two shapes made the whole sum a boxed union (ADR-095 rule 4), 
 
 ### 5.24 Perf re-audit of the 2026-12-02/03 correctness merges, `cd9182bd` .. `b0cc138f` (27 merges) — 2026-12-03
 
-Baseline is the §5.20 point `cd9182bd`; current is `origin/master` `b0cc138f`. Both are release builds (`cargo build --release -p lin-runtime -p lin`, own runtime archive per tree), every benchmark in `benchmarks/*.lin` and `benchmarks/compare/*/*.lin` built from the *current* sources with each compiler and timed by `benchmarks/ab.sh` (min of 5, `ulimit -v 8000000`, all builds before any timing). Candidates moving >5% were re-run interleaved (15 runs, min) and bisected over the first-parent merges.
+Baseline is the §5.20 point `cd9182bd`; current is `origin/master` `b0cc138f`. Both are release builds (`cargo build --release -p lin-runtime -p lin-runtime-shared -p lin`, own runtime archive per tree), every benchmark in `benchmarks/*.lin` and `benchmarks/compare/*/*.lin` built from the *current* sources with each compiler and timed by `benchmarks/ab.sh` (min of 5, `ulimit -v 8000000`, all builds before any timing). Candidates moving >5% were re-run interleaved (15 runs, min) and bisected over the first-parent merges.
 
 | Benchmark | base ms | cur ms | base RSS KB | cur RSS KB | Note |
 |---|---:|---:|---:|---:|---|
