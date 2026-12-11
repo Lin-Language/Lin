@@ -3,6 +3,105 @@
 #[allow(unused_imports)]
 use super::*;
 
+const DISCARDED_MATCH_RESULT_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { set, arrayAllocateFilled } from "std/array"
+type Inc = { "op": "inc", "by": Int32 }
+type Dec = { "op": "dec", "by": Int32 }
+type Reset = { "op": "reset" }
+type Op = Inc | Dec | Reset
+val ops: Op[] = [{ "op": "inc", "by": 3 }, { "op": "dec", "by": 1 }, { "op": "reset" }, { "op": "inc", "by": 5 }]
+var acc: Int32 = 0
+var hits: Int32 = 0
+val slots: Int32[] = arrayAllocateFilled(4, 0)
+val step = (i: Int32): Int32 =>
+  val op = ops[i % 4]
+  match op
+    is Inc =>
+      acc = acc + op["by"]
+      hits = hits + 1
+    is Dec =>
+      acc = acc - op["by"]
+      set(slots, 1, acc)
+    else =>
+      acc == 0
+  acc + slots[1]
+var total: Int64 = 0
+range(0, 400).for(i =>
+  total = total + step(i % 4)
+)
+print(toString(total))
+print(toString(acc))
+print(toString(hits))
+"#;
+
+#[test]
+fn test_discarded_match_result_is_not_boxed() {
+    let out = run(DISCARDED_MATCH_RESULT_SRC);
+    assert_eq!(out, vec!["278705", "700", "200"]);
+    let ir = build_ir(DISCARDED_MATCH_RESULT_SRC);
+    let start = ir.find("define internal i32 @step(").expect("step function");
+    let body = &ir[start..];
+    let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+    for sym in ["@lin_box_int32(", "@lin_box_null(", "@lin_box_bool("] {
+        assert_eq!(body.matches(sym).count(), 0, "the discarded match result is still boxed ({sym})");
+    }
+    // the one release is the slow path of the `ops[i % 4]` element read
+    assert_eq!(body.matches("@lin_tagged_release(").count(), 1, "unexpected box releases in step");
+    let few = leak_counts_with_leak_runtime_env(DISCARDED_MATCH_RESULT_SRC, "disc_match_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&DISCARDED_MATCH_RESULT_SRC.replace("range(0, 400)", "range(0, 800)"), "disc_match_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "discarded match results leaked per iteration");
+    }
+}
+
+// #813: a sum value stored into an integer-keyed map is materialised into a boxed map like a
+// string-keyed store; the raw node used to be stored as if it were a box and failed to read back.
+#[test]
+fn test_sum_value_in_an_integer_keyed_map_reads_back() {
+    let src = r##"import { print } from "std/io"
+import { for, range } from "std/iter"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64, "name": String }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape =>
+  if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0, "name": "r${i}" }
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"]
+    is Rect => s["w"] * s["h"]
+var m: { Int32: Shape } = {}
+var wide: { Int64: Shape | Null } = {}
+var total: Float64 = 0.0
+range(0, 40).for(i =>
+  m[i % 5] = mk(i)
+  wide[i % 3] = if i % 4 == 0 then null else mk(i)
+  val s = m[i % 5]
+  match s
+    is Null => null
+    else => total = total + area(s)
+)
+val kept = mk(7)
+m[100] = kept
+print(m[1])
+print(m[100])
+print(kept)
+print(wide[2])
+print(wide[9])
+print(total)
+"##;
+    let expected = run(src);
+    assert_eq!(expected.len(), 6);
+    assert_eq!(expected[1], r#"{"k": "r", "w": 7.0, "h": 2.0, "name": "r7"}"#);
+    assert_eq!(expected[1], expected[2]);
+    assert_eq!(expected[4], "null");
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
 // #807: a local narrowed to ONE variant of a sum whose variants have nullable sum children, passed to
 // a parameter of the sum (or `S | Null`), is the same node. It used to be converted into the variant
 // record and back, which rc_insert could not model for a variant with nullable sum children.
@@ -37,6 +136,82 @@ print(g(y))
     assert_eq!(run_rc_exact(src), expected);
     if let Some(out) = run_asan_case_full(src, None, true, true, true) {
         assert_eq!(out, expected);
+    }
+}
+
+// #591: `arr[i] = node` into a `Shape[]` stores the node itself in a keep-packed box instead of
+// materialising a map, and a later read shares it. The stored node, the source variable, the
+// assignment's own value and an element read back keep distinct references.
+#[test]
+fn test_sum_array_element_assignment_stores_the_node_itself() {
+    let src = r##"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { push } from "std/array"
+type Circle = { "k": "c", "r": Float64 }
+type Rect = { "k": "r", "w": Float64, "h": Float64, "name": String }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape =>
+  if i % 2 == 0 then { "k": "c", "r": i * 1.0 } else { "k": "r", "w": i * 1.0, "h": 2.0, "name": "r${i}" }
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"]
+    is Rect => s["w"] * s["h"]
+val label = (s: Shape): String =>
+  match s
+    is Circle => "c"
+    is Rect => s["name"]
+val shapes: Shape[] = range(0, 4).map(mk)
+val fresh = mk(7)
+shapes[1] = fresh
+shapes[-1] = mk(8)
+val echoed = (shapes[2] = fresh)
+var total: Float64 = 0.0
+range(0, 50).for(r =>
+  range(0, 4).for(i =>
+    shapes[i] = mk(i + r)
+    total = total + area(shapes[i])
+  )
+)
+print(label(fresh))
+print(label(echoed))
+print(label(shapes[0]))
+print(area(fresh))
+print(total)
+print(shapes)
+"##;
+    let expected = run(src);
+    assert_eq!(expected.len(), 6);
+    assert_eq!(expected[0], "r7");
+    assert_eq!(expected[1], "r7");
+    assert_eq!(expected[3], "14.0");
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+    let prog = |reps: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ for, range, map }} from "std/iter"
+type Circle = {{ "k": "c", "r": Float64 }}
+type Rect = {{ "k": "r", "w": Float64, "h": Float64 }}
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape => if i % 2 == 0 then {{ "k": "c", "r": i * 1.0 }} else {{ "k": "r", "w": i * 1.0, "h": 2.0 }}
+val shapes: Shape[] = range(0, 8).map(mk)
+range(0, {reps}).for(r =>
+  range(0, 8).for(i =>
+    shapes[i] = mk(i + r)
+  )
+)
+print(shapes)
+"#
+        )
+    };
+    if let (Some((_, few)), Some((_, many))) = (
+        leak_counts_with_leak_runtime_env(&prog(2), "sumset_a", &[]),
+        leak_counts_with_leak_runtime_env(&prog(20), "sumset_b", &[]),
+    ) {
+        // The node `mk` builds plus the 16-byte keep-packed box are the only allocations per assignment.
+        assert!(many - few <= 18 * 8 * 2 + 8, "assignment allocated beyond the node itself ({few} vs {many})");
     }
 }
 
@@ -778,5 +953,77 @@ print(opN(bound))
         if let Some(out) = run_asan_case_full_env(&src, None, true, true, true, &[("LIN_POISON_BYTE", poison)]) {
             assert_eq!(out, expected, "LIN_POISON_BYTE={poison}");
         }
+    }
+}
+
+#[test]
+fn test_record_field_typed_as_the_sum_shares_the_sum_descriptor() {
+    // A record field typed `Ast` carries the sum one level expanded (its children are the union, not `Named`),
+    // while every other site spells it with `Named` children. Both build the same node layout, so they must
+    // share one descriptor: with two, the record's generated drop saw a foreign descriptor on the root node and
+    // handed the whole tree to the runtime's iterative walk.
+    let src = r#"import { print } from "std/io"
+type Num = { "kind": "num", "value": Int32 }
+type Bin = { "kind": "bin", "left": Ast, "right": Ast }
+type Ast = Num | Bin
+type Cursor = { "node": Ast, "pos": Int32 }
+val mk = (d: Int32): Ast =>
+  if d == 0 then { "kind": "num", "value": 1 } else { "kind": "bin", "left": mk(d - 1), "right": mk(d - 1) }
+val ev = (e: Ast): Int32 =>
+  match e
+    is Num => e["value"]
+    is Bin => ev(e["left"]) + ev(e["right"])
+val step = (d: Int32): Cursor => { "node": mk(d), "pos": d }
+val total = (c: Cursor): Int32 => ev(c["node"]) + c["pos"]
+print(total(step(4)))
+"#;
+    let ir = build_ir(src);
+    let descs = ir
+        .lines()
+        .filter(|l| l.starts_with("@__sumdesc_") && !l.contains("_vf =") && l.contains(" = constant"))
+        .count();
+    assert_eq!(descs, 1, "one sum descriptor per layout expected:\n{}", ir.lines().filter(|l| l.starts_with("@__sumdesc_")).collect::<Vec<_>>().join("\n"));
+    assert_eq!(run(src), vec!["20"]);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, vec!["20"]);
+    }
+}
+
+#[test]
+fn test_a_different_union_with_child_shaped_fields_is_not_canonicalised_onto_the_sum() {
+    // `Bin2`'s right child is a different union (`P | Q`), not the sum itself: the sum-descriptor sharing must
+    // only apply to the exact one-level expansion of a registered sum.
+    let src = r#"import { print } from "std/io"
+type Num = { "kind": "num", "value": Int32 }
+type Bin = { "kind": "bin", "l": Ast, "r": Ast }
+type Ast = Num | Bin
+type P = { "kind": "p", "x": Int32 }
+type Q = { "kind": "q", "y": String }
+type PQ = P | Q
+type Bin2 = { "kind": "bin", "l": Ast, "r": PQ }
+type Mix = Num | Bin2
+val mkAst = (d: Int32): Ast =>
+  if d == 0 then { "kind": "num", "value": 1 } else { "kind": "bin", "l": mkAst(d - 1), "r": mkAst(d - 1) }
+val ev = (e: Ast): Int32 =>
+  match e
+    is Num => e["value"]
+    is Bin => ev(e["l"]) + ev(e["r"])
+val showPQ = (x: PQ): String =>
+  match x
+    is P => "P${x["x"]}"
+    is Q => "Q${x["y"]}"
+val use = (m: Mix): String =>
+  match m
+    is Num => "num"
+    is Bin2 => "${ev(m["l"])} ${showPQ(m["r"])}"
+val a: Mix = { "kind": "bin", "l": mkAst(3), "r": { "kind": "q", "y": "hello" } }
+val b: Mix = { "kind": "bin", "l": mkAst(2), "r": { "kind": "p", "x": 42 } }
+print(use(a))
+print(use(b))
+"#;
+    assert_eq!(run(src), vec!["8 Qhello", "4 P42"]);
+    assert_eq!(run_rc_exact(src), vec!["8 Qhello", "4 P42"]);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, vec!["8 Qhello", "4 P42"]);
     }
 }

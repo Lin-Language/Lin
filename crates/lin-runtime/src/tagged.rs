@@ -1144,19 +1144,19 @@ pub(crate) unsafe fn retain_tagged_payload(tv: &TaggedVal) {
         }
         TAG_ARRAY => {
             let a = payload as *mut crate::array::LinArray;
-            if !a.is_null() && (*a).refcount < crate::string::IMMORTAL_RC { (*a).refcount += 1; }
+            if !a.is_null() { crate::string::rc_inc!(a as *mut u32); }
         }
         TAG_MAP => {
             let m = payload as *mut crate::map::LinMap;
-            if !m.is_null() && (*m).refcount < crate::string::IMMORTAL_RC { (*m).refcount += 1; }
+            if !m.is_null() { crate::string::rc_inc!(m as *mut u32); }
         }
         TAG_SUMNODE => {
             let s = payload as *mut u32;
-            if !s.is_null() && *s < crate::string::IMMORTAL_RC { *s += 1; }
+            if !s.is_null() { crate::string::rc_inc!(s); }
         }
         TAG_RECORD => {
             let s = payload as *mut u32;
-            if !s.is_null() && *s < crate::string::IMMORTAL_RC { *s += 1; }
+            if !s.is_null() { crate::string::rc_inc!(s); }
         }
         TAG_FUNCTION => {
             let c = payload as *mut u32;

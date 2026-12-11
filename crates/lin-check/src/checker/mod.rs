@@ -17,6 +17,7 @@ mod intrinsics;
 mod ops;
 mod pattern;
 mod stmt;
+mod thread_globals;
 
 /// Transient checker state captured by `checker_state_snapshot` and rolled back by
 /// `restore_checker_state` when a speculative check is DISCARDED.
@@ -430,6 +431,9 @@ impl Checker {
             // Only type decls (or none): register after them.
             self.register_module_sum_aliases(module);
         }
+
+        // ADR-144: a function that runs on another thread must not reach shared mutable module state.
+        self.check_thread_global_access(&stmts);
 
         // #89: a `replace` of a stream-redirected combinator cannot reach a Stream-receiver call.
         let mut seen_spans = std::collections::HashSet::new();

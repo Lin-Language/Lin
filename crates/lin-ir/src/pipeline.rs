@@ -48,6 +48,7 @@ pub fn run(
         return stats;
     }
     crate::rc_elide::elide_rc(module, import_named_convs);
+    crate::dps::run(module, import_ret_alias);
     // Stack-allocate non-escaping all-scalar sealed records and suppress their Retain/Release
     // emission; runs after RC elision so it sees and removes the surviving pairs on stack values.
     crate::escape::analyze(module);

@@ -80,7 +80,7 @@ if want_lang lin; then
   if [[ "${FAST_BUILD:-}" != "1" ]]; then
     rm -f target/release/liblin_runtime.a target/release/deps/liblin_runtime-*.a
   fi
-  cargo build --release -p lin-runtime -p lin >&2
+  cargo build --release -p lin-runtime -p lin-runtime-shared -p lin >&2
   RT_ARCHIVE="$(find target/release -maxdepth 1 -name liblin_runtime.a | head -1)"
   RT_SUM="$( [[ -n "$RT_ARCHIVE" ]] && md5sum "$RT_ARCHIVE" | cut -d' ' -f1 || echo unknown)"
 fi

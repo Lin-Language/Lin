@@ -64,7 +64,7 @@ There are two harnesses, deliberately separate:
   `async_io` (latency-bound bounded concurrency).
 
 > **⚠ Measure perf in RELEASE, never debug.** `compare.sh` builds `target/release/lin` +
-> `cargo build --release -p lin-runtime -p lin` (it forces a fresh *release* runtime archive). A/B
+> `cargo build --release -p lin-runtime -p lin-runtime-shared -p lin` (it forces a fresh *release* runtime archive). A/B
 > testing with `target/debug/lin` links the *unoptimized* debug `liblin_runtime.a`, where every
 > runtime-call (the bounds `_oob` accessor, `lin_map_get`, RC ops, string ops) is ~8× costlier than
 > release. That inverts the signal for any change that inlines/elides runtime-calls: it looks like a
@@ -1113,7 +1113,7 @@ The nullable tree now costs the same as the non-nullable one. Still boxed: a var
 About 40 correctness PRs merged on 2026-12-02 (`git log --first-parent f15d2198..origin/master`,
 41 merges), many adding retains/releases/conversions/runtime checks. This audit compares master at
 `cd9182bd` against `f15d2198` (master that morning). Method: both compilers are release builds
-(`cargo build --release -p lin-runtime -p lin`, fresh runtime archive per tree), every program built
+(`cargo build --release -p lin-runtime -p lin-runtime-shared -p lin`, fresh runtime archive per tree), every program built
 first and timed afterwards by `benchmarks/ab.sh` (min wall ms of 5 runs, max RSS from `/usr/bin/time`,
 `ulimit -v 8000000`); anything that moved more than ~5% was re-run interleaved at 15 runs and
 bisected over the merge list. The machine was shared with other builds, so differences under ~15 ms on
@@ -1190,7 +1190,7 @@ visible above).
 
 Reproduce with `benchmarks/ab.sh <lin-binary> <out.tsv> [name-filter]` (set `SRCS="..."` to point it at
 other sources, e.g. `benchmarks/compare/*/*.lin`). Build the runtime archive in the same tree
-(`cargo build --release -p lin-runtime -p lin`) or `lin build` links nothing. Timing programs that
+(`cargo build --release -p lin-runtime -p lin-runtime-shared -p lin`) or `lin build` links nothing. Timing programs that
 other agents may be building next to is noisy at the 10-30 ms scale; always repeat and take the min.
 
 ### 5.21 Sub-unions of a sum narrowed out of a match (issue #163, ADR-099 item 8) — 2026-12-03
@@ -1240,7 +1240,7 @@ Before, the first two shapes made the whole sum a boxed union (ADR-095 rule 4), 
 
 ### 5.24 Perf re-audit of the 2026-12-02/03 correctness merges, `cd9182bd` .. `b0cc138f` (27 merges) — 2026-12-03
 
-Baseline is the §5.20 point `cd9182bd`; current is `origin/master` `b0cc138f`. Both are release builds (`cargo build --release -p lin-runtime -p lin`, own runtime archive per tree), every benchmark in `benchmarks/*.lin` and `benchmarks/compare/*/*.lin` built from the *current* sources with each compiler and timed by `benchmarks/ab.sh` (min of 5, `ulimit -v 8000000`, all builds before any timing). Candidates moving >5% were re-run interleaved (15 runs, min) and bisected over the first-parent merges.
+Baseline is the §5.20 point `cd9182bd`; current is `origin/master` `b0cc138f`. Both are release builds (`cargo build --release -p lin-runtime -p lin-runtime-shared -p lin`, own runtime archive per tree), every benchmark in `benchmarks/*.lin` and `benchmarks/compare/*/*.lin` built from the *current* sources with each compiler and timed by `benchmarks/ab.sh` (min of 5, `ulimit -v 8000000`, all builds before any timing). Candidates moving >5% were re-run interleaved (15 runs, min) and bisected over the first-parent merges.
 
 | Benchmark | base ms | cur ms | base RSS KB | cur RSS KB | Note |
 |---|---:|---:|---:|---:|---|
@@ -1371,11 +1371,17 @@ Per section (setup 21.5M Ir included in each): heap-field record 88.2M -> 27.6M,
 
 **Measured** (release, callgrind Ir, vs master `e099f1f4`, reduced sizes): optres (200k events) 154.4M -> 68.0M (-56%); `micro_is_error` 2037M -> 1431M (-30%); bytecode, analytics and interp unchanged (+/-0.02%). What remains in optres is the heap shell of every `Int64 | Error` value (#594 stage 2, a pair representation).
 
-### 5.31 One pass pipeline for the entry module and imports (issue #597) — 2026-12-11
+### 5.32 One pass pipeline for the entry module and imports (issue #597) — 2026-12-11
 
 **Mechanism.** `lin_ir::pipeline::run` is the single post-lowering pass list: shell-free resolution, ownership insertion, RC elision, escape analysis, redundant-read elimination, box/unbox cancellation, closure-return unboxing, bounds-check elision, the two map fusions, and the flat-nullable assertion. The entry module and every imported module (stdlib included) call it with the same `PassSet::ALL`. Before this, imports skipped redundant-read, box/unbox, bounds and both fusions, so every non-generic stdlib function and every user module other than the entry file was compiled without them (a generic stdlib function is specialised into its caller and got them only when the caller was the entry module).
 
 **Measured** (release build, callgrind total Ir, vs a release build of the unmodified pipeline). The issue's probe, with the hot function in an imported module (`benchmarks/multifile_cse_reads.lin`): 66.8M -> 24.8M Ir (-63%, 200 passes), the figure the same loop has in the entry module. The `benchmarks/compare` suite is unchanged (closures, csvparse, dijkstra, knucleotide, nbody, optres, revcomp, bytecode, analytics, hashjoin, interp, binarytrees, async_io, pipeline: identical to 0.00%), because those programs keep their hot code in the entry module or in specialised generics. Cold-cache `lin build` time of the calc and web-server examples and the two multi-file benchmarks is within noise (-7% to +7%, min of 5).
+
+### 5.31 Destination-passing records with heap fields (issue #589) — 2026-12-11
+
+**Mechanism.** `lin_ir::dps` proves, for a whole program, which functions return a record they just built (`parse*` returning `Cursor { node, pos }`: the returned class is defined only by literals of that layout or by calls of other such functions, holds no parameter and is used only for field reads, reference counting and the return). Each gets a second entry `f$dps(dest, ...)` that builds the record into caller-provided storage. A caller whose result class is closed (single definition, no parameter, no `Phi`, only field reads and reference counting) keeps that storage in an entry-block alloca: `dst = MakeObject { fields: [], stack: true }` plus a `$dps` call. The record keeps its normal refcount (1), so the existing Retain/Release placement is unchanged; its header size is 0, which the generated drop reads as "stack-resident" and skips the free. Anything else (returned, stored, captured, passed to a call, pushed, sent to a worker, stored into a global) keeps the heap path. `LIN_NO_DPS=1` disables the rewrite for A/B.
+
+**Measured** (release, callgrind Ir, same base with and without `LIN_NO_DPS`): interp 19.368G -> 17.800G (-8.1%); closures 2790.6M -> 2790.6M (unchanged); every other benchmark's IR snapshot is unchanged. The no-Cursor ceiling measured by rewriting the parser to a module-level position was -18.1%.
 
 ## 6. Guidance for writing fast Lin
 

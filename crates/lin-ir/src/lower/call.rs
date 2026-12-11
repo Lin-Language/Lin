@@ -166,6 +166,28 @@ pub(crate) fn lower_call_arg_tracked(
     lower_call_arg(a, param_ty, builder, ctx)
 }
 
+/// A non-tail self-call of a local function `val` (see [`SelfCall`]): a direct call of the function
+/// with its declared parameter types, passing its own env parameter on (`Temp(0)` of a closure),
+/// then the closure-ABI return (a box, unless it returns exactly `result_type`) converted to the
+/// declared result like the indirect-call bridges below.
+fn lower_self_call(sc: &SelfCall, args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    let mut lowered: Vec<Temp> = if sc.is_closure { vec![Temp(0)] } else { Vec::new() };
+    for (i, a) in args.iter().enumerate() {
+        lowered.push(lower_call_arg_tracked(a, sc.params.get(i), i, None, builder, ctx));
+    }
+    let same = sc.ret == *result_type || matches!(sc.ret, Type::Null | Type::Never) || conv::aliases_source(&sc.ret, result_type);
+    let call_ty = if same { result_type.clone() } else { sc.ret.clone() };
+    let call_dst = builder.alloc_temp(call_ty.clone());
+    builder.emit(Instruction::Call { dst: call_dst, callee: CallTarget::Direct(sc.fid), args: lowered, ret_ty: call_ty.clone() });
+    if same {
+        return call_dst;
+    }
+    // The closure-ABI return (a box) converted to the declared result; `rc_insert` owns the RC.
+    let out = builder.alloc_temp(result_type.clone());
+    builder.emit(Instruction::Coerce { dst: out, src: call_dst, from_ty: call_ty, to_ty: result_type.clone() });
+    out
+}
+
 pub(crate) fn lower_call(
     func: &TypedExpr,
     args: &[TypedExpr],
@@ -438,6 +460,15 @@ pub(crate) fn lower_call(
         }
     }
 
+    // A local function `val` calling itself outside tail position: it is not in its own env, so call
+    // it directly (#736). A self TAIL call is the TCO jump below.
+    if let TypedExpr::LocalGet { slot, .. } = func {
+        if let Some(sc) = builder.self_call.clone() {
+            if sc.slot == *slot && !partial && !is_tail && args.len() == sc.params.len() && !builder.slots.contains_key(slot) {
+                return lower_self_call(&sc, args, result_type, builder, ctx);
+            }
+        }
+    }
     let fn_temp = lower_expr(func, builder, ctx);
     // Box concrete args to Json/union params (a Function-typed argument is only borrowed), matching the
     // closure's declared parameter types — exactly as the named/imported call paths above.

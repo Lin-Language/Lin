@@ -45,6 +45,205 @@ pub struct LinString {
 /// address space), so a normal string can never be mistaken for immortal.
 pub const IMMORTAL_RC: u32 = 0x8000_0000;
 
+/// Retain the count at `$p`. The shared runtime goes through `rc_retain_raw`; the plain runtime spells
+/// out the plain increment, with no shared-count test.
+#[cfg(feature = "shared-rc")]
+macro_rules! rc_inc {
+    ($p:expr) => {
+        crate::string::rc_retain_raw($p)
+    };
+}
+
+#[cfg(not(feature = "shared-rc"))]
+macro_rules! rc_inc {
+    ($p:expr) => {{
+        let p = $p;
+        if *p < crate::string::IMMORTAL_RC {
+            *p += 1;
+        }
+    }};
+}
+
+/// Release the count at `$p`; run `$body` when it was the last reference (see [`rc_inc`]).
+#[cfg(feature = "shared-rc")]
+macro_rules! rc_dec_then {
+    ($p:expr, $body:block) => {
+        if crate::string::rc_release_raw($p) $body
+    };
+}
+
+#[cfg(not(feature = "shared-rc"))]
+macro_rules! rc_dec_then {
+    ($p:expr, $body:block) => {{
+        let p = $p;
+        if *p < crate::string::IMMORTAL_RC {
+            *p -= 1;
+            if *p == 0 $body
+        }
+    }};
+}
+pub(crate) use {rc_dec_then, rc_inc};
+
+/// Refcount words with the sign bit set are not plain. Exactly `IMMORTAL_RC` is frozen (never
+/// changed); `SHARED_FLAG | count` is a value reachable from a module global, whose count is changed
+/// atomically (`rc_retain_raw`, `rc_release_raw`). A plain count is positive, so the hot path of every
+/// retain and release is a single signed test. Shared counts exist only in the `shared-rc` runtime
+/// flavour (`lin-runtime-shared`, linked into programs that spawn threads); the plain flavour never
+/// sees one and keeps the single immortal test.
+pub const SHARED_FLAG: u32 = 0xC000_0000;
+
+/// Retain through the refcount word at `rc`: plain for a positive count, atomic for a shared value,
+/// untouched for an immortal one.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub unsafe fn rc_retain_raw(rc: *mut u32) {
+    let v = *rc;
+    if (v as i32) >= 0 {
+        *rc = v + 1;
+    } else if v >= SHARED_FLAG {
+        rc_retain_atomic(rc);
+    }
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub unsafe fn rc_retain_raw(rc: *mut u32) {
+    let v = *rc;
+    if v < IMMORTAL_RC {
+        *rc = v + 1;
+    }
+}
+
+#[cfg(feature = "shared-rc")]
+#[cold]
+#[inline(never)]
+unsafe fn rc_retain_atomic(rc: *mut u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let a = std::sync::atomic::AtomicU32::from_ptr(rc);
+    let mut v = a.load(Relaxed);
+    // A word that stopped being shared (`frozen()` made it immortal) is left alone.
+    while v >= SHARED_FLAG {
+        match a.compare_exchange_weak(v, v + 1, Relaxed, Relaxed) {
+            Ok(_) => return,
+            Err(now) => v = now,
+        }
+    }
+}
+
+/// Release through the refcount word at `rc`; true when this was the last reference and the caller
+/// must free. Zero and immortal words are inert.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub unsafe fn rc_release_raw(rc: *mut u32) -> bool {
+    let v = *rc;
+    if (v as i32) > 0 {
+        *rc = v - 1;
+        v == 1
+    } else if v >= SHARED_FLAG {
+        rc_release_atomic(rc)
+    } else {
+        false
+    }
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub unsafe fn rc_release_raw(rc: *mut u32) -> bool {
+    let v = *rc;
+    if v >= IMMORTAL_RC {
+        false
+    } else {
+        *rc = v.wrapping_sub(1);
+        v == 1
+    }
+}
+
+/// [`rc_release_raw`] for a count that may already be zero (a sealed record or sum node released
+/// after its last reference went): a zero count is left alone.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub unsafe fn rc_release_raw_zero_safe(rc: *mut u32) -> bool {
+    rc_release_raw(rc)
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub unsafe fn rc_release_raw_zero_safe(rc: *mut u32) -> bool {
+    let v = *rc;
+    if v == 0 || v >= IMMORTAL_RC {
+        false
+    } else {
+        *rc -= 1;
+        *rc == 0
+    }
+}
+
+#[cfg(feature = "shared-rc")]
+#[cold]
+#[inline(never)]
+unsafe fn rc_release_atomic(rc: *mut u32) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let a = std::sync::atomic::AtomicU32::from_ptr(rc);
+    let mut v = a.load(Acquire);
+    // A word at exactly `SHARED_FLAG` has count zero: decrementing it would land in the immortal range.
+    while v > SHARED_FLAG {
+        match a.compare_exchange_weak(v, v - 1, AcqRel, Acquire) {
+            Ok(_) => return v == SHARED_FLAG + 1,
+            Err(now) => v = now,
+        }
+    }
+    false
+}
+
+/// Run `$last` when the zero-safe release of the count at `$rc` was the last reference. The plain
+/// flavour spells out the plain decrement, with no shared-count test; the shared flavour goes through
+/// `rc_release_raw_zero_safe`.
+#[cfg(feature = "shared-rc")]
+macro_rules! rc_release_zero_safe_then {
+    ($rc:expr, $last:block) => {
+        if crate::string::rc_release_raw_zero_safe($rc) $last
+    };
+}
+
+#[cfg(not(feature = "shared-rc"))]
+macro_rules! rc_release_zero_safe_then {
+    ($rc:expr, $last:block) => {{
+        let rc = $rc;
+        if !(*rc == 0 || *rc >= crate::string::IMMORTAL_RC) {
+            *rc -= 1;
+            if *rc == 0 $last
+        }
+    }};
+}
+pub(crate) use rc_release_zero_safe_then;
+
+/// The refcount of a frozen value, which is never written. In the plain runtime every count at or above
+/// `IMMORTAL_RC` is frozen.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub fn rc_is_frozen(rc: u32) -> bool {
+    rc == IMMORTAL_RC
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub fn rc_is_frozen(rc: u32) -> bool {
+    rc >= IMMORTAL_RC
+}
+
+/// `!rc_is_frozen(rc)` for a count a retain may still change.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub fn rc_not_frozen(rc: u32) -> bool {
+    rc != IMMORTAL_RC
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub fn rc_not_frozen(rc: u32) -> bool {
+    rc < IMMORTAL_RC
+}
+
 /// A fast, non-cryptographic hasher for INTERNAL runtime caches keyed by unique pointers / small
 /// ints (the literal-intern cache, descriptor memos). The standard library's default hasher is
 /// SipHash — cryptographic-grade, there to defend a `HashMap` against adversarial key collisions —
@@ -214,10 +413,7 @@ pub unsafe fn lin_string_inc_ref(s: *mut LinString) {
     if s.is_null() {
         return;
     }
-    if (*s).refcount >= IMMORTAL_RC {
-        return;
-    }
-    (*s).refcount += 1;
+    rc_inc!(s as *mut u32);
 }
 
 /// Return a cached, immortal `LinString` for the bytes at `data` with length `len`. First call for
@@ -466,17 +662,10 @@ pub unsafe extern "C" fn lin_string_release(s: *mut LinString) {
     // decremented — they are shared, allocated once, and outlive every container that borrows
     // them. Return before the underflow assert and the decrement. Single predictable branch on
     // the hot release path (the sentinel comparison); ordinary strings fall through unchanged.
-    if (*s).refcount >= IMMORTAL_RC {
-        return;
-    }
-    // A zero refcount here means a double-release (ownership bug in codegen/lowering): the
-    // next decrement would wrap u32 and leak instead of freeing. Catch it in debug/ASan
-    // builds; release builds keep the original (silent) behaviour to avoid a runtime cost.
     debug_assert!((*s).refcount > 0, "lin_string_release: refcount underflow (double free)");
-    (*s).refcount -= 1;
-    if (*s).refcount == 0 {
+    rc_dec_then!(s as *mut u32, {
         lin_string_free(s);
-    }
+    });
 }
 
 /// Create a LinString from a raw byte pointer + length. Copies the bytes.
@@ -623,7 +812,29 @@ pub unsafe extern "C" fn lin_string_length(s: *const LinString) -> i32 {
         return (*s).len as i32;
     }
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
-    bytes.iter().map(|&b| ((b & 0xC0) != 0x80) as u32).sum::<u32>() as i32
+    // `is_ascii` checks a word at a time, so an ASCII string (the common case) costs a few instructions.
+    if bytes.is_ascii() {
+        return bytes.len() as i32;
+    }
+    count_codepoints(bytes) as i32
+}
+
+/// Number of UTF-8 codepoints in `bytes`: every byte that is not a continuation byte (`10xxxxxx`),
+/// counted eight at a time.
+#[inline]
+fn count_codepoints(bytes: &[u8]) -> usize {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let mut chunks = bytes.chunks_exact(8);
+    let mut cont = 0usize;
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        // bit 7 set and bit 6 clear marks a continuation byte
+        cont += (((w >> 7) & !(w >> 6)) & LOW).count_ones() as usize;
+    }
+    for &b in chunks.remainder() {
+        cont += ((b & 0xC0) == 0x80) as usize;
+    }
+    bytes.len() - cont
 }
 
 /// Number of UTF-8 bytes in `s`, O(1).
@@ -2246,6 +2457,32 @@ pub unsafe extern "C" fn lin_strbuf_push_bool(buf: *mut LinStrBuf, b: bool) {
 #[cfg(test)]
 mod ascii_state_tests {
     use super::*;
+
+    #[test]
+    fn codepoint_count_matches_chars_over_every_length_and_alignment() {
+        let sample = "aé€😀zZ0 üñ𝒳!";
+        let mut text = String::new();
+        for _ in 0..12 {
+            text.push_str(sample);
+        }
+        for start in 0..text.len() {
+            if !text.is_char_boundary(start) {
+                continue;
+            }
+            for end in start..=text.len() {
+                if !text.is_char_boundary(end) {
+                    continue;
+                }
+                let sub = &text[start..end];
+                assert_eq!(count_codepoints(sub.as_bytes()), sub.chars().count(), "{sub:?}");
+                unsafe {
+                    let s = lin_string_from_bytes(sub.as_ptr(), sub.len() as u32);
+                    assert_eq!(lin_string_length(s) as usize, sub.chars().count());
+                    lin_string_release(s);
+                }
+            }
+        }
+    }
 
     #[test]
     fn long_ascii_string_caches_its_state() {

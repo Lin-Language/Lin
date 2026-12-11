@@ -42,7 +42,7 @@ echo "Building lin (release)..." >&2
 if [[ "${FAST_BUILD:-}" != "1" ]]; then
   rm -f target/release/liblin_runtime.a target/release/deps/liblin_runtime-*.a
 fi
-cargo build --release -p lin-runtime -p lin >&2
+cargo build --release -p lin-runtime -p lin-runtime-shared -p lin >&2
 LIN="target/release/lin"
 # Record the runtime archive's checksum in the results header so two result
 # files can be compared with confidence they linked the same runtime.
