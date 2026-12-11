@@ -1574,7 +1574,53 @@ impl Type {
 
     /// `ty` laid out as its root sum (see [`Type::sum_layout_root`]), or `ty` itself.
     pub fn sum_canon(ty: &Type) -> Type {
-        Type::sum_layout_root(ty).unwrap_or_else(|| ty.clone())
+        Type::sum_layout_root(ty)
+            .or_else(|| Type::registered_sum_form(ty))
+            .unwrap_or_else(|| ty.clone())
+    }
+
+    /// The registered form of the recursive sum `ty` is another spelling of: a record field typed `Ast` carries the
+    /// sum one level expanded (each child is the union itself, not `Named(Ast)`), while every other site spells the
+    /// same node layout with `Named` children. Both build identical nodes, so they must share one descriptor, drop
+    /// function and materialiser. Only that exact spelling maps: `ty` must equal the registered sum with every
+    /// `Named(root)` child replaced by the sum itself, so a different union that merely has child-shaped fields
+    /// is never canonicalised onto it. `None` otherwise. Candidates are tried in alias-name order.
+    fn registered_sum_form(ty: &Type) -> Option<Type> {
+        let Type::Union(_) = ty else { return None };
+        let tags = Type::candidate_sum_tags(ty)?;
+        let mut names: Vec<String> = Vec::new();
+        Type::collect_named(ty, &mut names);
+        names.sort();
+        SUM_ALIASES.with(|m| {
+            let m = m.borrow();
+            names.iter().find_map(|n| {
+                m.get(n)?
+                    .iter()
+                    .find(|(t, full)| *t == tags && full != ty && Type::expand_root_children(full, n) == *ty)
+                    .map(|(_, full)| full.clone())
+            })
+        })
+    }
+
+    /// `full` with every variant field that is exactly `Named(root)` replaced by `full` itself.
+    fn expand_root_children(full: &Type, root: &str) -> Type {
+        let Type::Union(variants) = full else { return full.clone() };
+        Type::Union(
+            variants
+                .iter()
+                .map(|v| match v {
+                    Type::Object { fields, sealed, name } => Type::Object {
+                        fields: fields
+                            .iter()
+                            .map(|(k, t)| (k.clone(), if matches!(t, Type::Named(n) if n == root) { full.clone() } else { t.clone() }))
+                            .collect(),
+                        sealed: *sealed,
+                        name: name.clone(),
+                    },
+                    other => other.clone(),
+                })
+                .collect(),
+        )
     }
 
     pub fn sum_alias_matches(name: &str, tags: &[String], sum: &Type) -> bool {
