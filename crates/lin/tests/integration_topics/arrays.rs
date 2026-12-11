@@ -316,7 +316,9 @@ print(toString(seen))
         proj.path("utils")
     );
     assert_eq!(run(&main), vec!["10", "20", "123"]);
+}
 
+#[test]
 fn test_union_of_array_and_int_map_writes_and_reads_by_runtime_shape() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
