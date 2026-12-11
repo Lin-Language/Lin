@@ -1935,8 +1935,6 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                     // a crossing into `Null` produces the null constant, and a `Null` source is the null constant: the source
                     // is only read either way
                     || matches!(to_ty, Type::Null)
-                    // a truthiness test of a managed value (`s && x`) reads it and produces a scalar
-                    || matches!(to_ty, Type::Bool)
                     || matches!(from_ty, Type::Null)
                     || cx.null_consts.contains(src)
                     // nothing has type `Never` (the element of `[]`): a crossing into it is dead code that holds nothing

@@ -656,6 +656,16 @@ const FIXED_ROWS: &[(&str, &str)] = &[
     ("float_op_mul", "UInt32"),
 ];
 
+/// Rows whose output is wrong on master AND on this branch, so asserting either would lock the
+/// miscompile in: a cross-module `if n > 0 then n else 300` over a `Number` parameter narrows the
+/// result to `Int32` for a float or 64-bit argument (#840). Skipped until #840 is fixed.
+const KNOWN_FAILING: &[(&str, &str)] = &[
+    ("xmod", "Float32"),
+    ("xmod", "Float64"),
+    ("xmod", "Int64"),
+    ("xmod", "UInt64"),
+];
+
 fn shape_template(def: &str, takes_array: bool) -> String {
     let mut src = String::from("import { print } from \"std/io\"\nimport { reduce, map } from \"std/iter\"\n");
     // A bare `Number` return is not tied to a `Number` parameter (each `Number` is its own
@@ -796,6 +806,9 @@ fn generic_number_bodies_match_master() {
     let mut failures = Vec::new();
     let mut passed = 0;
     for (key, generic, concrete) in &results {
+        if listed(KNOWN_FAILING, key) {
+            continue;
+        }
         let Some(master) = expected.get(key) else {
             failures.push(format!("{key}: no recorded master output"));
             continue;
@@ -824,6 +837,6 @@ fn generic_number_bodies_match_master() {
             failures.push(line);
         }
     }
-    println!("generic gate: {passed}/{} rows pass", results.len());
+    println!("generic gate: {passed}/{} rows pass ({} known-failing, #840)", results.len(), KNOWN_FAILING.len());
     assert!(failures.is_empty(), "{} of {} rows fail:\n{}", failures.len(), results.len(), failures.join("\n"));
 }

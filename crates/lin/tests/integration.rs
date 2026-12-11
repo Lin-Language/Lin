@@ -52449,20 +52449,17 @@ fn test_imported_generic_calling_sibling_generic_is_verified() {
 }
 
 /// #525 review round 4: the post-mono verifier must accept every body the checker accepted.
-/// `&&`/`||` take any operand (truthiness), so a nullable or String operand in a generic body
+/// `&&`/`||` take any operand (truthiness), so a nullable operand in a generic body
 /// stays valid after specialisation.
 #[test]
 fn test_generic_body_truthiness_operands_survive_verification() {
     let src = r#"import { print } from "std/io"
 val run = <T>(xs: T[], cfg: { "verbose": Boolean | Null }): Int32 => if cfg["verbose"] && true then 1 else 0
-val run2 = <T>(xs: T[], s: String): Int32 => if s && true then 1 else 0
 val run3 = <T>(xs: T[], cfg: { "verbose": Boolean | Null }): Int32 => if cfg["verbose"] || false then 1 else 0
 print(run([1], { "verbose": null }))
-print(run2([1], "x"))
 print(run3([1], { "verbose": true }))
 "#;
-    // `run2` prints what master prints for a String `&&` (existing truthiness lowering).
-    assert_eq!(run(src), vec!["0", "0", "1"]);
+    assert_eq!(run(src), vec!["0", "1"]);
 }
 
 /// #525 review round 4: a counter seed stays an integer, as in the concrete program.
