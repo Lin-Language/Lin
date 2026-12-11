@@ -1853,7 +1853,10 @@ impl<'ctx> Codegen<'ctx> {
         for (name, _, _, _) in field_vals {
             if name != &disc_key {
                 if let Some(fld_ty) = payload_fields.get(name) {
-                    plain_slots.push((Self::sumnode_field_offset(&payload_fields, name), Self::sumnode_slot_size(fld_ty)));
+                    // A tagged slot reads its old content on store, so it is zeroed, not left to the store.
+                    if !Self::field_slot(fld_ty).is_tagged() {
+                        plain_slots.push((Self::sumnode_field_offset(&payload_fields, name), Self::sumnode_slot_size(fld_ty)));
+                    }
                 }
             }
         }
@@ -1887,9 +1890,9 @@ impl<'ctx> Codegen<'ctx> {
             );
             if is_recursive {
                 // A recursive child is an owned `*SumNode` slot: the node owns +1 of the child. The
-                // lowerer TRANSFERS the child's existing +1 into the node (it `unregister_owned`s a
-                // fresh-alloc child literal, or `Retain`s a borrowed child) — exactly the
-                // `transfer_into_container` discipline — so codegen must NOT add another retain here
+                // child's existing +1 moves into the node (`rc_insert` consumes the child's class: the last
+                // use of a fresh literal moves it, a borrowed child is retained first), so codegen must NOT
+                // add another retain here
                 // (that would double-count the child, never balanced by the single drop-walk release).
                 self.builder.store(p, *val);
             } else if Self::field_slot(&fld_ty).heap_kind() == Some(Self::KIND_SUMNODE_FIELD) {
@@ -1913,6 +1916,19 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 } else if !consumed_sum && stored.is_pointer_value() {
                     self.emit_rc_retain_inline(stored.into_pointer_value());
+                }
+            } else if Self::field_slot(&fld_ty).is_tagged() {
+                // An inline 16-byte `TaggedVal` slot: the slot copies and retains its payload, so the
+                // value stays the caller's, except a sum operand `rc_insert` consumed, which is released.
+                let slot_p = p;
+                let raw_nr = val.is_pointer_value()
+                    && Self::nullable_sealed_record_type(val_ty).is_some()
+                    && val_repr.as_ref().is_some_and(|r| r.nullable_record_fields().is_some());
+                if raw_nr {
+                    let boxed = self.box_value_repr(*val, val_ty, true);
+                    self.store_field_slot(slot_p, &fld_ty, boxed, &fld_ty, SlotStore { owned: true, replace_old: false, raw_nullable_record: false });
+                } else {
+                    self.store_field_slot(slot_p, &fld_ty, *val, val_ty, SlotStore { owned: consumed_sum, replace_old: false, raw_nullable_record: false });
                 }
             } else if Self::field_slot(&fld_ty).is_heap() && !Self::is_sum_scalar_field(&fld_ty) {
                 // Heap field (String/Array/nested-sealed): store the heap pointer and RETAIN so the node
@@ -2222,6 +2238,10 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         let i8_ty = self.context.i8_type();
         let base = node.into_pointer_value();
+        if Self::field_slot(&fld_ty).is_tagged() {
+            let p = unsafe { self.builder.gep(i8_ty, base, &[i64_ty.const_int(offset, false)], "sumnode_tag_slot") };
+            return self.tagged_slot_read_as(p.into(), result_ty);
+        }
         let is_ilu = fld_ty.is_pure_int_lit_union();
         // A pure-IntLit-union slot is an inline i32 (4 bytes), not the 8-byte pointer `llvm_type`
         // reports for a Union.
@@ -2416,6 +2436,13 @@ impl<'ctx> Codegen<'ctx> {
                     let boxed = self.box_nullable_record(v.into_pointer_value(), func);
                     self.builder.call(self.rt.map_set, &[obj.into(), key_str.into(), boxed.into()], "");
                     self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                    continue;
+                }
+                if Self::field_slot(fty).is_tagged() {
+                    // The inline slot is a borrowed `TaggedVal*`: `map_set` copies it and retains the payload.
+                    let off = self.context.i64_type().const_int(Self::sumnode_field_offset(payload, k), false);
+                    let slot = unsafe { self.builder.gep(self.context.i8_type(), node.into_pointer_value(), &[off], "sumnode_mat_tslot") };
+                    self.builder.call(self.rt.map_set, &[obj.into(), key_str.into(), slot.into()], "");
                     continue;
                 }
                 if Self::field_slot(fty).is_heap() && !Self::is_sum_scalar_field(fty) {
@@ -2881,6 +2908,7 @@ impl<'ctx> Codegen<'ctx> {
             // `*SumNode` child (recursive, or a sum-typed field) is adopted: its fresh +1 becomes the
             // node's, and is not released here.
             let mut fresh_records: Vec<BasicValueEnum<'ctx>> = Vec::new();
+            let mut fresh_tagged: Vec<BasicValueEnum<'ctx>> = Vec::new();
             let mut fresh_maps: Vec<BasicValueEnum<'ctx>> = Vec::new();
             let mut fresh_arrays: Vec<(BasicValueEnum<'ctx>, Type)> = Vec::new();
             let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)> = {
@@ -2953,6 +2981,13 @@ impl<'ctx> Codegen<'ctx> {
                         let child = self.project_named_nullable_field(tagged, &rn, &rf);
                         fresh_records.push(child);
                         child
+                    } else if Self::field_slot(fty).is_tagged() {
+                        // The map entry may be a pointer into a thread-local scratch ring that later reads
+                        // overwrite: take an owned copy for the construct to copy from.
+                        let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
+                        let owned = self.builder.call(clone_fn, &[tagged.into()], "sumnode_pfb_tclone").try_as_basic_value().unwrap_basic();
+                        fresh_tagged.push(owned);
+                        owned
                     } else {
                         let sealed_array = Self::sealed_array_elem(fty).is_some();
                         let projected = if sealed_array {
@@ -2975,13 +3010,18 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         projected
                     };
-                    v.push((k.clone(), val, fty.clone(), None));
+                    // A tagged field's value is the boxed `TaggedVal*` clone, whatever the slot type is.
+                    let val_ty = if Self::field_slot(fty).is_tagged() { Type::TypeVar(u32::MAX) } else { fty.clone() };
+                    v.push((k.clone(), val, val_ty, None));
                 }
                 v
             };
             let node = self.sumnode_construct(sum_ty, disc_val, &field_vals);
             for (arr, aty) in fresh_arrays {
                 self.emit_release(arr, &aty);
+            }
+            for t in fresh_tagged {
+                self.builder.call(self.rt.tagged_release, &[t.into()], "");
             }
             for m in fresh_maps {
                 self.builder.call(self.rt.map_release, &[m.into()], "");

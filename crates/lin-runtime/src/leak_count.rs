@@ -17,7 +17,27 @@
 //! Build: `scripts/build-leakcount-runtime.sh`; select with `LIN_RUNTIME_LIB=<that .a>`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+thread_local! {
+    static IMMORTAL_SCOPE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` with its allocations excluded from every count. Immortal caches (built once, never
+/// freed on purpose) are allocated inside it, so they neither show up as live at exit nor make a
+/// program's live count depend on whether it happened to touch the cache.
+pub fn immortal<R>(f: impl FnOnce() -> R) -> R {
+    let prev = IMMORTAL_SCOPE.with(|c| c.replace(true));
+    let r = f();
+    IMMORTAL_SCOPE.with(|c| c.set(prev));
+    r
+}
+
+#[inline]
+fn in_immortal_scope() -> bool {
+    IMMORTAL_SCOPE.with(|c| c.get())
+}
 
 pub struct CountingAlloc;
 
@@ -59,6 +79,9 @@ extern "C" fn report() {
 
 #[inline]
 fn note_alloc(size: usize) {
+    if in_immortal_scope() {
+        return;
+    }
     LIVE_ALLOCS.fetch_add(1, Ordering::Relaxed);
     TOTAL_ALLOCS.fetch_add(1, Ordering::Relaxed);
     LIVE_BYTES.fetch_add(size as i64, Ordering::Relaxed);
@@ -85,13 +108,15 @@ unsafe impl GlobalAlloc for CountingAlloc {
         p
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE_ALLOCS.fetch_sub(1, Ordering::Relaxed);
-        LIVE_BYTES.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+        if !in_immortal_scope() {
+            LIVE_ALLOCS.fetch_sub(1, Ordering::Relaxed);
+            LIVE_BYTES.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+        }
         System.dealloc(ptr, layout)
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let p = System.realloc(ptr, layout, new_size);
-        if !p.is_null() {
+        if !p.is_null() && !in_immortal_scope() {
             LIVE_BYTES.fetch_add(new_size as i64 - layout.size() as i64, Ordering::Relaxed);
         }
         p

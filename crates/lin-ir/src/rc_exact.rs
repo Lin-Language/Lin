@@ -743,6 +743,11 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         if is_sealed_scalar_repr(obj_ty) {
             return true;
         }
+        // A sum node (or `S | Null`) read at a string key: codegen materialises the node, looks the key up
+        // and clones the entry into a fresh +1 box.
+        if crate::repr::sum_type_eligible(obj_ty) || is_nullable_sum(obj_ty) {
+            return true;
+        }
         return index_result_convention(obj_ty, key_ty) == Convention::Own;
     }
     (is_sealed_scalar_repr(result_ty) && index_result_convention(obj_ty, key_ty) == Convention::Own)
@@ -775,8 +780,7 @@ pub(crate) fn array_open_object_elem_read(obj_ty: &Type, result_ty: &Type) -> bo
 
 /// An OPEN-object read out of a record's TAGGED slot (`r["x"]` over `{ "x": { "b": Int32 } }` with an unsealed `x`):
 /// codegen unboxes the slot through `lin_union_force_to_map` (`tagged_slot_read_as` → `unbox_tagged_val_to_type`),
-/// a FRESH +1 map, exactly like [`array_open_object_elem_read`]. The lowerer registers it owned
-/// (`own_tagged_field_read`), `rc_insert` defines it owned and the exact model holds it.
+/// a FRESH +1 map, exactly like [`array_open_object_elem_read`]. `rc_insert` defines it owned and the exact model holds it.
 pub(crate) fn tagged_open_object_field_read(obj_ty: &Type, field: &str, result_ty: &Type) -> bool {
     matches!(obj_ty, Type::Object { fields, .. } if fields.get(field).is_some_and(|t| t.is_sealed_tagged_field()))
         && open_object_result(result_ty)
@@ -1028,6 +1032,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             | Instruction::Retain { .. } => {}
             // A conversion to `Null` never looks inside its source (the value is the constant null).
             Instruction::Coerce { to_ty: Type::Null, .. } => {}
+            // A `Copy` / `Bind` only names the same pointer again (one class): it touches no memory, and a use of the
+            // new name is checked where it happens. (A dead copy can follow the class's end: `rc_insert` ends a class
+            // after its last real use.)
+            Instruction::Copy { .. } | Instruction::Bind { .. } => {}
             other => {
                 let (uses, _) = instr_use_def(other);
                 for u in uses {
@@ -1107,13 +1115,27 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                                 take(cx, &mut st, *t, block, sink, "a moved closure capture", false);
                             }
                         }
-                        _ => consume_if_heap(cx, &mut st, *t, block, sink, "a closure capture"),
+                        // Any other capture takes over a reference (`rc_insert` consumes it): a concrete heap
+                        // value, or a boxed union whole, shell and payload (the env's release frees the box).
+                        // The lowerer used to hand a union capture a `CloneBox` this model did not track.
+                        _ if is_heap(func, *t) => consume_if_heap(cx, &mut st, *t, block, sink, "a closure capture"),
+                        _ if is_tracked_temp(func, *t) => take(cx, &mut st, *t, block, sink, "a closure capture", false),
+                        _ => {}
                     }
                 }
                 define(cx, &mut st, *dst, Acct::Held(1), block, sink);
             }
-            Instruction::MakeCell { init, .. } => consume_if_heap(cx, &mut st, *init, block, sink, "a cell init"),
-            Instruction::CellSet { value, .. } => consume_if_heap(cx, &mut st, *value, block, sink, "a cell store"),
+            // A cell takes over the value it is given; a boxed union whole, shell and payload (codegen stores the box
+            // pointer and releases the old box on the next store and at `FreeCell`), like a module slot below. (The
+            // lowerer used to hand a union cell a `CloneBox` this model did not track; `rc_insert` consumes the value.)
+            Instruction::MakeCell { init: t, .. } | Instruction::CellSet { value: t, .. } => {
+                let what = if matches!(instr, Instruction::MakeCell { .. }) { "a cell init" } else { "a cell store" };
+                if is_heap(func, *t) {
+                    consume_if_heap(cx, &mut st, *t, block, sink, what);
+                } else if is_tracked_temp(func, *t) {
+                    take(cx, &mut st, *t, block, sink, what, false);
+                }
+            }
             // A write into a PACKED record retains the new field value and releases the old one
             // (codegen `FieldSet`), so the source stays owned and is released at scope exit; only the
             // map-backed setter takes the reference over.

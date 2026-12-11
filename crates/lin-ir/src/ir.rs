@@ -683,10 +683,8 @@ pub enum Terminator {
     Switch { val: Temp, cases: Vec<(u8, BlockId)>, default: BlockId },
     /// Tail-call optimization: re-enter function with new args.
     ///
-    /// `fresh` lists the arg positions whose value carries its OWN freshly-retained +1 (a borrowed
-    /// packed child retained by `retain_borrowed_tail_args`, issue #158). Such an arg may
-    /// legitimately equal the slot's old value (`f(o["i"], o, ..)` re-reading the same child); the
-    /// back-edge must then still drop the slot's old +1, so it is excluded from the alias guard.
+    /// `fresh` lists the arg positions whose value carries its OWN +1 into the parameter slot. Set by
+    /// `rc_insert` for the slots in `LinFunction::tco_exact_slots`; the lowerer leaves it empty.
     TailCall { args: Vec<Temp>, fresh: Vec<usize> },
     /// Control flow never reaches here (after a Panic, etc.)
     Unreachable,
@@ -763,11 +761,12 @@ pub struct LinFunction {
     /// Empty by default; the pass is a no-op when the pattern is absent.
     pub substr_fuse: HashMap<Temp, [Temp; 3]>,
     /// Get-set fusion set (populated by `getset_map_fuse::run`). Contains the `dst` temp of an
-    /// `Index { key: fused_slice_key }` instruction whose NEXT instruction in the same block is an
-    /// `IndexSet { object: same, key: same_fused_key }` and whose `dst` is used ONLY by that
-    /// `IndexSet`'s value computation (so the combined read-modify-write is safe to fuse into a
-    /// single `lin_map_upsert_slot_bytes` probe).  Codegen uses this to emit ONE probe instead of
-    /// a separate `get_bytes` + `set_bytes`.
+    /// `Index` on a flat-scalar `{ String: T }` global map whose key temp is written back by an
+    /// `IndexSet` on EVERY path before the function exits, with nothing else touching the map in
+    /// between (see the pass header for the full contract). Codegen emits ONE find-or-insert probe
+    /// (`lin_map_upsert_slot` / `lin_map_upsert_slot_bytes`) at the `Index` and writes the new value
+    /// through the returned slot at each such `IndexSet`, falling back to the plain get/set when the
+    /// runtime declines the slot.
     pub getset_fuse: std::collections::HashSet<Temp>,
     /// Set by `rc_insert` when it took at least one class of this function: its retains and releases
     /// are then placed by liveness (a parent can be released at its last use), and `rc_elide` must not
@@ -778,12 +777,12 @@ pub struct LinFunction {
     /// last use. `rc_elide` uses it to tell which writes can invalidate such a read.
     pub read_parent: HashMap<Temp, Temp>,
     /// Set by `rc_insert`: the user-parameter slots (indices into `user_params()`) of a self-tail-calling
-    /// function whose back-edge ownership is EXACT. For such a slot codegen's TCO machinery follows the
-    /// pass's protocol instead of the lowerer's alias-guard heuristics: an argument that is the slot's own
-    /// parameter temp is passed through (nothing happens), an argument listed in `TailCall::fresh` carries
-    /// its own +1 (the slot's previous loop-owned value is released unconditionally, the slot becomes
-    /// loop-owned), any other argument is not owned (the previous value is released, the slot becomes
-    /// borrowed). At loop exit a loop-owned slot is released with no entry-pointer guard.
+    /// function whose parameter class the pass takes. Only these slots carry TCO ownership in codegen: an
+    /// argument that is the slot's own parameter temp is passed through (nothing happens), an argument listed
+    /// in `TailCall::fresh` carries its own +1 (the slot's previous loop-owned value is released, the slot
+    /// becomes loop-owned), any other argument is not owned (the previous value is released, the slot becomes
+    /// borrowed). At loop exit a loop-owned slot is released. Any other slot (a scalar, an immortal value)
+    /// has no TCO ownership at all.
     pub tco_exact_slots: Vec<usize>,
     /// Set by `rc_insert`: the module-global slots whose (immutable) store this function's pass-taken class
     /// CONSUMES, i.e. moves its reference into the global. Keyed by slot, not by the stored temp, so that the exact
@@ -888,7 +887,7 @@ impl LinModule {
 ///
 /// This is the single authority shared by `lower`, `rc_elide`, and `ownership_verify`.
 /// Sum types (`sum_type_eligible`) are intentionally excluded: a SumNode's ownership is
-/// tracked via construction-site `register_owned` + runtime KIND_SUMNODE drop walk, not
+/// a class of `rc_insert`'s of its own (`managed_ty`) + the runtime KIND_SUMNODE drop walk, not
 /// via this predicate (adding them would double-retain match scrutinees and leak the tree).
 pub fn is_concrete_rc_ty(ty: &Type) -> bool {
     lin_check::classify::classify(ty).is_concrete_rc()

@@ -369,7 +369,7 @@ pub unsafe extern "C-unwind" fn lin_freeze_sumnode_root(ptr: *mut u8) {
 }
 
 /// Seal one tagged payload by kind.
-unsafe fn freeze_payload(tag: u8, payload: u64) {
+pub(crate) unsafe fn freeze_payload(tag: u8, payload: u64) {
     match tag {
         TAG_STR => freeze_string(payload as *mut LinString),
         TAG_ARRAY => freeze_array(payload as *mut LinArray),

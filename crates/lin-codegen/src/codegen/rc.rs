@@ -393,7 +393,7 @@ impl<'ctx> Codegen<'ctx> {
 
         for (_, slots, bb) in variant_bbs.iter().filter(|(_, v, _)| !v.is_empty()) {
             self.builder.position_at_end(*bb);
-            let known = |k: u32| matches!(k, Self::KIND_STRING | Self::KIND_ARRAY | Self::KIND_SEALED | Self::KIND_SUMNODE | Self::KIND_VARIANT_MAP);
+            let known = |k: u32| matches!(k, Self::KIND_STRING | Self::KIND_ARRAY | Self::KIND_SEALED | Self::KIND_SUMNODE | Self::KIND_VARIANT_MAP | Self::KIND_TAGGED);
             if !slots.iter().all(|(_, k, _, _)| known(*k)) {
                 // A kind the generator does not know: the whole node is finished by the runtime walk.
                 self.builder.call(self.rt.sumnode_release_deep, &[p.into()], "");
@@ -402,6 +402,10 @@ impl<'ctx> Codegen<'ctx> {
             }
             for (off, kind, recursive, fty) in slots.iter().rev() {
                 let slot_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(*off, false)], "dropS_slot") };
+                if *kind == Self::KIND_TAGGED {
+                    self.builder.call(self.rt.tagged_slot_release, &[slot_p.into()], "");
+                    continue;
+                }
                 let v = self.builder.load(ptr_ty, slot_p, "dropS_v").into_pointer_value();
                 match *kind {
                     Self::KIND_STRING => { self.builder.call(self.rt.string_release, &[v.into()], ""); }
@@ -685,133 +689,48 @@ impl<'ctx> Codegen<'ctx> {
         Some(f)
     }
 
-    /// Release a TCO param slot's OLD value before the back-edge store overwrites it, guarded by:
-    /// (1) `owns_flag` — a bool slot that is true only when the current slot value was produced by
-    /// a PRIOR tail iteration (loop-owned), false for the borrowed caller-passed entry param; and
-    /// (2) an alias check — `old` must differ from EVERY pointer in `new_ptrs` (the new argument
-    /// values being stored this iteration). (1) prevents releasing a borrowed param the caller
-    /// still owns (a use-after-free at the caller); (2) prevents a double-free when a param is
-    /// threaded UNCHANGED (`old == new` for its own slot) or when some OTHER new arg still
-    /// references this slot's old value. `ty` selects the per-type runtime release via
-    /// `emit_release`.
-    /// RESIDUAL (stage 9m): only a parameter slot whose class the insertion pass did not take (`tco_exact_slots`) reaches
-    /// this alias-guard heuristic; over the corpus that is one function of 260 self-tail-calling ones (see ADR-126, 9m).
-    pub(crate) fn emit_tco_release_old(
+    /// Release a TCO parameter slot's value when the loop owns it (`owns_flag` is set: a back edge stored a `fresh`
+    /// argument into it, ADR-126 `tco_exact_slots`). Used on the back edge before the slot is overwritten and on the
+    /// loop exit for the final value. The release follows the slot's PHYSICAL representation (`emit_release_repr`):
+    /// an unboxed sum-node slot holds a raw `*SumNode` even though its static type is a `Union`.
+    pub(crate) fn emit_tco_release_owned(
         &mut self,
         llvm_fn: FunctionValue<'ctx>,
         owns_flag: PointerValue<'ctx>,
-        definite_flag: Option<PointerValue<'ctx>>,
-        old: PointerValue<'ctx>,
-        new_ptrs: &[PointerValue<'ctx>],
-        entry_ptrs: &[PointerValue<'ctx>],
+        val: PointerValue<'ctx>,
         ty: &Type,
         repr: &Repr,
+        label: &str,
     ) {
-        let i64_ty = self.context.i64_type();
         let bool_ty = self.context.bool_type();
-        // owned = the current slot value was stored by a prior tail iteration (loop-owned).
         let owned = self.builder.load(bool_ty, owns_flag, "tco_owned").into_int_value();
-        let old_int = self.builder.ptr_to_int(old, i64_ty, "tco_old_i");
-        // cond = owned AND (old != new_j for every j)
-        let mut differs = owned;
-        for np in new_ptrs {
-            let np_int = self.builder.ptr_to_int(*np, i64_ty, "tco_new_i");
-            let ne = self.builder.int_compare(IntPredicate::NE, old_int, np_int, "tco_ne");
-            differs = self.builder.and(differs, ne, "tco_diff");
-        }
-        // #337: an entry pointer is the caller's borrowed value, so a slot that merely holds one must not release it.
-        // A slot whose value arrived as a `fresh` argument is DEFINITELY owned (its own +1), even when it equals an
-        // entry pointer (`val q = b[0]; f(q, b, ..)`), and then only the new-argument guard applies.
-        if !entry_ptrs.is_empty() {
-            let mut ent_ok = self.context.bool_type().const_int(1, false);
-            for ep in entry_ptrs {
-                let ent_int = self.builder.ptr_to_int(*ep, i64_ty, "tco_ent_i");
-                let ne = self.builder.int_compare(IntPredicate::NE, old_int, ent_int, "tco_entne");
-                ent_ok = self.builder.and(ent_ok, ne, "tco_entok");
-            }
-            if let Some(df) = definite_flag {
-                let def = self.builder.load(bool_ty, df, "tco_def").into_int_value();
-                ent_ok = self.builder.or(ent_ok, def, "tco_entdef");
-            }
-            differs = self.builder.and(differs, ent_ok, "tco_diffent");
-        }
-        let rel_bb = self.context.append_basic_block(llvm_fn, "tco_rel");
-        let cont_bb = self.context.append_basic_block(llvm_fn, "tco_relcont");
-        self.builder.conditional_branch(differs, rel_bb, cont_bb);
+        let rel_bb = self.context.append_basic_block(llvm_fn, label);
+        let cont_bb = self.context.append_basic_block(llvm_fn, &format!("{label}cont"));
+        self.builder.conditional_branch(owned, rel_bb, cont_bb);
         self.builder.position_at_end(rel_bb);
-        // Release by PHYSICAL representation, not static type: an unboxed sum-node param slot holds a
-        // raw `*SumNode` (Repr::Packed(SumNode)) even though its static type is a `Union` — releasing
-        // it via the type-dispatched `lin_tagged_release` (the Union arm) would mis-interpret the raw
-        // node as a boxed TaggedVal and corrupt the heap. `emit_release_repr` routes a Packed(SumNode)
-        // to the inline sum-node release, a Boxed nullable record to the tagged release, and defers to the type-based release for every non-Packed repr.
-        self.emit_release_repr(old.into(), ty, repr);
+        self.emit_release_repr(val.into(), ty, repr);
         self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
     }
 
-    /// Release a SINGLE TCO param slot's value on the loop-EXIT (return) path, guarded by:
-    /// (1) `owns_flag` — true only after a tail back-edge has stored into this slot at least once;
-    /// (2) `entry_ptrs` — EVERY original caller-passed param value (the borrowed entries). The slot
-    /// must differ from ALL of them: the caller owns and frees the entry values, so releasing one
-    /// here is a use-after-free at the caller. Comparing against ALL entries (not just this slot's
-    /// own) is REQUIRED because a TCO loop may PERMUTE its borrowed array params between slots — the
-    /// merge-sort ping-pong `_mergePass(buf, work, …) -> _mergePass(work, buf, …)` ends with `buf`'s
-    /// slot holding the `work` entry (and returns one of them). A per-slot-only guard would free a
-    /// borrowed buffer swapped in from another slot — a double-free. (A param threaded UNCHANGED,
-    /// e.g. `arr` in `scan`, is also caught here.)
-    /// There is deliberately no returned-value alias guard: a returned param is retained by the
-    /// lowerer, so a slot aliasing the return value still owes its release (#158).
-    ///
-    /// This is the loop-exit counterpart to [`emit_tco_release_old`]. The back-edge release frees
-    /// INTERMEDIATE loop-produced values on each overwrite; this frees the FINAL slot value when the
-    /// loop returns. They are disjoint — a loop-produced value is either overwritten on a back-edge
-    /// OR is the final value at return, never both — so no double-free.
-    /// RESIDUAL (stage 9m): see [`emit_tco_release_old`]; an exact slot passes no entry pointers.
-    pub(crate) fn emit_tco_release_final(
+    /// The loop-exit half of the TCO protocol: release the final value of every loop-owned parameter slot (a value a
+    /// back edge stored with its own reference; nothing else releases it). Called before each `ret` of a function
+    /// with a self tail call.
+    pub(crate) fn emit_tco_release_exit(
         &mut self,
+        func: &lin_ir::ir::LinFunction,
         llvm_fn: FunctionValue<'ctx>,
-        owns_flag: PointerValue<'ctx>,
-        definite_flag: Option<PointerValue<'ctx>>,
-        slot_val: PointerValue<'ctx>,
-        entry_ptrs: &[PointerValue<'ctx>],
-        ty: &Type,
-        repr: &Repr,
+        tco_owns: &[Option<PointerValue<'ctx>>],
+        param_allocs: &[PointerValue<'ctx>],
     ) {
-        let i64_ty = self.context.i64_type();
-        let bool_ty = self.context.bool_type();
-        // owned = a prior tail iteration stored into this slot.
-        let owned = self.builder.load(bool_ty, owns_flag, "tco_fowned").into_int_value();
-        let mut cond = owned;
-        let slot_int = self.builder.ptr_to_int(slot_val, i64_ty, "tco_fslot_i");
-        // Don't release a value that is ANY borrowed entry param (the caller owns/frees them) — a
-        // pass-through OR permuted-between-slots param ends the loop still holding a borrowed value.
-        if !entry_ptrs.is_empty() {
-            let mut ent_ok = bool_ty.const_int(1, false);
-            for ep in entry_ptrs {
-                let ent_int = self.builder.ptr_to_int(*ep, i64_ty, "tco_fent_i");
-                let ne = self.builder.int_compare(IntPredicate::NE, slot_int, ent_int, "tco_fentne");
-                ent_ok = self.builder.and(ent_ok, ne, "tco_fentdiff");
+        for (i, (t, ty)) in func.params.iter().enumerate() {
+            let (Some(Some(owns)), Some(slot)) = (tco_owns.get(i), param_allocs.get(i)) else { continue };
+            let slot_val = self.builder.load(self.llvm_type(ty), *slot, "tco_fslot");
+            if slot_val.is_pointer_value() {
+                let repr = func.repr_of(*t).clone();
+                self.emit_tco_release_owned(llvm_fn, *owns, slot_val.into_pointer_value(), ty, &repr, "tco_frel");
             }
-            // a slot that holds a `fresh` argument owns its own +1 even when it equals an entry pointer (#337)
-            if let Some(df) = definite_flag {
-                let def = self.builder.load(bool_ty, df, "tco_fdef").into_int_value();
-                ent_ok = self.builder.or(ent_ok, def, "tco_fentdef");
-            }
-            cond = self.builder.and(cond, ent_ok, "tco_fentall");
         }
-        let rel_bb = self.context.append_basic_block(llvm_fn, "tco_frel");
-        let cont_bb = self.context.append_basic_block(llvm_fn, "tco_frelcont");
-        self.builder.conditional_branch(cond, rel_bb, cont_bb);
-        self.builder.position_at_end(rel_bb);
-        // Release by PHYSICAL representation, not static type (mirrors `emit_tco_release_old`): an
-        // unboxed sum-node param slot holds a raw `*SumNode` (Repr::Packed(SumNode)) even though its
-        // static type is a `Union` — the interp parser's `parseExprLoop`/`parseTermLoop` accumulators
-        // carry `Ast` nodes through TCO. Routing through the static-type `emit_release` would free the
-        // node as a boxed TaggedVal and corrupt the heap (the `lin_tagged_clone` UAF). `emit_release_repr`
-        // routes a Packed(SumNode) to the inline sum-node release, a Boxed nullable record to the tagged release, and defers to the type-based release otherwise.
-        self.emit_release_repr(slot_val.into(), ty, repr);
-        self.builder.unconditional_branch(cont_bb);
-        self.builder.position_at_end(cont_bb);
     }
 
     /// Emit a release dispatched on the value's PHYSICAL representation (`func.repr`), not re-derived from the
