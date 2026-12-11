@@ -372,6 +372,33 @@ print(if await(t2) is Error then "t2-error" else "t2-ok")
 }
 
 #[test]
+fn test_unwind_cleanup_is_emitted_only_for_programs_that_reach_a_spawn() {
+    let imports_only = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length } from "std/array"
+
+val f = (n: Int32): Int32 =>
+  val xs = ["a${n}", "b"]
+  length(xs) + n
+print("${f(3)}")
+"#;
+    let spawns = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length } from "std/array"
+
+val f = (xs: Int32[], n: Int32): Int32 =>
+  val keep = ["a${n}", "b"]
+  xs[n] + length(keep)
+val p = async((): Int32 => f([1, 2], 5))
+print(if await(p) is Error then "error" else "ok")
+"#;
+    let a = build_ir(imports_only);
+    assert!(!a.contains("invoke ") && !a.contains("landingpad"), "a program that never spawns must not get cleanup blocks");
+    let b = build_ir(spawns);
+    assert!(b.contains("landingpad"), "a program that spawns an async boundary gets cleanup blocks");
+}
+
+#[test]
 fn test_async_fault_inside_a_tail_call_loop_releases_the_loop_owned_value() {
     let src = r#"import { print } from "std/io"
 import { async, await } from "std/async"
@@ -404,6 +431,40 @@ val run = (i: Int32): Int32 =>
     is Add => 2
 range(0, {n}).for(i => run(i))
 "#), "sum_untyped_obj");
+}
+
+#[test]
+fn test_sum_node_stored_into_a_map_does_not_leak_per_call() {
+    // `m[k] = node` materialises the node into a map; the node itself stays owned by the caller.
+    assert_no_per_call_leak(|n| format!(r#"import {{ range, for }} from "std/iter"
+type Sh = {{ "k": "c", "r": Int32 }} | {{ "k": "s", "w": Int32, "h": Int32 }}
+val mkSh = (i: Int32): Sh => if i % 2 == 0 then {{ "k": "c", "r": i }} else {{ "k": "s", "w": i, "h": 2 }}
+val area = (s: Sh | Null): Int32 =>
+  match s
+    is {{ "k": "c" }} => 1
+    else => 2
+var m: {{ String: Sh }} = {{ "a": mkSh(1) }}
+range(0, {n}).for(i =>
+  m["a"] = mkSh(i)
+  val back = m["a"]
+  area(back)
+)
+"#), "sum_into_map");
+}
+
+#[test]
+fn test_anyval_record_narrowed_into_a_typed_map_does_not_leak_per_call() {
+    // A packed record held in an `AnyVal` reaches a `{ String: Int32 } | Null` parameter through `lin_to_map`,
+    // a fresh map the narrowed read must own; a real map payload is retained, not borrowed.
+    assert_no_per_call_leak(|n| format!(r#"import {{ range, for }} from "std/iter"
+type Q = {{ "a": Int32, "b": Int32 }}
+val q: Q = {{ "a": 1, "b": 2 }}
+val j: AnyVal = q
+val f = (mm: {{ String: Int32 }} | Null): Int32 =>
+  val m = mm ?? {{}}
+  m["a"] ?? 0
+range(0, {n}).for(i => f(j))
+"#), "anyval_to_map");
 }
 
 #[test]

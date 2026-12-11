@@ -787,11 +787,11 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
     if !managed_ty(to) {
         return None;
     }
-    // The table says `Borrowed` for any `M | X -> M`, but codegen only does a bare `unbox_ptr` when the
-    // source is exactly `M | Null`; every other source reaches a typed map through `lin_to_map`, which
-    // hands back a +1 map. Follow codegen.
+    // The table says `Borrowed` for any `M | X -> M`, but codegen hands back a +1 map for every source: a
+    // `TAG_MAP` box is unboxed and retained, any other (a packed record held in an `AnyVal`) is materialised
+    // by `lin_to_map`. Follow codegen.
     let result = if matches!(to, Type::Map { .. }) && p.kind == Unbox && p.result == Borrowed {
-        if conv::map_narrowing_is_bare_unbox(from, to) { Borrowed } else { Fresh }
+        Fresh
     } else {
         p.result
     };

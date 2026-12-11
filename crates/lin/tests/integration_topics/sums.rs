@@ -3,6 +3,43 @@
 #[allow(unused_imports)]
 use super::*;
 
+// #807: a local narrowed to ONE variant of a sum whose variants have nullable sum children, passed to
+// a parameter of the sum (or `S | Null`), is the same node. It used to be converted into the variant
+// record and back, which rc_insert could not model for a variant with nullable sum children.
+#[test]
+fn test_narrowed_single_variant_with_nullable_children_passes_as_the_sum() {
+    let src = r##"import { print } from "std/io"
+type Leaf = { "k": "leaf", "v": Int32 }
+type Bin = { "k": "bin", "l": Tr | Null, "r": Tr | Null }
+type Tr = Leaf | Bin
+val size = (t: Tr | Null): Int32 =>
+  match t
+    is Null => 0
+    is Leaf => 1
+    is Bin => 1 + size(t["l"]) + size(t["r"])
+val sizeNN = (t: Tr): Int32 => size(t)
+val f = (t: Tr): Int32 =>
+  match t
+    is Bin => size(t)
+    else => 0
+val g = (t: Tr): Int32 =>
+  match t
+    is Bin => sizeNN(t)
+    is Leaf => sizeNN(t)
+val x: Tr = { "k": "bin", "l": { "k": "leaf", "v": 1 }, "r": { "k": "bin", "l": null, "r": { "k": "leaf", "v": 2 } } }
+val y: Tr = { "k": "leaf", "v": 3 }
+print(f(x))
+print(f(y))
+print(g(x))
+print(g(y))
+"##;
+    let expected = vec!["4", "0", "4", "1"];
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
 /// True when `ir` allocates a sum node: the raw `lin_obj_alloc` call whose
 /// result is named `%sumnode*` (sealed records share the allocator but name theirs `%sealed_obj*`).
 pub(crate) fn has_sumnode_alloc(ir: &str) -> bool {

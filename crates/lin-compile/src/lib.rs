@@ -439,7 +439,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         lin_ir::repr::mark_flat_nullable(&mut ir_module);
         // A fault is only caught (and so only needs its frames' cleanup) where the program really spawns an
         // async boundary, not merely where a library that could is imported.
-        cg.set_unwind_pads(force_pads || ir_module.spawns_threads() || staged.iter().any(|(_, m)| m.spawns_threads()));
+        cg.set_unwind_pads(force_pads || lin_ir::ir::program_spawns_threads(&std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect::<Vec<_>>()));
         // Phase 2: with the whole program lowered, compute the return-alias facts once and finish every module.
         cg.import_ret_alias = {
             let mods: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();
