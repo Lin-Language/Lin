@@ -1116,14 +1116,13 @@ impl Type {
                 }
             }
             // #163: a RECURSIVE sum is only a SumNode sum when its `Named(n)` children provably
-            // name THIS union — `n` is a registered sum alias with exactly this discriminant list
-            // and node layout. Every SumNode helper (descriptor, construct, projector, materializer,
-            // child reads) takes a `Named(n)` child to be a node of the sum itself, so a sub-union
-            // of a recursive sum (`type Op = Neg | Add` of `Ex = Num | Neg | Add`, whose children
-            // are `Ex` nodes) would be built and read with its own layout. Such a sub-union (and a
-            // reordered union of the same variants) stays a BOXED union, where children are
-            // ordinary boxed values of their own type. The alias's own registration
-            // (`register_sum_alias`) registers the candidate before asking the gate.
+            // name a registered sum: `n` is a sum alias registered with exactly this discriminant
+            // list and node layout, or this union is a sub-union / reordering of one
+            // (`type Op = Neg | Add` of `Ex = Num | Neg | Add`, `sum_layout_root`). Every SumNode
+            // helper takes a `Named(n)` child to be a node of that registered sum, and a sub-union
+            // is laid out as a node of its root sum, so its children are read correctly. A union
+            // whose variants are not all in one registered sum stays a BOXED union. The alias's own
+            // registration (`register_sum_alias`) registers the candidate before asking the gate.
             if let Some(n) = self_name.as_deref() {
                 let tags: Option<Vec<String>> = recs
                     .iter()
@@ -1508,9 +1507,9 @@ impl Type {
             let m = m.borrow();
             names
                 .iter()
-                .filter_map(|n| m.get(n))
+                .filter_map(|n| m.get(n).map(|v| v.iter().map(move |e| (n, e))))
                 .flatten()
-                .filter(|(_, full)| {
+                .filter(|(_, (_, full))| {
                     let Type::Union(fvs) = full else { return false };
                     subs.iter().all(|x| {
                         fvs.iter().any(|y| {
@@ -1518,8 +1517,10 @@ impl Type {
                         })
                     })
                 })
-                .max_by_key(|(t, _)| t.len())
-                .map(|(_, full)| full.clone())
+                // The largest sum wins; ties go to the smallest alias name, then the smallest tag
+                // list, so the root never depends on registration order.
+                .max_by(|(na, (ta, _)), (nb, (tb, _))| ta.len().cmp(&tb.len()).then_with(|| nb.cmp(na)).then_with(|| tb.cmp(ta)))
+                .map(|(_, (_, full))| full.clone())
         })
     }
 
