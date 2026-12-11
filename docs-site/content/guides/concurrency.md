@@ -52,6 +52,18 @@ val p = async(() =>
 
 This prevents data races. Use `val` bindings (which are immutable) for data you want to share across threads.
 
+A module-level array, record or map is one value that every thread shares, and reading it from several threads at once races on its reference counts. So a thunk (or a function it calls) may not use one unless it is `frozen(...)`:
+
+```lin
+val tree: Int32[][] = [[1, 2], [3]]
+val p = async(() => length(tree))     // error: this function runs on another thread but
+                                      // uses module-level `val tree`, which every thread shares
+val frozenTree: Int32[][] = frozen([[1, 2], [3]])
+val q = async(() => length(frozenTree))   // ok
+```
+
+Alternatively, build the data inside the thunk, or bind it to a local `val` and capture that.
+
 ## Error handling in async
 
 `await` returns `T | Error`: a runtime error inside the thunk is caught at the thread boundary and surfaced as an `Error` at `await` (rather than crashing the program). You **must** handle the `Error` case — the type checker rejects assigning an awaited result straight to the bare value type:

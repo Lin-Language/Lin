@@ -676,13 +676,13 @@ fn map_ty() -> Type {
     Type::Map { key: Box::new(Type::Str), value: Box::new(Type::Int32), name: None }
 }
 
-/// Review of #334: only an exact `M | Null` source is a bare payload unbox (a borrow, pinned by the pass);
-/// any other source reaches a typed map through `lin_to_map`, a +1 the pass owns, so it must not also pin.
+/// A map narrowed out of a box is a +1 owned by the pass for every source: codegen retains a `TAG_MAP` payload and
+/// `lin_to_map` returns a fresh map for anything else, so the pass neither pins nor borrows it.
 #[test]
-fn a_map_unbox_is_owned_unless_the_source_is_exactly_map_or_null() {
+fn a_map_unbox_is_always_owned() {
     let wider = Type::Union(vec![map_ty(), Type::Int32, Type::Null]);
     let exact = Type::Union(vec![map_ty(), Type::Null]);
-    for (from, retains) in [(wider, 0), (exact, 1)] {
+    for from in [wider, exact] {
         // (the owned union the map is read out of is released after the read too)
         let t = vec![(Temp(0), from.clone()), (Temp(1), map_ty()), (Temp(2), Type::Int64)];
         let f = run_one(func(
@@ -699,7 +699,7 @@ fn a_map_unbox_is_owned_unless_the_source_is_exactly_map_or_null() {
             t,
             Type::Int64,
         ));
-        assert_eq!((count(&f, true), count(&f, false)), (retains, 2), "{from:?}\n{f:#?}");
+        assert_eq!((count(&f, true), count(&f, false)), (0, 2), "{from:?}\n{f:#?}");
     }
 }
 

@@ -1359,6 +1359,61 @@ pub unsafe extern "C" fn lin_named_desc_same(a: *const u8, b: *const u8) -> u8 {
     named_desc_same(a, b) as u8
 }
 
+/// Structural equality of two packed records that carry the same named descriptor, read straight off the
+/// slots (no map, no boxes). `None` when the pair cannot be decided this way (different layouts, or a slot kind
+/// that needs the dynamic compare: an array, map, sum node or tagged slot), so the caller falls back to the
+/// materialising path. Every slot kind is compared exactly as the boxed path does: integers by value (the same
+/// descriptor means the same width on both sides), floats with `==` (so NaN is unequal to itself), strings by
+/// content, nested records recursively, a null heap slot equal only to a null heap slot.
+pub(crate) unsafe fn records_eq_same_layout(a: *const u8, b: *const u8) -> Option<bool> {
+    if a.is_null() || b.is_null() {
+        return None;
+    }
+    let da = *((a.add(16)) as *const *const u8);
+    let db = *((b.add(16)) as *const *const u8);
+    if da.is_null() || db.is_null() || (da != db && !named_desc_same(da, db)) {
+        return None;
+    }
+    let mut verdict = Some(true);
+    record_walk_fields(da, |_, offset, nkind, _| {
+        if verdict != Some(true) {
+            return;
+        }
+        let sa = a.add(offset as usize);
+        let sb = b.add(offset as usize);
+        let eq = match NKind::from_u32(nkind) {
+            Some(NKind::Int32) | Some(NKind::UInt32) => Some(*(sa as *const u32) == *(sb as *const u32)),
+            Some(NKind::Int64) | Some(NKind::UInt64) => Some(*(sa as *const u64) == *(sb as *const u64)),
+            Some(NKind::Int16) | Some(NKind::UInt16) => Some(*(sa as *const u16) == *(sb as *const u16)),
+            Some(NKind::Int8) | Some(NKind::UInt8) => Some(*sa == *sb),
+            Some(NKind::Bool) => Some((*sa != 0) == (*sb != 0)),
+            Some(NKind::Float64) => Some(*(sa as *const f64) == *(sb as *const f64)),
+            Some(NKind::Float32) => Some(*(sa as *const f32) == *(sb as *const f32)),
+            Some(NKind::Str) => {
+                let pa = *(sa as *const *const crate::string::LinString);
+                let pb = *(sb as *const *const crate::string::LinString);
+                if pa.is_null() || pb.is_null() {
+                    Some(pa.is_null() && pb.is_null())
+                } else {
+                    Some(crate::string::lin_string_eq(pa, pb))
+                }
+            }
+            Some(NKind::Sealed) => {
+                let pa = *(sa as *const *const u8);
+                let pb = *(sb as *const *const u8);
+                if pa.is_null() || pb.is_null() {
+                    Some(pa.is_null() && pb.is_null())
+                } else {
+                    records_eq_same_layout(pa, pb)
+                }
+            }
+            _ => None,
+        };
+        verdict = eq;
+    });
+    verdict
+}
+
 /// Walk every field in a named descriptor, invoking `f(name_bytes, offset, nkind, nested_desc)`
 /// once per field in descriptor order. `named_desc` may be NULL (→ no iterations).
 ///

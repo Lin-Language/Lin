@@ -787,11 +787,11 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
     if !managed_ty(to) {
         return None;
     }
-    // The table says `Borrowed` for any `M | X -> M`, but codegen only does a bare `unbox_ptr` when the
-    // source is exactly `M | Null`; every other source reaches a typed map through `lin_to_map`, which
-    // hands back a +1 map. Follow codegen.
+    // The table says `Borrowed` for any `M | X -> M`, but codegen hands back a +1 map for every source: a
+    // `TAG_MAP` box is unboxed and retained, any other (a packed record held in an `AnyVal`) is materialised
+    // by `lin_to_map`. Follow codegen.
     let result = if matches!(to, Type::Map { .. }) && p.kind == Unbox && p.result == Borrowed {
-        if conv::map_narrowing_is_bare_unbox(from, to) { Borrowed } else { Fresh }
+        Fresh
     } else {
         p.result
     };
@@ -1811,6 +1811,14 @@ pub fn record_literal_field_moves(func: &LinFunction, dst: Temp, fields: &[(Stri
     }
 }
 
+/// True iff this `Push` appends a packed record to a pointer-backed packed record array
+/// (`lin_sealed_ptr_array_push`): the array then takes over the element's reference
+/// (`lin_sealed_ptr_array_push_owned`) instead of retaining its own. The same test codegen uses to
+/// select that path, shared so the pass, the verifier and codegen agree.
+pub fn push_takes_over_packed_elem(arr_repr: &crate::repr::Repr, elem_repr: &crate::repr::Repr) -> bool {
+    arr_repr.packed_sealed_array_layout().is_some() && elem_repr.packed_struct_fields().is_some()
+}
+
 fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &Cx) -> Use {
     use Instruction::*;
     if let Use::Unknown(_) = base {
@@ -1957,7 +1965,13 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             Some(c) => {
                 for (i, a) in args.iter().enumerate() {
                     let u = if crate::lower::is_sealed_scalar_repr(&ty_of(func, *a)) && c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
-                        if matches!(intrinsic, Intrinsic::Push) && i == 1 {
+                        if matches!(intrinsic, Intrinsic::Push)
+                            && i == 1
+                            && push_takes_over_packed_elem(&func.repr_of(args[0]), &func.repr_of(args[1]))
+                        {
+                            // a packed record array stores the pointer itself (`lin_sealed_ptr_array_push_owned`)
+                            Use::Consume
+                        } else if matches!(intrinsic, Intrinsic::Push) && i == 1 {
                             // codegen's `Intrinsic::Push` never takes over a packed record's reference, whatever the
                             // array: a packed sealed array retains the struct (`lin_sealed_ptr_array_push`), a tagged
                             // array stores a new map materialised from it (`tagged_array_push_value`), and the dynamic

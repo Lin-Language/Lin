@@ -1429,11 +1429,19 @@ pub(crate) fn lower_object_pattern_test(
             }
         }
     }
+    let mut str_fields: Vec<(String, String)> = vec![];
+    if let TypedPattern::Object { fields, .. } = tp {
+        for f in fields {
+            if let Some(TypedExpr::StringLit(lit, _, _)) = f.value_pattern.as_deref() {
+                str_fields.push((f.key.clone(), lit.clone()));
+            }
+        }
+    }
     let mut cond = builder.alloc_temp(Type::Bool);
     builder.emit(Instruction::HasPattern {
         dst: cond,
         val: actual_scrut,
-        pattern: HasDesc { required_fields, require_object: matches!(tp, TypedPattern::Object { .. }) },
+        pattern: HasDesc { required_fields, require_object: matches!(tp, TypedPattern::Object { .. }), str_fields: str_fields.clone() },
     });
     // For object fields with a value constraint (e.g. `{ "type": "success" }`), also require
     // scrut[key] == literal, AND-ed into the condition. The transient comparison temps (boxed
@@ -1488,7 +1496,7 @@ pub(crate) fn lower_object_pattern_test(
                 });
                 cond = combined;
             }
-            if let Some(vp) = &field.value_pattern {
+            if let Some(vp) = field.value_pattern.as_ref().filter(|_| !str_fields.iter().any(|(k, _)| *k == field.key)) {
                 let lit_ty = vp.ty();
                 let lit_raw = lower_expr(vp, builder, ctx);
                 let lit = box_to_json(lit_raw, &lit_ty, builder);

@@ -573,6 +573,24 @@ pub unsafe extern "C" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sptr: *mu
     (*arr).len = len + 1;
 }
 
+/// [`lin_sealed_ptr_array_push`] for a struct pointer the caller hands over: the array takes the
+/// caller's reference instead of retaining its own, so no retain and no release by the caller.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sealed_ptr_array_push_owned(arr: *mut LinArray, sptr: *mut u8) {
+    if sptr.is_null() { return; }
+    let len = (*arr).len;
+    let cap = (*arr).cap;
+    if len == cap {
+        let new_cap = cap * 2;
+        let old_layout = ptr_array_data_layout(cap);
+        (*arr).data = realloc((*arr).data as *mut u8, old_layout, (8 * new_cap) as usize) as *mut LinArrayElem;
+        (*arr).cap = new_cap;
+    }
+    let slot = ((*arr).data as *mut *mut u8).add(len as usize);
+    *slot = sptr;
+    (*arr).len = len + 1;
+}
+
 /// A fresh empty 0xFD array of the given descriptors with room for `count` pointers. The
 /// `lin_sealed_ptr_array_alloc_with` sanity cap applies to its initial capacity only, so a larger
 /// real count grows the spine afterwards.

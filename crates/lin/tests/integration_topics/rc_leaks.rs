@@ -399,6 +399,56 @@ print(if await(p) is Error then "error" else "ok")
 }
 
 #[test]
+fn test_async_fault_releases_a_scalar_box_that_is_returned_or_stored() {
+    // A boxed scalar with no `Release` in the function: it is returned, stored into a module `var`, pushed into an
+    // array or stored into an object. The model owns it until one of those takes it, so a
+    // fault before that point must free it.
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { push } from "std/array"
+
+val mkBad = (): AnyVal => "text"
+
+val returned = (a: AnyVal): AnyVal =>
+  val x: AnyVal = 123456
+  val y = a + x
+  x
+
+val toGlobal = (a: AnyVal): AnyVal =>
+  var g: AnyVal = 0
+  val x: AnyVal = 123456
+  g = x
+  val y = a + 1
+  x
+
+val toArray = (a: AnyVal, c: Boolean): AnyVal =>
+  val x: AnyVal = 123456
+  val arr: AnyVal[] = []
+  if c then
+    arr.push(x)
+  else
+    print("no")
+  val y = a + 1
+  arr
+
+val toObject = (a: AnyVal): AnyVal =>
+  val x: AnyVal = 123456
+  val o = { "k": x }
+  val y = a + 1
+  o
+
+print(if await(async((): AnyVal => returned(mkBad()))) is Error then "e1" else "ok1")
+print(if await(async((): AnyVal => toGlobal(mkBad()))) is Error then "e2" else "ok2")
+print(if await(async((): AnyVal => toArray(mkBad(), true))) is Error then "e3" else "ok3")
+print(if await(async((): AnyVal => toArray(mkBad(), false))) is Error then "e4" else "ok4")
+print(if await(async((): AnyVal => toObject(mkBad()))) is Error then "e5" else "ok5")
+"#;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, vec!["e1", "e2", "e3", "no", "e4", "e5"]);
+    }
+}
+
+#[test]
 fn test_async_fault_inside_a_tail_call_loop_releases_the_loop_owned_value() {
     let src = r#"import { print } from "std/io"
 import { async, await } from "std/async"
@@ -412,6 +462,30 @@ print(if await(t) is Error then "t-error" else "t-ok")
 "#;
     if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, vec!["t-error"]);
+    }
+}
+
+#[test]
+fn test_async_fault_in_dynamic_arithmetic_releases_the_boxed_scalar_operand() {
+    // The literal operand of a dynamic `AnyVal` operation is boxed into a real allocation (outside the small-int
+    // cache); the fault unwinds before the operation releases it.
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+
+val mkBad = (): AnyVal => "text"
+val addInt = (a: AnyVal): AnyVal => a + 123456
+val mulFloat = (a: AnyVal): AnyVal => a * 3.5
+val subBig = (a: AnyVal): AnyVal => a - 9999999999
+
+val p1 = async((): AnyVal => addInt(mkBad()))
+val p2 = async((): AnyVal => mulFloat(mkBad()))
+val p3 = async((): AnyVal => subBig(mkBad()))
+print(if await(p1) is Error then "e1" else "ok1")
+print(if await(p2) is Error then "e2" else "ok2")
+print(if await(p3) is Error then "e3" else "ok3")
+"#;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, vec!["e1", "e2", "e3"]);
     }
 }
 
@@ -450,4 +524,45 @@ range(0, {n}).for(i =>
   area(back)
 )
 "#), "sum_into_map");
+}
+
+#[test]
+fn test_anyval_record_narrowed_into_a_typed_map_does_not_leak_per_call() {
+    // A packed record held in an `AnyVal` reaches a `{ String: Int32 } | Null` parameter through `lin_to_map`,
+    // a fresh map the narrowed read must own; a real map payload is retained, not borrowed.
+    assert_no_per_call_leak(|n| format!(r#"import {{ range, for }} from "std/iter"
+type Q = {{ "a": Int32, "b": Int32 }}
+val q: Q = {{ "a": 1, "b": 2 }}
+val j: AnyVal = q
+val f = (mm: {{ String: Int32 }} | Null): Int32 =>
+  val m = mm ?? {{}}
+  m["a"] ?? 0
+range(0, {n}).for(i => f(j))
+"#), "anyval_to_map");
+}
+
+#[test]
+fn test_keyed_store_into_a_non_object_anyval_releases_the_value() {
+    // The receiver of `a["k"] = v` is a string or a number at runtime: the write is dropped, and the store's
+    // reference on a concrete heap value must still be released. A real map receiver and a borrowed string value
+    // keep their behaviour.
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val text: AnyVal = "text"
+val num: AnyVal = 5
+val obj: AnyVal = { "a": 1 }
+
+val setk = (a: AnyVal, s: String, n: Int32): Int32 =>
+  a["k"] = s
+  a["j"] = "v${n}"
+  a["l"] = ["x${n}", "y"]
+  n
+
+print("${setk(text, "borrowed", 3)} ${setk(num, "borrowed", 4)} ${setk(obj, "borrowed", 5)}")
+print(toString(obj["j"]))
+"#;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, vec!["3 4 5", "v5"]);
+    }
 }

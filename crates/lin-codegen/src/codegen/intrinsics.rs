@@ -409,13 +409,12 @@ impl<'ctx> Codegen<'ctx> {
                     // Fall through to `lin_push_dyn`, which handles TAG_RECORD→0xFD correctly.
                     // This case arises inside the monomorphized stdlib flatMap body, where the inner
                     // `x` param retains an unresolved inference TypeVar from the stdlib AST.
-                    if let Some(arr_repr) = arg_reprs.first() {
-                        let elem_is_packed = arg_reprs.get(1)
-                            .map_or(false, |r| r.packed_struct_fields().is_some());
-                        if arr_repr.packed_sealed_array_layout().is_some() && elem_is_packed {
-                            // 0xFD pointer-backed array: retain the struct pointer (+1).
+                    if let (Some(arr_repr), Some(elem_repr)) = (arg_reprs.first(), arg_reprs.get(1)) {
+                        if lin_ir::rc_insert::push_takes_over_packed_elem(arr_repr, elem_repr) {
+                            // 0xFD pointer-backed array: the array takes over the element's reference (the pass
+                            // consumes the operand; `push_takes_over_packed_elem`).
                             let push_fn = self.get_or_declare_fn(
-                                "lin_sealed_ptr_array_push",
+                                "lin_sealed_ptr_array_push_owned",
                                 self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                             self.builder.call(push_fn, &[arr.into(), elem.into()], "");
                             return ptr_ty.const_null().into();
@@ -497,7 +496,11 @@ impl<'ctx> Codegen<'ctx> {
                     // the array's runtime `elem_tag` and coerces the boxed element into the correct
                     // (flat or tagged) slot. This is the `push$Json` / `push(jsonArr, …)` case (e.g.
                     // `(a: Json) => push(a, 1)` applied to a flat `Int32[]`).
-                    let arr_elem_dynamic = matches!(&arr_ty, Type::Array(e) if Self::is_union_type(e));
+                    // An `Iterator` buffer (`lin_iter`'s eager output, a tagged array of boxed `Json`
+                    // elements) is the same case: the ownership contract says `Push` RETAINS a union
+                    // element's inner, so the move push would hand the slot a reference the caller's
+                    // release then drops (every heap element of `iterOf(local)` read back freed, #737).
+                    let arr_elem_dynamic = matches!(&arr_ty, Type::Array(e) | Type::Iterator(e) if Self::is_union_type(e));
                     // A UNION/Json element pushed into a CONCRETE heap `T[]` (e.g. a `Json`-typed
                     // loop element flowing into a `String[]` accumulator — flatMap's inner
                     // `inner.for(x => push(result, x))`). `rc_insert` models `Push` of a union

@@ -116,6 +116,10 @@ impl ConvKind {
                     // stage 7 / D2) or a `TAG_MAP`; `lin_to_map` hands back a +1 `LinMap` either way
                     // (a retain for the map, a materialisation for the record), never an alias.
                     Ownership::Fresh
+                } else if matches!(to, Type::Map { .. }) {
+                    // A typed-map target: a `TAG_MAP` box is unboxed and retained, any other (a packed record held
+                    // in an `AnyVal`) is materialised by `lin_to_map`: a +1 map on every path.
+                    Ownership::Fresh
                 } else if is_nullable_narrowing(from, to) {
                     // `X | Null -> X`: the box already holds an `X`; the result is that payload.
                     Ownership::Borrowed
@@ -383,11 +387,10 @@ pub(crate) fn anon_object(from: &Type, to: &Type) -> Option<ConvKind> {
     }
 }
 
-/// `M | Null` -> `M` (a null-narrowing of a map the type already says is a map): codegen does a bare
-/// payload `unbox_ptr` (a borrow of the box's map) for a `TAG_MAP` box. Any other source reaches a typed
-/// map through `lin_to_map`, which hands back a +1 map. This is the single predicate codegen and the
-/// insertion pass share (it compares the member types structurally, so a map `name` is part of the test
-/// exactly as it is for codegen).
+/// `M | Null` -> `M` (a null-narrowing of a map the type already says is a map): codegen unboxes the payload
+/// of a `TAG_MAP` box and retains it, so the result is +1 like the map `lin_to_map` materialises for any other
+/// source. The predicate only selects codegen's tag-dispatching arm (it compares the member types structurally,
+/// so a map `name` is part of the test exactly as it is for codegen); ownership does not depend on it.
 pub fn map_narrowing_is_bare_unbox(from: &Type, to: &Type) -> bool {
     match (to, from) {
         (Type::Map { .. }, Type::Union(members)) => {
@@ -566,7 +569,7 @@ fn sumnode_source_is_fresh(src: &crate::repr::Repr, to: &Type) -> bool {
     if crate::repr::sealed_fields(to).is_some() {
         return true;
     }
-    matches!(to, Type::Map { .. } | Type::Object { sealed: false, .. } | Type::TypeVar(_))
+    matches!(to, Type::Map { .. } | Type::Object { .. } | Type::TypeVar(_))
         || lin_check::classify::classify(to).is_boxed_union_codegen()
         || (crate::repr::sum_type_eligible(to) && !Type::same_sum_tags(sum, to))
 }

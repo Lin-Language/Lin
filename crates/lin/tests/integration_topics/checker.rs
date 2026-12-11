@@ -50,3 +50,35 @@ fn test_generic_body_overloaded_call_with_arg_containing_type_param_binds_generi
         assert_eq!(run(&src), vec!["1", "99"], "{defs}");
     }
 }
+
+#[test]
+fn test_async_thunk_cannot_reach_a_module_var_through_a_nested_lambda() {
+    let prelude = "import { async, await } from \"std/async\"\nimport { range, for, map } from \"std/iter\"\nimport { print } from \"std/io\"\nvar items = [\"a\", \"b\", \"c\"]\n";
+    for (tag, thunk) in [
+        ("read in a for callback", "async(() =>\n  range(0, 3).for(j =>\n    val keep = [items, items]\n    null\n  )\n  1\n)"),
+        ("read in a map callback", "async(() => range(0, 3).map(j => items))"),
+        ("assigned in a nested lambda", "async(() =>\n  range(0, 3).for(j =>\n    items = [\"x\"]\n    null\n  )\n  1\n)"),
+    ] {
+        let err = run_expect_err(&format!("{prelude}val p = {thunk}\nprint(await(p))\n"));
+        assert!(
+            err.contains("async thunk captures mutable variable 'items'"),
+            "{tag}: expected the thunk to be rejected, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_async_thunk_may_use_its_own_var_inside_a_nested_lambda() {
+    let out = run(r#"import { async, await } from "std/async"
+import { range, for } from "std/iter"
+import { print } from "std/io"
+import { toString } from "std/string"
+val p = async(() =>
+  var n = 0
+  range(0, 5).for(j => n = n + j)
+  n
+)
+print(toString(await(p)))
+"#);
+    assert_eq!(out, vec!["10"]);
+}
