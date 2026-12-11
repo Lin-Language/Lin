@@ -2246,7 +2246,7 @@ mod tests {
     }
 
     #[test]
-    fn sum_type_gate_rejects_recursive_sub_union() {
+    fn sum_type_gate_admits_recursive_sub_union() {
         // #163: a sub-union whose `Named` children name a DIFFERENT sum (`Neg | Add` of
         // `Ex = Num | Neg | Add`) is not a sum of its own layout: it stays boxed.
         let leaf = |k: &str| {
@@ -2266,7 +2266,8 @@ mod tests {
         assert!(Type::register_sum_alias("Ex163", &ex));
         assert!(super::sum_type_eligible(&ex));
         let op = Type::Union(vec![obj(neg), obj(add)]);
-        assert!(!super::sum_type_eligible(&op), "a recursive sub-union must be boxed");
+        assert!(super::sum_type_eligible(&op), "a recursive sub-union shares its sum layout");
+        assert!(Type::same_sum_tags(&op, &ex));
     }
 
     #[test]

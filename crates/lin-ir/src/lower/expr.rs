@@ -227,7 +227,7 @@ pub(crate) fn try_lower_sum_field_read(
     let recv = sum_field_read_receiver(object, builder, ctx)?;
     let recv_ty = recv.ty();
     let nullable_recv = is_nullable_sum(&recv_ty);
-    let sum_ty = crate::repr::nullable_sum(&recv_ty).unwrap_or_else(|| recv_ty.clone());
+    let sum_ty = Type::sum_canon(&crate::repr::nullable_sum(&recv_ty).unwrap_or_else(|| recv_ty.clone()));
     let disc_key = crate::repr::sum_type_discriminant_of(&sum_ty)?;
     let self_name = crate::repr::sum_recursive_self_name(&sum_ty);
     let Type::Union(variants) = &sum_ty else { return None };
