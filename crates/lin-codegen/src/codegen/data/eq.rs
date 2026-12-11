@@ -154,7 +154,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Compare the remaining subtree of two sum nodes through the runtime path (materialise both,
     /// structural map compare, release), used at the depth bound.
     fn emit_sum_eq_materialized(&mut self, sum_ty: &Type, a: BasicValueEnum<'ctx>, b: BasicValueEnum<'ctx>) -> IntValue<'ctx> {
-        let mat = self.get_or_build_sumnode_materializer(sum_ty);
+        let mat = self.get_or_build_sumnode_materializer(sum_ty, false);
         let ma = self.builder.call(mat, &[a.into()], "eq_mat_a").try_as_basic_value().unwrap_basic();
         let mb = self.builder.call(mat, &[b.into()], "eq_mat_b").try_as_basic_value().unwrap_basic();
         let eq = self.emit_u8_call_is_true(self.rt.map_eq, ma, mb, "eq_mat_eq");

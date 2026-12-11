@@ -220,27 +220,56 @@ fn never_faults(i: &Instruction) -> bool {
     )
 }
 
+/// The owned boxes of an untyped (`AnyVal`) value the model counts: a `Coerce` that boxes a scalar, and a phi merging
+/// only such boxes. (A `CloneBox` of an `AnyVal` is not counted: following it changes the verifier's verdicts.)
+fn scalar_box_temps(func: &LinFunction) -> HashSet<Temp> {
+    let any = Type::TypeVar(u32::MAX);
+    let mut set: HashSet<Temp> = HashSet::new();
+    let mut phis: Vec<(Temp, Vec<Temp>)> = Vec::new();
+    for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+        match i {
+            Instruction::Coerce { dst, from_ty, to_ty, .. }
+                if (from_ty.is_numeric() || matches!(from_ty, Type::Bool))
+                    && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box))
+                    && matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown) =>
+            {
+                set.insert(*dst);
+            }
+            Instruction::Phi { dst, ty, incomings } if *ty == any => phis.push((*dst, incomings.iter().map(|(t, _)| *t).collect())),
+            _ => {}
+        }
+    }
+    loop {
+        let before = set.len();
+        for (dst, ins) in &phis {
+            if !set.contains(dst) && ins.iter().all(|t| set.contains(t)) {
+                set.insert(*dst);
+            }
+        }
+        if set.len() == before {
+            break;
+        }
+    }
+    set
+}
+
+/// A temp the model counts: a tracked temp or a scalar box.
+fn counted(cx: &Cx, t: Temp) -> bool {
+    is_tracked_temp(cx.func, t) || cx.scalar_boxes.contains(&t)
+}
+
 fn unwind_facts<'a>(cx: &'a Cx) -> &'a UnwindFacts {
     cx.unwind_facts.get_or_init(|| {
         let func = cx.func;
         let mut released = HashSet::new();
-        let mut boxed = Vec::new();
         for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
             match i {
                 Instruction::Release { val, .. } => {
                     released.insert(*val);
                 }
-                Instruction::Coerce { dst, from_ty, to_ty, .. }
-                    if (from_ty.is_numeric() || matches!(from_ty, Type::Bool))
-                        && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box))
-                        && matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_) | crate::repr::Repr::Unknown) =>
-                {
-                    boxed.push(*dst);
-                }
                 _ => {}
             }
         }
-        let scalar_boxes: Vec<Temp> = boxed.into_iter().filter(|t| released.contains(t)).collect();
         let mut members: HashMap<Temp, Vec<Temp>> = HashMap::new();
         let mut cls = cx.cls.borrow_mut();
         let keys: Vec<Temp> = cls.parent.keys().copied().collect();
@@ -248,7 +277,7 @@ fn unwind_facts<'a>(cx: &'a Cx) -> &'a UnwindFacts {
             let r = cls.find(t);
             members.entry(r).or_default().push(t);
         }
-        UnwindFacts { released, scalar_boxes, members }
+        UnwindFacts { released, members }
     })
 }
 
@@ -263,16 +292,7 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
     }
     let func = cx.func;
     let facts = unwind_facts(cx);
-    let boxes: Vec<Temp> = facts
-        .scalar_boxes
-        .iter()
-        .copied()
-        .filter(|t| {
-            let r = cx.rep(*t);
-            !post.contains_key(&r) && !pre.iter().any(|(p, _)| *p == r) && cx.live.is_live_before(block.id, k, *t)
-        })
-        .collect();
-    if held.is_empty() && boxes.is_empty() {
+    if held.is_empty() {
         return;
     }
     // Liveness is computed without the phis, so a value whose only later use is a successor's phi input (read on
@@ -299,9 +319,6 @@ fn record_unwind(cx: &Cx, block: &BasicBlock, k: usize, nphi: usize, pre: &[(Tem
         if let Some(t) = pick {
             out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: n as u32, shell });
         }
-    }
-    for t in boxes {
-        out.push(UnwindRelease { temp: t, ty: ty_of(func, t), count: 1, shell: false });
     }
     if !out.is_empty() {
         out.sort_by_key(|r| r.temp.0);
@@ -449,15 +466,16 @@ struct Cx<'a> {
     unwind_on: std::cell::Cell<bool>,
     unwind: std::cell::RefCell<HashMap<(BlockId, usize), Vec<UnwindRelease>>>,
     unwind_facts: std::cell::OnceCell<UnwindFacts>,
+    /// The boxes a `Coerce` makes of a scalar (an `AnyVal` operand): a real allocation the function owns until a
+    /// `Release`, a store or a return takes it. `AnyVal` itself is not a tracked type, so these are the one kind of
+    /// untyped box the model counts.
+    scalar_boxes: HashSet<Temp>,
 }
 
 /// Per-function facts [`record_unwind`] looks up at every instruction.
 struct UnwindFacts {
     /// Temps some `Release` takes a reference from.
     released: HashSet<Temp>,
-    /// Boxes a `Coerce` makes of a scalar (an `AnyVal` operand) and a `Release` frees: the model keeps no count for
-    /// them, but while one is live the function owns that allocation.
-    scalar_boxes: Vec<Temp>,
     /// The members of each alias class, by representative.
     members: HashMap<Temp, Vec<Temp>>,
 }
@@ -609,6 +627,7 @@ fn verify_fn_with(
         unwind_on: std::cell::Cell::new(false),
         unwind: std::cell::RefCell::new(HashMap::new()),
         unwind_facts: std::cell::OnceCell::new(),
+        scalar_boxes: scalar_box_temps(func),
     };
 
     let entry = func.blocks[0].id;
@@ -778,7 +797,7 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
                     // A merged boxed union is not followed through the merge: codegen forwards or clones
                     // the box per path (the lowerer then clones before returning), so the count of the
                     // merge box is not an IR fact. The incoming that was moved in is simply dropped.
-                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst));
+                    let merge_box = !counted_rc_ty(&ty_of(cx.func, *dst)) && !cx.scalar_boxes.contains(dst);
                     results.push((*dst, if merge_box { None } else { given }, if moved { Some(r) } else { None }));
                 }
                 None => results.push((*dst, None, None)),
@@ -1077,7 +1096,7 @@ pub(crate) fn open_object_sealed_read(obj_ty: &Type, key_ty: &Type, result_ty: &
 /// raw copy and leaves the 16-byte shell with the caller (`Acct::Shell` once nothing else is held).
 fn consume_if_tracked(cx: &Cx, st: &mut State, t: Temp, block: &BasicBlock, sink: &mut Sink, what: &str) {
     let ty = ty_of(cx.func, t);
-    if !is_tracked_ty(&ty) {
+    if !is_tracked_ty(&ty) && !cx.scalar_boxes.contains(&t) {
         return;
     }
     let r = cx.rep(t);
@@ -1278,7 +1297,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             other => {
                 let (uses, _) = instr_use_def(other);
                 for u in uses {
-                    if is_tracked_temp(func, u) {
+                    if counted(cx, u) {
                         read(cx, &st, u, block, sink, &format!("{other:?}"));
                     }
                 }
@@ -1359,7 +1378,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                         // suppressed scope-exit release left behind read as a leak whenever the closure
                         // was never spawned (#427).
                         CaptureRelease::Move => {
-                            if is_tracked_temp(func, *t) {
+                            if counted(cx, *t) {
                                 take(cx, &mut st, *t, block, sink, "a moved closure capture", false);
                             }
                         }
@@ -1367,7 +1386,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                         // value, or a boxed union whole, shell and payload (the env's release frees the box).
                         // The lowerer used to hand a union capture a `CloneBox` this model did not track.
                         _ if is_heap(func, *t) => consume_if_heap(cx, &mut st, *t, block, sink, "a closure capture"),
-                        _ if is_tracked_temp(func, *t) => take(cx, &mut st, *t, block, sink, "a closure capture", false),
+                        _ if counted(cx, *t) => take(cx, &mut st, *t, block, sink, "a closure capture", false),
                         _ => {}
                     }
                 }
@@ -1380,7 +1399,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 let what = if matches!(instr, Instruction::MakeCell { .. }) { "a cell init" } else { "a cell store" };
                 if is_heap(func, *t) {
                     consume_if_heap(cx, &mut st, *t, block, sink, what);
-                } else if is_tracked_temp(func, *t) {
+                } else if counted(cx, *t) {
                     take(cx, &mut st, *t, block, sink, what, false);
                 }
             }
@@ -1415,7 +1434,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             // old box on the next store.
             Instruction::GlobalValSet { slot, value, immutable, .. } => {
                 if !*immutable || func.consumed_global_slots.contains(slot) {
-                    if is_tracked_temp(func, *value) {
+                    if counted(cx, *value) {
                         take(cx, &mut st, *value, block, sink, "a global store", false);
                     }
                 }
@@ -1526,6 +1545,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     define(cx, &mut st, *dst, Acct::Shell, block, sink);
                     continue;
                 }
+                if cx.scalar_boxes.contains(dst) {
+                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                    continue;
+                }
                 if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) && is_concrete_rc_ty(from_ty) {
                     st.remove(&cx.rep(*src));
                 }
@@ -1581,13 +1604,13 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                     sink.push(func, block.id, *t, ExactKind::ConsumeUnowned, format!("t{} is a boxed union the function does not own (a borrowed shell) but it is returned: a callee returns an owned box", t.0));
                 }
             }
-            if is_tracked_temp(func, *t) {
+            if counted(cx, *t) {
                 take(cx, &mut st, *t, block, sink, "Return (a callee returns an owned reference)", false);
             }
         }
         Terminator::TailCall { args, .. } => {
             for a in args {
-                if is_tracked_temp(func, *a) {
+                if counted(cx, *a) {
                     let r = cx.rep(*a);
                     lenient_drop(&mut st, r);
                 }
@@ -2095,6 +2118,29 @@ mod tests {
         let at_call = sets.get(&(BlockId(0), 2)).expect("the call unwinds with the box live");
         assert_eq!((at_call[0].temp, at_call[0].count, at_call[0].shell), (Temp(1), 1, false));
         assert!(!sets.contains_key(&(BlockId(0), 1)), "the box does not exist before its Coerce");
+    }
+
+    #[test]
+    fn a_returned_scalar_box_is_owned_until_the_return() {
+        // No `Release` anywhere: the box is handed to the caller by the `Return`, so a fault before it frees the box.
+        let any = Type::TypeVar(u32::MAX);
+        let f = func(
+            vec![blk(
+                0,
+                vec![
+                    Instruction::Const { dst: Temp(0), val: Const::Int(123456, Type::Int32) },
+                    Instruction::Coerce { dst: Temp(1), src: Temp(0), from_ty: Type::Int32, to_ty: any.clone() },
+                    call(2, vec![]),
+                ],
+                Terminator::Return(Some(Temp(1))),
+            )],
+            vec![],
+            vec![(Temp(0), Type::Int32), (Temp(1), any), (Temp(2), Type::Int32)],
+            Type::TypeVar(u32::MAX),
+        );
+        let sets = unwind_sets(&f);
+        assert_eq!(sets[&(BlockId(0), 2)][0].temp, Temp(1));
+        assert!(run(&f).is_empty(), "the model balances the returned box: {:?}", run(&f));
     }
 
     #[test]

@@ -260,7 +260,10 @@ pub struct LinWorker {
     /// detaches its thread (no join) and frees this struct (#420).
     kind: u32,
     rc: std::sync::atomic::AtomicU32,
-    tx: std::sync::mpsc::Sender<WorkerMsg>,
+    /// The mailbox sender; `None` once the worker was closed and joined. Dropping it then frees the
+    /// channel (including the receiver-wait bookkeeping std grows only if the worker ever blocked),
+    /// so a closed worker keeps nothing that depends on thread timing.
+    tx: std::sync::RwLock<Option<std::sync::mpsc::Sender<WorkerMsg>>>,
     /// The thread handle. Its mutex also serialises `close`: whoever closes holds it for the whole close
     /// (including the join), so a concurrent `close` from another thread that shares the handle waits for
     /// the first to finish instead of racing it on the slot swap or the closure releases.
@@ -1109,7 +1112,7 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
     std::ptr::write(ptr, LinWorker {
         kind: HANDLE_KIND_WORKER,
         rc: std::sync::atomic::AtomicU32::new(1),
-        tx,
+        tx: std::sync::RwLock::new(Some(tx)),
         handle: Mutex::new(Some(handle)),
         closed: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1132,7 +1135,7 @@ pub unsafe extern "C-unwind" fn lin_worker_request(worker: *mut LinWorker, msg: 
     let (reply_tx, reply_rx) = std::sync::mpsc::channel::<WorkerReply>();
     // A send that fails, or one that lands after the worker stopped reading (it raced `close`), leaves
     // the message in the channel or in the returned error: `MsgBox` releases it when dropped.
-    if (*worker).tx.send(WorkerMsg::Request { msg: MsgBox(msg_copy), reply: reply_tx }).is_err() {
+    if worker_send(worker, WorkerMsg::Request { msg: MsgBox(msg_copy), reply: reply_tx }).is_err() {
         return make_error_tagged("worker is dead");
     }
     match reply_rx.recv() {
@@ -1153,7 +1156,7 @@ pub unsafe extern "C-unwind" fn lin_worker_message(worker: *mut LinWorker, msg: 
     // it reaches the surrounding boundary) -- before anything is queued, with no partial copy left.
     let msg_copy = crate::transfer::lin_transfer_clone(msg as *const u8);
     // A failed send, or one that raced `close` and is never read, is released by `MsgBox`'s drop.
-    let _ = (*worker).tx.send(WorkerMsg::Message { msg: MsgBox(msg_copy) });
+    let _ = worker_send(worker, WorkerMsg::Message { msg: MsgBox(msg_copy) });
 }
 
 /// Close a worker (spec §24.6: `close`): send the shutdown sentinel (the worker drains queued
@@ -1177,12 +1180,23 @@ unsafe fn worker_close(worker: *mut LinWorker, join: bool) {
     if (*worker).closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
-    let _ = (*worker).tx.send(WorkerMsg::Close);
+    let _ = worker_send(worker, WorkerMsg::Close);
     if let Some(h) = slot.take() {
         if join {
             let _ = h.join();
+            // The thread has exited and dropped the receiver; dropping the last sender frees the channel.
+            *(*worker).tx.write().unwrap_or_else(|e| e.into_inner()) = None;
         }
         // else: dropping the JoinHandle detaches the thread.
+    }
+}
+
+/// Queue `m` on the worker's mailbox. Fails (returning the message, which the caller drops) when the
+/// mailbox is gone or its receiver has exited.
+unsafe fn worker_send(worker: *mut LinWorker, m: WorkerMsg) -> Result<(), std::sync::mpsc::SendError<WorkerMsg>> {
+    match &*(*worker).tx.read().unwrap_or_else(|e| e.into_inner()) {
+        Some(tx) => tx.send(m),
+        None => Err(std::sync::mpsc::SendError(m)),
     }
 }
 
