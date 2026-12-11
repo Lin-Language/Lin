@@ -1860,8 +1860,7 @@ impl Checker {
                     // takes its arguments from the binding's matching union member.
                     lin_parse::ast::Pattern::TypeName(name, span) => {
                         let place_ty = self.narrow_place_type(&NarrowPlace::Ident(ident.clone()))?;
-                        let r = self.resolve_is_type_name(name, *span, &place_ty);
-                        r.ok()?
+                        self.resolve_is_type_name(name, *span, &place_ty).ok()?
                     }
                     lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                         Type::Null
@@ -2122,7 +2121,7 @@ impl Checker {
     /// `push_scope` for the branch and undone by the matching `pop_scope`.
     pub(crate) fn apply_null_narrowing(&mut self, narrowing: &Option<NarrowTest>, entering_then: bool) {
         if let Some(test) = narrowing {
-                let narrowed_ty = if entering_then { &test.then_ty } else { &test.else_ty };
+            let narrowed_ty = if entering_then { &test.then_ty } else { &test.else_ty };
             if let Some(narrowed_ty) = narrowed_ty {
                 match &test.place {
                     NarrowPlace::Ident(name) => {
@@ -2132,7 +2131,7 @@ impl Checker {
                         // leave reads at the whole sum.
                         let info_ty = self.env.lookup(name).map(|i| i.declared_ty.clone().unwrap_or_else(|| i.ty.clone()));
                         if let Some(sum_ty) = info_ty.as_ref().and_then(|t| self.resolve_named_body(t).or_else(|| Some(t.clone()))) {
-                                                if Type::sum_type_eligible(&sum_ty) {
+                            if Type::sum_type_eligible(&sum_ty) {
                                 if matches!(narrowed_ty, Type::Object { .. }) {
                                     self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone() });
                                 }
@@ -2179,6 +2178,20 @@ impl Checker {
     /// type hole. Called AFTER the call's receiver/arguments have been inferred, so any narrowed
     /// read that fed INTO the call (e.g. the `m[k]` receiver of `m[k].push(x)`) already captured
     /// its tightened type — the brief's required ordering for the `addLink` idiom.
+    /// Narrowings entering a function body: a sum-variant hint on a mutable binding from outside does not
+    /// carry in (the body may run after the binding is reassigned); hints on immutable bindings do. Returns
+    /// the outer stack, to be restored when the body has been checked.
+    pub(crate) fn enter_function_narrowings(&mut self) -> Vec<IndexNarrow> {
+        let outer = self.index_narrowings.clone();
+        let mut inner = std::mem::take(&mut self.index_narrowings);
+        inner.retain(|n| match &n.path {
+            PlacePath::Root(name) => self.env.lookup(name).is_some_and(|i| !i.mutable),
+            _ => true,
+        });
+        self.index_narrowings = inner;
+        outer
+    }
+
     pub(crate) fn clear_index_narrowings_after_call(&mut self) {
         // A sum-variant hint on an immutable binding survives a call: the binding cannot be reassigned
         // and a field write never changes the variant.
@@ -3820,7 +3833,7 @@ impl Checker {
                 let t = t.without_null().unwrap_or(t);
                 Type::sum_type_eligible(&t).then_some(t)
             };
-            let declared_sum = declared_root_ty.as_ref().and_then(|t| as_sum(t));
+            let declared_sum = declared_root_ty.as_ref().and_then(as_sum);
             if as_sum(&obj_ty).is_some() || declared_sum.is_some() {
                 let narrowed_key = match (&obj_ty, &typed_key) {
                     (Type::Object { fields, .. }, TypedExpr::StringLit(k, _, _)) if fields.contains_key(k) => Some(k.clone()),

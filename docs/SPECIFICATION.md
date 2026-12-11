@@ -2236,7 +2236,9 @@ The discriminant field cannot be written (it would change the variant), nor a fi
 variant does not declare; to change the variant, rebuild the value (`a = { "k": "nil" }`). A write
 through a place that is still the whole union, or through a nested place (`a["rest"]["v"] = ..`), is a
 compile-time error. The narrowing used for a write is dropped when the identifier is reassigned and,
-for a `var`, after any call (a call could reassign it); re-test the variant after the call.
+for a `var`, after any call (a call could reassign it); re-test the variant after the call. It does not
+carry into a function body for a `var` (the body may run after the `var` is reassigned); a `val` or
+parameter keeps it, since it cannot be reassigned.
 
 ## 20. Errors
 

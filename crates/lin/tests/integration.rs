@@ -55841,6 +55841,38 @@ var a: L = { "k": "cons", "v": 1, "rest": { "k": "nil" } }
     assert!(!err.contains(msg) && err.contains("Int64"), "wrong value type: {err}");
 }
 
+/// #699 review: a closure made while a `var`'s variant hint is active must not keep the hint, since the
+/// var can be reassigned before the closure runs. An immutable binding keeps it (it cannot change variant).
+#[test]
+fn test_sum_variant_hint_does_not_cross_into_a_closure_over_a_var() {
+    let prelude = r#"type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+"#;
+    let err = run_expect_err(&format!(
+        "{prelude}var a: L = {{ \"k\": \"cons\", \"v\": 1, \"rest\": {{ \"k\": \"nil\" }} }}
+var setter = () => null
+if a is Cons then
+  setter = () => a[\"v\"] = 5
+a = {{ \"k\": \"nil\" }}
+setter()
+"
+    ));
+    assert!(err.contains("cannot assign to a field of a sum-typed value"), "got: {err}");
+    let out = run(&format!(
+        "import {{ print }} from \"std/io\"
+import {{ toString }} from \"std/string\"
+{prelude}val a: L = {{ \"k\": \"cons\", \"v\": 1, \"rest\": {{ \"k\": \"nil\" }} }}
+var setter = () => null
+if a is Cons then
+  setter = () => a[\"v\"] = 5
+setter()
+print(toString(a[\"v\"]))
+"
+    ));
+    assert_eq!(out, vec!["5"]);
+}
+
 /// #699: a field write to a sum-typed place narrowed to one variant (by `is`, a `match` arm or a
 /// discriminant test) writes into the node itself; the write is visible through the place and through
 /// any other binding of the same value, exactly like a record field write.
