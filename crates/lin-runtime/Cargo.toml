@@ -9,6 +9,9 @@ default = ["mimalloc-allocator"]
 mimalloc-allocator = ["dep:mimalloc", "dep:libmimalloc-sys"]
 # Testing only: counting allocator that prints live allocation counts at exit (leak oracle).
 leak-count = []
+# Atomic shared-refcount paths for values reachable from module globals (#673). Built as the
+# `lin-runtime-shared` crate (liblin_runtime_shared.a); the plain runtime leaves it off.
+shared-rc = []
 # ASan runtime only: keep frozen graph roots reachable so LeakSanitizer does not report them.
 lsan-roots = []
 

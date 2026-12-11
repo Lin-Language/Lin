@@ -265,6 +265,19 @@ pub fn check(opts: &CheckOptions) -> Result<Vec<lin_common::Diagnostic>, Compile
 }
 
 pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
+    // A destination-passing fact the post-RC IR does not bear out unwinds with `dps::Mismatch`; build again with
+    // the pass off rather than fail a valid program.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile_once(opts))) {
+        Ok(r) => r,
+        Err(payload) if payload.is::<lin_ir::dps::Mismatch>() => {
+            lin_ir::dps::disable();
+            compile_once(opts)
+        }
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
     let CheckedFrontEnd {
         source,
         module_name,
@@ -307,6 +320,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
     // instrumented (stdlib import sources are not tracked, so they pass `None` below).
     let context = Context::create();
     let mut cg = Codegen::new(&context, &module_name, opts.coverage, opts.debug);
+    let mut spawns_threads = false;
 
     // DWARF (--debug): register the main module's source for line-table emission. Use the canonical
     // absolute path so the debugger can locate the `.lin` file. No-op without `--debug`.
@@ -430,6 +444,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // per-return conventions. When `LIN_OWNERSHIP_SHADOW` is set, the verifier runs over the lowered
         // IR and hard-rejects UnauditedIntrinsic violations (also enforced by codegen verify_module).
         lin_ir::union_roundtrip::run(&mut ir_module);
+        lin_ir::dead_union_result::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);
         if std::env::var("LIN_OWNERSHIP_SHADOW").is_ok() {
             emit_ownership_shadow_report(&ir_module, &opts.source_path.to_string_lossy());
@@ -446,6 +461,8 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
             let mods: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();
             lin_ir::box_shell::whole_program_alias_facts(&mods)
         };
+        spawns_threads = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).any(module_spawns_threads);
+        cg.set_seal_globals(spawns_threads);
         for (path, ir) in staged {
             let imp_module = imported_modules.get(path).unwrap();
             let src = if opts.coverage { import_sources.get(path) } else { None };
@@ -463,6 +480,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // Sealed-records Stage 4: mark non-escaping all-scalar sealed-record constructions for
         // stack allocation AND suppress their Retain/Release emission (see lin_ir::escape). Runs
         // after RC elision so it sees and removes the surviving Retain/Release on stack values.
+        lin_ir::dps::run(&mut ir_module, &cg.import_ret_alias);
         lin_ir::escape::analyze(&mut ir_module);
         // Stack-allocate non-escaping `var` cells (entry-block alloca instead of lin_alloc) so
         // mem2reg/LICM/bounds_elide are not defeated by an opaque heap pointer in hot loops.
@@ -523,7 +541,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // inliner can see every runtime body and cancel box/unbox/RC pairs.
         // Default build is unchanged; only the flag-on path differs.
         if std::env::var_os("LIN_BC_RUNTIME").is_some() {
-            match find_runtime_bc() {
+            match find_runtime_bc(spawns_threads) {
                 Some(bc_path) => {
                     match std::fs::read(&bc_path) {
                         Ok(bc_bytes) => {
@@ -538,7 +556,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
                 None => {
                     eprintln!("Warning: LIN_BC_RUNTIME set but no runtime bitcode found.");
                     eprintln!("  Build it first:");
-                    eprintln!("  RUSTFLAGS=\"--emit=llvm-bc -C codegen-units=1 -C opt-level=2\" cargo build -p lin-runtime");
+                    eprintln!("  RUSTFLAGS=\"--emit=llvm-bc -C codegen-units=1 -C opt-level=2\" cargo build -p lin-runtime -p lin-runtime-shared");
                 }
             }
         }
@@ -578,7 +596,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
     }
 
     // 8. Link with runtime and any foreign libraries
-    link(&obj_path, &opts.output_path, &foreign_libs, opts.coverage, &opts.pgo, opts.debug)?;
+    link(&obj_path, &opts.output_path, &foreign_libs, opts.coverage, &opts.pgo, opts.debug, spawns_threads)?;
 
     // Clean up the .o file — but KEEP it for debug builds. On Linux lldb reads DWARF from the linked
     // binary, but on macOS the debug map points lldb at the individual .o, so removing it breaks
@@ -1924,7 +1942,7 @@ fn sanitize_address_enabled() -> bool {
     matches!(std::env::var("LIN_SANITIZE").as_deref(), Ok("address"))
 }
 
-fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: bool, pgo: &PgoMode, debug: bool) -> Result<(), CompileError> {
+fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: bool, pgo: &PgoMode, debug: bool, shared_runtime: bool) -> Result<(), CompileError> {
     let pgo_gen = matches!(pgo, PgoMode::Generate);
 
     // Pick the link path (ADR-089): the embedded lld + bundled static-musl sysroot when installed
@@ -1953,7 +1971,7 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     let choice = toolchain::choose_linker(pref, cfg!(target_os = "linux"), system_reason, status)
         .map_err(CompileError::Link)?;
     let bundled_problem = match choice {
-        toolchain::LinkerChoice::Bundled(tc) => return link_bundled(&tc, obj_path, output_path),
+        toolchain::LinkerChoice::Bundled(tc) => return link_bundled(&tc, obj_path, output_path, shared_runtime),
         toolchain::LinkerChoice::System { bundled_problem } => bundled_problem,
     };
     if let Some(problem) = &bundled_problem {
@@ -1961,7 +1979,10 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     }
 
     // Find the lin-runtime static library.
-    let runtime_lib = find_runtime_lib()?;
+    let runtime_lib = match find_runtime_lib()? {
+        Some(plain) if shared_runtime => Some(shared_runtime_lib(&plain)?),
+        other => other,
+    };
 
     // The default link driver is the system `cc` (typically gcc). For coverage or PGO-GEN we
     // instead drive the link through clang, because the LLVM profile runtime
@@ -2143,8 +2164,8 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
 /// executable; needs no system C compiler. The runtime archive is the toolchain's own musl build
 /// (`<toolchain>/sysroot/liblin_runtime.a`) — `LIN_RUNTIME_LIB` / `find_runtime_lib()` locate the
 /// HOST (glibc) runtime for the system-`cc` path and are deliberately not consulted here.
-fn link_bundled(tc: &toolchain::BundledToolchain, obj_path: &Path, output_path: &Path) -> Result<(), CompileError> {
-    let mut cmd = tc.link_command(obj_path, output_path);
+fn link_bundled(tc: &toolchain::BundledToolchain, obj_path: &Path, output_path: &Path, shared_runtime: bool) -> Result<(), CompileError> {
+    let mut cmd = tc.link_command(obj_path, output_path, shared_runtime);
     log_link_command(&cmd);
     let output = cmd.output().map_err(|e| {
         CompileError::Link(format!(
@@ -2412,6 +2433,51 @@ Run scripts/build-asan-runtime.sh from the Lin repo (or set LIN_ASAN_RUNTIME_LIB
     )))
 }
 
+/// The runtime flavour with atomic shared refcounts (`lin-runtime-shared`), for a program that spawns
+/// threads: `LIN_RUNTIME_LIB_SHARED` if set (it must exist), else `liblin_runtime_shared.a` next to the
+/// plain archive that was selected. Never falls back to the plain archive: its refcounts are not
+/// atomic, so a threaded program linked against it can corrupt a value shared through a module global.
+fn shared_runtime_lib(plain: &Path) -> Result<PathBuf, CompileError> {
+    if let Ok(p) = std::env::var("LIN_RUNTIME_LIB_SHARED") {
+        let path = PathBuf::from(&p);
+        if path.exists() {
+            return Ok(path);
+        }
+        return Err(CompileError::Link(format!("LIN_RUNTIME_LIB_SHARED={} does not exist", p)));
+    }
+    let sibling = plain.with_file_name("liblin_runtime_shared.a");
+    if sibling.exists() {
+        // The two archives come from one build (`cargo build -p lin-runtime -p lin-runtime-shared`). A
+        // shared archive much older than the plain one beside it was not rebuilt with it.
+        let canonical = plain.with_file_name("liblin_runtime.a");
+        let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if let (Some(p), Some(s)) = (mtime(&canonical), mtime(&sibling)) {
+            if shared_archive_is_stale(p, s) {
+                return Err(CompileError::Link(format!(
+                    "{} is older than {}: the shared-refcount runtime was not rebuilt with it. \
+Run `cargo build -p lin-runtime -p lin-runtime-shared`",
+                    sibling.display(),
+                    canonical.display()
+                )));
+            }
+        }
+        return Ok(sibling);
+    }
+    Err(CompileError::Link(format!(
+        "this program runs code on other threads and needs the shared-refcount runtime, but {} was not found. \
+Build it with `cargo build -p lin-runtime-shared` (or set LIN_RUNTIME_LIB_SHARED)",
+        sibling.display()
+    )))
+}
+
+/// How much older than the plain archive the shared one may be before it counts as stale: both are
+/// written by one cargo invocation, whose two crates finish at different times.
+const SHARED_ARCHIVE_SLACK: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn shared_archive_is_stale(plain: std::time::SystemTime, shared: std::time::SystemTime) -> bool {
+    plain.duration_since(shared).map_or(false, |lag| lag > SHARED_ARCHIVE_SLACK)
+}
+
 fn find_runtime_lib() -> Result<Option<PathBuf>, CompileError> {
     // 0a. LIN_SANITIZE=address: an explicit LIN_RUNTIME_LIB still wins (deliberate choice, e.g. the
     //     leak-count runtime); if it is set but missing that is an error. Otherwise the ASan runtime
@@ -2494,7 +2560,15 @@ fn find_runtime_lib_default() -> Option<PathBuf> {
 /// `RUSTFLAGS="--emit=llvm-bc -C codegen-units=1"`. The `.bc` file lands in
 /// `target/{profile}/deps/lin_runtime-<hash>.bc`. We glob for any file whose
 /// name starts with `lin_runtime` and ends with `.bc` in the standard deps dirs.
-fn find_runtime_bc() -> Option<PathBuf> {
+/// Whether `file` is rustc bitcode of the runtime flavour wanted: `lin_runtime-<hash>…` for the plain
+/// runtime, `lin_runtime_shared-<hash>…` for the shared-refcount one (a bare `lin_runtime` prefix would
+/// also match the other crate).
+fn runtime_bc_matches(file: &str, shared: bool) -> bool {
+    let stem = if shared { "lin_runtime_shared-" } else { "lin_runtime-" };
+    file.starts_with(stem) && file.ends_with(".bc")
+}
+
+fn find_runtime_bc(shared: bool) -> Option<PathBuf> {
     // Explicit override takes priority.
     if let Ok(p) = std::env::var("LIN_RUNTIME_BC") {
         let path = PathBuf::from(p);
@@ -2531,7 +2605,7 @@ fn find_runtime_bc() -> Option<PathBuf> {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if name_str.starts_with("lin_runtime") && name_str.ends_with(".bc") {
+                if runtime_bc_matches(&name_str, shared) {
                     // Pick the most-recently-modified .bc if multiple exist (stale CGU artefacts).
                     if let Ok(meta) = entry.metadata() {
                         if let Ok(mt) = meta.modified() {
@@ -2664,5 +2738,42 @@ some trailing note";
         let lines = select_link_detail_lines(raw);
         assert!(lines.iter().any(|l| l.contains("error: linker command failed")));
         assert!(!lines.iter().any(|l| l.contains("warning")));
+    }
+}
+
+/// True when the module calls a thread-spawning concurrency intrinsic.
+fn module_spawns_threads(m: &lin_ir::LinModule) -> bool {
+    use lin_ir::ir::Instruction;
+    m.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| b.instructions.iter()).any(|i| {
+        matches!(i, Instruction::CallIntrinsic { intrinsic, .. } if intrinsic.spawns_threads())
+    })
+}
+
+#[cfg(test)]
+mod shared_archive_tests {
+    use super::shared_archive_is_stale;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn a_shared_archive_far_older_than_the_plain_one_is_stale() {
+        let now = SystemTime::now();
+        assert!(!shared_archive_is_stale(now, now));
+        assert!(!shared_archive_is_stale(now, now + Duration::from_secs(5)));
+        assert!(!shared_archive_is_stale(now, now - Duration::from_secs(60)));
+        assert!(shared_archive_is_stale(now, now - Duration::from_secs(3600)));
+    }
+}
+
+#[cfg(test)]
+mod runtime_bc_tests {
+    use super::runtime_bc_matches;
+
+    #[test]
+    fn each_runtime_flavour_matches_only_its_own_bitcode() {
+        assert!(runtime_bc_matches("lin_runtime-0123abcd.bc", false));
+        assert!(!runtime_bc_matches("lin_runtime_shared-0123abcd.bc", false));
+        assert!(runtime_bc_matches("lin_runtime_shared-0123abcd.bc", true));
+        assert!(!runtime_bc_matches("lin_runtime-0123abcd.bc", true));
+        assert!(!runtime_bc_matches("lin_runtime-0123abcd.o", false));
     }
 }

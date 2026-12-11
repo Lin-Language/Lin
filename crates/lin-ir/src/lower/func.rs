@@ -311,6 +311,7 @@ pub(crate) fn lower_function_expr_with_id(
     ctx: &mut LowerCtx,
 ) -> Temp {
     let forced_ret = forced_ret.as_ref();
+    let self_slot = ctx.pending_self_slot.take();
     // The safe-callback context describes how THIS closure value is consumed (a synchronous
     // combinator argument), not how closures nested in its body are: a closure created inside the
     // body may be returned or stored. Lower the body with the context cleared and restore it for
@@ -372,6 +373,7 @@ pub(crate) fn lower_function_expr_with_id(
         created_cells: Vec::new(),
         nonneg_range_ivs: std::collections::HashSet::new(),
         local_fn_exprs: HashMap::new(),
+        self_call: None,
     };
 
     // Add entry block. Tag it with the function body's span so coverage records a
@@ -451,6 +453,13 @@ pub(crate) fn lower_function_expr_with_id(
     } else {
         ret_type.clone()
     };
+    inner_builder.self_call = self_slot.map(|slot| super::SelfCall {
+        slot,
+        fid,
+        is_closure,
+        params: params.iter().map(|p| p.ty.clone()).collect(),
+        ret: effective_ret_pre.clone(),
+    });
     // RETURN-position UNBOXED-SUM fast path (unboxed-sumtype Stage 2). When the body IS a sum-type
     // construction LITERAL whose effective return type is a sum type, construct the packed `SumNode`
     // DIRECTLY (`try_lower_sum_literal`, which also pushes the per-variant expected type into each
@@ -827,6 +836,25 @@ pub(crate) fn lower_function_expr_with_id(
                 builder.alloc_temp(cap.ty.clone())
             }
         });
+        // A capture of a union slot NARROWED to a concrete member (`if r is Tree then
+        // for(xs, k => r["kids"])`: `r` stored as the `Tree | Error` box, captured at `Tree`) is
+        // read through the ordinary narrowing `LocalGet`, so the env holds the member's
+        // representation the closure body reads it at. Storing the box itself made the body
+        // read the box header as the sealed struct (a garbage length / segfault, #737). The read
+        // is owned and released at scope exit; the owning-capture logic below takes the env's +1.
+        let base = match builder.temp_types.get(&base).cloned() {
+            Some(stored)
+                if !cap.is_mutable
+                    && builder.slots.contains_key(&cap.outer_slot)
+                    && stored != cap.ty
+                    && is_union_ty(&stored)
+                    && !is_union_ty(&cap.ty) =>
+            {
+                let read = TypedExpr::LocalGet { slot: cap.outer_slot, ty: cap.ty.clone(), span: body.span() };
+                lower_expr(&read, builder, ctx)
+            }
+            _ => base,
+        };
         // Mutable-cell captures (the var-by-reference cell pointer) stay borrow-only — the cell
         // has its own MakeCell/FreeCell/escaping-cell lifecycle, so the env must NOT own it.
         if cap.is_mutable {

@@ -96,12 +96,16 @@ fn runtime_stamp() {
     let workspace = crates.parent().unwrap().to_path_buf();
 
     let mut files = Vec::new();
-    for krate in ["lin-runtime", "lin-common"] {
+    // `lin-runtime-shared` compiles `lin-runtime`'s sources, so only its manifest is its own input;
+    // naming a `src` directory it does not have would make cargo rerun this script on every build.
+    for (krate, has_src) in [("lin-runtime", true), ("lin-runtime-shared", false), ("lin-common", true)] {
         let root = crates.join(krate);
-        // A directory rerun-if-changed makes cargo rescan the whole tree for modifications.
-        println!("cargo:rerun-if-changed={}", root.join("src").display());
+        if has_src {
+            // A directory rerun-if-changed makes cargo rescan the whole tree for modifications.
+            println!("cargo:rerun-if-changed={}", root.join("src").display());
+            collect_files(&root.join("src"), &mut files);
+        }
         println!("cargo:rerun-if-changed={}", root.join("Cargo.toml").display());
-        collect_files(&root.join("src"), &mut files);
         files.push(root.join("Cargo.toml"));
     }
     let lock = workspace.join("Cargo.lock");

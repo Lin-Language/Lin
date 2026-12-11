@@ -341,6 +341,7 @@ pub fn whole_program_alias_facts(modules: &[&LinModule]) -> HashMap<String, bool
         if any || !found {
             facts.insert(ANY_ALIAS_KEY.to_string(), any || found);
             facts.extend(heap_mutator_facts(modules));
+            facts.extend(crate::dps::fresh_facts(modules));
             return facts;
         }
         any = true;
