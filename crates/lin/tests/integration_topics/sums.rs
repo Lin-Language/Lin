@@ -3,6 +3,46 @@
 #[allow(unused_imports)]
 use super::*;
 
+// #826: a sum node assigned into an element of an `AnyVal[]` (or any array of boxes) is boxed like a
+// pushed one; the bare node pointer used to be stored in the slot and printed as an integer.
+#[test]
+fn test_sum_node_assigned_into_an_anyval_array_element_is_boxed() {
+    let src = r##"import { print } from "std/io"
+type Circle = { "k": "circle", "r": Int32 }
+type Sq = { "k": "sq", "s": Int32 }
+type Shape = Circle | Sq
+val mk = (r: Int32): Shape => { "k": "circle", "r": r }
+val s = mk(1)
+val anys: AnyVal[] = [1, "a", mk(3)]
+anys[0] = s
+anys[1] = mk(5)
+anys[-1] = mk(9)
+print(anys)
+print(s)
+val maybe: (Shape | Null)[] = [null, mk(2)]
+maybe[0] = mk(4)
+maybe[1] = null
+print(maybe)
+val mixed: (Int32 | String)[] = [1, "b"]
+mixed[0] = 7
+print(mixed)
+"##;
+    let expected = run(src);
+    assert_eq!(
+        expected,
+        vec![
+            r#"[{"k": "circle", "r": 1}, {"k": "circle", "r": 5}, {"k": "circle", "r": 9}]"#,
+            r#"{"k": "circle", "r": 1}"#,
+            r#"[{"k": "circle", "r": 4}, null]"#,
+            r#"[7, "b"]"#,
+        ]
+    );
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
 // #807: a local narrowed to ONE variant of a sum whose variants have nullable sum children, passed to
 // a parameter of the sum (or `S | Null`), is the same node. It used to be converted into the variant
 // record and back, which rc_insert could not model for a variant with nullable sum children.
