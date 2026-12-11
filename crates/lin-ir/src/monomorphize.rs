@@ -2946,7 +2946,11 @@ fn collect_generic_aliases(
     while changed {
         changed = false;
         for stmt in stmts {
-            if let TypedStmt::Val { slot, value: TypedExpr::LocalGet { slot: src, .. }, .. } = stmt {
+            if let TypedStmt::Val { slot, value: TypedExpr::LocalGet { slot: src, .. }, ty, .. } = stmt {
+                // A binding annotated with a nullable function type holds a value (instantiated where it is bound), not a name for the generic.
+                if nullable_function_member(ty).is_some() {
+                    continue;
+                }
                 let target = if generics.contains_key(src) {
                     Some(*src)
                 } else {
@@ -3298,6 +3302,19 @@ fn rewrite_block(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
 }
 
 fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
+    // A generic function named where the context fixes its type: the value of an assignment to an annotated
+    // `var`, and the tail of a function whose return type is (an array of, a nullable) function type.
+    match expr {
+        TypedExpr::LocalSet { value, ty, .. } if has_generic_value_ref(value, state) => {
+            let ty = ty.clone();
+            instantiate_in_value(value, &ty, state);
+        }
+        TypedExpr::Function { body, ret_type, .. } if has_generic_value_ref(body, state) => {
+            let ret = ret_type.clone();
+            instantiate_in_value(body, &ret, state);
+        }
+        _ => {}
+    }
     if matches!(expr, TypedExpr::Block { .. }) {
         return rewrite_block(expr, state);
     }
@@ -4075,11 +4092,23 @@ fn has_generic_value_ref(e: &TypedExpr, state: &MonoState<'_>) -> bool {
     }
 }
 
+/// `F | Null` (a nullable function type) is the type of a value that, when present, is an `F`: the function type a
+/// generic function reference placed there is instantiated at.
+fn nullable_function_member(ty: &Type) -> Option<&Type> {
+    let Type::Union(ms) = ty else { return None };
+    let mut non_null = ms.iter().filter(|m| !matches!(m, Type::Null));
+    match (non_null.next(), non_null.next()) {
+        (Some(f @ Type::Function { .. }), None) if ms.iter().any(|m| matches!(m, Type::Null)) => Some(f),
+        _ => None,
+    }
+}
+
 /// Instantiate every generic function reference in the value positions of `e` (the value itself, the
 /// branches of an `if`, a block's tail, the elements of an array literal) at the function type the
 /// context `expected` requires. A position whose expected type is not concrete is left for the
 /// first-class-value diagnostic.
 fn instantiate_in_value(e: &mut TypedExpr, expected: &Type, state: &mut MonoState<'_>) {
+    let expected = nullable_function_member(expected).unwrap_or(expected);
     match e {
         TypedExpr::LocalGet { slot, .. } => {
             let gslot = if state.generics.contains_key(slot) {

@@ -158,12 +158,52 @@ fn test_generic_function_value_without_a_fixed_type_is_a_check_error() {
     }
 }
 
+/// A generic function named where the context fixes its type: a function's declared return type (an array of
+/// function types, a function type given to branches), an assignment to an annotated `var`, a nullable function
+/// type (a binding, a parameter).
 #[test]
-fn test_generic_call_result_without_a_fixed_type_is_a_check_error() {
-    let prelude = "import { print } from \"std/io\"\nimport { length } from \"std/array\"\nval alloc = <T>(n: Int32): (T | Null)[] => []\n";
-    let err = run_expect_err(&format!("{prelude}val a = alloc(3)\nprint(length(a))\n"));
-    assert!(err.contains("cannot infer a concrete type for the type parameter(s) of generic function 'alloc'"), "got: {err}");
-    assert!(err.contains("annotate the binding"), "got: {err}");
-    let out = run(&format!("{prelude}val a: (Int32 | Null)[] = alloc(3)\nprint(length(a))\n"));
-    assert_eq!(out, vec!["0"]);
+fn test_generic_function_value_is_instantiated_in_return_assignment_and_nullable_positions() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+val isBig = <T>(x: T): Boolean => true
+val mk = (): ((Int32) => Boolean)[] => [isBig]
+print(toString(mk()[0](1)))
+var f: (Int32) => Boolean = isBig
+val c = true
+f = if c then isBig else isBig
+print(toString(f(2)))
+val nf: ((Int32) => Boolean) | Null = isBig
+val takes = (g: ((Int32) => Boolean) | Null): Boolean => g != null
+print(toString(takes(isBig)))
+val pick = (b: Boolean): (Int32) => Boolean => if b then isBig else isBig
+print(toString(pick(true)(3)))
+"##);
+    assert_eq!(out, vec!["true", "true", "true", "true"]);
+}
+
+/// A generic result whose type parameter is fixed only by a later use, by the enclosing return type, or not
+/// needed at all builds and runs (so `check` must not reject it).
+#[test]
+fn test_generic_call_result_fixed_by_context_is_not_rejected() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+val alloc = <T>(n: Int32): T[] => []
+val g = (): Int32[] =>
+  val a = alloc(3)
+  a
+val h = (): Int32 =>
+  val a = alloc(3)
+  length(a)
+val b: Int32[] = alloc(2)
+val outer = <U>(n: Int32): U[] =>
+  val a = alloc(n)
+  a
+val o: Int32[] = outer(2)
+print(toString(g()))
+print(toString(h()))
+print(toString(b))
+print(toString(o))
+"##);
+    assert_eq!(out, vec!["[]", "0", "[]", "[]"]);
 }

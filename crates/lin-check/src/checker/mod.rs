@@ -35,6 +35,7 @@ pub(crate) struct CheckerSnapshot {
     solved_log: usize,
     consumed_streams: std::collections::HashSet<usize>,
     index_narrowings: Vec<crate::checker::expr::IndexNarrow>,
+    function_typed_context: bool,
 }
 
 pub struct Checker {
@@ -796,6 +797,7 @@ impl Checker {
             // An attempt containing a call CLEARS the caller's index-place narrowings
             // (`clear_index_narrowings_after_call`); restore them so the retry sees `m[k]` narrowed.
             index_narrowings: self.index_narrowings.clone(),
+            function_typed_context: self.function_typed_context,
         }
     }
 
@@ -820,6 +822,7 @@ impl Checker {
         }
         self.consumed_streams = snap.consumed_streams;
         self.index_narrowings = snap.index_narrowings;
+        self.function_typed_context = snap.function_typed_context;
     }
 
     /// Bind type variable `id` (first binding wins) and log it so a discarded speculative attempt

@@ -365,10 +365,6 @@ impl Checker {
                     _ => {}
                 }
 
-                if type_ann.is_none() {
-                    self.reject_uninferable_generic_result(value, &ty)?;
-                }
-
                 // Record the binding name span for LSP semantic colouring (function vs variable).
                 if let lin_parse::ast::Pattern::Ident(name, name_span) = pattern {
                     self.check_shadowing(name, *name_span);

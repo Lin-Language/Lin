@@ -202,6 +202,14 @@ impl Checker {
     }
 
     pub(crate) fn check_expr(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        let in_fn_ctx = self.function_typed_context || type_mentions_function(expected);
+        let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, in_fn_ctx);
+        let r = self.check_expr_in_context(expr, expected);
+        self.function_typed_context = prev_fn_ctx;
+        r
+    }
+
+    fn check_expr_in_context(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         if expected.is_any_val() && matches!(expr, Expr::Object(..) | Expr::Array(..)) && !self.dynamic_literal {
             self.dynamic_literal = true;
             let r = self.check_expr(expr, expected);
@@ -827,18 +835,13 @@ impl Checker {
         // (non-`TypeVar`) type — and restore the previous value afterwards (calls nest).
         let set_expected_call_result = matches!(expr, Expr::Call { .. } | Expr::DotCall { .. })
             && !matches!(expected, Type::TypeVar(_));
-        let in_fn_ctx = self.function_typed_context || type_mentions_function(expected);
-        let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, in_fn_ctx);
         let inferred = if set_expected_call_result {
             let saved = self.expected_call_result.replace(expected.clone());
             let r = self.infer_expr(expr);
             self.expected_call_result = saved;
-            self.function_typed_context = prev_fn_ctx;
             r?
         } else {
-            let r = self.infer_expr(expr);
-            self.function_typed_context = prev_fn_ctx;
-            r?
+            self.infer_expr(expr)?
         };
         // Contextual integer widening (ADR-096): compute integer arithmetic in the wider expected
         // type rather than at the operands' width and widening only the result. Must run BEFORE the
@@ -5021,7 +5024,7 @@ mod tests {
 }
 
 /// Does `ty` mention a function type anywhere (an array of callbacks, a record of them, a function itself)?
-fn type_mentions_function(ty: &Type) -> bool {
+pub(crate) fn type_mentions_function(ty: &Type) -> bool {
     match ty {
         Type::Function { .. } => true,
         Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => type_mentions_function(t),
