@@ -409,10 +409,8 @@ impl<'ctx> Codegen<'ctx> {
                     // Fall through to `lin_push_dyn`, which handles TAG_RECORD→0xFD correctly.
                     // This case arises inside the monomorphized stdlib flatMap body, where the inner
                     // `x` param retains an unresolved inference TypeVar from the stdlib AST.
-                    if let Some(arr_repr) = arg_reprs.first() {
-                        let elem_is_packed = arg_reprs.get(1)
-                            .map_or(false, |r| r.packed_struct_fields().is_some());
-                        if arr_repr.packed_sealed_array_layout().is_some() && elem_is_packed {
+                    if let (Some(arr_repr), Some(elem_repr)) = (arg_reprs.first(), arg_reprs.get(1)) {
+                        if lin_ir::rc_insert::push_takes_over_packed_elem(arr_repr, elem_repr) {
                             // 0xFD pointer-backed array: the array takes over the element's reference (the pass
                             // consumes the operand; `push_takes_over_packed_elem`).
                             let push_fn = self.get_or_declare_fn(
