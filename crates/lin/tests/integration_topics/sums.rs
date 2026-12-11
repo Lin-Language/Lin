@@ -53,6 +53,9 @@ fn test_discarded_match_result_is_not_boxed() {
     let many = leak_counts_with_leak_runtime_env(&DISCARDED_MATCH_RESULT_SRC.replace("range(0, 400)", "range(0, 800)"), "disc_match_b", &[]);
     if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
         assert_eq!(live_a, live_b, "discarded match results leaked per iteration");
+    }
+}
+
 // #813: a sum value stored into an integer-keyed map is materialised into a boxed map like a
 // string-keyed store; the raw node used to be stored as if it were a box and failed to read back.
 #[test]
