@@ -203,6 +203,7 @@ val e: {{ Int32: String }} = {{}}
 var h: String[] | {{ Int32: String }} = e
 range(0, {n}).for(i => h[0] = "y${{toString(i)}}")
 "#), "union_arr_heap_write_map");
+}
 
 #[test]
 fn test_anyval_record_narrowed_into_a_typed_map_does_not_leak_per_call() {
