@@ -27,7 +27,7 @@ use lin_common::tags::MAX_DROP_DEPTH;
 /// The cleanup block of the instructions that unwind while holding the same references: it releases them and
 /// resumes the unwind. `used` is set when some `invoke` was routed to it; an unused block is deleted.
 pub(crate) struct UnwindPad<'ctx> {
-    pub key: Vec<(usize, u32, bool)>,
+    pub key: Vec<(usize, u32, bool, Option<bool>)>,
     pub block: inkwell::basic_block::BasicBlock<'ctx>,
     pub used: std::rc::Rc<std::cell::Cell<bool>>,
     pub items: Vec<UnwindItem<'ctx>>,
@@ -43,6 +43,8 @@ pub(crate) struct UnwindItem<'ctx> {
     pub repr: Repr,
     pub count: u32,
     pub shell: bool,
+    /// A cell the frame made and has not freed (`Some(stack)`; `ty` is its contents): released as `FreeCell` does.
+    pub cell: Option<bool>,
 }
 
 impl<'ctx> Codegen<'ctx> {
@@ -76,6 +78,19 @@ impl<'ctx> Codegen<'ctx> {
             let personality = self.eh_personality();
             let lp = self.builder.build_landing_pad(lp_ty, personality, &[], true, "unwind_lp").unwrap();
             for item in &pad.items {
+                if let Some(stack) = item.cell {
+                    if stack {
+                        if Self::ty_is_concrete_rc(&item.ty) || Self::is_union_type(&item.ty) {
+                            let llvm_ty = self.llvm_type(&item.ty);
+                            let old = self.builder.load(llvm_ty, item.val.into_pointer_value(), "unwind_cell_final");
+                            self.emit_release(old, &item.ty);
+                        }
+                    } else {
+                        let rel_fn = self.get_or_declare_fn("lin_cell_release", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                        self.builder.call(rel_fn, &[item.val.into_pointer_value().into()], "");
+                    }
+                    continue;
+                }
                 if let Some(f) = item.release_fn {
                     self.builder.call(f, &[item.val.into()], "");
                     continue;
@@ -107,7 +122,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         let outer = super::builder_ext::unwind_site();
         // `ty` and `repr` are never read: an item with a `release_fn` is released by calling it, not by type.
-        let mut items = vec![UnwindItem { val, release_fn: Some(release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false }];
+        let mut items = vec![UnwindItem { val, release_fn: Some(release_fn), ty: Type::Null, repr: Repr::Unknown, count: 1, shell: false, cell: None }];
         items.extend(self.unwind_items.iter().cloned());
         let block = self.context.append_basic_block(llvm_fn, "unwind");
         let used = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -943,7 +958,7 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         llvm_fn: FunctionValue<'ctx>,
         owns_flag: PointerValue<'ctx>,
-        val: PointerValue<'ctx>,
+        val: BasicValueEnum<'ctx>,
         ty: &Type,
         repr: &Repr,
         label: &str,
@@ -954,7 +969,7 @@ impl<'ctx> Codegen<'ctx> {
         let cont_bb = self.context.append_basic_block(llvm_fn, &format!("{label}cont"));
         self.builder.conditional_branch(owned, rel_bb, cont_bb);
         self.builder.position_at_end(rel_bb);
-        self.emit_release_repr(val.into(), ty, repr);
+        self.emit_release_repr(val, ty, repr);
         self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
     }
@@ -971,10 +986,10 @@ impl<'ctx> Codegen<'ctx> {
     ) {
         for (i, (t, ty)) in func.params.iter().enumerate() {
             let (Some(Some(owns)), Some(slot)) = (tco_owns.get(i), param_allocs.get(i)) else { continue };
-            let slot_val = self.builder.load(self.llvm_type(ty), *slot, "tco_fslot");
-            if slot_val.is_pointer_value() {
+            let slot_val = self.builder.load(self.slot_type(ty), *slot, "tco_fslot");
+            if slot_val.is_pointer_value() || slot_val.is_struct_value() {
                 let repr = func.repr_of(*t).clone();
-                self.emit_tco_release_owned(llvm_fn, *owns, slot_val.into_pointer_value(), ty, &repr, "tco_frel");
+                self.emit_tco_release_owned(llvm_fn, *owns, slot_val, ty, &repr, "tco_frel");
             }
         }
     }
@@ -986,6 +1001,10 @@ impl<'ctx> Codegen<'ctx> {
     /// raw nullable pointer (#575 review). Every other repr defers to the static-type [`emit_release`], whose
     /// boxed releaser for the type is the right one.
     pub(crate) fn emit_release_repr(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, repr: &Repr) {
+        if let (Repr::FlatBox { scalar }, true) = (repr, val.is_struct_value()) {
+            self.fb_release(val.into_struct_value(), scalar);
+            return;
+        }
         if !val.is_pointer_value() { return; }
         match repr {
             // PACKED sealed record → packed struct release (decrement rc, free on zero, per-heap-field
@@ -1043,7 +1062,7 @@ impl<'ctx> Codegen<'ctx> {
             // A boxed slot (Opaque): the box is a TaggedVal/LinMap whose release is the
             // tag-dispatched one. Fall through to the type-based dispatch which already picks the right
             // boxed releaser for the static type (object/array/tagged/map/closure/stream).
-            Repr::Boxed(_) | Repr::FlatScalar(_) | Repr::FlatNullable { .. } | Repr::Unknown | Repr::Bottom => {}
+            Repr::Boxed(_) | Repr::FlatScalar(_) | Repr::FlatNullable { .. } | Repr::FlatBox { .. } | Repr::Unknown | Repr::Bottom => {}
         }
         self.emit_release(val, ty);
     }

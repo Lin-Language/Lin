@@ -1,0 +1,213 @@
+//! Codegen for the `{ i8 tag, i64 payload }` pair held by `Repr::FlatBox` (`lin_ir::flat_box`).
+//!
+//! The pair owns a +1 on `payload` exactly when `tag` is not the scalar's tag. A borrowed read of
+//! it (a pattern test, an unbox) goes through a stack `TaggedVal` view; only a conversion to a
+//! boxed temp allocates.
+
+use inkwell::values::{BasicValueEnum, IntValue, PointerValue, StructValue};
+
+use lin_check::types::Type;
+use lin_common::tags::*;
+
+use super::builder_ext::BuilderExt;
+use super::Codegen;
+
+impl<'ctx> Codegen<'ctx> {
+    /// The scalar of a pair-eligible `Scalar | Object` type.
+    pub(crate) fn flat_box_scalar_type(ty: &Type) -> Option<Type> {
+        lin_ir::flat_box::flat_box_scalar(ty).cloned()
+    }
+
+    /// The LLVM type of a parameter slot or temp of static type `ty`: the pair for a pair-eligible type.
+    pub(crate) fn slot_type(&self, ty: &Type) -> inkwell::types::BasicTypeEnum<'ctx> {
+        if Self::flat_box_scalar_type(ty).is_some() {
+            self.fb_struct_type().into()
+        } else {
+            self.llvm_type(ty)
+        }
+    }
+
+    pub(crate) fn fb_struct_type(&self) -> inkwell::types::StructType<'ctx> {
+        self.context.struct_type(&[self.context.i8_type().into(), self.context.i64_type().into()], false)
+    }
+
+    /// The box tag a scalar of type `s` carries when boxed.
+    pub(crate) fn fb_scalar_tag(s: &Type) -> u8 {
+        match s {
+            Type::Int32 => TAG_INT32,
+            Type::Float64 => TAG_FLOAT64,
+            _ => TAG_INT64,
+        }
+    }
+
+    pub(crate) fn fb_make(&self, tag: IntValue<'ctx>, payload: IntValue<'ctx>) -> StructValue<'ctx> {
+        let st = self.fb_struct_type();
+        let s0 = self.builder.insert_value(st.const_zero(), tag, 0, "fb_set_tag").into_struct_value();
+        self.builder.insert_value(s0, payload, 1, "fb_set_payload").into_struct_value()
+    }
+
+    pub(crate) fn fb_tag(&self, pair: StructValue<'ctx>) -> IntValue<'ctx> {
+        self.builder.extract_value(pair, 0, "fb_tag").into_int_value()
+    }
+
+    pub(crate) fn fb_payload(&self, pair: StructValue<'ctx>) -> IntValue<'ctx> {
+        self.builder.extract_value(pair, 1, "fb_payload").into_int_value()
+    }
+
+    /// The pair holding the scalar `v` of type `s`.
+    pub(crate) fn fb_from_scalar(&mut self, v: BasicValueEnum<'ctx>, s: &Type) -> StructValue<'ctx> {
+        let flat = self.flat_union_scalar_value(v, s);
+        let bits = self.builder.extract_value(flat, 1, "fb_bits").into_int_value();
+        let tag = self.context.i8_type().const_int(Self::fb_scalar_tag(s) as u64, false);
+        self.fb_make(tag, bits)
+    }
+
+    /// The scalar of type `s` held by `pair` (the caller has established the scalar tag).
+    pub(crate) fn fb_scalar_value(&mut self, pair: StructValue<'ctx>, s: &Type) -> BasicValueEnum<'ctx> {
+        self.flat_union_extract_scalar(pair, s)
+    }
+
+    pub(crate) fn fb_is_scalar(&self, pair: StructValue<'ctx>, s: &Type) -> IntValue<'ctx> {
+        let tag = self.fb_tag(pair);
+        self.builder.int_compare(
+            inkwell::IntPredicate::EQ,
+            tag,
+            self.context.i8_type().const_int(Self::fb_scalar_tag(s) as u64, false),
+            "fb_is_scalar",
+        )
+    }
+
+    /// A stack `TaggedVal` view of `pair`: borrowed, never freed.
+    pub(crate) fn fb_view(&mut self, pair: StructValue<'ctx>) -> PointerValue<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let tagged_ty = self.context.struct_type(&[i8_ty.into(), i8_ty.array_type(7).into(), i64_ty.into()], false);
+        let slot = self.entry_block_alloca(tagged_ty, "fb_view");
+        let tag_p = self.builder.struct_gep(tagged_ty, slot, 0, "fb_view_tag");
+        self.builder.store(tag_p, self.fb_tag(pair));
+        let pad_p = self.builder.struct_gep(tagged_ty, slot, 1, "fb_view_pad");
+        self.builder.store(pad_p, i8_ty.array_type(7).const_zero());
+        let payload_p = self.builder.struct_gep(tagged_ty, slot, 2, "fb_view_payload");
+        self.builder.store(payload_p, self.fb_payload(pair));
+        slot
+    }
+
+    /// A fresh owned `TaggedVal*` holding `pair`'s tag and payload; the pair's +1 moves into the box.
+    pub(crate) fn fb_to_box(&mut self, pair: StructValue<'ctx>) -> PointerValue<'ctx> {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let f = self.get_or_declare_fn(
+            "lin_box_tagged",
+            ptr_ty.fn_type(&[self.context.i8_type().into(), self.context.i64_type().into()], false),
+        );
+        self.builder
+            .call(f, &[self.fb_tag(pair).into(), self.fb_payload(pair).into()], "fb_box")
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_pointer_value()
+    }
+
+    /// The pair held by the owned box `p`; the box's +1 on its payload moves into the pair and the
+    /// shell is freed.
+    pub(crate) fn fb_from_box_consume(&mut self, p: PointerValue<'ctx>, s: Option<&Type>) -> StructValue<'ctx> {
+        let pair = self.fb_from_box_view(p, s);
+        self.builder.call(self.get_or_declare_fn(
+            "lin_tagged_free_box",
+            self.context.void_type().fn_type(&[self.context.ptr_type(inkwell::AddressSpace::default()).into()], false),
+        ), &[p.into()], "");
+        pair
+    }
+
+    /// The pair read out of the box `p` without taking a reference: a borrowed view.
+    pub(crate) fn fb_from_box_view(&mut self, p: PointerValue<'ctx>, s: Option<&Type>) -> StructValue<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let safe = self.tagged_or_null_box(p);
+        let tag = self.builder.load(i8_ty, safe, "fb_ld_tag").into_int_value();
+        let payload_p = unsafe { self.builder.gep(i8_ty, safe, &[i64_ty.const_int(8, false)], "fb_ld_payload_p") };
+        let payload = self.builder.load(i64_ty, payload_p, "fb_ld_payload").into_int_value();
+        match s {
+            Some(s) => self.fb_normalise(tag, payload, s),
+            None => self.fb_make(tag, payload),
+        }
+    }
+
+    /// The pair for a box whose scalar may carry a different numeric tag than the pair's scalar `s`
+    /// (an `Int64` widened into `Float64 | Error` is boxed with the integer tag). Integer tags are
+    /// converted by value; object tags pass through.
+    fn fb_normalise(&mut self, tag: IntValue<'ctx>, payload: IntValue<'ctx>, s: &Type) -> StructValue<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let c = |v: u8| i8_ty.const_int(v as u64, false);
+        let is_i32 = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, c(TAG_INT32), "fb_n_i32");
+        let is_i64 = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, c(TAG_INT64), "fb_n_i64");
+        let is_int = self.builder.or(is_i32, is_i64, "fb_n_int");
+        match s {
+            Type::Float64 => {
+                let f64_ty = self.context.f64_type();
+                let as_f = self.builder.signed_int_to_float(payload, f64_ty, "fb_n_sitofp");
+                let from_int = self.builder.bit_cast(as_f, i64_ty, "fb_n_ibits").into_int_value();
+                let is_f32 = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, c(TAG_FLOAT32), "fb_n_f32");
+                let lo = self.builder.int_truncate_or_bit_cast(payload, self.context.i32_type(), "fb_n_lo");
+                let f32v = self.builder.bit_cast(lo, self.context.f32_type(), "fb_n_f32v").into_float_value();
+                let widened = self.builder.float_ext(f32v, f64_ty, "fb_n_fext");
+                let from_f32 = self.builder.bit_cast(widened, i64_ty, "fb_n_fbits").into_int_value();
+                let p1 = self.builder.select(is_f32, from_f32, payload, "fb_n_p1").into_int_value();
+                let p2 = self.builder.select(is_int, from_int, p1, "fb_n_p2").into_int_value();
+                let t1 = self.builder.select(is_f32, c(TAG_FLOAT64), tag, "fb_n_t1").into_int_value();
+                let t2 = self.builder.select(is_int, c(TAG_FLOAT64), t1, "fb_n_t2").into_int_value();
+                self.fb_make(t2, p2)
+            }
+            _ => {
+                let t = self.builder.select(is_int, c(Self::fb_scalar_tag(s)), tag, "fb_n_t").into_int_value();
+                self.fb_make(t, payload)
+            }
+        }
+    }
+
+    /// The pair owning its own +1, cloned from the box `p`.
+    pub(crate) fn fb_from_box_clone(&mut self, p: PointerValue<'ctx>, s: &Type) -> StructValue<'ctx> {
+        let pair = self.fb_from_box_view(p, Some(s));
+        self.fb_retain(pair, s);
+        pair
+    }
+
+    /// An independently owned copy of `pair`: a retain of the payload unless the tag is the scalar's.
+    pub(crate) fn fb_retain(&mut self, pair: StructValue<'ctx>, s: &Type) {
+        self.fb_if_heap(pair, s, |this, view| {
+            let f = this.get_or_declare_fn(
+                "lin_tagged_retain",
+                this.context.void_type().fn_type(&[this.context.ptr_type(inkwell::AddressSpace::default()).into()], false),
+            );
+            this.builder.call(f, &[view.into()], "");
+        });
+    }
+
+    /// Drop `pair`'s +1: a payload release unless the tag is the scalar's.
+    pub(crate) fn fb_release(&mut self, pair: StructValue<'ctx>, s: &Type) {
+        self.fb_if_heap(pair, s, |this, view| {
+            let f = this.get_or_declare_fn(
+                "lin_tagged_release_payload",
+                this.context.void_type().fn_type(&[this.context.ptr_type(inkwell::AddressSpace::default()).into()], false),
+            );
+            this.builder.call(f, &[view.into()], "");
+        });
+    }
+
+    fn fb_if_heap(
+        &mut self,
+        pair: StructValue<'ctx>,
+        s: &Type,
+        body: impl FnOnce(&mut Self, PointerValue<'ctx>),
+    ) {
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let is_scalar = self.fb_is_scalar(pair, s);
+        let heap_bb = self.context.append_basic_block(llvm_fn, "fb_heap");
+        let cont_bb = self.context.append_basic_block(llvm_fn, "fb_cont");
+        self.builder.conditional_branch(is_scalar, cont_bb, heap_bb);
+        self.builder.position_at_end(heap_bb);
+        let view = self.fb_view(pair);
+        body(self, view);
+        self.builder.unconditional_branch(cont_bb);
+        self.builder.position_at_end(cont_bb);
+    }
+}

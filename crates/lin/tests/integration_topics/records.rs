@@ -608,3 +608,83 @@ print(toString(sumIt(10)))
     assert!(!ll.contains("mk$dps"), "the fallback build must not use destination passing");
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "55");
 }
+
+const PAIR_ABI_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+import { for, range } from "std/iter"
+val half = (x: Int64): Int64 | Error =>
+  if x % 4 == 0 then error("bad") else x / 2
+val bump = (v: Int64 | Error): Int64 | Error =>
+  match v
+    is Error => v
+    else => v + 1
+val walk = (v: Int64 | Error, n: Int64): Int64 | Error =>
+  if n == 0 then v else walk(bump(v), n - 1)
+val viaClosure = (f: (Int64 | Error) => Int64 | Error, v: Int64 | Error): Int64 | Error => f(v)
+var errs: Int64 = 0
+var sum: Int64 = 0
+range(0, 2000).for(i =>
+  val a = walk(half(i), 3)
+  val b = viaClosure(bump, half(i))
+  val c = [a, b]
+  match c[0]
+    is Error => errs = errs + 1
+    else => sum = sum + 1
+  match b
+    is Error => errs = errs + 1
+    else => sum = sum + 1
+)
+print("${toString(errs)} ${toString(sum)}")
+"#;
+
+#[test]
+fn test_scalar_or_error_pair_crosses_calls_tail_loops_closures_and_arrays() {
+    assert_eq!(run(PAIR_ABI_SRC), vec!["1000 3000"]);
+    let few = leak_counts_with_leak_runtime_env(PAIR_ABI_SRC, "pair_abi_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&PAIR_ABI_SRC.replace("range(0, 2000)", "range(0, 8000)"), "pair_abi_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "the Int64 | Error pair leaked per iteration");
+    }
+}
+
+#[test]
+fn test_integer_widened_into_a_float_or_error_pair_keeps_its_value() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+val showf = (v: Float64 | Error): String =>
+  match v
+    is Error => "E:${v["message"]}"
+    else => "F:${toString(v)}"
+val showi = (v: Int64 | Error): String =>
+  match v
+    is Error => "E:${v["message"]}"
+    else => "I:${toString(v)}"
+val i64v: Int64 = 9
+print(showf(i64v))
+val i32v: Int32 = 7
+print(showf(i32v))
+val h = (x: Int64): Float64 | Error => x
+print(showf(h(i64v)))
+val h32 = (x: Int32): Float64 | Error => x
+print(showf(h32(3)))
+val hi = (x: Int32): Int64 | Error => x
+print(showi(hi(5)))
+print(showf(error("boom")))
+val xs: Int64[] = [4, 5, 6]
+print(showf(xs[1]))
+val f: (Float64 | Error) => String = showf
+print(f(i64v))
+val g = (x: Int64): (Float64 | Error) => Float64 | Error => (y: Float64 | Error): Float64 | Error => y
+print(showf(g(1)(i32v)))
+val tl = (v: Float64 | Error, n: Int64): Float64 | Error =>
+  if n == 0 then v else tl(i64v, n - 1)
+print(showf(tl(error("start"), 3)))
+print(showf(tl(error("start"), 0)))
+"#;
+    assert_eq!(
+        run(src),
+        vec!["F:9.0", "F:7.0", "F:9.0", "F:3.0", "I:5", "E:boom", "F:5.0", "F:9.0", "F:7.0", "F:9.0", "E:start"]
+    );
+}
