@@ -569,3 +569,40 @@ print(toString(u(5)))
     assert!(!ir.contains("nest$dps"), "two records alive across the second call cannot share one destination:\n{ir}");
     assert_eq!(run(&src), vec!["1", "7"]);
 }
+
+#[test]
+fn test_a_destination_passing_mismatch_falls_back_to_the_heap_path() {
+    let src = dps_program(
+        r#"
+val sumIt = (n: Int32): Int32 =>
+  var total = 0
+  range(0, n).for(i =>
+    val c = mk("ab", i)
+    total = total + c["pos"]
+  )
+  total
+print(toString(sumIt(10)))
+"#,
+    );
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_dps_fb_{id}.lin"));
+    let bin_path = ws.join(format!("target/lin_test_dps_fb_{id}"));
+    fs::write(&src_path, &src).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_DPS_FORCE_MISMATCH", "1")
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "a mismatch must not fail the build: {}", String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(ws.join(format!("target/lin_test_dps_fb_{id}.ll"))).unwrap_or_default();
+    let out = Command::new(&bin_path).output().expect("run");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(ws.join(format!("target/lin_test_dps_fb_{id}.ll")));
+    assert!(!ll.contains("mk$dps"), "the fallback build must not use destination passing");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "55");
+}

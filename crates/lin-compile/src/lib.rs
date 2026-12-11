@@ -265,6 +265,19 @@ pub fn check(opts: &CheckOptions) -> Result<Vec<lin_common::Diagnostic>, Compile
 }
 
 pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
+    // A destination-passing fact the post-RC IR does not bear out unwinds with `dps::Mismatch`; build again with
+    // the pass off rather than fail a valid program.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile_once(opts))) {
+        Ok(r) => r,
+        Err(payload) if payload.is::<lin_ir::dps::Mismatch>() => {
+            lin_ir::dps::disable();
+            compile_once(opts)
+        }
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
     let CheckedFrontEnd {
         source,
         module_name,

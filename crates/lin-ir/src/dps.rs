@@ -49,6 +49,22 @@ pub const DPS_SUFFIX: &str = "$dps";
 /// Key prefix of the fresh-record facts in the whole-program fact map.
 pub const DPS_FACT_PREFIX: &str = "\0dps:";
 
+static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Payload of the unwind raised when the post-RC check of a fresh-record function disagrees with the
+/// pre-RC fact its callers were already compiled against. The compile driver catches it and compiles the
+/// program again with destination passing off ([`disable`]), so an imprecision costs speed, never a build.
+pub struct Mismatch(pub String);
+
+/// Turn the pass off for the rest of the process (every later compile keeps the heap path).
+pub fn disable() {
+    DISABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn disabled() -> bool {
+    DISABLED.load(std::sync::atomic::Ordering::Relaxed) || std::env::var_os("LIN_NO_DPS").is_some()
+}
+
 /// True for the name of a destination-passing entry.
 pub fn is_dps_name(name: &str) -> bool {
     name.ends_with(DPS_SUFFIX)
@@ -411,6 +427,9 @@ fn class_values_never_coexist(func: &LinFunction, uf: &mut UnionFind, roots: &Ha
 /// each uniquely named function that returns a fresh record. A greatest fixed point: every function
 /// that passes the cheap gates starts fresh and is demoted until nothing changes.
 pub fn fresh_facts(modules: &[&LinModule]) -> HashMap<String, bool> {
+    if disabled() {
+        return HashMap::new();
+    }
     let mut count: HashMap<&str, usize> = HashMap::new();
     for m in modules {
         for f in &m.functions {
@@ -455,7 +474,7 @@ fn is_fresh_fact(facts: &HashMap<String, bool>, name: &str) -> bool {
 /// Apply the pass to one module: add the `$dps` entries of its fresh-record functions and rewrite
 /// the calls whose result record does not outlive them. `facts` is the whole-program fact map.
 pub fn run(module: &mut LinModule, facts: &HashMap<String, bool>) {
-    if std::env::var_os("LIN_NO_DPS").is_some() || !facts.keys().any(|k| k.starts_with(DPS_FACT_PREFIX)) {
+    if disabled() || !facts.keys().any(|k| k.starts_with(DPS_FACT_PREFIX)) {
         return;
     }
     let id_name = id_names(module);
@@ -474,16 +493,17 @@ pub fn run(module: &mut LinModule, facts: &HashMap<String, bool>) {
         }
     }
 
+    if !clone_of.is_empty() && std::env::var_os("LIN_DPS_FORCE_MISMATCH").is_some() {
+        std::panic::resume_unwind(Box::new(Mismatch("forced".into())));
+    }
     let mut clones: Vec<LinFunction> = Vec::new();
     for f in &module.functions {
         if !clone_of.contains_key(&f.id) {
             continue;
         }
-        assert!(
-            returns_fresh(f, &id_name, &fresh_all),
-            "internal error: `{}` was proven to return a fresh record before reference counting but is not afterwards",
-            f.name.as_deref().unwrap_or("?")
-        );
+        if !returns_fresh(f, &id_name, &fresh_all) {
+            std::panic::resume_unwind(Box::new(Mismatch(f.name.clone().unwrap_or_default())));
+        }
         clones.push(build_clone(f, clone_of[&f.id], &clone_of, &id_name, &fresh_all));
     }
     for f in module.functions.iter_mut() {
