@@ -3,6 +3,59 @@
 #[allow(unused_imports)]
 use super::*;
 
+const DISCARDED_MATCH_RESULT_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { set, arrayAllocateFilled } from "std/array"
+type Inc = { "op": "inc", "by": Int32 }
+type Dec = { "op": "dec", "by": Int32 }
+type Reset = { "op": "reset" }
+type Op = Inc | Dec | Reset
+val ops: Op[] = [{ "op": "inc", "by": 3 }, { "op": "dec", "by": 1 }, { "op": "reset" }, { "op": "inc", "by": 5 }]
+var acc: Int32 = 0
+var hits: Int32 = 0
+val slots: Int32[] = arrayAllocateFilled(4, 0)
+val step = (i: Int32): Int32 =>
+  val op = ops[i % 4]
+  match op
+    is Inc =>
+      acc = acc + op["by"]
+      hits = hits + 1
+    is Dec =>
+      acc = acc - op["by"]
+      set(slots, 1, acc)
+    else =>
+      acc == 0
+  acc + slots[1]
+var total: Int64 = 0
+range(0, 400).for(i =>
+  total = total + step(i % 4)
+)
+print(toString(total))
+print(toString(acc))
+print(toString(hits))
+"#;
+
+#[test]
+fn test_discarded_match_result_is_not_boxed() {
+    let out = run(DISCARDED_MATCH_RESULT_SRC);
+    assert_eq!(out, vec!["278705", "700", "200"]);
+    let ir = build_ir(DISCARDED_MATCH_RESULT_SRC);
+    let start = ir.find("define internal i32 @step(").expect("step function");
+    let body = &ir[start..];
+    let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+    for sym in ["@lin_box_int32(", "@lin_box_null(", "@lin_box_bool("] {
+        assert_eq!(body.matches(sym).count(), 0, "the discarded match result is still boxed ({sym})");
+    }
+    // the one release is the slow path of the `ops[i % 4]` element read
+    assert_eq!(body.matches("@lin_tagged_release(").count(), 1, "unexpected box releases in step");
+    let few = leak_counts_with_leak_runtime_env(DISCARDED_MATCH_RESULT_SRC, "disc_match_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&DISCARDED_MATCH_RESULT_SRC.replace("range(0, 400)", "range(0, 800)"), "disc_match_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "discarded match results leaked per iteration");
+    }
+}
+
 // #813: a sum value stored into an integer-keyed map is materialised into a boxed map like a
 // string-keyed store; the raw node used to be stored as if it were a box and failed to read back.
 #[test]
