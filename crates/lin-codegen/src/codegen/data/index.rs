@@ -1952,6 +1952,11 @@ impl<'ctx> Codegen<'ctx> {
         self.emit_payload_set_by_name("lin_sumnode_set_field", container, key_str, value, val_ty, &lin_ir::repr::Repr::boxed_opaque());
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(none_b);
+        // The receiver holds no object (a string, a number, null): the write is dropped, and the store's +1 on a
+        // concrete heap value would otherwise never be released.
+        if value.is_pointer_value() && !Self::is_union_type(val_ty) {
+            self.emit_release(value, val_ty);
+        }
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(mrg);
     }
