@@ -26,6 +26,10 @@ print(toString(total))
 
 #[test]
 fn test_record_allocation_dead_after_inlining_is_deleted() {
+    // Sanitizer instrumentation keeps every allocation call alive, so this optimisation check is meaningless there.
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
     let Some((live, total)) = leak_counts_with_leak_runtime_env(DEAD_RECORD_LOOP, "dead_rec_alloc", &[]) else {
         eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
         return;
@@ -79,4 +83,63 @@ val main = () =>
 main()
 "#);
     assert_eq!(out, vec!["10", "2"]);
+}
+
+const MOVE_INTO_LITERAL_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+type Leaf = { "n": Int64, "label": String }
+type Rec = { "name": String, "tags": String[], "leaf": Leaf, "next": Rec | Null }
+val mkLeaf = (i: Int64): Leaf => { "n": i, "label": "L${toString(i)}" }
+val mkTags = (i: Int64): String[] => ["t${toString(i)}", "u"]
+val lastUse = (i: Int64): Rec => { "name": "n${toString(i)}", "tags": mkTags(i), "leaf": mkLeaf(i), "next": null }
+val usedAgain = (i: Int64): Int64 =>
+  val leaf = mkLeaf(i)
+  val tags = mkTags(i)
+  val r: Rec = { "name": leaf["label"], "tags": tags, "leaf": leaf, "next": null }
+  r["leaf"]["n"] + tags.length() + leaf["label"].length() + r["name"].length()
+val twoFields = (i: Int64): Int64 =>
+  val leaf = mkLeaf(i)
+  val a: Rec = { "name": leaf["label"], "tags": [], "leaf": leaf, "next": null }
+  val b: Rec = { "name": a["name"], "tags": a["tags"], "leaf": leaf, "next": a }
+  b["leaf"]["n"] + a["leaf"]["n"] + b["name"].length()
+val branchOnly = (i: Int64, c: Boolean): Int64 =>
+  val leaf = mkLeaf(i)
+  if c then
+    val r: Rec = { "name": "x", "tags": [], "leaf": leaf, "next": null }
+    r["leaf"]["n"]
+  else
+    leaf["n"] + 1
+val dupKey = (i: Int64): Int64 =>
+  val first = "a${toString(i)}"
+  val second = "b${toString(i)}"
+  val r: Rec = { "name": first, "tags": [], "leaf": mkLeaf(i), "name": second, "next": null }
+  r["name"].length() + r["leaf"]["n"]
+val chain = (i: Int64): Int64 =>
+  val inner = lastUse(i)
+  val outer: Rec = { "name": "outer", "tags": [], "leaf": inner["leaf"], "next": inner }
+  outer["leaf"]["n"] + inner["leaf"]["n"] + outer["name"].length()
+var total: Int64 = 0
+range(0, 600).for(i =>
+  val a = lastUse(i)
+  total = total + a["leaf"]["n"] + a["tags"].length() + usedAgain(i) + twoFields(i) + branchOnly(i, i % 2 == 0) + chain(i) + dupKey(i)
+)
+print(toString(total))
+print(lastUse(7)["name"])
+print(lastUse(3)["leaf"]["label"])
+"#;
+
+#[test]
+fn test_record_literal_takes_over_last_use_field_values() {
+    let out = run(MOVE_INTO_LITERAL_SRC);
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0], "1452460");
+    assert_eq!(out[1], "n7");
+    assert_eq!(out[2], "L3");
+    let few = leak_counts_with_leak_runtime_env(MOVE_INTO_LITERAL_SRC, "move_lit_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&MOVE_INTO_LITERAL_SRC.replace("range(0, 600)", "range(0, 1200)"), "move_lit_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "record literals leaked per iteration");
+    }
 }

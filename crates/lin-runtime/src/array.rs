@@ -1284,7 +1284,16 @@ unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const
 /// The runtime decides, so the caller never has to guess from the static type whether the set moved.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
+    // The caller handed over `tagged`; a fault from the check unwinds before anything consumes it.
+    struct ReleaseOnUnwind(*mut u8);
+    impl Drop for ReleaseOnUnwind {
+        fn drop(&mut self) {
+            unsafe { crate::tagged::lin_tagged_release(self.0) }
+        }
+    }
+    let guard = ReleaseOnUnwind(tagged);
     check_flat_set_compatible(arr, idx, tagged as *const crate::tagged::TaggedVal);
+    std::mem::forget(guard);
     let moved = if arr.is_null() {
         false
     } else {

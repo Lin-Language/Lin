@@ -44485,7 +44485,8 @@ print(f())
     assert_eq!(out, vec!["world2"]);
 }
 
-/// A closure stored in the `var` it captures: the call works.
+/// A closure stored in the `var` it captures: the call works. The cycle (cell -> closure -> env -> cell, ADR-114) is
+/// broken before the function returns so the program is leak-free under the sanitizer.
 #[test]
 fn test_recursive_closure_through_captured_var_works() {
     let out = run(r##"import { print } from "std/io"
@@ -44493,7 +44494,9 @@ import { toString } from "std/string"
 val total = (n: Int32): Int32 =>
   var f = (k: Int32): Int32 => 0
   f = (k: Int32): Int32 => if k == 0 then 0 else k + f(k - 1)
-  f(n)
+  val r = f(n)
+  f = (k: Int32): Int32 => 0
+  r
 print(toString(total(10)))
 "##);
     assert_eq!(out, vec!["55"]);
@@ -53037,6 +53040,14 @@ val leftOfRight = (t: T | Null): Int32 =>
     if r == null then -2 else
       val l = r["l"]
       if l == null then -3 else l["k"]
+val cut = (n: Node | Null): Null =>
+  if n == null then null else
+    n["next"] = null
+    null
+val cutT = (t: T | Null): Null =>
+  if t == null then null else
+    t["r"] = null
+    null
 val bump = (n: Node | Null): Null =>
   if n == null then null else
     val nx = n["next"]
@@ -53049,13 +53060,21 @@ val main = (): Null =>
   a["next"] = b
   val ca = conv(a)
   print(walk(ca, 5, ""))
+  cut(ca)
+  a["next"] = null
   var s: NodeR = { "name": "s", "next": null, "v": 1 }
   s["next"] = s
-  print(walk(conv(s), 3, ""))
+  val cs = conv(s)
+  print(walk(cs, 3, ""))
+  cut(cs)
+  s["next"] = null
   var t: TR = { "k": 1, "r": null, "l": null }
   val u: TR = { "k": 2, "r": null, "l": t }
   t["r"] = u
-  print(leftOfRight(convT(t)))
+  val ct = convT(t)
+  print(leftOfRight(ct))
+  cutT(ct)
+  t["r"] = null
   val tail: Node2 = { "next": null, "name": "y", "v": 2 }
   val h: Node2 = { "next": tail, "name": "x", "v": 1 }
   bump(conv2(h))
@@ -57069,4 +57088,69 @@ fn test_recursive_record_array_field_writes_through_packed_params_and_aliases_ar
         };
         assert_eq!(a, b, "{mode}: live allocations grew with the iteration count ({a} -> {b})");
     }
+}
+
+/// #692: a sum literal assigned to a sum-typed `var`, or returned from an un-annotated `reduce`
+/// callback whose accumulator is a sum, is built straight into a packed node. Each step costs about one
+/// allocation (the node), not a sealed record plus a materialized and re-projected chain.
+#[test]
+fn test_sum_literal_through_var_and_reduce_allocates_one_node_per_step() {
+    let program = |n: u32| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, range, reduce }} from "std/iter"
+type Nil = {{ "k": "nil" }}
+type Cons = {{ "k": "cons", "v": Int64, "rest": L }}
+type L = Nil | Cons
+val viaVar = (n: Int32): Int64 =>
+  var acc: L = {{ "k": "nil" }}
+  range(0, n).for(i => acc = {{ "k": "cons", "v": i, "rest": acc }})
+  match acc
+    is Cons => acc["v"]
+    else => 0
+val viaReduce = (n: Int32): Int64 =>
+  val nil: L = {{ "k": "nil" }}
+  val r: L = range(0, n).reduce(nil, (a, i) => {{ "k": "cons", "v": i, "rest": a }})
+  match r
+    is Cons => r["v"]
+    else => 0
+print(toString(viaVar({n}) + viaReduce({n})))
+"##
+        )
+    };
+    assert_eq!(run(&program(1000)), vec!["1998"]);
+    assert_eq!(run(&program(3000)), vec!["5998"]);
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let small = leak_counts_with_leak_runtime_env(&program(1000), "sumalloc_a", &[]);
+    let big = leak_counts_with_leak_runtime_env(&program(3000), "sumalloc_b", &[]);
+    let (Some((_, total_a)), Some((_, total_b))) = (small, big) else {
+        panic!("leak-count runtime not built (scripts/build-leakcount-runtime.sh)");
+    };
+    let per_step = (total_b - total_a) as f64 / 2000.0;
+    assert!(per_step <= 3.5, "{per_step} allocations per step for two chains (expected about 3)");
+}
+
+/// #692 review: an un-annotated reduce callback whose body is not a variant record of the accumulator sum
+/// (a generic call, an `AnyVal` read, another variant) is left alone.
+#[test]
+fn test_reduce_callback_with_generic_or_anyval_body_keeps_its_own_return_type() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+val pick = <T>(x: T, i: Int32): T => x
+val nil: L = { "k": "nil" }
+val viaGeneric: L = range(0, 5).reduce(nil, (a, i) => pick(a, i))
+val viaAnyVal: L = range(0, 5).reduce(nil, (a: L, i: Int32): L => if i > 100 then { "k": "nil" } else a)
+val grown: L = range(0, 5).reduce(nil, (a, i) => { "k": "cons", "v": i, "rest": a })
+print(toString(viaGeneric["k"]))
+print(toString(viaAnyVal["k"]))
+print(toString(grown["v"]))
+"##);
+    assert_eq!(out, vec!["nil", "nil", "4"]);
 }

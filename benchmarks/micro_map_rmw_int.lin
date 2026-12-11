@@ -1,0 +1,16 @@
+// Micro: integer-keyed map read-modify-write, bucket-count style update over a mid-size key set.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+var m: { Int32: Int64 } = {}
+range(0, 30000).for(r =>
+  range(0, 1000).for(j =>
+    val k = j * 7
+    val cur = m[k]
+    match cur
+      is Int64 => m[k] = cur + 1
+      else => m[k] = 1
+  )
+)
+print(toString(m[7] ?? -1))
