@@ -892,6 +892,26 @@ val resultSuite = suite("std/object", [
     [expect(errs.length()).toBe(1)]
   ),
 
+  test("isOk filters successes out of a mixed (Int32 | Error) array", () =>
+    val xs: (Int32 | Error)[] = [
+      parsePort("80"),
+      parsePort(""),
+      parsePort("443")
+    ]
+    val oks = xs.filter(isOk)
+    [expect(oks.length()).toBe(2)]
+  ),
+
+  test("isError filters failures out of a mixed (Int32 | Error) array", () =>
+    val xs: (Int32 | Error)[] = [
+      parsePort("80"),
+      parsePort(""),
+      parsePort("443")
+    ]
+    val errs = xs.filter(isError)
+    [expect(errs.length()).toBe(1)]
+  ),
+
   test("isError works as a callback inside a generic body (stays a plain function value)", () =>
     val results: (Int32 | Error)[] = [
       1,
