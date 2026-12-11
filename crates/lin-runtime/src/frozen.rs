@@ -1384,6 +1384,33 @@ mod tests {
         }
     }
 
+    /// `rc_retain_inline` (used when reading a keep-packed sum element) retains a shared word atomically.
+    #[cfg(feature = "shared-rc")]
+    #[test]
+    fn inline_retain_of_a_shared_word_is_atomic() {
+        use crate::memory::{lin_rc_retain, rc_retain_inline};
+        use crate::string::{rc_release_raw, SHARED_FLAG};
+        lin_enable_store_sealing();
+        lin_rc_retain(&mut 1u32); // run the lazy init so the inline path is taken
+        let mut word: u32 = SHARED_FLAG | 1;
+        let addr = &mut word as *mut u32 as usize;
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || unsafe {
+                    let p = addr as *mut u32;
+                    for _ in 0..100_000 {
+                        rc_retain_inline(p);
+                        assert!(!rc_release_raw(p));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(word, SHARED_FLAG | 1);
+    }
+
     /// A `var` cell held by a shared closure and a thread-local one is retained and released atomically.
     #[cfg(feature = "shared-rc")]
     #[test]
