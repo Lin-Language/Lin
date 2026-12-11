@@ -47,8 +47,7 @@ fn run_function(func: &mut LinFunction) {
             if to_ty != obj_ty || !is_plain_boxed_union(from_union) || !is_plain_boxed_union(to_union) {
                 continue;
             }
-            let has_member = |u: &Type| matches!(u, Type::Union(ms) if ms.iter().any(|m| m == obj_ty));
-            if !has_member(from_union) || !has_member(to_union) || !crate::lower::aliases_source(from_union, to_union) {
+            if !is_subset(from_union, to_union, obj_ty) || !crate::lower::aliases_source(from_union, to_union) {
                 continue;
             }
             drop_at.push(j);
@@ -62,6 +61,16 @@ fn run_function(func: &mut LinFunction) {
             block.instructions.remove(j);
         }
     }
+}
+
+/// Every member of `from` is a member of `to`, `obj` is one of them, and every member is a scalar, a string or an
+/// unsealed object, whose boxes pass between the two unions unchanged.
+fn is_subset(from: &Type, to: &Type, obj: &Type) -> bool {
+    let (Type::Union(f), Type::Union(t)) = (from, to) else { return false };
+    let plain = |m: &Type| {
+        m.is_flat_scalar() || matches!(m, Type::Bool | Type::Null | Type::Str | Type::Object { sealed: false, .. })
+    };
+    f.iter().all(|m| plain(m) && t.contains(m)) && t.iter().all(plain) && f.contains(obj)
 }
 
 fn is_plain_boxed_union(ty: &Type) -> bool {

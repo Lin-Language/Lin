@@ -276,8 +276,18 @@ val forward = (v: Int64 | Error): Int64 | Error =>
   match v
     is Error => v
     else => v + 1
+val widen = (r: Int64 | Error): AnyVal | Error =>
+  match r
+    is Error => r
+    else => r + 1
 var errs: Int64 = 0
 var sum: Int64 = 0
+match widen(divide(1, 0))
+  is Error => errs = errs + 100
+  else => sum = sum + 100
+match widen(divide(8, 2))
+  is Error => errs = errs + 100
+  else => sum = sum + 100
 range(0, 3000).for(i =>
   match forward(divide(i, i % 7))
     is Error => errs = errs + 1
@@ -295,5 +305,5 @@ fn test_narrowed_union_member_reboxed_into_union_keeps_one_box() {
     let (live_big, total_big) = leak_counts_with_leak_runtime_env(&NARROW_REBOX.replace("3000", "30000"), "narrow_rebox_big", &[]).unwrap();
     assert_eq!(live, live_big, "narrowing a union and re-boxing it leaked");
     assert!(total_big - total < 20000, "per-iteration allocations: {total} -> {total_big}");
-    assert_eq!(run(NARROW_REBOX), vec!["429 2571"]);
+    assert_eq!(run(NARROW_REBOX), vec!["529 2671"]);
 }
