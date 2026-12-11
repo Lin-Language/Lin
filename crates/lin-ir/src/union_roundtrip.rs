@@ -16,7 +16,6 @@ pub fn run(module: &mut LinModule) {
     for func in &mut module.functions {
         run_function(func);
     }
-    crate::dead_union_result::run(module);
 }
 
 fn run_function(func: &mut LinFunction) {
