@@ -106,3 +106,16 @@ print(either(false, true))
 "#;
     assert_eq!(run(src), vec!["1", "0", "1"]);
 }
+
+#[test]
+fn test_logical_operators_accept_anyval_operands() {
+    let src = r#"import { print } from "std/io"
+val on = (v: AnyVal): Int32 => if v && true then 1 else 0
+val off = (v: AnyVal): Int32 => if v || false then 1 else 0
+print(on(true))
+print(on(false))
+print(off(true))
+print(off(false))
+"#;
+    assert_eq!(run(src), vec!["1", "0", "1", "0"]);
+}
