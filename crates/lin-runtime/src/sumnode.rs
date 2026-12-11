@@ -123,7 +123,7 @@ pub unsafe extern "C" fn lin_array_get_sumnode(
     if node.is_null() || desc_of(node) != want_desc {
         return std::ptr::null_mut();
     }
-    crate::memory::lin_rc_retain(node as *mut u32);
+    crate::memory::rc_retain_inline(node as *mut u32);
     node
 }
 
