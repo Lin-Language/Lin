@@ -1131,7 +1131,7 @@ pub(crate) unsafe fn lin_map_alloc_mixed(hint: u32, key_kind: u32) -> *mut LinMa
 /// A store into an immortal map (a module global's container) immortalises the stored value.
 #[inline]
 unsafe fn store_into_immortal(map: *const LinMap, val: *const TaggedVal) {
-    if (*map).refcount >= crate::string::SHARED_FLAG && !val.is_null() {
+    if (*map).refcount >= crate::string::IMMORTAL_RC && !val.is_null() {
         crate::frozen::immortalize_stored((*val).tag, (*val).payload);
     }
 }
@@ -1165,7 +1165,7 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
                         let slot = slot_at(base, idx, HOMO_STRIDE);
                         *(*map).order.add((*map).len as usize) = key as u64;
                         *ctrl.add(idx) = h2;
-                        if (*map).refcount >= crate::string::SHARED_FLAG {
+                        if (*map).refcount >= crate::string::IMMORTAL_RC {
                             crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
                         }
                         lin_string_inc_ref(key);
@@ -1208,7 +1208,7 @@ unsafe fn lin_map_set_slow(map: *mut LinMap, key: *mut LinString, val: *const Ta
     let slot = slot_at((*map).slots, idx, stride);
     if *ctrl_byte == CTRL_EMPTY {
         // Fresh insert.
-        if (*map).refcount >= crate::string::SHARED_FLAG {
+        if (*map).refcount >= crate::string::IMMORTAL_RC {
             crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
         }
         order_push(map, key as u64);
@@ -1539,7 +1539,7 @@ pub unsafe extern "C" fn lin_map_set_bytes(
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             // Store the cached hash so subsequent lin_map_get fast-paths can reuse it.
             LinString::store_hash(key_str, khash);
-            if (*map).refcount >= crate::string::SHARED_FLAG {
+            if (*map).refcount >= crate::string::IMMORTAL_RC {
                 crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
             }
             order_push(map, key_str as u64);
@@ -1622,7 +1622,7 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
             // New key: materialise the LinString, insert the slot.
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
             LinString::store_hash(key_str, khash);
-            if (*map).refcount >= crate::string::SHARED_FLAG {
+            if (*map).refcount >= crate::string::IMMORTAL_RC {
                 crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
             }
             order_push(map, key_str as u64);

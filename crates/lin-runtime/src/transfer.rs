@@ -79,7 +79,7 @@ unsafe fn clone_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
     if src.is_null() {
         return std::ptr::null_mut();
     }
-    if (*src).refcount >= crate::string::SHARED_FLAG {
+    if (*src).refcount >= IMMORTAL_RC {
         crate::string::rc_retain_raw(src as *mut u32);
         return src as *mut crate::map::LinMap;
     }
@@ -288,7 +288,7 @@ pub(crate) unsafe fn clone_array(src: *const LinArray) -> *mut LinArray {
     // Frozen arrays (exactly `IMMORTAL_RC`; a global-sealed one is still writable and is copied) are immutable and shared read-only across threads — share by
     // reference (zero-copy), never deep-copy through (Frozen<T>, ADR-030). Safe because their
     // contents and refcount are never written.
-    if (*src).refcount >= crate::string::SHARED_FLAG {
+    if (*src).refcount >= IMMORTAL_RC {
         crate::string::rc_retain_raw(src as *mut u32);
         return src as *mut LinArray;
     }

@@ -93,7 +93,7 @@ pub(crate) unsafe fn freeze_string(s: *mut LinString) {
 /// True for a refcount word in the shared (atomic) range, below frozen.
 #[inline]
 pub(crate) fn is_shared_rc(rc: u32) -> bool {
-    rc >= crate::string::SHARED_FLAG && rc < IMMORTAL_RC
+    rc >= crate::string::SHARED_FLAG
 }
 
 /// True when a node needs no sealing in the current mode. A value sealed because a global holds it
@@ -103,7 +103,7 @@ pub(crate) fn already_sealed(rc: u32) -> bool {
     if !KEEP_LAYOUT.with(|k| k.get()) {
         rc == IMMORTAL_RC
     } else if SEAL_STORES.load(std::sync::atomic::Ordering::Relaxed) {
-        rc >= crate::string::SHARED_FLAG
+        rc >= IMMORTAL_RC
     } else {
         rc >= IMMORTAL_RC
     }

@@ -45,20 +45,20 @@ pub struct LinString {
 /// address space), so a normal string can never be mistaken for immortal.
 pub const IMMORTAL_RC: u32 = 0x8000_0000;
 
-/// Flag bit of a refcount word whose value is reachable from a module global and so from every
-/// thread: the low 30 bits are the count and every change to it is atomic (`rc_retain_raw`,
-/// `rc_release_raw`). Below `SHARED_FLAG` a count is thread-private and plain; at or above
-/// `IMMORTAL_RC` it is frozen and never changed.
-pub const SHARED_FLAG: u32 = 0x4000_0000;
+/// Refcount words with the sign bit set are not plain: exactly `IMMORTAL_RC` is frozen (never
+/// changed), and `SHARED_FLAG | count` is a value reachable from every thread, whose count is changed
+/// atomically (`rc_retain_raw`, `rc_release_raw`). A plain count is positive, so the hot path of every
+/// retain and release is a single signed test.
+pub const SHARED_FLAG: u32 = 0xC000_0000;
 
-/// Retain through the refcount word at `rc`: plain below `SHARED_FLAG`, atomic for a shared value,
+/// Retain through the refcount word at `rc`: plain for a positive count, atomic for a shared value,
 /// untouched for an immortal one.
-#[inline]
+#[inline(always)]
 pub unsafe fn rc_retain_raw(rc: *mut u32) {
     let v = *rc;
-    if v < SHARED_FLAG {
+    if (v as i32) >= 0 {
         *rc = v + 1;
-    } else if v < IMMORTAL_RC {
+    } else if v >= SHARED_FLAG {
         rc_retain_atomic(rc);
     }
 }
@@ -71,13 +71,13 @@ unsafe fn rc_retain_atomic(rc: *mut u32) {
 
 /// Release through the refcount word at `rc`; true when this was the last reference and the caller
 /// must free. Zero and immortal words are inert.
-#[inline]
+#[inline(always)]
 pub unsafe fn rc_release_raw(rc: *mut u32) -> bool {
     let v = *rc;
-    if v.wrapping_sub(1) < SHARED_FLAG - 1 {
+    if (v as i32) > 0 {
         *rc = v - 1;
         v == 1
-    } else if v >= SHARED_FLAG && v < IMMORTAL_RC {
+    } else if v >= SHARED_FLAG {
         rc_release_atomic(rc)
     } else {
         false

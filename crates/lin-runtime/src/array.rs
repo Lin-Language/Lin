@@ -419,7 +419,7 @@ pub unsafe extern "C" fn lin_sealed_array_push_struct_retaining(arr: *mut LinArr
     std::ptr::copy_nonoverlapping(obj.add(crate::sealed::SEALED_HEADER), slot, stride as usize);
     // Immortal early-out: if the source struct is frozen (IMMORTAL_RC), frozen() guarantees all
     // descendants are also immortal, so every per-field retain would be a no-op. Skip the walk.
-    if *(obj as *const u32) < crate::string::IMMORTAL_RC {
+    if *(obj as *const u32) != crate::string::IMMORTAL_RC {
         crate::sealed::retain_sealed_payload_fields(slot, desc);
     }
     seal_packed_slot_if_immortal(arr, slot);
@@ -444,7 +444,7 @@ pub unsafe extern "C" fn lin_sealed_array_set(arr: *mut LinArray, idx: i64, obj:
     std::ptr::copy_nonoverlapping(obj.add(crate::sealed::SEALED_HEADER), slot, stride as usize);
     // Immortal early-out: if the source struct is frozen, all its heap-field payloads are also
     // immortal (frozen() is deep), so every per-field retain would be a no-op. Skip the walk.
-    if *(obj as *const u32) < crate::string::IMMORTAL_RC {
+    if *(obj as *const u32) != crate::string::IMMORTAL_RC {
         crate::sealed::retain_sealed_payload_fields(slot, desc);
     }
     seal_packed_slot_if_immortal(arr, slot);
@@ -776,7 +776,7 @@ pub unsafe extern "C" fn lin_sealed_any_to_tagged(arr: *const LinArray) -> *mut 
 /// A store into an immortal array (a module global's container) immortalises the stored value.
 #[inline]
 unsafe fn store_tagged_into_immortal(arr: *const LinArray, tagged: *const crate::tagged::TaggedVal) {
-    if !arr.is_null() && (*arr).refcount >= crate::string::SHARED_FLAG && !tagged.is_null() && !packs_records(arr) {
+    if !arr.is_null() && (*arr).refcount >= crate::string::IMMORTAL_RC && !tagged.is_null() && !packs_records(arr) {
         crate::frozen::immortalize_stored((*tagged).tag, (*tagged).payload);
     }
 }
@@ -797,7 +797,7 @@ unsafe fn packs_records(arr: *const LinArray) -> bool {
 /// A record shell stored into an immortal pointer-backed array is sealed with it.
 #[inline]
 unsafe fn seal_shell_if_immortal(arr: *const LinArray, sptr: *mut u8) {
-    if (*arr).refcount >= crate::string::SHARED_FLAG {
+    if (*arr).refcount >= crate::string::IMMORTAL_RC {
         crate::frozen::immortalize_stored(crate::tagged::TAG_RECORD, sptr as u64);
     }
 }
@@ -805,7 +805,7 @@ unsafe fn seal_shell_if_immortal(arr: *const LinArray, sptr: *mut u8) {
 /// A packed record written into an immortal 0xFE array has its heap fields sealed.
 #[inline]
 unsafe fn seal_packed_slot_if_immortal(arr: *const LinArray, slot: *mut u8) {
-    if (*arr).refcount >= crate::string::SHARED_FLAG {
+    if (*arr).refcount >= crate::string::IMMORTAL_RC {
         crate::frozen::immortalize_stored_payload(slot, (*arr).elem_desc);
     }
 }
@@ -813,7 +813,7 @@ unsafe fn seal_packed_slot_if_immortal(arr: *const LinArray, slot: *mut u8) {
 /// Push an element. `elem_ptr` points to the value; `tag` is the type tag.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *const u8, tag: u8) {
-    if (*arr).refcount >= crate::string::SHARED_FLAG && !packs_records(arr) && is_heap_tag(tag) {
+    if (*arr).refcount >= crate::string::IMMORTAL_RC && !packs_records(arr) && is_heap_tag(tag) {
         crate::frozen::immortalize_stored(tag, *(elem_ptr as *const u64));
     }
     // A SEALED (0xFE) destination: the static type said "tagged record array" (the `sealed` bit is

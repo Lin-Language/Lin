@@ -12,7 +12,7 @@ use super::types::{FieldSlot, PtrSlot};
 pub(crate) const IMMORTAL_RC: u32 = 0x8000_0000;
 // SHARED_FLAG — mirrors `lin_runtime::string::SHARED_FLAG`: a refcount at or above it belongs to a value
 // reachable from every thread (atomic count) or to an immortal one; both leave the inline fast path.
-pub(crate) const SHARED_FLAG: u32 = 0x4000_0000;
+pub(crate) const SHARED_FLAG: u32 = 0xC000_0000;
 
 /// What the out-of-line path of an inline refcount sequence does for a count at or above `SHARED_FLAG`.
 #[derive(Clone, Copy)]
@@ -48,13 +48,13 @@ impl<'ctx> Codegen<'ctx> {
         }
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let shared_bb = self.context.append_basic_block(llvm_fn, "rc_shared");
-        let flag = i32_ty.const_int(SHARED_FLAG as u64, false);
-        let is_shared = self.builder.int_compare(IntPredicate::UGE, rc, flag, "rc_is_shared");
-        self.builder.conditional_branch(is_shared, shared_bb, live);
+        let imm_flag = i32_ty.const_int(IMMORTAL_RC as u64, false);
+        let is_nonplain = self.builder.int_compare(IntPredicate::UGE, rc, imm_flag, "rc_nonplain");
+        self.builder.conditional_branch(is_nonplain, shared_bb, live);
         self.builder.position_at_end(shared_bb);
         let slow_bb = self.context.append_basic_block(llvm_fn, "rc_shared_slow");
-        let imm = i32_ty.const_int(IMMORTAL_RC as u64, false);
-        let is_imm = self.builder.int_compare(IntPredicate::UGE, rc, imm, "rc_is_imm");
+        let shared_flag = i32_ty.const_int(SHARED_FLAG as u64, false);
+        let is_imm = self.builder.int_compare(IntPredicate::ULT, rc, shared_flag, "rc_is_imm");
         self.builder.conditional_branch(is_imm, cont, slow_bb);
         self.builder.position_at_end(slow_bb);
         match slow {
