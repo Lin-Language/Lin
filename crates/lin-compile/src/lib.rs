@@ -429,6 +429,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // Ownership conventions: `infer_conventions` annotates each IR function with its per-param /
         // per-return conventions. When `LIN_OWNERSHIP_SHADOW` is set, the verifier runs over the lowered
         // IR and hard-rejects UnauditedIntrinsic violations (also enforced by codegen verify_module).
+        lin_ir::union_roundtrip::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);
         if std::env::var("LIN_OWNERSHIP_SHADOW").is_ok() {
             emit_ownership_shadow_report(&ir_module, &opts.source_path.to_string_lossy());
@@ -439,7 +440,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         lin_ir::repr::mark_flat_nullable(&mut ir_module);
         // A fault is only caught (and so only needs its frames' cleanup) where the program really spawns an
         // async boundary, not merely where a library that could is imported.
-        cg.set_unwind_pads(force_pads || ir_module.spawns_threads() || staged.iter().any(|(_, m)| m.spawns_threads()));
+        cg.set_unwind_pads(force_pads || lin_ir::ir::program_spawns_threads(&std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect::<Vec<_>>()));
         // Phase 2: with the whole program lowered, compute the return-alias facts once and finish every module.
         cg.import_ret_alias = {
             let mods: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();

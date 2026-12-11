@@ -1,0 +1,25 @@
+// Micro: a chain built through a function that returns a NAMED variant record whose recursive child is
+// `L | Null`, then stored in a sum-typed var. The record's `next` stays a packed sum node; it is not
+// materialized to maps and re-projected on every step.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type Leaf = { "k": "leaf" }
+type Node = { "k": "node", "v": Int32, "next": L | Null }
+type L = Leaf | Node
+val mk = (i: Int32, a: L): Node => {
+  "k": "node",
+  "v": i,
+  "next": a
+}
+val head = (l: L): Int32 =>
+  match l
+    is Node => l["v"]
+    else => 0
+val build = (n: Int32): Int32 =>
+  var acc: L = { "k": "leaf" }
+  range(0, n).for(i => acc = mk(i, acc))
+  head(acc)
+var total: Int32 = 0
+range(0, 400).for(r => total = total + build(20000))
+print(toString(total))

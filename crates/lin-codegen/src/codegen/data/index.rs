@@ -1952,6 +1952,11 @@ impl<'ctx> Codegen<'ctx> {
         self.emit_payload_set_by_name("lin_sumnode_set_field", container, key_str, value, val_ty, &lin_ir::repr::Repr::boxed_opaque());
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(none_b);
+        // The receiver holds no object (a string, a number, null): the write is dropped, and the store's +1 on a
+        // concrete heap value would otherwise never be released.
+        if value.is_pointer_value() && !Self::is_union_type(val_ty) {
+            self.emit_release(value, val_ty);
+        }
         self.builder.unconditional_branch(mrg);
         self.builder.position_at_end(mrg);
     }
@@ -2144,6 +2149,13 @@ impl<'ctx> Codegen<'ctx> {
         obj_repr: &lin_ir::repr::Repr,
         val_repr: &lin_ir::repr::Repr,
     ) {
+        if Self::is_sum_type(obj_ty) {
+            if obj.is_pointer_value() {
+                let key_str = self.compile_string_lit(field);
+                self.emit_payload_set_by_name("lin_sumnode_set_field", obj, key_str, value, val_ty, val_repr);
+            }
+            return;
+        }
         // The fields come from the repr (the proven packed layout); fall back to the static type's
         // sealed fields if the repr did not carry them (should not happen — verifier asserts packed).
         let fields = obj_repr
