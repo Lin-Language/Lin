@@ -451,3 +451,18 @@ range(0, {n}).for(i =>
 )
 "#), "sum_into_map");
 }
+
+#[test]
+fn test_anyval_record_narrowed_into_a_typed_map_does_not_leak_per_call() {
+    // A packed record held in an `AnyVal` reaches a `{ String: Int32 } | Null` parameter through `lin_to_map`,
+    // a fresh map the narrowed read must own; a real map payload is retained, not borrowed.
+    assert_no_per_call_leak(|n| format!(r#"import {{ range, for }} from "std/iter"
+type Q = {{ "a": Int32, "b": Int32 }}
+val q: Q = {{ "a": 1, "b": 2 }}
+val j: AnyVal = q
+val f = (mm: {{ String: Int32 }} | Null): Int32 =>
+  val m = mm ?? {{}}
+  m["a"] ?? 0
+range(0, {n}).for(i => f(j))
+"#), "anyval_to_map");
+}

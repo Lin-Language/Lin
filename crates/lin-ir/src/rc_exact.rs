@@ -1073,13 +1073,11 @@ fn conv_result(cx: &Cx, st: &State, src: Temp, from: &Type, to: &Type) -> Option
     }
     match conv::convert(from, to) {
         None => None, // identity: handled as an alias class
-        // The table says `Borrowed` for any `M | X -> M`, but only an exact `M | Null` source is a bare payload
-        // unbox; every other source reaches the map through `lin_to_map`, which returns a +1 map (as `rc_insert`'s
-        // `conv_def` models it).
+        // The table says `Borrowed` for any `M | X -> M`, but codegen returns a +1 map for every source (a retained
+        // `TAG_MAP` payload, or a map `lin_to_map` materialises), as `rc_insert`'s `conv_def` models it.
         Some(p) if matches!(to, Type::Map { .. })
             && p.kind == conv::ConvKind::Unbox
-            && p.result == conv::Ownership::Borrowed
-            && !conv::map_narrowing_is_bare_unbox(from, to) =>
+            && p.result == conv::Ownership::Borrowed =>
         {
             Some(Acct::Held(1))
         }
