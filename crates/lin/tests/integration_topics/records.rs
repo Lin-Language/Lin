@@ -143,3 +143,75 @@ fn test_record_literal_takes_over_last_use_field_values() {
         assert_eq!(live_a, live_b, "record literals leaked per iteration");
     }
 }
+
+#[test]
+fn test_anyval_record_equality_compares_packed_slots_in_place() {
+    // Two `AnyVal` values holding packed records of one layout are compared slot by slot (no map or box per
+    // field); equal, one-field-different, nested, NaN, nullable (tagged slot) and array (dynamic fallback)
+    // cases all agree with the structural result.
+    let src = r#"import { print } from "std/io"
+type In = { "k": String, "n": Int32 }
+type R = { "a": Int32, "b": Int64, "c": UInt8, "d": Boolean, "e": Float64, "f": Float32, "s": String, "in": In }
+type Q = { "id": Int32, "nick": String | Null }
+type W = { "id": Int32, "xs": Int32[] }
+val r = (a: Int32, b: Int64, c: UInt8, d: Boolean, e: Float64, f: Float32, s: String, k: String, n: Int32): AnyVal =>
+  val v: R = { "a": a, "b": b, "c": c, "d": d, "e": e, "f": f, "s": s, "in": { "k": k, "n": n } }
+  v
+val q = (id: Int32, nick: String | Null): AnyVal =>
+  val v: Q = { "id": id, "nick": nick }
+  v
+val w = (id: Int32, xs: Int32[]): AnyVal =>
+  val v: W = { "id": id, "xs": xs }
+  v
+val show = (x: AnyVal, y: AnyVal): String => if x == y then "eq" else "ne"
+val nan: Float64 = 0.0 / 0.0
+val base = r(1, 2, 3, true, 1.5, 2.5, "s", "k", 4)
+print(show(base, r(1, 2, 3, true, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(9, 2, 3, true, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 9, 3, true, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 2, 9, true, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 2, 3, false, 1.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 2, 3, true, 9.5, 2.5, "s", "k", 4)))
+print(show(base, r(1, 2, 3, true, 1.5, 9.5, "s", "k", 4)))
+print(show(base, r(1, 2, 3, true, 1.5, 2.5, "t", "k", 4)))
+print(show(base, r(1, 2, 3, true, 1.5, 2.5, "s", "z", 4)))
+print(show(base, r(1, 2, 3, true, 1.5, 2.5, "s", "k", 9)))
+val withNan = r(1, 2, 3, true, nan, 2.5, "s", "k", 4)
+print(show(withNan, withNan))
+print(show(r(1, 2, 3, true, 1.5, 2.5, "s", "k", 4), r(1, 2, 3, true, 1.5, 2.5, "s", "k", 4)))
+print(show(q(1, null), q(1, null)))
+print(show(q(1, "a"), q(1, "a")))
+print(show(q(1, "a"), q(1, null)))
+print(show(q(1, null), q(1, "a")))
+print(show(w(1, [1, 2]), w(1, [1, 2])))
+print(show(w(1, [1, 2]), w(1, [1, 3])))
+"#;
+    let expected = vec![
+        "eq", "ne", "ne", "ne", "ne", "ne", "ne", "ne", "ne", "ne", "ne", "eq", "eq", "eq", "ne", "ne", "eq", "ne",
+    ];
+    assert_eq!(run(src), expected);
+}
+
+#[test]
+fn test_anyval_record_equality_allocates_nothing_per_comparison() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+type In = {{ "k": String, "n": Int32 }}
+type R = {{ "a": Int32, "e": Float64, "s": String, "in": In }}
+val mk = (i: Int32): AnyVal =>
+  val v: R = {{ "a": i, "e": 1.5, "s": "str${{i}}", "in": {{ "k": "k", "n": i }} }}
+  v
+val a = mk(5)
+val b = mk(5)
+var hits = 0
+range(0, {n}).for(r =>
+  hits = hits + (if a == b then 1 else 0)
+)
+print(hits)
+"#);
+    let (Some((_, t30)), Some((_, t240))) = (
+        leak_counts_with_leak_runtime_env(&prog(30), "anyval_rec_eq_a", &[]),
+        leak_counts_with_leak_runtime_env(&prog(240), "anyval_rec_eq_b", &[]),
+    ) else { return };
+    assert!(t240 <= t30 + 8, "dynamic record equality allocates per comparison: total_allocs {t30} -> {t240}");
+}

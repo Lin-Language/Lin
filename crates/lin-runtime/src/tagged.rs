@@ -529,6 +529,13 @@ pub unsafe extern "C-unwind" fn lin_tagged_eq(a: *const u8, b: *const u8) -> u8 
         crate::map::lin_map_release(bm);
         return eq;
     }
+    // Two packed records of one layout compare slot by slot with no map or box (`None` = a slot kind or a
+    // layout this cannot decide, which takes the materialising path below).
+    if at == TAG_RECORD && bt == TAG_RECORD {
+        if let Some(eq) = crate::sealed::records_eq_same_layout((*av).payload as *const u8, (*bv).payload as *const u8) {
+            return eq as u8;
+        }
+    }
     // KEEP-PACKED-THROUGH-RECORD-FIELDS boundary: a kept-packed `*SumNode` (TAG_SUMNODE) or a
     // sealed-record pointer (TAG_RECORD) escaped into a dynamic equality. Normalize both operands
     // to LinMap and compare structurally (order-independent). Transient maps released.
