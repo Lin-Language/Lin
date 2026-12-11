@@ -125,6 +125,11 @@ impl<'ctx> Codegen<'ctx> {
                     }
                 }
             };
+            if named_fn.get_nth_param(llvm_param_index as u32).unwrap().get_type() == self.fb_struct_type().into() {
+                let view = self.fb_from_box_view(boxed_arg.into_pointer_value());
+                fwd_args.push(view.into());
+                continue;
+            }
             // Union/Json params are already a boxed `ptr` — pass through (unbox_value returns the
             // pointer unchanged for these). Concrete types are unboxed to their scalar/raw
             // pointer representation matching the body's declared param type.
@@ -217,6 +222,9 @@ impl<'ctx> Codegen<'ctx> {
     /// the callee's +1 wherever boxing copies instead of adopting (a raw nullable record, a `*SumNode`,
     /// `S | Null`, a sealed record). Union/Json/Named values already arrive boxed and pass through.
     fn box_direct_return(&mut self, rv: BasicValueEnum<'ctx>, lin_ty: &Type) -> BasicValueEnum<'ctx> {
+        if rv.is_struct_value() && rv.get_type() == self.fb_struct_type().into() {
+            return self.fb_to_box(rv.into_struct_value()).into();
+        }
         if rv.is_struct_value() {
             // A scalar-nullable union (`Int32 | Null`) comes back as the flat `{ i1 is_null, i64 }`
             // struct: unpack it into a null box or the boxed scalar so the wrapper can return a `ptr`.

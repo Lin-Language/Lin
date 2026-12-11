@@ -3,6 +3,7 @@ pub mod box_shell;
 pub mod box_unbox_elide;
 pub mod carry;
 pub mod escape;
+pub mod flat_box;
 pub mod ir;
 pub mod lower;
 pub mod liveness;
