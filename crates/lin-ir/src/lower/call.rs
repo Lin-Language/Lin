@@ -170,46 +170,20 @@ pub(crate) fn lower_call_arg_tracked(
 /// then the closure-ABI return (a box, unless it returns exactly `result_type`) converted to the
 /// declared result like the indirect-call bridges below.
 fn lower_self_call(sc: &SelfCall, args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
-    let mut shell_boxes: Vec<Temp> = Vec::new();
-    let mut full_release_boxes: Vec<(Temp, Type)> = Vec::new();
     let mut lowered: Vec<Temp> = if sc.is_closure { vec![Temp(0)] } else { Vec::new() };
     for (i, a) in args.iter().enumerate() {
-        let pty = sc.params.get(i);
-        let (arg, _) = lower_call_arg_tracked(a, pty, i, None, builder, ctx);
-        if pty.is_some_and(|p| sealed_array_arg_materialized(&a.ty(), p) || sealed_record_arg_materialized(&a.ty(), p)) {
-            full_release_boxes.push((arg, sc.params[i].clone()));
-        } else if arg_box_is_caller_owned_shell(&a.ty(), pty) || arg_box_is_caller_owned_scalar_shell(&a.ty(), pty) {
-            shell_boxes.push(arg);
-        }
-        lowered.push(arg);
+        lowered.push(lower_call_arg_tracked(a, sc.params.get(i), i, None, builder, ctx));
     }
     let same = sc.ret == *result_type || matches!(sc.ret, Type::Null | Type::Never) || conv::aliases_source(&sc.ret, result_type);
     let call_ty = if same { result_type.clone() } else { sc.ret.clone() };
     let call_dst = builder.alloc_temp(call_ty.clone());
     builder.emit(Instruction::Call { dst: call_dst, callee: CallTarget::Direct(sc.fid), args: lowered, ret_ty: call_ty.clone() });
-    free_arg_box_shells(&shell_boxes, call_dst, builder);
-    for (b, bty) in &full_release_boxes {
-        builder.emit(Instruction::Release { val: *b, ty: bty.clone() });
-    }
     if same {
-        if is_rc_type(result_type) || is_union_ty(result_type) {
-            builder.register_owned(call_dst, result_type.clone());
-        }
         return call_dst;
     }
-    // The returned box is a +1 the caller owns (released at scope exit); the converted value is a
-    // fresh +1 of its own, or a payload view of the box that takes its own reference.
-    builder.register_owned(call_dst, call_ty.clone());
+    // The closure-ABI return (a box) converted to the declared result; `rc_insert` owns the RC.
     let out = builder.alloc_temp(result_type.clone());
-    builder.emit(Instruction::Coerce { dst: out, src: call_dst, from_ty: call_ty.clone(), to_ty: result_type.clone() });
-    match conv::convert(&call_ty, result_type).map(|p| p.result) {
-        Some(conv::Ownership::Fresh) => builder.register_owned(out, result_type.clone()),
-        Some(conv::Ownership::Borrowed) if is_rc_type(result_type) || is_union_ty(result_type) => {
-            builder.emit(Instruction::Retain { val: out, ty: result_type.clone() });
-            builder.register_owned(out, result_type.clone());
-        }
-        _ => {}
-    }
+    builder.emit(Instruction::Coerce { dst: out, src: call_dst, from_ty: call_ty, to_ty: result_type.clone() });
     out
 }
 
