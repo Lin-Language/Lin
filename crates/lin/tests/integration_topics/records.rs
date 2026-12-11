@@ -386,7 +386,9 @@ print(toString(await(async(() => use(3)))))
         return;
     };
     assert_eq!(live_on, live_off, "a fault after the destination record was built leaked its fields");
+}
 
+#[test]
 fn test_anyval_record_equality_compares_packed_slots_in_place() {
     // Two `AnyVal` values holding packed records of one layout are compared slot by slot (no map or box per
     // field); equal, one-field-different, nested, NaN, nullable (tagged slot) and array (dynamic fallback)
