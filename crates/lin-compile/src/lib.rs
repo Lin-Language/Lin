@@ -429,6 +429,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
         // Ownership conventions: `infer_conventions` annotates each IR function with its per-param /
         // per-return conventions. When `LIN_OWNERSHIP_SHADOW` is set, the verifier runs over the lowered
         // IR and hard-rejects UnauditedIntrinsic violations (also enforced by codegen verify_module).
+        lin_ir::union_roundtrip::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);
         if std::env::var("LIN_OWNERSHIP_SHADOW").is_ok() {
             emit_ownership_shadow_report(&ir_module, &opts.source_path.to_string_lossy());

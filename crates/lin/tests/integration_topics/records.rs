@@ -264,3 +264,36 @@ print(named([1, 2]))
         vec!["err", "int", "ok7", "bad x", "e", "other", "other", "e", "other", "other", "other", "other", "other", "other", "other"]
     );
 }
+
+const NARROW_REBOX: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+import { for, range } from "std/iter"
+val divide = (a: Int64, b: Int64): Int64 | Error =>
+  if b == 0 then error("division by zero") else a / b
+val forward = (v: Int64 | Error): Int64 | Error =>
+  match v
+    is Error => v
+    else => v + 1
+var errs: Int64 = 0
+var sum: Int64 = 0
+range(0, 3000).for(i =>
+  match forward(divide(i, i % 7))
+    is Error => errs = errs + 1
+    else => sum = sum + 1
+)
+print("${toString(errs)} ${toString(sum)}")
+"#;
+
+#[test]
+fn test_narrowed_union_member_reboxed_into_union_keeps_one_box() {
+    let Some((live, total)) = leak_counts_with_leak_runtime_env(NARROW_REBOX, "narrow_rebox", &[]) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    let (live_big, total_big) = leak_counts_with_leak_runtime_env(&NARROW_REBOX.replace("3000", "30000"), "narrow_rebox_big", &[]).unwrap();
+    assert_eq!(live, live_big, "narrowing a union and re-boxing it leaked");
+    assert!(total_big - total < 20000, "per-iteration allocations: {total} -> {total_big}");
+    assert_eq!(run(NARROW_REBOX), vec!["429 2571"]);
+}
