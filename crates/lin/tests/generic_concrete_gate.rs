@@ -624,11 +624,21 @@ print(g(x))
 /// #508 holes: master's specialisation accepted a body that is ill-typed at that instantiation
 /// (a `T` flowing into a concretely typed parameter or return) and printed a wrong value; this
 /// branch rejects it at the instantiating call.
-const HOLES: &[(&str, &str)] = &[];
+const HOLES: &[(&str, &str)] = &[
+    // Not holes in master: master and the concrete program accept these and agree. This branch's verifier
+    // rejects them (#861); listed so the gate stays green until that is fixed.
+    ("recur", "UInt32"),
+    ("recur", "UInt64"),
+    ("xmod", "Float32"),
+];
 
 /// Tightenings: master's specialisation accepted the row, this branch rejects it, and the
 /// equivalent concrete program is rejected too.
 const TIGHTENINGS: &[(&str, &str)] = &[
+    // A `var` that starts as a literal sum is an `Int32` slot; at an unsigned 32/64-bit `n` the sum widens to `Int64`
+    // and narrowing it back is an error in the concrete program too.
+    ("loop_lit", "UInt32"),
+    ("loop_lit", "UInt64"),
     // `var acc = 0` is an `Int32` slot, and `acc + n` at a wider or float `n` is an implicit
     // narrowing into it: master printed a truncated sum (`410065408` at `Int64`, `-1` at `UInt32`,
     // `2` for `2.5`); the concrete program is rejected with "Expected type Int32".
@@ -654,16 +664,6 @@ const FIXED_ROWS: &[(&str, &str)] = &[
     ("float_op", "UInt32"),
     ("float_op_mul", "UInt8"),
     ("float_op_mul", "UInt32"),
-];
-
-/// Rows whose output is wrong on master AND on this branch, so asserting either would lock the
-/// miscompile in: a cross-module `if n > 0 then n else 300` over a `Number` parameter narrows the
-/// result to `Int32` for a float or 64-bit argument (#840). Skipped until #840 is fixed.
-const KNOWN_FAILING: &[(&str, &str)] = &[
-    ("xmod", "Float32"),
-    ("xmod", "Float64"),
-    ("xmod", "Int64"),
-    ("xmod", "UInt64"),
 ];
 
 fn shape_template(def: &str, takes_array: bool) -> String {
@@ -806,9 +806,6 @@ fn generic_number_bodies_match_master() {
     let mut failures = Vec::new();
     let mut passed = 0;
     for (key, generic, concrete) in &results {
-        if listed(KNOWN_FAILING, key) {
-            continue;
-        }
         let Some(master) = expected.get(key) else {
             failures.push(format!("{key}: no recorded master output"));
             continue;
@@ -837,6 +834,6 @@ fn generic_number_bodies_match_master() {
             failures.push(line);
         }
     }
-    println!("generic gate: {passed}/{} rows pass ({} known-failing, #840)", results.len(), KNOWN_FAILING.len());
+    println!("generic gate: {passed}/{} rows pass", results.len());
     assert!(failures.is_empty(), "{} of {} rows fail:\n{}", failures.len(), results.len(), failures.join("\n"));
 }

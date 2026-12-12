@@ -297,8 +297,8 @@ impl Checker {
         let id = self.next_generic_tv;
         if self.generic_tv_base != 0 {
             assert!(
-                id < self.generic_tv_base + 65536,
-                "module `{}` declares more than 65536 generic type parameters",
+                id < self.generic_tv_base + 20000,
+                "module `{}` declares more than 20000 generic type parameters",
                 self.module_tag
             );
         }

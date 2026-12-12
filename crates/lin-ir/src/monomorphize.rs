@@ -5340,7 +5340,10 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // A Function whose WRITTEN/expected return was a concrete type (not a generic var) keeps that
     // return after substitution; its body is then re-widened to it below (ADR-096). A generic-var
     // return is instead re-synced from the body by the `Number` fix further down.
-    let ret_was_generic = matches!(expr, TypedExpr::Function { ret_type: Type::TypeVar(_), .. });
+    let ret_was_generic = matches!(
+        expr,
+        TypedExpr::Function { ret_type: Type::TypeVar(_), .. }
+    ) || matches!(expr, TypedExpr::Function { ret_type: Type::Union(ms), .. } if ms.iter().all(|m| matches!(m, Type::TypeVar(_))));
     let set_was_generic = matches!(expr, TypedExpr::LocalSet { ty: Type::TypeVar(_), .. });
     match expr {
         TypedExpr::IntLit(_, ty, _)

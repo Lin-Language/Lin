@@ -125,7 +125,7 @@ impl Verifier<'_> {
         // n`) is typed by the generic body's literal rules, which can differ from the concrete
         // program's; that is a separate question (literal typing), so it is not a #508 violation
         // and keeps the generic body's meaning.
-        if value.is_numeric() && numeric_or_union(target) && e.is_some_and(int_literal_typed) {
+        if numeric_or_union(value) && numeric_or_union(target) && e.is_some_and(int_literal_typed) {
             return;
         }
         if value.is_numeric() && target.is_numeric() {
@@ -373,7 +373,12 @@ impl Verifier<'_> {
                 self.fn_depth += 1;
                 self.expr(body);
                 self.fn_depth -= 1;
-                if !matches!(ret_type, Type::Null) {
+                // A numeric body returned as a numeric type: the return follows the generic body's own arithmetic
+                // (`m + 1` at `Float32` is `Float64`) and is converted where the call result is typed, as in the
+                // concrete program; a `Number` return that was concretely declared is checked by
+                // `verify_specialisation` against what was written.
+                let numeric_return = self.fn_depth == 0 && body.ty().is_numeric() && ret_type.is_numeric();
+                if !matches!(ret_type, Type::Null) && !numeric_return {
                     let what = if self.fn_depth == 0 { "the function body" } else { "the lambda's body" };
                     self.flows_from(Some(body), &body.ty(), ret_type, *span, what);
                 }
