@@ -45,6 +45,8 @@ struct Verifier<'a> {
     /// Nesting of `Function` nodes: 0 while in the specialised function itself, so a mismatch in
     /// a nested lambda is worded as the lambda's, not "the function body".
     fn_depth: usize,
+    /// The specialised function's return type was written concretely, so its body is checked against it.
+    ret_declared: bool,
 }
 
 fn concrete(t: &Type) -> bool {
@@ -125,7 +127,7 @@ impl Verifier<'_> {
         // n`) is typed by the generic body's literal rules, which can differ from the concrete
         // program's; that is a separate question (literal typing), so it is not a #508 violation
         // and keeps the generic body's meaning.
-        if numeric_or_union(value) && numeric_or_union(target) && e.is_some_and(int_literal_typed) {
+        if numeric_or_union(value) && numeric_or_union(target) && !(value.is_float() && target.is_integer()) && e.is_some_and(int_literal_typed) {
             return;
         }
         if value.is_numeric() && target.is_numeric() {
@@ -161,6 +163,11 @@ impl Verifier<'_> {
         // A numeric result type a literal branch chose (`if n > 0 then n else 300` is `Int32` in
         // the generic body, `if x > 0 then 1.5 else x` the parameter's type): see `literal_typed`.
         if siblings_literal && numeric_or_union(result) && b.ty().is_numeric() {
+            return;
+        }
+        // Arithmetic in an arm re-widens after substitution (`n + f(n - 1)` at `Int8` is `Int32`) while the `if`
+        // keeps the type its arms were checked with; the phi converts it, as it always has.
+        if numeric_or_union(result) && b.ty().is_numeric() && matches!(b, TypedExpr::BinaryOp { op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod, .. }) {
             return;
         }
         self.flows_from(Some(b), &b.ty(), result, b.span(), "a branch");
@@ -377,7 +384,7 @@ impl Verifier<'_> {
                 // (`m + 1` at `Float32` is `Float64`) and is converted where the call result is typed, as in the
                 // concrete program; a `Number` return that was concretely declared is checked by
                 // `verify_specialisation` against what was written.
-                let numeric_return = self.fn_depth == 0 && body.ty().is_numeric() && ret_type.is_numeric();
+                let numeric_return = self.fn_depth == 0 && !self.ret_declared && body.ty().is_numeric() && ret_type.is_numeric();
                 if !matches!(ret_type, Type::Null) && !numeric_return {
                     let what = if self.fn_depth == 0 { "the function body" } else { "the lambda's body" };
                     self.flows_from(Some(body), &body.ty(), ret_type, *span, what);
@@ -548,7 +555,7 @@ pub(crate) fn verify_specialisation(
     lenient: bool,
     generic_sites: &std::collections::HashSet<(u32, u32, u32)>,
 ) -> Option<Violation> {
-    let mut v = Verifier { env, lenient, found: None, generic_sites, fn_depth: 0 };
+    let mut v = Verifier { env, lenient, found: None, generic_sites, fn_depth: 0, ret_declared: declared_ret.is_some() };
     v.expr(func);
     if let (Some(declared), TypedExpr::Function { ret_type, body, .. }) = (declared_ret, func) {
         if ret_type != declared && !matches!(declared, Type::Null) {

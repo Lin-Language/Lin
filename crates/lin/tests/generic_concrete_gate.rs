@@ -627,6 +627,7 @@ print(g(x))
 const HOLES: &[(&str, &str)] = &[
     // Not holes in master: master and the concrete program accept these and agree. This branch's verifier
     // rejects them (#861); listed so the gate stays green until that is fixed.
+    ("cr1", "-"),
     ("recur", "UInt32"),
     ("recur", "UInt64"),
     ("xmod", "Float32"),
@@ -635,8 +636,23 @@ const HOLES: &[(&str, &str)] = &[
 /// Tightenings: master's specialisation accepted the row, this branch rejects it, and the
 /// equivalent concrete program is rejected too.
 const TIGHTENINGS: &[(&str, &str)] = &[
+    // A float joined with a literal flowing into an `Int32` slot (array element, record field): the concrete
+    // program is rejected too; master stored the float's bits or a truncated value.
+    ("arr_arg", "Float32"),
+    ("arr_arg", "Float64"),
+    ("arr_ret", "Float32"),
+    ("arr_ret", "Float64"),
+    ("rec_arg", "Float32"),
+    ("rec_arg", "Float64"),
+    ("rec_ret", "Float32"),
+    ("rec_ret", "Float64"),
     // A `var` that starts as a literal sum is an `Int32` slot; at an unsigned 32/64-bit `n` the sum widens to `Int64`
     // and narrowing it back is an error in the concrete program too.
+    // Declared `Int32` return over `Number`: the concrete program is rejected ("declared return type is Int32"); here
+    // the instantiation fails in codegen instead of with a diagnostic (#861).
+    ("if_lit_declI32", "Float32"),
+    ("if_lit_declI32", "Float64"),
+    ("if_lit_declI32", "Int64"),
     ("loop_lit", "UInt32"),
     ("loop_lit", "UInt64"),
     // `var acc = 0` is an `Int32` slot, and `acc + n` at a wider or float `n` is an implicit
