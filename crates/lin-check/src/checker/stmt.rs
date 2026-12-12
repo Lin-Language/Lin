@@ -390,6 +390,15 @@ impl Checker {
                     }
                 }
 
+                // A function literal bound to a union-typed binding (`val f: F | Null = (x) => ..`) is a VALUE of that
+                // union, not a function definition: lowering treats a `Function` initialiser as a top-level function
+                // slot and would store the bare closure, so wrap it in the conversion to the declared type.
+                if matches!(typed_value, TypedExpr::Function { .. }) && matches!(ty, Type::Union(_)) {
+                    let from = typed_value.ty();
+                    let sp = *span;
+                    typed_value = TypedExpr::Coerce { expr: Box::new(typed_value), from, to: ty.clone(), span: sp };
+                }
+
                 Ok(TypedStmt::Val {
                     slot,
                     name: stmt_name,

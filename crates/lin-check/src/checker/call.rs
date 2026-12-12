@@ -964,6 +964,21 @@ impl Checker {
                             matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                                 && matches!(&substituted_param, Type::Array(_))
                                 && !super::expr::type_mentions_generic_tv(&substituted_param);
+                        // A FRESH literal (a string, a float, a non-empty array) handed to a param that an EARLIER
+                        // argument already determined (`plain(tag, "error")` / `plain(bytes, [1, 2])` over
+                        // `<T>(a: T, b: T)`) is checked against that type, so it adopts it instead of defaulting
+                        // (`String`, `Float64`, `Int32[]`) and rebinding `T` to something the first argument does
+                        // not fit. Speculative: a literal that does not fit keeps its bottom-up type and fails the
+                        // compatibility check below, so a genuinely incompatible argument is still an error.
+                        let literal_against_bound_param = matches!(
+                            arg,
+                            Expr::StringLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..)
+                        ) || matches!(arg, Expr::Array(elems, _, _) if !elems.is_empty());
+                        let literal_against_bound_param = literal_against_bound_param
+                            && i > 0
+                            && param_ty.contains_type_var()
+                            && substituted_param != *param_ty
+                            && !super::expr::type_mentions_generic_tv(&substituted_param);
                         let typed = if array_lit_against_concrete_array
                             || object_lit_against_concrete_record
                             || array_lit_against_tuple_array
@@ -1010,6 +1025,7 @@ impl Checker {
                                 }
                             }
                         } else if call_arg_against_determined_param
+                            || literal_against_bound_param
                             || object_lit_against_determined_union_or_record
                             || empty_array_lit_against_determined_array
                             // A record literal handed to a dynamic (`AnyVal`) parameter is wire-shaped

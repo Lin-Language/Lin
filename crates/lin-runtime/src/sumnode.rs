@@ -537,11 +537,11 @@ pub unsafe extern "C-unwind" fn lin_sumnode_freeze(ptr: *mut u8) {
         return;
     }
     let rc = ptr as *mut u32;
-    if crate::frozen::already_sealed(*rc) {
+    if crate::frozen::already_sealed(crate::string::rc_peek(rc)) {
         return; // already frozen — also breaks any accidental sharing/cycle
     }
     crate::frozen::note_global_node(ptr as usize);
-    crate::frozen::set_sealed_rc(rc, crate::frozen::seal_rc_for(*rc));
+    crate::frozen::set_sealed_rc(rc, crate::frozen::seal_rc_for(crate::string::rc_peek(rc)));
     for_each_variant_slot(ptr, desc_of(ptr), false, |slot| match slot {
         VariantSlot::Str(p) => {
             if !(*p).is_null() {
