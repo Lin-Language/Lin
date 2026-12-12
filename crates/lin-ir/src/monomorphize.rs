@@ -5431,23 +5431,6 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
 
-    // An array literal's element type was recorded as the type variable its elements were typed with; arithmetic in an
-    // element re-widened above, so the elements' own join is the element type (`[n, n + 1]` at `Float32`).
-    if let TypedExpr::MakeArray { elements, spreads, ty, .. } = expr {
-        if spreads.is_empty() && !elements.is_empty() {
-            if let Type::Array(et) = ty {
-                if et.is_numeric() && elements.iter().all(|e| e.ty().is_numeric()) {
-                    let joined = elements.iter().map(|e| e.ty()).reduce(|a, b| lin_check::widen::concrete_numeric_join(&a, &b));
-                    if let Some(j) = joined {
-                        if j.is_numeric() && j != **et {
-                            *ty = Type::Array(Box::new(j));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     // An `if` over numeric branches whose recorded result is the type variable both arms were typed with: arithmetic in
     // one arm (`n + f(n - 1)`) re-widened above, so the result is what the concrete program's join of the arms gives.
     if let TypedExpr::If { then_br, else_br, result_type, .. } = expr {
