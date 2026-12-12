@@ -328,6 +328,12 @@ pub trait BuilderExt<'ctx> {
         float_type: <T::BaseType as IntMathType<'ctx>>::MathConvType,
         name: &str,
     ) -> <<T::BaseType as IntMathType<'ctx>>::MathConvType as FloatMathType<'ctx>>::ValueType;
+    fn unsigned_int_to_float<T: IntMathValue<'ctx>>(
+        &self,
+        int: T,
+        float_type: <T::BaseType as IntMathType<'ctx>>::MathConvType,
+        name: &str,
+    ) -> <<T::BaseType as IntMathType<'ctx>>::MathConvType as FloatMathType<'ctx>>::ValueType;
 
     // --- Pointer / value casts ---
     fn bit_cast<T, V>(&self, val: V, ty: T, name: &str) -> BasicValueEnum<'ctx>
@@ -705,6 +711,15 @@ impl<'ctx> BuilderExt<'ctx> for Builder<'ctx> {
         name: &str,
     ) -> <<T::BaseType as IntMathType<'ctx>>::MathConvType as FloatMathType<'ctx>>::ValueType {
         self.build_signed_int_to_float(int, float_type, name).unwrap()
+    }
+
+    fn unsigned_int_to_float<T: IntMathValue<'ctx>>(
+        &self,
+        int: T,
+        float_type: <T::BaseType as IntMathType<'ctx>>::MathConvType,
+        name: &str,
+    ) -> <<T::BaseType as IntMathType<'ctx>>::MathConvType as FloatMathType<'ctx>>::ValueType {
+        self.build_unsigned_int_to_float(int, float_type, name).unwrap()
     }
 
     fn bit_cast<T, V>(&self, val: V, ty: T, name: &str) -> BasicValueEnum<'ctx>

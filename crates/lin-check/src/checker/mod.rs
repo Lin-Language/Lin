@@ -21,6 +21,7 @@ mod thread_globals;
 
 /// Transient checker state captured by `checker_state_snapshot` and rolled back by
 /// `restore_checker_state` when a speculative check is DISCARDED.
+#[derive(Clone)]
 pub(crate) struct CheckerSnapshot {
     function_scope_depths: usize,
     capture_frames: Vec<std::collections::HashSet<usize>>,
@@ -182,6 +183,8 @@ pub struct Checker {
     /// (simplification stage 3). Empty for tag-less checkers (unit tests, the LSP): ids are then
     /// bare names, i.e. the pre-stage-3 behaviour.
     pub module_tag: String,
+    /// First id of this module's quantified type-parameter range (0: the shared legacy range).
+    pub generic_tv_base: u32,
     /// Import path -> the tag of the module that path resolved to, so an imported type's id
     /// (`Name@<tag>`) can be rebuilt on the importing side.
     pub import_module_tags: std::collections::HashMap<String, String>,
@@ -252,7 +255,9 @@ pub struct Checker {
     /// env is constructed BEFORE the closure value exists). The self-reference is resolved
     /// directly via the function's LLVM symbol, not through the env. Stack of Option<usize> to
     /// handle nested function definitions.
-    current_fn_self_slots: Vec<usize>,
+    /// Each entry also carries that function's OWN quantified type-parameter ids, which a
+    /// polymorphically recursive call may re-instantiate (#525).
+    current_fn_self_slots: Vec<(usize, Vec<u32>)>,
 }
 
 impl Default for Checker {
@@ -262,6 +267,66 @@ impl Default for Checker {
 }
 
 impl Checker {
+    /// Set the module's identity tag and give its quantified type parameters their own id range
+    /// (#508 review), with no other module's range to avoid (the LSP's single-buffer check).
+    pub fn set_module_tag(&mut self, tag: impl Into<String>) {
+        self.set_module_tag_avoiding(tag, std::iter::empty())
+    }
+
+    /// Set the module's identity tag and give its quantified type parameters an id range disjoint
+    /// from every range in `taken` (the modules it can see: its imports, SCC peers). Every module
+    /// used to number them from 9001, so an imported generic's leftover parameter (`E` of an
+    /// imported `ok`) had the same id as the importer's own rigid parameter and was mistaken for it.
+    /// The range is picked from a hash of the tag and, on a collision, the next free one, so it
+    /// depends only on the tag and the ranges it must avoid (cache-stable: those are fixed by the
+    /// imports, which are part of the cache key). Ranges are 65536 ids wide in buckets 1..=64999;
+    /// bucket 0 (from 9001) is left to the checker's hard-coded intrinsic ids, and the top stays
+    /// below the `AnyVal` wildcard `u32::MAX` (#525 re-review).
+    pub fn set_module_tag_avoiding(&mut self, tag: impl Into<String>, taken: impl IntoIterator<Item = u32>) {
+        self.module_tag = tag.into();
+        let taken: std::collections::HashSet<u32> = taken.into_iter().collect();
+        self.generic_tv_base = Self::pick_generic_tv_base(&self.module_tag, &taken);
+        if self.generic_tv_base != 0 {
+            self.next_generic_tv = self.generic_tv_base;
+        }
+    }
+
+    /// A fresh quantified type-parameter id from this module's range. A module's range holds 65536
+    /// ids; running past it would alias the next module's range, so it is a hard error.
+    pub(crate) fn fresh_generic_tv(&mut self) -> u32 {
+        let id = self.next_generic_tv;
+        if self.generic_tv_base != 0 {
+            assert!(
+                id < self.generic_tv_base + 20000,
+                "module `{}` declares more than 20000 generic type parameters",
+                self.module_tag
+            );
+        }
+        self.next_generic_tv += 1;
+        id
+    }
+
+    /// The range base `set_module_tag_avoiding` picks for `tag` (0: tag-less, the legacy 9001 range).
+    pub fn pick_generic_tv_base(tag: &str, taken: &std::collections::HashSet<u32>) -> u32 {
+        const BUCKETS: u32 = 64_999;
+        if tag.is_empty() {
+            return 0;
+        }
+        let mut h: u32 = 0x811c_9dc5;
+        for b in tag.bytes() {
+            h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+        }
+        let mut bucket = 1 + h % BUCKETS;
+        for _ in 0..BUCKETS {
+            let base = 9001 + bucket * 65536;
+            if !taken.contains(&base) {
+                return base;
+            }
+            bucket = bucket % BUCKETS + 1;
+        }
+        9001 + (1 + h % BUCKETS) * 65536
+    }
+
     pub fn new() -> Self {
         Self {
             env: TypeEnv::new(),
@@ -306,6 +371,7 @@ impl Checker {
             replacements: Vec::new(),
             own_sum_aliases: Vec::new(),
             module_tag: String::new(),
+            generic_tv_base: 0,
             import_module_tags: std::collections::HashMap::new(),
             own_decls: Vec::new(),
             stream_only_calls: Vec::new(),
@@ -384,6 +450,7 @@ impl Checker {
     }
 
     pub fn check_module(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
+        crate::compat::reset_type_param_names();
         self.register_intrinsics();
 
         // Pre-scan: register any imported `type` decls into the type env, so that a name
@@ -469,6 +536,12 @@ impl Checker {
 
         self.report_uninferred_handle_calls();
 
+        // No internal type-variable id (`?T900014889`) reaches the user: name type parameters,
+        // render unsolved inference variables as `_`.
+        for d in self.diagnostics.iter_mut() {
+            crate::compat::render_diagnostic_type_vars(d);
+        }
+
         if self.diagnostics.iter().any(|d| d.severity == lin_common::Severity::Error) {
             Err(self.diagnostics.clone())
         } else {
@@ -521,6 +594,7 @@ impl Checker {
                 spec_origins: std::collections::HashMap::new(),
                 sum_aliases: std::mem::take(&mut self.own_sum_aliases),
                 module_tag: self.module_tag.clone(),
+                generic_tv_base: self.generic_tv_base,
                 decls: self.collect_own_decls(module),
                 lenient_json: self.lenient_json,
             };
@@ -918,6 +992,45 @@ impl Checker {
         crate::compat::arg_compatible_env(value, target, Some(&self.env), self.lenient_json)
     }
 
+    /// The help for a mismatch whose value is (or holds) a rigid type parameter of the generic
+    /// function being checked (#508, ADR-141): it may be any type, so it cannot stand in for a
+    /// concrete one. `None` for any other mismatch.
+    pub(crate) fn rigid_type_param_help(&self, value: &Type) -> Option<String> {
+        let id = Self::find_rigid(value)?;
+        let name = crate::compat::rigid_type_param_name(id)?;
+        Some(format!(
+            "`{name}` is a type parameter of this generic function, so it can be any type and cannot be used where a concrete type is expected. Make the target generic too (a type parameter, or a `{name}`-typed parameter), bound it (`Number` permits arithmetic), or take a concrete type instead of `{name}`"
+        ))
+    }
+
+    /// The first rigid type parameter (#508) mentioned in `t`.
+    fn find_rigid(t: &Type) -> Option<u32> {
+        match t {
+            Type::TypeVar(id) if crate::compat::is_rigid_type_param(*id) => Some(*id),
+            Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => Self::find_rigid(e),
+            Type::FixedArray(es) | Type::Union(es) => es.iter().find_map(Self::find_rigid),
+            Type::Map { key, value, .. } => Self::find_rigid(key).or_else(|| Self::find_rigid(value)),
+            Type::Object { fields, .. } => fields.values().find_map(Self::find_rigid),
+            Type::Function { params, ret, .. } => params.iter().find_map(Self::find_rigid).or_else(|| Self::find_rigid(ret)),
+            _ => None,
+        }
+    }
+
+    /// Attach `rigid_type_param_help` to a mismatch diagnostic of `value` into `target` when it
+    /// applies, and show rigid type parameters by their source names rather than `?T` ids.
+    pub(crate) fn with_rigid_type_param_help(&self, mut diag: Diagnostic, value: &Type, target: &Type) -> Diagnostic {
+        diag.message = crate::compat::name_rigid_type_params(&diag.message);
+        if let Some(h) = self.rigid_type_param_help(value) {
+            return diag.with_help(h);
+        }
+        match Self::find_rigid(target).and_then(crate::compat::rigid_type_param_name) {
+            Some(name) => diag.with_help(format!(
+                "`{name}` is a type parameter of this generic function: each caller chooses it, so a value of one concrete type cannot stand in for it. Use a `{name}`-typed value here, or declare the target with a concrete type"
+            )),
+            None => diag,
+        }
+    }
+
     /// Render a drill-down breakdown of why `value` is not assignable to `target`, as an indented
     /// tree to append to a mismatch diagnostic message. Returns None when there is no useful
     /// structural breakdown (caller appends nothing).
@@ -1123,8 +1236,7 @@ impl Checker {
                             let mut assign = Vec::new();
                             let mut scratch = self.env.clone();
                             for tp in type_params {
-                                let id = self.next_generic_tv;
-                                self.next_generic_tv += 1;
+                                let id = self.fresh_generic_tv();
                                 assign.push((tp.clone(), id));
                                 scratch.define_type(tp.clone(), Vec::new(), Type::TypeVar(id));
                             }
@@ -1245,7 +1357,7 @@ struct HandleCall {
 }
 
 /// Every `TypeVar` id inside `ty` (the Json marker included; callers compare against known ids).
-fn collect_type_var_ids(ty: &Type, out: &mut Vec<u32>) {
+pub(crate) fn collect_type_var_ids(ty: &Type, out: &mut Vec<u32>) {
     match ty {
         Type::TypeVar(id) => out.push(*id),
         Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => collect_type_var_ids(t, out),
@@ -1306,3 +1418,26 @@ mod snapshot_tests {
     }
 }
 
+
+#[cfg(test)]
+mod generic_tv_base_tests {
+    use super::Checker;
+    use std::collections::HashSet;
+
+    /// #525 re-review: a module's type-parameter range never overlaps the intrinsic ids (bucket 0,
+    /// from 9001) or a range it has to avoid, and stays below the `AnyVal` wildcard.
+    #[test]
+    fn picked_ranges_avoid_taken_ones_and_the_intrinsic_range() {
+        let mut taken = HashSet::new();
+        for i in 0..5000 {
+            let base = Checker::pick_generic_tv_base(&format!("tag{i}"), &taken);
+            assert!(base >= 9001 + 65536, "bucket 0 is the intrinsics' range");
+            assert!(base.checked_add(65536).is_some_and(|end| end < u32::MAX));
+            assert!(taken.insert(base), "range of tag{i} collides with an earlier one");
+        }
+        assert_eq!(Checker::pick_generic_tv_base("", &taken), 0);
+        // Deterministic: the same tag and taken set give the same range.
+        let t = HashSet::new();
+        assert_eq!(Checker::pick_generic_tv_base("m", &t), Checker::pick_generic_tv_base("m", &t));
+    }
+}
