@@ -101,8 +101,9 @@ fn mentions_sealed(ty: &Type) -> bool {
 /// build a `T`-typed buffer (`arrayAllocateFilled`) or store/return whole `T` elements that their
 /// body then reads/writes through the boxed `Object[]`/`Json` machinery — a boxed-vs-packed mismatch.
 /// Determined empirically against the native-spec output over a `type Pt = {…}` array on master
-/// (`sort`→`7 7 7 7`, `sortBy`→segfault, and `minBy`/`maxBy`/`partition`/`reverse`/`unique`/`take`/
-/// `drop`/`filter` returned garbage element fields). All return a `T`-containing type, so the boxed
+/// (`sort`→`7 7 7 7` and `reverse`/`unique`/`take`/`drop`/`filter` returned garbage element fields;
+/// `sortBy`/`minBy`/`maxBy`/`partition` were listed too but read and return sealed elements soundly now
+/// that record arrays are pointer-backed, so they specialise natively). All return a `T`-containing type, so the boxed
 /// result re-coerces back to the sealed representation via the sealed-array / nested-array Coerce arms.
 /// (`slice`/`chunk` happened to read correctly on master but ALSO return whole `T` and are included
 /// for safety — the boxed path is correct, just unbenchmarked-faster.) Projection-style combinators
@@ -111,7 +112,7 @@ fn mentions_sealed(ty: &Type) -> bool {
 /// re-coerce cannot reconstruct.
 fn combinator_unsound_over_sealed(name: &str) -> bool {
     matches!(name,
-        "sort" | "sortBy" | "minBy" | "maxBy" | "partition"
+        "sort"
         | "reverse" | "unique" | "take" | "drop" | "filter"
         | "slice" | "chunk" | "zip")
 }

@@ -68,6 +68,9 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     pub(crate) fn llvm_param_type(&self, ty: &Type) -> BasicMetadataTypeEnum<'ctx> {
+        if Self::flat_box_scalar_type(ty).is_some() {
+            return self.fb_struct_type().into();
+        }
         self.llvm_type(ty).into()
     }
 

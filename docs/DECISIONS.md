@@ -4285,3 +4285,9 @@ We considered freezing or deep-copying every reachable global at the spawn point
 **`Error`'s tag.** `resolve::error_type()` now types `Error` as `{ "type": "error", "message": String }`, with the tag a literal. `is Error` has always tested `"type" == "error"` at runtime (ADR-031). With a `String` tag, a `P | Error` function could return `{ "type": "parse", ... }`. That value type-checked as the `Error` member, but at runtime it took the `else` arm, and the lowering read the error record as a `P` and crashed (#736). The record literal in a `T | Error` return position now has to carry the literal tag, and a mismatch gets a hint (`compat::explain_walk`). Stdlib and example code already used `"error"` everywhere except one test fixture.
 
 **Consequence.** Both rules are type-level tightenings. Programs that relied on them were unsound: they raced, or they took the wrong match arm.
+
+## ADR-145: `&&` and `||` take only Boolean operands; Lin has no truthiness (#841)
+
+The operands of `&&` and `||` must be `Boolean`, `Boolean | Null` (an absent flag), or a type the checker cannot resolve statically (a type variable, `AnyVal`, `Never`). Any other operand (a String, a number, an array, a record) is a compile error that names the explicit test to write instead (`s != ""`, `n != 0`, `is String`).
+
+Before this the checker accepted any operand and codegen coerced it to `Bool`, which evaluated false for every String, number and array, so such code compiled but always took the false branch. No truthiness was ever specified (spec §8 only says the operators short-circuit), and nothing in stdlib, examples or benchmarks relied on it. Breaking for user code that did.

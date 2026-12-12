@@ -214,6 +214,20 @@ impl Checker {
         };
         self.in_tail_position = prev_tail;
 
+        if matches!(op, BinOp::And | BinOp::Or) {
+            let op_text = if matches!(op, BinOp::And) { "&&" } else { "||" };
+            for (operand, ty) in [(left, typed_left.ty()), (right, typed_right.ty())] {
+                if !is_logical_operand(&ty) {
+                    return Err(Diagnostic::error(
+                        operand.span(),
+                        format!(
+                            "`{op_text}` needs a `Boolean` (or `Boolean | Null`) operand, got `{ty}`. Lin has no truthiness for other types: test the value explicitly (`s != \"\"`, `n != 0`, `is String`)."
+                        ),
+                    ));
+                }
+            }
+        }
+
         // Spec §21: a suffixless integer literal takes its context type. When one operand of
         // an arithmetic/bitwise op is a bare integer literal (typed Int32 by default) and the
         // OTHER operand has a concrete integer type T, re-type the literal at width T so both
@@ -518,5 +532,15 @@ impl Checker {
             result_type,
             span,
         })
+    }
+}
+
+/// An operand of `&&` / `||`: a `Boolean`, a `Boolean | Null` (an absent flag), or a type the checker
+/// cannot resolve statically (a type variable, `AnyVal`, `Never`).
+fn is_logical_operand(ty: &Type) -> bool {
+    match ty {
+        Type::Bool | Type::Never | Type::TypeVar(_) => true,
+        Type::Union(members) => members.iter().all(|m| matches!(m, Type::Bool | Type::Null | Type::Never | Type::TypeVar(_))),
+        _ => false,
     }
 }

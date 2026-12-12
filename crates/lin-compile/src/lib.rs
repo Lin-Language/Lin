@@ -453,6 +453,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         // Representation is settled before ownership, by one authority: which `Scalar | Null` temps are held flat
         // is decided here, and every later pass (shell-free resolution, insertion, elision) reads it.
         lin_ir::repr::mark_flat_nullable(&mut ir_module);
+        lin_ir::flat_box::mark_flat_box(&mut ir_module);
         // A fault is only caught (and so only needs its frames' cleanup) where the program really spawns an
         // async boundary, not merely where a library that could is imported.
         cg.set_unwind_pads(force_pads || lin_ir::ir::program_spawns_threads(&std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect::<Vec<_>>()));
