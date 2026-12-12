@@ -625,12 +625,7 @@ print(g(x))
 /// (a `T` flowing into a concretely typed parameter or return) and printed a wrong value; this
 /// branch rejects it at the instantiating call.
 const HOLES: &[(&str, &str)] = &[
-    // Not holes in master: master and the concrete program accept these and agree. This branch's verifier
-    // rejects them (#861); listed so the gate stays green until that is fixed.
     ("cr1", "-"),
-    ("recur", "UInt32"),
-    ("recur", "UInt64"),
-    ("xmod", "Float32"),
 ];
 
 /// Tightenings: master's specialisation accepted the row, this branch rejects it, and the

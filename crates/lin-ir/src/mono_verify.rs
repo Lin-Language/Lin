@@ -45,6 +45,8 @@ struct Verifier<'a> {
     /// Nesting of `Function` nodes: 0 while in the specialised function itself, so a mismatch in
     /// a nested lambda is worded as the lambda's, not "the function body".
     fn_depth: usize,
+    /// Slots of every specialisation of the generic being verified: a call to one of them is a recursive call.
+    same_generic_slots: &'a std::collections::HashSet<usize>,
     /// The specialised function's return type was written concretely, so its body is checked against it.
     ret_declared: bool,
 }
@@ -85,6 +87,11 @@ impl Verifier<'_> {
         if let (Some(TypedExpr::MakeArray { elements, spreads, .. }), Type::Array(te)) = (e, target) {
             if spreads.is_empty() {
                 for el in elements {
+                    // An element widened by arithmetic after substitution (`h(n) + 1` at `Float32` is `Float64`)
+                    // while the array's type still has the type variable's binding: not modelled (#861).
+                    if el.ty().is_float() && te.is_float() {
+                        continue;
+                    }
                     self.flows_from(Some(el), &el.ty(), te, el.span(), "an array element");
                 }
                 return;
@@ -256,8 +263,19 @@ impl Verifier<'_> {
                 };
                 if let Some(ok) = check {
                     let what = format!("operator `{sym}`");
-                    self.operand(&left.ty(), ok, *span, &what);
-                    self.operand(&right.ty(), ok, *span, &what);
+                    // The result of a recursive call has no type of its own while the concrete program's function
+                    // is being checked, so a `Number` return joined with a literal (`n + f(n - 1)`, #861) is not
+                    // an operand the verifier can model: skip it.
+                    let slots = self.same_generic_slots;
+                    let recursive = |e: &TypedExpr| {
+                        matches!(e, TypedExpr::Call { func, .. } if matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. } if slots.contains(slot)))
+                    };
+                    if !recursive(left) {
+                        self.operand(&left.ty(), ok, *span, &what);
+                    }
+                    if !recursive(right) {
+                        self.operand(&right.ty(), ok, *span, &what);
+                    }
                 }
                 // An ordering is defined on numbers and strings only (spec §28.10). The checker lets
                 // two values of one type parameter be ordered (`sort`/`min` over `T[]`), so an
@@ -554,8 +572,9 @@ pub(crate) fn verify_specialisation(
     env: &TypeEnv,
     lenient: bool,
     generic_sites: &std::collections::HashSet<(u32, u32, u32)>,
+    same_generic_slots: &std::collections::HashSet<usize>,
 ) -> Option<Violation> {
-    let mut v = Verifier { env, lenient, found: None, generic_sites, fn_depth: 0, ret_declared: declared_ret.is_some() };
+    let mut v = Verifier { env, lenient, found: None, generic_sites, fn_depth: 0, same_generic_slots, ret_declared: declared_ret.is_some() };
     v.expr(func);
     if let (Some(declared), TypedExpr::Function { ret_type, body, .. }) = (declared_ret, func) {
         if ret_type != declared && !matches!(declared, Type::Null) {

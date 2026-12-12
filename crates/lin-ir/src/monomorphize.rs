@@ -1786,7 +1786,9 @@ fn monomorphize_inner(
         state.current_spec = None;
         // #508 backstop: the substituted body must be well typed at its concrete types. A violation
         // is a type error at the outermost instantiating call in this module.
-        if let Some(v) = crate::mono_verify::verify_specialisation(&func, declared_ret.as_ref(), &state.bind_env, state.lenient_json, &generic_sites) {
+        let same_generic_slots: HashSet<usize> =
+            state.specs.values().filter(|i| i.generic_slot == generic_slot).map(|i| i.slot).collect();
+        if let Some(v) = crate::mono_verify::verify_specialisation(&func, declared_ret.as_ref(), &state.bind_env, state.lenient_json, &generic_sites, &same_generic_slots) {
             let d = instantiation_error(&state, &key, origin.is_none(), v);
             // One error per instantiating call: a chain `h -> g -> f` whose inner bodies fail in
             // turn reports only the first failure found at that call (#525 review).
