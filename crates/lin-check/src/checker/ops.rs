@@ -262,8 +262,8 @@ impl Checker {
         // `T`, not the literal's Int32 — so the `$Float64` specialization lowers the op to a native
         // `frem`. The OTHER (literal) operand stays its own type; codegen widens an `Int32` literal
         // to the float family at the op (mixed int/float arith, incl. Mod). Comparisons yield Bool.
-        let left_num_tv = matches!(left_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id));
-        let right_num_tv = matches!(right_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id));
+        let left_num_tv = matches!(left_ty, Type::TypeVar(id) if self.is_numeric_tv(id));
+        let right_num_tv = matches!(right_ty, Type::TypeVar(id) if self.is_numeric_tv(id));
 
         let result_type = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
