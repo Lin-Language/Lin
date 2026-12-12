@@ -401,6 +401,12 @@ fn compat_impl(
             if vp.len() != tp.len() {
                 return false;
             }
+            // A function VALUE is not wrapped, so an `AnyVal` crossing its signature is never converted: a
+            // function returning `AnyVal` is not a function returning `Int32` (the caller would read the box as
+            // an `Int32`), and a function taking `Int32` is not one taking `AnyVal` (#552).
+            if anyval_into_concrete(vr, tr, env) || vp.iter().zip(tp.iter()).any(|(v, t)| anyval_into_concrete(t, v, env)) {
+                return false;
+            }
             // Contravariant: target params must be compatible with value params
             let params_ok = vp
                 .iter()

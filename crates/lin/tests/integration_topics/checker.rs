@@ -119,3 +119,29 @@ print(off(false))
 "#;
     assert_eq!(run(src), vec!["1", "0", "1", "0"]);
 }
+
+// #552: a function value is not converted at a call boundary, so an `AnyVal` crossing its signature is rejected.
+#[test]
+fn test_function_value_with_anyval_signature_is_not_assignable_to_a_concrete_one() {
+    let ret = run_expect_err(r#"import { print } from "std/io"
+val g = (x: Int32): AnyVal => "notint"
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+print(apply(g) * 2)
+"#);
+    assert!(ret.contains("Argument 1 has type (Int32) => AnyVal, expected (Int32) => Int32"), "{ret}");
+    let param = run_expect_err(r#"import { print } from "std/io"
+val f = (x: Int32): Int32 => x + 1
+val apply = (h: (AnyVal) => Int32): Int32 => h("s")
+print(apply(f))
+"#);
+    assert!(param.contains("expected (AnyVal) => Int32"), "{param}");
+    let ok = run(r#"import { print } from "std/io"
+val f = (x: Int32): Int32 => x + 1
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+val dyn = (x: AnyVal): AnyVal => x
+val applyDyn = (h: (AnyVal) => AnyVal): AnyVal => h(7)
+print(apply(f))
+print(applyDyn(dyn))
+"#);
+    assert_eq!(ok, vec!["2", "7"]);
+}
