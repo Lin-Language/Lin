@@ -767,3 +767,26 @@ mod tests {
         assert_eq!(bind(&u(vec![t, Type::Null]), &u(vec![Type::Int32, Type::Str])), Some(u(vec![Type::Int32, Type::Str])));
     }
 }
+
+impl crate::Checker {
+    /// A bare generic function used as a value where nothing fixes the function type it is used at (an
+    /// element of an array literal or a branch of an `if` that is itself inferred, with no annotation or
+    /// parameter type around it). `lin build` would have no concrete type to instantiate it at, so report
+    /// it here, where `lin check` can too.
+    pub(crate) fn reject_unpinned_generic_value(&self, e: &lin_parse::ast::Expr, position: &str) -> Result<(), Diagnostic> {
+        let lin_parse::ast::Expr::Ident(name, span) = e else { return Ok(()) };
+        if self.function_typed_context || !self.generic_fn_params.contains_key(name) {
+            return Ok(());
+        }
+        match self.env.lookup(name).map(|i| &i.ty) {
+            Some(Type::Function { .. }) => Err(Diagnostic::error(
+                *span,
+                format!("generic function '{name}' is used as {position} here, where its type parameters are not determined"),
+            )
+            .with_help(format!(
+                "annotate the target with the function type you want (e.g. `val xs: ((Int32) => Boolean)[] = [{name}]`), or call `{name}` directly"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
