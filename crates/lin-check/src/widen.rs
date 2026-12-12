@@ -55,7 +55,10 @@ fn widen_two_ints(a: &Type, b: &Type) -> Type {
 /// First id of the derived type variables: the join of a `Number`-bounded variable with a concrete numeric
 /// (`if n > 0 then n else 300`). The id encodes the variable and the other branch's type, so it needs no
 /// registry and survives serialization and cross-module cloning.
-pub const DERIVED_TV_BASE: u32 = 0x4000_0000;
+pub const DERIVED_TV_BASE: u32 = 0x2000_0000;
+
+/// Generic variable ids below this can have a derived variable (the encoding spends 4 bits on the other type).
+const DERIVED_SOURCE_LIMIT: u32 = 1 << 24;
 
 const DERIVED_NUMERIC: [Type; 10] = [
     Type::Int8,
@@ -72,15 +75,18 @@ const DERIVED_NUMERIC: [Type; 10] = [
 
 /// The derived variable standing for `join(TypeVar(tv), other)`; `tv` itself being derived joins to itself.
 pub fn derived_join_tv(tv: u32, other: &Type) -> Option<u32> {
-    if tv >= DERIVED_TV_BASE {
+    if is_derived_tv(tv) {
         return Some(tv);
+    }
+    if tv >= DERIVED_SOURCE_LIMIT {
+        return None;
     }
     let code = DERIVED_NUMERIC.iter().position(|t| t == other)? as u32;
     Some(DERIVED_TV_BASE + tv * 16 + code)
 }
 
 pub fn is_derived_tv(id: u32) -> bool {
-    (DERIVED_TV_BASE..u32::MAX).contains(&id)
+    id >= DERIVED_TV_BASE && id - DERIVED_TV_BASE < DERIVED_SOURCE_LIMIT * 16 && ((id - DERIVED_TV_BASE) % 16) < 10
 }
 
 /// What the concrete program's `if` gives for branches `a` and `b`: the one the other is assignable to.
