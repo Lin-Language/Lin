@@ -56,8 +56,8 @@ fn widen_two_ints(a: &Type, b: &Type) -> Type {
 /// (`if n > 0 then n else 300`). Its id lives in the source variable's own 65536-id module range (see
 /// `Checker::pick_generic_tv_base`), in the upper half, and encodes the source variable and the other
 /// branch's type, so it needs no registry and survives serialization and cross-module cloning:
-/// `range | 0x8000 | (source offset << 4) | numeric code`. Module ranges are numbered from 0 (the first, which
-/// starts its ids at 9001) and the `AnyVal` wildcard `u32::MAX` decodes to no valid code.
+/// `range | 0x8000 | (source offset << 4) | numeric code`, where the offset counts from the range's first id
+/// (`range + 9000`, every module range starts there). The `AnyVal` wildcard `u32::MAX` decodes to no valid code.
 const DERIVED_HALF: u32 = 0x8000;
 const RANGE_MASK: u32 = 0xFFFF;
 const FIRST_RANGE_ID: u32 = 9000;
@@ -76,17 +76,13 @@ const DERIVED_NUMERIC: [Type; 10] = [
     Type::Float64,
 ];
 
-fn range_origin(range: u32) -> u32 {
-    if range == 0 { FIRST_RANGE_ID } else { 0 }
-}
-
 /// The derived variable standing for `join(TypeVar(tv), other)`; `tv` itself being derived joins to itself.
 pub fn derived_join_tv(tv: u32, other: &Type) -> Option<u32> {
     if is_derived_tv(tv) {
         return Some(tv);
     }
     let code = DERIVED_NUMERIC.iter().position(|t| t == other)? as u32;
-    let (range, offset) = (tv >> 16, (tv & RANGE_MASK).checked_sub(range_origin(tv >> 16))?);
+    let (range, offset) = (tv >> 16, (tv & RANGE_MASK).checked_sub(FIRST_RANGE_ID)?);
     if offset >= DERIVED_SOURCE_SLOTS || tv & RANGE_MASK >= DERIVED_HALF {
         return None;
     }
@@ -105,7 +101,7 @@ fn decode_derived_tv(id: u32) -> Option<(u32, &'static Type)> {
     let code = (low & 0xF) as usize;
     let offset = (low & (DERIVED_HALF - 1)) >> 4;
     let range = id >> 16;
-    DERIVED_NUMERIC.get(code).map(|t| ((range << 16) | (offset + range_origin(range)), t))
+    DERIVED_NUMERIC.get(code).map(|t| ((range << 16) | (offset + FIRST_RANGE_ID), t))
 }
 
 /// What the concrete program's `if` gives for branches `a` and `b`: the one the other is assignable to.
