@@ -688,3 +688,28 @@ print(showf(tl(error("start"), 0)))
         vec!["F:9.0", "F:7.0", "F:9.0", "F:3.0", "I:5", "E:boom", "F:5.0", "F:9.0", "F:7.0", "F:9.0", "E:start"]
     );
 }
+
+// #568: a runtime string key on a nullable sealed record reads the field (it read `null`), and `null` on a null receiver.
+#[test]
+fn test_runtime_key_read_on_a_nullable_sealed_record() {
+    let src = r##"import { print } from "std/io"
+type R = { "a": Int32, "b": String }
+val rn = (i: Int32): R | Null => if i > 0 then { "a": i, "b": "x${i}" } else null
+val r = rn(1)
+val none = rn(0)
+val kb = "b"
+val ka = "a"
+val kz = "zz"
+print(r["b"])
+print(r[kb])
+print(r[ka])
+print(r[kz])
+print(none[kb])
+"##;
+    let expected = vec!["x1", "x1", "1", "null", "null"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}

@@ -798,6 +798,49 @@ impl<'ctx> Codegen<'ctx> {
         // value or Null for an absent key (safe-access §6.1). Clone the (borrowed, interior) result
         // into a fresh owned box and release the temporary map before returning, so nothing
         // dangles once the materialized map is freed.
+        // A RAW nullable sealed record (`R | Null`) indexed by a runtime key (#568): a null receiver reads Null; a
+        // non-null one is the packed record, indexed as above.
+        if let (Some(fields), true) = (obj_repr.nullable_record_fields().cloned(), obj.is_pointer_value()) {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let i64_ty = self.context.i64_type();
+            let pi = self.builder.ptr_to_int(obj.into_pointer_value(), i64_ty, "nri_p2i");
+            let is_null = self.builder.int_compare(IntPredicate::EQ, pi, i64_ty.const_zero(), "nri_isnull");
+            let null_b = self.context.append_basic_block(llvm_fn, "nri_null");
+            let rec_b = self.context.append_basic_block(llvm_fn, "nri_rec");
+            let mrg_b = self.context.append_basic_block(llvm_fn, "nri_mrg");
+            self.builder.conditional_branch(is_null, null_b, rec_b);
+            self.builder.position_at_end(null_b);
+            self.builder.unconditional_branch(mrg_b);
+            self.builder.position_at_end(rec_b);
+            let rec_ty = match obj_ty {
+                Type::Union(ms) => ms.iter().find(|m| **m != Type::Null).cloned().unwrap_or_else(|| obj_ty.clone()),
+                other => other.clone(),
+            };
+            let packed = lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::PackedStruct { fields });
+            let got = self.compile_ir_index(obj, key, &rec_ty, key_ty, result_ty, &packed, nonneg, proven_inbounds);
+            let rec_exit = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(mrg_b);
+            self.builder.position_at_end(mrg_b);
+            if got.is_pointer_value() {
+                let phi = self.builder.phi(ptr_ty, "nri_phi");
+                phi.add_incoming(&[(&ptr_ty.const_null(), null_b), (&got.into_pointer_value(), rec_exit)]);
+                return phi.as_basic_value();
+            }
+            // A scalar result has no null: a null receiver yields the type's zero.
+            if got.is_int_value() {
+                let ity = got.into_int_value().get_type();
+                let phi = self.builder.phi(ity, "nri_iphi");
+                phi.add_incoming(&[(&ity.const_zero(), null_b), (&got.into_int_value(), rec_exit)]);
+                return phi.as_basic_value();
+            }
+            if got.is_float_value() {
+                let fty = got.into_float_value().get_type();
+                let phi = self.builder.phi(fty, "nri_fphi");
+                phi.add_incoming(&[(&fty.const_zero(), null_b), (&got.into_float_value(), rec_exit)]);
+                return phi.as_basic_value();
+            }
+            return got;
+        }
         // STAGE 3: a sealed record indexed by a non-literal key — packed-struct ASSUME from repr.
         if let Some(fields) = obj_repr.packed_struct_fields().cloned() {
             if obj.is_pointer_value() {
