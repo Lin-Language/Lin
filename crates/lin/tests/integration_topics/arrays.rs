@@ -518,6 +518,24 @@ print(holder[2] ?? "none")
 }
 
 #[test]
+fn test_tuples_compare_by_value() {
+    // `==` over a `[A, B]` tuple fell through to a pointer compare: two equal tuples were unequal unless they were
+    // the same object.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val pair = (a: Float64): [Float64, Float64] => [a + 0.1, 0.0]
+val ints = (a: Int32): [Int32, Int32] => [a + 1, 0]
+val mixed = (s: String): [String, Int32] => [s, 1]
+val y: [Float64, Float64] = [0.1, 0.0]
+print("${toString(pair(0.0) == y)} ${toString(pair(0.0) == [0.1, 0.0])} ${toString(pair(0.0) == [0.2, 0.0])}")
+print("${toString(ints(0) == [1, 0])} ${toString(ints(0) != [1, 0])} ${toString(ints(1) == [1, 0])}")
+print("${toString(mixed("a") == ["a", 1])} ${toString(mixed("a") == ["b", 1])}")
+"#);
+    assert_eq!(out, vec!["true true false", "true false false", "true false"]);
+}
+
+#[test]
 fn test_flat_float_arrays_compare_by_value() {
     // `==` over `Float32[]` / `Float64[]` called `lin_flat_array_eq_f32` / `_f64`, which the runtime did not define,
     // so the program failed to link.
