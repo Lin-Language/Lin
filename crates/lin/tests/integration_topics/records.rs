@@ -688,3 +688,24 @@ print(showf(tl(error("start"), 0)))
         vec!["F:9.0", "F:7.0", "F:9.0", "F:3.0", "I:5", "E:boom", "F:5.0", "F:9.0", "F:7.0", "F:9.0", "E:start"]
     );
 }
+
+// #701: a recursive record array assigned to a structurally identical non-recursive alias is a conversion between a
+// packed array and a boxed one, not a pointer copy.
+#[test]
+fn test_recursive_record_array_assigned_to_a_same_shape_alias() {
+    let src = r##"import { print } from "std/io"
+type Tree = { "v": Int32, "tag": String, "l": Tree | Null }
+type Anon = { "v": Int32, "tag": String, "l": Tree | Null }
+val ts: Tree[] = [{ "v": 0, "tag": "leaf", "l": null }, { "v": 1, "tag": "next", "l": { "v": 2, "tag": "child", "l": null } }]
+val an: Anon[] = ts
+print(an[0]["tag"])
+print(an[1]["tag"])
+print(an[1]["v"])
+"##;
+    let expected = vec!["leaf", "next", "1"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}

@@ -146,7 +146,10 @@ pub(crate) fn param_elem_is_boxed_repr(param_ty: &Type) -> bool {
             // it is physically a 0xFF tagged array and must be coerced when flowing into a
             // sealed-record array param (e.g. `initial: Transfer[] = []` in an emitter call).
             Type::TypeVar(_) | Type::Union(_) | Type::Map { .. } | Type::Never
-            | Type::Object { sealed: false, .. }),
+            | Type::Object { sealed: false, .. })
+            // A sealed record that is not a packed array row (a structurally identical alias of a recursive record,
+            // whose unrolled expansion has no packed layout) is a tagged `Object[]` (#701).
+            || matches!(elem.as_ref(), Type::Object { sealed: true, .. } if Type::packed_sealed_elem(elem).is_none()),
         _ => false,
     }
 }
