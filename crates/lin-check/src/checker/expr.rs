@@ -2339,6 +2339,17 @@ impl Checker {
             return Type::flatten_union(vec![then_ty, else_ty]);
         }
 
+        // Arm 2.5 — a `Number`-bounded generic var against a concrete numeric (`if n > 0 then n else 300`): the
+        // join is the var, so it flows through monomorphization (which re-derives the widened family per
+        // instantiation) instead of collapsing to the literal's type and narrowing the instantiated value.
+        let numeric_tv = |t: &Type| matches!(t, Type::TypeVar(id) if self.numeric_tvs.contains(id));
+        if numeric_tv(&then_ty) && else_ty.is_numeric() {
+            return then_ty;
+        }
+        if numeric_tv(&else_ty) && then_ty.is_numeric() {
+            return else_ty;
+        }
+
         // Arm 3 — exactly one branch is `Null`: form a union so the value-producing branch
         // survives. Exception: `Json | Null` collapses to `Json` (Json subsumes Null; keeping the
         // union would leak the `?T4294967295` sentinel into diagnostics).
