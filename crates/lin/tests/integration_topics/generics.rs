@@ -354,3 +354,30 @@ fn test_number_branch_join_matches_the_concrete_program_at_every_numeric_type() 
         assert_eq!(parts[3], parts[4], "generic differs from concrete: {line}");
     }
 }
+
+// #861: a recursive call's result is left open by the concrete checker, so a `Number` function that returns a literal
+// in one arm and adds its own recursive result in another is accepted at every numeric type; a returned array whose
+// elements the body widens (`Float32` + literal) is accepted; a declared `Int32` return over an `Int64` instantiation
+// is a diagnostic, not a codegen failure.
+#[test]
+fn test_generic_number_recursion_widened_array_and_declared_return_shapes() {
+    let ok = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val rec = (n: Number): Number => if n <= 0 then 0 else if n > 10 then n else n + rec(n - 1)
+val h = (n: Number) => if n > 0 then n else 300
+val arr = (n: Number) => [h(n) + 1, h(n)]
+val u64: UInt64 = 3
+val u32: UInt32 = 12
+val f32: Float32 = 2.5
+print(toString(rec(u64)))
+print(toString(rec(u32)))
+print(toString(arr(f32)))
+"#);
+    assert_eq!(ok, vec!["6", "12", "[3.5, 2.5]"]);
+    let err = run_expect_err(r#"import { print } from "std/io"
+val f = (n: Number): Int32 => if n > 0 then n else 300
+val x: Int64 = 9000000000
+print(f(x))
+"#);
+    assert!(err.contains("implicit narrowing"), "{err}");
+}
