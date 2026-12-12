@@ -29,9 +29,7 @@ Run it yourself: `benchmarks/compare/raptor/bench.sh` (see "Reproducing" below).
 
 ## Results (single machine, back-to-back, min ms)
 
-All five languages, measured by `bench.sh` (the fast four back-to-back; Lin run
-separately as it is slower, but with the same optimized native compile and the same
-internally-timed phases, so comparable):
+The four fast languages, measured by `bench.sh` back-to-back (Lin is run separately; its row is below):
 
 ```
 lang     |      LOAD      PREP |     GROUP     RANGE |     setup     query
@@ -40,11 +38,11 @@ node     |    1859.3     785.2 |    4499.4   12457.8 |    2644.5   16957.2
 go       |     879.0     527.9 |    4375.0   12806.7 |    1406.9   17181.7
 rust     |    1036.4     504.7 |    7054.8   20344.9 |    1541.1   27399.7
 python   |    6710.3    2779.1 |   11739.5   48249.2 |    9489.4   59988.7
-lin      |   28806.0   30254.0 |   99646.0  299499.0 |   59060.0  399145.0
 ```
 
-i.e. Lin: LOAD ≈ 28.8 s, PREP ≈ 30.3 s, GROUP ≈ 99.6 s (all 24 queries, ~4.2 s/query),
-RANGE ≈ 299.5 s (5 profile queries).
+The Lin row that used to be here (LOAD ≈ 28.8 s, PREP ≈ 30.3 s, GROUP ≈ 99.6 s, RANGE ≈ 299.5 s) predates
+this table's runner being fixed to build and run a release compiler and runtime, and is stale; re-measure with
+`LANGS=lin benchmarks/compare/raptor/bench.sh` before quoting a Lin number.
 
 ### Correctness gate (all languages agree)
 
@@ -59,7 +57,7 @@ work:
 
 ### Lin: ~70× faster on query since the hashed-map migration
 
-The Lin numbers above are after the typed `{ String: T }` index-signature maps (ADR-082,
+The Lin numbers in this section are from the stale run noted above (debug-linked runtime), so read them only as relative figures. They are after the typed `{ String: T }` index-signature maps (ADR-082,
 hashed O(1) containers) replaced the O(n) association-list `Json` objects throughout the
 port — the lever called out in `LIN_ISSUES.md` #4. Versus the earlier assoc-list run:
 
@@ -103,13 +101,12 @@ cd <repo>
 # one-time: extract the feed
 mkdir -p benchmarks/compare/raptor/data
 tar xzf benchmarks/compare/raptor/gtfs.tar.gz -C benchmarks/compare/raptor/data
-cargo build --workspace            # for the lin column
 
 # fast four (recommended):
 LANGS="node go rust python" benchmarks/compare/raptor/bench.sh
 RUNS=3 LANGS="node go rust python" benchmarks/compare/raptor/bench.sh   # min of 3
 
-# include lin (~6-7 min for the full LOAD+PREP+GROUP+RANGE workload):
+# include lin (builds a release compiler and runtime first; FAST_BUILD=1 skips the forced runtime rebuild):
 benchmarks/compare/raptor/bench.sh
 ```
 
@@ -118,6 +115,6 @@ Each language's `bench` entry point:
 - go:     `go run ./cmd/bench [dataDir]`
 - rust:   `cargo run --release --bin bench -- [dataDir]`
 - python: `python3 bench.py [dataDir]`
-- lin:    `lin run bench.lin` (or build it; data dir hardcoded)
+- lin:    `target/release/lin run bench.lin` (or build it; data dir hardcoded)
 
 All emit the same `LOAD/PREP/GROUP/RANGE/DIGEST` line format, which `bench.sh` parses.
