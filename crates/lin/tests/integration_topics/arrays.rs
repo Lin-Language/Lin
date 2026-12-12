@@ -3,6 +3,58 @@
 #[allow(unused_imports)]
 use super::*;
 
+// #831: bounds elision derived "this parameter is never negative" from the visible direct calls of a
+// function even when its value is passed on, so a call through the value with -1 read `a[-1]` unchecked.
+// A function whose value escapes (to another module's higher-order function, or into a record or
+// array) has unknown callers.
+#[test]
+fn test_function_value_passed_on_keeps_its_bounds_checks() {
+    let proj = TempProject::new("bounds_escaping_fn", &[(
+        "lib.lin",
+        "export val callWith = (f: (Int32) => Int32, i: Int32): Int32 => f(i)\n",
+    )]);
+    let imported = format!(
+        r#"import {{ print }} from "std/io"
+import {{ length }} from "std/array"
+import {{ callWith }} from "{}"
+val a: Int32[] = [10, 20, 30]
+val get = (i: Int32): Int32 => if i < a.length() then a[i] else 0 - 1
+print(get(1))
+print(callWith(get, 2))
+print(callWith(get, 0 - 1))
+"#,
+        proj.path("lib")
+    );
+    let err = run_failing_binary(&imported);
+    assert!(err.contains("array index -1 out of bounds"), "{err}");
+    assert_eq!(run_failing_binary_stdout(&imported), "20\n30\n");
+
+    let stored = r#"import { print } from "std/io"
+import { length } from "std/array"
+val a: Int32[] = [10, 20, 30]
+val get = (i: Int32): Int32 => if i < a.length() then a[i] else 0 - 1
+val box = { "f": get }
+val fs = [get]
+val callBox = (neg: Int32): Int32 => box["f"](neg)
+val callArr = (neg: Int32): Int32 => fs[0](neg)
+print(get(1))
+print(callBox(2))
+print(callArr(0 - 1))
+"#;
+    let err = run_failing_binary(stored);
+    assert!(err.contains("array index -1 out of bounds"), "{err}");
+    assert_eq!(run_failing_binary_stdout(stored), "20\n30\n");
+
+    let direct_only = r#"import { print } from "std/io"
+import { length } from "std/array"
+val a: Int32[] = [10, 20, 30]
+val get = (i: Int32): Int32 => if i < a.length() then a[i] else 0 - 1
+print(get(1))
+print(get(2))
+"#;
+    assert_eq!(run(direct_only), vec!["20", "30"]);
+}
+
 const PUSH_RECORD_SRC: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { for, range } from "std/iter"
@@ -466,6 +518,24 @@ print(holder[2] ?? "none")
 }
 
 #[test]
+fn test_tuples_compare_by_value() {
+    // `==` over a `[A, B]` tuple fell through to a pointer compare: two equal tuples were unequal unless they were
+    // the same object.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val pair = (a: Float64): [Float64, Float64] => [a + 0.1, 0.0]
+val ints = (a: Int32): [Int32, Int32] => [a + 1, 0]
+val mixed = (s: String): [String, Int32] => [s, 1]
+val y: [Float64, Float64] = [0.1, 0.0]
+print("${toString(pair(0.0) == y)} ${toString(pair(0.0) == [0.1, 0.0])} ${toString(pair(0.0) == [0.2, 0.0])}")
+print("${toString(ints(0) == [1, 0])} ${toString(ints(0) != [1, 0])} ${toString(ints(1) == [1, 0])}")
+print("${toString(mixed("a") == ["a", 1])} ${toString(mixed("a") == ["b", 1])}")
+"#);
+    assert_eq!(out, vec!["true true false", "true false false", "true false"]);
+}
+
+#[test]
 fn test_flat_float_arrays_compare_by_value() {
     // `==` over `Float32[]` / `Float64[]` called `lin_flat_array_eq_f32` / `_f64`, which the runtime did not define,
     // so the program failed to link.
@@ -487,19 +557,226 @@ print(toString(nan == nan))
 }
 
 #[test]
-fn test_tuples_compare_by_value() {
-    // `==` over a `[A, B]` tuple fell through to a pointer compare: two equal tuples were unequal unless they were
-    // the same object.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
+fn test_sort_min_max_partition_over_sealed_record_arrays_scalar_and_heap_records() {
+    // These combinators run natively over a packed record array (they were once routed through the boxed
+    // fallback): results alias the source elements, callbacks may mutate them, and nested, nullable, array,
+    // float and recursive fields all survive. The expected output is the boxed-path output.
+    let src = r#"import { print } from "std/io"
+import { push, length, sortBy, minBy, maxBy, partition } from "std/array"
+import { for, range } from "std/iter"
 
-val pair = (a: Float64): [Float64, Float64] => [a + 0.1, 0.0]
-val ints = (a: Int32): [Int32, Int32] => [a + 1, 0]
-val mixed = (s: String): [String, Int32] => [s, 1]
-val y: [Float64, Float64] = [0.1, 0.0]
-print("${toString(pair(0.0) == y)} ${toString(pair(0.0) == [0.1, 0.0])} ${toString(pair(0.0) == [0.2, 0.0])}")
-print("${toString(ints(0) == [1, 0])} ${toString(ints(0) != [1, 0])} ${toString(ints(1) == [1, 0])}")
-print("${toString(mixed("a") == ["a", 1])} ${toString(mixed("a") == ["b", 1])}")
+type Pt = { "x": Int32, "y": Int32 }
+type Inner = { "k": Int32, "label": String }
+type Row = { "id": Int32, "name": String, "inner": Inner, "opt": String | Null, "w": Int64 }
+
+val pts: Pt[] = []
+range(0, 9).for(i => push(pts, { "x": (i * 7) % 5, "y": i }))
+
+val rows: Row[] = []
+range(0, 9).for(i =>
+  push(rows, {
+    "id": i,
+    "name": "n${(i * 7) % 5}",
+    "inner": { "k": (i * 3) % 4, "label": "L${i}" },
+    "opt": if i % 3 == 0 then null else "o${i}",
+    "w": (i * 11) % 7i64
+  })
+)
+
+val fmtP = (a: Pt[]): String =>
+  var s = ""
+  a.for(p => s = "${s}${p["x"]}:${p["y"]} ")
+  s
+val fmtR = (a: Row[]): String =>
+  var s = ""
+  a.for(r => s = "${s}${r["id"]}${r["name"]}${r["inner"]["label"]}${r["opt"] ?? "-"} ")
+  s
+
+// scalar records
+val sp = pts.sortBy(p => p["x"] * 100 + p["y"])
+print(fmtP(sp))
+print(fmtP(pts))
+val mn = pts.minBy(p => p["x"] * 100 + p["y"])
+val mx = pts.maxBy(p => p["x"] * 100 + p["y"])
+print("${mn["x"]}:${mn["y"]} ${mx["x"]}:${mx["y"]}")
+val pp = pts.partition(p => p["x"] >= 2)
+print("${fmtP(pp[0])}| ${fmtP(pp[1])}")
+
+// aliasing: results alias the source elements (records are reference types)
+sp[0]["x"] = 99
+print("${pts[0]["x"]} ${pts[(length(pts) - 1)]["x"]} ${sp[0]["x"]}")
+val mn2 = pts.minBy(p => p["y"])
+mn2["y"] = 77
+print("${pts[0]["y"]}")
+pp[0][0]["y"] = -5
+print(fmtP(pp[0]))
+
+// mutation inside the callback
+val mut: Pt[] = []
+range(0, 5).for(i => push(mut, { "x": i, "y": 0 }))
+val sm = mut.sortBy(p =>
+  p["y"] = p["y"] + 1
+  0 - p["x"]
+)
+print("${fmtP(sm)}| ${fmtP(mut)}")
+val pm = mut.partition(p =>
+  p["y"] = p["y"] + 10
+  p["x"] % 2 == 0
+)
+print("${fmtP(pm[0])}| ${fmtP(pm[1])}")
+
+// heap-field / nested / nullable records
+val sr = rows.sortBy(r => r["w"] * 100 + r["id"])
+print(fmtR(sr))
+val sk = rows.sortBy(r => r["inner"]["k"] * 100 + r["id"])
+print(fmtR(sk))
+val rmin = rows.minBy(r => r["inner"]["k"] * 100 + r["id"])
+val rmax = rows.maxBy(r => r["inner"]["k"] * 100 + r["id"])
+print("${rmin["id"]}${rmin["inner"]["label"]} ${rmax["id"]}${rmax["inner"]["label"]}")
+val pr = rows.partition(r => r["opt"] == null)
+print("${fmtR(pr[0])}| ${fmtR(pr[1])}")
+sr[0]["inner"]["k"] = 42
+sr[0]["name"] = "changed"
+print("${rows[0]["inner"]["k"]} ${rows[0]["name"]} ${rows[1]["inner"]["k"]}")
+pr[1][0]["opt"] = null
+print(fmtR(pr[1]))
+rmax["opt"] = "set"
+print(fmtR(rows))
+
+// empty and single-element inputs
+val none: Row[] = []
+print("${length(none.sortBy(r => r["id"]))} ${length(none.partition(r => true)[0])}")
+val one: Row[] = [rows[3]]
+print("${one.sortBy(r => r["id"])[0]["id"]} ${one.minBy(r => r["id"])["id"]} ${one.maxBy(r => r["id"])["id"]}")
+"#;
+    let expected: Vec<&str> = vec![
+        "0:0 0:5 1:3 1:8 2:1 2:6 3:4 4:2 4:7 ",
+        "0:0 2:1 4:2 1:3 3:4 0:5 2:6 4:7 1:8 ",
+        "0:0 4:7",
+        "2:1 4:2 3:4 2:6 4:7 | 0:0 1:3 0:5 1:8 ",
+        "99 1 99",
+        "77",
+        "2:-5 4:2 3:4 2:6 4:7 ",
+        "4:1 3:1 2:1 1:1 0:1 | 0:1 1:1 2:1 3:1 4:1 ",
+        "0:11 2:11 4:11 | 1:11 3:11 ",
+        "0n0L0- 7n4L7o7 2n4L2o2 4n3L4o4 6n2L6- 1n2L1o1 8n1L8o8 3n1L3- 5n0L5o5 ",
+        "0n0L0- 4n3L4o4 8n1L8o8 3n1L3- 7n4L7o7 2n4L2o2 6n2L6- 1n2L1o1 5n0L5o5 ",
+        "0L0 5L5",
+        "0n0L0- 3n1L3- 6n2L6- | 1n2L1o1 2n4L2o2 4n3L4o4 5n0L5o5 7n4L7o7 8n1L8o8 ",
+        "42 changed 3",
+        "1n2L1- 2n4L2o2 4n3L4o4 5n0L5o5 7n4L7o7 8n1L8o8 ",
+        "0changedL0- 1n2L1- 2n4L2o2 3n1L3- 4n3L4o4 5n0L5set 6n2L6- 7n4L7o7 8n1L8o8 ",
+        "0 0",
+        "3 3 3",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn test_sort_min_max_partition_over_sealed_record_arrays_nested_array_recursive_and_generic() {
+    // These combinators run natively over a packed record array (they were once routed through the boxed
+    // fallback): results alias the source elements, callbacks may mutate them, and nested, nullable, array,
+    // float and recursive fields all survive. The expected output is the boxed-path output.
+    let src = r#"import { print } from "std/io"
+import { push, length, sortBy, minBy, maxBy, partition } from "std/array"
+import { for, range } from "std/iter"
+
+type Tr = { "a": Int32, "tags": String[], "ok": Boolean, "f": Float64 }
+type Node = { "v": Int32, "next": Node | Null }
+type Hold = { "name": String, "items": Tr[] }
+
+val trs: Tr[] = []
+range(0, 7).for(i => push(trs, { "a": (i * 5) % 7, "tags": ["t${i}", "u${i}"], "ok": i % 2 == 0, "f": i * 0.5 }))
+
+val fmt = (a: Tr[]): String =>
+  var s = ""
+  a.for(t => s = "${s}${t["a"]}${t["tags"][1]}${t["ok"]}${t["f"]} ")
+  s
+
+print(fmt(trs.sortBy(t => t["f"])))
+print(fmt(trs.sortBy(t => t["tags"][0])))
+val m1 = trs.minBy(t => t["f"])
+val m2 = trs.maxBy(t => t["a"])
+print("${m1["a"]} ${m2["tags"][0]}")
+val parts = trs.partition(t => t["ok"])
+print("${fmt(parts[0])}| ${fmt(parts[1])}")
+parts[0][0]["tags"][0] = "mutated"
+print(trs[0]["tags"][0])
+
+val nodes: Node[] = []
+range(0, 6).for(i =>
+  val prev: Node | Null = if i == 0 then null else nodes[i - 1]
+  push(nodes, { "v": (i * 3) % 4, "next": prev })
+)
+val sn = nodes.sortBy(n => n["v"] * 10 + (if n["next"] == null then 0 else 1))
+var out = ""
+sn.for(n => out = "${out}${n["v"]}${if n["next"] == null then "n" else "c"} ")
+print(out)
+val pn = nodes.partition(n => n["next"] == null)
+print("${length(pn[0])} ${length(pn[1])}")
+val mn = nodes.maxBy(n => n["v"])
+print("${mn["v"]}")
+
+val holds: Hold[] = []
+range(0, 4).for(i => push(holds, { "name": "h${3 - i}", "items": [trs[i], trs[i + 1]] }))
+val sh = holds.sortBy(h => h["name"])
+var hs = ""
+sh.for(h => hs = "${hs}${h["name"]}${h["items"][1]["a"]} ")
+print(hs)
+val hp = holds.partition(h => h["items"][0]["ok"])
+print("${length(hp[0])} ${length(hp[1])} ${hp[1][0]["items"][1]["tags"][1]}")
+sh[0]["items"][0]["a"] = 1000
+print("${trs[3]["a"]}")
+
+val gsort = <T, K>(xs: T[], k: (T) => K): T[] => xs.sortBy(k)
+print(fmt(gsort(trs, t => t["a"])))
+"#;
+    let expected: Vec<&str> = vec![
+        "0u0true0.0 5u1false0.5 3u2true1.0 1u3false1.5 6u4true2.0 4u5false2.5 2u6true3.0 ",
+        "0u0true0.0 5u1false0.5 3u2true1.0 1u3false1.5 6u4true2.0 4u5false2.5 2u6true3.0 ",
+        "0 t4",
+        "0u0true0.0 3u2true1.0 6u4true2.0 2u6true3.0 | 5u1false0.5 1u3false1.5 4u5false2.5 ",
+        "mutated",
+        "0n 0c 1c 2c 3c 3c ",
+        "1 5",
+        "3",
+        "h06 h11 h23 h35 ",
+        "2 2 u2",
+        "1000",
+        "0u0true0.0 2u6true3.0 3u2true1.0 4u5false2.5 5u1false0.5 6u4true2.0 1000u3false1.5 ",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+
+#[test]
+fn test_sort_by_min_by_max_by_partition_specialise_over_a_sealed_record_array() {
+    // They used to be routed through the boxed generic body; over a packed record array each now gets a native
+    // specialisation (`sortBy$…`), so the key callback sees the element without boxing it per call.
+    let ir = build_ir(r#"import { print } from "std/io"
+import { push, sortBy, minBy, maxBy, partition } from "std/array"
+type Pt = { "x": Int32, "name": String }
+val pts: Pt[] = []
+push(pts, { "x": 2, "name": "b" })
+push(pts, { "x": 1, "name": "a" })
+val s = pts.sortBy(p => p["x"])
+val lo = pts.minBy(p => p["x"])
+val hi = pts.maxBy(p => p["x"])
+val ps = pts.partition(p => p["x"] > 1)
+print("${s[0]["x"]}${lo["x"]}${hi["x"]}${ps[0][0]["x"]}")
 "#);
-    assert_eq!(out, vec!["true true false", "true false false", "true false"]);
+    for name in ["sortBy", "minBy", "maxBy", "partition"] {
+        assert!(
+            ir.lines().any(|l| l.starts_with("define") && l.contains(&format!("{name}$"))),
+            "{name} was not specialised over the record array"
+        );
+    }
 }

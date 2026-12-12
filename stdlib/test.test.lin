@@ -1,5 +1,5 @@
 import { expect, toBe, toBeNull, toSatisfy, toSucceed, toFail, toFailWith, test, suite, run } from "std/test"
-import { withFixture, report, Assertion, Asserter } from "std/test"
+import { withFixture, report, Assertion, Asserter, Fail } from "std/test"
 import { toString, contains } from "std/string"
 
 // Spy cells for the withFixture lifecycle test below.
@@ -84,28 +84,36 @@ val s = suite("std/test", [
   ),
 
   test("toBe failure message contains expected and actual", () =>
-    val r: AnyVal = expect(1).toBe(2)
-    [
-      expect(r["type"]).toBe("fail"),
-      expect(r["message"].contains("expected")).toBe(true),
-      expect(r["message"].contains("actual")).toBe(true)
-    ]
+    val r = expect(1).toBe(2)
+    match r
+      is Fail =>
+        [
+          expect(r["message"].contains("expected")).toBe(true),
+          expect(r["message"].contains("actual")).toBe(true)
+        ]
+      else => [expect("pass").toBe("fail")]
   ),
 
   test("toBe failure carries structured expected and actual", () =>
-    val r: AnyVal = expect(2).toBe(3)
-    [
-      expect(r["expected"]).toBe(3),
-      expect(r["actual"]).toBe(2)
-    ]
+    val r = expect(2).toBe(3)
+    match r
+      is Fail =>
+        [
+          expect(r["expected"]).toBe(3),
+          expect(r["actual"]).toBe(2)
+        ]
+      else => [expect("pass").toBe("fail")]
   ),
 
   test("toSatisfy failure carries no structured pair", () =>
-    val r: AnyVal = expect(1).toSatisfy(x => x > 10)
-    [
-      expect(r["expected"]).toBeNull(),
-      expect(r["actual"]).toBeNull()
-    ]
+    val r = expect(1).toSatisfy(x => x > 10)
+    match r
+      is Fail =>
+        [
+          expect(r["expected"]).toBeNull(),
+          expect(r["actual"]).toBeNull()
+        ]
+      else => [expect("pass").toBe("fail")]
   ),
 
   test("toBeNull fails on non-null", () =>

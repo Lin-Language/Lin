@@ -791,6 +791,8 @@ impl Checker {
                 }
             }
         }
+        let body_in_fn_ctx = self.function_typed_context || declared_ret.as_ref().is_some_and(super::expr::type_mentions_function);
+        let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, body_in_fn_ctx);
         let typed_body_raw = match &declared_ret {
             Some(declared)
                 if super::expr::expected_pushes_into_branches(declared)
@@ -867,6 +869,7 @@ impl Checker {
             }
             _ => self.infer_expr(body)?,
         };
+        self.function_typed_context = prev_fn_ctx;
         self.array_alloc_elem_hint = prev_alloc_hint;
         // Wrap body in a Block with destructuring preamble if needed.
         let typed_body = if param_destr_stmts.is_empty() {
@@ -940,7 +943,7 @@ impl Checker {
             // type so the call site can pin it. A non-numeric body is rejected here.
             if number_return
                 && !body_ty.is_numeric()
-                && !matches!(body_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id))
+                && !matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id))
             {
                 return Err(Diagnostic::error(
                     span,
@@ -1021,7 +1024,7 @@ impl Checker {
                 // normally (each `Number` otherwise mints its own var — the independent-param design).
                 if Self::is_bare_number(type_ann)
                     && i < expected_params.len()
-                    && matches!(&expected_params[i], Type::TypeVar(id) if self.numeric_tvs.contains(id))
+                    && matches!(&expected_params[i], Type::TypeVar(id) if self.is_numeric_tv(*id))
                 {
                     expected_params[i].clone()
                 } else {
@@ -1221,6 +1224,8 @@ impl Checker {
         } else {
             None
         };
+        let body_in_fn_ctx = self.function_typed_context || declared_ret.as_ref().is_some_and(super::expr::type_mentions_function);
+        let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, body_in_fn_ctx);
         let typed_body_raw = match &declared_ret {
             Some(declared)
                 if super::expr::expected_pushes_into_branches(declared)
@@ -1350,6 +1355,7 @@ impl Checker {
             }
             _ => self.infer_expr(body)?,
         };
+        self.function_typed_context = prev_fn_ctx;
         self.array_alloc_elem_hint = prev_alloc_hint;
         let typed_body = if param_destr_stmts.is_empty() {
             typed_body_raw
@@ -1389,7 +1395,7 @@ impl Checker {
         // numeric-bounded var), then surface the body's type so the call site can pin it.
         if number_return {
             if !body_ty.is_numeric()
-                && !matches!(body_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id))
+                && !matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id))
             {
                 return Err(Diagnostic::error(
                     span,
@@ -1423,7 +1429,7 @@ impl Checker {
         } else if matches!(expected_ret, Type::TypeVar(id)
             if *id >= 9001 && *id != u32::MAX)
             && (!matches!(body_ty, Type::TypeVar(_))
-                || matches!(body_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id)))
+                || matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id)))
         {
             // Expected return is a QUANTIFIED GENERIC type parameter (`<U>`, id ≥ 9001) and the
             // body has a concrete type: surface the concrete `body_ty` as the lambda's return.

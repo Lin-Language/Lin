@@ -3,6 +3,84 @@
 #[allow(unused_imports)]
 use super::*;
 
+// #826: a sum node assigned into an element of an `AnyVal[]` (or any array of boxes) is boxed like a
+// pushed one; the bare node pointer used to be stored in the slot and printed as an integer.
+#[test]
+fn test_sum_node_assigned_into_an_anyval_array_element_is_boxed() {
+    let src = r##"import { print } from "std/io"
+type Circle = { "k": "circle", "r": Int32 }
+type Sq = { "k": "sq", "s": Int32 }
+type Shape = Circle | Sq
+val mk = (r: Int32): Shape => { "k": "circle", "r": r }
+val s = mk(1)
+val anys: AnyVal[] = [1, "a", mk(3)]
+anys[0] = s
+anys[1] = mk(5)
+anys[-1] = mk(9)
+print(anys)
+print(s)
+val maybe: (Shape | Null)[] = [null, mk(2)]
+maybe[0] = mk(4)
+maybe[1] = null
+print(maybe)
+val mixed: (Int32 | String)[] = [1, "b"]
+mixed[0] = 7
+print(mixed)
+"##;
+    let expected = run(src);
+    assert_eq!(
+        expected,
+        vec![
+            r#"[{"k": "circle", "r": 1}, {"k": "circle", "r": 5}, {"k": "circle", "r": 9}]"#,
+            r#"{"k": "circle", "r": 1}"#,
+            r#"[{"k": "circle", "r": 4}, null]"#,
+            r#"[7, "b"]"#,
+        ]
+    );
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+const SUM_ELEMENT_READ_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push, length, at } from "std/array"
+type Circle = { "kind": "circle", "r": Int32 }
+type Rect = { "kind": "rect", "w": Int32, "h": Int32 }
+type Shape = Circle | Rect
+val area = (s: Shape): Int32 =>
+  match s
+    is Circle => s["r"] * 3
+    is Rect => s["w"] * s["h"]
+val lit: Shape[] = [{ "kind": "circle", "r": 2 }, { "kind": "rect", "w": 3, "h": 4 }]
+val pushed: Shape[] = []
+range(0, 5).for(i => push(pushed, if i % 2 == 0 then { "kind": "circle", "r": i } else { "kind": "rect", "w": i, "h": 2 }))
+val mapped: Shape[] = [1, 2, 3].map((i: Int32): Shape => if i == 2 then { "kind": "rect", "w": i, "h": i } else { "kind": "circle", "r": i })
+val empty: Shape[] = []
+var total: Int32 = 0
+range(0, 300).for(i =>
+  total = total + area(lit[i % 2]) + area(pushed[i % 5]) + area(mapped[i % 3])
+)
+print(toString(total))
+print(toString(empty.length()))
+print(toString(lit[1]["kind"] == "rect"))
+"#;
+
+#[test]
+fn test_sum_element_reads_cover_keep_packed_materialised_and_empty_arrays() {
+    let out = run(SUM_ELEMENT_READ_SRC);
+    assert_eq!(out, vec!["5860", "0", "true"]);
+}
+
+#[test]
+fn test_sum_element_read_out_of_bounds_still_faults() {
+    let src = SUM_ELEMENT_READ_SRC.replace(r#"print(toString(lit[1]["kind"] == "rect"))"#, "print(toString(area(lit[7 + length(lit)])))");
+    let err = run_expecting_fault(&src);
+    assert!(!err.is_empty(), "an out-of-bounds sum element read must fault");
+}
+
 const DISCARDED_MATCH_RESULT_SRC: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { for, range } from "std/iter"

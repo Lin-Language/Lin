@@ -175,3 +175,182 @@ print("${e}")
     assert_eq!(out, vec!["boom"]);
 }
 
+// #840: `if n > 0 then n else 300` over a `Number` joined to the literal's Int32, truncating every wider
+// instantiation.
+#[test]
+fn test_number_branch_join_with_a_literal_keeps_the_instantiated_family() {
+    let dir = std::env::temp_dir().join(format!("lin_numjoin_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(
+        dir.join("lib.lin"),
+        "export val h = (n: Number) => if n > 0 then n else 300\n\
+         export val g = (n: Number) => if n > 0 then 300 else n\n",
+    )
+    .unwrap();
+    let main = format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ h, g }} from "{}/lib"
+val hl = (n: Number) => if n > 0 then n else 300
+val gl = (n: Number) => if n > 0 then 300 else n
+val f32: Float32 = 2.5
+val u64: UInt64 = 7
+val i8: Int8 = 5
+print(toString(hl(2.5)))
+print(toString(hl(-1.5)))
+print(toString(hl(5000000000i64)))
+print(toString(hl(f32)))
+print(toString(hl(u64)))
+print(toString(hl(i8)))
+print(toString(hl(-3)))
+print(toString(gl(2.5)))
+print(toString(gl(-2.5)))
+print(toString(gl(-5000000000i64)))
+print(toString(h(2.5)))
+print(toString(h(5000000000i64)))
+print(toString(h(f32)))
+print(toString(h(u64)))
+print(toString(g(-2.5)))
+print(toString(g(-5000000000i64)))
+print(toString(g(1)))
+print(toString(hl(2.5) + 0.25))
+"#,
+        dir.to_str().unwrap()
+    );
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        output,
+        vec![
+            "2.5", "300.0", "5000000000", "2.5", "7", "5", "300", "300.0", "-2.5", "-5000000000", "2.5", "5000000000",
+            "2.5", "7", "-2.5", "-5000000000", "300", "2.75"
+        ]
+    );
+}
+
+/// A generic function named where the context fixes the function type (an annotated array literal, the
+/// branches of an annotated `if`, an annotated `val`, a call argument that is an array of them) is
+/// instantiated at that type.
+#[test]
+fn test_generic_function_value_is_instantiated_at_the_annotated_context() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter } from "std/iter"
+import { length } from "std/array"
+val isE = <T>(x: T): Boolean =>
+  match x
+    is Error => true
+    else => false
+val isBig = <T>(x: T): Boolean => true
+val q: ((Int32) => Boolean)[] = [isE, isBig]
+print(toString(q[0](1)))
+print(toString(q[1](1)))
+val c = true
+val p: (Int32) => Boolean = if c then isBig else isE
+print(toString(p(2)))
+val r: (String) => Boolean = isBig
+print(toString(r("a")))
+val callAll = (fs: ((Int32) => Boolean)[], n: Int32): Int32 => fs.filter(f => f(n)).length()
+print(toString(callAll([isE, isBig, isBig], 3)))
+"##);
+    assert_eq!(out, vec!["false", "true", "true", "true", "2"]);
+}
+
+#[test]
+fn test_generic_function_value_without_a_fixed_type_is_a_check_error() {
+    let prelude = r#"val isE = <T>(x: T): Boolean =>
+  match x
+    is Error => true
+    else => false
+"#;
+    for body in ["val q = [isE]\n", "val p = if true then isE else isE\n"] {
+        let err = run_expect_err(&format!("{prelude}{body}"));
+        assert!(err.contains("where its type parameters are not determined"), "{body}: got: {err}");
+        assert!(err.contains("annotate the target"), "{body}: got: {err}");
+    }
+}
+
+/// A generic function named where the context fixes its type: a function's declared return type (an array of
+/// function types, a function type given to branches), an assignment to an annotated `var`, a nullable function
+/// type (a binding, a parameter).
+#[test]
+fn test_generic_function_value_is_instantiated_in_return_assignment_and_nullable_positions() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+val isBig = <T>(x: T): Boolean => true
+val mk = (): ((Int32) => Boolean)[] => [isBig]
+print(toString(mk()[0](1)))
+var f: (Int32) => Boolean = isBig
+val c = true
+f = if c then isBig else isBig
+print(toString(f(2)))
+val nf: ((Int32) => Boolean) | Null = isBig
+val takes = (g: ((Int32) => Boolean) | Null): Boolean => g != null
+print(toString(takes(isBig)))
+val pick = (b: Boolean): (Int32) => Boolean => if b then isBig else isBig
+print(toString(pick(true)(3)))
+"##);
+    assert_eq!(out, vec!["true", "true", "true", "true"]);
+}
+
+/// A generic result whose type parameter is fixed only by a later use, by the enclosing return type, or not
+/// needed at all builds and runs (so `check` must not reject it).
+#[test]
+fn test_generic_call_result_fixed_by_context_is_not_rejected() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+val alloc = <T>(n: Int32): T[] => []
+val g = (): Int32[] =>
+  val a = alloc(3)
+  a
+val h = (): Int32 =>
+  val a = alloc(3)
+  length(a)
+val b: Int32[] = alloc(2)
+val outer = <U>(n: Int32): U[] =>
+  val a = alloc(n)
+  a
+val o: Int32[] = outer(2)
+print(toString(g()))
+print(toString(h()))
+print(toString(b))
+print(toString(o))
+"##);
+    assert_eq!(out, vec!["[]", "0", "[]", "[]"]);
+}
+
+// A `Number` function whose branches join the parameter with a literal behaves, at each instantiation, exactly
+// like the concrete function at that type (#840, and the narrow-integer regression of #857).
+#[test]
+fn test_number_branch_join_matches_the_concrete_program_at_every_numeric_type() {
+    let types = ["Int8", "UInt8", "Int16", "UInt16", "Int32", "Int64", "UInt64", "Float32", "Float64"];
+    let mut src = String::from("import { print } from \"std/io\"\nimport { toString } from \"std/string\"\n");
+    src.push_str("val g1 = (n: Number) => if n > 0 then n else 300\nval g2 = (n: Number) => if n > 0 then 300 else n\n");
+    src.push_str("val g3 = (n: Number) => if n > 0 then n else 70000\nval g4 = (n: Number) => if n > 0 then n else -1\n");
+    let mut expected = Vec::new();
+    for t in types {
+        src.push_str(&format!("val c1_{t} = (n: {t}) => if n > 0 then n else 300\n"));
+        src.push_str(&format!("val c2_{t} = (n: {t}) => if n > 0 then 300 else n\n"));
+        src.push_str(&format!("val c3_{t} = (n: {t}) => if n > 0 then n else 70000\n"));
+        src.push_str(&format!("val c4_{t} = (n: {t}) => if n > 0 then n else -1\n"));
+        let signed = !t.starts_with('U');
+        let mut vals = vec!["5", "0"];
+        if signed {
+            vals.push("-3");
+        }
+        for (i, v) in vals.iter().enumerate() {
+            src.push_str(&format!("val x{i}_{t}: {t} = {v}\n"));
+            for k in 1..=4 {
+                src.push_str(&format!("print(\"{t} {v} g{k} ${{toString(g{k}(x{i}_{t}))}} ${{toString(c{k}_{t}(x{i}_{t}))}}\")\n"));
+                expected.push((t, *v, k));
+            }
+        }
+    }
+    let out = run(&src);
+    assert_eq!(out.len(), expected.len());
+    for line in &out {
+        let parts: Vec<&str> = line.split(' ').collect();
+        assert_eq!(parts[3], parts[4], "generic differs from concrete: {line}");
+    }
+}

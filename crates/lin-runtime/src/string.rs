@@ -92,12 +92,26 @@ pub(crate) use {rc_dec_then, rc_inc};
 /// sees one and keeps the single immortal test.
 pub const SHARED_FLAG: u32 = 0xC000_0000;
 
+/// Read the refcount word at `rc`. Another thread may be changing a shared word with a CAS, so the shared
+/// runtime reads it atomically; the plain runtime has no concurrent writers.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub unsafe fn rc_peek(rc: *const u32) -> u32 {
+    std::sync::atomic::AtomicU32::from_ptr(rc as *mut u32).load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub unsafe fn rc_peek(rc: *const u32) -> u32 {
+    *rc
+}
+
 /// Retain through the refcount word at `rc`: plain for a positive count, atomic for a shared value,
 /// untouched for an immortal one.
 #[cfg(feature = "shared-rc")]
 #[inline(always)]
 pub unsafe fn rc_retain_raw(rc: *mut u32) {
-    let v = *rc;
+    let v = rc_peek(rc);
     if (v as i32) >= 0 {
         *rc = v + 1;
     } else if v >= SHARED_FLAG {
@@ -135,7 +149,7 @@ unsafe fn rc_retain_atomic(rc: *mut u32) {
 #[cfg(feature = "shared-rc")]
 #[inline(always)]
 pub unsafe fn rc_release_raw(rc: *mut u32) -> bool {
-    let v = *rc;
+    let v = rc_peek(rc);
     if (v as i32) > 0 {
         *rc = v - 1;
         v == 1
@@ -907,7 +921,15 @@ pub unsafe extern "C" fn lin_string_byte_slice(
     let end = end.clamp(0, len) as usize;
     let end = end.max(start);
     let slice_len = end - start;
-    let ptr = lin_string_alloc(slice_len as u32);
+    // A one-byte ASCII slice is the shared immortal one-character string: no allocation, no free.
+    if slice_len == 1 {
+        let b = *(*s).data.as_ptr().add(start);
+        if b < 128 {
+            return ascii_char_str(b);
+        }
+    }
+    // Every payload byte is overwritten below.
+    let ptr = string_alloc_uninit(slice_len as u32);
     if slice_len > 0 {
         std::ptr::copy_nonoverlapping(
             (*s).data.as_ptr().add(start),
@@ -2645,6 +2667,45 @@ mod build_parts_tests {
             assert_eq!(build_one(PART_BOOL, 1), "true");
             assert_eq!(build_one(PART_BOOL, 0), "false");
             assert_eq!(build_one(PART_F32, 0.1f32.to_bits() as u64), "0.1");
+        }
+    }
+}
+
+#[cfg(test)]
+mod byte_slice_tests {
+    use super::*;
+
+    unsafe fn text(p: *const LinString) -> Vec<u8> {
+        std::slice::from_raw_parts((*p).data.as_ptr(), (*p).len as usize).to_vec()
+    }
+
+    #[test]
+    fn a_one_byte_ascii_slice_is_the_shared_immortal_string() {
+        unsafe {
+            let s = lin_string_from_bytes(b"2+3".as_ptr(), 3);
+            let a = lin_string_byte_slice(s, 1, 2);
+            assert_eq!(text(a), b"+");
+            assert_eq!(a, lin_string_char_at(s, 1));
+            assert_eq!((*a).refcount, IMMORTAL_RC);
+            lin_string_release(a);
+            assert_eq!(text(lin_string_byte_slice(s, 0, 1)), b"2");
+        }
+    }
+
+    #[test]
+    fn other_slices_are_fresh_strings_with_the_right_bytes() {
+        unsafe {
+            let s = lin_string_from_bytes("a\u{e9}bcd".as_bytes().as_ptr(), 6);
+            let empty = lin_string_byte_slice(s, 2, 2);
+            assert_eq!((*empty).len, 0);
+            assert_eq!((*empty).refcount, 1);
+            let two = lin_string_byte_slice(s, 3, 5);
+            assert_eq!(text(two), b"bc");
+            assert_eq!((*two).refcount, 1);
+            // one byte of a multi-byte character is not an ASCII string
+            let partial = lin_string_byte_slice(s, 1, 2);
+            assert_eq!((*partial).refcount, 1);
+            assert_eq!(text(partial), vec![0xC3]);
         }
     }
 }

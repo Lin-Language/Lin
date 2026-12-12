@@ -958,7 +958,7 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         llvm_fn: FunctionValue<'ctx>,
         owns_flag: PointerValue<'ctx>,
-        val: PointerValue<'ctx>,
+        val: BasicValueEnum<'ctx>,
         ty: &Type,
         repr: &Repr,
         label: &str,
@@ -969,7 +969,7 @@ impl<'ctx> Codegen<'ctx> {
         let cont_bb = self.context.append_basic_block(llvm_fn, &format!("{label}cont"));
         self.builder.conditional_branch(owned, rel_bb, cont_bb);
         self.builder.position_at_end(rel_bb);
-        self.emit_release_repr(val.into(), ty, repr);
+        self.emit_release_repr(val, ty, repr);
         self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
     }
@@ -986,10 +986,10 @@ impl<'ctx> Codegen<'ctx> {
     ) {
         for (i, (t, ty)) in func.params.iter().enumerate() {
             let (Some(Some(owns)), Some(slot)) = (tco_owns.get(i), param_allocs.get(i)) else { continue };
-            let slot_val = self.builder.load(self.llvm_type(ty), *slot, "tco_fslot");
-            if slot_val.is_pointer_value() {
+            let slot_val = self.builder.load(self.slot_type(ty), *slot, "tco_fslot");
+            if slot_val.is_pointer_value() || slot_val.is_struct_value() {
                 let repr = func.repr_of(*t).clone();
-                self.emit_tco_release_owned(llvm_fn, *owns, slot_val.into_pointer_value(), ty, &repr, "tco_frel");
+                self.emit_tco_release_owned(llvm_fn, *owns, slot_val, ty, &repr, "tco_frel");
             }
         }
     }
@@ -1001,6 +1001,10 @@ impl<'ctx> Codegen<'ctx> {
     /// raw nullable pointer (#575 review). Every other repr defers to the static-type [`emit_release`], whose
     /// boxed releaser for the type is the right one.
     pub(crate) fn emit_release_repr(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, repr: &Repr) {
+        if let (Repr::FlatBox { scalar }, true) = (repr, val.is_struct_value()) {
+            self.fb_release(val.into_struct_value(), scalar);
+            return;
+        }
         if !val.is_pointer_value() { return; }
         match repr {
             // PACKED sealed record → packed struct release (decrement rc, free on zero, per-heap-field
@@ -1058,7 +1062,7 @@ impl<'ctx> Codegen<'ctx> {
             // A boxed slot (Opaque): the box is a TaggedVal/LinMap whose release is the
             // tag-dispatched one. Fall through to the type-based dispatch which already picks the right
             // boxed releaser for the static type (object/array/tagged/map/closure/stream).
-            Repr::Boxed(_) | Repr::FlatScalar(_) | Repr::FlatNullable { .. } | Repr::Unknown | Repr::Bottom => {}
+            Repr::Boxed(_) | Repr::FlatScalar(_) | Repr::FlatNullable { .. } | Repr::FlatBox { .. } | Repr::Unknown | Repr::Bottom => {}
         }
         self.emit_release(val, ty);
     }

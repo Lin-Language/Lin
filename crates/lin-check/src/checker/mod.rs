@@ -35,6 +35,7 @@ pub(crate) struct CheckerSnapshot {
     solved_log: usize,
     consumed_streams: std::collections::HashSet<usize>,
     index_narrowings: Vec<crate::checker::expr::IndexNarrow>,
+    function_typed_context: bool,
 }
 
 pub struct Checker {
@@ -238,6 +239,9 @@ pub struct Checker {
     /// expected type for the receiver call, propagating through method chains). When `None` (or it
     /// fails to determine a param), inference falls back to today's bottom-up, argument-driven path.
     expected_call_result: Option<Type>,
+    /// Set while an expression is inferred under an expected type that mentions a function type: a bare generic
+    /// function in a branch or array element there is instantiated at that type, so it is not reported.
+    pub(crate) function_typed_context: bool,
     /// Spans already reported as shadowing errors (keyed by `(file_id, start, end)`).
     /// Prevents duplicate diagnostics when a speculative type-check re-visits a binding site.
     reported_shadow_spans: std::collections::HashSet<(u32, u32, u32)>,
@@ -312,6 +316,7 @@ impl Checker {
             index_narrowings: Vec::new(),
             raw_type_decls: std::collections::HashMap::new(),
             expected_call_result: None,
+            function_typed_context: false,
             reported_shadow_spans: std::collections::HashSet::new(),
             current_fn_self_slots: Vec::new(),
         }
@@ -792,6 +797,7 @@ impl Checker {
             // An attempt containing a call CLEARS the caller's index-place narrowings
             // (`clear_index_narrowings_after_call`); restore them so the retry sees `m[k]` narrowed.
             index_narrowings: self.index_narrowings.clone(),
+            function_typed_context: self.function_typed_context,
         }
     }
 
@@ -816,6 +822,7 @@ impl Checker {
         }
         self.consumed_streams = snap.consumed_streams;
         self.index_narrowings = snap.index_narrowings;
+        self.function_typed_context = snap.function_typed_context;
     }
 
     /// Bind type variable `id` (first binding wins) and log it so a discarded speculative attempt
@@ -825,6 +832,10 @@ impl Checker {
             e.insert(ty);
             self.solved_type_var_log.push(id);
         }
+    }
+
+    pub(crate) fn is_numeric_tv(&self, id: u32) -> bool {
+        self.numeric_tvs.contains(&id) || crate::widen::is_derived_tv(id)
     }
 
     pub(crate) fn types_compatible(&self, value: &Type, target: &Type) -> bool {
