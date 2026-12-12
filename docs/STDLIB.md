@@ -414,7 +414,7 @@ incrementally (constant memory) and threads decode errors in-band like every oth
 
 | Name | Signature | Summary |
 | --- | --- | --- |
-| [`expect`](#expect) | `(AnyVal) -> Asserter` | Begin an assertion chain |
+| [`expect`](#expect) | `<T>(T) -> Asserter<T>` | Begin an assertion chain |
 | [`run`](#run-test) | `(Suite) -> Null` or `(Suite[]) -> Null` | Execute one or more suites, print results, exit non-zero on failure |
 | [`suite`](#suite) | `(String, TestResult[]) -> Suite` | Group tests under a name |
 | [`test`](#test) | `(String, () -> Assertion[]) -> TestResult` | Declare a single test case |
@@ -5372,7 +5372,7 @@ test("sorts ascending", () =>
 type Pass = { "type": "pass" }
 type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
 type Assertion = Pass | Fail          // `expected`/`actual` are null when the matcher has no pair
-type Asserter = { "value": AnyVal }   // what `expect(value)` returns
+type Asserter<T> = { "value": T }     // what `expect(value)` returns; `T` is the type of the value under test
 
 // The result of one `test` (what `suite` groups and `report` prints)
 type TestPass = { "type": "pass", "name": String, "ms": Int64 }
@@ -5451,10 +5451,10 @@ arithmetic
 ### expect
 
 ```txt
-val expect: (value: AnyVal) -> Asserter
+val expect: <T>(value: T) -> Asserter<T>
 ```
 
-Wraps `value` in an `Asserter`. Call one assertion method to produce an `Assertion`.
+Wraps `value` in an `Asserter<T>`. Call one assertion method to produce an `Assertion`. The matchers are typed by `T`: `expect(x).toBe(y)` requires `y` to have the type of `x` (so `expect(count).toBe("3")` is a compile error), and `toSatisfy` takes a `(T) => Boolean`. To assert that a value that may be absent is `null` use `.toBeNull()`, or `expect(v).toBe(null)` when `T` includes `Null`. Test a value you hold as `AnyVal` by `expect`ing it as `AnyVal`.
 
 ```txt
 expect(1 + 1).toBe(2)
@@ -5464,13 +5464,21 @@ expect(name).toSatisfy(s => length(s) > 0)
 
 #### .toBe
 
-Passes when `value` is deeply equal to `expected`.
+```txt
+val toBe: <T>(asserter: Asserter<T>, expected: T) -> Assertion
+```
+
+Passes when `value` is deeply equal to `expected`, which must have the same type as `value`.
 
 #### .toBeNull
 
 Passes when `value` is `null`.
 
 #### .toSatisfy
+
+```txt
+val toSatisfy: <T>(asserter: Asserter<T>, pred: (T) -> Boolean) -> Assertion
+```
 
 Passes when `pred(value)` returns `true`.
 

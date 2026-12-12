@@ -1,4 +1,4 @@
-import { expect, toBe, test, suite, run } from "std/test"
+import { expect, toBe, toBeNull, test, suite, run } from "std/test"
 import { toString } from "std/string"
 import { async, await, parallel, race, timeout, retry, threadPool, poolAsync, worker, request, close, shared, get, set, withLock, frozen } from "std/async"
 import { push, length } from "std/array"
@@ -183,7 +183,7 @@ val s = suite("std/async", [
       "done"
     )
     val checks = [
-      expect(await(timeout(slow, 20))).toBe(null)
+      expect(await(timeout(slow, 20))).toBeNull()
     ]
     checks
   ),
