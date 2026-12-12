@@ -5517,13 +5517,30 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
 
+    // An array literal's element type was recorded as the type variable its elements were typed with; arithmetic in an
+    // element re-widened above, so the elements' own join is the element type (`[n, n + 1]` at `Float32`).
+    if let TypedExpr::MakeArray { elements, spreads, ty, .. } = expr {
+        if spreads.is_empty() && !elements.is_empty() {
+            if let Type::Array(et) = ty {
+                if et.is_numeric() && elements.iter().all(|e| e.ty().is_numeric()) {
+                    let joined = elements.iter().map(|e| e.ty()).reduce(|a, b| lin_check::widen::concrete_numeric_join(&a, &b));
+                    if let Some(j) = joined {
+                        if j.is_numeric() && j != **et {
+                            *ty = Type::Array(Box::new(j));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // An `if` over numeric branches whose recorded result is the type variable both arms were typed with: arithmetic in
     // one arm (`n + f(n - 1)`) re-widened above, so the result is what the concrete program's join of the arms gives.
     if let TypedExpr::If { then_br, else_br, result_type, .. } = expr {
         let (tt, et) = (then_br.ty(), else_br.ty());
-        if tt != et && tt.is_numeric() && et.is_numeric() && result_type.is_numeric() {
+        if tt != et && tt.is_integer() && et.is_integer() && result_type.is_integer() {
             let joined = lin_check::widen::concrete_numeric_join(&tt, &et);
-            if joined.is_numeric() {
+            if joined.is_integer() {
                 *result_type = joined;
             }
         }
@@ -5572,6 +5589,17 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             let span = body.span();
             let taken = std::mem::replace(&mut **body, TypedExpr::NullLit(span));
             **body = lin_check::Checker::widen_arith_to(taken, ret_type);
+        }
+    }
+    // The same for a function returning a closure whose own return widened (`() => h(n) + 1` at `Float32`).
+    if let TypedExpr::Function { ret_type, body, .. } = expr {
+        if let Type::Function { ret: r1, .. } = ret_type {
+            if r1.is_numeric() {
+                let tail = function_tail_type(body);
+                if matches!(&tail, Type::Function { ret: r2, .. } if r2.is_numeric() && r2 != r1) {
+                    *ret_type = tail;
+                }
+            }
         }
     }
     if let TypedExpr::Function { ret_type, body, .. } = expr {
