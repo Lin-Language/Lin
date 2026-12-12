@@ -5342,6 +5342,19 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
 
+    // A branch join of a `Number` var and a concrete numeric (`if n > 0 then n else 300`) was recorded as the var;
+    // once both branches are concrete the result is their widened family, as for an arithmetic op.
+    if let TypedExpr::If { then_br, else_br, result_type, .. } = expr {
+        let (tt, et) = (then_br.ty(), else_br.ty());
+        if tt != et && tt.is_numeric() && et.is_numeric() && result_type.is_numeric() {
+            if let Some(widened) = lin_check::widen::widen_numeric(&tt, &et) {
+                if widened == tt || widened == et {
+                    *result_type = widened;
+                }
+            }
+        }
+    }
+
     // ADR-096 (contextual integer widening) for GENERIC bodies: at check time an argument like
     // `x - y` with `x, y: T` had a `TypeVar` type, so it could not be widened to an integer param
     // (`takesInt64(x - y)`). Now that the operand types are concrete, apply the same rewrite, with
