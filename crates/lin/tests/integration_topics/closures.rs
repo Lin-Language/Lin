@@ -353,3 +353,60 @@ print(toString(dflt(5)))
 "#);
     assert_eq!(out, vec!["true false", "false true", "true", "12", "15"]);
 }
+
+// A call of a capture-free local function `val` by name is a direct typed call, from the enclosing function, from a
+// nested lambda and from a combinator callback; a local function that captures something, a recursive one, and one
+// passed around as a value keep working through the closure.
+#[test]
+fn test_local_function_val_called_directly_from_nested_lambdas_and_callbacks() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { some, for, map, reduce } from "std/iter"
+import { length } from "std/array"
+type St = { "arr": Int32, "name": String }
+type Tr = { "sts": St[] }
+
+val scan = (trips: Tr[], x: Int32): Int32 =>
+  val lastOf = (s: St[]): Int32 => s[length(s) - 1]["arr"]
+  val lastName = (s: St[]): String => s[length(s) - 1]["name"]
+  val fa = lastOf(trips[0]["sts"])
+  val any = trips.some(t => x < lastOf(t["sts"]))
+  var hits = 0
+  trips.for(t =>
+    if lastOf(t["sts"]) > fa then hits = hits + 1
+  )
+  val names = trips.map(t => lastName(t["sts"]))
+  val total = trips.reduce(0, (acc: Int32, t) => acc + lastOf(t["sts"]))
+  fa + hits * 100 + total * 10000 + length(names) * 1000000 + (if any then 1 else 0) * 100000000
+
+val withCapture = (k: Int32): Int32 =>
+  val addK = (n: Int32): Int32 => n + k
+  val twice = (n: Int32): Int32 => addK(addK(n))
+  [1, 2, 3].map(x => twice(x)).reduce(0, (a: Int32, b) => a + b)
+
+val countDown = (n: Int32): Int32 =>
+  val fact = (m: Int32, acc: Int32): Int32 => if m <= 1 then acc else fact(m - 1, acc * m)
+  [n, n - 1].map(v => fact(v, 1)).reduce(0, (a: Int32, b) => a + b)
+
+val asValue = (n: Int32): Int32 =>
+  val inc = (v: Int32): Int32 => v + 1
+  val fs: ((Int32) => Int32)[] = [inc, inc]
+  fs.map(f => f(n)).reduce(0, (a: Int32, b) => a + b) + inc(n)
+
+val ts: Tr[] = [
+  { "sts": [{ "arr": 1, "name": "a" }, { "arr": 5, "name": "b" }] },
+  { "sts": [{ "arr": 9, "name": "c" }] },
+  { "sts": [{ "arr": 3, "name": "d" }, { "arr": 4, "name": "e" }] }
+]
+print(toString(scan(ts, 4)))
+print(toString(withCapture(10)))
+print(toString(countDown(5)))
+print(toString(asValue(7)))
+"##;
+    let expected = vec!["103180105", "66", "144", "24"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}

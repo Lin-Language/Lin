@@ -1166,6 +1166,10 @@ pub(crate) struct FuncBuilder {
     /// `LocalGet{slot}` back to the original lambda body, enabling the combinator inline path to
     /// fire even when the callback arrives as a stored value rather than an inline literal.
     pub(crate) local_fn_exprs: HashMap<usize, TypedExpr>,
+    /// Local function `val`s that capture nothing and have no default parameters, by binding slot: a call through
+    /// the slot (from this function or a nested one) is a direct call of the function, not a call through the
+    /// closure value and its boxed wrapper. Inherited by nested function builders (lexical scope).
+    pub(crate) local_direct_fns: HashMap<usize, SelfCall>,
     /// A local function `val`'s own slot while its body is lowered (see `SelfCall`).
     pub(crate) self_call: Option<SelfCall>,
 }
@@ -1228,6 +1232,7 @@ impl FuncBuilder {
             created_cells: Vec::new(),
             nonneg_range_ivs: std::collections::HashSet::new(),
             local_fn_exprs: HashMap::new(),
+            local_direct_fns: HashMap::new(),
             self_call: None,
         }
     }
