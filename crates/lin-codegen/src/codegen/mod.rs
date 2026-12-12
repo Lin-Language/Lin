@@ -1210,7 +1210,7 @@ impl<'ctx> Codegen<'ctx> {
         // In `--debug` builds keep `val` globals at DEFAULT (external) linkage so they remain named,
         // unfolded symbols the debugger can resolve and inspect. The Internal-linkage perf win
         // (constant-folding a single-store immutable global) would otherwise erase the symbol.
-        if immutable && !debug {
+        if (immutable || !Self::is_init_flag_slot(slot)) && !debug {
             g.set_linkage(inkwell::module::Linkage::Internal);
         }
         g
@@ -1336,6 +1336,10 @@ impl<'ctx> Codegen<'ctx> {
             // (sound only for leaves — see `maybe_mark_alwaysinline`).
             self.maybe_mark_alwaysinline(func, llvm_fn);
             self.named_fns.insert(name.clone(), llvm_fn);
+            // Nothing calls the C entry point, so LLVM may localise a module global that only `main` touches.
+            if name == "main" {
+                self.add_fn_attrs(llvm_fn, &["norecurse"]);
+            }
             ir_fn_to_llvm.insert(func.id, llvm_fn);
             ir_fn_symbol.insert(func.id, name.clone());
 
