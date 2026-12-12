@@ -112,5 +112,9 @@ pub fn resolve_derived_tv(id: u32, lookup: impl Fn(u32) -> Option<Type>) -> Opti
     let off = id - DERIVED_TV_BASE;
     let (tv, other) = (off / 16, &DERIVED_NUMERIC[(off % 16) as usize]);
     let bound = lookup(tv)?;
-    Some(if bound.is_numeric() { concrete_numeric_join(&bound, other) } else { bound })
+    Some(match bound {
+        Type::TypeVar(inner) if inner != u32::MAX => derived_join_tv(inner, other).map(Type::TypeVar).unwrap_or(bound),
+        b if b.is_numeric() => concrete_numeric_join(&b, other),
+        b => b,
+    })
 }
