@@ -27,6 +27,11 @@
 //! pointer and share one count). A `Phi` moves the incoming reference into the phi's result when the
 //! incoming temp is dead afterwards, and otherwise gives the result a borrowed view.
 //!
+//! Several decisions are shared with `rc_insert` (and codegen) through one predicate (`scalar_only_slot`,
+//! `record_literal_consumes_field`, `field_get_fresh`, `index_instr_fresh`, ...) so the pass and the verifier cannot drift.
+//! The price is that a predicate that is wrong for both silences the verifier too: for those decisions the verifier is
+//! no independent check, and AddressSanitizer with leak detection (and the leak-count runtime) is the backstop.
+//!
 //! Gate: `LIN_VERIFY_RC=exact` reports and fails the build; `exact-report` only reports.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1695,7 +1700,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
 pub fn report(module: &LinModule, where_: &str, fail: bool) {
     // The verifier models the plan `rc_insert` makes; with classes deliberately cut off
     // (`LIN_RC_INSERT_CLASSES`) the lowerer's fallback RC runs instead and there is no plan to check.
-    if std::env::var_os("LIN_RC_INSERT_CLASSES").is_some() {
+    if crate::rc_insert::classes_knob().is_some() {
         return;
     }
     let (violations, cov) = verify_module_with_coverage(module);

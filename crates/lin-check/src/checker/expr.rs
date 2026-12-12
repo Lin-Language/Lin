@@ -202,6 +202,14 @@ impl Checker {
     }
 
     pub(crate) fn check_expr(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        let in_fn_ctx = self.function_typed_context || type_mentions_function(expected);
+        let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, in_fn_ctx);
+        let r = self.check_expr_in_context(expr, expected);
+        self.function_typed_context = prev_fn_ctx;
+        r
+    }
+
+    fn check_expr_in_context(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         if expected.is_any_val() && matches!(expr, Expr::Object(..) | Expr::Array(..)) && !self.dynamic_literal {
             self.dynamic_literal = true;
             let r = self.check_expr(expr, expected);
@@ -2222,6 +2230,8 @@ impl Checker {
     }
 
     pub(crate) fn infer_if(&mut self, condition: &Expr, then_branch: &Expr, else_branch: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
+        self.reject_unpinned_generic_value(then_branch, "an `if` branch")?;
+        self.reject_unpinned_generic_value(else_branch, "an `if` branch")?;
         // Condition is not in tail position; branches inherit it.
         let in_tail = self.in_tail_position;
         self.in_tail_position = false;
@@ -3645,6 +3655,7 @@ impl Checker {
         for elem in elements {
             match elem {
                 ArrayElement::Expr(e) => {
+                    self.reject_unpinned_generic_value(e, "an array element")?;
                     let te = self.infer_expr(e)?;
                     plain_slots.push(elem_types.len());
                     elem_types.push(te.ty());
@@ -5020,5 +5031,17 @@ mod tests {
     fn unrelated_types_form_union() {
         let result = join(Type::Bool, Type::Str);
         assert_eq!(result, Type::Union(vec![Type::Bool, Type::Str]));
+    }
+}
+
+/// Does `ty` mention a function type anywhere (an array of callbacks, a record of them, a function itself)?
+pub(crate) fn type_mentions_function(ty: &Type) -> bool {
+    match ty {
+        Type::Function { .. } => true,
+        Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => type_mentions_function(t),
+        Type::Map { key, value, .. } => type_mentions_function(key) || type_mentions_function(value),
+        Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(type_mentions_function),
+        Type::Object { fields, .. } => fields.values().any(type_mentions_function),
+        _ => false,
     }
 }

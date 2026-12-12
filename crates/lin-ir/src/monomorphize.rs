@@ -2980,7 +2980,11 @@ fn collect_generic_aliases(
     while changed {
         changed = false;
         for stmt in stmts {
-            if let TypedStmt::Val { slot, value: TypedExpr::LocalGet { slot: src, .. }, .. } = stmt {
+            if let TypedStmt::Val { slot, value: TypedExpr::LocalGet { slot: src, .. }, ty, .. } = stmt {
+                // A binding annotated with a nullable function type holds a value (instantiated where it is bound), not a name for the generic.
+                if nullable_function_member(ty).is_some() {
+                    continue;
+                }
                 let target = if generics.contains_key(src) {
                     Some(*src)
                 } else {
@@ -3201,7 +3205,13 @@ fn rewrite_stmt(stmt: &mut TypedStmt, state: &mut MonoState<'_>) {
                 specialise_concrete_calls_in_template(value, state);
             }
         }
-        TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => rewrite_expr(value, state),
+        TypedStmt::Val { value, ty, .. } | TypedStmt::Var { value, ty, .. } => {
+            if has_generic_value_ref(value, state) {
+                let ty = ty.clone();
+                instantiate_in_value(value, &ty, state);
+            }
+            rewrite_expr(value, state)
+        }
         TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => {
             rewrite_expr(value, state)
         }
@@ -3326,6 +3336,19 @@ fn rewrite_block(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
 }
 
 fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
+    // A generic function named where the context fixes its type: the value of an assignment to an annotated
+    // `var`, and the tail of a function whose return type is (an array of, a nullable) function type.
+    match expr {
+        TypedExpr::LocalSet { value, ty, .. } if has_generic_value_ref(value, state) => {
+            let ty = ty.clone();
+            instantiate_in_value(value, &ty, state);
+        }
+        TypedExpr::Function { body, ret_type, .. } if has_generic_value_ref(body, state) => {
+            let ret = ret_type.clone();
+            instantiate_in_value(body, &ret, state);
+        }
+        _ => {}
+    }
     if matches!(expr, TypedExpr::Block { .. }) {
         return rewrite_block(expr, state);
     }
@@ -4061,25 +4084,11 @@ fn instantiate_generic_value_args(
     let value_indices: Vec<usize> = args
         .iter()
         .enumerate()
-        .filter(|(_, a)| match a {
-            TypedExpr::LocalGet { slot, .. } => {
-                state.generics.contains_key(slot) || state.aliases.contains_key(slot)
-            }
-            _ => false,
-        })
+        .filter(|(_, a)| has_generic_value_ref(a, state))
         .map(|(i, _)| i)
         .collect();
     for i in value_indices {
-        let TypedExpr::LocalGet { slot: arg_slot, .. } = &args[i] else { continue };
-        let gslot = if state.generics.contains_key(arg_slot) {
-            *arg_slot
-        } else {
-            match state.aliases.get(arg_slot) {
-                Some(g) => *g,
-                None => continue,
-            }
-        };
-        // The expected function type of argument `i`.
+        // The expected type of argument `i`.
         let expected: Option<Type> = match callee_generic_slot {
             Some(cg) => {
                 let Some(TypedExpr::Function { params, ret_type, .. }) =
@@ -4089,9 +4098,7 @@ fn instantiate_generic_value_args(
                 };
                 let mut subs: HashMap<u32, Type> = HashMap::new();
                 for (p, a) in params.iter().zip(args.iter()) {
-                    let is_value_arg = matches!(a, TypedExpr::LocalGet { slot, .. }
-                        if state.generics.contains_key(slot) || state.aliases.contains_key(slot));
-                    if is_value_arg {
+                    if has_generic_value_ref(a, state) {
                         continue;
                     }
                     merge_arg_subs(&p.ty, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
@@ -4104,17 +4111,95 @@ fn instantiate_generic_value_args(
                 _ => None,
             },
         };
-        let Some(Type::Function { params: exp_params, ret: exp_ret, .. }) = expected else { continue };
+        let Some(expected) = expected else { continue };
+        instantiate_in_value(&mut args[i], &expected, state);
+    }
+}
+
+/// Does `e` contain, in a value position that [`instantiate_in_value`] reaches, a bare reference to a
+/// generic function (or an alias of one)?
+fn has_generic_value_ref(e: &TypedExpr, state: &MonoState<'_>) -> bool {
+    match e {
+        TypedExpr::LocalGet { slot, .. } => state.generics.contains_key(slot) || state.aliases.contains_key(slot),
+        TypedExpr::If { then_br, else_br, .. } => has_generic_value_ref(then_br, state) || has_generic_value_ref(else_br, state),
+        TypedExpr::Block { expr, .. } => has_generic_value_ref(expr, state),
+        TypedExpr::MakeArray { elements, .. } => elements.iter().any(|x| has_generic_value_ref(x, state)),
+        _ => false,
+    }
+}
+
+/// `F | Null` (a nullable function type) is the type of a value that, when present, is an `F`: the function type a
+/// generic function reference placed there is instantiated at.
+fn nullable_function_member(ty: &Type) -> Option<&Type> {
+    let Type::Union(ms) = ty else { return None };
+    let mut non_null = ms.iter().filter(|m| !matches!(m, Type::Null));
+    match (non_null.next(), non_null.next()) {
+        (Some(f @ Type::Function { .. }), None) if ms.iter().any(|m| matches!(m, Type::Null)) => Some(f),
+        _ => None,
+    }
+}
+
+/// Instantiate every generic function reference in the value positions of `e` (the value itself, the
+/// branches of an `if`, a block's tail, the elements of an array literal) at the function type the
+/// context `expected` requires. A position whose expected type is not concrete is left for the
+/// first-class-value diagnostic.
+fn instantiate_in_value(e: &mut TypedExpr, expected: &Type, state: &mut MonoState<'_>) {
+    let expected = nullable_function_member(expected).unwrap_or(expected);
+    match e {
+        TypedExpr::LocalGet { slot, .. } => {
+            let gslot = if state.generics.contains_key(slot) {
+                *slot
+            } else {
+                match state.aliases.get(slot) {
+                    Some(g) => *g,
+                    None => return,
+                }
+            };
+            instantiate_generic_ref_at(e, gslot, expected, state);
+        }
+        TypedExpr::If { then_br, else_br, result_type, .. } => {
+            instantiate_in_value(then_br, expected, state);
+            instantiate_in_value(else_br, expected, state);
+            if !mentions_generic_tv(expected) && matches!(expected, Type::Function { .. }) {
+                *result_type = expected.clone();
+            }
+        }
+        TypedExpr::Block { expr, ty, .. } => {
+            instantiate_in_value(expr, expected, state);
+            if !mentions_generic_tv(expected) && matches!(expected, Type::Function { .. }) {
+                *ty = expected.clone();
+            }
+        }
+        TypedExpr::MakeArray { elements, ty, .. } => {
+            if let Type::Array(elem) = expected {
+                for x in elements.iter_mut() {
+                    instantiate_in_value(x, elem, state);
+                }
+                if !mentions_generic_tv(expected) {
+                    *ty = expected.clone();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rewrite the bare reference `expr` to the generic function `gslot` into the lambda
+/// `(p0, p1, ..) => g(p0, ..)` over the parameter types of the expected function type, when those are
+/// concrete (see [`instantiate_generic_value_args`]); otherwise leave it.
+fn instantiate_generic_ref_at(expr: &mut TypedExpr, gslot: usize, expected: &Type, state: &mut MonoState<'_>) {
+    {
+        let Type::Function { params: exp_params, ret: exp_ret, .. } = expected else { return };
         let (g_params, g_ret, g_ty) = match state.generics.get(&gslot).map(|g| &g.func) {
             Some(f @ TypedExpr::Function { params, ret_type, .. }) => {
                 (params.clone(), ret_type.clone(), f.ty())
             }
-            _ => continue,
+            _ => return,
         };
         if g_params.len() > exp_params.len()
             || exp_params.iter().take(g_params.len()).any(mentions_generic_tv)
         {
-            continue;
+            return;
         }
         let mut gsubs: HashMap<u32, Type> = HashMap::new();
         for (gp, e) in g_params.iter().zip(exp_params.iter()) {
@@ -4124,18 +4209,18 @@ fn instantiate_generic_value_args(
         if mentions_generic_tv(&ret)
             || g_params.iter().any(|gp| mentions_generic_tv(&subst_type(&gp.ty, &gsubs)))
         {
-            continue;
+            return;
         }
         // The wrapper must return the callee's EXPECTED return type, not just the generic's
         // substituted one: `id` passed where `(Int32) => Int32 | Null` is expected returns a boxed
         // union there, so a raw `Int32` would be misread. Coerce when the expected type is concrete
         // and the generic's result is assignable to it; leave the argument to the first-class-value
         // diagnostic when it is not.
-        let exp_ret_concrete = !mentions_generic_tv(&exp_ret);
-        if exp_ret_concrete && *exp_ret != ret && !lin_check::compat::is_compatible(&ret, &exp_ret) {
-            continue;
+        let exp_ret_concrete = !mentions_generic_tv(exp_ret);
+        if exp_ret_concrete && **exp_ret != ret && !lin_check::compat::is_compatible(&ret, exp_ret) {
+            return;
         }
-        let span = args[i].span();
+        let span = expr.span();
         // The lambda takes EVERY expected parameter (the generic consumes the leading ones), so its
         // type is exactly the expected function type.
         let lam_params: Vec<TypedParam> = (0..exp_params.len())
@@ -4158,10 +4243,10 @@ fn instantiate_generic_value_args(
             partial: false,
             span,
         };
-        let (body, lam_ret) = if exp_ret_concrete && *exp_ret != ret {
+        let (body, lam_ret) = if exp_ret_concrete && **exp_ret != ret {
             (
-                TypedExpr::Coerce { span, from: ret.clone(), to: (*exp_ret).clone(), expr: Box::new(call) },
-                (*exp_ret).clone(),
+                TypedExpr::Coerce { span, from: ret.clone(), to: (**exp_ret).clone(), expr: Box::new(call) },
+                (**exp_ret).clone(),
             )
         } else {
             (call, ret)
@@ -4176,7 +4261,7 @@ fn instantiate_generic_value_args(
             lambda_id: 0,
         };
         rewrite_expr(&mut lam, state);
-        args[i] = lam;
+        *expr = lam;
     }
 }
 
