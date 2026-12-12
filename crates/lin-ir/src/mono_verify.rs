@@ -129,9 +129,15 @@ impl Verifier<'_> {
         // n`) is typed by the generic body's literal rules, which can differ from the concrete
         // program's; that is a separate question (literal typing), so it is not a #508 violation
         // and keeps the generic body's meaning.
-        // A value wider than a default integer literal (`Int32`) cannot have been chosen by one: it is the instantiated
-        // type variable's own value, so narrowing it into the slot is a real narrowing (`Int64` into `Int32`).
-        let wider_than_a_literal = value.is_integer() && target.is_integer() && value.bit_width() > Some(32) && value.bit_width() > target.bit_width();
+        // The result of an `if`/`match` joined with a literal that is wider than a default integer literal (`Int32`)
+        // is the instantiated type variable's own value, not the literal's: narrowing it into the slot is a real
+        // narrowing (`Int64` into `Int32`). (Arithmetic with a literal can widen an unsigned operand to `Int64`
+        // itself, and stays lenient.)
+        let wider_than_a_literal = matches!(e, Some(TypedExpr::If { .. } | TypedExpr::Match { .. }))
+            && value.is_integer()
+            && target.is_integer()
+            && value.bit_width() > Some(32)
+            && value.bit_width() > target.bit_width();
         if numeric_or_union(value) && numeric_or_union(target) && !(value.is_float() && target.is_integer()) && !wider_than_a_literal && e.is_some_and(int_literal_typed) {
             return;
         }
