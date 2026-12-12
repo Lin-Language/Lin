@@ -644,7 +644,7 @@ fn is_nullable_record(ty: &Type) -> bool {
 /// The types whose reference counts this pass manages: plain heap pointers (strings, arrays, records, maps, closures),
 /// raw nullable sealed records and raw sum / nullable sum nodes (null-guarded retain/release). Flat arrays stay with the
 /// lowerer for now.
-fn managed_ty(ty: &Type) -> bool {
+pub(crate) fn managed_ty(ty: &Type) -> bool {
     let c = lin_check::classify::classify(ty);
     c.is_plain_rc()
         || matches!(c, lin_check::classify::TypeClass::NullableRecord | lin_check::classify::TypeClass::NullableSum | lin_check::classify::TypeClass::Sum)
@@ -3121,10 +3121,15 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                         across.set(c);
                     }
                     for c in across.iter() {
-                        if let Some(slot) = classes[c].root_slot {
-                            if writes.may_write(&func.temp_types, instr, slot) {
-                                classes[c].pinned = true;
+                        // (a view into the value of a slot read, `b["items"]`, is as valid as the slot read it borrows from)
+                        let mut cur = Some(c);
+                        while let Some(a) = cur {
+                            if let Some(slot) = classes[a].root_slot {
+                                if writes.may_write(&func.temp_types, instr, slot) {
+                                    classes[a].pinned = true;
+                                }
                             }
+                            cur = classes[a].parent;
                         }
                     }
                 }
