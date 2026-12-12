@@ -3,6 +3,58 @@
 #[allow(unused_imports)]
 use super::*;
 
+// #831: bounds elision derived "this parameter is never negative" from the visible direct calls of a
+// function even when its value is passed on, so a call through the value with -1 read `a[-1]` unchecked.
+// A function whose value escapes (to another module's higher-order function, or into a record or
+// array) has unknown callers.
+#[test]
+fn test_function_value_passed_on_keeps_its_bounds_checks() {
+    let proj = TempProject::new("bounds_escaping_fn", &[(
+        "lib.lin",
+        "export val callWith = (f: (Int32) => Int32, i: Int32): Int32 => f(i)\n",
+    )]);
+    let imported = format!(
+        r#"import {{ print }} from "std/io"
+import {{ length }} from "std/array"
+import {{ callWith }} from "{}"
+val a: Int32[] = [10, 20, 30]
+val get = (i: Int32): Int32 => if i < a.length() then a[i] else 0 - 1
+print(get(1))
+print(callWith(get, 2))
+print(callWith(get, 0 - 1))
+"#,
+        proj.path("lib")
+    );
+    let err = run_failing_binary(&imported);
+    assert!(err.contains("array index -1 out of bounds"), "{err}");
+    assert_eq!(run_failing_binary_stdout(&imported), "20\n30\n");
+
+    let stored = r#"import { print } from "std/io"
+import { length } from "std/array"
+val a: Int32[] = [10, 20, 30]
+val get = (i: Int32): Int32 => if i < a.length() then a[i] else 0 - 1
+val box = { "f": get }
+val fs = [get]
+val callBox = (neg: Int32): Int32 => box["f"](neg)
+val callArr = (neg: Int32): Int32 => fs[0](neg)
+print(get(1))
+print(callBox(2))
+print(callArr(0 - 1))
+"#;
+    let err = run_failing_binary(stored);
+    assert!(err.contains("array index -1 out of bounds"), "{err}");
+    assert_eq!(run_failing_binary_stdout(stored), "20\n30\n");
+
+    let direct_only = r#"import { print } from "std/io"
+import { length } from "std/array"
+val a: Int32[] = [10, 20, 30]
+val get = (i: Int32): Int32 => if i < a.length() then a[i] else 0 - 1
+print(get(1))
+print(get(2))
+"#;
+    assert_eq!(run(direct_only), vec!["20", "30"]);
+}
+
 const PUSH_RECORD_SRC: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { for, range } from "std/iter"
@@ -463,6 +515,27 @@ print(holder[k] ?? "none")
 print(holder[2] ?? "none")
 "#);
     assert_eq!(output, vec!["x1", "c", "y1", "none"]);
+}
+
+#[test]
+fn test_flat_float_arrays_compare_by_value() {
+    // `==` over `Float32[]` / `Float64[]` called `lin_flat_array_eq_f32` / `_f64`, which the runtime did not define,
+    // so the program failed to link.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: Float64[] = [0.5, 0.25]
+val b: Float64[] = [0.5, 0.25]
+val c: Float64[] = [0.5, 0.75]
+val f: Float32[] = [0.5, 0.25]
+val g: Float32[] = [0.5, 0.25]
+val h: Float32[] = [0.5]
+val nan: Float64[] = [0.0 / 0.0]
+print("${toString(a == b)} ${toString(a == c)} ${toString(a == [0.5, 0.25])} ${toString(a != c)}")
+print("${toString(f == g)} ${toString(f == h)} ${toString(f != h)}")
+print(toString(nan == nan))
+"#);
+    assert_eq!(out, vec!["true false true true", "true false true", "false"]);
 }
 
 #[test]
