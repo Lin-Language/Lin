@@ -82,3 +82,40 @@ print(toString(await(p)))
 "#);
     assert_eq!(out, vec!["10"]);
 }
+
+#[test]
+fn test_logical_operators_reject_non_boolean_operands() {
+    for operand in ["s", "n", "xs"] {
+        for op in ["&&", "||"] {
+            let err = run_expect_err(&format!(
+                "import {{ print }} from \"std/io\"\nval f = (s: String, n: Int32, xs: Int32[]): Int32 => if {operand} {op} true then 1 else 0\nprint(f(\"x\", 1, [1]))\n"
+            ));
+            assert!(err.contains(&format!("`{op}` needs a `Boolean`")), "{operand} {op}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_logical_operators_accept_boolean_and_nullable_boolean_operands() {
+    let src = r#"import { print } from "std/io"
+val flag = (cfg: { "verbose": Boolean | Null }): Int32 => if cfg["verbose"] && true then 1 else 0
+val either = (a: Boolean, b: Boolean | Null): Int32 => if a || b then 1 else 0
+print(flag({ "verbose": true }))
+print(flag({ "verbose": null }))
+print(either(false, true))
+"#;
+    assert_eq!(run(src), vec!["1", "0", "1"]);
+}
+
+#[test]
+fn test_logical_operators_accept_anyval_operands() {
+    let src = r#"import { print } from "std/io"
+val on = (v: AnyVal): Int32 => if v && true then 1 else 0
+val off = (v: AnyVal): Int32 => if v || false then 1 else 0
+print(on(true))
+print(on(false))
+print(off(true))
+print(off(false))
+"#;
+    assert_eq!(run(src), vec!["1", "0", "1", "0"]);
+}

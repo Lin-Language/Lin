@@ -15,6 +15,9 @@ import { readJson } from "std/fs"
 // One directed edge of the road network as it appears in graph.json.
 export type Edge = { "from": String, "to": String, "weight": Int32 }
 
+// The graph file: its nodes and its directed edges.
+export type Graph = { "nodes": String[], "edges": Edge[] }
+
 // An outgoing edge in the adjacency map (the source node is the map key).
 export type Neighbor = { "to": String, "weight": Int32 }
 
@@ -107,23 +110,28 @@ export val dijkstra = (adj: { String: Neighbor[] }, source: String, allNodes: St
 
 // --- the public solve entry point -----------------------------------------
 // Read `graphPath`, run Dijkstra from `from`, and resolve the route to `to`.
-// The raw graph file is genuinely dynamic input, so it is read as AnyVal and its
-// `edges`/`nodes` immediately fed into the typed `buildAdj`/`dijkstra` pipeline.
+// The raw graph file is wire data, so it is read as AnyVal and decoded once into a typed `Graph`
+// before it feeds the `buildAdj`/`dijkstra` pipeline.
 export val solve = (graphPath: String, from: String, to: String): SolveResult =>
   val graphData = readJson(graphPath)
   match graphData
     is Error =>
       { "type": "error", "message": graphData["message"] }
     else =>
-      val adj = buildAdj(graphData["edges"])
-      val result = dijkstra(adj, from, graphData["nodes"])
-      val d = result["dist"][to] ?? UNREACHABLE
-      if d >= UNREACHABLE then
-        { "type": "no-path" }
-      else
-        val path = reconstructPath(result["prev"], from, to)
-        {
-          "type": "ok",
-          "path": path,
-          "distance": d
-        }
+      val graph = Graph.fromJson(graphData)
+      match graph
+        is Error =>
+          { "type": "error", "message": graph["message"] }
+        else =>
+          val adj = buildAdj(graph["edges"])
+          val result = dijkstra(adj, from, graph["nodes"])
+          val d = result["dist"][to] ?? UNREACHABLE
+          if d >= UNREACHABLE then
+            { "type": "no-path" }
+          else
+            val path = reconstructPath(result["prev"], from, to)
+            {
+              "type": "ok",
+              "path": path,
+              "distance": d
+            }
