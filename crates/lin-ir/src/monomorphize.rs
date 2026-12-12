@@ -1170,7 +1170,8 @@ fn mentions_function(ty: &Type) -> bool {
 fn collect_fn_vals(e: &TypedExpr, vals: &mut HashMap<usize, TypedExpr>) {
     if let TypedExpr::Block { stmts, .. } = e {
         for st in stmts {
-            if let TypedStmt::Val { slot, value, ty, .. } = st {
+            // A `var`'s initial value is one of the closures it can hold (a reassignment is collected below).
+            if let TypedStmt::Val { slot, value, ty, .. } | TypedStmt::Var { slot, value, ty, .. } = st {
                 if mentions_function(ty) {
                     vals.insert(*slot, value.clone());
                 }
@@ -1183,10 +1184,12 @@ fn collect_fn_vals(e: &TypedExpr, vals: &mut HashMap<usize, TypedExpr>) {
 /// Freeze the closures the value of `e` can be.
 fn freeze_value(e: &TypedExpr, vals: &HashMap<usize, TypedExpr>, s: &mut AnonSubst) {
     match e {
-        TypedExpr::Function { params, .. } => {
+        TypedExpr::Function { params, body, .. } => {
             if let Some(k) = closure_key(e) {
                 if s.frozen_fns.insert(k) {
                     s.fixed.extend(params.iter().map(|p| p.slot));
+                    // A closure that returns a closure (`() => () => [o]`): the inner one escapes through it.
+                    freeze_value(body, vals, s);
                 }
             }
         }

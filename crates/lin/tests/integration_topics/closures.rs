@@ -410,3 +410,24 @@ print(toString(asValue(7)))
         assert_eq!(out, expected);
     }
 }
+
+// #728: closures that escape an anon-record specialisation through a `var` binding or a closure that returns a closure
+// keep the argument's original layout.
+#[test]
+fn test_anon_spec_var_bound_and_curried_closures_keep_the_argument_layout() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+val mk = (o: { "b": Int32 }) =>
+  var g = () => [o]
+  g
+val mk2 = (o: { "b": Int32 }) => () => () => [o]
+print(toString(mk({ "b": 1, "a": "s" })()[0]["b"]))
+print(toString(mk2({ "b": 2, "a": "s" })()()[0]["b"]))
+"##;
+    let expected = vec!["1", "2"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
