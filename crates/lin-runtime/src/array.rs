@@ -2392,6 +2392,34 @@ pub unsafe extern "C" fn lin_flat_array_eq_i64(a: *const LinArray, b: *const Lin
     1
 }
 
+/// Flat f32 array equality: element-wise IEEE `==` (so `NaN` never equals itself, like the scalar `==`).
+#[no_mangle]
+pub unsafe extern "C" fn lin_flat_array_eq_f32(a: *const LinArray, b: *const LinArray) -> u8 {
+    if a.is_null() || b.is_null() { return (a == b) as u8; }
+    let len = (*a).len;
+    if len != (*b).len { return 0; }
+    let da = (*a).data as *const f32;
+    let db = (*b).data as *const f32;
+    for i in 0..len as usize {
+        if *da.add(i) != *db.add(i) { return 0; }
+    }
+    1
+}
+
+/// Flat f64 array equality: element-wise IEEE `==`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_flat_array_eq_f64(a: *const LinArray, b: *const LinArray) -> u8 {
+    if a.is_null() || b.is_null() { return (a == b) as u8; }
+    let len = (*a).len;
+    if len != (*b).len { return 0; }
+    let da = (*a).data as *const f64;
+    let db = (*b).data as *const f64;
+    for i in 0..len as usize {
+        if *da.add(i) != *db.add(i) { return 0; }
+    }
+    1
+}
+
 // -------------------------------------------------------------------------
 // Flat (unboxed) scalar arrays
 // -------------------------------------------------------------------------
