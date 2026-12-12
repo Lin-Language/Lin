@@ -2896,8 +2896,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // (released by its scope), the array MOVES the box, and only the orphaned box shell is
             // freed after the store.
             let sum_slot_store = match &obj_ty {
+                // A dynamic element (`AnyVal[]`, a union array) holds boxes too, so a sum value stored
+                // into it is boxed the same way.
                 Type::Array(inner) => {
-                    (crate::repr::sum_type_eligible(inner) || is_nullable_sum(inner))
+                    (crate::repr::sum_type_eligible(inner)
+                        || is_nullable_sum(inner)
+                        || matches!(**inner, Type::TypeVar(_) | Type::Union(_)))
                         && (crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty))
                 }
                 // A tuple's slots are always tagged, so any sum-typed value needs the same box.
