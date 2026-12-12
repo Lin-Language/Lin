@@ -1619,11 +1619,30 @@ pub(crate) fn lower_typed_pattern_bindings(
             // causes a tagged lin_map_get path which is safe even if slower.
             let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(Type::TypeVar(u32::MAX));
             for field in fields {
+                // A recursive sum's child field is typed by its alias reference (`Named`); read it as the sum itself.
+                let resolved_field;
+                let field = match &field.ty {
+                    Type::Named(n) => match Type::unique_sum_alias_body(n) {
+                        Some(body) => {
+                            let mut f = field.clone();
+                            f.ty = body;
+                            resolved_field = f;
+                            &resolved_field
+                        }
+                        None => field,
+                    },
+                    _ => field,
+                };
                 // A nullable sealed-record field (`R | Null`, incl. a recursive record's unrolled `next`) read off a BOXED
                 // scrutinee: the boxed read hands back an owned `TaggedVal` box, never the raw nullable struct pointer the
                 // binding's type implies (a box read as a record, #538). Read it boxed (an owned `obj[key]` box), and
                 // project it into a fresh +1 struct (or null) the arm owns, as an `is x: R | Null` binding does.
-                if let Some(slot) = field.binding_slot.filter(|_| is_union_ty(&scrut_ty) && is_nullable_sealed_record(&field.ty)) {
+                if let Some(slot) = field.binding_slot.filter(|_| {
+                    (is_union_ty(&scrut_ty) && is_nullable_sealed_record(&field.ty))
+                        // A sum-typed child of a boxed scrutinee (a match with a `...rest` arm keeps the box): the box is projected to the
+                        // sum's packed node, not read as one (#709).
+                        || (is_boxed_receiver(&scrut_ty) && (crate::repr::sum_type_eligible(&field.ty) || is_nullable_sum(&field.ty)))
+                }) {
                     let json_ty = Type::TypeVar(u32::MAX);
                     let key = builder.const_temp(Const::Str(field.key.clone()));
                     let boxed = builder.alloc_temp(json_ty.clone());
@@ -1732,7 +1751,16 @@ pub(crate) fn lower_typed_pattern_bindings(
                     // A nested object/array sub-pattern reads the element as a boxed value and
                     // recurses; its own bindings do the typed unboxing.
                     TypedPattern::Object { .. } | TypedPattern::Array { .. } => Type::TypeVar(u32::MAX),
+                    // A sum-typed element binding is read from the (boxed) array as a box and projected to the
+                    // sum's packed node below: the packed type is not a box and cannot be indexed directly.
+                    TypedPattern::Binding(_, bty, _) if crate::repr::sum_type_eligible(bty) || is_nullable_sum(bty) => {
+                        Type::TypeVar(u32::MAX)
+                    }
                     _ => pattern_elem_type(elem_pat),
+                };
+                let sum_bind_ty = match elem_pat {
+                    TypedPattern::Binding(_, bty, _) if matches!(elem_ty, Type::TypeVar(u32::MAX)) && (crate::repr::sum_type_eligible(bty) || is_nullable_sum(bty)) => Some(bty.clone()),
+                    _ => None,
                 };
                 let elem_t = builder.alloc_temp(elem_ty.clone());
                 builder.emit(Instruction::Index {
@@ -1753,7 +1781,13 @@ pub(crate) fn lower_typed_pattern_bindings(
                 // of it whose result is never used (an unused `x` or `_`) was dead, so the
                 // fetch's release was placed before it: a read after release (#502).
                 if let TypedPattern::Binding(slot, _, _) = elem_pat {
-                    builder.slots.insert(*slot, elem_t);
+                    if let Some(bty) = sum_bind_ty {
+                        let node = builder.alloc_temp(bty.clone());
+                        builder.emit(Instruction::Coerce { dst: node, src: elem_t, from_ty: Type::TypeVar(u32::MAX), to_ty: bty });
+                        builder.slots.insert(*slot, node);
+                    } else {
+                        builder.slots.insert(*slot, elem_t);
+                    }
                     continue;
                 }
                 lower_typed_pattern_bindings(elem_pat, elem_t, builder, ctx);
