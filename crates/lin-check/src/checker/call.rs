@@ -1697,6 +1697,13 @@ impl Checker {
                 } else {
                     self.expand_named_aliases(&apply_type_subs(ret, &subs))
                 };
+                // A promise of a promise is the promise of the inner value: `async` flattens at runtime, so an `await`
+                // of it yields the inner value, not another promise (#865).
+                let concrete_ret = if matches!(func, Expr::Ident(n, _) if n == "async" || n == "lin_async") {
+                    flatten_nested_promise(concrete_ret)
+                } else {
+                    concrete_ret
+                };
                 let required = *required;
 
                 let result_type = if partial {
@@ -2543,4 +2550,15 @@ fn is_definitely_stream(ty: &Type) -> bool {
 /// source intrinsic unions onto a `Stream`. Compared structurally against `resolve::error_type()`.
 fn is_error_shape(ty: &Type) -> bool {
     ty == &crate::resolve::error_type()
+}
+
+/// `Promise<Promise<T>>` is `Promise<T>` (runtime flattening, spec §32.2.3), at any depth.
+fn flatten_nested_promise(ty: Type) -> Type {
+    match ty {
+        Type::Promise(inner) => match *inner {
+            Type::Promise(_) => flatten_nested_promise(*inner),
+            other => Type::Promise(Box::new(other)),
+        },
+        other => other,
+    }
 }
