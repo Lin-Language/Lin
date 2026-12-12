@@ -335,6 +335,15 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.array_release, &[la.into()], "");
             self.builder.call(self.rt.array_release, &[ra.into()], "");
             self.builder.int_truncate(eq_i8, self.context.bool_type(), "saeq_b")
+        } else if matches!(ty, Type::FixedArray(_)) && matches!(rty, Type::FixedArray(_) | Type::Array(_)) {
+            // A tuple is an array at runtime, flat or tagged by its element types; `lin_array_eq` compares either
+            // element by element. Without this the comparison fell through to a pointer compare.
+            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+            let fn_ty = self.context.i8_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false);
+            let eq_fn = self.get_or_declare_fn("lin_array_eq", fn_ty);
+            let eq_i8 = self.builder.call(eq_fn, &[lv.into(), rv.into()], "teq")
+                .try_as_basic_value().unwrap_basic().into_int_value();
+            self.builder.int_truncate(eq_i8, self.context.bool_type(), "teq_b")
         } else if let Type::Array(elem) = ty {
             let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
             let fn_ty = self.context.i8_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false);

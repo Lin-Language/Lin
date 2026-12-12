@@ -116,6 +116,65 @@ print(toString(inner([true])))
     assert_eq!(out, vec!["1", "2", "12", "12", "12"]);
 }
 
+#[test]
+fn test_later_literal_argument_adopts_the_type_an_earlier_argument_bound() {
+    // `<T>(a: T, b: T)`: a fresh literal after `a` is checked against the `T` that `a` fixed, so it adopts that
+    // type instead of rebinding `T` to its own default (`String`, `Float64`, `Int32[]`).
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+val pick = <T>(a: T, b: T): T => b
+val wrapped = <T>(a: { "v": T }, b: T): T => b
+
+val bytes: UInt8[] = [1, 2]
+val tag: "error" | Null = null
+val half: Float32 = 0.5
+
+print(toString(length(pick(bytes, [7, 8, 9]))))
+print(toString(pick(tag, "error")))
+print(toString(wrapped({ "v": tag }, "error")))
+print(toString(wrapped({ "v": half }, 0.25)))
+print(toString(pick(bytes, [250, 251])[1]))
+"#);
+    assert_eq!(out, vec!["3", "error", "error", "0.25", "251"]);
+}
+
+#[test]
+fn test_incompatible_later_argument_is_still_an_error() {
+    let err = run_expect_err(r#"val pick = <T>(a: T, b: T): T => b
+val xs: String[] = ["x"]
+val bad = pick(xs, [1, 2])
+"#);
+    assert!(err.contains("Argument 1 has type"), "unexpected error: {err}");
+    let err = run_expect_err(r#"val pick = <T>(a: T, b: T): T => b
+val bad = pick(1, "a")
+"#);
+    assert!(err.contains("has type"), "unexpected error: {err}");
+}
+
+#[test]
+fn test_generic_union_param_binds_each_variant_from_a_tagged_union_argument() {
+    // `Result<T, E>` is a union of two records: `E` binds from the failure arm of the argument, so the call result
+    // is fully typed (`E` is `String`, not a free type variable).
+    let out = run(r#"import { print } from "std/io"
+
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+
+val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
+  match r
+    has { "type": "success", value } => { "type": "success", "value": f(value) }
+    else => { "type": "failure", "error": r["error"] }
+
+val id = <T>(x: T): T => x
+val dbl = (n: Int32): Int32 => n * 2
+val r: Result<Int32, String> = { "type": "failure", "error": "boom" }
+val e: String | Null = id(mapOk(r, dbl)["error"])
+print("${e}")
+"#);
+    assert_eq!(out, vec!["boom"]);
+}
+
 // #840: `if n > 0 then n else 300` over a `Number` joined to the literal's Int32, truncating every wider
 // instantiation.
 #[test]
