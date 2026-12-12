@@ -122,7 +122,10 @@ fn overload_signature(ty: &Type) -> String {
 fn expected_fn_params_fully_pinned(expected: &Type) -> bool {
     match expected {
         Type::Function { params, .. } => {
-            params.iter().all(|p| !p.contains_type_var() && !type_contains_never(p))
+            // A rigid type parameter of the enclosing generic body (#508) is as pinned as a
+            // concrete type: the callback's `x` really is that `T`, so a body error is genuine and
+            // must not be retried hint-free (which typed `x` as a free var and hid `f(x)`).
+            params.iter().all(|p| !crate::compat::contains_free_type_var(p) && !type_contains_never(p))
         }
         _ => false,
     }
@@ -572,7 +575,7 @@ impl Checker {
             // Never seed a sentinel slot: the `Json` wildcard pattern is already skipped by
             // `collect_type_subs`; a numeric-bounded generic is left to the argument-driven path so
             // the call-site numeric-family monomorphization is driven by the actual argument.
-            if id == u32::MAX || self.numeric_tvs.contains(&id) {
+            if id == u32::MAX || self.is_numeric_tv(id) {
                 continue;
             }
             // Only seed (and record as expected-seeded) when this entry was NOT already bound: a
@@ -961,6 +964,21 @@ impl Checker {
                             matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                                 && matches!(&substituted_param, Type::Array(_))
                                 && !super::expr::type_mentions_generic_tv(&substituted_param);
+                        // A FRESH literal (a string, a float, a non-empty array) handed to a param that an EARLIER
+                        // argument already determined (`plain(tag, "error")` / `plain(bytes, [1, 2])` over
+                        // `<T>(a: T, b: T)`) is checked against that type, so it adopts it instead of defaulting
+                        // (`String`, `Float64`, `Int32[]`) and rebinding `T` to something the first argument does
+                        // not fit. Speculative: a literal that does not fit keeps its bottom-up type and fails the
+                        // compatibility check below, so a genuinely incompatible argument is still an error.
+                        let literal_against_bound_param = matches!(
+                            arg,
+                            Expr::StringLit(..) | Expr::FloatLit(..) | Expr::BoolLit(..)
+                        ) || matches!(arg, Expr::Array(elems, _, _) if !elems.is_empty());
+                        let literal_against_bound_param = literal_against_bound_param
+                            && i > 0
+                            && param_ty.contains_type_var()
+                            && substituted_param != *param_ty
+                            && !super::expr::type_mentions_generic_tv(&substituted_param);
                         let typed = if array_lit_against_concrete_array
                             || object_lit_against_concrete_record
                             || array_lit_against_tuple_array
@@ -1007,6 +1025,7 @@ impl Checker {
                                 }
                             }
                         } else if call_arg_against_determined_param
+                            || literal_against_bound_param
                             || object_lit_against_determined_union_or_record
                             || empty_array_lit_against_determined_array
                             // A record literal handed to a dynamic (`AnyVal`) parameter is wire-shaped
@@ -1294,7 +1313,7 @@ impl Checker {
                 if !partial && typed_args.len() < params.len() {
                     for param_ty in &params[typed_args.len()..] {
                         if let Type::TypeVar(id) = param_ty {
-                            let is_sentinel = *id == u32::MAX || self.numeric_tvs.contains(id);
+                            let is_sentinel = *id == u32::MAX || self.is_numeric_tv(*id);
                             if !is_sentinel && !subs.contains_key(id) {
                                 subs.insert(*id, Type::Null);
                             }
@@ -1371,6 +1390,21 @@ impl Checker {
                         }
                     }
                 }
+
+                let poly_rec_own_ids: Option<Vec<u32>> = match func {
+                    Expr::Ident(n, _) => self.env.lookup(n).and_then(|info| {
+                        self.current_fn_self_slots.iter().rev().find(|(s, _)| *s == info.slot).map(|(_, ids)| ids.clone())
+                    }),
+                    _ => None,
+                };
+                // A RIGID type parameter of an enclosing generic body is not the callee's to bind
+                // unless the call re-instantiates the callee's own parameters (polymorphic
+                // recursion, below): a nested non-generic helper `(y: T, …) => …` takes that
+                // body's `T` itself, so `inner(1, …)` must check `1` against the rigid `T`.
+                subs.retain(|id, _| {
+                    !crate::compat::is_rigid_type_param(*id)
+                        || poly_rec_own_ids.as_ref().is_some_and(|own| own.contains(id))
+                });
 
                 // Re-apply substitutions (may have new entries from lambda args).
                 let concrete_params: Vec<Type> = params.iter()
@@ -1456,7 +1490,7 @@ impl Checker {
                 for (i, param_ty) in params.iter().enumerate() {
                     if i >= typed_args.len() { break; }
                     if let Type::TypeVar(id) = param_ty {
-                        if self.numeric_tvs.contains(id) {
+                        if self.is_numeric_tv(*id) {
                             let arg_ty = typed_args[i].ty();
                             if !arg_satisfies_numeric_bound(&arg_ty) {
                                 return Err(Diagnostic::error(
@@ -1505,7 +1539,7 @@ impl Checker {
                 // are concrete) recognises it as a cast argument and leaves it narrow.
                 if is_cast {
                     for i in 0..typed_args.len() {
-                        let numeric_tv = matches!(typed_args[i].ty(), Type::TypeVar(id) if self.numeric_tvs.contains(&id));
+                        let numeric_tv = matches!(typed_args[i].ty(), Type::TypeVar(id) if self.is_numeric_tv(id));
                         if numeric_tv && matches!(typed_args[i], TypedExpr::BinaryOp { .. }) {
                             let a = std::mem::replace(&mut typed_args[i], TypedExpr::NullLit(args[i].span()));
                             let ty = a.ty();
@@ -1541,9 +1575,32 @@ impl Checker {
                 // `concat`'s SECOND stream arg. A non-stream argument is NOT streamish, so it is still
                 // checked exactly as before; and a stream flowing into a genuinely non-stream-accepting
                 // param is still rejected.
+                // POLYMORPHIC RECURSION (#525 re-review): a direct self-recursive call
+                // re-instantiates the generic's OWN type parameters — `depth(if n > 2 then x else
+                // null, n - 1)` inside `<T>(x: T, …)` instantiates `T = T | Null`, and `nest([x],
+                // …)` instantiates `T = T[]`. The callee's `T` is a slot to bind, not a concrete
+                // target, so the rigid rule (ADR-141) must not fire for it, exactly as it does not
+                // for a call of some OTHER generic (whose parameter ids are not rigid here). The
+                // suspension covers only the compatibility checks below — the arguments were
+                // already typed above, so a rigid misuse INSIDE an argument is still reported.
+                // The call is matched on the BINDING (its env slot is one of the enclosing
+                // generic functions being checked), not the name: a call from inside a lambda in
+                // the body (`[x].map(y => nest([y], n - 1))`) still qualifies, and a parameter or
+                // nested function that merely shares the enclosing function's name does not.
+                //
+                // Only the CALLEE's OWN quantified parameters are suspended, and only for an
+                // argument whose parameter mentions one: `t(x, x)` into `(x: T, n: Int32)` still
+                // rejects `T` into `Int32`, and a nested non-generic helper whose parameter is the
+                // enclosing function's `T` does not re-instantiate it.
                 for (i, (arg, param_ty)) in
                     typed_args.iter().zip(concrete_params.iter()).enumerate()
                 {
+                    let _poly_rec = poly_rec_own_ids.as_ref().and_then(|own| {
+                        let mut ids = Vec::new();
+                        crate::compat::rigid_ids_in(param_ty, &mut ids);
+                        ids.retain(|id| own.contains(id));
+                        crate::compat::RigidSuspend::many(&ids)
+                    });
                     let arg_ty = arg.ty();
                     if super::expr::type_is_streamish(&arg_ty) && param_accepts_stream(param_ty) {
                         continue;
@@ -1601,7 +1658,7 @@ impl Checker {
                         if let Some(breakdown) = self.explain_mismatch(&arg_ty, param_ty) {
                             msg.push_str(&breakdown);
                         }
-                        return Err(Diagnostic::error(args[i].span(), msg));
+                        return Err(self.with_rigid_type_param_help(Diagnostic::error(args[i].span(), msg), &arg_ty, param_ty));
                     }
                 }
 
@@ -1700,6 +1757,16 @@ impl Checker {
                     typed_args.push(self.infer_expr(arg)?);
                 }
                 self.in_tail_position = prev_tail;
+                if let Type::TypeVar(id) = func_ty {
+                    if crate::compat::is_rigid_type_param(id) {
+                        let name = crate::compat::rigid_type_param_name(id).unwrap_or_default();
+                        return Err(Diagnostic::error(
+                            span,
+                            format!("Cannot call a value of type `{name}`, a type parameter of this generic function that can be any type"),
+                        )
+                        .with_help(format!("take a function parameter instead, e.g. `f: ({name}) => U`")));
+                    }
+                }
                 if matches!(func_ty, Type::TypeVar(_)) {
                     let result_type = self.env.fresh_type_var();
                     (typed_args, result_type)

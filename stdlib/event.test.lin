@@ -5,7 +5,7 @@ import { Bus, Emitter, bus, on, once, off, emit, listenerCount, emitter, send, r
 
 // Handlers can't return into the assertions, so they append to a module-level log; tests assert on
 // the log. A fresh log per test via `reset`.
-var log: AnyVal = []
+var log: String[] = []
 val reset = (): Null =>
   log = []
 val record = (s: String): Null =>

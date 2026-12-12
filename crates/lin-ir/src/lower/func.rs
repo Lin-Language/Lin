@@ -310,8 +310,21 @@ pub(crate) fn lower_function_expr_with_id(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
-    let forced_ret = forced_ret.as_ref();
     let self_slot = ctx.pending_self_slot.take();
+    // A capture-free local function `val` is only called by name (see `local_direct_fns`) or through the closure
+    // wrapper, which boxes a typed return: it keeps its declared return like a top-level function.
+    let typed_local_ret = if forced_ret.is_none()
+        && forced_fid.is_none()
+        && self_slot.is_some()
+        && captures.is_empty()
+        && params.iter().all(|p| p.default.is_none())
+    {
+        Some(ret_type.clone())
+    } else {
+        None
+    };
+    let forced_ret = forced_ret.or(typed_local_ret);
+    let forced_ret = forced_ret.as_ref();
     // The safe-callback context describes how THIS closure value is consumed (a synchronous
     // combinator argument), not how closures nested in its body are: a closure created inside the
     // body may be returned or stored. Lower the body with the context cleared and restore it for
@@ -373,6 +386,7 @@ pub(crate) fn lower_function_expr_with_id(
         created_cells: Vec::new(),
         nonneg_range_ivs: std::collections::HashSet::new(),
         local_fn_exprs: HashMap::new(),
+        local_direct_fns: builder.local_direct_fns.clone(),
         self_call: None,
     };
 
@@ -921,6 +935,15 @@ pub(crate) fn lower_function_expr_with_id(
                 // is_rc_type covers exactly the above; any other owning type is union (handled).
                 _ => CaptureRelease::None,
             });
+        }
+    }
+
+    if let Some(slot) = self_slot {
+        if !is_closure && params.iter().all(|p| p.default.is_none()) {
+            builder.local_direct_fns.insert(
+                slot,
+                super::SelfCall { slot, fid, is_closure: false, params: params.iter().map(|p| p.ty.clone()).collect(), ret: effective_ret_pre.clone() },
+            );
         }
     }
 

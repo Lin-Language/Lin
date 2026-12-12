@@ -92,12 +92,26 @@ pub(crate) use {rc_dec_then, rc_inc};
 /// sees one and keeps the single immortal test.
 pub const SHARED_FLAG: u32 = 0xC000_0000;
 
+/// Read the refcount word at `rc`. Another thread may be changing a shared word with a CAS, so the shared
+/// runtime reads it atomically; the plain runtime has no concurrent writers.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub unsafe fn rc_peek(rc: *const u32) -> u32 {
+    std::sync::atomic::AtomicU32::from_ptr(rc as *mut u32).load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub unsafe fn rc_peek(rc: *const u32) -> u32 {
+    *rc
+}
+
 /// Retain through the refcount word at `rc`: plain for a positive count, atomic for a shared value,
 /// untouched for an immortal one.
 #[cfg(feature = "shared-rc")]
 #[inline(always)]
 pub unsafe fn rc_retain_raw(rc: *mut u32) {
-    let v = *rc;
+    let v = rc_peek(rc);
     if (v as i32) >= 0 {
         *rc = v + 1;
     } else if v >= SHARED_FLAG {
@@ -135,7 +149,7 @@ unsafe fn rc_retain_atomic(rc: *mut u32) {
 #[cfg(feature = "shared-rc")]
 #[inline(always)]
 pub unsafe fn rc_release_raw(rc: *mut u32) -> bool {
-    let v = *rc;
+    let v = rc_peek(rc);
     if (v as i32) > 0 {
         *rc = v - 1;
         v == 1
@@ -2449,10 +2463,12 @@ pub unsafe extern "C" fn lin_strbuf_finish(buf: *mut LinStrBuf) -> *mut LinStrin
 /// Used by the interp-join fusion to avoid a per-fragment alloc for integer interpolation parts.
 #[no_mangle]
 pub unsafe extern "C" fn lin_strbuf_push_i64(buf: *mut LinStrBuf, n: i64) {
-    use std::fmt::Write as _;
-    let mut tmp = StackBuf::new();
-    let _ = write!(tmp, "{}", n);
-    (*buf).bytes.extend_from_slice(tmp.as_bytes());
+    let len = dec_len_i64(n);
+    let bytes = &mut (*buf).bytes;
+    bytes.reserve(len);
+    let at = bytes.len();
+    write_i64_at(bytes.as_mut_ptr().add(at), len, n);
+    bytes.set_len(at + len);
 }
 
 /// Append the `"true"` or `"false"` representation of `b` directly into `buf`.
@@ -2460,6 +2476,28 @@ pub unsafe extern "C" fn lin_strbuf_push_i64(buf: *mut LinStrBuf, n: i64) {
 pub unsafe extern "C" fn lin_strbuf_push_bool(buf: *mut LinStrBuf, b: bool) {
     let s = if b { b"true" as &[u8] } else { b"false" as &[u8] };
     (*buf).bytes.extend_from_slice(s);
+}
+
+#[cfg(test)]
+mod strbuf_push_i64_tests {
+    use super::*;
+
+    #[test]
+    fn push_i64_matches_display_for_edge_values() {
+        let values = [0i64, 1, -1, 9, 10, 99, 100, 12345, -12345, i64::MAX, i64::MIN, 1_000_000_007, -9_000_000_000];
+        unsafe {
+            let buf = lin_strbuf_new();
+            let mut expected = String::new();
+            for v in values {
+                lin_strbuf_push_i64(buf, v);
+                expected.push_str(&v.to_string());
+                expected.push(';');
+                (*buf).bytes.push(b';');
+            }
+            assert_eq!(std::str::from_utf8(&(*buf).bytes).unwrap(), expected);
+            drop(Box::from_raw(buf));
+        }
+    }
 }
 
 #[cfg(test)]

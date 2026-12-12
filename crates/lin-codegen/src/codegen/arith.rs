@@ -335,6 +335,15 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.array_release, &[la.into()], "");
             self.builder.call(self.rt.array_release, &[ra.into()], "");
             self.builder.int_truncate(eq_i8, self.context.bool_type(), "saeq_b")
+        } else if matches!(ty, Type::FixedArray(_)) && matches!(rty, Type::FixedArray(_) | Type::Array(_)) {
+            // A tuple is an array at runtime, flat or tagged by its element types; `lin_array_eq` compares either
+            // element by element. Without this the comparison fell through to a pointer compare.
+            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+            let fn_ty = self.context.i8_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false);
+            let eq_fn = self.get_or_declare_fn("lin_array_eq", fn_ty);
+            let eq_i8 = self.builder.call(eq_fn, &[lv.into(), rv.into()], "teq")
+                .try_as_basic_value().unwrap_basic().into_int_value();
+            self.builder.int_truncate(eq_i8, self.context.bool_type(), "teq_b")
         } else if let Type::Array(elem) = ty {
             let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
             let fn_ty = self.context.i8_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false);
@@ -510,17 +519,43 @@ impl<'ctx> Codegen<'ctx> {
             && (lv.is_int_value() || lv.is_float_value())
             && (rv.is_int_value() || rv.is_float_value())
         {
-            let f64_ty = self.context.f64_type();
+            // The computation type follows the checker's `widen_int_float` (spec §21): an int of at
+            // most 24 bits (exactly representable in an f32 mantissa) with a Float32 stays Float32;
+            // anything else is Float64. Arithmetic must land in the RESULT type the checker chose,
+            // or `Int8 * Float32` computes a double and boxes it with `lin_box_float32(float)`
+            // (an LLVM signature mismatch). A float result type is authoritative for arithmetic.
+            let (int_v, int_ty, float_v) = if lv.is_int_value() { (lv, lty, rv) } else { (rv, rty, lv) };
+            let float_w = float_v.into_float_value().get_type().get_bit_width();
+            let int_w = int_ty
+                .bit_width()
+                .map(|b| b as u32)
+                .unwrap_or_else(|| int_v.into_int_value().get_type().get_bit_width());
+            let is_arith = matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod);
+            let use_f32 = match result_ty {
+                Type::Float32 if is_arith => true,
+                Type::Float64 if is_arith => false,
+                _ => float_w == 32 && int_w <= 24,
+            };
+            let (fty, fstatic) = if use_f32 {
+                (self.context.f32_type(), Type::Float32)
+            } else {
+                (self.context.f64_type(), Type::Float64)
+            };
+            let int_unsigned = int_ty.is_unsigned();
             let to_f = |s: &Self, v: BasicValueEnum<'ctx>| -> BasicValueEnum<'ctx> {
                 if v.is_int_value() {
-                    s.builder.signed_int_to_float(v.into_int_value(), f64_ty, "ir_i2f").into()
+                    if int_unsigned {
+                        s.builder.unsigned_int_to_float(v.into_int_value(), fty, "ir_u2f").into()
+                    } else {
+                        s.builder.signed_int_to_float(v.into_int_value(), fty, "ir_i2f").into()
+                    }
                 } else {
-                    s.builder.float_cast(v.into_float_value(), f64_ty, "ir_fwiden").into()
+                    s.builder.float_cast(v.into_float_value(), fty, "ir_fwiden").into()
                 }
             };
             let lf = to_f(self, lv);
             let rf = to_f(self, rv);
-            return self.compile_binary_op_values(lf, rf, op, &Type::Float64, &Type::Float64, result_ty);
+            return self.compile_binary_op_values(lf, rf, op, &fstatic, &fstatic, result_ty);
         }
         // Mismatched float widths (Float32 op Float64): widen the narrower operand to the
         // wider with fpext, then dispatch on the wider float type. Without this, `f32 + f64`

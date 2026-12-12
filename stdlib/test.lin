@@ -55,8 +55,9 @@ export type Fail = { "type": "fail", "message": String, "expected": AnyVal, "act
 // written as `[ expect(...).toBe(...), ... ]`.
 export type Assertion = Pass | Fail
 
-// The value under test, wrapped by `expect` for a matcher to inspect.
-export type Asserter = { "value": AnyVal }
+// The value under test, wrapped by `expect` for a matcher to inspect. `T` is the type of the value, so a matcher
+// that compares against another value (`toBe`) checks the two have the same type.
+export type Asserter<T> = { "value": T }
 
 // A test that passed: its name and elapsed milliseconds.
 export type TestPass = { "type": "pass", "name": String, "ms": Int64 }
@@ -125,16 +126,16 @@ val _printSuiteResults = (name: String, results: TestResult[]): Null =>
 // @param value  the value under test.
 // @returns an asserter `{ "value": value }`; chain a matcher via dot-syntax, e.g.
 //   `expect(x).toBe(42)`.
-export val expect = (value: AnyVal): Asserter =>
+export val expect = <T>(value: T): Asserter<T> =>
   { "value": value }
 
 // Assert the asserter's value equals `expected` (structural `==`).
 // @param asserter  the asserter from `expect`.
-// @param expected  the value it should equal.
+// @param expected  the value it should equal; it must have the type of the value under test.
 // @returns a passing assertion, or a failing one carrying the expected/actual pair.
 // @example expect(1 + 2).toBe(3)
 // @example expect("hi".toUpper()).toBe("HI")
-export val toBe = (asserter: Asserter, expected: AnyVal): Assertion =>
+export val toBe = <T>(asserter: Asserter<T>, expected: T): Assertion =>
   val value = asserter["value"]
   if value == expected then
     _pass()
@@ -148,7 +149,7 @@ export val toBe = (asserter: Asserter, expected: AnyVal): Assertion =>
 // Assert the asserter's value is `null`.
 // @param asserter  the asserter from `expect`.
 // @returns a passing assertion, or a failing one carrying the actual value.
-export val toBeNull = (asserter: Asserter): Assertion =>
+export val toBeNull = <T>(asserter: Asserter<T>): Assertion =>
   val value = asserter["value"]
   if value == null then
     _pass()
@@ -157,9 +158,9 @@ export val toBeNull = (asserter: Asserter): Assertion =>
 
 // Assert the asserter's value satisfies a predicate.
 // @param asserter  the asserter from `expect`.
-// @param pred      a `(AnyVal) => Boolean` predicate the value must satisfy.
+// @param pred      a `(T) => Boolean` predicate the value must satisfy.
 // @returns a passing assertion if `pred(value)` is true, otherwise a failing one.
-export val toSatisfy = (asserter: Asserter, pred: Function): Assertion =>
+export val toSatisfy = <T>(asserter: Asserter<T>, pred: (T) => Boolean): Assertion =>
   val value = asserter["value"]
   if pred(value) then
     _pass()
@@ -169,7 +170,7 @@ export val toSatisfy = (asserter: Asserter, pred: Function): Assertion =>
 // Assert the asserter's value is a success result (`{ "type": "success" }`).
 // @param asserter  the asserter from `expect`.
 // @returns a passing assertion if it is a success, otherwise a failing one.
-export val toSucceed = (asserter: Asserter): Assertion =>
+export val toSucceed = <T>(asserter: Asserter<T>): Assertion =>
   val value = asserter["value"]
   if value["type"] == "success" then
     _pass()
@@ -179,7 +180,7 @@ export val toSucceed = (asserter: Asserter): Assertion =>
 // Assert the asserter's value is a failure result (`{ "type": "failure" }`).
 // @param asserter  the asserter from `expect`.
 // @returns a passing assertion if it is a failure, otherwise a failing one.
-export val toFail = (asserter: Asserter): Assertion =>
+export val toFail = <T>(asserter: Asserter<T>): Assertion =>
   val value = asserter["value"]
   if value["type"] == "failure" then
     _pass()
@@ -191,7 +192,7 @@ export val toFail = (asserter: Asserter): Assertion =>
 // @param message   the expected failure error message.
 // @returns a passing assertion if it is a failure with that message, otherwise a failing one
 //   carrying the expected/actual pair.
-export val toFailWith = (asserter: Asserter, message: String): Assertion =>
+export val toFailWith = <T>(asserter: Asserter<T>, message: String): Assertion =>
   val value = asserter["value"]
   if value["type"] == "failure" && value["error"] == message then
     _pass()

@@ -414,7 +414,7 @@ incrementally (constant memory) and threads decode errors in-band like every oth
 
 | Name | Signature | Summary |
 | --- | --- | --- |
-| [`expect`](#expect) | `(AnyVal) -> Asserter` | Begin an assertion chain |
+| [`expect`](#expect) | `<T>(T) -> Asserter<T>` | Begin an assertion chain |
 | [`run`](#run-test) | `(Suite) -> Null` or `(Suite[]) -> Null` | Execute one or more suites, print results, exit non-zero on failure |
 | [`suite`](#suite) | `(String, TestResult[]) -> Suite` | Group tests under a name |
 | [`test`](#test) | `(String, () -> Assertion[]) -> TestResult` | Declare a single test case |
@@ -2610,7 +2610,7 @@ trunc(3.0)    // 3.0
 Import:
 
 ```txt
-import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty, unwrapOr } from "std/object"
+import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty, isError, isOk, isNull, unwrapOr } from "std/object"
 ```
 
 > **Typed maps (`{ String: T }`).** Two groups of `std/object` ops relate to the typed
@@ -2822,6 +2822,26 @@ Returns a new typed map containing only the keys listed in `keys`. Keys not pres
 val m: { String: Int32 } = { "a": 1, "b": 2, "c": 3 }
 m.pick(["a", "c"])   // { "a": 1, "c": 3 }
 m.pick(["a", "x"])   // { "a": 1 }
+```
+
+---
+
+### isError / isOk / isNull
+
+```txt
+val isError: <T>(x: T) -> Boolean
+val isOk: <T>(x: T) -> Boolean
+val isNull: <T>(x: T) -> Boolean
+```
+
+Plain predicates for the two fallible-value conventions: `isError(x)` is true for the canonical `Error` (the `is Error` test), `isOk(x)` is its negation (a `null` is ok, it is not an `Error`), and `isNull(x)` is true for `null`. They do not narrow the union; use `is Error` to unlock the success arm's fields. They are generic in the argument, so they work as callbacks over any element type (`results.filter(isError)` over an `(Int32 | Error)[]`) and keep their own type, not `AnyVal`.
+
+A generic function used as a value needs a type it can be instantiated at. `xs.filter(isError)` is fine, but an unannotated array or branch of them (`[isNull, isError]`, `if c then isError else isOk`) has none and is a compile error; annotate it (`val ps: ((Int32) => Boolean)[] = [isNull, isOk]`).
+
+```txt
+val xs: (Int32 | Error)[] = [parsePort("80"), parsePort(""), parsePort("443")]
+xs.filter(isError).length()    // 1
+xs.filter(isOk).length()       // 2
 ```
 
 ---
@@ -5372,7 +5392,7 @@ test("sorts ascending", () =>
 type Pass = { "type": "pass" }
 type Fail = { "type": "fail", "message": String, "expected": AnyVal, "actual": AnyVal }
 type Assertion = Pass | Fail          // `expected`/`actual` are null when the matcher has no pair
-type Asserter = { "value": AnyVal }   // what `expect(value)` returns
+type Asserter<T> = { "value": T }     // what `expect(value)` returns; `T` is the type of the value under test
 
 // The result of one `test` (what `suite` groups and `report` prints)
 type TestPass = { "type": "pass", "name": String, "ms": Int64 }
@@ -5451,10 +5471,10 @@ arithmetic
 ### expect
 
 ```txt
-val expect: (value: AnyVal) -> Asserter
+val expect: <T>(value: T) -> Asserter<T>
 ```
 
-Wraps `value` in an `Asserter`. Call one assertion method to produce an `Assertion`.
+Wraps `value` in an `Asserter<T>`. Call one assertion method to produce an `Assertion`. The matchers are typed by `T`: `expect(x).toBe(y)` requires `y` to have the type of `x` (so `expect(count).toBe("3")` is a compile error), and `toSatisfy` takes a `(T) => Boolean`. To assert that a value that may be absent is `null` use `.toBeNull()`, or `expect(v).toBe(null)` when `T` includes `Null`. Test a value you hold as `AnyVal` by `expect`ing it as `AnyVal`.
 
 ```txt
 expect(1 + 1).toBe(2)
@@ -5464,13 +5484,21 @@ expect(name).toSatisfy(s => length(s) > 0)
 
 #### .toBe
 
-Passes when `value` is deeply equal to `expected`.
+```txt
+val toBe: <T>(asserter: Asserter<T>, expected: T) -> Assertion
+```
+
+Passes when `value` is deeply equal to `expected`, which must have the same type as `value`.
 
 #### .toBeNull
 
 Passes when `value` is `null`.
 
 #### .toSatisfy
+
+```txt
+val toSatisfy: <T>(asserter: Asserter<T>, pred: (T) -> Boolean) -> Assertion
+```
 
 Passes when `pred(value)` returns `true`.
 

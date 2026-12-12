@@ -71,10 +71,11 @@ written as `[ expect(...).toBe(...), ... ]`.
 #### `Asserter`
 
 ```lin
-type Asserter = { "value": AnyVal }
+type Asserter<T> = { "value": T }
 ```
 
-The value under test, wrapped by `expect` for a matcher to inspect.
+The value under test, wrapped by `expect` for a matcher to inspect. `T` is the type of the value, so a matcher
+that compares against another value (`toBe`) checks the two have the same type.
 
 #### `TestPass`
 
@@ -111,7 +112,7 @@ The outcome of one `test`, as grouped by `suite` and printed by `report`.
 #### `expect`
 
 ```lin
-val expect = (value: AnyVal): Asserter
+val expect = <T>(value: T): Asserter<T>
 ```
 
 Begin an assertion by wrapping `value` in an asserter for a matcher to inspect.
@@ -122,12 +123,12 @@ Begin an assertion by wrapping `value` in an asserter for a matcher to inspect.
 #### `toBe`
 
 ```lin
-val toBe = (asserter: Asserter, expected: AnyVal): Assertion
+val toBe = <T>(asserter: Asserter<T>, expected: T): Assertion
 ```
 
 Assert the asserter's value equals `expected` (structural `==`).
 - **`asserter`** — the asserter from `expect`.
-- **`expected`** — the value it should equal.
+- **`expected`** — the value it should equal; it must have the type of the value under test.
 - **Returns** a passing assertion, or a failing one carrying the expected/actual pair.
 
 **Example:**
@@ -145,7 +146,7 @@ expect("hi".toUpper()).toBe("HI")
 #### `toBeNull`
 
 ```lin
-val toBeNull = (asserter: Asserter): Assertion
+val toBeNull = <T>(asserter: Asserter<T>): Assertion
 ```
 
 Assert the asserter's value is `null`.
@@ -155,18 +156,18 @@ Assert the asserter's value is `null`.
 #### `toSatisfy`
 
 ```lin
-val toSatisfy = (asserter: Asserter, pred: Function): Assertion
+val toSatisfy = <T>(asserter: Asserter<T>, pred: (T) => Boolean): Assertion
 ```
 
 Assert the asserter's value satisfies a predicate.
 - **`asserter`** — the asserter from `expect`.
-- **`pred`** — a `(AnyVal) => Boolean` predicate the value must satisfy.
+- **`pred`** — a `(T) => Boolean` predicate the value must satisfy.
 - **Returns** a passing assertion if `pred(value)` is true, otherwise a failing one.
 
 #### `toSucceed`
 
 ```lin
-val toSucceed = (asserter: Asserter): Assertion
+val toSucceed = <T>(asserter: Asserter<T>): Assertion
 ```
 
 Assert the asserter's value is a success result (`{ "type": "success" }`).
@@ -176,7 +177,7 @@ Assert the asserter's value is a success result (`{ "type": "success" }`).
 #### `toFail`
 
 ```lin
-val toFail = (asserter: Asserter): Assertion
+val toFail = <T>(asserter: Asserter<T>): Assertion
 ```
 
 Assert the asserter's value is a failure result (`{ "type": "failure" }`).
@@ -186,7 +187,7 @@ Assert the asserter's value is a failure result (`{ "type": "failure" }`).
 #### `toFailWith`
 
 ```lin
-val toFailWith = (asserter: Asserter, message: String): Assertion
+val toFailWith = <T>(asserter: Asserter<T>, message: String): Assertion
 ```
 
 Assert the asserter's value is a failure result whose `error` equals `message`.

@@ -605,3 +605,237 @@ print(toString(obj["j"]))
         assert_eq!(out, vec!["3 4 5", "v5"]);
     }
 }
+
+// #836: a module-level `var` reassigned inside the callback of a loop that iterates the value it held when the loop
+// started. The read of the slot is borrowed, so the store inside the loop freed the array under the iteration.
+#[test]
+fn test_global_var_reassigned_inside_the_loop_over_its_old_value() {
+    let array = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+type Trip = { "id": Int32, "name": String }
+val mk = (i: Int32): Trip => { "id": i, "name": "t${i}" }
+var trips: Trip[] = [mk(1), mk(2), mk(3)]
+var total = 0
+trips.for(tr =>
+  trips = [mk(100)]
+  total = total + tr["id"] + length(tr["name"])
+)
+print(total)
+print(trips[0]["id"])
+"#;
+    let scalars = r#"import { print } from "std/io"
+import { for } from "std/iter"
+var xs: Int32[] = [1, 2, 3, 4]
+var sum = 0
+xs.for(x =>
+  xs = [x * 10]
+  sum = sum + x
+)
+print(sum)
+print(xs[0])
+"#;
+    let strings = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+var names: String[] = ["a", "bb", "ccc"]
+var total = 0
+names.for(n =>
+  names = ["z"]
+  total = total + length(n)
+)
+print(total)
+"#;
+    let map = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { keys } from "std/object"
+type Row = { "n": Int32, "label": String }
+var m: { String: Row } = { "a": { "n": 1, "label": "x" }, "b": { "n": 2, "label": "y" } }
+var total = 0
+keys(m).for(k =>
+  val r = m[k]
+  m = { "c": { "n": 3, "label": "z" } }
+  total = total + (r["n"] ?? 0)
+)
+print(total)
+"#;
+    let record = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+type Box = { "items": String[], "tag": String }
+var b: Box = { "items": ["p", "qq", "rrr"], "tag": "one" }
+var total = 0
+b["items"].for(s =>
+  b = { "items": ["new"], "tag": "two" }
+  total = total + length(s)
+)
+print(total)
+print(b["tag"])
+"#;
+    let cell = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+val f = (): Int32 =>
+  var xs: String[] = ["a", "bb", "ccc"]
+  var total = 0
+  xs.for(x =>
+    xs = ["z"]
+    total = total + length(x)
+  )
+  total + length(xs)
+print(f())
+"#;
+    let cases: [(&str, &str, Vec<&str>); 6] = [
+        ("array", array, vec!["12", "100"]),
+        ("scalars", scalars, vec!["10", "40"]),
+        ("strings", strings, vec!["6"]),
+        ("map", map, vec!["1"]),
+        ("record", record, vec!["6", "two"]),
+        ("cell", cell, vec!["7"]),
+    ];
+    for (name, src, expected) in cases {
+        assert_eq!(run(src), expected, "{name}");
+        assert_eq!(run_rc_exact(src), expected, "{name} under the exact verifier");
+        if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+            assert_eq!(out, expected, "{name} under ASan");
+        }
+    }
+}
+
+// #836 adversarial follow-ups: deeper views, a callee that reassigns the global, `while`/`reduce`/`map` callbacks,
+// map and sum-typed globals.
+#[test]
+fn test_global_var_reassigned_inside_the_loop_variants() {
+    let cases: Vec<(&str, &str, Vec<&str>)> = vec![
+        (
+            "deep_view",
+            r#"import { print } from "std/io"
+import { for, reduce, map, while } from "std/iter"
+import { length } from "std/array"
+type In = { "y": String[], "n": Int32 }
+type B = { "x": In, "t": String }
+val mkb = (i: Int32): B => { "x": { "y": ["a${i}", "bb${i}", "ccc${i}"], "n": i }, "t": "t${i}" }
+var b: B = mkb(1)
+var total = 0
+b["x"]["y"].for(s =>
+  b = mkb(2)
+  total = total + length(s)
+)
+print(total)
+print(b["t"])
+"#,
+            vec!["9", "t2"],
+        ),
+        (
+            "closure_clobbers",
+            r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+var xs: String[] = ["a", "bb", "ccc", "dddd"]
+var total = 0
+val clobber = (): Int32 =>
+  xs = ["z"]
+  0
+xs.for(x =>
+  val z = clobber()
+  total = total + length(x) + z
+)
+print(total)
+"#,
+            vec!["10"],
+        ),
+        (
+            "while_reduce_map",
+            r#"import { print } from "std/io"
+import { for, while, reduce, map } from "std/iter"
+import { length } from "std/array"
+var xs: String[] = ["a", "bb", "ccc", "dddd"]
+var total = 0
+xs.while(x =>
+  xs = ["z"]
+  total = total + length(x)
+  total < 5
+)
+print(total)
+var ys: String[] = ["a", "bb", "ccc", "dddd"]
+val r = ys.reduce(0, (acc, y) =>
+  ys = ["q"]
+  acc + length(y)
+)
+print(r)
+var zs: String[] = ["a", "bb", "ccc", "dddd"]
+val m = zs.map(z =>
+  zs = ["q"]
+  "${z}!"
+)
+print(m)
+"#,
+            vec!["6", "10", "[\"a!\", \"bb!\", \"ccc!\", \"dddd!\"]"],
+        ),
+        (
+            "sum_typed",
+            r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+type Shape = { "kind": "circle", "r": Int32, "name": String } | { "kind": "sq", "s": Int32, "name": String }
+var shapes: Shape[] = [{ "kind": "circle", "r": 1, "name": "c1" }, { "kind": "sq", "s": 2, "name": "s1" }]
+var total = 0
+shapes.for(s =>
+  shapes = [{ "kind": "sq", "s": 9, "name": "new" }]
+  total = total + length(s["name"])
+)
+print(total)
+var one: Shape = { "kind": "circle", "r": 1, "name": "hello" }
+val items: String[] = ["a", "b"]
+items.for(i =>
+  val n = one["name"]
+  one = { "kind": "sq", "s": 3, "name": "world!" }
+  print(n)
+)
+"#,
+            vec!["4", "hello", "world!"],
+        ),
+        (
+            "map_and_nested",
+            r#"import { print } from "std/io"
+import { for, find, some, range } from "std/iter"
+import { length } from "std/array"
+import { keys } from "std/object"
+type Row = { "n": Int32, "label": String }
+var m: { String: Row } = { "a": { "n": 1, "label": "x" }, "b": { "n": 2, "label": "y" } }
+var total = 0
+val r = keys(m).find(k =>
+  val row = m[k]
+  m = { "c": { "n": 3, "label": "zzz" } }
+  total = total + length(row["label"])
+  total > 0
+)
+print(r)
+print(total)
+var tbl: { String: String[] } = { "a": ["p", "qq"], "b": ["r"] }
+tbl["a"].for(s =>
+  tbl = { "z": ["new"] }
+  print(s)
+)
+var nested: { String: { String: Row } } = { "a": { "b": { "n": 5, "label": "deep" } } }
+val inner = nested["a"]
+keys(nested["a"] ?? {}).for(k =>
+  nested = {}
+  print(k)
+)
+nested = { "a": { "b": { "n": 5, "label": "deep" } } }
+val row2 = nested["a"]["b"]
+nested = {}
+print(row2["label"])
+"#,
+            vec!["a", "1", "p", "qq", "b", "deep"],
+        ),
+    ];
+    for (name, src, expected) in cases {
+        assert_eq!(run(src), expected, "{name}");
+        assert_eq!(run_rc_exact(src), expected, "{name} under the exact verifier");
+        if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+            assert_eq!(out, expected, "{name} under ASan");
+        }
+    }
+}

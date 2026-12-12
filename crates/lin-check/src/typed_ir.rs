@@ -47,6 +47,10 @@ pub struct TypedModule {
     /// made (`Type::decl_id`). Empty for tag-less checks (unit tests, the LSP).
     #[serde(default)]
     pub module_tag: String,
+    /// The first id of this module's quantified type-parameter range (`Checker::set_module_tag_avoiding`),
+    /// so a dependent picks a range disjoint from it. 0 for tag-less checks.
+    #[serde(default)]
+    pub generic_tv_base: u32,
     /// `(id, params, resolved body)` of EVERY `type` declaration this module made (exported or
     /// not), so a cache hit can re-register them: a `Named(id)` reference may reach another module
     /// through a re-export or an imported function's signature (stage 3).

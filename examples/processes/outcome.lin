@@ -25,13 +25,13 @@ export val isOk = (r: { "type": String }): Boolean =>
 export val andThen = <T, U, E>(r: Result<T, E>, f: (T) => Result<U, E>): Result<U, E> =>
   match r
     has { "type": "success", value } => f(value)
-    else => err(r["error"])
+    has { "type": "failure", error } => err(error)
 
 // Transform the success value with a pure function; propagate failure unchanged.
 export val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
   match r
     has { "type": "success", value } => ok(f(value))
-    else => err(r["error"])
+    has { "type": "failure", error } => err(error)
 
 // Unwrap the success value or fall back to a default on failure.
 export val unwrapOr = <T, E>(r: Result<T, E>, dflt: T): T =>

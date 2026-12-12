@@ -1670,7 +1670,7 @@ pub unsafe extern "C-unwind" fn lin_record_set_field(sealed: *mut u8, key: *cons
 /// reach the record, so the value must not carry a plain refcount.
 #[cfg(feature = "shared-rc")]
 pub(crate) unsafe fn seal_stored_into_global_record(rec: *const u8, val: *const u8) {
-    if crate::frozen::is_shared_rc(*(rec as *const u32)) && !val.is_null() {
+    if crate::frozen::is_shared_rc(crate::string::rc_peek(rec as *const u32)) && !val.is_null() {
         let tv = val as *const crate::tagged::TaggedVal;
         crate::frozen::immortalize_stored((*tv).tag, (*tv).payload);
     }

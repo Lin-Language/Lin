@@ -202,6 +202,14 @@ impl Checker {
     }
 
     pub(crate) fn check_expr(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
+        let in_fn_ctx = self.function_typed_context || type_mentions_function(expected);
+        let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, in_fn_ctx);
+        let r = self.check_expr_in_context(expr, expected);
+        self.function_typed_context = prev_fn_ctx;
+        r
+    }
+
+    fn check_expr_in_context(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         if expected.is_any_val() && matches!(expr, Expr::Object(..) | Expr::Array(..)) && !self.dynamic_literal {
             self.dynamic_literal = true;
             let r = self.check_expr(expr, expected);
@@ -894,7 +902,7 @@ impl Checker {
             if let Some(breakdown) = self.explain_mismatch_from(&actual_ty, expected, Self::is_exact_record_literal(expr)) {
                 msg.push_str(&breakdown);
             }
-            let mut diag = Diagnostic::error(expr.span(), msg);
+            let mut diag = self.with_rigid_type_param_help(Diagnostic::error(expr.span(), msg), &actual_ty, expected);
             // Hint for the common slip of a SCALAR annotation on an ARRAY literal value
             // (`val x: UInt8 = [1, 2, 3]`). The annotation describes one scalar but the value
             // is an array; if the array's elements are compatible with the scalar, the user
@@ -1129,7 +1137,7 @@ impl Checker {
         // is built BEFORE the closure value exists, so a self-reference would require the env to
         // contain a circular pointer to itself. The self-call is lowered as a direct jump (TCO) or
         // direct call — it resolves via the LLVM symbol, not through the env.
-        let is_self_ref = self.current_fn_self_slots.last().copied() == Some(slot);
+        let is_self_ref = self.current_fn_self_slots.last().map(|e| e.0) == Some(slot);
         if var_scope_depth > 0 && !is_self_ref {
             // Shared with the dot-call method-callee path (`record_dot_call_capture`) — the multi-
             // level capture rule lives in one place; see `record_capture_in_enclosing_fns`.
@@ -2222,6 +2230,8 @@ impl Checker {
     }
 
     pub(crate) fn infer_if(&mut self, condition: &Expr, then_branch: &Expr, else_branch: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
+        self.reject_unpinned_generic_value(then_branch, "an `if` branch")?;
+        self.reject_unpinned_generic_value(else_branch, "an `if` branch")?;
         // Condition is not in tail position; branches inherit it.
         let in_tail = self.in_tail_position;
         self.in_tail_position = false;
@@ -2327,6 +2337,26 @@ impl Checker {
         );
         if distinct_generic_params {
             return Type::flatten_union(vec![then_ty, else_ty]);
+        }
+
+        // Arm 2.5 — a `Number`-bounded generic var against a concrete numeric (`if n > 0 then n else 300`): the
+        // join is a variable derived from the bounded one, so it flows through monomorphization and resolves,
+        // per instantiation, to the type the concrete program's join gives (`Int8` and a literal join to
+        // `Int32`, `Float64` stays `Float64`).
+        let numeric_tv = |t: &Type| matches!(t, Type::TypeVar(id) if self.is_numeric_tv(*id));
+        let derived = |tv: &Type, other: &Type| match tv {
+            Type::TypeVar(id) => crate::widen::derived_join_tv(*id, other).map(Type::TypeVar),
+            _ => None,
+        };
+        if numeric_tv(&then_ty) && else_ty.is_numeric() {
+            if let Some(j) = derived(&then_ty, &else_ty) {
+                return j;
+            }
+        }
+        if numeric_tv(&else_ty) && then_ty.is_numeric() {
+            if let Some(j) = derived(&else_ty, &then_ty) {
+                return j;
+            }
         }
 
         // Arm 3 — exactly one branch is `Null`: form a union so the value-producing branch
@@ -2583,7 +2613,7 @@ impl Checker {
             if let Some(breakdown) = self.explain_mismatch(&ty, expected) {
                 msg.push_str(&breakdown);
             }
-            Err(Diagnostic::error(body.span(), msg))
+            Err(self.with_rigid_type_param_help(Diagnostic::error(body.span(), msg), &ty, expected))
         }
     }
 
@@ -3634,6 +3664,7 @@ impl Checker {
         for elem in elements {
             match elem {
                 ArrayElement::Expr(e) => {
+                    self.reject_unpinned_generic_value(e, "an array element")?;
                     let te = self.infer_expr(e)?;
                     plain_slots.push(elem_types.len());
                     elem_types.push(te.ty());
@@ -5009,5 +5040,17 @@ mod tests {
     fn unrelated_types_form_union() {
         let result = join(Type::Bool, Type::Str);
         assert_eq!(result, Type::Union(vec![Type::Bool, Type::Str]));
+    }
+}
+
+/// Does `ty` mention a function type anywhere (an array of callbacks, a record of them, a function itself)?
+pub(crate) fn type_mentions_function(ty: &Type) -> bool {
+    match ty {
+        Type::Function { .. } => true,
+        Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => type_mentions_function(t),
+        Type::Map { key, value, .. } => type_mentions_function(key) || type_mentions_function(value),
+        Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(type_mentions_function),
+        Type::Object { fields, .. } => fields.values().any(type_mentions_function),
+        _ => false,
     }
 }

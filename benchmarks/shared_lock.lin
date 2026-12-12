@@ -9,7 +9,7 @@ import { toString } from "std/string"
 import { parallel, shared, get, withLock } from "std/async"
 import { push, length } from "std/array"
 import { for, range } from "std/iter"
-val box = shared([])
+val box: Shared<Int32[]> = shared([])
 
 // One worker: take the write lock `iters` times, pushing an element each time.
 // `box` is a top-level val captured by the thunk; the Shared box is shared by
