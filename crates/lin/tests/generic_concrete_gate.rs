@@ -631,6 +631,13 @@ const HOLES: &[(&str, &str)] = &[
 /// Tightenings: master's specialisation accepted the row, this branch rejects it, and the
 /// equivalent concrete program is rejected too.
 const TIGHTENINGS: &[(&str, &str)] = &[
+    // An `Int64` instantiation joined with a literal flowing into an `Int32` slot (array element, record field): the
+    // value cannot have come from the literal, so it is a real narrowing and the concrete program is rejected too;
+    // master stored a truncated value.
+    ("arr_arg", "Int64"),
+    ("arr_ret", "Int64"),
+    ("rec_arg", "Int64"),
+    ("rec_ret", "Int64"),
     // A float joined with a literal flowing into an `Int32` slot (array element, record field): the concrete
     // program is rejected too; master stored the float's bits or a truncated value.
     ("arr_arg", "Float32"),
