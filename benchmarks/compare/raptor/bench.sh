@@ -21,7 +21,8 @@
 #
 # Languages are skipped (cell "--") if their toolchain is missing. The Lin bench is
 # slow (minutes) and is skipped unless LANGS includes "lin" or LIN=1 is set, so a
-# default run stays quick.
+# default run stays quick. It is built and run in release (`target/release/lin`); FAST_BUILD=1 skips
+# the forced runtime-archive rebuild.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -69,7 +70,7 @@ run_lang() {
       go)     out=$(cd "$HERE/go" && go run ./cmd/bench "$DATA" 2>/dev/null) ;;
       rust)   out=$(cd "$HERE/rust" && cargo run --release --quiet --bin bench -- "$DATA" 2>/dev/null) ;;
       python) out=$(cd "$HERE/python" && python3 bench.py "$DATA" 2>/dev/null) ;;
-      lin)    out=$("$REPO/target/debug/lin" run "$HERE/lin-manually-typed/src/bench.lin" 2>/dev/null) ;;
+      lin)    out=$("$REPO/target/release/lin" run "$HERE/lin-manually-typed/src/bench.lin" 2>/dev/null) ;;
     esac
     parse_out "$out"
     keepmin "$lang:LOAD" "$load"; keepmin "$lang:PREP" "$prep"
@@ -77,6 +78,20 @@ run_lang() {
     [ -n "$gdig" ] && GDIG[$lang]="$gdig" && RDIG[$lang]="$rdig" && NJ[$lang]="$nj"
   done
 }
+
+# --- Lin: build the optimised compiler and runtime ---
+# LOAD and PREP are runtime-heavy, so a debug `lin` (which links the unoptimised runtime) would
+# report them ~10x too slow. Mirrors compare.sh: a stale runtime archive is removed first unless
+# FAST_BUILD=1.
+case " $LANGS " in
+  *" lin "*)
+    echo "Building lin (release)..." >&2
+    if [ "${FAST_BUILD:-}" != "1" ]; then
+      rm -f "$REPO/target/release/liblin_runtime.a" "$REPO"/target/release/deps/liblin_runtime-*.a
+    fi
+    (cd "$REPO" && cargo build --release -p lin-runtime -p lin-runtime-shared -p lin) >&2
+    ;;
+esac
 
 # --- toolchain presence ---
 declare -A OK
@@ -86,7 +101,7 @@ for lang in $LANGS; do
     go)     have go && OK[go]=1 ;;
     rust)   have cargo && OK[rust]=1 ;;
     python) have python3 && OK[python]=1 ;;
-    lin)    [ -x "$REPO/target/debug/lin" ] && OK[lin]=1 ;;
+    lin)    [ -x "$REPO/target/release/lin" ] && OK[lin]=1 ;;
   esac
 done
 
