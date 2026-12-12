@@ -28,7 +28,7 @@ unsafe fn clone_string(s: *const LinString) -> *mut LinString {
     if s.is_null() {
         return std::ptr::null_mut();
     }
-    if crate::string::rc_is_frozen((*s).refcount) {
+    if crate::string::rc_is_frozen(crate::string::rc_peek(&(*s).refcount)) {
         return s as *mut LinString;
     }
     let len = (*s).len;
@@ -79,7 +79,7 @@ unsafe fn clone_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
     if src.is_null() {
         return std::ptr::null_mut();
     }
-    if crate::string::rc_is_frozen((*src).refcount) {
+    if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) {
         return src as *mut crate::map::LinMap;
     }
     let dst = crate::map::lin_map_alloc(
@@ -292,7 +292,7 @@ pub(crate) unsafe fn clone_array(src: *const LinArray) -> *mut LinArray {
     // never deep-copy through (Frozen<T>, ADR-030). Safe because their contents and refcount are never
     // written. An array reachable from a module global (shared count) is writable, so it is copied like
     // any other: share-nothing (ADR-028).
-    if crate::string::rc_is_frozen((*src).refcount) {
+    if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) {
         return src as *mut LinArray;
     }
     let len = (*src).len;
