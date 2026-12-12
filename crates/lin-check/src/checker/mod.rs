@@ -834,6 +834,10 @@ impl Checker {
         }
     }
 
+    pub(crate) fn is_numeric_tv(&self, id: u32) -> bool {
+        self.numeric_tvs.contains(&id) || crate::widen::is_derived_tv(id)
+    }
+
     pub(crate) fn types_compatible(&self, value: &Type, target: &Type) -> bool {
         is_compatible_env(value, target, Some(&self.env), self.lenient_json, &mut 0)
     }

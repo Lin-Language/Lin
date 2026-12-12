@@ -186,7 +186,11 @@ struct GenericFn {
 /// Substitute quantified TypeVars throughout a type.
 fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
     match ty {
-        Type::TypeVar(id) => subs.get(id).cloned().unwrap_or_else(|| ty.clone()),
+        Type::TypeVar(id) => subs
+            .get(id)
+            .cloned()
+            .or_else(|| lin_check::widen::resolve_derived_tv(*id, |t| subs.get(&t).cloned()))
+            .unwrap_or_else(|| ty.clone()),
         Type::Array(t) => Type::Array(Box::new(subst_type(t, subs))),
         Type::Iterator(t) => Type::Iterator(Box::new(subst_type(t, subs))),
         Type::Shared(t) => Type::Shared(Box::new(subst_type(t, subs))),
@@ -5427,19 +5431,6 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
 
-    // A branch join of a `Number` var and a concrete numeric (`if n > 0 then n else 300`) was recorded as the var;
-    // once both branches are concrete the result is their widened family, as for an arithmetic op.
-    if let TypedExpr::If { then_br, else_br, result_type, .. } = expr {
-        let (tt, et) = (then_br.ty(), else_br.ty());
-        if tt != et && tt.is_numeric() && et.is_numeric() && result_type.is_numeric() {
-            if let Some(widened) = lin_check::widen::widen_numeric(&tt, &et) {
-                if widened == tt || widened == et {
-                    *result_type = widened;
-                }
-            }
-        }
-    }
-
     // ADR-096 (contextual integer widening) for GENERIC bodies: at check time an argument like
     // `x - y` with `x, y: T` had a `TypeVar` type, so it could not be widened to an integer param
     // (`takesInt64(x - y)`). Now that the operand types are concrete, apply the same rewrite, with
@@ -5483,6 +5474,17 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             let span = body.span();
             let taken = std::mem::replace(&mut **body, TypedExpr::NullLit(span));
             **body = lin_check::Checker::widen_arith_to(taken, ret_type);
+        }
+    }
+    // The same for a function returning a closure whose own return widened (`() => h(n) + 1` at `Float32`).
+    if let TypedExpr::Function { ret_type, body, .. } = expr {
+        if let Type::Function { ret: r1, .. } = ret_type {
+            if r1.is_numeric() {
+                let tail = function_tail_type(body);
+                if matches!(&tail, Type::Function { ret: r2, .. } if r2.is_numeric() && r2 != r1) {
+                    *ret_type = tail;
+                }
+            }
         }
     }
     if let TypedExpr::Function { ret_type, body, .. } = expr {
