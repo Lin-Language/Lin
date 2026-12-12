@@ -5517,6 +5517,18 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
 
+    // An `if` over numeric branches whose recorded result is the type variable both arms were typed with: arithmetic in
+    // one arm (`n + f(n - 1)`) re-widened above, so the result is what the concrete program's join of the arms gives.
+    if let TypedExpr::If { then_br, else_br, result_type, .. } = expr {
+        let (tt, et) = (then_br.ty(), else_br.ty());
+        if tt != et && tt.is_numeric() && et.is_numeric() && result_type.is_numeric() {
+            let joined = lin_check::widen::concrete_numeric_join(&tt, &et);
+            if joined.is_numeric() {
+                *result_type = joined;
+            }
+        }
+    }
+
     // ADR-096 (contextual integer widening) for GENERIC bodies: at check time an argument like
     // `x - y` with `x, y: T` had a `TypeVar` type, so it could not be widened to an integer param
     // (`takesInt64(x - y)`). Now that the operand types are concrete, apply the same rewrite, with
