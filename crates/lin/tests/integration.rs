@@ -3410,12 +3410,12 @@ both(s, u)
     let out = run(r#"import { print } from "std/io"
 import { keys } from "std/object"
 import { for } from "std/iter"
-val both = <K, V>(a: { K: V }, b: { K: V }): Null => keys(b).for(k => print(k + 1))
+val both = <K, V>(a: { K: V }, b: { K: V }): Null => keys(b).for(k => print(k))
 var u: { UInt8: Int32 } = {}
 u[3] = 1
 both(u, u)
 "#);
-    assert_eq!(out, vec!["4"]);
+    assert_eq!(out, vec!["3"]);
 }
 
 #[test]
@@ -3482,13 +3482,13 @@ val g = <K, V>(m: { K: V }, d: V): V => d
 print(g({}, 5) + 1)
 val put = <K, V>(m: { K: V }, k: K, v: V): Int32 =>
   m[k] = v
-  keys(m).for(x => print(x + 1))
+  keys(m).for(x => print(x))
   keys(m).length()
 print(put({}, 7, "seven"))
 val size = <K, V>(m: { K: V }): Int32 => keys(m).length()
 print(size({}))
 "#);
-    assert_eq!(out, vec!["0", "6", "8", "1", "0"]);
+    assert_eq!(out, vec!["0", "6", "7", "1", "0"]);
 }
 
 #[test]
@@ -6549,8 +6549,10 @@ print(toString(recPlain(a, b)))
 }
 
 /// ADR-096 re-review: std/number casts keep their argument's own width (same-width casts included),
-/// user functions with a wider param DO widen, generic concrete-declared returns widen, and a
-/// generic `takes32((x - y) + z)` with a non-fitting operand compiles and keeps narrow semantics.
+/// user functions with a wider param DO widen, generic concrete-declared returns widen. A generic
+/// `takes32((x - y) + z)` whose operand does not fit `Int32` (`z: UInt32`) is an implicit narrowing
+/// at that instantiation and so a compile error (spec §21, #525 review); it used to compile and
+/// silently keep the `UInt32` bits.
 #[test]
 fn test_contextual_int_widening_casts_user_fns_generics() {
     let output = run(r#"import { print } from "std/io"
@@ -6569,15 +6571,24 @@ val g = (x: Number, y: Number): Int64 => x - y
 print(toString(g(a, b)))
 val takes32 = (n: Int32): Int32 => n
 val h = (x: Number, y: Number, z: Number) => takes32((x - y) + z)
-val z: UInt32 = 10
+val z: UInt16 = 10
 print(toString(h(a, b, z)))
 val gc = (x: Number, y: Number) => toFloat64(x - y)
 print(toString(gc(a, b)))
 "#);
     assert_eq!(
         output,
-        vec!["253", "253", "253.0", "-3", "-3", "263", "253.0"]
+        vec!["253", "253", "253.0", "-3", "-3", "7", "253.0"]
     );
+    let err = run_expect_err(r#"import { print } from "std/io"
+val takes32 = (n: Int32): Int32 => n
+val h = (x: Number, y: Number, z: Number) => takes32((x - y) + z)
+val a: UInt8 = 1
+val b: UInt8 = 4
+val z: UInt32 = 10
+print(h(a, b, z))
+"#);
+    assert!(err.contains("argument 1 has type UInt32, expected Int32, an implicit narrowing"), "got:\n{err}");
 }
 
 /// ADR-096: a narrow expected type, or no expected type, keeps wraparound semantics.
@@ -6813,7 +6824,7 @@ val ok = <T, E>(v: T): Result<T, E> =>
 val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
   match r
     has { "type": "success", value } => ok(f(value))
-    else => r
+    has { "type": "failure", error } => { "type": "failure", "error": error }
 val dbl = (x: Int32): Int32 =>
   x * 2
 val v: MaybeInt = mapOk(ok(21), dbl)["value"]
@@ -6834,7 +6845,7 @@ val ok = <T, E>(v: T): Result<T, E> =>
 val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
   match r
     has { "type": "success", value } => ok(f(value))
-    else => r
+    has { "type": "failure", error } => { "type": "failure", "error": error }
 val dbl = (x: Int32): Int32 =>
   x * 2
 val runBody = (body: () => Int32[]): Int32[] =>
@@ -9179,9 +9190,8 @@ fn test_generic_over_map_only_param_monomorphizes() {
 import { toString } from "std/string"
 
 val getOr = <T>(m: { String: T }, key: String, default: T): T =>
-  match m[key]
-    is Null => default
-    else => m[key]
+  val v = m[key]
+  if v == null then default else v
 
 var m: { String: Int32 } = {}
 m["a"] = 7
@@ -20083,7 +20093,7 @@ fn test_generic_uninferrable_type_param_errors() {
     // panic or silently-wrong code.
     let err = run_expect_err(r#"import { print } from "std/io"
 import { toString } from "std/string"
-val mk = <T>(): T => 0
+val mk = <T>(): T | Null => null
 print(toString(mk()))
 "#);
     assert!(err.contains("cannot infer a concrete type for the type parameter"),
@@ -29992,7 +30002,7 @@ val err = <T, E>(e: E): Result<T, E> => { "type": "failure", "error": e }
 val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
   match r
     has { "type": "success", value } => ok(f(value))
-    else => err(r["error"])
+    has { "type": "failure", error } => err(error)
 val dbl = (n: Int32): Int32 => n * 2
 val r: Result<Int32, String> = ok(21)
 print(mapOk(r, dbl))
@@ -33465,7 +33475,7 @@ val err = <T, E>(e: E): Result<T, E> => { "type": "failure", "error": e }
 val andThen = <T, U, E>(r: Result<T, E>, f: (T) => Result<U, E>): Result<U, E> =>
   match r
     has { "type": "success", value } => f(value)
-    else => err(r["error"])
+    has { "type": "failure", error } => err(error)
 val checkPos = (n: Int32): Result<Int32, String> => if n > 0 then ok(n) else err("neg")
 val out: Result<Int32, String> = andThen(ok(5), checkPos)
 print(out["type"])
@@ -37810,7 +37820,10 @@ fn test_generic_inference_empty_array_defers_to_sibling() {
 import { toString } from "std/string"
 import { length } from "std/array"
 type Opt<T> = { "v": T } | Null
-val get = <T>(o: Opt<T>, d: T): T => if o == null then d else o["v"]
+val get = <T>(o: Opt<T>, d: T): T =>
+  match o
+    has { v } => v
+    else => d
 val c: Opt<Int8[]> = null
 val r = get(c, [])
 print(toString(length(r)))
@@ -37819,8 +37832,8 @@ val pick = <T>(a: T, b: T): T => a
 val r2 = pick(cn, [])
 print(toString(r2 == null))
 // callback annotation still wins over the deferred literal
-val h = <T>(init: T | Null, f: (T) => T): T => f(init ?? f(init))
-val hr: Int32[] = h([], (x: Int32[]) => x)
+val h = <T>(init: T | Null, f: (T) => T, d: T): T => f(init ?? d)
+val hr: Int32[] = h([], (x: Int32[]) => x, [])
 print("ok")
 "#);
     assert_eq!(output, vec!["0", "true", "ok"]);
@@ -37834,7 +37847,10 @@ import { toString } from "std/string"
 val f = <T>(a: T, b: T): Int32 => 1
 print(toString(f({}, { "x": 1 })))
 type Either<L, R> = { "left": L } | { "right": R }
-val fromLeft = <L, R>(e: Either<L, R>, d: L): L => if e["left"] != null then e["left"] else d
+val fromLeft = <L, R>(e: Either<L, R>, d: L): L =>
+  match e
+    has { left } => left
+    else => d
 val e: Either<Int32, String> = { "left": 3 }
 print(toString(fromLeft(e, 0)))
 "#);
@@ -50847,7 +50863,7 @@ import { sortBy } from "std/array"
 
 val isBig = <T>(x: T): Boolean => x != null
 val dbl = <T>(x: T): T[] => [x, x]
-val plus = <T>(a: T, b: T): T => a + b
+val plus = (a: Number, b: Number): Number => a + b
 val key = <T>(x: T): T => x
 val show = <T>(x: T): String => toString(x)
 val takesInt = (g: (Int32) => Boolean, v: Int32): Boolean => g(v)
@@ -52061,6 +52077,514 @@ print(f(true))
     let _ = fs::remove_file(&bin_path);
     assert!(out.status.success(), "binary failed");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"a\": \"b\"}\n{}\n");
+}
+
+/// #508 (ADR-141): inside its own body an unbounded type parameter is rigid. Using a `T` as a
+/// concrete type is a compile error at the generic definition: a concrete argument, a concrete
+/// declared return, an annotated binding, an array element, and an arithmetic / logical operator.
+/// Before, these monomorphized into garbage output, an LLVM verifier failure or a codegen panic.
+#[test]
+fn test_generic_body_rejects_type_param_as_concrete_type() {
+    let header = "import { print } from \"std/io\"\nval f = (r: { \"a\": Int32 | Null }): Int32 => r[\"a\"] ?? 0\nval fa = (a: Int32[]): Int32 => a[0]\n";
+    let cases: &[(&str, &str, &str)] = &[
+        ("val g = <T>(x: T): Int32 => f(x)\nval v: { \"a\": String } = { \"a\": \"hi\" }\nprint(g(v))\n", "Argument 1 has type", "`T` is a type parameter of this generic function"),
+        ("val g = <T>(x: T): Int32 => x\nprint(g(\"s\"))\n", "declared return type is Int32", "`T` is a type parameter"),
+        ("val g = <T>(x: T): Int32 =>\n  val y: Int32 = x\n  y\nprint(g(\"s\"))\n", "Expected type Int32", "`T` is a type parameter"),
+        ("val g = <T>(x: T): Int32 => fa([x])\nprint(g(\"s\"))\n", "Expected type Int32", "`T` is a type parameter"),
+        ("val g = <T>(x: T): Int32 => x + 1\nprint(g(\"s\"))\n", "Cannot apply operator + to `T`", "bound it"),
+        ("val g = <K>(x: K): Boolean => !x\nprint(g(1))\n", "Cannot apply operator ! to `K`", "bound it"),
+    ];
+    for (body, msg, help) in cases {
+        let err = run_expect_err(&format!("{header}{body}"));
+        assert!(err.contains(msg), "expected {msg:?} for:\n{body}\ngot:\n{err}");
+        assert!(err.contains(help), "expected help {help:?} for:\n{body}\ngot:\n{err}");
+    }
+}
+
+/// #508 review: the holes the first rigid rule missed are compile errors at the definition, with
+/// the type parameter shown by its source name (`T`, not a `?T` id) and operators as symbols.
+#[test]
+fn test_generic_body_rigid_rule_review_holes() {
+    let header = "import { print } from \"std/io\"\nimport { map, reduce } from \"std/iter\"\nval f = (n: Int32): Int32 => n + 1\n";
+    let cases: &[(&str, &str)] = &[
+        // An untyped lambda parameter inside the body takes `T` from its hint.
+        ("val g = <T>(xs: T[]) => xs.map(x => f(x))\nprint(g([\"a\"]))\n", "Argument 1 has type T, expected Int32"),
+        // A target that merely mentions a type variable is not a free pass.
+        ("val g = <T>(x: T): T[] => x\nprint(g(5))\n", "declared return type is T[]"),
+        ("val g = <T, U>(x: T, y: U): U => x\nprint(g(1, \"s\"))\n", "declared return type is U"),
+        // A concrete value cannot stand in for `T`, including a default.
+        ("val g = <T>(x: T): T => 1\nprint(g(\"s\"))\n", "Function body has type Int32, declared return type is T"),
+        ("val g = <T>(x: T, y: T = 1): T => y\nprint(g(\"s\"))\n", "Expected type T, got Int32"),
+        // Ordering against a concrete type, `&&`, and calling a `T`.
+        ("val g = <T>(x: T): Boolean => x < 3\nprint(g(\"s\"))\n", "Cannot apply operator < to `T`"),
+        ("val g = <T>(x: T): Boolean => x && true\nprint(g(\"s\"))\n", "Cannot apply operator && to `T`"),
+        ("val g = <T>(x: T) => x(1)\nprint(g(5))\n", "Cannot call a value of type `T`"),
+    ];
+    for (body, msg) in cases {
+        let err = run_expect_err(&format!("{header}{body}"));
+        assert!(err.contains(msg), "expected {msg:?} for:\n{body}\ngot:\n{err}");
+        assert!(!err.contains("?T"), "raw type-variable id in:\n{err}");
+    }
+}
+
+/// #508 review: generic ids are module-unique, so an imported generic's leftover parameter (`E` of
+/// `ok`) is not mistaken for the importer's own rigid parameter with the same per-module number.
+#[test]
+fn test_generic_rigid_ids_do_not_collide_across_modules() {
+    let dir = std::env::temp_dir().join(format!("lin_rigid_xmod_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("res.lin"),
+        "export type Result<T, E> = { \"type\": \"success\", \"value\": T } | { \"type\": \"failure\", \"error\": E }\nexport val ok = <A, E>(v: A): Result<A, E> => { \"type\": \"success\", \"value\": v }\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ ok, Result }} from "{}/res"
+val g = <P, Q>(x: P, y: Q): Int32 =>
+  val r: Result<Int32, String> = ok(1)
+  1
+print(g("s", 2))
+"#, dir.to_str().unwrap());
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output, vec!["1"]);
+}
+
+/// #525 review round 5: an integer of at most 24 bits with a `Float32` is typed `Float32` by the
+/// checker (`widen_int_float`), so codegen must compute in `float`, not `double`. Computing in
+/// `double` and boxing with `lin_box_float32(float)` was an LLVM signature mismatch, which
+/// `(n + 1) * f` with `n = UInt8` reached once the literal adopted `UInt8`. Every int width, every
+/// arithmetic op, both operand orders, and an unsigned int that must convert as unsigned.
+#[test]
+fn test_int_float32_mixed_arith_all_widths() {
+    let types = ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64"];
+    let mut src = String::from("import { print } from \"std/io\"\nval f: Float32 = 2.5\n");
+    for t in types {
+        let v = t.to_lowercase();
+        src.push_str(&format!("val {v}: {t} = 5\n"));
+        src.push_str(&format!(
+            "print(\"{t} ${{{v} + f}} ${{{v} - f}} ${{{v} * f}} ${{{v} / f}} ${{f + {v}}} ${{f - {v}}} ${{f * {v}}} ${{f / {v}}} ${{{v} < f}}\")\n"
+        ));
+    }
+    src.push_str(
+        r#"val scale = (n: Number, g: Float32) => (n + 1) * g
+val b: UInt8 = 3
+print(scale(b, 1.5))
+val gen = (n: Number, m: Number) => (n + 1) * m
+val i8: Int8 = 3
+print(gen(i8, f))
+val u: UInt8 = 250
+print(u + f)
+"#,
+    );
+    let mut expected: Vec<String> = types
+        .iter()
+        .map(|t| format!("{t} 7.5 2.5 12.5 2.0 7.5 -2.5 12.5 0.5 false"))
+        .collect();
+    expected.extend(["6.0", "10.0", "252.5"].map(String::from));
+    assert_eq!(run(&src), expected);
+}
+
+/// #525 review round 5: ordering a rigid `T` against `T | Null` (a map lookup) is accepted, as
+/// the concrete `Int32 < Int32 | Null` is.
+#[test]
+fn test_generic_rigid_ordering_against_nullable_same_param() {
+    let src = r#"import { print } from "std/io"
+val lt = <T>(m: { String: T }, x: T): Boolean => x < m["k"]
+val gt = <T>(m: { String: T }, x: T): Boolean => m["k"] > x
+val m: { String: Int32 } = { "k": 5 }
+print(lt(m, 3))
+print(gt(m, 3))
+print(lt(m, 7))
+"#;
+    assert_eq!(run(src), vec!["true", "true", "false"]);
+    // A different type is still rejected.
+    let err = run_expect_err(
+        r#"val bad = <T>(m: { String: Int32 }, x: T): Boolean => x < m["k"]
+"#,
+    );
+    assert!(err.contains("Cannot apply operator <"), "got: {err}");
+}
+
+/// #525 review round 5: polymorphic recursion is recognised by the callee's BINDING, so a
+/// self-call from inside a lambda in the body qualifies, while a parameter or nested function
+/// that only shares the enclosing function's name does not get the outer `T` suspended.
+#[test]
+fn test_generic_polymorphic_recursion_keyed_on_binding() {
+    let src = r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { length } from "std/array"
+val nest = <T>(x: T, n: Int32): Int32 => if n == 0 then 0 else [x].map(y => nest([y], n - 1)).length()
+print(nest(1, 3))
+"#;
+    assert_eq!(run(src), vec!["1"]);
+    let err = run_expect_err(
+        r#"val f = <T>(x: T, f: (T[]) => Int32): Int32 => f(x)
+"#,
+    );
+    assert!(err.contains("Argument 1 has type T, expected T[]"), "got: {err}");
+    let err = run_expect_err(
+        r#"val g = <T>(x: T): Int32 =>
+  val g = (y: T[]): Int32 => 0
+  g(x)
+"#,
+    );
+    assert!(err.contains("Argument 1 has type T, expected T[]"), "got: {err}");
+    // Round 6: only the callee's OWN parameters are re-instantiated. The enclosing `T` into an
+    // unrelated `Int32` parameter of a self-call is still an error, and a nested non-generic
+    // helper over the enclosing `T` takes that `T` itself, so a literal cannot stand in for it.
+    let err = run_expect_err(
+        r#"val t = <T>(x: T, n: Int32): Int32 => if n == 0 then 0 else t(x, x)
+"#,
+    );
+    assert!(err.contains("Argument 2 has type T, expected Int32"), "got: {err}");
+    let err = run_expect_err(
+        r#"val outer = <T>(x: T, n: Int32): Int32 =>
+  val inner = (y: T, m: Int32): Int32 => if m == 0 then 0 else inner(1, m - 1)
+  inner(x, n)
+"#,
+    );
+    assert!(err.contains("Argument 1 has type Int32, expected T"), "got: {err}");
+}
+
+/// #508 review: a `match` arm that is impossible for an instantiation (`is Int32` at `T = String`)
+/// is dropped from that specialisation rather than compiled at the wrong type (a codegen panic).
+#[test]
+fn test_generic_match_arm_impossible_for_instantiation_is_pruned() {
+    let src = r#"import { print } from "std/io"
+val g = <T>(x: T): Int32 => match x
+  is Int32 => x + 1
+  else => 0
+print(g(1))
+print(g("s"))
+"#;
+    assert_eq!(run(src), vec!["2", "0"]);
+}
+
+/// #508 review, the soundness backstop: a body the checker accepts but that is ill-typed for one
+/// instantiation is rejected after monomorphization, at the instantiating call, naming the
+/// specialisation.
+#[test]
+fn test_generic_specialisation_verifier_rejects_ill_typed_instantiation() {
+    // `Number` is not rigid in the checker (ADR-096 widens a `Number` into a concrete integer
+    // target), so a `Float64` instantiation flowing into an integer is caught here.
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "val f = (x: Number): Int32 => x\nprint(f(2))\nprint(f(2.5))\n",
+            "This call instantiates `f` with type arguments [Float64]",
+            "the function body has type Float64, expected Int32",
+        ),
+    ];
+    for (body, at, what) in cases {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nimport {{ reduce }} from \"std/iter\"\n{body}"));
+        assert!(err.contains(at), "expected {at:?} for:\n{body}\ngot:\n{err}");
+        assert!(err.contains(what), "expected {what:?} for:\n{body}\ngot:\n{err}");
+    }
+}
+
+/// #525 review: spec §21 holds for instantiated `Number` code. A value only flows into a slot it
+/// widens into losslessly; every implicit narrowing (one row each) is a compile error at the call
+/// that instantiates it, so `f(big)` no longer means different things at different use sites.
+#[test]
+fn test_generic_number_instantiation_rejects_implicit_narrowing() {
+    let cases: &[(&str, &str, &str)] = &[
+        // Int64 into a declared Int32 return.
+        (
+            "val f = (x: Number): Int32 => x\nval big: Int64 = 5000000000\nprint(f(big))\n",
+            "This call instantiates `f` with type arguments [Int64]",
+            "has type Int64, expected Int32, an implicit narrowing",
+        ),
+        // Int32 into UInt8.
+        (
+            "val f = (x: Number): UInt8 => x\nval v: Int32 = 300\nprint(f(v))\n",
+            "with type arguments [Int32]",
+            "has type Int32, expected UInt8, an implicit narrowing",
+        ),
+        // Signed into unsigned.
+        (
+            "val f = (x: Number): UInt64 => x\nval v: Int32 = 3\nprint(f(v))\n",
+            "with type arguments [Int32]",
+            "has type Int32, expected UInt64, an implicit narrowing",
+        ),
+        // UInt64 into Int64.
+        (
+            "val f = (x: Number): Int64 => x\nval v: UInt64 = 3\nprint(f(v))\n",
+            "with type arguments [UInt64]",
+            "has type UInt64, expected Int64, an implicit narrowing",
+        ),
+        // Float64 into Float32.
+        (
+            "val f = (x: Number): Float32 => x\nprint(f(2.5))\n",
+            "with type arguments [Float64]",
+            "has type Float64, expected Float32, an implicit narrowing",
+        ),
+        // A Number-typed `x` at Int64 passed on to an Int32 parameter.
+        (
+            "val takes = (n: Int32): Int32 => n\nval f = (x: Number): Int32 => takes(x)\nval big: Int64 = 5\nprint(f(big))\n",
+            "with type arguments [Int64]",
+            "argument 1 has type Int64, expected Int32, an implicit narrowing",
+        ),
+    ];
+    for (body, at, what) in cases {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{body}"));
+        assert!(err.contains(at), "expected {at:?} for:\n{body}\ngot:\n{err}");
+        assert!(err.contains(what), "expected {what:?} for:\n{body}\ngot:\n{err}");
+        assert!(err.contains("std/number"), "expected an explicit-cast help for:\n{body}\ngot:\n{err}");
+        assert!(!err.contains("add a bound"), "a `Number` param must not be told to add a `Number` bound:\n{err}");
+    }
+}
+
+/// #525 review: the lossless widenings of §21 still flow in instantiated `Number` code, and
+/// arithmetic at the operands' width keeps ADR-096's contextual widening into a wider slot.
+#[test]
+fn test_generic_number_instantiation_keeps_lossless_widenings() {
+    let src = r#"import { print } from "std/io"
+val f = (x: Number): Int64 => x
+val g = (x: Number): Float64 => x
+val takes = (n: Int64): Int64 => n
+val h = (x: Number): Int64 => takes(x)
+val d = (x: Number, y: Number): Int32 => x - y
+val a: UInt8 = 200
+val b: Int32 = -4
+val c: UInt32 = 7
+val one: UInt8 = 1
+val five: UInt8 = 5
+print(f(a))
+print(f(b))
+print(f(c))
+print(g(b))
+print(h(a))
+print(d(one, five))
+"#;
+    assert_eq!(run(src), vec!["200", "-4", "7", "-4.0", "200", "-4"]);
+}
+
+/// #525 review: a comparator lambda whose untyped params take a `Number` element hint keeps the
+/// expected `Int32` return, so ADR-096 widens `b - a` at `UInt8` instead of wrapping.
+#[test]
+fn test_generic_number_comparator_widens_to_expected_return() {
+    let src = r#"import { print } from "std/io"
+import { sort } from "std/array"
+val descN = (xs: Number[]) => xs.sort((a, b) => b - a)
+val u: UInt8[] = [1, 5, 3]
+val i: Int32[] = [1, 5, 3]
+print(descN(u))
+print(descN(i))
+"#;
+    assert_eq!(run(src), vec!["[5, 3, 1]", "[5, 3, 1]"]);
+}
+
+/// #525 review: ordering two values of one type parameter is only meaningful for numbers and
+/// strings (spec §28.10); an instantiation at a record, array or boolean is a compile error, and
+/// `sort`/`min`/`max` over ordered types keep working.
+#[test]
+fn test_generic_ordering_rejects_unordered_instantiation() {
+    let header = "import { print } from \"std/io\"\nimport { min } from \"std/array\"\nval lt = <T>(a: T, b: T): Boolean => a < b\n";
+    let cases: &[(&str, &str)] = &[
+        ("print(lt([1], [2]))\n", "operator `<` is applied to a value of type Int32[], which has no ordering"),
+        ("print(lt({ \"a\": 1 }, { \"a\": 2 }))\n", "which has no ordering"),
+        ("print(lt(true, false))\n", "operator `<` is applied to a value of type Boolean"),
+        ("val r = [{ \"a\": 1 }, { \"a\": 2 }]\nprint(r.min())\n", "which has no ordering"),
+    ];
+    for (body, msg) in cases {
+        let err = run_expect_err(&format!("{header}{body}"));
+        assert!(err.contains(msg), "expected {msg:?} for:\n{body}\ngot:\n{err}");
+    }
+    let ok = format!(
+        "{header}import {{ max, sort }} from \"std/array\"\nprint(lt(1, 2))\nprint(lt(\"b\", \"a\"))\nprint([3, 1, 2].min())\nprint([\"b\", \"a\"].max())\nprint([2.5, 1.5].min())\nprint([3, 1, 2].sort((a, b) => a - b))\n"
+    );
+    assert_eq!(run(&ok), vec!["true", "false", "1", "b", "1.5", "[1, 2, 3]"]);
+}
+
+/// #525 review: a nested instantiation chain `h -> g -> f` is ONE error at the outermost call,
+/// naming the specialisations outermost first and keeping the `here:` note at the offending
+/// expression.
+#[test]
+fn test_generic_nested_instantiation_error_is_reported_once_outermost_first() {
+    let src = "import { print } from \"std/io\"\nval f = (x: Number): Int32 => x\nval g = (x: Number): Int32 => f(x)\nval h = (x: Number): Int32 => g(x)\nprint(h(2.5))\n";
+    let err = run_expect_err(src);
+    assert_eq!(err.matches("Error:").count(), 1, "one error expected:\n{err}");
+    let (ih, ig, iff) = (err.find("`h` with").unwrap(), err.find("`g` with").unwrap(), err.find("`f` with").unwrap());
+    assert!(ih < ig && ig < iff, "chain must read outermost first:\n{err}");
+    assert!(err.contains("here:"), "the offending expression must keep its label:\n{err}");
+    assert!(!err.contains("add a bound"), "a `Number` param must not be told to add a `Number` bound:\n{err}");
+}
+
+/// #525 re-review B1: an imported generic that calls another generic of its own module has that
+/// inner call specialised and verified too (it used to go through the boxed original unchecked:
+/// `g(2.5)` printed `0`, `g(big)` at `Int64` printed `705032704`).
+#[test]
+fn test_imported_generic_calling_sibling_generic_is_verified() {
+    let dir = std::env::temp_dir().join(format!("lin_sibling_generic_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(dir.join("imp"));
+    std::fs::write(
+        dir.join("imp/lib.lin"),
+        "export val f = (x: Number): Int32 => x\nexport val g = (x: Number): Int32 => f(x)\nexport val h = (x: Number): Number => f(x) + 1\n",
+    )
+    .unwrap();
+    let lib = dir.join("imp/lib");
+    let lib = lib.to_str().unwrap();
+    let bad = [
+        ("print(g(2.5))\n", "has type Float64, expected Int32"),
+        ("val big: Int64 = 5000000000\nprint(g(big))\n", "has type Int64, expected Int32"),
+        ("val v: UInt32 = 4000000000\nprint(g(v))\n", "has type UInt32, expected Int32"),
+    ];
+    for (body, msg) in bad {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nimport {{ g }} from \"{lib}\"\n{body}"));
+        assert!(err.contains(msg), "expected {msg:?} for:\n{body}\ngot:\n{err}");
+        assert!(err.contains("`g` with type arguments"), "the chain names `g`:\n{err}");
+    }
+    // Several bad instantiations in one program are reported in source order.
+    let err = run_expect_err(&format!(
+        "import {{ print }} from \"std/io\"\nimport {{ g }} from \"{lib}\"\nval big: Int64 = 5\nval v: UInt32 = 4\nprint(g(2.5))\nprint(g(big))\nprint(g(v))\n"
+    ));
+    let (a, b, c) = (
+        err.find("with type arguments [Float64]").unwrap(),
+        err.find("with type arguments [Int64]").unwrap(),
+        err.find("with type arguments [UInt32]").unwrap(),
+    );
+    assert!(a < b && b < c, "errors must be in source order:\n{err}");
+    let ok = run(&format!(
+        "import {{ print }} from \"std/io\"\nimport {{ g, h }} from \"{lib}\"\nval s: Int16 = -7\nval u: UInt8 = 200\nprint(g(s))\nprint(g(u))\nprint(g(3))\nprint(h(u))\n"
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(ok, vec!["-7", "200", "3", "201"]);
+}
+
+/// #525 review round 4: the post-mono verifier must accept every body the checker accepted.
+/// `&&`/`||` take any operand (truthiness), so a nullable operand in a generic body
+/// stays valid after specialisation.
+#[test]
+fn test_generic_body_truthiness_operands_survive_verification() {
+    let src = r#"import { print } from "std/io"
+val run = <T>(xs: T[], cfg: { "verbose": Boolean | Null }): Int32 => if cfg["verbose"] && true then 1 else 0
+val run3 = <T>(xs: T[], cfg: { "verbose": Boolean | Null }): Int32 => if cfg["verbose"] || false then 1 else 0
+print(run([1], { "verbose": null }))
+print(run3([1], { "verbose": true }))
+"#;
+    assert_eq!(run(src), vec!["0", "1"]);
+}
+
+/// #525 review round 4: a counter seed stays an integer, as in the concrete program.
+#[test]
+fn test_generic_number_reduce_counter_seed_keeps_its_own_type() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+val countPos = (xs: Number[]) => xs.reduce(0, (n, x, k) => if x > 0 then n + 1 else n)
+val one: UInt8 = 1
+val a: UInt8[] = [one, one, one]
+print(countPos(a))
+print(countPos([1.5, -2.0, 3.0]))
+"#;
+    assert_eq!(run(src), vec!["3", "2"]);
+}
+
+/// #525 round 8: a callback for a `Number` callee parameter, outside any generic body, keeps a
+/// free parameter for the call to bind (`y` is not the callee's unbound `Number` var).
+#[test]
+fn test_generic_number_callback_param_is_bound_by_the_call() {
+    let src = r#"import { print } from "std/io"
+val apply = (x: Number, g: (Number) => Number) => g(x)
+print(apply(3, y => y * 2))
+print(apply(2.5, y => y * 2))
+val b: Int64 = 9000000000
+print(apply(b, y => y + 1))
+"#;
+    assert_eq!(run(src), vec!["6", "5.0", "9000000001"]);
+}
+
+/// #508 regression guard: a generic calling a generic whose literal-joined return (`h` returns the
+/// `Int32` join) differs from its parameter type passes the verifier and computes as before:
+/// `h(n) + 1` at `UInt8` is `256`. A bare `Number` return is the body's type, as an un-annotated
+/// return is.
+#[test]
+fn test_generic_number_nested_call_follows_the_callee_return() {
+    let src = r#"import { print } from "std/io"
+val h = (n: Number): Number => if n > 0 then n else 0
+val f = (n: Number) => h(n) + 1
+val r = (n: Number) => { "b": if n > 0 then n else 9 }
+val a: UInt8 = 255
+val b: Int8 = 127
+val c: Int16 = 32767
+print(f(a))
+print(f(b))
+print(f(c))
+print(r(a))
+"#;
+    // Not `Int64`: there the `0` branch makes the join `Int32` in the generic body (literal typing,
+    // unchanged by #508), so `9000000000` truncates as it did before.
+    assert_eq!(run(src), vec!["256", "128", "32768", "{\"b\": 255}"]);
+}
+
+/// #525 re-review: a direct self-recursive call re-instantiates the generic's own type parameters
+/// (polymorphic recursion), so the rigid rule must not treat the callee's `T` as a concrete
+/// target. A rigid misuse INSIDE such an argument is still reported.
+#[test]
+fn test_generic_polymorphic_recursion_is_accepted() {
+    let src = r#"import { print } from "std/io"
+val g = <T>(x: T, n: Int32): Int32 =>
+  if n <= 0 then 0 else 1 + g([x], n - 1)
+val d = <T>(x: T, n: Int32): Int32 =>
+  if n <= 0 then 0 else 1 + d(if n > 2 then x else null, n - 1)
+print(g(1, 3))
+print(d(1, 4))
+"#;
+    assert_eq!(run(src), vec!["3", "4"]);
+
+    let err = run_expect_err(
+        "import { print } from \"std/io\"\nval takesInt = (v: Int32): Int32 => v + 1\nval f = <T>(x: T, n: Int32): Int32 =>\n  if n <= 0 then 0 else f(takesInt(x), n - 1)\nprint(f(1, 2))\n",
+    );
+    assert!(err.contains("Argument 1 has type T, expected Int32"), "got:\n{err}");
+}
+
+/// #525 review: diagnostics never show internal type-variable ids.
+#[test]
+fn test_generic_diagnostics_do_not_leak_type_var_ids() {
+    let cases = [
+        "import { print } from \"std/io\"\nval f = <T>(x: T, y: Int32): Int32 => x ?? y\nprint(f(1, 2))\n",
+        "import { print } from \"std/io\"\nval f = <T>(x: T): { \"a\": Int32 } => { \"a\": 1, \"b\": x }\nval g: String = f(1)\n",
+        "import { print } from \"std/io\"\nval f = <T>(x: T): T[] => [x]\nval g: String = f(1)\n",
+    ];
+    for src in cases {
+        let err = run_expect_err(src);
+        assert!(!err.contains("?T"), "raw type-variable id in:\n{err}");
+    }
+}
+
+/// #508 (ADR-141): the rigid rule only applies inside the function's own body and only to concrete
+/// targets. Generic targets, `AnyVal`, `==`, `Number` arithmetic, a callee's leftover unbound
+/// parameter (`E` of `ok(1)`) and a generic function passed by name keep working.
+#[test]
+fn test_generic_body_rigid_params_keep_generic_uses_working() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { reduce } from "std/iter"
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+val ok = <T, E>(v: T): Result<T, E> => { "type": "success", "value": v }
+val idf = <T>(x: T): T => x
+val orNull = <T>(x: T): T | Null => x
+val app = <T, U>(x: T, f: (T) => U): U => f(x)
+val wrap = <T>(x: T): T[] => [idf(x)]
+val same = <T>(a: T, b: T): Boolean => a == b
+val show = <T>(x: T): String => toString(x)
+val dyn = <T>(x: T): AnyVal => x
+val inc = (x: Number): Number => x + 1
+val clamp = (x: Number): Number => if x > 1 then 1 else x
+val total = (xs: Number[]): Number => xs.reduce(xs[0] - xs[0], (a, b, i) => a + b)
+val ap2 = (g: (Int32, Int32) => Int32, v: Int32): Int32 => g(v, v)
+val first = <T>(a: T, b: T): T => a
+val r: Result<Int32, String> = ok(1)
+print(show(app(3, n => n + 1)))
+print(show(wrap("w")))
+print(show(same(2, 2)))
+print(show(orNull(5)))
+print(show(dyn(6)))
+print(show(inc(7)))
+print(show(clamp(2.5)))
+print(show(total([1.5, 2.25])))
+print(show(ap2(first, 8)))
+print(match r
+  is { "type": "success", "value": Int32 } => "ok"
+  else => "err")
+"#;
+    assert_eq!(run(src), vec!["4", "[\"w\"]", "true", "5", "6", "8", "1.0", "3.75", "8", "ok"]);
 }
 
 /// #495: a reordered nullable record (`PR | Null`) passed to a `P | Null` parameter, or stored into a

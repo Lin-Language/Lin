@@ -902,7 +902,7 @@ impl Checker {
             if let Some(breakdown) = self.explain_mismatch_from(&actual_ty, expected, Self::is_exact_record_literal(expr)) {
                 msg.push_str(&breakdown);
             }
-            let mut diag = Diagnostic::error(expr.span(), msg);
+            let mut diag = self.with_rigid_type_param_help(Diagnostic::error(expr.span(), msg), &actual_ty, expected);
             // Hint for the common slip of a SCALAR annotation on an ARRAY literal value
             // (`val x: UInt8 = [1, 2, 3]`). The annotation describes one scalar but the value
             // is an array; if the array's elements are compatible with the scalar, the user
@@ -1137,7 +1137,7 @@ impl Checker {
         // is built BEFORE the closure value exists, so a self-reference would require the env to
         // contain a circular pointer to itself. The self-call is lowered as a direct jump (TCO) or
         // direct call — it resolves via the LLVM symbol, not through the env.
-        let is_self_ref = self.current_fn_self_slots.last().copied() == Some(slot);
+        let is_self_ref = self.current_fn_self_slots.last().map(|e| e.0) == Some(slot);
         if var_scope_depth > 0 && !is_self_ref {
             // Shared with the dot-call method-callee path (`record_dot_call_capture`) — the multi-
             // level capture rule lives in one place; see `record_capture_in_enclosing_fns`.
@@ -2613,7 +2613,7 @@ impl Checker {
             if let Some(breakdown) = self.explain_mismatch(&ty, expected) {
                 msg.push_str(&breakdown);
             }
-            Err(Diagnostic::error(body.span(), msg))
+            Err(self.with_rigid_type_param_help(Diagnostic::error(body.span(), msg), &ty, expected))
         }
     }
 

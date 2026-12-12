@@ -86,6 +86,17 @@ fn compat_impl(
         (Type::Never, _) => true,
         (_, Type::Never) => false,
 
+        // A RIGID type parameter (one of the generic function whose body is being checked, #508,
+        // ADR-141) stands for any type, so the body must type-check for EVERY instantiation:
+        // `f(x)` with `f: ({ "a": Int32 | Null }) => …` is wrong for `T = String`, `x` returned as
+        // `T[]` or as another parameter `U` is wrong for most choices, and so is `1` returned as `T`.
+        // A rigid `T` only flows into `T` itself, a union with a member that admits it, `AnyVal`, or
+        // a non-rigid type variable (an inference var, or a callee's leftover parameter); and only
+        // `T` (or such a variable, or `Never`) flows into it. Kept ahead of the opaque/`Shared`/
+        // `Promise` arms so none of them decides first.
+        (Type::TypeVar(id), target) if is_rigid_type_param(*id) => rigid_admits(target, *id),
+        (value, Type::TypeVar(id)) if is_rigid_type_param(*id) => fits_rigid(value, *id, lenient_json),
+
         // `Shared<T>` is opaque and INVARIANT: it is compatible ONLY with another `Shared<U>`
         // (with compatible inner types). Crucially these arms come BEFORE the TypeVar/`Json`
         // wildcard below, so a `Shared<T>` does NOT silently widen to `Json` (which would let it
@@ -1025,7 +1036,9 @@ mod tests {
     }
 }
 
-fn is_numeric_compatible(value: &Type, target: &Type) -> bool {
+/// The implicit numeric conversions of spec §21: lossless widenings only (also used by the
+/// post-monomorphization verifier, ADR-141).
+pub fn is_numeric_compatible(value: &Type, target: &Type) -> bool {
     let vw = value.bit_width().unwrap_or(0);
     let tw = target.bit_width().unwrap_or(0);
 
@@ -1126,6 +1139,235 @@ pub(crate) fn contains_function(ty: &Type, env: Option<&TypeEnv>, depth: usize) 
             Some(decl) if decl.params.is_empty() => contains_function(&decl.body, env, d),
             _ => false,
         },
+        _ => false,
+    }
+}
+
+thread_local! {
+    /// The quantified ids of every generic function whose body is being checked (innermost last).
+    static RIGID_TYPE_PARAMS: std::cell::RefCell<Vec<(u32, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// Rigid ids temporarily treated as free (`RigidSuspend`).
+    static RIGID_SUSPENDED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// RAII scope in which rigid type parameters are treated as free: while checking the default of
+/// a parameter that the default itself binds (`default: D = null`), and while checking the
+/// arguments of a call that re-instantiates the enclosing generic's own parameters (polymorphic
+/// recursion, #525 re-review).
+pub(crate) struct RigidSuspend {
+    count: usize,
+}
+
+impl RigidSuspend {
+    pub(crate) fn new(id: u32) -> Self {
+        RIGID_SUSPENDED.with(|r| r.borrow_mut().push(id));
+        RigidSuspend { count: 1 }
+    }
+
+    /// Suspend several ids at once. `None` when `ids` is empty, so a caller can hold the guard in
+    /// an `Option` and suspend nothing when there is nothing to suspend.
+    pub(crate) fn many(ids: &[u32]) -> Option<Self> {
+        if ids.is_empty() {
+            return None;
+        }
+        RIGID_SUSPENDED.with(|r| r.borrow_mut().extend_from_slice(ids));
+        Some(RigidSuspend { count: ids.len() })
+    }
+}
+
+impl Drop for RigidSuspend {
+    fn drop(&mut self) {
+        RIGID_SUSPENDED.with(|r| {
+            let mut r = r.borrow_mut();
+            let keep = r.len().saturating_sub(self.count);
+            r.truncate(keep);
+        });
+    }
+}
+
+/// Every rigid type parameter mentioned in `t` (#525 re-review: the ids a polymorphically
+/// recursive call re-instantiates).
+pub(crate) fn rigid_ids_in(t: &Type, out: &mut Vec<u32>) {
+    match t {
+        Type::TypeVar(id) => {
+            if is_rigid_type_param(*id) && !out.contains(id) {
+                out.push(*id);
+            }
+        }
+        Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => rigid_ids_in(e, out),
+        Type::FixedArray(es) | Type::Union(es) | Type::Opaque(_, es) => es.iter().for_each(|e| rigid_ids_in(e, out)),
+        Type::Map { key, value, .. } => {
+            rigid_ids_in(key, out);
+            rigid_ids_in(value, out);
+        }
+        Type::Object { fields, .. } => fields.values().for_each(|f| rigid_ids_in(f, out)),
+        Type::Function { params, ret, .. } => {
+            params.iter().for_each(|pp| rigid_ids_in(pp, out));
+            rigid_ids_in(ret, out);
+        }
+        _ => {}
+    }
+}
+
+/// RAII scope marking a generic function's own type parameters as rigid while its body (and
+/// declared return) is checked. Restores the stack to its entry length on drop, so an early
+/// error return inside the body cannot leak rigid ids.
+pub(crate) struct RigidTypeParams {
+    mark: usize,
+}
+
+impl RigidTypeParams {
+    pub(crate) fn enter(ids: &[(u32, String)]) -> Self {
+        TYPE_PARAM_NAMES.with(|n| {
+            let mut n = n.borrow_mut();
+            for (id, name) in ids {
+                n.insert(*id, name.clone());
+            }
+        });
+        let mark = RIGID_TYPE_PARAMS.with(|r| {
+            let mut r = r.borrow_mut();
+            let mark = r.len();
+            r.extend_from_slice(ids);
+            mark
+        });
+        RigidTypeParams { mark }
+    }
+}
+
+impl Drop for RigidTypeParams {
+    fn drop(&mut self) {
+        RIGID_TYPE_PARAMS.with(|r| r.borrow_mut().truncate(self.mark));
+    }
+}
+
+/// True when `id` is a type parameter of a generic function whose body is being checked.
+pub(crate) fn is_rigid_type_param(id: u32) -> bool {
+    if RIGID_SUSPENDED.with(|r| r.borrow().contains(&id)) {
+        return false;
+    }
+    RIGID_TYPE_PARAMS.with(|r| r.borrow().iter().any(|(i, _)| *i == id))
+}
+
+/// The source name of rigid type parameter `id` (`T`), if it is one.
+pub(crate) fn rigid_type_param_name(id: u32) -> Option<String> {
+    RIGID_TYPE_PARAMS.with(|r| r.borrow().iter().rev().find(|(i, _)| *i == id).map(|(_, n)| n.clone()))
+}
+
+/// Whether a value of rigid type parameter `id` may flow into `target` (see the compat arm).
+fn rigid_admits(target: &Type, id: u32) -> bool {
+    match target {
+        Type::TypeVar(x) => *x == id || !is_rigid_type_param(*x),
+        Type::Union(ms) => ms.iter().any(|m| rigid_admits(m, id)),
+        _ => false,
+    }
+}
+
+/// Whether `value` may flow into rigid type parameter `id`: only `id` itself, a non-rigid type
+/// variable (`AnyVal`, an inference var), `Never`, or a union of those. The trusted stdlib
+/// (`lenient`) may also pass a `Null` member: its map walks read `obj[k]` (`V | Null`) for a key
+/// it just took from `keys(obj)`.
+fn fits_rigid(value: &Type, id: u32, lenient: bool) -> bool {
+    match value {
+        Type::TypeVar(x) => *x == id || !is_rigid_type_param(*x),
+        Type::Never => true,
+        Type::Null => lenient,
+        Type::Union(ms) => ms.iter().all(|m| fits_rigid(m, id, lenient)),
+        _ => false,
+    }
+}
+
+/// `msg` with each rigid type parameter's display form (`?T9001`) replaced by its source name.
+pub(crate) fn name_rigid_type_params(msg: &str) -> String {
+    RIGID_TYPE_PARAMS.with(|r| {
+        let mut out = msg.to_string();
+        for (id, name) in r.borrow().iter().rev() {
+            let pat = format!("?T{id}");
+            let mut res = String::with_capacity(out.len());
+            let mut rest = out.as_str();
+            while let Some(i) = rest.find(&pat) {
+                let after = &rest[i + pat.len()..];
+                res.push_str(&rest[..i]);
+                if after.starts_with(|c: char| c.is_ascii_digit()) {
+                    res.push_str(&pat);
+                } else {
+                    res.push_str(name);
+                }
+                rest = after;
+            }
+            res.push_str(rest);
+            out = res;
+        }
+        out
+    })
+}
+
+thread_local! {
+    /// The source name of every type parameter whose generic body has been checked on this thread
+    /// (ids are module-unique, see `Checker::set_module_tag`), kept after the body so a diagnostic
+    /// rendered later can still name them (`render_type_vars`).
+    static TYPE_PARAM_NAMES: std::cell::RefCell<std::collections::HashMap<u32, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Forget the names registered by earlier checks on this thread, so a module's diagnostics name
+/// only its own type parameters. An imported module's leftover variable then renders as `_`
+/// whether that module was just checked or came from the cache (#525 re-review).
+pub(crate) fn reset_type_param_names() {
+    TYPE_PARAM_NAMES.with(|n| n.borrow_mut().clear());
+}
+
+/// `msg` with every type-variable display form (`?T9001`) replaced: a type parameter by its
+/// declared name (`T`), any other variable (an inference variable not yet solved) by `_`. Internal
+/// ids are meaningless to a user (#525 review).
+pub fn render_type_vars(msg: &str) -> String {
+    if !msg.contains("?T") {
+        return msg.to_string();
+    }
+    let msg = name_rigid_type_params(msg);
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg.as_str();
+    while let Some(i) = rest.find("?T") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            out.push_str("?T");
+            rest = after;
+            continue;
+        }
+        let id: Option<u32> = after[..digits].parse().ok();
+        let name = id.and_then(|id| TYPE_PARAM_NAMES.with(|n| n.borrow().get(&id).cloned()));
+        out.push_str(name.as_deref().unwrap_or("_"));
+        rest = &after[digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `render_type_vars` over a diagnostic's message, notes and help.
+pub fn render_diagnostic_type_vars(d: &mut lin_common::Diagnostic) {
+    d.message = render_type_vars(&d.message);
+    for (_, n) in d.notes.iter_mut() {
+        *n = render_type_vars(n);
+    }
+    if let Some(h) = d.help.as_mut() {
+        *h = render_type_vars(h);
+    }
+}
+
+/// True when `t` mentions a type variable that is not a rigid type parameter of the generic body
+/// being checked (an inference var, a callee's unbound parameter, or `AnyVal`).
+pub(crate) fn contains_free_type_var(t: &Type) -> bool {
+    match t {
+        Type::TypeVar(id) => !is_rigid_type_param(*id),
+        Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => contains_free_type_var(e),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(contains_free_type_var),
+        Type::Map { key, value, .. } => contains_free_type_var(key) || contains_free_type_var(value),
+        Type::Object { fields, .. } => fields.values().any(contains_free_type_var),
+        Type::Function { params, ret, .. } => params.iter().any(contains_free_type_var) || contains_free_type_var(ret),
         _ => false,
     }
 }
