@@ -340,35 +340,35 @@ test, or a hand-rolled fallible function.
 #### `isError`
 
 ```lin
-val isError = (x: AnyVal): Boolean
+val isError = <T>(x: T): Boolean
 ```
 
 Test whether `x` is the canonical Error — the `is Error` discriminant as a plain predicate, usable
 in `if`/`&&` positions and combinator callbacks (e.g. `xs.filter`).
 Note: this does not narrow the union — after `if isError(x)` the compiler still sees `x : T | Error`.
 Use the built-in `is Error` test to unlock the success arm's fields; this is for filtering/counting/branching.
-- **`x`** — any value (typed `AnyVal`, the supertype any union flows into).
+- **`x`** — any value.
 - **Returns** `true` iff `x` is the canonical Error.
 
 #### `isOk`
 
 ```lin
-val isOk = (x: AnyVal): Boolean
+val isOk = <T>(x: T): Boolean
 ```
 
 Test whether `x` is not the canonical Error — the negation of `isError`. A `Null` `x` is "ok"
 here (it is not an Error); use `isNull` to test absence.
-- **`x`** — any value (typed `AnyVal`).
+- **`x`** — any value.
 - **Returns** `true` unless `x` is the canonical Error.
 
 #### `isNull`
 
 ```lin
-val isNull = (x: AnyVal): Boolean
+val isNull = <T>(x: T): Boolean
 ```
 
 Test whether `x` is the `Null` value (the absence arm of a `T | Null`).
-- **`x`** — any value (typed `AnyVal`).
+- **`x`** — any value.
 - **Returns** `true` iff `x` is `null`.
 
 #### `unwrapOr`

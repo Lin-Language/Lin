@@ -2610,7 +2610,7 @@ trunc(3.0)    // 3.0
 Import:
 
 ```txt
-import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty, unwrapOr } from "std/object"
+import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty, isError, isOk, isNull, unwrapOr } from "std/object"
 ```
 
 > **Typed maps (`{ String: T }`).** Two groups of `std/object` ops relate to the typed
@@ -2822,6 +2822,26 @@ Returns a new typed map containing only the keys listed in `keys`. Keys not pres
 val m: { String: Int32 } = { "a": 1, "b": 2, "c": 3 }
 m.pick(["a", "c"])   // { "a": 1, "c": 3 }
 m.pick(["a", "x"])   // { "a": 1 }
+```
+
+---
+
+### isError / isOk / isNull
+
+```txt
+val isError: <T>(x: T) -> Boolean
+val isOk: <T>(x: T) -> Boolean
+val isNull: <T>(x: T) -> Boolean
+```
+
+Plain predicates for the two fallible-value conventions: `isError(x)` is true for the canonical `Error` (the `is Error` test), `isOk(x)` is its negation (a `null` is ok, it is not an `Error`), and `isNull(x)` is true for `null`. They do not narrow the union; use `is Error` to unlock the success arm's fields. They are generic in the argument, so they work as callbacks over any element type (`results.filter(isError)` over an `(Int32 | Error)[]`) and keep their own type, not `AnyVal`.
+
+A generic function used as a value needs a type it can be instantiated at. `xs.filter(isError)` is fine, but an unannotated array or branch of them (`[isNull, isError]`, `if c then isError else isOk`) has none and is a compile error; annotate it (`val ps: ((Int32) => Boolean)[] = [isNull, isOk]`).
+
+```txt
+val xs: (Int32 | Error)[] = [parsePort("80"), parsePort(""), parsePort("443")]
+xs.filter(isError).length()    // 1
+xs.filter(isOk).length()       // 2
 ```
 
 ---

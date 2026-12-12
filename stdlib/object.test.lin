@@ -6,8 +6,9 @@ import { range, for } from "std/iter"
 import { error, isOk, isError, isNull, unwrapOr } from "std/object"
 import { filter, map } from "std/iter"
 
-// A generic body passing `isError` by name: `isError` stays a plain (non-generic) function so this
-// compiles (ADR-134).
+// A generic body passing the generic `isError` by name.
+val typedPredicates: ((Int32) => Boolean)[] = [isNull, isOk]
+val chosenPredicate: (String) => Boolean = if true then isError else isOk
 val countErrors = <T>(xs: T[]): Int32 => xs.filter(isError).length()
 
 val s = suite("std/object", [
@@ -891,6 +892,12 @@ val resultSuite = suite("std/object", [
     val errs = xs.filter(isError)
     [expect(errs.length()).toBe(1)]
   ),
+
+  test("isNull, isError and isOk are usable as typed function values", () => [
+    expect(typedPredicates[0](5)).toBe(false),
+    expect(typedPredicates[1](5)).toBe(true),
+    expect(chosenPredicate("a")).toBe(false)
+  ]),
 
   test("isOk filters successes out of a mixed (Int32 | Error) array", () =>
     val xs: (Int32 | Error)[] = [
