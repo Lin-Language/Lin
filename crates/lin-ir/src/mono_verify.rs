@@ -87,11 +87,6 @@ impl Verifier<'_> {
         if let (Some(TypedExpr::MakeArray { elements, spreads, .. }), Type::Array(te)) = (e, target) {
             if spreads.is_empty() {
                 for el in elements {
-                    // An element widened by arithmetic after substitution (`h(n) + 1` at `Float32` is `Float64`)
-                    // while the array's type still has the type variable's binding: not modelled (#861).
-                    if el.ty().is_float() && te.is_float() {
-                        continue;
-                    }
                     self.flows_from(Some(el), &el.ty(), te, el.span(), "an array element");
                 }
                 return;
@@ -134,7 +129,16 @@ impl Verifier<'_> {
         // n`) is typed by the generic body's literal rules, which can differ from the concrete
         // program's; that is a separate question (literal typing), so it is not a #508 violation
         // and keeps the generic body's meaning.
-        if numeric_or_union(value) && numeric_or_union(target) && !(value.is_float() && target.is_integer()) && e.is_some_and(int_literal_typed) {
+        // The result of an `if`/`match` joined with a literal that is wider than a default integer literal (`Int32`)
+        // is the instantiated type variable's own value, not the literal's: narrowing it into the slot is a real
+        // narrowing (`Int64` into `Int32`). (Arithmetic with a literal can widen an unsigned operand to `Int64`
+        // itself, and stays lenient.)
+        let wider_than_a_literal = matches!(e, Some(TypedExpr::If { .. } | TypedExpr::Match { .. }))
+            && value.is_integer()
+            && target.is_integer()
+            && value.bit_width() > Some(32)
+            && value.bit_width() > target.bit_width();
+        if numeric_or_union(value) && numeric_or_union(target) && !(value.is_float() && target.is_integer()) && !wider_than_a_literal && e.is_some_and(int_literal_typed) {
             return;
         }
         if value.is_numeric() && target.is_numeric() {
@@ -263,9 +267,10 @@ impl Verifier<'_> {
                 };
                 if let Some(ok) = check {
                     let what = format!("operator `{sym}`");
-                    // The result of a recursive call has no type of its own while the concrete program's function
-                    // is being checked, so a `Number` return joined with a literal (`n + f(n - 1)`, #861) is not
-                    // an operand the verifier can model: skip it.
+                    // The concrete checker leaves the result of a recursive call open (dynamic) while the function is
+                    // being checked, and arithmetic on it is accepted (`n + f(n - 1)` with a literal arm). The
+                    // specialisation's return is the joined union by now, so mirror the concrete rule: the operand
+                    // of a recursive call is not checked.
                     let slots = self.same_generic_slots;
                     let recursive = |e: &TypedExpr| {
                         matches!(e, TypedExpr::Call { func, .. } if matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. } if slots.contains(slot)))
@@ -398,11 +403,13 @@ impl Verifier<'_> {
                 self.fn_depth += 1;
                 self.expr(body);
                 self.fn_depth -= 1;
-                // A numeric body returned as a numeric type: the return follows the generic body's own arithmetic
-                // (`m + 1` at `Float32` is `Float64`) and is converted where the call result is typed, as in the
-                // concrete program; a `Number` return that was concretely declared is checked by
+                // A numeric (or numeric-array) body returned where the return type was not written down: the return
+                // follows the generic body's own arithmetic (`m + 1` at `Float32` is `Float64`, also for the
+                // elements of a returned array literal) and is converted where the call result is typed, as in
+                // the concrete program; a `Number` return that was concretely declared is checked by
                 // `verify_specialisation` against what was written.
-                let numeric_return = self.fn_depth == 0 && !self.ret_declared && body.ty().is_numeric() && ret_type.is_numeric();
+                let numeric_shape = |t: &Type| t.is_numeric() || matches!(t, Type::Array(e) if e.is_numeric());
+                let numeric_return = self.fn_depth == 0 && !self.ret_declared && numeric_shape(&body.ty()) && numeric_shape(ret_type);
                 if !matches!(ret_type, Type::Null) && !numeric_return {
                     let what = if self.fn_depth == 0 { "the function body" } else { "the lambda's body" };
                     self.flows_from(Some(body), &body.ty(), ret_type, *span, what);
