@@ -342,9 +342,6 @@ fn test_number_branch_join_matches_the_concrete_program_at_every_numeric_type() 
         for (i, v) in vals.iter().enumerate() {
             src.push_str(&format!("val x{i}_{t}: {t} = {v}\n"));
             for k in 1..=4 {
-                if t == "UInt64" && k == 4 {
-                    continue;
-                }
                 src.push_str(&format!("print(\"{t} {v} g{k} ${{toString(g{k}(x{i}_{t}))}} ${{toString(c{k}_{t}(x{i}_{t}))}}\")\n"));
                 expected.push((t, *v, k));
             }

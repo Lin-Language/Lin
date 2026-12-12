@@ -575,7 +575,7 @@ impl Checker {
             // Never seed a sentinel slot: the `Json` wildcard pattern is already skipped by
             // `collect_type_subs`; a numeric-bounded generic is left to the argument-driven path so
             // the call-site numeric-family monomorphization is driven by the actual argument.
-            if id == u32::MAX || self.numeric_tvs.contains(&id) {
+            if id == u32::MAX || self.is_numeric_tv(id) {
                 continue;
             }
             // Only seed (and record as expected-seeded) when this entry was NOT already bound: a
@@ -1313,7 +1313,7 @@ impl Checker {
                 if !partial && typed_args.len() < params.len() {
                     for param_ty in &params[typed_args.len()..] {
                         if let Type::TypeVar(id) = param_ty {
-                            let is_sentinel = *id == u32::MAX || self.numeric_tvs.contains(id);
+                            let is_sentinel = *id == u32::MAX || self.is_numeric_tv(*id);
                             if !is_sentinel && !subs.contains_key(id) {
                                 subs.insert(*id, Type::Null);
                             }
@@ -1490,7 +1490,7 @@ impl Checker {
                 for (i, param_ty) in params.iter().enumerate() {
                     if i >= typed_args.len() { break; }
                     if let Type::TypeVar(id) = param_ty {
-                        if self.numeric_tvs.contains(id) {
+                        if self.is_numeric_tv(*id) {
                             let arg_ty = typed_args[i].ty();
                             if !arg_satisfies_numeric_bound(&arg_ty) {
                                 return Err(Diagnostic::error(
@@ -1539,7 +1539,7 @@ impl Checker {
                 // are concrete) recognises it as a cast argument and leaves it narrow.
                 if is_cast {
                     for i in 0..typed_args.len() {
-                        let numeric_tv = matches!(typed_args[i].ty(), Type::TypeVar(id) if self.numeric_tvs.contains(&id));
+                        let numeric_tv = matches!(typed_args[i].ty(), Type::TypeVar(id) if self.is_numeric_tv(id));
                         if numeric_tv && matches!(typed_args[i], TypedExpr::BinaryOp { .. }) {
                             let a = std::mem::replace(&mut typed_args[i], TypedExpr::NullLit(args[i].span()));
                             let ty = a.ty();

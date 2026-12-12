@@ -51,3 +51,60 @@ fn widen_two_ints(a: &Type, b: &Type) -> Type {
         }
     }
 }
+
+/// First id of the derived type variables: the join of a `Number`-bounded variable with a concrete numeric
+/// (`if n > 0 then n else 300`). The id encodes the variable and the other branch's type, so it needs no
+/// registry and survives serialization and cross-module cloning.
+pub const DERIVED_TV_BASE: u32 = 0x4000_0000;
+
+const DERIVED_NUMERIC: [Type; 10] = [
+    Type::Int8,
+    Type::Int16,
+    Type::Int32,
+    Type::Int64,
+    Type::UInt8,
+    Type::UInt16,
+    Type::UInt32,
+    Type::UInt64,
+    Type::Float32,
+    Type::Float64,
+];
+
+/// The derived variable standing for `join(TypeVar(tv), other)`; `tv` itself being derived joins to itself.
+pub fn derived_join_tv(tv: u32, other: &Type) -> Option<u32> {
+    if tv >= DERIVED_TV_BASE {
+        return Some(tv);
+    }
+    let code = DERIVED_NUMERIC.iter().position(|t| t == other)? as u32;
+    Some(DERIVED_TV_BASE + tv * 16 + code)
+}
+
+pub fn is_derived_tv(id: u32) -> bool {
+    (DERIVED_TV_BASE..u32::MAX).contains(&id)
+}
+
+/// What the concrete program's `if` gives for branches `a` and `b`: the one the other is assignable to.
+pub fn concrete_numeric_join(a: &Type, b: &Type) -> Type {
+    if a == b {
+        return a.clone();
+    }
+    if crate::compat::is_compatible(a, b) {
+        b.clone()
+    } else if crate::compat::is_compatible(b, a) {
+        a.clone()
+    } else {
+        Type::flatten_union(vec![a.clone(), b.clone()])
+    }
+}
+
+/// Resolve a derived variable from the binding of the variable it derives from. A binding that is not a
+/// concrete numeric (the `AnyVal` wildcard) is the join itself.
+pub fn resolve_derived_tv(id: u32, lookup: impl Fn(u32) -> Option<Type>) -> Option<Type> {
+    if !is_derived_tv(id) {
+        return None;
+    }
+    let off = id - DERIVED_TV_BASE;
+    let (tv, other) = (off / 16, &DERIVED_NUMERIC[(off % 16) as usize]);
+    let bound = lookup(tv)?;
+    Some(if bound.is_numeric() { concrete_numeric_join(&bound, other) } else { bound })
+}

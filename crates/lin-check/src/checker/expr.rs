@@ -2340,14 +2340,23 @@ impl Checker {
         }
 
         // Arm 2.5 — a `Number`-bounded generic var against a concrete numeric (`if n > 0 then n else 300`): the
-        // join is the var, so it flows through monomorphization (which re-derives the widened family per
-        // instantiation) instead of collapsing to the literal's type and narrowing the instantiated value.
-        let numeric_tv = |t: &Type| matches!(t, Type::TypeVar(id) if self.numeric_tvs.contains(id));
+        // join is a variable derived from the bounded one, so it flows through monomorphization and resolves,
+        // per instantiation, to the type the concrete program's join gives (`Int8` and a literal join to
+        // `Int32`, `Float64` stays `Float64`).
+        let numeric_tv = |t: &Type| matches!(t, Type::TypeVar(id) if self.is_numeric_tv(*id));
+        let derived = |tv: &Type, other: &Type| match tv {
+            Type::TypeVar(id) => crate::widen::derived_join_tv(*id, other).map(Type::TypeVar),
+            _ => None,
+        };
         if numeric_tv(&then_ty) && else_ty.is_numeric() {
-            return then_ty;
+            if let Some(j) = derived(&then_ty, &else_ty) {
+                return j;
+            }
         }
         if numeric_tv(&else_ty) && then_ty.is_numeric() {
-            return else_ty;
+            if let Some(j) = derived(&else_ty, &then_ty) {
+                return j;
+            }
         }
 
         // Arm 3 — exactly one branch is `Null`: form a union so the value-producing branch

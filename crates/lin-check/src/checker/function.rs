@@ -962,7 +962,7 @@ impl Checker {
             // type so the call site can pin it. A non-numeric body is rejected here.
             if number_return
                 && !body_ty.is_numeric()
-                && !matches!(body_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id))
+                && !matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id))
             {
                 return Err(Diagnostic::error(
                     span,
@@ -1046,7 +1046,7 @@ impl Checker {
                 // normally (each `Number` otherwise mints its own var — the independent-param design).
                 if Self::is_bare_number(type_ann)
                     && i < expected_params.len()
-                    && matches!(&expected_params[i], Type::TypeVar(id) if self.numeric_tvs.contains(id))
+                    && matches!(&expected_params[i], Type::TypeVar(id) if self.is_numeric_tv(*id))
                 {
                     expected_params[i].clone()
                 } else {
@@ -1423,7 +1423,7 @@ impl Checker {
         // numeric-bounded var), then surface the body's type so the call site can pin it.
         if number_return {
             if !body_ty.is_numeric()
-                && !matches!(body_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id))
+                && !matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id))
             {
                 return Err(Diagnostic::error(
                     span,
@@ -1457,7 +1457,7 @@ impl Checker {
         } else if matches!(expected_ret, Type::TypeVar(id)
             if *id >= 9001 && *id != u32::MAX)
             && (!matches!(body_ty, Type::TypeVar(_))
-                || matches!(body_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id)))
+                || matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id)))
         {
             // Expected return is a QUANTIFIED GENERIC type parameter (`<U>`, id ≥ 9001) and the
             // body has a concrete type: surface the concrete `body_ty` as the lambda's return.
