@@ -2503,6 +2503,14 @@ fn strict_param_accepts(receiver_ty: &str, param_ty: &str) -> bool {
         r = ri.trim_end();
         p = pi.trim_end();
     }
+    // `Asserter<T>` is a generic alias, so signatures render it expanded (`{ "value": T }`) and `expect(x)` renders as
+    // `{ "value": Int32 }`: both are the asserter.
+    let asserter = |t: &str| {
+        let t = t.trim();
+        if t.starts_with("{ \"value\": ") && t.ends_with(" }") && t.matches("\": ").count() == 1 { "Asserter".to_string() } else { t.to_string() }
+    };
+    let (r, p) = (asserter(r), asserter(p));
+    let (r, p) = (r.as_str(), p.as_str());
     const BUILTIN: &[&str] = &[
         "String", "Boolean", "Null", "Number", "Error", "Int8", "Int16", "Int32", "Int64", "UInt8",
         "UInt16", "UInt32", "UInt64", "Float32", "Float64", "Iterator", "Iterable", "Function",
