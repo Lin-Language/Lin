@@ -431,9 +431,10 @@ pub unsafe extern "C" fn lin_fs_read_file_bytes(path: *const u8) -> *mut u8 {
         Err(e) => return make_error_tagged(&e.to_string()),
     };
     let arr = lin_flat_array_alloc_u8(bytes.len().max(4) as u64);
-    for b in &bytes {
-        lin_flat_array_push_u8(arr, *b);
+    if !bytes.is_empty() {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*arr).data as *mut u8, bytes.len());
     }
+    (*arr).len = bytes.len() as u64;
     alloc_tagged(TAG_ARRAY, arr as u64)
 }
 
