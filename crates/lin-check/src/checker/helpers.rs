@@ -263,6 +263,24 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
                             collect_type_subs(pt, at, subs);
                         }
                     }
+                    // A record arm of a generic tagged union (`{ "type": "failure", "error": E }`) against a union
+                    // actual of several records (`Result<Int32, String>`): it unifies with each actual arm whose
+                    // literal fields (the discriminant) agree, so `E` binds from the failure arm and `T` from the
+                    // success arm instead of the whole pattern arm matching nothing.
+                    (Type::Object { fields: pf, .. }, Type::Union(ats)) => {
+                        for at in ats {
+                            if let Type::Object { fields: af, .. } = at {
+                                let literal_fields_agree = pf.iter().all(|(k, pt)| match (pt, af.get(k)) {
+                                    (Type::StrLit(_) | Type::IntLit(_), Some(a)) => pt == a,
+                                    (Type::StrLit(_) | Type::IntLit(_), None) => false,
+                                    _ => true,
+                                });
+                                if literal_fields_agree {
+                                    collect_type_subs(pt, at, subs);
+                                }
+                            }
+                        }
+                    }
                     _ => collect_type_subs(pt, actual, subs),
                 }
             }

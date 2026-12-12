@@ -273,3 +273,83 @@ print(toString(total))
         assert_eq!(live_a, live_b, "six-capture closures leaked per use");
     }
 }
+
+#[test]
+fn test_function_values_in_nullable_function_bindings_compare_against_null() {
+    // A function literal, named function, generic instantiation, imported function or capturing closure bound to
+    // an `F | Null` val / var / record field / array element is non-null; `null` is null; `??` picks accordingly.
+    let out = run(r#"import { print } from "std/io"
+import { toString, toUpper } from "std/string"
+import { push } from "std/array"
+type F = (Int32) => Int32
+type Holder = { "f": F | Null }
+
+val named = (x: Int32): Int32 => x + 1
+val topLambda: F | Null = (x: Int32): Int32 => x * 2
+val topNamed: F | Null = named
+val topNull: F | Null = null
+val ident = <T>(x: T): T => x
+val topGeneric: F | Null = ident((x: Int32): Int32 => x - 1)
+
+val show = (label: String, f: F | Null): Null =>
+  print("${label}: ${toString(f != null)} ${toString(f == null)}")
+
+show("topLambda", topLambda)
+show("topNamed", topNamed)
+show("topNull", topNull)
+show("topGeneric", topGeneric)
+
+val fallback: F = (x: Int32): Int32 => 100 + x
+val pick = (f: F | Null): F => f ?? fallback
+print(toString(pick(topLambda)(5)))
+print(toString(pick(topNull)(5)))
+print(toString((topLambda ?? fallback)(5)))
+print(toString((topNull ?? fallback)(5)))
+
+val local = (k: Int32): Null =>
+  val lam: F | Null = (x: Int32): Int32 => x + k
+  val nm: F | Null = named
+  var v: F | Null = (x: Int32): Int32 => x - k
+  show("localLambdaCapture", lam)
+  show("localNamed", nm)
+  show("localVar", v)
+  v = null
+  show("localVarNull", v)
+  val h: Holder = { "f": (x: Int32): Int32 => x + k }
+  val h2: Holder = { "f": null }
+  show("recordField", h["f"])
+  show("recordFieldNull", h2["f"])
+  var arr: (F | Null)[] = []
+  push(arr, (x: Int32): Int32 => x * k)
+  push(arr, null)
+  show("array0", arr[0])
+  show("array1", arr[1])
+  if lam != null then
+    print(toString(lam(10)))
+  null
+local(3)
+val impF: ((String) => String) | Null = toUpper
+print("imported: ${toString(impF != null)} ${toString(impF == null)} ${(impF ?? toUpper)("ab")}")
+"#);
+    assert_eq!(out, vec!["topLambda: true false", "topNamed: true false", "topNull: false true", "topGeneric: true false", "10", "105", "10", "105", "localLambdaCapture: true false", "localNamed: true false", "localVar: true false", "localVarNull: false true", "recordField: true false", "recordFieldNull: false true", "array0: true false", "array1: false true", "13", "imported: true false AB"]);
+}
+
+#[test]
+fn test_function_literal_in_wider_union_bindings_and_top_level_var() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type F = (Int32) => Int32
+var tv: F | Null = (x: Int32): Int32 => x + 1
+print("${toString(tv != null)} ${toString(tv == null)}")
+tv = null
+print("${toString(tv != null)} ${toString(tv == null)}")
+val ep: ((Int32) => Int32) | Error | Null = (x: Int32): Int32 => x
+print(toString(ep != null))
+val g: ((Int32) => Int32) | Null = (x: Int32): Int32 => x * 3
+if g != null then
+  print(toString(g(4)))
+val dflt = g ?? ((x: Int32): Int32 => 0)
+print(toString(dflt(5)))
+"#);
+    assert_eq!(out, vec!["true false", "false true", "true", "12", "15"]);
+}

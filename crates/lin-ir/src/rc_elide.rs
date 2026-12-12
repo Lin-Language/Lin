@@ -232,6 +232,9 @@ fn elide_rc_fn(func: &mut LinFunction, conv_map: &HashMap<FuncId, Vec<Convention
                 let release_postdominates =
                     postdom.post_dominates(release_block_id, retain_block_id)
                         && !release_reachable_bypassing(func, retain_block_id, release_block_id);
+                if region_clobbers_borrowed_read(func, retain_block_id, release_block_id, *retain_val) {
+                    continue;
+                }
                 // Liveness gate: a pair is elided either when the Release is the
                 // temp's true last-use (the normal last-drop case), OR when the full
                 // path tail→intermediates→prefix is interference-free (`tail_clean &&
@@ -718,6 +721,33 @@ impl PostDom {
     fn idom(&self, b: BlockId) -> Option<BlockId> {
         self.idom_map.get(&b).copied()
     }
+}
+
+/// Does any block on a path from `from` to `to` (every block reachable from `from` without passing through `to`,
+/// off the post-dominator chain included, and `from` itself when a loop re-enters it) hold an instruction that may
+/// assign the mutable module slot / cell `temp` borrows, or change its container? The post-dominator walk only
+/// inspects the blocks every path crosses, so a loop body or a branch arm between a read and its release is invisible
+/// to it, yet an assignment there frees the value the elided reference was keeping alive.
+fn region_clobbers_borrowed_read(func: &LinFunction, from: BlockId, to: BlockId, temp: Temp) -> bool {
+    let succs: HashMap<BlockId, Vec<BlockId>> =
+        func.blocks.iter().map(|b| (b.id, terminator_successors(&b.terminator))).collect();
+    let by_id: HashMap<BlockId, &BasicBlock> = func.blocks.iter().map(|b| (b.id, b)).collect();
+    let mut seen: HashSet<BlockId> = HashSet::new();
+    let mut stack: Vec<BlockId> = succs.get(&from).cloned().unwrap_or_default();
+    while let Some(b) = stack.pop() {
+        if b == to || !seen.insert(b) {
+            continue;
+        }
+        if let Some(blk) = by_id.get(&b) {
+            if blk.instructions.iter().any(|i| slot_read_clobbered(temp, i) || view_call_clobbered(temp, i)) {
+                return true;
+            }
+        }
+        if let Some(ss) = succs.get(&b) {
+            stack.extend(ss.iter().copied());
+        }
+    }
+    false
 }
 
 /// Extract successor BlockIds from a terminator.
@@ -1886,6 +1916,9 @@ fn find_clonebox_release_cross_block(
 
         // Search for the Release at the start of this block.
         if let Some(release_pos) = find_release_at_block_start(dst, block, |_| false) {
+            if region_clobbers_borrowed_read(func, clone_block_id, next_id, dst) {
+                return None;
+            }
             return Some((idx, release_pos));
         }
 
