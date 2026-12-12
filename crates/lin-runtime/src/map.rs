@@ -1128,6 +1128,15 @@ pub(crate) unsafe fn lin_map_alloc_mixed(hint: u32, key_kind: u32) -> *mut LinMa
     m
 }
 
+/// Allocate a string-keyed `LinMap` already committed to string values, with its tables allocated, so the first
+/// insert takes the same fast path as the rest (a CSV row's `{ String: String }`).
+pub(crate) unsafe fn lin_map_alloc_str_values(hint: u32) -> *mut LinMap {
+    let m = lin_map_alloc(hint, KEY_KIND_STRING);
+    (*m).value_kind = crate::tagged::TAG_STR as u32;
+    ensure_capacity_slow(m);
+    m
+}
+
 /// A store into an immortal map (a module global's container) immortalises the stored value.
 #[cfg(feature = "shared-rc")]
 #[inline]
@@ -1152,7 +1161,9 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
         let payload = (*val).payload;
         let vk = (*map).value_kind;
         let khash = LinString::load_hash(key);
-        if vk == tag as u32 && khash != 0 && is_scalar_tag(tag) {
+        // A string value into a map already committed to strings is as cheap, bar one reference count, as a scalar.
+        let is_str = tag == crate::tagged::TAG_STR;
+        if vk == tag as u32 && khash != 0 && (is_scalar_tag(tag) || is_str) {
             debug_assert_eq!(slot_stride(vk), HOMO_STRIDE);
             let h2 = h2_of(khash);
             let ctrl = (*map).ctrl;
@@ -1162,6 +1173,11 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
             for _ in 0..=mask {
                 let c = *ctrl.add(idx);
                 if c == CTRL_EMPTY {
+                    // A store into an immortal map immortalises the value (`store_into_immortal`): leave that to the slow path.
+                    #[cfg(feature = "shared-rc")]
+                    if is_str && (*map).refcount >= crate::string::IMMORTAL_RC {
+                        break;
+                    }
                     if !over_load((*map).len + 1, (*map).cap) && (*map).len < (*map).cap_order {
                         let slot = slot_at(base, idx, HOMO_STRIDE);
                         *(*map).order.add((*map).len as usize) = key as u64;
@@ -1171,6 +1187,9 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
                             crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
                         }
                         lin_string_inc_ref(key);
+                        if is_str {
+                            lin_string_inc_ref(payload as *mut LinString);
+                        }
                         set_slot_key(slot, key as u64);
                         *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
                         (*map).len += 1;
@@ -1181,6 +1200,10 @@ pub unsafe extern "C" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val:
                 if c == h2 {
                     let slot = slot_at(base, idx, HOMO_STRIDE);
                     if string_key_eq(slot_key(slot) as *const LinString, key) {
+                        // Overwriting a string releases the old one: slow path.
+                        if is_str {
+                            break;
+                        }
                         *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
                         return;
                     }
@@ -2315,6 +2338,40 @@ mod tests {
         let ptr = str_key(s);
         let tv = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: ptr as u64 };
         (ptr, tv)
+    }
+
+    /// A string value into a map committed to strings: a fresh insert retains the value once, an overwrite
+    /// replaces it and releases the old one, and every value stays readable.
+    #[test]
+    fn string_values_insert_and_overwrite_balance_their_references() {
+        unsafe {
+            let m = lin_map_alloc_str_values(4);
+            let keys: Vec<*mut LinString> = (0..6).map(|i| str_key(&format!("k{i}"))).collect();
+            for &k in &keys {
+                crate::string::LinString::load_hash(k);
+                let _ = hash_string_key(k);
+            }
+            let vals: Vec<(*mut LinString, TaggedVal)> = (0..6).map(|i| str_tagged_val(&format!("v{i}"))).collect();
+            for (i, &k) in keys.iter().enumerate() {
+                lin_map_set(m, k, &vals[i].1);
+            }
+            assert_eq!((*m).len, 6);
+            for (i, &(v, _)) in vals.iter().enumerate() {
+                assert_eq!((*v).refcount, 2, "value {i} is held by the map and by this test");
+            }
+            let (repl, repl_tv) = str_tagged_val("replacement");
+            lin_map_set(m, keys[2], &repl_tv);
+            assert_eq!((*m).len, 6);
+            assert_eq!((*vals[2].0).refcount, 1, "the overwritten string was released");
+            assert_eq!((*repl).refcount, 2);
+            let got = lin_map_get(m, keys[2]);
+            assert_eq!((*got).payload, repl as u64);
+            lin_map_release(m);
+            for &(v, _) in &vals {
+                assert!((*v).refcount <= 1);
+            }
+            assert_eq!((*repl).refcount, 1);
+        }
     }
 
     /// ADR-092: a String-keyed source merged into an int-keyed map is a RUNTIME FAULT (an Error
