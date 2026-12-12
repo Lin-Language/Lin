@@ -263,3 +263,23 @@ fn test_values_stored_into_an_imported_val_container_survive_concurrent_reads() 
     );
     assert_eq!(run(&src), store_read_expected());
 }
+
+// #865: `async` flattens a nested promise at runtime, so awaiting `async(() => async(() => v))` is typed as the inner
+// value, at any nesting depth.
+#[test]
+fn test_await_of_a_nested_promise_is_typed_as_the_inner_value() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+val once: Int32 | Error = await(async(() => 7))
+val twice: Int32 | Error = await(async(() => async(() => 8)))
+val thrice: String | Error = await(async(() => async(() => async(() => "deep"))))
+print(toString(once))
+print(toString(twice))
+match await(async(() => async(() => 9)))
+  is Error => print("failed")
+  else => print("ok")
+print(thrice)
+"#);
+    assert_eq!(out, vec!["7", "8", "ok", "deep"]);
+}
