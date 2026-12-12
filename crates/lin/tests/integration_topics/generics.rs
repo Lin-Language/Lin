@@ -175,3 +175,55 @@ print("${e}")
     assert_eq!(out, vec!["boom"]);
 }
 
+// #840: `if n > 0 then n else 300` over a `Number` joined to the literal's Int32, truncating every wider
+// instantiation.
+#[test]
+fn test_number_branch_join_with_a_literal_keeps_the_instantiated_family() {
+    let dir = std::env::temp_dir().join(format!("lin_numjoin_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(
+        dir.join("lib.lin"),
+        "export val h = (n: Number) => if n > 0 then n else 300\n\
+         export val g = (n: Number) => if n > 0 then 300 else n\n",
+    )
+    .unwrap();
+    let main = format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ h, g }} from "{}/lib"
+val hl = (n: Number) => if n > 0 then n else 300
+val gl = (n: Number) => if n > 0 then 300 else n
+val f32: Float32 = 2.5
+val u64: UInt64 = 7
+val i8: Int8 = 5
+print(toString(hl(2.5)))
+print(toString(hl(-1.5)))
+print(toString(hl(5000000000i64)))
+print(toString(hl(f32)))
+print(toString(hl(u64)))
+print(toString(hl(i8)))
+print(toString(hl(-3)))
+print(toString(gl(2.5)))
+print(toString(gl(-2.5)))
+print(toString(gl(-5000000000i64)))
+print(toString(h(2.5)))
+print(toString(h(5000000000i64)))
+print(toString(h(f32)))
+print(toString(h(u64)))
+print(toString(g(-2.5)))
+print(toString(g(-5000000000i64)))
+print(toString(g(1)))
+print(toString(hl(2.5) + 0.25))
+"#,
+        dir.to_str().unwrap()
+    );
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        output,
+        vec![
+            "2.5", "300.0", "5000000000", "2.5", "7", "5", "300", "300.0", "-2.5", "-5000000000", "2.5", "5000000000",
+            "2.5", "7", "-2.5", "-5000000000", "300", "2.75"
+        ]
+    );
+}
