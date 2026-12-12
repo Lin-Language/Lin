@@ -744,9 +744,9 @@ import { toString } from "std/string"
 val run = (): Null =>
   val groups = [[10,11],[20,21],[30,31]]
   var g = 0
-  var out: AnyVal = []
+  var out: Int32[] = []
   ["a","b","c"].for(id =>
-    var sts: AnyVal = []
+    var sts: Int32[] = []
     if g < length(groups) then
       sts = groups[g]
       g = g + 1
@@ -771,9 +771,9 @@ import { toString } from "std/string"
 val run = (): Null =>
   val groups = [[10,11],[20,21],[30,31]]
   var g = 0
-  var out: AnyVal = []
+  var out: Int32[] = []
   ["a","b","c","d","e"].for(id =>
-    var sts: AnyVal = []
+    var sts: Int32[] = []
     if g < length(groups) then
       sts = groups[g]
       g = g + 1
@@ -814,7 +814,7 @@ import { push, length } from "std/array"
 import { toString } from "std/string"
 
 val acc: Int32[] = []
-val f = (a: AnyVal) => push(a, 1)
+val f = (a: Int32[]) => push(a, 1)
 f(acc)
 f(acc)
 print(toString(length(acc)))
@@ -4693,7 +4693,7 @@ fn test_val_bound_multiline_chain_in_fn_body() {
 import { toString } from "std/string"
 import { map, filter } from "std/iter"
 
-val f = (xs: AnyVal): AnyVal =>
+val f = (xs: Int32[]): Int32[] =>
   val ys = xs
     .map(x => x + 1)
     .filter(x => x > 2)
@@ -4707,7 +4707,7 @@ print(toString(f([1, 2, 3])))
 fn test_match_with_block_body() {
     let output = run(r#"import { print } from "std/io"
 
-val describe = (x: AnyVal): String =>
+val describe = (x: Int32 | String): String =>
   match x
     is Int32 =>
       val doubled = x * 2
@@ -8938,7 +8938,7 @@ import { toString } from "std/string"
 import { map } from "std/iter"
 import { for } from "std/iter"
 
-val process = (items: AnyVal): AnyVal =>
+val process = (items: Int32[]): Int32[] =>
   items.map(x => transform(x))
 
 val transform = (x: Int32): Int32 => x * 10
@@ -9826,7 +9826,7 @@ fn test_thread_pool_async() {
 import { toString } from "std/string"
 import { async, await, threadPool } from "std/async"
 
-val unwrap = (r: AnyVal): Int32 =>
+val unwrap = (r: Int32 | Error): Int32 =>
   match r
     is Error => 0
     else => r
@@ -12376,7 +12376,7 @@ import { toString } from "std/string"
 import { async, await } from "std/async"
 import { sleep, now } from "std/time"
 
-val unwrap = (r: AnyVal): Int32 =>
+val unwrap = (r: Int32 | Error): Int32 =>
   match r
     is Error => 0
     else => r
@@ -12555,7 +12555,7 @@ import { toString } from "std/string"
 import { await, threadPool, poolAsync } from "std/async"
 import { sleep, now } from "std/time"
 
-val unwrap = (r: AnyVal): Int32 =>
+val unwrap = (r: Int32 | Error): Int32 =>
   match r
     is Error => 0
     else => r
@@ -12593,7 +12593,7 @@ import { toString } from "std/string"
 import { await, threadPool, poolAsync } from "std/async"
 import { sleep, now } from "std/time"
 
-val unwrap = (r: AnyVal): Int32 =>
+val unwrap = (r: Int32 | Error): Int32 =>
   match r
     is Error => 0
     else => r
@@ -12984,7 +12984,7 @@ val dw = match readStream("{inp_s}")
   else => unwrapTw(readStream("{inp_s}").lines().dropWhile(l => length(l) == 2).reduce(0, (a, l) => a + 1))
 print("tw=${{tw}} dw=${{dw}}")
 
-val unwrapTw = (r: AnyVal): Int32 =>
+val unwrapTw = (r: Int32 | Error): Int32 =>
   match r
     is Error => -1
     else => r
@@ -13048,7 +13048,7 @@ val unwrapS = (r: AnyVal): String =>
   match r
     is Error => "err"
     else => r
-val unwrapB = (r: AnyVal): Boolean =>
+val unwrapB = (r: Boolean | Error): Boolean =>
   match r
     is Error => false
     else => r
@@ -14914,9 +14914,9 @@ val makeAdder = (): (Int32) => Int32 =>
   (x: Int32): Int32 => x + base
 val main = (): Null =>
   val add = makeAdder()
-  val row: AnyVal = { \"n\": 5 }
+  val row: { \"n\": Int32 } = { \"n\": 5 }
   var out: Int32 = 0
-  val g = (r: AnyVal): Null => out = r[\"n\"].add()
+  val g = (r: { \"n\": Int32 }): Null => out = r[\"n\"].add()
   g(row)
   print(toString(out))
 main()
