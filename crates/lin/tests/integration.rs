@@ -57755,6 +57755,79 @@ print(toString(build({n})))
     assert!(per_step <= 16.0, "{per_step} allocations per step (a re-projected chain costs hundreds)");
 }
 
+const IMPORTED_REPEATED_READ_LIB: &str = r#"import { length } from "std/array"
+export type Item = { "n": Int32, "s": String }
+export val pick = (m: { String: Item }, k: String): Int32 =>
+  val a = m[k]
+  val b = m[k]
+  match a
+    is Null => 0
+    else =>
+      match b
+        is Null => 0
+        else => a["n"] + b["n"] + length(a["s"])
+export val sumKeys = (m: { String: Int32 }, n: Int32): Int32 =>
+  val x = m["a"]
+  val y = m["b"]
+  val x2 = m["a"]
+  val y2 = m["b"]
+  (x ?? 0) + (y ?? 0) + (x2 ?? 0) + (y2 ?? 0) + n
+"#;
+
+const IMPORTED_REPEATED_READ_MAIN: &str = r#"import { print } from "std/io"
+import { pick, sumKeys, Item } from "./{LIB}"
+val m: { String: Item } = { "one": { "n": 5, "s": "abc" } }
+val c: { String: Int32 } = { "a": 1, "b": 2 }
+print(pick(m, "one"))
+print(pick(m, "none"))
+print(sumKeys(c, 10))
+"#;
+
+#[test]
+fn test_imported_module_repeated_map_reads_are_owned() {
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case_lib(IMPORTED_REPEATED_READ_MAIN, Some(IMPORTED_REPEATED_READ_LIB), asan, asan) {
+            assert_eq!(out, vec!["13", "0", "16"]);
+        }
+    }
+}
+
+/// An exported function of an imported module keeps its bounds check even when every call the module
+/// itself contains passes a non-negative index: other modules call it too (issue #597 review).
+#[test]
+fn test_imported_exported_function_keeps_its_bounds_check() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let lib_name = format!("lin_test_bounds_lib_{id}");
+    let lib_path = ws.join(format!("target/{lib_name}.lin"));
+    let src_path = ws.join(format!("target/lin_test_bounds_{id}.lin"));
+    let bin_path = ws.join(format!("target/lin_test_bounds_{id}"));
+    fs::write(&lib_path, r#"export val get = (i: Int32): Int32 =>
+  val a: Int32[] = [10, 20, 30]
+  if i < 3 then a[i] else -1
+export val internal = (): Int32 => get(1)
+"#).unwrap();
+    fs::write(&src_path, format!(r#"import {{ print }} from "std/io"
+import {{ get, internal }} from "./{lib_name}"
+print(internal())
+print(get(-1))
+"#)).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&lib_path);
+    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).lines().collect::<Vec<_>>(), vec!["20"]);
+    assert!(!run_out.status.success(), "get(-1) must fault, not read out of bounds");
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(stderr.contains("out of bounds"), "expected an out-of-bounds fault, got stderr:\n{stderr}");
+}
+
 /// #809: a `match` on a captured-cell `var` of a recursive sum whose variant has an `L | Null` child
 /// narrows the cell's node to the variant record. The conversion materialises the node into a fresh map
 /// (a fresh reference, like the other sum-to-record narrowings); the ownership pass modelled it as an
