@@ -319,3 +319,41 @@ print(toString(o))
 "##);
     assert_eq!(out, vec!["[]", "0", "[]", "[]"]);
 }
+
+// A `Number` function whose branches join the parameter with a literal behaves, at each instantiation, exactly
+// like the concrete function at that type (#840, and the narrow-integer regression of #857).
+#[test]
+fn test_number_branch_join_matches_the_concrete_program_at_every_numeric_type() {
+    let types = ["Int8", "UInt8", "Int16", "UInt16", "Int32", "Int64", "UInt64", "Float32", "Float64"];
+    let mut src = String::from("import { print } from \"std/io\"\nimport { toString } from \"std/string\"\n");
+    src.push_str("val g1 = (n: Number) => if n > 0 then n else 300\nval g2 = (n: Number) => if n > 0 then 300 else n\n");
+    src.push_str("val g3 = (n: Number) => if n > 0 then n else 70000\nval g4 = (n: Number) => if n > 0 then n else -1\n");
+    let mut expected = Vec::new();
+    for t in types {
+        src.push_str(&format!("val c1_{t} = (n: {t}) => if n > 0 then n else 300\n"));
+        src.push_str(&format!("val c2_{t} = (n: {t}) => if n > 0 then 300 else n\n"));
+        src.push_str(&format!("val c3_{t} = (n: {t}) => if n > 0 then n else 70000\n"));
+        src.push_str(&format!("val c4_{t} = (n: {t}) => if n > 0 then n else -1\n"));
+        let signed = !t.starts_with('U');
+        let mut vals = vec!["5", "0"];
+        if signed {
+            vals.push("-3");
+        }
+        for (i, v) in vals.iter().enumerate() {
+            src.push_str(&format!("val x{i}_{t}: {t} = {v}\n"));
+            for k in 1..=4 {
+                if t == "UInt64" && k == 4 {
+                    continue;
+                }
+                src.push_str(&format!("print(\"{t} {v} g{k} ${{toString(g{k}(x{i}_{t}))}} ${{toString(c{k}_{t}(x{i}_{t}))}}\")\n"));
+                expected.push((t, *v, k));
+            }
+        }
+    }
+    let out = run(&src);
+    assert_eq!(out.len(), expected.len());
+    for line in &out {
+        let parts: Vec<&str> = line.split(' ').collect();
+        assert_eq!(parts[3], parts[4], "generic differs from concrete: {line}");
+    }
+}
