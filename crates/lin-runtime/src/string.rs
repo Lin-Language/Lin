@@ -92,12 +92,26 @@ pub(crate) use {rc_dec_then, rc_inc};
 /// sees one and keeps the single immortal test.
 pub const SHARED_FLAG: u32 = 0xC000_0000;
 
+/// Read the refcount word at `rc`. Another thread may be changing a shared word with a CAS, so the shared
+/// runtime reads it atomically; the plain runtime has no concurrent writers.
+#[cfg(feature = "shared-rc")]
+#[inline(always)]
+pub unsafe fn rc_peek(rc: *const u32) -> u32 {
+    std::sync::atomic::AtomicU32::from_ptr(rc as *mut u32).load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(feature = "shared-rc"))]
+#[inline(always)]
+pub unsafe fn rc_peek(rc: *const u32) -> u32 {
+    *rc
+}
+
 /// Retain through the refcount word at `rc`: plain for a positive count, atomic for a shared value,
 /// untouched for an immortal one.
 #[cfg(feature = "shared-rc")]
 #[inline(always)]
 pub unsafe fn rc_retain_raw(rc: *mut u32) {
-    let v = *rc;
+    let v = rc_peek(rc);
     if (v as i32) >= 0 {
         *rc = v + 1;
     } else if v >= SHARED_FLAG {
@@ -135,7 +149,7 @@ unsafe fn rc_retain_atomic(rc: *mut u32) {
 #[cfg(feature = "shared-rc")]
 #[inline(always)]
 pub unsafe fn rc_release_raw(rc: *mut u32) -> bool {
-    let v = *rc;
+    let v = rc_peek(rc);
     if (v as i32) > 0 {
         *rc = v - 1;
         v == 1
