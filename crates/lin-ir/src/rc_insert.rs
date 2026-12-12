@@ -106,12 +106,17 @@ struct Knobs {
     force_untaken: Option<String>,
 }
 
+/// `LIN_RC_INSERT_CLASSES`: the number of classes the pass manages; unset or unparsable means all of them.
+pub(crate) fn classes_knob() -> Option<usize> {
+    std::env::var("LIN_RC_INSERT_CLASSES").ok().and_then(|v| v.parse().ok())
+}
+
 fn knobs() -> &'static Knobs {
     static K: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
     K.get_or_init(|| Knobs {
         only: std::env::var("LIN_RC_INSERT_ONLY").ok(),
         skip: std::env::var("LIN_RC_INSERT_SKIP").ok(),
-        classes: std::env::var("LIN_RC_INSERT_CLASSES").ok().and_then(|v| v.parse().ok()),
+        classes: classes_knob(),
         dump: std::env::var("LIN_RC_INSERT_DUMP").ok(),
         stats: std::env::var_os("LIN_RC_INSERT_STATS").is_some(),
         force_untaken: std::env::var("LIN_RC_INSERT_FORCE_UNTAKEN").ok(),
@@ -644,7 +649,7 @@ fn is_nullable_record(ty: &Type) -> bool {
 /// The types whose reference counts this pass manages: plain heap pointers (strings, arrays, records, maps, closures),
 /// raw nullable sealed records and raw sum / nullable sum nodes (null-guarded retain/release). Flat arrays stay with the
 /// lowerer for now.
-fn managed_ty(ty: &Type) -> bool {
+pub(crate) fn managed_ty(ty: &Type) -> bool {
     let c = lin_check::classify::classify(ty);
     c.is_plain_rc()
         || matches!(c, lin_check::classify::TypeClass::NullableRecord | lin_check::classify::TypeClass::NullableSum | lin_check::classify::TypeClass::Sum)
@@ -1064,13 +1069,10 @@ pub(crate) fn local_container(func: &LinFunction, container: Temp) -> bool {
     true
 }
 
-/// May `instr` change the container `container` a borrowed read points into (store over the slot the read points at,
-/// or run code that does)? A direct write through a value that may be the container (the same pointer, the same static
-/// type, or a type too loose to tell); a store into a cell or a module slot, or a call that may write the heap, unless
-/// the container is local to the function and not handed to the call. Calls proven to leave the heap alone
-/// (`Writes::call_leaves_heap`) and read-only intrinsics change nothing.
 /// A slot of this type holds only scalars and `Null`: storing into it overwrites the slot and releases nothing a
 /// container could be, so the store cannot change a container a borrowed read points into.
+/// (`rc_exact` shares this predicate: were it wrong, the verifier would stop reporting the clobber too, so ASan is the
+/// backstop for it.)
 pub(crate) fn scalar_only_slot(ty: &Type) -> bool {
     match ty {
         Type::Union(ms) => ms.iter().all(scalar_only_slot),
@@ -1078,6 +1080,11 @@ pub(crate) fn scalar_only_slot(ty: &Type) -> bool {
     }
 }
 
+/// May `instr` change the container `container` a borrowed read points into (store over the slot the read points at,
+/// or run code that does)? A direct write through a value that may be the container (the same pointer, the same static
+/// type, or a type too loose to tell); a store into a cell or a module slot, or a call that may write the heap, unless
+/// the container is local to the function and not handed to the call. Calls proven to leave the heap alone
+/// (`Writes::call_leaves_heap`) and read-only intrinsics change nothing.
 pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide::Writes, container: Temp, local: bool, instr: &Instruction) -> bool {
     use Instruction::*;
     let loose = |t: &Type| matches!(t, Type::TypeVar(_) | Type::Named(_) | Type::Union(_));
@@ -1786,18 +1793,11 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_yaml_stringify_all",
 ];
 
-/// True iff the packed-record literal defining `dst` stores `fields[i]`'s operand by taking over the
-/// operand's reference: the slot is a plain heap pointer slot (`String`, array, map, nested sealed
-/// record, nullable sealed record: the `Ptr` slots of codegen's `field_slot`, never a tagged or
-/// `SumNode` slot) and the operand already has the slot's exact representation, so codegen stores the
-/// pointer verbatim with no retain (`SlotStore { owned: true }`). Anything that converts (a
-/// projection, a union unbox) keeps the borrowing store. An earlier duplicate of a key is not stored
-/// at all (codegen keeps the last), so it is never a move.
-/// The pass, the verifier and codegen all call this, so they cannot disagree.
 /// Does the literal `dst = { fields }` take over the reference of its `i`th operand (the pass retains first when the
 /// operand is used again)? A sum node adopts the sum / nullable-sum children it is given (no retain at the store); a
 /// packed record takes over a value whose slot holds the same pointer (`record_literal_field_moves`); anything else
-/// (a map, a boxed object, the other fields) retains what it stores. Shared by the pass and the exact verifier.
+/// (a map, a boxed object, the other fields) retains what it stores. Shared by the pass and the exact verifier (a wrong
+/// answer here silences the verifier as well, so ASan is the backstop).
 pub fn record_literal_consumes_field(func: &LinFunction, dst: Temp, fields: &[(String, Temp)], i: usize) -> bool {
     if func.repr_of(dst).sumnode_sum_ty().is_some() {
         return matches!(
@@ -1808,6 +1808,14 @@ pub fn record_literal_consumes_field(func: &LinFunction, dst: Temp, fields: &[(S
     record_literal_field_moves(func, dst, fields, i)
 }
 
+/// True iff the packed-record literal defining `dst` stores `fields[i]`'s operand by taking over the
+/// operand's reference: the slot is a plain heap pointer slot (`String`, array, map, nested sealed
+/// record, nullable sealed record: the `Ptr` slots of codegen's `field_slot`, never a tagged or
+/// `SumNode` slot) and the operand already has the slot's exact representation, so codegen stores the
+/// pointer verbatim with no retain (`SlotStore { owned: true }`). Anything that converts (a
+/// projection, a union unbox) keeps the borrowing store. An earlier duplicate of a key is not stored
+/// at all (codegen keeps the last), so it is never a move.
+/// The pass, the verifier and codegen all call this, so they cannot disagree.
 pub fn record_literal_field_moves(func: &LinFunction, dst: Temp, fields: &[(String, Temp)], i: usize) -> bool {
     let (field, t) = (&fields[i].0, fields[i].1);
     if fields[i + 1..].iter().any(|(k, _)| k == field) {
@@ -3121,10 +3129,15 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                         across.set(c);
                     }
                     for c in across.iter() {
-                        if let Some(slot) = classes[c].root_slot {
-                            if writes.may_write(&func.temp_types, instr, slot) {
-                                classes[c].pinned = true;
+                        // (a view into the value of a slot read, `b["items"]`, is as valid as the slot read it borrows from)
+                        let mut cur = Some(c);
+                        while let Some(a) = cur {
+                            if let Some(slot) = classes[a].root_slot {
+                                if writes.may_write(&func.temp_types, instr, slot) {
+                                    classes[a].pinned = true;
+                                }
                             }
+                            cur = classes[a].parent;
                         }
                     }
                 }

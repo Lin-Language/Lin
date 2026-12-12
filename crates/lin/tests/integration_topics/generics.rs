@@ -115,3 +115,207 @@ print(toString(inner([true])))
     let (_, out) = run_with_spec_budget(src, "1");
     assert_eq!(out, vec!["1", "2", "12", "12", "12"]);
 }
+
+#[test]
+fn test_later_literal_argument_adopts_the_type_an_earlier_argument_bound() {
+    // `<T>(a: T, b: T)`: a fresh literal after `a` is checked against the `T` that `a` fixed, so it adopts that
+    // type instead of rebinding `T` to its own default (`String`, `Float64`, `Int32[]`).
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+val pick = <T>(a: T, b: T): T => b
+val wrapped = <T>(a: { "v": T }, b: T): T => b
+
+val bytes: UInt8[] = [1, 2]
+val tag: "error" | Null = null
+val half: Float32 = 0.5
+
+print(toString(length(pick(bytes, [7, 8, 9]))))
+print(toString(pick(tag, "error")))
+print(toString(wrapped({ "v": tag }, "error")))
+print(toString(wrapped({ "v": half }, 0.25)))
+print(toString(pick(bytes, [250, 251])[1]))
+"#);
+    assert_eq!(out, vec!["3", "error", "error", "0.25", "251"]);
+}
+
+#[test]
+fn test_incompatible_later_argument_is_still_an_error() {
+    let err = run_expect_err(r#"val pick = <T>(a: T, b: T): T => b
+val xs: String[] = ["x"]
+val bad = pick(xs, [1, 2])
+"#);
+    assert!(err.contains("Argument 1 has type"), "unexpected error: {err}");
+    let err = run_expect_err(r#"val pick = <T>(a: T, b: T): T => b
+val bad = pick(1, "a")
+"#);
+    assert!(err.contains("has type"), "unexpected error: {err}");
+}
+
+#[test]
+fn test_generic_union_param_binds_each_variant_from_a_tagged_union_argument() {
+    // `Result<T, E>` is a union of two records: `E` binds from the failure arm of the argument, so the call result
+    // is fully typed (`E` is `String`, not a free type variable).
+    let out = run(r#"import { print } from "std/io"
+
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+
+val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
+  match r
+    has { "type": "success", value } => { "type": "success", "value": f(value) }
+    else => { "type": "failure", "error": r["error"] }
+
+val id = <T>(x: T): T => x
+val dbl = (n: Int32): Int32 => n * 2
+val r: Result<Int32, String> = { "type": "failure", "error": "boom" }
+val e: String | Null = id(mapOk(r, dbl)["error"])
+print("${e}")
+"#);
+    assert_eq!(out, vec!["boom"]);
+}
+
+// #840: `if n > 0 then n else 300` over a `Number` joined to the literal's Int32, truncating every wider
+// instantiation.
+#[test]
+fn test_number_branch_join_with_a_literal_keeps_the_instantiated_family() {
+    let dir = std::env::temp_dir().join(format!("lin_numjoin_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(
+        dir.join("lib.lin"),
+        "export val h = (n: Number) => if n > 0 then n else 300\n\
+         export val g = (n: Number) => if n > 0 then 300 else n\n",
+    )
+    .unwrap();
+    let main = format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ h, g }} from "{}/lib"
+val hl = (n: Number) => if n > 0 then n else 300
+val gl = (n: Number) => if n > 0 then 300 else n
+val f32: Float32 = 2.5
+val u64: UInt64 = 7
+val i8: Int8 = 5
+print(toString(hl(2.5)))
+print(toString(hl(-1.5)))
+print(toString(hl(5000000000i64)))
+print(toString(hl(f32)))
+print(toString(hl(u64)))
+print(toString(hl(i8)))
+print(toString(hl(-3)))
+print(toString(gl(2.5)))
+print(toString(gl(-2.5)))
+print(toString(gl(-5000000000i64)))
+print(toString(h(2.5)))
+print(toString(h(5000000000i64)))
+print(toString(h(f32)))
+print(toString(h(u64)))
+print(toString(g(-2.5)))
+print(toString(g(-5000000000i64)))
+print(toString(g(1)))
+print(toString(hl(2.5) + 0.25))
+"#,
+        dir.to_str().unwrap()
+    );
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        output,
+        vec![
+            "2.5", "300.0", "5000000000", "2.5", "7", "5", "300", "300.0", "-2.5", "-5000000000", "2.5", "5000000000",
+            "2.5", "7", "-2.5", "-5000000000", "300", "2.75"
+        ]
+    );
+}
+
+/// A generic function named where the context fixes the function type (an annotated array literal, the
+/// branches of an annotated `if`, an annotated `val`, a call argument that is an array of them) is
+/// instantiated at that type.
+#[test]
+fn test_generic_function_value_is_instantiated_at_the_annotated_context() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter } from "std/iter"
+import { length } from "std/array"
+val isE = <T>(x: T): Boolean =>
+  match x
+    is Error => true
+    else => false
+val isBig = <T>(x: T): Boolean => true
+val q: ((Int32) => Boolean)[] = [isE, isBig]
+print(toString(q[0](1)))
+print(toString(q[1](1)))
+val c = true
+val p: (Int32) => Boolean = if c then isBig else isE
+print(toString(p(2)))
+val r: (String) => Boolean = isBig
+print(toString(r("a")))
+val callAll = (fs: ((Int32) => Boolean)[], n: Int32): Int32 => fs.filter(f => f(n)).length()
+print(toString(callAll([isE, isBig, isBig], 3)))
+"##);
+    assert_eq!(out, vec!["false", "true", "true", "true", "2"]);
+}
+
+#[test]
+fn test_generic_function_value_without_a_fixed_type_is_a_check_error() {
+    let prelude = r#"val isE = <T>(x: T): Boolean =>
+  match x
+    is Error => true
+    else => false
+"#;
+    for body in ["val q = [isE]\n", "val p = if true then isE else isE\n"] {
+        let err = run_expect_err(&format!("{prelude}{body}"));
+        assert!(err.contains("where its type parameters are not determined"), "{body}: got: {err}");
+        assert!(err.contains("annotate the target"), "{body}: got: {err}");
+    }
+}
+
+/// A generic function named where the context fixes its type: a function's declared return type (an array of
+/// function types, a function type given to branches), an assignment to an annotated `var`, a nullable function
+/// type (a binding, a parameter).
+#[test]
+fn test_generic_function_value_is_instantiated_in_return_assignment_and_nullable_positions() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+val isBig = <T>(x: T): Boolean => true
+val mk = (): ((Int32) => Boolean)[] => [isBig]
+print(toString(mk()[0](1)))
+var f: (Int32) => Boolean = isBig
+val c = true
+f = if c then isBig else isBig
+print(toString(f(2)))
+val nf: ((Int32) => Boolean) | Null = isBig
+val takes = (g: ((Int32) => Boolean) | Null): Boolean => g != null
+print(toString(takes(isBig)))
+val pick = (b: Boolean): (Int32) => Boolean => if b then isBig else isBig
+print(toString(pick(true)(3)))
+"##);
+    assert_eq!(out, vec!["true", "true", "true", "true"]);
+}
+
+/// A generic result whose type parameter is fixed only by a later use, by the enclosing return type, or not
+/// needed at all builds and runs (so `check` must not reject it).
+#[test]
+fn test_generic_call_result_fixed_by_context_is_not_rejected() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+val alloc = <T>(n: Int32): T[] => []
+val g = (): Int32[] =>
+  val a = alloc(3)
+  a
+val h = (): Int32 =>
+  val a = alloc(3)
+  length(a)
+val b: Int32[] = alloc(2)
+val outer = <U>(n: Int32): U[] =>
+  val a = alloc(n)
+  a
+val o: Int32[] = outer(2)
+print(toString(g()))
+print(toString(h()))
+print(toString(b))
+print(toString(o))
+"##);
+    assert_eq!(out, vec!["[]", "0", "[]", "[]"]);
+}

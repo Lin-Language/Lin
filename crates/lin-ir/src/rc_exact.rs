@@ -27,6 +27,11 @@
 //! pointer and share one count). A `Phi` moves the incoming reference into the phi's result when the
 //! incoming temp is dead afterwards, and otherwise gives the result a borrowed view.
 //!
+//! Several decisions are shared with `rc_insert` (and codegen) through one predicate (`scalar_only_slot`,
+//! `record_literal_consumes_field`, `field_get_fresh`, `index_instr_fresh`, ...) so the pass and the verifier cannot drift.
+//! The price is that a predicate that is wrong for both silences the verifier too: for those decisions the verifier is
+//! no independent check, and AddressSanitizer with leak detection (and the leak-count runtime) is the backstop.
+//!
 //! Gate: `LIN_VERIFY_RC=exact` reports and fails the build; `exact-report` only reports.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -459,6 +464,9 @@ struct Cx<'a> {
     writes: &'a crate::rc_elide::Writes,
     /// Each borrowed read out of a container: (the read, its container).
     views: Vec<(Temp, Temp)>,
+    /// Each read of a mutable module slot that holds a managed value: (the read, the slot). The slot owns the value, so
+    /// the read is only valid until something assigns that slot.
+    slot_views: Vec<(Temp, usize)>,
     /// The `Copy` / `Bind` / aliasing-`Coerce` class mates of each view, by class representative: the view is still
     /// needed while any of them is live, not only the read temp itself.
     view_mates: HashMap<Temp, Vec<Temp>>,
@@ -585,10 +593,20 @@ fn verify_fn_with(
         }
         m
     };
+    let slot_views: Vec<(Temp, usize)> = func
+        .blocks
+        .iter()
+        .flat_map(|b| b.instructions.iter())
+        .filter_map(|i| match i {
+            Instruction::GlobalValGet { dst, slot, ty, immutable: false } if is_tracked_temp(func, *dst) && crate::rc_insert::managed_ty(ty) => Some((*dst, *slot)),
+            _ => None,
+        })
+        .collect();
     let cx = Cx {
         func,
         writes,
         views,
+        slot_views,
         view_mates,
         local_containers,
         cls: std::cell::RefCell::new(cls0),
@@ -1302,6 +1320,17 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of t{} (no reference of its own) and is still needed at {instr:?}, which may change t{}", v.0, c.0, c.0));
             }
         }
+        // A read of a mutable module slot holds no reference of its own either: assigning that slot (here, or in code
+        // the instruction runs) frees the value the read points at.
+        for &(v, slot) in &cx.slot_views {
+            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v)))
+                && matches!(st.get(&cx.rep(v)), Some(Acct::View(0)))
+                && cx.live.is_live_before(block.id, k, v)
+                && cx.writes.may_write(&func.temp_types, instr, slot)
+            {
+                sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of module slot {slot} (no reference of its own) and is still needed at {instr:?}, which may assign it", v.0));
+            }
+        }
         // Reads of fully released values.
         match instr {
             Instruction::Release { .. }
@@ -1671,7 +1700,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
 pub fn report(module: &LinModule, where_: &str, fail: bool) {
     // The verifier models the plan `rc_insert` makes; with classes deliberately cut off
     // (`LIN_RC_INSERT_CLASSES`) the lowerer's fallback RC runs instead and there is no plan to check.
-    if std::env::var_os("LIN_RC_INSERT_CLASSES").is_some() {
+    if crate::rc_insert::classes_knob().is_some() {
         return;
     }
     let (violations, cov) = verify_module_with_coverage(module);
