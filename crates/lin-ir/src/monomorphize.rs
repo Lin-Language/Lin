@@ -186,7 +186,11 @@ struct GenericFn {
 /// Substitute quantified TypeVars throughout a type.
 fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
     match ty {
-        Type::TypeVar(id) => subs.get(id).cloned().unwrap_or_else(|| ty.clone()),
+        Type::TypeVar(id) => subs
+            .get(id)
+            .cloned()
+            .or_else(|| lin_check::widen::resolve_derived_tv(*id, |t| subs.get(&t).cloned()))
+            .unwrap_or_else(|| ty.clone()),
         Type::Array(t) => Type::Array(Box::new(subst_type(t, subs))),
         Type::Iterator(t) => Type::Iterator(Box::new(subst_type(t, subs))),
         Type::Shared(t) => Type::Shared(Box::new(subst_type(t, subs))),
@@ -5423,20 +5427,6 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
                 *result_type = lt;
             } else if rt.is_numeric() && lt.is_any_val() {
                 *result_type = rt;
-            }
-        }
-    }
-
-    // A branch join of a `Number` var and a concrete numeric (`if n > 0 then n else 300`) was recorded as the var;
-    // once both branches are concrete the result is what the concrete program's join gives: the branch type the
-    // other one is assignable to.
-    if let TypedExpr::If { then_br, else_br, result_type, .. } = expr {
-        let (tt, et) = (then_br.ty(), else_br.ty());
-        if tt != et && tt.is_numeric() && et.is_numeric() && result_type.is_numeric() {
-            if lin_check::compat::is_compatible(&tt, &et) {
-                *result_type = et;
-            } else if lin_check::compat::is_compatible(&et, &tt) {
-                *result_type = tt;
             }
         }
     }

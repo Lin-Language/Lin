@@ -400,7 +400,11 @@ pub(crate) fn occurs_in(id: u32, ty: &Type, subs: &std::collections::HashMap<u32
 /// Apply collected substitutions to a type.
 pub(crate) fn apply_type_subs(ty: &Type, subs: &std::collections::HashMap<u32, Type>) -> Type {
     match ty {
-        Type::TypeVar(id) => subs.get(id).cloned().unwrap_or_else(|| ty.clone()),
+        Type::TypeVar(id) => subs
+            .get(id)
+            .cloned()
+            .or_else(|| crate::widen::resolve_derived_tv(*id, |t| subs.get(&t).cloned()))
+            .unwrap_or_else(|| ty.clone()),
         Type::Array(t) => Type::Array(Box::new(apply_type_subs(t, subs))),
         Type::Iterator(t) => Type::Iterator(Box::new(apply_type_subs(t, subs))),
         Type::Shared(t) => Type::Shared(Box::new(apply_type_subs(t, subs))),
