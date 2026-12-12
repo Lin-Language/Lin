@@ -164,7 +164,7 @@ type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "er
 val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
   match r
     has { "type": "success", value } => { "type": "success", "value": f(value) }
-    else => { "type": "failure", "error": r["error"] }
+    has { "type": "failure", error } => { "type": "failure", "error": error }
 
 val id = <T>(x: T): T => x
 val dbl = (n: Int32): Int32 => n * 2

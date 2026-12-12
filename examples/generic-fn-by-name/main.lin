@@ -7,7 +7,7 @@ import { sortBy } from "std/array"
 
 val isPresent = <T>(x: T): Boolean => x != null
 val key = <T>(x: T): T => x
-val plus = <T>(a: T, b: T): T => a + b
+val plus = (a: Number, b: Number): Number => a + b
 val show = <T>(x: T): String => toString(x)
 
 val main = (): Null =>
