@@ -1693,7 +1693,9 @@ impl<'ctx> Codegen<'ctx> {
                     // Materialize from the REPR's fields (not the static `fill_ty`, which may be a
                     // `Named`/`TypeVar` that `box_value` would not recognise as a packed struct).
                     let packed_fields = arg_reprs.get(1).and_then(|r| r.packed_struct_fields()).cloned();
+                    let raw_nr_fill = Self::arg_is_raw_nullable_record(arg_reprs, 1) && fill_val.is_pointer_value();
                     let boxed_packed_fill = match packed_fields {
+                        _ if raw_nr_fill => Some(self.box_value_repr(fill_val, &fill_ty, true).into_pointer_value()),
                         Some(fields) if fill_val.is_pointer_value() => {
                             let obj = self.sealed_materialize_to_map(fill_val, &fields);
                             Some(self.builder.call(self.rt.box_map, &[obj.into()], "ir_fill_boxmap")
