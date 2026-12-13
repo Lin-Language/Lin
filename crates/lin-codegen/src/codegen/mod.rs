@@ -226,9 +226,6 @@ pub struct Codegen<'ctx> {
     /// `LIN_VERIFY_IMMUT`: the keys (`lin_ir::immut`) of the layouts inferred immutable. `Some` only in
     /// that mode, where every record field write checks the written object's layout against it.
     pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
-    /// The field load being compiled reads an immutable layout through a pointer that is not reused storage, so
-    /// it is marked `!invariant.load` (see `sealed_field_get`).
-    pub(crate) invariant_field_read: bool,
 }
 
 /// The CPU the object code is tuned for: the host's, or `x86-64-v3` (AVX2) under `LIN_NO_AVX512=1`, so a
@@ -321,7 +318,6 @@ impl<'ctx> Codegen<'ctx> {
             import_ret_alias: HashMap::new(),
             rc_untaken: Vec::new(),
             verify_immut: None,
-            invariant_field_read: false,
         }
     }
 
@@ -1428,15 +1424,6 @@ impl<'ctx> Codegen<'ctx> {
             // entry allocas): calls to the inlinable `alwaysinline` `lin_get_tag`/`lin_unbox_*`
             // definitions must carry a `!dbg` when the caller has a subprogram.
             self.set_fallback_debug_location(func.id);
-            // `LIN_INVARIANT_LOADS=1` (off by default: no measured gain): a field load from an immutable layout
-            // is marked `!invariant.load`. Only where its pointer is never re-initialised: a function that builds
-            // a record into reused storage (an escape-proved stack record, a destination-passing shell, a
-            // by-value temp) gets no such loads at all.
-            let invariant_loads = module.immutable.is_some()
-                && std::env::var_os("LIN_INVARIANT_LOADS").is_some()
-                && !func.name.as_deref().is_some_and(|n| n.ends_with("$dps"))
-                && !func.repr.iter().any(|r| r.is_copy())
-                && !func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, lir::Instruction::MakeObject { stack: true, .. }));
             // VA.1 CPR: true when this function was declared with a flat `{ i1, i64 }` return type.
             let is_flat_union_fn = self.flat_union_return_fns.contains(&func.id);
 
@@ -1761,6 +1748,7 @@ impl<'ctx> Codegen<'ctx> {
             let mut copy_phis_pending: Vec<lir::Temp> = Vec::new();
             let mut tco_copy_in: StdMap<usize, PointerValue<'ctx>> = StdMap::new();
             let mut copy_skip = 0usize;
+            let copy_use_counts: StdMap<lir::Temp, usize> = if func.repr.iter().any(|r| r.is_copy()) { Self::temp_use_counts(func) } else { StdMap::new() };
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -3250,16 +3238,6 @@ impl<'ctx> Codegen<'ctx> {
                             // otherwise fall through to the boxed `LinObject` path. (Oracle-proven byte
                             // identical to the former `sealed_scalar_fields(ty) && all_present` gate.)
                             let repr = func.repr_of(*dst);
-                            // UNBOXED SUM TYPE (unboxed-sumtype Stage 1): when the pass labelled this
-                            // temp `Packed(SumNode)`, construct a `SumNode` directly — store the
-                            // inline variant tag + each scalar payload field by offset (no string keys,
-                            // no box). The variant is identified by the literal's discriminant value,
-                            // which is the `StrLit` static type of the discriminant field's temp.
-                            //
-                            // NOTE: currently INERT — `repr::type_seed`/`make_object_repr` do not yet
-                            // emit `Packed(SumNode)` (the seed is gated off pending the call ABI), so
-                            // this branch is never taken on the present corpus. It is the wired
-                            // construct site the ABI follow-up flips on by enabling the seed.
                             // By-value storage a `$copy` entry fills in.
                             if let (Some(layout), true) = (repr.copy_layout(), fields.is_empty() && spreads.is_empty() && computed_fields.is_empty()) {
                                 let storage = self.copy_storage(layout, llvm_fn);
@@ -3267,22 +3245,22 @@ impl<'ctx> Codegen<'ctx> {
                                 continue;
                             }
                             if let Some(layout @ lin_ir::repr::Layout::SumNode { sum_ty }) = repr.copy_layout() {
-                                let disc_key = Self::sum_type_discriminant(sum_ty).expect("a by-value sum has a discriminant");
-                                let disc_val = fields
-                                    .iter()
-                                    .find_map(|(k, t)| match func.temp_types.get(t) {
-                                        Some(Type::StrLit(s)) if k == &disc_key => Some(s.clone()),
-                                        _ => None,
-                                    })
-                                    .expect("a by-value sum literal names its variant");
-                                let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type)> = fields
-                                    .iter()
-                                    .filter_map(|(k, t)| temp_map.get(t).map(|v| (k.clone(), *v, func.temp_types.get(t).cloned().unwrap_or(Type::Null))))
-                                    .collect();
-                                let node = self.sumnode_construct_copy(layout, &disc_val, &field_vals, llvm_fn);
-                                temp_map.insert(*dst, node.into());
-                                continue;
+                                // `lin_ir::copy` only leaves a literal that names its variant to be built in place.
+                                if let Some(disc_val) = lin_ir::copy::sum_literal_variant(func, sum_ty, fields) {
+                                    let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type)> = fields
+                                        .iter()
+                                        .filter_map(|(k, t)| temp_map.get(t).map(|v| (k.clone(), *v, func.temp_types.get(t).cloned().unwrap_or(Type::Null))))
+                                        .collect();
+                                    let node = self.sumnode_construct_copy(layout, &disc_val, &field_vals, llvm_fn);
+                                    temp_map.insert(*dst, node.into());
+                                    continue;
+                                }
                             }
+                            // UNBOXED SUM TYPE (unboxed-sumtype Stage 1): when the pass labelled this
+                            // temp `Packed(SumNode)`, construct a `SumNode` directly — store the
+                            // inline variant tag + each scalar payload field by offset (no string keys,
+                            // no box). The variant is identified by the literal's discriminant value,
+                            // which is the `StrLit` static type of the discriminant field's temp.
                             if let Some(sum_ty) = repr.sumnode_sum_ty() {
                                 let sum_ty = sum_ty.clone();
                                 if let Some(disc_key) = Self::sum_type_discriminant(&sum_ty) {
@@ -3821,7 +3799,7 @@ impl<'ctx> Codegen<'ctx> {
                                     // skipped.
                                     let fused = match (block.instructions.get(instr_idx + 1), block.instructions.get(instr_idx + 2)) {
                                         (Some(Instruction::CopyOut { dst: by_value, src, .. }), Some(Instruction::Release { val, .. }))
-                                            if src == dst && val == dst && Self::temp_use_count(func, *dst) == 2 =>
+                                            if src == dst && val == dst && copy_use_counts.get(dst) == Some(&2) =>
                                         {
                                             let layout = func.repr_of(*by_value).copy_layout().cloned().expect("CopyOut into a temp that is not by-value");
                                             let storage = self.copy_storage(&layout, llvm_fn);
@@ -3895,9 +3873,7 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::FieldGet { dst, object, field, obj_ty, result_ty } => {
                             if let Some(&obj_v) = temp_map.get(object) {
                                 let obj_repr = func.repr_of(*object);
-                                self.invariant_field_read = invariant_loads && module.immutable_value(obj_ty);
                                 let result = self.compile_ir_field_get(obj_v, field, obj_ty, result_ty, &obj_repr);
-                                self.invariant_field_read = false;
                                 temp_map.insert(*dst, result);
                             }
                         }

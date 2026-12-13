@@ -255,7 +255,7 @@ Only types that participate in RC (`Str`, `Array`, `Object`, `Function`) are can
 
 ### Immutability inference (`immut.rs`, ADR-146)
 
-A whole-program analysis, run once every module is lowered and before the pass pipeline (`immutability_facts` in `lin-compile`): which record layouts can no instruction of the program write a field of after construction. The result (`immut::Facts`, on `LinModule::immutable`) is read by the ownership passes, by `redundant_read` and by codegen.
+A whole-program analysis, run once every module is lowered and before the pass pipeline (`immutability_facts` in `lin-compile`): which record layouts can no instruction of the program write a field of after construction. The result (`immut::Facts`, on `LinModule::immutable`) is read by the ownership passes, by `redundant_read` and by `copy`.
 
 - **Units.** A *layout* is a physical record form: a packed record keyed by `Codegen::record_layout_key` (the named-descriptor rows, with a nested record spelled by its own key), a sum node type keyed by its root sum, or a map-backed object (tracked, never immutable). A *box* is a dynamic slot: the class of one dynamically typed temp, one boxed union type, or `Dyn`, every dynamic slot in the heap.
 - **Flow.** Every def-use edge of every instruction is a flow between two static types. Same key: nothing. Record to record of another key: a copy when it is a `Coerce` the conversion table converts, otherwise the two layouts are aliased. Record into a box: the layout is held by the box (boxing is by pointer). Dynamic temps are linked by directed edges (value, read-out-of, stored-into); a class that is stored into is merged with the classes its value came from. A value that reaches a heap slot of dynamic type, a capture, an indirect call or code the analysis cannot see joins `Dyn`, and everything reachable from a record in `Dyn` is in `Dyn`.
@@ -267,9 +267,8 @@ Consumers:
 - `rc_insert::immutable_pinned`: a borrowed read out of an immutable record whose own lifetime depends on no other container (a parameter, a literal, an immutable module `val`, a field of such a record) stays valid across any call or store, so it needs no reference of its own. `rc_exact` applies the same rule.
 - `redundant_read`: a field read of an immutable, pinned record stays available across calls and stores in its block.
 - `copy`: an immutable all-scalar record or sum is held by value (next section).
-- With `LIN_INVARIANT_LOADS=1` codegen marks the field load `!invariant.load` (off by default: no measured gain), except in a function that builds a record into reused storage (an escape-proved stack record, a destination-passing shell, a by-value temp: the same address is initialised again on the next iteration).
 
-Flags: `LIN_IMMUT_REPORT=1` lists every layout that is not immutable with the first write that reaches it (reason, module, line, function), and every immutable all-scalar layout. `LIN_NO_IMMUT=1` turns the analysis and its consumers off. `LIN_VERIFY_IMMUT=1` is the run-time verifier (see the safety nets below).
+Flags: `LIN_IMMUT_REPORT=1` lists every layout that is not immutable with the first write that reaches it (reason, module, line, function), and every immutable all-scalar layout. `LIN_NO_IMMUT=1` turns the analysis and its consumers off. `LIN_VERIFY_IMMUT=1` is the run-time verifier (see the safety nets below); only the values `1` and `force` turn it on.
 
 ### Copy records (`copy.rs`, ADR-147)
 

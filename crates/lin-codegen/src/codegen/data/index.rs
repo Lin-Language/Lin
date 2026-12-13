@@ -2264,11 +2264,6 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_fld_p")
         };
         let loaded = self.builder.load(llvm_fld, p, "sealed_fld");
-        if self.invariant_field_read {
-            if let Some(load) = inkwell::values::BasicValue::as_instruction_value(&loaded) {
-                let _ = load.set_metadata(self.context.metadata_node(&[]), self.context.get_kind_id("invariant.load"));
-            }
-        }
         // The declared result_ty may be a wider numeric than the stored field (e.g. field Int32
         // read into an Int64 slot); reconcile via the standard coerce.
         // For pure-IntLit-union: fld_ty == result_ty (both Union) so coerce is skipped — raw i32

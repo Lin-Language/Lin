@@ -1,6 +1,6 @@
 // Micro: records of 2, 3, 4 and 6 words passed to and returned from a non-inlined (recursive) call.
-// `LIN_COPY_MAX_FIELDS=<n>` moves the by-value limit, `LIN_NO_COPY=1` passes every width by reference:
-// by value is faster at every one of these widths (issue #885, docs/PERFORMANCE.md 5.34).
+// `LIN_COPY_MAX_FIELDS=<n>` moves the by-value limit, `LIN_NO_COPY=1` passes every width by reference
+// (issue #885).
 import { print } from "std/io"
 import { toString } from "std/string"
 import { for, range } from "std/iter"

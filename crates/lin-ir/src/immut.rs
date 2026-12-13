@@ -1233,11 +1233,10 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
                             let mut unresolved: Option<&str> = None;
                             let mut opaque = false;
                             match callee {
-                                CallTarget::Direct(id) => {
-                                    if let Some(fi) = by_id.get(id) {
-                                        targets.push((mi, *fi));
-                                    }
-                                }
+                                CallTarget::Direct(id) => match by_id.get(id) {
+                                    Some(fi) => targets.push((mi, *fi)),
+                                    None => opaque = true,
+                                },
                                 CallTarget::Named(n) => match by_name.get(n.as_str()) {
                                     Some(v) => targets.extend(v.iter().copied()),
                                     None => unresolved = Some(n.as_str()),
@@ -1330,6 +1329,14 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
                                         }
                                     }
                                 }
+                            } else {
+                                // A body the analysis cannot see may do anything with what it captures.
+                                for c in captures {
+                                    st.to_global(&tr(c));
+                                    st.escape(&tt(c));
+                                }
+                                st.to_global(&tr(dst));
+                                st.escape(&tt(dst));
                             }
                         }
                         Instruction::MakeNamedClosure { dst, sym, ty } => {
@@ -1855,5 +1862,99 @@ fn intrinsic_flow(st: &mut State, intrinsic: &Intrinsic, a: &[TRef], d: &TRef, s
                 st.parametric(&tys);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record() -> Type {
+        Type::Object { fields: IndexMap::from([("x".to_string(), Type::Int64)]), sealed: true, name: None }
+    }
+
+    fn key(fields: &IndexMap<String, Type>) -> String {
+        fields.keys().cloned().collect::<Vec<_>>().join(",")
+    }
+
+    fn func(id: u32, name: &str, instructions: Vec<Instruction>, temps: Vec<(u32, Type)>) -> LinFunction {
+        LinFunction {
+            id: FuncId(id),
+            name: Some(name.into()),
+            params: Vec::new(),
+            is_closure: false,
+            ret_ty: Type::Null,
+            param_conventions: Vec::new(),
+            ret_convention: Convention::Own,
+            blocks: vec![BasicBlock { id: BlockId(0), label: None, instructions, terminator: Terminator::Return(None), span: None, instr_spans: Vec::new() }],
+            temp_count: temps.len() as u32,
+            temp_types: temps.into_iter().map(|(t, ty)| (Temp(t), ty)).collect(),
+            intrinsic_slots: HashMap::new(),
+            repr: Vec::new(),
+            coverage_origin: None,
+            substr_fuse: HashMap::new(),
+            getset_fuse: HashSet::new(),
+            rc_inserted: false,
+            read_parent: HashMap::new(),
+            tco_exact_slots: Vec::new(),
+            consumed_global_slots: Vec::new(),
+            alias_boxes: Default::default(),
+            ret_may_alias: false,
+            rc_taken: Default::default(),
+        }
+    }
+
+    /// A function that writes a field of a dynamic value it got from code the analysis cannot see.
+    fn dynamic_writer() -> LinFunction {
+        func(
+            1,
+            "writer",
+            vec![
+                Instruction::Call { dst: Temp(0), callee: CallTarget::Named("somewhere".into()), args: vec![], ret_ty: ANY },
+                Instruction::Const { dst: Temp(1), val: Const::Str("x".into()) },
+                Instruction::Const { dst: Temp(2), val: Const::Int(1, Type::Int64) },
+                Instruction::IndexSet { object: Temp(0), key: Temp(1), value: Temp(2), obj_ty: ANY, key_ty: Type::Str, val_ty: Type::Int64, nonneg: false, proven_inbounds: false },
+            ],
+            vec![(0, ANY), (1, Type::Str), (2, Type::Int64)],
+        )
+    }
+
+    fn immutable_with(holder: Vec<Instruction>, temps: Vec<(u32, Type)>) -> bool {
+        let module = LinModule {
+            functions: vec![func(0, "holder", holder, temps), dynamic_writer()],
+            global_fn_slots: HashMap::new(),
+            intrinsics: HashMap::new(),
+            default_descriptors: HashMap::new(),
+            heap_facts: None,
+            immutable: None,
+        };
+        let analysis = analyze(&[ModuleInput { path: "t", module: &module }], &Options { record_key: key, user_foreign: HashSet::new(), debug: false });
+        analysis.facts(key).immutable_value(&record())
+    }
+
+    fn literal() -> Instruction {
+        Instruction::MakeObject { dst: Temp(1), fields: vec![("x".into(), Temp(0))], spreads: vec![], computed_fields: vec![], order: vec![], ty: record(), stack: false }
+    }
+
+    fn x() -> Instruction {
+        Instruction::Const { dst: Temp(0), val: Const::Int(7, Type::Int64) }
+    }
+
+    #[test]
+    fn a_record_nothing_hands_on_is_immutable() {
+        assert!(immutable_with(vec![x(), literal()], vec![(0, Type::Int64), (1, record())]));
+    }
+
+    #[test]
+    fn a_direct_call_of_an_unknown_function_is_opaque() {
+        let call = Instruction::Call { dst: Temp(2), callee: CallTarget::Direct(FuncId(99)), args: vec![Temp(1)], ret_ty: Type::Null };
+        assert!(!immutable_with(vec![x(), literal(), call], vec![(0, Type::Int64), (1, record()), (2, Type::Null)]));
+    }
+
+    #[test]
+    fn a_closure_over_an_unknown_function_lets_its_captures_escape() {
+        let ty = Type::func(vec![], Type::Null);
+        let closure = Instruction::MakeClosure { dst: Temp(2), func: FuncId(99), captures: vec![Temp(1)], capture_kinds: vec![], ret_ty: ty.clone() };
+        assert!(!immutable_with(vec![x(), literal(), closure], vec![(0, Type::Int64), (1, record()), (2, ty)]));
     }
 }

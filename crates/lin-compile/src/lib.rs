@@ -468,8 +468,8 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         // these. `=force` claims every layout immutable (a self-test that the check fires).
         match std::env::var("LIN_VERIFY_IMMUT").as_deref() {
             Ok("force") => cg.verify_immut = immutable.as_ref().map(|f| std::sync::Arc::new(f.all.clone())),
-            Ok(_) => cg.verify_immut = immutable.as_ref().map(|f| std::sync::Arc::new(f.immutable.clone())),
-            Err(_) => {}
+            Ok("1") => cg.verify_immut = immutable.as_ref().map(|f| std::sync::Arc::new(f.immutable.clone())),
+            _ => {}
         }
         // Hold immutable all-scalar records and sums by value (`lin_ir::copy`). It runs on every module before
         // the whole-program facts below are computed and before ownership insertion.

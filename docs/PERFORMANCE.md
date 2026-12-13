@@ -1410,7 +1410,7 @@ Why: the loads these consumers remove are few. A hot record field read is alread
 
 The analysis costs a few milliseconds per build (0.1 s on RAPTOR with a debug-profile compiler).
 
-(The load marking is now off by default, `LIN_INVARIANT_LOADS=1`; `LIN_NO_INVARIANT_LOADS` is gone.)
+(The `!invariant.load` consumer and its flag were removed afterwards: no gain here, and unsound once a callee is inlined into a loop that rebuilds the record in a reused stack slot; ADR-146.)
 
 ### 5.34 Copy records: immutable all-scalar records and sums held by value (issue #885, ADR-147) — 2026-12-13
 

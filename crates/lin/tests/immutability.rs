@@ -4,7 +4,7 @@
 // found written, and why) and `LIN_VERIFY_IMMUT=1` (the binary aborts on a field write to a layout the
 // analysis called immutable), then run. A case states which layouts must be reported written and which
 // must not; the run must finish without a violation. The programs cover every crossing that shares a
-// record instead of copying it, and the four mistakes found while the analysis was designed:
+// record instead of copying it, and four rules an analysis of this kind must not get wrong:
 //
 // - a layout key finer than the runtime's alias test for a sum-typed field (`sum_field_spelling`);
 // - joining unrelated dynamic values through a box that cannot hold a record

@@ -53,10 +53,8 @@ use crate::ir::*;
 use crate::liveness::instr_use_def;
 use crate::repr::{Layout, Repr};
 
-/// The most fields (a variant's discriminant included) a layout held by value may have. Every field
-/// is at most a word and a snapshot loads all of them, so the limit keeps a value within a cache
-/// line. `benchmarks/micro_copy_width.lin` measures by value against by reference per width: by
-/// value was faster at every width tried (2 to 16 words), so the limit is not a measured cliff.
+/// The most fields (a variant's discriminant included) a layout held by value may have: every field
+/// is at most a word and a snapshot loads all of them, so a value stays within a cache line.
 pub const DEFAULT_MAX_FIELDS: usize = 8;
 
 fn max_fields() -> usize {
@@ -189,9 +187,26 @@ fn has_heap_def_slot(instr: &Instruction) -> bool {
     )
 }
 
-/// A record literal that codegen can build straight into by-value storage.
-fn is_plain_literal(instr: &Instruction) -> bool {
-    matches!(instr, Instruction::MakeObject { spreads, computed_fields, .. } if spreads.is_empty() && computed_fields.is_empty())
+/// The variant a literal of the sum `sum_ty` builds, when its discriminant field is a string literal.
+pub fn sum_literal_variant(func: &LinFunction, sum_ty: &Type, fields: &[(String, Temp)]) -> Option<String> {
+    let disc = Type::sum_type_discriminant(&Type::sum_canon(sum_ty))?;
+    fields.iter().find_map(|(k, t)| match func.temp_types.get(t) {
+        Some(Type::StrLit(s)) if *k == disc => Some(s.clone()),
+        _ => None,
+    })
+}
+
+/// A record literal that codegen can build straight into by-value storage: no spread or computed
+/// key, and for a sum a variant known from the literal itself.
+fn is_plain_literal(func: &LinFunction, instr: &Instruction) -> bool {
+    let Instruction::MakeObject { dst, fields, spreads, computed_fields, .. } = instr else { return false };
+    if !spreads.is_empty() || !computed_fields.is_empty() {
+        return false;
+    }
+    match func.repr.get(dst.0 as usize) {
+        Some(Repr::Packed(Layout::SumNode { sum_ty }) | Repr::Copy(Layout::SumNode { sum_ty })) => sum_literal_variant(func, sum_ty, fields).is_some(),
+        _ => true,
+    }
 }
 
 fn is_carry(instr: &Instruction) -> bool {
@@ -416,7 +431,7 @@ fn returned(f: &LinFunction, eligible: &Eligible) -> Option<Returned> {
     let mut calls = Vec::new();
     for instr in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
         match instr {
-            Instruction::MakeObject { dst, .. } if is_plain_literal(instr) && roots.contains(&uf.find(*dst)) => literal = true,
+            Instruction::MakeObject { dst, .. } if is_plain_literal(f, instr) && roots.contains(&uf.find(*dst)) => literal = true,
             Instruction::Call { dst, callee, .. } if !matches!(callee, CallTarget::Indirect(_)) && roots.contains(&uf.find(*dst)) => calls.push(callee.clone()),
             _ => {}
         }
@@ -516,7 +531,7 @@ fn apply(func: &mut LinFunction, module: usize, mut v: Verdict, index: &Index, e
                 }
             }
             let instr = &func.blocks[bi].instructions[ii];
-            let split = !is_carry(instr) && !is_plain_literal(instr);
+            let split = !is_carry(instr) && !is_plain_literal(func, instr);
             let dst = if split { heap_def_slot(&mut func.blocks[bi].instructions[ii].clone()).copied() } else { None };
             if let Some(dst) = dst.filter(|d| func.repr[d.0 as usize].is_copy()) {
                 let Repr::Copy(layout) = func.repr[dst.0 as usize].clone() else { unreachable!() };

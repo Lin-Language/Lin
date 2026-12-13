@@ -135,15 +135,16 @@ impl<'ctx> Codegen<'ctx> {
         node
     }
 
-    /// How many times `t` is used in `func` (instruction operands and terminators).
-    pub(crate) fn temp_use_count(func: &lin_ir::ir::LinFunction, t: lin_ir::ir::Temp) -> usize {
-        func.blocks
-            .iter()
-            .map(|b| {
-                b.instructions.iter().map(|i| lin_ir::liveness::instr_use_def(i).0.iter().filter(|u| **u == t).count()).sum::<usize>()
-                    + lin_ir::liveness::terminator_uses(&b.terminator).iter().filter(|u| **u == t).count()
-            })
-            .sum()
+    /// How many times each temp of `func` is used (instruction operands and terminators).
+    pub(crate) fn temp_use_counts(func: &lin_ir::ir::LinFunction) -> std::collections::HashMap<lin_ir::ir::Temp, usize> {
+        let mut counts = std::collections::HashMap::new();
+        for b in &func.blocks {
+            let uses = b.instructions.iter().flat_map(|i| lin_ir::liveness::instr_use_def(i).0).chain(lin_ir::liveness::terminator_uses(&b.terminator));
+            for u in uses {
+                *counts.entry(u).or_insert(0) += 1;
+            }
+        }
+        counts
     }
 
     /// Copy every pending by-value phi's staged value into the phi's own storage (once the block's
