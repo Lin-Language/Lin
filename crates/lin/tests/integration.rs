@@ -4290,30 +4290,88 @@ ds({})
 fn test_flat_array_index_set_inline() {
     // The flat-scalar index-assign (`arr[i] = x`) is INLINED in codegen when the element type is a
     // flat scalar AND the value type matches it: a bounds-checked raw store instead of boxing +
-    // the cross-staticlib `lin_array_set`. OOB and negative indices must stay byte-identical to the
-    // runtime: OOB is a SILENT no-op (array set never faults, spec §6.1) and `arr[-1]` addresses
-    // the last element. Cover Int32 and Float64, the in-bounds store, the negative-index store, and
-    // an out-of-bounds store (must not corrupt or fault). Read every slot back.
+    // the cross-staticlib `lin_array_set`. A store past the end is a silent no-op. Cover Int32 and
+    // Float64, the in-bounds store and an out-of-bounds store (must not corrupt or fault). Read
+    // every slot back.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { length } from "std/array"
 
 val a: Int32[] = [10, 20, 30, 40]
 a[1] = 99            // in-bounds inline store
-a[100] = 7           // OOB -> silent no-op (cold path defers to runtime set)
-a[-1] = 55           // negative index -> last element
+a[100] = 7           // OOB -> silent no-op
 print(toString(a[0]))      // 10
 print(toString(a[1]))      // 99
-print(toString(a[3]))      // 55
+print(toString(a[3]))      // 40
 print(toString(length(a))) // 4 (OOB store did not grow)
 
 val f: Float64[] = [1.5, 2.5, 3.5]
 f[0] = 9.25
-f[-1] = 8.75         // last element via negative index
 print(toString(f[0]))      // 9.25
-print(toString(f[2]))      // 8.75
+print(toString(f[2]))      // 3.5
 "#);
-    assert_eq!(output, vec!["10", "99", "55", "4", "9.25", "8.75"]);
+    assert_eq!(output, vec!["10", "99", "40", "4", "9.25", "3.5"]);
+}
+
+/// #881 (0c): an array write is positive-only, like a read. A negative index is the out-of-bounds
+/// error for every array representation, through `[]=` and through `std/array.set`; it used to
+/// address the element counted from the end.
+#[test]
+fn test_array_write_negative_index_is_out_of_bounds() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { set } from "std/array"
+type R = { "a": Int32 }
+type S = { "kind": "a", "v": Int32 } | { "kind": "b", "w": String }
+val neg = (n: Int32): Int32 => 0 - n
+"#;
+    let cases = [
+        ("flat Int32", "val a = [1, 2, 3]\na[neg(1)] = 9\nprint(toString(a))", "array index -1 out of bounds (len 3)"),
+        ("flat Float64", "val a = [1.5, 2.5]\na[neg(2)] = 9.5\nprint(toString(a))", "array index -2 out of bounds (len 2)"),
+        ("flat literal index", "val a = [1, 2, 3]\na[-1] = 9\nprint(toString(a))", "array index -1 out of bounds (len 3)"),
+        ("flat UInt8", "val a: UInt8[] = [1u8, 2u8]\na[neg(1)] = 9u8\nprint(toString(a))", "array index -1 out of bounds (len 2)"),
+        ("String[]", "val a = [\"x\", \"y\", \"z\"]\na[neg(1)] = \"q\"\nprint(toString(a))", "array index -1 out of bounds (len 3)"),
+        ("record[]", "val a: R[] = [{ \"a\": 1 }, { \"a\": 2 }]\na[neg(1)] = { \"a\": 9 }\nprint(toString(a))", "array index -1 out of bounds (len 2)"),
+        ("sum[]", "val a: S[] = [{ \"kind\": \"a\", \"v\": 1 }, { \"kind\": \"b\", \"w\": \"x\" }]\na[neg(1)] = { \"kind\": \"a\", \"v\": 9 }\nprint(toString(a))", "array index -1 out of bounds (len 2)"),
+        ("union[]", "val a: (Int32 | String)[] = [1, \"y\", 3]\na[neg(3)] = 9\nprint(toString(a))", "array index -3 out of bounds (len 3)"),
+        ("nested", "val a = [[1, 2], [3, 4]]\na[1][neg(1)] = 9\nprint(toString(a))", "array index -1 out of bounds (len 2)"),
+        ("AnyVal", "val a: AnyVal = [1, \"y\"]\na[neg(1)] = 9\nprint(toString(a))", "array index -1 out of bounds (len 2)"),
+        ("std/array.set", "val a = [1, 2, 3]\nset(a, neg(1), 9)\nprint(toString(a))", "array index -1 out of bounds (len 3)"),
+        ("std/array.set String[]", "val a = [\"x\", \"y\"]\na.set(neg(1), \"q\")\nprint(toString(a))", "array index -1 out of bounds (len 2)"),
+    ];
+    for (name, body, want) in cases {
+        let err = run_expecting_fault(&format!("{prelude}{body}\n"));
+        assert!(err.contains(want), "{name}: expected `{want}`, got: {err}");
+    }
+    // The packed sum-array read is positive-only too.
+    let err = run_expecting_fault(&format!(
+        "{prelude}val a: S[] = [{{ \"kind\": \"a\", \"v\": 1 }}, {{ \"kind\": \"b\", \"w\": \"x\" }}]\nprint(toString(a[neg(1)]))\n"
+    ));
+    assert!(err.contains("array index -1 out of bounds (len 2)"), "sum[] read: {err}");
+}
+
+/// #881 (0c): a negative integer is a key of an integer-keyed map, not a position: the write stores
+/// under it, through `[]=` on a map, a map behind a union and a nested map.
+#[test]
+fn test_int_keyed_map_negative_key_still_writes() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { keys } from "std/object"
+import { length } from "std/array"
+val neg = (n: Int32): Int32 => 0 - n
+var m: { Int32: String } = {}
+m[neg(1)] = "neg"
+m[-5] = "five"
+m[0] = "zero"
+print("${m[neg(1)] ?? "?"} ${m[-5] ?? "?"} ${m[0] ?? "?"} ${toString(length(keys(m)))}")
+var nested: { String: { Int64: Int32 } } = {}
+nested["a"][0i64 - 7i64] = 70
+print(toString(nested["a"][-7i64] ?? 0))
+val either: { Int32: Int32 } | Int32[] = if neg(1) < 0 then { 1: 10 } else [1, 2]
+either[neg(2)] = 20
+print(toString(either))
+"#);
+    assert_eq!(out, vec!["neg five zero 3", "70", r#"{"1": 10, "-2": 20}"#]);
 }
 
 #[test]
@@ -23217,6 +23275,73 @@ print("${toString(sum - (sum / MOD) * MOD)}")
 "#);
     // Deterministic (matches a reference run); the point is it RUNS at 5M iters with no stack growth.
     assert_eq!(out, vec!["839929631"]);
+}
+
+/// #881 (0a): a record literal in the base arm of a self-tail-recursive function returning a named
+/// record is the returned allocation. It was boxed into the `Alias | { .. }` merge as a string-keyed
+/// map and projected back out at the return (~750x slower than the same function without the tail call).
+#[test]
+fn test_tco_base_arm_record_literal_is_built_sealed() {
+    let src = |body: &str| format!(r#"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+type P = {{ "x": Int64, "y": Int64 }}
+{body}
+val p = mk(3i64, 2)
+print("${{toString(p["x"])}} ${{toString(p["y"])}}")
+"#);
+    let bodies = [
+        r#"val mk = (k: Int64, d: Int32): P =>
+  if d > 0 then
+    mk(k + 1i64, d - 1)
+  else
+    { "x": k, "y": k * 2i64 }"#,
+        r#"val mk = (k: Int64, d: Int32): P =>
+  match d
+    is 0 => { "x": k, "y": k * 2i64 }
+    else => mk(k + 1i64, d - 1)"#,
+        r#"val mk = (k: Int64, d: Int32): P =>
+  if d > 0 then
+    mk(k + 1i64, d - 1)
+  else
+    val y = k * 2i64
+    { "x": k, "y": y }"#,
+    ];
+    for body in bodies {
+        let source = src(body);
+        assert_eq!(run(&source), vec!["5 10"], "{body}");
+        let mk = ir_function(&build_ir(&source), "mk");
+        assert!(!mk.contains("@lin_map_"), "base-arm literal must not be built as a map:\n{mk}");
+        assert!(!mk.contains("@lin_box_"), "base-arm literal must not be boxed:\n{mk}");
+        assert_eq!(mk.matches("call ptr @lin_obj_alloc(").count(), 1, "one sealed allocation:\n{mk}");
+    }
+    // A self call that is not in tail position is typed by the record, so its merge with a literal
+    // was never a union: no box or map there either.
+    let source = src(r#"val mk = (k: Int64, d: Int32): P =>
+  val q = if d > 0 then mk(k, d - 1) else { "x": k + 4i64, "y": 10i64 }
+  { "x": q["x"] + 0i64, "y": q["y"] }"#);
+    assert_eq!(run(&source), vec!["7 10"]);
+    let mk = ir_function(&build_ir(&source), "mk");
+    assert!(!mk.contains("@lin_map_") && !mk.contains("@lin_box_"), "non-tail self call merge must stay a record:\n{mk}");
+    // An arm that yields an existing record keeps its copy out of the loop-carried stack slot.
+    assert_eq!(
+        run(r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "x": Int64, "y": Int64 }
+val walk = (n: Int32, acc: P): P =>
+  if n == 0 then
+    acc
+  else if n == 100 then
+    { "x": 0i64 - 1i64, "y": 0i64 }
+  else
+    walk(n - 1, { "x": acc["x"] + 1i64, "y": acc["y"] + acc["x"] })
+val r = walk(5, { "x": 0i64, "y": 0i64 })
+val s = walk(100, { "x": 7i64, "y": 7i64 })
+print("${toString(r["x"])} ${toString(r["y"])} ${toString(s["x"])}")
+"#),
+        vec!["5 10 -1"]
+    );
 }
 
 #[test]

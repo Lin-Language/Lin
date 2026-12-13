@@ -697,13 +697,22 @@ impl<'ctx> Codegen<'ctx> {
                 let len = self.builder.load(i64_ty, len_p, "ir_aget_kp_len").into_int_value();
                 let data_p = unsafe { self.builder.gep(i8_ty, cont_p, &[off(24)], "ir_aget_kp_datap") };
                 let data = self.builder.load(ptr_ty, data_p, "ir_aget_kp_data").into_pointer_value();
-                let idx_iv = idx;
-                let is_neg = self.builder.int_compare(IntPredicate::SLT, idx_iv, i64_ty.const_zero(), "ir_aget_kp_neg");
-                let wrapped = self.builder.int_add(len, idx_iv, "ir_aget_kp_wrap");
-                let at = self.builder.select(is_neg, wrapped, idx_iv, "ir_aget_kp_at").into_int_value();
+                // Positive-only: a negative index is out of bounds, and the general read below wraps.
+                let at = idx;
                 let in_bounds = self.builder.int_compare(IntPredicate::ULT, at, len, "ir_aget_kp_inb");
                 let ok1 = self.builder.and(tagged_arr, in_bounds, "ir_aget_kp_ok1");
-                self.builder.conditional_branch(ok1, slot_bb, slow_bb);
+                let miss_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_miss");
+                let neg_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_neg");
+                self.builder.conditional_branch(ok1, slot_bb, miss_bb);
+                self.builder.position_at_end(miss_bb);
+                let is_neg = self.builder.int_compare(IntPredicate::SLT, at, i64_ty.const_zero(), "ir_aget_kp_isneg");
+                self.builder.conditional_branch(is_neg, neg_bb, slow_bb);
+                self.builder.position_at_end(neg_bb);
+                let oob_fn = self.get_or_declare_fn("lin_flat_array_oob",
+                    self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+                self.add_fn_attrs(oob_fn, &["noreturn"]);
+                self.builder.call(oob_fn, &[cont_p.into(), at.into()], "");
+                self.builder.unreachable();
                 self.builder.position_at_end(slot_bb);
                 let byte_off = self.builder.int_mul(at, off(16), "ir_aget_kp_boff");
                 let slot = unsafe { self.builder.gep(i8_ty, data, &[byte_off], "ir_aget_kp_slot") };

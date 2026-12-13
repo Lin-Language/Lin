@@ -492,8 +492,9 @@ pub enum Instruction {
     /// normal checked path (always safe to be conservative).
     Index { dst: Temp, object: Temp, key: Temp, obj_ty: Type, key_ty: Type, result_ty: Type, nonneg: bool, proven_inbounds: bool },
     /// object[key] = value  — in-place array/object element assignment (no result).
-    /// `nonneg`: the key is provably >= 0 (same contract as `Index::nonneg`): codegen can
-    /// skip the negative-wrap select in the flat-array write path.
+    /// `nonneg`: the key is provably >= 0 (same contract as `Index::nonneg`): the flat-array write
+    /// needs no negative-index fault test on its out-of-bounds path. A write is positive-only either
+    /// way (a negative index on an array is out of bounds).
     /// `proven_inbounds`: the bounds-elide pass has proved BOTH `key >= 0` AND `key < len`
     /// for this specific write site.  When true, codegen skips the OOB branch and emits a
     /// direct GEP+store.  OOB-write semantics (silent no-op) are preserved on all non-proven

@@ -173,7 +173,7 @@ val set = <T>(arr: T[], idx: Int32, item: T): Null
 
 Write `item` into `arr` at index `idx`, mutating in place.
 - **`arr`** — the array to mutate.
-- **`idx`** — the slot to write (no bounds checking here).
+- **`idx`** — the slot to write, counted from 0; a negative index is out of bounds.
 - **`item`** — the element to store; must be assignable to `T`.
 - **Returns** `null`.
 
