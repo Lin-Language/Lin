@@ -1,0 +1,20 @@
+import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+type Q = { "a": Int32 }
+val p: P = { "x": 1, "y": 2 }
+val q: Q = { "a": 1 }
+print(p)
+print(q)
+val j: AnyVal = q
+j["a"] = 9
+print(q)
+val show = (v: AnyVal): Null =>
+  print(v)
+  null
+show(p)
+val poke = (v: AnyVal): Null =>
+  v["a"] = 10
+  null
+val o: AnyVal = { "a": 1 }
+poke(o)
+print(o)

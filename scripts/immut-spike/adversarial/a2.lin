@@ -1,0 +1,11 @@
+import { print } from "std/io"
+type W = { "x": Int32, "y": Int32, "z": Int32 }
+val bump = (o: { "x": Int32 }): Null =>
+  o["x"] = o["x"] + 1
+  null
+val w: W = { "x": 1, "y": 2, "z": 3 }
+bump(w)
+print(w)
+val f: ({ "x": Int32 }) => Null = bump
+f(w)
+print(w)

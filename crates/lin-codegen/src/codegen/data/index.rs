@@ -2262,6 +2262,11 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_set_fld_p")
         };
         let raw_nr = val_repr.nullable_record_fields().is_some();
+        if self.immut_layouts.is_some() {
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            let chk = self.get_or_declare_fn("lin_immut_check_record", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+            self.builder.call(chk, &[base.into()], "");
+        }
         self.store_field_slot(p, &fld_ty, value, val_ty, SlotStore { owned: false, replace_old: true, raw_nullable_record: raw_nr });
         if self.seal_globals && value.is_pointer_value() {
             let kind = lin_ir::lower::cell_content_kind(val_ty).code();

@@ -463,6 +463,12 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
             lin_ir::box_shell::whole_program_alias_facts(&mods)
         };
         spawns_threads = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).any(module_spawns_threads);
+        if std::env::var_os("LIN_IMMUT_REPORT").is_some() || std::env::var_os("LIN_IMMUT_CHECK").is_some() {
+            let immutable = immut_spike(&staged, &ir_module, &typed_module, &imported_modules, &import_sources, &opts.source_path, &source);
+            if std::env::var_os("LIN_IMMUT_CHECK").is_some() {
+                cg.immut_layouts = Some(immutable);
+            }
+        }
         cg.set_seal_globals(spawns_threads);
         for (path, ir) in staged {
             let imp_module = imported_modules.get(path).unwrap();
@@ -2832,4 +2838,135 @@ mod runtime_bc_tests {
         assert!(!runtime_bc_matches("lin_runtime-0123abcd.bc", true));
         assert!(!runtime_bc_matches("lin_runtime-0123abcd.o", false));
     }
+}
+
+fn immut_json_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            c if (c as u32) < 0x20 => o.push(' '),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// SPIKE (#885): run the inferred-immutability analysis over the whole program, write the report
+/// (`LIN_IMMUT_REPORT=<file>` appends one JSON line per build, `=1` prints a summary to stderr) and
+/// return the keys of the layouts the precise analysis found immutable.
+fn immut_spike(
+    staged: &[(&String, lin_ir::LinModule)],
+    entry: &lin_ir::LinModule,
+    typed_module: &TypedModule,
+    imported_modules: &HashMap<String, TypedModule>,
+    import_sources: &HashMap<String, (String, String)>,
+    source_path: &Path,
+    source: &str,
+) -> std::collections::HashSet<String> {
+    use lin_ir::immut::{analyze, Kind, ModuleInput, Options};
+    let entry_path = source_path.to_string_lossy().to_string();
+    let mut mods: Vec<ModuleInput> = staged.iter().map(|(p, m)| ModuleInput { path: p.as_str(), module: m }).collect();
+    mods.push(ModuleInput { path: &entry_path, module: entry });
+    let mut user_foreign = std::collections::HashSet::new();
+    for tm in imported_modules.values().chain(std::iter::once(typed_module)) {
+        for stmt in &tm.statements {
+            if let lin_check::typed_ir::TypedStmt::ForeignImport { path, bindings, .. } = stmt {
+                if path != "lin-runtime" {
+                    user_foreign.extend(bindings.iter().map(|b| b.name.clone()));
+                }
+            }
+        }
+    }
+    let debug = std::env::var("LIN_IMMUT_DEBUG").is_ok_and(|v| v != "refined");
+    let precise = analyze(&mods, &Options { conservative: false, refined: false, user_foreign: user_foreign.clone(), debug });
+    let refined = analyze(&mods, &Options { conservative: false, refined: true, user_foreign: user_foreign.clone(), debug: std::env::var("LIN_IMMUT_DEBUG").is_ok_and(|v| v == "refined") });
+    let conservative = analyze(&mods, &Options { conservative: true, refined: false, user_foreign, debug: false });
+    let is_std = |i: usize| mods[i].path.starts_with("std/");
+    let src_of = |i: usize| -> Option<String> {
+        let p = mods[i].path;
+        if i + 1 == mods.len() {
+            return Some(source.to_string());
+        }
+        if let Some((_, text)) = import_sources.get(p) {
+            return Some(text.clone());
+        }
+        STDLIB_MODULES.iter().find(|(n, _)| *n == p).map(|(_, t)| t.to_string())
+    };
+    let line_of = |i: usize, span: Option<lin_common::Span>| -> u32 {
+        let (Some(sp), Some(text)) = (span, src_of(i)) else { return 0 };
+        let end = (sp.start as usize).min(text.len());
+        text.as_bytes()[..end].iter().filter(|b| **b == b'\n').count() as u32 + 1
+    };
+    let report = std::env::var("LIN_IMMUT_REPORT").unwrap_or_default();
+    if !report.is_empty() {
+        let cons_by_key: HashMap<&str, &lin_ir::immut::Layout> = conservative.layouts.iter().map(|l| (l.key.as_str(), l)).collect();
+        let ref_by_key: HashMap<&str, &lin_ir::immut::Layout> = refined.layouts.iter().map(|l| (l.key.as_str(), l)).collect();
+        let mut rows: Vec<String> = Vec::new();
+        for l in &precise.layouts {
+            let user = l.origins.iter().any(|o| !is_std(*o));
+            let kind = match l.kind { Kind::Record => "record", Kind::Sum => "sum", Kind::MapObject => "map" };
+            let taint = |t: &Option<lin_ir::immut::Taint>| match t {
+                None => "null".to_string(),
+                Some(t) => format!(
+                    "{{\"reason\":{},\"via\":{},\"module\":{},\"func\":{},\"line\":{}}}",
+                    immut_json_str(t.reason.label()),
+                    immut_json_str(&t.via),
+                    immut_json_str(mods[t.site.module].path),
+                    immut_json_str(&t.site.func),
+                    line_of(t.site.module, t.site.span)
+                ),
+            };
+            let cons = cons_by_key.get(l.key.as_str()).map(|c| taint(&c.taint)).unwrap_or_else(|| "null".into());
+            let refd = ref_by_key.get(l.key.as_str()).map(|c| taint(&c.taint)).unwrap_or_else(|| "null".into());
+            let ref_in_dyn = ref_by_key.get(l.key.as_str()).is_some_and(|c| c.in_dyn);
+            let sw = match &l.static_write {
+                None => "null".to_string(),
+                Some(s) => format!("{{\"module\":{},\"func\":{},\"line\":{}}}", immut_json_str(mods[s.module].path), immut_json_str(&s.func), line_of(s.module, s.span)),
+            };
+            rows.push(format!(
+                "{{\"kind\":\"{kind}\",\"key\":{},\"display\":{},\"made\":{},\"user\":{},\"all_scalar\":{},\"nfields\":{},\"in_dyn\":{},\"dyn_why\":{},\"static_write\":{sw},\"taint\":{},\"taint_conservative\":{cons},\"taint_refined\":{refd},\"refined_in_dyn\":{ref_in_dyn}}}",
+                immut_json_str(&l.key),
+                immut_json_str(&l.display),
+                l.made,
+                user,
+                l.all_scalar,
+                l.field_count,
+                l.in_dyn,
+                immut_json_str(l.dyn_why.as_ref().map(|(w, _)| w.as_str()).unwrap_or("")),
+                taint(&l.taint),
+            ));
+        }
+        let dynw = match &precise.dyn_written {
+            None => "null".to_string(),
+            Some((r, s)) => format!("{{\"reason\":{},\"module\":{},\"func\":{},\"line\":{}}}", immut_json_str(r.label()), immut_json_str(mods[s.module].path), immut_json_str(&s.func), line_of(s.module, s.span)),
+        };
+        let line = format!("{{\"program\":{},\"dyn_written\":{dynw},\"layouts\":[{}]}}\n", immut_json_str(&entry_path), rows.join(","));
+        if report == "1" {
+            let packed: Vec<&lin_ir::immut::Layout> = precise.layouts.iter().filter(|l| l.kind != Kind::MapObject).collect();
+            let imm = packed.iter().filter(|l| l.taint.is_none()).count();
+            eprintln!("[immut] {}: {} packed layouts, {} immutable, {} tainted", entry_path, packed.len(), imm, packed.len() - imm);
+            for l in packed.iter().filter(|l| l.taint.is_some()) {
+                let t = l.taint.as_ref().unwrap();
+                eprintln!("[immut]   TAINTED {} :: {} {} at {}:{} ({})", l.display, t.reason.label(), t.via, mods[t.site.module].path, line_of(t.site.module, t.site.span), t.site.func);
+            }
+        } else {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&report) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
+    if std::env::var("LIN_IMMUT_CHECK").is_ok_and(|v| v == "refined") {
+        return refined.immutable_keys();
+    }
+    if std::env::var_os("LIN_IMMUT_FORCE").is_some() {
+        // check-coverage self-test: claim every layout immutable so every write path must abort
+        return precise.layouts.iter().map(|l| l.key.clone()).collect();
+    }
+    precise.immutable_keys()
 }

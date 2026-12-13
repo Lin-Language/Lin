@@ -1,0 +1,17 @@
+import { print } from "std/io"
+import { toJson, fromJson } from "std/json"
+import { shared, get, withLock } from "std/async"
+type P = { "x": Int32, "y": Int32 }
+val p: P = { "x": 1, "y": 2 }
+val s = shared(p)
+s.withLock(v =>
+  v["x"] = 10
+  v)
+print(get(s))
+print(p)
+val j: AnyVal = p
+val r = P.fromJson(j)
+match r
+  is P => r["y"] = 55
+  else => null
+print(p)

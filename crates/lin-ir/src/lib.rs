@@ -7,6 +7,7 @@ pub mod escape;
 pub mod flat_box;
 pub mod ir;
 pub mod lower;
+pub mod immut;
 pub mod liveness;
 pub mod monomorphize;
 mod mono_verify;

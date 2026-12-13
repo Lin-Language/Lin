@@ -219,6 +219,9 @@ pub struct Codegen<'ctx> {
     /// Ownership classes `rc_insert` left unmodelled in the imports finished so far (`Stats::untaken`): the driver
     /// fails the compilation on any (`lin_ir::rc_insert::untaken_error`).
     pub rc_untaken: Vec<String>,
+    /// SPIKE (#885): keys (`lin_ir::immut`) of the layouts inferred immutable; `Some` only under `LIN_IMMUT_CHECK`.
+    pub immut_layouts: Option<std::collections::HashSet<String>>,
+    pub immut_desc_flags: HashMap<String, u64>,
 }
 
 /// The CPU the object code is tuned for: the host's, or `x86-64-v3` (AVX2) under `LIN_NO_AVX512=1`, so a
@@ -309,6 +312,8 @@ impl<'ctx> Codegen<'ctx> {
             import_named_convs: HashMap::new(),
             import_ret_alias: HashMap::new(),
             rc_untaken: Vec::new(),
+            immut_layouts: None,
+            immut_desc_flags: HashMap::new(),
         }
     }
 

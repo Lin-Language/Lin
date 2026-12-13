@@ -1,0 +1,13 @@
+import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+type W = { "x": Int32, "y": Int32, "z": Int32 }
+val w: W = { "x": 1, "y": 2, "z": 3 }
+val u: P | String = w
+val poke = (v: P | String): Null =>
+  match v
+    is P => v["x"] = 50
+    else => null
+  null
+poke(u)
+print(w)
+print(u)

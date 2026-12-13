@@ -1,0 +1,16 @@
+import { print } from "std/io"
+import { push } from "std/array"
+type P = { "x": Int32, "y": Int32 }
+val p: P = { "x": 1, "y": 2 }
+val xs: AnyVal[] = [p, 3, "s"]
+val j: AnyVal = xs
+j[0]["x"] = 42
+print(p)
+val ps: P[] = [p]
+val k: AnyVal = ps
+k[0]["y"] = 43
+print(p)
+val id = <T>(x: T): T => x
+val h: AnyVal = id(p)
+h["x"] = 44
+print(p)

@@ -1,0 +1,30 @@
+import { print } from "std/io"
+import { push } from "std/array"
+import { for } from "std/iter"
+type P = { "x": Int32, "y": Int32 }
+type Q = { "a": Int32 }
+type R = { "r": Int32 }
+val p: P = { "x": 1, "y": 2 }
+val q: Q = { "a": 1 }
+val r: R = { "r": 1 }
+val id = (v: AnyVal): AnyVal => v
+val poke = (v: AnyVal): Null =>
+  v["a"] = 10
+  null
+val f: (AnyVal) => AnyVal = id
+val viaFn = f(q)
+poke(viaFn)
+print(q)
+val box: AnyVal[] = [r]
+val h = (xs: AnyVal[]): Null =>
+  xs.for(e => e["r"] = 5)
+  null
+h(box)
+print(r)
+val holder = { "any": p, "n": 1 }
+val w = (o: AnyVal): Null =>
+  val inner = o["any"]
+  inner["x"] = 77
+  null
+w(holder)
+print(p)

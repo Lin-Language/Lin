@@ -138,9 +138,26 @@ impl<'ctx> Codegen<'ctx> {
                 format!("{}@{}#{}{}", k, off, nk, ty_key)
             }).collect::<Vec<_>>().join("__")
         );
+        // SPIKE (#885): the header pad word is 1 for a layout inferred immutable (checked on every write).
+        let immut_flag: u64 = match &self.immut_layouts {
+            Some(set) => set.contains(&format!("R{}", lin_ir::immut::record_key(fields))) as u64,
+            None => 0,
+        };
         if let Some(g) = self.module.get_global(&key) {
+            if self.immut_layouts.is_some() {
+                let prev = self.immut_desc_flags.get(&key).copied().unwrap_or(immut_flag);
+                if prev != immut_flag {
+                    if let Ok(path) = std::env::var("LIN_IMMUT_LOG") {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                            let _ = writeln!(f, "DESC-SHARED-MISMATCH {key}");
+                        }
+                    }
+                }
+            }
             return g.as_pointer_value();
         }
+        self.immut_desc_flags.insert(key.clone(), immut_flag);
         // Resolve nested named-desc pointers BEFORE adding this global (recursion). `None` marks a
         // SELF-recursive nullable field (`next: T | Null` surviving as `Union([Named(T), Null])`): it
         // points back at THIS descriptor (patched in once the global exists). The array packing gate
@@ -190,7 +207,7 @@ impl<'ctx> Codegen<'ctx> {
         // field_count (u32) + u32 pad → 8-byte header so the first row starts 8-aligned.
         members.push(i32_ty.const_int(fields.len() as u64, false).into());
         member_tys.push(i32_ty.into());
-        members.push(i32_ty.const_int(0, false).into());
+        members.push(i32_ty.const_int(immut_flag, false).into());
         member_tys.push(i32_ty.into());
         for ((k, fty), nested) in fields.iter().zip(nested_ptrs.iter()) {
             let nested = nested.unwrap_or(self_ptr);
@@ -464,6 +481,9 @@ impl<'ctx> Codegen<'ctx> {
         // no in-place slot writer.
         let projector = self.get_or_build_sumnode_projector(sum_ty);
         vtab_entries.push(projector.as_global_value().as_pointer_value());
+        // SPIKE (#885): one more entry, non-null when the sum is inferred immutable.
+        let sum_immut = self.immut_layouts.as_ref().is_some_and(|set| set.contains(&lin_ir::immut::sum_key(sum_ty)));
+        vtab_entries.push(if sum_immut { projector.as_global_value().as_pointer_value() } else { ptr_ty.const_null() });
         let vfields = vtab_entries;
         let vtab_arr_ty = ptr_ty.array_type(vfields.len() as u32);
         let vtab_init = ptr_ty.const_array(&vfields);

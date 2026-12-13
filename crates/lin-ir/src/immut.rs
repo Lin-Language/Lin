@@ -1,0 +1,1837 @@
+//! SPIKE (issue #885): whole-program inferred immutability of record layouts.
+//!
+//! Model. A LAYOUT is a physical record form: a packed record (keyed by its ordered field names and
+//! slot classes, coarser than or equal to the named-descriptor key codegen emits), a sum node type
+//! (keyed by its root sum), or a map-backed (unsealed) object type. A BOX is a dynamic slot class:
+//! `Dyn` (AnyVal, an unspecialised type variable, an unresolved `Named`) or one boxed union type.
+//!
+//! - layouts are merged (union-find) when one object can be viewed under both without a copy;
+//! - a layout is IN a box when a value of it can be held by that box (boxing is by pointer);
+//! - boxes are merged when a value moves between them;
+//! - a write through a static record/sum type taints that layout; a write through a box taints every
+//!   layout in the box; everything reachable from a layout held in `Dyn` is in `Dyn` too.
+//!
+//! `conservative` additionally merges the two sides of every record-to-record conversion, including
+//! the ones the conversion table says are copies, and puts every type a dynamic value is converted
+//! to into `Dyn`.
+
+use crate::ir::*;
+use indexmap::IndexMap;
+use lin_check::types::Type;
+use lin_common::Span;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Kind {
+    Record,
+    Sum,
+    MapObject,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Reason {
+    /// `r["f"] = v` on a value statically typed as the record / sum (`FieldSet`).
+    FieldWrite,
+    /// A by-name runtime write on a value statically typed as the record (`IndexSet` on a record).
+    DynamicKeyWrite,
+    /// A write on a value typed as a boxed union that can hold the layout.
+    UnionWrite,
+    /// A write on an `AnyVal` value, and the layout can be held by an `AnyVal`.
+    AnyValWrite,
+    /// A write on an unspecialised generic (`TypeVar`) value.
+    GenericBoxedWrite,
+    /// `lin_object_set` / `lin_array_set` style stdlib mutator on a record or dynamic value.
+    StdlibMutator,
+    /// Passed to (or returned from) an `import foreign` function.
+    Ffi,
+}
+
+impl Reason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Reason::FieldWrite => "user-field-write",
+            Reason::DynamicKeyWrite => "dynamic-key-write",
+            Reason::UnionWrite => "union-write",
+            Reason::AnyValWrite => "anyval-write",
+            Reason::GenericBoxedWrite => "generic-boxed-write",
+            Reason::StdlibMutator => "stdlib-mutator",
+            Reason::Ffi => "ffi",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Site {
+    pub module: usize,
+    pub func: String,
+    pub span: Option<Span>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Taint {
+    pub reason: Reason,
+    pub site: Site,
+    /// How the write reached this layout: empty for a write on the layout's own static type.
+    pub via: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Layout {
+    pub kind: Kind,
+    pub key: String,
+    pub display: String,
+    pub ty: Type,
+    /// Constructed by a `MakeObject` (or as a conversion target) somewhere in the program.
+    pub made: bool,
+    pub all_scalar: bool,
+    pub field_count: usize,
+    /// Indices of the modules that mention the layout.
+    pub origins: BTreeSet<usize>,
+    /// A write instruction whose static object type is exactly this layout (the per-layout census).
+    pub static_write: Option<Site>,
+    pub in_dyn: bool,
+    /// What first put the layout in `Dyn` (a category and where).
+    pub dyn_why: Option<(String, Site)>,
+    pub taint: Option<Taint>,
+}
+
+pub struct ModuleInput<'a> {
+    pub path: &'a str,
+    pub module: &'a LinModule,
+}
+
+#[derive(Default, Clone)]
+pub struct Options {
+    pub conservative: bool,
+    /// Dynamically typed temps get their own value-flow class instead of the one global `Dyn`.
+    pub refined: bool,
+    /// Symbols declared by a user `import foreign` (not `lin-runtime`).
+    pub user_foreign: HashSet<String>,
+    pub debug: bool,
+}
+
+pub struct Analysis {
+    pub layouts: Vec<Layout>,
+    pub dyn_written: Option<(Reason, Site)>,
+    pub conservative: bool,
+}
+
+impl Analysis {
+    pub fn immutable_keys(&self) -> HashSet<String> {
+        self.layouts.iter().filter(|l| l.taint.is_none()).map(|l| l.key.clone()).collect()
+    }
+}
+
+const ANY: Type = Type::TypeVar(u32::MAX);
+
+pub fn record_key(fields: &IndexMap<String, Type>) -> String {
+    let mut stack = Vec::new();
+    rec_key(fields, &mut stack)
+}
+
+pub fn sum_key(ty: &Type) -> String {
+    let canon = Type::sum_canon(ty);
+    let mut stack = Vec::new();
+    match &canon {
+        Type::Union(vs) => {
+            let parts: Vec<String> = vs
+                .iter()
+                .map(|v| match v {
+                    Type::Object { fields, .. } => {
+                        let fs: Vec<String> = fields
+                            .iter()
+                            .map(|(k, t)| match t {
+                                Type::StrLit(s) => format!("{k}:'{s}'"),
+                                _ => format!("{k}:{}", slot_class(t, &mut stack)),
+                            })
+                            .collect();
+                        format!("{{{}}}", fs.join(","))
+                    }
+                    other => ty_key_in(other, &mut stack),
+                })
+                .collect();
+            format!("SUM({})", parts.join("|"))
+        }
+        other => format!("SUM({})", ty_key_in(other, &mut stack)),
+    }
+}
+
+pub fn ty_key(ty: &Type) -> String {
+    let mut stack = Vec::new();
+    ty_key_in(ty, &mut stack)
+}
+
+fn rec_key(fields: &IndexMap<String, Type>, stack: &mut Vec<IndexMap<String, Type>>) -> String {
+    if let Some(d) = stack.iter().position(|f| Type::same_layout(f, fields)) {
+        return format!("@{d}");
+    }
+    if stack.len() > 48 {
+        return "@deep".to_string();
+    }
+    stack.push(fields.clone());
+    let parts: Vec<String> = fields.iter().map(|(k, t)| format!("{k}:{}", slot_class(t, stack))).collect();
+    stack.pop();
+    format!("{{{}}}", parts.join(","))
+}
+
+fn named_record(n: &str) -> Option<IndexMap<String, Type>> {
+    Type::named_record_fields(n)
+}
+
+fn named_sum(n: &str) -> Option<Type> {
+    Type::unique_sum_alias_body(n)
+}
+
+/// The physical slot a record field of type `ty` occupies, as a string that is equal for any two
+/// field types codegen gives the same named-descriptor row.
+fn slot_class(ty: &Type, stack: &mut Vec<IndexMap<String, Type>>) -> String {
+    match ty {
+        Type::Bool => "b".into(),
+        Type::Int8 => "i8".into(),
+        Type::Int16 => "i16".into(),
+        Type::Int32 | Type::IntLit(_) => "i32".into(),
+        Type::Int64 => "i64".into(),
+        Type::UInt8 => "u8".into(),
+        Type::UInt16 => "u16".into(),
+        Type::UInt32 => "u32".into(),
+        Type::UInt64 => "u64".into(),
+        Type::Float32 => "f32".into(),
+        Type::Float64 => "f64".into(),
+        Type::Str | Type::StrLit(_) => "s".into(),
+        Type::Array(_) | Type::FixedArray(_) => "a".into(),
+        Type::Map { .. } => "m".into(),
+        Type::Object { fields, .. } => {
+            if Type::sealed_fields(ty).is_some() {
+                format!("R{}", rec_key(fields, stack))
+            } else {
+                format!("T({})", ty_key_in(ty, stack))
+            }
+        }
+        Type::Named(n) => {
+            if let Some(f) = named_record(n) {
+                format!("R{}", rec_key(&f, stack))
+            } else if Type::is_sum_alias_name(n) {
+                "U".into()
+            } else {
+                format!("T(@{n})")
+            }
+        }
+        Type::Union(_) => {
+            if ty.is_pure_int_lit_union() {
+                return "i32".into();
+            }
+            if let Some(f) = Type::nullable_record_fields(ty) {
+                return format!("R{}", rec_key(&f, stack));
+            }
+            // A sum-typed row is a `*SumNode` slot; two descriptors agree on it when the sums share a
+            // projector, which this key does not model, so every sum slot is one class.
+            if Type::sum_type_eligible(ty) || Type::nullable_sum(ty).is_some() {
+                return "U".into();
+            }
+            if let Some(n) = Type::nullable_named_str(ty) {
+                if Type::is_sum_alias_name(n) {
+                    return "U".into();
+                }
+            }
+            format!("T({})", ty_key_in(ty, stack))
+        }
+        _ => format!("T({})", ty_key_in(ty, stack)),
+    }
+}
+
+fn ty_key_in(ty: &Type, stack: &mut Vec<IndexMap<String, Type>>) -> String {
+    match ty {
+        Type::Null => "Null".into(),
+        Type::Never => "Never".into(),
+        Type::StrLit(s) => format!("'{s}'"),
+        Type::IntLit(i) => format!("#{i}"),
+        Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16 | Type::UInt32
+        | Type::UInt64 | Type::Float32 | Type::Float64 | Type::Str => slot_class(ty, stack),
+        Type::Array(e) => format!("[{}]", ty_key_in(e, stack)),
+        Type::FixedArray(es) => format!("[{}]", es.iter().map(|e| ty_key_in(e, stack)).collect::<Vec<_>>().join(";")),
+        Type::Object { fields, .. } => {
+            if Type::sealed_fields(ty).is_some() {
+                format!("R{}", rec_key(fields, stack))
+            } else {
+                let parts: Vec<String> = fields.iter().map(|(k, t)| format!("{k}:{}", ty_key_in(t, stack))).collect();
+                format!("O{{{}}}", parts.join(","))
+            }
+        }
+        Type::Map { key, value, .. } => format!("M{{{}:{}}}", ty_key_in(key, stack), ty_key_in(value, stack)),
+        Type::Union(ms) => {
+            if Type::sum_type_eligible(ty) {
+                return sum_key(ty);
+            }
+            let mut parts: Vec<String> = ms.iter().map(|m| ty_key_in(m, stack)).collect();
+            parts.sort();
+            parts.dedup();
+            format!("({})", parts.join("|"))
+        }
+        Type::Function { params, ret, .. } => {
+            if ty.is_opaque_function() {
+                return "Fn".into();
+            }
+            format!("fn({})->{}", params.iter().map(|p| ty_key_in(p, stack)).collect::<Vec<_>>().join(","), ty_key_in(ret, stack))
+        }
+        Type::Iterator(e) => format!("It<{}>", ty_key_in(e, stack)),
+        Type::Shared(e) => format!("Sh<{}>", ty_key_in(e, stack)),
+        Type::Stream(e) => format!("St<{}>", ty_key_in(e, stack)),
+        Type::Promise(e) => format!("Pr<{}>", ty_key_in(e, stack)),
+        Type::Opaque(n, xs) => format!("Op:{n}<{}>", xs.iter().map(|e| ty_key_in(e, stack)).collect::<Vec<_>>().join(",")),
+        Type::TypeVar(n) => {
+            if *n == u32::MAX { "Any".into() } else { format!("?{n}") }
+        }
+        Type::Named(n) => {
+            if let Some(f) = named_record(n) {
+                format!("R{}", rec_key(&f, stack))
+            } else {
+                format!("@{n}")
+            }
+        }
+    }
+}
+
+fn is_scalar(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16 | Type::UInt32
+            | Type::UInt64 | Type::Float32 | Type::Float64 | Type::IntLit(_)
+    ) || ty.is_pure_int_lit_union()
+}
+
+const DYN: usize = 0;
+
+struct BoxNode {
+    key: String,
+    /// `Dyn` or the class of a dynamically typed temp: closed under reachability.
+    dynamic: bool,
+    written: Option<(Reason, Site)>,
+    /// The layouts a value of this class can itself be.
+    contents: HashSet<usize>,
+    /// The layouts reachable from a value of this class (dynamic temp classes only).
+    reach: HashSet<usize>,
+    /// Something was stored into a value of this class.
+    stored: bool,
+}
+
+struct State<'a> {
+    opts: &'a Options,
+    layouts: Vec<Layout>,
+    by_key: HashMap<String, usize>,
+    uf: Vec<usize>,
+    boxes: Vec<BoxNode>,
+    box_by_key: HashMap<String, usize>,
+    buf: Vec<usize>,
+    flowed: HashSet<(String, String, bool)>,
+    escaped: HashSet<String>,
+    direct: Vec<(usize, Reason, Site, String)>,
+    cur_module: usize,
+    ctx: (String, Site),
+    tboxes: HashMap<(usize, usize, u32), usize>,
+    /// `(from, to, kind)` between dynamic temp classes: 0 the value flows, 1 `to` is read out of `from`,
+    /// 2 `from` is stored into `to`.
+    edges: HashSet<(usize, usize, u8)>,
+}
+
+impl<'a> State<'a> {
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.uf[x] != x {
+            self.uf[x] = self.uf[self.uf[x]];
+            x = self.uf[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize, why: &str) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            if self.opts.debug {
+                eprintln!("[immut] alias {} ~ {} ({why})", self.layouts[a].display, self.layouts[b].display);
+            }
+            self.uf[ra] = rb;
+        }
+    }
+
+    fn dyn_insert(&mut self, l: usize) {
+        if self.boxes[DYN].contents.insert(l) && self.layouts[l].dyn_why.is_none() {
+            if self.opts.debug {
+                eprintln!("[immut] dyn += {} ({} in {})", self.layouts[l].display, self.ctx.0, self.ctx.1.func);
+            }
+            self.layouts[l].dyn_why = Some(self.ctx.clone());
+        }
+    }
+
+    fn bfind(&mut self, mut x: usize) -> usize {
+        while self.buf[x] != x {
+            self.buf[x] = self.buf[self.buf[x]];
+            x = self.buf[x];
+        }
+        x
+    }
+
+    fn bunion(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.bfind(a), self.bfind(b));
+        if ra == rb {
+            return;
+        }
+        // DYN stays the root of its class.
+        let (child, root) = if ra == DYN { (rb, ra) } else { (ra, rb) };
+        if self.opts.debug && root == DYN {
+            eprintln!("[immut] class -> Dyn ({} in {}; {} layouts)", self.ctx.0, self.ctx.1.func, self.boxes[child].contents.len());
+        }
+        self.buf[child] = root;
+        let reach: Vec<usize> = self.boxes[child].reach.drain().collect();
+        if root == DYN {
+            for l in reach {
+                self.dyn_insert(l);
+            }
+        } else {
+            self.boxes[root].reach.extend(reach);
+            self.boxes[root].stored |= self.boxes[child].stored;
+        }
+        let moved: Vec<usize> = self.boxes[child].contents.drain().collect();
+        if root == DYN {
+            for l in moved {
+                self.dyn_insert(l);
+            }
+        } else {
+            self.boxes[root].contents.extend(moved);
+        }
+        if self.boxes[root].written.is_none() {
+            self.boxes[root].written = self.boxes[child].written.take();
+        }
+        if self.boxes[child].dynamic && !self.boxes[root].dynamic {
+            self.boxes[root].dynamic = true;
+            self.boxes[root].key = "a dynamic value".into();
+        }
+    }
+
+    fn layout(&mut self, kind: Kind, key: String, ty: &Type) -> usize {
+        let id = match self.by_key.get(&key) {
+            Some(i) => *i,
+            None => {
+                let (all_scalar, field_count) = match ty {
+                    Type::Object { fields, .. } => (fields.values().all(is_scalar), fields.len()),
+                    _ => (false, 0),
+                };
+                let id = self.layouts.len();
+                self.layouts.push(Layout {
+                    kind,
+                    key: key.clone(),
+                    display: format!("{ty}"),
+                    ty: ty.clone(),
+                    made: false,
+                    all_scalar,
+                    field_count,
+                    origins: BTreeSet::new(),
+                    static_write: None,
+                    in_dyn: false,
+                    dyn_why: None,
+                    taint: None,
+                });
+                self.uf.push(id);
+                self.by_key.insert(key, id);
+                id
+            }
+        };
+        self.layouts[id].origins.insert(self.cur_module);
+        id
+    }
+
+    fn rec_node(&mut self, fields: &IndexMap<String, Type>, ty: &Type) -> usize {
+        self.layout(Kind::Record, format!("R{}", record_key(fields)), ty)
+    }
+
+    fn sum_node(&mut self, ty: &Type) -> usize {
+        let canon = Type::sum_canon(ty);
+        self.layout(Kind::Sum, sum_key(ty), &canon)
+    }
+
+    /// The layouts a value of static type `ty` can directly be, and whether it can be a dynamic box.
+    fn tops(&mut self, ty: &Type) -> (Vec<usize>, bool) {
+        match ty {
+            Type::Object { fields, .. } => {
+                if fields.is_empty() {
+                    (vec![], false)
+                } else if Type::sealed_fields(ty).is_some() {
+                    (vec![self.rec_node(fields, ty)], false)
+                } else {
+                    (vec![self.layout(Kind::MapObject, ty_key(ty), ty)], false)
+                }
+            }
+            Type::Named(n) => {
+                if let Some(f) = named_record(n) {
+                    let t = Type::sealed_object(f.clone()).with_type_name(Type::decl_display_name(n));
+                    (vec![self.rec_node(&f, &t)], false)
+                } else if let Some(s) = named_sum(n) {
+                    (vec![self.sum_node(&s)], false)
+                } else {
+                    (vec![], true)
+                }
+            }
+            Type::Union(ms) => {
+                if Type::sum_type_eligible(ty) {
+                    return (vec![self.sum_node(ty)], false);
+                }
+                if let Some(s) = Type::nullable_sum(ty) {
+                    return (vec![self.sum_node(&s)], false);
+                }
+                let mut out = Vec::new();
+                let mut dynamic = false;
+                for m in ms {
+                    let (ls, d) = self.tops(m);
+                    dynamic |= d;
+                    for l in ls {
+                        if !out.contains(&l) {
+                            out.push(l);
+                        }
+                    }
+                }
+                (out, dynamic)
+            }
+            Type::TypeVar(_) => (vec![], true),
+            _ => (vec![], false),
+        }
+    }
+
+    /// The box a value of static type `ty` is, when it is a `TaggedVal` box.
+    fn box_of(&mut self, ty: &Type) -> Option<usize> {
+        match ty {
+            Type::TypeVar(_) => Some(DYN),
+            Type::Named(n) => {
+                if named_record(n).is_some() || named_sum(n).is_some() { None } else { Some(DYN) }
+            }
+            Type::Union(ms) => {
+                use lin_check::classify::{classify, TypeClass};
+                match classify(ty) {
+                    TypeClass::NullableRecord | TypeClass::NullableSum | TypeClass::Sum => return None,
+                    TypeClass::NamedNullable => {
+                        return if Type::nullable_record_fields(ty).is_some() { None } else { Some(DYN) };
+                    }
+                    _ => {}
+                }
+                let (members, dynamic) = self.tops(ty);
+                if dynamic {
+                    for m in members {
+                        self.dyn_insert(m);
+                    }
+                    return Some(DYN);
+                }
+                let key = ty_key(ty);
+                let id = match self.box_by_key.get(&key) {
+                    Some(i) => *i,
+                    None => {
+                        let id = self.boxes.len();
+                        self.boxes.push(BoxNode { key: key.clone(), dynamic: false, written: None, contents: HashSet::new(), reach: HashSet::new(), stored: false });
+                        self.buf.push(id);
+                        self.box_by_key.insert(key, id);
+                        id
+                    }
+                };
+                let root = self.bfind(id);
+                for m in members {
+                    self.boxes[root].contents.insert(m);
+                }
+                let _ = ms;
+                Some(root)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_named(ty: &Type) -> Option<Type> {
+        match ty {
+            Type::Named(n) => named_record(n).map(Type::sealed_object).or_else(|| named_sum(n)),
+            _ => None,
+        }
+    }
+
+    /// Everything reachable from a value of type `ty` can be held by `Dyn`.
+    fn escape(&mut self, ty: &Type) {
+        if !self.escaped.insert(ty_key(ty)) {
+            return;
+        }
+        let (ls, _) = self.tops(ty);
+        for l in ls {
+            self.dyn_insert(l);
+        }
+        if let Some(b) = self.box_of(ty) {
+            self.bunion(b, DYN);
+        }
+        match ty {
+            Type::Object { fields, .. } => {
+                for f in fields.values() {
+                    self.escape(f);
+                }
+            }
+            Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => self.escape(e),
+            Type::FixedArray(es) | Type::Union(es) | Type::Opaque(_, es) => {
+                for e in es {
+                    self.escape(e);
+                }
+            }
+            Type::Map { key, value, .. } => {
+                self.escape(key);
+                self.escape(value);
+            }
+            Type::Function { params, ret, .. } => {
+                for p in params {
+                    self.escape(p);
+                }
+                self.escape(ret);
+            }
+            Type::Named(_) => {
+                if let Some(t) = Self::resolve_named(ty) {
+                    self.escape(&t);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every layout and box reachable from `ty`.
+    fn deep(&mut self, ty: &Type, layouts: &mut Vec<usize>, boxes: &mut Vec<usize>, seen: &mut HashSet<String>) {
+        if !seen.insert(ty_key(ty)) {
+            return;
+        }
+        let (ls, _) = self.tops(ty);
+        layouts.extend(ls);
+        if let Some(b) = self.box_of(ty) {
+            boxes.push(b);
+        }
+        match ty {
+            Type::Object { fields, .. } => {
+                for f in fields.values() {
+                    self.deep(f, layouts, boxes, seen);
+                }
+            }
+            Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) | Type::Promise(e) => {
+                self.deep(e, layouts, boxes, seen)
+            }
+            Type::FixedArray(es) | Type::Union(es) | Type::Opaque(_, es) => {
+                for e in es {
+                    self.deep(e, layouts, boxes, seen);
+                }
+            }
+            Type::Map { key, value, .. } => {
+                self.deep(key, layouts, boxes, seen);
+                self.deep(value, layouts, boxes, seen);
+            }
+            Type::Function { params, ret, .. } => {
+                for p in params {
+                    self.deep(p, layouts, boxes, seen);
+                }
+                self.deep(ret, layouts, boxes, seen);
+            }
+            Type::Named(_) => {
+                if let Some(t) = Self::resolve_named(ty) {
+                    self.deep(&t, layouts, boxes, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn fields_of(ty: &Type) -> Option<IndexMap<String, Type>> {
+        match ty {
+            Type::Object { fields, .. } => Some(fields.clone()),
+            Type::Named(n) => named_record(n),
+            Type::Union(_) => Type::nullable_record_fields(ty),
+            _ => None,
+        }
+    }
+
+    /// A value of static type `s` is used where `t` is expected. `coerce`: at a `Coerce` instruction
+    /// (the conversion table says whether a record crossing copies); otherwise the value is the same
+    /// object under both types.
+    fn flow(&mut self, s: &Type, t: &Type, coerce: bool) {
+        let (ks, kt) = (ty_key(s), ty_key(t));
+        if ks == kt {
+            // Still register the nodes (so a type only ever seen in an identity position is counted).
+            self.tops(s);
+            if !self.opts.refined {
+                self.box_of(s);
+            }
+            return;
+        }
+        if !self.flowed.insert((ks, kt, coerce)) {
+            return;
+        }
+        match (s, t) {
+            (Type::Array(a), Type::Array(b))
+            | (Type::Iterator(a), Type::Iterator(b))
+            | (Type::Shared(a), Type::Shared(b))
+            | (Type::Stream(a), Type::Stream(b))
+            | (Type::Promise(a), Type::Promise(b))
+            | (Type::Array(a), Type::Iterator(b))
+            | (Type::Iterator(a), Type::Array(b)) => return self.flow(a, b, coerce),
+            (Type::FixedArray(xs), Type::FixedArray(ys)) => {
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    self.flow(x, y, coerce);
+                }
+                return;
+            }
+            (Type::FixedArray(xs), Type::Array(b)) => {
+                for x in xs {
+                    self.flow(x, b, coerce);
+                }
+                return;
+            }
+            (Type::Array(a), Type::FixedArray(ys)) => {
+                for y in ys {
+                    self.flow(a, y, coerce);
+                }
+                return;
+            }
+            (Type::Map { key: k1, value: v1, .. }, Type::Map { key: k2, value: v2, .. }) => {
+                self.flow(k1, k2, coerce);
+                self.flow(v1, v2, coerce);
+                return;
+            }
+            (Type::Function { params: p1, ret: r1, .. }, Type::Function { params: p2, ret: r2, .. }) => {
+                if s.is_opaque_function() || t.is_opaque_function() {
+                    self.escape(s);
+                    self.escape(t);
+                    return;
+                }
+                for (a, b) in p1.iter().zip(p2.iter()) {
+                    self.flow(a, b, false);
+                }
+                for extra in p1.iter().skip(p2.len()).chain(p2.iter().skip(p1.len())) {
+                    self.escape(extra);
+                }
+                self.flow(r1, r2, false);
+                return;
+            }
+            (Type::Opaque(n1, xs), Type::Opaque(n2, ys)) if n1 == n2 => {
+                for (x, y) in xs.iter().zip(ys.iter()) {
+                    self.flow(x, y, coerce);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let (bs, bt) = (self.box_of(s), self.box_of(t));
+        match (bs, bt) {
+            (Some(a), Some(b)) => {
+                self.bunion(a, b);
+                // members that are not boxes themselves (arrays, maps, functions) pair up structurally
+                self.flow_members(s, t, coerce);
+            }
+            (None, Some(b)) => {
+                let root = self.bfind(b);
+                let (ls, _) = self.tops(s);
+                for l in ls {
+                    if root == DYN { self.dyn_insert(l) } else { self.boxes[root].contents.insert(l); }
+                }
+                if root == DYN {
+                    self.escape(s);
+                } else {
+                    self.flow_into_members(s, t, coerce, true);
+                }
+            }
+            (Some(b), None) => {
+                let root = self.bfind(b);
+                if root == DYN {
+                    // A dynamic value read as a concrete type: a record is projected (a copy) unless it
+                    // already has the target's layout, so nothing new is shared.
+                    if self.opts.conservative {
+                        self.escape(t);
+                    } else {
+                        self.tops(t);
+                    }
+                } else {
+                    if self.opts.conservative {
+                        let (lt, _) = self.tops(t);
+                        for l in lt {
+                            self.boxes[root].contents.insert(l);
+                        }
+                    }
+                    self.flow_into_members(t, s, coerce, false);
+                }
+            }
+            (None, None) => {
+                let (ls, _) = self.tops(s);
+                let (lt, _) = self.tops(t);
+                if ls.is_empty() || lt.is_empty() {
+                    return;
+                }
+                let copies = coerce && !self.opts.conservative && crate::lower::convert(s, t).is_some();
+                if !copies {
+                    for a in &ls {
+                        for b in &lt {
+                            self.union(*a, *b, if coerce { "identity conversion" } else { "same value under two types" });
+                        }
+                    }
+                }
+                if let (Some(fs), Some(ft)) = (Self::fields_of(s), Self::fields_of(t)) {
+                    for (k, a) in &fs {
+                        if let Some(b) = ft.get(k) {
+                            self.flow(a, b, coerce);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `v` (not a box) flows into / out of the union `u`: pair it with the members of the same shape.
+    fn flow_into_members(&mut self, v: &Type, u: &Type, coerce: bool, into: bool) {
+        let Type::Union(ms) = u else { return };
+        for m in ms {
+            let same_shape = matches!(
+                (v, m),
+                (Type::Array(_) | Type::FixedArray(_), Type::Array(_) | Type::FixedArray(_))
+                    | (Type::Map { .. }, Type::Map { .. })
+                    | (Type::Function { .. }, Type::Function { .. })
+                    | (Type::Iterator(_), Type::Iterator(_))
+                    | (Type::Shared(_), Type::Shared(_))
+                    | (Type::Stream(_), Type::Stream(_))
+                    | (Type::Promise(_), Type::Promise(_))
+                    | (Type::Opaque(..), Type::Opaque(..))
+            );
+            if same_shape {
+                if into { self.flow(v, m, coerce) } else { self.flow(m, v, coerce) }
+            }
+        }
+    }
+
+    fn flow_members(&mut self, s: &Type, t: &Type, coerce: bool) {
+        let (Type::Union(a), Type::Union(_)) = (s, t) else { return };
+        for m in a {
+            if !matches!(m, Type::Object { .. } | Type::Null | Type::Named(_) | Type::TypeVar(_)) && !is_scalar(m) {
+                self.flow_into_members(m, t, coerce, true);
+            }
+        }
+    }
+
+    fn write(&mut self, ty: &Type, reason: Reason, site: &Site) {
+        let (ls, _) = self.tops(ty);
+        if let Some(b) = self.box_of(ty) {
+            let root = self.bfind(b);
+            if self.boxes[root].written.is_none() {
+                let r = match (reason, ty) {
+                    (Reason::StdlibMutator | Reason::Ffi, _) => reason,
+                    (_, Type::TypeVar(n)) if *n == u32::MAX => Reason::AnyValWrite,
+                    (_, Type::TypeVar(_)) => Reason::GenericBoxedWrite,
+                    _ => Reason::UnionWrite,
+                };
+                self.boxes[root].written = Some((r, site.clone()));
+            }
+            return;
+        }
+        for l in ls {
+            if self.layouts[l].static_write.is_none() {
+                self.layouts[l].static_write = Some(site.clone());
+            }
+            self.direct.push((l, reason, site.clone(), String::new()));
+        }
+    }
+
+    /// An opaque runtime routine is parametric in the records it handles: it never changes a record's
+    /// layout, but it can move any record it is given into any box it is given or returns.
+    fn parametric(&mut self, tys: &[&Type]) {
+        let (mut ls, mut bs, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+        for t in tys {
+            self.deep(t, &mut ls, &mut bs, &mut seen);
+        }
+        let Some(first) = bs.first().copied() else { return };
+        for b in &bs {
+            self.bunion(first, *b);
+        }
+        let root = self.bfind(first);
+        if root == DYN {
+            for t in tys {
+                self.escape(t);
+            }
+        } else {
+            for l in ls {
+                self.boxes[root].contents.insert(l);
+            }
+        }
+    }
+
+    fn ffi(&mut self, tys: &[&Type], site: &Site) {
+        let (mut ls, mut bs, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+        for t in tys {
+            self.deep(t, &mut ls, &mut bs, &mut seen);
+        }
+        for l in ls {
+            self.direct.push((l, Reason::Ffi, site.clone(), String::new()));
+        }
+        for b in bs {
+            let root = self.bfind(b);
+            if self.boxes[root].written.is_none() {
+                self.boxes[root].written = Some((Reason::Ffi, site.clone()));
+            }
+        }
+    }
+}
+
+fn elem_tys(ty: &Type) -> (Vec<Type>, bool) {
+    match ty {
+        Type::Array(e) | Type::Iterator(e) => (vec![(**e).clone()], false),
+        Type::FixedArray(es) => (es.clone(), false),
+        Type::Map { value, .. } => (vec![(**value).clone()], false),
+        Type::Object { fields, .. } => (fields.values().cloned().collect(), false),
+        Type::Named(n) => match named_record(n) {
+            Some(f) => (f.values().cloned().collect(), false),
+            None => (vec![], true),
+        },
+        Type::Union(ms) => {
+            let mut out = Vec::new();
+            let mut d = false;
+            for m in ms {
+                let (e, dd) = elem_tys(m);
+                out.extend(e);
+                d |= dd;
+            }
+            (out, d)
+        }
+        Type::TypeVar(_) => (vec![], true),
+        _ => (vec![], false),
+    }
+}
+
+fn field_tys(ty: &Type, field: &str) -> (Vec<Type>, bool) {
+    match ty {
+        Type::Object { fields, .. } => (fields.get(field).cloned().into_iter().collect(), false),
+        Type::Named(n) => match named_record(n) {
+            Some(f) => (f.get(field).cloned().into_iter().collect(), false),
+            None => match named_sum(n) {
+                Some(s) => field_tys(&s, field),
+                None => (vec![], true),
+            },
+        },
+        Type::Union(ms) => {
+            let mut out = Vec::new();
+            let mut d = false;
+            for m in ms {
+                let (e, dd) = field_tys(m, field);
+                out.extend(e);
+                d |= dd;
+            }
+            (out, d)
+        }
+        Type::Map { value, .. } => (vec![(**value).clone()], false),
+        Type::TypeVar(_) => (vec![], true),
+        _ => (vec![], false),
+    }
+}
+
+/// A temp of one function (or its return value, `t == u32::MAX`) with its static type.
+#[derive(Clone)]
+struct TRef {
+    m: usize,
+    f: usize,
+    t: u32,
+    ty: Type,
+}
+
+fn is_dyn_ty(ty: &Type) -> bool {
+    match ty {
+        Type::TypeVar(_) => true,
+        Type::Named(n) => named_record(n).is_none() && named_sum(n).is_none(),
+        Type::Union(ms) => {
+            use lin_check::classify::{classify, TypeClass};
+            match classify(ty) {
+                TypeClass::NullableRecord | TypeClass::NullableSum | TypeClass::Sum => false,
+                TypeClass::NamedNullable => Type::nullable_record_fields(ty).is_none(),
+                _ => ms.iter().any(is_dyn_ty),
+            }
+        }
+        _ => false,
+    }
+}
+
+impl<'a> State<'a> {
+    fn box_add(&mut self, b: usize, l: usize) {
+        let root = self.bfind(b);
+        if root == DYN { self.dyn_insert(l) } else { self.boxes[root].contents.insert(l); }
+    }
+
+    /// The value-flow class of a dynamically typed temp (refined mode only).
+    fn tbox(&mut self, r: &TRef) -> Option<usize> {
+        if !self.opts.refined || !is_dyn_ty(&r.ty) {
+            return None;
+        }
+        let id = match self.tboxes.get(&(r.m, r.f, r.t)) {
+            Some(i) => *i,
+            None => {
+                let id = self.boxes.len();
+                self.boxes.push(BoxNode { key: "a dynamic value".into(), dynamic: true, written: None, contents: HashSet::new(), reach: HashSet::new(), stored: false });
+                self.buf.push(id);
+                self.tboxes.insert((r.m, r.f, r.t), id);
+                let (members, _) = self.tops(&r.ty);
+                for l in members {
+                    self.box_add(id, l);
+                }
+                id
+            }
+        };
+        Some(self.bfind(id))
+    }
+
+    /// A value of the concrete type `ty` is boxed into the class `b`: everything reachable from it is
+    /// reachable from the class.
+    fn absorb(&mut self, b: usize, ty: &Type) {
+        let (mut ls, mut bs, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+        self.deep(ty, &mut ls, &mut bs, &mut seen);
+        let (tops, _) = self.tops(ty);
+        for l in tops {
+            self.box_add(b, l);
+        }
+        for l in ls {
+            self.reach_add(b, l);
+        }
+        for nb in bs {
+            self.merge_nested(b, nb);
+        }
+    }
+
+    /// A box found inside a type a dynamic class holds is the same box, when it can hold a record at all
+    /// (`String | Null` cannot, and merging on it would join unrelated classes).
+    fn merge_nested(&mut self, b: usize, nested: usize) {
+        let r = self.bfind(nested);
+        if r == DYN || self.boxes[r].dynamic || !self.boxes[r].contents.is_empty() {
+            self.bunion(b, nested);
+        }
+    }
+
+    fn reach_add(&mut self, b: usize, l: usize) {
+        let root = self.bfind(b);
+        if root == DYN { self.dyn_insert(l) } else { self.boxes[root].reach.insert(l); }
+    }
+
+    /// `v` is stored into a value of the dynamic class `j`.
+    fn store_into(&mut self, v: &TRef, j: usize) {
+        let root = self.bfind(j);
+        self.boxes[root].stored = true;
+        match self.tbox(v) {
+            Some(a) => {
+                self.edges.insert((a, j, 2));
+            }
+            None => {
+                let (mut ls, mut bs, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+                self.deep(&v.ty, &mut ls, &mut bs, &mut seen);
+                for l in ls {
+                    self.reach_add(j, l);
+                }
+                for nb in bs {
+                    self.merge_nested(j, nb);
+                }
+            }
+        }
+    }
+
+    /// `d` is read out of the dynamic value `c` (an element, a field).
+    fn child(&mut self, c: &TRef, d: &TRef) {
+        match (self.tbox(c), self.tbox(d)) {
+            (Some(a), Some(b)) => {
+                self.edges.insert((a, b, 1));
+            }
+            (Some(a), None) => self.dyn_to_concrete(a, &d.ty),
+            _ => self.mv(c, d, false),
+        }
+    }
+
+    /// A value of the class `a` is read as the concrete type `ty`: a record is copied or is already of
+    /// that layout, but any box inside `ty` is the same box.
+    fn dyn_to_concrete(&mut self, a: usize, ty: &Type) {
+        let (mut ls, mut bs, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+        self.deep(ty, &mut ls, &mut bs, &mut seen);
+        for nb in bs {
+            self.merge_nested(a, nb);
+        }
+    }
+
+    fn to_global(&mut self, r: &TRef) {
+        if let Some(a) = self.tbox(r) {
+            self.bunion(a, DYN);
+        }
+    }
+
+    /// The value of `src` becomes the value of `dst`.
+    fn mv(&mut self, src: &TRef, dst: &TRef, coerce: bool) {
+        match (self.tbox(src), self.tbox(dst)) {
+            (Some(a), Some(b)) => {
+                self.edges.insert((a, b, 0));
+            }
+            (None, Some(b)) => self.absorb(b, &src.ty),
+            (Some(a), None) => self.dyn_to_concrete(a, &dst.ty),
+            (None, None) => self.flow(&src.ty, &dst.ty, coerce),
+        }
+    }
+
+    /// The value of `x` is stored into (or passed as) a slot of static type `ty` that is not a temp.
+    fn use_at(&mut self, x: &TRef, ty: &Type) {
+        match self.tbox(x) {
+            Some(a) => {
+                if is_dyn_ty(ty) { self.bunion(a, DYN) } else { self.dyn_to_concrete(a, ty) }
+            }
+            None => self.flow(&x.ty, ty, false),
+        }
+    }
+
+    /// `x` is read out of a slot of static type `ty` that is not a temp.
+    fn def_from(&mut self, ty: &Type, x: &TRef) {
+        match self.tbox(x) {
+            Some(b) => {
+                if is_dyn_ty(ty) { self.bunion(b, DYN) } else { self.absorb(b, ty) }
+            }
+            None => self.flow(ty, &x.ty, false),
+        }
+    }
+
+    /// A write through `obj` (static type `obj_ty` at the instruction).
+    fn write_at(&mut self, obj: &TRef, obj_ty: &Type, reason: Reason, site: &Site) {
+        match self.tbox(obj) {
+            Some(b) => {
+                self.boxes[b].stored = true;
+                if self.boxes[b].written.is_none() {
+                    let r = match (reason, &obj.ty) {
+                        (Reason::StdlibMutator | Reason::Ffi, _) => reason,
+                        (_, Type::TypeVar(n)) if *n == u32::MAX => Reason::AnyValWrite,
+                        (_, Type::TypeVar(_)) => Reason::GenericBoxedWrite,
+                        _ => Reason::UnionWrite,
+                    };
+                    self.boxes[b].written = Some((r, site.clone()));
+                }
+            }
+            None => self.write(obj_ty, reason, site),
+        }
+    }
+}
+
+pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
+    let mut st = State {
+        opts,
+        layouts: Vec::new(),
+        by_key: HashMap::new(),
+        uf: Vec::new(),
+        boxes: vec![BoxNode { key: "Dyn".into(), dynamic: true, written: None, contents: HashSet::new(), reach: HashSet::new(), stored: false }],
+        box_by_key: HashMap::new(),
+        buf: vec![0],
+        flowed: HashSet::new(),
+        escaped: HashSet::new(),
+        direct: Vec::new(),
+        cur_module: 0,
+        ctx: (String::new(), Site { module: 0, func: String::new(), span: None }),
+        tboxes: HashMap::new(),
+        edges: HashSet::new(),
+    };
+    // name -> (module, function index); a name two functions share resolves to every one of them
+    let mut by_name: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+    for (mi, m) in mods.iter().enumerate() {
+        for (fi, f) in m.module.functions.iter().enumerate() {
+            if let Some(n) = &f.name {
+                by_name.entry(n.as_str()).or_default().push((mi, fi));
+            }
+        }
+    }
+    let mut globals: HashMap<(usize, usize), Type> = HashMap::new();
+    let ret_of = |m: usize, f: usize| TRef { m, f, t: u32::MAX, ty: mods[m].module.functions[f].ret_ty.clone() };
+    let params_of = |m: usize, f: usize| -> Vec<TRef> {
+        mods[m].module.functions[f].user_params().iter().map(|(t, ty)| TRef { m, f, t: t.0, ty: ty.clone() }).collect()
+    };
+
+    for (mi, m) in mods.iter().enumerate() {
+        st.cur_module = mi;
+        let by_id: HashMap<FuncId, usize> = m.module.functions.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+        for (fi, f) in m.module.functions.iter().enumerate() {
+            let fname = f.name.clone().unwrap_or_else(|| format!("<fn{}>", f.id.0));
+            let tt = |t: &Temp| f.temp_types.get(t).cloned().unwrap_or(ANY);
+            let tr = |t: &Temp| TRef { m: mi, f: fi, t: t.0, ty: f.temp_types.get(t).cloned().unwrap_or(ANY) };
+            let mut cells: HashSet<Temp> = HashSet::new();
+            for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+                match i {
+                    Instruction::MakeCell { dst, .. } => {
+                        cells.insert(*dst);
+                    }
+                    Instruction::CellGet { cell, .. } | Instruction::CellSet { cell, .. } | Instruction::FreeCell { cell, .. } => {
+                        cells.insert(*cell);
+                    }
+                    _ => {}
+                }
+            }
+            for (pt, pty) in &f.params {
+                if !cells.contains(pt) && st.tbox(&tr(pt)).is_none() {
+                    st.flow(&tt(pt), pty, false);
+                }
+            }
+            for b in &f.blocks {
+                for (ii, instr) in b.instructions.iter().enumerate() {
+                    let site = Site { module: mi, func: fname.clone(), span: b.instr_spans.get(ii).copied().flatten().or(b.span) };
+                    let what = match instr {
+                        Instruction::Coerce { to_ty, .. } => match to_ty {
+                            Type::TypeVar(n) if *n == u32::MAX => "coerce-to-AnyVal".to_string(),
+                            Type::TypeVar(_) => "coerce-to-generic".to_string(),
+                            Type::Union(_) => "coerce-to-union-with-AnyVal".to_string(),
+                            Type::Array(_) | Type::Map { .. } => "container-coerced-to-dynamic-elements".to_string(),
+                            _ => "coerce-other".to_string(),
+                        },
+                        Instruction::Call { callee: CallTarget::Named(n), .. } if !by_name.contains_key(n.as_str()) => format!("runtime-call:{n}"),
+                        Instruction::Call { callee: CallTarget::Indirect(_), .. } => "indirect-call".to_string(),
+                        Instruction::Call { .. } => "call-arg-or-return-type-mismatch".to_string(),
+                        Instruction::CallIntrinsic { intrinsic, .. } => {
+                            let d = format!("{intrinsic:?}");
+                            format!("intrinsic:{}", d.split([' ', '{', '(']).next().unwrap_or(""))
+                        }
+                        Instruction::MakeClosure { .. } | Instruction::MakeNamedClosure { .. } => "closure-signature".to_string(),
+                        Instruction::MakeObject { .. } | Instruction::MakeArray { .. } => "stored-in-dynamic-field-or-element".to_string(),
+                        Instruction::Index { .. } | Instruction::FieldGet { .. } => "read-from-dynamic".to_string(),
+                        Instruction::IndexSet { .. } | Instruction::FieldSet { .. } => "stored-in-dynamic-field-or-element".to_string(),
+                        other => {
+                            let d = format!("{other:?}");
+                            format!("instr:{}", d.split([' ', '{', '(']).next().unwrap_or(""))
+                        }
+                    };
+                    st.ctx = (what, site.clone());
+                    match instr {
+                        Instruction::Copy { dst, src } => st.mv(&tr(src), &tr(dst), false),
+                        Instruction::Phi { dst, ty, incomings } => {
+                            let d = TRef { ty: ty.clone(), ..tr(dst) };
+                            for (t, _) in incomings {
+                                st.mv(&tr(t), &d, false);
+                            }
+                            st.flow(ty, &tt(dst), false);
+                        }
+                        Instruction::Coerce { dst, src, from_ty, to_ty } => {
+                            let (s, d) = (TRef { ty: from_ty.clone(), ..tr(src) }, TRef { ty: to_ty.clone(), ..tr(dst) });
+                            st.flow(&tt(src), from_ty, false);
+                            st.mv(&s, &d, true);
+                            st.flow(to_ty, &tt(dst), false);
+                            // a conversion target is a constructed layout
+                            let (ls, _) = st.tops(to_ty);
+                            if crate::lower::convert(from_ty, to_ty).is_some() {
+                                for l in ls {
+                                    st.layouts[l].made = true;
+                                }
+                            }
+                        }
+                        Instruction::Call { dst, callee, args, ret_ty } => {
+                            let d = TRef { ty: ret_ty.clone(), ..tr(dst) };
+                            st.flow(ret_ty, &tt(dst), false);
+                            let mut targets: Vec<(usize, usize)> = Vec::new();
+                            let mut unresolved: Option<&str> = None;
+                            let mut opaque = false;
+                            match callee {
+                                CallTarget::Direct(id) => {
+                                    if let Some(fi) = by_id.get(id) {
+                                        targets.push((mi, *fi));
+                                    }
+                                }
+                                CallTarget::Named(n) => match by_name.get(n.as_str()) {
+                                    Some(v) => targets.extend(v.iter().copied()),
+                                    None => unresolved = Some(n.as_str()),
+                                },
+                                CallTarget::Indirect(t) => match tt(t) {
+                                    Type::Function { params, ret, .. } if !tt(t).is_opaque_function() => {
+                                        for (a, p) in args.iter().zip(params.iter()) {
+                                            st.use_at(&tr(a), p);
+                                        }
+                                        for a in args.iter().skip(params.len()) {
+                                            st.to_global(&tr(a));
+                                            st.escape(&tt(a));
+                                        }
+                                        st.def_from(&ret, &d);
+                                    }
+                                    _ => opaque = true,
+                                },
+                            }
+                            for (tm, tf) in targets {
+                                let ps = params_of(tm, tf);
+                                for (a, p) in args.iter().zip(ps.iter()) {
+                                    st.mv(&tr(a), p, false);
+                                }
+                                st.mv(&ret_of(tm, tf), &d, false);
+                            }
+                            if opaque || unresolved.is_some() {
+                                for a in args {
+                                    st.to_global(&tr(a));
+                                }
+                                st.to_global(&d);
+                            }
+                            if opaque {
+                                for a in args {
+                                    st.escape(&tt(a));
+                                }
+                                st.escape(ret_ty);
+                            }
+                            if let Some(n) = unresolved {
+                                let arg_tys: Vec<Type> = args.iter().map(&tt).collect();
+                                let mut all: Vec<&Type> = arg_tys.iter().collect();
+                                all.push(ret_ty);
+                                if opts.user_foreign.contains(n) {
+                                    st.ffi(&all, &site);
+                                } else {
+                                    st.parametric(&all);
+                                }
+                            }
+                        }
+                        Instruction::CallIntrinsic { dst, intrinsic, args, ret_ty } => {
+                            st.flow(ret_ty, &tt(dst), false);
+                            let a: Vec<TRef> = args.iter().map(&tr).collect();
+                            let d = TRef { ty: ret_ty.clone(), ..tr(dst) };
+                            intrinsic_flow(&mut st, intrinsic, &a, &d, &site);
+                        }
+                        Instruction::MakeClosure { dst, func, captures, .. } => {
+                            if let Some(gi) = by_id.get(func) {
+                                let g = &m.module.functions[*gi];
+                                let sig = Type::func(g.user_params().iter().map(|(_, t)| t.clone()).collect(), g.ret_ty.clone());
+                                st.flow(&sig, &tt(dst), false);
+                                // reachable through an indirect call from anywhere, unless the closure value is
+                                // only ever dropped (a top-level function `val` that is always called directly)
+                                let escapes = f.blocks.iter().any(|b| {
+                                    b.instructions.iter().any(|i| {
+                                        !matches!(i, Instruction::Release { .. } | Instruction::Retain { .. } | Instruction::DebugDeclare { .. } | Instruction::MakeClosure { .. })
+                                            && crate::liveness::instr_use_def(i).0.contains(dst)
+                                    }) || match &b.terminator {
+                                        Terminator::Return(Some(t)) => t == dst,
+                                        Terminator::TailCall { args, .. } => args.contains(dst),
+                                        _ => false,
+                                    }
+                                });
+                                if escapes {
+                                    for p in params_of(mi, *gi) {
+                                        st.to_global(&p);
+                                    }
+                                    st.to_global(&ret_of(mi, *gi));
+                                }
+                                for ginstr in g.blocks.iter().flat_map(|b| b.instructions.iter()) {
+                                    if let Instruction::EnvCapture { index, ty, .. } = ginstr {
+                                        if let Some(c) = captures.get(*index as usize) {
+                                            if !cells.contains(c) {
+                                                st.use_at(&tr(c), ty);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Instruction::MakeNamedClosure { dst, sym, ty } => {
+                            st.flow(ty, &tt(dst), false);
+                            match by_name.get(sym.as_str()) {
+                                Some(v) => {
+                                    for (tm, tf) in v.clone() {
+                                        let g = &mods[tm].module.functions[tf];
+                                        let sig = Type::func(g.user_params().iter().map(|(_, t)| t.clone()).collect(), g.ret_ty.clone());
+                                        st.flow(&sig, ty, false);
+                                        for p in params_of(tm, tf) {
+                                            st.to_global(&p);
+                                        }
+                                        st.to_global(&ret_of(tm, tf));
+                                    }
+                                }
+                                None => {
+                                    if opts.user_foreign.contains(sym) {
+                                        st.ffi(&[ty], &site);
+                                    } else {
+                                        st.parametric(&[ty]);
+                                    }
+                                }
+                            }
+                        }
+                        Instruction::MakeObject { dst, fields, spreads, computed_fields, ty, .. } => {
+                            st.def_from(ty, &tr(dst));
+                            let (ls, _) = st.tops(ty);
+                            for l in ls {
+                                st.layouts[l].made = true;
+                            }
+                            for (name, t) in fields {
+                                let (fts, _) = field_tys(ty, name);
+                                for ft in fts {
+                                    st.use_at(&tr(t), &ft);
+                                }
+                            }
+                            for (_, v) in computed_fields {
+                                let (fts, _) = elem_tys(ty);
+                                for ft in fts {
+                                    st.use_at(&tr(v), &ft);
+                                }
+                            }
+                            for s in spreads {
+                                st.to_global(&tr(s));
+                                let sty = tt(s);
+                                match State::fields_of(&sty) {
+                                    Some(sf) => {
+                                        for (k, a) in &sf {
+                                            let (fts, _) = field_tys(ty, k);
+                                            for ft in fts {
+                                                st.flow(a, &ft, false);
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        let (es, d) = elem_tys(&sty);
+                                        let (ts, _) = elem_tys(ty);
+                                        for e in &es {
+                                            for t in &ts {
+                                                st.flow(e, t, false);
+                                            }
+                                        }
+                                        if d {
+                                            for t in &ts {
+                                                st.flow(&ANY, t, false);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
+                            st.def_from(&Type::Array(Box::new(elem_ty.clone())), &tr(dst));
+                            for e in elements {
+                                st.use_at(&tr(e), elem_ty);
+                            }
+                            for (_, s) in spreads {
+                                st.to_global(&tr(s));
+                                let (es, d) = elem_tys(&tt(s));
+                                for e in es {
+                                    st.flow(&e, elem_ty, false);
+                                }
+                                if d {
+                                    st.flow(&ANY, elem_ty, false);
+                                }
+                            }
+                        }
+                        Instruction::Index { dst, object, obj_ty, result_ty, .. } => {
+                            let d = TRef { ty: result_ty.clone(), ..tr(dst) };
+                            st.flow(result_ty, &tt(dst), false);
+                            if st.tbox(&tr(object)).is_some() {
+                                st.child(&tr(object), &d);
+                            } else {
+                                st.flow(&tt(object), obj_ty, false);
+                                let (es, dynamic) = elem_tys(obj_ty);
+                                for e in es {
+                                    st.def_from(&e, &d);
+                                }
+                                if dynamic {
+                                    st.def_from(&ANY, &d);
+                                }
+                            }
+                        }
+                        Instruction::IndexSet { object, value, obj_ty, val_ty, .. } => {
+                            let reason = if matches!(obj_ty, Type::Object { .. } | Type::Named(_)) { Reason::DynamicKeyWrite } else { Reason::FieldWrite };
+                            let v = TRef { ty: val_ty.clone(), ..tr(value) };
+                            st.flow(&tt(value), val_ty, false);
+                            if let Some(j) = st.tbox(&tr(object)) {
+                                st.store_into(&v, j);
+                            } else {
+                                st.flow(&tt(object), obj_ty, false);
+                                let (es, dynamic) = elem_tys(obj_ty);
+                                for e in es {
+                                    st.use_at(&v, &e);
+                                }
+                                if dynamic {
+                                    st.use_at(&v, &ANY);
+                                }
+                            }
+                            st.write_at(&tr(object), obj_ty, reason, &site);
+                        }
+                        Instruction::FieldGet { dst, object, field, obj_ty, result_ty } => {
+                            let d = TRef { ty: result_ty.clone(), ..tr(dst) };
+                            st.flow(result_ty, &tt(dst), false);
+                            if st.tbox(&tr(object)).is_some() {
+                                st.child(&tr(object), &d);
+                            } else {
+                                st.flow(&tt(object), obj_ty, false);
+                                let (fs, dynamic) = field_tys(obj_ty, field);
+                                for e in fs {
+                                    st.def_from(&e, &d);
+                                }
+                                if dynamic {
+                                    st.def_from(&ANY, &d);
+                                }
+                            }
+                        }
+                        Instruction::FieldSet { object, field, value, obj_ty, val_ty } => {
+                            let v = TRef { ty: val_ty.clone(), ..tr(value) };
+                            st.flow(&tt(value), val_ty, false);
+                            if let Some(j) = st.tbox(&tr(object)) {
+                                st.store_into(&v, j);
+                            } else {
+                                st.flow(&tt(object), obj_ty, false);
+                                let (fs, dynamic) = field_tys(obj_ty, field);
+                                for e in fs {
+                                    st.use_at(&v, &e);
+                                }
+                                if dynamic {
+                                    st.use_at(&v, &ANY);
+                                }
+                            }
+                            st.write_at(&tr(object), obj_ty, Reason::FieldWrite, &site);
+                        }
+                        Instruction::SealedArrayFieldGet { dst, array, field, arr_ty, result_ty, .. }
+                        | Instruction::BoxedArrayFieldGet { dst, array, field, arr_ty, result_ty, .. } => {
+                            let d = TRef { ty: result_ty.clone(), ..tr(dst) };
+                            st.to_global(&tr(array));
+                            st.flow(&tt(array), arr_ty, false);
+                            st.flow(result_ty, &tt(dst), false);
+                            let (es, dynamic) = elem_tys(arr_ty);
+                            for e in es {
+                                let (fs, dd) = field_tys(&e, field);
+                                for ft in fs {
+                                    st.def_from(&ft, &d);
+                                }
+                                if dd {
+                                    st.def_from(&ANY, &d);
+                                }
+                            }
+                            if dynamic {
+                                st.def_from(&ANY, &d);
+                            }
+                        }
+                        Instruction::EnvCapture { dst, ty, .. } => {
+                            if !cells.contains(dst) {
+                                st.def_from(ty, &tr(dst));
+                                st.to_global(&tr(dst));
+                            }
+                        }
+                        Instruction::ObjectRest { dst, src, src_ty, .. } => {
+                            st.to_global(&tr(src));
+                            st.to_global(&tr(dst));
+                            st.flow(&tt(src), src_ty, false);
+                            let dty = tt(dst);
+                            match (State::fields_of(src_ty), State::fields_of(&dty)) {
+                                (Some(sf), Some(df)) => {
+                                    for (k, a) in &sf {
+                                        if let Some(b) = df.get(k) {
+                                            st.flow(a, b, false);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    st.escape(src_ty);
+                                    st.escape(&dty);
+                                }
+                            }
+                        }
+                        Instruction::GlobalValSet { slot, value, ty, .. } => {
+                            st.mv(&tr(value), &TRef { m: mi, f: usize::MAX, t: *slot as u32, ty: ty.clone() }, false);
+                            match globals.get(&(mi, *slot)) {
+                                Some(g) => st.flow(ty, &g.clone(), false),
+                                None => {
+                                    globals.insert((mi, *slot), ty.clone());
+                                }
+                            }
+                        }
+                        Instruction::GlobalValGet { dst, slot, ty, .. } => {
+                            st.mv(&TRef { m: mi, f: usize::MAX, t: *slot as u32, ty: ty.clone() }, &tr(dst), false);
+                            match globals.get(&(mi, *slot)) {
+                                Some(g) => st.flow(&g.clone(), ty, false),
+                                None => {
+                                    globals.insert((mi, *slot), ty.clone());
+                                }
+                            }
+                        }
+                        Instruction::MakeCell { init, ty, .. } => {
+                            st.use_at(&tr(init), ty);
+                            st.to_global(&tr(init));
+                        }
+                        Instruction::CellGet { dst, ty, .. } => {
+                            st.def_from(ty, &tr(dst));
+                            st.to_global(&tr(dst));
+                        }
+                        Instruction::CellSet { value, ty, .. } => {
+                            st.use_at(&tr(value), ty);
+                            st.to_global(&tr(value));
+                        }
+                        Instruction::CloneBox { dst, src, .. } => st.mv(&tr(src), &tr(dst), false),
+                        Instruction::Box { dst, val, .. } => st.mv(&tr(val), &tr(dst), true),
+                        Instruction::Unbox { dst, val, result_ty } => {
+                            st.mv(&tr(val), &TRef { ty: result_ty.clone(), ..tr(dst) }, true);
+                            st.flow(result_ty, &tt(dst), false);
+                        }
+                        Instruction::Bind { dst, src, ty } => {
+                            st.mv(&tr(src), &TRef { ty: ty.clone(), ..tr(dst) }, false);
+                            st.flow(ty, &tt(dst), false);
+                        }
+                        _ => {}
+                    }
+                }
+                match &b.terminator {
+                    Terminator::Return(Some(t)) => st.mv(&tr(t), &ret_of(mi, fi), false),
+                    Terminator::TailCall { args, .. } => {
+                        for (a, p) in args.iter().zip(params_of(mi, fi).iter()) {
+                            st.mv(&tr(a), p, false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Solve the dynamic classes: a class something is stored into is one class with every class its
+    // value came from (they hold the same object); then contents and reachability flow along the edges
+    // and are closed under the type structure of what they hold.
+    st.ctx = ("reachable-from-a-dynamic-value".to_string(), Site { module: 0, func: String::new(), span: None });
+    st.boxes[DYN].stored = true;
+    loop {
+        let mut changed = false;
+        let edges: Vec<(usize, usize, u8)> = st.edges.iter().copied().collect();
+        // 1. stored classes absorb their value ancestors
+        let mut rev: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (a, b, k) in &edges {
+            if *k == 0 {
+                let (ra, rb) = (st.bfind(*a), st.bfind(*b));
+                if ra != rb {
+                    rev.entry(rb).or_default().push(ra);
+                }
+            }
+        }
+        let stored: Vec<usize> = (0..st.boxes.len()).filter(|b| st.buf[*b] == *b && st.boxes[*b].stored).collect();
+        for s in stored {
+            let mut work = vec![s];
+            let mut seen: HashSet<usize> = HashSet::new();
+            while let Some(x) = work.pop() {
+                if !seen.insert(x) {
+                    continue;
+                }
+                if let Some(ps) = rev.get(&x) {
+                    work.extend(ps.iter().copied());
+                }
+            }
+            for x in seen {
+                if st.bfind(x) != st.bfind(s) {
+                    st.bunion(x, s);
+                    changed = true;
+                }
+            }
+        }
+        // 2. flow along the edges
+        for (a, b, k) in &edges {
+            let (ra, rb) = (st.bfind(*a), st.bfind(*b));
+            if ra == rb {
+                continue;
+            }
+            let (ca, rea): (Vec<usize>, Vec<usize>) =
+                (st.boxes[ra].contents.iter().copied().collect(), st.boxes[ra].reach.iter().copied().collect());
+            let before = (st.boxes[rb].contents.len(), st.boxes[rb].reach.len());
+            match k {
+                0 => {
+                    for l in ca {
+                        st.box_add(rb, l);
+                    }
+                    for l in rea {
+                        st.reach_add(rb, l);
+                    }
+                }
+                1 => {
+                    // a read out of `Dyn` can be anything `Dyn` holds
+                    for l in rea.iter().chain(if ra == DYN { ca.iter() } else { [].iter() }) {
+                        st.box_add(rb, *l);
+                        st.reach_add(rb, *l);
+                    }
+                    let back: Vec<usize> = st.boxes[rb].reach.iter().copied().collect();
+                    let b2 = st.boxes[ra].reach.len();
+                    for l in back {
+                        st.reach_add(ra, l);
+                    }
+                    changed |= st.boxes[ra].reach.len() != b2;
+                }
+                _ => {
+                    for l in ca.into_iter().chain(rea) {
+                        st.reach_add(rb, l);
+                    }
+                }
+            }
+            changed |= (st.boxes[rb].contents.len(), st.boxes[rb].reach.len()) != before;
+        }
+        // 3. close under the type structure
+        for bi in 0..st.boxes.len() {
+            if st.bfind(bi) != bi || !st.boxes[bi].dynamic {
+                continue;
+            }
+            let held: Vec<usize> = st.boxes[bi].contents.iter().chain(st.boxes[bi].reach.iter()).copied().collect();
+            for l in held {
+                let ty = st.layouts[l].ty.clone();
+                let root = st.bfind(bi);
+                if root == DYN {
+                    let before = (st.boxes[DYN].contents.len(), st.escaped.len());
+                    st.escape(&ty);
+                    changed |= (st.boxes[DYN].contents.len(), st.escaped.len()) != before;
+                } else {
+                    let before = st.boxes[root].reach.len();
+                    let (mut ls, mut bs, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+                    st.deep(&ty, &mut ls, &mut bs, &mut seen);
+                    for x in ls {
+                        st.reach_add(root, x);
+                    }
+                    for nb in bs {
+                        st.merge_nested(root, nb);
+                    }
+                    let now = st.bfind(root);
+                    changed |= now != root || st.boxes[now].reach.len() != before;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Taint: direct writes, then box writes, then alias classes.
+    let mut class_taint: HashMap<usize, Taint> = HashMap::new();
+    let direct = std::mem::take(&mut st.direct);
+    for (l, reason, site, via) in direct {
+        let r = st.find(l);
+        class_taint.entry(r).or_insert(Taint { reason, site, via });
+    }
+    for bi in 0..st.boxes.len() {
+        if st.bfind(bi) != bi {
+            continue;
+        }
+        let Some((reason, site)) = st.boxes[bi].written.clone() else { continue };
+        let via = if bi == DYN { "held by AnyVal / a generic box".to_string() } else { format!("held by {}", st.boxes[bi].key) };
+        let held: Vec<usize> = st.boxes[bi].contents.iter().copied().collect();
+        for l in held {
+            let r = st.find(l);
+            class_taint.entry(r).or_insert(Taint { reason, site: site.clone(), via: via.clone() });
+        }
+    }
+    let dyn_held: HashSet<usize> = st.boxes[DYN].contents.clone();
+    let mut any_dyn_write = st.boxes[DYN].written.clone();
+    for bi in 0..st.boxes.len() {
+        if any_dyn_write.is_none() && st.boxes[bi].dynamic && st.bfind(bi) == bi {
+            any_dyn_write = st.boxes[bi].written.clone();
+        }
+    }
+    for l in 0..st.layouts.len() {
+        let r = st.find(l);
+        st.layouts[l].in_dyn = dyn_held.contains(&l);
+        if let Some(t) = class_taint.get(&r) {
+            let mut t = t.clone();
+            if st.layouts[l].static_write.is_none() && t.via.is_empty() {
+                t.via = "aliases a written layout".to_string();
+            }
+            st.layouts[l].taint = Some(t);
+        }
+    }
+    Analysis { layouts: st.layouts, dyn_written: any_dyn_write, conservative: opts.conservative }
+}
+
+fn intrinsic_flow(st: &mut State, intrinsic: &Intrinsic, a: &[TRef], d: &TRef, site: &Site) {
+    use Intrinsic::*;
+    let ret = &d.ty;
+    let tys: Vec<&Type> = a.iter().map(|x| &x.ty).chain(std::iter::once(ret)).collect();
+    let global = |st: &mut State| {
+        for x in a {
+            st.to_global(x);
+        }
+        st.to_global(d);
+    };
+    // `v` is stored into the container `c`
+    let store = |st: &mut State, v: &TRef, c: &TRef| {
+        if let Some(j) = st.tbox(c) {
+            st.store_into(v, j);
+        } else {
+            let (es, dynamic) = elem_tys(&c.ty);
+            for e in es {
+                st.use_at(v, &e);
+            }
+            if dynamic {
+                st.use_at(v, &ANY);
+            }
+        }
+    };
+    let load = |st: &mut State, c: &TRef, d: &TRef| {
+        if st.tbox(c).is_some() {
+            st.child(c, d);
+        } else {
+            let (es, dynamic) = elem_tys(&c.ty);
+            for e in es {
+                st.def_from(&e, d);
+            }
+            if dynamic {
+                st.def_from(&ANY, d);
+            }
+        }
+    };
+    match intrinsic {
+        Print | ToString | Length | StringConcat | StringBuildN | StringLength | StringEq | StringRelease | ArrayLength
+        | ArrayRelease | ObjectHas | ObjectEq | GetTag | TaggedToString | IntToString | FloatToString | BoolToString
+        | NullToString | Alloc | Panic | Keys | ValueKey | ToJson | Exit | BoxNull | BoxBool | BoxInt32 | BoxInt64
+        | BoxFloat64 | BoxStr | UnboxInt32 | UnboxInt64 | UnboxFloat64 | UnboxBool | SealedDesc { .. } | ArrayAlloc
+        | ObjectAlloc | FlatArrayAlloc(_) | FlatArrayPush(_) | FlatArrayGet(_) | ArrayAllocate | StreamClose | Close => {}
+        Push | ArrayPush | ArraySetDyn => {
+            if a.len() >= 2 {
+                store(st, &a[a.len() - 1], &a[0]);
+            }
+        }
+        ArrayAllocateFilled => {
+            if let Some(v) = a.last() {
+                store(st, v, d);
+            }
+        }
+        ArrayGet | ObjectGet => {
+            if let Some(c) = a.first() {
+                load(st, c, d);
+            }
+        }
+        Concat => {
+            for x in a {
+                st.mv(x, d, false);
+            }
+        }
+        ObjectSet | ObjectSetDyn => {
+            if a.len() >= 2 {
+                store(st, &a[a.len() - 1], &a[0]);
+                if !matches!(a[0].ty, Type::Map { .. }) {
+                    let ty = a[0].ty.clone();
+                    st.write_at(&a[0], &ty, Reason::StdlibMutator, site);
+                }
+            }
+        }
+        BoxObject | BoxArray | BoxFunction | UnboxPtr | Freeze | FromJson { .. } => {
+            if let Some(x) = a.first() {
+                st.mv(x, d, true);
+            }
+        }
+        SharedNew => match ret {
+            Type::Shared(inner) if !a.is_empty() => st.use_at(&a[0], inner),
+            _ => {
+                global(st);
+                st.parametric(&tys);
+            }
+        },
+        SharedGet => match a.first().map(|x| x.ty.clone()) {
+            Some(Type::Shared(inner)) => st.def_from(&inner, d),
+            _ => {
+                global(st);
+                st.parametric(&tys);
+            }
+        },
+        SharedSet => match (a.first().map(|x| x.ty.clone()), a.get(1)) {
+            (Some(Type::Shared(inner)), Some(v)) => st.use_at(v, &inner),
+            _ => {
+                global(st);
+                st.parametric(&tys);
+            }
+        },
+        SharedWithLock => match (a.first().map(|x| x.ty.clone()), a.get(1).map(|x| x.ty.clone())) {
+            (Some(Type::Shared(inner)), Some(Type::Function { params, ret: fr, .. })) if !a[1].ty.is_opaque_function() => {
+                if let Some(p) = params.first() {
+                    st.flow(&inner, p, false);
+                }
+                st.def_from(&fr, d);
+            }
+            _ => {
+                global(st);
+                st.parametric(&tys);
+            }
+        },
+        Await => match a.first().map(|x| x.ty.clone()) {
+            Some(Type::Promise(inner)) => st.def_from(&inner, d),
+            _ => {
+                global(st);
+                st.parametric(&tys);
+            }
+        },
+        _ => {
+            global(st);
+            st.parametric(&tys);
+        }
+    }
+}
