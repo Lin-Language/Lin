@@ -1276,6 +1276,9 @@ fn view_links(func: &LinFunction, cls: &mut Classes) -> (Vec<(Temp, Temp)>, Hash
 /// intrinsic that only borrows plain data, change nothing.
 fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
     let func = cx.func;
+    if crate::rc_insert::immutable_pinned(func, cx.writes, c) {
+        return false;
+    }
     let rc = cx.rep(c);
     let local = cx.local_containers.contains(&rc);
     let loose = |t: &Type| matches!(t, Type::TypeVar(_) | Type::Named(_) | Type::Union(_));
@@ -1843,7 +1846,7 @@ mod tests {
     fn run(f: &LinFunction) -> Vec<ExactViolation> {
         let mut out = Vec::new();
         let mut cov = Coverage::default();
-        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None };
         verify_fn(f, &crate::rc_elide::Writes::build(&m), &mut out, &mut cov);
         out
     }
@@ -2064,7 +2067,7 @@ mod tests {
     }
 
     fn unwind_sets(f: &LinFunction) -> HashMap<(BlockId, usize), Vec<UnwindRelease>> {
-        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None };
         unwind_cleanup_sets(&m).into_iter().map(|((_, b, i), v)| ((b, i), v)).collect()
     }
 
@@ -2121,7 +2124,7 @@ mod tests {
     }
 
     fn module_of(f: &LinFunction) -> LinModule {
-        LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None }
+        LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None }
     }
 
     #[test]

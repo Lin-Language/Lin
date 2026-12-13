@@ -90,6 +90,56 @@ impl<'ctx> Codegen<'ctx> {
         global.as_pointer_value()
     }
 
+    /// One row of a record's named descriptor as a key: name, offset, kind, and for a tagged slot the
+    /// field's static type (every tagged field shares one kind, and two records that differ only in
+    /// a tagged field's type must not share a descriptor).
+    fn named_row_key(fields: &indexmap::IndexMap<String, Type>, k: &str, fty: &Type) -> String {
+        let (off, _) = Self::sealed_field_layout(fields, k);
+        let nk = Self::sealed_named_field_kind(fty).unwrap_or(0);
+        let tagged = if Self::field_slot(fty).is_tagged() {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            format!("{}", fty).hash(&mut h);
+            format!("~{:x}", h.finish())
+        } else {
+            String::new()
+        };
+        format!("{}@{}#{}{}", k, off, nk, tagged)
+    }
+
+    /// The physical-layout key of a packed record, for the immutability analysis
+    /// (`lin_ir::immut`). Two records the runtime may treat as one layout (`named_desc_same`: equal
+    /// rows, nested record rows equal by content, a recursive nested row only by identity) have the
+    /// same key, and so do two records that share a descriptor global: the key is the descriptor
+    /// key's rows with a nested record spelled by its own layout key instead of its type. An array
+    /// or map row carries no element type and every sum row is one class, as in `named_desc_same`'s
+    /// content comparison (a sum row compares projector pointers, which this key does not model).
+    pub fn record_layout_key(fields: &indexmap::IndexMap<String, Type>) -> String {
+        fn go(fields: &indexmap::IndexMap<String, Type>, stack: &mut Vec<indexmap::IndexMap<String, Type>>) -> String {
+            if let Some(d) = stack.iter().position(|f| Type::same_layout(f, fields)) {
+                return format!("@{d}");
+            }
+            if stack.len() > 48 {
+                return "@deep".to_string();
+            }
+            stack.push(fields.clone());
+            let rows: Vec<String> = fields
+                .iter()
+                .map(|(k, fty)| {
+                    let row = Codegen::named_row_key(fields, k, fty);
+                    let nested = Codegen::sealed_fields(fty).cloned().or_else(|| Type::nullable_record_fields(fty));
+                    match nested {
+                        Some(nf) if !Codegen::field_slot(fty).is_tagged() => format!("{row}{}", go(&nf, stack)),
+                        _ => row,
+                    }
+                })
+                .collect();
+            stack.pop();
+            format!("{{{}}}", rows.join(","))
+        }
+        go(fields, &mut Vec::new())
+    }
+
     /// Emit (and cache) the static NAMED full-field descriptor global for a sealed record (ADR-063
     /// Stage 3b mechanism (i)) and return a pointer to it. UNLIKE `sealed_descriptor` (heap-only,
     /// nameless), this lists EVERY field — scalar and heap — with its NAME, struct-relative byte
@@ -108,26 +158,18 @@ impl<'ctx> Codegen<'ctx> {
         let i8_ty = self.context.i8_type();
         let i16_ty = self.context.i16_type();
         let i32_ty = self.context.i32_type();
-        // Cache key: the per-field (name, offset, nkind) sequence.
+        // Cache key: the per-field (name, offset, nkind) sequence (`named_row_key`), which the
+        // immutability analysis' layout key is also built from (`record_layout_key`).
         let key: String = format!(
             "__sealednameddesc_{}",
             fields.iter().map(|(k, fty)| {
-                let (off, _) = Self::sealed_field_layout(fields, k);
-                let nk = Self::sealed_named_field_kind(fty).unwrap_or(0);
-                // Every tagged field shares one NKIND whatever its static type (`AnyVal`, `Int32 | Null`,
-                // a function), so the type is part of the key: two records that differ only in a tagged
-                // field's type must NOT share a descriptor (a shared descriptor is what the alias check
-                // takes as "same type").
                 // A NESTED record (or an array of records) row points at a nested descriptor, so the
                 // nested layout (field ORDER included) is part of the key too: `{ "in": { "y", "x" } }`
                 // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
                 // silently inherit the first's nested layout).
-                let ty_key = if Self::field_slot(fty).is_tagged() {
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    format!("{}", fty).hash(&mut h);
-                    format!("~{:x}", h.finish())
-                } else if matches!(fty, Type::Object { .. } | Type::Array(_)) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode) {
+                let nested = if !Self::field_slot(fty).is_tagged()
+                    && (matches!(fty, Type::Object { .. } | Type::Array(_)) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode))
+                {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     format!("{:?}", fty).hash(&mut h);
@@ -135,12 +177,16 @@ impl<'ctx> Codegen<'ctx> {
                 } else {
                     String::new()
                 };
-                format!("{}@{}#{}{}", k, off, nk, ty_key)
+                format!("{}{}", Self::named_row_key(fields, k, fty), nested)
             }).collect::<Vec<_>>().join("__")
         );
         if let Some(g) = self.module.get_global(&key) {
             return g.as_pointer_value();
         }
+        // `LIN_VERIFY_IMMUT`: the header pad word is 1 for a layout inferred immutable, and every
+        // field write tests it. Descriptors that share this global share the layout key, so the
+        // verdict is the same for all of them.
+        let immut_flag: u64 = self.verify_immut.as_ref().is_some_and(|set| set.contains(&lin_ir::immut::record_node_key(&Self::record_layout_key(fields)))) as u64;
         // Resolve nested named-desc pointers BEFORE adding this global (recursion). `None` marks a
         // SELF-recursive nullable field (`next: T | Null` surviving as `Union([Named(T), Null])`): it
         // points back at THIS descriptor (patched in once the global exists). The array packing gate
@@ -190,7 +236,7 @@ impl<'ctx> Codegen<'ctx> {
         // field_count (u32) + u32 pad → 8-byte header so the first row starts 8-aligned.
         members.push(i32_ty.const_int(fields.len() as u64, false).into());
         member_tys.push(i32_ty.into());
-        members.push(i32_ty.const_int(0, false).into());
+        members.push(i32_ty.const_int(immut_flag, false).into());
         member_tys.push(i32_ty.into());
         for ((k, fty), nested) in fields.iter().zip(nested_ptrs.iter()) {
             let nested = nested.unwrap_or(self_ptr);
@@ -464,6 +510,9 @@ impl<'ctx> Codegen<'ctx> {
         // no in-place slot writer.
         let projector = self.get_or_build_sumnode_projector(sum_ty);
         vtab_entries.push(projector.as_global_value().as_pointer_value());
+        // One more entry, non-null when `LIN_VERIFY_IMMUT` is on and the sum is inferred immutable.
+        let sum_immut = self.verify_immut.as_ref().is_some_and(|set| set.contains(&lin_ir::immut::sum_key(sum_ty, Self::record_layout_key)));
+        vtab_entries.push(if sum_immut { projector.as_global_value().as_pointer_value() } else { ptr_ty.const_null() });
         let vfields = vtab_entries;
         let vtab_arr_ty = ptr_ty.array_type(vfields.len() as u32);
         let vtab_init = ptr_ty.const_array(&vfields);

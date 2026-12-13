@@ -1,0 +1,14 @@
+import { print } from "std/io"
+
+type Num = { "kind": "num", "value": Int32 }
+type Neg = { "kind": "neg", "inner": Expr }
+type Expr = Num | Neg
+type Holder = { "e": Expr, "n": Int32 }
+type Other = { "e": Num | Neg, "n": Int32 }
+
+val h: Holder = { "e": { "kind": "num", "value": 1 }, "n": 1 }
+val j: AnyVal = h
+match j
+  is Other => j["n"] = 7
+  else => null
+print(h)

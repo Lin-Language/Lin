@@ -1383,6 +1383,33 @@ Per section (setup 21.5M Ir included in each): heap-field record 88.2M -> 27.6M,
 
 **Measured** (release, callgrind Ir, same base with and without `LIN_NO_DPS`): interp 19.368G -> 17.800G (-8.1%); closures 2790.6M -> 2790.6M (unchanged); every other benchmark's IR snapshot is unchanged. The no-Cursor ceiling measured by rewriting the parser to a module-level position was -18.1%.
 
+### 5.33 Inferred immutability: the analysis and its first consumers (issue #885, ADR-146) — 2026-12-13
+
+The whole-program immutability analysis (`lin_ir::immut`) and three consumers of it: borrowed field reads out of an immutable, pinned record need no reference across calls (`rc_insert` / `rc_elide`), `redundant_read` keeps such reads across calls, and codegen marks the loads `!invariant.load`.
+
+**Result: no measurable change.** Release build, wall clock under `perf-lock`, interleaved, min of 7. `base` is the same compiler with `LIN_NO_IMMUT=1`, `rc` has the RC and CSE consumers only (`LIN_NO_INVARIANT_LOADS=1`), `full` has all three.
+
+| Workload | base ms | rc | full |
+|---|---:|---:|---:|
+| bytecode | 47.0 | +0.5% | -2.4% |
+| interp | 514.2 | +1.4% | -0.7% |
+| analytics | 81.8 | +2.8% | +3.2% |
+| records | 1414.0 | +0.1% | +0.5% |
+| optres | 235.5 | +0.1% | +0.9% |
+| binarytrees | 996.8 | -2.0% | -0.3% |
+| dijkstra | 997.2 | +1.2% | +0.6% |
+| closures | 166.5 | +1.1% | +2.1% |
+| nbody | 1310.6 | +1.5% | +0.6% |
+| hashjoin | 944.1 | -7.2% | -1.4% |
+| csvparse | 1016.1 | -4.5% | -5.2% |
+| pipeline | 34.2 | +0.3% | -0.8% |
+
+Every difference is inside the run-to-run noise of the machine at the time (other agents were building): `hashjoin` shows -7.2% with fewer consumers and -1.4% with more. RAPTOR (`bench.lin`, 9 interleaved runs, digests exact in every variant) is noisier still: the GROUP samples of one variant range from 420 to 757 ms, so no phase can be told apart.
+
+Why: the loads these consumers remove are few. A hot record field read is already a constant-offset load LLVM merges within a region without calls, and the borrowed reads the RC consumer frees are only those of boxed-union fields. The measured costs in these workloads (the #888 plan) are allocation and reference counting of the records themselves, which need the immutable layout to change representation (Copy records, #885 step 2), not just to be known.
+
+The analysis costs a few milliseconds per build (0.1 s on RAPTOR with a debug-profile compiler).
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the

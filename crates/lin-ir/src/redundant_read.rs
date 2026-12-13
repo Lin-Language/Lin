@@ -60,8 +60,10 @@ pub fn run(module: &mut LinModule) {
     if std::env::var("LIN_NO_CSE").is_ok() {
         return;
     }
+    // Only needed to ask which records are immutable and pinned (`rc_insert::immutable_pinned`).
+    let writes = module.immutable.is_some().then(|| crate::rc_elide::Writes::build(module));
     for func in &mut module.functions {
-        run_fn(func);
+        run_fn(func, writes.as_ref());
     }
 }
 
@@ -75,6 +77,9 @@ struct AvailRead {
     obj: Temp,
     #[allow(dead_code)]
     key: ReadKey,
+    /// The read is of a field of an immutable, pinned record (`rc_insert::immutable_pinned`): no call or store can
+    /// change the slot, so only a redefinition of the temps involved ends it.
+    immutable: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -103,7 +108,7 @@ enum ResultRepr {
     FlatNullable, // a `Scalar | Null` held as a flat `{ i1, i64 }` (`repr::mark_flat_nullable`)
 }
 
-fn run_fn(func: &mut LinFunction) {
+fn run_fn(func: &mut LinFunction, writes: Option<&crate::rc_elide::Writes>) {
     // Collect replacements: (block_idx, instr_idx) → new_src temp.
     // We collect first, then apply, to avoid borrow conflicts.
     let mut replacements: Vec<(usize, usize, Temp, Temp)> = Vec::new(); // (bi, ii, old_dst, new_src)
@@ -139,6 +144,12 @@ fn run_fn(func: &mut LinFunction) {
         let mut gvget_canon: HashMap<usize, Temp> = HashMap::new();
 
         for (ii, instr) in block.instructions.iter().enumerate() {
+            let defs = instr_use_def(instr).1;
+            let immutable_reads: Vec<_> = avail
+                .iter()
+                .filter(|((root, _, _), r)| r.immutable && !defs.contains(root) && !defs.contains(&r.obj) && !defs.contains(&r.dst))
+                .map(|(k, r)| (k.clone(), r.clone()))
+                .collect();
             // Any call may run arbitrary code (a callee, a stored closure, an import) that assigns a mutable
             // module slot / cell or mutates a shared map / record in place, so every cached read (of the
             // slot itself or of anything loaded from it) is stale after it. Only an intrinsic that cannot
@@ -193,7 +204,7 @@ fn run_fn(func: &mut LinFunction) {
                                 || crate::repr::nullable_sum(obj_ty).is_some();
                             if !result_is_own {
                                 let _ = key_ty;
-                                avail.insert(map_key, AvailRead { dst: *dst, obj: *object, key: read_key.clone() });
+                                avail.insert(map_key, AvailRead { dst: *dst, obj: *object, key: read_key.clone(), immutable: false });
                                 // Record this temp's origin for aliasing (container, key).
                                 source_map.insert(*dst, (obj_root, read_key));
                             } else {
@@ -229,7 +240,8 @@ fn run_fn(func: &mut LinFunction) {
                         replacements.push((bi, ii, *dst, avail_read.dst));
                         alias_map.insert(*dst, alias_root(avail_read.dst, &alias_map));
                     } else {
-                        avail.insert(map_key, AvailRead { dst: *dst, obj: *object, key: read_key.clone() });
+                        let immutable = writes.is_some_and(|w| w.immutable_value(obj_ty) && crate::rc_insert::immutable_pinned(func, w, *object));
+                        avail.insert(map_key, AvailRead { dst: *dst, obj: *object, key: read_key.clone(), immutable });
                         source_map.insert(*dst, (obj_root, read_key));
                         alias_map.insert(*dst, *dst);
                     }
@@ -396,6 +408,11 @@ fn run_fn(func: &mut LinFunction) {
                         alias_map.insert(d, d);
                     }
                 }
+            }
+
+            // A read of an immutable layout survives whatever this instruction did to the heap.
+            for (k, r) in immutable_reads {
+                avail.entry(k).or_insert(r);
             }
 
             // After processing the instruction: if any available read's obj temp was
