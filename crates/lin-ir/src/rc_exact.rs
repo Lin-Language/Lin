@@ -1038,7 +1038,9 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         }
         return index_result_convention(obj_ty, key_ty) == Convention::Own;
     }
-    (is_sealed_scalar_repr(result_ty) && index_result_convention(obj_ty, key_ty) == Convention::Own)
+    (is_sealed_scalar_repr(result_ty)
+        && (index_result_convention(obj_ty, key_ty) == Convention::Own
+            || (matches!(obj_ty, Type::Map { .. }) && !lin_check::classify::classify(result_ty).is_boxed_union())))
         // An inner packed array read out of an OUTER ARRAY (`runs[i]` over `T[][]`) is the element
         // pointer itself, borrowed (the lowerer retains it); only a map/object receiver projects one.
         || (is_sealed_scalar_array(result_ty) && !matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)))
