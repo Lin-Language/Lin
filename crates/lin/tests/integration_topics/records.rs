@@ -707,6 +707,12 @@ print(r[kz])
 print(none[kb])
 "##;
     let expected = vec!["x1", "x1", "1", "null", "null"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
 
 // #701: a recursive record array assigned to a structurally identical non-recursive alias is a conversion between a
 // packed array and a boxed one, not a pointer copy.
