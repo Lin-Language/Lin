@@ -25,7 +25,7 @@ It always bundles the latest stable release of Lin, and the description above sa
 - **Snippets** — idiomatic scaffolds for `import`, `val`/`var`, function literals, `type`/union declarations, `match`, dot-chained `map`/`filter`/`reduce`, and `test`/`suite` blocks. Type the prefix and press `Tab`.
 - **Test Explorer & CodeLens** — `*.test.lin` suites are discovered into the Testing view with per-test gutter ▶ and **Run Test** / **Run Suite** CodeLenses; runs and code coverage are reported inline. Every way of starting a run (gutter, CodeLens, the beaker button, the **Lin: Test…** commands) goes through VS Code's test service, so it appears in Test Results history, can be stopped from the Testing UI, and **Test: Rerun Last Run** repeats it. See [Testing keyboard shortcuts](#testing-keyboard-shortcuts).
 - **Tasks & Problems** — a `lin` task type (`build`/`run`/`test`) with a problem matcher that turns compiler diagnostics into clickable entries in the Problems panel.
-- **Editor & explorer commands** — a ▶ Run button in the editor title bar plus a **Lin** submenu (Build / Run / Test / Format) on `.lin` files in the editor and explorer context menus.
+- **Editor & explorer commands** — a ▶ Run button (with **Run Lin File** / **Debug Lin File** in its dropdown) in the editor title bar plus a **Lin** submenu (Run / Debug / Build / Test / Format) on `.lin` files in the editor and explorer context menus.
 - **`lin` on your PATH, no install step** — when the extension is active, the bundled `lin` is automatically added to the PATH of VS Code's integrated terminal, so `lin run foo.lin` just works. To use `lin` in any shell, run **Lin: Install `lin` on PATH** from the Command Palette.
 
 Screenshots can be added here to showcase highlighting, the Testing view, and the Problems panel.
@@ -37,7 +37,8 @@ Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and search for "Lin":
 | Command | Description |
 |---|---|
 | **Lin: Build** | Compile the active `.lin` file to a native binary. |
-| **Lin: Run** | Compile and run the active `.lin` file. |
+| **Lin: Run Lin File** | Compile and run the active `.lin` file. |
+| **Lin: Debug Lin File** | Build the active `.lin` file with `--debug` and debug it (no `launch.json` needed). |
 | **Lin: Test** (beaker button) | On a `*.test.lin` file, run that file; on any other `.lin` file, run the same `*.test.lin` files `lin test <dir>` would for its directory (recursively, including dot-dirs, `node_modules` and `target`). |
 | **Lin: Test File** / **Lin: Test Project** | Run the active test file, or every suite in the project, via the Test Explorer. |
 | **Lin: Format** | Format the active `.lin` file. |
@@ -67,9 +68,16 @@ A **Get Started with Lin** walkthrough (Help → Welcome) guides you through ins
 
 Lin supports source-level debugging of compiled programs (breakpoints and stepping in your `.lin` files) via DWARF line tables emitted by `lin build --debug`.
 
-Debugging delegates to **[CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb)** (`vadimcn.vscode-lldb`), which is **installed automatically alongside this extension** (it is part of the extension's pack). It is still not a hard dependency: you can uninstall or disable CodeLLDB and the rest of the extension (syntax highlighting, diagnostics, tasks, tests) keeps working. Only the debugger needs it — if CodeLLDB is missing or disabled when you press **F5** on a `.lin` file, the extension prompts you to install it (with a one-click button) and aborts that launch cleanly. Install or enable it and press F5 again.
+Debugging delegates to **[CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb)** (`vadimcn.vscode-lldb`), which is **installed automatically alongside this extension** (it is part of the extension's pack). It is still not a hard dependency: you can uninstall or disable CodeLLDB and the rest of the extension (syntax highlighting, diagnostics, tasks, tests) keeps working. Only the debugger needs it (Run Without Debugging does not) — if CodeLLDB is missing or disabled when you press **F5** on a `.lin` file, the extension prompts you to install it (with a one-click button) and aborts that launch cleanly. Install or enable it and press F5 again.
 
-To debug: open a `.lin` file, set a breakpoint in the gutter, and press **F5**. With no `launch.json` the extension auto-supplies a "Debug Lin file" configuration; it builds the active file with `lin build --debug` and launches it under CodeLLDB. To customise, add a configuration of `"type": "lin"` to `launch.json`:
+No `launch.json` is needed. With a `.lin` file open:
+
+- **F5** (Start Debugging) builds the active file with `lin build --debug` and launches it under CodeLLDB — set a breakpoint in the gutter first.
+- **Ctrl+F5** (Run Without Debugging) compiles and runs it with `lin run` in a terminal, exactly like **Lin: Run Lin File**; it doesn't need CodeLLDB.
+- The ▶ button in the editor title bar has **Run Lin File** and **Debug Lin File** in its dropdown.
+- In the **Run and Debug** view, **Lin: Debug current file** is listed in the configuration dropdown (or under *Show all automatic debug configurations*).
+
+You only need a `launch.json` to customise the launch — program arguments, working directory, output path. Add a configuration of `"type": "lin"` (Ctrl+F5 honours its `source`, `args` and `cwd` too):
 
 ```json
 {
