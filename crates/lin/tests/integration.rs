@@ -23255,6 +23255,14 @@ print("${{toString(p["x"])}} ${{toString(p["y"])}}")
         assert!(!mk.contains("@lin_box_"), "base-arm literal must not be boxed:\n{mk}");
         assert_eq!(mk.matches("call ptr @lin_obj_alloc(").count(), 1, "one sealed allocation:\n{mk}");
     }
+    // A self call that is not in tail position is typed by the record, so its merge with a literal
+    // was never a union: no box or map there either.
+    let source = src(r#"val mk = (k: Int64, d: Int32): P =>
+  val q = if d > 0 then mk(k, d - 1) else { "x": k + 4i64, "y": 10i64 }
+  { "x": q["x"] + 0i64, "y": q["y"] }"#);
+    assert_eq!(run(&source), vec!["7 10"]);
+    let mk = ir_function(&build_ir(&source), "mk");
+    assert!(!mk.contains("@lin_map_") && !mk.contains("@lin_box_"), "non-tail self call merge must stay a record:\n{mk}");
     // An arm that yields an existing record keeps its copy out of the loop-carried stack slot.
     assert_eq!(
         run(r#"
