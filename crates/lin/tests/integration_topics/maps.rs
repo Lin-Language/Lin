@@ -453,7 +453,7 @@ range(0, 200).for(i =>
   sum = sum + m["k"]["b"]
   val r = m["k"]
   val q = mi[1]
-  sum = sum + r["b"] + q["b"]
+  sum = sum + r["b"] + (q["b"] ?? 0)
 )
 print(sum)
 "##;
