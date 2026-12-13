@@ -739,6 +739,24 @@ impl Checker {
             _ => self.infer_expr(func)?,
         };
         let func_ty = typed_func.ty();
+        // A direct self-call re-instantiates the callee's own type parameters (polymorphic recursion). They are renamed
+        // to fresh variables first: bound to the enclosing function's own `T`, `T := T[]` fails the occurs check and
+        // leaves the result as the rigid `T`, so a T-changing self-call was accepted against the declared return (#711).
+        let func_ty = match (&func_ty, func) {
+            (Type::Function { .. }, Expr::Ident(n, _)) => {
+                let own: Vec<u32> = self
+                    .env
+                    .lookup(n)
+                    .and_then(|info| {
+                        self.current_fn_self_slots.iter().rev().find(|(sl, _)| *sl == info.slot).map(|(_, ids)| ids.clone())
+                    })
+                    .unwrap_or_default();
+                let renames: std::collections::HashMap<u32, Type> =
+                    own.iter().map(|id| (*id, self.env.fresh_type_var())).collect();
+                if renames.is_empty() { func_ty } else { apply_type_subs(&func_ty, &renames) }
+            }
+            _ => func_ty,
+        };
 
         let (typed_args, mut result_type) = match &func_ty {
             Type::Function { params, ret, required, .. } => {

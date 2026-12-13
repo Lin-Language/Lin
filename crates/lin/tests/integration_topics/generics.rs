@@ -423,3 +423,19 @@ print(g(b))
 "##;
     assert_eq!(run(src), vec!["0", "3", "0", "0"]);
 }
+
+// #711: a self-call that changes `T` (`t([x], n - 1)` inside `<T>(x: T, ...): T`) is checked against the declared return,
+// like a call from outside the function; it used to be accepted and then crashed or printed garbage.
+#[test]
+fn test_t_changing_self_call_is_checked_against_the_declared_return() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val t = <T>(x: T, n: Int32): T => if n == 0 then x else t([x], n - 1)
+print(t("s", 1))
+"#);
+    assert!(err.contains("Function body has type T | T[], declared return type is T"), "{err}");
+    let ok = run(r#"import { print } from "std/io"
+val depth = <T>(x: T, n: Int32): Int32 => if n == 0 then 0 else 1 + depth([x], n - 1)
+print(depth("s", 3))
+"#);
+    assert_eq!(ok, vec!["3"]);
+}
