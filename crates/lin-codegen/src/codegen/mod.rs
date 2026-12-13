@@ -1653,6 +1653,8 @@ impl<'ctx> Codegen<'ctx> {
             // back-edge incoming values (e.g. a loop's `i+1`, defined in a block emitted
             // after the header) are available in temp_map when we wire up the edges.
             let mut pending_phis: Vec<(inkwell::values::PhiValue<'ctx>, Vec<(lir::Temp, lir::BlockId)>)> = Vec::new();
+            // A pair-typed IR phi, split into its tag and payload phis (`flat_nullable`: the `{ i1, i64 }` pair).
+            let mut pending_pair_phis: Vec<(inkwell::values::PhiValue<'ctx>, inkwell::values::PhiValue<'ctx>, bool, Vec<(lir::Temp, lir::BlockId)>)> = Vec::new();
 
             // The LLVM block an IR block's control flow actually EXITS from. Some
             // instructions (HasPattern, ArrayLenCheck) emit internal branches and leave the
@@ -1887,9 +1889,35 @@ impl<'ctx> Codegen<'ctx> {
                                 } else {
                                     self.llvm_type(ty)
                                 };
-                            let phi = self.builder.phi(phi_ty, "ir_phi");
-                            temp_map.insert(*dst, phi.as_basic_value());
-                            pending_phis.push((phi, incomings.clone()));
+                            // Phis stay grouped at the head of the block: a pair's fields are
+                            // rebuilt into its struct right after them.
+                            let bb = self.builder.get_insert_block().unwrap();
+                            let mut after_phis = bb.get_first_instruction();
+                            while let Some(i) = after_phis {
+                                if i.get_opcode() != inkwell::values::InstructionOpcode::Phi {
+                                    break;
+                                }
+                                after_phis = i.get_next_instruction();
+                            }
+                            if let Some(i) = after_phis {
+                                self.builder.position_before(&i);
+                            }
+                            if let inkwell::types::BasicTypeEnum::StructType(pair_ty) = phi_ty {
+                                // A pair merges as two scalar phis. LLVM does not if-convert a
+                                // branch whose join is a first-class aggregate phi.
+                                let tag = self.builder.phi(pair_ty.get_field_type_at_index(0).unwrap(), "ir_phi_tag");
+                                let payload = self.builder.phi(pair_ty.get_field_type_at_index(1).unwrap(), "ir_phi_payload");
+                                self.builder.position_at_end(bb);
+                                let s0 = self.builder.insert_value(pair_ty.get_undef(), tag.as_basic_value(), 0, "ir_phi_p0").into_struct_value();
+                                let pair = self.builder.insert_value(s0, payload.as_basic_value(), 1, "ir_phi_pair").into_struct_value();
+                                temp_map.insert(*dst, pair.into());
+                                pending_pair_phis.push((tag, payload, func.repr_of(*dst).is_flat_nullable(), incomings.clone()));
+                            } else {
+                                let phi = self.builder.phi(phi_ty, "ir_phi");
+                                self.builder.position_at_end(bb);
+                                temp_map.insert(*dst, phi.as_basic_value());
+                                pending_phis.push((phi, incomings.clone()));
+                            }
                         }
                         Instruction::Binary { dst, op, lhs, rhs, operand_ty, ty } => {
                             if matches!(op, lin_parse::ast::BinOp::Eq | lin_parse::ast::BinOp::NotEq) {
@@ -4281,8 +4309,21 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::HasPattern { dst, val, pattern } => {
                             if let Some(&v) = temp_map.get(val) {
-                                let v = if func.repr_of(*val).is_flat_box() && v.is_struct_value() { self.fb_view(v.into_struct_value()).into() } else { v };
-                                let result = self.compile_ir_has_pattern(v, pattern);
+                                let pair = (func.repr_of(*val).is_flat_box() && v.is_struct_value()).then(|| v.into_struct_value());
+                                let result = if pattern.by_type && !r#match::verify_static_is() {
+                                    match pair {
+                                        Some(p) => { let tag = self.fb_tag(p); self.is_object_tag(tag) }
+                                        None => self.compile_ir_object_tag_test(v),
+                                    }
+                                } else {
+                                    let v = match pair { Some(p) => self.fb_view(p).into(), None => v };
+                                    let probed = self.compile_ir_has_pattern(v, pattern);
+                                    if pattern.by_type {
+                                        let by_tag = self.compile_ir_object_tag_test(v);
+                                        self.emit_static_is_check(probed, by_tag);
+                                    }
+                                    probed
+                                };
                                 temp_map.insert(*dst, result.into());
                             }
                         }
@@ -4303,7 +4344,13 @@ impl<'ctx> Codegen<'ctx> {
                                 }
                                 let mut sv = sv;
                                 if let lin_ir::repr::Repr::FlatBox { scalar } = func.repr_of(*dst) {
-                                    let out = if sv.is_struct_value() { sv } else { self.fb_from_scalar(sv, &scalar).into() };
+                                    let out = if sv.is_struct_value() {
+                                        sv
+                                    } else if lin_ir::flat_box::record_enters_pair_directly(func, *src, from_ty, to_ty) {
+                                        self.fb_from_record(sv.into_pointer_value()).into()
+                                    } else {
+                                        self.fb_from_scalar(sv, &scalar).into()
+                                    };
                                     temp_map.insert(*dst, out);
                                     continue;
                                 }
@@ -4704,37 +4751,37 @@ impl<'ctx> Codegen<'ctx> {
 
             // Backpatch phi incoming edges now that every block (including back-edge
             // sources) has been compiled and all temps are in temp_map.
-            let flat_union_st = self.flat_union_struct_type();
             for (phi, incomings) in &pending_phis {
-                // VA.1 CPR: if this phi is a flat-union struct type, coerce each incoming value
-                // to the flat-union struct if it isn't already (e.g. a null ptr from a `Null` branch
-                // that flows directly without a Coerce instruction).
-                let phi_is_flat = phi.as_basic_value().get_type() == flat_union_st.into();
                 for (val_temp, pred_block) in incomings {
                     // Use the predecessor's EXIT block (where its branch to the merge was
                     // actually emitted), not its entry block.
                     let pred_bb = ir_block_exit.get(pred_block).or_else(|| ir_block_to_llvm.get(pred_block));
                     if let (Some(&v), Some(&pred_bb)) = (temp_map.get(val_temp), pred_bb) {
-                        let incoming_val: BasicValueEnum<'ctx> = if phi_is_flat && !v.is_struct_value() {
-                            // VA.1 CPR: phi is flat-union struct but incoming value is not yet a struct.
-                            // This happens when a null literal flows directly (e.g. from a `Null`-typed
-                            // branch without a Coerce instruction) or from a Const(Null) in another path.
-                            // CloneBox and Coerce intercepts convert all other cases; only null ptrs
-                            // should reach here.
-                            if v.is_pointer_value() {
-                                let val_ty = func.temp_types.get(val_temp).cloned().unwrap_or(Type::Null);
-                                match val_ty {
-                                    Type::Null => self.flat_union_null_value().into(),
-                                    _ => v, // should already be a struct from CloneBox/Coerce
-                                }
-                            } else {
-                                v
-                            }
-                        } else {
-                            v
-                        };
-                        phi.add_incoming(&[(&incoming_val, pred_bb)]);
+                        phi.add_incoming(&[(&v, pred_bb)]);
                     }
+                }
+            }
+            for (tag_phi, payload_phi, flat_nullable, incomings) in &pending_pair_phis {
+                for (val_temp, pred_block) in incomings {
+                    let pred_bb = ir_block_exit.get(pred_block).or_else(|| ir_block_to_llvm.get(pred_block));
+                    let (Some(&v), Some(&pred_bb)) = (temp_map.get(val_temp), pred_bb) else { continue };
+                    // A `null` that reaches a `Scalar | Null` merge with no Coerce of its own is
+                    // still the null pointer: it enters as the null pair.
+                    let v: BasicValueEnum<'ctx> = if *flat_nullable
+                        && v.is_pointer_value()
+                        && matches!(func.temp_types.get(val_temp), Some(Type::Null) | None)
+                    {
+                        self.flat_union_null_value().into()
+                    } else {
+                        v
+                    };
+                    let pair = v.into_struct_value();
+                    // The fields are read where the edge leaves its predecessor.
+                    self.builder.position_before(&pred_bb.get_terminator().expect("phi predecessor has no terminator"));
+                    let tag = self.builder.extract_value(pair, 0, "ir_phi_in_tag");
+                    let payload = self.builder.extract_value(pair, 1, "ir_phi_in_payload");
+                    tag_phi.add_incoming(&[(&tag, pred_bb)]);
+                    payload_phi.add_incoming(&[(&payload, pred_bb)]);
                 }
             }
             unwind_pads.append(&mut self.extra_unwind_pads);
