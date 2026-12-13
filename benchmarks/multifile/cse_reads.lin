@@ -1,0 +1,20 @@
+// Repeated reads of the same `{ String: Int32 }` keys inside an exported function: the
+// redundant-read pass must run on imported modules for the repeats to collapse (issue #597).
+import { for, range } from "std/iter"
+export type Rec = { String: Int32 }
+
+export val cseScan = (maps: Rec[], iters: Int32): Int64 =>
+  var sum: Int64 = 0
+  range(0, iters).for(_ =>
+    range(0, 500).for(i =>
+      val m = maps[i]
+      val a1 = m["a"]
+      val b1 = m["b"]
+      val a2 = m["a"]
+      val b2 = m["b"]
+      val a3 = m["a"]
+      val b3 = m["b"]
+      sum = sum + (a1 ?? 0) + (b1 ?? 0) + (a2 ?? 0) + (b2 ?? 0) + (a3 ?? 0) + (b3 ?? 0)
+    )
+  )
+  sum

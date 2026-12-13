@@ -1294,8 +1294,15 @@ mod tests {
             assert_eq!((*global).refcount, SHARED_FLAG | 1, "the copy does not touch the shared count");
             lin_array_release(copy);
 
+            // Real elements, not `len = 2` over the uninitialised data buffer: adopting into a shared
+            // array promotes every element, and garbage slots that happen to carry a heap tag would
+            // get their "refcount" overwritten somewhere in the heap (a flaky SIGSEGV in mimalloc).
             let fresh = lin_array_alloc(4);
-            (*fresh).len = 2;
+            for i in 0..2u64 {
+                let e = alloc_tagged(crate::tagged::TAG_INT64, i);
+                lin_array_push_tagged(fresh, e as *const u8);
+                crate::tagged::lin_tagged_free_box(e);
+            }
             assert_eq!(lin_array_adopt_contents(global, fresh), global);
             assert_eq!((*global).len, 2, "contents adopted into the shared array");
             assert_eq!((*global).refcount, SHARED_FLAG | 2);

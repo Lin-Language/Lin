@@ -13,9 +13,12 @@ name: Release
 #   3. attach-artifacts (build-binaries.yml with release_tag): every platform leg uploads its own
 #      tarball + VSIX to the release as soon as it succeeds, so a slow/failed/cancelled platform
 #      never blocks the others; its verify-release job fails this run if any platform is missing.
-#      Repair a partial release with release-attach.yml (manual, tag input).
+#      Repair a partial release with release-attach.yml (manual, tag input). The VSIX is also
+#      published to the VS Code Marketplace, stamped <extension major>.<minor>.<commit count of the
+#      tag> (the extension's version is its own, from editors/vscode/package.json, not Lin's).
 #
-# The rolling `latest` prerelease is still handled separately by release.yml.
+# The rolling `latest` prerelease is still handled separately by release.yml (no Marketplace
+# publish). Extension-only changes are published by vscode-extension.yml.
 
 on:
   push:
@@ -57,7 +60,7 @@ jobs:
       - name: Compute next version
         id: ver
         run: |
-          current=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          current=$(scripts/release-versions.sh lin)
           next=$(git cliff --bumped-version 2>/dev/null | sed 's/^v//')
           echo "current=$current" >> "$GITHUB_OUTPUT"
           echo "next=$next" >> "$GITHUB_OUTPUT"
@@ -107,6 +110,7 @@ jobs:
     outputs:
       released: ${{ steps.tag.outputs.released }}
       version: ${{ steps.tag.outputs.version }}
+      vsix_version: ${{ steps.tag.outputs.vsix_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -122,7 +126,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          version=$(scripts/release-versions.sh lin)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if git rev-parse "v$version" >/dev/null 2>&1; then
             echo "Tag v$version already exists — ordinary push, nothing to release."
@@ -135,7 +139,7 @@ jobs:
           # master's first-parent history back to the oldest consecutive commit still at $version.
           bump=""
           for c in $(git rev-list --first-parent HEAD); do
-            v=$( (git show "$c:Cargo.toml" 2>/dev/null || true) | grep -m1 '^version = ' | sed -E 's/.*"([^"]+)".*/\1/' || true)
+            v=$(scripts/release-versions.sh lin "$c" 2>/dev/null || true)
             [ "$v" = "$version" ] || break
             bump=$c
           done
@@ -144,6 +148,12 @@ jobs:
             exit 1
           fi
           echo "Version bump commit: $bump (run commit: $(git rev-parse HEAD))"
+          # VSIX version of the tagged commit (the extension's own <major>.<minor> + its commit
+          # count, see the script), so it outranks every earlier extension-only publish of
+          # vscode-extension.yml. The Lin version and the tag stay vX.Y.Z.
+          vsix_version=$(scripts/release-versions.sh vsix "$bump")
+          echo "VSIX version: $vsix_version"
+          echo "vsix_version=$vsix_version" >> "$GITHUB_OUTPUT"
           # Check it out so the tag and the git-cliff notes (--unreleased = since the last tag, up
           # to HEAD) both cover exactly the released commit, not any later pushes.
           git checkout --detach "$bump"
@@ -158,17 +168,18 @@ jobs:
             --latest
           echo "released=true" >> "$GITHUB_OUTPUT"
 
-  # Build the platform binaries/VSIX stamped with the released version and attach them to the
-  # release per platform (see build-binaries.yml: `release_tag` uploads from each matrix leg, and
-  # its verify-release job fails the run if any platform's assets are missing).
+  # Build the platform binaries/VSIX and attach them to the release per platform (see
+  # build-binaries.yml: `release_tag` uploads from each matrix leg, and its verify-release job fails
+  # the run if any platform's assets are missing). The VSIX is published to the Marketplace.
   attach-artifacts:
     name: Attach release artifacts
     needs: release
     if: needs.release.outputs.released == 'true'
     uses: ./.github/workflows/build-binaries.yml
     with:
-      version_stamp: ${{ needs.release.outputs.version }}
+      version_stamp: ${{ needs.release.outputs.vsix_version }}
       release_kind: stable
+      publish: true
       ref: v${{ needs.release.outputs.version }}
       release_tag: v${{ needs.release.outputs.version }}
     secrets: inherit

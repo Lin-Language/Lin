@@ -38,14 +38,14 @@ use lin_parse::ast::BinOp;
 use crate::ir::*;
 
 /// Run the bounds-elide pass on all functions in the module.
-pub fn elide_bounds(module: &mut LinModule) {
+pub fn elide_bounds(module: &mut LinModule, callers_visible: bool) {
     if std::env::var("LIN_NO_BOUNDS_ELIDE").is_ok() {
         return;
     }
 
     let global_const_vals = collect_global_const_int_vals(module);
     let slot_lengths = collect_global_array_lengths_with_globals(module, &global_const_vals);
-    let initial_nonneg_params = collect_initial_nonneg_params(module);
+    let initial_nonneg_params = if callers_visible { collect_initial_nonneg_params(module) } else { HashMap::new() };
 
     if std::env::var("LIN_DEBUG_BOUNDS").is_ok() {
         eprintln!("[bounds_elide] slot_lengths: {:?}", slot_lengths);

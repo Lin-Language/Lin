@@ -417,3 +417,23 @@ print(toString(counts[3] ?? -1))
 "#);
     assert_eq!(output, vec!["8", "7", "2"]);
 }
+
+// #580: a key of the wrong kind on an int-keyed map behind `| Null` is a type error, as it is on the map itself
+// (it used to read `Null`).
+#[test]
+fn test_wrong_key_kind_on_a_nullable_int_keyed_map_is_a_type_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val u3: { Int32: String } | Null = { 3: "x" }
+val fk = 3.0
+print(u3[fk])
+"#);
+    assert!(err.contains("is keyed by `Int32`, but the key is `Float64`"), "{err}");
+    let out = run(r#"import { print } from "std/io"
+val u3: { Int32: String } | Null = { 3: "x" }
+val k = 3
+print(u3[k])
+val s: { String: Int32 } | Null = { "a": 1 }
+print(s["a"])
+"#);
+    assert_eq!(out, vec!["x", "1"]);
+}

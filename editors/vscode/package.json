@@ -2,7 +2,7 @@
   "name": "lin-lang",
   "displayName": "Lin Language",
   "description": "Syntax highlighting, diagnostics, and type-aware completion for the Lin programming language",
-  "version": "0.3.0",
+  "version": "2.1.0",
   "publisher": "LinusN",
   "license": "MIT",
   "icon": "icon.png",
@@ -29,17 +29,21 @@
     "Snippets",
     "Testing"
   ],
+  "extensionPack": [
+    "vadimcn.vscode-lldb"
+  ],
   "activationEvents": [
     "onLanguage:lin",
     "workspaceContains:**/*.lin",
-    "onDebugResolve:lin"
+    "onDebugResolve:lin",
+    "onDebugDynamicConfigurations:lin"
   ],
   "main": "./dist/extension.js",
   "scripts": {
     "vscode:prepublish": "npm run compile -- --production",
     "compile": "node esbuild.js",
     "watch": "node esbuild.js --watch",
-    "test": "node test/discovery.test.js && node test/indent.test.js && node test/inlayHints.test.js && node test/testCommands.test.js"
+    "test": "node test/discovery.test.js && node test/indent.test.js && node test/inlayHints.test.js && node test/testCommands.test.js && node test/debugConfig.test.js"
   },
   "contributes": {
     "configuration": {
@@ -98,9 +102,15 @@
       },
       {
         "command": "lin.run",
-        "title": "Run",
+        "title": "Run Lin File",
         "category": "Lin",
         "icon": "$(play)"
+      },
+      {
+        "command": "lin.debug",
+        "title": "Debug Lin File",
+        "category": "Lin",
+        "icon": "$(debug-alt)"
       },
       {
         "command": "lin.test",
@@ -198,12 +208,19 @@
           "when": "false"
         }
       ],
-      "editor/title": [
+      "editor/title/run": [
         {
           "command": "lin.run",
           "when": "resourceLangId == lin",
-          "group": "navigation@1"
+          "group": "navigation@0"
         },
+        {
+          "command": "lin.debug",
+          "when": "resourceLangId == lin",
+          "group": "navigation@1"
+        }
+      ],
+      "editor/title": [
         {
           "command": "lin.build",
           "when": "resourceLangId == lin",
@@ -235,12 +252,16 @@
           "group": "1_run@1"
         },
         {
-          "command": "lin.build",
+          "command": "lin.debug",
           "group": "1_run@2"
         },
         {
-          "command": "lin.test",
+          "command": "lin.build",
           "group": "1_run@3"
+        },
+        {
+          "command": "lin.test",
+          "group": "1_run@4"
         },
         {
           "command": "lin.format",
