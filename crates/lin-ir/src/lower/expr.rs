@@ -2946,9 +2946,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // per-field retains). A container-insert Retain here would add a reference the
             // array never holds → a per-set leak of the source struct (ASan-confirmed once the
             // materialization crash was fixed); `rc_insert` borrows the source for this store.
-            // Unlike the read path (which is positive-only since ADR-XXX), writes preserve
-            // negative-index wrap semantics: `arr[-1] = x` stores to the last element.
-            // Only set nonneg when the key is a provably-nonneg range IV — never unconditionally.
+            // Array writes are positive-only, like reads: codegen faults on a negative index. A key
+            // that is a provably non-negative range IV needs no such test.
             let set_nonneg = builder.nonneg_range_ivs.contains(&key_temp);
             builder.emit(Instruction::IndexSet {
                 object: obj_temp,

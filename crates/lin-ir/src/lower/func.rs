@@ -333,6 +333,8 @@ pub(crate) fn lower_function_expr_with_id(
     // #154: a fresh scalar array literal returned from an `AnyVal`-returning function is built tagged.
     let retagged_body = if ret_type.is_any_val() || matches!(ret_type, Type::Array(i) if i.is_any_val()) { super::coerce::retag_fresh_literal_for_anyval(body) } else { None };
     let body = retagged_body.as_ref().unwrap_or(body);
+    let collapsed_body = super::coerce::collapse_alias_union_tail(body, ret_type);
+    let body = collapsed_body.as_ref().unwrap_or(body);
     let fid = forced_fid.unwrap_or_else(|| ctx.alloc_func_id());
 
     // Build param temps for the inner function.
