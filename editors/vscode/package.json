@@ -29,6 +29,9 @@
     "Snippets",
     "Testing"
   ],
+  "extensionPack": [
+    "vadimcn.vscode-lldb"
+  ],
   "activationEvents": [
     "onLanguage:lin",
     "workspaceContains:**/*.lin",

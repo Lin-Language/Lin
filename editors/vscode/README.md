@@ -67,7 +67,7 @@ A **Get Started with Lin** walkthrough (Help → Welcome) guides you through ins
 
 Lin supports source-level debugging of compiled programs (breakpoints and stepping in your `.lin` files) via DWARF line tables emitted by `lin build --debug`.
 
-Debugging delegates to **[CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb)** (`vadimcn.vscode-lldb`). It is **not** a hard dependency of this extension — the rest of the extension (syntax highlighting, diagnostics, tasks, tests) works without it. CodeLLDB is only needed for the debugger: the first time you press **F5** on a `.lin` file, if CodeLLDB isn't installed the extension prompts you to install it (with a one-click button) and then aborts that launch cleanly. Install it and press F5 again.
+Debugging delegates to **[CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb)** (`vadimcn.vscode-lldb`), which is **installed automatically alongside this extension** (it is part of the extension's pack). It is still not a hard dependency: you can uninstall or disable CodeLLDB and the rest of the extension (syntax highlighting, diagnostics, tasks, tests) keeps working. Only the debugger needs it — if CodeLLDB is missing or disabled when you press **F5** on a `.lin` file, the extension prompts you to install it (with a one-click button) and aborts that launch cleanly. Install or enable it and press F5 again.
 
 To debug: open a `.lin` file, set a breakpoint in the gutter, and press **F5**. With no `launch.json` the extension auto-supplies a "Debug Lin file" configuration; it builds the active file with `lin build --debug` and launches it under CodeLLDB. To customise, add a configuration of `"type": "lin"` to `launch.json`:
 
@@ -87,22 +87,24 @@ To debug: open a `.lin` file, set a breakpoint in the gutter, and press **F5**. 
 
 ### Inspecting values
 
+`lin build --debug` emits your Lin bindings as named DWARF variables: each `val`, each plain `var`, and each function parameter appears **by its source name** in the **Variables** panel (and in lldb's `frame variable`). A `var` captured and mutated by a closure is not listed (its value lives behind a heap cell), and a binding's value is only meaningful once its line has run — in particular, at a breakpoint on a function's first line its parameters may still show stale values; step once to see them.
+
 When stopped at a breakpoint, the **Variables** and **Watch** panels show *logical Lin values* rather than the raw boxed runtime structs: integers/floats/booleans/`null` inline, strings as quoted text, arrays as `[1, 2, 3]`, and objects as `{ "a": 1, "b": true }` (expandable in the tree). This is done by lldb data formatters (`formatters/lin_formatters.py`) that decode Lin's tagged-value representation; the extension auto-imports them into every debug session via the CodeLLDB `initCommands`. The decoding is read-only — it never calls into the debuggee or mutates refcounts.
 
-> Note: associating Lin *locals* with names/types in the panel automatically depends on richer DWARF (local-variable / type info) emitted by a later phase of the compiler. Until then the formatters are best driven from the **Watch** panel / Debug Console by casting a known address to the runtime value type, e.g. in the Debug Console:
+Each local is typed in the debug info so these formatters apply to it automatically: `Int`/`Float`/`Boolean` locals show their plain value, strings and arrays render as Lin values, and union/`AnyVal`/nullable locals are decoded from their tag.
+
+> Note: record/object locals are not yet reliably pretty-printed in the Variables panel and may appear as a raw pointer. For a value you have an address for, you can still cast it to a runtime type in the Debug Console to render it through the formatters, e.g.:
 >
 > ```
 > p (lin_runtime::array::LinArray*)<addr>
-> p (lin_runtime::object::LinObject*)<addr>
+> p (lin_runtime::tagged::TaggedVal*)<addr>
 > ```
->
-> These render through the same formatters that will light up the Variables panel automatically once that compiler phase lands.
 
 ## Requirements
 
 No LLVM installation is required; it is bundled inside `lin`. On Linux no C compiler is needed either — the extension ships a self-contained link toolchain and builds fully static programs (a system `gcc`/`clang` is only needed for programs using `import foreign` libraries). On macOS a C linker (`cc`) must be on your `$PATH`; it comes with the Xcode Command Line Tools.
 
-For debugging, the **CodeLLDB** extension (`vadimcn.vscode-lldb`) is required. It is not installed automatically — the extension prompts you to install it the first time you start a debug session (press F5) if it isn't already present.
+For debugging, the **CodeLLDB** extension (`vadimcn.vscode-lldb`) is required. It is installed automatically with this extension; if you remove or disable it, everything except debugging keeps working, and pressing F5 prompts you to install it again.
 
 ## Learn more
 
