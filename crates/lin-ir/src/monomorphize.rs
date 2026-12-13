@@ -5752,9 +5752,13 @@ fn coarse_kind(t: &Type) -> Option<u8> {
 fn prune_dead_type_arms(expr: &mut TypedExpr) {
     for_each_child_mut(expr, &mut |c| prune_dead_type_arms(c));
     if let TypedExpr::Match { scrutinee, arms, .. } = expr {
-        let Some(sk) = coarse_kind(&scrutinee.ty()) else { return };
+        let sty = scrutinee.ty();
+        let Some(sk) = coarse_kind(&sty) else { return };
+        // All numeric types share one coarse kind, but `is Int32` on an `Int64` / `Float64` scrutinee is just as dead.
         let dead = |arm: &TypedMatchArm| match &arm.pattern {
-            TypedMatchPattern::Is(TypedPattern::TypeCheck(pt, _)) => coarse_kind(pt).is_some_and(|pk| pk != sk),
+            TypedMatchPattern::Is(TypedPattern::TypeCheck(pt, _)) => {
+                coarse_kind(pt).is_some_and(|pk| pk != sk) || (pt.is_numeric() && sty.is_numeric() && *pt != sty)
+            }
             _ => false,
         };
         while arms.len() > 1 {
