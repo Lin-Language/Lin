@@ -17,11 +17,11 @@ on:
   workflow_call:
     inputs:
       version_stamp:
-        description: "Version to stamp into the VSIX package.json: <stable major>.<minor>.<git rev-list --count> (e.g. 2.0.4400; see CLAUDE.md 'Releasing')."
+        description: "Version to stamp into the VSIX package.json: <major>.<minor> of editors/vscode/package.json + . + <git rev-list --count> (e.g. 2.1.4400; independent of Lin's version, see CLAUDE.md 'Releasing')."
         type: string
         required: true
       release_kind:
-        description: "Free-form label for the build (e.g. 'latest' or 'stable'); informational only."
+        description: "Label for the build (e.g. 'latest' or 'stable'). Anything but 'stable' marks the VSIX description's bundled Lin as '<version> (<kind> build <sha>)'."
         type: string
         required: false
         default: "latest"
@@ -177,9 +177,15 @@ jobs:
         # editors/vscode/bin/<platform>/. The script also checks the packaged layout + version.
         env:
           VERSION_STAMP: ${{ inputs.version_stamp }}
+          RELEASE_KIND: ${{ inputs.release_kind }}
         run: |
+          # Which Lin this is, for the VSIX description ("Bundles Lin ...").
+          lin_version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ "$RELEASE_KIND" != "stable" ]; then
+            lin_version="$lin_version ($RELEASE_KIND build $(git rev-parse --short=7 HEAD))"
+          fi
           .ci-scripts/scripts/package-vsix.sh editors/vscode ${{ matrix.vsix_platform }} dist \
-            "$VERSION_STAMP" lin-lang-${{ matrix.vsix_platform }}.vsix
+            "$VERSION_STAMP" "$lin_version" lin-lang-${{ matrix.vsix_platform }}.vsix
 
       - name: Record VSIX hash
         # The exact bytes the verify step inspects; re-checked immediately before publishing so the

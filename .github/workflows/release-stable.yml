@@ -14,7 +14,8 @@ name: Release
 #      tarball + VSIX to the release as soon as it succeeds, so a slow/failed/cancelled platform
 #      never blocks the others; its verify-release job fails this run if any platform is missing.
 #      Repair a partial release with release-attach.yml (manual, tag input). The VSIX is also
-#      published to the VS Code Marketplace, stamped <major>.<minor>.<commit count of the tag>.
+#      published to the VS Code Marketplace, stamped <extension major>.<minor>.<commit count of the
+#      tag> (the extension's version is its own, from editors/vscode/package.json, not Lin's).
 #
 # The rolling `latest` prerelease is still handled separately by release.yml (no Marketplace
 # publish). Extension-only changes are published by vscode-extension.yml.
@@ -150,10 +151,12 @@ jobs:
           # Check it out so the tag and the git-cliff notes (--unreleased = since the last tag, up
           # to HEAD) both cover exactly the released commit, not any later pushes.
           git checkout --detach "$bump"
-          # VSIX version: <major>.<minor> of the release + "." + the tagged commit's commit count, so
-          # it orders correctly against the extension-only publishes of vscode-extension.yml (same
-          # scheme, later commits). The lin version and the tag stay vX.Y.Z.
-          vsix_version="${version%.*}.$(git rev-list --count "$bump")"
+          # VSIX version: <major>.<minor> of the extension's own version (editors/vscode/package.json
+          # at the tagged commit, independent of Lin's) + "." + the tagged commit's commit count, so it
+          # outranks every earlier extension-only publish of vscode-extension.yml (same scheme,
+          # earlier commits). The Lin version and the tag stay vX.Y.Z.
+          ext_version=$(jq -r .version editors/vscode/package.json)
+          vsix_version="${ext_version%.*}.$(git rev-list --count "$bump")"
           echo "VSIX version: $vsix_version"
           echo "vsix_version=$vsix_version" >> "$GITHUB_OUTPUT"
           git config user.name "github-actions[bot]"

@@ -91,8 +91,9 @@ release).
 Install **Lin Language** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=LinusN.lin-lang)
 (search for "Lin Language" in the Extensions view). It bundles the `lin` compiler,
 `lin-lsp` and the runtime of the latest *stable* release, and updates when a new
-stable release is cut or the extension itself changes. Its version is
-`<lin major>.<lin minor>.<build number>`, so 2.0.4450 bundles Lin 2.0.x.
+stable release is cut or the extension itself changes. The extension has its
+own version number, independent of Lin's. Its description in the Extensions
+view says which Lin it bundles (e.g. "Bundles Lin 2.0.0").
 
 To try the bleeding edge instead, download `lin-lang-<platform>.vsix` from the
 [`latest` prerelease](https://github.com/Lin-Language/Lin/releases/tag/latest) and install it:

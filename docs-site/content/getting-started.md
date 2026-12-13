@@ -31,7 +31,7 @@ To update later, run `lin update` (newest stable release) or `lin version 1.2.1`
 
 If you use VS Code, the **Lin Language** extension is the easiest way to get started — it bundles the `lin` compiler and the `lin-lsp` language server, so there is nothing else to install.
 
-Install it from the Marketplace (search for **"Lin Language"** in the Extensions view). The Marketplace extension bundles the latest *stable* release of Lin and updates whenever a new stable release is cut or the extension itself changes. Its version is `<lin major>.<lin minor>.<build number>`: 2.0.4450, for example, bundles Lin 2.0.x.
+Install it from the Marketplace (search for **"Lin Language"** in the Extensions view). The Marketplace extension bundles the latest *stable* release of Lin and updates whenever a new stable release is cut or the extension itself changes. The extension has its own version number, independent of Lin's; its description in the Extensions view says which Lin it bundles (for example "Bundles Lin 2.0.0"), and `lin --version` in the integrated terminal tells you too.
 
 For the bleeding edge, grab `lin-lang-<platform>.vsix` (`linux-x64`, `linux-arm64` or `darwin-arm64`) from the [`latest` prerelease](https://github.com/Lin-Language/Lin/releases/tag/latest) and install it from the command line:
 

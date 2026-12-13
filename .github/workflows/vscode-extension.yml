@@ -7,15 +7,17 @@ name: VS Code extension
 # verified, and published as a normal (non-pre-release) version, so every user gets it.
 #
 # The other Marketplace publish is the stable release itself (release-stable.yml). Master builds
-# (release.yml) are never published. Every VSIX is stamped
-#   <major>.<minor> of the bundled stable release . <git rev-list --count of the commit built>
-# e.g. 2.0.0 cut at commit 4400 -> 2.0.4400; an extension change at 4450 -> 2.0.4450; 2.0.1 cut at
-# 4500 -> 2.0.4500. Later commits always get higher versions, so both kinds of publish reach users.
+# (release.yml) are never published. The extension is versioned independently of Lin; every VSIX
+# is stamped
+#   <major>.<minor> of editors/vscode/package.json . <git rev-list --count of the commit built>
+# e.g. extension 2.1 + Lin 2.0.0 cut at commit 4400 -> 2.1.4400; an extension change at 4450 ->
+# 2.1.4450; Lin 2.0.1 cut at 4500 -> 2.1.4500. Later commits always get higher versions, so both
+# kinds of publish reach users. Which Lin is bundled is stamped into the description instead.
 #
 # Which stable release: the one whose version is in this commit's Cargo.toml ([workspace.package]),
 # i.e. the newest release cut at or before this commit. If its assets are not all up yet (the
 # release-PR merge was just before this push and release-stable.yml is still building), the prep
-# job waits for them rather than bundle the previous release's binaries under the new major.minor.
+# job waits for them rather than publish a higher version with the previous release's binaries.
 #
 # Skipped when the pushed commit IS the version bump (the "chore: release" PR merge): its stamp
 # would equal the stable release's, and the stable release publishes that exact commit's
@@ -61,6 +63,7 @@ jobs:
     outputs:
       skip: ${{ steps.plan.outputs.skip }}
       tag: ${{ steps.plan.outputs.tag }}
+      lin_version: ${{ steps.plan.outputs.lin_version }}
       vsix_version: ${{ steps.plan.outputs.vsix_version }}
       publish: ${{ steps.plan.outputs.publish }}
     steps:
@@ -88,8 +91,8 @@ jobs:
           esac
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
-          # The version-bump commit (release-PR merge) is published by release-stable.yml with this
-          # same stamp; don't race it with the previous release's binaries.
+          # The version-bump commit (release-PR merge) is published by release-stable.yml with the
+          # same stamp (same commit count); don't race it with the previous release's binaries.
           parent=$( (git show HEAD^1:Cargo.toml 2>/dev/null || true) | cargo_version || true)
           if [ "$EVENT" != "pull_request" ] && [ "$parent" != "$version" ]; then
             echo "::notice::This commit bumps the version ($parent -> $version): the v$version stable release publishes the extension, skipping."
@@ -99,9 +102,13 @@ jobs:
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
           tag="v$version"
-          vsix_version="${version%.*}.$(git rev-list --count HEAD)"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "vsix_version=$vsix_version" >> "$GITHUB_OUTPUT"
+          ext_version=$(jq -r .version editors/vscode/package.json)
+          vsix_version="${ext_version%.*}.$(git rev-list --count HEAD)"
+          {
+            echo "lin_version=$version"
+            echo "tag=$tag"
+            echo "vsix_version=$vsix_version"
+          } >> "$GITHUB_OUTPUT"
           echo "Bundling the binaries of $tag as lin-lang $vsix_version (publish: $publish)"
 
           # Wait until the release exists, is a full (non-draft, non-pre-) release and has every
@@ -164,9 +171,10 @@ jobs:
       - name: Package platform-specific VSIX
         env:
           VSIX_VERSION: ${{ needs.prep.outputs.vsix_version }}
+          LIN_VERSION: ${{ needs.prep.outputs.lin_version }}
         run: |
           scripts/package-vsix.sh editors/vscode ${{ matrix.vsix_platform }} "$RUNNER_TEMP/bin" \
-            "$VSIX_VERSION" lin-lang-${{ matrix.vsix_platform }}.vsix
+            "$VSIX_VERSION" "$LIN_VERSION" lin-lang-${{ matrix.vsix_platform }}.vsix
 
       - name: Record VSIX hash
         # Re-checked by publish-vsix.sh, so the Marketplace gets exactly the verified bytes.

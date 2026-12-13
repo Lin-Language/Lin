@@ -17,8 +17,9 @@ jobs:
   # Compute the rolling-`latest` VSIX version stamp. Shell can't run inside a
   # reusable workflow's `with:` block, so derive the stamp here and pass it on.
   # Same scheme as every VSIX (CLAUDE.md "Releasing"): <major>.<minor> of the
-  # workspace version + "." + the commit count. These VSIXes are only attached to
-  # the `latest` prerelease; they are never published to the Marketplace (that is
+  # extension's own version (editors/vscode/package.json, independent of Lin's) +
+  # "." + the commit count. These VSIXes are only attached to the `latest`
+  # prerelease; they are never published to the Marketplace (that is
   # release-stable.yml and vscode-extension.yml).
   prep:
     name: Compute version stamp
@@ -31,8 +32,8 @@ jobs:
           fetch-depth: 0   # needed for git rev-list --count
       - id: stamp
         run: |
-          version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
-          echo "version_stamp=${version%.*}.$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
+          ext_version=$(jq -r .version editors/vscode/package.json)
+          echo "version_stamp=${ext_version%.*}.$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build binaries

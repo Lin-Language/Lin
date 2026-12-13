@@ -2,7 +2,7 @@
   "name": "lin-lang",
   "displayName": "Lin Language",
   "description": "Syntax highlighting, diagnostics, and type-aware completion for the Lin programming language",
-  "version": "0.3.0",
+  "version": "2.1.0",
   "publisher": "LinusN",
   "license": "MIT",
   "icon": "icon.png",

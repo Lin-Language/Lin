@@ -13,11 +13,13 @@ name: Attach release artifacts
 # The VSIX packaging/publishing scripts (scripts/package-vsix.sh, publish-vsix.sh) come from the
 # dispatching branch, like the workflow itself.
 #
-# The VSIX is stamped <major>.<minor>.<commit count of the tag>, the stamp release-stable.yml gives
-# it. With publish_vsix, a version the Marketplace already has is skipped (--skip-duplicate). Releases
-# cut before this scheme (v2.0.0 and older) were published as plain X.Y.Z, so republishing one adds
-# X.Y.<count> next to it. Users only move to it if nothing newer (a later release or an
-# extension-only publish from vscode-extension.yml) is already on the Marketplace.
+# The VSIX is stamped <extension major>.<minor>.<commit count of the tag> (editors/vscode/package.json
+# at the tag; the extension's version is independent of Lin's), the stamp release-stable.yml gives
+# it, so with publish_vsix a version the Marketplace already has is skipped (--skip-duplicate).
+# Tags from before the extension had its own version (package.json < 2.1, i.e. v2.0.0 and older)
+# are stamped 2.1.<count>: their counts are below every 2.1.x the new scheme ever publishes, so
+# such a VSIX never outranks a newer publish. Repairing the newest release's failed publish does
+# reach users: its count is higher than any extension-only publish made before it.
 on:
   workflow_dispatch:
     inputs:
@@ -26,7 +28,7 @@ on:
         type: string
         required: true
       publish_vsix:
-        description: "Also publish the VSIX to the VS Code Marketplace (--skip-duplicate). Off by default: a repair usually only needs the release assets. Careful with an old tag: it publishes that tag's extension code + binaries as <major>.<minor>.<tag count>, which users only get if no newer extension version is out."
+        description: "Also publish the VSIX to the VS Code Marketplace (--skip-duplicate). Off by default: a repair usually only needs the release assets. The version is <extension major>.<minor>.<tag's commit count>, so users only get it if nothing newer has been published since that tag."
         type: boolean
         required: false
         default: false
@@ -85,8 +87,15 @@ jobs:
           fi
           version="${TAG#v}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          # Same VSIX stamp release-stable.yml gave this release: <major>.<minor>.<tag's commit count>.
-          echo "vsix_version=${version%.*}.$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
+          # Same VSIX stamp release-stable.yml gives a release: <extension major>.<minor> (from the
+          # tag's editors/vscode/package.json) + "." + the tag's commit count. Tags from before the
+          # extension had its own version (< 2.1) get 2.1 (see the header).
+          ext_mm=$(jq -r .version editors/vscode/package.json | cut -d. -f1,2)
+          if [ "$(printf '%s\n%s\n' "$ext_mm" 2.1 | sort -V | head -n1)" != "2.1" ]; then
+            echo "$TAG predates the extension's own versioning (package.json $ext_mm); stamping 2.1.x"
+            ext_mm=2.1
+          fi
+          echo "vsix_version=$ext_mm.$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
 
   attach:
     name: Attach release artifacts
