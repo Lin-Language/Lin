@@ -437,3 +437,30 @@ print(s["a"])
 "#);
     assert_eq!(out, vec!["x", "1"]);
 }
+
+// #544: a packed record read out of a typed map is projected into a fresh struct, which the read must own (it was treated
+// as a borrowed view, leaking one record per read).
+#[test]
+fn test_reading_a_record_out_of_a_typed_map_does_not_leak() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+val m: { String: { "b": Int32 } } = {}
+val mi: { Int32: { "b": Int32 } } = {}
+var sum = 0
+range(0, 200).for(i =>
+  m["k"] = { "b": i, "a": "s" }
+  mi[1] = { "b": i }
+  sum = sum + m["k"]["b"]
+  val r = m["k"]
+  val q = mi[1]
+  sum = sum + r["b"] + (q["b"] ?? 0)
+)
+print(sum)
+"##;
+    let expected = vec!["59700"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}

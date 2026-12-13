@@ -2293,8 +2293,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let nr_runtime_key = is_nullable_sealed_record(&obj_ty)
                 && !matches!(key.as_ref(), TypedExpr::StringLit(..))
                 && matches!(key_ty, Type::Str | Type::StrLit(_));
+            // A packed record read out of a typed map is PROJECTED from the stored slot into a fresh struct (#544).
+            let map_sealed_read = matches!(obj_ty, Type::Map { .. })
+                && is_sealed_scalar_repr(result_type)
+                && !is_union_ty(result_type);
             let result_is_fresh_owned = boxed_nr_recv
                 || nr_runtime_key
+                || map_sealed_read
                 || crate::rc_exact::open_object_sealed_read(&obj_ty, &key_ty, result_type)
                 || matches!(
                 crate::ownership_verify::index_result_convention(&obj_ty, &key_ty),
