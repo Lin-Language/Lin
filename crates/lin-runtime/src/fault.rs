@@ -177,3 +177,11 @@ pub fn install_quiet_fault_hook() {
         }));
     });
 }
+
+/// `LIN_VERIFY_STATIC_IS` builds call this when an `is` test decided from the static union type
+/// disagrees with the structural probe of the same value.
+#[no_mangle]
+pub extern "C" fn lin_verify_static_is_failed() -> ! {
+    eprintln!("LIN_VERIFY_STATIC_IS: a statically decided `is` test disagrees with the structural probe");
+    std::process::abort();
+}
