@@ -23217,6 +23217,65 @@ print("${toString(sum - (sum / MOD) * MOD)}")
     assert_eq!(out, vec!["839929631"]);
 }
 
+/// #881 (0a): a record literal in the base arm of a self-tail-recursive function returning a named
+/// record is the returned allocation. It was boxed into the `Alias | { .. }` merge as a string-keyed
+/// map and projected back out at the return (~750x slower than the same function without the tail call).
+#[test]
+fn test_tco_base_arm_record_literal_is_built_sealed() {
+    let src = |body: &str| format!(r#"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+type P = {{ "x": Int64, "y": Int64 }}
+{body}
+val p = mk(3i64, 2)
+print("${{toString(p["x"])}} ${{toString(p["y"])}}")
+"#);
+    let bodies = [
+        r#"val mk = (k: Int64, d: Int32): P =>
+  if d > 0 then
+    mk(k + 1i64, d - 1)
+  else
+    { "x": k, "y": k * 2i64 }"#,
+        r#"val mk = (k: Int64, d: Int32): P =>
+  match d
+    is 0 => { "x": k, "y": k * 2i64 }
+    else => mk(k + 1i64, d - 1)"#,
+        r#"val mk = (k: Int64, d: Int32): P =>
+  if d > 0 then
+    mk(k + 1i64, d - 1)
+  else
+    val y = k * 2i64
+    { "x": k, "y": y }"#,
+    ];
+    for body in bodies {
+        let source = src(body);
+        assert_eq!(run(&source), vec!["5 10"], "{body}");
+        let mk = ir_function(&build_ir(&source), "mk");
+        assert!(!mk.contains("@lin_map_"), "base-arm literal must not be built as a map:\n{mk}");
+        assert!(!mk.contains("@lin_box_"), "base-arm literal must not be boxed:\n{mk}");
+        assert_eq!(mk.matches("call ptr @lin_obj_alloc(").count(), 1, "one sealed allocation:\n{mk}");
+    }
+    // An arm that yields an existing record keeps its copy out of the loop-carried stack slot.
+    assert_eq!(
+        run(r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "x": Int64, "y": Int64 }
+val walk = (n: Int32, acc: P): P =>
+  if n == 0 then
+    acc
+  else if n == 100 then
+    { "x": 0i64 - 1i64, "y": 0i64 }
+  else
+    walk(n - 1, { "x": acc["x"] + 1i64, "y": acc["y"] + acc["x"] })
+val r = walk(5, { "x": 0i64, "y": 0i64 })
+val s = walk(100, { "x": 7i64, "y": 7i64 })
+print("${toString(r["x"])} ${toString(r["y"])} ${toString(s["x"])}")
+"#),
+        vec!["5 10 -1"]
+    );
+}
+
 #[test]
 fn test_sealed_stack_tco_loop_ir_has_no_rc_or_heap_alloc() {
     // RC-emission SUPPRESSION (this milestone): the records-style hot loop builds a fresh all-scalar
