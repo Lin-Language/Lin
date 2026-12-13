@@ -1,0 +1,34 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+
+type S = { "a": Int64, "b": Int64, "c": Int64, "d": Int64, "e": Int64, "f": Int64, "g": Int64, "h": Int64, "i": Int64, "j": Int64 }
+
+val step = (n: Int64, s: S): Int64 =>
+  if n == 0i64 then
+    s["a"] + s["j"]
+  else
+    step(n - 1i64, {
+      "a": s["b"],
+      "b": s["c"],
+      "c": s["d"],
+      "d": s["e"],
+      "e": s["f"],
+      "f": s["g"],
+      "g": s["h"],
+      "h": s["i"],
+      "i": s["j"],
+      "j": s["a"] + 1i64
+    })
+
+print(toString(step(1000003i64, {
+  "a": 1i64,
+  "b": 2i64,
+  "c": 3i64,
+  "d": 4i64,
+  "e": 5i64,
+  "f": 6i64,
+  "g": 7i64,
+  "h": 8i64,
+  "i": 9i64,
+  "j": 10i64
+})))

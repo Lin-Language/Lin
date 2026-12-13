@@ -55,6 +55,31 @@ fn test_copy_record_tail_call_arguments_are_snapshots() {
 }
 
 #[test]
+fn test_written_record_layout_carried_round_a_tail_call_stays_on_the_heap() {
+    // The same loops over a layout the program writes: not held by value, and not built in a stack slot the
+    // next iteration overwrites while a parameter still reads it.
+    let src = include_str!("../copy_records/written_layout_tail_call.lin");
+    assert_eq!(run(src), ["5006", "60", "5"]);
+    assert!(copy_report(src).iter().all(|l| !l.contains("held by value")), "a written layout must not be held by value");
+}
+
+#[test]
+fn test_record_carried_round_a_tail_call_is_on_the_stack_only_where_that_is_sound() {
+    // A record too wide to hold by value, rebuilt last thing before the tail call and passed to its own
+    // parameter's slot: nothing reads the old value after the literal, so the reused stack slot is sound.
+    let wide = include_str!("../copy_records/wide_tail_call.lin");
+    assert_eq!(run(wide), ["200008"]);
+    if std::env::var_os("LIN_SANITIZE").is_none() {
+        assert!(ir_function(&build_ir(wide), "step").contains("sealed_stack = alloca"), "the wide record is built on the stack");
+        // A parameter passed on to another slot (`rotate`) or read after the literal (`late`) is not.
+        let ir = build_ir(include_str!("../copy_records/written_layout_tail_call.lin"));
+        for name in ["rotate", "late"] {
+            assert!(!ir_function(&ir, name).contains("sealed_stack = alloca"), "`{name}` must build its record on the heap");
+        }
+    }
+}
+
+#[test]
 fn test_copy_record_element_read_is_a_snapshot() {
     // An element read out of an array keeps its value when the slot is overwritten or the array grows.
     check(
