@@ -21,7 +21,7 @@ on:
         type: string
         required: true
       release_kind:
-        description: "Label for the build (e.g. 'latest' or 'stable'). Anything but 'stable' marks the VSIX description's bundled Lin as '<version> (<kind> build <sha>)'."
+        description: "Label for the build (e.g. 'latest' or 'stable'). Anything but 'stable' makes the VSIX description say 'Bundles an unreleased Lin build (<sha>, after <version>)'."
         type: string
         required: false
         default: "latest"
@@ -96,6 +96,7 @@ jobs:
           sparse-checkout: |
             scripts/package-vsix.sh
             scripts/publish-vsix.sh
+            scripts/release-versions.sh
           sparse-checkout-cone-mode: false
 
       - name: Install LLVM 22 (Linux)
@@ -179,13 +180,16 @@ jobs:
           VERSION_STAMP: ${{ inputs.version_stamp }}
           RELEASE_KIND: ${{ inputs.release_kind }}
         run: |
-          # Which Lin this is, for the VSIX description ("Bundles Lin ...").
-          lin_version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
-          if [ "$RELEASE_KIND" != "stable" ]; then
-            lin_version="$lin_version ($RELEASE_KIND build $(git rev-parse --short=7 HEAD))"
+          # Which Lin this is, for the VSIX description ("Bundles <this>."). Non-stable builds are
+          # master code past the last release, not that release.
+          lin_version=$(.ci-scripts/scripts/release-versions.sh lin HEAD)
+          if [ "$RELEASE_KIND" = "stable" ]; then
+            bundled="Lin $lin_version"
+          else
+            bundled="an unreleased Lin build ($(git rev-parse --short=7 HEAD), after $lin_version)"
           fi
           .ci-scripts/scripts/package-vsix.sh editors/vscode ${{ matrix.vsix_platform }} dist \
-            "$VERSION_STAMP" "$lin_version" lin-lang-${{ matrix.vsix_platform }}.vsix
+            "$VERSION_STAMP" "$bundled" lin-lang-${{ matrix.vsix_platform }}.vsix
 
       - name: Record VSIX hash
         # The exact bytes the verify step inspects; re-checked immediately before publishing so the

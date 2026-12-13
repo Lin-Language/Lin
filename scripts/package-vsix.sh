@@ -7,12 +7,11 @@
 #   <vsix platform>  vsce target: linux-x64 | linux-arm64 | darwin-arm64
 #   <binaries dir>   a directory laid out like a release tarball: lin, lin-lsp, liblin_runtime.a,
 #                    liblin_runtime_shared.a and (Linux) toolchain/. Its whole content is bundled.
-#   <version>        the VSIX version: <major>.<minor> of editors/vscode/package.json (the
-#                    extension's own version, independent of Lin's) + "." + git rev-list --count of
-#                    the commit built. Computed by the calling workflow; see CLAUDE.md "Releasing".
-#   <bundled lin>    which Lin the binaries are, e.g. "2.0.0" or "2.0.0 (master build 1a2b3c4)".
-#                    Appended to the extension's description ("Bundles Lin ..."), since the VSIX
-#                    version doesn't say which Lin is inside.
+#   <version>        the VSIX version, from `scripts/release-versions.sh vsix <commit>` (the
+#                    extension's own version, independent of Lin's; see CLAUDE.md "Releasing")
+#   <bundled lin>    what the binaries are, e.g. "Lin 2.0.0" or "an unreleased Lin build (1a2b3c4,
+#                    after 2.0.0)". Appended to the extension's description as "Bundles <this>.",
+#                    since the VSIX version doesn't say which Lin is inside.
 #   <out.vsix>       where to write the VSIX
 #
 # Used by build-binaries.yml (binaries it just built) and vscode-extension.yml (binaries
@@ -44,7 +43,7 @@ case "$PLATFORM" in
   *) fail "unsupported vsix platform '$PLATFORM'" ;;
 esac
 printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail "version must be X.Y.Z (got '$VERSION')"
-[ -n "$BUNDLED_LIN" ] || fail "the bundled Lin version must not be empty"
+[ -n "$BUNDLED_LIN" ] || fail "<bundled lin> must not be empty"
 for f in lin lin-lsp; do
   [ -x "$SRC/$f" ] || fail "$SRC/$f is missing or not executable"
 done
@@ -70,7 +69,7 @@ VERSION_STAMP="$VERSION" BUNDLED_LIN="$BUNDLED_LIN" node -e "
   const fs = require('fs');
   const p = JSON.parse(fs.readFileSync('package.json'));
   p.version = process.env.VERSION_STAMP;
-  p.description = p.description.replace(/\.?\s*$/, '') + '. Bundles Lin ' + process.env.BUNDLED_LIN + '.';
+  p.description = p.description.replace(/\.?\s*$/, '') + '. Bundles ' + process.env.BUNDLED_LIN + '.';
   fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n');
 "
 npx @vscode/vsce package --target "$PLATFORM" -o "$OUT"
@@ -91,7 +90,7 @@ done
 packaged="$(node -p "require('$check/extension/package.json').version")"
 [ "$packaged" = "$VERSION" ] || fail "VSIX version is '$packaged', expected '$VERSION'"
 desc="$(node -p "require('$check/extension/package.json').description")"
-case "$desc" in *"Bundles Lin $BUNDLED_LIN."*) ;; *) fail "VSIX description does not name the bundled Lin: $desc" ;; esac
+case "$desc" in *"Bundles $BUNDLED_LIN."*) ;; *) fail "VSIX description does not name the bundled Lin: $desc" ;; esac
 grep -q "TargetPlatform=\"$PLATFORM\"" "$check/extension.vsixmanifest" \
   || fail "VSIX manifest does not target $PLATFORM"
-echo "Packaged $OUT (lin-lang $VERSION, $PLATFORM, bundles Lin $BUNDLED_LIN)"
+echo "Packaged $OUT (lin-lang $VERSION, $PLATFORM, bundles $BUNDLED_LIN)"

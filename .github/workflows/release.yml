@@ -32,8 +32,7 @@ jobs:
           fetch-depth: 0   # needed for git rev-list --count
       - id: stamp
         run: |
-          ext_version=$(jq -r .version editors/vscode/package.json)
-          echo "version_stamp=${ext_version%.*}.$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version_stamp=$(scripts/release-versions.sh vsix)" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build binaries

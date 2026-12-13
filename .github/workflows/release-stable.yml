@@ -60,7 +60,7 @@ jobs:
       - name: Compute next version
         id: ver
         run: |
-          current=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          current=$(scripts/release-versions.sh lin)
           next=$(git cliff --bumped-version 2>/dev/null | sed 's/^v//')
           echo "current=$current" >> "$GITHUB_OUTPUT"
           echo "next=$next" >> "$GITHUB_OUTPUT"
@@ -126,7 +126,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          version=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          version=$(scripts/release-versions.sh lin)
           echo "version=$version" >> "$GITHUB_OUTPUT"
           if git rev-parse "v$version" >/dev/null 2>&1; then
             echo "Tag v$version already exists — ordinary push, nothing to release."
@@ -139,7 +139,7 @@ jobs:
           # master's first-parent history back to the oldest consecutive commit still at $version.
           bump=""
           for c in $(git rev-list --first-parent HEAD); do
-            v=$( (git show "$c:Cargo.toml" 2>/dev/null || true) | grep -m1 '^version = ' | sed -E 's/.*"([^"]+)".*/\1/' || true)
+            v=$(scripts/release-versions.sh lin "$c" 2>/dev/null || true)
             [ "$v" = "$version" ] || break
             bump=$c
           done
@@ -148,17 +148,15 @@ jobs:
             exit 1
           fi
           echo "Version bump commit: $bump (run commit: $(git rev-parse HEAD))"
+          # VSIX version of the tagged commit (the extension's own <major>.<minor> + its commit
+          # count, see the script), so it outranks every earlier extension-only publish of
+          # vscode-extension.yml. The Lin version and the tag stay vX.Y.Z.
+          vsix_version=$(scripts/release-versions.sh vsix "$bump")
+          echo "VSIX version: $vsix_version"
+          echo "vsix_version=$vsix_version" >> "$GITHUB_OUTPUT"
           # Check it out so the tag and the git-cliff notes (--unreleased = since the last tag, up
           # to HEAD) both cover exactly the released commit, not any later pushes.
           git checkout --detach "$bump"
-          # VSIX version: <major>.<minor> of the extension's own version (editors/vscode/package.json
-          # at the tagged commit, independent of Lin's) + "." + the tagged commit's commit count, so it
-          # outranks every earlier extension-only publish of vscode-extension.yml (same scheme,
-          # earlier commits). The Lin version and the tag stay vX.Y.Z.
-          ext_version=$(jq -r .version editors/vscode/package.json)
-          vsix_version="${ext_version%.*}.$(git rev-list --count "$bump")"
-          echo "VSIX version: $vsix_version"
-          echo "vsix_version=$vsix_version" >> "$GITHUB_OUTPUT"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "v$version" -m "Release v$version"

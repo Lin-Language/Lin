@@ -19,6 +19,7 @@ on:
       - scripts/verify-package.sh
       - scripts/package-vsix.sh
       - scripts/publish-vsix.sh
+      - scripts/release-versions.sh
       - scripts/toolchain-NOTICE.txt
       - editors/**
       - install.sh

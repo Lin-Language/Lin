@@ -19,12 +19,18 @@ name: VS Code extension
 # release-PR merge was just before this push and release-stable.yml is still building), the prep
 # job waits for them rather than publish a higher version with the previous release's binaries.
 #
-# Skipped when the pushed commit IS the version bump (the "chore: release" PR merge): its stamp
-# would equal the stable release's, and the stable release publishes that exact commit's
-# extension code itself.
+# The verification (scripts/verify-package.sh + the install.sh it runs) comes from that release's
+# tag, not from this commit, so checks added on master after the release never fail against the
+# older binaries.
+#
+# Defensive skip: if the commit built IS the version bump (the "chore: release" PR merge), its stamp
+# would equal the stable release's, which publishes that exact commit itself. A push can only get
+# here that way if the release PR itself touched editors/vscode (it doesn't), so in practice this
+# only catches a workflow_dispatch at that commit.
 #
 # Pull requests touching the extension, this workflow or the packaging scripts run it as a dry run
-# (package + verify, no publish). workflow_dispatch re-runs it by hand, publishing only if asked.
+# (package + verify, no publish). workflow_dispatch re-runs it by hand; it publishes only if asked
+# and only from master.
 on:
   push:
     branches: [master]
@@ -37,11 +43,11 @@ on:
       - .github/workflows/vscode-extension.yml
       - scripts/package-vsix.sh
       - scripts/publish-vsix.sh
-      - scripts/verify-package.sh
+      - scripts/release-versions.sh
   workflow_dispatch:
     inputs:
       publish:
-        description: "Publish to the VS Code Marketplace (--skip-duplicate). Off = package + verify only."
+        description: "Publish to the VS Code Marketplace (--skip-duplicate). Off = package + verify only. Only allowed from master."
         type: boolean
         required: false
         default: false
@@ -49,10 +55,12 @@ on:
 permissions:
   contents: read
 
-# A newer extension change supersedes an older one (higher version, includes its changes).
+# Serialised, never cancelled: a run cancelled mid-publish would leave its version on only some
+# platforms. A newer push queues behind the running one (GitHub keeps only the newest queued run,
+# which is fine: it has the highest version and includes the older changes).
 concurrency:
   group: vscode-extension-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   prep:
@@ -77,23 +85,23 @@ jobs:
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
           PUBLISH_INPUT: ${{ inputs.publish }}
+          REF: ${{ github.ref }}
         run: |
-          cargo_version() { grep -m1 '^version = ' | sed -E 's/.*"([^"]+)".*/\1/'; }
-          version=$(cargo_version < Cargo.toml)
-          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::unexpected workspace version '$version' in Cargo.toml"
-            exit 1
-          fi
+          version=$(scripts/release-versions.sh lin)
           case "$EVENT" in
             push) publish=true ;;
             workflow_dispatch) publish="$PUBLISH_INPUT" ;;
             *) publish=false ;;
           esac
+          if [ "$publish" = "true" ] && [ "$REF" != "refs/heads/master" ]; then
+            echo "::error::Publishing is only allowed from master (got $REF); re-run with publish off to package + verify only."
+            exit 1
+          fi
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
 
-          # The version-bump commit (release-PR merge) is published by release-stable.yml with the
-          # same stamp (same commit count); don't race it with the previous release's binaries.
-          parent=$( (git show HEAD^1:Cargo.toml 2>/dev/null || true) | cargo_version || true)
+          # Defensive (see the header): the version-bump commit is published by release-stable.yml
+          # with the same stamp.
+          parent=$(scripts/release-versions.sh lin HEAD^1 2>/dev/null || true)
           if [ "$EVENT" != "pull_request" ] && [ "$parent" != "$version" ]; then
             echo "::notice::This commit bumps the version ($parent -> $version): the v$version stable release publishes the extension, skipping."
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -102,8 +110,7 @@ jobs:
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
           tag="v$version"
-          ext_version=$(jq -r .version editors/vscode/package.json)
-          vsix_version="${ext_version%.*}.$(git rev-list --count HEAD)"
+          vsix_version=$(scripts/release-versions.sh vsix)
           {
             echo "lin_version=$version"
             echo "tag=$tag"
@@ -156,6 +163,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The bundled release's own verifier: verify-package.sh + the install.sh it runs, from the tag
+      # whose binaries we bundle (master's may check things those binaries predate).
+      - name: Check out ${{ needs.prep.outputs.tag }}'s package verifier
+        if: matrix.run_binaries
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prep.outputs.tag }}
+          path: .release-scripts
+          sparse-checkout: |
+            scripts/verify-package.sh
+            install.sh
+          sparse-checkout-cone-mode: false
+
       - name: Download ${{ needs.prep.outputs.tag }} binaries
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -174,7 +194,7 @@ jobs:
           LIN_VERSION: ${{ needs.prep.outputs.lin_version }}
         run: |
           scripts/package-vsix.sh editors/vscode ${{ matrix.vsix_platform }} "$RUNNER_TEMP/bin" \
-            "$VSIX_VERSION" "$LIN_VERSION" lin-lang-${{ matrix.vsix_platform }}.vsix
+            "$VSIX_VERSION" "Lin $LIN_VERSION" lin-lang-${{ matrix.vsix_platform }}.vsix
 
       - name: Record VSIX hash
         # Re-checked by publish-vsix.sh, so the Marketplace gets exactly the verified bytes.
@@ -184,10 +204,11 @@ jobs:
 
       - name: Verify package (Linux)
         # Unpack the tarball + VSIX and build/test/run programs with them with no C compiler or
-        # linker reachable, as build-binaries.yml does.
+        # linker reachable, as build-binaries.yml does — with the release tag's verifier (its
+        # REPO_ROOT, and so the install.sh it runs, is .release-scripts).
         if: matrix.run_binaries
         run: |
-          scripts/verify-package.sh \
+          .release-scripts/scripts/verify-package.sh \
             "$RUNNER_TEMP/release/${{ matrix.artifact }}.tar.gz" \
             lin-lang-${{ matrix.vsix_platform }}.vsix \
             ${{ matrix.vsix_platform }}
