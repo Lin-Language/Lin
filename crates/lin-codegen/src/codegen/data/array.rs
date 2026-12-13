@@ -359,9 +359,9 @@ impl<'ctx> Codegen<'ctx> {
     /// value into a stack `TaggedVal` and calls the cross-staticlib `lin_array_set`, which then
     /// re-decodes the tag and stores the raw scalar. For a flat `Int32[]`/`Float64[]` whose value
     /// type already matches the element type, that round-trip is pure overhead. This emits the
-    /// bounds-checked raw store directly. The COLD OOB path defers to `lin_array_set` (a silent
-    /// no-op on OOB, spec §6.1 — array set never faults) so the behaviour stays byte-identical and
-    /// no new runtime symbol is needed.
+    /// bounds-checked raw store directly. The index is positive-only, as on the read: the check is the
+    /// single unsigned `idx < len`. On the cold path a negative index faults as out of bounds and an
+    /// index past the end is a silent no-op.
     ///
     /// Only valid when the value's static type equals the flat element type (no widening/narrowing
     /// conversion needed); the caller guarantees this. LinArray layout: len u64 @ byte 8, data ptr
@@ -404,18 +404,7 @@ impl<'ctx> Codegen<'ctx> {
         self.tbaa_tag_hdr(len_raw);
         let len = len_raw.into_int_value();
 
-        // CK.1a write-side: when nonneg, skip the negative-wrap select entirely.
-        // The unsigned UGE check catches both idx >= len and (if invariant violated) a
-        // negative idx reinterpreted as huge unsigned — same as the read-side nonneg path.
-        let actual = if nonneg {
-            idx
-        } else {
-            let zero = i64_ty.const_zero();
-            let is_neg = self.builder.int_compare(IntPredicate::SLT, idx, zero, "fset_idx_neg");
-            let wrapped = self.builder.int_add(len, idx, "fset_idx_wrap");
-            self.builder.select(is_neg, wrapped, idx, "fset_idx_actual").into_int_value()
-        };
-        // Single unsigned compare catches both a still-negative wrap and actual >= len.
+        let actual = idx;
         let oob = self.builder.int_compare(IntPredicate::UGE, actual, len, "fset_oob");
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -424,13 +413,23 @@ impl<'ctx> Codegen<'ctx> {
         let cont_b = self.context.append_basic_block(llvm_fn, "fset_cont");
         self.builder.conditional_branch(oob, oob_b, ok_b);
 
-        // Cold OOB path: silent no-op (spec §6.1 — array set never faults). Fall through to
-        // cont_b with NO memory writes or calls. An empty block with no side effects lets LLVM
-        // treat it as dead for alias analysis: LICM can hoist the flat_len load past element
-        // stores because the OOB path doesn't touch any memory (unlike the old lin_array_set
-        // call that could grow the array and modify header fields).
+        // Cold path. Past the end: fall through to `cont_b` with no memory write or call, so the
+        // loop body stays free of side effects LICM would have to assume clobber the header. A
+        // negative index faults in a block that leaves the function (and so the loop).
         self.builder.position_at_end(oob_b);
-        self.builder.unconditional_branch(cont_b);
+        if nonneg {
+            self.builder.unconditional_branch(cont_b);
+        } else {
+            let neg_b = self.context.append_basic_block(llvm_fn, "fset_neg");
+            let is_neg = self.builder.int_compare(IntPredicate::SLT, idx, i64_ty.const_zero(), "fset_idx_neg");
+            self.builder.conditional_branch(is_neg, neg_b, cont_b);
+            self.builder.position_at_end(neg_b);
+            let oob_fn = self.get_or_declare_fn("lin_flat_array_oob",
+                self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+            self.add_fn_attrs(oob_fn, &["noreturn"]);
+            self.builder.call(oob_fn, &[arr_ptr.into(), idx.into()], "");
+            self.builder.unreachable();
+        }
 
         // Fast path: data = *(ptr*)(arr + 24); data[actual] = value
         // TBAA: data-ptr load is a header-field access; element store is an elem access.

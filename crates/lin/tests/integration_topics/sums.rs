@@ -16,7 +16,7 @@ val s = mk(1)
 val anys: AnyVal[] = [1, "a", mk(3)]
 anys[0] = s
 anys[1] = mk(5)
-anys[-1] = mk(9)
+anys[2] = mk(9)
 print(anys)
 print(s)
 val maybe: (Shape | Null)[] = [null, mk(2)]
@@ -241,7 +241,7 @@ val label = (s: Shape): String =>
 val shapes: Shape[] = range(0, 4).map(mk)
 val fresh = mk(7)
 shapes[1] = fresh
-shapes[-1] = mk(8)
+shapes[3] = mk(8)
 val echoed = (shapes[2] = fresh)
 var total: Float64 = 0.0
 range(0, 50).for(r =>

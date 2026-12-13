@@ -1140,7 +1140,7 @@ Destructuring a string-keyed map `{ String: V }` (or `{ String: V } | Null`) wit
 
 Destructuring a nullable record `R | Null` with an object pattern (`val { "name": n } = r`, or a `{ "name": n }: R | Null` parameter) likewise reads each named field exactly like `r["name"]`: the binding is the field's type widened with `Null`, and every binding is `null` when `r` is `null`.
 
-**`[]` array indexing is positive-only.** An index may be any integer type, and it is read by its numeric value: an unsigned index is never reinterpreted as negative, so `arr[b]` with `b: UInt8 = 200` reads element 200. A negative index `arr[-1]` is a runtime out-of-bounds error, not a wrap-around. Use `std/array`'s `at(arr, -1)` for safe negative/wraparound access (e.g. `arr.at(-1)` returns the last element, `arr.at(-5, default)` returns the default when out of range).
+**`[]` array indexing is positive-only.** An index may be any integer type, and it is read by its numeric value: an unsigned index is never reinterpreted as negative, so `arr[b]` with `b: UInt8 = 200` reads element 200. A negative index `arr[-1]` is a runtime out-of-bounds error, not a wrap-around. Use `std/array`'s `at(arr, -1)` for safe negative/wraparound access (e.g. `arr.at(-1)` returns the last element, `arr.at(-5, default)` returns the default when out of range). Index **assignment** is positive-only in the same way: `arr[-1] = x` (and `std/array`'s `set(arr, -1, x)`) is a runtime out-of-bounds error, not a write to the last element. This is about array positions only: a negative integer is an ordinary key of an integer-keyed map, so `m[-1] = x` stores under the key `-1`.
 
 Because `Null` propagates, you may chain accesses through unknown structures without intermediate checks:
 
