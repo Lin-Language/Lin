@@ -503,7 +503,8 @@ impl Checker {
                 if operand_ty.is_integer() {
                     operand_ty.clone()
                 } else if matches!(operand_ty, Type::TypeVar(_)) {
-                    Type::Int32
+                    // The result tracks the operand, so a specialisation at `Int64` / `UInt8` computes in that width.
+                    operand_ty.clone()
                 } else {
                     return Err(Diagnostic::error(
                         span,
