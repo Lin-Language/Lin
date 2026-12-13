@@ -18,7 +18,7 @@ const path = require("path");
 
 // --- Fakes (installed before client.js destructures `vscode` at load time) ---------------------
 
-const log = { terminals: [], errors: [], tasks: [], debugStarts: [], codelldbChecks: 0 };
+const log = { terminals: [], errors: [], warnings: [], tasks: [], debugStarts: [], codelldbChecks: 0 };
 let codelldbInstalled = true;
 
 vscode.window.createTerminal = (opts) => {
@@ -27,7 +27,7 @@ vscode.window.createTerminal = (opts) => {
   return t;
 };
 vscode.window.showErrorMessage = async (msg) => { log.errors.push(msg); return undefined; };
-vscode.window.showWarningMessage = async (msg) => { log.errors.push(msg); return undefined; };
+vscode.window.showWarningMessage = async (msg) => { log.warnings.push(msg); return undefined; };
 vscode.window.showInformationMessage = async () => undefined;
 vscode.extensions = {
   getExtension: (id) => {
@@ -69,7 +69,7 @@ vscode.Task = class {
 }
 
 const { _test } = require(path.join(__dirname, "..", "client.js"));
-const { makeDebugConfigProvider, makeDynamicDebugConfigProvider, debugLinFile } = _test;
+const { makeDebugConfigProvider, makeDynamicDebugConfigProvider, debugLinFile, targetLinFile } = _test;
 
 const LIN_BIN = "/opt/lin/bin/lin";
 const context = { extensionPath: "/ext" };
@@ -86,6 +86,7 @@ const test = (name, fn) => tests.push({ name, fn });
 function reset() {
   log.terminals.length = 0;
   log.errors.length = 0;
+  log.warnings.length = 0;
   log.tasks.length = 0;
   log.debugStarts.length = 0;
   log.codelldbChecks = 0;
@@ -160,7 +161,9 @@ test("noDebug with no args sends exactly what lin.run sends", async () => {
     type: "lin", request: "launch", name: "x", noDebug: true, source: "/ws/main.lin",
   });
   assert.strictEqual(got, undefined);
-  assert.ok(!("cwd" in log.terminals[0].opts));
+  assert.strictEqual(log.terminals[0].opts.cwd, "/ws", "same default cwd as F5: the workspace folder");
+  assert.ok(!("env" in log.terminals[0].opts));
+  assert.strictEqual(log.warnings.length, 0);
   if (process.platform !== "win32") {
     assert.deepStrictEqual(log.terminals[0].sent, [`'${LIN_BIN}' run '/ws/main.lin'`]);
   }
@@ -203,17 +206,79 @@ test("debug path builds with --debug and hands an lldb config to CodeLLDB", asyn
 // --- Dynamic provider + lin.debug -------------------------------------------------------------
 
 test("dynamic provider offers 'Lin: Debug current file' without a launch.json", () => {
+  setActive("/ws/main.lin");
   const configs = makeDynamicDebugConfigProvider().provideDebugConfigurations(folder);
   assert.strictEqual(configs.length, 1);
   assert.strictEqual(configs[0].name, "Lin: Debug current file");
   assert.strictEqual(configs[0].type, "lin");
   assert.strictEqual(configs[0].request, "launch");
   assert.strictEqual(configs[0].source, "${file}");
+  assert.strictEqual(configs[0].cwd, "${workspaceFolder}");
+});
+
+test("dynamic provider omits cwd with no folder open (${workspaceFolder} would not resolve)", () => {
+  setActive("/loose/main.lin");
+  const configs = makeDynamicDebugConfigProvider().provideDebugConfigurations(undefined);
+  assert.strictEqual(configs.length, 1);
+  assert.ok(!("cwd" in configs[0]));
+});
+
+test("dynamic provider offers nothing while a non-.lin file is active", () => {
+  setActive("/ws/README.md");
+  assert.deepStrictEqual(makeDynamicDebugConfigProvider().provideDebugConfigurations(folder), []);
+  setActive(undefined);
+  assert.deepStrictEqual(makeDynamicDebugConfigProvider().provideDebugConfigurations(folder), []);
+});
+
+test("debug path with no cwd and no folder defaults cwd to the source's directory", async () => {
+  const got = await provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, {
+    type: "lin", request: "launch", name: "x", source: "/loose/dir/main.lin",
+  });
+  assert.strictEqual(got.cwd, "/loose/dir");
+  assert.strictEqual(got.program, path.join("/loose/dir", "main"));
+});
+
+test("Ctrl+F5 with no cwd and no folder uses the same default as F5 (the source's directory)", async () => {
+  await provider.resolveDebugConfigurationWithSubstitutedVariables(undefined, {
+    type: "lin", request: "launch", name: "x", noDebug: true, source: "/loose/dir/main.lin",
+  });
+  assert.strictEqual(log.terminals[0].opts.cwd, "/loose/dir");
+});
+
+test("Ctrl+F5 honours env and warns that preLaunchTask/postDebugTask are not run", async () => {
+  const got = await provider.resolveDebugConfigurationWithSubstitutedVariables(folder, {
+    type: "lin", request: "launch", name: "x", noDebug: true, source: "/ws/main.lin",
+    env: { FOO: "bar" }, preLaunchTask: "gen", postDebugTask: "clean",
+  });
+  assert.strictEqual(got, undefined);
+  assert.deepStrictEqual(log.terminals[0].opts.env, { FOO: "bar" });
+  assert.strictEqual(log.warnings.length, 1);
+  assert.match(log.warnings[0], /preLaunchTask/);
+  assert.match(log.warnings[0], /postDebugTask/);
+});
+
+test("targetLinFile (lin.run / lin.build / lin.debug) prefers the menu's resource URI over the active editor", () => {
+  setActive("/ws/active.lin");
+  assert.deepStrictEqual(targetLinFile({ fsPath: "/ws/clicked.lin" }), { file: "/ws/clicked.lin" });
+  assert.deepStrictEqual(targetLinFile(undefined), { file: "/ws/active.lin" });
+  assert.ok(targetLinFile({ fsPath: "/ws/notes.md" }).error, "a non-.lin resource is refused, not swapped for the editor");
+  setActive(undefined);
+  assert.match(targetLinFile(undefined).error, /No active file/);
+});
+
+test("lin.run and lin.build pass the menu's resource through to runLinCommand", () => {
+  // activate() can't run to completion under the stub (no Test Explorer API), so check the wiring.
+  const src = require("fs").readFileSync(path.join(__dirname, "..", "client.js"), "utf8");
+  assert.match(src, /registerCommand\("lin\.build", \(resource\) => runLinCommand\("build", resource\)\)/);
+  assert.match(src, /registerCommand\("lin\.run", +\(resource\) => runLinCommand\("run", resource\)\)/);
+  assert.match(src, /const runLinCommand = \(subcommand, resource\) => \{\s*(\/\/.*\s*)*const \{ file, error \} = targetLinFile\(resource\);/);
 });
 
 test("initial provider still generates the launch.json entry", () => {
   const configs = provider.provideDebugConfigurations(folder);
   assert.strictEqual(configs[0].name, "Debug Lin file");
+  assert.strictEqual(configs[0].cwd, "${workspaceFolder}");
+  assert.ok(!("cwd" in provider.provideDebugConfigurations(undefined)[0]));
 });
 
 test("lin.debug starts a lin session for the editor's file", async () => {
@@ -241,21 +306,25 @@ test("lin.debug with no .lin file warns and starts nothing", async () => {
   setActive("/ws/README.md");
   assert.strictEqual(await debugLinFile(undefined), false);
   assert.strictEqual(log.debugStarts.length, 0);
-  assert.strictEqual(log.errors.length, 1);
+  assert.strictEqual(log.warnings.length, 1);
 });
 
 test("package.json wires the debugger for no-launch.json use", () => {
   const pkg = require(path.join(__dirname, "..", "package.json"));
-  for (const ev of ["onDebugResolve:lin", "onDebugDynamicConfigurations:lin", "onDebugInitialConfigurations"]) {
+  for (const ev of ["onDebugResolve:lin", "onDebugDynamicConfigurations:lin"]) {
     assert.ok(pkg.activationEvents.includes(ev), `missing activation event ${ev}`);
   }
+  assert.ok(!pkg.activationEvents.includes("onDebugInitialConfigurations"),
+    "unscoped onDebugInitialConfigurations would activate Lin in every workspace creating a launch.json");
   const dbg = pkg.contributes.debuggers.find((d) => d.type === "lin");
   assert.deepStrictEqual(dbg.languages, ["lin"]);
   const run = pkg.contributes.menus["editor/title/run"].map((m) => m.command);
   assert.deepStrictEqual(run, ["lin.run", "lin.debug"]);
   const title = pkg.contributes.menus["editor/title"].map((m) => m.command);
   assert.ok(!title.includes("lin.run"), "lin.run must not also be a separate editor/title button");
-  assert.ok(pkg.contributes.commands.some((c) => c.command === "lin.debug"));
+  const dbgCmd = pkg.contributes.commands.find((c) => c.command === "lin.debug");
+  assert.ok(dbgCmd);
+  assert.ok(!dbgCmd.enablement, "lin.debug must not be disabled by unrelated debug sessions");
 });
 
 (async () => {

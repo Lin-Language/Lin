@@ -1359,8 +1359,10 @@ async function ensureCodeLldbInstalled() {
 // Ctrl+F5 use when there is no launch.json at all (resolveDebugConfiguration fills an empty
 // config with it). `${...}` variables are substituted by VS Code before
 // resolveDebugConfigurationWithSubstitutedVariables runs.
-function defaultLinLaunchConfig() {
-  return {
+// `withFolder` false leaves `cwd` out: `${workspaceFolder}` can't be substituted when a loose
+// file is open with no folder (VS Code would refuse to launch), and the resolver defaults it.
+function defaultLinLaunchConfig(withFolder = true) {
+  const config = {
     type: "lin",
     request: "launch",
     name: "Debug Lin file",
@@ -1368,6 +1370,18 @@ function defaultLinLaunchConfig() {
     program: "${fileDirname}/${fileBasenameNoExtension}",
     cwd: "${workspaceFolder}",
     args: [],
+  };
+  if (!withFolder) delete config.cwd;
+  return config;
+}
+
+// The concrete defaults for a resolved `source`, shared by F5, Ctrl+F5 and `lin.debug`:
+// the binary next to the source (named after its stem), and the working directory — the
+// workspace folder, else the source's directory.
+function linLaunchDefaults(source, folder) {
+  return {
+    program: path.join(path.dirname(source), path.basename(source, ".lin")),
+    cwd: folder && folder.uri ? folder.uri.fsPath : path.dirname(source),
   };
 }
 
@@ -1379,14 +1393,30 @@ function activeLinFile() {
   return file && file.endsWith(".lin") ? file : undefined;
 }
 
+// The file a command acts on: the URI a menu passed (editor title, explorer context), else the
+// active editor's file. Returns `{ file }` or `{ error }` (a warning message for the user).
+function targetLinFile(resource) {
+  let file;
+  if (resource && typeof resource.fsPath === "string") {
+    file = resource.fsPath;
+  } else {
+    const editor = window.activeTextEditor;
+    if (!editor) return { error: "Lin: No active file." };
+    file = editor.document.uri.fsPath;
+  }
+  if (!file.endsWith(".lin")) return { error: "Lin: Active file is not a .lin file." };
+  return { file };
+}
+
 // Compile and run a .lin file with `lin run` in an integrated terminal (output stays
 // visible and the program can read stdin). Shared by the `lin.run` command and Run Without
 // Debugging (Ctrl+F5). `args` are forwarded to the program (after `--`); `cwd` sets the
-// terminal's working directory.
+// terminal's working directory and `env` is merged into its environment.
 function runLinFileInTerminal(linBin, file, opts = {}) {
   const args = Array.isArray(opts.args) ? opts.args.map(String) : [];
   const terminalOptions = { name: "Lin" };
   if (opts.cwd) terminalOptions.cwd = opts.cwd;
+  if (opts.env && typeof opts.env === "object") terminalOptions.env = opts.env;
   const terminal = window.createTerminal(terminalOptions);
   terminal.show(true);
   const parts = [shellQuote(linBin), "run", shellQuote(file)];
@@ -1398,8 +1428,8 @@ function runLinFileInTerminal(linBin, file, opts = {}) {
 function makeDebugConfigProvider(linBin, context) {
   return {
     // Run when launch.json is being created (the "create a launch.json file" link).
-    provideDebugConfigurations() {
-      return [defaultLinLaunchConfig()];
+    provideDebugConfigurations(folder) {
+      return [defaultLinLaunchConfig(!!folder)];
     },
     // Runs before ${...} substitution. F5 / Ctrl+F5 with no launch.json (or a launch.json
     // with no configurations) arrive here with an empty config — `{}`, or `{ noDebug: true }`
@@ -1413,11 +1443,7 @@ function makeDebugConfigProvider(linBin, context) {
           // `undefined` aborts silently; `null` would abort and open launch.json instead.
           return undefined;
         }
-        const filled = { ...defaultLinLaunchConfig(), ...config };
-        // `${workspaceFolder}` can't be substituted when a loose file is open with no folder
-        // (VS Code would refuse to launch); leave cwd unset and let the resolver default it.
-        if (!folder) delete filled.cwd;
-        return filled;
+        return { ...defaultLinLaunchConfig(!!folder), ...config };
       }
       return config;
     },
@@ -1438,8 +1464,22 @@ function makeDebugConfigProvider(linBin, context) {
 
       // Run Without Debugging (Ctrl+F5): no --debug build and no CodeLLDB — run the program
       // the way `lin.run` does, then return undefined so no debug session starts.
+      // `program` is not used: `lin run` compiles to a temporary binary. Returning undefined
+      // also means VS Code won't run preLaunchTask/postDebugTask, so say so.
+      const defaults = linLaunchDefaults(source, folder);
       if (config.noDebug) {
-        runLinFileInTerminal(linBin, source, { args: config.args, cwd: config.cwd });
+        const skipped = ["preLaunchTask", "postDebugTask"].filter((k) => config[k]);
+        if (skipped.length > 0) {
+          window.showWarningMessage(
+            `Lin: Run Without Debugging doesn't run ${skipped.map((k) => `\`${k}\``).join(" or ")}; ` +
+            "start with debugging (F5) or run the task first."
+          );
+        }
+        runLinFileInTerminal(linBin, source, {
+          args: config.args,
+          cwd: config.cwd || defaults.cwd,
+          env: config.env,
+        });
         return undefined;
       }
 
@@ -1448,9 +1488,7 @@ function makeDebugConfigProvider(linBin, context) {
       if (!(await ensureCodeLldbInstalled())) {
         return undefined;
       }
-      const program =
-        config.program ||
-        path.join(path.dirname(source), path.basename(source, ".lin"));
+      const program = config.program || defaults.program;
 
       // Build with --debug so the binary carries DWARF line tables. We run the build as a
       // VS Code task (so the `lin` problem matcher surfaces compile errors) and await it.
@@ -1522,7 +1560,7 @@ function makeDebugConfigProvider(linBin, context) {
         name: config.name || `Debug ${path.basename(source)}`,
         program,
         args: Array.isArray(config.args) ? config.args : [],
-        cwd: config.cwd || (folder ? folder.uri.fsPath : path.dirname(source)),
+        cwd: config.cwd || defaults.cwd,
         stopOnEntry: !!config.stopOnEntry,
         // Surface the source path so CodeLLDB resolves relative DWARF file names if needed.
         sourceLanguages: ["lin"],
@@ -1540,10 +1578,13 @@ function makeDebugConfigProvider(linBin, context) {
 
 // Dynamic provider: lists "Lin: Debug current file" in the Run and Debug view's dropdown
 // (and "Show all automatic debug configurations") without any launch.json.
+// Offered only while a .lin file is active, so the entry never resolves against a non-.lin
+// `${file}`.
 function makeDynamicDebugConfigProvider() {
   return {
-    provideDebugConfigurations() {
-      return [{ ...defaultLinLaunchConfig(), name: "Lin: Debug current file" }];
+    provideDebugConfigurations(folder) {
+      if (!activeLinFile()) return [];
+      return [{ ...defaultLinLaunchConfig(!!folder), name: "Lin: Debug current file" }];
     },
   };
 }
@@ -1551,19 +1592,16 @@ function makeDynamicDebugConfigProvider() {
 // `lin.debug` (editor title Run menu): debug a .lin file with the default config, no
 // launch.json needed. `resource` is the editor's URI when invoked from a menu.
 function debugLinFile(resource) {
-  const file = resource && resource.fsPath && resource.fsPath.endsWith(".lin")
-    ? resource.fsPath
-    : activeLinFile();
+  const { file, error } = targetLinFile(resource);
   if (!file) {
-    window.showWarningMessage("Lin: Active file is not a .lin file.");
+    window.showWarningMessage(error);
     return Promise.resolve(false);
   }
   const folder = workspace.getWorkspaceFolder ? workspace.getWorkspaceFolder(Uri.file(file)) : undefined;
   return debug.startDebugging(folder, {
     ...defaultLinLaunchConfig(),
     source: file,
-    program: path.join(path.dirname(file), path.basename(file, ".lin")),
-    cwd: folder ? folder.uri.fsPath : path.dirname(file),
+    ...linLaunchDefaults(file, folder),
   });
 }
 
@@ -1987,15 +2025,12 @@ function activate(context) {
   }
 
   // Register Lin compiler commands — run in a terminal so output is visible.
-  const runLinCommand = (subcommand) => {
-    const editor = window.activeTextEditor;
-    if (!editor) {
-      window.showWarningMessage("Lin: No active file.");
-      return;
-    }
-    const file = editor.document.uri.fsPath;
-    if (!file.endsWith(".lin")) {
-      window.showWarningMessage("Lin: Active file is not a .lin file.");
+  // `resource` is the URI a menu (editor title, explorer context) passes; it wins over the
+  // active editor so the explorer's Lin > Run acts on the clicked file.
+  const runLinCommand = (subcommand, resource) => {
+    const { file, error } = targetLinFile(resource);
+    if (!file) {
+      window.showWarningMessage(error);
       return;
     }
     if (subcommand === "run") {
@@ -2017,8 +2052,8 @@ function activate(context) {
   registerTestCommands(context, testController);
 
   context.subscriptions.push(
-    commands.registerCommand("lin.build", () => runLinCommand("build")),
-    commands.registerCommand("lin.run",   () => runLinCommand("run")),
+    commands.registerCommand("lin.build", (resource) => runLinCommand("build", resource)),
+    commands.registerCommand("lin.run",   (resource) => runLinCommand("run", resource)),
     commands.registerCommand("lin.debug", (resource) => debugLinFile(resource)),
     // Route through the provider above so it behaves identically to Format Document.
     commands.registerCommand("lin.format", () => {
@@ -2155,5 +2190,5 @@ module.exports = {
     INLAY_SETTINGS, INLAY_HIDE_CMDS, INLAY_TOGGLE_CMDS, INLAY_TOOLTIP_TRUSTED_COMMANDS,
     discoverLine, unescapeLinString, stripLineComment, isInsideString, firstStringArg, discoverFileStructure, findDescendantById, fileRecordNeedsReporting, findTestFiles, collectLinTestFiles,
     setupTestController, registerTestCommands, workbenchTestId, runScopeKey, testTreeSyncDelay, TEST_GROUP_RUN,
-    makeDebugConfigProvider, makeDynamicDebugConfigProvider, defaultLinLaunchConfig, runLinFileInTerminal, debugLinFile },
+    makeDebugConfigProvider, makeDynamicDebugConfigProvider, defaultLinLaunchConfig, linLaunchDefaults, runLinFileInTerminal, debugLinFile, targetLinFile },
 };

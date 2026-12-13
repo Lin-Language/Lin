@@ -77,7 +77,7 @@ No `launch.json` is needed. With a `.lin` file open:
 - The ▶ button in the editor title bar has **Run Lin File** and **Debug Lin File** in its dropdown.
 - In the **Run and Debug** view, **Lin: Debug current file** is listed in the configuration dropdown (or under *Show all automatic debug configurations*).
 
-You only need a `launch.json` to customise the launch — program arguments, working directory, output path. Add a configuration of `"type": "lin"` (Ctrl+F5 honours its `source`, `args` and `cwd` too):
+You only need a `launch.json` to customise the launch — program arguments, working directory, output path. Add a configuration of `"type": "lin"` (Ctrl+F5 honours its `source`, `args`, `cwd` and `env` too, but not `preLaunchTask`/`postDebugTask` — it warns that they were skipped):
 
 ```json
 {

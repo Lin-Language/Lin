@@ -36,8 +36,7 @@
     "onLanguage:lin",
     "workspaceContains:**/*.lin",
     "onDebugResolve:lin",
-    "onDebugDynamicConfigurations:lin",
-    "onDebugInitialConfigurations"
+    "onDebugDynamicConfigurations:lin"
   ],
   "main": "./dist/extension.js",
   "scripts": {
@@ -111,8 +110,7 @@
         "command": "lin.debug",
         "title": "Debug Lin File",
         "category": "Lin",
-        "icon": "$(debug-alt)",
-        "enablement": "!inDebugMode"
+        "icon": "$(debug-alt)"
       },
       {
         "command": "lin.test",
