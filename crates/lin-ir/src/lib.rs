@@ -2,6 +2,7 @@ pub mod bounds_elide;
 pub mod box_shell;
 pub mod box_unbox_elide;
 pub mod carry;
+pub mod copy;
 pub mod dps;
 pub mod escape;
 pub mod flat_box;

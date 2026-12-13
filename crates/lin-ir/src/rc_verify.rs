@@ -406,7 +406,8 @@ fn run_block(
         //    legitimately resets the count).
         // A temp held as the flat `{ i1, i64 }` `Scalar | Null` aggregate holds no reference at all (a `CloneBox`
         // into it copies the scalar out of the box): not a producer. Since the flip (ADR-126) nothing releases it.
-        if let Some(d) = owning_producer_def(instr).filter(|d| !func.repr_of(*d).is_flat_nullable()) {
+        // A flat `Scalar | Null` and a by-value record (`Repr::Copy`) hold no reference.
+        if let Some(d) = owning_producer_def(instr).filter(|d| !func.repr_of(*d).is_flat_nullable() && !func.is_copy_temp(*d)) {
             st.insert(d, Acct::Live(1));
         }
 

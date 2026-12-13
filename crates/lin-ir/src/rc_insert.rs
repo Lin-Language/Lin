@@ -662,7 +662,7 @@ fn ty_of(func: &LinFunction, t: Temp) -> Type {
 }
 
 fn is_rc(func: &LinFunction, t: Temp) -> bool {
-    func.temp_types.get(&t).map(managed_ty).unwrap_or(false)
+    !func.is_copy_temp(t) && func.temp_types.get(&t).map(managed_ty).unwrap_or(false)
 }
 
 /// A temp that is a boxed union (`TaggedVal*`) with a heap-capable payload: the same temps `rc_exact` gives a count.
@@ -1714,7 +1714,7 @@ fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Def)>
         Retain { .. } | Release { .. } | FreeBoxShell { .. } | FreeBoxShellIfDistinct { .. } | ReleaseIfDistinct { .. } | ReleaseRawIfDistinct { .. } => vec![],
         CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => one(*dst, Def::Alias),
         CloneBox { dst, .. } => one(*dst, Def::Unknown("clone box")),
-        IsType { .. } | SumTagEq { .. } | HasPattern { .. } | MatchesSchema { .. } => vec![],
+        IsType { .. } | SumTagEq { .. } | HasPattern { .. } | MatchesSchema { .. } | CopyOut { .. } | CopyInto { .. } => vec![],
         Box { dst, .. } => one(*dst, Def::Unknown("box")),
         // `Instruction::Unbox` is codegen's bare `unbox_ptr` whatever the table says for the crossing.
         Unbox { dst, .. } => one(*dst, Def::Unknown("unbox")),
@@ -2157,6 +2157,11 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             v.push((*other, Use::Unknown("if-distinct")));
         }
         IsType { val, .. } | SumTagEq { val, .. } | HasPattern { val, .. } | MatchesSchema { val, .. } => v.push((*val, Use::Borrow)),
+        CopyOut { src, .. } => v.push((*src, Use::Borrow)),
+        CopyInto { dest, src, .. } => {
+            v.push((*dest, Use::Borrow));
+            v.push((*src, Use::Borrow));
+        }
         Box { val, .. } => v.push((*val, Use::Unknown("box"))),
         Unbox { val, .. } => v.push((*val, Use::Unknown("unbox"))),
         Panic { msg } => v.push((*msg, Use::Borrow)),

@@ -772,6 +772,15 @@ impl<'ctx> Codegen<'ctx> {
         let is_fe = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFE, false), "smat_isfe");
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        // A read straight into by-value storage copies the payload out of either form and takes no
+        // reference (no struct is allocated for an inline element).
+        let copy_into = match self.index_copy_into.take() {
+            Some((layout, storage)) if matches!(&layout, lin_ir::repr::Layout::PackedStruct { fields: f } if Type::same_layout(f, fields)) => Some((layout, storage)),
+            other => {
+                self.index_copy_into = other;
+                None
+            }
+        };
         let fe_b      = self.context.append_basic_block(llvm_fn, "smat_fe");
         let fd_check_b = self.context.append_basic_block(llvm_fn, "smat_fdck");
         let fd_b      = self.context.append_basic_block(llvm_fn, "smat_fd");
@@ -792,6 +801,40 @@ impl<'ctx> Codegen<'ctx> {
             ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
         let payload_ptr = self.builder.call(elem_ptr_fn, &[arr_ptr.into(), idx.into()], "smat_fe_pp")
             .try_as_basic_value().unwrap_basic().into_pointer_value();
+        if let Some((layout, storage)) = &copy_into {
+            let back = i64_ty.const_int(Self::SEALED_HEADER, false).const_neg();
+            let base = unsafe { self.builder.gep(i8_ty, payload_ptr, &[back], "smat_fe_base") };
+            let payload = self.copy_load(layout, base);
+            self.copy_store(layout, *storage, &payload);
+            self.builder.unconditional_branch(merge_b);
+            self.builder.position_at_end(fd_b);
+            let fd_len_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(8, false)], "smat_fd_lenp") };
+            let fd_len = self.builder.load(i64_ty, fd_len_p, "smat_fd_len").into_int_value();
+            let fd_neg = self.builder.int_compare(IntPredicate::SLT, idx, i64_ty.const_zero(), "smat_fd_neg");
+            let fd_wrap = self.builder.int_add(fd_len, idx, "smat_fd_wrap");
+            let fd_actual = self.builder.select(fd_neg, fd_wrap, idx, "smat_fd_act").into_int_value();
+            let fd_oob = self.builder.int_compare(IntPredicate::UGE, fd_actual, fd_len, "smat_fd_oob");
+            let fd_ok_b = self.context.append_basic_block(llvm_fn, "smat_fd_ok");
+            let fd_oob_b = self.context.append_basic_block(llvm_fn, "smat_fd_oob");
+            self.builder.conditional_branch(fd_oob, fd_oob_b, fd_ok_b);
+            self.builder.position_at_end(fd_oob_b);
+            let get_fn = self.get_or_declare_fn("lin_sealed_ptr_array_get_ptr", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+            self.builder.call(get_fn, &[arr_ptr.into(), idx.into()], "smat_fd_oobcall");
+            self.builder.unreachable();
+            self.builder.position_at_end(fd_ok_b);
+            let fd_data_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(24, false)], "smat_fd_dpp") };
+            let fd_data = self.builder.load(ptr_ty, fd_data_pp, "smat_fd_data").into_pointer_value();
+            let fd_slot_off = self.builder.int_mul(fd_actual, i64_ty.const_int(8, false), "smat_fd_soff");
+            let fd_slot_p = unsafe { self.builder.gep(i8_ty, fd_data, &[fd_slot_off], "smat_fd_sp") };
+            let sptr = self.builder.load(ptr_ty, fd_slot_p, "smat_fd_sptr").into_pointer_value();
+            let payload = self.copy_load(layout, sptr);
+            self.copy_store(layout, *storage, &payload);
+            self.builder.unconditional_branch(merge_b);
+            self.builder.position_at_end(dyn_b);
+            self.builder.unreachable();
+            self.builder.position_at_end(merge_b);
+            return (*storage).into();
+        }
         let struct_size = Self::sealed_struct_size(fields);
         let size_v = i64_ty.const_int(struct_size, false);
         let heap_desc = self.sealed_descriptor(fields);

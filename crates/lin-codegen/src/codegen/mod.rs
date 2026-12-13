@@ -26,6 +26,7 @@ mod builder_ext;
 mod runtime;
 mod types;
 mod flat_box;
+mod copy;
 mod boxing;
 mod literals;
 mod arith;
@@ -183,6 +184,9 @@ pub struct Codegen<'ctx> {
     /// cleared). Tracked here because inkwell 0.9's `Builder::get_current_debug_location` wraps the
     /// wrong LLVM object (a `MetadataAsValue`), yielding an invalid `!{}` location when re-set.
     current_dbg_loc: std::cell::Cell<Option<inkwell::debug_info::DILocation<'ctx>>>,
+    /// Set around one `compile_ir_index`: by-value storage the read may copy the element into
+    /// instead of returning a counted reference. The read takes it when it does.
+    index_copy_into: Option<(lin_ir::repr::Layout, PointerValue<'ctx>)>,
     /// Set while the body of a cycle-safe deep re-projection worker is emitted (#501): see
     /// `NrrpCtx` in `match.rs`.
     nrrp_ctx: Option<r#match::NrrpCtx<'ctx>>,
@@ -305,6 +309,7 @@ impl<'ctx> Codegen<'ctx> {
             debug,
             debug_info: None,
             current_dbg_loc: std::cell::Cell::new(None),
+            index_copy_into: None,
             nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
             const_array_globals: std::cell::RefCell::new(HashMap::new()),
@@ -1423,13 +1428,14 @@ impl<'ctx> Codegen<'ctx> {
             // entry allocas): calls to the inlinable `alwaysinline` `lin_get_tag`/`lin_unbox_*`
             // definitions must carry a `!dbg` when the caller has a subprogram.
             self.set_fallback_debug_location(func.id);
-            // A field load from an immutable layout may be marked `!invariant.load` only when its pointer is
-            // never re-initialised: a function that builds a record into reused stack storage (an escape-proved
-            // stack record, a destination-passing shell, which never leave the function except down a `$dps`
-            // call) gets no such loads at all.
+            // `LIN_INVARIANT_LOADS=1` (off by default: no measured gain): a field load from an immutable layout
+            // is marked `!invariant.load`. Only where its pointer is never re-initialised: a function that builds
+            // a record into reused storage (an escape-proved stack record, a destination-passing shell, a
+            // by-value temp) gets no such loads at all.
             let invariant_loads = module.immutable.is_some()
-                && std::env::var_os("LIN_NO_INVARIANT_LOADS").is_none()
+                && std::env::var_os("LIN_INVARIANT_LOADS").is_some()
                 && !func.name.as_deref().is_some_and(|n| n.ends_with("$dps"))
+                && !func.repr.iter().any(|r| r.is_copy())
                 && !func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, lir::Instruction::MakeObject { stack: true, .. }));
             // VA.1 CPR: true when this function was declared with a flat `{ i1, i64 }` return type.
             let is_flat_union_fn = self.flat_union_return_fns.contains(&func.id);
@@ -1735,6 +1741,26 @@ impl<'ctx> Codegen<'ctx> {
             let statically_typed = boxed_temps_of_static_type(func);
             let mut unwind_pads: Vec<UnwindPad<'ctx>> = Vec::new();
             self.unwind_owner = Some(llvm_fn);
+            // A phi of by-value temps (`Repr::Copy`) is a copy through staging storage: each predecessor
+            // writes its incoming value there before it branches, and the phi copies it into its own
+            // storage. Staging is read only on arrival, so a write on an edge not taken is harmless and
+            // phis that read each other cannot clobber one another.
+            let mut copy_phi_edges: StdMap<lir::BlockId, Vec<(lir::Temp, lir::Temp)>> = StdMap::new();
+            for blk in &func.blocks {
+                for ins in &blk.instructions {
+                    if let Instruction::Phi { dst, incomings, .. } = ins {
+                        if func.is_copy_temp(*dst) {
+                            for (t, pred) in incomings {
+                                copy_phi_edges.entry(*pred).or_default().push((*dst, *t));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut copy_stage: StdMap<lir::Temp, PointerValue<'ctx>> = StdMap::new();
+            let mut copy_phis_pending: Vec<lir::Temp> = Vec::new();
+            let mut tco_copy_in: StdMap<usize, PointerValue<'ctx>> = StdMap::new();
+            let mut copy_skip = 0usize;
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -1807,6 +1833,13 @@ impl<'ctx> Codegen<'ctx> {
                             }
                         }
                     }
+                    if copy_skip > 0 {
+                        copy_skip -= 1;
+                        continue;
+                    }
+                    if !copy_phis_pending.is_empty() && !matches!(instr, Instruction::Phi { .. }) {
+                        self.copy_phis_arrive(func, &mut copy_phis_pending, &copy_stage, &temp_map);
+                    }
                     match instr {
                         Instruction::Const { dst, val } => {
                             let llvm_val = match val {
@@ -1828,6 +1861,31 @@ impl<'ctx> Codegen<'ctx> {
                             if let Some(&v) = temp_map.get(src) {
                                 temp_map.insert(*dst, v);
                             }
+                        }
+                        Instruction::Phi { dst, .. } if func.is_copy_temp(*dst) => {
+                            let layout = func.repr_of(*dst).copy_layout().cloned().unwrap();
+                            let storage = self.copy_storage(&layout, llvm_fn);
+                            temp_map.insert(*dst, storage.into());
+                            if !copy_stage.contains_key(dst) {
+                                let stage = self.copy_storage(&layout, llvm_fn);
+                                copy_stage.insert(*dst, stage);
+                            }
+                            copy_phis_pending.push(*dst);
+                        }
+                        Instruction::CopyInto { dest, src, .. } => {
+                            let layout = func.repr_of(*dest).copy_layout().cloned().expect("CopyInto a temp that is not by-value");
+                            let from = temp_map.get(src).unwrap_or_else(|| panic!("CopyInto: undefined source temp {src:?}")).into_pointer_value();
+                            let to = temp_map.get(dest).unwrap_or_else(|| panic!("CopyInto: undefined destination temp {dest:?}")).into_pointer_value();
+                            let payload = self.copy_load(&layout, from);
+                            self.copy_store(&layout, to, &payload);
+                        }
+                        Instruction::CopyOut { dst, src, .. } => {
+                            let layout = func.repr_of(*dst).copy_layout().cloned().expect("CopyOut into a temp that is not by-value");
+                            let from = temp_map.get(src).unwrap_or_else(|| panic!("CopyOut: undefined source temp {src:?}")).into_pointer_value();
+                            let payload = self.copy_load(&layout, from);
+                            let storage = self.copy_storage(&layout, llvm_fn);
+                            self.copy_store(&layout, storage, &payload);
+                            temp_map.insert(*dst, storage.into());
                         }
                         Instruction::Phi { dst, ty, incomings } => {
                             // Create the phi now so its result is available to later
@@ -3202,6 +3260,29 @@ impl<'ctx> Codegen<'ctx> {
                             // emit `Packed(SumNode)` (the seed is gated off pending the call ABI), so
                             // this branch is never taken on the present corpus. It is the wired
                             // construct site the ABI follow-up flips on by enabling the seed.
+                            // By-value storage a `$copy` entry fills in.
+                            if let (Some(layout), true) = (repr.copy_layout(), fields.is_empty() && spreads.is_empty() && computed_fields.is_empty()) {
+                                let storage = self.copy_storage(layout, llvm_fn);
+                                temp_map.insert(*dst, storage.into());
+                                continue;
+                            }
+                            if let Some(layout @ lin_ir::repr::Layout::SumNode { sum_ty }) = repr.copy_layout() {
+                                let disc_key = Self::sum_type_discriminant(sum_ty).expect("a by-value sum has a discriminant");
+                                let disc_val = fields
+                                    .iter()
+                                    .find_map(|(k, t)| match func.temp_types.get(t) {
+                                        Some(Type::StrLit(s)) if k == &disc_key => Some(s.clone()),
+                                        _ => None,
+                                    })
+                                    .expect("a by-value sum literal names its variant");
+                                let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type)> = fields
+                                    .iter()
+                                    .filter_map(|(k, t)| temp_map.get(t).map(|v| (k.clone(), *v, func.temp_types.get(t).cloned().unwrap_or(Type::Null))))
+                                    .collect();
+                                let node = self.sumnode_construct_copy(layout, &disc_val, &field_vals, llvm_fn);
+                                temp_map.insert(*dst, node.into());
+                                continue;
+                            }
                             if let Some(sum_ty) = repr.sumnode_sum_ty() {
                                 let sum_ty = sum_ty.clone();
                                 if let Some(disc_key) = Self::sum_type_discriminant(&sum_ty) {
@@ -3273,7 +3354,7 @@ impl<'ctx> Codegen<'ctx> {
                                     // (no heap field needs RC) — the escape pass only sets `stack`
                                     // for all-scalar records, but re-check here so a heap-field record
                                     // can never reach the alloca path.
-                                    let obj = if *stack && sf.values().all(Self::is_sealed_scalar_field) {
+                                    let obj = if (*stack || repr.is_copy()) && sf.values().all(Self::is_sealed_scalar_field) {
                                         self.sealed_construct_stack(sf, &field_vals, llvm_fn)
                                     } else if *stack && fields.is_empty() {
                                         // Destination-passing shell: stack storage a `$dps` call fills in.
@@ -3734,7 +3815,29 @@ impl<'ctx> Codegen<'ctx> {
                                     result = Some(self.emit_map_get_bytes_fused(obj_v, data_ptr, key_len, obj_ty, result_ty));
                                 } else if let Some(&key_v) = temp_map.get(key) {
                                     let obj_repr = func.repr_of(*object);
+                                    // An element read whose only use is the snapshot into a by-value temp (then its
+                                    // release) is offered that temp's storage: an array read that can copy in place
+                                    // takes it (no reference taken, nothing to release) and the two instructions are
+                                    // skipped.
+                                    let fused = match (block.instructions.get(instr_idx + 1), block.instructions.get(instr_idx + 2)) {
+                                        (Some(Instruction::CopyOut { dst: by_value, src, .. }), Some(Instruction::Release { val, .. }))
+                                            if src == dst && val == dst && Self::temp_use_count(func, *dst) == 2 =>
+                                        {
+                                            let layout = func.repr_of(*by_value).copy_layout().cloned().expect("CopyOut into a temp that is not by-value");
+                                            let storage = self.copy_storage(&layout, llvm_fn);
+                                            self.index_copy_into = Some((layout, storage));
+                                            Some((*by_value, storage))
+                                        }
+                                        _ => None,
+                                    };
                                     result = Some(self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *nonneg, *proven_inbounds));
+                                    if let Some((by_value, storage)) = fused {
+                                        if self.index_copy_into.take().is_none() {
+                                            temp_map.insert(by_value, storage.into());
+                                            copy_skip = 2;
+                                            continue;
+                                        }
+                                    }
                                 }
                                 if let Some(mut result) = result {
                                     // Map reads yield a borrowed `TaggedVal*`: a flat destination reads
@@ -4217,6 +4320,11 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::Coerce { dst, .. } if lit_box_cmp.contains_key(dst) => {}
                         Instruction::Coerce { dst, src, from_ty, to_ty } => {
                             if let Some(&sv) = temp_map.get(src) {
+                                // Between two by-value temps the pass only leaves an identity coerce.
+                                if func.is_copy_temp(*dst) && func.is_copy_temp(*src) {
+                                    temp_map.insert(*dst, sv);
+                                    continue;
+                                }
                                 let mut sv = sv;
                                 if let lin_ir::repr::Repr::FlatBox { scalar } = func.repr_of(*dst) {
                                     let out = if sv.is_struct_value() { sv } else { self.fb_from_scalar(sv, &scalar).into() };
@@ -4427,6 +4535,23 @@ impl<'ctx> Codegen<'ctx> {
 
                 builder_ext::set_unwind_site(None);
                 self.unwind_items.clear();
+                if !copy_phis_pending.is_empty() {
+                    self.copy_phis_arrive(func, &mut copy_phis_pending, &copy_stage, &temp_map);
+                }
+                for (phi, incoming) in copy_phi_edges.get(&block.id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    let layout = func.repr_of(*phi).copy_layout().cloned().unwrap();
+                    let from = temp_map.get(incoming).unwrap_or_else(|| panic!("by-value phi: undefined incoming temp {incoming:?}")).into_pointer_value();
+                    let payload = self.copy_load(&layout, from);
+                    let stage = match copy_stage.get(phi) {
+                        Some(s) => *s,
+                        None => {
+                            let s = self.copy_storage(&layout, llvm_fn);
+                            copy_stage.insert(*phi, s);
+                            s
+                        }
+                    };
+                    self.copy_store(&layout, stage, &payload);
+                }
                 // Record the block's actual exit LLVM block (may differ from its entry if
                 // an instruction emitted internal branches). The terminator below is emitted
                 // here, at the current position.
@@ -4506,6 +4631,32 @@ impl<'ctx> Codegen<'ctx> {
                                 let pair = if fresh.contains(&i) { self.fb_from_box_consume(p, Some(&sc)) } else { self.fb_from_box_view(p, Some(&sc)) };
                                 *nv = Some(pair.into());
                             }
+                        }
+                        // A by-value argument is snapshotted into storage owned by its slot, every argument read
+                        // before any is written: an argument may be another slot's current value.
+                        let copy_args: Vec<(usize, lin_ir::repr::Layout, Vec<BasicValueEnum<'ctx>>)> = args
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, a)| {
+                                if func.params.get(i + env_offset).is_some_and(|(p, _)| p == a) {
+                                    return None;
+                                }
+                                let layout = func.repr_of(*a).copy_layout().cloned()?;
+                                let from = new_vals[i]?.into_pointer_value();
+                                Some((i, layout.clone(), self.copy_load(&layout, from)))
+                            })
+                            .collect();
+                        for (i, layout, payload) in &copy_args {
+                            let slot = match tco_copy_in.get(i) {
+                                Some(s) => *s,
+                                None => {
+                                    let s = self.copy_storage(layout, llvm_fn);
+                                    tco_copy_in.insert(*i, s);
+                                    s
+                                }
+                            };
+                            self.copy_store(layout, slot, payload);
+                            new_vals[*i] = Some(slot.into());
                         }
                         let pass_through = |i: usize| func.tco_exact_slots.contains(&i) && args[i] == func.params[i + env_offset].0;
                         // Load every old value before storing any new one, so a later store cannot clobber a load.

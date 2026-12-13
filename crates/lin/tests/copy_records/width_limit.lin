@@ -1,0 +1,37 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+type W8 = { "a": Int64, "b": Int64, "c": Int64, "d": Int64, "e": Int64, "f": Int64, "g": Int64, "h": Int64 }
+type W9 = { "a": Int64, "b": Int64, "c": Int64, "d": Int64, "e": Int64, "f": Int64, "g": Int64, "h": Int64, "i": Int64 }
+
+val mk8 = (k: Int64): W8 => {
+  "a": k,
+  "b": k + 1i64,
+  "c": k + 2i64,
+  "d": k + 3i64,
+  "e": k + 4i64,
+  "f": k + 5i64,
+  "g": k + 6i64,
+  "h": k + 7i64
+}
+val mk9 = (k: Int64): W9 => {
+  "a": k,
+  "b": k + 1i64,
+  "c": k + 2i64,
+  "d": k + 3i64,
+  "e": k + 4i64,
+  "f": k + 5i64,
+  "g": k + 6i64,
+  "h": k + 7i64,
+  "i": k + 8i64
+}
+val sum8 = (w: W8): Int64 => w["a"] + w["b"] + w["c"] + w["d"] + w["e"] + w["f"] + w["g"] + w["h"]
+val sum9 = (w: W9): Int64 => w["a"] + w["b"] + w["c"] + w["d"] + w["e"] + w["f"] + w["g"] + w["h"] + w["i"]
+
+var t = 0i64
+range(0, 50).for(i =>
+  val k: Int64 = i
+  t = t + sum8(mk8(k)) + sum9(mk9(k))
+)
+print(toString(t))

@@ -132,6 +132,10 @@ pub enum Repr {
     FlatNullable { scalar: Type },
     /// A `Scalar | Object` temp held as the `{ i8 tag, i64 payload }` pair (see `flat_box`).
     FlatBox { scalar: Type },
+    /// An immutable all-scalar record (`Layout::PackedStruct`) or sum (`Layout::SumNode`) held by value
+    /// (see `copy`): the temp names storage private to the function that holds the object's bytes. It
+    /// has no reference count and no identity; reads go through the same offsets as the packed form.
+    Copy(Layout),
     /// No value (e.g. unreachable / never-defined temp).
     Bottom,
 }
@@ -146,6 +150,18 @@ impl Repr {
         matches!(self, Repr::FlatBox { .. })
     }
 
+    /// True iff this temp is a by-value record or sum (`Repr::Copy`): never reference counted.
+    pub fn is_copy(&self) -> bool {
+        matches!(self, Repr::Copy(_))
+    }
+
+    pub fn copy_layout(&self) -> Option<&Layout> {
+        match self {
+            Repr::Copy(l) => Some(l),
+            _ => None,
+        }
+    }
+
     /// The fail-safe representation: a boxed opaque value. Anything not proven otherwise is this.
     pub fn boxed_opaque() -> Repr {
         Repr::Boxed(Inner::Opaque)
@@ -155,7 +171,7 @@ impl Repr {
     /// reading/writing a sealed record as a packed `[rc|size|desc|fields…]` struct.
     pub fn packed_struct_fields(&self) -> Option<&IndexMap<String, Type>> {
         match self {
-            Repr::Packed(Layout::PackedStruct { fields }) => Some(fields),
+            Repr::Packed(Layout::PackedStruct { fields }) | Repr::Copy(Layout::PackedStruct { fields }) => Some(fields),
             _ => None,
         }
     }
@@ -189,7 +205,7 @@ impl Repr {
     /// codegen gate for the `lin_sumnode_*` construct / tag-switch / const-offset payload path.
     pub fn sumnode_sum_ty(&self) -> Option<&Type> {
         match self {
-            Repr::Packed(Layout::SumNode { sum_ty }) => Some(sum_ty),
+            Repr::Packed(Layout::SumNode { sum_ty }) | Repr::Copy(Layout::SumNode { sum_ty }) => Some(sum_ty),
             _ => None,
         }
     }
@@ -2819,6 +2835,7 @@ fn repr_kind(r: &Repr) -> String {
         Repr::FlatScalar(s) => format!("FlatScalar({:?})", s),
         Repr::FlatNullable { .. } => "FlatNullable".into(),
         Repr::FlatBox { .. } => "FlatBox".into(),
+        Repr::Copy(_) => "Copy".into(),
         Repr::Bottom => "Bottom".into(),
     }
 }

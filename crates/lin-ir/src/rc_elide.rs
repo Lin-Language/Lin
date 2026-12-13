@@ -2007,6 +2007,8 @@ pub(crate) fn substitute_temp_in_instr(instr: &mut Instruction, old: Temp, new: 
         Instruction::Box { val, .. } => { sub!(val); }
         Instruction::Unbox { val, .. } => { sub!(val); }
         Instruction::Bind { src, .. } => { sub!(src); }
+        Instruction::CopyOut { src, .. } => { sub!(src); }
+        Instruction::CopyInto { dest, src, .. } => { sub!(dest); sub!(src); }
         Instruction::Panic { msg } => { sub!(msg); }
         // No-use instructions: Const, GlobalValGet, MakeNamedClosure, DebugDeclare
         _ => {}

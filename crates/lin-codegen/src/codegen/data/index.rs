@@ -724,8 +724,25 @@ impl<'ctx> Codegen<'ctx> {
                 let same_desc = self.builder.int_compare(IntPredicate::EQ, desc_i, want_i, "ir_aget_kp_same");
                 self.builder.conditional_branch(same_desc, hit_bb, slow_bb);
                 self.builder.position_at_end(hit_bb);
-                self.emit_rc_retain_inline(node);
-                let fast: BasicValueEnum<'ctx> = node.into();
+                // A read straight into by-value storage takes no reference: the payload is copied here.
+                let copy_into = match self.index_copy_into.take() {
+                    Some((layout, storage)) if matches!(&layout, lin_ir::repr::Layout::SumNode { sum_ty } if Type::same_sum_tags(sum_ty, result_ty)) => Some((layout, storage)),
+                    other => {
+                        self.index_copy_into = other;
+                        None
+                    }
+                };
+                let fast: BasicValueEnum<'ctx> = match &copy_into {
+                    Some((layout, storage)) => {
+                        let payload = self.copy_load(layout, node);
+                        self.copy_store(layout, *storage, &payload);
+                        (*storage).into()
+                    }
+                    None => {
+                        self.emit_rc_retain_inline(node);
+                        node.into()
+                    }
+                };
                 let fast_bb = self.builder.get_insert_block().unwrap();
                 self.builder.unconditional_branch(merge_bb);
                 self.builder.position_at_end(slow_bb);
@@ -737,6 +754,15 @@ impl<'ctx> Codegen<'ctx> {
                 // `lin_array_get_tagged` returned a FRESH +1 box; the projection is an independent
                 // +1 node (a retained kept-packed node or a rebuilt one), so drop the box.
                 self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+                let node: BasicValueEnum<'ctx> = match &copy_into {
+                    Some((layout, storage)) => {
+                        let payload = self.copy_load(layout, node.into_pointer_value());
+                        self.copy_store(layout, *storage, &payload);
+                        self.emit_sumnode_release_inline(node.into_pointer_value(), result_ty);
+                        (*storage).into()
+                    }
+                    None => node,
+                };
                 let slow_end = self.builder.get_insert_block().unwrap();
                 self.builder.unconditional_branch(merge_bb);
                 self.builder.position_at_end(merge_bb);

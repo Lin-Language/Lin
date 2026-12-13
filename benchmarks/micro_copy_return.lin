@@ -1,0 +1,33 @@
+// Micro: an all-scalar record built in a non-inlined function, returned, read and passed on (issue #885).
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+type P = { "x": Int64, "y": Int64 }
+
+val mk = (k: Int64, depth: Int32): P =>
+  if depth > 0 then
+    val inner = mk(k + 1i64, depth - 1)
+    { "x": inner["x"] + 1i64, "y": inner["y"] }
+  else
+    { "x": k, "y": k * 2i64 }
+
+val step = (p: P, k: Int64, depth: Int32): P =>
+  if depth > 0 then
+    val q = step(p, k, depth - 1)
+    { "x": q["x"] + 1i64, "y": q["y"] }
+  else
+    { "x": p["x"] + k, "y": p["y"] ^ k }
+
+var acc = 0i64
+var x = 1i64
+var y = 2i64
+range(0, 20000000).for(i =>
+  val k: Int64 = i
+  val p = mk(k, i % 2)
+  val cur = step({ "x": x, "y": y }, p["x"], i % 2)
+  x = cur["x"] % 1000003i64
+  y = cur["y"] % 1000003i64
+  acc = acc + p["x"] * 3i64 + p["y"]
+)
+print("RESULT=${toString(acc + x + y)}")

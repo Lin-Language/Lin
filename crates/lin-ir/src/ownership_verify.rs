@@ -688,6 +688,11 @@ fn classify_uses(instr: &Instruction, mark: &mut impl FnMut(Temp, UseKind)) {
             mark(*rhs, UseKind::Read);
         }
         Unbox { val, .. } => mark(*val, UseKind::Read),
+        CopyOut { src, .. } => mark(*src, UseKind::Read),
+        CopyInto { dest, src, .. } => {
+            mark(*dest, UseKind::Read);
+            mark(*src, UseKind::Read);
+        }
         // A Release is the value's death (a drop) — not an escape and not a mutation.
         Release { .. } | FreeBoxShell { .. } | FreeBoxShellIfDistinct { .. }
         | ReleaseIfDistinct { .. } | ReleaseRawIfDistinct { .. } | FreeCell { .. } => {}

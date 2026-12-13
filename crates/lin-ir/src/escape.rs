@@ -262,7 +262,8 @@ fn analyze_fn(func: &mut LinFunction) {
     for (bi, block) in func.blocks.iter().enumerate() {
         for (ii, instr) in block.instructions.iter().enumerate() {
             if let Instruction::MakeObject { dst, spreads, ty, .. } = instr {
-                if spreads.is_empty() && is_stack_eligible_type(ty) {
+                // A by-value temp (`copy`) already has storage of its own.
+                if spreads.is_empty() && is_stack_eligible_type(ty) && !func.is_copy_temp(*dst) {
                     candidates.push((bi, ii, *dst));
                 }
             }
@@ -409,6 +410,18 @@ fn analyze_fn(func: &mut LinFunction) {
             block.instr_spans = kept_spans;
         }
     }
+}
+
+/// Whether a representation-changing `Coerce` out of an all-scalar sealed record only READS its source:
+/// codegen copies the fields into a fresh object, so the source pointer is not kept. (Into the record's
+/// own `R | Null`, a union that keeps a packed record by pointer, or a type variable, the pointer itself
+/// flows on.) The gates are the ones codegen uses, so the two cannot disagree.
+pub(crate) fn coerce_copies_scalar_record(from_ty: &Type, to_ty: &Type) -> bool {
+    is_stack_eligible_type(from_ty)
+        && !carry::coerce_is_carry(from_ty, to_ty)
+        && Type::nullable_sealed_record(to_ty).is_none()
+        && !to_ty.union_keep_packed_record_safe()
+        && !matches!(to_ty, Type::TypeVar(_))
 }
 
 /// Classify one instruction: add carry edges (union) and mark escaping uses. EVERY use of a temp

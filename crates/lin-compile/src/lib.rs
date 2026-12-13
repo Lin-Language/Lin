@@ -457,12 +457,6 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         // A fault is only caught (and so only needs its frames' cleanup) where the program really spawns an
         // async boundary, not merely where a library that could is imported.
         cg.set_unwind_pads(force_pads || lin_ir::ir::program_spawns_threads(&std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect::<Vec<_>>()));
-        // Phase 2: with the whole program lowered, compute the return-alias facts once and finish every module.
-        cg.import_ret_alias = {
-            let mods: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();
-            lin_ir::box_shell::whole_program_alias_facts(&mods)
-        };
-        spawns_threads = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).any(module_spawns_threads);
         // Whole-program immutability (`lin_ir::immut`): which record layouts are never written after
         // construction. Every module's passes and codegen read the same facts.
         let immutable = if std::env::var_os("LIN_NO_IMMUT").is_some() {
@@ -477,10 +471,24 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
             Ok(_) => cg.verify_immut = immutable.as_ref().map(|f| std::sync::Arc::new(f.immutable.clone())),
             Err(_) => {}
         }
+        // Hold immutable all-scalar records and sums by value (`lin_ir::copy`). It runs on every module before
+        // the whole-program facts below are computed and before ownership insertion.
         ir_module.immutable = immutable.clone();
-        cg.set_seal_globals(spawns_threads);
-        for (path, mut ir) in staged {
+        for (_, ir) in staged.iter_mut() {
             ir.immutable = immutable.clone();
+        }
+        {
+            let mut modules: Vec<&mut lin_ir::LinModule> = staged.iter_mut().map(|(_, m)| m).chain(std::iter::once(&mut ir_module)).collect();
+            lin_ir::copy::run(&mut modules);
+        }
+        // Phase 2: with the whole program lowered, compute the return-alias facts once and finish every module.
+        cg.import_ret_alias = {
+            let mods: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();
+            lin_ir::box_shell::whole_program_alias_facts(&mods)
+        };
+        spawns_threads = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).any(module_spawns_threads);
+        cg.set_seal_globals(spawns_threads);
+        for (path, ir) in staged {
             let imp_module = imported_modules.get(path).unwrap();
             let src = if opts.coverage { import_sources.get(path) } else { None };
             let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
@@ -2868,6 +2876,9 @@ fn immutability_facts(
             let t = l.taint.as_ref().unwrap();
             let via = if t.via.is_empty() { String::new() } else { format!(" ({})", t.via) };
             eprintln!("[immut]   {} is written: {}{} at {}:{} in {}", l.display, t.reason.label(), via, mods[t.site.module].path, line_of(t.site.module, t.site.span), t.site.func);
+        }
+        for l in packed.iter().filter(|l| l.taint.is_none() && l.all_scalar && l.made) {
+            eprintln!("[immut]   {} is all-scalar ({} fields)", l.display, l.field_count);
         }
     }
     analysis.facts(record_key)

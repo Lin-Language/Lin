@@ -1,0 +1,35 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { set, push } from "std/array"
+
+type Push = { "op": "push", "arg": Int64 }
+type Jump = { "op": "jump", "target": Int32 }
+type Halt = { "op": "halt" }
+type Ins = Push | Jump | Halt
+
+type Pt = { "x": Int32, "y": Int32 }
+
+val describe = (i: Ins): Int64 =>
+  match i
+    is Push => i["arg"]
+    is Jump => 1000i64 + i["target"]
+    is Halt => 0i64 - 1i64
+
+val prog: Ins[] = [
+  { "op": "push", "arg": 41i64 },
+  { "op": "jump", "target": 7 },
+  { "op": "halt" }
+]
+val first = prog[0]
+set(prog, 0, { "op": "jump", "target": 3 })
+print(toString(describe(first)))
+print(toString(describe(prog[0])))
+print(toString(describe(prog[1])))
+print(toString(describe(prog[2])))
+
+val pts: Pt[] = [{ "x": 1, "y": 2 }, { "x": 3, "y": 4 }]
+val p = pts[1]
+set(pts, 1, { "x": 30, "y": 40 })
+push(pts, { "x": 5, "y": 6 })
+print(toString(p["x"] + p["y"]))
+print(toString(pts[1]["x"] + pts[2]["y"]))

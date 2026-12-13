@@ -646,6 +646,12 @@ pub enum Instruction {
     Unbox { dst: Temp, val: Temp, result_ty: Type },
     /// Bind a pattern variable: dst = source val.
     Bind { dst: Temp, src: Temp, ty: Type },
+    /// dst = a by-value snapshot of the packed record or sum node `src` (`copy`, ADR-147): the payload
+    /// is copied out of the heap object into storage private to `dst` (`Repr::Copy`). `src` is only read.
+    CopyOut { dst: Temp, src: Temp, ty: Type },
+    /// Write the payload of `src` (a packed heap object or a by-value temp) into the by-value storage
+    /// `dest` names: how a `$copy` entry (`copy`) hands its result to the storage its caller passed.
+    CopyInto { dest: Temp, src: Temp, ty: Type },
     /// Panic with a message string.
     Panic { msg: Temp },
     /// DEBUG-ONLY metadata (Phase 3 of the Lin debugger): associate the SSA temp holding a Lin
@@ -853,6 +859,11 @@ impl LinFunction {
     /// packed-vs-boxed DECIDE / ASSUME site). Fails safe to `Boxed(Opaque)` if the table is empty
     /// (pass not run / synthetic function) or `t` is out of range, exactly mirroring the analysis's
     /// own fail-safe so an un-analyzed temp is never mistakenly treated as packed.
+    /// Whether `t` is held by value (`Repr::Copy`): it has no reference count.
+    pub fn is_copy_temp(&self, t: Temp) -> bool {
+        matches!(self.repr.get(t.0 as usize), Some(crate::repr::Repr::Copy(_)))
+    }
+
     pub fn repr_of(&self, t: Temp) -> crate::repr::Repr {
         self.repr
             .get(t.0 as usize)

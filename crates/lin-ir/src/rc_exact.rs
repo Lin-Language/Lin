@@ -222,6 +222,8 @@ fn never_faults(i: &Instruction) -> bool {
             | Instruction::GlobalValSet { .. }
             | Instruction::IsType { .. }
             | Instruction::SumTagEq { .. }
+            | Instruction::CopyOut { .. }
+            | Instruction::CopyInto { .. }
             | Instruction::CloneBox { .. }
             | Instruction::MakeClosure { .. }
             | Instruction::MakeNamedClosure { .. }
@@ -370,6 +372,9 @@ fn named_nullable_is_boxed(ty: &Type) -> bool {
 /// real allocation unless the value is in the small-int cache. A flat `Scalar | Null` (`Repr::FlatNullable`) is a plain
 /// value in the IR, and a sum is a `*SumNode` with its own model.
 pub(crate) fn is_tracked_temp(func: &LinFunction, t: Temp) -> bool {
+    if func.is_copy_temp(t) {
+        return false;
+    }
     let ty = ty_of(func, t);
     if is_concrete_rc_ty(&ty) {
         return true;
