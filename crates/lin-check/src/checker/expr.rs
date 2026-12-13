@@ -1313,7 +1313,23 @@ impl Checker {
                             // binding the intermediate (`val inner = idx[a] ?? {}; inner[b]`). Without
                             // this arm the chained form fell through to a fresh TypeVar, leaving the
                             // result `?T | Null` and defeating downstream `is`/narrowing (ADR-087).
-                            Type::Map { value: val_ty, .. } => (**val_ty).clone(),
+                            Type::Map { key: map_key_ty, value: val_ty, .. } => {
+                                // The key must fit the map's key type here too, as for a non-nullable map: a
+                                // `Float64` key on `{ Int32: V } | Null` silently read `Null` (#580).
+                                let key_ty = typed_key.ty();
+                                let key_ok = if map_key_ty.is_integer() {
+                                    key_ty.is_integer() || matches!(key_ty, Type::TypeVar(_))
+                                } else {
+                                    key_ty.is_string_ish() || matches!(key_ty, Type::TypeVar(_))
+                                };
+                                if !key_ok {
+                                    return Err(Diagnostic::error(
+                                        span,
+                                        format!("a `{}` is keyed by `{}`, but the key is `{}`", obj_ty, map_key_ty, key_ty),
+                                    ));
+                                }
+                                (**val_ty).clone()
+                            }
                             _ => self.env.fresh_type_var(),
                         }
                     } else if let TypedExpr::StringLit(ref key_str, _, _) = typed_key {
