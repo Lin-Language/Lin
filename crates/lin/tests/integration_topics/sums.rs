@@ -1105,3 +1105,38 @@ print(use(b))
         assert_eq!(out, vec!["8 Qhello", "4 P42"]);
     }
 }
+
+// #709: a sum value bound by an array pattern, a recursive child bound beside a `...rest` arm, and `val { .. , ...rest } = sum`.
+#[test]
+fn test_sum_values_in_array_patterns_rest_arms_and_destructuring() {
+    let src = r##"import { print } from "std/io"
+import { keys } from "std/object"
+import { length } from "std/array"
+type Num = { "k": "num", "n": Int32 }
+type Add = { "k": "add", "l": Expr, "r": Expr }
+type Expr = Num | Add
+type H = { "fs": Expr[] }
+val ev = (e: Expr | Null): Int32 => match e
+  is Null => 0
+  is { "k": "num", "n": n } => n
+  is { "k": "add", "l": { "k": "num", "n": 99 }, ...rest } => length(keys(rest))
+  is { "k": "add", "l": l, "r": r } => ev(l) + ev(r)
+val h: H = { "fs": [{ "k": "num", "n": 3 }] }
+val f = (hh: H): Int32 => match hh
+  is { "fs": [a] } => ev(a)
+  else => -1
+val a: Expr = { "k": "add", "l": { "k": "num", "n": 99 }, "r": { "k": "num", "n": 2 } }
+val b: Expr = { "k": "add", "l": { "k": "num", "n": 1 }, "r": { "k": "num", "n": 2 } }
+print(f(h))
+print(ev(a))
+print(ev(b))
+val { "k": k, ...rest } = b
+print(length(keys(rest)))
+"##;
+    let expected = vec!["3", "1", "3", "2"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
