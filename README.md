@@ -88,10 +88,17 @@ release).
 
 ## VS Code Extension
 
-Download `lin-lang.vsix` from the [latest release](https://github.com/Lin-Language/Lin/releases/tag/latest) and install it:
+Install **Lin Language** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=LinusN.lin-lang)
+(search for "Lin Language" in the Extensions view). It bundles the `lin` compiler,
+`lin-lsp` and the runtime of the latest *stable* release, and updates when a new
+stable release is cut or the extension itself changes. Its version is
+`<lin major>.<lin minor>.<build number>`, so 2.0.4450 bundles Lin 2.0.x.
+
+To try the bleeding edge instead, download `lin-lang-<platform>.vsix` from the
+[`latest` prerelease](https://github.com/Lin-Language/Lin/releases/tag/latest) and install it:
 
 ```bash
-code --install-extension lin-lang.vsix
+code --install-extension lin-lang-linux-x64.vsix
 ```
 
 The extension includes:

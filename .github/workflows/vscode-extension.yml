@@ -1,0 +1,198 @@
+name: VS Code extension
+
+# Publishes the VS Code extension (Marketplace id LinusN.lin-lang) when the extension's own code
+# changes on master, bundling the Lin binaries of the latest STABLE release rather than master's.
+# Nothing is compiled: each platform's tarball is downloaded from that GitHub release, unpacked into
+# editors/vscode/bin/<platform>/ by scripts/package-vsix.sh (the packaging build-binaries.yml uses),
+# verified, and published as a normal (non-pre-release) version, so every user gets it.
+#
+# The other Marketplace publish is the stable release itself (release-stable.yml). Master builds
+# (release.yml) are never published. Every VSIX is stamped
+#   <major>.<minor> of the bundled stable release . <git rev-list --count of the commit built>
+# e.g. 2.0.0 cut at commit 4400 -> 2.0.4400; an extension change at 4450 -> 2.0.4450; 2.0.1 cut at
+# 4500 -> 2.0.4500. Later commits always get higher versions, so both kinds of publish reach users.
+#
+# Which stable release: the one whose version is in this commit's Cargo.toml ([workspace.package]),
+# i.e. the newest release cut at or before this commit. If its assets are not all up yet (the
+# release-PR merge was just before this push and release-stable.yml is still building), the prep
+# job waits for them rather than bundle the previous release's binaries under the new major.minor.
+#
+# Skipped when the pushed commit IS the version bump (the "chore: release" PR merge): its stamp
+# would equal the stable release's, and the stable release publishes that exact commit's
+# extension code itself.
+#
+# Pull requests touching the extension, this workflow or the packaging scripts run it as a dry run
+# (package + verify, no publish). workflow_dispatch re-runs it by hand, publishing only if asked.
+on:
+  push:
+    branches: [master]
+    paths:
+      - editors/vscode/**
+  pull_request:
+    branches: [master]
+    paths:
+      - editors/vscode/**
+      - .github/workflows/vscode-extension.yml
+      - scripts/package-vsix.sh
+      - scripts/publish-vsix.sh
+      - scripts/verify-package.sh
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to the VS Code Marketplace (--skip-duplicate). Off = package + verify only."
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+# A newer extension change supersedes an older one (higher version, includes its changes).
+concurrency:
+  group: vscode-extension-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prep:
+    name: Pick stable release + version
+    runs-on: ubuntu-latest
+    # Waits up to an hour for a just-cut release's assets (its build takes ~30 min).
+    timeout-minutes: 75
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+      tag: ${{ steps.plan.outputs.tag }}
+      vsix_version: ${{ steps.plan.outputs.vsix_version }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # needed for git rev-list --count and the parent's Cargo.toml
+
+      - id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+        run: |
+          cargo_version() { grep -m1 '^version = ' | sed -E 's/.*"([^"]+)".*/\1/'; }
+          version=$(cargo_version < Cargo.toml)
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::unexpected workspace version '$version' in Cargo.toml"
+            exit 1
+          fi
+          case "$EVENT" in
+            push) publish=true ;;
+            workflow_dispatch) publish="$PUBLISH_INPUT" ;;
+            *) publish=false ;;
+          esac
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+          # The version-bump commit (release-PR merge) is published by release-stable.yml with this
+          # same stamp; don't race it with the previous release's binaries.
+          parent=$( (git show HEAD^1:Cargo.toml 2>/dev/null || true) | cargo_version || true)
+          if [ "$EVENT" != "pull_request" ] && [ "$parent" != "$version" ]; then
+            echo "::notice::This commit bumps the version ($parent -> $version): the v$version stable release publishes the extension, skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+          tag="v$version"
+          vsix_version="${version%.*}.$(git rev-list --count HEAD)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "vsix_version=$vsix_version" >> "$GITHUB_OUTPUT"
+          echo "Bundling the binaries of $tag as lin-lang $vsix_version (publish: $publish)"
+
+          # Wait until the release exists, is a full (non-draft, non-pre-) release and has every
+          # platform's tarball.
+          want="lin-linux-x86_64.tar.gz lin-linux-arm64.tar.gz lin-macos-arm64.tar.gz"
+          missing="(not checked)"
+          for _ in $(seq 1 60); do
+            if assets=$(gh release view "$tag" --repo "$REPO" --json assets,isDraft,isPrerelease \
+                          --jq 'select((.isDraft or .isPrerelease) | not) | .assets[].name' 2>/dev/null); then
+              missing=""
+              for a in $want; do
+                printf '%s\n' "$assets" | grep -qxF "$a" || missing="$missing $a"
+              done
+              [ -z "$missing" ] && break
+              echo "Waiting for $tag's assets (missing:$missing)"
+            else
+              missing=" (no release $tag)"
+              echo "Waiting for the $tag release to be created"
+            fi
+            sleep 60
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Stable release $tag is incomplete after an hour (missing:$missing). Repair it with release-attach.yml (tag=$tag), then re-run this workflow."
+            exit 1
+          fi
+          echo "$tag has every platform's tarball."
+
+  package:
+    name: Package (${{ matrix.vsix_platform }})
+    needs: prep
+    if: needs.prep.outputs.skip == 'false'
+    # Packaging is OS-independent (vsce only stamps the target into the manifest), so the macOS VSIX
+    # is packaged on Linux. The Linux legs run on their native architecture so verify-package.sh can
+    # run the bundled binaries; the macOS binaries can't run here, so that leg gets package-vsix.sh's
+    # layout check (bundled files byte-identical to the release tarball, exec bits, version, target)
+    # — the tarball itself was already smoke-checked on macOS by the release build.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { vsix_platform: linux-x64,    artifact: lin-linux-x86_64, os: ubuntu-22.04,     run_binaries: true }
+          - { vsix_platform: linux-arm64,  artifact: lin-linux-arm64,  os: ubuntu-22.04-arm, run_binaries: true }
+          - { vsix_platform: darwin-arm64, artifact: lin-macos-arm64,  os: ubuntu-22.04,     run_binaries: false }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download ${{ needs.prep.outputs.tag }} binaries
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prep.outputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$REPO" --pattern "${{ matrix.artifact }}.tar.gz" \
+            --dir "$RUNNER_TEMP/release"
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/release/${{ matrix.artifact }}.tar.gz" -C "$RUNNER_TEMP/bin"
+          ls -l "$RUNNER_TEMP/bin"
+
+      - name: Package platform-specific VSIX
+        env:
+          VSIX_VERSION: ${{ needs.prep.outputs.vsix_version }}
+        run: |
+          scripts/package-vsix.sh editors/vscode ${{ matrix.vsix_platform }} "$RUNNER_TEMP/bin" \
+            "$VSIX_VERSION" lin-lang-${{ matrix.vsix_platform }}.vsix
+
+      - name: Record VSIX hash
+        # Re-checked by publish-vsix.sh, so the Marketplace gets exactly the verified bytes.
+        run: |
+          shasum -a 256 lin-lang-${{ matrix.vsix_platform }}.vsix | awk '{print $1}' > "$RUNNER_TEMP/vsix.sha256"
+          echo "Packaged VSIX sha256: $(cat "$RUNNER_TEMP/vsix.sha256")"
+
+      - name: Verify package (Linux)
+        # Unpack the tarball + VSIX and build/test/run programs with them with no C compiler or
+        # linker reachable, as build-binaries.yml does.
+        if: matrix.run_binaries
+        run: |
+          scripts/verify-package.sh \
+            "$RUNNER_TEMP/release/${{ matrix.artifact }}.tar.gz" \
+            lin-lang-${{ matrix.vsix_platform }}.vsix \
+            ${{ matrix.vsix_platform }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lin-lang-${{ matrix.vsix_platform }}-${{ needs.prep.outputs.vsix_version }}
+          path: lin-lang-${{ matrix.vsix_platform }}.vsix
+
+      - name: Publish to VS Code Marketplace
+        if: needs.prep.outputs.publish == 'true' && env.VSCE_PAT != ''
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          scripts/publish-vsix.sh editors/vscode \
+            lin-lang-${{ matrix.vsix_platform }}.vsix "$RUNNER_TEMP/vsix.sha256"

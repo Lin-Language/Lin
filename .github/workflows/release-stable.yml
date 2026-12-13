@@ -13,9 +13,11 @@ name: Release
 #   3. attach-artifacts (build-binaries.yml with release_tag): every platform leg uploads its own
 #      tarball + VSIX to the release as soon as it succeeds, so a slow/failed/cancelled platform
 #      never blocks the others; its verify-release job fails this run if any platform is missing.
-#      Repair a partial release with release-attach.yml (manual, tag input).
+#      Repair a partial release with release-attach.yml (manual, tag input). The VSIX is also
+#      published to the VS Code Marketplace, stamped <major>.<minor>.<commit count of the tag>.
 #
-# The rolling `latest` prerelease is still handled separately by release.yml.
+# The rolling `latest` prerelease is still handled separately by release.yml (no Marketplace
+# publish). Extension-only changes are published by vscode-extension.yml.
 
 on:
   push:
@@ -107,6 +109,7 @@ jobs:
     outputs:
       released: ${{ steps.tag.outputs.released }}
       version: ${{ steps.tag.outputs.version }}
+      vsix_version: ${{ steps.tag.outputs.vsix_version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -147,6 +150,12 @@ jobs:
           # Check it out so the tag and the git-cliff notes (--unreleased = since the last tag, up
           # to HEAD) both cover exactly the released commit, not any later pushes.
           git checkout --detach "$bump"
+          # VSIX version: <major>.<minor> of the release + "." + the tagged commit's commit count, so
+          # it orders correctly against the extension-only publishes of vscode-extension.yml (same
+          # scheme, later commits). The lin version and the tag stay vX.Y.Z.
+          vsix_version="${version%.*}.$(git rev-list --count "$bump")"
+          echo "VSIX version: $vsix_version"
+          echo "vsix_version=$vsix_version" >> "$GITHUB_OUTPUT"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "v$version" -m "Release v$version"
@@ -158,17 +167,18 @@ jobs:
             --latest
           echo "released=true" >> "$GITHUB_OUTPUT"
 
-  # Build the platform binaries/VSIX stamped with the released version and attach them to the
-  # release per platform (see build-binaries.yml: `release_tag` uploads from each matrix leg, and
-  # its verify-release job fails the run if any platform's assets are missing).
+  # Build the platform binaries/VSIX and attach them to the release per platform (see
+  # build-binaries.yml: `release_tag` uploads from each matrix leg, and its verify-release job fails
+  # the run if any platform's assets are missing). The VSIX is published to the Marketplace.
   attach-artifacts:
     name: Attach release artifacts
     needs: release
     if: needs.release.outputs.released == 'true'
     uses: ./.github/workflows/build-binaries.yml
     with:
-      version_stamp: ${{ needs.release.outputs.version }}
+      version_stamp: ${{ needs.release.outputs.vsix_version }}
       release_kind: stable
+      publish: true
       ref: v${{ needs.release.outputs.version }}
       release_tag: v${{ needs.release.outputs.version }}
     secrets: inherit

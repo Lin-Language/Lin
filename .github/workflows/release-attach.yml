@@ -10,6 +10,14 @@ name: Attach release artifacts
 # Limitation: the build steps come from the dispatching branch's build-binaries.yml, but the
 # sources and scripts (scripts/build-toolchain.sh, scripts/verify-package.sh, the embedded-lld
 # feature, the VSIX sources) come from the tag. Tags that predate any of those fail fast in `prep`.
+# The VSIX packaging/publishing scripts (scripts/package-vsix.sh, publish-vsix.sh) come from the
+# dispatching branch, like the workflow itself.
+#
+# The VSIX is stamped <major>.<minor>.<commit count of the tag>, the stamp release-stable.yml gives
+# it. With publish_vsix, a version the Marketplace already has is skipped (--skip-duplicate). Releases
+# cut before this scheme (v2.0.0 and older) were published as plain X.Y.Z, so republishing one adds
+# X.Y.<count> next to it. Users only move to it if nothing newer (a later release or an
+# extension-only publish from vscode-extension.yml) is already on the Marketplace.
 on:
   workflow_dispatch:
     inputs:
@@ -18,7 +26,7 @@ on:
         type: string
         required: true
       publish_vsix:
-        description: "Also publish the VSIX to the VS Code Marketplace (--skip-duplicate). Off by default: a repair usually only needs the release assets."
+        description: "Also publish the VSIX to the VS Code Marketplace (--skip-duplicate). Off by default: a repair usually only needs the release assets. Careful with an old tag: it publishes that tag's extension code + binaries as <major>.<minor>.<tag count>, which users only get if no newer extension version is out."
         type: boolean
         required: false
         default: false
@@ -37,10 +45,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
+      vsix_version: ${{ steps.v.outputs.vsix_version }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag }}
+          fetch-depth: 0   # needed for git rev-list --count
 
       - name: Check the tag has what the current build workflow needs
         # build-binaries.yml is taken from the branch this was dispatched on (normally master), but
@@ -73,14 +83,17 @@ jobs:
             echo "::error::no GitHub release exists for $TAG"
             exit 1
           fi
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          version="${TAG#v}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Same VSIX stamp release-stable.yml gave this release: <major>.<minor>.<tag's commit count>.
+          echo "vsix_version=${version%.*}.$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
 
   attach:
     name: Attach release artifacts
     needs: prep
     uses: ./.github/workflows/build-binaries.yml
     with:
-      version_stamp: ${{ needs.prep.outputs.version }}
+      version_stamp: ${{ needs.prep.outputs.vsix_version }}
       release_kind: stable
       ref: ${{ inputs.tag }}
       release_tag: ${{ inputs.tag }}

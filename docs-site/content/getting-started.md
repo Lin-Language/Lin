@@ -31,10 +31,12 @@ To update later, run `lin update` (newest stable release) or `lin version 1.2.1`
 
 If you use VS Code, the **Lin Language** extension is the easiest way to get started — it bundles the `lin` compiler and the `lin-lsp` language server, so there is nothing else to install.
 
-Install it from the Marketplace (search for **"Lin Language"** in the Extensions view), or grab `lin-lang.vsix` from the [latest release](https://github.com/Lin-Language/Lin/releases/tag/latest) and install it from the command line:
+Install it from the Marketplace (search for **"Lin Language"** in the Extensions view). The Marketplace extension bundles the latest *stable* release of Lin and updates whenever a new stable release is cut or the extension itself changes. Its version is `<lin major>.<lin minor>.<build number>`: 2.0.4450, for example, bundles Lin 2.0.x.
+
+For the bleeding edge, grab `lin-lang-<platform>.vsix` (`linux-x64`, `linux-arm64` or `darwin-arm64`) from the [`latest` prerelease](https://github.com/Lin-Language/Lin/releases/tag/latest) and install it from the command line:
 
 ```bash
-code --install-extension lin-lang.vsix
+code --install-extension lin-lang-linux-x64.vsix
 ```
 
 The extension provides syntax highlighting, inline type/parse diagnostics, hover types, go-to-definition, and dot-completion with auto-import, plus **Lin: Build / Run / Test** commands from the Command Palette. `*.test.lin` files show up in VS Code's Testing view with **Run Test** / **Run Suite** CodeLenses, and VS Code's testing shortcuts work on them: `Ctrl+;` `L` reruns the last run, `Ctrl+;` `F` runs the current file, `Ctrl+;` `C` the test at the cursor and `Ctrl+;` `A` all tests (`Cmd` on macOS). It also puts the bundled `lin` on the PATH of VS Code's integrated terminal — run the **Lin: Install `lin` on PATH** command to make it available in every shell.
