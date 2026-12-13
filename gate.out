@@ -1,0 +1,63 @@
+== unwind
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+== fmt
+fmt rc=0
+== snap
+FAIL: compare__knucleotide__knucleotide: set$Int32: lin_flat_array_oob 0 -> 1 (rise)
+FAIL: compare__nbody__nbody: set$Float64: lin_flat_array_oob 0 -> 1 (rise)
+FAIL: compare__revcomp__revcomp: set$Int32: lin_flat_array_oob 0 -> 1 (rise)
+
+5 runtime-call rise(s). If intended, run scripts/ir_snapshot.py --update and explain in the PR.
+== lin
+PASS  examples/web-server/handlers.test.lin  (0.02s)
+PASS  stdlib/array.test.lin  (0.54s)
+
+77 test file(s) passed
+== plain
+test cmd::update::tests::a_failed_rollback_is_reported_as_incomplete ... ok
+test result: ok. 15 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.36s
+test result: ok. 4 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 15.10s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 495.57s
+test test_anyval_int_key_union_value_set_balanced_no_leak ... FAILED
+test test_anyval_flat_array_nonmatching_set_faults_clearly ... FAILED
+test test_flat_array_index_set_inline ... FAILED
+test test_nested_array_write_through_map_read_exact ... FAILED
+test test_nested_array_write_through_map_read_no_leak ... FAILED
+test test_nullable_record_set_into_flat_and_sealed_and_oob_no_leak ... FAILED
+test test_promise_on_failed_open_stream_resolves_to_error ... ok
+binary failed (leak under memory cap?): Runtime error: array index 2 out of bounds (len 2)
+binary failed: Runtime error: array index 5 out of bounds (len 2)
+binary failed: Runtime error: array index 0 out of bounds (len 0)
+binary failed (leak under memory cap?): Runtime error: array index 0 out of bounds (len 0)
+binary failed (leak under memory cap?): Runtime error: array index 5 out of bounds (len 2)
+test result: FAILED. 2246 passed; 6 failed; 2 ignored; 0 measured; 0 filtered out; finished in 129.49s
+error: test failed, to rerun pass `-p lin --test integration`
+test result: ok. 71 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 102 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 225 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test tests::failed_suite_lookup_is_not_cached ... ok
+test result: ok. 203 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test stream::tests::cap_move_stream_survives_a_failed_env_copy ... ok
+test result: ok. 210 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test stream::tests::cap_move_stream_survives_a_failed_env_copy ... ok
+test result: ok. 220 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+error: 1 target failed:
+== exact
