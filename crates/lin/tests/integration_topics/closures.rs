@@ -421,10 +421,15 @@ val mk = (o: { "b": Int32 }) =>
   var g = () => [o]
   g
 val mk2 = (o: { "b": Int32 }) => () => () => [o]
+val mk3 = (o: { "b": Int32 }) =>
+  var g = () => [{ "b": 0 }]
+  g = () => [o]
+  g
+print(toString(mk3({ "b": 3, "a": "s" })()[0]["b"]))
 print(toString(mk({ "b": 1, "a": "s" })()[0]["b"]))
 print(toString(mk2({ "b": 2, "a": "s" })()()[0]["b"]))
 "##;
-    let expected = vec!["1", "2"];
+    let expected = vec!["3", "1", "2"];
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
     if let Some(out) = run_asan_case_full(src, None, true, true, true) {

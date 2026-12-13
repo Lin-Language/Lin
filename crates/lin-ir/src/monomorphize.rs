@@ -1150,7 +1150,7 @@ fn frozen_value(e: &TypedExpr, s: &AnonSubst) -> bool {
 /// reads the open one. A closure only called locally, or passed to a generic or intrinsic call
 /// (whose specialisation follows its argument types), keeps the substituted signature.
 fn freeze_escaping_closures(body: &TypedExpr, generics: &HashSet<usize>, s: &mut AnonSubst) {
-    let mut vals: HashMap<usize, TypedExpr> = HashMap::new();
+    let mut vals: HashMap<usize, Vec<TypedExpr>> = HashMap::new();
     collect_fn_vals(body, &mut vals);
     freeze_value(body, &vals, s);
     freeze_call_args(body, &vals, generics, s);
@@ -1167,22 +1167,28 @@ fn mentions_function(ty: &Type) -> bool {
 }
 
 /// Every `val` in `e` whose type holds a function.
-fn collect_fn_vals(e: &TypedExpr, vals: &mut HashMap<usize, TypedExpr>) {
+fn collect_fn_vals(e: &TypedExpr, vals: &mut HashMap<usize, Vec<TypedExpr>>) {
     if let TypedExpr::Block { stmts, .. } = e {
         for st in stmts {
             // A `var`'s initial value is one of the closures it can hold (a reassignment is collected below).
             if let TypedStmt::Val { slot, value, ty, .. } | TypedStmt::Var { slot, value, ty, .. } = st {
                 if mentions_function(ty) {
-                    vals.insert(*slot, value.clone());
+                    vals.entry(*slot).or_default().push(value.clone());
                 }
             }
+        }
+    }
+    // A reassigned `var` can hold the assigned closure too.
+    if let TypedExpr::LocalSet { slot, value, ty, .. } = e {
+        if mentions_function(ty) {
+            vals.entry(*slot).or_default().push((**value).clone());
         }
     }
     for_each_child(e, &mut |c| collect_fn_vals(c, vals));
 }
 
 /// Freeze the closures the value of `e` can be.
-fn freeze_value(e: &TypedExpr, vals: &HashMap<usize, TypedExpr>, s: &mut AnonSubst) {
+fn freeze_value(e: &TypedExpr, vals: &HashMap<usize, Vec<TypedExpr>>, s: &mut AnonSubst) {
     match e {
         TypedExpr::Function { params, body, .. } => {
             if let Some(k) = closure_key(e) {
@@ -1194,9 +1200,11 @@ fn freeze_value(e: &TypedExpr, vals: &HashMap<usize, TypedExpr>, s: &mut AnonSub
             }
         }
         TypedExpr::LocalGet { slot, .. } => {
-            if let Some(v) = vals.get(slot) {
+            if let Some(vs) = vals.get(slot) {
                 if s.fixed.insert(*slot) {
-                    freeze_value(v, vals, s);
+                    for v in vs {
+                        freeze_value(v, vals, s);
+                    }
                 }
             }
         }
@@ -1214,7 +1222,7 @@ fn freeze_value(e: &TypedExpr, vals: &HashMap<usize, TypedExpr>, s: &mut AnonSub
 }
 
 /// Freeze the closures passed to a callee compiled at its declared signature.
-fn freeze_call_args(e: &TypedExpr, vals: &HashMap<usize, TypedExpr>, generics: &HashSet<usize>, s: &mut AnonSubst) {
+fn freeze_call_args(e: &TypedExpr, vals: &HashMap<usize, Vec<TypedExpr>>, generics: &HashSet<usize>, s: &mut AnonSubst) {
     if let TypedExpr::Call { func, args, .. } = e {
         if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
             let declared_sig = s.fixed.contains(slot)
