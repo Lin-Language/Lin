@@ -4,8 +4,8 @@ name: Package dry run
 # Linux only, x64 + arm64 (cost), no Marketplace publish, no release upload. build-binaries.yml's
 # "Verify packages" step unpacks the tarball + VSIX and builds/tests/runs programs with them in an
 # environment with no C compiler, so packaging changes are exercised before they reach master
-# (where every push publishes the VSIX). The macOS leg is skipped here to save runner time; it
-# still builds on master/release.
+# (where every push builds the rolling `latest` release; stable releases publish the VSIX). The
+# macOS leg is skipped here to save runner time; it still builds on master/release.
 on:
   pull_request:
     branches: [master]
@@ -17,6 +17,9 @@ on:
       - .github/workflows/package-dry-run.yml
       - scripts/build-toolchain.sh
       - scripts/verify-package.sh
+      - scripts/package-vsix.sh
+      - scripts/publish-vsix.sh
+      - scripts/release-versions.sh
       - scripts/toolchain-NOTICE.txt
       - editors/**
       - install.sh

@@ -8,6 +8,8 @@ Language support for [**Lin**](https://github.com/Lin-Language/Lin) — a compil
 
 The extension bundles the `lin` compiler and `lin-lsp` language server, so there is **nothing else to install** — syntax highlighting and type-aware editing work the moment it activates on a `.lin` file.
 
+It always bundles the latest stable release of Lin, and the description above says which one ("Bundles Lin …"). The extension's own version number is independent of Lin's: from 2.1 onward it counts extension releases, and every new Lin release or extension change publishes a higher version.
+
 ## Features
 
 - **Syntax highlighting** for `.lin` files.

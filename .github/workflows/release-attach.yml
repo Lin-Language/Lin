@@ -10,6 +10,18 @@ name: Attach release artifacts
 # Limitation: the build steps come from the dispatching branch's build-binaries.yml, but the
 # sources and scripts (scripts/build-toolchain.sh, scripts/verify-package.sh, the embedded-lld
 # feature, the VSIX sources) come from the tag. Tags that predate any of those fail fast in `prep`.
+# The VSIX packaging/publishing/version scripts (scripts/package-vsix.sh, publish-vsix.sh,
+# release-versions.sh) come from the dispatching branch, like the workflow itself, so publish_vsix
+# is refused unless dispatched from master.
+#
+# The VSIX is stamped by scripts/release-versions.sh: <extension major>.<minor>.<commit count of
+# the tag> (editors/vscode/package.json at the tag; the extension's version is independent of
+# Lin's), the stamp release-stable.yml gives it, so with publish_vsix a version the Marketplace
+# already has is skipped (--skip-duplicate). Tags from before the extension had its own version
+# (package.json < 2.1, i.e. v2.0.0 and older) are stamped 2.1.<count>: their counts are below every
+# 2.1.x the new scheme ever publishes, so such a VSIX never outranks a newer publish. Repairing the
+# newest release's failed publish does reach users: its count is higher than any extension-only
+# publish made before it.
 on:
   workflow_dispatch:
     inputs:
@@ -18,7 +30,7 @@ on:
         type: string
         required: true
       publish_vsix:
-        description: "Also publish the VSIX to the VS Code Marketplace (--skip-duplicate). Off by default: a repair usually only needs the release assets."
+        description: "Also publish the VSIX to the VS Code Marketplace (--skip-duplicate). Off by default: a repair usually only needs the release assets. The version is <extension major>.<minor>.<tag's commit count>, so users only get it if nothing newer has been published since that tag."
         type: boolean
         required: false
         default: false
@@ -37,10 +49,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
+      vsix_version: ${{ steps.v.outputs.vsix_version }}
     steps:
+      # The dispatching branch (for scripts/release-versions.sh), with full history: the tag's
+      # files are read from git, so tags that predate that script work too.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          fetch-depth: 0   # needed for git rev-list --count and the tag's files
 
       - name: Check the tag has what the current build workflow needs
         # build-binaries.yml is taken from the branch this was dispatched on (normally master), but
@@ -49,11 +64,16 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
         run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::tag must look like vX.Y.Z (got '$TAG')"
+            exit 1
+          fi
+          git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || { echo "::error::no tag $TAG"; exit 1; }
           missing=""
           for f in scripts/build-toolchain.sh scripts/verify-package.sh editors/vscode/package.json logo.png; do
-            [ -f "$f" ] || missing="$missing $f"
+            git cat-file -e "$TAG:$f" 2>/dev/null || missing="$missing $f"
           done
-          grep -q '^embedded-lld' crates/lin/Cargo.toml || missing="$missing crates/lin/Cargo.toml[features.embedded-lld]"
+          git show "$TAG:crates/lin/Cargo.toml" | grep -q '^embedded-lld' || missing="$missing crates/lin/Cargo.toml[features.embedded-lld]"
           if [ -n "$missing" ]; then
             echo "::error::$TAG predates the current release build (missing:$missing); it can't be rebuilt by release-attach.yml."
             exit 1
@@ -64,9 +84,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
           REPO: ${{ github.repository }}
+          PUBLISH: ${{ inputs.publish_vsix }}
+          REF: ${{ github.ref }}
         run: |
-          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::tag must look like vX.Y.Z (got '$TAG')"
+          if [ "$PUBLISH" = "true" ] && [ "$REF" != "refs/heads/master" ]; then
+            echo "::error::publish_vsix is only allowed when dispatched from master (got $REF): the packaging/publishing scripts come from the dispatching branch."
             exit 1
           fi
           if ! gh release view "$TAG" --repo "$REPO" >/dev/null; then
@@ -74,13 +96,16 @@ jobs:
             exit 1
           fi
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          # The stamp release-stable.yml gives a release; tags from before the extension had its own
+          # version get 2.1.<count> (see the header and the script).
+          echo "vsix_version=$(scripts/release-versions.sh vsix "$TAG^{commit}")" >> "$GITHUB_OUTPUT"
 
   attach:
     name: Attach release artifacts
     needs: prep
     uses: ./.github/workflows/build-binaries.yml
     with:
-      version_stamp: ${{ needs.prep.outputs.version }}
+      version_stamp: ${{ needs.prep.outputs.vsix_version }}
       release_kind: stable
       ref: ${{ inputs.tag }}
       release_tag: ${{ inputs.tag }}

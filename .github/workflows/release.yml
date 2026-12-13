@@ -16,8 +16,11 @@ concurrency:
 jobs:
   # Compute the rolling-`latest` VSIX version stamp. Shell can't run inside a
   # reusable workflow's `with:` block, so derive the stamp here and pass it on.
-  # Preserves the major.minor from editors/vscode/package.json and uses the
-  # commit count as the patch, so the marketplace never sees a duplicate.
+  # Same scheme as every VSIX (CLAUDE.md "Releasing"): <major>.<minor> of the
+  # extension's own version (editors/vscode/package.json, independent of Lin's) +
+  # "." + the commit count. These VSIXes are only attached to the `latest`
+  # prerelease; they are never published to the Marketplace (that is
+  # release-stable.yml and vscode-extension.yml).
   prep:
     name: Compute version stamp
     runs-on: ubuntu-latest
@@ -29,9 +32,7 @@ jobs:
           fetch-depth: 0   # needed for git rev-list --count
       - id: stamp
         run: |
-          MAJOR_MINOR=$(node -e "const p=require('./editors/vscode/package.json');const a=p.version.split('.');console.log(a[0]+'.'+a[1]);")
-          PATCH=$(git rev-list --count HEAD)
-          echo "version_stamp=${MAJOR_MINOR}.${PATCH}" >> "$GITHUB_OUTPUT"
+          echo "version_stamp=$(scripts/release-versions.sh vsix)" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build binaries
@@ -40,6 +41,7 @@ jobs:
     with:
       version_stamp: ${{ needs.prep.outputs.version_stamp }}
       release_kind: latest
+      publish: false   # never publish master builds to the Marketplace
     secrets: inherit
 
   # Publishes whatever platforms built, even if one leg failed (`!cancelled()`, not `always()`:
@@ -98,7 +100,8 @@ jobs:
           code --install-extension lin-lang-<platform>.vsix
           ```
 
-          Or install directly from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=LinusN.lin-lang).
+          These master builds are not published to the Marketplace. The [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=LinusN.lin-lang)
+          extension bundles the latest stable release instead.
           NOTES
 
           # Substitute env vars into the notes file

@@ -5,8 +5,8 @@ name: Build binaries
 # them as workflow artifacts so the caller can download/attach them.
 #
 # Callers:
-#   - release.yml         passes a commit-count-derived stamp (rolling `latest`)
-#   - release-stable.yml  passes the released semver version + `release_tag` (stable tag)
+#   - release.yml         rolling `latest` prerelease; never publishes to the Marketplace
+#   - release-stable.yml  the stable release (`release_tag`, publish: true)
 #   - release-attach.yml  manual (re)attach of the artifacts for an existing tag
 #   - package-dry-run.yml Linux-only PR dry run, no publishing
 #
@@ -17,19 +17,19 @@ on:
   workflow_call:
     inputs:
       version_stamp:
-        description: "Version string to stamp into the VSIX package.json (e.g. 1.0.0 or 0.x.123)."
+        description: "Version to stamp into the VSIX package.json: <major>.<minor> of editors/vscode/package.json + . + <git rev-list --count> (e.g. 2.1.4400; independent of Lin's version, see CLAUDE.md 'Releasing')."
         type: string
         required: true
       release_kind:
-        description: "Free-form label for the build (e.g. 'latest' or 'stable'); informational only."
+        description: "Label for the build (e.g. 'latest' or 'stable'). Anything but 'stable' makes the VSIX description say 'Bundles an unreleased Lin build (<sha>, after <version>)'."
         type: string
         required: false
         default: "latest"
       publish:
-        description: "Publish the VSIX to the VS Code Marketplace (when VSCE_PAT is available). false = packaging dry run."
+        description: "Publish the VSIX to the VS Code Marketplace (when VSCE_PAT is available). Only stable releases (release-stable.yml, optionally release-attach.yml) do; extension-only changes go out via vscode-extension.yml."
         type: boolean
         required: false
-        default: true
+        default: false
       linux_only:
         description: "Build only the Linux legs (x64 + arm64), dropping macOS (cheaper PR dry run)."
         type: boolean
@@ -83,6 +83,21 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0   # needed for git rev-list --count
+
+      # The VSIX packaging/publishing scripts come from the commit this workflow file came from
+      # (the caller's github.sha), not from `ref`: release-attach.yml rebuilds old tags that
+      # predate them. Everything else (sources, build-toolchain.sh, verify-package.sh, the
+      # extension sources) still comes from `ref`.
+      - name: Check out packaging scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .ci-scripts
+          sparse-checkout: |
+            scripts/package-vsix.sh
+            scripts/publish-vsix.sh
+            scripts/release-versions.sh
+          sparse-checkout-cone-mode: false
 
       - name: Install LLVM 22 (Linux)
         if: runner.os == 'Linux'
@@ -158,31 +173,23 @@ jobs:
           ls -l ../${{ matrix.artifact }}.tar.gz
 
       - name: Package platform-specific VSIX
+        # Shared with vscode-extension.yml (which bundles the latest stable release's binaries
+        # instead): dist/ holds exactly what the tarball holds, and all of it goes to
+        # editors/vscode/bin/<platform>/. The script also checks the packaged layout + version.
         env:
           VERSION_STAMP: ${{ inputs.version_stamp }}
+          RELEASE_KIND: ${{ inputs.release_kind }}
         run: |
-          mkdir -p editors/vscode/bin/${{ matrix.vsix_platform }}
-          cp target/${{ matrix.target }}/release/lin              editors/vscode/bin/${{ matrix.vsix_platform }}/lin
-          cp target/${{ matrix.target }}/release/lin-lsp          editors/vscode/bin/${{ matrix.vsix_platform }}/lin-lsp
-          cp target/${{ matrix.target }}/release/liblin_runtime.a editors/vscode/bin/${{ matrix.vsix_platform }}/liblin_runtime.a
-          cp target/${{ matrix.target }}/release/liblin_runtime_shared.a editors/vscode/bin/${{ matrix.vsix_platform }}/liblin_runtime_shared.a
-          if [ -d target/lin-toolchain ]; then
-            rm -rf editors/vscode/bin/${{ matrix.vsix_platform }}/toolchain
-            cp -R target/lin-toolchain editors/vscode/bin/${{ matrix.vsix_platform }}/toolchain
+          # Which Lin this is, for the VSIX description ("Bundles <this>."). Non-stable builds are
+          # master code past the last release, not that release.
+          lin_version=$(.ci-scripts/scripts/release-versions.sh lin HEAD)
+          if [ "$RELEASE_KIND" = "stable" ]; then
+            bundled="Lin $lin_version"
+          else
+            bundled="an unreleased Lin build ($(git rev-parse --short=7 HEAD), after $lin_version)"
           fi
-          cp logo.png editors/vscode/icon.png
-          cd editors/vscode
-          npm install
-          # Stamp the version passed by the caller so the marketplace never sees a duplicate.
-          node -e "
-            const fs = require('fs');
-            const p = JSON.parse(fs.readFileSync('package.json'));
-            p.version = process.env.VERSION_STAMP;
-            fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n');
-          "
-          npx @vscode/vsce package \
-            --target ${{ matrix.vsix_platform }} \
-            -o ../../lin-lang-${{ matrix.vsix_platform }}.vsix
+          .ci-scripts/scripts/package-vsix.sh editors/vscode ${{ matrix.vsix_platform }} dist \
+            "$VERSION_STAMP" "$bundled" lin-lang-${{ matrix.vsix_platform }}.vsix
 
       - name: Record VSIX hash
         # The exact bytes the verify step inspects; re-checked immediately before publishing so the
@@ -244,19 +251,9 @@ jobs:
         if: inputs.publish && env.VSCE_PAT != ''
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        working-directory: editors/vscode
         run: |
-          expected="$(cat "$RUNNER_TEMP/vsix.sha256")"
-          actual="$(shasum -a 256 ../../lin-lang-${{ matrix.vsix_platform }}.vsix | awk '{print $1}')"
-          if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
-            echo "::error::VSIX changed since verification (expected sha256 '$expected', got '$actual'); refusing to publish"
-            exit 1
-          fi
-          echo "VSIX sha256 matches the recorded package hash: $actual"
-          npx @vscode/vsce publish \
-            --no-dependencies \
-            --skip-duplicate \
-            --packagePath ../../lin-lang-${{ matrix.vsix_platform }}.vsix
+          .ci-scripts/scripts/publish-vsix.sh editors/vscode \
+            lin-lang-${{ matrix.vsix_platform }}.vsix "$RUNNER_TEMP/vsix.sha256"
 
   # Release completeness gate: runs even when a platform leg failed or was cancelled, lists what is
   # on the release vs what the matrix should have produced, and fails the run loudly if anything is
