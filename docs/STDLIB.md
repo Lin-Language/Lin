@@ -1735,7 +1735,7 @@ Like `reduce`, but returns an array (`U[]`) of all intermediate accumulator valu
 val set: <T>(arr: T[], index: Int32, item: T) -> Null
 ```
 
-Sets the element at `index` to `item` **in place** — a mutating operation, the index-assignment counterpart to [`push`](#push). `index` must be in bounds (`0 <= index < length(arr)`); an out-of-bounds index is a runtime error. Often paired with [`arrayAllocate`](#arrayAllocate) to fill a pre-sized buffer.
+Sets the element at `index` to `item` **in place** — a mutating operation, the index-assignment counterpart to [`push`](#push). `index` must be in bounds (`0 <= index < length(arr)`); an out-of-bounds index is a runtime error. The index is positive-only: a negative `index` is out of bounds, it does not count from the end. Often paired with [`arrayAllocate`](#arrayAllocate) to fill a pre-sized buffer.
 
 ```txt
 val buf = arrayAllocate(3)
