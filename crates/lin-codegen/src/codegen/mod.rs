@@ -112,6 +112,7 @@ pub struct Codegen<'ctx> {
     array_ptr_type: inkwell::types::PointerType<'ctx>,
     // Named functions (for call resolution and TCO detection)
     named_fns: HashMap<String, FunctionValue<'ctx>>,
+    census_sites: HashMap<String, PointerValue<'ctx>>,
     /// Sealed record bodies by alias name, harvested from every temp type of every compiled module.
     /// A `Named(n) | Null` field (the cycle-breaking self/outer/mutual reference, ADR-095) hides
     /// record `n`'s fields from the type it appears in and codegen has no type environment, so a
@@ -274,6 +275,7 @@ impl<'ctx> Codegen<'ctx> {
             string_ptr_type,
             array_ptr_type,
             named_fns: HashMap::new(),
+            census_sites: HashMap::new(),
             named_records: HashMap::new(),
             intrinsic_slots: HashMap::new(),
             closure_count: 0,
@@ -1078,6 +1080,67 @@ impl<'ctx> Codegen<'ctx> {
 
 
 
+    pub(crate) fn census_instr(&mut self, func: &lin_ir::ir::LinFunction, ins: &lin_ir::ir::Instruction) {
+        use lin_ir::ir::{Instruction, Temp};
+        use lin_check::classify::classify;
+        use lin_check::types::Type as T;
+        if std::env::var_os("LIN_UNION_CENSUS").is_none() {
+            return;
+        }
+        let un = |t: &T| classify(t).is_union_shaped();
+        let (kind, ty, temp): (&str, T, Temp) = match ins {
+            Instruction::Coerce { dst, src, from_ty, to_ty } => match (un(from_ty), un(to_ty)) {
+                (false, true) => ("box", to_ty.clone(), *dst),
+                (true, false) => ("unbox", from_ty.clone(), *src),
+                (true, true) => ("ucoerce", to_ty.clone(), *dst),
+                _ => return,
+            },
+            Instruction::Box { dst, ty, .. } if un(ty) => ("boxI", ty.clone(), *dst),
+            Instruction::Unbox { dst, val, .. } => match func.temp_types.get(val) { Some(t) if un(t) => ("unboxI", t.clone(), *val), _ => { let _ = dst; return } },
+            Instruction::IsType { val, .. } => match func.temp_types.get(val) { Some(t) if un(t) => ("is", t.clone(), *val), _ => return },
+            Instruction::Release { val, ty } if un(ty) => ("release", ty.clone(), *val),
+            Instruction::CloneBox { src, ty, .. } if un(ty) => ("clone", ty.clone(), *src),
+            _ => return,
+        };
+        let repr = match func.repr_of(temp) {
+            lin_ir::repr::Repr::FlatBox { .. } => "flatbox",
+            lin_ir::repr::Repr::FlatNullable { .. } => "flatnull",
+            r if r.nullable_record_fields().is_some() => "nullrec",
+            _ => "boxed",
+        };
+        let members: Vec<T> = match &ty { T::Union(vs) => vs.clone(), o => vec![o.clone()] };
+        let word = |t: &T| matches!(t, T::Null | T::Bool | T::Int8 | T::Int16 | T::Int32 | T::Int64 | T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 | T::Float32 | T::Float64 | T::Str | T::StrLit(_) | T::IntLit(_) | T::Array(_) | T::FixedArray(_) | T::Object { .. } | T::Map { .. });
+        let all_word = members.iter().all(word);
+        let n_scalar = members.iter().filter(|t| matches!(t, T::Int32 | T::Int64 | T::Float64)).count();
+        let n_obj = members.iter().filter(|t| matches!(t, T::Object { .. })).count();
+        let class = if members.len() == 2 && n_scalar == 1 && n_obj == 1 { "a:flatbox" }
+            else if members.len() == 2 && members.contains(&T::Null) && n_scalar == 1 { "a:flatnull" }
+            else if all_word { "b:oneword" } else { "c:more" };
+        let mut names: Vec<String> = members.iter().map(|t| format!("{}", t)).collect();
+        names.sort();
+        let key = format!("{kind}\t{repr}\t{class}\t{:?}\t{}\t{}", classify(&ty), names.join(" | "), func.name.clone().unwrap_or_default());
+        let g = match self.census_sites.get(&key) {
+            Some(g) => *g,
+            None => {
+                let mut bytes = vec![0u8; 8];
+                bytes.extend_from_slice(key.as_bytes());
+                bytes.push(0);
+                let i8t = self.context.i8_type();
+                let arr = i8t.const_array(&bytes.iter().map(|b| i8t.const_int(*b as u64, false)).collect::<Vec<_>>());
+                let g = self.module.add_global(i8t.array_type(bytes.len() as u32), None, "census_site");
+                g.set_initializer(&arr);
+                g.set_alignment(8);
+                g.set_linkage(inkwell::module::Linkage::Private);
+                let p = g.as_pointer_value();
+                self.census_sites.insert(key.clone(), p);
+                p
+            }
+        };
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let f = self.get_or_declare_fn("lin_census_hit", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+        self.builder.call(f, &[g.into()], "");
+    }
+
     pub(crate) fn get_or_declare_fn(&self, name: &str, fn_type: inkwell::types::FunctionType<'ctx>) -> FunctionValue<'ctx> {
         if let Some(f) = self.module.get_function(name) {
             f
@@ -1791,6 +1854,7 @@ impl<'ctx> Codegen<'ctx> {
                             }
                         }
                     }
+                    self.census_instr(func, instr);
                     match instr {
                         Instruction::Const { dst, val } => {
                             let llvm_val = match val {

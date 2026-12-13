@@ -2045,3 +2045,36 @@ mod sort_order_tests {
         }
     }
 }
+
+static CENSUS_SITES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+extern "C" fn census_dump() {
+    let sites = CENSUS_SITES.lock().unwrap();
+    let mut out = String::new();
+    for &p in sites.iter() {
+        let n = unsafe { (*(p as *const std::sync::atomic::AtomicU64)).load(std::sync::atomic::Ordering::Relaxed) };
+        let s = unsafe { std::ffi::CStr::from_ptr((p + 8) as *const std::os::raw::c_char) };
+        out.push_str(&format!("CENSUS\t{}\t{}\n", n, s.to_string_lossy()));
+    }
+    match std::env::var("LIN_UNION_CENSUS_FILE") {
+        Ok(f) => {
+            use std::io::Write;
+            if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(f) {
+                let _ = fh.write_all(out.as_bytes());
+            }
+        }
+        Err(_) => eprint!("{}", out),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_census_hit(site: *mut u8) {
+    let c = &*(site as *const std::sync::atomic::AtomicU64);
+    if c.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        let mut v = CENSUS_SITES.lock().unwrap();
+        if v.is_empty() {
+            libc::atexit(census_dump);
+        }
+        v.push(site as usize);
+    }
+}
