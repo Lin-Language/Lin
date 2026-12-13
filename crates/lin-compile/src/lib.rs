@@ -441,8 +441,8 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         // site; in debug builds also asserts the Stage-2 oracle (new analysis == old type
         // predicates) + the soundness verifier.
         // Ownership conventions: `infer_conventions` annotates each IR function with its per-param /
-        // per-return conventions. When `LIN_OWNERSHIP_SHADOW` is set, the verifier runs over the lowered
-        // IR and hard-rejects UnauditedIntrinsic violations (also enforced by codegen verify_module).
+        // per-return conventions, which `rc_elide` (via `lin_ir::pipeline::run`) reads. When
+        // `LIN_OWNERSHIP_SHADOW` is set, the verifier runs over the lowered IR and hard-rejects UnauditedIntrinsic violations (also enforced by codegen verify_module).
         lin_ir::union_roundtrip::run(&mut ir_module);
         lin_ir::dead_union_result::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);
@@ -470,44 +470,12 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
             let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
             cg.finish_import_from_ir(path, ir, imp_module, src, replaced);
         }
-        lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &cg.import_ret_alias, true);
-        let rc = lin_ir::rc_insert::run(&mut ir_module, &cg.import_ret_alias, true);
+        let rc = lin_ir::pipeline::run(&mut ir_module, &cg.import_ret_alias, &cg.import_named_convs, lin_ir::pipeline::PassSet::ENTRY);
         let mut untaken = std::mem::take(&mut cg.rc_untaken);
         untaken.extend(rc.untaken);
         if !untaken.is_empty() {
             return Err(CompileError::Internal(lin_ir::rc_insert::untaken_error(&untaken)));
         }
-        rc_elide::elide_rc(&mut ir_module, &cg.import_named_convs);
-        // Sealed-records Stage 4: mark non-escaping all-scalar sealed-record constructions for
-        // stack allocation AND suppress their Retain/Release emission (see lin_ir::escape). Runs
-        // after RC elision so it sees and removes the surviving Retain/Release on stack values.
-        lin_ir::dps::run(&mut ir_module, &cg.import_ret_alias);
-        lin_ir::escape::analyze(&mut ir_module);
-        // Stack-allocate non-escaping `var` cells (entry-block alloca instead of lin_alloc) so
-        // mem2reg/LICM/bounds_elide are not defeated by an opaque heap pointer in hot loops.
-        lin_ir::escape::analyze_cells(&mut ir_module);
-        // Redundant-read elimination (CSE): replace repeated Index/FieldGet on the same
-        // object+key within a basic block with a Copy of the first result, when no
-        // intervening mutation or call could have changed the slot value (escape-gated).
-        lin_ir::redundant_read::run(&mut ir_module);
-        // Box/unbox cancellation peephole (RT.2b): cancel a scalar value that is
-        // boxed into a union slot and immediately unboxed back to the same scalar
-        // type. Runs after rc_elide and escape so the IR is in its final form
-        // (no RC pairs being re-added later). Safe to run before rc_verify: a
-        // cancelled pair leaves no dangling RC obligations (only scalars are
-        // cancelled — no heap retain/release involved). Canonicalises the pair to
-        // a single Copy, which is a no-op from the LLVM perspective and lets LLVM
-        // fold away any bookkeeping around the now-dead box temp.
-        lin_ir::box_unbox_elide::elide_box_unbox(&mut ir_module);
-        lin_ir::unbox_closure_ret::run(&mut ir_module);
-        // Bounds-check elision: mark flat-scalar-array Index instructions as
-        // `proven_inbounds` when the IR-level analysis proves `0 <= key < len`.
-        // Runs last (after all other passes) so it sees the final IR state.
-        lin_ir::bounds_elide::elide_bounds(&mut ir_module);
-        lin_ir::substr_map_fuse::run(&mut ir_module);
-        lin_ir::getset_map_fuse::run(&mut ir_module);
-        // (the flat proof made before ownership still holds after every pass)
-        lin_ir::repr::assert_flat_nullable(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,
         // OFF by default so it can never affect a normal build. Runs on the FINAL lowered IR (after
         // RC insertion + rc_elide + escape stack-alloc) and reports per-path leak / over-release /

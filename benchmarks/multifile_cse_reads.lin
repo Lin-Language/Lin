@@ -1,0 +1,13 @@
+// Benchmark: the hot loop is an exported function of an imported module and re-reads the same map
+// keys; compare with the same loop written in the entry module (`cse_field_reads.lin`).
+import { print } from "std/io"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+import { Rec, cseScan } from "./multifile/cse_reads"
+
+var maps: Rec[] = []
+range(0, 500).for(i =>
+  val m: Rec = { "a": i, "b": i + 1 }
+  push(maps, m)
+)
+print(cseScan(maps, 2000))

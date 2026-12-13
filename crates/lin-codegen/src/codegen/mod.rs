@@ -599,23 +599,8 @@ impl<'ctx> Codegen<'ctx> {
         replaced_exports: &std::collections::HashSet<String>,
     ) {
         let module_key = lin_ir::mangle_module_key(path);
-        // After `repr::run`: the rewrite needs to know which temps are `TaggedVal` boxes.
-        lin_ir::box_shell::resolve_guarded_shell_frees(&mut ir_module, &self.import_ret_alias, true);
-        // Pass the import conventions: an import can call functions from other imports (e.g. route_scanner calls
-        // timetable.departureTime). Every import was lowered in `lower_import_ir` (which extends
-        // `self.import_named_convs`) before any module is finished, so they are all present.
-        let rc = lin_ir::rc_insert::run(&mut ir_module, &self.import_ret_alias, true);
+        let rc = lin_ir::pipeline::run(&mut ir_module, &self.import_ret_alias, &self.import_named_convs, lin_ir::pipeline::PassSet::IMPORTED);
         self.rc_untaken.extend(rc.untaken);
-        lin_ir::rc_elide::elide_rc(&mut ir_module, &self.import_named_convs);
-        // Sealed-records Stage 4: stack-allocate non-escaping all-scalar sealed records and suppress
-        // their Retain/Release emission (imports get the same analysis as the main module).
-        lin_ir::dps::run(&mut ir_module, &self.import_ret_alias);
-        lin_ir::escape::analyze(&mut ir_module);
-        // Stack-allocate non-escaping `var` cells (entry-block alloca instead of lin_alloc) so
-        // mem2reg/LICM/bounds_elide are not defeated by an opaque heap pointer in hot loops.
-        lin_ir::escape::analyze_cells(&mut ir_module);
-        lin_ir::unbox_closure_ret::run(&mut ir_module);
-        lin_ir::repr::assert_flat_nullable(&ir_module);
         lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,
         // OFF by default. Runs over each IMPORTED module's final lowered IR too (so the corpus run
