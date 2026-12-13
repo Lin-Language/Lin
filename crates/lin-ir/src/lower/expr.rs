@@ -2224,9 +2224,29 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         }
                         _ => lower_expr(object, builder, ctx),
                     };
-                    let dst = builder.alloc_temp(result_type.clone());
                     let field_is_tagged = matches!(&obj_ty, Type::Object { fields, .. }
                         if fields.get(name).is_some_and(|t| t.is_sealed_tagged_field()));
+                    // An anon-layout specialisation narrows the record's field (`String`) under a read whose declared
+                    // result is a union (`String | Null`): read the field at its own type, then coerce (#577).
+                    if !field_is_tagged && is_union_ty(result_type) {
+                        if let Type::Object { fields, .. } = &obj_ty {
+                            if let Some(fty) = fields.get(name).filter(|t| !is_union_ty(t) && *t != result_type) {
+                                let fty = fty.clone();
+                                let raw = builder.alloc_temp(fty.clone());
+                                builder.emit(Instruction::FieldGet {
+                                    dst: raw,
+                                    object: obj_temp,
+                                    field: name.clone(),
+                                    obj_ty: obj_ty.clone(),
+                                    result_ty: fty.clone(),
+                                });
+                                let dst = builder.alloc_temp(result_type.clone());
+                                builder.emit(Instruction::Coerce { dst, src: raw, from_ty: fty, to_ty: result_type.clone() });
+                                return dst;
+                            }
+                        }
+                    }
+                    let dst = builder.alloc_temp(result_type.clone());
                     builder.emit(Instruction::FieldGet {
                         dst,
                         object: obj_temp,
