@@ -424,6 +424,22 @@ print(g(b))
     assert_eq!(run(src), vec!["0", "3", "0", "0"]);
 }
 
+// #574: `~x` in a generic `Number` body is typed as the operand, so a specialisation at Int64 / UInt8 computes (and boxes)
+// in that width instead of as Int32 (LLVM verifier failure on `lin_box_int32(i64)`).
+#[test]
+fn test_bitwise_not_in_a_number_body_follows_the_instantiated_width() {
+    let src = r##"import { print } from "std/io"
+val inv = (n: Number) => ~n
+val a: Int64 = 5
+val b: UInt8 = 3
+val c: Int32 = 7
+print(inv(a))
+print(inv(b))
+print(inv(c))
+"##;
+    assert_eq!(run(src), vec!["-6", "252", "-8"]);
+}
+
 // #711: a self-call that changes `T` (`t([x], n - 1)` inside `<T>(x: T, ...): T`) is checked against the declared return,
 // like a call from outside the function; it used to be accepted and then crashed or printed garbage.
 #[test]
