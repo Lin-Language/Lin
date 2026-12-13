@@ -293,6 +293,27 @@ impl Checker {
             }
         }
 
+        if matches!(op, BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq) {
+            // §28.10: only numbers and strings are ordered, and the two operands must be of one of those kinds.
+            let l = self.order_kind(&left_ty);
+            let r = self.order_kind(&right_ty);
+            let bad = |k: Option<OrderKind>| k.is_none();
+            let mixed = matches!((l, r), (Some(OrderKind::Num), Some(OrderKind::Str)) | (Some(OrderKind::Str), Some(OrderKind::Num)));
+            if bad(l) || bad(r) || mixed {
+                let msg = if mixed {
+                    format!("Cannot order {} against {}: `{:?}` compares two numbers or two strings (spec §28.10)", left_ty, right_ty, op)
+                } else {
+                    format!(
+                        "Cannot apply operator {:?} to {} and {}: only numbers and strings are ordered (spec §28.10)",
+                        op, left_ty, right_ty
+                    )
+                };
+                return Err(Diagnostic::error(span, msg).with_help(
+                    "compare a field of the value (`a[\"n\"] < b[\"n\"]`), or sort with `std/array`'s `sortBy`".to_string(),
+                ));
+            }
+        }
+
         let result_type = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                 // A union with an `AnyVal` member (`AnyVal | Int32`, an `unwrapOr` over an `AnyVal`
@@ -473,6 +494,34 @@ impl Checker {
         ))
     }
 
+    /// The ordering kind of an operand of `<`/`<=`/`>`/`>=` (§28.10): `Num`, `Str`, `Dyn` (a type the checker cannot
+    /// resolve: a type variable, `AnyVal`, `Never`), looking through `Null` members (an absent value compares as the
+    /// concrete type does). `None` when the type is not ordered (a Boolean, array, record, function, ...).
+    fn order_kind(&self, ty: &Type) -> Option<OrderKind> {
+        match ty {
+            _ if ty.is_numeric() => Some(OrderKind::Num),
+            Type::Str | Type::StrLit(_) => Some(OrderKind::Str),
+            Type::TypeVar(_) | Type::Never | Type::Null => Some(OrderKind::Dyn),
+            Type::Union(ms) => {
+                let mut kind = OrderKind::Dyn;
+                for m in ms {
+                    match self.order_kind(m)? {
+                        OrderKind::Dyn => {}
+                        k if kind == OrderKind::Dyn => kind = k,
+                        k if k == kind => {}
+                        _ => return None,
+                    }
+                }
+                Some(kind)
+            }
+            Type::Named(..) => {
+                let expanded = self.expand_named_aliases(ty);
+                if &expanded == ty { Some(OrderKind::Dyn) } else { self.order_kind(&expanded) }
+            }
+            _ => None,
+        }
+    }
+
     // Unary `~` (bitwise not, §27.2): operand must be integer; result is the operand's type.
     pub(crate) fn infer_unary_op(
         &mut self,
@@ -544,4 +593,11 @@ fn is_logical_operand(ty: &Type) -> bool {
         Type::Union(members) => members.iter().all(|m| matches!(m, Type::Bool | Type::Null | Type::Never | Type::TypeVar(_))),
         _ => false,
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrderKind {
+    Num,
+    Str,
+    Dyn,
 }

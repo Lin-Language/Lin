@@ -170,7 +170,7 @@ impl Checker {
     /// points and nothing widens. Containers recurse; object FIELDS are left as-is (their member
     /// types were already resolved structurally when the alias was defined, and re-walking a record
     /// risks expanding a deliberate recursive `Named` field — changing the type's identity).
-    fn expand_named_aliases(&self, ty: &Type) -> Type {
+    pub(crate) fn expand_named_aliases(&self, ty: &Type) -> Type {
         match ty {
             Type::Named(n) => match crate::resolve::resolve_type(
                 &lin_parse::ast::TypeExpr::Named(n.clone(), Span::dummy()),

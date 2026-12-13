@@ -119,3 +119,27 @@ print(off(false))
 "#;
     assert_eq!(run(src), vec!["1", "0", "1", "0"]);
 }
+
+// #540 (spec §28.10): `<`, `<=`, `>`, `>=` order only numbers and strings.
+#[test]
+fn test_ordering_comparisons_reject_non_ordered_types() {
+    for (expr, ty) in [
+        ("true < false", "Boolean"),
+        ("[1] < [2]", "Int32[]"),
+        (r#"{ "a": 1 } >= { "a": 2 }"#, r#"{ "a": Int32 }"#),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nprint({expr})\n"));
+        assert!(err.contains("only numbers and strings are ordered (spec §28.10)") && err.contains(ty), "{expr}: {err}");
+    }
+    let mixed = run_expect_err("import { print } from \"std/io\"\nprint(1 < \"a\")\n");
+    assert!(mixed.contains("two numbers or two strings (spec §28.10)"), "{mixed}");
+    let ok = run(r#"import { print } from "std/io"
+val m: { String: Int32 } = { "a": 5 }
+val u: Int32 | Null = m["a"]
+print("a" < "b")
+print(1 < 2.5)
+print(3 > m["a"])
+print(u >= 2)
+"#);
+    assert_eq!(ok, vec!["true", "true", "false", "true"]);
+}
