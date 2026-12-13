@@ -1439,7 +1439,7 @@ The analysis costs a few milliseconds per build (0.1 s on RAPTOR with a debug-pr
 
 (`pipeline`'s Rust time is not comparable. `base` is one merged fix behind the master this branch contains, `142eb45f`.)
 
-Only `bytecode` has a hot value of an eligible layout (the fetched `Ins`), and it is the only workload that moves: **-9.4% wall, -12.1% instructions** (callgrind, `LIN_NO_AVX512=1`: 1425.7M -> 1253.2M). That is the per-fetch retain / release, which the #888 plan measured at -9% by editing the IR; the element is now copied out of its array slot and never counted. The rest of bytecode's gap is the form checks and header reloads of #883. `records` carries its `State` round a tail call by value now instead of in a reused stack slot, and generates the same machine code as before.
+Only `bytecode` has a hot value of an eligible layout (the fetched `Ins`), and it is the only workload that moves: **-9.4% wall, -12.1% instructions** (callgrind, `LIN_NO_AVX512=1`: 1425.7M -> 1253.2M). Re-measured after master gained positive-only array writes (`92a4d0eb`, #909), min of 9: 40.7 -> 34.6 ms (**-15%**, 2.71x -> 2.31x Rust), 1239.5M -> 1082.0M instructions (-12.7%). That is the per-fetch retain / release, which the #888 plan measured at -9% by editing the IR; the element is now copied out of its array slot and never counted. The rest of bytecode's gap is the form checks and header reloads of #883. `records` carries its `State` round a tail call by value now instead of in a reused stack slot, and generates the same machine code as before.
 
 Micro-benchmarks (same method):
 
