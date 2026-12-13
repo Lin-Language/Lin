@@ -1313,9 +1313,10 @@ function formattersScriptPath(context) {
 }
 
 // CodeLLDB is a SOFT dependency: the core extension activates without it (syntax,
-// LSP, tasks, tests all work). Only the debugger needs it, so we check at debug-
-// resolve time rather than declaring it in `extensionDependencies` (which would
-// force-install it for everyone and block activation when it's unavailable).
+// LSP, tasks, tests all work). It is listed in package.json's `extensionPack`, so it is
+// installed alongside Lin by default, but users may uninstall or disable it. It is
+// deliberately NOT in `extensionDependencies` (which would block Lin's activation when
+// CodeLLDB is missing/disabled), so we still check at debug-resolve time and prompt.
 const CODELLDB_EXT_ID = "vadimcn.vscode-lldb";
 const CODELLDB_MARKETPLACE_URL =
   "https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb";
@@ -1333,7 +1334,7 @@ async function ensureCodeLldbInstalled() {
   const open = "Install CodeLLDB";
   const choice = await window.showErrorMessage(
     "Lin debug: the CodeLLDB extension (vadimcn.vscode-lldb) is required for debugging " +
-    "but isn't installed. Install it, then press F5 again.",
+    "but isn't installed or is disabled. Install or enable it, then press F5 again.",
     open
   );
   if (choice === open) {
