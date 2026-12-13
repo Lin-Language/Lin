@@ -10,6 +10,7 @@ use lin_check::types::Type;
 use lin_common::tags::*;
 
 use super::builder_ext::BuilderExt;
+use super::rc::IMMORTAL_RC;
 use super::Codegen;
 
 impl<'ctx> Codegen<'ctx> {
@@ -60,6 +61,14 @@ impl<'ctx> Codegen<'ctx> {
         let bits = self.builder.extract_value(flat, 1, "fb_bits").into_int_value();
         let tag = self.context.i8_type().const_int(Self::fb_scalar_tag(s) as u64, false);
         self.fb_make(tag, bits)
+    }
+
+    /// The pair holding the packed sealed record `rec`, with its own +1 on it. The record's owner
+    /// keeps its reference; no box is allocated.
+    pub(crate) fn fb_from_record(&mut self, rec: PointerValue<'ctx>) -> StructValue<'ctx> {
+        self.emit_rc_retain_inline(rec);
+        let payload = self.builder.ptr_to_int(rec, self.context.i64_type(), "fb_rec_payload");
+        self.fb_make(self.context.i8_type().const_int(TAG_RECORD as u64, false), payload)
     }
 
     /// The scalar of type `s` held by `pair` (the caller has established the scalar tag).
@@ -172,32 +181,119 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// An independently owned copy of `pair`: a retain of the payload unless the tag is the scalar's.
+    /// A packed record's count is bumped inline.
     pub(crate) fn fb_retain(&mut self, pair: StructValue<'ctx>, s: &Type) {
-        self.fb_if_heap(pair, s, |this, view| {
-            let f = this.get_or_declare_fn(
-                "lin_tagged_retain",
-                this.context.void_type().fn_type(&[this.context.ptr_type(inkwell::AddressSpace::default()).into()], false),
+        self.fb_if_heap(pair, s, |this, pair| {
+            this.fb_if_record(
+                pair,
+                |this, rec| this.emit_rc_retain_inline(rec),
+                |this, pair| {
+                    let view = this.fb_view(pair);
+                    let f = this.get_or_declare_fn(
+                        "lin_tagged_retain",
+                        this.context.void_type().fn_type(&[this.context.ptr_type(inkwell::AddressSpace::default()).into()], false),
+                    );
+                    this.builder.call(f, &[view.into()], "");
+                },
             );
-            this.builder.call(f, &[view.into()], "");
         });
     }
 
-    /// Drop `pair`'s +1: a payload release unless the tag is the scalar's.
+    /// Drop `pair`'s +1: a payload release unless the tag is the scalar's. A packed record that
+    /// other owners still hold is decremented inline; the last reference, an immortal count, a
+    /// shared count and every other object go to the runtime.
     pub(crate) fn fb_release(&mut self, pair: StructValue<'ctx>, s: &Type) {
-        self.fb_if_heap(pair, s, |this, view| {
-            let f = this.get_or_declare_fn(
-                "lin_tagged_release_payload",
-                this.context.void_type().fn_type(&[this.context.ptr_type(inkwell::AddressSpace::default()).into()], false),
+        self.fb_if_heap(pair, s, |this, pair| {
+            let i32_ty = this.context.i32_type();
+            let ptr_ty = this.context.ptr_type(inkwell::AddressSpace::default());
+            let llvm_fn = this.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let rec_bb = this.context.append_basic_block(llvm_fn, "fb_rel_rec");
+            let dec_bb = this.context.append_basic_block(llvm_fn, "fb_rel_dec");
+            let call_bb = this.context.append_basic_block(llvm_fn, "fb_rel_call");
+            let done_bb = this.context.append_basic_block(llvm_fn, "fb_rel_done");
+            let tag = this.fb_tag(pair);
+            let is_rec = this.builder.int_compare(
+                inkwell::IntPredicate::EQ,
+                tag,
+                this.context.i8_type().const_int(TAG_RECORD as u64, false),
+                "fb_is_rec",
             );
+            this.builder.conditional_branch(is_rec, rec_bb, call_bb);
+
+            this.builder.position_at_end(rec_bb);
+            let payload = this.fb_payload(pair);
+            let rec = this.builder.build_int_to_ptr(payload, ptr_ty, "fb_rec_ptr").unwrap();
+            let rc = this.builder.load(i32_ty, rec, "fb_rel_rc").into_int_value();
+            // Plain counts 2..IMMORTAL_RC: `rc - 2 < IMMORTAL_RC - 2`, one unsigned compare.
+            let off = this.builder.int_sub(rc, i32_ty.const_int(2, false), "fb_rel_off");
+            let held = this.builder.int_compare(
+                inkwell::IntPredicate::ULT,
+                off,
+                i32_ty.const_int(IMMORTAL_RC as u64 - 2, false),
+                "fb_rel_held",
+            );
+            if this.seal_globals {
+                this.builder.conditional_branch(held, dec_bb, call_bb);
+            } else {
+                // No shared counts in a program that never spawns a thread: a count at or above
+                // IMMORTAL_RC is immortal, and its release is inert.
+                let rest_bb = this.context.append_basic_block(llvm_fn, "fb_rel_rest");
+                this.builder.conditional_branch(held, dec_bb, rest_bb);
+                this.builder.position_at_end(rest_bb);
+                let imm = this.builder.int_compare(inkwell::IntPredicate::UGE, rc, i32_ty.const_int(IMMORTAL_RC as u64, false), "fb_rel_imm");
+                this.builder.conditional_branch(imm, done_bb, call_bb);
+            }
+
+            this.builder.position_at_end(dec_bb);
+            let dec = this.builder.int_sub(rc, i32_ty.const_int(1, false), "fb_rel_new");
+            this.builder.store(rec, dec);
+            this.builder.unconditional_branch(done_bb);
+
+            this.builder.position_at_end(call_bb);
+            let view = this.fb_view(pair);
+            let f = this.get_or_declare_fn("lin_tagged_release_payload", this.context.void_type().fn_type(&[ptr_ty.into()], false));
             this.builder.call(f, &[view.into()], "");
+            this.builder.unconditional_branch(done_bb);
+
+            this.builder.position_at_end(done_bb);
         });
+    }
+
+    /// Run `record` on the payload pointer when `pair` holds a packed record, `other` otherwise.
+    fn fb_if_record(
+        &mut self,
+        pair: StructValue<'ctx>,
+        record: impl FnOnce(&mut Self, PointerValue<'ctx>),
+        other: impl FnOnce(&mut Self, StructValue<'ctx>),
+    ) {
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let tag = self.fb_tag(pair);
+        let is_rec = self.builder.int_compare(
+            inkwell::IntPredicate::EQ,
+            tag,
+            self.context.i8_type().const_int(TAG_RECORD as u64, false),
+            "fb_is_rec",
+        );
+        let rec_bb = self.context.append_basic_block(llvm_fn, "fb_rec");
+        let other_bb = self.context.append_basic_block(llvm_fn, "fb_other");
+        let join_bb = self.context.append_basic_block(llvm_fn, "fb_rec_join");
+        self.builder.conditional_branch(is_rec, rec_bb, other_bb);
+        self.builder.position_at_end(rec_bb);
+        let payload = self.fb_payload(pair);
+        let rec = self.builder.build_int_to_ptr(payload, self.context.ptr_type(inkwell::AddressSpace::default()), "fb_rec_ptr").unwrap();
+        record(self, rec);
+        self.builder.unconditional_branch(join_bb);
+        self.builder.position_at_end(other_bb);
+        other(self, pair);
+        self.builder.unconditional_branch(join_bb);
+        self.builder.position_at_end(join_bb);
     }
 
     fn fb_if_heap(
         &mut self,
         pair: StructValue<'ctx>,
         s: &Type,
-        body: impl FnOnce(&mut Self, PointerValue<'ctx>),
+        body: impl FnOnce(&mut Self, StructValue<'ctx>),
     ) {
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let is_scalar = self.fb_is_scalar(pair, s);
@@ -205,8 +301,7 @@ impl<'ctx> Codegen<'ctx> {
         let cont_bb = self.context.append_basic_block(llvm_fn, "fb_cont");
         self.builder.conditional_branch(is_scalar, cont_bb, heap_bb);
         self.builder.position_at_end(heap_bb);
-        let view = self.fb_view(pair);
-        body(self, view);
+        body(self, pair);
         self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
     }

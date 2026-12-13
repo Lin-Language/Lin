@@ -1154,7 +1154,7 @@ pub(crate) fn lower_match_pattern(
         // bare `IsType` is wrong here — `pattern_type_check` maps an object pattern to
         // `Type::Never`, whose tag constant is 0xFF, so the tag check would never match.
         TypedMatchPattern::Is(tp @ TypedPattern::Object { .. }) => {
-            lower_object_pattern_test(tp, scrut, true, builder, ctx)
+            lower_object_pattern_test(tp, scrut, scrut_ty, true, builder, ctx)
         }
         // `is <name>` (a binding) and `is _` (wildcard) match ANY value unconditionally —
         // they are named/anonymous catch-alls, not type checks. The generic arm below would
@@ -1248,7 +1248,7 @@ pub(crate) fn lower_match_pattern(
         TypedMatchPattern::Has(TypedPattern::Array { elements, rest, .. }) => {
             lower_array_pattern_test(elements, rest.is_some(), scrut, builder, ctx)
         }
-        TypedMatchPattern::Has(tp) => lower_object_pattern_test(tp, scrut, false, builder, ctx),
+        TypedMatchPattern::Has(tp) => lower_object_pattern_test(tp, scrut, scrut_ty, false, builder, ctx),
     }
 }
 
@@ -1385,9 +1385,43 @@ pub(crate) fn lower_array_pattern_test(
 /// that HAS the listed fields, with each value-constrained field equal to its literal. Used
 /// by both `Is(Object)` and `Has(Object)` — for an object shape check the two are equivalent
 /// (tag-is-object + required fields + value constraints).
+/// Whether the static type of the scrutinee decides an object pattern without looking at the
+/// value's fields. `static_ty` must be a union in which
+///   - every object member declares each required field with a type that does not admit `Null`
+///     (so the key is present), and each string discriminant as exactly that literal type;
+///   - every other member is never an object at runtime (a scalar, `Null`, a string, an array).
+/// A value of the union that is an object is then one of those members, by typing, and matches.
+/// The record types stay open and structural: nothing here depends on sealing.
+fn object_pattern_decided_by_type(
+    static_ty: &Type,
+    tp: &TypedPattern,
+    required_fields: &[String],
+    str_fields: &[(String, String)],
+) -> bool {
+    let (Type::Union(members), TypedPattern::Object { fields: pat_fields, .. }) = (static_ty, tp) else { return false };
+    let only_presence_and_string_tests = pat_fields.iter().all(|f| {
+        f.type_test.is_none() && matches!(f.value_pattern.as_deref(), None | Some(TypedExpr::StringLit(..)))
+    });
+    if !only_presence_and_string_tests {
+        return false;
+    }
+    let never_an_object = |m: &Type| {
+        m.is_numeric() || matches!(m, Type::Bool | Type::Null | Type::Str | Type::StrLit(_) | Type::IntLit(_) | Type::Array(_))
+    };
+    let satisfies = |m: &Type| match m {
+        Type::Object { fields, .. } => {
+            required_fields.iter().all(|k| fields.get(k.as_str()).is_some_and(|t| !ty_admits_null(t) && !t.is_any_val() && !matches!(t, Type::TypeVar(_))))
+                && str_fields.iter().all(|(k, lit)| matches!(fields.get(k.as_str()), Some(Type::StrLit(l)) if l == lit))
+        }
+        _ => false,
+    };
+    members.iter().any(|m| matches!(m, Type::Object { .. })) && members.iter().all(|m| never_an_object(m) || satisfies(m))
+}
+
 pub(crate) fn lower_object_pattern_test(
     tp: &TypedPattern,
     scrut: Temp,
+    static_ty: &Type,
     is_form: bool,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
@@ -1437,11 +1471,12 @@ pub(crate) fn lower_object_pattern_test(
             }
         }
     }
+    let by_type = object_pattern_decided_by_type(static_ty, tp, &required_fields, &str_fields);
     let mut cond = builder.alloc_temp(Type::Bool);
     builder.emit(Instruction::HasPattern {
         dst: cond,
         val: actual_scrut,
-        pattern: HasDesc { required_fields, require_object: matches!(tp, TypedPattern::Object { .. }), str_fields: str_fields.clone() },
+        pattern: HasDesc { required_fields, require_object: matches!(tp, TypedPattern::Object { .. }), str_fields: str_fields.clone(), by_type },
     });
     // For object fields with a value constraint (e.g. `{ "type": "success" }`), also require
     // scrut[key] == literal, AND-ed into the condition. The transient comparison temps (boxed
@@ -1464,7 +1499,7 @@ pub(crate) fn lower_object_pattern_test(
                 let test = match &**tt {
                     // `is Error` desugars to an object discriminant pattern: test the fetched
                     // field with the full object-pattern lowering.
-                    TypedPattern::Object { .. } => match lower_object_pattern_test(tt, got, false, builder, ctx) {
+                    TypedPattern::Object { .. } => match lower_object_pattern_test(tt, got, &json_ty, false, builder, ctx) {
                         PatternTest::Cond(c) => c,
                         PatternTest::Always => builder.const_temp(Const::Bool(true)),
                     },

@@ -256,14 +256,29 @@ fn fresh_temp(func: &mut LinFunction, ty: Type) -> Temp {
     t
 }
 
-/// Shape the IR around the pair temps. A pair built from an object goes through a boxed temp and a
-/// `CloneBox` (the box keeps its own reference, released by the ownership pass), and a boxed temp
-/// passed where the callee takes a pair is cloned into one.
+/// A packed sealed record entering a union that keeps it by pointer: the pair is the record's tag
+/// and pointer with one retain, built directly with no box in between.
+pub fn record_enters_pair_directly(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
+    to_ty.union_keep_packed_record_safe()
+        && Type::sealed_fields(from_ty).is_some()
+        && func.repr.get(src.0 as usize).is_some_and(|r| r.packed_struct_fields().is_some())
+}
+
+/// Shape the IR around the pair temps. A pair built from an object that is not a packed record
+/// ([`record_enters_pair_directly`]) goes through a boxed temp and a `CloneBox` (the box keeps its
+/// own reference, released by the ownership pass), and a boxed temp passed where the callee takes a
+/// pair is cloned into one.
 fn adapt_boundaries(func: &mut LinFunction, flat: &mut HashSet<Temp>) {
     for bi in 0..func.blocks.len() {
         let old = std::mem::take(&mut func.blocks[bi].instructions);
         let mut out: Vec<Instruction> = Vec::with_capacity(old.len());
         for mut instr in old {
+            if let Instruction::Coerce { dst, src, from_ty, to_ty } = &instr {
+                if flat.contains(dst) && record_enters_pair_directly(func, *src, from_ty, to_ty) {
+                    out.push(instr);
+                    continue;
+                }
+            }
             match &mut instr {
                 Instruction::Coerce { dst, from_ty, to_ty, .. } if flat.contains(dst) && is_object(from_ty) => {
                     let tmp = fresh_temp(func, to_ty.clone());
