@@ -12155,6 +12155,123 @@ match await(async(() => 99))
     assert_eq!(output, vec!["error", "value"]);
 }
 
+/// #882: `Scalar | Null` and `Scalar | Error` values are register pairs. Inside a function the pair
+/// merges as two scalar phis (LLVM does not if-convert a branch whose join is an aggregate phi), an
+/// `is Error` test on `Int64 | Error` is decided by the tag (every non-`Int64` inhabitant is an
+/// `Error` by typing), and a record enters the pair by pointer with no box.
+#[test]
+fn test_pair_unions_merge_as_scalars_and_is_error_is_a_tag_test() {
+    let source = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+import { for, range } from "std/iter"
+val DIV_ZERO = error("division by zero")
+val halve = (x: Int64): Int64 | Null =>
+  if x % 2i64 == 0i64 then
+    x / 2i64
+  else
+    null
+val divide = (a: Int64, b: Int64): Int64 | Error =>
+  if b == 0i64 then
+    DIV_ZERO
+  else
+    a / b
+val addOne = (v: Int64 | Error): Int64 | Error =>
+  match v
+    is Error => v
+    else => v + 1i64
+var sum = 0i64
+var errs = 0i64
+var misses = 0i64
+range(0, 50).for(i =>
+  val x: Int64 = i
+  val h = halve(x)
+  match h
+    is Int64 => sum = sum + h
+    else => misses = misses + 1i64
+  val r = addOne(divide(x, x % 5i64))
+  match r
+    is Error => errs = errs + 1i64
+    else => sum = sum + r
+)
+print("${toString(sum)} ${toString(errs)} ${toString(misses)} ${DIV_ZERO["message"]}")
+"#;
+    assert_eq!(run(source), vec!["840 10 25 division by zero"]);
+    let ir = build_ir(source);
+    for f in ["halve", "divide", "addOne"] {
+        let body = ir_function(&ir, f);
+        assert!(!body.contains("= phi { i"), "{f}: a pair must merge as scalar phis:\n{body}");
+    }
+    let add_one = ir_function(&ir, "addOne");
+    assert!(
+        !add_one.contains("@lin_value_has_field") && !add_one.contains("@lin_value_field_is_str"),
+        "`is Error` on `Int64 | Error` must be a tag test:\n{add_one}"
+    );
+    let divide = ir_function(&ir, "divide");
+    assert!(
+        !divide.contains("@lin_box_record") && !divide.contains("@lin_tagged_release"),
+        "the error record must enter the pair without a box:\n{divide}"
+    );
+}
+
+/// #882: the static `is` fold applies only when the union's static type decides the pattern. An
+/// object member that does not declare the pattern's fields, a nullable field, a value constraint
+/// the type does not fix, or a dynamic member all keep the structural probe; and the fold agrees with
+/// the probe for values that reach a union through `AnyVal`, `fromJson` and a generic.
+#[test]
+fn test_static_is_fold_only_when_the_type_decides() {
+    let out = run_env(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+type Tagged = { "kind": String, "n": Int32 }
+type Opt = { "a": Int32 | Null }
+val viaAny = (j: AnyVal): String =>
+  match j
+    is Error => "err"
+    is Int64 => "int"
+    else => "other"
+val open = (v: Int64 | Tagged): String =>
+  match v
+    is { "kind": "a" } => "kind-a"
+    is { "kind": k } => "kind-${k}"
+    else => "int"
+val nullable = (v: Int32 | Opt): String =>
+  match v
+    has { "a": a } => "has-a"
+    is Int32 => "int"
+    else => "no-a"
+val res = (v: String | Error): String =>
+  match v
+    is Error => "E:${v["message"]}"
+    else => v
+val orErr = (b: Boolean): Int64 | Error => if b then error("bad") else 7i64
+val toAny = (s: String): AnyVal => s
+val dec: Int64 | Error = Int64.fromJson(toAny("x"))
+print(viaAny(error("x")))
+print(viaAny({ "type": "error" }))
+print(viaAny(5i64))
+print(open({ "kind": "a", "n": 1 }))
+print(open({ "kind": "b", "n": 1 }))
+print(open(3i64))
+print(nullable({ "a": 1 }))
+print(nullable({ "a": null }))
+print(nullable(4))
+print(res("ok"))
+print(res(error("no")))
+print(match orErr(true)
+  is Error => "err"
+  else => "val")
+print(if orErr(false) is Error then "err" else "val")
+print(match dec
+  is Error => "decode-err"
+  else => "decoded")
+"#, &[("LIN_VERIFY_STATIC_IS", "1")]);
+    assert_eq!(
+        out,
+        vec!["err", "other", "int", "kind-a", "kind-b", "int", "has-a", "has-a", "int", "ok", "E:no", "err", "val", "decode-err"]
+    );
+}
+
 #[test]
 fn test_is_error_does_not_match_plain_object() {
     // `is Error` is a structural shape check on {type, message} — a plain object without those
@@ -23185,6 +23302,7 @@ fn build_ir(source: &str) -> String {
         .env("LIN_NO_OPT", "1")
         // IR-shape assertions are about the un-instrumented IR (ASan adds allocas/calls).
         .env_remove("LIN_SANITIZE")
+        .env_remove("LIN_VERIFY_STATIC_IS")
         .env_remove("LIN_UNWIND_PADS")
         .current_dir(&ws)
         .output()

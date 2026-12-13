@@ -674,6 +674,10 @@ pub struct HasDesc {
     /// `(key, literal)` string-valued discriminants (`{ "type": "error" }`): the field must be present and
     /// equal to the literal. Folded into the object test so no boxed literal or field read is built.
     pub str_fields: Vec<(String, String)>,
+    /// The scrutinee's static union type decides the test: every object member of the union
+    /// satisfies the pattern by its declared fields, and no other member is an object at runtime.
+    /// The test is then the value's object tag alone, with no field probe.
+    pub by_type: bool,
 }
 
 /// Unary operators.

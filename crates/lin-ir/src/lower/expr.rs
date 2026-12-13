@@ -2614,7 +2614,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 return r;
             }
             if matches!(pattern, TypedPattern::Object { .. }) {
-                let r = match lower_object_pattern_test(pattern, val_temp, false, builder, ctx) {
+                let r = match lower_object_pattern_test(pattern, val_temp, &val_ty, false, builder, ctx) {
                     PatternTest::Cond(t) => t,
                     PatternTest::Always => builder.const_temp(Const::Bool(true)),
                 };
@@ -2682,7 +2682,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             builder.emit(Instruction::HasPattern {
                 dst,
                 val: val_temp,
-                pattern: HasDesc { required_fields, require_object: matches!(pattern, TypedPattern::Object { .. }), str_fields: vec![] },
+                pattern: HasDesc { required_fields, require_object: matches!(pattern, TypedPattern::Object { .. }), str_fields: vec![], by_type: false },
             });
             dst
         }

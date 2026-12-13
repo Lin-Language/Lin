@@ -8,6 +8,13 @@ use super::Codegen;
 use super::data::KeepSum;
 use lin_common::tags::{TAG_NULL, TAG_RECORD, TAG_MAP, TAG_SUMNODE, TAG_FLOAT32, TAG_FLOAT64, TAG_BIGNUM, TAG_DECIMAL, TAG_TAR_ENTRY};
 
+/// `LIN_VERIFY_STATIC_IS=1`: compile every statically decided `is` test with the structural probe
+/// beside it and abort at run time when the two disagree.
+pub(crate) fn verify_static_is() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LIN_VERIFY_STATIC_IS").is_some_and(|v| v != "0"))
+}
+
 impl<'ctx> Codegen<'ctx> {
     pub(crate) fn compile_ir_is_type(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> inkwell::values::IntValue<'ctx> {
         let bool_ty = self.context.bool_type();
@@ -245,6 +252,43 @@ impl<'ctx> Codegen<'ctx> {
         let phi = self.builder.phi(ptr_ty, "ns_proj_phi");
         phi.add_incoming(&[(&ptr_ty.const_null(), null_pred), (&node, nn_pred)]);
         phi.as_basic_value()
+    }
+
+    /// Whether `tag` is one of the object tags (a record, a map, a kept-packed sum node), the tags
+    /// `lin_value_has_field` treats as an object.
+    pub(crate) fn is_object_tag(&mut self, tag: inkwell::values::IntValue<'ctx>) -> inkwell::values::IntValue<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let eq_rec = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_RECORD as u64, false), "has_is_rec");
+        let eq_map = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_MAP as u64, false), "has_is_map");
+        let eq_sum = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_SUMNODE as u64, false), "has_is_sum");
+        let rec_or_map = self.builder.or(eq_rec, eq_map, "has_is_rec_map");
+        self.builder.or(rec_or_map, eq_sum, "has_is_obj")
+    }
+
+    /// An object pattern decided by the scrutinee's static type (`HasDesc::by_type`): the boxed
+    /// value `val` matches exactly when it is an object.
+    pub(crate) fn compile_ir_object_tag_test(&mut self, val: BasicValueEnum<'ctx>) -> inkwell::values::IntValue<'ctx> {
+        if !val.is_pointer_value() {
+            return self.context.bool_type().const_zero();
+        }
+        let tag = self.builder.call(self.rt.get_tag, &[val.into()], "ir_has_tag").try_as_basic_value().unwrap_basic().into_int_value();
+        self.is_object_tag(tag)
+    }
+
+    /// `LIN_VERIFY_STATIC_IS`: abort when the structural probe and the tag test of a `by_type`
+    /// pattern disagree, i.e. a value entered a union without satisfying its static type.
+    pub(crate) fn emit_static_is_check(&mut self, probed: inkwell::values::IntValue<'ctx>, by_tag: inkwell::values::IntValue<'ctx>) {
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let agree = self.builder.int_compare(IntPredicate::EQ, probed, by_tag, "static_is_agree");
+        let bad = self.context.append_basic_block(llvm_fn, "static_is_bad");
+        let ok = self.context.append_basic_block(llvm_fn, "static_is_ok");
+        self.builder.conditional_branch(agree, ok, bad);
+        self.builder.position_at_end(bad);
+        let f = self.get_or_declare_fn("lin_verify_static_is_failed", self.context.void_type().fn_type(&[], false));
+        self.add_fn_attrs(f, &["noreturn"]);
+        self.builder.call(f, &[], "");
+        self.builder.unreachable();
+        self.builder.position_at_end(ok);
     }
 
     pub(crate) fn compile_ir_has_pattern(&mut self, val: BasicValueEnum<'ctx>, pattern: &lir::HasDesc) -> inkwell::values::IntValue<'ctx> {
