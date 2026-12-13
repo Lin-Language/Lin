@@ -381,3 +381,26 @@ print(f(x))
 "#);
     assert!(err.contains("implicit narrowing"), "{err}");
 }
+
+// #541: a lambda that returns the enclosing generic's own type parameter binds the combinator's result variable to it,
+// so the escape into a concrete return type is a type error (it used to type-check and segfault).
+#[test]
+fn test_rigid_type_param_returned_by_a_lambda_does_not_escape_into_a_concrete_type() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { map } from "std/iter"
+val g = <T>(xs: T[]): String[] => xs.map(x => x)
+val s: String[] = g([1, 2])
+print("${s[0]}!")
+"#);
+    assert!(err.contains("declared return type is String[]"), "{err}");
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+val id = <T>(x: T): T => x
+val same = <T>(xs: T[]): T[] => xs.map(x => id(x))
+val shown = <T>(xs: T[]): String[] => xs.map(x => toString(x))
+print(toString(same([1, 2])))
+print(toString(shown([3, 4])))
+"#);
+    assert_eq!(out, vec!["[1, 2]", "[\"3\", \"4\"]"]);
+}

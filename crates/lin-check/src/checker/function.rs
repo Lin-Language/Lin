@@ -1457,8 +1457,11 @@ impl Checker {
         } else if matches!(expected_ret, Type::TypeVar(id)
             if *id >= 9001 && *id != u32::MAX)
             && (!matches!(body_ty, Type::TypeVar(_))
-                || matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id)))
+                || matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id) || (!self.lenient_json && crate::compat::is_rigid_type_param(id))))
         {
+            // (The enclosing generic's own rigid type parameter counts as a concrete body type in user code, so
+            // `<T>(xs: T[]): String[] => xs.map(x => x)` binds the combinator's `U` to `T` and is rejected; the
+            // trusted stdlib keeps the boxed polymorphic-slot return its intrinsics expect (#541).)
             // Expected return is a QUANTIFIED GENERIC type parameter (`<U>`, id ≥ 9001) and the
             // body has a concrete type: surface the concrete `body_ty` as the lambda's return.
             // This is what lets a higher-order generic call (`mymap(arr, x => x*2)` where
