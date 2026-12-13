@@ -1020,6 +1020,11 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
         if is_sealed_scalar_repr(obj_ty) {
             return true;
         }
+        // A string-key read of `R | Null` (raw or boxed receiver) hands back a fresh +1 box on every path; the
+        // type-level passes (redundant-read) must not treat it as a borrowed interior pointer (#568).
+        if is_nullable_sealed_record(obj_ty) && matches!(key_ty, Type::Str | Type::StrLit(_)) {
+            return true;
+        }
         // A sum node (or `S | Null`) read at a string key: codegen materialises the node, looks the key up
         // and clones the entry into a fresh +1 box.
         if crate::repr::sum_type_eligible(obj_ty) || is_nullable_sum(obj_ty) {

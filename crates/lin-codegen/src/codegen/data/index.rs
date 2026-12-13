@@ -826,18 +826,10 @@ impl<'ctx> Codegen<'ctx> {
                 phi.add_incoming(&[(&ptr_ty.const_null(), null_b), (&got.into_pointer_value(), rec_exit)]);
                 return phi.as_basic_value();
             }
-            // A scalar result has no null: a null receiver yields the type's zero.
-            if got.is_int_value() {
-                let ity = got.into_int_value().get_type();
-                let phi = self.builder.phi(ity, "nri_iphi");
-                phi.add_incoming(&[(&ity.const_zero(), null_b), (&got.into_int_value(), rec_exit)]);
-                return phi.as_basic_value();
-            }
-            if got.is_float_value() {
-                let fty = got.into_float_value().get_type();
-                let phi = self.builder.phi(fty, "nri_fphi");
-                phi.add_incoming(&[(&fty.const_zero(), null_b), (&got.into_float_value(), rec_exit)]);
-                return phi.as_basic_value();
+            // The checker types a runtime-key read of `R | Null` as a union that includes Null, so the result is
+            // always a pointer (boxed or nullable); a scalar here would have no representation for a null receiver.
+            if got.is_int_value() || got.is_float_value() {
+                panic!("codegen: runtime-key index on a nullable sealed record produced an unboxed scalar result ({:?})", result_ty);
             }
             return got;
         }
