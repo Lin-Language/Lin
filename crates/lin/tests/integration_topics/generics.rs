@@ -405,6 +405,25 @@ print(toString(shown([3, 4])))
     assert_eq!(out, vec!["[1, 2]", "[\"3\", \"4\"]"]);
 }
 
+// #542: an `is Int32` arm is dead in the Float64 / Int64 / UInt8 instantiations of a generic; pruning compared only the
+// coarse numeric kind, so the arm survived and codegen failed with a PHI type error.
+#[test]
+fn test_is_numeric_arm_is_pruned_for_other_numeric_instantiations() {
+    let src = r##"import { print } from "std/io"
+val g = <T>(x: T): Int32 =>
+  match x
+    is Int32 => x + 1
+    else => 0
+val a: Int64 = 3
+val b: UInt8 = 4
+print(g(2.5))
+print(g(2))
+print(g(a))
+print(g(b))
+"##;
+    assert_eq!(run(src), vec!["0", "3", "0", "0"]);
+}
+
 // #574: `~x` in a generic `Number` body is typed as the operand, so a specialisation at Int64 / UInt8 computes (and boxes)
 // in that width instead of as Int32 (LLVM verifier failure on `lin_box_int32(i64)`).
 #[test]
