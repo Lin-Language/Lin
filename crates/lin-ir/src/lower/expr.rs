@@ -2288,7 +2288,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 && matches!(key.as_ref(), TypedExpr::StringLit(..))
                 && matches!(key_ty, Type::Str | Type::StrLit(_))
                 && !is_raw_nullable_ptr_expr(object);
+            // A runtime string key on a nullable sealed record (raw or boxed): codegen hands back a fresh +1 box on
+            // every path (the packed record is materialised, the entry cloned; a boxed one tag-dispatches) (#568).
+            let nr_runtime_key = is_nullable_sealed_record(&obj_ty)
+                && !matches!(key.as_ref(), TypedExpr::StringLit(..))
+                && matches!(key_ty, Type::Str | Type::StrLit(_));
             let result_is_fresh_owned = boxed_nr_recv
+                || nr_runtime_key
                 || crate::rc_exact::open_object_sealed_read(&obj_ty, &key_ty, result_type)
                 || matches!(
                 crate::ownership_verify::index_result_convention(&obj_ty, &key_ty),

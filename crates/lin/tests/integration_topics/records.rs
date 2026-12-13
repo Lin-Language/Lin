@@ -689,6 +689,44 @@ print(showf(tl(error("start"), 0)))
     );
 }
 
+// #568: a runtime string key on a nullable sealed record reads the field (it read `null`), and `null` on a null receiver.
+#[test]
+fn test_runtime_key_read_on_a_nullable_sealed_record() {
+    let src = r##"import { print } from "std/io"
+type R = { "a": Int32, "b": String }
+val rn = (i: Int32): R | Null => if i > 0 then { "a": i, "b": "x${i}" } else null
+val r = rn(1)
+val none = rn(0)
+val kb = "b"
+val ka = "a"
+val kz = "zz"
+print(r["b"])
+print(r[kb])
+print(r[ka])
+print(r[kz])
+print(none[kb])
+type S = { "a": Int32, "b": Int32 }
+val sn = (i: Int32): S | Null => if i > 0 then { "a": i, "b": 2 } else null
+val s1 = sn(1)
+val s0 = sn(0)
+val kk = "b"
+val d1: Int32 = s1[kk] ?? 9
+val d0: Int32 = s0[kk] ?? 9
+print(d1)
+print(d0)
+val again = s1[kk]
+val again2: Int32 = s1[kk] ?? 0
+print(again)
+print(again2)
+"##;
+    let expected = vec!["x1", "x1", "1", "null", "null", "2", "9", "2", "2"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
 // #701: a recursive record array assigned to a structurally identical non-recursive alias is a conversion between a
 // packed array and a boxed one, not a pointer copy.
 #[test]
