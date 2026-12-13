@@ -1113,6 +1113,15 @@ pub(crate) fn index_instr_fresh(func: &LinFunction, object: Temp, obj_ty: &Type,
     {
         return true;
     }
+    // A RAW nullable record read through a runtime string key: codegen materialises the record and clones the entry
+    // into a fresh +1 box (`compile_ir_index`, #568).
+    if crate::lower::is_nullable_sealed_record(obj_ty)
+        && func.repr_of(object).nullable_record_fields().is_some()
+        && lin_check::classify::classify(result_ty).is_boxed_union()
+        && matches!(key_ty, Type::Str | Type::StrLit(_))
+    {
+        return true;
+    }
     index_result_fresh(obj_ty, key_ty, result_ty)
 }
 

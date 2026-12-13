@@ -106,14 +106,23 @@ fi
 
 info "extracting"
 tar -xzf "$tmp/lin.tar.gz" -C "$tmp"
-for f in lin lin-lsp liblin_runtime.a liblin_runtime_shared.a; do
+# liblin_runtime_shared.a (the atomic-refcount runtime for thread-spawning programs) only
+# exists in releases cut after v1.3.0, so it is optional: this script is fetched from master
+# but installs the newest stable release, which may predate it.
+for f in lin lin-lsp liblin_runtime.a; do
   [ -f "$tmp/$f" ] || error "archive is missing '$f' — it may be corrupt; try again"
 done
 
 # ---- install --------------------------------------------------------------
 info "installing to $LIB_DIR"
 $SUDO mkdir -p "$LIB_DIR"
-$SUDO cp "$tmp/lin" "$tmp/lin-lsp" "$tmp/liblin_runtime.a" "$tmp/liblin_runtime_shared.a" "$LIB_DIR/"
+$SUDO cp "$tmp/lin" "$tmp/lin-lsp" "$tmp/liblin_runtime.a" "$LIB_DIR/"
+if [ -f "$tmp/liblin_runtime_shared.a" ]; then
+  $SUDO cp "$tmp/liblin_runtime_shared.a" "$LIB_DIR/"
+else
+  # Don't leave a newer install's copy beside an older lin it doesn't match.
+  $SUDO rm -f "$LIB_DIR/liblin_runtime_shared.a"
+fi
 $SUDO chmod +x "$LIB_DIR/lin" "$LIB_DIR/lin-lsp"
 # Linux releases bundle a self-contained link toolchain (lld + static musl, ADR-089) so programs
 # can be built without a system C compiler. Replace any previous copy wholesale.
