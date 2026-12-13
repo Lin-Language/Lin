@@ -200,55 +200,62 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Drop `pair`'s +1: a payload release unless the tag is the scalar's. A packed record that
-    /// other owners still hold is decremented inline; the last reference, an immortal count and a
-    /// shared count go to the runtime.
+    /// other owners still hold is decremented inline; the last reference, an immortal count, a
+    /// shared count and every other object go to the runtime.
     pub(crate) fn fb_release(&mut self, pair: StructValue<'ctx>, s: &Type) {
         self.fb_if_heap(pair, s, |this, pair| {
-            let release_payload = |this: &mut Self, pair: StructValue<'ctx>| {
-                let view = this.fb_view(pair);
-                let f = this.get_or_declare_fn(
-                    "lin_tagged_release_payload",
-                    this.context.void_type().fn_type(&[this.context.ptr_type(inkwell::AddressSpace::default()).into()], false),
-                );
-                this.builder.call(f, &[view.into()], "");
-            };
-            this.fb_if_record(
-                pair,
-                |this, rec| {
-                    let i32_ty = this.context.i32_type();
-                    let llvm_fn = this.builder.get_insert_block().unwrap().get_parent().unwrap();
-                    let rc = this.builder.load(i32_ty, rec, "fb_rel_rc").into_int_value();
-                    // Plain counts 2..IMMORTAL_RC: `rc - 2 < IMMORTAL_RC - 2`, one unsigned compare.
-                    let off = this.builder.int_sub(rc, i32_ty.const_int(2, false), "fb_rel_off");
-                    let held = this.builder.int_compare(
-                        inkwell::IntPredicate::ULT,
-                        off,
-                        i32_ty.const_int(IMMORTAL_RC as u64 - 2, false),
-                        "fb_rel_held",
-                    );
-                    let dec_bb = this.context.append_basic_block(llvm_fn, "fb_rel_dec");
-                    let slow_bb = this.context.append_basic_block(llvm_fn, "fb_rel_slow");
-                    let done_bb = this.context.append_basic_block(llvm_fn, "fb_rel_done");
-                    this.builder.conditional_branch(held, dec_bb, slow_bb);
-                    this.builder.position_at_end(dec_bb);
-                    let dec = this.builder.int_sub(rc, i32_ty.const_int(1, false), "fb_rel_new");
-                    this.builder.store(rec, dec);
-                    this.builder.unconditional_branch(done_bb);
-                    this.builder.position_at_end(slow_bb);
-                    if !this.seal_globals {
-                        // No shared counts in a program that never spawns a thread: a count at or
-                        // above IMMORTAL_RC is immortal, and its release is inert.
-                        let imm = this.builder.int_compare(inkwell::IntPredicate::UGE, rc, i32_ty.const_int(IMMORTAL_RC as u64, false), "fb_rel_imm");
-                        let last_bb = this.context.append_basic_block(llvm_fn, "fb_rel_last");
-                        this.builder.conditional_branch(imm, done_bb, last_bb);
-                        this.builder.position_at_end(last_bb);
-                    }
-                    release_payload(this, pair);
-                    this.builder.unconditional_branch(done_bb);
-                    this.builder.position_at_end(done_bb);
-                },
-                release_payload,
+            let i32_ty = this.context.i32_type();
+            let ptr_ty = this.context.ptr_type(inkwell::AddressSpace::default());
+            let llvm_fn = this.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let rec_bb = this.context.append_basic_block(llvm_fn, "fb_rel_rec");
+            let dec_bb = this.context.append_basic_block(llvm_fn, "fb_rel_dec");
+            let call_bb = this.context.append_basic_block(llvm_fn, "fb_rel_call");
+            let done_bb = this.context.append_basic_block(llvm_fn, "fb_rel_done");
+            let tag = this.fb_tag(pair);
+            let is_rec = this.builder.int_compare(
+                inkwell::IntPredicate::EQ,
+                tag,
+                this.context.i8_type().const_int(TAG_RECORD as u64, false),
+                "fb_is_rec",
             );
+            this.builder.conditional_branch(is_rec, rec_bb, call_bb);
+
+            this.builder.position_at_end(rec_bb);
+            let payload = this.fb_payload(pair);
+            let rec = this.builder.build_int_to_ptr(payload, ptr_ty, "fb_rec_ptr").unwrap();
+            let rc = this.builder.load(i32_ty, rec, "fb_rel_rc").into_int_value();
+            // Plain counts 2..IMMORTAL_RC: `rc - 2 < IMMORTAL_RC - 2`, one unsigned compare.
+            let off = this.builder.int_sub(rc, i32_ty.const_int(2, false), "fb_rel_off");
+            let held = this.builder.int_compare(
+                inkwell::IntPredicate::ULT,
+                off,
+                i32_ty.const_int(IMMORTAL_RC as u64 - 2, false),
+                "fb_rel_held",
+            );
+            if this.seal_globals {
+                this.builder.conditional_branch(held, dec_bb, call_bb);
+            } else {
+                // No shared counts in a program that never spawns a thread: a count at or above
+                // IMMORTAL_RC is immortal, and its release is inert.
+                let rest_bb = this.context.append_basic_block(llvm_fn, "fb_rel_rest");
+                this.builder.conditional_branch(held, dec_bb, rest_bb);
+                this.builder.position_at_end(rest_bb);
+                let imm = this.builder.int_compare(inkwell::IntPredicate::UGE, rc, i32_ty.const_int(IMMORTAL_RC as u64, false), "fb_rel_imm");
+                this.builder.conditional_branch(imm, done_bb, call_bb);
+            }
+
+            this.builder.position_at_end(dec_bb);
+            let dec = this.builder.int_sub(rc, i32_ty.const_int(1, false), "fb_rel_new");
+            this.builder.store(rec, dec);
+            this.builder.unconditional_branch(done_bb);
+
+            this.builder.position_at_end(call_bb);
+            let view = this.fb_view(pair);
+            let f = this.get_or_declare_fn("lin_tagged_release_payload", this.context.void_type().fn_type(&[ptr_ty.into()], false));
+            this.builder.call(f, &[view.into()], "");
+            this.builder.unconditional_branch(done_bb);
+
+            this.builder.position_at_end(done_bb);
         });
     }
 
