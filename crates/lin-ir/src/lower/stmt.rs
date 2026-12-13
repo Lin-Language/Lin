@@ -304,11 +304,20 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             // `...rest` binds a new object with all fields except the destructured ones.
             if let Some(rest_slot) = rest {
                 let rest_ty = Type::TypeVar(u32::MAX);
+                // A raw sum node is a `*SumNode`, not a box or a map: materialise it to a boxed map first, as the
+                // `...rest` of a match arm does (#709).
+                let (rest_src, rest_src_ty) = if crate::repr::sum_type_eligible(&dobj_ty) || is_nullable_sum(&dobj_ty) {
+                    let m = builder.alloc_temp(rest_ty.clone());
+                    builder.emit(Instruction::Coerce { dst: m, src: obj_temp, from_ty: dobj_ty.clone(), to_ty: rest_ty.clone() });
+                    (m, rest_ty.clone())
+                } else {
+                    (obj_temp, dobj_ty.clone())
+                };
                 let dst = builder.alloc_temp(rest_ty.clone());
                 builder.emit(Instruction::ObjectRest {
                     dst,
-                    src: obj_temp,
-                    src_ty: dobj_ty.clone(),
+                    src: rest_src,
+                    src_ty: rest_src_ty,
                     exclude: fields.iter().map(|(name, _, _)| name.clone()).collect(),
                 });
                 builder.slots.insert(*rest_slot, dst);

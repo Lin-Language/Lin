@@ -1,0 +1,605 @@
+arr_arg/Float32	OK 999 | 999 | 2
+arr_arg/Float64	OK 999 | 999 | 2
+arr_arg/Int16	OK 999 | 999 | 32767
+arr_arg/Int64	OK 999 | 999 | 410065408
+arr_arg/Int8	OK 999 | 999 | 127
+arr_arg/UInt32	OK 999 | 4 | -1
+arr_arg/UInt64	OK 999 | 4 | 1410065408
+arr_arg/UInt8	OK 999 | 4 | 255
+arr_direct/Float32	OK [300.0, 0.0] | [300.0, -3.0] | [2.5, 2.5]
+arr_direct/Float64	OK [300.0, 0.0] | [300.0, -3.0] | [2.5, 2.5]
+arr_direct/Int16	OK [300, 0] | [300, -3] | [32767, 32767]
+arr_direct/Int64	OK [300, 0] | [300, -3] | [9000000000, 9000000000]
+arr_direct/Int8	OK [300, 0] | [300, -3] | [127, 127]
+arr_direct/UInt32	OK [300, 0] | [4, 4] | [4294967295, 4294967295]
+arr_direct/UInt64	OK [300, 0] | [4, 4] | [10000000000, 10000000000]
+arr_direct/UInt8	OK [300, 0] | [4, 4] | [255, 255]
+arr_ret/Float32	OK [999, 5] | [999, 5] | [2, 5]
+arr_ret/Float64	OK [999, 5] | [999, 5] | [2, 5]
+arr_ret/Int16	OK [999, 5] | [999, 5] | [32767, 5]
+arr_ret/Int64	OK [999, 5] | [999, 5] | [410065408, 5]
+arr_ret/Int8	OK [999, 5] | [999, 5] | [127, 5]
+arr_ret/UInt32	OK [999, 5] | [4, 5] | [-1, 5]
+arr_ret/UInt64	OK [999, 5] | [4, 5] | [1410065408, 5]
+arr_ret/UInt8	OK [999, 5] | [4, 5] | [255, 5]
+assign_if/Float32	OK 0.0 | 0.0 | 0.0
+assign_if/Float64	OK 0.0 | 0.0 | 0.0
+assign_if/Int16	OK 0 | 0 | 32767
+assign_if/Int64	OK 0 | 0 | 9000000000
+assign_if/Int8	OK 0 | 0 | 127
+assign_if/UInt32	OK 0 | 0 | 4294967295
+assign_if/UInt64	OK 0 | 0 | 10000000000
+assign_if/UInt8	OK 0 | 0 | 255
+callback/Float32	ERR
+callback/Float64	ERR
+callback/Int16	ERR
+callback/Int64	ERR
+callback/Int8	ERR
+callback/UInt32	ERR
+callback/UInt64	ERR
+callback/UInt8	ERR
+callback_top/Float32	OK 6 | 0.0 | -3.0 | 2.5
+callback_top/Float64	OK 6 | 0.0 | -3.0 | 2.5
+callback_top/Int16	OK 6 | 0 | -3 | 32767
+callback_top/Int64	OK 6 | 0 | -3 | 9000000000
+callback_top/Int8	OK 6 | 0 | -3 | 127
+callback_top/UInt32	OK 6 | 0 | 4 | 4294967295
+callback_top/UInt64	OK 6 | 0 | 4 | 10000000000
+callback_top/UInt8	OK 6 | 0 | 4 | 255
+ch15/-	OK 315
+ch17/-	OK 317
+ch3/-	OK 303
+chain20/Float32	OK 320.0 | 320.0 | 22.5
+chain20/Float64	OK 320.0 | 320.0 | 22.5
+chain20/Int16	OK 320 | 320 | 32787
+chain20/Int64	OK 320 | 320 | 9000000020
+chain20/Int8	OK 320 | 320 | 147
+chain20/UInt32	ERR
+chain20/UInt64	ERR
+chain20/UInt8	OK 320 | 24 | 275
+clo_direct/Float32	OK 300.0 | 300.0 | 2.5
+clo_direct/Float64	OK 300.0 | 300.0 | 2.5
+clo_direct/Int16	OK 300 | 300 | 32767
+clo_direct/Int64	OK 300 | 300 | 9000000000
+clo_direct/Int8	OK 300 | 300 | 127
+clo_direct/UInt32	OK 300 | 4 | 4294967295
+clo_direct/UInt64	OK 300 | 4 | 10000000000
+clo_direct/UInt8	OK 300 | 4 | 255
+clo_plus/Float32	OK 301.0 | 301.0 | 3.5
+clo_plus/Float64	OK 301.0 | 301.0 | 3.5
+clo_plus/Int16	OK 301 | 301 | 32768
+clo_plus/Int64	OK 301 | 301 | 9000000001
+clo_plus/Int8	OK 301 | 301 | 128
+clo_plus/UInt32	ERR
+clo_plus/UInt64	ERR
+clo_plus/UInt8	OK 301 | 5 | 256
+cmp_eq_big/Float32	OK false | false | false
+cmp_eq_big/Float64	OK false | false | false
+cmp_eq_big/Int16	OK false | false | false
+cmp_eq_big/Int64	OK false | false | false
+cmp_eq_big/Int8	OK false | false | false
+cmp_eq_big/UInt32	OK false | false | false
+cmp_eq_big/UInt64	OK false | false | false
+cmp_eq_big/UInt8	OK false | false | false
+cmp_lit/Float32	OK false | false | false
+cmp_lit/Float64	OK false | false | false
+cmp_lit/Int16	OK false | false | true
+cmp_lit/Int64	OK false | false | true
+cmp_lit/Int8	OK false | false | true
+cmp_lit/UInt32	OK false | true | true
+cmp_lit/UInt64	OK false | true | true
+cmp_lit/UInt8	OK false | true | true
+cmp_lt_big/Float32	OK true | true | true
+cmp_lt_big/Float64	OK true | true | true
+cmp_lt_big/Int16	OK true | true | true
+cmp_lt_big/Int64	OK true | true | false
+cmp_lt_big/Int8	OK true | true | true
+cmp_lt_big/UInt32	OK true | true | false
+cmp_lt_big/UInt64	OK true | true | false
+cmp_lt_big/UInt8	OK true | true | true
+compound_0/Float32	OK 0 | -3 | 2
+compound_0/Float64	OK 0 | -3 | 2
+compound_0/Int16	OK 0 | -3 | 32767
+compound_0/Int64	OK 0 | -3 | 410065408
+compound_0/Int8	OK 0 | -3 | 127
+compound_0/UInt32	OK 0 | 4 | -1
+compound_0/UInt64	OK 0 | 4 | 1410065408
+compound_0/UInt8	OK 0 | 4 | 255
+compound_n/Float32	OK 1.0 | -2.0 | 3.5
+compound_n/Float64	OK 1.0 | -2.0 | 3.5
+compound_n/Int16	OK 1 | -2 | -32768
+compound_n/Int64	OK 1 | -2 | 9000000001
+compound_n/Int8	OK 1 | -2 | -128
+compound_n/UInt32	OK 1 | 5 | 0
+compound_n/UInt64	OK 1 | 5 | 10000000001
+compound_n/UInt8	OK 1 | 5 | 0
+cr1/-	OK 300
+cr2/-	OK 301
+cr3/-	OK [301, 5]
+cr4/-	OK {"b": 9} | {"b": 200}
+cr5/-	ERR
+cr6/-	OK 7
+cr7/-	ERR
+cr8/-	ERR
+cr9/-	OK [300, null]
+eq_direct/Float32	OK true | true | false
+eq_direct/Float64	OK true | true | false
+eq_direct/Int16	OK true | true | false
+eq_direct/Int64	OK true | true | false
+eq_direct/Int8	OK true | true | false
+eq_direct/UInt32	OK true | false | false
+eq_direct/UInt64	OK true | false | false
+eq_direct/UInt8	OK true | false | false
+eq_lit/Float32	OK false | false | false
+eq_lit/Float64	OK false | false | false
+eq_lit/Int16	OK false | false | false
+eq_lit/Int64	OK false | false | false
+eq_lit/Int8	OK false | false | false
+eq_lit/UInt32	OK false | true | false
+eq_lit/UInt64	OK false | true | false
+eq_lit/UInt8	OK false | true | true
+float_branch/Float32	OK 2.5 | 2.5 | 2.5
+float_branch/Float64	OK 2.5 | 2.5 | 2.5
+float_branch/Int16	OK 2.5 | 2.5 | 32767.0
+float_branch/Int64	OK 2.5 | 2.5 | 9000000000.0
+float_branch/Int8	OK 2.5 | 2.5 | 127.0
+float_branch/UInt32	OK 2.5 | 4.0 | -1.0
+float_branch/UInt64	OK 2.5 | 4.0 | 10000000000.0
+float_branch/UInt8	OK 2.5 | 4.0 | -1.0
+float_op/Float32	OK 0.5 | -2.5 | 3.0
+float_op/Float64	OK 0.5 | -2.5 | 3.0
+float_op/Int16	OK 0.5 | -2.5 | 32767.5
+float_op/Int64	OK 0.5 | -2.5 | 9000000000.5
+float_op/Int8	OK 0.5 | -2.5 | 127.5
+float_op/UInt32	OK 0.5 | 4.5 | -0.5
+float_op/UInt64	OK 0.5 | 4.5 | 10000000000.5
+float_op/UInt8	OK 0.5 | 4.5 | -0.5
+float_op_mul/Float32	OK 0.0 | -6.0 | 5.0
+float_op_mul/Float64	OK 0.0 | -6.0 | 5.0
+float_op_mul/Int16	OK 0.0 | -6.0 | 65534.0
+float_op_mul/Int64	OK 0.0 | -6.0 | 18000000000.0
+float_op_mul/Int8	OK 0.0 | -6.0 | 254.0
+float_op_mul/UInt32	OK 0.0 | 8.0 | -2.0
+float_op_mul/UInt64	OK 0.0 | 8.0 | 20000000000.0
+float_op_mul/UInt8	OK 0.0 | 8.0 | -2.0
+if_lit/Float32	OK 300.0 | 300.0 | 2.5
+if_lit/Float64	OK 300.0 | 300.0 | 2.5
+if_lit/Int16	OK 300 | 300 | 32767
+if_lit/Int64	OK 300 | 300 | 9000000000
+if_lit/Int8	OK 300 | 300 | 127
+if_lit/UInt32	OK 300 | 4 | 4294967295
+if_lit/UInt64	OK 300 | 4 | 10000000000
+if_lit/UInt8	OK 300 | 4 | 255
+if_lit_declI32/Float32	OK 300.0 | 300.0 | 2.5
+if_lit_declI32/Float64	OK 300.0 | 300.0 | 2.5
+if_lit_declI32/Int16	OK 300 | 300 | 32767
+if_lit_declI32/Int64	OK 300 | 300 | 9000000000
+if_lit_declI32/Int8	OK 300 | 300 | 127
+if_lit_declI32/UInt32	OK 300 | 4 | -1
+if_lit_declI32/UInt64	OK 300 | 4 | 1410065408
+if_lit_declI32/UInt8	OK 300 | 4 | 255
+if_lit_declP/Float32	OK 7.0 | 7.0 | 2.5
+if_lit_declP/Float64	OK 7.0 | 7.0 | 2.5
+if_lit_declP/Int16	OK 7 | 7 | 32767
+if_lit_declP/Int64	OK 7 | 7 | 9000000000
+if_lit_declP/Int8	OK 7 | 7 | 127
+if_lit_declP/UInt32	OK 7 | 4 | 4294967295
+if_lit_declP/UInt64	OK 7 | 4 | 10000000000
+if_lit_declP/UInt8	OK 7 | 4 | 255
+if_lit_declP_big/Float32	OK 300.0 | 300.0 | 2.5
+if_lit_declP_big/Float64	OK 300.0 | 300.0 | 2.5
+if_lit_declP_big/Int16	OK 300 | 300 | 32767
+if_lit_declP_big/Int64	OK 300 | 300 | 9000000000
+if_lit_declP_big/Int8	OK 300 | 300 | 127
+if_lit_declP_big/UInt32	OK 300 | 4 | 4294967295
+if_lit_declP_big/UInt64	OK 300 | 4 | 10000000000
+if_lit_declP_big/UInt8	OK 300 | 4 | 255
+if_lit_declP_wrap/Float32	OK 1.0 | 1.0 | 3.5
+if_lit_declP_wrap/Float64	OK 1.0 | 1.0 | 3.5
+if_lit_declP_wrap/Int16	OK 1 | 1 | 32768
+if_lit_declP_wrap/Int64	OK 1 | 1 | 9000000001
+if_lit_declP_wrap/Int8	OK 1 | 1 | 128
+if_lit_declP_wrap/UInt32	ERR
+if_lit_declP_wrap/UInt64	ERR
+if_lit_declP_wrap/UInt8	OK 1 | 5 | 256
+interp_direct/Float32	OK r=300.0 | r=300.0 | r=2.5
+interp_direct/Float64	OK r=300.0 | r=300.0 | r=2.5
+interp_direct/Int16	OK r=300 | r=300 | r=32767
+interp_direct/Int64	OK r=300 | r=300 | r=9000000000
+interp_direct/Int8	OK r=300 | r=300 | r=127
+interp_direct/UInt32	OK r=300 | r=4 | r=4294967295
+interp_direct/UInt64	OK r=300 | r=4 | r=10000000000
+interp_direct/UInt8	OK r=300 | r=4 | r=255
+lit_lit_n/Float32	OK 6.0 | 3.0 | 8.5
+lit_lit_n/Float64	OK 6.0 | 3.0 | 8.5
+lit_lit_n/Int16	OK 6 | 3 | 32773
+lit_lit_n/Int64	OK 6 | 3 | 9000000006
+lit_lit_n/Int8	OK 6 | 3 | 133
+lit_lit_n/UInt32	OK 6 | 10 | 4294967301
+lit_lit_n/UInt64	OK 6 | 10 | 10000000006
+lit_lit_n/UInt8	OK 6 | 10 | 261
+lit_minus/Float32	OK 1.0 | 4.0 | -1.5
+lit_minus/Float64	OK 1.0 | 4.0 | -1.5
+lit_minus/Int16	OK 1 | 4 | -32766
+lit_minus/Int64	OK 1 | 4 | -8999999999
+lit_minus/Int8	OK 1 | 4 | -126
+lit_minus/UInt32	OK 1 | -3 | -4294967294
+lit_minus/UInt64	OK 1 | -3 | -9999999999
+lit_minus/UInt8	OK 1 | -3 | -254
+litonly/Float32	OK 2 | 2 | 1
+litonly/Float64	OK 2 | 2 | 1
+litonly/Int16	OK 2 | 2 | 1
+litonly/Int64	OK 2 | 2 | 1
+litonly/Int8	OK 2 | 2 | 1
+litonly/UInt32	OK 2 | 1 | 1
+litonly/UInt64	OK 2 | 1 | 1
+litonly/UInt8	OK 2 | 1 | 1
+litonly_declP/Float32	OK 2 | 2 | 1
+litonly_declP/Float64	OK 2 | 2 | 1
+litonly_declP/Int16	OK 2 | 2 | 1
+litonly_declP/Int64	OK 2 | 2 | 1
+litonly_declP/Int8	OK 2 | 2 | 1
+litonly_declP/UInt32	OK 2 | 1 | 1
+litonly_declP/UInt64	OK 2 | 1 | 1
+litonly_declP/UInt8	OK 2 | 1 | 1
+litonly_declP_use/Float32	OK 2.0 | -1.0 | 3.5
+litonly_declP_use/Float64	OK 2.0 | -1.0 | 3.5
+litonly_declP_use/Int16	OK 2 | -1 | 32768
+litonly_declP_use/Int64	OK 2 | -1 | 9000000001
+litonly_declP_use/Int8	OK 2 | -1 | 128
+litonly_declP_use/UInt32	OK 2 | 5 | 4294967296
+litonly_declP_use/UInt64	OK 2 | 5 | 10000000001
+litonly_declP_use/UInt8	OK 2 | 5 | 256
+litonly_match/Float32	OK 2 | 2 | 1
+litonly_match/Float64	OK 2 | 2 | 1
+litonly_match/Int16	OK 2 | 2 | 1
+litonly_match/Int64	OK 2 | 2 | 1
+litonly_match/Int8	OK 2 | 2 | 1
+litonly_match/UInt32	OK 2 | 1 | 1
+litonly_match/UInt64	OK 2 | 1 | 1
+litonly_match/UInt8	OK 2 | 1 | 1
+loop_lit/Float32	OK 0 | -9 | 6
+loop_lit/Float64	OK 0 | -9 | 6
+loop_lit/Int16	OK 0 | -9 | 32767
+loop_lit/Int64	OK 0 | -9 | 410065408
+loop_lit/Int8	OK 0 | -9 | 127
+loop_lit/UInt32	OK 0 | 12 | -3
+loop_lit/UInt64	OK 0 | 12 | 1410065408
+loop_lit/UInt8	OK 0 | 12 | 255
+loop_var/Float32	OK 300.0 | 297.0 | 302.5
+loop_var/Float64	OK 300.0 | 297.0 | 302.5
+loop_var/Int16	OK 300 | 297 | -32469
+loop_var/Int64	OK 300 | 297 | 9000000300
+loop_var/Int8	OK 44 | 41 | -85
+loop_var/UInt32	OK 300 | 304 | 299
+loop_var/UInt64	OK 300 | 304 | 10000000300
+loop_var/UInt8	OK 44 | 48 | 43
+map_iflit/Float32	OK [0, 0]
+map_iflit/Float64	OK [0, 0]
+map_iflit/Int16	OK [200, 100]
+map_iflit/Int64	OK [9000000000, 0]
+map_iflit/Int8	OK [100, 100]
+map_iflit/UInt32	OK [200, 100]
+map_iflit/UInt64	OK [10000000000, 0]
+map_iflit/UInt8	OK [200, 100]
+map_lit/Float32	OK [7, 7]
+map_lit/Float64	OK [7, 7]
+map_lit/Int16	OK [7, 7]
+map_lit/Int64	OK [7, 7]
+map_lit/Int8	OK [7, 7]
+map_lit/UInt32	OK [7, 7]
+map_lit/UInt64	OK [7, 7]
+map_lit/UInt8	OK [7, 7]
+map_plus/Float32	OK [3.5, 2.5]
+map_plus/Float64	OK [3.5, 2.5]
+map_plus/Int16	OK [201, 101]
+map_plus/Int64	OK [9000000001, 2]
+map_plus/Int8	OK [101, 101]
+map_plus/UInt32	OK [201, 101]
+map_plus/UInt64	OK [10000000001, 2]
+map_plus/UInt8	OK [201, 101]
+match_arms/Float32	OK 300 | 300 | 2.5
+match_arms/Float64	OK 300 | 300 | 2.5
+match_arms/Int16	OK 300 | 300 | 32767
+match_arms/Int64	OK 300 | 300 | 9000000000
+match_arms/Int8	OK 300 | 300 | 127
+match_arms/UInt32	OK 300 | 4 | 4294967295
+match_arms/UInt64	OK 300 | 4 | 10000000000
+match_arms/UInt8	OK 300 | 4 | 255
+match_arms3/Float32	OK 11 | 12 | 12
+match_arms3/Float64	OK 11 | 12 | 12
+match_arms3/Int16	OK 11 | 12 | 12
+match_arms3/Int64	OK 11 | 12 | 12
+match_arms3/Int8	OK 11 | 12 | 12
+match_arms3/UInt32	OK 11 | 4 | 12
+match_arms3/UInt64	OK 11 | 4 | 12
+match_arms3/UInt8	OK 11 | 4 | 12
+match_lit/Float32	OK 300 | -3.0 | 2.5
+match_lit/Float64	OK 300 | -3.0 | 2.5
+match_lit/Int16	OK 300 | -3 | 32767
+match_lit/Int64	OK 300 | -3 | 9000000000
+match_lit/Int8	OK 300 | -3 | 127
+match_lit/UInt32	OK 300 | 5 | 4294967295
+match_lit/UInt64	OK 300 | 5 | 10000000000
+match_lit/UInt8	OK 300 | 5 | 255
+minmax/Float32	OK [0.0, 300] | [-3.0, 300] | [2.5, 300]
+minmax/Float64	OK [0.0, 300] | [-3.0, 300] | [2.5, 300]
+minmax/Int16	OK [0, 300] | [-3, 300] | [3, 32767]
+minmax/Int64	OK [0, 300] | [-3, 300] | [3, 9000000000]
+minmax/Int8	OK [0, 300] | [-3, 300] | [3, 300]
+minmax/UInt32	OK [0, 300] | [3, 300] | [3, 4294967295]
+minmax/UInt64	OK [0, 300] | [3, 300] | [3, 10000000000]
+minmax/UInt8	OK [0, 300] | [3, 300] | [3, 300]
+minmax2/Float32	OK 1.0 | -2.0 | 3.5
+minmax2/Float64	OK 1.0 | -2.0 | 3.5
+minmax2/Int16	OK 1 | -2 | 32767
+minmax2/Int64	OK 1 | -2 | 9000000001
+minmax2/Int8	OK 1 | -2 | 127
+minmax2/UInt32	OK 1 | 5 | 4294967295
+minmax2/UInt64	OK 1 | 5 | 10000000001
+minmax2/UInt8	OK 1 | 5 | 255
+mul_lit_chain/Float32	OK 2.0 | -4.0 | 7.0
+mul_lit_chain/Float64	OK 2.0 | -4.0 | 7.0
+mul_lit_chain/Int16	OK 2 | -4 | 65536
+mul_lit_chain/Int64	OK 2 | -4 | 18000000002
+mul_lit_chain/Int8	OK 2 | -4 | 256
+mul_lit_chain/UInt32	OK 2 | 10 | 8589934592
+mul_lit_chain/UInt64	OK 2 | 10 | 20000000002
+mul_lit_chain/UInt8	OK 2 | 10 | 512
+mutual/Float32	OK 1 | 1 | 300
+mutual/Float64	OK 1 | 1 | 300
+mutual/Int16	OK 1 | 1 | 32767
+mutual/Int64	OK 1 | 1 | 9000000000
+mutual/Int8	OK 1 | 1 | 127
+mutual/UInt32	OK 1 | 1 | 4294967295
+mutual/UInt64	OK 1 | 1 | 10000000000
+mutual/UInt8	OK 1 | 1 | 255
+neg_branch/Float32	OK -1.0 | -1.0 | 2.5
+neg_branch/Float64	OK -1.0 | -1.0 | 2.5
+neg_branch/Int16	OK -1 | -1 | 32767
+neg_branch/Int64	OK -1 | -1 | 9000000000
+neg_branch/Int8	OK -1 | -1 | 127
+neg_branch/UInt32	OK -1 | 4 | 4294967295
+neg_branch/UInt64	OK -1 | 4 | 10000000000
+neg_branch/UInt8	OK -1 | 4 | 255
+neg_op/Float32	OK -1.0 | -4.0 | 1.5
+neg_op/Float64	OK -1.0 | -4.0 | 1.5
+neg_op/Int16	OK -1 | -4 | 32766
+neg_op/Int64	OK -1 | -4 | 8999999999
+neg_op/Int8	OK -1 | -4 | 126
+neg_op/UInt32	OK -1 | 3 | 4294967294
+neg_op/UInt64	OK -1 | 3 | 9999999999
+neg_op/UInt8	OK -1 | 3 | 254
+neg_op_declP/Float32	OK 1.0 | -2.0 | 3.5
+neg_op_declP/Float64	OK 1.0 | -2.0 | 3.5
+neg_op_declP/Int16	OK 1 | -2 | 32768
+neg_op_declP/Int64	OK 1 | -2 | 9000000001
+neg_op_declP/Int8	OK 1 | -2 | 128
+neg_op_declP/UInt32	OK 1 | 5 | 4294967296
+neg_op_declP/UInt64	OK 1 | 5 | 10000000001
+neg_op_declP/UInt8	OK 1 | 5 | 256
+nest_arg/Float32	OK 301.0 | 301.0 | 3.5
+nest_arg/Float64	OK 301.0 | 301.0 | 3.5
+nest_arg/Int16	OK 301 | 301 | 32768
+nest_arg/Int64	OK 301 | 301 | 9000000001
+nest_arg/Int8	OK 301 | 301 | 128
+nest_arg/UInt32	ERR
+nest_arg/UInt64	ERR
+nest_arg/UInt8	OK 301 | 5 | 256
+nest_arr/Float32	OK [300.0, 0.0] | [300.0, -3.0] | [2.5, 2.5]
+nest_arr/Float64	OK [300.0, 0.0] | [300.0, -3.0] | [2.5, 2.5]
+nest_arr/Int16	OK [300, 0] | [300, -3] | [32767, 32767]
+nest_arr/Int64	OK [300, 0] | [300, -3] | [9000000000, 9000000000]
+nest_arr/Int8	OK [300, 0] | [300, -3] | [127, 127]
+nest_arr/UInt32	OK [300, 0] | [4, 4] | [4294967295, 4294967295]
+nest_arr/UInt64	OK [300, 0] | [4, 4] | [10000000000, 10000000000]
+nest_arr/UInt8	OK [300, 0] | [4, 4] | [255, 255]
+nest_clo/Float32	OK 301.0 | 301.0 | 3.5
+nest_clo/Float64	OK 301.0 | 301.0 | 3.5
+nest_clo/Int16	OK 301 | 301 | 32768
+nest_clo/Int64	OK 301 | 301 | 9000000001
+nest_clo/Int8	OK 301 | 301 | 128
+nest_clo/UInt32	ERR
+nest_clo/UInt64	ERR
+nest_clo/UInt8	OK 301 | 5 | 256
+nest_eq/Float32	OK true | true | false
+nest_eq/Float64	OK true | true | false
+nest_eq/Int16	OK true | true | false
+nest_eq/Int64	OK true | true | false
+nest_eq/Int8	OK true | true | false
+nest_eq/UInt32	OK true | false | false
+nest_eq/UInt64	OK true | false | false
+nest_eq/UInt8	OK true | false | false
+nest_interp/Float32	OK r=300.0 | r=300.0 | r=2.5
+nest_interp/Float64	OK r=300.0 | r=300.0 | r=2.5
+nest_interp/Int16	OK r=300 | r=300 | r=32767
+nest_interp/Int64	OK r=300 | r=300 | r=9000000000
+nest_interp/Int8	OK r=300 | r=300 | r=127
+nest_interp/UInt32	OK r=300 | r=4 | r=4294967295
+nest_interp/UInt64	OK r=300 | r=4 | r=10000000000
+nest_interp/UInt8	OK r=300 | r=4 | r=255
+nest_rec/Float32	OK {"a": 300.0, "b": 0.0} | {"a": 300.0, "b": -3.0} | {"a": 2.5, "b": 2.5}
+nest_rec/Float64	OK {"a": 300.0, "b": 0.0} | {"a": 300.0, "b": -3.0} | {"a": 2.5, "b": 2.5}
+nest_rec/Int16	OK {"a": 300, "b": 0} | {"a": 300, "b": -3} | {"a": 32767, "b": 32767}
+nest_rec/Int64	OK {"a": 300, "b": 0} | {"a": 300, "b": -3} | {"a": 9000000000, "b": 9000000000}
+nest_rec/Int8	OK {"a": 300, "b": 0} | {"a": 300, "b": -3} | {"a": 127, "b": 127}
+nest_rec/UInt32	OK {"a": 300, "b": 0} | {"a": 4, "b": 4} | {"a": 4294967295, "b": 4294967295}
+nest_rec/UInt64	OK {"a": 300, "b": 0} | {"a": 4, "b": 4} | {"a": 10000000000, "b": 10000000000}
+nest_rec/UInt8	OK {"a": 300, "b": 0} | {"a": 4, "b": 4} | {"a": 255, "b": 255}
+nest_tostr/Float32	OK 300.0 | 300.0 | 2.5
+nest_tostr/Float64	OK 300.0 | 300.0 | 2.5
+nest_tostr/Int16	OK 300 | 300 | 32767
+nest_tostr/Int64	OK 300 | 300 | 9000000000
+nest_tostr/Int8	OK 300 | 300 | 127
+nest_tostr/UInt32	OK 300 | 4 | 4294967295
+nest_tostr/UInt64	OK 300 | 4 | 10000000000
+nest_tostr/UInt8	OK 300 | 4 | 255
+nest_val/Float32	OK 600.0 | 600.0 | 5.0
+nest_val/Float64	OK 600.0 | 600.0 | 5.0
+nest_val/Int16	OK 600 | 600 | 65534
+nest_val/Int64	OK 600 | 600 | 18000000000
+nest_val/Int8	OK 600 | 600 | 254
+nest_val/UInt32	ERR
+nest_val/UInt64	ERR
+nest_val/UInt8	OK 600 | 8 | 510
+nested_if/Float32	OK 500.0 | 500.0 | 1.0
+nested_if/Float64	OK 500.0 | 500.0 | 1.0
+nested_if/Int16	OK 500 | 500 | 32767
+nested_if/Int64	OK 500 | 500 | 9000000000
+nested_if/Int8	OK 500 | 500 | 127
+nested_if/UInt32	OK 500 | 1 | 4294967295
+nested_if/UInt64	OK 500 | 1 | 10000000000
+nested_if/UInt8	OK 500 | 1 | 255
+nested_if_inner/Float32	OK 500.0 | 500.0 | 2.5
+nested_if_inner/Float64	OK 500.0 | 500.0 | 2.5
+nested_if_inner/Int16	OK 500 | 500 | 2
+nested_if_inner/Int64	OK 500 | 500 | 2
+nested_if_inner/Int8	OK 500 | 500 | 2
+nested_if_inner/UInt32	OK 500 | 4 | 2
+nested_if_inner/UInt64	OK 500 | 4 | 2
+nested_if_inner/UInt8	OK 500 | 4 | 2
+null_coal/Float32	OK 0.0 | -3.0 | 2.5
+null_coal/Float64	OK 0.0 | -3.0 | 2.5
+null_coal/Int16	OK 0 | -3 | 32767
+null_coal/Int64	OK 0 | -3 | 9000000000
+null_coal/Int8	OK 0 | -3 | 127
+null_coal/UInt32	ERR
+null_coal/UInt64	OK 0 | 4 | 10000000000
+null_coal/UInt8	OK 0 | 4 | 255
+null_join/Float32	OK 0.0 | -3.0 | 2.5
+null_join/Float64	OK 0.0 | -3.0 | 2.5
+null_join/Int16	OK 0 | -3 | 32767
+null_join/Int64	OK 0 | -3 | 9000000000
+null_join/Int8	OK 0 | -3 | 127
+null_join/UInt32	OK 0 | 4 | 4294967295
+null_join/UInt64	OK 0 | 4 | 10000000000
+null_join/UInt8	OK 0 | 4 | 255
+null_ret/Float32	OK null | null | 2.5
+null_ret/Float64	OK null | null | 2.5
+null_ret/Int16	OK null | null | 32767
+null_ret/Int64	OK null | null | 9000000000
+null_ret/Int8	OK null | null | 127
+null_ret/UInt32	OK null | 4 | 4294967295
+null_ret/UInt64	OK null | 4 | 10000000000
+null_ret/UInt8	OK null | 4 | 255
+plus_lit/Float32	OK 1.0 | -2.0 | 3.5
+plus_lit/Float64	OK 1.0 | -2.0 | 3.5
+plus_lit/Int16	OK 1 | -2 | 32768
+plus_lit/Int64	OK 1 | -2 | 9000000001
+plus_lit/Int8	OK 1 | -2 | 128
+plus_lit/UInt32	OK 1 | 5 | 4294967296
+plus_lit/UInt64	OK 1 | 5 | 10000000001
+plus_lit/UInt8	OK 1 | 5 | 256
+rec_arg/Float32	OK 1148829696 | 1148829696 | 1075838976
+rec_arg/Float64	OK 0 | 0 | 0
+rec_arg/Int16	OK 999 | 999 | 32767
+rec_arg/Int64	OK 999 | 999 | 410065408
+rec_arg/Int8	OK 999 | 999 | 127
+rec_arg/UInt32	OK 999 | 4 | -1
+rec_arg/UInt64	OK 999 | 4 | 1410065408
+rec_arg/UInt8	OK 999 | 4 | 255
+rec_ret/Float32	OK {"b": 999} | {"b": 999} | {"b": 2}
+rec_ret/Float64	OK {"b": 999} | {"b": 999} | {"b": 2}
+rec_ret/Int16	OK {"b": 999} | {"b": 999} | {"b": 32767}
+rec_ret/Int64	OK {"b": 999} | {"b": 999} | {"b": 410065408}
+rec_ret/Int8	OK {"b": 999} | {"b": 999} | {"b": 127}
+rec_ret/UInt32	OK {"b": 999} | {"b": 4} | {"b": -1}
+rec_ret/UInt64	OK {"b": 999} | {"b": 4} | {"b": 1410065408}
+rec_ret/UInt8	OK {"b": 999} | {"b": 4} | {"b": 255}
+rec_ret_P/Float32	OK {"b": 9.0} | {"b": 9.0} | {"b": 2.5}
+rec_ret_P/Float64	OK {"b": 9.0} | {"b": 9.0} | {"b": 2.5}
+rec_ret_P/Int16	OK {"b": 9} | {"b": 9} | {"b": 32767}
+rec_ret_P/Int64	OK {"b": 9} | {"b": 9} | {"b": 9000000000}
+rec_ret_P/Int8	OK {"b": 9} | {"b": 9} | {"b": 127}
+rec_ret_P/UInt32	OK {"b": 9} | {"b": 4} | {"b": 4294967295}
+rec_ret_P/UInt64	OK {"b": 9} | {"b": 4} | {"b": 10000000000}
+rec_ret_P/UInt8	OK {"b": 9} | {"b": 4} | {"b": 255}
+recur/Float32	OK 0.0 | 0.0 | 4.5
+recur/Float64	OK 0.0 | 0.0 | 4.5
+recur/Int16	OK 0 | 0 | 32767
+recur/Int64	OK 0 | 0 | 9000000000
+recur/Int8	OK 0 | 0 | 127
+recur/UInt32	OK 0 | 10 | 4294967295
+recur/UInt64	OK 0 | 10 | 10000000000
+recur/UInt8	OK 0 | 10 | 255
+recur_lit/Float32	ERR
+recur_lit/Float64	OK 300 | 300 | 300
+recur_lit/Int16	ERR
+recur_lit/Int64	OK 300 | 300 | 300
+recur_lit/Int8	ERR
+recur_lit/UInt32	ERR
+recur_lit/UInt64	ERR
+recur_lit/UInt8	ERR
+reduce0/Float32	ERR
+reduce0/Float64	ERR
+reduce0/Int16	OK 300
+reduce0/Int64	ERR
+reduce0/Int8	OK 200
+reduce0/UInt32	OK 300
+reduce0/UInt64	ERR
+reduce0/UInt8	OK 300
+reduce0f/Float32	OK 4.0
+reduce0f/Float64	OK 4.0
+reduce0f/Int16	OK 300.0
+reduce0f/Int64	OK 9000000001.0
+reduce0f/Int8	OK 200.0
+reduce0f/UInt32	OK 300.0
+reduce0f/UInt64	OK 10000000001.0
+reduce0f/UInt8	OK 300.0
+reduce_count/Float32	OK 2
+reduce_count/Float64	OK 2
+reduce_count/Int16	OK 2
+reduce_count/Int64	OK 2
+reduce_count/Int8	OK 2
+reduce_count/UInt32	OK 2
+reduce_count/UInt64	OK 2
+reduce_count/UInt8	OK 2
+ret_lit_declP/Float32	OK 5 | 5 | 5
+ret_lit_declP/Float64	OK 5 | 5 | 5
+ret_lit_declP/Int16	OK 5 | 5 | 5
+ret_lit_declP/Int64	OK 5 | 5 | 5
+ret_lit_declP/Int8	OK 5 | 5 | 5
+ret_lit_declP/UInt32	OK 5 | 5 | 5
+ret_lit_declP/UInt64	OK 5 | 5 | 5
+ret_lit_declP/UInt8	OK 5 | 5 | 5
+tostr_direct/Float32	OK 300.0 | 300.0 | 2.5
+tostr_direct/Float64	OK 300.0 | 300.0 | 2.5
+tostr_direct/Int16	OK 300 | 300 | 32767
+tostr_direct/Int64	OK 300 | 300 | 9000000000
+tostr_direct/Int8	OK 300 | 300 | 127
+tostr_direct/UInt32	OK 300 | 4 | 4294967295
+tostr_direct/UInt64	OK 300 | 4 | 10000000000
+tostr_direct/UInt8	OK 300 | 4 | 255
+two_params/Float32	OK 2.5 | 0.0 | 0.0
+two_params/Float64	OK 2.5 | 0.0 | 0.0
+two_params/Int16	OK 32767 | 0 | 0
+two_params/Int64	OK 9000000000 | 0 | 0
+two_params/Int8	OK 127 | 0 | 0
+two_params/UInt32	OK 4294967295 | 0 | 0
+two_params/UInt64	OK 10000000000 | 0 | 0
+two_params/UInt8	OK 255 | 0 | 0
+two_params2/Float32	OK 2.5 | 302.5 | 300.0
+two_params2/Float64	OK 2.5 | 302.5 | 300.0
+two_params2/Int16	OK 32767 | -32469 | 300
+two_params2/Int64	OK 9000000000 | 9000000300 | 300
+two_params2/Int8	OK 127 | -85 | 44
+two_params2/UInt32	OK 4294967295 | 299 | 300
+two_params2/UInt64	ERR
+two_params2/UInt8	OK 255 | 43 | 44
+under_plus/Float32	OK 1001.0 | 1001.0 | 1001.0
+under_plus/Float64	OK 1001.0 | 1001.0 | 1001.0
+under_plus/Int16	OK 1001 | 1001 | 32768
+under_plus/Int64	OK 1001 | 1001 | 9000000001
+under_plus/Int8	OK 1001 | 1001 | 128
+under_plus/UInt32	ERR
+under_plus/UInt64	ERR
+under_plus/UInt8	OK 1001 | 5 | 256
+x4/-	OK 600
+xmod/Float32	OK [600.0, 600.0, 301.0] | [600.0, 600.0, 301.0] | [5.0, 5.0, 3.5]
+xmod/Float64	OK [600.0, 600.0, 301.0] | [600.0, 600.0, 301.0] | [5.0, 5.0, 3.5]
+xmod/Int16	OK [600, 600, 301] | [600, 600, 301] | [65534, 65534, 32768]
+xmod/Int64	OK [600, 600, 301] | [600, 600, 301] | [18000000000, 18000000000, 9000000001]
+xmod/Int8	OK [600, 600, 301] | [600, 600, 301] | [254, 254, 128]
+xmod/UInt32	ERR
+xmod/UInt64	ERR
+xmod/UInt8	OK [600, 600, 301] | [8, 8, 5] | [510, 510, 256]

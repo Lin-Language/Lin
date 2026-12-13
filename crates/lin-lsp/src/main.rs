@@ -1124,7 +1124,7 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     // here, and every real module's tag is a hash of a `.lin` path, so this cannot collide) and
     // every import's tag/declarations are registered, so same-named types from different modules
     // are distinguished exactly as `lin check` distinguishes them (#211, #268).
-    checker.module_tag = Type::module_tag_for("<buffer>");
+    checker.set_module_tag_avoiding(Type::module_tag_for("<buffer>"), imported.values().map(|m| m.generic_tv_base));
     checker.import_module_tags = imported.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
     checker.seed_foreign_decls(imported.values().flat_map(|m| m.decls.iter()));
     checker.import_types = import_type_map;
@@ -1534,7 +1534,7 @@ fn pre_resolve_imports_in(
             }
 
             let mut checker = Checker::new();
-            checker.module_tag = tag;
+            checker.set_module_tag_avoiding(tag, cache.values().map(|m| m.generic_tv_base));
             checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
             checker.seed_foreign_decls(cache.values().flat_map(|m| m.decls.iter()));
             checker.import_types = import_type_map;
@@ -2503,6 +2503,14 @@ fn strict_param_accepts(receiver_ty: &str, param_ty: &str) -> bool {
         r = ri.trim_end();
         p = pi.trim_end();
     }
+    // `Asserter<T>` is a generic alias, so signatures render it expanded (`{ "value": T }`) and `expect(x)` renders as
+    // `{ "value": Int32 }`: both are the asserter.
+    let asserter = |t: &str| {
+        let t = t.trim();
+        if t.starts_with("{ \"value\": ") && t.ends_with(" }") && t.matches("\": ").count() == 1 { "Asserter".to_string() } else { t.to_string() }
+    };
+    let (r, p) = (asserter(r), asserter(p));
+    let (r, p) = (r.as_str(), p.as_str());
     const BUILTIN: &[&str] = &[
         "String", "Boolean", "Null", "Number", "Error", "Int8", "Int16", "Int32", "Int64", "UInt8",
         "UInt16", "UInt32", "UInt64", "Float32", "Float64", "Iterator", "Iterable", "Function",
@@ -3453,7 +3461,7 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     let mut checker = Checker::new();
     // Same declaration identity as lin-compile (a stdlib module's tag is the hash of its `std/...`
     // path), so same-named types from different modules stay distinct (ADR-132).
-    checker.module_tag = Type::module_tag_for(module_id);
+    checker.set_module_tag_avoiding(Type::module_tag_for(module_id), cache.values().map(|m| m.generic_tv_base));
     checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
     checker.import_types = import_type_map;
     // Trusted stdlib: it legitimately references `lin_*` intrinsics and forwards Json (ADR-060).

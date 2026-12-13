@@ -89,6 +89,11 @@ test("sorts ascending", () =>
 | `.toFail()` | `value` has shape `{ "type": "failure", ... }` |
 | `.toFailWith(msg)` | `value` is `{ "type": "failure", "error": msg }` |
 
+Matchers are typed by the value under test. `expect(x)` is an `Asserter<T>` where `T` is the type of `x`, so
+`.toBe(expected)` requires `expected` to have that type (`expect(count).toBe("3")` over an `Int32` is a compile
+error rather than a test that can never pass), and `.toSatisfy(pred)` takes a `(T) => Boolean`. A value that may
+be absent is checked with `.toBeNull()`; `.toBe(null)` only type-checks when `T` includes `Null`.
+
 `toSatisfy` is the escape hatch for anything else — pass a predicate, including one
 that uses a `has` pattern to inspect a union shape:
 

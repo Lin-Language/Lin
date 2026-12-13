@@ -100,12 +100,13 @@ pub enum TaggedOutcome {
 
 /// Wrap a byte slice into a freshly-owned flat `UInt8[]` tagged array (`TaggedVal*(TAG_ARRAY)`).
 unsafe fn bytes_to_u8_array(bytes: &[u8]) -> *mut u8 {
-    use crate::array::{lin_flat_array_alloc_u8, lin_flat_array_push_u8};
+    use crate::array::lin_flat_array_alloc_u8;
     use crate::tagged::{alloc_tagged, TAG_ARRAY};
     let arr = lin_flat_array_alloc_u8(bytes.len().max(1) as u64);
-    for b in bytes {
-        lin_flat_array_push_u8(arr, *b);
+    if !bytes.is_empty() {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*arr).data as *mut u8, bytes.len());
     }
+    (*arr).len = bytes.len() as u64;
     alloc_tagged(TAG_ARRAY, arr as u64)
 }
 
@@ -3625,10 +3626,10 @@ unsafe fn record_to_object_cached(keys: &[*mut crate::string::LinString], row: &
 /// Build a projected `{ String: String }` LinMap from `(row_index, interned_key)` pairs.
 /// Only the selected columns are materialized; others are never allocated.
 unsafe fn record_to_object_projected(proj: &[(usize, *mut crate::string::LinString)], row: &[Vec<u8>]) -> *mut u8 {
-    use crate::map::{lin_map_alloc, lin_map_set};
+    use crate::map::{lin_map_alloc_str_values, lin_map_set};
     use crate::string::{intern_csv_field_in, with_csv_intern_table};
     use crate::tagged::{alloc_tagged, TAG_MAP, TAG_STR, TaggedVal};
-    let map = lin_map_alloc(proj.len().max(1) as u32, 0);
+    let map = lin_map_alloc_str_values(proj.len().max(1) as u32);
     // Borrow the intern table ONCE for the whole row, not once per field.
     with_csv_intern_table(|tbl| {
         for &(row_idx, k) in proj {

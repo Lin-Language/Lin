@@ -130,6 +130,8 @@ pub enum Repr {
     /// boxed `TaggedVal*`. Only assigned by [`mark_flat_nullable`], which proves every definition
     /// can produce the aggregate and every use can consume it.
     FlatNullable { scalar: Type },
+    /// A `Scalar | Object` temp held as the `{ i8 tag, i64 payload }` pair (see `flat_box`).
+    FlatBox { scalar: Type },
     /// No value (e.g. unreachable / never-defined temp).
     Bottom,
 }
@@ -138,6 +140,10 @@ impl Repr {
     /// True iff this temp is held as the flat `{ i1, i64 }` nullable-scalar aggregate.
     pub fn is_flat_nullable(&self) -> bool {
         matches!(self, Repr::FlatNullable { .. })
+    }
+
+    pub fn is_flat_box(&self) -> bool {
+        matches!(self, Repr::FlatBox { .. })
     }
 
     /// The fail-safe representation: a boxed opaque value. Anything not proven otherwise is this.
@@ -2812,6 +2818,7 @@ fn repr_kind(r: &Repr) -> String {
         Repr::Boxed(_) => "Boxed".into(),
         Repr::FlatScalar(s) => format!("FlatScalar({:?})", s),
         Repr::FlatNullable { .. } => "FlatNullable".into(),
+        Repr::FlatBox { .. } => "FlatBox".into(),
         Repr::Bottom => "Bottom".into(),
     }
 }

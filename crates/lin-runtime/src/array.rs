@@ -222,7 +222,7 @@ pub unsafe extern "C" fn lin_array_free(arr: *mut LinArray) {
 /// old elements. A frozen `src` is never mutated: `fresh` is returned as the copy.
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_adopt_contents(src: *mut LinArray, fresh: *mut LinArray) -> *mut LinArray {
-    if src.is_null() || fresh.is_null() || src == fresh || crate::string::rc_is_frozen((*src).refcount) {
+    if src.is_null() || fresh.is_null() || src == fresh || crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) {
         return fresh;
     }
     core::mem::swap(&mut (*src).elem_tag, &mut (*fresh).elem_tag);
@@ -235,7 +235,7 @@ pub unsafe extern "C" fn lin_array_adopt_contents(src: *mut LinArray, fresh: *mu
     core::mem::swap(&mut (*src).elem_drop, &mut (*fresh).elem_drop);
     lin_array_release(fresh);
     #[cfg(feature = "shared-rc")]
-    if crate::frozen::is_shared_rc((*src).refcount) {
+    if crate::frozen::is_shared_rc(crate::string::rc_peek(&(*src).refcount)) {
         crate::frozen::promote_array_elements(src);
     }
     crate::string::rc_inc!(src as *mut u32);
@@ -435,7 +435,7 @@ pub unsafe extern "C" fn lin_sealed_array_push_struct_retaining(arr: *mut LinArr
     std::ptr::copy_nonoverlapping(obj.add(crate::sealed::SEALED_HEADER), slot, stride as usize);
     // Immortal early-out: if the source struct is frozen (IMMORTAL_RC), frozen() guarantees all
     // descendants are also immortal, so every per-field retain would be a no-op. Skip the walk.
-    if crate::string::rc_not_frozen(*(obj as *const u32)) {
+    if crate::string::rc_not_frozen(crate::string::rc_peek(obj as *const u32)) {
         crate::sealed::retain_sealed_payload_fields(slot, desc);
     }
     #[cfg(feature = "shared-rc")]
@@ -461,7 +461,7 @@ pub unsafe extern "C" fn lin_sealed_array_set(arr: *mut LinArray, idx: i64, obj:
     std::ptr::copy_nonoverlapping(obj.add(crate::sealed::SEALED_HEADER), slot, stride as usize);
     // Immortal early-out: if the source struct is frozen, all its heap-field payloads are also
     // immortal (frozen() is deep), so every per-field retain would be a no-op. Skip the walk.
-    if crate::string::rc_not_frozen(*(obj as *const u32)) {
+    if crate::string::rc_not_frozen(crate::string::rc_peek(obj as *const u32)) {
         crate::sealed::retain_sealed_payload_fields(slot, desc);
     }
     #[cfg(feature = "shared-rc")]
@@ -2386,6 +2386,34 @@ pub unsafe extern "C" fn lin_flat_array_eq_i64(a: *const LinArray, b: *const Lin
     if len != (*b).len { return 0; }
     let da = (*a).data as *const i64;
     let db = (*b).data as *const i64;
+    for i in 0..len as usize {
+        if *da.add(i) != *db.add(i) { return 0; }
+    }
+    1
+}
+
+/// Flat f32 array equality: element-wise IEEE `==` (so `NaN` never equals itself, like the scalar `==`).
+#[no_mangle]
+pub unsafe extern "C" fn lin_flat_array_eq_f32(a: *const LinArray, b: *const LinArray) -> u8 {
+    if a.is_null() || b.is_null() { return (a == b) as u8; }
+    let len = (*a).len;
+    if len != (*b).len { return 0; }
+    let da = (*a).data as *const f32;
+    let db = (*b).data as *const f32;
+    for i in 0..len as usize {
+        if *da.add(i) != *db.add(i) { return 0; }
+    }
+    1
+}
+
+/// Flat f64 array equality: element-wise IEEE `==`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_flat_array_eq_f64(a: *const LinArray, b: *const LinArray) -> u8 {
+    if a.is_null() || b.is_null() { return (a == b) as u8; }
+    let len = (*a).len;
+    if len != (*b).len { return 0; }
+    let da = (*a).data as *const f64;
+    let db = (*b).data as *const f64;
     for i in 0..len as usize {
         if *da.add(i) != *db.add(i) { return 0; }
     }

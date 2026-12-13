@@ -688,6 +688,51 @@ type ParseInt32Result = Result<Int32, String>
 
 **Inferring a type parameter inside a union.** When a parameter's type is a union of a type variable and concrete members (`T | Null`, `T | Error`, `(T | Null)[]`) and the argument is a union, the concrete members the two share cancel first and the variable binds the rest (ADR-129): `compact<T>(arr: (T | Null)[]): T[]` applied to an `(Int32 | Null)[]` binds `T = Int32`, and `<T>(x: T | String): T` applied to an `Int32 | String` binds `T = Int32`. With nothing shared, the variable binds the whole argument type.
 
+**A generic function body must be valid for every instantiation (ADR-141, #508).** Inside its own
+body, a type parameter `T` stands for *any* type the caller may choose. So the body may pass a `T`
+value where the target is that same `T` (a `T`, `T | Null` or `(T) => U` parameter of a generic
+callee, a `T`-typed field), `AnyVal`, or another generic function; compare it with `==`/`!=`, or
+order two values of the same `T`. It is a compile error to use a `T` as anything else: a concrete
+type, a different type parameter, or `T[]`; to use a concrete value (a literal, a default) as a `T`;
+to apply any other operator to it; or to call it. A `Number` parameter (§3.2) permits arithmetic,
+and widens into a concrete integer target (contextual integer widening, §21, ADR-096). These errors are
+reported at the generic definition:
+
+```txt
+val f = (r: { "a": Int32 | Null }): Int32 => r["a"] ?? 0
+val g = <T>(x: T): Int32 => f(x)               // error: `T` can be any type, `f` wants a record
+val h = <T>(x: T): Int32 => x + 1              // error: `+` on an unbounded type parameter
+val n = <T>(x: T): T => 1                      // error: the caller chooses `T`, `1` is an `Int32`
+val k = (x: Number): Number => x + 1           // ok: the `Number` bound permits arithmetic
+val m = <T>(x: T): T | Null => x               // ok: the target is generic
+```
+
+As a backstop, `lin build` re-checks every specialisation after its type parameters are
+substituted (call arguments, returns, bindings, literal entries, branches, operator operands and
+numeric conversions). A specialisation that does not type-check is a compile error at the call that
+instantiates it, naming the type arguments, so an instantiation that is ill-typed at one of those
+points never reaches code generation: with `val f = (x: Number): Int32 => x`, `f(2)` builds but
+`f(2.5)` is an error, because a `Float64` has no conversion to `Int32`. The numeric rules are
+those of §21 applied at the instantiated types: a value only flows into a slot it widens into
+losslessly, so `f(big)` with `big: Int64` is an error too (implicit narrowing), at every call that
+instantiates it. Arithmetic itself still runs at its operands' width and wraps (§21, ADR-096).
+The re-check does not retype literals. They keep the type the generic body gave them, so
+`if n > 0 then n else 300` is still an `Int32` join. A mismatch that comes only from a literal
+is not reported (an `if`/`match` result type chosen by a literal branch, or an integer literal
+operand's widening). An
+ordering (`<`, `<=`, `>`, `>=`) between two values of one type parameter is an error for an
+instantiation at a type that has no ordering (§28.10: only numbers and strings are ordered), so
+`sort`/`min` over a record or array element type is rejected rather than answering meaninglessly.
+A `match` arm that cannot apply to an instantiation (`is Int32` when `T = String`) is
+dropped from it. Indexing, field access, destructuring and spreading (`{ ...x }`, `[...xs]`) a `T`
+remain dynamic, as on `AnyVal`: `x["a"]` on a `T` that is not a record yields `null`, and a spread
+copies whatever entries the instantiated value has.
+
+Outside its own body, a type parameter is not rigid: passing a generic function by name where a
+concrete function type is expected instantiates it there (ADR-134), and an argument-less type
+parameter left over at a call (`E` in `val r: Result<Int32, String> = ok(1)`) is inferred from the
+context as before.
+
 ### 5.7 Type Expression Precedence
 
 Type-expression operators bind in this order, tightest first:
@@ -2280,7 +2325,7 @@ Numeric values automatically widen between numeric types when used in arithmetic
 
 **Contextual integer widening.** Without a type context, arithmetic on two same-width narrow operands is computed at that width, so `a - b` over `UInt8` values wraps on underflow (`1 - 5 = 252`). But when an integer arithmetic expression (`+ - * / %`, and unary `-`) is *checked against* an expected integer type that is wider than the operands, or signed while the operands are unsigned, its operands are widened to the expected type **first** and the arithmetic is computed in that type. This applies recursively into sub-expressions, through `if`/`match` arms and blocks, and below a root that already has (or exceeds) the expected type, so `(a - b) * 2` in an `Int32` slot computes entirely in `Int32`, as does `153 * month + day` in an `Int64` slot with `month: UInt8`. Inside an instantiated generic function it applies to call arguments, to a concrete declared return type, and to annotated `val`/`var` bindings, reassignments, record/array literal entries and indexed stores (`arr[i] = x - y`) of a concrete integer type (`val d: Int64 = x - y` with `x, y: Number` instantiated as `UInt8` is `-3`); only an unannotated binding or a `Number`-var return, whose type is derived from the body, stays narrow. Arguments to the std/number cast functions (`toUInt8`…`toUInt64`, `toInt8`…`toInt64`, `toFloat32/64`) are never widened, so a cast sees its argument at the argument's own width. The expected type comes from a `val`/`var` annotation, a function's declared return, a lambda's expected return (e.g. a `sort` comparator's `Int32`), or a call argument's parameter type. Consequently `val d: Int32 = a - b` with `UInt8` `a = 1`, `b = 4` is `-3`, and a comparator `([a, x], [b, y]) => y - x` over `UInt8` values sorts correctly. Where the expected type is the narrow type itself (`val c: UInt8 = a - b`) or there is no expected type (`val x = a - b`), the arithmetic keeps its narrow, wrapping semantics — byte maths and checksums are unaffected. Only arithmetic nodes are rewritten: a non-arithmetic operand (a call, field read, bitwise or shift expression) is widened as a value, not recomputed. (ADR-096. The former unsigned-subtraction warning is removed: wherever it would have fired, the arithmetic is now widened.)
 
-Explicit narrowing — assigning a wider numeric to a narrower one, or any floating-point to an integer — requires an explicit cast via stdlib and is a runtime error if the value cannot be represented exactly (for the float→int casts). Implicit narrowing is a compile-time error.
+Explicit narrowing — assigning a wider numeric to a narrower one, or any floating-point to an integer — requires an explicit cast via stdlib and is a runtime error if the value cannot be represented exactly (for the float→int casts). Implicit narrowing is a compile-time error. This includes generic `Number` code once it is instantiated (§5.6, ADR-141): `(x: Number): Int32 => x` builds for an `Int32` or narrower argument but is an error at the call that passes an `Int64`, `UInt32`, `Float64` …, as is passing such an `x` on to an `Int32` parameter. The lossless widenings are: an integer into an integer of the same signedness and no smaller width, an unsigned integer into a strictly wider signed one, any integer into a float, and a float into a float of no smaller width. Signed into unsigned (`Int32` into `UInt64`), `UInt64` into `Int64`, and `Float64` into `Float32` are narrowings.
 
 The explicit-narrowing mechanism is a family of `std/number` cast functions, each truncating to the named width with two's-complement (`as`-cast) semantics:
 

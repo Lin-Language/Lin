@@ -460,6 +460,19 @@ pub(crate) fn lower_call(
         }
     }
 
+    // A call of a capture-free local function `val` by name, from this function or a function nested in it, is a
+    // direct call: no closure value, boxed wrapper or per-argument boxing.
+    if let TypedExpr::LocalGet { slot, .. } = func {
+        if !partial {
+            if let Some(sc) = builder.local_direct_fns.get(slot).cloned() {
+                let own = builder.self_call.as_ref().is_some_and(|own| own.slot == *slot);
+                if !own && args.len() == sc.params.len() {
+                    return lower_self_call(&sc, args, result_type, builder, ctx);
+                }
+            }
+        }
+    }
+
     // A local function `val` calling itself outside tail position: it is not in its own env, so call
     // it directly (#736). A self TAIL call is the TCO jump below.
     if let TypedExpr::LocalGet { slot, .. } = func {

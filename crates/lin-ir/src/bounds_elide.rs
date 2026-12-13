@@ -263,32 +263,76 @@ fn collect_global_array_lengths_with_globals(
 // ---------------------------------------------------------------------------
 
 fn collect_initial_nonneg_params(module: &LinModule) -> HashMap<FuncId, Vec<bool>> {
-    // Collect all INDIRECT call targets (called via a temp, not a Direct FuncId).
-    // If a function is ever called indirectly, we can't guarantee the args are nonneg.
+    // A function whose value escapes can be called from anywhere with any argument, so the `Direct`
+    // calls seen here say nothing about its parameters: another module's higher-order function, or a
+    // closure stored in a record or array, may call it with a negative index. A top-level function's
+    // closure is also built once for its global slot; that alone is not an escape, but a read of the
+    // slot (`GlobalValGet`) or any other use of the closure temp is.
     let indirect_targets: HashSet<FuncId> = {
-        // Find temps that hold a function value that is then called via Indirect.
-        // We approximate: a FuncId is "indirectly called" if it appears in a MakeClosure
-        // AND there is an Indirect call anywhere that could reach it.
-        // For simplicity: if ANY indirect calls exist in a function, treat all of that
-        // function's local MakeClosure targets as potentially indirectly called.
-        // This is conservative but correct.
         let mut targets = HashSet::new();
+        let mut slot_of: HashMap<usize, FuncId> = HashMap::new();
         for func in &module.functions {
-            // Find all Indirect calls in this function.
-            let has_indirect = func.blocks.iter()
-                .flat_map(|b| b.instructions.iter())
-                .any(|i| matches!(i, Instruction::Call { callee: CallTarget::Indirect(_), .. }));
-            if has_indirect {
-                // Any MakeClosure FuncId in this function could be the indirect callee.
-                for block in &func.blocks {
-                    for instr in &block.instructions {
-                        if let Instruction::MakeClosure { func: fid, .. } = instr {
+            let mut closure_of: HashMap<Temp, FuncId> = HashMap::new();
+            for block in &func.blocks {
+                for instr in &block.instructions {
+                    if let Instruction::MakeClosure { dst, func: fid, .. } = instr {
+                        closure_of.insert(*dst, *fid);
+                    }
+                }
+            }
+            if closure_of.is_empty() {
+                continue;
+            }
+            for block in &func.blocks {
+                for instr in &block.instructions {
+                    if let Instruction::GlobalValSet { slot, value, .. } = instr {
+                        if let Some(fid) = closure_of.get(value) {
+                            slot_of.insert(*slot, *fid);
+                            continue;
+                        }
+                    }
+                    if matches!(instr, Instruction::DebugDeclare { .. } | Instruction::Release { .. } | Instruction::Retain { .. }) {
+                        continue;
+                    }
+                    let (uses, _) = crate::liveness::instr_use_def(instr);
+                    for u in uses {
+                        if let Some(fid) = closure_of.get(&u) {
                             targets.insert(*fid);
                         }
                     }
                 }
             }
         }
+        for func in &module.functions {
+            for block in &func.blocks {
+                for instr in &block.instructions {
+                    if let Instruction::GlobalValGet { slot, .. } = instr {
+                        if let Some(fid) = slot_of.get(slot) {
+                            targets.insert(*fid);
+                        }
+                    }
+                }
+            }
+        }
+        let mut named: HashSet<&str> = HashSet::new();
+        for func in &module.functions {
+            for block in &func.blocks {
+                for instr in &block.instructions {
+                    if let Instruction::MakeNamedClosure { sym, .. } = instr {
+                        named.insert(sym.as_str());
+                    }
+                }
+            }
+        }
+        for func in &module.functions {
+            if func.name.as_deref().is_some_and(|n| named.contains(n)) {
+                targets.insert(func.id);
+            }
+        }
+        for desc in module.default_descriptors.values() {
+            targets.extend(desc.entries.iter().copied());
+        }
+        targets.extend(module.default_descriptors.keys().copied());
         targets
     };
 

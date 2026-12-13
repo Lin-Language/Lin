@@ -126,10 +126,10 @@ pub(crate) unsafe fn freeze_string(s: *mut LinString) {
     // optimisation: compile-time string literals are now emitted as constant `LinString` globals in
     // READ-ONLY rodata (with refcount already == IMMORTAL_RC; see codegen `compile_string_lit`).
     // Writing their refcount would segfault. An already-immortal string needs no sealing anyway.
-    if !s.is_null() && !already_sealed((*s).refcount) {
+    if !s.is_null() && !already_sealed(crate::string::rc_peek(&(*s).refcount)) {
         note_global_node(s as usize);
         let rc = &mut (*s).refcount as *mut u32;
-        set_sealed_rc(rc, seal_rc_for(*rc));
+        set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
     }
 }
 
@@ -162,7 +162,7 @@ pub(crate) fn already_sealed(rc: u32) -> bool {
 /// For 0xFD pointer-backed sealed-record arrays: REPACK to 0xFE inline before sealing (see
 /// module-level doc for rationale and sequence).
 pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
-    if arr.is_null() || already_sealed((*arr).refcount) {
+    if arr.is_null() || already_sealed(crate::string::rc_peek(&(*arr).refcount)) {
         return; // null or already frozen (also breaks any accidental sharing/cycle)
     }
     // Repack 0xFD → 0xFE BEFORE setting IMMORTAL_RC: the repack modifies the array header
@@ -233,12 +233,12 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
         // Fall through: the elements' heap fields were frozen above; seal the array header.
         note_global_node(arr as usize);
         let rc = &mut (*arr).refcount as *mut u32;
-        set_sealed_rc(rc, seal_rc_for(*rc));
+        set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
         return;
     }
     note_global_node(arr as usize);
     let rc = &mut (*arr).refcount as *mut u32;
-    set_sealed_rc(rc, seal_rc_for(*rc));
+    set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
     if (*arr).elem_tag == 0xFF {
         let len = (*arr).len as usize;
         for i in 0..len {
@@ -395,12 +395,12 @@ unsafe fn freeze_slot(slot: crate::sealed::Slot) {
 
 /// Recursively seal a `LinMap` (string-keyed open object, TAG_MAP) immortal.
 pub(crate) unsafe fn freeze_map(map: *mut LinMap) {
-    if map.is_null() || already_sealed((*map).refcount) {
+    if map.is_null() || already_sealed(crate::string::rc_peek(&(*map).refcount)) {
         return;
     }
     note_global_node(map as usize);
     let rc = &mut (*map).refcount as *mut u32;
-    set_sealed_rc(rc, seal_rc_for(*rc));
+    set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
     // Only a STRING-keyed map's `key_bits` is a `LinString*` to freeze. For an INT-keyed map
     // (`{ UInt32: … }` / `{ Int64: … }`, e.g. a GTFS `dates`/`days` calendar) `key_bits` is the raw
     // integer key — freezing it as a string pointer dereferences the integer and segfaults (a
@@ -510,11 +510,11 @@ pub(crate) unsafe fn freeze_sealed(ptr: *mut u8) {
         return;
     }
     let rc = ptr as *mut u32;
-    if already_sealed(*rc) {
+    if already_sealed(crate::string::rc_peek(rc)) {
         return; // already frozen — also breaks any accidental sharing/cycle
     }
     note_global_node(ptr as usize);
-    set_sealed_rc(rc, seal_rc_for(*rc));
+    set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
     // heap_desc @ offset 8; NULL for a scalar-only record.
     let desc = *((ptr.add(8)) as *const *const u8);
     if desc.is_null() {
@@ -604,7 +604,7 @@ static FREEZE_CLOSURE: unsafe fn(*mut u8) = freeze_closure;
 /// the captured arrays, records and maps it seals are not ones another owner can still mutate; the
 /// copy keeps each array's layout since the closure body reads them at their static layout.
 unsafe fn freeze_closure(ptr: *mut u8) {
-    if already_sealed(*(ptr as *const u32)) {
+    if already_sealed(crate::string::rc_peek(ptr as *const u32)) {
         return;
     }
     if !crate::transfer::privatize_closure_env(ptr) {
@@ -647,7 +647,7 @@ pub extern "C" fn lin_enable_store_sealing() {
 #[cfg(feature = "shared-rc")]
 #[no_mangle]
 pub unsafe extern "C" fn lin_seal_stored(rec: *const u8, ptr: *mut u8, kind: u8) {
-    if !rec.is_null() && is_shared_rc(*(rec as *const u32)) && SEAL_STORES.load(std::sync::atomic::Ordering::Relaxed) {
+    if !rec.is_null() && is_shared_rc(crate::string::rc_peek(rec as *const u32)) && SEAL_STORES.load(std::sync::atomic::Ordering::Relaxed) {
         lin_immortalize(ptr, kind);
     }
 }
@@ -714,10 +714,10 @@ pub(crate) unsafe fn promote_array_elements(arr: *mut LinArray) {
 /// Seal a closure and everything it captured.
 unsafe fn immortalize_closure(ptr: *mut u8) {
     let rc = ptr as *mut u32;
-    if already_sealed(*rc) {
+    if already_sealed(crate::string::rc_peek(rc)) {
         return;
     }
-    set_sealed_rc(rc, seal_rc_for(*rc));
+    set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
     let env = *(ptr.add(16) as *const *const u8);
     let desc = *(ptr.add(40) as *const *const u8);
     if env.is_null() || desc.is_null() {

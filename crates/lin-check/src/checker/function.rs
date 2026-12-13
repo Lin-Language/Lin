@@ -31,6 +31,8 @@ fn literal_tail_candidate(body: &Expr) -> bool {
 #[derive(Default)]
 pub(crate) struct TypeParamGuard {
     saved: Vec<(String, Option<TypeDecl>)>,
+    /// The quantified ids bound here — rigid inside the body (see `compat::RigidTypeParams`).
+    pub(crate) rigid: Vec<(u32, String)>,
 }
 
 impl Checker {
@@ -71,20 +73,34 @@ impl Checker {
             Some(assign) => {
                 for (name, id) in assign {
                     guard.saved.push((name.clone(), self.env.type_decls.get(&name).cloned()));
+                    guard.rigid.push((id, name.clone()));
                     self.env.define_type(name, Vec::new(), Type::TypeVar(id));
                 }
             }
             None => {
                 // Anonymous generic lambda: allocate fresh quantified ids now.
                 for tp in type_params {
-                    let id = self.next_generic_tv;
-                    self.next_generic_tv += 1;
+                    let id = self.fresh_generic_tv();
                     guard.saved.push((tp.clone(), self.env.type_decls.get(tp).cloned()));
                     self.env.define_type(tp.clone(), Vec::new(), Type::TypeVar(id));
+                    guard.rigid.push((id, tp.clone()));
                 }
             }
         }
         guard
+    }
+
+    /// A parameter typed by a bare type parameter that no OTHER parameter mentions
+    /// (`default: D = null` in `at`) is bound by its default when the argument is omitted, so the
+    /// default is not checked as a value of the rigid parameter (#508). Returns that parameter's id.
+    fn default_pins_type_param(ty: &Type, params: &[Param], idx: usize) -> Option<u32> {
+        let Type::TypeVar(id) = ty else { return None };
+        let name = crate::compat::rigid_type_param_name(*id)?;
+        let needle = format!("Named({name:?},");
+        let elsewhere = params.iter().enumerate().any(|(j, p)| {
+            j != idx && p.type_ann.as_ref().is_some_and(|t| format!("{t:?}").contains(&needle))
+        });
+        if elsewhere { None } else { Some(*id) }
     }
 
     /// Restore the `type_decls` entries shadowed by a prior `bind_type_params`, removing the
@@ -241,8 +257,7 @@ impl Checker {
         use lin_parse::ast::TypeExpr;
         match type_ann {
             TypeExpr::Named(name, _) if name == "Number" => {
-                let id = self.next_generic_tv;
-                self.next_generic_tv += 1;
+                let id = self.fresh_generic_tv();
                 self.numeric_tvs.insert(id);
                 Ok(Type::TypeVar(id))
             }
@@ -490,6 +505,9 @@ impl Checker {
         // globally solved — each call site instantiates them locally (Phase 0 monomorphization).
         // The guard is restored after the body so the param names don't leak (hygiene).
         let type_param_guard = self.bind_type_params(type_params, fn_name, span);
+        // Held to the end of the function so the body AND the declared-return check see the
+        // type params as rigid (#508); dropped on every exit path.
+        let _rigid = crate::compat::RigidTypeParams::enter(&type_param_guard.rigid);
 
         let mut typed_params = Vec::new();
         // Destructuring stmts for params with non-Ident patterns (e.g. `{ name, age }: Json`).
@@ -563,6 +581,7 @@ impl Checker {
             // optional-last rule: a required parameter may not follow an optional one.
             let typed_default = match &param.default {
                 Some(default_expr) => {
+                    let _pin = Self::default_pins_type_param(&ty, params, i).map(crate::compat::RigidSuspend::new);
                     let typed = self.check_expr(default_expr, &ty)?;
                     seen_default = true;
                     Some(Box::new(typed))
@@ -655,7 +674,7 @@ impl Checker {
             .and_then(|n| self.env.lookup(n).map(|info| info.slot))
             .filter(|&s| self.forward_declared.contains(&s));
         if let Some(s) = self_slot {
-            self.current_fn_self_slots.push(s);
+            self.current_fn_self_slots.push((s, type_param_guard.rigid.iter().map(|(id, _)| *id).collect()));
         }
 
         // Resolve the declared return type up front so the body can be CHECKED against it
@@ -791,6 +810,8 @@ impl Checker {
                 }
             }
         }
+        let body_in_fn_ctx = self.function_typed_context || declared_ret.as_ref().is_some_and(super::expr::type_mentions_function);
+        let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, body_in_fn_ctx);
         let typed_body_raw = match &declared_ret {
             Some(declared)
                 if super::expr::expected_pushes_into_branches(declared)
@@ -867,6 +888,7 @@ impl Checker {
             }
             _ => self.infer_expr(body)?,
         };
+        self.function_typed_context = prev_fn_ctx;
         self.array_alloc_elem_hint = prev_alloc_hint;
         // Wrap body in a Block with destructuring preamble if needed.
         let typed_body = if param_destr_stmts.is_empty() {
@@ -922,7 +944,7 @@ impl Checker {
                 if let Some(breakdown) = self.explain_mismatch(&body_ty, &declared) {
                     msg.push_str(&breakdown);
                 }
-                return Err(Diagnostic::error(span, msg));
+                return Err(self.with_rigid_type_param_help(Diagnostic::error(span, msg), &body_ty, &declared));
             }
             // When the declared return is an unsealed object but the body inferred a structurally
             // identical SEALED object, prefer the sealed type: the sealed repr is strictly better
@@ -940,7 +962,7 @@ impl Checker {
             // type so the call site can pin it. A non-numeric body is rejected here.
             if number_return
                 && !body_ty.is_numeric()
-                && !matches!(body_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id))
+                && !matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id))
             {
                 return Err(Diagnostic::error(
                     span,
@@ -1002,6 +1024,9 @@ impl Checker {
 
         // Bind generic type params (see `infer_function` for rationale).
         let type_param_guard = self.bind_type_params(type_params, fn_name, span);
+        // Held to the end of the function so the body AND the declared-return check see the
+        // type params as rigid (#508); dropped on every exit path.
+        let _rigid = crate::compat::RigidTypeParams::enter(&type_param_guard.rigid);
 
         let mut typed_params = Vec::new();
         let mut param_destr_stmts: Vec<TypedStmt> = Vec::new();
@@ -1021,13 +1046,18 @@ impl Checker {
                 // normally (each `Number` otherwise mints its own var — the independent-param design).
                 if Self::is_bare_number(type_ann)
                     && i < expected_params.len()
-                    && matches!(&expected_params[i], Type::TypeVar(id) if self.numeric_tvs.contains(id))
+                    && matches!(&expected_params[i], Type::TypeVar(id) if self.is_numeric_tv(*id))
                 {
                     expected_params[i].clone()
                 } else {
                     self.resolve_type_with_number(type_ann).map_err(|e| Diagnostic::error(span, e))?.open_param()
                 }
-            } else if i < expected_params.len() && !matches!(expected_params[i], Type::TypeVar(_)) {
+            } else if i < expected_params.len()
+                && (!matches!(expected_params[i], Type::TypeVar(_))
+                    || matches!(expected_params[i], Type::TypeVar(n) if crate::compat::is_rigid_type_param(n)))
+            {
+                // A rigid type parameter of the enclosing generic body (#508) is a known type too:
+                // the untyped `x` of `xs.map(x => f(x))` over `xs: T[]` IS a `T`.
                 expected_params[i].clone()
             } else if i < expected_params.len()
                 && matches!(expected_params[i], Type::TypeVar(n) if n == u32::MAX)
@@ -1054,6 +1084,7 @@ impl Checker {
             // are in scope; self-reference is not). Enforce optional-last.
             let typed_default = match &param.default {
                 Some(default_expr) => {
+                    let _pin = Self::default_pins_type_param(&ty, params, i).map(crate::compat::RigidSuspend::new);
                     let typed = self.check_expr(default_expr, &ty)?;
                     seen_default = true;
                     Some(Box::new(typed))
@@ -1162,7 +1193,7 @@ impl Checker {
             .and_then(|n| self.env.lookup(n).map(|info| info.slot))
             .filter(|&s| self.forward_declared.contains(&s));
         if let Some(s) = self_slot {
-            self.current_fn_self_slots.push(s);
+            self.current_fn_self_slots.push((s, type_param_guard.rigid.iter().map(|(id, _)| *id).collect()));
         }
 
         // Resolve the declared return type up front so the body can be CHECKED against it
@@ -1221,6 +1252,8 @@ impl Checker {
         } else {
             None
         };
+        let body_in_fn_ctx = self.function_typed_context || declared_ret.as_ref().is_some_and(super::expr::type_mentions_function);
+        let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, body_in_fn_ctx);
         let typed_body_raw = match &declared_ret {
             Some(declared)
                 if super::expr::expected_pushes_into_branches(declared)
@@ -1350,6 +1383,7 @@ impl Checker {
             }
             _ => self.infer_expr(body)?,
         };
+        self.function_typed_context = prev_fn_ctx;
         self.array_alloc_elem_hint = prev_alloc_hint;
         let typed_body = if param_destr_stmts.is_empty() {
             typed_body_raw
@@ -1389,7 +1423,7 @@ impl Checker {
         // numeric-bounded var), then surface the body's type so the call site can pin it.
         if number_return {
             if !body_ty.is_numeric()
-                && !matches!(body_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id))
+                && !matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id))
             {
                 return Err(Diagnostic::error(
                     span,
@@ -1417,14 +1451,17 @@ impl Checker {
                 if let Some(breakdown) = self.explain_mismatch(&body_ty, &declared) {
                     msg.push_str(&breakdown);
                 }
-                return Err(Diagnostic::error(span, msg));
+                return Err(self.with_rigid_type_param_help(Diagnostic::error(span, msg), &body_ty, &declared));
             }
             declared
         } else if matches!(expected_ret, Type::TypeVar(id)
             if *id >= 9001 && *id != u32::MAX)
             && (!matches!(body_ty, Type::TypeVar(_))
-                || matches!(body_ty, Type::TypeVar(id) if self.numeric_tvs.contains(&id)))
+                || matches!(body_ty, Type::TypeVar(id) if self.is_numeric_tv(id) || (!self.lenient_json && crate::compat::is_rigid_type_param(id))))
         {
+            // (The enclosing generic's own rigid type parameter counts as a concrete body type in user code, so
+            // `<T>(xs: T[]): String[] => xs.map(x => x)` binds the combinator's `U` to `T` and is rejected; the
+            // trusted stdlib keeps the boxed polymorphic-slot return its intrinsics expect (#541).)
             // Expected return is a QUANTIFIED GENERIC type parameter (`<U>`, id ≥ 9001) and the
             // body has a concrete type: surface the concrete `body_ty` as the lambda's return.
             // This is what lets a higher-order generic call (`mymap(arr, x => x*2)` where

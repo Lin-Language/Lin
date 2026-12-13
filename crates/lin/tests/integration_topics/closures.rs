@@ -273,3 +273,166 @@ print(toString(total))
         assert_eq!(live_a, live_b, "six-capture closures leaked per use");
     }
 }
+
+#[test]
+fn test_function_values_in_nullable_function_bindings_compare_against_null() {
+    // A function literal, named function, generic instantiation, imported function or capturing closure bound to
+    // an `F | Null` val / var / record field / array element is non-null; `null` is null; `??` picks accordingly.
+    let out = run(r#"import { print } from "std/io"
+import { toString, toUpper } from "std/string"
+import { push } from "std/array"
+type F = (Int32) => Int32
+type Holder = { "f": F | Null }
+
+val named = (x: Int32): Int32 => x + 1
+val topLambda: F | Null = (x: Int32): Int32 => x * 2
+val topNamed: F | Null = named
+val topNull: F | Null = null
+val ident = <T>(x: T): T => x
+val topGeneric: F | Null = ident((x: Int32): Int32 => x - 1)
+
+val show = (label: String, f: F | Null): Null =>
+  print("${label}: ${toString(f != null)} ${toString(f == null)}")
+
+show("topLambda", topLambda)
+show("topNamed", topNamed)
+show("topNull", topNull)
+show("topGeneric", topGeneric)
+
+val fallback: F = (x: Int32): Int32 => 100 + x
+val pick = (f: F | Null): F => f ?? fallback
+print(toString(pick(topLambda)(5)))
+print(toString(pick(topNull)(5)))
+print(toString((topLambda ?? fallback)(5)))
+print(toString((topNull ?? fallback)(5)))
+
+val local = (k: Int32): Null =>
+  val lam: F | Null = (x: Int32): Int32 => x + k
+  val nm: F | Null = named
+  var v: F | Null = (x: Int32): Int32 => x - k
+  show("localLambdaCapture", lam)
+  show("localNamed", nm)
+  show("localVar", v)
+  v = null
+  show("localVarNull", v)
+  val h: Holder = { "f": (x: Int32): Int32 => x + k }
+  val h2: Holder = { "f": null }
+  show("recordField", h["f"])
+  show("recordFieldNull", h2["f"])
+  var arr: (F | Null)[] = []
+  push(arr, (x: Int32): Int32 => x * k)
+  push(arr, null)
+  show("array0", arr[0])
+  show("array1", arr[1])
+  if lam != null then
+    print(toString(lam(10)))
+  null
+local(3)
+val impF: ((String) => String) | Null = toUpper
+print("imported: ${toString(impF != null)} ${toString(impF == null)} ${(impF ?? toUpper)("ab")}")
+"#);
+    assert_eq!(out, vec!["topLambda: true false", "topNamed: true false", "topNull: false true", "topGeneric: true false", "10", "105", "10", "105", "localLambdaCapture: true false", "localNamed: true false", "localVar: true false", "localVarNull: false true", "recordField: true false", "recordFieldNull: false true", "array0: true false", "array1: false true", "13", "imported: true false AB"]);
+}
+
+#[test]
+fn test_function_literal_in_wider_union_bindings_and_top_level_var() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type F = (Int32) => Int32
+var tv: F | Null = (x: Int32): Int32 => x + 1
+print("${toString(tv != null)} ${toString(tv == null)}")
+tv = null
+print("${toString(tv != null)} ${toString(tv == null)}")
+val ep: ((Int32) => Int32) | Error | Null = (x: Int32): Int32 => x
+print(toString(ep != null))
+val g: ((Int32) => Int32) | Null = (x: Int32): Int32 => x * 3
+if g != null then
+  print(toString(g(4)))
+val dflt = g ?? ((x: Int32): Int32 => 0)
+print(toString(dflt(5)))
+"#);
+    assert_eq!(out, vec!["true false", "false true", "true", "12", "15"]);
+}
+
+// A call of a capture-free local function `val` by name is a direct typed call, from the enclosing function, from a
+// nested lambda and from a combinator callback; a local function that captures something, a recursive one, and one
+// passed around as a value keep working through the closure.
+#[test]
+fn test_local_function_val_called_directly_from_nested_lambdas_and_callbacks() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { some, for, map, reduce } from "std/iter"
+import { length } from "std/array"
+type St = { "arr": Int32, "name": String }
+type Tr = { "sts": St[] }
+
+val scan = (trips: Tr[], x: Int32): Int32 =>
+  val lastOf = (s: St[]): Int32 => s[length(s) - 1]["arr"]
+  val lastName = (s: St[]): String => s[length(s) - 1]["name"]
+  val fa = lastOf(trips[0]["sts"])
+  val any = trips.some(t => x < lastOf(t["sts"]))
+  var hits = 0
+  trips.for(t =>
+    if lastOf(t["sts"]) > fa then hits = hits + 1
+  )
+  val names = trips.map(t => lastName(t["sts"]))
+  val total = trips.reduce(0, (acc: Int32, t) => acc + lastOf(t["sts"]))
+  fa + hits * 100 + total * 10000 + length(names) * 1000000 + (if any then 1 else 0) * 100000000
+
+val withCapture = (k: Int32): Int32 =>
+  val addK = (n: Int32): Int32 => n + k
+  val twice = (n: Int32): Int32 => addK(addK(n))
+  [1, 2, 3].map(x => twice(x)).reduce(0, (a: Int32, b) => a + b)
+
+val countDown = (n: Int32): Int32 =>
+  val fact = (m: Int32, acc: Int32): Int32 => if m <= 1 then acc else fact(m - 1, acc * m)
+  [n, n - 1].map(v => fact(v, 1)).reduce(0, (a: Int32, b) => a + b)
+
+val asValue = (n: Int32): Int32 =>
+  val inc = (v: Int32): Int32 => v + 1
+  val fs: ((Int32) => Int32)[] = [inc, inc]
+  fs.map(f => f(n)).reduce(0, (a: Int32, b) => a + b) + inc(n)
+
+val ts: Tr[] = [
+  { "sts": [{ "arr": 1, "name": "a" }, { "arr": 5, "name": "b" }] },
+  { "sts": [{ "arr": 9, "name": "c" }] },
+  { "sts": [{ "arr": 3, "name": "d" }, { "arr": 4, "name": "e" }] }
+]
+print(toString(scan(ts, 4)))
+print(toString(withCapture(10)))
+print(toString(countDown(5)))
+print(toString(asValue(7)))
+"##;
+    let expected = vec!["103180105", "66", "144", "24"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// #728: closures that escape an anon-record specialisation through a `var` binding or a closure that returns a closure
+// keep the argument's original layout.
+#[test]
+fn test_anon_spec_var_bound_and_curried_closures_keep_the_argument_layout() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+val mk = (o: { "b": Int32 }) =>
+  var g = () => [o]
+  g
+val mk2 = (o: { "b": Int32 }) => () => () => [o]
+val mk3 = (o: { "b": Int32 }) =>
+  var g = () => [{ "b": 0 }]
+  g = () => [o]
+  g
+print(toString(mk3({ "b": 3, "a": "s" })()[0]["b"]))
+print(toString(mk({ "b": 1, "a": "s" })()[0]["b"]))
+print(toString(mk2({ "b": 2, "a": "s" })()()[0]["b"]))
+"##;
+    let expected = vec!["3", "1", "2"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}

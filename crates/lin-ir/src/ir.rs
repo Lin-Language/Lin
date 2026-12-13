@@ -561,7 +561,8 @@ pub enum Instruction {
     MakeCell { dst: Temp, init: Temp, ty: Type, stack: bool },
     /// result = *cell  (load the current value of a captured `var` cell).
     CellGet { dst: Temp, cell: Temp, ty: Type },
-    /// *cell = value  (update a captured `var` cell in place).
+    /// *cell = value  (update a captured `var` cell in place). `ty` is the type of the cell's SLOT, which `value` has
+    /// already been converted to.
     CellSet { cell: Temp, value: Temp, ty: Type },
     /// Release the cell's owned VALUE (`*cell`, tag-aware/concrete per `ty`), then free the
     /// cell allocation itself (`lin_cell_free`). Emitted ONCE at the creating function's scope
