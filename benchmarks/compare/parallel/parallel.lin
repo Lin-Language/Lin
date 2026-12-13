@@ -20,7 +20,7 @@ val walk = (start: Int32, n: Int32, steps: Int64): Int64 =>
   else
     val next = if start == 1 then
       27
-    else if start - (start / 2) * 2 == 0 then
+    else if start % 2 == 0 then
       start / 2
     else
       3 * start + 1
