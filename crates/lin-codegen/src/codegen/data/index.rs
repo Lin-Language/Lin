@@ -2203,6 +2203,11 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_fld_p")
         };
         let loaded = self.builder.load(llvm_fld, p, "sealed_fld");
+        if self.invariant_field_read {
+            if let Some(load) = inkwell::values::BasicValue::as_instruction_value(&loaded) {
+                let _ = load.set_metadata(self.context.metadata_node(&[]), self.context.get_kind_id("invariant.load"));
+            }
+        }
         // The declared result_ty may be a wider numeric than the stored field (e.g. field Int32
         // read into an Int64 slot); reconcile via the standard coerce.
         // For pure-IntLit-union: fld_ty == result_ty (both Union) so coerce is skipped — raw i32
@@ -2262,6 +2267,11 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_set_fld_p")
         };
         let raw_nr = val_repr.nullable_record_fields().is_some();
+        if self.verify_immut.is_some() {
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            let chk = self.get_or_declare_fn("lin_immut_check_record", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+            self.builder.call(chk, &[base.into()], "");
+        }
         self.store_field_slot(p, &fld_ty, value, val_ty, SlotStore { owned: false, replace_old: true, raw_nullable_record: raw_nr });
         if self.seal_globals && value.is_pointer_value() {
             let kind = lin_ir::lower::cell_content_kind(val_ty).code();

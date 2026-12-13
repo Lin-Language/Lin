@@ -1084,7 +1084,8 @@ pub(crate) fn scalar_only_slot(ty: &Type) -> bool {
 /// or run code that does)? A direct write through a value that may be the container (the same pointer, the same static
 /// type, or a type too loose to tell); a store into a cell or a module slot, or a call that may write the heap, unless
 /// the container is local to the function and not handed to the call. Calls proven to leave the heap alone
-/// (`Writes::call_leaves_heap`) and read-only intrinsics change nothing.
+/// (`Writes::call_leaves_heap`) and read-only intrinsics change nothing. A container that is immutable and pinned
+/// ([`immutable_pinned`]) is never asked about: nothing changes it.
 pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide::Writes, container: Temp, local: bool, instr: &Instruction) -> bool {
     use Instruction::*;
     let loose = |t: &Type| matches!(t, Type::TypeVar(_) | Type::Named(_) | Type::Union(_));
@@ -1116,9 +1117,38 @@ pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide:
     }
 }
 
+/// Whether `container` is a record no instruction of the program can write a field of (`immut`) and whose own
+/// lifetime depends on no other container: a parameter, a record literal of this function, an immutable module
+/// `val`, or a field read out of such a record. A slot of it then holds its value for as long as the function can
+/// name the container, whatever the calls and stores in between do. (A record read out of a mutable container
+/// without a reference of its own is not pinned: a store into that container can free it.)
+pub(crate) fn immutable_pinned(func: &LinFunction, writes: &crate::rc_elide::Writes, container: Temp) -> bool {
+    fn pinned(func: &LinFunction, writes: &crate::rc_elide::Writes, t: Temp, depth: u32) -> bool {
+        if depth > 16 || !writes.immutable_value(&ty_of(func, t)) {
+            return false;
+        }
+        let mut defs = func.blocks.iter().flat_map(|b| b.instructions.iter()).filter(|i| crate::liveness::instr_use_def(i).1.contains(&t));
+        match (defs.next(), defs.next()) {
+            (None, _) => func.params.iter().any(|(p, _)| *p == t),
+            (Some(def), None) => match def {
+                Instruction::Copy { src, .. } | Instruction::Bind { src, .. } => pinned(func, writes, *src, depth + 1),
+                Instruction::FieldGet { object, obj_ty, .. } => writes.immutable_value(obj_ty) && pinned(func, writes, *object, depth + 1),
+                Instruction::GlobalValGet { immutable, .. } => *immutable,
+                Instruction::MakeObject { .. } => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    pinned(func, writes, container, 0)
+}
+
 /// Whether some instruction that may change `container` ([`may_change_container`]) runs while a member of `group` (a
 /// borrowed read out of it) is live or is used by it.
 fn container_may_change_under(func: &LinFunction, writes: &crate::rc_elide::Writes, live: &crate::liveness::Liveness, group: &[Temp], container: Temp) -> bool {
+    if immutable_pinned(func, writes, container) {
+        return false;
+    }
     let local = local_container(func, container);
     for b in &func.blocks {
         for (k, i) in b.instructions.iter().enumerate() {
@@ -2201,6 +2231,12 @@ pub(crate) fn leaf_runtime_call(types: &HashMap<Temp, Type>, instr: &Instruction
         Instruction::Call { callee: CallTarget::Named(n), args, .. } => LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args),
         _ => false,
     }
+}
+
+/// A runtime symbol audited to only read its arguments, taking its own reference to whatever it keeps
+/// in its result ([`RUNTIME_BORROWS_UNION_ARGS`], [`LEAF_RUNTIME_SYMBOLS`]).
+pub(crate) fn runtime_symbol_borrows_args(name: &str) -> bool {
+    RUNTIME_BORROWS_UNION_ARGS.contains(&name) || LEAF_RUNTIME_SYMBOLS.contains(&name)
 }
 
 /// Whether an instruction may mutate or free what a borrowed view points into.

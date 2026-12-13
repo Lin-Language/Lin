@@ -219,6 +219,12 @@ pub struct Codegen<'ctx> {
     /// Ownership classes `rc_insert` left unmodelled in the imports finished so far (`Stats::untaken`): the driver
     /// fails the compilation on any (`lin_ir::rc_insert::untaken_error`).
     pub rc_untaken: Vec<String>,
+    /// `LIN_VERIFY_IMMUT`: the keys (`lin_ir::immut`) of the layouts inferred immutable. `Some` only in
+    /// that mode, where every record field write checks the written object's layout against it.
+    pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    /// The field load being compiled reads an immutable layout through a pointer that is not reused storage, so
+    /// it is marked `!invariant.load` (see `sealed_field_get`).
+    pub(crate) invariant_field_read: bool,
 }
 
 /// The CPU the object code is tuned for: the host's, or `x86-64-v3` (AVX2) under `LIN_NO_AVX512=1`, so a
@@ -309,6 +315,8 @@ impl<'ctx> Codegen<'ctx> {
             import_named_convs: HashMap::new(),
             import_ret_alias: HashMap::new(),
             rc_untaken: Vec::new(),
+            verify_immut: None,
+            invariant_field_read: false,
         }
     }
 
@@ -1415,6 +1423,14 @@ impl<'ctx> Codegen<'ctx> {
             // entry allocas): calls to the inlinable `alwaysinline` `lin_get_tag`/`lin_unbox_*`
             // definitions must carry a `!dbg` when the caller has a subprogram.
             self.set_fallback_debug_location(func.id);
+            // A field load from an immutable layout may be marked `!invariant.load` only when its pointer is
+            // never re-initialised: a function that builds a record into reused stack storage (an escape-proved
+            // stack record, a destination-passing shell, which never leave the function except down a `$dps`
+            // call) gets no such loads at all.
+            let invariant_loads = module.immutable.is_some()
+                && std::env::var_os("LIN_NO_INVARIANT_LOADS").is_none()
+                && !func.name.as_deref().is_some_and(|n| n.ends_with("$dps"))
+                && !func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, lir::Instruction::MakeObject { stack: true, .. }));
             // VA.1 CPR: true when this function was declared with a flat `{ i1, i64 }` return type.
             let is_flat_union_fn = self.flat_union_return_fns.contains(&func.id);
 
@@ -3776,7 +3792,9 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::FieldGet { dst, object, field, obj_ty, result_ty } => {
                             if let Some(&obj_v) = temp_map.get(object) {
                                 let obj_repr = func.repr_of(*object);
+                                self.invariant_field_read = invariant_loads && module.immutable_value(obj_ty);
                                 let result = self.compile_ir_field_get(obj_v, field, obj_ty, result_ty, &obj_repr);
+                                self.invariant_field_read = false;
                                 temp_map.insert(*dst, result);
                             }
                         }

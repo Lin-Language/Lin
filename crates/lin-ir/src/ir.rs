@@ -891,9 +891,16 @@ pub struct LinModule {
     /// The whole-program effect facts (`box_shell::whole_program_alias_facts`) `rc_insert::run` was given for a closed
     /// world, kept so the passes after it (`rc_elide`, the exact verifier) judge a call's heap effects the same way.
     pub heap_facts: Option<std::sync::Arc<HashMap<String, bool>>>,
+    /// The whole-program immutability facts (`immut::analyze`), set before the pass pipeline runs. `None` (a module
+    /// lowered on its own, `LIN_NO_IMMUT`) means no layout is known immutable.
+    pub immutable: Option<std::sync::Arc<crate::immut::Facts>>,
 }
 
 impl LinModule {
+    /// Whether a value of static type `ty` is a record or sum node whose fields never change after construction.
+    pub fn immutable_value(&self, ty: &Type) -> bool {
+        self.immutable.as_ref().is_some_and(|f| f.immutable_value(ty))
+    }
 
     pub fn function(&self, id: FuncId) -> Option<&LinFunction> {
         self.functions.iter().find(|f| f.id == id)

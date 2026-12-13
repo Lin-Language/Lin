@@ -1,0 +1,13 @@
+import { print } from "std/io"
+type P = { "x": Int32, "name": String | Null }
+type K = "x" | "name"
+val a: P = { "x": 1, "name": "n" }
+val b = a
+val set = (p: P, k: K, v: Int32) => p[k] = v
+a["name"] = "zz"
+print(b)
+val u: P | String = a
+match u
+  is P => u["x"] = 77
+  else => null
+print(b)
