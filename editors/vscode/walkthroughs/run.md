@@ -2,8 +2,10 @@
 
 With a `.lin` file open:
 
-- Click the **▶ Run** button in the editor title bar, or run **Lin: Run** from
-  the Command Palette, to compile and execute it.
+- Click the **▶ Run** button in the editor title bar, press **Ctrl+F5**, or run
+  **Lin: Run Lin File** from the Command Palette, to compile and execute it.
+- Press **F5** (or pick **Debug Lin File** from the ▶ button's dropdown) to debug
+  it with breakpoints — no `launch.json` needed.
 - Use **Lin: Build** to produce a standalone native binary.
 - Write tests in `*.test.lin` files using `std/test` and run them from the
   Testing view — each `test("...")` gets a gutter ▶ and a **Run Test** CodeLens.

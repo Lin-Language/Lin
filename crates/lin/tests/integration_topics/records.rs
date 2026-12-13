@@ -709,3 +709,27 @@ print(an[1]["v"])
         assert_eq!(out, expected);
     }
 }
+
+// #702: arrayAllocateFilled over a nullable sealed record fills every slot with the record (the raw record pointer
+// was stored as if it were a box, printing [0, 0, 0]).
+#[test]
+fn test_array_allocate_filled_over_a_nullable_sealed_record() {
+    let src = r##"import { print } from "std/io"
+import { arrayAllocateFilled } from "std/array"
+type R = { "v": Int32, "w": Float64, "s": String }
+val mk = (b: Boolean): R | Null => if b then { "v": 1, "w": 2.5, "s": "a long enough string payload" } else null
+val xs = arrayAllocateFilled(3, mk(true))
+print(xs)
+val ys = arrayAllocateFilled(2, mk(false))
+print(ys)
+"##;
+    let expected = vec![
+        r#"[{"v": 1, "w": 2.5, "s": "a long enough string payload"}, {"v": 1, "w": 2.5, "s": "a long enough string payload"}, {"v": 1, "w": 2.5, "s": "a long enough string payload"}]"#,
+        "[null, null]",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
