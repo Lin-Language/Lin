@@ -632,9 +632,11 @@ impl<'ctx> Codegen<'ctx> {
         }
         // Array indexing when the object is an array type or the key is numeric (any int
         // width — e.g. an Int32 literal index like `lines[0]`, not just i64).
-        let is_array_access = matches!(obj_ty, Type::Array(_) | Type::FixedArray(_))
-            || key_ty.is_numeric()
-            || (key.is_int_value() && key.get_type() != self.context.bool_type().into());
+        let record_with_int_key = matches!(obj_ty, Type::Object { .. }) && key.is_int_value();
+        let is_array_access = !record_with_int_key
+            && (matches!(obj_ty, Type::Array(_) | Type::FixedArray(_))
+                || key_ty.is_numeric()
+                || (key.is_int_value() && key.get_type() != self.context.bool_type().into()));
         if is_array_access {
             // Key may arrive as a raw int or a boxed TaggedVal* — unbox to i64.
             if !key.is_int_value() && !key.is_pointer_value() {
@@ -1056,6 +1058,13 @@ impl<'ctx> Codegen<'ctx> {
                 return unboxed;
             }
             return ptr_ty.const_null().into();
+        }
+        if record_with_int_key {
+            let k64 = self.builder.int_s_extend_or_bit_cast(key.into_int_value(), self.context.i64_type(), "ir_ikey64");
+            let ks = self.builder.call(self.rt.int_to_string, &[k64.into()], "ir_ikey_str").try_as_basic_value().unwrap_basic();
+            let got = self.compile_ir_index(obj, ks, obj_ty, &Type::Str, result_ty, obj_repr, nonneg, proven_inbounds);
+            self.builder.call(self.rt.string_release, &[ks.into()], "");
+            return got;
         }
         // Object key access. lin_map_get expects a raw *LinString key; unbox a boxed key.
         let key_str = if key_ty.is_string_ish() {

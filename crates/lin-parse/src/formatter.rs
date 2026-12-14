@@ -1851,12 +1851,12 @@ fn fmt_inline(expr: &Expr) -> String {
     match expr {
         Expr::IntLit(n, suffix, span) => fmt_int_lit(*n, suffix, span),
         Expr::FloatLit(f, suffix, _) => format!("{}{}", format_float(*f), suffix_str(suffix)),
-        Expr::StringLit(s, _) => format!("\"{}\"", escape_string(s)),
+        Expr::StringLit(s, span) => fmt_string_lit(s, *span),
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::NullLit(_) => "null".to_string(),
         Expr::Ident(name, _) => name.clone(),
         Expr::TypeRef(ty, _, _) => fmt_type(ty),
-        Expr::StringInterp(parts, _) => fmt_interp(parts),
+        Expr::StringInterp(parts, span) => fmt_interp(parts, *span),
         Expr::UnaryOp { op: UnaryOp::Neg, operand, .. } => fmt_negation(operand, fmt_inline),
         Expr::BinaryOp { left, op, right, .. } => {
             format!(
@@ -2026,11 +2026,104 @@ fn fmt_stmt_inline(stmt: &Stmt) -> String {
     }
 }
 
-fn fmt_interp(parts: &[StringPart]) -> String {
+/// The source text of the string token at `span` (quotes included), when source is installed and
+/// the span really delimits a quoted literal.
+fn source_slice(span: Span) -> Option<Vec<char>> {
+    SOURCE_CHARS.with(|c| {
+        let src = c.borrow();
+        let (a, b) = (span.start as usize, span.end as usize);
+        if a < b && b <= src.len() && src[a] == '"' && src[b - 1] == '"' {
+            Some(src[a..b].to_vec())
+        } else {
+            None
+        }
+    })
+}
+
+/// A string literal keeps its source text exactly (layout, raw tabs, `\u{..}` escapes).
+fn fmt_string_lit(value: &str, span: Span) -> String {
+    match source_slice(span) {
+        Some(raw) => raw.into_iter().collect(),
+        None => format!("\"{}\"", escape_string(value)),
+    }
+}
+
+/// Index just past the `}` closing the interpolation whose body starts at `i`.
+fn skip_interp_expr(c: &[char], mut i: usize) -> usize {
+    let mut depth = 1;
+    while i < c.len() {
+        match c[i] {
+            '"' => i = skip_quoted(c, i + 1),
+            '{' => {
+                depth += 1;
+                i += 1;
+            }
+            '}' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+/// Index just past the closing quote of a string whose body starts at `i`.
+fn skip_quoted(c: &[char], mut i: usize) -> usize {
+    while i < c.len() {
+        match c[i] {
+            '\\' => i += 2,
+            '$' if c.get(i + 1) == Some(&'{') => i = skip_interp_expr(c, i + 2),
+            '"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+/// The verbatim literal text between interpolations of the string token at `span`, or None when
+/// the source can't be matched up with `n_exprs` interpolations.
+fn interp_literal_runs(span: Span, n_exprs: usize) -> Option<Vec<String>> {
+    let c = source_slice(span)?;
+    let mut runs = vec![String::new()];
+    let mut i = 1;
+    let end = c.len() - 1;
+    while i < end {
+        match c[i] {
+            '\\' => {
+                runs.last_mut()?.extend(&c[i..(i + 2).min(end)]);
+                i += 2;
+            }
+            '$' if c.get(i + 1) == Some(&'{') => {
+                i = skip_interp_expr(&c, i + 2);
+                runs.push(String::new());
+            }
+            ch => {
+                runs.last_mut()?.push(ch);
+                i += 1;
+            }
+        }
+    }
+    (runs.len() == n_exprs + 1).then_some(runs)
+}
+
+fn fmt_interp(parts: &[StringPart], span: Span) -> String {
+    let n_exprs = parts.iter().filter(|p| matches!(p, StringPart::Expr(_))).count();
+    let mut runs = interp_literal_runs(span, n_exprs).map(|r| r.into_iter());
     let mut out = String::from('"');
+    if let Some(r) = runs.as_mut() {
+        out.push_str(&r.next().unwrap_or_default());
+    }
     for p in parts {
         match p {
-            StringPart::Literal(s) => out.push_str(&escape_string(s)),
+            StringPart::Literal(s) => {
+                if runs.is_none() {
+                    out.push_str(&escape_string(s));
+                }
+            }
             StringPart::Expr(e) => {
                 // Inner expression uses fmt_expr at no particular indent. An interpolation must
                 // stay on one source line (the lexer does not continue a `${ ... }` across a
@@ -2044,6 +2137,9 @@ fn fmt_interp(parts: &[StringPart]) -> String {
                     }
                 }
                 out.push_str(&format!("${{{}}}", inner));
+                if let Some(r) = runs.as_mut() {
+                    out.push_str(&r.next().unwrap_or_default());
+                }
             }
         }
     }
@@ -2070,12 +2166,12 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
         // ── atomics ───────────────────────────────────────────────────────────
         Expr::IntLit(n, suffix, span) => fmt_int_lit(*n, suffix, span),
         Expr::FloatLit(f, suffix, _) => format!("{}{}", format_float(*f), suffix_str(suffix)),
-        Expr::StringLit(s, _) => format!("\"{}\"", escape_string(s)),
+        Expr::StringLit(s, span) => fmt_string_lit(s, *span),
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::NullLit(_) => "null".to_string(),
         Expr::Ident(name, _) => name.clone(),
         Expr::TypeRef(ty, _, _) => fmt_type(ty),
-        Expr::StringInterp(parts, _) => fmt_interp(parts),
+        Expr::StringInterp(parts, span) => fmt_interp(parts, *span),
 
         Expr::UnaryOp { op: UnaryOp::Neg, operand, .. } => fmt_negation(operand, |e| fmt_expr(e, false, ind)),
         Expr::BinaryOp { left, op, right, .. } => {
