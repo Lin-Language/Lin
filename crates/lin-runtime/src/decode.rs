@@ -1,4 +1,4 @@
-//! `fromJson` generic type-directed decoder (ADR-031).
+//! `fromJson` generic type-directed decoder (ADR-028).
 //!
 //! `lin_from_json(value, descriptor)` validates a Json value (`TaggedVal*`) against a
 //! compile-time schema descriptor emitted by codegen (see
@@ -362,7 +362,7 @@ unsafe fn validate(
         }
         KIND_UNION => {
             let nvariants = desc.u32_at(node + 1) as usize;
-            // First structurally-matching variant wins (ADR-031). Probe each in order against the
+            // First structurally-matching variant wins (ADR-028). Probe each in order against the
             // SHARED path, restoring its length after each probe so a failed variant's descent
             // doesn't pollute the reported path — same save-len/truncate pattern used for
             // object/array fields (avoids cloning the whole path per variant).
@@ -1097,7 +1097,7 @@ unsafe fn decode_object(
 /// Decode/validate `value` (a Json `TaggedVal*`) against the schema `desc`. Returns an owned
 /// clone of `value` on success (or, for a string-keyed map target, a freshly built map carrying
 /// the target's value representation), or a fresh `Error` object on the first mismatch
-/// (ADR-031). The input is borrowed (never consumed).
+/// (ADR-004). The input is borrowed (never consumed).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_from_json(value: *const u8, desc: *const u8) -> *mut u8 {
     let d = Desc { base: desc };
@@ -1109,7 +1109,7 @@ pub unsafe extern "C-unwind" fn lin_from_json(value: *const u8, desc: *const u8)
     }
 }
 
-/// Deep structural type test for `is <ObjectType>` (ADR-036). Runs the SAME validator the
+/// Deep structural type test for `is <ObjectType>` (ADR-029). Runs the SAME validator the
 /// `fromJson` decoder uses (`validate`) against the schema descriptor `desc` and returns
 /// `1` when `value` fully conforms to the target type (recursively, with fromJson's number
 /// policy), `0` otherwise. The input is borrowed (never cloned/consumed); the descriptor is a

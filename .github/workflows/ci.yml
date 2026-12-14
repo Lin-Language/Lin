@@ -11,7 +11,6 @@ on:
       - docs/**
       - CHANGELOG.md
       - README.md
-      - FINDINGS.md
       - CLAUDE.md
 
 env:
@@ -236,7 +235,7 @@ jobs:
         run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
 
       - name: Exact ownership verifier over the corpus
-        # LIN_VERIFY_RC=exact (crates/lin-ir/src/rc_exact.rs, ADR-116) counts the references each
+        # LIN_VERIFY_RC=exact (crates/lin-ir/src/rc_exact.rs, PERFORMANCE.md § Exact ownership verifier) counts the references each
         # function holds per temp and path and fails on a leak, an over-release, a consume of a
         # reference it does not hold, a use after release, or a count that differs across a merge.
         # Findings that are triaged but not fixed are listed in rc_exact::KNOWN_FINDINGS.
@@ -245,7 +244,7 @@ jobs:
         run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
 
       - name: No ownership class is left unmodelled by rc_insert
-        # rc_insert is the sole source of RC (ADR-126); a class it does not take is an internal
+        # rc_insert is the sole source of RC (PERFORMANCE.md § Ownership insertion); a class it does not take is an internal
         # compiler error. The gate counts them over the whole corpus and must stay at zero.
         run: scripts/rc-untaken-check.sh ./target/debug/lin
 
@@ -271,7 +270,7 @@ jobs:
         # (bench.sh) stays out of CI.
         run: LIN_VERIFY_RC=exact cargo run -p lin --quiet -- test benchmarks/compare/raptor/lin-manually-typed/ --timeout 60
 
-  # Bundled link toolchain leg (ADR-089): assembles the lld + static-musl toolchain that release
+  # Bundled link toolchain leg (COMPILER.md § Bundled linker): assembles the lld + static-musl toolchain that release
   # builds ship next to `lin` on Linux, then links the stdlib + example suites with it as fully
   # static binaries — the configuration a user with no C compiler gets.
   bundled-toolchain:

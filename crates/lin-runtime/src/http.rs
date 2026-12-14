@@ -5,7 +5,7 @@ use crate::string::lin_string_release;
 use crate::tagged::{TAG_INT32, TAG_STR};
 use crate::tagged::TaggedVal;
 
-/// An `HttpResponse | Error` success value (ADR-139): `{ status, headers, body }` in the caller's
+/// An `HttpResponse | Error` success value (PERFORMANCE.md § Runtime-built records): `{ status, headers, body }` in the caller's
 /// sealed `HttpResponse` layout, boxed as `TAG_RECORD`. `headers` is an empty `{ String: String }`.
 unsafe fn make_response_object(status: u16, body: &str, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     use crate::sealed::fv;
@@ -134,7 +134,7 @@ unsafe fn opts_headers(opts: *const TaggedVal) -> Result<Vec<(String, String)>, 
 }
 
 /// HTTP GET fetch. url is a LinString* or TaggedVal*(Str). Declared `=> HttpResponse | Error`, so
-/// (ADR-139) the call passes `HttpResponse`'s descriptors; the result is a boxed sealed
+/// (PERFORMANCE.md § Runtime-built records) the call passes `HttpResponse`'s descriptors; the result is a boxed sealed
 /// `{ status, headers, body }`, or `{ type: "error", message }` on a network error.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_http_fetch(url: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
@@ -161,7 +161,7 @@ pub unsafe extern "C-unwind" fn lin_http_fetch(url: *const u8, named_desc: *cons
 /// `{ String: String }` map or header record; see `opts_headers`). Returns same as lin_http_fetch,
 /// or an error object for an invalid method or header (non-scalar value, bad name, a reserved or
 /// duplicate header, or a value with anything but visible ASCII, space and tab). Same result ABI as
-/// `lin_http_fetch` (ADR-139).
+/// `lin_http_fetch` (PERFORMANCE.md § Runtime-built records).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_http_fetch_with(
     url: *const u8,

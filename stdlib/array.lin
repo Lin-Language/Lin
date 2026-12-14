@@ -436,8 +436,9 @@ export val countInRange = <T>(arr: T[], lo: T, hi: T, compare: (T, T) => Int32):
 // Sum the elements of `arr`.
 // @param arr  an array of numeric elements.
 // @returns the sum (`0` for an empty array).
-// `Int32[]`, `Int64[]` and `Float64[]` use a native typed fold; any other element type falls back to
-// the generic overload below.
+// There is one native typed-fold overload per numeric element type; a non-numeric element type
+// (`String[]`, `Int32[][]`, ...) is a compile-time error. The `Number[]` overload serves
+// `Number`-generic callers; its seed is derived from the elements so it takes the instantiated width.
 export val sum = (arr: Int32[]): Int32 =>
   arr.reduce(0, (acc, x) => acc + x)
 
@@ -447,18 +448,37 @@ export val sum = (arr: Int64[]): Int64 =>
 export val sum = (arr: Float64[]): Float64 =>
   arr.reduce(0.0, (acc, x) => acc + x)
 
-export val sum = <T>(arr: T[]): T =>
-  // Folds through the dynamic `_reduceJ` (AnyVal accumulator) so a mixed/widening numeric fold stays
-  // correct (an `Int32`-literal init pinned to a generic `T` would mis-type a `Float64` sum), then
-  // the `T` return coerces the result back to the element type. A bare untyped `[].sum()` cannot
-  // infer `T` and is a compile error — annotate the array (`val xs: Int32[] = []`).
-  _reduceJ(arr, 0, (acc, x) => acc + x)
+export val sum = (arr: Int8[]): Int8 =>
+  arr.reduce(0i8, (acc, x) => acc + x)
+
+export val sum = (arr: Int16[]): Int16 =>
+  arr.reduce(0i16, (acc, x) => acc + x)
+
+export val sum = (arr: UInt8[]): UInt8 =>
+  arr.reduce(0u8, (acc, x) => acc + x)
+
+export val sum = (arr: UInt16[]): UInt16 =>
+  arr.reduce(0u16, (acc, x) => acc + x)
+
+export val sum = (arr: UInt32[]): UInt32 =>
+  arr.reduce(0u32, (acc, x) => acc + x)
+
+export val sum = (arr: UInt64[]): UInt64 =>
+  arr.reduce(0u64, (acc, x) => acc + x)
+
+export val sum = (arr: Float32[]): Float32 =>
+  arr.reduce(0.0f32, (acc, x) => acc + x)
+
+export val sum = (arr: Number[]): Number =>
+  val seed = if arr.length() == 0 then 0 else arr[0] - arr[0]
+  arr.reduce(seed, (acc, x) => acc + x)
 
 // Multiply the elements of `arr` together.
 // @param arr  an array of numeric elements.
 // @returns the product (`1` for an empty array).
-// `Int32[]`, `Int64[]` and `Float64[]` use a native typed fold; any other element type falls back to
-// the generic overload below.
+// There is one native typed-fold overload per numeric element type; a non-numeric element type
+// (`String[]`, `Int32[][]`, ...) is a compile-time error. The `Number[]` overload serves
+// `Number`-generic callers; its seed is derived from the elements so it takes the instantiated width.
 export val product = (arr: Int32[]): Int32 =>
   arr.reduce(1, (acc, x) => acc * x)
 
@@ -468,8 +488,30 @@ export val product = (arr: Int64[]): Int64 =>
 export val product = (arr: Float64[]): Float64 =>
   arr.reduce(1.0, (acc, x) => acc * x)
 
-export val product = <T>(arr: T[]): T =>
-  _reduceJ(arr, 1, (acc, x) => acc * x)
+export val product = (arr: Int8[]): Int8 =>
+  arr.reduce(1i8, (acc, x) => acc * x)
+
+export val product = (arr: Int16[]): Int16 =>
+  arr.reduce(1i16, (acc, x) => acc * x)
+
+export val product = (arr: UInt8[]): UInt8 =>
+  arr.reduce(1u8, (acc, x) => acc * x)
+
+export val product = (arr: UInt16[]): UInt16 =>
+  arr.reduce(1u16, (acc, x) => acc * x)
+
+export val product = (arr: UInt32[]): UInt32 =>
+  arr.reduce(1u32, (acc, x) => acc * x)
+
+export val product = (arr: UInt64[]): UInt64 =>
+  arr.reduce(1u64, (acc, x) => acc * x)
+
+export val product = (arr: Float32[]): Float32 =>
+  arr.reduce(1.0f32, (acc, x) => acc * x)
+
+export val product = (arr: Number[]): Number =>
+  val seed = if arr.length() == 0 then 1 else arr[0] - arr[0] + 1
+  arr.reduce(seed, (acc, x) => acc * x)
 
 // Find the smallest element of `arr` by natural `<` ordering.
 // @param arr  a non-empty array of comparable elements.

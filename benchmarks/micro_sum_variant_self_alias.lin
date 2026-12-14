@@ -1,6 +1,6 @@
 // Micro: a sum whose variant record refers to its OWN alias (`type B = { "k": "b", "c": B | Null }`
-// inside `E = A | B`, issue #87 stage 3, ADR-101). The child is a nullable record slot. Builds
-// 2M short `E` values (a `B` with a 3-link chain, or an `A`) and walks each. Before ADR-101 the
+// inside `E = A | B`, issue #87 stage 3, PERFORMANCE.md § Nullable record fields in sums). The child is a nullable record slot. Builds
+// 2M short `E` values (a `B` with a 3-link chain, or an `A`) and walks each. Before nullable record fields in sums were unboxed (PERFORMANCE.md § Nullable record fields in sums) the
 // self-referencing variant made `E` a boxed union (every `E` a string-keyed map).
 import { print } from "std/io"
 import { for, range } from "std/iter"

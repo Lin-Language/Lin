@@ -57,7 +57,7 @@ fn definitely_is_tag(val: &Type, check_ty: &Type) -> bool {
     }
 }
 
-/// ADR-099: own a `S | Null` slot value read at a narrower / wider type (`d` is the `Coerce` of the
+/// PERFORMANCE.md § Nullable sums: own a `S | Null` slot value read at a narrower / wider type (`d` is the `Coerce` of the
 /// slot temp). A real conversion (a variant record projection, a sub-union re-projection, a boxed
 /// value projected into `S | Null`) yields a FRESH +1: register it. A same-pointer re-typing (`S`,
 /// `S | Null` with the same tags) aliases the slot: retain it so the read owns its own reference.
@@ -65,7 +65,7 @@ fn definitely_is_tag(val: &Type, check_ty: &Type) -> bool {
 /// #163: a `*SumNode` slot (an eligible sum `S`) read at a narrower UNION whose physical
 /// representation differs — a match `else` arm's residual sub-union. A sub-union of a non-recursive
 /// sum is a sum with its own positional tag layout; a sub-union of a RECURSIVE sum is a boxed union
-/// (its `Named` children name the full sum, ADR-099 item 8). Without a conversion at the read, the
+/// (its `Named` children name the full sum, PERFORMANCE.md § Nullable sums). Without a conversion at the read, the
 /// raw node flows on under the sub-union's static type, and every consumer that does not itself
 /// re-project — a match/if merge, an array push, a map store — mis-reads it (wrong variant, or a
 /// node read as a `TaggedVal*`). The read is a Coerce into the narrowed type: a fresh +1 projection
@@ -118,7 +118,7 @@ pub(crate) fn widen_narrowed_variant_local(a: &TypedExpr, builder: &FuncBuilder)
     Some(w)
 }
 
-/// ADR-128: a raw `String` / `Int32` slot read at a literal union it was flow-narrowed to
+/// ADR-010: a raw `String` / `Int32` slot read at a literal union it was flow-narrowed to
 /// (`if c is StopId then c` with `c: String` and `StopId = "r" | "o"`). A literal union is a boxed
 /// union while its base type is unboxed, so the narrowed read must box (`Box` in the conversion
 /// table). Only literal unions (optionally with `Null`) qualify, so no other read changes.
@@ -199,7 +199,7 @@ pub(crate) fn sum_field_read_applies(object: &TypedExpr, name: &str, builder: &F
     matches!(&sum_ty, Type::Union(vs) if vs.iter().any(|v| matches!(v, Type::Object { fields, .. } if fields.contains_key(name))))
 }
 
-/// ADR-101 (issue #87 stage 3): read `object["name"]` straight off a `*SumNode` receiver that the
+/// PERFORMANCE.md § Nullable record fields in sums (issue #87 stage 3): read `object["name"]` straight off a `*SumNode` receiver that the
 /// borrowed narrowed-slot fast path does not serve — an un-narrowed sum or `S | Null` value (a
 /// param, a call result, a map read), a sub-union-narrowed local, or a narrowed top-level `val`
 /// read from a closure. Before, codegen's `Index` materialized the receiver's whole subtree into a
@@ -456,7 +456,7 @@ pub(crate) fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
                     && !matches!(key.as_ref(), TypedExpr::StringLit(..)))
                 // `(T | Null)["field"]` over a raw nullable receiver lowers to the null-guarded
                 // offset FieldGet below, whose merged result is itself a raw nullable pointer
-                // (a chain like `t["l"]["v"]` over a recursive `Tree | Null`, ADR-095).
+                // (a chain like `t["l"]["v"]` over a recursive `Tree | Null`, PERFORMANCE.md § Nullable records).
                 || (matches!(key.as_ref(), TypedExpr::StringLit(..))
                     && crate::repr::nullable_sealed_record(&container.ty()).is_some()
                     && is_raw_nullable_ptr_expr(container))
@@ -466,7 +466,7 @@ pub(crate) fn is_raw_nullable_ptr_expr(expr: &TypedExpr) -> bool {
                 // take the null-guarded offset path rather than the boxed general Index.
                 || matches!(key.as_ref(), TypedExpr::StringLit(name, _, _)
                     if Type::sealed_fields(&container.ty()).is_some_and(|f| f.contains_key(name.as_str())))
-                // A nullable-record field read off a sum / `S | Null` receiver (ADR-101,
+                // A nullable-record field read off a sum / `S | Null` receiver (PERFORMANCE.md § Nullable record fields in sums,
                 // `try_lower_sum_field_read`) yields the raw slot pointer too, so `e["meta"]["line"]`
                 // on an un-narrowed sum takes the null-guarded offset path.
                 || (matches!(key.as_ref(), TypedExpr::StringLit(..))
@@ -975,7 +975,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             builder.const_temp(Const::Float(*v, ty.clone()))
         }
         TypedExpr::StringLit(s, _, _) => {
-            // StrLit is Str at runtime (ADR-034): always lower to an owned Str temp.
+            // StrLit is Str at runtime (ADR-010): always lower to an owned Str temp.
             let t = builder.const_temp(Const::Str(s.clone()));
             t
         }
@@ -1023,7 +1023,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 let narrowed = is_union_ty(&gty) && !is_union_ty(ty);
                 // Stage 3: NullableRecord global `var x: T | Null` read at type `T` (post null-check).
                 let narrowed_from_nullable = is_nullable_sealed_record(&gty) && is_sealed_scalar_repr(ty);
-                // ADR-099: a `S | Null` global read at a narrower type (`S`, a variant, `Null`).
+                // PERFORMANCE.md § Nullable sums: a `S | Null` global read at a narrower type (`S`, a variant, `Null`).
                 if is_nullable_sum(&gty) && &gty != ty {
                     let d = builder.alloc_temp(ty.clone());
                     builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: gty.clone(), to_ty: ty.clone() });
@@ -1071,7 +1071,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     let narrowed = is_union_ty(&cell_ty) && !is_union_ty(ty);
                     let narrowed_from_nullable =
                         is_nullable_sealed_record(&cell_ty) && is_sealed_scalar_repr(ty);
-                    // ADR-099: a `S | Null` cell read at a narrower type.
+                    // PERFORMANCE.md § Nullable sums: a `S | Null` cell read at a narrower type.
                     if is_nullable_sum(&cell_ty) && &cell_ty != ty {
                         let d = builder.alloc_temp(ty.clone());
                         builder.emit(Instruction::Coerce { dst: d, src: dst, from_ty: cell_ty.clone(), to_ty: ty.clone() });
@@ -1101,7 +1101,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // If the slot holds a boxed (Json/union) value but this use wants a concrete
                 // type — e.g. a Json param narrowed to String inside a match arm — unbox it.
                 let stored_ty = builder.temp_types.get(&t).cloned().unwrap_or_else(|| ty.clone());
-                // ADR-128: a raw `String`/`Int32` slot read at a literal UNION it was narrowed to
+                // ADR-010: a raw `String`/`Int32` slot read at a literal UNION it was narrowed to
                 // (`c is StopId`, `StopId = "r" | "o"`): the union is boxed, so box the value.
                 if literal_union_narrowing(&stored_ty, ty) {
                     return box_literal_narrowed_read(t, &stored_ty, ty, builder);
@@ -1130,7 +1130,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // An unsealed `Object` target is `lin_to_map`ped (a fresh +1 map; conv table: Unbox -> Fresh).
                 let narrowed_to_sealed = narrowed
                     && (is_sealed_scalar_repr(ty) || is_sealed_scalar_array(ty) || matches!(ty, Type::Object { .. }));
-                // ADR-099: a `S | Null` slot read at a narrower type (`S`, a variant record, `Null`),
+                // PERFORMANCE.md § Nullable sums: a `S | Null` slot read at a narrower type (`S`, a variant record, `Null`),
                 // or a `*SumNode` slot read at `S | Null`.
                 if (is_nullable_sum(&stored_ty) || is_nullable_sum(ty)) && &stored_ty != ty {
                     let d = builder.alloc_temp(ty.clone());
@@ -1379,7 +1379,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // than only marking `operand_ty` — is what makes codegen's `lv.is_pointer_value()`
                 // gate fire for `10 + obj["k"]`, where the literal `10` would otherwise reach the op
                 // as a raw scalar.
-                // A union with an `AnyVal` member (`AnyVal | Int32`) is a dynamic box too (ADR-143).
+                // A union with an `AnyVal` member (`AnyVal | Int32`) is a dynamic box too (ADR-009).
                 let is_dyn = |t: &Type| matches!(t, Type::TypeVar(_))
                     || matches!(t, Type::Union(ms) if ms.iter().any(|m| m.is_any_val()));
                 let left_dyn = is_dyn(&left_ty);
@@ -1623,7 +1623,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // record is a packed struct, NOT a LinMap; storing it raw under TAG_RECORD makes the
             // object's serialize/release walk it as map entries → heap corruption. MATERIALIZE
             // each sealed field value to a boxed LinMap (sealed→Json Coerce) first.
-            // Entries are LOWERED (evaluated) in source order (ADR-092); an empty `order` (a
+            // Entries are LOWERED (evaluated) in source order (ADR-027); an empty `order` (a
             // synthesized literal) uses the legacy spreads → fields → computed order.
             let entry_order = if order.is_empty() {
                 lin_check::typed_ir::default_obj_entry_order(fields.len(), spreads.len(), computed_fields.len())
@@ -1799,7 +1799,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // The read-back (`compile_ir_index`, sum result) projects each boxed element back into
                 // a fresh SumNode, keeping the repr consistent end-to-end.
                 Type::Array(inner) if crate::repr::sum_type_eligible(inner) => Type::TypeVar(u32::MAX),
-                // ADR-099: a `(S | Null)[]` is likewise a boxed array; each raw nullable `*SumNode`
+                // PERFORMANCE.md § Nullable sums: a `(S | Null)[]` is likewise a boxed array; each raw nullable `*SumNode`
                 // element is boxed (null box / materialized map) into the Json element slot.
                 Type::Array(inner) if is_nullable_sum(inner) => Type::TypeVar(u32::MAX),
                 Type::Array(inner) => *inner.clone(),
@@ -2095,7 +2095,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     }
                 }
             }
-            // ADR-101 (issue #87 stage 3): any other `x["field"]` whose receiver is physically a
+            // PERFORMANCE.md § Nullable record fields in sums (issue #87 stage 3): any other `x["field"]` whose receiver is physically a
             // `*SumNode` / nullable `*SumNode` (an un-narrowed sum or `S | Null`, a narrowed global
             // or sub-union read) reads the field straight off the node — a tag switch over the
             // variants that carry it — instead of materializing the whole subtree into a map.
@@ -2325,7 +2325,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 crate::ownership_verify::index_result_convention(&obj_ty, &key_ty),
                 crate::ir::Convention::Own
             );
-            // ADR-099 `(S | Null)[k]`: codegen boxes the node (a fresh materialized map), reads
+            // PERFORMANCE.md § Nullable sums `(S | Null)[k]`: codegen boxes the node (a fresh materialized map), reads
             // the key, CLONES the slot and finishes the owned box into `result_type`
             // (`finish_owned_box_result`, which already retains a heap result). The result is a
             // fresh +1 on every path — no CloneBox / Retain of its own (each leaked one box).
@@ -2381,7 +2381,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // leaks one node per evaluation. Register it owned directly, skipping the clone — exactly
             // like the `result_is_fresh_owned` array-box case below. (This is the same
             // fresh-owned-projection class as the sealed-struct arm further down.)
-            // ADR-099: an `S | Null` result is likewise a FRESH +1 node (or null) on every codegen
+            // PERFORMANCE.md § Nullable sums: an `S | Null` result is likewise a FRESH +1 node (or null) on every codegen
             // path (`unbox_tagged_val_to_type` / `finish_owned_box_result` project it).
             if crate::repr::sum_type_eligible(result_type) || is_nullable_sum(result_type) {
                 return dst;
@@ -2526,7 +2526,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // not just tag checks, so we never elide them here).
             // A `TypeCheckDeep` against a map type IS elidable when the static type already is that
             // map type (`m is F` with `m: F`): the value conforms by construction, so don't walk it.
-            // A literal pattern (`x is "r"`) tests a VALUE, which no static type proves (ADR-128).
+            // A literal pattern (`x is "r"`) tests a VALUE, which no static type proves (ADR-010).
             let elidable = match pattern {
                 TypedPattern::Object { .. } | TypedPattern::Array { .. } | TypedPattern::Literal(_) => false,
                 TypedPattern::TypeCheckDeep(t, _, _) => matches!(t, Type::Map { .. }),
@@ -2641,7 +2641,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 return r;
             }
             // A literal pattern or a literal type (`x is "r"`, `x is StopId` with
-            // `StopId = "r" | "o"`) compares by VALUE (ADR-128) — see `lower_literal_type_test`.
+            // `StopId = "r" | "o"`) compares by VALUE (ADR-010) — see `lower_literal_type_test`.
             let literal_test = match pattern {
                 TypedPattern::Literal(_) => Some(super::match_::lower_match_pattern(
                     &TypedMatchPattern::Is(pattern.clone()),

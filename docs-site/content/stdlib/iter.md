@@ -76,7 +76,7 @@ effects / short-circuiting; the per-item value is not collected.
 val while = (f: () => Boolean): Null
 ```
 
-Condition-only `while` loop: call `f` repeatedly until it returns `false` (ADR-081).
+Condition-only `while` loop: call `f` repeatedly until it returns `false` (ADR-038).
 - **`f`** — a zero-argument closure `() => Boolean`; the loop continues while it returns `true`.
 - **Returns** `null`.
 

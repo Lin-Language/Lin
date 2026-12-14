@@ -241,7 +241,7 @@ pub(crate) fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
     }
 }
 
-/// ADR-095 for a type argument: a binding `T = Named("Node") | Null` (a recursive record's
+/// PERFORMANCE.md § Nullable records for a type argument: a binding `T = Named("Node") | Null` (a recursive record's
 /// self-reference field, e.g. `<T>(r: { "next": T }): T` called with a `Node`) is unrolled one level
 /// to `{ ..Node.. } | Null`, the type the checker gives the same field read in non-generic code.
 /// Left as `Named | Null`, the specialized body read the field off its (boxed) record parameter as a
@@ -436,7 +436,7 @@ pub(crate) fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32
                                     && (union_shape_score(other, at) > 0
                                         // An identical concrete member (`Null` in `T | Null`
                                         // vs `X | Null`, `String` in `T | String`) cancels, so
-                                        // `T` binds `X` (#195, ADR-129; mirrors the checker's
+                                        // `T` binds `X` (#195, ADR-017; mirrors the checker's
                                         // `collect_type_subs`).
                                         || (!mentions_generic_tv(other) && other == *at))
                             })
@@ -1514,7 +1514,7 @@ pub fn monomorphize_import_with_imports(
     monomorphize_inner(module, imports, true, replaced, own_replaced)
 }
 
-/// ADR-046: test `replace` targets, `module path -> export names`. A replaced export must never be
+/// ADR-036: test `replace` targets, `module path -> export names`. A replaced export must never be
 /// specialised from its original generic body (the specialised copy would bypass the mock); calls to
 /// it stay as `Named` calls to the canonical symbol, which the test program defines as the mock.
 pub type ReplacedExports = HashMap<String, HashSet<String>>;
@@ -1531,7 +1531,7 @@ fn monomorphize_inner(
     let mut generics: HashMap<usize, GenericFn> = HashMap::new();
     // D3: also discover functions with anonymous structural parameters.
     let mut anon_fns: HashMap<usize, AnonFn> = HashMap::new();
-    // ADR-046: generic slots whose export is mocked by a test `replace`. They stay registered so a
+    // ADR-036: generic slots whose export is mocked by a test `replace`. They stay registered so a
     // call keeps the generic (boxed) ABI the mock is lowered with, but every call is forced through
     // `boxed_fallback_call` instead of being specialised from the original body.
     let mut force_boxed: HashSet<usize> = HashSet::new();
@@ -1550,7 +1550,7 @@ fn monomorphize_inner(
                 {
                     hof_fns.insert(*slot, GenericFn { name: name.clone(), func: value.clone(), origin: None });
                 }
-                // ADR-046: a replaced export keeps its original single compilation (the mock owns
+                // ADR-036: a replaced export keeps its original single compilation (the mock owns
                 // the symbol); never specialise from the original body.
                 if is_generic {
                     generics.insert(*slot, GenericFn { name: name.clone(), func: value.clone(), origin: None });
@@ -1579,7 +1579,7 @@ fn monomorphize_inner(
             let Some(origin) = imports.get(path) else { continue };
             for b in bindings {
                 let is_replaced = replaced.get(path).is_some_and(|s| s.contains(&b.name));
-                // ADR-074: for an overload member `b.symbol` holds the exact mangled LLVM symbol;
+                // ADR-014: for an overload member `b.symbol` holds the exact mangled LLVM symbol;
                 // pass it to `find_exported_fn` so overloads with the same source name are
                 // resolved to the correct body, not the first same-named member.
                 if let Some(func) = find_exported_fn(origin, &b.name, b.symbol.as_deref()) {
@@ -1993,7 +1993,7 @@ fn monomorphize_inner(
 /// Find an exported top-level function `val name = <Function>` in `module` by name, returning a
 /// clone of its `TypedExpr::Function`. Used to pull an imported generic's body into the importer.
 ///
-/// For ADR-074 overload sets, pass the import binding's `symbol` (the mangled LLVM name stored in
+/// For ADR-014 overload sets, pass the import binding's `symbol` (the mangled LLVM name stored in
 /// `TypedExpr::Function.name`) as `exact_symbol` to pin the lookup to the correct overload member.
 /// When `exact_symbol` is `Some`, the `TypedExpr::Function.name` must match it exactly; otherwise
 /// the first function with a matching `TypedStmt::Val.name` is returned (the pre-overload behaviour).
@@ -2096,7 +2096,7 @@ enum OriginRef {
     /// a local sibling, or the origin's own import source for an import-of-import — the symbol lives
     /// under THAT module's mangled prefix, never the intermediate importer's).
     ///
-    /// `symbol` is the exact mangled symbol of one member of an overload set (ADR-074); `None` for
+    /// `symbol` is the exact mangled symbol of one member of an overload set (ADR-014); `None` for
     /// an ordinary export, whose symbol derives from `name`.
     Sibling { path: String, name: String, ty: Type, is_value: bool, symbol: Option<String> },
     /// A foreign (FFI) binding `name` with type `ty`. Re-declared as a ForeignImport so the raw
@@ -2177,7 +2177,7 @@ fn classify_origin_slot(
                         // intrinsic dispatches on the array's concrete runtime element type, keeping
                         // the flat representation correct.
                         if let Some(src) = imports.get(path) {
-                            // ADR-074: for an overload member `b.symbol` holds the exact mangled
+                            // ADR-014: for an overload member `b.symbol` holds the exact mangled
                             // LLVM symbol; use it to select the correct overload body so a
                             // re-homed body that references one overload member is not routed to
                             // a sibling member that happens to be a thin intrinsic wrapper.
@@ -2582,7 +2582,7 @@ fn register_rehomed_anon_fn(slot: usize, path: &str, name: &str, symbol: Option<
     state.anon_fns.insert(slot, AnonFn { name: name.to_string(), func, origin: Some(path.to_string()) });
 }
 
-/// The body of `module`'s top-level generic function `name`. An overloaded name (ADR-074) is
+/// The body of `module`'s top-level generic function `name`. An overloaded name (ADR-014) is
 /// selected by the member's exact `symbol`; without one a by-name lookup could pick the wrong member.
 fn generic_sibling_fn(module: &TypedModule, name: &str, symbol: Option<&str>) -> Option<TypedExpr> {
     let defs = module
@@ -2820,7 +2820,7 @@ struct MonoState<'a> {
     per_generic_count: HashMap<usize, usize>,
     /// Generic slots that have emitted the one-time budget-overflow diagnostic.
     boxed_fallback_used: std::collections::HashSet<usize>,
-    /// ADR-046: generic slots mocked by a test `replace`; calls always take the boxed fallback.
+    /// ADR-036: generic slots mocked by a test `replace`; calls always take the boxed fallback.
     force_boxed: HashSet<usize>,
     /// The mocked exports (`replace`), per module path: a re-homed sibling generic that is mocked
     /// is registered force-boxed like a directly imported one.
@@ -3440,13 +3440,13 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     };
 
     // A generic function passed BY NAME as a call argument (`xs.filter(isBig)`): instantiate it at
-    // the use site against the callee's expected function type (ADR-134), or leave it for the
+    // the use site against the callee's expected function type (ADR-017), or leave it for the
     // "first-class value" diagnostic below.
     if let TypedExpr::Call { func, args, result_type, .. } = expr {
         instantiate_generic_value_args(func, args, result_type, callee_generic_slot, state);
     }
 
-    // LITERAL-LAMBDA INLINE (the zero-box win, ADR-044): if the callee is a thin intrinsic-combinator
+    // LITERAL-LAMBDA INLINE (the zero-box win, PERFORMANCE.md § Combinator inlining and fusion): if the callee is a thin intrinsic-combinator
     // wrapper (`map`/`filter`/`reduce` = `lin_map`/… forwarding its params) AND the callback argument
     // is a LITERAL lambda (capturing OR capture-less), inline the wrapper at THIS call site —
     // rewriting the call to a direct `lin_map(arr, <lambda>)` — so the literal lambda becomes visible
@@ -3510,7 +3510,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         merge_arg_subs(&p.ty, &a.ty(), &mut subs, &state.bind_env, state.lenient_json);
                     }
                     // The checker seeds the bindings from the expected result BEFORE the arguments
-                    // (ADR-085), so `val u: Int32 | Null = pick(c, 5, null)` binds `T = Int32 | Null`
+                    // (ADR-017), so `val u: Int32 | Null = pick(c, 5, null)` binds `T = Int32 | Null`
                     // where the arguments alone (later wins) give `T = Null`, which `5` does not fit.
                     // When the argument-driven bindings do not fit every argument, take the checker's
                     // order (#736: the `Null` spec returned `null` for every call).
@@ -3537,7 +3537,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     seed_subs(&ret_type, result_type, &mut subs);
                     // A bare `AnyVal` argument against a generic tuple param binds its
                     // still-unbound type parameters to `AnyVal`, after everything else and never
-                    // overriding a binding — the same last pass as the checker (ADR-133).
+                    // overriding a binding — the same last pass as the checker (ADR-017).
                     for (p, a) in params.iter().zip(args.iter()) {
                         lin_check::weak_anyval_bind(&p.ty, &a.ty(), &mut subs);
                     }
@@ -3722,7 +3722,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // the inline gate declines (non-inlinable callback) the boxed original runs: it
                     // reads the map through the runtime-key-tag dispatch (`lin_map_get_tagged_key`)
                     // and hands the callback a TAGGED `[K, V]` pair — the layout a `FixedArray`
-                    // always has — so it is correct for any key type (ADR-090).
+                    // always has — so it is correct for any key type (ADR-026).
                     let object_origin = state.generics.get(&gslot).and_then(|g| g.origin.as_deref())
                         == Some("std/object");
                     let object_entries_inline = object_origin
@@ -3738,7 +3738,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         && !object_entries_inline;
 
                     if fully_concrete && state.force_boxed.contains(&gslot) {
-                        // ADR-046: the mock owns the canonical symbol and is lowered with the
+                        // ADR-036: the mock owns the canonical symbol and is lowered with the
                         // generic (boxed) ABI — box args / unbox the result, never specialise.
                         // Checked first so it also wins over the std/object special cases.
                         state.boxed_fallback_used.insert(gslot);
@@ -3971,7 +3971,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
 /// A generic function's ORIGINAL definition that step 4 drops (not used as a value, not a boxed-fallback
 /// target, not kept for importers). Its body is never lowered, so a generic function named as a value
 /// inside it (`<T>(xs: T[]) => xs.filter(isError)`, where `T` is still rigid) is not a first-class use:
-/// each specialisation rewrites its own copy at the concrete type (ADR-134). Mirrors step 4's `keep`.
+/// each specialisation rewrites its own copy at the concrete type (ADR-017). Mirrors step 4's `keep`.
 fn is_dropped_generic_original(
     stmt: &TypedStmt,
     generic_slots: &std::collections::HashSet<usize>,
@@ -4035,7 +4035,7 @@ fn seed_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32, Type>) {
 }
 
 /// Unify one argument against its parameter and merge the bindings into `subs` with the checker's
-/// precedence (ADR-135, #476): the SAME rule the checker applies across arguments
+/// precedence (ADR-017, #476): the SAME rule the checker applies across arguments
 /// (`compat::keep_established_binding`, evaluated against the module's type env and `lenient_json`
 /// flag, so `Named` aliases are compared structurally exactly as the checker does). An established
 /// binding survives a later argument assignable to it; otherwise the later argument wins. So
@@ -4062,7 +4062,7 @@ pub(crate) fn merge_arg_subs(
     }
 }
 
-/// ADR-134: a generic function named as a call ARGUMENT (`xs.filter(isBig)`, `apply(isBig, 3)`)
+/// ADR-017: a generic function named as a call ARGUMENT (`xs.filter(isBig)`, `apply(isBig, 3)`)
 /// is instantiated at the use site. The callee's parameter type for that argument, with the type
 /// parameters pinned by the other arguments (and the expected result) substituted, is the expected
 /// function type; when its parameter types are concrete the argument is replaced by the lambda
@@ -4712,11 +4712,11 @@ fn native_spec_slot(
         Some(cb) => format!("{}__cb{}", specialization_name(base_name, &subs), cb.l_slot),
         None => specialization_name(base_name, &subs),
     };
-    // OVERLOADED generics share a base name (e.g. std/object's two `entries` overloads, ADR-074)
+    // OVERLOADED generics share a base name (e.g. std/object's two `entries` overloads, ADR-014)
     // and can be instantiated at the SAME type args (`{ K: V }` → `$UInt8_Float64` for both), so the
     // type-only name would collide and codegen would bind one overload's call to the other's body.
     // Specialization names are the source name plus the type args, so two DIFFERENT generics with
-    // the same source name — same-module overloads (ADR-074), or an import (`values as ov`) next to
+    // the same source name — same-module overloads (ADR-014), or an import (`values as ov`) next to
     // a local `values` — specialized at the same types would mint the same symbol. Disambiguate only
     // on an ACTUAL collision (the name is already taken by another generic's spec), so ordinary
     // symbols stay stable and independent of slot numbering.
@@ -4746,7 +4746,7 @@ fn native_spec_slot(
     s
 }
 
-/// Intrinsic-combinator wrappers whose callback body the IR lowering can inline (ADR-044). Each is
+/// Intrinsic-combinator wrappers whose callback body the IR lowering can inline (PERFORMANCE.md § Combinator inlining and fusion). Each is
 /// `lin_X(params…)` forwarding its parameters 1:1, so a call's existing args are already in the
 /// intrinsic's argument order and need no reordering when we repoint the callee.
 ///
@@ -5040,20 +5040,20 @@ fn repoint_call_native(
 ) {
     let concrete_params: Vec<Type> = params.iter().map(|p| subst_type(&p.ty, subs)).collect();
     let mut concrete_ret = subst_type(ret_type, subs);
-    // ADR-014 (reversed) mixed-family fix: a bare `Number` return whose value comes from arithmetic
+    // ADR-008 (reversed) mixed-family fix: a bare `Number` return whose value comes from arithmetic
     // over two DISTINCT bounded vars (`(a:Number,b:Number)=>a+b`) had `ret_type` recorded as ONE of
     // those vars, so `subst_type` freezes it to the first family. The materialized spec actually
     // returns the WIDENED family (`function_tail_type` over the substituted body — same as the spec
     // function's own re-synced `ret_type`). Re-derive it here so the Call's recorded result type and
     // the spec's signature agree (otherwise the caller reads an `i32` slot the spec fills with a
-    // `double`). Fires when the substituted return is numeric, OR (ADR-014 §Json) when it is the
+    // `double`). Fires when the substituted return is numeric, OR (ADR-008 §Json) when it is the
     // Json wildcard: a `Json` argument binds the `Number` var to `u32::MAX`, so `subst_type` makes
     // `concrete_ret = Json` (a `ptr`) while the spec body's arithmetic re-widens to a native scalar.
     // Mirrors the spec function's own ret-type re-sync in `subst_expr`; the `repr_differs` Coerce
     // below then boxes the native result back to the Json the surrounding context expects.
     let ret_is_json_wildcard = matches!(concrete_ret, Type::TypeVar(id) if id == u32::MAX);
     // A CONCRETELY declared return (`(x: Number, y: Number): Int32 => x - y`) is the spec's
-    // signature as written: its body is widened into it (ADR-096), never the other way round, so
+    // signature as written: its body is widened into it (ADR-019), never the other way round, so
     // the call reports the declared type (#525 review: re-deriving it from the un-widened body
     // gave the call a different integer type than the spec returns, and `print(d(one, five))`
     // printed `4294967292` where `val r = d(one, five)` held `-4`).
@@ -5303,7 +5303,7 @@ fn subst_pattern(pat: &mut TypedPattern, subs: &HashMap<u32, Type>) {
     }
 }
 
-/// ADR-096: re-widen `v` against the (concrete) declared `target`: an integer target recomputes
+/// ADR-019: re-widen `v` against the (concrete) declared `target`: an integer target recomputes
 /// integer arithmetic in it; a record/array literal is descended so each field/element is widened
 /// against its declared field/element type.
 fn widen_value_to_type(v: &mut TypedExpr, target: &Type) {
@@ -5330,7 +5330,7 @@ fn widen_value_to_type(v: &mut TypedExpr, target: &Type) {
 
 fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // A Function whose WRITTEN/expected return was a concrete type (not a generic var) keeps that
-    // return after substitution; its body is then re-widened to it below (ADR-096). A generic-var
+    // return after substitution; its body is then re-widened to it below (ADR-019). A generic-var
     // return is instead re-synced from the body by the `Number` fix further down.
     let ret_was_generic = matches!(
         expr,
@@ -5397,7 +5397,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // a `var acc: U = …` inside a generic body keeps its `ty: TypeVar(U)` after substitution. That
     // would make the lowered cell a boxed union while the (substituted) closure that captures it
     // reads it as the concrete type → a representation mismatch and a misaligned-pointer crash.
-    // ADR-096: remember which annotated bindings had a CONCRETE (non-generic-var) written type, so
+    // ADR-019: remember which annotated bindings had a CONCRETE (non-generic-var) written type, so
     // their value can be re-widened to it once the value's operand types are concrete (below).
     // Compound targets (record/array literals, indexed stores): snapshot the pre-substitution type so
     // only slots whose written type was concrete are re-widened.
@@ -5414,7 +5414,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // Recurse into children to substitute nested types.
     for_each_child_mut(expr, &mut |c| subst_expr(c, subs));
 
-    // ADR-096: record/array literal entries and indexed stores checked against a concrete integer
+    // ADR-019: record/array literal entries and indexed stores checked against a concrete integer
     // slot type (`val r: { "d": Int64 } = { "d": x - y }`, `arr[i] = x - y` with `arr: Int64[]`).
     if let Some(pre) = &pre_ty {
         fn widen_into(v: &mut TypedExpr, target: &Type) {
@@ -5455,7 +5455,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
 
-    // ADR-096: reassignment of a var whose written type was concrete (`e = x - y`, `e: Int64`).
+    // ADR-019: reassignment of a var whose written type was concrete (`e = x - y`, `e: Int64`).
     if let TypedExpr::LocalSet { value, ty, .. } = expr {
         if !set_was_generic && ty.is_integer() && value.ty().is_integer() {
             let span = value.span();
@@ -5464,7 +5464,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
 
-    // ADR-096 for annotated `val`/`var` in generic bodies: `val d: Int64 = x - y` with `x, y: Number`
+    // ADR-019 for annotated `val`/`var` in generic bodies: `val d: Int64 = x - y` with `x, y: Number`
     // had a TypeVar-typed value at check time so it could not be widened. Now the operands are
     // concrete; re-apply the rewrite. Unannotated bindings are skipped (their type is re-synced from
     // the body); std/number cast args stay narrow (they are Calls, whose args are pinned).
@@ -5478,7 +5478,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
 
-    // ADR-014 (reversed) mixed-family fix: a `Number` arithmetic op's result type was recorded by
+    // ADR-008 (reversed) mixed-family fix: a `Number` arithmetic op's result type was recorded by
     // the checker as ONE of its bounded operand vars (e.g. `a + b` with `a: TypeVar(9001)`,
     // `b: TypeVar(9002)` stored `result_type = TypeVar(9001)`). Plain `subst_type` then freezes it
     // to the FIRST family (Int32) — but when the two vars bind to DIFFERENT families (`add(10,2.5)`
@@ -5499,7 +5499,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
                     *result_type = widened;
                 }
             } else if lt.is_numeric() && rt.is_any_val() {
-                // ADR-014 (reversed) §AnyVal: a `Number` operand bound to the AnyVal wildcard. The IR
+                // ADR-008 (reversed) §AnyVal: a `Number` operand bound to the AnyVal wildcard. The IR
                 // (`lower_expr` BinaryOp) unboxes the wildcard side to the CONCRETE operand's family
                 // and emits a native scalar op — so the result is that concrete numeric family, not
                 // the boxed `result_type` the checker recorded (the bounded var → AnyVal). Mirror that
@@ -5512,7 +5512,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
 
-    // ADR-096 (contextual integer widening) for GENERIC bodies: at check time an argument like
+    // ADR-019 (contextual integer widening) for GENERIC bodies: at check time an argument like
     // `x - y` with `x, y: T` had a `TypeVar` type, so it could not be widened to an integer param
     // (`takesInt64(x - y)`). Now that the operand types are concrete, apply the same rewrite, with
     // the same exception as the checker: arguments of std/number casts (pinned by the checker with an
@@ -5539,11 +5539,11 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // re-widened above), the function's actual return is the body's tail type — re-sync `ret_type`
     // to it so the emitted function signature matches the value the body returns (no `ret double`
     // vs declared-`i32` mismatch). Fires when `subst_type` left the return either numeric (the
-    // mixed-family case) OR as the Json wildcard (the ADR-014 §Json case below) AND the re-derived
+    // mixed-family case) OR as the Json wildcard (the ADR-008 §Json case below) AND the re-derived
     // body type is numeric — a structural or already-concrete-non-wildcard return is left exactly as
     // `subst_type` produced it.
     //
-    // ADR-014 (reversed) §Json: a `Json` argument binds the `Number` param's bounded var to the Json
+    // ADR-008 (reversed) §Json: a `Json` argument binds the `Number` param's bounded var to the Json
     // wildcard (`u32::MAX`), so `subst_type` makes the spec's `ret_type = Json` (a `ptr`). But the
     // body's arithmetic over the (Int32-unboxed) operand re-widens to a NATIVE scalar (e.g. `x*3` ⇒
     // `i32`) — so the function returns `i32` against a declared `ptr` (the `triple$Json` mismatch).
@@ -5589,7 +5589,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
 /// A Coerce normally reports its `to` type. But a `from == to` Coerce is a REPRESENTATION NO-OP that
 /// codegen elides — passing the inner value through unchanged. After substitution this arises for a
 /// `Number` body whose value flows through a `Coerce { from: numvar, to: numvar }` that both
-/// substituted to the SAME type (e.g. the Json wildcard, ADR-014 §Json): codegen returns the inner
+/// substituted to the SAME type (e.g. the Json wildcard, ADR-008 §Json): codegen returns the inner
 /// (re-widened) scalar, so the tail type must be the INNER expression's type, not the elided `to`.
 fn function_tail_type(body: &TypedExpr) -> Type {
     match body {

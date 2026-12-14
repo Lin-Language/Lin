@@ -250,7 +250,7 @@ pub(crate) fn is_nullable_sealed_record(ty: &Type) -> bool {
     crate::repr::nullable_sealed_record(ty).is_some()
 }
 
-/// True iff `ty` is `S | Null` where `S` is an eligible sum type — the ADR-099 NullableSumNode
+/// True iff `ty` is `S | Null` where `S` is an eligible sum type — the PERFORMANCE.md § Nullable sums NullableSumNode
 /// repr: physically a raw nullable `*SumNode` (NOT a `TaggedVal*`), so it is excluded from
 /// `is_union_ty` exactly like a NullableRecord. Ownership is the concrete-rc model (Retain).
 pub(crate) fn is_nullable_sum(ty: &Type) -> bool {
@@ -280,7 +280,7 @@ pub(crate) fn is_heap_ty(ty: &Type) -> bool {
 /// struct (the `go(n-1, {"x": n})` self-tail-call accumulator case). Fires ONLY for the UNRESOLVED
 /// Named param form (`Union([Named("T"), Null])`), where codegen's `nr_proj` cannot resolve the
 /// sealed fields and would otherwise box the object as TAG_MAP into a NullableRecord slot — the
-/// ADR-082 follow-up UAF. The result is a fully-owned packed struct (a fresh +1), NOT a
+/// The local-recursion tail-call UAF. The result is a fully-owned packed struct (a fresh +1), NOT a
 /// borrowed-inner box shell, so `arg_box_is_caller_owned_shell` must EXCLUDE it (kept in lockstep
 /// with the projection guard in `lower_coerce_arg`).
 pub(crate) fn arg_projects_unsealed_into_nullable_record(arg_ty: &Type, param_ty: &Type) -> bool {
@@ -322,7 +322,7 @@ pub(crate) fn arg_box_is_caller_owned_shell(arg_ty: &Type, param_ty: Option<&Typ
             && !sum_arg_projected(arg_ty, p)
             // A fresh unsealed object PROJECTED into a NullableRecord param is a fully-owned packed
             // struct (the owning model releases it), NOT a borrowed-inner box shell — retaining it as
-            // a shell on a tail call would leak one struct per iteration (ADR-082 follow-up).
+            // a shell on a tail call would leak one struct per iteration.
             && !arg_projects_unsealed_into_nullable_record(arg_ty, p),
         None => false,
     }
@@ -361,7 +361,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     // `Sum | Null` read) keeps the BOXED temp it was read as; only its static type is the sum. Pass
     // the temp's physical type so the sum param projects it instead of reading the box as a node.
     let physical_ty = builder.temp_types.get(&arg).cloned();
-    // (ADR-099: likewise for a `S | Null` param / arg.)
+    // (PERFORMANCE.md § Nullable sums: likewise for a `S | Null` param / arg.)
     let sumish = |t: &Type| crate::repr::sum_type_eligible(t) || is_nullable_sum(t);
     let arg_ty = match &physical_ty {
         Some(t) if sumish(param_ty)
@@ -449,7 +449,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // sealed array keeps its own ownership.
         return dst;
     }
-    // ADR-099 NullableSumNode PARAM (`S | Null`): a `*SumNode` (any eligible sum / its `Named`
+    // PERFORMANCE.md § Nullable sums NullableSumNode PARAM (`S | Null`): a `*SumNode` (any eligible sum / its `Named`
     // alias), `null`, or another `S | Null` is the SAME raw nullable pointer — pass it through. Any
     // other source (a boxed union / Json / a variant record) is PROJECTED into a fresh +1 node (or
     // null), owned by the call scope.
@@ -461,7 +461,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
         return dst;
     }
-    // ADR-099 NullableSumNode ARG into a non-nullable-sum param. Into a sum param (a narrowed
+    // PERFORMANCE.md § Nullable sums NullableSumNode ARG into a non-nullable-sum param. Into a sum param (a narrowed
     // non-null value) or its `Named` alias it is the same pointer. Into a boxed param (Json / union /
     // generic) it is boxed: a fresh +1 materialized map box (or the null box), independent of the
     // source, owned by the call scope.
@@ -579,7 +579,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         // TaggedVal into a slot whose repr is NullableRecord (a raw packed-struct pointer). The slot's
         // release then calls `lin_sealed_release` on that boxed
         // map → reads the TaggedVal's tag byte as a refcount header, corrupting/freeing the box: a
-        // use-after-free (garbage at shallow depth, segfault deep — ADR-082 follow-up).
+        // use-after-free (garbage at shallow depth, segfault deep).
         //
         // Fix: ONLY for the unresolved-Named form, emit the boundary Coerce to a RESOLVED nullable
         // union built from the arg's own sealable fields (`T = {x: Int32}` and the arg IS `{x: Int32}`,
@@ -1002,14 +1002,14 @@ pub(crate) fn try_lower_sum_literal(
                 matches!(variant_fields.as_ref().and_then(|vf| vf.get(k)),
                     Some(Type::Named(fn_name)) if fn_name == n)
             });
-            // A NULLABLE recursive child (`Named(self) | Null`, ADR-100): the slot holds a raw
+            // A NULLABLE recursive child (`Named(self) | Null`, PERFORMANCE.md § Nullable sum children): the slot holds a raw
             // `*SumNode` or null, i.e. an `S | Null` value. Coerce the field value to that type
             // (identity for `S` / `S | Null` / `Null`, a projection from a boxed source).
             let is_nullable_child = self_name.as_deref().is_some_and(|n| {
                 variant_fields.as_ref().and_then(|vf| vf.get(k)).is_some_and(|ft| Type::is_nullable_named(ft, n))
             });
             // A NULLABLE RECORD field (`P | Null`, or a variant record's own `Named(B) | Null`,
-            // ADR-101): the slot holds a raw nullable `*sealed P`. Coerce the value to the slot
+            // PERFORMANCE.md § Nullable record fields in sums): the slot holds a raw nullable `*sealed P`. Coerce the value to the slot
             // type here (identity for `P` / `P | Null` / `null`, a fresh registered projection from
             // a boxed source) so codegen stores the raw pointer and retains it for the node; the
             // value's own registration (a fresh literal, a projection) is released by this scope.
@@ -1102,7 +1102,7 @@ pub(crate) fn try_lower_sum_literal(
     Some(dst)
 }
 
-/// True when the variant field type `fty` of an eligible sum is a NULLABLE RECORD slot (ADR-101):
+/// True when the variant field type `fty` of an eligible sum is a NULLABLE RECORD slot (PERFORMANCE.md § Nullable record fields in sums):
 /// `P | Null` with `P` a sealed record, or `Named(n) | Null` naming a variant record's own alias
 /// (not the sum's recursive self-name, which is a nullable SUM child slot).
 pub(crate) fn is_sum_nullable_record_slot(fty: &Type, self_name: Option<&str>) -> bool {
@@ -1112,7 +1112,7 @@ pub(crate) fn is_sum_nullable_record_slot(fty: &Type, self_name: Option<&str>) -
     Type::nullable_named_name(fty).is_some_and(|n| Some(n.as_str()) != self_name)
 }
 
-/// The `S | Null` type of a nullable child slot of the eligible sum `sum_ty` (ADR-100): the
+/// The `S | Null` type of a nullable child slot of the eligible sum `sum_ty` (PERFORMANCE.md § Nullable sum children): the
 /// flattened `Union([V1, …, Vn, Null])` the checker produces for `S | Null`.
 pub(crate) fn nullable_sum_slot_ty(sum_ty: &Type) -> Type {
     match sum_ty {
@@ -1194,7 +1194,7 @@ pub(crate) fn is_fresh_nr_projection(value_ty: &Type, slot_ty: &Type) -> bool {
         && !crate::repr::sum_type_eligible(value_ty)
 }
 
-/// ADR-099: a value coerced INTO a `S | Null` slot from anything that is not already a raw
+/// PERFORMANCE.md § Nullable sums: a value coerced INTO a `S | Null` slot from anything that is not already a raw
 /// `*SumNode` (a boxed union / Json, a variant record) is a FRESH +1 projection (or null).
 pub(crate) fn is_fresh_ns_projection(value_ty: &Type, slot_ty: &Type) -> bool {
     is_nullable_sum(slot_ty) && type_repr_differs(value_ty, slot_ty)
@@ -1268,12 +1268,12 @@ pub(crate) fn coerce_if_branch(raw: Temp, value_ty: &Type, result_type: &Type, b
         return explicit(builder);
     }
     let same_repr = !matches!(value_ty, Type::Null) && !type_repr_differs(value_ty, result_type);
-    // ADR-099 `S | Null` merge (a raw nullable `*SumNode`): a `*SumNode` / `S | Null` branch value is
+    // PERFORMANCE.md § Nullable sums `S | Null` merge (a raw nullable `*SumNode`): a `*SumNode` / `S | Null` branch value is
     // the same pointer; anything else (`null`, a boxed union, a variant record) is converted.
     if is_nullable_sum(result_type) {
         return if same_repr { raw } else { coerce_to_slot_type(raw, value_ty, result_type, builder) };
     }
-    // `R | Null` merge (R a sealed record, a raw nullable struct pointer, ADR-095): a PACKED record is
+    // `R | Null` merge (R a sealed record, a raw nullable struct pointer, PERFORMANCE.md § Nullable records): a PACKED record is
     // the same pointer but enters through an explicit identity Coerce, since the producer's repr
     // (PackedStruct) and the merge's (NullableRecord) are different carry classes.
     if is_nullable_sealed_record(result_type) && same_repr {

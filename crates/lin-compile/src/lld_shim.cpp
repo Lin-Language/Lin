@@ -1,4 +1,4 @@
-// In-process entry point to LLD's ELF driver (ADR-089). Built only with the `embedded-lld`
+// In-process entry point to LLD's ELF driver (COMPILER.md § Bundled linker). Built only with the `embedded-lld`
 // feature (see build.rs). `lin` runs this in a child process of itself (`lin __lin-lld ...`), so
 // lld's global state and its exit()-on-completion behaviour never touch the compiler process.
 #include "lld/Common/Driver.h"

@@ -2,7 +2,7 @@ import { print } from "std/io"
 import { reduce } from "std/iter"
 import { push, length } from "std/array"
 
-// Empty-seed accumulators (ADR-058 amendment): an empty `{}` / `[]` seed takes its type from
+// Empty-seed accumulators (ADR-012 amendment): an empty `{}` / `[]` seed takes its type from
 // the annotated accumulator parameter of the callback, so the seed itself needs no annotation.
 
 val words = [

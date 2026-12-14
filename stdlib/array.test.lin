@@ -7,6 +7,10 @@ import { map, filter, reduce, find, some, every, flatMap, concat, range, for, ta
 type UniqueRec = { "name": String, "score": Int32 }
 type SortPerson = { "first": String, "last": String, "active": Boolean, "scores": Int32[] }
 
+val sumNumbers = (xs: Number[]): Number => xs.sum()
+
+val productNumbers = (xs: Number[]): Number => xs.product()
+
 val sortKeyOrError = (s: String): Int32 | Error =>
   if s == "bad" then { "type": "error", "message": "bad" } else length(s)
 
@@ -33,7 +37,7 @@ val s = suite("std/array", [
     ]
   ),
 
-  // Generic push (`<T>(arr: T[], item: T)`, ADR-059): a concrete-OBJECT element pushed into a
+  // Generic push (`<T>(arr: T[], item: T)`, ADR-012): a concrete-OBJECT element pushed into a
   // record-typed array reads back correctly (the element is materialized into a boxed LinObject
   // for the tagged array; a sealed-projected struct stored raw under TAG_OBJECT used to crash).
   test("push a concrete record element reads back", () =>
@@ -103,7 +107,7 @@ val s = suite("std/array", [
     ]
   ),
 
-  // Regression (ADR-044 R2): filtering an array of OBJECTS pushes each kept element (BORROWED from
+  // Regression (PERFORMANCE.md § Combinator inlining and fusion): filtering an array of OBJECTS pushes each kept element (BORROWED from
   // the source) into the result; the result array must take its own reference, else releasing both
   // the source and the filtered array at teardown double-frees the shared objects (heap UAF).
   test("filter over object array does not double-free kept elements", () =>
@@ -230,7 +234,7 @@ val s = suite("std/array", [
     ]
   ),
 
-  // at/set/indexOf carry generic <T>(T[], ...) signatures (ADR-044): they
+  // at/set/indexOf carry generic <T>(T[], ...) signatures (PERFORMANCE.md § Combinator inlining and fusion): they
   // preserve the element type so concrete Int32[]/String[] callers stay
   // representation-consistent. Cover both element representations and the
   // negative-index wrap.
@@ -746,6 +750,53 @@ val s = suite("std/array", [
     val result: Float64 = [1.5, 2.5, 3.0].sum()
     [
       expect(result).toBe(7.0)
+    ]
+  ),
+
+  test("sum and product cover every numeric element type", () =>
+    val i8: Int8[] = [1, 2, 3]
+    val i16: Int16[] = [1, 2, 3]
+    val u16: UInt16[] = [1, 2, 3]
+    val u32: UInt32[] = [1, 2, 3]
+    val u64: UInt64[] = [1, 2, 3]
+    val f32: Float32[] = [1.5, 2.0]
+    [
+      expect(i8.sum()).toBe(6),
+      expect(i16.sum()).toBe(6),
+      expect(u16.sum()).toBe(6),
+      expect(u32.sum()).toBe(6),
+      expect(u64.sum()).toBe(6),
+      expect(f32.sum()).toBe(3.5),
+      expect(i8.product()).toBe(6),
+      expect(u32.product()).toBe(6),
+      expect(u64.product()).toBe(6),
+      expect(f32.product()).toBe(3.0)
+    ]
+  ),
+
+  test("sum and product work through a Number[] parameter", () =>
+    val i8: Int8[] = [1, 2, 3]
+    val u8: UInt8[] = [1, 2, 3]
+    val i32: Int32[] = [1, 2, 3]
+    val i64: Int64[] = [1, 2, 3]
+    val f32: Float32[] = [1.5, 2.0]
+    val f64: Float64[] = [1.5, 2.0]
+    val none: Float32[] = []
+    [
+      expect(sumNumbers(i8)).toBe(6),
+      expect(sumNumbers(u8)).toBe(6),
+      expect(sumNumbers(i32)).toBe(6),
+      expect(sumNumbers(i64)).toBe(6),
+      expect(sumNumbers(f32)).toBe(3.5),
+      expect(sumNumbers(f64)).toBe(3.5),
+      expect(sumNumbers(none)).toBe(0.0),
+      expect(productNumbers(i8)).toBe(6),
+      expect(productNumbers(u8)).toBe(6),
+      expect(productNumbers(i32)).toBe(6),
+      expect(productNumbers(i64)).toBe(6),
+      expect(productNumbers(f32)).toBe(3.0),
+      expect(productNumbers(f64)).toBe(3.0),
+      expect(productNumbers(none)).toBe(1.0)
     ]
   ),
 
@@ -2078,7 +2129,7 @@ val s = suite("std/array", [
     ]
   ),
 
-  // --- sortBy over boolean / array / tuple keys (ADR-127) ---
+  // --- sortBy over boolean / array / tuple keys (ADR-031) ---
   test("sortBy a Boolean key puts false before true, stable within each", () =>
     val people: SortPerson[] = [
       {

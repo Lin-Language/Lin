@@ -33,7 +33,7 @@ over the key type `K`: its param `{ K: V }` accepts a record literal, a typed ma
 type (`{ String: T }`, `{ UInt8: T }`, `{ DateNumber: T }`, …), or a `AnyVal` value — while
 REJECTING a non-object argument (`keys(1)`, `keys("s")`, `keys([…])` are compile errors).
 
-`keys` returns the keys in their NATIVE type `K[]` (ADR-086, revised): a `{ UInt8: V }` map yields
+`keys` returns the keys in their NATIVE type `K[]` (ADR-026, revised): a `{ UInt8: V }` map yields
 a `UInt8[]` of integers (usable to re-index the map and in arithmetic), a `{ DateNumber: V }`
 (UInt32) map yields `UInt32[]`, and a `{ String: V }` map / plain record yields `String[]`. A
 `AnyVal` holding a non-object yields an empty result at runtime.
@@ -60,7 +60,7 @@ keys({ "a": 1, "b": 2 })   // ["a", "b"]
 val values = <K, V>(obj: { K: V }): V[]
 ```
 
-`values`/`entries` are generic over the map's key and value types, like `keys` (ADR-090): a
+`values`/`entries` are generic over the map's key and value types, like `keys` (ADR-026): a
 `{ K: V }` map yields `V[]` / `[K, V][]` with both halves in their NATIVE types — a
 `{ UInt8: Float64 }` map gives `Float64[]` and `[UInt8, Float64][]`, so the results can be used in
 arithmetic and to re-index the map with no decode step. A null-valued entry is kept. A plain

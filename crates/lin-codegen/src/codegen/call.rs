@@ -11,7 +11,7 @@ use super::Codegen;
 impl<'ctx> Codegen<'ctx> {
     /// Byte size of every closure struct. Layout: rc@0, signature id@4 (u32, 0 = no typed entry),
     /// fn_ptr@8 (boxed entry), env_ptr@16, env_size@24, default-arg descriptor@32, capture
-    /// descriptor@40 (ADR-041), typed entry@48 (`(env, T...) -> R`, valid when the signature id is
+    /// descriptor@40 (PERFORMANCE.md § Closure captures), typed entry@48 (`(env, T...) -> R`, valid when the signature id is
     /// non-zero). All closures
     /// are this fixed size so `lin_closure_release` frees them with one layout. MUST match the
     /// `CLOSURE_SIZE`/free size in `lin-runtime/src/memory.rs`.
@@ -134,7 +134,7 @@ impl<'ctx> Codegen<'ctx> {
             // pointer unchanged for these). Concrete types are unboxed to their scalar/raw
             // pointer representation matching the body's declared param type.
             // A `T | Null` (sealed record `T`) param is a RAW nullable struct pointer in the body
-            // (ADR-095), but the indirect caller hands it a boxed `TaggedVal*`: PROJECT it (fresh +1
+            // (PERFORMANCE.md § Nullable records), but the indirect caller hands it a boxed `TaggedVal*`: PROJECT it (fresh +1
             // struct, or null) and release it after the call — the body only borrows it (#191).
             if let Some(fields) = Self::nr_like_fields(&lin_ty) {
                 let proj = self.project_nr_from_box(boxed_arg.into(), &fields);
@@ -162,7 +162,7 @@ impl<'ctx> Codegen<'ctx> {
             let unboxed = self.unbox_value(boxed_arg, &lin_ty);
             // A sum-typed arg is projected into a FRESH `*SumNode` the wrapper owns; the body only
             // borrows it, so the wrapper releases it after the call.
-            // (ADR-099: likewise a `S | Null` arg — a fresh +1 node or null; the release is null-safe.)
+            // (PERFORMANCE.md § Nullable sums: likewise a `S | Null` arg — a fresh +1 node or null; the release is null-safe.)
             if unboxed.is_pointer_value() && Self::is_sum_type(&lin_ty) {
                 projected_sum_args.push((unboxed, lin_ty.clone()));
             } else if unboxed.is_pointer_value() {
@@ -268,7 +268,7 @@ impl<'ctx> Codegen<'ctx> {
             self.emit_sumnode_release_inline(rv.into_pointer_value(), &lin_ty);
             b
         } else if let (Some(sum_ty), true) = (Self::nullable_sum_type(&lin_ty), rv.is_pointer_value()) {
-            // ADR-099: an `S | Null` return is an owned raw nullable `*SumNode`: box it (a
+            // PERFORMANCE.md § Nullable sums: an `S | Null` return is an owned raw nullable `*SumNode`: box it (a
             // fresh materialised map, or a null box) and drop the body's +1 on the node. The
             // generic `box_value` path below only borrows it, which leaked the node per call
             // (#407). `lin_sumnode_release` is null-safe.
@@ -500,7 +500,7 @@ impl<'ctx> Codegen<'ctx> {
                 let unboxed = self.unbox_value(p, rp);
                 call_args.push(unboxed.into());
             }
-            // A sum / ADR-099 `S | Null` param is PROJECTED from its box into a fresh +1 node the
+            // A sum / PERFORMANCE.md § Nullable sums `S | Null` param is PROJECTED from its box into a fresh +1 node the
             // body only borrows: release it after the call (null-safe).
             let projected: Vec<(BasicValueEnum<'ctx>, Type)> = remaining_params
                 .iter()
@@ -662,7 +662,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Allocate one closure struct (`CLOSURE_SIZE` = 56 bytes). Layout: rc@0, sig@4, fn@8,
-    /// env@16, env_size@24, default-arg descriptor@32, capture descriptor@40 (ADR-041),
+    /// env@16, env_size@24, default-arg descriptor@32, capture descriptor@40 (PERFORMANCE.md § Closure captures),
     /// typed_fn@48 (initialised null with sig 0; see `set_closure_typed_entry`). The
     /// single allocator for every closure so the size stays in one place.
     pub(crate) fn alloc_closure(&mut self) -> PointerValue<'ctx> {
@@ -890,7 +890,7 @@ impl<'ctx> Codegen<'ctx> {
     /// capture; a static capture descriptor `{u32 count, u8 kinds[count]}` is emitted and its
     /// pointer stored at the env's offset-0 word (otherwise a redundant size, read by no one).
     /// The async spawn path uses that descriptor to deep-copy the env across a thread boundary
-    /// (Option C, ADR-027). When `capture_kinds` is None the env offset-0 word stays the size
+    /// (Option C, ADR-041). When `capture_kinds` is None the env offset-0 word stays the size
     /// (legacy behaviour; such a closure simply isn't transferable and the spawn path runs it
     /// inline).
     pub(crate) fn make_closure_struct_desc_caps(
@@ -903,7 +903,7 @@ impl<'ctx> Codegen<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i64_ty = self.context.i64_type();
         // 56-byte closure (CLOSURE_SIZE): 32-byte header + env_size@24 + default-arg
-        // descriptor@32 + CAPTURE descriptor@40 (ADR-041). The capture descriptor records each
+        // descriptor@32 + CAPTURE descriptor@40 (PERFORMANCE.md § Closure captures). The capture descriptor records each
         // owning capture's release kind; `lin_closure_release` walks it to release captures.
         let inline_env_bytes = if captures.is_empty() { 0 } else { 8 + captures.len() as u64 * 8 };
         let cls_mem = self.alloc_closure_with_env(inline_env_bytes);

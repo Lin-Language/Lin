@@ -227,7 +227,7 @@ impl Checker {
         Ok(self.coerce_literal_dynamic_parts(r?, expected))
     }
 
-    /// ADR-143: a record or array LITERAL checked against a concrete target is built fresh, so an
+    /// ADR-009: a record or array LITERAL checked against a concrete target is built fresh, so an
     /// `AnyVal` value written into a concretely typed field or element is converted there. Each such
     /// part is wrapped in a `Coerce` from the dynamic type to the slot type, which lowering emits as
     /// the checked unbox (`lin_anyval_expect`); the literal's own type is updated to match. Recurses
@@ -420,7 +420,7 @@ impl Checker {
                 check_int_literal_fits(*v, expected, *span)?;
                 return Ok(TypedExpr::IntLit(*v, expected.clone(), *span));
             }
-            // Integer-literal singleton refinement (mirrors ADR-034 for StrLit). A bare integer
+            // Integer-literal singleton refinement (mirrors ADR-010 for StrLit). A bare integer
             // literal narrows to `IntLit(n)` when the expected type is exactly `IntLit(n)` with the
             // same value, or when it is a closed union of `IntLit` values containing `n`.
             //
@@ -444,7 +444,7 @@ impl Checker {
                     format!("Expected type {}, got {}", expected, v),
                 ));
             }
-            // A union mixing integer literals with non-integer members (`Port | Null`, ADR-128):
+            // A union mixing integer literals with non-integer members (`Port | Null`, ADR-010):
             // mirrors the string-literal rule below.
             let members = self.flat_union_members(expected);
             if members.len() > 1
@@ -493,7 +493,7 @@ impl Checker {
 
         // Array literal against an expected UNION with array member(s) (`Int64[] | Null`): a fresh
         // literal is never aliased, so check it against an array member so it adopts that element
-        // type (the numeric-invariance rule, ADR-102, would otherwise reject the default `Int32[]`).
+        // type (the numeric-invariance rule, ADR-020, would otherwise reject the default `Int32[]`).
         // A member that fails to accept the literal is skipped; if none does, fall through.
         if let (Expr::Array(..), Type::Union(variants)) = (expr, expected) {
             for member in variants.iter().filter(|v| matches!(v, Type::Array(_))) {
@@ -614,7 +614,7 @@ impl Checker {
             });
         }
 
-        // Singleton string-literal refinement (ADR-034). A bare string literal infers to
+        // Singleton string-literal refinement (ADR-010). A bare string literal infers to
         // `String`, but when checked against an expected `StrLit("t")` it is accepted iff its
         // value equals `t`, and the resulting typed expression is narrowed to `StrLit("t")` so
         // it satisfies the literal target (e.g. a discriminant field).
@@ -648,7 +648,7 @@ impl Checker {
                     format!("Expected type {}, got \"{}\"", expected, s),
                 ));
             }
-            // A union MIXING string literals with non-string members (`StopId | Null`, ADR-128):
+            // A union MIXING string literals with non-string members (`StopId | Null`, ADR-010):
             // a literal equal to one of the string-literal members takes that member's `StrLit`,
             // unless the union also admits any `String` (then the literal is fine as `String`).
             // A non-member literal falls through and is rejected by the ordinary check.
@@ -672,7 +672,7 @@ impl Checker {
 
         // Propagate the expected type into the branches of an `if`/`else` (each branch is a
         // tail position whose value is the expression's value), so an object/string literal in
-        // a branch is refined against the same expected type (ADR-034). Only when both branches
+        // a branch is refined against the same expected type (ADR-010). Only when both branches
         // are present (a bare `if ... then x` has an implicit Null else and is handled below).
         //
         // Bidirectional-push fix for the match-arm-union-vs-declared-object bug: when the
@@ -683,12 +683,12 @@ impl Checker {
         // forming `Json | {concrete}` and rejecting that union against the declared return.
         if let Expr::If { condition, then_branch, else_branch, span, .. } = expr {
             // An explicit `else null` is normally left to inference; but against a nullable MAP
-            // type (`{ K: V } | Null`, e.g. a map-spread source — ADR-092) the object literal in
+            // type (`{ K: V } | Null`, e.g. a map-spread source — ADR-027) the object literal in
             // the other branch must be directed at the map so its values are stored as `V`.
             let nullable_map_target = matches!(expected, Type::Union(vs)
                 if vs.iter().any(|v| matches!(v, Type::Null))
                     && vs.iter().any(|v| matches!(v, Type::Map { .. })));
-            // Likewise against a nullable LITERAL union (`StopId | Null`, ADR-128): a bare
+            // Likewise against a nullable LITERAL union (`StopId | Null`, ADR-010): a bare
             // literal in the other branch must be checked against the literal members, or it is
             // inferred as `String` and rejected.
             let literal_target = self
@@ -771,7 +771,7 @@ impl Checker {
         }
 
         // Propagate the expected type into the final expression of a block — for `StrLit`
-        // singleton refinement (ADR-034), non-default scalar widths (block whose tail is a bare
+        // singleton refinement (ADR-010), non-default scalar widths (block whose tail is a bare
         // numeric literal adopts the declared width), and STRUCTURED types (Object / Named /
         // Union). The structured-type case lets a sealed-record expected type flow into a nested
         // `if`/`match` inside the block via `check_branch_against` → `check_object_fields`,
@@ -798,7 +798,7 @@ impl Checker {
             // return is a Union / Named / Object / sized-scalar type) would never hoist its inner
             // function-vals, so a local recursive helper returning e.g. `T | Null` could not call
             // itself ("Undefined variable") — while the same helper with a plain `Int32` return
-            // (inferred via `infer_block`) worked. ADR-082.
+            // (inferred via `infer_block`) worked.
             self.forward_declare_functions_in(stmts);
             let mut typed_stmts = Vec::new();
             // A block's non-final statements are NOT in tail position; only its final expression
@@ -823,7 +823,7 @@ impl Checker {
             });
         }
 
-        // Expected-result-type-driven generic inference (ADR-085). For a generic CALL / DOT-CALL
+        // Expected-result-type-driven generic inference (ADR-017). For a generic CALL / DOT-CALL
         // whose context supplies an expected type, stash that type so `infer_call`/`infer_dot_call`
         // can unify it against the function's declared return to PRE-SEED its type-parameter
         // substitutions BEFORE the arguments are checked (so a lambda argument receives a concrete
@@ -843,7 +843,7 @@ impl Checker {
         } else {
             self.infer_expr(expr)?
         };
-        // Contextual integer widening (ADR-096): compute integer arithmetic in the wider expected
+        // Contextual integer widening (ADR-019): compute integer arithmetic in the wider expected
         // type rather than at the operands' width and widening only the result. Must run BEFORE the
         // compatibility check (a mixed-signedness root like `Int32 + UInt8` infers `Int64`).
         let inferred = if expected.is_integer()
@@ -854,7 +854,7 @@ impl Checker {
         } else {
             inferred
         };
-        // ADR-143: an inferred `if` (an `else null` branch is left to inference above) whose other
+        // ADR-009: an inferred `if` (an `else null` branch is left to inference above) whose other
         // branch is a record literal with `AnyVal` fields — `if c then { "x": j["b"] } else null`
         // against `P | Null` — gets the same checked conversion of those fields as the pushed-down
         // form, before the compatibility check (which would reject `{ "x": AnyVal } | Null`).
@@ -896,7 +896,7 @@ impl Checker {
             }
         }
 
-        // A record literal is exact: a field it omits is absent (ADR-138).
+        // A record literal is exact: a field it omits is absent (ADR-021).
         if !self.expr_types_compatible(expr, &actual_ty, expected) {
             let mut msg = format!("Expected type {}, got {}", expected, actual_ty);
             if let Some(breakdown) = self.explain_mismatch_from(&actual_ty, expected, Self::is_exact_record_literal(expr)) {
@@ -1088,7 +1088,7 @@ impl Checker {
     }
 
     pub(crate) fn infer_ident(&mut self, name: &str, span: Span) -> Result<TypedExpr, Diagnostic> {
-        // ADR-074: an overloaded function name has no single type, so it cannot be used as a bare
+        // ADR-014: an overloaded function name has no single type, so it cannot be used as a bare
         // value (passed, stored, returned). Only a direct call can select an overload from the
         // argument types — the direct-call path in `infer_call` bypasses this method.
         if self.env.is_overloaded(name) {
@@ -1113,8 +1113,8 @@ impl Checker {
         let (var_scope_depth, info) = self.env.lookup_with_depth(name).unwrap();
         let slot = info.slot;
         // `lin_*` intrinsics are compiler-internal and must only be referenced from the trusted
-        // stdlib (which re-exports them under clean names) — never from user code (ADR-002/ADR-008,
-        // ADR-060). The `allow_intrinsics` flag is true for stdlib modules and when the
+        // stdlib (which re-exports them under clean names) — never from user code
+        // (ADR-032). The `allow_intrinsics` flag is true for stdlib modules and when the
         // LIN_ALLOW_INTRINSICS test escape hatch is set.
         if !self.allow_intrinsics {
             if let Some(intr) = self.intrinsic_slots.get(&slot) {
@@ -1271,7 +1271,7 @@ impl Checker {
                     self.object_index_nonliteral(fields, &typed_key.ty())
                 }
             }
-            // Typed index-signature map `{ K: V }` (ADR-055 + numeric-key extension): a key access
+            // Typed index-signature map `{ K: V }` (ADR-026 + numeric-key extension): a key access
             // yields `V | Null` (the missing-key → Null safe-bracket rule, §6.1). No per-key field
             // tracking — the key set is dynamic by construction. The key type must be compatible with
             // the map's declared key type.
@@ -1292,7 +1292,7 @@ impl Checker {
                 Type::flatten_union(vec![(**val_ty).clone(), Type::Null])
             }
             Type::Null => Type::Null,
-            // Indexing an `AnyVal` reads an `AnyVal` (ADR-143): a fresh inference variable here was
+            // Indexing an `AnyVal` reads an `AnyVal` (ADR-009): a fresh inference variable here was
             // later unified with whatever the read was used as (`unwrapOr(5)` bound it to `Int32`),
             // so a dynamic value was statically typed as a concrete one with nothing checking it.
             // The trusted stdlib keeps the inference variable: its wrappers rebuild typed records
@@ -1337,7 +1337,7 @@ impl Checker {
                             // `V | Null` (the `Null` is re-added by the wrap below), IDENTICAL to
                             // binding the intermediate (`val inner = idx[a] ?? {}; inner[b]`). Without
                             // this arm the chained form fell through to a fresh TypeVar, leaving the
-                            // result `?T | Null` and defeating downstream `is`/narrowing (ADR-087).
+                            // result `?T | Null` and defeating downstream `is`/narrowing.
                             Type::Map { key: map_key_ty, value: val_ty, .. } => {
                                 // The key must fit the map's key type here too, as for a non-nullable map: a
                                 // `Float64` key on `{ Int32: V } | Null` silently read `Null` (#580).
@@ -1540,7 +1540,7 @@ impl Checker {
         crate::resolve::expand_named_body(&Type::Named(n.to_string()), &self.env, &mut visiting).ok()
     }
 
-    /// ADR-095: a recursive record's self-reference field (`type Tree = { "l": Tree | Null }`)
+    /// PERFORMANCE.md § Nullable records: a recursive record's self-reference field (`type Tree = { "l": Tree | Null }`)
     /// is stored as the cycle-breaking `Union([Named("Tree"), Null])`. Reading it out gives a
     /// value whose static type hides the record's fields, so every downstream gate that dispatches
     /// on the fields (`nullable_sealed_record`, the NullableRecord field-read fast path, repr
@@ -1563,7 +1563,7 @@ impl Checker {
         }
         // The alias is a UNION (a boxed sum / discriminated union, e.g. `type E = A | B` read as
         // `E | Null`): spell it out as a plain boxed union so no consumer mistakes the
-        // `Named | Null` shape for a raw nullable sealed pointer (ADR-095).
+        // `Named | Null` shape for a raw nullable sealed pointer (PERFORMANCE.md § Nullable records).
         if let Type::Union(vs) = &body {
             let mut out: Vec<Type> = vs.clone();
             out.push(Type::Null);
@@ -1584,7 +1584,7 @@ impl Checker {
         ty
     }
 
-    /// ADR-095 for an array element: a recursive record's array field (`type Tree = { "kids": Tree[] }`)
+    /// PERFORMANCE.md § Nullable records for an array element: a recursive record's array field (`type Tree = { "kids": Tree[] }`)
     /// keeps the cycle-breaking `Array(Named("Tree"))`, so `xs[i]` read a bare `Named("Tree")` whose
     /// static type hides the record. Flowing into a `Tree`-typed slot (a `: Tree` return, #569) it was
     /// carried as the array's `TaggedVal*` box but read as a sealed struct. Unroll the element ONE
@@ -1770,7 +1770,7 @@ impl Checker {
                 Type::flatten_union(vec![(**val_ty).clone(), Type::Null])
             }
             Type::Null => Type::Null,
-            // Indexing an `AnyVal` reads an `AnyVal` (ADR-143): a fresh inference variable here was
+            // Indexing an `AnyVal` reads an `AnyVal` (ADR-009): a fresh inference variable here was
             // later unified with whatever the read was used as (`unwrapOr(5)` bound it to `Int32`),
             // so a dynamic value was statically typed as a concrete one with nothing checking it.
             // The trusted stdlib keeps the inference variable: its wrappers rebuild typed records
@@ -1905,7 +1905,7 @@ impl Checker {
                     _ => return None,
                 };
                 let matched = match pattern.as_ref() {
-                    // Same resolution as the `match` arm path, so a bare `is Worker` (ADR-137)
+                    // Same resolution as the `match` arm path, so a bare `is Worker` (ADR-040)
                     // takes its arguments from the binding's matching union member.
                     lin_parse::ast::Pattern::TypeName(name, span) => {
                         let place_ty = self.narrow_place_type(&NarrowPlace::Ident(ident.clone()))?;
@@ -1914,7 +1914,7 @@ impl Checker {
                     lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                         Type::Null
                     }
-                    // `x is "r"` / `x is 3`: the singleton literal type (ADR-128).
+                    // `x is "r"` / `x is 3`: the singleton literal type (ADR-010).
                     lin_parse::ast::Pattern::Literal(e) => Self::literal_pattern_type(e)?,
                     _ => return None,
                 };
@@ -1926,7 +1926,7 @@ impl Checker {
         // place it is the index read's result type (`T | Null` for a `{String:T}` map).
         let place_ty = self.narrow_place_type(&place)?;
         // A literal test (`is "r"`, `is StopId` with `StopId = "r" | "o"`) narrows a `String`-ish
-        // place to the matching literals (ADR-128), which `without_variant` (exact members only)
+        // place to the matching literals (ADR-010), which `without_variant` (exact members only)
         // cannot express.
         if self.literal_members(&matched).is_some() {
             let (then_ty, else_ty) = self.literal_test_narrowing(&place_ty, &matched)?;
@@ -2007,7 +2007,7 @@ impl Checker {
     }
 
     /// Narrowing for a literal type test `place is L`, where every member of `L` is a literal
-    /// (ADR-128). Returns `(then, else)`:
+    /// (ADR-010). Returns `(then, else)`:
     ///   - THEN: the members of `L` the place can actually hold — a member is kept when the place
     ///     type has it as an exact member, or has its base type (`String` for a string literal, an
     ///     integer type for an integer literal), or is dynamic (`AnyVal`). `L` itself is kept (for
@@ -2503,7 +2503,7 @@ impl Checker {
         Type::flatten_union(vec![then_ty, else_ty])
     }
 
-    /// Null-coalescing `left ?? right` (ADR-065). Semantically `if left != null then left else
+    /// Null-coalescing `left ?? right` (ADR-005). Semantically `if left != null then left else
     /// right`: `left` is evaluated exactly once and `right` only when `left` is Null. Coalesces
     /// `Null` ONLY — an `Error` member of the left type flows through unchanged (Lin's value-based
     /// error convention stays explicit).
@@ -2641,7 +2641,7 @@ impl Checker {
     /// expected: `Json` is accept-any in this checked-arm position, so a function declared to
     /// return `R` may yield a `Json` value from one arm and a concrete `R`-shaped object from
     /// another. This is the bidirectional-push counterpart to the union-vs-declared-object bug;
-    /// it deliberately does NOT relax `is_compatible_env` (ADR-045 still rejects a direct
+    /// it deliberately does NOT relax `is_compatible_env` (ADR-030 still rejects a direct
     /// `val p: Person = jsonValue` decode).
     pub(crate) fn check_branch_against(&mut self, body: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         // First try the bidirectional refinement path (object/string-literal/nested if/match).
@@ -2695,7 +2695,7 @@ impl Checker {
             }
             let base = narrowed.as_ref().unwrap_or(scrutinee_ty);
             let Some(excluded) = self.arm_excluded_type(arm, base) else { continue };
-            // A literal arm (`is "r"`, `is StopId`) removes its literal members (ADR-128).
+            // A literal arm (`is "r"`, `is StopId`) removes its literal members (ADR-010).
             if self.literal_members(&excluded).is_some() {
                 if let Some((_, Some(next))) = self.literal_test_narrowing(base, &excluded) {
                     narrowed = Some(next);
@@ -2726,7 +2726,7 @@ impl Checker {
             lin_parse::ast::Pattern::TypeName(name, span) => {
                 // `is Error` resolves to the structural Error alias; resolving "Error" via the
                 // env yields exactly `error_type()`, which is the union member to subtract. A bare
-                // `is Worker` (ADR-137) resolves to the scrutinee's matching Worker member.
+                // `is Worker` (ADR-040) resolves to the scrutinee's matching Worker member.
                 self.resolve_is_type_name(name, *span, scrutinee_ty).ok()
             }
             _ => None,
@@ -2849,7 +2849,7 @@ impl Checker {
         // goes away here too, since that binding is out of scope after the block.
         let index_narrow_base = self.index_narrowings.len();
         // Forward-declare any function-literal `val` bindings in this block so they can refer
-        // to each other regardless of definition order (hoisting, mirrors module-level ADR-012).
+        // to each other regardless of definition order (hoisting, mirrors module-level ADR-024).
         self.forward_declare_functions_in(stmts);
         let mut typed_stmts = Vec::new();
         let block_tail = self.in_tail_position;
@@ -2951,7 +2951,7 @@ impl Checker {
         for entry in entries {
             match entry {
                 MapLitEntry::Str(key, typed_val, _) => {
-                    // Source order (ADR-092): a later field/spread overrides an earlier one, in the
+                    // Source order (ADR-027): a later field/spread overrides an earlier one, in the
                     // type as at runtime.
                     obj_type.insert(key.clone(), typed_val.ty());
                     order.push(ObjEntry::Field(typed_fields.len()));
@@ -3030,7 +3030,7 @@ impl Checker {
     ///
     /// The result is a `Type::Map { K: V }` (see `finish_map_literal`): `K` is inferred from the
     /// keys and spread sources (`infer_computed_map_key_type`), `V` is the join of all value
-    /// types. Entries keep their source order (ADR-092).
+    /// types. Entries keep their source order (ADR-027).
     ///
     /// For example:
     ///   `{ [k]: v }` (k: String) → `{ String: typeof(v) }`
@@ -3076,7 +3076,7 @@ impl Checker {
         self.finish_map_literal(entries, span)
     }
 
-    /// Bidirectional refinement for an object literal against an expected type (ADR-034).
+    /// Bidirectional refinement for an object literal against an expected type (ADR-010).
     ///
     /// Returns `Ok(Some(_))` when it produced a refined typed object; `Ok(None)` to defer to
     /// ordinary inference (e.g. the expected type is not object-shaped, or the literal contains
@@ -3142,7 +3142,7 @@ impl Checker {
                     .any(|ft| !crate::compat::is_compatible(&Type::Null, ft));
                 if has_computed && !has_required_field {
                     // `{}` (or a record of only optional fields) — a map may satisfy it: defer to
-                    // ordinary inference + structural compatibility, as before ADR-092.
+                    // ordinary inference + structural compatibility, as before ADR-027.
                     return Ok(None);
                 }
                 if has_computed {
@@ -3238,13 +3238,13 @@ impl Checker {
                     return Ok(None);
                 }
                 // An `Error` literal is built packed, as it was before its tag became the literal
-                // `"error"` (ADR-144): the undirected path it used to take sealed it, and every
+                // `"error"` (ADR-030): the undirected path it used to take sealed it, and every
                 // `Error` consumer already reads a packed or boxed record by its runtime tag.
                 let error_literal = !*sealed && *expected == crate::resolve::error_type();
                 Ok(Some(self.check_object_fields(fields, expected_fields, *sealed || error_literal, span)?))
             }
             // An object literal checked against a typed index-signature map `{ K: V }`
-            // (ADR-055 + numeric-key extension): each literal value must be `V`; the result is
+            // (ADR-026 + numeric-key extension): each literal value must be `V`; the result is
             // typed `Map{K,V}` and lowered into a `LinMap`. The empty `{}` literal is the common
             // case (`var m: { String: T } = {}`), which produces an empty hashed map of the right
             // type — this is how `{}` infers a map from its assignment-target / return-type context.
@@ -3252,7 +3252,7 @@ impl Checker {
                 let mut typed_fields = Vec::new();
                 let mut computed_fields: Vec<(TypedExpr, TypedExpr)> = Vec::new();
                 let mut spreads: Vec<TypedExpr> = Vec::new();
-                // Source order of the entries (ADR-092): later entries override earlier ones.
+                // Source order of the entries (ADR-027): later entries override earlier ones.
                 let mut order: Vec<ObjEntry> = Vec::new();
                 if map_key_ty.is_integer() {
                     // Integer-keyed map: each key is an integer literal (static, stored as its
@@ -3356,7 +3356,7 @@ impl Checker {
                     }
                     return Ok(None);
                 }
-                // `R | Null` where `R` is a SEALED record (a NullableRecord target, ADR-095): the
+                // `R | Null` where `R` is a SEALED record (a NullableRecord target, PERFORMANCE.md § Nullable records): the
                 // literal can only be that record, so direct it against `R` itself. Building it
                 // through the generic structural path below produced an UNSEALED literal whose
                 // nested record fields (a recursive `Tree | Null` child) were coerced to an
@@ -3941,7 +3941,7 @@ impl Checker {
                 // A record (packed, or an open anonymous parameter specialised to a packed layout) has a
                 // FIXED set of fields (no hash table to grow): a write to an absent field, or through a
                 // runtime key that is not provably one of its fields, cannot be honoured, and silently
-                // dropping it is worse than refusing it. (ADR-121; the dictionary pattern needs
+                // dropping it is worse than refusing it. (ADR-025; the dictionary pattern needs
                 // `{ String: T }`.) An empty `{}` is the map-like open object and is exempt.
                 if !fields.is_empty() {
                     let hint = "a record has a fixed set of fields; to use it as a growing dictionary annotate it as a map, e.g. `val counts: { String: Int32 } = { \"a\": 0 }`";
@@ -4003,7 +4003,7 @@ impl Checker {
                     self.infer_expr(value)?
                 }
             }
-            // Typed index-signature map `{ K: V }` (ADR-055 + numeric-key extension): the key must
+            // Typed index-signature map `{ K: V }` (ADR-026 + numeric-key extension): the key must
             // be compatible with `K` and the value must be `V`.
             Type::Map { key: map_key_ty, value: val_ty, .. } => {
                 let key_ty = typed_key.ty();
@@ -4122,11 +4122,11 @@ impl Checker {
 }
 
 /// True if `ty` contains a `StrLit` singleton anywhere in its structure. Used to scope the
-/// bidirectional literal refinement (ADR-034) so the if/block expected-type propagation only
+/// bidirectional literal refinement (ADR-010) so the if/block expected-type propagation only
 /// fires for literal-typed targets, leaving all other inference behaviour unchanged.
 /// True when the expected type is one we want pushed into `if`/`match` branch bodies for
 /// bidirectional checking: a structured object, a named (alias) type, a union, or anything that
-/// mentions a `StrLit` singleton (ADR-034). Plain scalars / arrays / iterators / `Json` keep the
+/// mentions a `StrLit` singleton (ADR-010). Plain scalars / arrays / iterators / `Json` keep the
 /// old inference-then-unify path (pushing into them buys nothing and risks behaviour changes).
 /// An `Array` pushes when its element type would (sized scalar, record, map, nested array...), so
 /// array literals adopt the element type; `if`/`match` additionally require literal-only branch
@@ -4503,7 +4503,7 @@ fn strip_null(ty: &Type) -> Type {
 impl Checker {
     /// Build a `{ K: V }` map-literal `MakeObject` from its inferred entries: infer `K` from the keys
     /// and spread sources (`infer_computed_map_key_type`), join every value type into `V`, and record
-    /// the entries' source order (ADR-092) so later entries override earlier ones at runtime.
+    /// the entries' source order (ADR-027) so later entries override earlier ones at runtime.
     fn finish_map_literal(&self, entries: Vec<MapLitEntry>, span: Span) -> Result<TypedExpr, Diagnostic> {
         let mut keys: Vec<(Type, Span, bool)> = Vec::new();
         let mut val_types: Vec<Type> = Vec::new();
@@ -4568,7 +4568,7 @@ impl Checker {
         })
     }
 
-    /// Check a spread `...expr` inside a literal checked against `{ K: V }` (ADR-092).
+    /// Check a spread `...expr` inside a literal checked against `{ K: V }` (ADR-027).
     ///
     /// A spread is MERGED VERBATIM at runtime (`lin_map_merge` copies each tagged value — no
     /// per-value conversion), so the source's values must already have `V`'s exact

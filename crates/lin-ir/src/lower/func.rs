@@ -63,7 +63,7 @@ pub(crate) fn register_default_adapters(
             && !matches!(param_ty, Type::Null)
             && !is_union_ty(param_ty)
             && !is_nullable_sealed_record(param_ty) // NullableRecord is a nullable ptr; null inhabits it
-            && !is_nullable_sum(param_ty) // ADR-099: likewise a nullable `*SumNode`
+            && !is_nullable_sum(param_ty) // PERFORMANCE.md § Nullable sums: likewise a nullable `*SumNode`
             && !matches!(param_ty, Type::TypeVar(_))
     }
     let any_default_repr_invalid = params[required..].iter().any(|p| {
@@ -177,7 +177,7 @@ pub(crate) fn lower_adapter(spec: &AdapterSpec, ctx: &mut LowerCtx) {
     );
 }
 
-/// ADR-046: lower each test `replace` body to a top-level definition under the export's
+/// ADR-036: lower each test `replace` body to a top-level definition under the export's
 /// canonical mangled symbol. Function mocks become a `LinFunction` named exactly `{module_key}_
 /// {name}`; non-function (val) mocks become a zero-arg `{sym}__val` wrapper. The replaced
 /// export's own module skipped emitting that symbol, so this is the sole definition and every
@@ -548,7 +548,7 @@ pub(crate) fn lower_function_expr_with_id(
     } else {
         ret_type.clone()
     };
-    // ADR-143: a closure declared to return a scalar or a `String` whose body is a dynamic
+    // ADR-009: a closure declared to return a scalar or a `String` whose body is a dynamic
     // (`AnyVal`) value returns it through the boxed closure ABI, and the caller reads the box as
     // the declared type. Check the box's kind here, as a named function's return conversion does
     // (`(): Int32 => v` with `v` a `String` box faults instead of returning garbage). The checked
@@ -597,7 +597,7 @@ pub(crate) fn lower_function_expr_with_id(
     } else if !inner_builder.is_current_block_terminated()
         && (type_repr_differs(&body_ty, &effective_ret)
             || scalar_numeric_repr_differs(&body_ty, &effective_ret)
-            // ADR-094: a literal bound to a function-type annotation returns the ANNOTATED width
+            // ADR-018: a literal bound to a function-type annotation returns the ANNOTATED width
             // (e.g. a `(UInt8): UInt8` literal under `(UInt8) => Int32`): zext/sext at return.
             || (int_width_repr_differs(&body_ty, &effective_ret)
                 && body_ty.bit_width() < effective_ret.bit_width())
@@ -807,7 +807,7 @@ pub(crate) fn lower_function_expr_with_id(
     // reference per heap/union capture, so the closure may safely OUTLIVE the scope that
     // produced the captured value (e.g. a closure returned from a `map` callback into the result
     // array). For each captured value temp:
-    //   - a mutably-captured `var` stores the CELL POINTER (shared by reference, ADR-012); the
+    //   - a mutably-captured `var` stores the CELL POINTER (shared by reference, ADR-024); the
     //     cell has its own MakeCell/FreeCell/escaping-cell lifecycle, so it stays borrow-only —
     //     do NOT retain it here, and do NOT release it on closure free.
     //   - a concrete-rc value (Str/Array/Object/Function) is retained in place (`Retain`), so the
@@ -903,7 +903,7 @@ pub(crate) fn lower_function_expr_with_id(
             capture_temps.push(base);
             capture_kinds.push(CaptureRelease::Move);
         } else if crate::repr::sum_type_eligible(&cap.ty) {
-            // A `*SumNode` (ADR-064) is a raw refcounted node, not a box: retain it and release
+            // A `*SumNode` (PERFORMANCE.md § Sum nodes) is a raw refcounted node, not a box: retain it and release
             // it with the sumnode release (deep-copied across threads by `clone_sumnode`).
             // `CaptureRelease::Tagged` handed it to `lin_tagged_release` / `lin_transfer_clone`,
             // which read the node header as a `TaggedVal`.
@@ -930,7 +930,7 @@ pub(crate) fn lower_function_expr_with_id(
                 Type::Object { .. } if is_sealed_scalar_repr(&cap.ty) => CaptureRelease::Sealed,
                 Type::Object { .. } => CaptureRelease::Object,
                 Type::Function { .. } => CaptureRelease::Closure,
-                // ADR-099: a raw nullable `*SumNode`.
+                // PERFORMANCE.md § Nullable sums: a raw nullable `*SumNode`.
                 _ if is_nullable_sum(&cap.ty) => CaptureRelease::SumNode,
                 // A raw nullable sealed-record pointer (`R | Null`): retained above, released by the
                 // null-safe self-sized sealed release (it fell through to `None` and leaked).
