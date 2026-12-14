@@ -510,8 +510,8 @@ export val product = (arr: Float32[]): Float32 =>
   arr.reduce(1.0f32, (acc, x) => acc * x)
 
 export val product = (arr: Number[]): Number =>
-  val seed = if arr.length() == 0 then 1 else arr[0]
-  arr.slice(1).reduce(seed, (acc, x) => acc * x)
+  val seed = if arr.length() == 0 then 1 else arr[0] - arr[0] + 1
+  arr.reduce(seed, (acc, x) => acc * x)
 
 // Find the smallest element of `arr` by natural `<` ordering.
 // @param arr  a non-empty array of comparable elements.
