@@ -1,5 +1,5 @@
 // Integer-literal and string-literal unions are held as plain `Int32` / `String` after type
-// checking (ADR-148, `lin_ir::lit_erase`). Every program here is built twice, with and without the
+// checking (PERFORMANCE.md § Literal-union erasure, `lin_ir::lit_erase`). Every program here is built twice, with and without the
 // erasure (`LIN_NO_LIT_ERASE=1`), and both builds must print exactly the expected lines: the
 // representation is invisible to the program.
 

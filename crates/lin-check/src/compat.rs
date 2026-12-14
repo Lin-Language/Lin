@@ -11,7 +11,7 @@ pub fn is_compatible(value_type: &Type, target_type: &Type) -> bool {
 /// Env-aware compatibility check that can unfold Named types one level.
 ///
 /// `lenient_json` controls the `Json` (`TypeVar(u32::MAX)`) → concrete-target direction
-/// (ADR-045). When `false` (user modules), a `Json` value is NOT assignable to a fully
+/// (ADR-009). When `false` (user modules), a `Json` value is NOT assignable to a fully
 /// concrete target — it must be decoded via `fromJson` or narrowed via `is`/`has`. When
 /// `true` (the trusted stdlib, whose wrappers forward `Json` handles into concrete
 /// intrinsic/foreign params by design), the old fully-permissive behaviour is kept.
@@ -27,7 +27,7 @@ pub fn is_compatible_env(
 
 /// [`is_compatible_env`] for a value that is a record LITERAL (no spread) at the point it is
 /// checked: the literal is EXACT, so a field it omits is truly absent and may fill a target field
-/// whose type includes `Null` (ADR-138). Exactness covers only the literal's own record: it is
+/// whose type includes `Null` (ADR-021). Exactness covers only the literal's own record: it is
 /// kept while the TARGET is unfolded (a `Named` alias, a union's members) and dropped for every
 /// nested value (fields, map values, ...), which are ordinary, possibly widened values.
 pub fn is_compatible_record_literal(value_type: &Type, target_type: &Type, env: Option<&TypeEnv>, lenient_json: bool) -> bool {
@@ -87,7 +87,7 @@ fn compat_impl(
         (_, Type::Never) => false,
 
         // A RIGID type parameter (one of the generic function whose body is being checked, #508,
-        // ADR-141) stands for any type, so the body must type-check for EVERY instantiation:
+        // ADR-022) stands for any type, so the body must type-check for EVERY instantiation:
         // `f(x)` with `f: ({ "a": Int32 | Null }) => …` is wrong for `T = String`, `x` returned as
         // `T[]` or as another parameter `U` is wrong for most choices, and so is `1` returned as `T`.
         // A rigid `T` only flows into `T` itself, a union with a member that admits it, `AnyVal`, or
@@ -102,7 +102,7 @@ fn compat_impl(
         // wildcard below, so a `Shared<T>` does NOT silently widen to `Json` (which would let it
         // flow into any `Json` parameter — e.g. `push(s, x)` — and defeat the accessor-only
         // guard). The only ops on a `Shared<T>` are the shared/get/set/withLock accessors, whose
-        // intrinsic signatures take `Shared<T>` explicitly (ADR-029). Inner `Json` (TypeVar MAX)
+        // intrinsic signatures take `Shared<T>` explicitly (ADR-043). Inner `Json` (TypeVar MAX)
         // still matches via the recursive call, so `shared`'s generic `T` binds normally.
         (Type::Shared(a), Type::Shared(b)) => is_compatible_env(a, b, env, lenient_json, depth),
         (Type::Shared(_), _) => false,
@@ -153,7 +153,7 @@ fn compat_impl(
         // `Opaque(name)` — nominal opaque handles (TarEntry and future registered names).
         // Only compatible with itself (same name), or a TypeVar wildcard for generic contexts.
         // Never widens to Json. Mismatched names are hard-rejected.
-        // Type arguments (`Worker<Msg, Reply>`, ADR-137) are INVARIANT: each pair must be
+        // Type arguments (`Worker<Msg, Reply>`, ADR-040) are INVARIANT: each pair must be
         // compatible in both directions. A handle is mutable-capability-like (you send `Msg` in and
         // read `Reply` out), so neither direction of widening is sound.
         (Type::Opaque(a, xa), Type::Opaque(b, xb)) if a == b => {
@@ -194,14 +194,14 @@ fn compat_impl(
         // functions called with unchecked arguments (#468, #473).
         (v, Type::TypeVar(n)) if *n == u32::MAX && !lenient_json && contains_function(v, env, 0) => false,
 
-        // Anything is assignable INTO Json (covariant sink): concrete T -> Json. (ADR-045)
+        // Anything is assignable INTO Json (covariant sink): concrete T -> Json. (ADR-009)
         // This INCLUDES a typed index-signature map `{ String: T }` -> Json: a `LinMap` widened to
         // `Json` is only ever read back through the tag-aware `lin_*_any` bridges (keys/values/
         // entries), which dispatch on the runtime tag, so the widening is representation-safe. This
         // arm must stay AHEAD of the `Json -> Map` rejection below so `keys(typedMap)` still works.
         (_, Type::TypeVar(n)) if *n == u32::MAX => true,
 
-        // `Json -> { String: T }` (index-signature map, ADR-055): REJECT in BOTH directions of
+        // `Json -> { String: T }` (index-signature map, ADR-026): REJECT in BOTH directions of
         // trust. A `Json` value's runtime payload is a `LinObject` (or any tag), NOT a `LinMap`;
         // relabelling it to the map type at the call boundary does not convert the representation,
         // so the callee then reads `LinObject` memory as a `LinMap` and corrupts it. There is
@@ -211,7 +211,7 @@ fn compat_impl(
         // (the same memory-safety precedent as the `Shared`/`Stream` arms above: a representational
         // mismatch is unsound regardless of who wrote the code). `Map -> Json` is handled by the
         // covariant-sink arm above and stays sound; `Map -> Map` covariance is below.
-        // EXCEPTION (ADR-086 revised): a `AnyVal` value DOES flow into a map parameter whose key is
+        // EXCEPTION (ADR-026 revised): a `AnyVal` value DOES flow into a map parameter whose key is
         // a QUANTIFIED-GENERIC type-parameter (`<K, V>(obj: { K: V })`, key ≥9001) — the `keys`
         // wrapper. This is safe where the plain `AnyVal -> { String: V }` coercion is not, because
         // `keys` reads the value through the tag-aware `lin_tagged_keys` bridge (which inspects the
@@ -230,19 +230,19 @@ fn compat_impl(
         // Json -> a concrete structured Object (one with a required, non-nullable field):
         // this is the silent-unvalidated-decode hazard the cast-hole fix targets — e.g.
         // `val p: Person = readJson(...)`. Reject in user code; the value must be decoded
-        // via `fromJson` or narrowed via `is`/`has` (ADR-045). The trusted stdlib
+        // via `fromJson` or narrowed via `is`/`has` (ADR-009). The trusted stdlib
         // (lenient_json) keeps the old permissive behaviour. Json flowing into scalars,
         // arrays, opaque handles (`Int64`/`Int32`), buffers (`UInt8[]`), open objects (`{}`),
         // functions, iterators, or anything still containing a TypeVar stays permissive:
         // those are the language's pervasive handle/buffer/polymorphic-return patterns, not
-        // structured decodes (see ADR-045 for why the line is drawn at required-field objects).
+        // structured decodes (see ADR-009 for why the line is drawn at required-field objects).
         (Type::TypeVar(s), target) if *s == u32::MAX => {
             lenient_json || !requires_structured_decode(target, env, depth)
         }
         // Non-MAX inference / generic / intrinsic TypeVars stay bidirectionally permissive.
         (_, Type::TypeVar(_)) | (Type::TypeVar(_), _) => true,
 
-        // Singleton string-literal types (ADR-034). A `StrLit("x")` is a `String` at runtime;
+        // Singleton string-literal types (ADR-010). A `StrLit("x")` is a `String` at runtime;
         // these rules constrain only check-time assignability:
         //  1. two literals are compatible iff equal (unequal => reject; the equal case is also
         //     caught by the `value_type == target_type` fast path above, but the explicit arm
@@ -280,7 +280,7 @@ fn compat_impl(
         // Array covariance
         // Containers are NOT converted on assignment, so an `AnyVal` element read back through a
         // concrete element type would be misread (boxed value as flat scalar). Reject
-        // `AnyVal[] -> T[]` (ADR-093); decode via `fromJson`/narrowing instead.
+        // `AnyVal[] -> T[]` (ADR-009); decode via `fromJson`/narrowing instead.
         (Type::Array(a), Type::Array(b)) if anyval_into_concrete(a, b, env) => false,
         // Containers are INVARIANT in their element type for a non-fresh value (simplification
         // stage 7, decision 4): a concrete `T[]` is no longer assignable to `AnyVal[]` (the reverse
@@ -289,12 +289,12 @@ fn compat_impl(
         // literal adopts the expected element type before it is compared. Use `<T>` for code that
         // accepts any array.
         (Type::Array(a), Type::Array(b)) if concrete_into_anyval(a, b) => false,
-        // Mutable containers are INVARIANT in their numeric element type (ADR-102): a widening
+        // Mutable containers are INVARIANT in their numeric element type (ADR-020): a widening
         // `UInt8[] -> Int32[]` would let the receiver write an out-of-range value into the narrow array.
         (Type::Array(a), Type::Array(b)) if numeric_widened(a, b) => false,
         (Type::Array(a), Type::Array(b)) => is_compatible_env(a, b, env, lenient_json, depth),
 
-        // Fixed arrays hold their elements the same way: reject AnyVal element -> concrete (ADR-093).
+        // Fixed arrays hold their elements the same way: reject AnyVal element -> concrete (ADR-009).
         (Type::FixedArray(elements), Type::Array(elem_ty))
             if elements.iter().any(|e| anyval_into_concrete(e, elem_ty, env)) =>
         {
@@ -321,11 +321,11 @@ fn compat_impl(
         // INVARIANT (Stage 0.5): apart from the missing-field rule below, the `sealed` marker is
         // IGNORED here — a sealed named-record type and an unsealed anonymous type with the same
         // fields remain mutually compatible, and a wider Json is still assignable where a named
-        // type is expected. See ADR-057 (sealed = representation-only).
+        // type is expected. See PERFORMANCE.md § Packed records (sealed = representation-only).
         //
         // A missing field is allowed when the target field type includes Null AND the value is
-        // EXACT (ADR-138, #492): a packed sealed record (holding exactly its type's fields: a
-        // wider value is projected into it, ADR-057; see `value_is_exact`) or a record literal (see
+        // EXACT (ADR-021, #492): a packed sealed record (holding exactly its type's fields: a
+        // wider value is projected into it, PERFORMANCE.md § Packed records; see `value_is_exact`) or a record literal (see
         // `is_compatible_record_literal`). An open (unsealed) record type may be a WIDENED view of a
         // record that does carry the field, with any type (`val e: {} = { "a": "hello" }` or an
         // `(o: { "b": Int32 })` parameter), so letting it fill `"a": Int32 | Null` would read a
@@ -336,11 +336,11 @@ fn compat_impl(
             let exact = value_is_exact(value_type, *value_sealed, exact_literal);
             target_fields.iter().all(|(key, target_ty)| {
                 match value_fields.get(key) {
-                    // Record fields are not converted either (ADR-093). A record LITERAL's field is
+                    // Record fields are not converted either (ADR-009). A record LITERAL's field is
                     // the exception: the literal is built at the target's layout, so each field is a
-                    // fresh conversion, which is a checked unbox out of `AnyVal` (ADR-143).
+                    // fresh conversion, which is a checked unbox out of `AnyVal` (ADR-009).
                     Some(vt) if !exact_literal && anyval_into_concrete(vt, target_ty, env) => false,
-                    // Record fields are INVARIANT in their numeric type (ADR-104): a `{ "x": UInt8 }`
+                    // Record fields are INVARIANT in their numeric type (ADR-020): a `{ "x": UInt8 }`
                     // aliased as `{ "x": Int32 }` would let the receiver write an out-of-range value.
                     Some(vt) if field_numeric_widened(vt, target_ty) => false,
                     Some(vt) => is_compatible_env(vt, target_ty, env, lenient_json, depth),
@@ -420,7 +420,7 @@ fn compat_impl(
         // runtime regardless of their static key type, and `{ String: AnyVal }` is only ever read
         // back through the tag-aware `lin_*_any` bridges (the basis of `std/object`'s
         // `keys`/`values`/`entries`), so widening any-keyed map -> any-map sink is read-only and
-        // representation-safe (ADR-086). The key relaxation is gated TIGHT to the AnyVal-valued sink
+        // representation-safe (ADR-026). The key relaxation is gated TIGHT to the AnyVal-valued sink
         // so it does NOT open up arbitrary `{ Int: V } -> { String: V }` cross-key assignment, which
         // could mask a genuine key-type mismatch in user code; a non-map argument still rejects (it
         // never reaches this Map↔Map arm). This arm must sit ahead of the strict `k1 == k2` covariance.
@@ -433,7 +433,7 @@ fn compat_impl(
 
         // A fixed `Object` RECORD flowing into a map parameter whose key is a QUANTIFIED-GENERIC
         // type-parameter (`<K, V>(obj: { K: V })`, key TypeVar ≥9001 — only a function's own type
-        // param resolves into this range; ADR-086 revised). This is the `std/object.keys` wrapper:
+        // param resolves into this range; ADR-026 revised). This is the `std/object.keys` wrapper:
         // `keys({ "x": 1 })` passes a record into `keys = <K, V>(obj: { K: V }): K[]`. A record's
         // keys are strings at runtime, so binding `K = String` is sound, and `keys` only READS the
         // map (no write-back), so no mutation observes the record as a hashed map. Gated TIGHT to a
@@ -448,10 +448,10 @@ fn compat_impl(
 
         // Index-signature map covariance (`{ String: U }` -> `{ String: T }` when U compat T).
         // A `Map` is its OWN thing — NOT structurally compatible with a fixed `Object` record in
-        // either direction (a value is one or the other; ADR-055). A non-`Map` value can only
+        // either direction (a value is one or the other; ADR-026). A non-`Map` value can only
         // flow into a `Map` target via the TypeVar/Json arms above (and `Json -> Map` is gated as a
         // structured decode in user code).
-        // `{ K: AnyVal } -> { K: Concrete }` is rejected (ADR-093): no value conversion happens.
+        // `{ K: AnyVal } -> { K: Concrete }` is rejected (ADR-009): no value conversion happens.
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if anyval_into_concrete(v1, v2, env) => false,
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if numeric_widened(v1, v2) => false,
         // Map values are invariant too (stage 7, decision 4): `{ K: T } -> { K: AnyVal }` is rejected.
@@ -489,14 +489,14 @@ fn mentions_anyval(t: &Type, env: Option<&TypeEnv>, any_typevar: bool, depth: us
 
 /// True when a container's element/value/field type is (or contains, via union/alias) the dynamic
 /// `AnyVal` and the target's contains none. Containers are not converted on assignment, so the
-/// contents would be read back in the wrong representation (ADR-093).
+/// contents would be read back in the wrong representation (ADR-009).
 /// True when `from` and `to` are distinct numeric types (so `from -> to` would be a numeric
-/// widening). Used to make Array/Map element types invariant (ADR-102).
+/// widening). Used to make Array/Map element types invariant (ADR-020).
 fn numeric_widened(from: &Type, to: &Type) -> bool {
     from.is_numeric() && to.is_numeric() && from != to
 }
 
-/// Record-field invariance (ADR-104): true when a field of type `from` would be numerically widened
+/// Record-field invariance (ADR-020): true when a field of type `from` would be numerically widened
 /// to `to`, looking through unions (`UInt8 | Null -> Int32 | Null`).
 fn field_numeric_widened(from: &Type, to: &Type) -> bool {
     match (from, to) {
@@ -544,7 +544,7 @@ fn union_compat(
 
 /// True when assigning a `Json` value into `target` would silently skip validation of a
 /// *structured object shape* — i.e. `target` is (or unfolds to) an `Object` with at least one
-/// required (non-nullable) field. This is the cast-hole hazard the ADR-045 fix targets:
+/// required (non-nullable) field. This is the cast-hole hazard the ADR-009 fix targets:
 /// `val p: Person = readJson(...)` where `Person = {name:String, age:Int32}`. An open object
 /// `{}` (the stdlib "any object" sink) and a fully-optional object impose no obligation, so
 /// they are NOT structured decodes. We deliberately do NOT treat scalar/array targets as
@@ -559,18 +559,18 @@ fn union_compat(
 /// `is`-narrowing into a concrete branch (`if j is String then j else ""`, whose narrowed value
 /// is still statically `Json`). Those have no `fromJson` remedy and forcing one is hostile, so
 /// the gate is scoped to the genuine hazard — unchecked *structured object* decodes. See
-/// ADR-045 for the full empirical break list.
+/// ADR-030 for the full empirical break list.
 fn requires_structured_decode(target: &Type, env: Option<&TypeEnv>, depth: &mut usize) -> bool {
     if *depth > 32 {
         return false;
     }
     match target {
         // A required field needs a decode. So does an optional field of a concrete type
-        // (ADR-138): an `AnyVal` record (a decoded value, a destructuring `...rest`) may carry that
+        // (ADR-021): an `AnyVal` record (a decoded value, a destructuring `...rest`) may carry that
         // field with any type, and nothing checks it on the way in. Only a field that is itself
         // dynamic (`AnyVal`, `AnyVal | Null`) or just `Null` can take an unchecked value.
         Type::Object { fields, .. } => fields.values().any(|t| !includes_null(t) || !accepts_unchecked(t)),
-        // A typed index-signature map (`{ String: T }`, ADR-055) is a structured decode target:
+        // A typed index-signature map (`{ String: T }`, ADR-026) is a structured decode target:
         // a raw `Json` must be decoded via `fromJson`/narrowing, never silently assigned (parity
         // with the §6.3 Json-conversion rule). NOTE: `Json -> Map` is now rejected unconditionally
         // by the dedicated `(TypeVar(MAX), Map) => false` arm in `is_compatible_env` (which fires
@@ -595,7 +595,7 @@ fn requires_structured_decode(target: &Type, env: Option<&TypeEnv>, depth: &mut 
 }
 
 /// True if any runtime value of an `AnyVal` record field is a valid `t`: `t` is `Null`, `AnyVal`,
-/// or a union of those (ADR-138).
+/// or a union of those (ADR-021).
 fn accepts_unchecked(t: &Type) -> bool {
     match t {
         Type::Null => true,
@@ -619,9 +619,9 @@ fn includes_null(t: &Type) -> bool {
 /// style "...because..."). Returns an EMPTY vec when no structural sub-part can be named beyond
 /// what the caller already prints (pure scalar-vs-scalar, or a leaf vs a union-of-leaves) — the
 /// caller then appends nothing, keeping such messages byte-identical to today.
-/// Is a record value EXACT (ADR-138): does it hold no fields beyond its type's? A record literal
+/// Is a record value EXACT (ADR-021): does it hold no fields beyond its type's? A record literal
 /// is, and so is a value that is physically PACKED, because a wider value is projected into a
-/// packed struct (ADR-057). `sealed` alone is not enough: an empty named record (`type E = {}`)
+/// packed struct (PERFORMANCE.md § Packed records). `sealed` alone is not enough: an empty named record (`type E = {}`)
 /// resolves sealed but is never packed (`Type::sealed_fields`, the predicate codegen packs by,
 /// requires a field), so it stays a boxed object that may carry any extra fields.
 fn value_is_exact(value: &Type, sealed: bool, exact_literal: bool) -> bool {
@@ -678,7 +678,7 @@ fn explain_walk(
         return;
     }
     // An `AnyVal` into a record that needs a structured decode (a required field, or an optional
-    // field of a checked type, ADR-045/ADR-138): point at the two ways to get there.
+    // field of a checked type, ADR-030/ADR-021): point at the two ways to get there.
     if matches!(value, Type::TypeVar(s) if *s == u32::MAX)
         && !lenient_json
         && requires_structured_decode(target, env, &mut 0)
@@ -775,7 +775,7 @@ fn explain_walk(
                     if exact {
                         continue;
                     }
-                    // An open (unsealed, non-literal) value: ADR-138.
+                    // An open (unsealed, non-literal) value: ADR-021.
                     let copy = record_copy_example(target_fields.keys().filter(|f| value_fields.contains_key(*f)));
                     out.push(format!(
                         "the optional field \"{k}\" (type `{tf}`) is not in `{value}`, but `{value}` is an open record type: the value may be a wider record that does have a \"{k}\" of another type. Copy it into a record literal listing the fields you need (e.g. `{copy}` for a value `v`), pass a named-type value, or add \"{k}\" to the source's type"
@@ -783,7 +783,7 @@ fn explain_walk(
                     return;
                 }
                 if !exact_literal && value_fields.contains_key(k) && anyval_into_concrete(&value_field_ty, tf, env) {
-                    // ADR-143: only a record literal written where the type is expected
+                    // ADR-009: only a record literal written where the type is expected
                     // converts its `AnyVal` fields (a checked unbox); one built with a spread,
                     // or returned from an unannotated lambda, keeps the `AnyVal` field type.
                     out.push(format!(
@@ -1083,7 +1083,7 @@ mod tests {
 }
 
 /// The implicit numeric conversions of spec §21: lossless widenings only (also used by the
-/// post-monomorphization verifier, ADR-141).
+/// post-monomorphization verifier, ADR-022).
 pub fn is_numeric_compatible(value: &Type, target: &Type) -> bool {
     let vw = value.bit_width().unwrap_or(0);
     let tw = target.bit_width().unwrap_or(0);
@@ -1110,7 +1110,7 @@ pub fn is_numeric_compatible(value: &Type, target: &Type) -> bool {
     }
 }
 
-// ── Generic-binding rules shared by the checker and the monomorphizer (ADR-135) ────────────────
+// ── Generic-binding rules shared by the checker and the monomorphizer (ADR-017) ────────────────
 // Both passes bind a generic `T` from the call's arguments and MUST agree on the result, or the
 // monomorphizer specialises at one type while the typed arguments carry another (silent
 // miscompile). The rules live here, once; the checker's `collect_type_subs` /

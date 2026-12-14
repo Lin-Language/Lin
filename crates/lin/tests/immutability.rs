@@ -1,4 +1,4 @@
-// Whole-program immutability inference (`lin_ir::immut`, ADR-146): the flow rules, checked end to end.
+// Whole-program immutability inference (`lin_ir::immut`, PERFORMANCE.md § Immutability inference): the flow rules, checked end to end.
 //
 // Each program in `tests/immutability/` is built with `LIN_IMMUT_REPORT=1` (which layouts the analysis
 // found written, and why) and `LIN_VERIFY_IMMUT=1` (the binary aborts on a field write to a layout the

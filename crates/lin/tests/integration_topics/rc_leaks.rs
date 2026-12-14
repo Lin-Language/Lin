@@ -839,3 +839,92 @@ print(row2["label"])
         }
     }
 }
+
+/// A heap field projected out of a locally bound `AnyVal` and returned (`s["blocks"]`) stays alive
+/// for the caller. The container used to be released before the projection was cloned for the
+/// result, so the array read back with length 0 (formerly docs-site KNOWN_ISSUES #2; the docs
+/// builder's `parseBlocks` returned `concat([], ...)` to avoid it).
+#[test]
+fn test_returned_projection_of_local_anyval_outlives_its_container() {
+    let src = r##"import { print } from "std/io"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+val mk = (i: Int32): AnyVal => { "blocks": [{ "k": "a${i}" }, { "k": "b${i}" }], "tag": "t${i}" }
+val blocks = (i: Int32): AnyVal =>
+  val s = mk(i)
+  s["blocks"]
+var total = 0
+range(0, 2000).for(i =>
+  val b = blocks(i)
+  total = total + length(b)
+)
+print(total)
+print(blocks(7)[1]["k"])
+"##;
+    let expected = vec!["4000", "b7"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// A recursive call inside a string interpolation keeps its sibling substring locals alive (the
+/// docs builder's `processLinks` shape; it used to bind the recursive result to a `val` first).
+#[test]
+fn test_recursive_call_inside_interpolation_keeps_sibling_locals() {
+    let src = r##"import { print } from "std/io"
+import { substring, indexOf } from "std/string"
+import { length } from "std/array"
+import { range, for } from "std/iter"
+val links = (text: String): String =>
+  val mid = indexOf(text, "](")
+  if mid == -1 then
+    text
+  else
+    val before = substring(text, 0, mid)
+    val after = text.substring(mid + 2, text.length())
+    val open = indexOf(before, "[")
+    val close = indexOf(after, ")")
+    if open == -1 || close == -1 then
+      text
+    else
+      val prefix = substring(before, 0, open)
+      val label = before.substring(open + 1, before.length())
+      val url = substring(after, 0, close)
+      val rest = after.substring(close + 1, after.length())
+      "${prefix}<a href=\"${url}\">${label}</a>${links(rest)}"
+var n = 0
+range(0, 500).for(i =>
+  n = n + links("x [a${i}](u${i}) y [b](v) z [c${i}](w)").length()
+)
+print(n)
+print(links("see [one](1) and [two](2)!"))
+"##;
+    let expected = vec!["33670", "see <a href=\"1\">one</a> and <a href=\"2\">two</a>!"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// `for` over an array of heap elements releases them: each iteration builds two computed strings,
+/// pushes them and walks the array (formerly docs-site KNOWN_ISSUES #3, a leak of every element).
+#[test]
+fn test_for_over_heap_element_array_does_not_leak_per_iteration() {
+    assert_no_per_call_leak(|n| format!(r#"import {{ range, for }} from "std/iter"
+import {{ push, length }} from "std/array"
+import {{ print }} from "std/io"
+var total = 0
+range(0, {n}).for(i =>
+  var parts: String[] = []
+  push(parts, "${{i}}x")
+  push(parts, "${{i}}y")
+  var acc = ""
+  parts.for(s => acc = "${{acc}}${{s}}")
+  total = total + acc.length()
+)
+print(total)
+"#), "for_heap_elems");
+}

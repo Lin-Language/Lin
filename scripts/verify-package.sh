@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify Linux release packages the way a user receives them (ADR-089). Run by build-binaries.yml
+# Verify Linux release packages the way a user receives them (COMPILER.md § Bundled linker). Run by build-binaries.yml
 # after packaging and BEFORE anything is published.
 #
 # Usage: scripts/verify-package.sh <lin-linux-*.tar.gz> <lin-lang-*.vsix> <vsix platform, e.g. linux-x64>

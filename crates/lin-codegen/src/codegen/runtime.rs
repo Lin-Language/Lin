@@ -161,7 +161,7 @@ const OBJ_ALLOC_FAMILY: &str = "lin_obj";
 //   lin_box_*(borrow inner)                        -> own      (fresh shell; inner borrowed)
 //   lin_int_to_string / float / bool / tagged_to_string(borrow) -> own (fresh string)
 //
-// Entries the author is UNSURE about (see FINDINGS.md §3): lin_array_allocate_filled fill-value
+// Entries not confirmed against their runtime definitions: lin_array_allocate_filled fill-value
 // (borrow vs own per-slot retain), lin_value_key, lin_to_json. The async/worker/stream/compress/
 // archive families and lin_from_json are NOT audited this round (the verifier flags them as
 // `unaudited-intrinsic` gaps) — they are off the RAPTOR/interp hot paths Leg 1 targets.
@@ -234,7 +234,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub sealed_ptr_array_alloc_d: FunctionValue<'ctx>,
     /// `lin_sumnode_release(ptr, size: i64)` decrements a `SumNode`'s refcount and frees on zero.
     pub sumnode_release: FunctionValue<'ctx>,
-    /// Typed index-signature map `{ K: V }` (ADR-055 + numeric-key): the hashed `LinMap` container.
+    /// Typed index-signature map `{ K: V }` (ADR-026 + numeric-key): the hashed `LinMap` container.
     pub map_alloc: FunctionValue<'ctx>,
     pub map_set: FunctionValue<'ctx>,
     pub map_get: FunctionValue<'ctx>,
@@ -531,7 +531,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             "lin_sealed_ptr_array_alloc_d", ptr_type.fn_type(&[i64_type.into(), ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None));
         let sumnode_release = decl("lin_sumnode_release", MemClass::Opaque, module.add_function(
             "lin_sumnode_release", void_type.fn_type(&[ptr_type.into(), i64_type.into()], false), None));
-        // Typed index-signature map (ADR-055 + numeric-key).
+        // Typed index-signature map (ADR-026 + numeric-key).
         // lin_map_alloc(hint: i32, key_kind: i32) -> *LinMap — allocs header + order array
         let map_alloc = decl("lin_map_alloc", MemClass::AllocatorNoRead, module.add_function(
             "lin_map_alloc", ptr_type.fn_type(&[i32_type.into(), i32_type.into()], false), None));

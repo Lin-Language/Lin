@@ -27,7 +27,7 @@ impl Parser {
         }
     }
 
-    /// Record intersection `A & B [& C …]` (ADR-061). Binds TIGHTER than union `|` (TS-style), so
+    /// Record intersection `A & B [& C …]` (ADR-013). Binds TIGHTER than union `|` (TS-style), so
     /// `A & B | C` parses as `(A & B) | C`. Left-associative. Sits between `parse_type_expr` (which
     /// handles `|`) and `parse_type_primary` (the leaves). A single operand passes straight through,
     /// so non-intersection types are unaffected.
@@ -131,7 +131,7 @@ impl Parser {
                 let span = self.current_span();
                 self.advance();
                 self.skip_newlines();
-                // Index-signature form `{ Key: T }` (ADR-055): a bare identifier key (an Ident,
+                // Index-signature form `{ Key: T }` (ADR-026): a bare identifier key (an Ident,
                 // not a string literal) followed by `:`. The key may be any type expression — it
                 // must resolve to `String` (possibly via a type alias such as `StopID = String`),
                 // which is validated at type-resolution time, not here. Records use string-literal

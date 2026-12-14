@@ -235,7 +235,7 @@ impl<'ctx> Codegen<'ctx> {
     // Retain for live allocated values). A null pointer check is emitted defensively to match the
     // original runtime behavior (the original `lin_rc_retain` null-guards unconditionally).
     //
-    // NON-ATOMIC: by design (ADR-028). The Lin thread-transfer model deep-copies all heap values
+    // NON-ATOMIC: by design (ADR-041). The Lin thread-transfer model deep-copies all heap values
     // before handing them to a worker, so the refcount of any live value on the single-threaded
     // hot path is only manipulated by one thread at a time. Objects that cross thread boundaries
     // are deep-copied first; the original and copy each have a fresh rc=1 owned exclusively by
@@ -977,7 +977,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Release a TCO parameter slot's value when the loop owns it (`owns_flag` is set: a back edge stored a `fresh`
-    /// argument into it, ADR-126 `tco_exact_slots`). Used on the back edge before the slot is overwritten and on the
+    /// argument into it, PERFORMANCE.md § Ownership insertion `tco_exact_slots`). Used on the back edge before the slot is overwritten and on the
     /// loop exit for the final value. The release follows the slot's PHYSICAL representation (`emit_release_repr`):
     /// an unboxed sum-node slot holds a raw `*SumNode` even though its static type is a `Union`.
     pub(crate) fn emit_tco_release_owned(
@@ -1053,7 +1053,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.emit_sumnode_release_inline(val.into_pointer_value(), &sum_ty);
                 return;
             }
-            // ADR-099 NullableSumNode: the inline sum-node release is null-safe, so a nullable `*SumNode`
+            // PERFORMANCE.md § Nullable sums NullableSumNode: the inline sum-node release is null-safe, so a nullable `*SumNode`
             // releases exactly like a SumNode.
             Repr::Packed(lin_ir::repr::Layout::NullableSumNode { sum_ty }) => {
                 let sum_ty = sum_ty.clone();
@@ -1095,7 +1095,7 @@ impl<'ctx> Codegen<'ctx> {
         self.emit_release(val, ty);
     }
 
-    /// Null-guarded release of a RAW `T | Null` sealed-record pointer (ADR-095).
+    /// Null-guarded release of a RAW `T | Null` sealed-record pointer (PERFORMANCE.md § Nullable records).
     pub(crate) fn emit_raw_nullable_record_release(&mut self, ptr: PointerValue<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let i64_ty = self.context.i64_type();
@@ -1137,7 +1137,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             // Non-sealed open objects are now LinMap* (TAG_MAP) — use map_release.
             Type::Object { .. } => { self.builder.call(self.rt.map_release, &[ptr.into()], ""); }
-            // Typed index-signature map (`{ K: V }`, ADR-055 + numeric-key): the hashed LinMap container.
+            // Typed index-signature map (`{ K: V }`, ADR-026 + numeric-key): the hashed LinMap container.
             Type::Map { .. } => { self.builder.call(self.rt.map_release, &[ptr.into()], ""); }
             Type::Function { .. } => self.emit_closure_release_inline(ptr),
             // Stage 3 NullableRecord: a `T | Null` union where T is a sealed record is physically a
@@ -1146,13 +1146,13 @@ impl<'ctx> Codegen<'ctx> {
             // CellSet/FreeCell release-of-old-value of a `var last: Record | Null` slot). Release it
             // null-guarded as a sealed struct; routing it to `lin_tagged_release` reads offset 0 as a
             // TAG byte and dealloc's the 56-byte struct as a 16-byte TaggedVal box → mismatched-size
-            // free / double-free (the captured-record-`var`-across-a-call closure crash, ADR-083).
+            // free / double-free (the captured-record-`var`-across-a-call closure crash, PERFORMANCE.md § RC follows representation).
             // Gate BEFORE the generic Union arm.
             Type::Union(_) if Self::nullable_sealed_record_type(ty).is_some() => {
                 let fields = Self::nullable_sealed_record_type(ty).unwrap().clone();
                 self.emit_raw_nullable_record_release(ptr, &fields);
             }
-            // ADR-099: a `S | Null` sum value is a raw nullable `*SumNode` (type-determined repr), so a
+            // PERFORMANCE.md § Nullable sums: a `S | Null` sum value is a raw nullable `*SumNode` (type-determined repr), so a
             // release by static type (cell/global release-old) goes to the null-safe SumNode release.
             Type::Union(_) if Self::nullable_sum_type(ty).is_some() => {
                 let sum_ty = Self::nullable_sum_type(ty).unwrap();

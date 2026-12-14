@@ -1,4 +1,4 @@
-//! Runtime-built sealed records (ADR-139): the ONE place the hidden descriptor arguments of a
+//! Runtime-built sealed records (PERFORMANCE.md § Runtime-built records): the ONE place the hidden descriptor arguments of a
 //! `lin-runtime` FFI call are decided and appended.
 //!
 //! A sealed record is a packed struct whose layout only codegen knows (`sealed_field_layout`). For
@@ -81,7 +81,7 @@ pub(crate) fn check_runtime_decl(name: &str, declared_args: usize, takes_descs: 
     if let Some(p) = problem {
         super::push_lowering_error(lin_common::Diagnostic::error(
             span,
-            format!("internal: the lin-runtime declaration `{name}` {p} (ADR-139)"),
+            format!("internal: the lin-runtime declaration `{name}` {p} (PERFORMANCE.md § Runtime-built records)"),
         ));
     }
 }
