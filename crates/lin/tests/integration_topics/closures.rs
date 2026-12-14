@@ -452,7 +452,7 @@ val region = (r: Row): String => r["region"]
 val preds: ((Row) => Boolean)[] = [above(5), named, narrow]
 var hits = 0
 range(0, 12).for(i =>
-  preds.for(p => if p(rows[i]) then hits = hits + 1)
+  preds.for(p => if p(rows[i % 12]) then hits = hits + 1)
 )
 print(toString(hits))
 val rs: ((Row) => String)[] = [region]
@@ -482,7 +482,7 @@ fn test_typed_closure_entry_record_parameters_do_not_box_or_leak() {
     assert!(ir.contains("cls_typed"), "a record-parameter closure call should take the typed entry");
     let few = leak_counts_with_leak_runtime_env(RECORD_PARAM_CLOSURE_SRC, "rec_cls_a", &[]);
     let many = leak_counts_with_leak_runtime_env(
-        &RECORD_PARAM_CLOSURE_SRC.replace("range(0, 12)", "range(0, 1200)"),
+        &RECORD_PARAM_CLOSURE_SRC.replace("range(0, 12).for(i =>\n  preds", "range(0, 1200).for(i =>\n  preds"),
         "rec_cls_b",
         &[],
     );
