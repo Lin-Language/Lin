@@ -4290,20 +4290,18 @@ ds({})
 fn test_flat_array_index_set_inline() {
     // The flat-scalar index-assign (`arr[i] = x`) is INLINED in codegen when the element type is a
     // flat scalar AND the value type matches it: a bounds-checked raw store instead of boxing +
-    // the cross-staticlib `lin_array_set`. A store past the end is a silent no-op. Cover Int32 and
-    // Float64, the in-bounds store and an out-of-bounds store (must not corrupt or fault). Read
-    // every slot back.
+    // the cross-staticlib `lin_array_set`. Cover Int32 and Float64 in-bounds stores and read every slot
+    // back (a store past the end faults: see `test_past_the_end_array_write_faults_for_every_array_kind`).
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { length } from "std/array"
 
 val a: Int32[] = [10, 20, 30, 40]
 a[1] = 99            // in-bounds inline store
-a[100] = 7           // OOB -> silent no-op
 print(toString(a[0]))      // 10
 print(toString(a[1]))      // 99
 print(toString(a[3]))      // 40
-print(toString(length(a))) // 4 (OOB store did not grow)
+print(toString(length(a))) // 4
 
 val f: Float64[] = [1.5, 2.5, 3.5]
 f[0] = 9.25
@@ -39119,9 +39117,9 @@ print(ha)
 }
 
 #[test]
-fn test_nullable_record_set_into_flat_and_sealed_and_oob_no_leak() {
+fn test_nullable_record_set_into_flat_and_sealed_no_leak() {
     // Re-review of #140: `lin_array_set` only MOVES a box into a tagged (0xFF) in-range slot. A flat
-    // scalar buffer, a sealed record array, and an out-of-range index must not leak the box's struct
+    // scalar buffer and a sealed record array must not leak the box's struct
     // reference (the runtime-decided `lin_array_set_owned`).
     let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
 import { for, range } from "std/iter"
@@ -39129,12 +39127,10 @@ type Z = { "z": Int32, "s": String }
 val mk = (b: Boolean): Z | Null => if b then { "z": 5, "s": "a fairly long payload string for the record" } else null
 val zs: Z[] = [{ "z": 1, "s": "a" }, { "z": 2, "s": "b" }]
 var sealed: AnyVal = zs
-val ha: AnyVal[] = [1, "x"]
 var n = 0
 range(0, 1000000).for(i =>
   sealed[0] = mk(true)
   sealed[1] = mk(false)
-  ha[5] = mk(true)
   n = n + 1
 )
 print(n)
@@ -39420,7 +39416,6 @@ t[1] = { "a": 1 }
 print(t)
 var j: AnyVal = [1, 2]
 j[0] = 7
-j[5] = "oob"
 print(j)
 "#);
     assert_eq!(output, vec![r#"["s", {"a": 1}]"#, "[7, 2]"]);
@@ -39717,7 +39712,7 @@ print(xs)
 fn test_anyval_int_key_union_value_set_balanced_no_leak() {
     // A concrete or runtime-typed int key with a UNION value on an AnyVal container: the runtime
     // decides move vs copy+release (`lin_array_set_owned`), so the IR's retain stays balanced for
-    // tagged, flat, and out-of-range destinations.
+    // tagged and flat destinations.
     let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
 import { for, range } from "std/iter"
 val un: Int32 | String = "u"
@@ -39737,7 +39732,6 @@ range(0, 1000000).for(i =>
   j7[0] = mk(true)
   j7[1] = mk(false)
   j8[0] = mk(true)
-  j8[2] = mk(true)
   j8[k] = mk(true)
   n = n + 1
 )

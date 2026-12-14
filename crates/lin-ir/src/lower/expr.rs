@@ -537,13 +537,14 @@ fn vivifiable_level_map_ty(parent_ty: &Type) -> Option<Type> {
 /// an absent key must be a no-op (an out-of-range set on an empty array is one). So: take an
 /// independent +1 on the stored array (CloneBox, unbox the clone, free its shell — the unboxed
 /// pointer is the SAME array the container holds) when present, or a fresh empty array when null,
-/// and phi the two owned arrays. Returns `None` when the object is not a nullable box of a plain array.
+/// and phi the two owned arrays. Returns `None` when the object is not a nullable box of a plain
+/// array; otherwise the container and the `is_null` flag (absent key).
 fn lower_nullable_array_container(
     object: &TypedExpr,
     obj_ty: &Type,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
-) -> Option<Temp> {
+) -> Option<(Temp, Temp)> {
     if !matches!(obj_ty, Type::Array(_) | Type::Map { .. }) {
         return None;
     }
@@ -597,7 +598,7 @@ fn lower_nullable_array_container(
 
     builder.switch_to(merge_block);
     builder.emit(Instruction::Phi { dst: result_dst, ty: obj_ty.clone(), incomings });
-    Some(result_dst)
+    Some((result_dst, is_null))
 }
 
 /// Lower an intermediate index-assignment level as GET-OR-CREATE so a nested write
@@ -2840,6 +2841,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // erased intermediate type (`TypeVar | Null`) with the real `Map | Null` it reconstructs;
             // codegen routes the leaf set off this type, so adopt the vivify-returned one when it fires.
             let mut obj_ty = obj_ty.clone();
+            let mut absent_container: Option<Temp> = None;
             let (obj_temp, key_temp, val_temp) =
                 if boxed_elem_write {
                     // `rows[i]["f"] = v` (or a nested `rows[i]["pt"]["x"] = v`) over a BOXED `Object[]` of
@@ -2876,7 +2878,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             t
                         }
                         None => match lower_nullable_array_container(object, &obj_ty, builder, ctx) {
-                            Some(t) => t,
+                            Some((t, is_null)) => {
+                                if matches!(obj_ty, Type::Array(_)) {
+                                    absent_container = Some(is_null);
+                                }
+                                t
+                            }
                             None => lower_expr(object, builder, ctx),
                         },
                     };
@@ -2969,6 +2976,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // Array writes are positive-only, like reads: codegen faults on a negative index. A key
             // that is a provably non-negative range IV needs no such test.
             let set_nonneg = builder.nonneg_range_ivs.contains(&key_temp);
+            // A nested write through an absent map key is a no-op (spec §7.1): the leaf write runs
+            // only when the key was present, so its bounds check applies to the stored array alone.
+            let skip_merge = absent_container.map(|is_null| {
+                let skip_bb = builder.alloc_block("aset_absent");
+                let set_bb = builder.alloc_block("aset_present");
+                let merge_bb = builder.alloc_block("aset_mrg");
+                builder.terminate(Terminator::CondJump { cond: is_null, then_block: skip_bb, else_block: set_bb });
+                builder.switch_to(skip_bb);
+                builder.terminate(Terminator::Jump(merge_bb));
+                builder.switch_to(set_bb);
+                merge_bb
+            });
             builder.emit(Instruction::IndexSet {
                 object: obj_temp,
                 key: key_temp,
@@ -2979,6 +2998,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 nonneg: set_nonneg,
                 proven_inbounds: false,
             });
+            if let Some(merge_bb) = skip_merge {
+                builder.terminate(Terminator::Jump(merge_bb));
+                builder.switch_to(merge_bb);
+            }
             // The assignment EXPRESSION evaluates to the assigned value (spec §8 / §27 rule 8).
             // The container now owns ONE reference to the value (handed over by `rc_insert` at the
             // store, or taken by the runtime store). The result is the same temp: `rc_insert` keeps it

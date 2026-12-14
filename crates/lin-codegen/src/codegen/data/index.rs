@@ -1683,12 +1683,13 @@ impl<'ctx> Codegen<'ctx> {
         // box takes over; `lin_array_set_owned` then moves the box into the slot.
         if let (Type::Array(inner), true, true) = (obj_ty, value.is_pointer_value(), val_repr.sumnode_sum_ty().is_some()) {
             if Self::is_sum_type(inner) && Type::same_sum_tags(inner, val_ty) {
+                let idx = self.array_index_to_i64(key, key_ty);
+                self.emit_array_write_bounds_check(obj, idx);
                 let boxed = self.compile_ir_box_keep_sumnode(value);
                 let ptr_ty = self.context.ptr_type(AddressSpace::default());
                 let i64_ty = self.context.i64_type();
                 let owned_set = self.get_or_declare_fn("lin_array_set_owned",
                     self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
-                let idx = self.array_index_to_i64(key, key_ty);
                 self.builder.call(owned_set, &[obj.into(), idx.into(), boxed.into()], "");
                 return;
             }
@@ -1738,6 +1739,7 @@ impl<'ctx> Codegen<'ctx> {
                     obj
                 };
                 let idx = self.array_index_to_i64(key, key_ty);
+                self.emit_array_write_bounds_check(container, idx);
                 self.builder.call(owned_set, &[container.into(), idx.into(), boxed.into()], "");
             } else {
                 self.compile_ir_index_set(obj, key, boxed, obj_ty, key_ty, &Type::TypeVar(u32::MAX), &lin_ir::repr::Repr::boxed_opaque(), nonneg, proven_inbounds);
@@ -1820,6 +1822,7 @@ impl<'ctx> Codegen<'ctx> {
                 // struct ptr; it stays owned by its caller (released at scope exit).
                 if let Some(elem_fields) = Self::sealed_array_elem(obj_ty) {
                     let elem_fields = elem_fields.clone();
+                    self.emit_array_write_bounds_check(obj, idx);
                     let ptr_ty = self.context.ptr_type(AddressSpace::default());
                     let i64_ty = self.context.i64_type();
                     // Stage 1 pointer-backed array (0xFD): use `lin_sealed_ptr_array_set` which retains
@@ -1854,7 +1857,7 @@ impl<'ctx> Codegen<'ctx> {
                 // A differing scalar width/kind would need the runtime's value conversion, so fall
                 // back. A FixedArray is always stored tagged (heterogeneous slots) — handled below.
                 else if Self::is_flat_scalar(elem) && elem.as_ref() == val_ty {
-                    self.flat_array_set(obj, idx, value, val_ty, nonneg, proven_inbounds);
+                    self.flat_array_set(obj, idx, value, val_ty, proven_inbounds);
                 } else {
                     self.emit_array_set(obj, idx, value, val_ty);
                 }
@@ -1993,6 +1996,7 @@ impl<'ctx> Codegen<'ctx> {
     /// - sealed-record value: materialised to a fresh map (the source struct stays owned);
     /// - other concrete value: boxed, MOVING the +1 `rc_insert` hands over at the store.
     pub(crate) fn emit_array_set_owned_box(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type) {
+        self.emit_array_write_bounds_check(arr, idx);
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i64_ty = self.context.i64_type();
         let boxed: BasicValueEnum<'ctx> = if Self::is_union_type(val_ty) {

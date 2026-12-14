@@ -1019,6 +1019,97 @@ fn test_runtime_fault_array_write_oob_reports_location() {
     assert_fault_at(&run_failing_binary(src), 5, 2, "array index -2 out of bounds (len 3)");
 }
 
+/// #702 (4): a write past the end of an array faults for every array kind, with the source location
+/// of the write; an in-bounds write on the same array is unaffected.
+#[test]
+fn test_past_the_end_array_write_faults_for_every_array_kind() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { set } from "std/array"
+type R = { "a": Int32 }
+type S = { "kind": "a", "v": Int32 } | { "kind": "b", "w": String }
+"#;
+    let cases = [
+        ("Int32[]", "val a: Int32[] = [1]", "a[5] = 3"),
+        ("Float64[]", "val a: Float64[] = [1.5]", "a[5] = 3.5"),
+        ("String[]", "val a: String[] = [\"x\"]", "a[5] = \"q\""),
+        ("AnyVal[]", "val a: AnyVal[] = [1]", "a[5] = 3"),
+        ("union[]", "val a: (Int32 | String)[] = [1]", "a[5] = 3"),
+        ("record[]", "val a: R[] = [{ \"a\": 1 }]", "a[5] = { \"a\": 2 }"),
+        ("sum[]", "val a: S[] = [{ \"kind\": \"a\", \"v\": 1 }]", "a[5] = { \"kind\": \"a\", \"v\": 2 }"),
+        ("nested", "val a = [[1], [2]]", "a[1][5] = 3"),
+        ("std/array.set Int32[]", "val a: Int32[] = [1]", "a.set(5, 3)"),
+        ("std/array.set String[]", "val a: String[] = [\"x\"]", "a.set(5, \"q\")"),
+    ];
+    for (name, decl, write) in cases {
+        let src = format!("{prelude}{decl}\nprint(\"before\")\n{write}\nprint(toString(a))\n");
+        let err = run_failing_binary(&src);
+        assert!(err.contains("Runtime error: array index 5 out of bounds (len 1)"), "{name}: {err}");
+        if !name.starts_with("std/array.set") {
+            assert!(err.contains(".lin:"), "{name}: no location: {err}");
+        }
+        assert_eq!(run_failing_binary_stdout(&src), "before\n", "{name}");
+    }
+}
+
+#[test]
+fn test_array_write_in_bounds_and_negative_still_behave() {
+    let ok = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+var a: Int32[] = [1, 2]
+a[1] = 9
+var s: String[] = ["x"]
+s[0] = "y"
+print("${toString(a)}${toString(s)}")
+"#);
+    assert_eq!(ok.join("\n"), "[1, 9][\"y\"]");
+    let src = "import { print } from \"std/io\"\nval a: Int32[] = [1]\nval i: Int32 = 0 - 1\na[i] = 3\n";
+    assert_fault_at(&run_failing_binary(src), 4, 2, "array index -1 out of bounds (len 1)");
+}
+
+/// #702 (4) / spec §7.1: a nested write through an ABSENT map key is a silent no-op at any depth, but
+/// the same write through a PRESENT key into a too-short array faults.
+#[test]
+fn test_nested_write_through_absent_key_is_a_noop_but_present_short_array_faults() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "a": Int32[] }
+var m: { String: Int32[] } = {}
+m["missing"][0] = 1
+m["missing"][3] = 1
+var p: { String: P } = {}
+p["missing"]["a"][0] = 1
+p["missing"]["a"][7] = 1
+print("${toString(m)}${toString(p)}")
+"#);
+    assert_eq!(out.join("\n"), "{}{}");
+    let src = r#"import { print } from "std/io"
+var m: { String: Int32[] } = {}
+m["k"] = [1]
+m["k"][0] = 7
+print(m["k"][0])
+m["k"][3] = 1
+print("unreachable")
+"#;
+    assert_fault_at(&run_failing_binary(src), 6, 7, "array index 3 out of bounds (len 1)");
+    assert_eq!(run_failing_binary_stdout(src), "7\n");
+}
+
+#[test]
+fn test_past_the_end_array_write_in_async_becomes_an_error() {
+    let out = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+val r = await(async(() =>
+  var a: Int32[] = [1, 2, 3]
+  a[9] = 1
+  a
+))
+print(r["message"])
+"#);
+    let out = out.join("\n");
+    assert!(out.contains(".lin:5:") && out.contains(": Runtime error: array index 9 out of bounds (len 3)"), "{out}");
+}
+
 #[test]
 fn test_runtime_fault_division_and_modulo_by_zero_report_location() {
     let div = "import { print } from \"std/io\"\nval z: Int32 = 0\nval f = (x: Int32): Int32 =>\n  x / z\nprint(f(1))\n";
