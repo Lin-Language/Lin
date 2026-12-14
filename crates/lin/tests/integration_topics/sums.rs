@@ -95,6 +95,45 @@ print(toString(acc))
     assert!(err.contains("array index 9 out of bounds (len 4)"), "{err}");
 }
 
+// #883: an array built by `map` or by pushing packed nodes, in a module slot or a local, and only
+// indexed, read and measured afterwards, has unchecked element reads as well; the verifier agrees.
+#[test]
+fn test_sum_arrays_built_by_map_and_push_have_unchecked_reads() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push, length } from "std/array"
+type Circle = { "k": "c", "r": Int32 }
+type Rect = { "k": "r", "w": Int32, "h": Int32 }
+type Shape = Circle | Rect
+val mk = (i: Int32): Shape =>
+  if i % 2 == 0 then
+    { "k": "c", "r": i }
+  else
+    { "k": "r", "w": i, "h": 2 }
+val area = (s: Shape): Int32 =>
+  match s
+    is Circle => s["r"] * 3
+    is Rect => s["w"] * s["h"]
+val shapes: Shape[] = range(0, 10).map(mk)
+val local = (n: Int32): Int32 =>
+  val built: Shape[] = []
+  range(0, n).for(i => push(built, mk(i)))
+  var total = 0
+  range(0, length(built)).for(i => total = total + area(built[i]))
+  total
+var sum = 0
+range(0, 10).for(i => sum = sum + area(shapes[i]))
+print(toString(sum))
+print(toString(local(6)))
+"##;
+    assert_eq!(run(src), vec!["110", "36"]);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_ARRAY_FORM", "1")]), vec!["110", "36"]);
+    assert_eq!(run_rc_exact(src), vec!["110", "36"]);
+    let ir = build_ir(src);
+    assert!(!ir.contains("ir_aget_kp_issum"), "no element read of these arrays tests the slot's form");
+}
+
 // #883: a sum array that the module does anything else with keeps the checked read, because it can
 // then hold an element that is not a packed node: here a map written through an `AnyVal` alias, a
 // decoded array, and arrays that are passed on, reassigned or built by a spread.
@@ -110,7 +149,7 @@ val show = (s: S): String =>
     is A => "a${s["v"]}"
     is B => s["w"]
 "##;
-    let cases: [(&str, &str, &[&str]); 6] = [
+    let cases: [(&str, &str, &[&str]); 5] = [
         (
             "written through an AnyVal alias",
             r#"val xs: S[] = [{ "k": "a", "v": 1 }, { "k": "b", "w": "q" }]
@@ -154,13 +193,6 @@ val decoded: S[] = raw
 val xs: S[] = [{ "k": "a", "v": 1 }, ...decoded]
 print(show(xs[1]))"#,
             &["s"],
-        ),
-        (
-            "pushed to",
-            r#"val xs: S[] = [{ "k": "a", "v": 1 }]
-push(xs, { "k": "b", "w": "p" })
-print(show(xs[1]))"#,
-            &["p"],
         ),
     ];
     for (name, body, want) in cases {

@@ -102,62 +102,103 @@ fn literal_elem_becomes_node(func: &LinFunction, e: Temp, keep_packed: &HashSet<
     keep_packed.contains(&e) || r.sumnode_sum_ty().is_some() || matches!(r, crate::repr::Repr::Boxed(_))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Origin {
+    Local(FuncId, Temp),
+    Slot(usize),
+    Param(FuncId, usize),
+}
+
+/// Whether `e` is stored into an array of sum type `arr_elem` by `Push` as a packed node: a node of
+/// the same sum, or a boxed sum value, which the push projects to a node first.
+fn push_elem_becomes_node(func: &LinFunction, e: Temp, arr_elem: &Type) -> bool {
+    let r = func.repr_of(e);
+    (r.sumnode_sum_ty().is_some() || matches!(r, crate::repr::Repr::Boxed(_)))
+        && func.temp_types.get(&e).is_some_and(|t| Type::sum_type_eligible(t) && Type::same_sum_tags(arr_elem, t))
+}
+
 /// The element reads of `module` that need no form check: `(function, Index dst)`.
 pub fn trusted_sum_reads(module: &LinModule) -> HashSet<(FuncId, Temp)> {
-    // Candidate slots: one immutable store, of a packed sum-array literal defined in the same function.
     let mut stores: HashMap<usize, u32> = HashMap::new();
-    let mut candidates: HashMap<usize, (FuncId, Temp)> = HashMap::new();
+    let mut slot_ok: HashMap<usize, bool> = HashMap::new();
+    for func in &module.functions {
+        for block in &func.blocks {
+            for instr in &block.instructions {
+                if let Instruction::GlobalValSet { slot, ty, immutable, .. } = instr {
+                    *stores.entry(*slot).or_insert(0) += 1;
+                    if !(*immutable && sum_array_elem(ty).is_some()) {
+                        slot_ok.insert(*slot, false);
+                    }
+                }
+            }
+        }
+    }
+    let mut bad_slots: HashSet<usize> = stores
+        .iter()
+        .filter(|(s, n)| **n != 1 || slot_ok.get(s) == Some(&false))
+        .map(|(s, _)| *s)
+        .collect();
+    let candidate = |s: &usize| stores.contains_key(s);
+
+    let mut violated: HashSet<Origin> = HashSet::new();
+    let mut sinks: Vec<(Origin, usize)> = Vec::new();
+    let mut passes: Vec<(Origin, Origin)> = Vec::new();
+    let by_name: HashMap<&str, &LinFunction> =
+        module.functions.iter().filter_map(|f| f.name.as_deref().filter(|n| !n.is_empty()).map(|n| (n, f))).collect();
+    let mut reads: Vec<(Origin, FuncId, Temp)> = Vec::new();
+
     for func in &module.functions {
         let keep_packed = keep_packed_literal_elems(func);
-        let mut literals: HashMap<Temp, ()> = HashMap::new();
+        let mut defs: HashMap<Temp, u32> = HashMap::new();
+        for block in &func.blocks {
+            for instr in &block.instructions {
+                for d in instr_use_def(instr).1 {
+                    *defs.entry(d).or_insert(0) += 1;
+                }
+            }
+        }
+        let single = |t: &Temp| defs.get(t).copied().unwrap_or(0) == 1;
+
+        let mut holds: HashMap<Temp, Origin> = HashMap::new();
+        for (i, (t, ty)) in func.params.iter().enumerate() {
+            if !func.is_closure && sum_array_elem(ty).is_some() && !defs.contains_key(t) {
+                holds.insert(*t, Origin::Param(func.id, i));
+            }
+        }
         for block in &func.blocks {
             for instr in &block.instructions {
                 match instr {
                     Instruction::MakeArray { dst, elements, spreads, .. }
                         if spreads.is_empty()
+                            && single(dst)
                             && func.temp_types.get(dst).is_some_and(|t| sum_array_elem(t).is_some())
                             && elements.iter().all(|e| literal_elem_becomes_node(func, *e, &keep_packed)) =>
                     {
-                        literals.insert(*dst, ());
+                        holds.insert(*dst, Origin::Local(func.id, *dst));
                     }
-                    Instruction::GlobalValSet { slot, value, ty, immutable } => {
-                        *stores.entry(*slot).or_insert(0) += 1;
-                        if *immutable && sum_array_elem(ty).is_some() && literals.contains_key(value) {
-                            candidates.insert(*slot, (func.id, *value));
-                        }
+                    Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::ArrayAlloc, ret_ty, .. }
+                        if single(dst) && sum_array_elem(ret_ty).is_some() =>
+                    {
+                        holds.insert(*dst, Origin::Local(func.id, *dst));
                     }
                     _ => {}
                 }
             }
         }
-    }
-    candidates.retain(|slot, _| stores.get(slot) == Some(&1));
-    if candidates.is_empty() {
-        return HashSet::new();
-    }
-
-    // Per function: the temps that hold a candidate's array, and whether each use of them is allowed.
-    let mut rejected: HashSet<usize> = HashSet::new();
-    let mut reads: Vec<(usize, FuncId, Temp)> = Vec::new();
-    for func in &module.functions {
-        let mut holds: HashMap<Temp, usize> = HashMap::new();
-        for (slot, (fid, lit)) in &candidates {
-            if *fid == func.id {
-                holds.insert(*lit, *slot);
-            }
-        }
-        // Copies can precede their source in block order only across a back edge; iterate to a fixpoint.
+        // A copy can precede its source in block order only across a back edge; iterate to a fixpoint.
         loop {
             let before = holds.len();
             for block in &func.blocks {
                 for instr in &block.instructions {
                     match instr {
-                        Instruction::GlobalValGet { dst, slot, .. } if candidates.contains_key(slot) => {
-                            holds.insert(*dst, *slot);
+                        Instruction::GlobalValGet { dst, slot, ty, .. }
+                            if candidate(slot) && single(dst) && sum_array_elem(ty).is_some() =>
+                        {
+                            holds.insert(*dst, Origin::Slot(*slot));
                         }
-                        Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => {
-                            if let Some(slot) = holds.get(src).copied() {
-                                holds.insert(*dst, slot);
+                        Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } if single(dst) => {
+                            if let Some(o) = holds.get(src).copied() {
+                                holds.insert(*dst, o);
                             }
                         }
                         _ => {}
@@ -168,42 +209,119 @@ pub fn trusted_sum_reads(module: &LinModule) -> HashSet<(FuncId, Temp)> {
                 break;
             }
         }
+        // A copy whose destination is defined more than once is not a holder, and its source escapes.
+        for block in &func.blocks {
+            for instr in &block.instructions {
+                if let Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } = instr {
+                    if !single(dst) {
+                        if let Some(o) = holds.get(src) {
+                            violated.insert(*o);
+                        }
+                    }
+                }
+                if let Instruction::GlobalValSet { slot, value, .. } = instr {
+                    if !holds.contains_key(value) {
+                        bad_slots.insert(*slot);
+                    }
+                }
+            }
+        }
         if holds.is_empty() {
             continue;
         }
         for block in &func.blocks {
             for instr in &block.instructions {
                 let (uses, _) = instr_use_def(instr);
-                let allowed = |t: &Temp| -> bool {
-                    match instr {
+                for t in &uses {
+                    let Some(origin) = holds.get(t).copied() else { continue };
+                    let allowed = match instr {
                         Instruction::Index { object, key, obj_ty, .. } => object == t && key != t && sum_array_elem(obj_ty).is_some(),
                         Instruction::Retain { .. } | Instruction::Release { .. } => true,
-                        Instruction::Copy { src, .. } | Instruction::Bind { src, .. } => src == t,
-                        Instruction::GlobalValSet { slot, value, .. } => value == t && holds.get(t) == Some(slot),
-                        _ => false,
-                    }
-                };
-                for t in &uses {
-                    if let Some(slot) = holds.get(t) {
-                        if !allowed(t) {
-                            rejected.insert(*slot);
+                        Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => src == t && holds.contains_key(dst),
+                        Instruction::GlobalValSet { slot, value, .. } if value == t => {
+                            sinks.push((origin, *slot));
+                            !matches!(origin, Origin::Param(..))
                         }
+                        Instruction::CallIntrinsic { intrinsic: Intrinsic::Length, args, .. } => args.len() == 1,
+                        Instruction::Call { callee, args, .. } => {
+                            let target = match callee {
+                                CallTarget::Direct(id) => module.function(*id),
+                                CallTarget::Named(n) => by_name.get(n.as_str()).copied(),
+                                CallTarget::Indirect(_) => None,
+                            };
+                            match target {
+                                Some(g) if !g.is_closure && g.params.len() == args.len() && !matches!(callee, CallTarget::Indirect(_)) => {
+                                    let mut all = true;
+                                    for (j, a) in args.iter().enumerate() {
+                                        if a == t {
+                                            if sum_array_elem(&g.params[j].1).is_some() {
+                                                passes.push((origin, Origin::Param(g.id, j)));
+                                            } else {
+                                                all = false;
+                                            }
+                                        }
+                                    }
+                                    all
+                                }
+                                _ => false,
+                            }
+                        }
+                        Instruction::CallIntrinsic { intrinsic: Intrinsic::Push, args, .. } => {
+                            args.len() == 2
+                                && args[0] == *t
+                                && args[1] != *t
+                                && func.temp_types.get(t).and_then(sum_array_elem).is_some_and(|el| push_elem_becomes_node(func, args[1], el))
+                        }
+                        _ => false,
+                    };
+                    if !allowed {
+                        violated.insert(origin);
                     }
                 }
                 if let Instruction::Index { dst, object, obj_ty, result_ty, .. } = instr {
-                    if let (Some(slot), Some(elem)) = (holds.get(object), sum_array_elem(obj_ty)) {
-                        if Type::same_sum_tags(elem, result_ty) {
-                            reads.push((*slot, func.id, *dst));
+                    if let (Some(origin), Some(elem)) = (holds.get(object), sum_array_elem(obj_ty)) {
+                        if Type::same_sum_tags(elem, result_ty) && !matches!(origin, Origin::Param(..)) {
+                            reads.push((*origin, func.id, *dst));
                         }
                     }
                 }
             }
             for t in terminator_uses(&block.terminator) {
-                if let Some(slot) = holds.get(&t) {
-                    rejected.insert(*slot);
+                if let Some(origin) = holds.get(&t) {
+                    violated.insert(*origin);
                 }
             }
         }
     }
-    reads.into_iter().filter(|(slot, _, _)| !rejected.contains(slot)).map(|(_, f, d)| (f, d)).collect()
+
+    // A slot stays trusted only while every array it holds is clean, and an array that is stored into
+    // a slot is clean only while the slot stays trusted: both directions are propagated to a fixpoint.
+    let mut dirty: HashSet<Origin> = violated;
+    loop {
+        let before = (dirty.len(), bad_slots.len());
+        for o in dirty.clone() {
+            if let Origin::Slot(s) = o {
+                bad_slots.insert(s);
+            }
+        }
+        for s in bad_slots.clone() {
+            dirty.insert(Origin::Slot(s));
+        }
+        for (o, target) in &passes {
+            if dirty.contains(target) {
+                dirty.insert(*o);
+            }
+        }
+        for (o, s) in &sinks {
+            if dirty.contains(o) || bad_slots.contains(s) {
+                dirty.insert(*o);
+                dirty.insert(Origin::Slot(*s));
+                bad_slots.insert(*s);
+            }
+        }
+        if (dirty.len(), bad_slots.len()) == before {
+            break;
+        }
+    }
+    reads.into_iter().filter(|(o, _, _)| !dirty.contains(o)).map(|(_, f, d)| (f, d)).collect()
 }
