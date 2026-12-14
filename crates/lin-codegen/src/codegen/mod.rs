@@ -1617,7 +1617,7 @@ impl<'ctx> Codegen<'ctx> {
                     }
                     param_allocs.push(slot);
                     let exact = i.checked_sub(tco_env_offset).is_some_and(|u| func.tco_exact_slots.contains(&u));
-                    if exact && Self::tco_param_needs_release(ty) {
+                    if exact && (Self::tco_param_needs_release(ty) || Self::tco_slot_holds_heap_scalar_record(func, i - tco_env_offset, ty)) {
                         let owns = self.builder.alloca(bool_ty, "tco_owns");
                         self.builder.store(owns, bool_ty.const_zero());
                         tco_owns.push(Some(owns));
