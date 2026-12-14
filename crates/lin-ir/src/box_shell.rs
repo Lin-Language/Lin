@@ -72,7 +72,6 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     "lin_array_append_dyn",
     "lin_array_prepend_dyn",
     "lin_array_unique",
-    "lin_map_get_or_insert_array",
     "lin_stream_cycle",
     "lin_stream_repeat",
     "lin_keys_any",

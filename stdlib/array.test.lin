@@ -1233,7 +1233,7 @@ val s = suite("std/array", [
   ),
 
   test("groupBy preserves order within each group across many items", () =>
-    // One lookup + in-place push per item (lin_map_get_or_insert_array): items must
+    // Pushes extend the stored group in place: items must
     // accumulate in encounter order within each bucket.
     val result = [1, 2, 3, 4, 5, 6].groupBy(x => if x % 2 == 0 then "even" else "odd")
     [
@@ -1252,6 +1252,47 @@ val s = suite("std/array", [
       expect(result["a"].toString()).toBe("[\"apple\", \"avocado\"]"),
       expect(result["b"].toString()).toBe("[\"banana\"]"),
       expect(result["c"].toString()).toBe("[\"cherry\"]")
+    ]
+  ),
+
+  test("groupBy over a record array keeps each record and its heap fields", () =>
+    val rows: UniqueRec[] = [
+      { "name": "a", "score": 1 },
+      { "name": "b", "score": 2 },
+      { "name": "a", "score": 3 }
+    ]
+    val result = rows.groupBy(r => r["name"])
+    [
+      expect(length(result["a"])).toBe(2),
+      expect(result["a"][0]["score"]).toBe(1),
+      expect(result["a"][1]["score"]).toBe(3),
+      expect(result["b"][0]["name"]).toBe("b"),
+      expect(rows[2]["score"]).toBe(3)
+    ]
+  ),
+
+  test("groupBy groups are the stored arrays: a push through one is seen by the result", () =>
+    val rows: UniqueRec[] = [{ "name": "a", "score": 1 }, { "name": "b", "score": 2 }]
+    val result = rows.groupBy(r => r["name"])
+    val a: UniqueRec[] = []
+    result["a"] = a
+    push(a, { "name": "a", "score": 9 })
+    [
+      expect(length(result["a"])).toBe(1),
+      expect(result["a"][0]["score"]).toBe(9),
+      expect(length(rows)).toBe(2)
+    ]
+  ),
+
+  test("groupBy over floats, arrays and nullable elements", () =>
+    val fs = [1.5, 2.5, 3.5].groupBy(f => if f > 2.0 then "hi" else "lo")
+    val arrs = [[1, 2], [3], [4, 5]].groupBy(a => toString(length(a)))
+    val ns = [1, null, 3, null].groupBy(x => if x == null then "n" else "v")
+    [
+      expect(fs["hi"].toString()).toBe("[2.5, 3.5]"),
+      expect(arrs["2"].toString()).toBe("[[1, 2], [4, 5]]"),
+      expect(ns["n"].toString()).toBe("[null, null]"),
+      expect(ns["v"].toString()).toBe("[1, 3]")
     ]
   ),
 

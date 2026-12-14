@@ -514,6 +514,14 @@ rec_closure/Int8	OK true | true | false
 rec_closure/UInt32	OK true | true | true
 rec_closure/UInt64	OK true | true | false
 rec_closure/UInt8	OK true | true | false
+rec_groupby/Float32	OK 30 | 30 | 21
+rec_groupby/Float64	OK 30 | 30 | 21
+rec_groupby/Int16	OK 30 | 30 | 3
+rec_groupby/Int64	OK 30 | 30 | 3
+rec_groupby/Int8	OK 30 | 30 | 3
+rec_groupby/UInt32	OK 30 | 21 | 30
+rec_groupby/UInt64	OK 30 | 21 | 3
+rec_groupby/UInt8	OK 30 | 21 | 3
 rec_partition/Float32	OK 30 | 30 | 21
 rec_partition/Float64	OK 30 | 30 | 21
 rec_partition/Int16	OK 30 | 30 | 3

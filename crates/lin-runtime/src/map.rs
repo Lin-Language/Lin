@@ -2286,37 +2286,6 @@ pub unsafe extern "C" fn lin_union_force_to_map(tv: *const u8) -> *mut LinMap {
     dynamic_to_map(tv as *const TaggedVal)
 }
 
-/// Cluster D: Get or insert a `LinArray` at `key` inside a LinMap.
-#[no_mangle]
-pub unsafe extern "C" fn lin_map_get_or_insert_array(obj: *const u8, key: *const u8) -> *mut u8 {
-    use crate::tagged::{TaggedVal, TAG_ARRAY, TAG_MAP, TAG_STR, alloc_tagged};
-    use crate::string::LinString;
-    if obj.is_null() {
-        return alloc_tagged(TAG_ARRAY, crate::array::lin_array_alloc(4) as u64);
-    }
-    if *obj == TAG_MAP {
-        let lin_map = (*(obj as *const TaggedVal)).payload as *mut LinMap;
-        let key_str = if !key.is_null() && *key == TAG_STR {
-            (*(key as *const TaggedVal)).payload as *const LinString
-        } else {
-            key as *const LinString
-        };
-        let existing = lin_map_get(lin_map, key_str);
-        if !existing.is_null() && (*existing).tag == TAG_ARRAY {
-            let arr = (*existing).payload as *mut crate::array::LinArray;
-            if !arr.is_null() { crate::string::rc_inc!(arr as *mut u32); }
-            return alloc_tagged(TAG_ARRAY, arr as u64);
-        }
-        let arr = crate::array::lin_array_alloc(4);
-        let val = TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: arr as u64 };
-        lin_map_set(lin_map, key_str as *mut LinString, &val);
-        crate::array::lin_array_release(arr);
-        crate::string::rc_inc!(arr as *mut u32);
-        return alloc_tagged(TAG_ARRAY, arr as u64);
-    }
-    alloc_tagged(TAG_ARRAY, crate::array::lin_array_alloc(4) as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
