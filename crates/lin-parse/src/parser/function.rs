@@ -1,5 +1,6 @@
 use lin_lex::TokenKind;
 use crate::ast::*;
+use lin_common::Diagnostic;
 use super::Parser;
 
 impl Parser {
@@ -402,6 +403,27 @@ impl Parser {
             params.push(param);
             if self.check(TokenKind::Comma) {
                 self.advance();
+            } else {
+                self.skip_newlines();
+                if !self.check(TokenKind::RParen) && !self.is_at_end() {
+                    let span = self.current_span();
+                    let got = match self.peek_kind() {
+                        TokenKind::RBracket => "']'".to_string(),
+                        TokenKind::RBrace => "'}'".to_string(),
+                        TokenKind::Ident(_) => "identifier".to_string(),
+                        other => format!("{:?}", other),
+                    };
+                    self.diagnostics.push(Diagnostic::error(
+                        span,
+                        format!("unexpected {got} in parameter list; expected ',' or ')'"),
+                    ));
+                    while !self.check(TokenKind::RParen)
+                        && !self.check(TokenKind::Arrow)
+                        && !self.is_at_end()
+                    {
+                        self.advance();
+                    }
+                }
             }
             self.skip_newlines();
             if self.ensure_progress(loop_start) {

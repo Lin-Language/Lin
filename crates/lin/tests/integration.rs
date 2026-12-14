@@ -15100,7 +15100,7 @@ main()
 ";
     // `g` references `add` ONLY through the dot-call `r[\"n\"].add()`; it must still capture it.
     // Before the fix this printed 0 (call dropped); after, 5 + 100 = 105.
-    assert_eq!(run(src), vec!["115"], "dot-call-only reference to a captured closure must capture it");
+    assert_eq!(run(src), vec!["105"], "dot-call-only reference to a captured closure must capture it");
 }
 
 #[test]
@@ -58946,4 +58946,15 @@ val any: AnyVal = { "n": 2 }
 print(toString(a[i32] + a[i64] + a[u8] + a[d] + (m[k] ?? 0) + a[any["n"]]))
 "#);
     assert_eq!(out, vec!["115"]);
+}
+
+#[test]
+fn test_stray_bracket_in_lambda_params_is_parse_error() {
+    let err = run_expect_err("import { map } from \"std/iter\"\nval f = [1, 2].map((_, x]) => x)\n");
+    assert!(
+        err.contains("unexpected ']' in parameter list; expected ',' or ')'"),
+        "expected parameter-list diagnostic, got: {}",
+        err
+    );
+    assert!(!err.contains("expected a function with 2 parameters"), "arity error leaked: {}", err);
 }
