@@ -153,6 +153,8 @@ const SHAPES: &[(&str, &str, bool)] = &[
     // `apply`'s `Number`s are independent variables, so it is written with `Number` in both
     // programs: the callback's parameter is bound by the call (#525 round 8).
     ("callback_top", "val apply = (x: Number, g: (Number) => Number) => g(x)\nprint(apply(3, y => y * 2))\nval f = (n: P) => n", false),
+    ("rec_partition", "type R = { \"v\": Int32, \"k\": String }\nval xs: R[] = [{ \"v\": 1, \"k\": \"a\" }, { \"v\": 5, \"k\": \"b\" }, { \"v\": 9, \"k\": \"a\" }]\nval f = (n: P) =>\n  val parts = xs.partition(r => r[\"v\"] >= n)\n  length(parts[0]) * 10 + length(parts[1])", false),
+    ("rec_closure", "type R = { \"v\": Int32, \"k\": String }\nval mk = (n: P): (R) => Boolean => (r: R): Boolean => r[\"v\"] >= n\nval f = (n: P) => mk(n)({ \"v\": 5, \"k\": \"b\" })", false),
     ("rec_groupby", "type R = { \"v\": Int32, \"k\": String }\nval xs: R[] = [{ \"v\": 1, \"k\": \"a\" }, { \"v\": 5, \"k\": \"b\" }, { \"v\": 9, \"k\": \"a\" }]\nval f = (n: P) =>\n  val g = xs.groupBy(r => if r[\"v\"] >= n then \"hi\" else \"lo\")\n  length(g[\"hi\"]) * 10 + length(g[\"lo\"])", false),
     ("callback", "val apply = (x: Number, g: (Number) => Number) => g(x)\nval f = (n: P) => apply(n, y => y * 2)", false),
 ];
@@ -701,7 +703,7 @@ const FIXED_ROWS: &[(&str, &str)] = &[
 ];
 
 fn shape_template(def: &str, takes_array: bool) -> String {
-    let mut src = String::from("import { print } from \"std/io\"\nimport { reduce, map } from \"std/iter\"\nimport { groupBy, length } from \"std/array\"\n");
+    let mut src = String::from("import { print } from \"std/io\"\nimport { reduce, map } from \"std/iter\"\nimport { partition, groupBy, length } from \"std/array\"\n");
     // A bare `Number` return is not tied to a `Number` parameter (each `Number` is its own
     // variable, and the return is the body's type, spec §28), so the concrete equivalent of
     // `(n: Number): Number => …` at `UInt8` is `(n: UInt8) => …`, not `(n: UInt8): UInt8 => …`.

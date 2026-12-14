@@ -273,6 +273,32 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(cont_bb);
     }
 
+    /// Release a closure: a plain count above one is decremented in place; the last reference,
+    /// an immortal or shared word and null go through `lin_closure_release`, which owns the
+    /// capture walk and the free.
+    pub(crate) fn emit_closure_release_inline(&mut self, ptr: PointerValue<'ctx>) {
+        let i32_ty = self.context.i32_type();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let dec_bb = self.context.append_basic_block(llvm_fn, "clsrel_dec");
+        let slow_bb = self.context.append_basic_block(llvm_fn, "clsrel_slow");
+        let cont_bb = self.context.append_basic_block(llvm_fn, "clsrel_cont");
+        let is_null = self.builder.build_is_null(ptr, "clsrel_isnull").unwrap();
+        let check_bb = self.context.append_basic_block(llvm_fn, "clsrel_check");
+        self.builder.conditional_branch(is_null, cont_bb, check_bb);
+        self.builder.position_at_end(check_bb);
+        let rc = self.builder.load(i32_ty, ptr, "clsrel_rc").into_int_value();
+        let above_one = self.builder.int_compare(IntPredicate::SGT, rc, i32_ty.const_int(1, false), "clsrel_gt1");
+        self.builder.conditional_branch(above_one, dec_bb, slow_bb);
+        self.builder.position_at_end(dec_bb);
+        let new_rc = self.builder.int_sub(rc, i32_ty.const_int(1, false), "clsrel_new");
+        self.builder.store(ptr, new_rc);
+        self.builder.unconditional_branch(cont_bb);
+        self.builder.position_at_end(slow_bb);
+        self.builder.call(self.rt.closure_release, &[ptr.into()], "");
+        self.builder.unconditional_branch(cont_bb);
+        self.builder.position_at_end(cont_bb);
+    }
+
     // ── Inline sealed-record release ───────────────────────────────────────────────────────────────
     //
     // Emits the sealed-release body inline: null guard + zero-rc guard + IMMORTAL guard + dec +
@@ -1113,7 +1139,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Object { .. } => { self.builder.call(self.rt.map_release, &[ptr.into()], ""); }
             // Typed index-signature map (`{ K: V }`, ADR-055 + numeric-key): the hashed LinMap container.
             Type::Map { .. } => { self.builder.call(self.rt.map_release, &[ptr.into()], ""); }
-            Type::Function { .. } => { self.builder.call(self.rt.closure_release, &[ptr.into()], ""); }
+            Type::Function { .. } => self.emit_closure_release_inline(ptr),
             // Stage 3 NullableRecord: a `T | Null` union where T is a sealed record is physically a
             // RAW nullable sealed-struct pointer (NOT a TaggedVal box) — its repr is TYPE-DETERMINED,
             // so this gate fires wherever such a value is released by static type (notably the

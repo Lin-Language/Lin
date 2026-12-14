@@ -436,3 +436,57 @@ print(toString(mk2({ "b": 2, "a": "s" })()()[0]["b"]))
         assert_eq!(out, expected);
     }
 }
+
+const RECORD_PARAM_CLOSURE_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { push, length, partition, sortBy } from "std/array"
+type Row = { "id": Int32, "region": String, "score": Int32 }
+type Id = { "id": Int32 }
+val rows: Row[] = []
+range(0, 12).for(i => push(rows, { "id": i, "region": "r${toString(i % 3)}", "score": (i * 7) % 10 }))
+val above = (limit: Int32): (Row) => Boolean => (r: Row): Boolean => r["score"] >= limit
+val named = (r: Row): Boolean => r["id"] % 2 == 0
+val narrow = (r: Id): Boolean => r["id"] > 5
+val region = (r: Row): String => r["region"]
+val preds: ((Row) => Boolean)[] = [above(5), named, narrow]
+var hits = 0
+range(0, 12).for(i =>
+  preds.for(p => if p(rows[i % 12]) then hits = hits + 1)
+)
+print(toString(hits))
+val rs: ((Row) => String)[] = [region]
+print(rs[0](rows[4]))
+val limit = 4
+val parts = rows.partition(r => r["score"] >= limit)
+print(toString(length(parts[0])))
+print(toString(length(parts[1])))
+val ordered = rows.sortBy(r => r["score"] * 100 + r["id"])
+print(toString(ordered[0]["id"]))
+print(toString(ordered[11]["id"]))
+val opaque = (g: Function, r: Row): Boolean => g(r)
+print(toString(opaque(above(3), rows[2])))
+"#;
+
+#[test]
+fn test_typed_closure_entry_record_parameters() {
+    // preds: above(5) hits 6 scores, `named` 6 even ids, `narrow` 6 ids above 5.
+    let out = run(RECORD_PARAM_CLOSURE_SRC);
+    assert_eq!(out, vec!["18", "r1", "7", "5", "0", "7", "true"]);
+    assert_eq!(run_rc_exact(RECORD_PARAM_CLOSURE_SRC), out);
+}
+
+#[test]
+fn test_typed_closure_entry_record_parameters_do_not_box_or_leak() {
+    let ir = build_ir(RECORD_PARAM_CLOSURE_SRC);
+    assert!(ir.contains("cls_typed"), "a record-parameter closure call should take the typed entry");
+    let few = leak_counts_with_leak_runtime_env(RECORD_PARAM_CLOSURE_SRC, "rec_cls_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(
+        &RECORD_PARAM_CLOSURE_SRC.replace("range(0, 12).for(i =>\n  preds", "range(0, 1200).for(i =>\n  preds"),
+        "rec_cls_b",
+        &[],
+    );
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "record-parameter closure calls leaked per call");
+    }
+}
