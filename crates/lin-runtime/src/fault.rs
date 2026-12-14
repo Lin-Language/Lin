@@ -185,3 +185,48 @@ pub extern "C" fn lin_verify_static_is_failed() -> ! {
     eprintln!("LIN_VERIFY_STATIC_IS: a statically decided `is` test disagrees with the structural probe");
     std::process::abort();
 }
+
+/// `LIN_VERIFY_ARRAY_FORM` builds call this when an in-bounds read of an `S[]` over a sum type finds
+/// an element that is not a packed node of `S`. `code & 15`: 0 null array, 1 not a tagged array, 2 slot
+/// is not a sum node, 3 null node, 4 node of another sum. `code & 16`: the compiler had proved the
+/// array holds only packed nodes (`lin_ir::array_form`) and would not have checked: that is a
+/// compiler bug, and the program aborts. Any other miss is expected (the read then takes the general
+/// path) and is only recorded, in the file `LIN_VERIFY_ARRAY_FORM_LOG` names, for surveying.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_verify_array_form_failed(code: i32, arr: *const crate::array::LinArray, idx: i64) {
+    use std::io::Write;
+    let trusted = code & 16 != 0;
+    let log = std::env::var_os("LIN_VERIFY_ARRAY_FORM_LOG");
+    if !trusted && log.is_none() {
+        return;
+    }
+    let what = ["null array", "not a tagged array", "slot is not a sum node", "null node", "node of another sum"];
+    let (elem_tag, slot_tag, len) = if arr.is_null() {
+        (0u8, 0u8, 0u64)
+    } else {
+        let et = (*arr).elem_tag;
+        let st = if et == 0xFF && (idx as u64) < (*arr).len { (*(*arr).data.add(idx as usize)).tag } else { 0 };
+        (et, st, (*arr).len)
+    };
+    let exe = std::env::args().next().unwrap_or_default();
+    let line = format!(
+        "LIN_VERIFY_ARRAY_FORM: {}{} (code {code}) elem_tag={elem_tag:#x} slot_tag={slot_tag} idx={idx} len={len} exe={exe}",
+        if trusted { "TRUSTED READ MISSED: " } else { "" },
+        what.get((code & 15) as usize).copied().unwrap_or("?")
+    );
+    if let Some(path) = log {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+    if trusted {
+        eprintln!("{line}");
+        std::process::abort();
+    }
+}
+
+/// A module-level array read before the statement that defines it has run.
+#[no_mangle]
+pub extern "C-unwind" fn lin_array_read_before_init() -> ! {
+    runtime_fault("Runtime error: a module-level array was read before its definition ran")
+}

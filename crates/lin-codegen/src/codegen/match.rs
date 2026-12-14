@@ -15,6 +15,13 @@ pub(crate) fn verify_static_is() -> bool {
     *ON.get_or_init(|| std::env::var_os("LIN_VERIFY_STATIC_IS").is_some_and(|v| v != "0"))
 }
 
+/// `LIN_VERIFY_ARRAY_FORM=1`: compile every sum-array element read with a report of each in-bounds
+/// element that is not a packed node of the array's sum type (#883).
+pub(crate) fn verify_array_form() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LIN_VERIFY_ARRAY_FORM").is_some_and(|v| v != "0"))
+}
+
 impl<'ctx> Codegen<'ctx> {
     pub(crate) fn compile_ir_is_type(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> inkwell::values::IntValue<'ctx> {
         let bool_ty = self.context.bool_type();

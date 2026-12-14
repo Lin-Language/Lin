@@ -687,51 +687,114 @@ impl<'ctx> Codegen<'ctx> {
                 let cont_p = container.into_pointer_value();
                 let arr_i = self.builder.ptr_to_int(cont_p, i64_ty, "ir_aget_kp_arr");
                 let arr_null = self.builder.int_compare(IntPredicate::EQ, arr_i, i64_ty.const_zero(), "ir_aget_kp_null");
-                self.builder.conditional_branch(arr_null, slow_bb, hdr_bb);
-                self.builder.position_at_end(hdr_bb);
-                let off = |n: u64| i64_ty.const_int(n, false);
-                let elem_tag_p = unsafe { self.builder.gep(i8_ty, cont_p, &[off(4)], "ir_aget_kp_etp") };
-                let elem_tag = self.builder.load(i8_ty, elem_tag_p, "ir_aget_kp_et").into_int_value();
-                let tagged_arr = self.builder.int_compare(IntPredicate::EQ, elem_tag, i8_ty.const_int(0xFF, false), "ir_aget_kp_tagged");
-                let len_p = unsafe { self.builder.gep(i8_ty, cont_p, &[off(8)], "ir_aget_kp_lenp") };
-                let len = self.builder.load(i64_ty, len_p, "ir_aget_kp_len").into_int_value();
-                let data_p = unsafe { self.builder.gep(i8_ty, cont_p, &[off(24)], "ir_aget_kp_datap") };
-                let data = self.builder.load(ptr_ty, data_p, "ir_aget_kp_data").into_pointer_value();
-                // Positive-only: a negative index is out of bounds, and the general read below wraps.
-                let at = idx;
-                let in_bounds = self.builder.int_compare(IntPredicate::ULT, at, len, "ir_aget_kp_inb");
-                let ok1 = self.builder.and(tagged_arr, in_bounds, "ir_aget_kp_ok1");
-                let miss_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_miss");
-                let neg_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_neg");
-                self.builder.conditional_branch(ok1, slot_bb, miss_bb);
-                self.builder.position_at_end(miss_bb);
-                let is_neg = self.builder.int_compare(IntPredicate::SLT, at, i64_ty.const_zero(), "ir_aget_kp_isneg");
-                self.builder.conditional_branch(is_neg, neg_bb, slow_bb);
-                self.builder.position_at_end(neg_bb);
+                // A read of an array known to hold only packed nodes (`lin_ir::array_form`) makes none
+                // of the form checks below: a null array or an index out of range faults, anything else
+                // is a hit. `LIN_VERIFY_ARRAY_FORM` compiles the checks back in: a miss on such a read
+                // aborts, a miss on any other read is reported when a log file is named.
+                let trusted = std::mem::take(&mut self.index_trusted_form) && matches!(obj_ty, Type::Array(_));
+                let verify = super::super::r#match::verify_array_form();
+                let checked = !trusted || verify;
+                let report_fn = self.get_or_declare_fn("lin_verify_array_form_failed",
+                    self.context.void_type().fn_type(&[self.context.i32_type().into(), ptr_ty.into(), i64_ty.into()], false));
+                let mut miss_edge = |this: &mut Self, code: u64| -> inkwell::basic_block::BasicBlock<'ctx> {
+                    if !verify {
+                        return slow_bb;
+                    }
+                    let here = this.builder.get_insert_block().unwrap();
+                    let bb = this.context.append_basic_block(llvm_fn, "ir_aget_kp_vfy");
+                    this.builder.position_at_end(bb);
+                    let code = if trusted { code + 16 } else { code };
+                    this.builder.call(report_fn, &[this.context.i32_type().const_int(code, false).into(), container.into(), idx.into()], "");
+                    this.builder.unconditional_branch(slow_bb);
+                    this.builder.position_at_end(here);
+                    bb
+                };
                 let oob_fn = self.get_or_declare_fn("lin_flat_array_oob",
                     self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into()], false));
                 self.add_fn_attrs(oob_fn, &["noreturn"]);
+                let off = |n: u64| i64_ty.const_int(n, false);
+                if checked {
+                    let null_edge = miss_edge(self, 0);
+                    self.builder.conditional_branch(arr_null, null_edge, hdr_bb);
+                } else {
+                    let null_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_uninit");
+                    self.builder.conditional_branch(arr_null, null_bb, hdr_bb);
+                    self.builder.position_at_end(null_bb);
+                    let f = self.get_or_declare_fn("lin_array_read_before_init", self.context.void_type().fn_type(&[], false));
+                    self.add_fn_attrs(f, &["noreturn"]);
+                    self.builder.call(f, &[], "");
+                    self.builder.unreachable();
+                }
+                self.builder.position_at_end(hdr_bb);
+                let elem_tag_p = unsafe { self.builder.gep(i8_ty, cont_p, &[off(4)], "ir_aget_kp_etp") };
+                let len_p = unsafe { self.builder.gep(i8_ty, cont_p, &[off(8)], "ir_aget_kp_lenp") };
+                let len_raw = self.builder.load(i64_ty, len_p, "ir_aget_kp_len");
+                self.tbaa_tag_hdr(len_raw);
+                let len = len_raw.into_int_value();
+                let data_p = unsafe { self.builder.gep(i8_ty, cont_p, &[off(24)], "ir_aget_kp_datap") };
+                let data_raw = self.builder.load(ptr_ty, data_p, "ir_aget_kp_data");
+                self.tbaa_tag_hdr(data_raw);
+                let data = data_raw.into_pointer_value();
+                // Positive-only: a negative index is out of bounds, and the general read below wraps.
+                let at = idx;
+                let in_bounds = self.builder.int_compare(IntPredicate::ULT, at, len, "ir_aget_kp_inb");
+                let neg_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_neg");
+                if checked {
+                    let elem_tag = self.builder.load(i8_ty, elem_tag_p, "ir_aget_kp_et").into_int_value();
+                    let tagged_arr = self.builder.int_compare(IntPredicate::EQ, elem_tag, i8_ty.const_int(0xFF, false), "ir_aget_kp_tagged");
+                    let ok1 = self.builder.and(tagged_arr, in_bounds, "ir_aget_kp_ok1");
+                    let miss_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_miss");
+                    self.builder.conditional_branch(ok1, slot_bb, miss_bb);
+                    self.builder.position_at_end(miss_bb);
+                    let is_neg = self.builder.int_compare(IntPredicate::SLT, at, i64_ty.const_zero(), "ir_aget_kp_isneg");
+                    if verify {
+                        let untagged_edge = miss_edge(self, 1);
+                        let chk_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_vfy_inb");
+                        self.builder.conditional_branch(is_neg, neg_bb, chk_bb);
+                        self.builder.position_at_end(chk_bb);
+                        self.builder.conditional_branch(in_bounds, untagged_edge, slow_bb);
+                    } else {
+                        self.builder.conditional_branch(is_neg, neg_bb, slow_bb);
+                    }
+                } else {
+                    // Every miss of the bounds test is the out-of-bounds fault: no general read.
+                    self.builder.conditional_branch(in_bounds, slot_bb, neg_bb);
+                }
+                self.builder.position_at_end(neg_bb);
                 self.builder.call(oob_fn, &[cont_p.into(), at.into()], "");
                 self.builder.unreachable();
                 self.builder.position_at_end(slot_bb);
                 let byte_off = self.builder.int_mul(at, off(16), "ir_aget_kp_boff");
                 let slot = unsafe { self.builder.gep(i8_ty, data, &[byte_off], "ir_aget_kp_slot") };
-                let slot_tag = self.builder.load(i8_ty, slot, "ir_aget_kp_st").into_int_value();
-                let is_sum = self.builder.int_compare(IntPredicate::EQ, slot_tag, i8_ty.const_int(lin_common::tags::TAG_SUMNODE as u64, false), "ir_aget_kp_issum");
-                self.builder.conditional_branch(is_sum, node_bb, slow_bb);
-                self.builder.position_at_end(node_bb);
                 let node_p = unsafe { self.builder.gep(i8_ty, slot, &[off(8)], "ir_aget_kp_nodep") };
+                if checked {
+                    let slot_tag = self.builder.load(i8_ty, slot, "ir_aget_kp_st").into_int_value();
+                    let is_sum = self.builder.int_compare(IntPredicate::EQ, slot_tag, i8_ty.const_int(lin_common::tags::TAG_SUMNODE as u64, false), "ir_aget_kp_issum");
+                    let not_sum_edge = miss_edge(self, 2);
+                    self.builder.conditional_branch(is_sum, node_bb, not_sum_edge);
+                } else {
+                    self.builder.unconditional_branch(node_bb);
+                }
+                self.builder.position_at_end(node_bb);
                 let node = self.builder.load(ptr_ty, node_p, "ir_aget_kp_node").into_pointer_value();
-                let node_i = self.builder.ptr_to_int(node, i64_ty, "ir_aget_kp_node_i");
-                let node_nn = self.builder.int_compare(IntPredicate::NE, node_i, i64_ty.const_zero(), "ir_aget_kp_nn");
-                self.builder.conditional_branch(node_nn, desc_bb, slow_bb);
-                self.builder.position_at_end(desc_bb);
-                let desc_p = unsafe { self.builder.gep(i8_ty, node, &[off(8)], "ir_aget_kp_descp") };
-                let desc = self.builder.load(ptr_ty, desc_p, "ir_aget_kp_desc").into_pointer_value();
-                let desc_i = self.builder.ptr_to_int(desc, i64_ty, "ir_aget_kp_desc_i");
-                let want_i = self.builder.ptr_to_int(want_desc, i64_ty, "ir_aget_kp_want_i");
-                let same_desc = self.builder.int_compare(IntPredicate::EQ, desc_i, want_i, "ir_aget_kp_same");
-                self.builder.conditional_branch(same_desc, hit_bb, slow_bb);
+                if checked {
+                    let node_i = self.builder.ptr_to_int(node, i64_ty, "ir_aget_kp_node_i");
+                    let node_nn = self.builder.int_compare(IntPredicate::NE, node_i, i64_ty.const_zero(), "ir_aget_kp_nn");
+                    let null_node_edge = miss_edge(self, 3);
+                    self.builder.conditional_branch(node_nn, desc_bb, null_node_edge);
+                    self.builder.position_at_end(desc_bb);
+                    let desc_p = unsafe { self.builder.gep(i8_ty, node, &[off(8)], "ir_aget_kp_descp") };
+                    let desc = self.builder.load(ptr_ty, desc_p, "ir_aget_kp_desc").into_pointer_value();
+                    let desc_i = self.builder.ptr_to_int(desc, i64_ty, "ir_aget_kp_desc_i");
+                    let want_i = self.builder.ptr_to_int(want_desc, i64_ty, "ir_aget_kp_want_i");
+                    let same_desc = self.builder.int_compare(IntPredicate::EQ, desc_i, want_i, "ir_aget_kp_same");
+                    let other_desc_edge = miss_edge(self, 4);
+                    self.builder.conditional_branch(same_desc, hit_bb, other_desc_edge);
+                } else {
+                    self.builder.unconditional_branch(desc_bb);
+                    self.builder.position_at_end(desc_bb);
+                    self.builder.unconditional_branch(hit_bb);
+                }
                 self.builder.position_at_end(hit_bb);
                 // A read straight into by-value storage takes no reference: the payload is copied here.
                 let copy_into = match self.index_copy_into.take() {
@@ -754,6 +817,12 @@ impl<'ctx> Codegen<'ctx> {
                 };
                 let fast_bb = self.builder.get_insert_block().unwrap();
                 self.builder.unconditional_branch(merge_bb);
+                if !checked {
+                    // No edge reaches the general read.
+                    let _ = slow_bb.remove_from_function();
+                    self.builder.position_at_end(merge_bb);
+                    return fast;
+                }
                 self.builder.position_at_end(slow_bb);
                 let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
                     ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
