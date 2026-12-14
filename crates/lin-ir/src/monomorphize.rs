@@ -5768,7 +5768,7 @@ fn prune_dead_type_arms(expr: &mut TypedExpr) {
     }
 }
 
-fn for_each_child_mut(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
+pub(crate) fn for_each_child_mut(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr)) {
     match expr {
         TypedExpr::BinaryOp { left, right, .. } => { f(left); f(right); }
         TypedExpr::UnaryOp { operand, .. } => f(operand),

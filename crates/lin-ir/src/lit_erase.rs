@@ -1,0 +1,230 @@
+//! Integer-literal unions held as plain integers (ADR-150).
+//!
+//! A union made only of integer literals (`type DayOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6`) has one
+//! runtime value per member and each member is an `Int32`. Its checked, boxed `TaggedVal*` form
+//! buys nothing, so after type checking every such union is replaced by `Int32` in the typed IR
+//! the lowerer sees: values are unboxed register integers, equality and `match` are integer
+//! compares, and a record field, array element or call crossing carries the integer directly.
+//! Widening to `AnyVal`, a mixed union, `String` conversion and JSON are the ordinary `Int32`
+//! crossings.
+//!
+//! The erasure is a representation choice, not a language change: it runs strictly after the type
+//! checker, so membership is still enforced for every source-level assignment. The positions that
+//! validate against the declared type at run time keep it: the `fromJson` target, `is`/`has`
+//! pattern types and their named definitions.
+
+use lin_check::typed_ir::*;
+use lin_check::types::Type;
+
+use crate::monomorphize::for_each_child_mut;
+
+fn fits_i32(n: i64) -> bool {
+    n >= i32::MIN as i64 && n <= i32::MAX as i64
+}
+
+/// True for a union whose every member is an integer literal that fits an `Int32`.
+pub fn is_int_lit_enum(ty: &Type) -> bool {
+    match ty {
+        Type::Union(ms) if !ms.is_empty() => ms.iter().all(|m| matches!(m, Type::IntLit(n) if fits_i32(*n))),
+        _ => false,
+    }
+}
+
+/// True for a union whose every member is a string literal.
+pub fn is_str_lit_enum(ty: &Type) -> bool {
+    match ty {
+        Type::Union(ms) if !ms.is_empty() => ms.iter().all(|m| matches!(m, Type::StrLit(_))),
+        _ => false,
+    }
+}
+
+/// `ty` with every integer-literal union replaced by `Int32` and every string-literal union by
+/// `String`, at any depth.
+pub fn erase_type(ty: &Type) -> Type {
+    if is_int_lit_enum(ty) {
+        return Type::Int32;
+    }
+    if is_str_lit_enum(ty) && std::env::var_os("LIN_ERASE_STR_OFF").is_none() {
+        return Type::Str;
+    }
+    match ty {
+        Type::Array(t) => Type::Array(Box::new(erase_type(t))),
+        Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(erase_type).collect()),
+        Type::Object { fields, sealed, name } => Type::Object {
+            fields: fields.iter().map(|(k, v)| (k.clone(), erase_type(v))).collect(),
+            sealed: *sealed,
+            name: name.clone(),
+        },
+        // The key stays: a closed non-negative integer-literal key selects the dense map layout.
+        Type::Map { key, value, name } => Type::Map {
+            key: key.clone(),
+            value: Box::new(erase_type(value)),
+            name: name.clone(),
+        },
+        Type::Union(ms) => {
+            let mut out: Vec<Type> = Vec::with_capacity(ms.len());
+            for m in ms {
+                let e = erase_type(m);
+                if !out.contains(&e) {
+                    out.push(e);
+                }
+            }
+            Type::Union(out)
+        }
+        Type::Function { params, ret, required, lset, opaque } => Type::Function {
+            params: params.iter().map(erase_type).collect(),
+            ret: Box::new(erase_type(ret)),
+            required: *required,
+            lset: lset.clone(),
+            opaque: *opaque,
+        },
+        Type::Iterator(t) => Type::Iterator(Box::new(erase_type(t))),
+        Type::Shared(t) => Type::Shared(Box::new(erase_type(t))),
+        Type::Stream(t) => Type::Stream(Box::new(erase_type(t))),
+        Type::Promise(t) => Type::Promise(Box::new(erase_type(t))),
+        Type::Opaque(n, ts) => Type::Opaque(n.clone(), ts.iter().map(erase_type).collect()),
+        _ => ty.clone(),
+    }
+}
+
+fn set(ty: &mut Type) {
+    *ty = erase_type(ty);
+}
+
+fn pattern(p: &mut TypedPattern) {
+    match p {
+        TypedPattern::TypeCheck(..) | TypedPattern::TypeCheckDeep(..) | TypedPattern::Wildcard(_) => {}
+        TypedPattern::Literal(e) => expr(e),
+        TypedPattern::Object { fields, .. } => {
+            for f in fields.iter_mut() {
+                set(&mut f.ty);
+                if let Some(v) = f.value_pattern.as_mut() {
+                    expr(v);
+                }
+                if let Some(t) = f.type_test.as_mut() {
+                    pattern(t);
+                }
+            }
+        }
+        TypedPattern::Array { elements, rest_ty, .. } => {
+            set(rest_ty);
+            for e in elements.iter_mut() {
+                pattern(e);
+            }
+        }
+        TypedPattern::Binding(_, ty, _) => set(ty),
+    }
+}
+
+fn stmt_types(s: &mut TypedStmt) {
+    match s {
+        TypedStmt::Val { ty, .. } | TypedStmt::Var { ty, .. } => set(ty),
+        TypedStmt::Destructure { obj_ty, fields, .. } => {
+            set(obj_ty);
+            for (_, _, t) in fields.iter_mut() {
+                set(t);
+            }
+        }
+        TypedStmt::ArrayDestructure { elem_ty, elements, rest, .. } => {
+            set(elem_ty);
+            for (_, _, t) in elements.iter_mut() {
+                set(t);
+            }
+            if let Some((_, t)) = rest {
+                set(t);
+            }
+        }
+        TypedStmt::Import { bindings, .. } => {
+            for b in bindings.iter_mut() {
+                set(&mut b.ty);
+            }
+        }
+        TypedStmt::ForeignImport { .. } | TypedStmt::Expr(_) => {}
+    }
+}
+
+/// A read out of a union-typed receiver (`node["kind"]` over a sum, a field present in every
+/// variant) gets its union result from the variants, not from one declared slot, so codegen hands
+/// back the boxed union. It keeps that type and is converted explicitly.
+fn union_receiver_read(e: &TypedExpr) -> bool {
+    match e {
+        TypedExpr::Index { object, result_type, .. } | TypedExpr::FieldGet { object, result_type, .. } => {
+            matches!(object.ty(), Type::Union(_)) && erase_type(result_type) != *result_type
+        }
+        _ => false,
+    }
+}
+
+fn expr(e: &mut TypedExpr) {
+    if union_receiver_read(e) {
+        let span = e.span();
+        let from = e.ty();
+        let to = erase_type(&from);
+        for_each_child_mut(e, &mut |c| expr(c));
+        let inner = std::mem::replace(e, TypedExpr::NullLit(span));
+        *e = TypedExpr::Coerce { expr: Box::new(inner), from, to, span };
+        return;
+    }
+    match e {
+        TypedExpr::IntLit(_, ty, _) | TypedExpr::FloatLit(_, ty, _) | TypedExpr::StringLit(_, ty, _) => set(ty),
+        TypedExpr::BoolLit(..) | TypedExpr::NullLit(_) | TypedExpr::StringInterp { .. } => {}
+        TypedExpr::LocalGet { ty, .. } | TypedExpr::LocalSet { ty, .. } | TypedExpr::Block { ty, .. } => set(ty),
+        TypedExpr::BinaryOp { result_type, .. }
+        | TypedExpr::UnaryOp { result_type, .. }
+        | TypedExpr::Call { result_type, .. }
+        | TypedExpr::If { result_type, .. }
+        | TypedExpr::Index { result_type, .. }
+        | TypedExpr::FieldGet { result_type, .. } => set(result_type),
+        TypedExpr::Coerce { from, to, .. } => {
+            set(from);
+            set(to);
+        }
+        TypedExpr::FromJson { result_type, .. } => set(result_type),
+        TypedExpr::Match { result_type, arms, .. } => {
+            set(result_type);
+            for arm in arms.iter_mut() {
+                match &mut arm.pattern {
+                    TypedMatchPattern::Is(p) | TypedMatchPattern::Has(p) => pattern(p),
+                    TypedMatchPattern::Else => {}
+                }
+            }
+        }
+        TypedExpr::Function { params, ret_type, captures, .. } => {
+            for p in params.iter_mut() {
+                set(&mut p.ty);
+            }
+            set(ret_type);
+            for c in captures.iter_mut() {
+                set(&mut c.ty);
+            }
+        }
+        TypedExpr::MakeObject { ty, .. } | TypedExpr::MakeArray { ty, .. } => set(ty),
+        TypedExpr::IndexSet { obj_ty, .. } => set(obj_ty),
+        TypedExpr::Is { pattern: p, .. } | TypedExpr::Has { pattern: p, .. } => pattern(p),
+    }
+    if let TypedExpr::Block { stmts, .. } = e {
+        for s in stmts.iter_mut() {
+            stmt_types(s);
+        }
+    }
+    for_each_child_mut(e, &mut |c| expr(c));
+}
+
+/// Replace every integer-literal union in `module`'s code by `Int32`. Run after type checking and
+/// before monomorphization and lowering, on the entry module and every import alike, so that both
+/// sides of a cross-module call agree on the representation.
+pub fn erase_int_lit_unions(module: &mut TypedModule) {
+    for s in module.statements.iter_mut() {
+        stmt_types(s);
+        match s {
+            TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => expr(value),
+            TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => expr(value),
+            TypedStmt::Expr(e) => expr(e),
+            _ => {}
+        }
+    }
+    for r in module.replacements.iter_mut() {
+        set(&mut r.ty);
+        expr(&mut r.value);
+    }
+}
