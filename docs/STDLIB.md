@@ -327,7 +327,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`set`](#shared--get--set--withlock) | `<T>(Shared<T>, T) -> Null` | Replace a `Shared`'s value |
 | [`shared`](#shared--get--set--withlock) | `<T>(T) -> Shared<T>` | Create opt-in shared mutable state |
 | [`threadPool`](#threadPool) | `(Int32) -> ThreadPool` | Create a thread pool with n workers |
-| [`timeout`](#timeout) | `<T>(Promise<T>, Int32) -> Promise<T>` | Add a millisecond timeout to a promise |
+| [`timeout`](#timeout) | `<T>(Promise<T>, Int32) -> Promise<T \| Null>` | Add a millisecond timeout to a promise |
 | [`withLock`](#shared--get--set--withlock) | `<T, R>(Shared<T>, (T) -> R) -> R` | Atomic read-modify-write on a `Shared` |
 | [`worker`](#worker) | `<Msg, Reply>((Msg) -> Reply, () -> Null) -> Worker<Msg, Reply>` | Create a background worker |
 
@@ -4906,10 +4906,10 @@ not capture `var`). A fault inside the thunk is isolated and surfaces as an `Err
 ### timeout
 
 ```txt
-val timeout: <T>(Promise<T>, Int32) -> Promise<T>
+val timeout: <T>(Promise<T>, Int32) -> Promise<T | Null>
 ```
 
-Returns a promise that adds a millisecond timeout to `promise`. If `promise` does not resolve within `ms` milliseconds, awaiting the result yields `Null` (timed out); otherwise it passes the original value through.
+Returns a promise that adds a millisecond timeout to `promise`. If `promise` does not resolve within `ms` milliseconds, awaiting the result yields `Null` (timed out), so its type is `T | Null | Error` and `await(timeout(p, ms)) ?? default` is accepted; otherwise it passes the original value through.
 
 ---
 

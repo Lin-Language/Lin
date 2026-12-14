@@ -186,6 +186,18 @@ val s = suite("std/async", [
     checks
   ),
 
+  test("timeout result can be defaulted with ??", () =>
+    val slow = async(() =>
+      sleep(200)
+      "done"
+    )
+    val checks = [
+      expect(await(timeout(slow, 20)) ?? "fallback").toBe("fallback"),
+      expect(await(timeout(async(() => "ok"), 1000)) ?? "fallback").toBe("ok")
+    ]
+    checks
+  ),
+
   test("timeout passes the value through when fast", () => [
     expect(await(timeout(async(() => 5), 1000))).toBe(5)
   ]),

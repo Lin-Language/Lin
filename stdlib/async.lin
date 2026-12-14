@@ -57,12 +57,12 @@ export val parallel = <T>(tasks: (Promise<T> | () => T)[]): (T | Error)[] =>
 export val race = <T>(promises: Promise<T>[]): Promise<T> =>
   lin_race(promises)
 
-// Return a promise that fails with a timeout `Error` if `p` does not settle within `ms`.
+// Return a promise that resolves with `Null` if `p` does not settle within `ms`.
 // @param p   the promise handle to bound.
 // @param ms  the timeout in milliseconds.
-// @returns an opaque `Promise` handle; awaiting it yields `p`'s value or a timeout `Error`.
+// @returns an opaque `Promise` handle; awaiting it yields `p`'s value, `Null` on timeout, or `p`'s `Error`.
 // @example match await(timeout(longOp, 5000)) is Null => print("timed out") is Error => print("failed") else => print("ok")
-export val timeout = <T>(p: Promise<T>, ms: Int32): Promise<T> =>
+export val timeout = <T>(p: Promise<T>, ms: Int32): Promise<T | Null> =>
   lin_timeout(p, ms)
 
 // Retry a faulting thunk up to `times` attempts.
