@@ -808,11 +808,21 @@ fn define_inline_unbox_bodies<'ctx>(
         let v = b.build_load(i64_ty, payload_ptr(p), "v").unwrap();
         b.build_return(Some(&v)).unwrap();
     }
-    // lin_unbox_bool: low byte of the payload word.
+    // lin_unbox_bool: null (the `Boolean | Null` null) -> false, else the low byte of the payload word.
     {
         let p = start(unbox_bool);
+        let is_null = b.build_is_null(p, "isnull").unwrap();
+        let notnull = context.append_basic_block(unbox_bool, "notnull");
+        let done = context.append_basic_block(unbox_bool, "done");
+        let entry = b.get_insert_block().unwrap();
+        b.build_conditional_branch(is_null, done, notnull).unwrap();
+        b.position_at_end(notnull);
         let v = b.build_load(i8_ty, payload_ptr(p), "v").unwrap();
-        b.build_return(Some(&v)).unwrap();
+        b.build_unconditional_branch(done).unwrap();
+        b.position_at_end(done);
+        let phi = b.build_phi(i8_ty, "bphi").unwrap();
+        phi.add_incoming(&[(&i8_ty.const_zero(), entry), (&v, notnull)]);
+        b.build_return(Some(&phi.as_basic_value())).unwrap();
     }
     // lin_unbox_ptr: null -> null, else the payload word as a pointer.
     {

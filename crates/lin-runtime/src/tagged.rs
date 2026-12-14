@@ -493,6 +493,7 @@ pub unsafe extern "C" fn lin_unbox_float64(p: *const u8) -> f64 {
 /// Unbox a Bool value (assumes tag is TAG_BOOL). Returns i8 (0=false, 1=true).
 #[no_mangle]
 pub unsafe extern "C" fn lin_unbox_bool(p: *const u8) -> u8 {
+    if p.is_null() { return 0; }
     (*(p as *const TaggedVal)).payload as u8
 }
 
