@@ -1703,9 +1703,14 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         _ => None,
                     };
+                    // A packed sum node fill is a raw `*SumNode`, not a box: wrap it once in a keep-packed
+                    // shell (which takes no reference of its own), retain it per slot like any other
+                    // boxed fill, and free only the shell afterwards.
+                    let sumnode_shell = (arg_reprs.get(1).is_some_and(|r| r.sumnode_sum_ty().is_some()) && fill_val.is_pointer_value())
+                        .then(|| self.compile_ir_box_keep_sumnode(fill_val).into_pointer_value());
                     let is_boxed_union = boxed_packed_fill.is_some()
                         || (Self::is_union_type(&fill_ty) && fill_val.is_pointer_value());
-                    let tagged = if let Some(b) = boxed_packed_fill {
+                    let tagged = if let Some(b) = boxed_packed_fill.or(sumnode_shell) {
                         b
                     } else if is_boxed_union {
                         fill_val.into_pointer_value()
@@ -1751,6 +1756,9 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.position_at_end(exit);
                     if boxed_packed_fill.is_some() {
                         self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+                    } else if sumnode_shell.is_some() {
+                        let free_fn = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                        self.builder.call(free_fn, &[tagged.into()], "");
                     }
                     arr
                 }
