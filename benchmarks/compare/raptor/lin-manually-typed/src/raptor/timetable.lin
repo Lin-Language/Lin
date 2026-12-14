@@ -35,10 +35,10 @@ val TIME_MASK: UInt32 = 0x7FFFFFFFu32
 // Read a stop-time's masked time / flag by (array, index). Taking the array + index rather than a
 // `StopTimeEntry` value lets the field read fuse to a direct load — passing a sealed inline element
 // by value would heap-copy the 8-byte entry on every read.
-export val arrivalTime = (stopTimes: StopTimeEntry[], i: Offset): Time => stopTimes[i]["arrival"] & TIME_MASK
-export val departureTime = (stopTimes: StopTimeEntry[], i: Offset): Time => stopTimes[i]["departure"] & TIME_MASK
-export val isDropOff = (stopTimes: StopTimeEntry[], i: Offset): Boolean => (stopTimes[i]["arrival"] & FLAG_BIT) != 0u32
-export val isPickUp = (stopTimes: StopTimeEntry[], i: Offset): Boolean => (stopTimes[i]["departure"] & FLAG_BIT) != 0u32
+export val arrivalTime = (stopTimes: UInt32[], i: Offset): Time => stopTimes[i * 2u32] & TIME_MASK
+export val departureTime = (stopTimes: UInt32[], i: Offset): Time => stopTimes[i * 2u32 + 1u32] & TIME_MASK
+export val isDropOff = (stopTimes: UInt32[], i: Offset): Boolean => (stopTimes[i * 2u32] & FLAG_BIT) != 0u32
+export val isPickUp = (stopTimes: UInt32[], i: Offset): Boolean => (stopTimes[i * 2u32 + 1u32] & FLAG_BIT) != 0u32
 // Build-side: OR the flag into a raw time when laying down the flat array.
 export val packArrival = (t: Time, dropOff: Boolean): Time => if dropOff then t | FLAG_BIT else t
 export val packDeparture = (t: Time, pickUp: Boolean): Time => if pickUp then t | FLAG_BIT else t
@@ -83,4 +83,4 @@ export type TransfersByOrigin = { StopIntId: Transfer[] }
 //   stops.stopNames        stopId -> stopCode
 //   stops.transfers        stopId -> Transfers[]
 //   stops.interchange      stopId -> Time
-export type Timetable = { "routes": { "routes": Route[], "routeStops": StopIntId[] }, "trips": { "stopTimes": StopTimeEntry[], "tripServiceId": ServiceIntId[], "services": Service[], "tripIds": String[] }, "stops": { "stopIds": { StopId: StopIntId }, "stopNames": String[], "transfers": TransfersByOrigin, "interchange": Interchange } }
+export type Timetable = { "routes": { "routes": Route[], "routeStops": StopIntId[] }, "trips": { "stopTimes": UInt32[], "tripServiceId": ServiceIntId[], "services": Service[], "tripIds": String[] }, "stops": { "stopIds": { StopId: StopIntId }, "stopNames": String[], "transfers": TransfersByOrigin, "interchange": Interchange } }

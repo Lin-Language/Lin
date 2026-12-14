@@ -143,7 +143,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
   val numRoutes = nextRouteId
   val routes: Route[] = []
   val routeStops: StopIntId[] = []
-  val stopTimes: StopTimeEntry[] = []
+  val stopTimes: UInt32[] = []
   // Per-trip data as flat parallel arrays (no Trip object): service id + trip id, trip-major.
   // `services` is deduped by the trip's calendar serviceId string.
   val services: Service[] = []
@@ -158,7 +158,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
 
     val numStops = path.length().toUInt32()
     val numTripsR = rTrips.length().toUInt32()
-    val stBase = stopTimes.length().toUInt32()
+    val stBase = (stopTimes.length() / 2).toUInt32()
     val rsBase = routeStops.length().toUInt32()
     val tBase = tripIds.length().toUInt32()
 
@@ -176,10 +176,8 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
     // Append all trips' stop-times in trip-major order, plus the flat per-trip service id + trip id.
     rTrips.for(trip =>
       trip["stopTimes"].for(s =>
-        stopTimes.push({
-          "arrival": packArrival(s["arrivalTime"], s["dropOff"]),
-          "departure": packDeparture(s["departureTime"], s["pickUp"])
-        })
+        stopTimes.push(packArrival(s["arrivalTime"], s["dropOff"]))
+        stopTimes.push(packDeparture(s["departureTime"], s["pickUp"]))
       )
       val sid = trip["serviceId"]
       if serviceIntIdOf[sid] == null then

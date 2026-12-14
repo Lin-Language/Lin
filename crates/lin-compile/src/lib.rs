@@ -2881,5 +2881,47 @@ fn immutability_facts(
             eprintln!("[immut]   {} is all-scalar ({} fields)", l.display, l.field_count);
         }
     }
+    if std::env::var_os("LIN_ARRAY_CENSUS").is_some() {
+        use lin_ir::Instruction as I;
+        use std::collections::BTreeMap;
+        let facts = analysis.facts(record_key);
+        let mut tally: BTreeMap<(String, bool, String), usize> = BTreeMap::new();
+        for m in mods.iter() {
+            for f in &m.module.functions {
+                for b in &f.blocks {
+                    for i in &b.instructions {
+                        let (dst, how): (lin_ir::Temp, String) = match i {
+                            I::MakeArray { dst, .. } => (*dst, "literal".into()),
+                            I::CallIntrinsic { dst, intrinsic, .. } => (*dst, format!("intrinsic:{:?}", intrinsic)),
+                            I::Call { dst, callee, .. } => (
+                                *dst,
+                                match callee {
+                                    lin_ir::CallTarget::Named(n) => format!("call:{}", n),
+                                    lin_ir::CallTarget::Direct(id) => {
+                                        let n = m.module.functions.iter().find(|g| g.id == *id).and_then(|g| g.name.clone()).unwrap_or_default();
+                                        format!("direct:{}", n.split("_h").next().unwrap_or(""))
+                                    }
+                                    lin_ir::CallTarget::Indirect(_) => "indirect".into(),
+                                },
+                            ),
+                            I::Phi { dst, .. } => (*dst, "phi".into()),
+                            _ => continue,
+                        };
+                        if let Some(lin_check::types::Type::Array(elem)) = f.temp_types.get(&dst) {
+                            let is_rec = lin_check::types::Type::sealed_fields(elem).is_some() || matches!(&**elem, lin_check::types::Type::Named(_));
+                            if !is_rec {
+                                continue;
+                            }
+                            let imm = facts.immutable_value(elem);
+                            *tally.entry((format!("{}", elem), imm, how)).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for ((elem, imm, how), n) in tally {
+            eprintln!("[census] {}\t{}\t{}\t{}", if imm { "IMM" } else { "MUT" }, n, how, elem);
+        }
+    }
     analysis.facts(record_key)
 }
