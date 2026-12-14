@@ -2009,7 +2009,7 @@ toFloat64(42)   // 42.0
 val toInt32: (v: Float64) -> Int32   // and  (v: Int64) -> Int32
 ```
 
-Converts to `Int32`, overloaded by argument type (ADR-014/075): a `Float64` is truncated toward
+Converts to `Int32`, overloaded by argument type (ADR-014): a `Float64` is truncated toward
 zero; a signed `Int64` is truncated to its low 32 bits (two's-complement). See [Narrowing
 casts](#narrowing-casts) for the integer overloads of the whole `to*` family.
 
@@ -2034,7 +2034,7 @@ val toUInt64: (v: UInt64) -> UInt64  // and  (v: Int64) -> UInt64
 val toInt32:  (v: Float64) -> Int32  // and  (v: Int64) -> Int32
 ```
 
-Explicit integer narrowing. Implicit narrowing — assigning a wider numeric to a narrower one — is a compile-time error; these casts perform it explicitly, truncating to the target width with two's-complement (`as`-cast) semantics. Each width is **overloaded on the source type** (ADR-014/075):
+Explicit integer narrowing. Implicit narrowing — assigning a wider numeric to a narrower one — is a compile-time error; these casts perform it explicitly, truncating to the target width with two's-complement (`as`-cast) semantics. Each width is **overloaded on the source type** (ADR-014):
 
 - an **unsigned** argument selects the `UInt64` overload — any narrower *unsigned* integer (or a value masked down to a byte/word) widens into it without range loss;
 - a **signed/computed `Int64`** argument selects the `Int64` overload — a value **computed in `Int64`** cannot reach the `UInt64` overload (`Int64 → UInt64` is not an implicit coercion: it could wrap a negative), so it resolves to the signed overload instead. A suffixless integer literal is `Int32`, which widens only into the `Int64` overload.
@@ -2621,7 +2621,7 @@ import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, map
 >   value types (`<K, V>(obj: { K: V })`) and return them in their **native** types (`K[]`, `V[]`,
 >   `[K, V][]`), for a typed map of any key type. They also accept a plain `{}` record or an `AnyVal`
 >   object — the way to introspect *any* object — for which `K = String` and `V = AnyVal`
->   (ADR-026, ADR-026). Only a *direct* call of these imports accepts a record (not an alias such
+>   (ADR-026). Only a *direct* call of these imports accepts a record (not an alias such
 >   as `val ks = keys`, nor a user generic over `{ K: V }`). `length` and `isEmpty` take `AnyVal`. Over a typed map results are in
 >   **hash order**, not insertion order; over a plain `{}` record they preserve insertion order.
 > - **Typed map producers** — `merge`, `pick`, `omit`, `mapValues` are generic over `{ String: T }`
@@ -4164,7 +4164,7 @@ val win = withCstr("title", (p) => create_window_titled(p, 320, 240))
 
 The bare `cstr` does **not** free its allocation — use it (paired with `free`) only when the C API *retains* the pointer and you must manage its lifetime explicitly. Calling `cstr` without a matching `free` leaks; in a hot loop that leaks unboundedly. (`withCstr` itself can only leak if the callback faults, since Lin has no try/finally — accepted for this prototype.)
 
-Real foreign calls (`import foreign "lib.so"`) require `lin build`; `alloc`/`poke`/`peek`/`free`/`withCstr` are plain runtime symbols and also run under `lin test`. The compiler emits a **`$ORIGIN`-relative rpath** to a vendored `.so`'s directory (Linux/ELF): the produced binary and its co-located `.so` are **relocatable** — copy both together (preserving their relative layout) anywhere and the binary still finds the library at runtime without `LD_LIBRARY_PATH`, because `$ORIGIN` is resolved by the loader to wherever the binary actually lives. Vendor the `.so` next to (or at a fixed relative path from) the binary. If a relative path can't be computed the compiler falls back to an absolute rpath (robust, not relocatable). macOS `@loader_path`/`install_name` is a follow-up. See `examples/sdl/` for an end-to-end demo: two programs (`bounce.lin`, `ai_worker.lin`) drive the real SDL3 C ABI from pure Lin via `Ptr` handles, a `withCstr` title, and an `SDL_FRect` built with `pokeF32`, linking a committed headless SDL3 stub (`libs/libSDL3.so`) so they run without a display; `ai_worker.lin` also offloads a pure planning step to an `async` worker (values cross the boundary, SDL handles stay on the main thread).
+Real foreign calls (`import foreign "lib.so"`) require `lin build`; `alloc`/`poke`/`peek`/`free`/`withCstr` are plain runtime symbols and also run under `lin test`. The compiler emits a **`$ORIGIN`-relative rpath** to a vendored `.so`'s directory (Linux/ELF): the produced binary and its co-located `.so` are **relocatable** — copy both together (preserving their relative layout) anywhere and the binary still finds the library at runtime without `LD_LIBRARY_PATH`, because `$ORIGIN` is resolved by the loader to wherever the binary actually lives. Vendor the `.so` next to (or at a fixed relative path from) the binary. If a relative path can't be computed the compiler falls back to an absolute rpath (robust, not relocatable). On macOS the rpath token is `@loader_path`, and after linking the compiler rewrites the library's recorded install name to `@rpath/<leaf>` with `install_name_tool`. See `examples/sdl/` for an end-to-end demo: two programs (`bounce.lin`, `ai_worker.lin`) drive the real SDL3 C ABI from pure Lin via `Ptr` handles, a `withCstr` title, and an `SDL_FRect` built with `pokeF32`, linking a committed headless SDL3 stub (`libs/libSDL3.so`) so they run without a display; `ai_worker.lin` also offloads a pure planning step to an `async` worker (values cross the boundary, SDL handles stay on the main thread).
 
 ```lin
 import { alloc, free, peekU32, pokeU32 } from "std/ffi"

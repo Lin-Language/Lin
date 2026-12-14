@@ -41,7 +41,7 @@ pub struct Parser {
     /// OWN nesting level (i.e. not inside parentheses — a parenthesised group resets it to false on
     /// entry to the `(`). `parse_coalesce_expr` reads this immediately after parsing each `??`
     /// operand to enforce the JS-style "no unparenthesised mix of `??` with `&&`/`||`" rule
-    /// (PERFORMANCE.md § Combinator loop emitter, flatMap fusion and devirtualisation). It is a transient signal, snapshotted and reset by `parse_coalesce_expr`.
+    /// (ADR-005). It is a transient signal, snapshotted and reset by `parse_coalesce_expr`.
     produced_unparenthesized_logical: bool,
     /// Original source as chars (token spans are char offsets). Optional: only used to quote
     /// the exact source text of a token in diagnostic hints. Set via `with_source`.

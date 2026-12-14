@@ -1,5 +1,5 @@
 //! `Stream<T>` — an opaque, lazy, effectful, fallible PULL-SOURCE that owns an OS resource
-//! (a file descriptor, socket, child-process pipe, …) (streams brief, ADR-033).
+//! (a file descriptor, socket, child-process pipe, …) (streams brief, ADR-046).
 //!
 //! A `Stream` is the resource-owning sibling of `Iterator`. The iterator protocol's
 //! `cond`/`current` must be PURE, but reading from a stream has side effects (it advances an
@@ -2374,7 +2374,7 @@ pub unsafe extern "C" fn lin_stream_release_box(b: *const u8) {
 }
 
 // =====================================================================================
-// `std/archive` — tar splitting over a `Stream<UInt8[]>` (ADR-033 streams; std/archive surface).
+// `std/archive` — tar splitting over a `Stream<UInt8[]>` (ADR-046 streams; std/archive surface).
 //
 // A tar archive is a flat concatenation of 512-byte-aligned (header + body) records. This module
 // turns a byte stream into archive entries WITHOUT buffering the whole archive — the parent stream
@@ -2886,7 +2886,7 @@ pub unsafe extern "C" fn lin_stream_files(s: *const u8) -> *mut u8 {
 // =====================================================================================
 // `std/archive` — `entries` adapter: composable tar splitting with streaming bodies.
 //
-// Design: generation-stamped TarEntry handles (ADR-0XX). A shared `TarEntriesState` (behind
+// Design: generation-stamped TarEntry handles (ADR-039). A shared `TarEntriesState` (behind
 // `Arc<Mutex>`) owns the parent upstream. Each `TarEntry` is stamped with the generation it was
 // minted under; advancing the archive bumps the generation, expiring the previous entry's body.
 // The body is a `TarBodySource` that re-checks the generation on each read and yields an in-band

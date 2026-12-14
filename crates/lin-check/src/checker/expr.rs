@@ -1113,8 +1113,8 @@ impl Checker {
         let (var_scope_depth, info) = self.env.lookup_with_depth(name).unwrap();
         let slot = info.slot;
         // `lin_*` intrinsics are compiler-internal and must only be referenced from the trusted
-        // stdlib (which re-exports them under clean names) — never from user code (ADR-032/ADR-032,
-        // ADR-032). The `allow_intrinsics` flag is true for stdlib modules and when the
+        // stdlib (which re-exports them under clean names) — never from user code
+        // (ADR-032). The `allow_intrinsics` flag is true for stdlib modules and when the
         // LIN_ALLOW_INTRINSICS test escape hatch is set.
         if !self.allow_intrinsics {
             if let Some(intr) = self.intrinsic_slots.get(&slot) {
@@ -2503,7 +2503,7 @@ impl Checker {
         Type::flatten_union(vec![then_ty, else_ty])
     }
 
-    /// Null-coalescing `left ?? right` (PERFORMANCE.md § Combinator loop emitter, flatMap fusion and devirtualisation). Semantically `if left != null then left else
+    /// Null-coalescing `left ?? right` (ADR-005). Semantically `if left != null then left else
     /// right`: `left` is evaluated exactly once and `right` only when `left` is Null. Coalesces
     /// `Null` ONLY — an `Error` member of the left type flows through unchanged (Lin's value-based
     /// error convention stays explicit).
@@ -3238,7 +3238,7 @@ impl Checker {
                     return Ok(None);
                 }
                 // An `Error` literal is built packed, as it was before its tag became the literal
-                // `"error"` (ADR-042): the undirected path it used to take sealed it, and every
+                // `"error"` (ADR-030): the undirected path it used to take sealed it, and every
                 // `Error` consumer already reads a packed or boxed record by its runtime tag.
                 let error_literal = !*sealed && *expected == crate::resolve::error_type();
                 Ok(Some(self.check_object_fields(fields, expected_fields, *sealed || error_literal, span)?))

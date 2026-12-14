@@ -190,7 +190,7 @@ impl Checker {
         }
     }
 
-    /// `fromJson` special form (ADR-004). `T.fromJson(value)` desugars to a DotCall and
+    /// `fromJson` special form (ADR-028). `T.fromJson(value)` desugars to a DotCall and
     /// `fromJson(T, value)` to a Call; both reach here BEFORE arg0/receiver is inferred as a
     /// value (a type name like `Person` is not a runtime value). Fires only when:
     ///   * the callee/method surface name is `fromJson`, AND
@@ -715,7 +715,7 @@ impl Checker {
         // the nested argument inference below (each arg goes through `infer_expr` → `infer_call`,
         // which would otherwise re-read it). `None` for a non-directed call — the fallback path.
         let expected_result = self.expected_call_result.take();
-        // fromJson special form: `fromJson(T, value)` (ADR-004). Intercept before the callee
+        // fromJson special form: `fromJson(T, value)` (ADR-028). Intercept before the callee
         // is inferred, since arg0 is a type name, not a value.
         if let Expr::Ident(name, _) = func {
             if name == "fromJson" && !partial && args.len() == 2 {
@@ -765,7 +765,7 @@ impl Checker {
                 // fresh inference var. This must NOT match a *concrete* signature that merely
                 // returns `Json` (`TypeVar(MAX)`), e.g. `(): Json` or `(path: String): Json`:
                 // those have a KNOWN return type (Json) that must flow through the Json→concrete
-                // cast-hole gate (ADR-030), not be freshened into a permissive inference var.
+                // cast-hole gate (ADR-009), not be freshened into a permissive inference var.
                 // The opaque annotation is uniquely identified by having ≥1 param that is the
                 // Json wildcard `TypeVar(MAX)` (a real signature never spells a param as Json's
                 // sentinel — Json params are written `Json`, which is also TypeVar(MAX), but
@@ -1623,7 +1623,7 @@ impl Checker {
                     if super::expr::type_is_streamish(&arg_ty) && param_accepts_stream(param_ty) {
                         continue;
                     }
-                    // A record / `AnyVal` into a generic-keyed `{ K: V }` param (ADR-026/090). It is
+                    // A record / `AnyVal` into a generic-keyed `{ K: V }` param (ADR-026). It is
                     // admitted ONLY by std/object's read-only `keys`/`values`/`entries` wrappers,
                     // whose `K`/`V` occur nowhere else in the params, so the value is read through a
                     // `String`-keyed copy (`lin_to_map`) with `K = String, V = AnyVal`. A user generic
@@ -2409,7 +2409,7 @@ impl Checker {
             }
         }
 
-        // fromJson special form: `T.fromJson(value)` (ADR-004). Intercept before the receiver
+        // fromJson special form: `T.fromJson(value)` (ADR-028). Intercept before the receiver
         // is inferred as a value, since `T` is a type name, not a runtime value.
         if method == "fromJson" && !partial {
             if let Some(arg_exprs) = args {

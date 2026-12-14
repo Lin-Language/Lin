@@ -191,7 +191,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     // Imported stdlib combinator (map/for/filter/…): a closure passed as its
                     // callback argument is consumed synchronously and never escapes — record the
                     // callback arg index so captured cells stay freeable. Restricted to the
-                    // `std/iter` module, which owns the combinator exports (ADR-015), so a
+                    // `std/iter` module, which owns the combinator exports (ADR-038), so a
                     // same-named export from elsewhere isn't trusted. A Stream receiver bypasses
                     // this path (the stream redirect in `lower_call` returns before the callback
                     // arg is lowered), so a lazily-retained stream callback never gets the context.

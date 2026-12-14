@@ -843,7 +843,7 @@ fn substitute(
     }
 }
 
-/// The structural shape of a decode `Error` (ADR-004). An open object with the two stable
+/// The structural shape of a decode `Error` (ADR-028). An open object with the two stable
 /// fields user code can rely on; the runtime value also carries `"path"`, which width
 /// subtyping permits. Used as the second variant of `fromJson`'s `T | Error` result.
 pub fn error_type() -> Type {

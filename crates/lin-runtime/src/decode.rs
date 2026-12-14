@@ -1,4 +1,4 @@
-//! `fromJson` generic type-directed decoder (ADR-004).
+//! `fromJson` generic type-directed decoder (ADR-028).
 //!
 //! `lin_from_json(value, descriptor)` validates a Json value (`TaggedVal*`) against a
 //! compile-time schema descriptor emitted by codegen (see
@@ -362,7 +362,7 @@ unsafe fn validate(
         }
         KIND_UNION => {
             let nvariants = desc.u32_at(node + 1) as usize;
-            // First structurally-matching variant wins (ADR-004). Probe each in order against the
+            // First structurally-matching variant wins (ADR-028). Probe each in order against the
             // SHARED path, restoring its length after each probe so a failed variant's descent
             // doesn't pollute the reported path — same save-len/truncate pattern used for
             // object/array fields (avoids cloning the whole path per variant).

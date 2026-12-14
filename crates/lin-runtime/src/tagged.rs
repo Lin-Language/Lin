@@ -1463,7 +1463,7 @@ mod cache_tests {
         }
     }
 
-    // Regression: the combinator element-reclaim leak (PERFORMANCE.md § Representation is determined by the type Stage 3b read path). `for`/`while`/
+    // Regression: the combinator element-reclaim leak (PERFORMANCE.md § Representation is determined by the type). `for`/`while`/
     // `reduce` over a heap-bearing tagged array read each element via `lin_array_get_tagged`, which
     // returns a fresh box WITH its inner heap payload RETAINED (+1). The old reclaim freed only the
     // box SHELL (`lin_tagged_free_box_if_distinct`), leaking the retained inner of every heap element

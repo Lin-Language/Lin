@@ -65,7 +65,7 @@ fn definitely_is_tag(val: &Type, check_ty: &Type) -> bool {
 /// #163: a `*SumNode` slot (an eligible sum `S`) read at a narrower UNION whose physical
 /// representation differs — a match `else` arm's residual sub-union. A sub-union of a non-recursive
 /// sum is a sum with its own positional tag layout; a sub-union of a RECURSIVE sum is a boxed union
-/// (its `Named` children name the full sum, PERFORMANCE.md § Nullable sums item 8). Without a conversion at the read, the
+/// (its `Named` children name the full sum, PERFORMANCE.md § Nullable sums). Without a conversion at the read, the
 /// raw node flows on under the sub-union's static type, and every consumer that does not itself
 /// re-project — a match/if merge, an array push, a map store — mis-reads it (wrong variant, or a
 /// node read as a `TaggedVal*`). The read is a Coerce into the narrowed type: a fresh +1 projection

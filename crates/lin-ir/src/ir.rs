@@ -114,19 +114,19 @@ pub enum Intrinsic {
     /// HTTP server (`serve`, spec §25.5). `serve(handler, port)` → `lin_serve(h_fn, h_env,
     /// h_has, port)`. Blocks forever; the handler is invoked once per request.
     Serve,
-    // Shared<T> — opt-in shared mutable state (ADR-041 §2.3.1). shared(v) boxes a private copy;
+    // Shared<T> — opt-in shared mutable state (ADR-043 §2.3.1). shared(v) boxes a private copy;
     // get/set/withLock are the only accessors (copy out / copy in / locked in-place mutate).
     SharedNew,
     SharedGet,
     SharedSet,
     SharedWithLock,
-    // Frozen<T> — opt-in shared read-only state (ADR-041 §2.3.2): deep immortal seal of a graph.
+    // Frozen<T> — opt-in shared read-only state (ADR-044 §2.3.2): deep immortal seal of a graph.
     Freeze,
     Request,
     Message,
     Close,
     // Stream<T> — opaque, effectful, fallible pull-source owning an OS resource (streams brief,
-    // ADR-033). `StreamOpen` opens a file source → `Stream<UInt8[]> | Error`; `StreamRead` pulls
+    // ADR-046). `StreamOpen` opens a file source → `Stream<UInt8[]> | Error`; `StreamRead` pulls
     // the next chunk → `UInt8[] | Null | Error` (Null = EOF); `StreamClose` closes the resource
     // (idempotent). Dispatch is modelled on the `Shared*` family.
     StreamOpen,
@@ -208,7 +208,7 @@ pub enum Intrinsic {
     // `.promise()` (Stage 8): MOVE the pipeline onto a worker thread that drives it to EOF →
     // Promise<Null | Error>. The stream arg is moved (caller release suppressed).
     StreamPromise,
-    /// `fromJson` type-directed decode (ADR-004). Carries the resolved target `Type` T and the
+    /// `fromJson` type-directed decode (ADR-028). Carries the resolved target `Type` T and the
     /// resolved bodies of every reachable `Named` type (so codegen can build a recursive schema
     /// descriptor with no type environment). Runtime: `lin_from_json(value, descriptor) -> ptr`
     /// returns the input value retained (+1) on success, or a fresh `Error` object on the first
@@ -277,7 +277,7 @@ pub enum CaptureRelease {
     /// `lin_sumnode_release_self`, and DEEP-copied across a thread boundary (`clone_sumnode`, so
     /// the worker never shares the non-atomic refcounts). Mirrors `transfer::CAP_SUMNODE`.
     SumNode,
-    /// MOVED resource capture (streams brief §9, ADR-033): a `Stream` (or `Stream | Error`) crosses
+    /// MOVED resource capture (streams brief §9, ADR-045): a `Stream` (or `Stream | Error`) crosses
     /// the thread boundary by MOVE, not copy. The pointer is handed off verbatim — NO clone on
     /// capture, NO retain — and the SOURCE must not release it (the affine check guarantees it is
     /// never touched again). The WORKER owns it and releases it (`lin_tagged_release`, whose
@@ -778,7 +778,7 @@ pub struct LinFunction {
     /// Per-temp physical representation table, indexed by `Temp.0` (`repr[t.0]` is temp `t`'s repr).
     /// Empty until the representation-inference pass (`repr::run`) populates it; codegen reads it at
     /// every packed-vs-boxed DECIDE / ASSUME site instead of re-deriving from the static `Type`.
-    /// See PERFORMANCE.md § Representation is determined by the type (`docs/DECISIONS.md`, which supersedes PERFORMANCE.md § Representation is determined by the type).
+    /// See PERFORMANCE.md § Representation is determined by the type.
     pub repr: Vec<crate::repr::Repr>,
     /// Coverage attribution origin. `Some(path)` for a CROSS-MODULE monomorphized specialization
     /// (`name$Int32`) whose body was cloned from another module's generic definition: its block

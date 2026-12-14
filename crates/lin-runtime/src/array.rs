@@ -7,7 +7,7 @@ use std::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
 /// elem_tag == TAG_INT32/INT64/FLOAT32/FLOAT64 → flat scalar elements (raw T-sized layout).
 /// elem_tag == 0xFE (SEALED_ARRAY_TAG) → inline contiguous HEADER-LESS sealed-record payloads of
 ///   `elem_stride` bytes each, with `elem_desc` the heap-only field descriptor (sealed-records Stage
-///   3) and `elem_named_desc` the NAMED full-field descriptor (PERFORMANCE.md § Representation is determined by the type Stage 3b mechanism (i),
+///   3) and `elem_named_desc` the NAMED full-field descriptor (PERFORMANCE.md § Representation is determined by the type,
 ///   read only by the boxed materialize-on-read path). For ALL other tags
 ///   `elem_stride`/`elem_desc`/`elem_named_desc` are 0/NULL and unused (never read).
 ///
@@ -1614,7 +1614,7 @@ pub unsafe extern "C" fn lin_array_length(arr: *const LinArray) -> i64 {
 /// only when the box actually holds an Array (TAG_ARRAY); for any other runtime kind (Object,
 /// String, Null, scalar, …) it returns 0, so the combinator iterates ZERO times rather than
 /// misreading the non-array payload as a `LinArray` (a `LinObject`/`LinString` read through the
-/// flat/tagged array element path is undefined behaviour — the docs-builder crash, PERFORMANCE.md § Combinator inlining and fusion follow-up).
+/// flat/tagged array element path is undefined behaviour — the docs-builder crash, PERFORMANCE.md § Combinator inlining and fusion).
 ///
 /// This keeps `for`/`filter` over a statically-`Json` value SOUND when its runtime value isn't an
 /// array (e.g. an `ls()` error object that slipped past a misspelled `isFailure` guard): a no-op

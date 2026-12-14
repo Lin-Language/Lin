@@ -580,7 +580,7 @@ key alias from one to the other changes the type. See ADR-026.
   inside an enclosing record (e.g. `{ "headers": { String: String }, … }`) widens the literal given
   in that field position, transitively through intermediate record fields. (A literal with a
   non-string-literal/dynamic key is not widened — it defers to ordinary inference.)
-- `keys(m) : String[]`, `values(m) : T[]`, `entries(m) : [String, T][]` are available via `std/object`. For a map of any key type `{ K: V }` they return `K[]`, `V[]` and `[K, V][]` in the native types (ADR-026, ADR-026).
+- `keys(m) : String[]`, `values(m) : T[]`, `entries(m) : [String, T][]` are available via `std/object`. For a map of any key type `{ K: V }` they return `K[]`, `V[]` and `[K, V][]` in the native types (ADR-026).
 - There is no implicit `AnyVal → { String: T }` coercion — convert an `AnyVal` value through
   `fromJson`/narrowing exactly as for any other concrete type (§6.3, §19).
 - An index-signature type cannot be used as the pattern of an `is`/`has` type test in v1 (its
@@ -825,8 +825,8 @@ guarantee that lets the compiler lay sealed records out as unboxed structs with
 constant-offset field access (see PERFORMANCE.md § Packed records); it does **not** change the structural
 compatibility above.
 
-Representation is **type-determined**, not inferred (PERFORMANCE.md § Representation is determined by the type, which supersedes the
-flow-sensitive representation-inference pass of PERFORMANCE.md § Representation is determined by the type): a value whose static type
+Representation is **type-determined**, not inferred (PERFORMANCE.md § Representation is determined by the type; it replaced an
+earlier flow-sensitive representation-inference pass): a value whose static type
 is a sealed record `T` is **always** a flat packed struct — there is no boxed
 shadow and no per-occurrence packed-vs-boxed choice. Every field is at a constant
 offset: scalars (numeric/`Boolean`) inline at their natural offset, and heap fields
@@ -1169,7 +1169,7 @@ A nested write whose intermediate is a stored **array** (`m[k][i] = v` over `{ K
 - If the operand may be `Null` (e.g., a union `T | Null`), the access type widens to include `Null`.
 - Array element access on `T[]` has type `T` (the static type does not include `Null`; the runtime error is the contract for OOB).
 
-An `AnyVal` value is **not** implicitly convertible to a concrete structured object type (an object with a required, non-nullable field). Binding or passing an `AnyVal` value where such a type is expected is a compile-time error; convert it explicitly with `fromJson` (validated decode, `std/json`) or narrow it with `is`/`has` (runtime tag checks). `AnyVal → AnyVal` and `AnyVal` flowing into scalars/handles/buffers/open objects remain permissive. See ADR-030, ADR-009, and ADR-028.
+An `AnyVal` value is **not** implicitly convertible to a concrete structured object type (an object with a required, non-nullable field). Binding or passing an `AnyVal` value where such a type is expected is a compile-time error; convert it explicitly with `fromJson` (validated decode, `std/json`) or narrow it with `is`/`has` (runtime tag checks). `AnyVal → AnyVal` and `AnyVal` flowing into scalars/handles/buffers/open objects remain permissive. See ADR-009, and ADR-028.
 
 ## 8. Operators
 
@@ -2451,7 +2451,7 @@ Standard-library functions use lower camel case (`substring`, `indexOf`, `toUppe
 
 ### 22.7 Standard Library
 
-The standard library is laid out under the `std/` prefix. Every name must be imported explicitly — nothing is auto-imported as a global (ADR-032, ADR-032). The one apparent exception, `print`, is a compiler builtin re-exported by `std/io`; user code still imports it from there.
+The standard library is laid out under the `std/` prefix. Every name must be imported explicitly — nothing is auto-imported as a global (ADR-032). The one apparent exception, `print`, is a compiler builtin re-exported by `std/io`; user code still imports it from there.
 
 The complete module list, every function signature, and per-function semantics are specified in **`docs/STDLIB.md`** (the standard-library reference). `Result<T, E>` (§5.6, §19) is a documentation example, not an importable module — declare it locally with `type` where you need it.
 
@@ -2818,7 +2818,7 @@ Messages and replies are deep-copied across the thread boundary, with these exce
 
 Lin's concurrency is **share-nothing by default**. A value that crosses a thread boundary — a thunk's captured `val` environment, and the transferable result returned through a promise — is **deep-copied**, so each thread owns a private, disjoint object graph. Nothing is shared, which is what keeps reference counting non-atomic and the single-threaded hot path free (ADR-041, "Option C"). The set of boundary-crossing values is exactly the transferable types (§24.2): JSON-shaped, acyclic, with no `Function`/`Iterator`/cycles, so a deep copy is total and bounded.
 
-There is **no** mutex/atomics primitive. When share-nothing is the wrong fit — many threads reading or updating one large structure — Lin offers two **opt-in shared boxes** instead, each paying its cost only where used: `Shared<T>` for shared *mutable* state (§24.7.1) and `frozen` for shared *read-only* state (§24.7.2). Mutable state that has behaviour or a lifecycle is better modelled with a `Worker` that owns it and serialises access through its message queue (§24.7.3, ADR-041).
+There is **no** mutex/atomics primitive. When share-nothing is the wrong fit — many threads reading or updating one large structure — Lin offers two **opt-in shared boxes** instead, each paying its cost only where used: `Shared<T>` for shared *mutable* state (§24.7.1) and `frozen` for shared *read-only* state (§24.7.2). Mutable state that has behaviour or a lifecycle is better modelled with a `Worker` that owns it and serialises access through its message queue (§24.7.3, ADR-043).
 
 #### 24.7.1 `Shared<T>` — opt-in shared mutable state
 

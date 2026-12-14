@@ -498,7 +498,7 @@ pub unsafe extern "C" fn lin_sealed_release_self(ptr: *mut u8) {
     lin_sealed_release(ptr, size);
 }
 
-// ── Named full-field descriptor + materialize-on-read (PERFORMANCE.md § Representation is determined by the type Stage 3b mechanism (i)) ───────────
+// ── Named full-field descriptor + materialize-on-read (PERFORMANCE.md § Representation is determined by the type) ───────────
 //
 // The heap-only `SealedDesc` above lists only HEAP fields by (offset, kind) — enough for the RC
 // drop/retain walks, but NAMELESS and missing scalars. To present a packed HEADER-LESS sealed-record
@@ -1770,7 +1770,7 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
 
 #[cfg(test)]
 mod named_desc_tests {
-    //! PERFORMANCE.md § Representation is determined by the type Stage 3b mechanism (i): exercise `lin_array_get_tagged`'s 0xFE materialize-on-read
+    //! PERFORMANCE.md § Representation is determined by the type: exercise `lin_array_get_tagged`'s 0xFE materialize-on-read
     //! branch. The gate is scalar-only, so no corpus `.lin` program drives a 0xFE array through the
     //! DYNAMIC boxed reader yet — these tests hand-build a 0xFE `LinArray` + a NAMED descriptor (the
     //! exact byte layout `Codegen::sealed_named_descriptor` emits) and assert get_tagged returns a
@@ -2220,7 +2220,7 @@ mod repr_invariant_tests {
             assert_eq!((*tagged_arr).len, 1);
             let slot = (*tagged_arr).data.add(0);
             assert_eq!((*slot).tag, TAG_RECORD,
-                "0xFD element must be TAG_RECORD — not TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps invariant)");
+                "0xFD element must be TAG_RECORD — not TAG_MAP (invariant: PERFORMANCE.md § Records are never string-keyed maps)");
 
             // RC-balance: release tagged output (drops TAG_RECORD box + sealed struct) then source.
             crate::array::lin_array_release(tagged_arr);
@@ -2250,12 +2250,12 @@ mod repr_invariant_tests {
             assert_eq!((*tagged_arr).len, 1);
             let slot = (*tagged_arr).data.add(0);
             assert_eq!((*slot).tag, TAG_RECORD,
-                "0xFE element must be TAG_RECORD — not TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps invariant)");
+                "0xFE element must be TAG_RECORD — not TAG_MAP (invariant: PERFORMANCE.md § Records are never string-keyed maps)");
 
             // lin_array_get_tagged on a 0xFE element must also yield TAG_RECORD.
             let tv = crate::array::lin_array_get_tagged(arr, 0);
             assert_eq!((*tv).tag, TAG_RECORD,
-                "lin_array_get_tagged(0xFE) must be TAG_RECORD — not TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps invariant)");
+                "lin_array_get_tagged(0xFE) must be TAG_RECORD — not TAG_MAP (invariant: PERFORMANCE.md § Records are never string-keyed maps)");
             crate::tagged::lin_tagged_release(tv as *mut u8);
 
             // RC-balance.
@@ -2304,7 +2304,7 @@ mod repr_invariant_tests {
                 as *const crate::tagged::TaggedVal;
             assert!(!field_tv.is_null());
             assert_eq!((*field_tv).tag, TAG_RECORD,
-                "nested sealed record field must be TAG_RECORD — not TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps invariant)");
+                "nested sealed record field must be TAG_RECORD — not TAG_MAP (invariant: PERFORMANCE.md § Records are never string-keyed maps)");
 
             // RC-balance cleanup.
             // Release field box: lin_sealed_release_self(inner_st) → inner_st rc=1.

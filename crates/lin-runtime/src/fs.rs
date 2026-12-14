@@ -28,7 +28,7 @@ unsafe fn make_error_map(msg: &str) -> *mut u8 {
     alloc_tagged(TAG_MAP, map as u64)
 }
 
-/// Build a `fromJson` decode error as an owned `TaggedVal*(Map)` (ADR-004). Shape:
+/// Build a `fromJson` decode error as an owned `TaggedVal*(Map)` (ADR-028). Shape:
 /// `{ "type": "error", "message": <msg>, "path": <path> }`. Returns TAG_MAP.
 pub unsafe fn make_decode_error(msg: &str, path: &str) -> *mut u8 {
     let map = map_set_str(map_set_str(map_set_str(lin_map_alloc(4, 0), "type", "error"), "message", msg), "path", path);

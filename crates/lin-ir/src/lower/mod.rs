@@ -691,7 +691,7 @@ pub fn lower_import_module_with_imports(
             fn_names.insert(fid, format!("{}_{}", module_key, name));
             // Stdlib-internal combinator call (e.g. `map`'s body calls the sibling `for`):
             // record the callback arg index so cells captured by the closure passed to it stay
-            // freeable. Restricted to `std/iter`, which owns the combinator exports (ADR-015);
+            // freeable. Restricted to `std/iter`, which owns the combinator exports (ADR-038);
             // a Stream receiver bypasses this path entirely (the stream redirect returns before
             // the callback arg is lowered, so a lazily-retained stream callback never gets the
             // safe context — see the stream-combinator dispatch in `lower_call`).
@@ -1304,7 +1304,7 @@ impl FuncBuilder {
             ),
             "the lowerer emitted RC: {instr:?}"
         );
-        // PERFORMANCE.md § Nullable sums boundary: an intrinsic / dynamic type test dispatches on its operands' boxed
+        // PERFORMANCE.md § Nullable sums: an intrinsic / dynamic type test dispatches on its operands' boxed
         // (`TaggedVal*`) form, but a `S | Null` operand is a raw nullable `*SumNode`. Box it (a fresh
         // +1 materialized map, or the null box) for the duration of the scope.
         let ns_operands: Vec<Temp> = match &instr {

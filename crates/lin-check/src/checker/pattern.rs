@@ -10,7 +10,7 @@ use crate::types::Type;
 
 impl Checker {
     /// Build the `Error` discriminant pattern `{ "type": "error", "message": _ }` used to
-    /// desugar `is Error` (ADR-004). Field presence is checked for both keys; `"type"` carries
+    /// desugar `is Error` (ADR-030). Field presence is checked for both keys; `"type"` carries
     /// the literal value constraint `"error"` so a decoded value (which never has
     /// `"type" == "error"`) does not match.
     fn error_discriminant_pattern(&self, span: lin_common::Span) -> TypedPattern {
@@ -336,7 +336,7 @@ impl Checker {
         match pattern {
             Pattern::TypeName(name, span) => {
                 let ty = self.resolve_is_type_name(name, *span, scrutinee_ty).map_err(|e| Diagnostic::error(*span, e))?;
-                // `is Error` / `match | is Error` (ADR-004): `Error` is a structural object
+                // `is Error` / `match | is Error` (ADR-030): `Error` is a structural object
                 // alias `{ "type": "error", "message": String }`. A bare tag check would match
                 // ANY object (e.g. a successfully-decoded `Person`), so `is Error` could not
                 // discriminate a decode failure from a decoded value. Desugar `is Error` into a

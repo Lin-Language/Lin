@@ -267,7 +267,7 @@ impl Checker {
                 Type::TypeVar(9120),
                 Type::func(vec![], Type::TypeVar(9121)),
             ], Type::Promise(Box::new(Type::TypeVar(9121)))));
-        // Shared<T> accessors (ADR-041 §2.3.1). The opaque Shared<T> type is modelled with a
+        // Shared<T> accessors (ADR-043 §2.3.1). The opaque Shared<T> type is modelled with a
         // The opaque `Shared<T>` type (ADR-043): the four accessors below are the ONLY operations.
         // `Shared<T>` is invariant and never auto-unwraps to `T`/`AnyVal`, so any other op on it
         // (push, indexing, …) is a compile-time type error. Each accessor shares a single TypeVar
@@ -302,7 +302,7 @@ impl Checker {
         // worker.close(): (Worker) => Null
         self.define_intrinsic("lin_close", Type::func(vec![Type::TypeVar(9109)], Type::Null));
 
-        // Stream<T> — opaque, effectful, fallible pull-source (streams brief, ADR-033). These
+        // Stream<T> — opaque, effectful, fallible pull-source (streams brief, ADR-046). These
         // intrinsic signatures are the SOLE source of a `Stream<T>` type: `Stream` is not
         // spellable in source annotations (no `resolve.rs` case), so stdlib wrappers obtain it by
         // inference from these returns. Reading yields `T | Null | Error` (Null = EOF, the

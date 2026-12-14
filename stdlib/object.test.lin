@@ -747,7 +747,7 @@ val resultSuite = suite("std/object", [
     expect(isError(null)).toBe(false)
   ]),
 
-  // A decoded object that merely HAS a "type" field is NOT an Error (ADR-004):
+  // A decoded object that merely HAS a "type" field is NOT an Error (ADR-030):
   // `is Error` requires type == "error".
   test("isError is false for a non-error object with a type field", () => [
     expect(isError({ "type": "user", "name": "alice" })).toBe(false)

@@ -96,8 +96,10 @@ guarantee ("this is a number") at no runtime cost.
 ## ADR-009: `AnyVal`: the dynamic type and its boundaries
 
 **Decision.** `AnyVal` is the JSON-shaped dynamic type (`Null`, `Boolean`, numbers, `String`, arrays, string-keyed
-objects, records). It cannot hold a handle (`Stream`, `Promise`, `Shared`, opaque types) or a function; code
-that must carry those uses generics or unions.
+objects, records). It cannot hold a handle (`Stream`, `Promise`, `Shared`, opaque types), and a function-containing
+value may reach an `AnyVal` parameter only through a closed set of stdlib observers that only inspect it (`length`,
+`toString`, `print`/`printErr`, `isEmpty`, `isError`/`isOk`/`isNull`); a function that forwards its argument must never
+join that set. Code that must carry handles or functions uses generics or unions.
 - **Into `AnyVal`:** anything JSON-shaped is accepted.
 - **Out of `AnyVal` into a structured type:** a record with a required or concretely typed optional field, or a
   typed map, is not implicitly assignable from `AnyVal`; use `T.fromJson(v)` (ADR-028) or `match v is T`.
@@ -107,6 +109,11 @@ that must carry those uses generics or unions.
 - **Inside containers:** an `AnyVal` element, map value or field type never converts implicitly to a concrete
   one (`AnyVal[]` is not an `Int64[]`), because assignment does not convert a container's contents.
 - **Indexing an `AnyVal`** gives `AnyVal`; arithmetic on it is dynamic.
+- **Literals built from dynamic reads.** A record, map or array literal written where a concrete type is expected may
+  use `AnyVal` reads as its field values, map values or elements; each becomes a checked unbox to its slot's type. A
+  literal with a spread, or an unannotated lambda's return, is not converted this way.
+- **The trusted stdlib is checked leniently**: its wrappers may pass `AnyVal` into structured parameters without
+  `fromJson`. User code is always strict.
 - **A flat scalar array parameter** (`UInt8[]`, `Float64[]`) given an `AnyVal` aliases the array when its
   runtime element type matches and otherwise receives a converted copy, so the callee's writes do not reach
   the caller. Type the array at its source to share it.
@@ -115,12 +122,18 @@ that must carry those uses generics or unions.
 **Still unchecked (#552).** An `AnyVal` passed to a union-typed slot (`Int32 | String`) is not tested against
 the union's members. A boxed-element container (`String[]`, `{ String: V }`, a record field) is checked for its
 own kind, not its elements' kinds (flat scalar arrays are converted element by element). No checking wrapper is
-built around a function value, so a `(Int32) => AnyVal` is accepted as a `(Int32) => Int32`, and a closure
-declared to return an array, record or map whose body is an `AnyVal` is not checked. Decode with
+built around a function value, in either direction: a `(Int32) => AnyVal` is accepted as a `(Int32) => Int32`; a
+`(Int32) => Int32` is accepted as an `(AnyVal) => Int32` and reads the box it is passed as an integer; an
+`(AnyVal) => AnyVal` is accepted where any function of the same arity is expected. A closure declared to return an
+array, record or map whose body is an `AnyVal` is not checked either. Decode with
 `T.fromJson(v)` when the shape is not known.
 
 **Rejected.** A compile error on every implicit crossing: it breaks the decoding style Lin is built on
-(`val n: Int32 = j["n"]`). Deep element checks at every boundary: O(n) per conversion.
+(`val n: Int32 = j["n"]`). Deep element checks at every boundary: O(n) per conversion. Converting an `AnyVal` array
+to the parameter's flat element type *in place* (tried in #316): other holders still read the old stride, the
+conversion is lossy (`[300]` becomes `[44]` as `UInt8[]`), and `fromJson` would mutate its input; writing the
+converted array back into the box has the same problem, and a checker error or warning needs a callee mutation
+analysis that is not precise enough.
 
 ## ADR-010: Literal types
 
@@ -139,7 +152,9 @@ declared to return an array, record or map whose body is an `AnyVal` is not chec
 **Decision.** `for`, `map`, `filter`, `reduce`, `while`, `find`, `some`, `every`, `flatMap`, `takeWhile`,
 `dropWhile` and `partition` accept callbacks with one extra trailing `Int32` parameter, the 0-based source
 position. The rule that allows it is *arity-width subtyping*: a function with fewer parameters is assignable
-where more are expected when every missing trailing parameter is `Int32`. Key-extractor combinators
+where more are expected when every missing trailing parameter is `Int32`. The checker pads a shorter lambda with
+unused trailing `Int32` parameters, so the compiled closure always has the arity it is called with (calling a
+closure with more arguments than its compiled arity is undefined behaviour); no adapter closure is allocated. Key-extractor combinators
 (`sortBy`, `groupBy`, …) and `Stream` combinators take no index.
 
 ## ADR-012: An empty collection literal needs type evidence
@@ -169,9 +184,12 @@ Resolution is static and considers every argument:
    conversion: exact, then same-signedness widening, then signedness change, then int to float.
 4. No candidate is "no matching overload"; several are "ambiguous call".
 
-Only functions overload; identical parameter signatures are a duplicate definition (the return type never
+Lambda arguments do not take part in selection; each is checked against the chosen overload afterwards. Only
+functions overload; identical parameter signatures are a duplicate definition (the return type never
 disambiguates); an inner binding of the name shadows the whole set. A union argument that would select
-different overloads per member matches none: there is no runtime dispatch. Overloads work across modules.
+different overloads per member matches none: there is no runtime dispatch. Overloads work across modules,
+except that inside an import cycle an overload set exported by a cycle peer falls back to single-signature
+resolution.
 
 **Consequence.** Numeric conversions are one overloaded family: `toUInt8(v: UInt64)` and `toUInt8(v: Int64)`
 (two's-complement truncation), with no separate `narrowTo*` names.
@@ -207,6 +225,11 @@ visible from an enclosing scope. Rebinding in the same scope, sibling scopes and
   annotated binding, `if` branches and array elements under an annotation); where nothing fixes it, it is a
   compile error.
 
+**Limits.** `Number` is the only type-parameter bound. Generic recursive type aliases
+(`type Tree<T> = Leaf<T> | Node<T>`) are rejected ("requires 1 type argument(s)"). In `Number` code instantiated at
+`Int64`, `if n > 0 then n else 300` truncates the `n` branch to the literal's width. `worker(...)` needs an
+annotated handler parameter or binding to infer its message and reply types.
+
 ## ADR-018: A `val` function literal takes its annotation's signature
 
 **Decision.** In `val f: (A) => R = <literal>`, the annotation is the function's signature: unannotated literal
@@ -227,6 +250,11 @@ opaque function type.
   arithmetic, branches and block tails: `([a, x], [b, y]) => y - x` over `UInt8` returning `Int32` gives `-4`, not
   `252`. Without a wider expected type, arithmetic wraps at the operands' width.
 - The `std/number` casts (`toInt8` … `toFloat64`) take their argument at its own width.
+- Inside an instantiated generic body, arithmetic is re-widened against concrete targets except in spread entries
+  and in record literals nested under an `if`/`match`/block inside a literal field, which stay narrow.
+
+**Rejected.** Making a bare literal above `Int32` a compile error: arguments are inferred before the parameter type
+is applied, so `format(1705314600000, …)` into an `Int64` parameter must survive inference.
 
 **Consequence.** Fields that feed arithmetic should be the width of the arithmetic: `std/datetime` keeps `Int64`
 fields, because a narrow field would make a suffixless literal in date arithmetic narrow too.
@@ -246,6 +274,11 @@ literals adopt the expected type and are exempt; read-only `Iterator<T>`/`Stream
 other fields: a value of a closed record type, or a record literal without a spread. An open record type (an
 anonymous parameter annotation, `{}`) may be a widened view that has that field with another type, so it is
 rejected, as is an `AnyVal` unless every such field is `AnyVal` or `Null`.
+
+**Why.** `val e: {} = { "a": "hello" }` passed as `{ "a": Int32 | Null }` would read the string as an integer.
+Rejected: a runtime field check at the boundary (a copy or tag test on every such conversion), and rejecting every
+missing field (breaks the options-record pattern). The exactness rule keeps both literal and named-record callers
+working.
 
 ## ADR-022: Type parameters are rigid inside a generic body
 
@@ -287,13 +320,19 @@ captured by closures is one shared mutable cell.
   that shape, so later writes to either are not shared. Where the shapes agree the record is shared, also inside
   a converted recursive structure (a copied list head can share its unchanged tail), and cycles are preserved.
   Storing a record into an anonymous generic wrapper (`<T>(x: T): { "v": T }`) copies it too; use a concrete
-  wrapper type to share.
+  wrapper type to share. (Resealing `{ "v": T }` after substitution was tried and crashed; if sharing is wanted
+  later, a provenance bit on the generic callee is the smallest sound change.) Converting a recursive record
+  along a non-tail field can exhaust the stack on very deep trees.
 - **Containers are invariant**: `T[]` is not an `AnyVal[]`, `{ K: T }` not a `{ K: AnyVal }`. Code that accepts
   any array is generic (`<T>(xs: T[])`).
 - **Order.** A record prints, serialises and compares its fields in declaration order; an omitted nullable field
   is `null`.
 - **Joins.** An `if` over record literals of different field sets has a union type; over the same field set in a
-  different order, one record type.
+  different order, one record type that keeps the then-branch order and widens numeric fields.
+- A key of a closed literal union that names a sum-typed field is refused for writes.
+
+**Rejected.** Inferring a literal as a map when its binding is later written with a runtime key: it needs a scope
+scan at every `val` and would make the representation depend on code after the binding.
 - Element writes through an array of records (`rows[i]["f"] = v`) reach the shared element.
 
 ## ADR-026: Typed maps `{ K: V }`
@@ -306,9 +345,16 @@ captured by closures is one shared mutable cell.
 - `keys`, `values`, `entries` and `fromEntries` are generic over the native key and value types (an integer-keyed
   map yields integer keys). Over a record or `AnyVal` they read as `String` keys and `AnyVal` values.
 - Iteration order of a dynamic map is not insertion order.
+- Key types are invariant (`{ UInt8: V }` is not a `{ Int32: V }`); overload applicability instantiates a generic
+  `{ K: V }` parameter rather than relaxing compatibility.
+- A record or `AnyVal` is admitted into a generic `{ K: V }` parameter only by the `std/object` readers; a user
+  generic rejects it, because `V` may be bound by another argument and read at the wrong type, and writes would
+  go to a throw-away copy.
 - `is`/`has` against a map type is not expressible.
 
 **Rejected.** A nominal `Map<K, V>` with its own literal syntax: a larger surface, and users reach for `{}` first.
+A mapped-type syntax (`{ [K in U]: V }`) for the literal-union key form: the record shorthand was purely additive;
+that syntax stays reserved for value types that depend on the key.
 
 **Caveat.** `{ K: V }` is a map or a record depending on what `K` resolves to.
 
@@ -332,6 +378,12 @@ index).
 - Union variants are tried in order and the first that validates wins; give overlapping variants a literal
   discriminant, which is checked exactly.
 - Integer targets require an integral value in range; float targets accept any number; `AnyVal` accepts anything.
+- The input is borrowed and the result is always a fresh value (a copy on success, a new `Error` on failure).
+- A global user function named `fromJson` called with a type name first is still treated as the built-in.
+
+**Rejected.** Most-specific-variant matching (ambiguous and costly). Per-call-site inline validation or per-type
+generated validators: the implementation uses one schema descriptor per call site walked by a single runtime
+interpreter (COMPILER.md § Design notes).
 
 ## ADR-029: `is <RecordType>` checks field types
 
@@ -347,14 +399,17 @@ index).
 - `Promise<T>` is an opaque handle type. `async: <T>(() => T) => Promise<T>` and
   `await: <T>(Promise<T>) => T | Error`, so an awaited value cannot be used without handling a fault, and a
   promise cannot be used as its value.
-- `unwrapOr = <T, D>(x: T | Error | Null, default: D): T | D`.
+- `unwrapOr = <T, D>(x: T | Error | Null, default: D): T | D`. The default has its own type parameter: with a single
+  `T`, a `null` default would not type-check and an `AnyVal` receiver would become concretely (unsoundly) typed by
+  its default.
 
 ## ADR-031: `sortBy` keys have a total order
 
 **Decision.** `sortBy` orders keys of any orderable kind: `null` < boolean < number < BigInt < Decimal < string <
 array; numbers compare exactly (no rounding of large integers, NaN last) and arrays lexicographically, so tuple
 keys sort by several fields. A key function that can only return unorderable values (records, maps, functions,
-handles) is a compile error.
+handles) is a compile error. It uses its own comparator because the boxed `<` is not a total order (NaN compares
+equal to everything).
 
 ---
 
@@ -384,7 +439,8 @@ concurrency comes from `async`.
 
 **Known gap.** Inside a cycle, an export whose return type flows through a call to another member can reach its
 importers without an inferred type, so a wrong binding of its result type-checks (the program still runs
-correctly).
+correctly). The candidate fixes are iterating the cycle's checking to a fixed point, or requiring a return
+annotation on such exports.
 
 ## ADR-034: Imported types
 
@@ -396,8 +452,9 @@ imported names are visible.
 **Decision.** Sockets and processes are integer handles (`Int32` fds; `ProcessHandle`, an `Int64`) kept by the
 runtime. Fallible operations return `T | Error`, and a non-blocking read with no data returns `Null`.
 `std/process` offers batch `exec`/`shell` returning `{ status, stdout, stderr }` and streaming
-`spawn`/`readStdout`/`kill`/`wait` (where `wait` returns the exit code, since reading drains the pipe). Newer handle
-types use opaque types (ADR-040).
+`spawn`/`readStdout`/`kill`/`wait` (where `wait` returns the exit code, since reading drains the pipe). Handles are
+plain integers, so passing the wrong one is not caught by the type system; newer handle types use opaque types
+(ADR-040).
 
 ## ADR-036: Test mocking with `replace`; test lifecycle
 
@@ -410,7 +467,10 @@ A mock that calls its own name recurses; there is no pass-through to the origina
 **Decision — lifecycle.** No keywords: module-level code is before-all, code after `run` is after-all (`report` is the
 non-exiting form, for guaranteed teardown), and per-test setup and teardown use a `withFixture` combinator.
 
-**Rejected.** Runtime monkey-patching, which does not fit compile-time symbol resolution.
+**Rejected.** Runtime monkey-patching, which does not fit compile-time symbol resolution. Gating `replace` on the
+`lin test` subcommand (CI's ASan job builds test files with `lin build`, so it is gated on the `*.test.lin`
+filename). Keeping the original binding so a mock can delegate to it (rejected for simplicity).
+`beforeEach`/`afterEach` keywords (they would require deferring test bodies).
 
 ## ADR-037: `std/template` uses Jinja syntax (minijinja)
 
@@ -424,6 +484,10 @@ returned as `Error`, and output is not auto-escaped.
 type: arrays and iterators give eager array results; a `Stream` gives a lazy stream, and stream terminals add
 `| Error`. `while` also has a condition-only form, `while(() => Boolean)`. Array-shaped operations (`push`,
 `slice`, `sort`, …) are in `std/array`; every name has one exporting module.
+
+Return typing, the redirect to the lazy stream backends and affine consumption all read the same fact (the
+receiver is definitely a stream), never a separate list of consuming operations, so they cannot drift. A mixed
+`Array | Iterator | Stream` receiver stays eager.
 
 **Limit.** A stream passed through a user's generic parameter is combined eagerly (correct, not lazy).
 
@@ -440,7 +504,10 @@ twice, gives an in-band `Error`. The archive closes when its last handle is drop
 **Decision.** The standard library declares nominal handle types with `type Name = opaque` or
 `type Worker<Msg, Reply> = opaque`; user code cannot. A handle never converts to or from `AnyVal`, and type
 arguments are invariant (a worker both receives `Msg` and replies `Reply`), so sending the wrong message type is a
-compile error. `is Worker` without arguments takes them from the scrutinee; it is rejected when that is ambiguous.
+compile error. A bare `Worker` (no arguments) in a type is an error, like any generic alias: defaulting the arguments
+to `AnyVal` would not interoperate under invariance and would reopen the untyped escape hatch. `is Worker` without
+arguments takes them from the scrutinee; it is rejected when the scrutinee holds two `Worker` instantiations or a
+type-variable member.
 
 ---
 
@@ -521,8 +588,11 @@ resource, so it is its own type.
 - `Ptr` is an alias of `Int64`: pointers are plain integers.
 - `std/ffi` provides raw memory access (`cstr`, `withCstr`, `alloc`, `free`, `peek*`, `poke*`); `withCstr` is the
   leak-free way to pass a string.
-- Foreign shared libraries are found relative to the binary (`$ORIGIN` / `@loader_path`), so a binary and its
+- Foreign shared libraries are found relative to the binary (`$ORIGIN` on Linux; on macOS `@loader_path`, with the
+  recorded install name rewritten to `@rpath/<leaf>` by `install_name_tool` after linking), so a binary and its
   libraries can be moved together.
+- `import foreign "lin-runtime"` is reserved for the stdlib: it is always linked, skips FFI type validation and is
+  not added to the library paths.
 
 **Rejected.** A distinct `Ptr` type (no benefit at run time); system library paths (an absolute path is only a
 fallback). Struct layouts are written by hand; there is no binding generator.
@@ -535,7 +605,8 @@ fallback). Struct layouts are written by hand; there is no binding generator.
 
 **Decision.** `lin fmt` produces one canonical form and must never change a program's meaning.
 - Comments are kept: each is attached to the nearest statement, block tail, function body or multi-line literal
-  field, so formatting is idempotent and loses nothing. A comment trailing an expression deep inside a multi-line
+  field, so formatting is idempotent and loses nothing. The lexer records comments on a side channel and never
+  changes the token stream for them, so the parser, checker and LSP are unaffected. A comment trailing an expression deep inside a multi-line
   `if`/`match` is moved to its own line.
 - An `if`, `match`, lambda or block used as a binary operand is always parenthesised, because it would otherwise
   absorb the rest of the expression into its last branch.

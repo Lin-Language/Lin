@@ -167,7 +167,7 @@ fn check_union_exhaustiveness(
 
     // Collect all types that are explicitly covered by `is T` arms.
     let covered: Vec<&Type> = arms.iter().filter_map(|a| {
-        // `TypeCheckDeep` (ADR-034, `is <ObjectType>`) covers its variant exactly like `TypeCheck`.
+        // `TypeCheckDeep` (ADR-029, `is <ObjectType>`) covers its variant exactly like `TypeCheck`.
         match &a.pattern {
             TypedMatchPattern::Is(TypedPattern::TypeCheck(ty, _)) => Some(ty),
             TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(ty, _, _)) => Some(ty),

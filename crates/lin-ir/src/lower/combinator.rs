@@ -750,7 +750,7 @@ pub(crate) fn flat_scalar_array_repr_differs(from: &Type, to: &Type) -> bool {
 }
 
 /// Box a value to Json (TaggedVal*) if it is a concrete (non-union) type.
-/// `fromJson` decode (ADR-004). Lower the Json value, box it to the tagged representation if
+/// `fromJson` decode (ADR-028). Lower the Json value, box it to the tagged representation if
 /// concrete, then emit `CallIntrinsic { FromJson(target) }`. The runtime borrows the input and
 /// returns either the SAME pointer retained (+1) on success or a fresh `Error` object — so the
 /// result is unconditionally +1 owned, and the input keeps its own ownership

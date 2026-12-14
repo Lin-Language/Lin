@@ -31,7 +31,7 @@ pub struct LinString {
 /// layout change (the `LinString` layout is pinned by codegen — refcount:u32, len:u32, data), we
 /// mark it immortal by setting its refcount into the top of the u32 range.
 ///
-/// SAFETY CONTRACT (sound under real OS-thread concurrency — async is genuine threading, ADR-041/043):
+/// SAFETY CONTRACT (sound under real OS-thread concurrency — async is genuine threading, ADR-041):
 ///   * `lin_string_release` returns early (before the underflow `debug_assert!` and before
 ///     decrementing) when `refcount >= IMMORTAL_RC`, so an interned literal is never freed even
 ///     when a container that holds it is dropped.

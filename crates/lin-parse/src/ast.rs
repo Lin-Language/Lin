@@ -103,7 +103,7 @@ pub enum Expr {
         right: Box<Expr>,
         span: Span,
     },
-    /// Null-coalescing `left ?? right` (PERFORMANCE.md § Combinator loop emitter, flatMap fusion and devirtualisation). Kept as a dedicated form (not desugared in
+    /// Null-coalescing `left ?? right` (ADR-005). Kept as a dedicated form (not desugared in
     /// the parser) so the formatter round-trips `??` exactly as written. Semantics:
     /// `if left != null then left else right` — `left` evaluated once, `right` only when `left`
     /// is Null. Coalesces `Null` only; an `Error` value flows through unchanged.

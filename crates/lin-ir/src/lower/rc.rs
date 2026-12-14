@@ -176,7 +176,7 @@ pub(crate) fn param_elem_needs_materialize(param_ty: &Type) -> bool {
 /// `arg_box_is_caller_owned_shell` / `arg_box_is_caller_owned_scalar_shell` classification. Without
 /// this exclusion the arg is BOTH released (sum release) AND shell-freed (`lin_tagged_free_box`
 /// reading the SumNode's offset-0 RC as a 16-byte box → mismatched-size dealloc + double free; an
-/// ASan heap-use-after-free for a `{String:Expr}` map / sum-union arg read-back, PERFORMANCE.md § Representation is determined by the type Stage 3).
+/// ASan heap-use-after-free for a `{String:Expr}` map / sum-union arg read-back, PERFORMANCE.md § Representation is determined by the type).
 pub(crate) fn sum_arg_projected(arg_ty: &Type, param_ty: &Type) -> bool {
     crate::repr::sum_type_eligible(param_ty)
         && !crate::repr::sum_type_eligible(arg_ty)

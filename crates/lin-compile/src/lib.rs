@@ -931,7 +931,7 @@ fn check_module_with_imports(
     // Every import here is a fully-resolved `TypedModule`, so unknown-export validation is safe.
     checker.fully_resolved_import_paths = imported_modules.keys().cloned().collect();
     // The trusted stdlib forwards Json handles into concrete intrinsic/foreign params by
-    // design, so it checks Json->concrete leniently (ADR-030). User code does not.
+    // design, so it checks Json->concrete leniently (ADR-009). User code does not.
     checker.lenient_json = lenient_json;
     // `lin_*` intrinsics are accessible only to trusted stdlib modules; the LIN_ALLOW_INTRINSICS
     // env var is a test-only escape hatch for the compiler's own intrinsic-exercising fixtures.

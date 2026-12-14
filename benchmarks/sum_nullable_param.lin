@@ -1,7 +1,7 @@
 // Benchmark: sum_nullable_param — an unboxed recursive sum (`Expr`, non-nullable children) walked
 // through an `Expr | Null` PARAMETER (issue #87 stage 1, PERFORMANCE.md § Nullable sums). Builds a depth-20 binary tree
 // (1M leaves) and sums it five times. `Expr | Null` is a raw nullable `*SumNode`, so each recursive
-// call passes the child pointer as-is; before PERFORMANCE.md § Nullable sums every call materialized the child's whole
+// call passes the child pointer as-is; before `S | Null` became a raw pointer (PERFORMANCE.md § Nullable sums) every call materialized the child's whole
 // subtree into a boxed map (O(n · depth) time and memory).
 import { print } from "std/io"
 import { for, range } from "std/iter"

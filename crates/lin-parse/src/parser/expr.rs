@@ -15,7 +15,7 @@ impl Parser {
         self.parse_coalesce_expr()
     }
 
-    /// Null-coalescing `left ?? right` — the LOWEST binary rung (rung 13, below `||`; PERFORMANCE.md § Combinator loop emitter, flatMap fusion and devirtualisation).
+    /// Null-coalescing `left ?? right` — the LOWEST binary rung (rung 13, below `||`; ADR-005).
     /// Left-associative, short-circuiting (semantics fixed in lin-check/lowering: `left` once,
     /// `right` only when `left` is Null). To match JS, an UNPARENTHESISED mix of `??` directly with
     /// `&&`/`||` is a parse error in BOTH directions (`a || b ?? c` and `a ?? b || c`) — wrap the

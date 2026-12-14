@@ -1,4 +1,4 @@
-//! `Shared<T>` — opt-in shared *mutable* state across threads (ADR-041 §2.3.1).
+//! `Shared<T>` — opt-in shared *mutable* state across threads (ADR-043 §2.3.1).
 //!
 //! Copy-by-default (Option C) handles most cases, but a large/mutable structure that many
 //! threads must read and update is better shared than copied into every thread. `Shared<T>` is

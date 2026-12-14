@@ -221,7 +221,7 @@ unsafe fn clone_slot(slot: crate::sealed::Slot) {
     }
 }
 
-/// Deep-copy a SEALED-RECORD packed array (`elem_tag == 0xFE`, PERFORMANCE.md § Representation is determined by the type Stage 3b) for cross-thread
+/// Deep-copy a SEALED-RECORD packed array (`elem_tag == 0xFE`, PERFORMANCE.md § Representation is determined by the type) for cross-thread
 /// transfer. Share-nothing: allocate a fresh `0xFE` array with the SAME `elem_stride`, `elem_desc`
 /// (heap-only RC descriptor) and `elem_named_desc` (the boxed-reader materialise descriptor),
 /// byte-copy the contiguous packed element buffer (every SCALAR field correct in one move), then —
@@ -870,7 +870,7 @@ mod tests {
     use super::*;
     use crate::tagged::{alloc_tagged, TAG_INT32};
 
-    // PERFORMANCE.md § Representation is determined by the type KIND_MAP: `clone_map` deep-copies a `LinMap` share-nothing for cross-thread transfer.
+    // PERFORMANCE.md § Representation is determined by the type: `clone_map` deep-copies a `LinMap` share-nothing for cross-thread transfer.
     // Asserts: (1) the clone is a DISTINCT map with the same key/value content, (2) a STRING value is
     // a PRIVATE copy (distinct pointer, share-nothing), (3) RC is balanced — dropping the source does
     // NOT free the clone's string, and dropping the clone frees only its own. A by-pointer share

@@ -322,7 +322,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.map_release, &[obj_box.into()], "");
             if Self::nullable_sum_type(result_ty).is_some() {
                 // A recursive child read through an un-narrowed receiver (`z["c"]`, typed
-                // `S | Null` — PERFORMANCE.md § Nullable sums/100): the owned box → a fresh +1 node, or null.
+                // `S | Null` — PERFORMANCE.md § Nullable sums): the owned box → a fresh +1 node, or null.
                 return self.finish_owned_box_result(cloned, result_ty);
             }
             return cloned;

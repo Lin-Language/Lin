@@ -46,7 +46,9 @@ compiler and runtime; method in `docs/PERFORMANCE.md`).
 ### Correctness gate (all languages agree)
 
 Every language computes identical order-independent digests, so they all did the same
-work:
+work. Each journey contributes `(dep % 1e9 * 1000003 + arr % 1e9 * 31 + legs) % 1000000007` (64-bit), where `dep`/`arr`
+are its departure and arrival times and `legs` its leg count, summed modulo 1000000007 over the journeys of a workload.
+The digest covers times and leg counts, not leg contents; the Lin unit suite checks those. Results:
 
 - Full GROUP (24 queries): **39 journeys, digest = 26203913** — all five ✓
 - Full RANGE (next-20 ×5): **100 journeys, digest = 773022892** — all five ✓

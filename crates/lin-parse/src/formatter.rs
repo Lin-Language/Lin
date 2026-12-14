@@ -1298,7 +1298,7 @@ fn fmt_is_has_operand(operand: &Expr, render: impl Fn(&Expr) -> String) -> Strin
 }
 
 /// Format a `Coalesce` (`??`) operand, wrapping it in parentheses where the parse would otherwise
-/// change (PERFORMANCE.md § Combinator loop emitter, flatMap fusion and devirtualisation). `??` is the lowest-precedence binary rung, so ordinary tighter operands need
+/// change (ADR-005). `??` is the lowest-precedence binary rung, so ordinary tighter operands need
 /// no parens. The exceptions: a `&&`/`||` operand MUST be parenthesised (an unparenthesised mix is
 /// a parse error, so it can only have come from a parenthesised source); and a nested `??` on the
 /// RIGHT keeps its parens under left-associativity (`a ?? (b ?? c)`), while a left `??` does not.

@@ -471,7 +471,7 @@ val handle = (b: Boolean): R =>
     assert!(result.is_err(), "wrong-shaped object arm must still error");
 }
 
-// Guard against over-broadening (ADR-030): a DIRECT `AnyVal` body returned as a structured object
+// Guard against over-broadening (ADR-009): a DIRECT `AnyVal` body returned as a structured object
 // (not via a match/if arm with a concrete-object companion) must still error — the relaxation is
 // scoped to checked match/if arms, not bare bodies.
 #[test]
@@ -482,7 +482,7 @@ val other = (): AnyVal => { "status": 200, "headers": { "a": 1 }, "body": "ok" }
 val handle = (): R => other()
 "#;
     let result = parse_and_check(src);
-    assert!(result.is_err(), "bare AnyVal body vs structured object return must still error (ADR-030)");
+    assert!(result.is_err(), "bare AnyVal body vs structured object return must still error (ADR-009)");
 }
 
 // A SCALAR numeric annotation on an ARRAY literal is a genuine type error and must STAY one —
@@ -652,7 +652,7 @@ fn test_unused_lambda_param_from_for_callback_recorded() {
     );
 }
 
-// ── Function-as-AnyVal rejection tests (Part A of PERFORMANCE.md § Records are never string-keyed maps / compat.rs fix) ──────────────────────
+// ── Function-as-AnyVal rejection tests (ADR-009 / compat.rs) ──────────────────────
 //
 // Passing a lambda/function where `AnyVal` is declared as the param type should be a compile-time
 // type error. The root cause: before this fix, `Function` was compatible with TypeVar(u32::MAX)

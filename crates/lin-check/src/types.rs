@@ -170,7 +170,7 @@ pub enum Type {
     /// annotations (no `resolve.rs` case), so user code can never name it directly.
     Shared(Box<Type>),
     /// `Stream<T>` — an opaque, lazy, effectful pull-source that owns an OS resource (a file
-    /// descriptor, socket, …) (ADR-033, streams brief). A sibling to `Iterator` but distinct:
+    /// descriptor, socket, …) (ADR-046, streams brief). A sibling to `Iterator` but distinct:
     /// the iterator protocol's `cond`/`current` must be pure, whereas a stream is effectful and
     /// fallible. Like `Shared`, it is NOT structurally compatible with `T` or `Json` (see
     /// `compat.rs`), so any operation other than the stream API is a compile-time type error.
@@ -542,7 +542,7 @@ impl Type {
 
     /// True for `Str` and for any string-literal singleton (`StrLit`). Used wherever
     /// a runtime-string representation is what matters (equality, comparison, boxing,
-    /// RC), since a `StrLit` is a `Str` at runtime. See ADR-034.
+    /// RC), since a `StrLit` is a `Str` at runtime. See ADR-010.
     pub fn is_string_ish(&self) -> bool {
         matches!(self, Type::Str | Type::StrLit(_))
     }
@@ -581,7 +581,7 @@ impl Type {
     /// True if this type contains any `TypeVar` anywhere in its structure
     /// (including the Json marker `TypeVar(u32::MAX)`, generic params, and fresh
     /// inference vars). A type with no TypeVar is "fully concrete" — the only
-    /// targets a `Json` value may NOT flow into without an explicit decode (ADR-030).
+    /// targets a `Json` value may NOT flow into without an explicit decode (ADR-009).
     pub fn contains_type_var(&self) -> bool {
         match self {
             Type::TypeVar(_) => true,
@@ -1030,7 +1030,7 @@ impl Type {
         for v in variants {
             // The built-in `Error` is a structural alias that may carry extra fields (a decode
             // error's `"path"`), so it is never a packed sum variant, even though its `"type"` tag
-            // is a literal (ADR-042): `T | Error` over a tagged sum `T` stays a boxed union.
+            // is a literal (ADR-030): `T | Error` over a tagged sum `T` stays a boxed union.
             if let Type::Object { fields, .. } = v {
                 if fields.len() == 2
                     && fields.get("type") == Some(&Type::StrLit("error".to_string()))
@@ -1493,7 +1493,7 @@ impl Type {
     }
 
     /// True iff a sum alias `name` was registered with the discriminant list `tags` AND the same
-    /// node layout as `sum` (PERFORMANCE.md § Nullable sum children review): two modules may each define an `Expr`, so a bare
+    /// node layout as `sum` (PERFORMANCE.md § Nullable sum children): two modules may each define an `Expr`, so a bare
     /// name is not an identity — the registered union must have `sum`'s variants, field names,
     /// field order and slot types (a recursive child matches in any expansion).
     /// True iff some sum registered under `name` has every variant of the union `sub` (same
@@ -1785,7 +1785,7 @@ thread_local! {
     static OPAQUE_IDS: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> =
         RefCell::new(std::collections::HashMap::new());
     /// Resolved sum-type aliases (`type Ex = Num | Neg | Add`) → their discriminant lists, filled by
-    /// the resolver and read by the sum gate (#163, PERFORMANCE.md § Nullable sums item 8).
+    /// the resolver and read by the sum gate (#163, PERFORMANCE.md § Nullable sums).
     /// A name maps to every discriminant list registered under it (two modules may each define
     /// an `Expr`), so the registry only grows during a compilation.
     /// Each entry keeps the expanded union too, so lookups compare layout, not just the name.

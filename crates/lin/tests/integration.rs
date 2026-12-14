@@ -3772,7 +3772,7 @@ val f = (o: Outer, j: String): Int32 =>
 }
 
 // ---------------------------------------------------------------------------
-// ADR-026: ASSIGNMENT-based index-place narrowing. After a write of a non-null value to a stable
+// ADR-015: ASSIGNMENT-based index-place narrowing. After a write of a non-null value to a stable
 // index place `m[k]`, a later read of that SAME place narrows to the assigned (non-null) type —
 // the `m[k] = m[k] ?? []; m[k].push(x)` idiom — until invalidated (reassign an identifier the path
 // mentions, a write through the same base prefix, a call that could mutate the map, or block exit).
@@ -5892,7 +5892,7 @@ fn test_cyclic_imports_value_init_cycle_still_errors() {
 
 #[test]
 fn test_cyclic_imports_exported_type_alias_across_cycle() {
-    // PERFORMANCE.md § RC follows representation: an exported `type` alias defined in one cycle member, imported and used in TYPE
+    // ADR-033: an exported `type` alias defined in one cycle member, imported and used in TYPE
     // position by another member of the same SCC, must resolve (not "Unknown type 'T'"). `a`
     // defines `type T` and imports the VALUE `useT` from `b`; `b` imports the TYPE `T` from `a`
     // and annotates a parameter with it. Both must check, and the record must flow across the
@@ -5984,7 +5984,7 @@ print(toString(go()))
 
 #[test]
 fn test_cyclic_imports_exported_type_alias_three_module_cycle() {
-    // PERFORMANCE.md § RC follows representation, 3-module SCC A -> B -> C -> A: a `type P` defined in A is imported and used in
+    // ADR-033, 3-module SCC A -> B -> C -> A: a `type P` defined in A is imported and used in
     // TYPE position by C (two hops away around the cycle). The cross-cycle type import must
     // resolve and the value flows back through B's pass-through call.
     let dir = std::env::temp_dir().join(format!("lin_cyc_type3_{}", std::process::id()));
@@ -6012,7 +6012,7 @@ print(toString(a()))
 
 #[test]
 fn test_cyclic_imports_mutually_referencing_type_aliases() {
-    // PERFORMANCE.md § RC follows representation: two type aliases that reference each other ACROSS the cycle — `Outer` (in m1)
+    // ADR-033: two type aliases that reference each other ACROSS the cycle — `Outer` (in m1)
     // wraps `Inner` (in m2), and `Inner`'s defining module imports `Outer`. Both modules export
     // a type the other imports in type position; both must resolve and the nested record must
     // round-trip.
@@ -6039,7 +6039,7 @@ print(toString(readN(mk())))
 
 #[test]
 fn test_acyclic_undefined_type_still_errors() {
-    // Guard: the cross-cycle type-alias seeding (PERFORMANCE.md § RC follows representation) must NOT mask a genuinely undefined
+    // Guard: the cross-cycle type-alias seeding (ADR-033) must NOT mask a genuinely undefined
     // type in an ordinary acyclic module — that still has to be a clean "Unknown type" error.
     let dir = std::env::temp_dir().join(format!("lin_acyc_undeftype_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
@@ -6873,7 +6873,7 @@ fn test_generic_phantom_union_param_and_record_field_pinned() {
     //
     // It also exercises the field-substitution + per-variant union index fixes: `mapOk(ok(21), dbl)`
     // infers `U = Int32`, giving `Result<Int32, E>`, and `["value"]` resolves PRECISELY to
-    // `Int32 | Null` (the `failure` arm has no `value` — §6.1 safe-bracket / PERFORMANCE.md § Combinator inlining and fusion R1), matching
+    // `Int32 | Null` (the `failure` arm has no `value` — §6.1 safe-bracket / PERFORMANCE.md § Combinator inlining and fusion), matching
     // the `MaybeInt = Int32 | Null` annotation. The program compiles and runs.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -12290,7 +12290,7 @@ match obj
 
 #[test]
 fn test_if_is_error_narrows_then_branch_non_json_union() {
-    // ADR-004: the TRUE branch of `if x is Error` must narrow a NON-AnyVal `T | Error` scrutinee to
+    // ADR-030: the TRUE branch of `if x is Error` must narrow a NON-AnyVal `T | Error` scrutinee to
     // `Error` (the matched member), so returning `x` where `Error` is expected type-checks. The
     // FALSE branch narrows to the value type `T`. Previously the then-branch was left as the full
     // `T | Error` union and only happened to work for AnyVal (which is universally assignable);
@@ -18626,7 +18626,7 @@ val sch = { "host": { "type": "string" }, "port": { "type": "number" } }
 }
 
 // ---------------------------------------------------------------------------
-// fromJson type-directed decode (ADR-004)
+// fromJson type-directed decode (ADR-028)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -18702,7 +18702,7 @@ val pairLen = Pair.fromJson(["a", 7, 9])
 print(if pairOk["type"] == "error" then "ERR" else "OK ${pairOk[0]} ${pairOk[1]}")
 print(if pairLen["type"] == "error" then "LEN_ERR" else "OK")
 
-// union_variant: first structurally-matching variant wins (ADR-004)
+// union_variant: first structurally-matching variant wins (ADR-028)
 val unionOk = Shape.fromJson({ "k": "circle", "r": 1.5 })
 val unionNone = Shape.fromJson({ "k": "x", "z": 9 })
 print(if unionOk["type"] == "error" then "ERR" else "OK ${unionOk["k"]}")
@@ -18720,7 +18720,7 @@ print("${errVal["type"]}")
 print(if errVal["message"] == null then "NO_MSG" else "HAS_MSG")
 print("${errVal["path"]}")
 
-// is_error_discriminates: `is Error` (ADR-004) distinguishes a decode FAILURE from a
+// is_error_discriminates: `is Error` (ADR-028) distinguishes a decode FAILURE from a
 // successfully-decoded value: the Error object carries `"type": "error"`, a decoded Person does
 // not. `is Error` desugars to the value-constrained object pattern `{ "type": "error", .. }`.
 val good = Person.fromJson({ "name": "Ada", "age": 36 })
@@ -18781,7 +18781,7 @@ main()
     assert!(out[1].starts_with("err:"), "expected decode error, got {}", out[1]);
 }
 
-// Cast-hole closing (ADR-030): AnyVal -> concrete structured object is now a type error.
+// Cast-hole closing (ADR-009): AnyVal -> concrete structured object is now a type error.
 
 #[test]
 fn test_json_to_concrete_now_errors() {
@@ -18801,7 +18801,7 @@ val p: Person = j
 
 #[test]
 fn test_json_call_result_to_concrete_now_errors() {
-    // HEADLINE case (ADR-030): the RHS is a *call* whose return type is AnyVal (here the stdlib
+    // HEADLINE case (ADR-009): the RHS is a *call* whose return type is AnyVal (here the stdlib
     // `readJson`), assigned to a structured concrete object. This must be a type error. Before
     // the fix this type-checked clean because the bidirectional `val` path propagated the
     // expected concrete type down and a zero/AnyVal-param function was misclassified as opaque,
@@ -18835,7 +18835,7 @@ val p: Person = getJson()
 
 #[test]
 fn test_json_arg_to_concrete_param_errors() {
-    // Passing a AnyVal value into a concrete structured-object parameter is rejected (ADR-030).
+    // Passing a AnyVal value into a concrete structured-object parameter is rejected (ADR-009).
     let err = run_expect_err(r#"type Person = { "name": String, "age": Int32 }
 val greet = (p: Person): String => p["name"]
 val j: AnyVal = { "name": "Bob", "age": 30 }
@@ -19138,7 +19138,7 @@ main()
 
 #[test]
 fn test_is_objecttype_deep_validation() {
-    // Consolidated `is <ObjectType>` deep type validation (ADR-034/036; 4 former one-build tests →
+    // Consolidated `is <ObjectType>` deep type validation (ADR-029; 4 former one-build tests →
     // one program, uniquely-named types, assertions preserved in order). `is T` deep-validates
     // field TYPES (not just presence), recurses into nested objects, narrows soundly on a match,
     // and inherits fromJson's number policy.
@@ -19194,7 +19194,7 @@ main()
 
 #[test]
 fn test_is_error_still_discriminates_after_deep() {
-    // ADR-034 regression: `is Error` (a value-constrained object pattern, NOT TypeCheckDeep) is
+    // ADR-029 regression: `is Error` (a value-constrained object pattern, NOT TypeCheckDeep) is
     // untouched and still discriminates a decode failure from a decoded value, in either arm order.
     let out = run(r#"import { print } from "std/io"
 import { fromJson } from "std/json"
@@ -19323,7 +19323,7 @@ print("x")
 
 #[test]
 fn test_literal_assignable_to_string() {
-    // A literal-typed value widens to String (ADR-034 rule 2).
+    // A literal-typed value widens to String (ADR-010 rule 2).
     let out = run(r#"import { print } from "std/io"
 type Tag = "ok"
 val t: Tag = "ok"
@@ -20734,7 +20734,7 @@ print(toString(total))
 
 #[test]
 fn test_filter_object_array_no_double_free() {
-    // PERFORMANCE.md § Combinator inlining and fusion R2 regression: `filter` over an array of OBJECTS pushes each kept element (BORROWED
+    // PERFORMANCE.md § Combinator inlining and fusion regression: `filter` over an array of OBJECTS pushes each kept element (BORROWED
     // from the source array) into the result array. The tagged push (`lin_array_push_tagged`) MOVES
     // the TaggedVal without bumping the inner refcount, so the kept element must be RETAINED first —
     // otherwise both the source and the filtered array reference the same object at refcount 1 and
@@ -25335,7 +25335,7 @@ main()
 
 #[test]
 fn test_keeppacked_map_sumvalue_round_trip_no_uaf() {
-    // Regression (PERFORMANCE.md § Representation is determined by the type Stage 3, double-free): a `{ String: Expr }` map value read into a
+    // Regression (PERFORMANCE.md § Representation is determined by the type, double-free): a `{ String: Expr }` map value read into a
     // `val back`, then narrowed by `match back` and passed to `eval(back)`, double-freed the
     // projected SumNode — the narrowed concrete variant flowing into `eval`'s sum param was BOTH
     // released by the owning model (`lin_sumnode_release`) AND classified as a caller-owned box
@@ -26225,7 +26225,7 @@ use(m)
 #[test]
 fn test_fmt_roundtrips_coalesce() {
     // The formatter must print `??` back faithfully, and keep parens around a parenthesised
-    // logical RHS / right-nested `??` (PERFORMANCE.md § Combinator loop emitter, flatMap fusion and devirtualisation). Idempotent.
+    // logical RHS / right-nested `??` (ADR-005). Idempotent.
     let chain = "val r = a ?? b ?? 7\n";
     assert_eq!(fmt(chain), chain, "?? chain must round-trip");
     assert_eq!(fmt(&fmt(chain)), fmt(chain), "?? formatting must be idempotent");
@@ -27625,7 +27625,7 @@ val main = () =>
   print(toString(length(got)))
 main()
 "#);
-    // ADR-026: after `routes["r1"] = stops`, the re-read narrows to the assigned non-null `Stop[]`,
+    // ADR-015: after `routes["r1"] = stops`, the re-read narrows to the assigned non-null `Stop[]`,
     // so it is directly assignable to a `Stop[]` binding (a `?? []` default would now be dead).
     assert_eq!(out, vec!["2"]);
 }
@@ -28316,9 +28316,9 @@ val a: M = m[0]
     );
 }
 
-// ── Function-as-AnyVal rejection: integration tests (PERFORMANCE.md § Records are never string-keyed maps) ────────────────────────────────────
+// ── Function-as-AnyVal rejection: integration tests (ADR-009) ────────────────────────────────────
 //
-// These tests verify that the stdlib signatures repaired in Parts A/B of PERFORMANCE.md § Records are never string-keyed maps still compile and
+// These tests verify that the stdlib signatures repaired by the function-into-`AnyVal` rejection (ADR-009) still compile and
 // run correctly after the signature tightening, and that the Function-vs-AnyVal guard fires at the
 // call site when a bare function is passed where only data is valid.
 
@@ -30299,7 +30299,7 @@ print(same)
 
 #[test]
 fn test_sum_match_result_arm_of_wider_union_is_projected() {
-    // PERFORMANCE.md § Nullable sum children review: a `match` whose result is a sum owns one reference per arm only when every arm
+    // PERFORMANCE.md § Nullable sum children: a `match` whose result is a sum owns one reference per arm only when every arm
     // is a same-layout sum value or a literal. Here the `else` arm is a generic `err(...)` returning a
     // WIDER union (`error: String | Null`), which must still be projected into the sum (it printed
     // `{}` / `null` when that arm's boxed value reached the merge as a node).
@@ -32450,7 +32450,7 @@ print(f(wb))
 fn test_nullable_sumnode_recursive_sub_union_does_not_crash() {
     // #162 review / #163: a recursive sub-union (`Neg | Add` narrowed out of `Ex`) keeps `Named("Ex")`
     // children, so projecting into it recursed until the stack overflowed. The narrowed value is now
-    // a boxed union (PERFORMANCE.md § Nullable sums item 8) and `Op | Null` is the declared alias's own layout, whose
+    // a boxed union (PERFORMANCE.md § Nullable sums) and `Op | Null` is the declared alias's own layout, whose
     // children are `Ex` nodes, so the values are right too.
     let output = run_rc_strict(r#"import { print } from "std/io"
 type Num = { "k": "num", "v": Int32 }
@@ -44361,7 +44361,7 @@ print(total(local))
 }
 
 /// Stage 3: two modules that each declare a same-named recursive sum `Expr` with DIFFERENT layouts
-/// (PERFORMANCE.md § Nullable sum children's registry collision) stay correct on a warm build as well as a cold one.
+/// (the sum-alias registry collision, PERFORMANCE.md § Nullable sum children) stay correct on a warm build as well as a cold one.
 #[test]
 fn test_same_named_sums_in_two_imports_cold_and_warm() {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -53151,7 +53151,7 @@ fn test_anyval_into_a_typed_slot_is_a_checked_unbox() {
     assert_eq!(ok, vec!["42", "21.0", "21", "21", "1.5"]);
 }
 
-/// ADR-030: a generic predicate passed to a combinator inside a generic body is instantiated in each
+/// ADR-017: a generic predicate passed to a combinator inside a generic body is instantiated in each
 /// specialisation; the dropped generic original is not reported as a first-class use. (A genuinely
 /// unanchored value use is still reported: `test_generic_function_value_with_no_concrete_expected_type_is_a_clear_error`.)
 #[test]

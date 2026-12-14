@@ -103,7 +103,7 @@ val s = suite("std/array", [
     ]
   ),
 
-  // Regression (PERFORMANCE.md § Combinator inlining and fusion R2): filtering an array of OBJECTS pushes each kept element (BORROWED from
+  // Regression (PERFORMANCE.md § Combinator inlining and fusion): filtering an array of OBJECTS pushes each kept element (BORROWED from
   // the source) into the result; the result array must take its own reference, else releasing both
   // the source and the filtered array at teardown double-frees the shared objects (heap UAF).
   test("filter over object array does not double-free kept elements", () =>

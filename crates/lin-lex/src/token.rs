@@ -73,7 +73,7 @@ pub enum TokenKind {
     GtEq,
     And,
     Or,
-    QuestionQuestion, // ?? (null-coalescing — coalesces Null only, never Error; PERFORMANCE.md § Combinator loop emitter, flatMap fusion and devirtualisation)
+    QuestionQuestion, // ?? (null-coalescing — coalesces Null only, never Error; ADR-005)
     Eq,
     Arrow,    // =>
     Dot,

@@ -122,14 +122,14 @@ pub struct Checker {
     /// Dropping (never consuming) is FINE — the RC finalizer closes the fd; only double-use errors.
     consumed_streams: std::collections::HashSet<usize>,
     /// When true, a `Json` value is permitted to flow into a fully-concrete target without
-    /// an explicit `fromJson` decode (ADR-030). Set only for the trusted stdlib, whose
+    /// an explicit `fromJson` decode (ADR-009). Set only for the trusted stdlib, whose
     /// wrappers forward `Json` handles into concrete intrinsic/foreign params by design.
     /// User modules check with `false`, so `val p: Person = readJson(...)` is a type error.
     pub lenient_json: bool,
     /// When true, `lin_*` compiler intrinsics may be referenced by name (as call targets or
     /// values). True for trusted stdlib modules (which re-export them under clean names) and when
     /// the `LIN_ALLOW_INTRINSICS` test escape hatch is set; false for user code, which must use the
-    /// stdlib wrappers (ADR-032/ADR-032, ADR-032). Set by the compile pipeline from `is_stdlib`.
+    /// stdlib wrappers (ADR-032). Set by the compile pipeline from `is_stdlib`.
     pub allow_intrinsics: bool,
     /// Phase 0 monomorphized generics: maps a generic function's binding name to the
     /// (type-param name → quantified TypeVar id) assignment chosen during forward declaration.

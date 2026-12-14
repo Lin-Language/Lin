@@ -1762,7 +1762,7 @@ impl<'ctx> Codegen<'ctx> {
                     arr
                 }
             }
-            // fromJson(value, descriptor) => T | Error (ADR-004). Emit the compile-time schema
+            // fromJson(value, descriptor) => T | Error (ADR-028). Emit the compile-time schema
             // descriptor as a static i8 global, then call the generic runtime walker. `args[0]`
             // is the (already boxed-to-Json) input value. The result is owned by the caller
             // (the input retained on success, or a fresh Error).
@@ -1940,7 +1940,7 @@ impl<'ctx> Codegen<'ctx> {
 }
 
 // ---------------------------------------------------------------------------
-// fromJson schema-descriptor encoding (ADR-004)
+// fromJson schema-descriptor encoding (ADR-028)
 //
 // The descriptor is a flat byte blob describing the target type tree. The runtime walker
 // `lin_from_json` interprets it in lockstep with the Json value. All multi-byte integers are

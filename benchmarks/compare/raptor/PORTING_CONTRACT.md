@@ -148,6 +148,11 @@ calls within one scan — preserve it. A fresh RouteScanner is created per `scan
   finalize returns Record<key, Set<string>>. Replicate the Set + ordering. The spec
   feeds the same synthetic kConnections shape. `getPath` uses `unshift` (prepend).
 
+### 13. A stored `0` is falsy in the scan
+`previousArrival` returning `undefined` *or* `0` is falsy in JS (`if (previousArrival)`), and origin departure times
+use `origins[stop] || MAX_SAFE_INTEGER`, so a stored `0` becomes infinity. Ports treat "absent or 0" as not set
+(e.g. Go: `ok && previousArrival != 0`).
+
 ## Test harness expectations
 
 Each language's tests must be runnable by the lead with a single documented command

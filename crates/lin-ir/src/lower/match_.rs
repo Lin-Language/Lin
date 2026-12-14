@@ -1747,7 +1747,7 @@ pub(crate) fn lower_typed_pattern_bindings(
             // `...rest` binds a new object with all fields except the matched ones.
             if let Some(rest_slot) = rest {
                 let rest_ty = Type::TypeVar(u32::MAX);
-                // A raw sum node (`S`, or PERFORMANCE.md § Nullable sums's raw `S | Null`) is a `*SumNode`, not a box or a
+                // A raw sum node (`S`, or a raw `S | Null`, PERFORMANCE.md § Nullable sums) is a `*SumNode`, not a box or a
                 // map: `ObjectRest` would read it as a `TaggedVal`. Materialise it to a boxed map first,
                 // as `lower_object_pattern_test` does for the arm's test.
                 let (src, src_ty) = if crate::repr::sum_type_eligible(&scrut_ty) || is_nullable_sum(&scrut_ty) {

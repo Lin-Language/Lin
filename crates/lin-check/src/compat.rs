@@ -11,7 +11,7 @@ pub fn is_compatible(value_type: &Type, target_type: &Type) -> bool {
 /// Env-aware compatibility check that can unfold Named types one level.
 ///
 /// `lenient_json` controls the `Json` (`TypeVar(u32::MAX)`) → concrete-target direction
-/// (ADR-030). When `false` (user modules), a `Json` value is NOT assignable to a fully
+/// (ADR-009). When `false` (user modules), a `Json` value is NOT assignable to a fully
 /// concrete target — it must be decoded via `fromJson` or narrowed via `is`/`has`. When
 /// `true` (the trusted stdlib, whose wrappers forward `Json` handles into concrete
 /// intrinsic/foreign params by design), the old fully-permissive behaviour is kept.
@@ -194,7 +194,7 @@ fn compat_impl(
         // functions called with unchecked arguments (#468, #473).
         (v, Type::TypeVar(n)) if *n == u32::MAX && !lenient_json && contains_function(v, env, 0) => false,
 
-        // Anything is assignable INTO Json (covariant sink): concrete T -> Json. (ADR-030)
+        // Anything is assignable INTO Json (covariant sink): concrete T -> Json. (ADR-009)
         // This INCLUDES a typed index-signature map `{ String: T }` -> Json: a `LinMap` widened to
         // `Json` is only ever read back through the tag-aware `lin_*_any` bridges (keys/values/
         // entries), which dispatch on the runtime tag, so the widening is representation-safe. This
@@ -230,12 +230,12 @@ fn compat_impl(
         // Json -> a concrete structured Object (one with a required, non-nullable field):
         // this is the silent-unvalidated-decode hazard the cast-hole fix targets — e.g.
         // `val p: Person = readJson(...)`. Reject in user code; the value must be decoded
-        // via `fromJson` or narrowed via `is`/`has` (ADR-030). The trusted stdlib
+        // via `fromJson` or narrowed via `is`/`has` (ADR-009). The trusted stdlib
         // (lenient_json) keeps the old permissive behaviour. Json flowing into scalars,
         // arrays, opaque handles (`Int64`/`Int32`), buffers (`UInt8[]`), open objects (`{}`),
         // functions, iterators, or anything still containing a TypeVar stays permissive:
         // those are the language's pervasive handle/buffer/polymorphic-return patterns, not
-        // structured decodes (see ADR-030 for why the line is drawn at required-field objects).
+        // structured decodes (see ADR-009 for why the line is drawn at required-field objects).
         (Type::TypeVar(s), target) if *s == u32::MAX => {
             lenient_json || !requires_structured_decode(target, env, depth)
         }
@@ -544,7 +544,7 @@ fn union_compat(
 
 /// True when assigning a `Json` value into `target` would silently skip validation of a
 /// *structured object shape* — i.e. `target` is (or unfolds to) an `Object` with at least one
-/// required (non-nullable) field. This is the cast-hole hazard the ADR-030 fix targets:
+/// required (non-nullable) field. This is the cast-hole hazard the ADR-009 fix targets:
 /// `val p: Person = readJson(...)` where `Person = {name:String, age:Int32}`. An open object
 /// `{}` (the stdlib "any object" sink) and a fully-optional object impose no obligation, so
 /// they are NOT structured decodes. We deliberately do NOT treat scalar/array targets as
