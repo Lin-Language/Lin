@@ -171,4 +171,4 @@ are traceable. Match each language's local idiom:
 - `go/`     — go.mod, raptor.go (or split), raptor_test.go
 - `rust/`   — Cargo.toml (standalone), src/lib.rs (+ modules), tests inline or tests/
 - `python/` — raptor.py (or package), test_raptor.py
-- `lin/`    — *.lin sources + *.test.lin
+- `lin-manually-typed/` — *.lin sources + *.test.lin

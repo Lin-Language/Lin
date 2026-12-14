@@ -14985,7 +14985,7 @@ val basePath =
 
 #[test]
 fn test_if_else_wrapped_inside_parens_parses_and_round_trips() {
-    // Regression : a WRAPPED (multi-line) `if/else` as the RHS of a `val`
+    // Regression: a WRAPPED (multi-line) `if/else` as the RHS of a `val`
     // INSIDE a parenthesised closure body (`.for(... => …)`) used to fail with
     // `unexpected token Else`. ADR-003 suppresses Indent/Dedent inside `()`, so the branch
     // offside floor must anchor on the indentation of the LINE the `if` sits on, not on the
@@ -16550,7 +16550,7 @@ print(toString(x + 1i64))
 
 #[test]
 fn test_mixed_int32_int64_arithmetic_widens_int32_operand() {
-    // Regression : `x * 1000003i64` where `x: Int32` used to compute the
+    // Regression: `x * 1000003i64` where `x: Int32` used to compute the
     // product in Int32 (overflowing to -194043216) and only THEN widen the result to Int64.
     // The `i64` literal operand was being re-typed DOWN to Int32 to match `x` before the op.
     // A mixed Int32 * Int64 op must now widen the Int32 operand to Int64 so the arithmetic
@@ -24475,7 +24475,7 @@ val _ = main()
     assert_eq!(out, vec!["1 1 4"]);
 }
 
-/// Regression : a top-level mutable `var` in an IMPORTED module, mutated by an
+/// Regression: a top-level mutable `var` in an IMPORTED module, mutated by an
 /// EXPORTED function, used to panic codegen ("Binary: undefined lhs temp Temp(0)") because the
 /// import lowering never set up the module global / its initialiser — the exported mutator
 /// referenced an SSA temp that the (non-existent) `main` would have produced. The var must now be

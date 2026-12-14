@@ -29,7 +29,7 @@ Run it yourself: `benchmarks/compare/raptor/bench.sh` (see "Reproducing" below).
 
 ## Results (single machine, back-to-back, min ms)
 
-The four fast languages, measured by `bench.sh` back-to-back (Lin is run separately; its row is below):
+The four other languages, measured by `bench.sh` back-to-back:
 
 ```
 lang     |      LOAD      PREP |     GROUP     RANGE |     setup     query
@@ -40,9 +40,8 @@ rust     |    1036.4     504.7 |    7054.8   20344.9 |    1541.1   27399.7
 python   |    6710.3    2779.1 |   11739.5   48249.2 |    9489.4   59988.7
 ```
 
-The Lin row that used to be here (LOAD ≈ 28.8 s, PREP ≈ 30.3 s, GROUP ≈ 99.6 s, RANGE ≈ 299.5 s) predates
-this table's runner being fixed to build and run a release compiler and runtime, and is stale; re-measure with
-`LANGS=lin benchmarks/compare/raptor/bench.sh` before quoting a Lin number.
+Lin is not in this table: measure it with `LANGS=lin benchmarks/compare/raptor/bench.sh` (release
+compiler and runtime; method in `docs/PERFORMANCE.md`).
 
 ### Correctness gate (all languages agree)
 
@@ -65,8 +64,6 @@ work:
   perf-tuned Rust port could close this, but the goal was a faithful 1:1 port.)
 - **Python** is the slowest of the fast four (~5–7× Go on setup, ~3.5× on query) —
   expected for CPython on an allocation- and dict-heavy workload.
-- Lin is not in this table; measure it with `LANGS=lin benchmarks/compare/raptor/bench.sh` (see `docs/PERFORMANCE.md` for the method).
-
 ## Reproducing
 
 ```bash
@@ -88,6 +85,6 @@ Each language's `bench` entry point:
 - go:     `go run ./cmd/bench [dataDir]`
 - rust:   `cargo run --release --bin bench -- [dataDir]`
 - python: `python3 bench.py [dataDir]`
-- lin:    `target/release/lin run bench.lin` (or build it; data dir hardcoded)
+- lin:    `target/release/lin run lin-manually-typed/src/bench.lin` (data dir hardcoded)
 
 All emit the same `LOAD/PREP/GROUP/RANGE/DIGEST` line format, which `bench.sh` parses.

@@ -67,8 +67,7 @@ val processLinks = (text: String): String =>
       val linkText = before.substring(open + 1, before.length())
       val url = substring(after, 0, close)
       val rest = after.substring(close + 1, after.length())
-      val tail = processLinks(rest)
-      "${prefix}<a href=\"${url}\">${linkText}</a>${tail}"
+      "${prefix}<a href=\"${url}\">${linkText}</a>${processLinks(rest)}"
 
 // Inline code spans: wrap `code` in <code>…</code>, escaping the code's content so
 // characters like < and & render verbatim. Done separately from wrapAlternating so the

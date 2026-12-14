@@ -2,8 +2,8 @@
 
 How Lin's performance is measured, the optimisations and representation techniques the compiler and
 runtime use, the approaches that were measured and rejected, and where Lin stands against other
-languages. Performance-motivated ADRs live here under their stable numbers; the index of all ADRs is at
-the top of [`DECISIONS.md`](DECISIONS.md). The pass mechanics are in [`COMPILER.md`](COMPILER.md) and
+languages. Implementation ADRs (representation, ownership, the passes and the verifiers that keep them sound) live here
+under their stable numbers; [`DECISIONS.md`](DECISIONS.md) lists where every ADR number went. The pass mechanics are in [`COMPILER.md`](COMPILER.md) and
 the heap layouts in [`MEMORY_MANAGEMENT.md`](MEMORY_MANAGEMENT.md).
 
 The one-line summary: typed, statically shaped Lin compiles to code at or near Rust and Go speed;
@@ -115,11 +115,41 @@ bugs that suites miss; keep one for any change to `is` on `T | Null`.
 
 ## 2. Optimisation catalogue
 
-Entries without an ADR are short; "where" is the crate and file. Effects are the durable headline
-figures, measured as in §1.2.
+Every distinct technique the compiler and runtime apply, grouped by area. Implementation ADRs have a
+heading; other techniques are table rows giving what the technique does, where it lives, the PR (`#NNN`) or
+commit that introduced it, and the headline effect where one is durable. Follow-up and fix commits are folded
+into the technique they belong to. Pass mechanics are in `COMPILER.md`.
 
-### 2.1 Representation
+### 2.1 Representation of values
 
+#### ADR-069: Representation is determined by the type
+
+**Context.** Representation used to be a flow-sensitive fact (ADR-062): packed where provably safe, a boxed
+string-keyed object elsewhere, reconciled per occurrence. Every boundary between the two produced another
+reconciliation bug and the work never converged (ADR-063, the end-to-end variant, measured 1.8–3.5x slower).
+
+**Decision.**
+1. A record is always a packed struct (ADR-057) with constant-offset fields; it keeps reference semantics.
+2. In a dynamic or union slot a record is boxed by pointer as `TAG_RECORD` and dispatched on the runtime tag;
+   `match … is T` narrows to the typed pointer. It is never converted to a map on the way.
+3. Unions of records have physical forms: `R | Null` a nullable pointer (ADR-095), tagged unions `SumNode`s
+   (ADR-064).
+4. `AnyVal` (formerly `Json`) cannot hold a handle or function, so no handle ever needs a dynamic encoding.
+5. Genuinely dynamic string-keyed objects are hashed `LinMap`s (`TAG_MAP`); the association-list `LinObject` is
+   gone.
+
+**Consequences.** The reconciliation problem was deleted rather than patched; `repr.rs` keeps a small carry-class
+analysis for sum nodes, nullable forms and tail-call coercions, checked by ADR-109. Measured on RAPTOR the reset
+was at parity: representation was a small share of the time; the value is architectural.
+
+**Rejected.** Hardening the flow inference; a top type that can hold handles (unsound for RC, identity and
+serialisation); a tracing GC to absorb the allocation traffic.
+#### ADR-088: Records are never string-keyed maps
+
+No path turns a packed record into a `LinMap`. A record in any dynamic slot is `TAG_RECORD`; consumers that need
+field names (printing, JSON, equality, transfer, HTTP) walk the record's named descriptor. `TAG_MAP` always means a
+real dictionary or dynamic JSON object. Enforced by debug assertions in the array converters and by
+`sealed::repr_invariant_tests`.
 #### ADR-015: Unboxed scalar representation
 
 Numeric and boolean types are bare LLVM scalars (`Int32` → `i32`, `Float64` → `double`, `Boolean` → `i1`);
@@ -127,7 +157,6 @@ arithmetic, comparisons and calls on them involve no boxing. Strings, arrays, re
 pointers to refcounted heap objects. Only union-, `AnyVal`- and generically typed values use a
 `TaggedVal*` box (16 bytes: tag + payload). This is what the type checker buys: a tree-walking interpreter
 boxes everything and is typically 50–200x slower.
-
 #### ADR-040: Flat scalar arrays
 
 An array whose element type is a fixed-width scalar (`Int8`…`UInt64`, `Float32`, `Float64`) is a packed
@@ -136,7 +165,6 @@ chosen statically (`is_flat_scalar` in codegen, which must match the runtime's f
 the tagged form happen only where a flat array meets a dynamic context (`lin_flat_to_tagged_*`), and
 `concat`/`slice`/`append` preserve the flat form. In-place iteration over packed arrays without
 materialising them measured about 4.5x.
-
 #### ADR-057: Sealed records: packed struct layout
 
 A record is a packed struct `[u32 rc | u32 size | heap_desc | named_desc | fields…]`: scalars inline at
@@ -148,11 +176,10 @@ never reinterpreted.
 
 Measured against the same code typed `AnyVal`: about 83x on an access-bound scalar-record loop, about 4x
 on the `records` workload. At first only named records were sealed; the representation reset made every
-record packed (ADR-069, ADR-118, ADR-121 in `DECISIONS.md`).
+record packed (ADR-069 above; the user-visible rules are ADR-118 in `DECISIONS.md`).
 
 **Rejected.** Sealing by shape regardless of naming (later done, once boxed fallbacks were removed);
 an opt-in `sealed` keyword; reinterpreting a wider value in place (unsound under width subtyping).
-
 #### ADR-105: Record arrays are pointer-backed; the inline form is produced only by `frozen()`
 
 `R[]` is a pointer-backed array (`elem_tag` 0xFD): elements are shared records, so `rows[i]["f"] = v`
@@ -164,7 +191,6 @@ The columnar (0xFC) layout and the compile-time decision to build 0xFE arrays we
 any benchmark (programs build arrays store-then-push), the compile-time inline flag gave arrays value
 semantics contrary to the spec, and every array consumer carried an arm for each. Columnar may return as an
 explicit opt-in; inline arrays of immutable records were re-measured since and parked (§3).
-
 #### ADR-064: Unboxed sum types (`SumNode`)
 
 A union of at least two packed records sharing a distinct string-literal discriminant is a heap `SumNode`
@@ -180,7 +206,6 @@ Sum arrays store packed nodes and read them without allocating (380 → 41 ms on
 
 **Lesson.** ASan-green is not correct for representation changes: two of the bug classes found here were
 logic errors visible only on build-and-return and store-and-read-back shapes.
-
 #### ADR-095: Nullable records are one raw pointer
 
 `R | Null` for a packed record `R` (including the self-recursive form `Tree | Null`) is a raw nullable
@@ -190,7 +215,6 @@ same paths, a literal checked against `R | Null` is built packed, `match` over `
 pointer (a recursive traversal is O(n)), and equality against `null` is a pointer test. Folded from
 ADR-067: an *untagged* raw pointer escaping to dynamic consumers was unsound; the rule that made it sound is
 that every crossing to a `TaggedVal*` converts, keyed on the proven representation.
-
 #### ADR-099: `S | Null` is a nullable `*SumNode`
 
 A value of type `S | Null` (`S` an eligible sum) is a raw `*SumNode` or null (`Layout::NullableSumNode`):
@@ -202,7 +226,6 @@ reads it at its stored sum type, so hot recursive walks stay free. Before this, 
 materialised the child subtree (O(n·depth)); after, the nullable walk costs the same as the non-nullable
 one. (Folded from ADR-098: a slot-only stage was not viable, and the ASan CI leg had to instrument
 generated code with the mimalloc-free runtime to see heap misuse.)
-
 #### ADR-100: Nullable sum children are inline slots
 
 A variant field `E | Null` naming the sum itself is an 8-byte nullable `*SumNode` slot: constructed by
@@ -211,7 +234,6 @@ registry (persisted in `TypedModule.sum_aliases`, restored on cache hits) tells 
 from a variant record's own alias. Drops recurse directly to depth 64 and hand deeper subtrees to an
 iterative loop, so deep trees drop in constant stack without slowing shallow ones. A depth-22 tree with
 nullable children went from about 10x the time and 8x the memory of the non-nullable tree to parity.
-
 #### ADR-101: Nullable record fields in sums; un-narrowed sum reads
 
 A `P | Null` record field inside a variant is a nullable record slot, including a variant's own
@@ -219,39 +241,106 @@ A `P | Null` record field inside a variant is a nullable record slot, including 
 un-narrowed sum value is a tag test plus a constant-offset load (a `SumTagEq` chain over the variants that
 have the field), not a materialisation of the receiver. Un-narrowed reads over a depth-16 tree went from
 seconds to milliseconds.
+#### ADR-139: Runtime functions returning records build them in the caller's layout
 
-#### Other representation techniques
+A call to an `import foreign "lin-runtime"` declaration whose return type is `R`, `R[]`, `R | Null`, `R | Error` or
+`R | Null | Error` (R a packed record) passes two hidden trailing arguments, the record's named and heap
+descriptors, so the runtime builds the record in codegen's layout (`regex` matches, `fs.stat`, HTTP responses)
+instead of returning a map. The runtime builder faults on a field mismatch, so the Lin and Rust definitions cannot
+drift silently.
 
-| Technique | Where | Effect |
-|---|---|---|
-| Keep-packed boxes: a record or sum node in a union/`AnyVal` slot is boxed by pointer (`TAG_RECORD`, `TAG_SUMNODE`), same-layout records alias instead of copying | codegen `boxing.rs`, `Type::union_keep_packed_record_safe` | removed a whole-graph materialisation per iteration in RAPTOR's hottest loop |
-| Flat nullable scalars: `Scalar \| Null` held as `{ i1, i64 }` when every def and use allows it | `lin-ir/src/repr.rs` (`mark_flat_nullable`) | no box per optional scalar |
-| Register pair for `Scalar \| Object` (`Int64 \| Error`): `{ i8 tag, i64 payload }`, owning only when it holds the object | `lin-ir/src/flat_box.rs` | the scalar case allocates nothing |
-| Integer-literal unions as 4-byte `i32` record slots (`Type::is_pure_int_lit_union`) | codegen `types.rs` | let RAPTOR's `RouteScanner` pack; −12% GROUP |
-| Typed maps: SwissTable `LinMap`; integer keys stored raw (dense layout for unsigned keys); flat-scalar values stored inline in the slot, no box | `lin-runtime/src/map.rs`, codegen | O(1) vs the deleted O(n) association list (100–490x at 10k–80k keys); no value RC for scalar maps |
-| Immortal constants: string literals as rodata `LinString`s, read-only scalar tables and empty array literals as constants, static closures, cached small-int and one-character strings | codegen `literals.rs`, runtime | no runtime call or allocation per literal use |
-| Copy records (ADR-147) and literal-union erasure (ADR-148) | §2.5 | |
+#### Representation techniques
+
+| Technique | Where | Introduced | Effect |
+|---|---|---|---|
+| **Keep-packed boxes.** A record or sum node in a union or `AnyVal` slot is boxed by pointer (`TAG_RECORD`, `TAG_SUMNODE`) instead of materialised as a map; readers dispatch on the tag | codegen `boxing.rs`, `Type::union_keep_packed_record_safe` | `81052a96`, `9b722eb1` | removed a whole-record materialisation per iteration in RAPTOR's hottest loop |
+| **Same-layout records alias.** A boxed record whose named descriptor is the target's is retained, not projected; across the closure ABI and in partial application too | codegen `sealed_project_from_hint` | #628, `a5bee534` | |
+| **Tagged slots.** Fields of any union, `AnyVal`, function or handle type are 16-byte inline `TaggedVal`s, so every named record packs; concrete scalars, strings, arrays and maps are stored into them inline | codegen `store_field_slot` | #622, ADR-118 | `record_nullable_fields` −41%, dijkstra −17% |
+| **Integer-literal unions as `i32` slots** (`DayOfWeek`), and direct GEP indexing of `{ IntLitUnion: V }` records | codegen `types.rs` | `43eec071`, `7edf9d5e` | RAPTOR GROUP −12% |
+| **Literal-union erasure** (ADR-148) | `lin-ir/src/lit_erase.rs` | #934 | |
+| **Flat nullable scalars.** `Scalar \| Null` held as `{ i1, i64 }` when every def and use allows it; a scalar-or-null function returns the pair; `Scalar \| Null` map entries are read without a box | `lin-ir/src/repr.rs` (`mark_flat_nullable`), codegen | `f45d1660`, `cc5b868d` | no box per optional scalar |
+| **Register pairs for `Scalar \| Object`** (`Int64 \| Error`): `{ i8 tag, i64 payload }`, owning only when it holds the object; pairs merge as scalars and records enter a pair without a box | `lin-ir/src/flat_box.rs` | #850, #911 | the scalar case allocates nothing |
+| **Self-recursive named records pack** (`Tree = { …, "l": Tree \| Null }`) | `lin-check`, codegen | `64119622` | |
+| **Recursive sum descriptors.** A field typed as a recursive sum uses the sum's own descriptor; the two spellings of a recursive sum share one; a recursive sub-union shares its parent's node layout, so narrowing to it is an alias | codegen | `ec4e94d3`, #830, #805 | |
+| **Tagged-slot fields in sum variants** | codegen, runtime `sumnode.rs` | #738 | |
+| **Sum children stay packed** when a record holding them is materialised, and only into the sum's own recursive slot | codegen | #815, `37fff2f7` | |
+| **Sum literals built as nodes directly** when assigned to a sum-typed `var` or returned for a sum accumulator; sum-list chains build in O(1) per step | lowering `try_lower_sum_literal` | #795, #694, #217 | a 12000-node tail-call list build 20 s → 2 ms |
+| **Narrowing a sum node to a variant record copies only its own fields**; a variant record projects into a node without materialising its sum fields | codegen | `4ee67568`, `3e3cd7bc` | |
+| **Small-value caches.** Boxes of small integers (`[-128, 65536)`) and booleans are immortal and shared; `toString` of a small int returns a cached immortal string | runtime `tagged.rs`, `string.rs` | `d08e2ce5`, `bd3db6e2`, `50f40992` | ~33% fewer allocations on `map_flat_scalar` |
+| **Immortal constants.** String literals are rodata `LinString`s (no runtime call); read-only constant scalar tables and empty array literals are immortal rodata keyed by their bytes; capture-free function values are static immortal closures | codegen `literals.rs`, `data/const_data.rs` | `be8dc80d`, #769, #731, #733 | |
+| **Record field names are compile-time constants** in the descriptors | codegen | #945 | |
+| **`frozen()` repacks** pointer-backed record arrays to the inline 0xFE form and makes the graph immortal | runtime `frozen.rs` | `46cc61f7` | RAPTOR PREP ~1.7 s → ~0.96 s when the port freezes its load-once data |
 
 ### 2.2 Ownership and reference counting
 
-Reference counts are placed by the ownership insertion pass (ADR-126 in `DECISIONS.md`), Perceus-style:
-a value holds a token while live, the last use moves it, borrow-only uses need no count. The passes
-below remove or avoid what remains.
+#### ADR-126: The ownership insertion pass
 
-| Technique | Where | Effect |
-|---|---|---|
-| RC elision: drop Retain/Release pairs with no interfering instruction between them; parameter conventions (`Borrow`, `Inout`) are threaded across modules so calls into imports do not block elision | `lin-ir/src/rc_elide.rs` | −5% GROUP from cross-module conventions alone |
-| Borrowed reads: a field, element or map-get result used read-only and not escaping is a borrowed view, no clone | `rc_insert`, `rc_elide` | RAPTOR clones −53%, −8–12% |
-| Immutable globals and immutable pinned records: reads need no reference across calls and stores | `rc_insert::immutable_pinned`, ADR-146 | nbody 1319 → 779 ms (globals) |
-| Escape analysis: non-escaping all-scalar records live in an entry-block alloca with their RC deleted; non-escaping scalar `var` cells are stack slots promoted to registers | `lin-ir/src/escape.rs` | `records` 3.5 s → 0.58 s; RAPTOR GROUP −31% (loop-captured cells) |
-| Destination passing: a function returning a record it just built gets an `f$dps(dest, …)` entry writing into the caller's stack storage | `lin-ir/src/dps.rs` | interp −8% Ir |
-| Moves at last use: a last-use field value moves into a record literal; `push` of a last-use record takes over its reference | `rc_insert`, lowering | |
-| `frozen()`: immortal graphs make RC a read-only check; deep RC walks skip frozen graphs | `lin-runtime/src/frozen.rs` | |
-| Generated per-type drop and element-drop functions instead of the runtime's descriptor walk (guarded by a descriptor compare) | codegen | binarytrees −22% Ir, interp −8% |
-| LLVM-visible, non-zeroing allocation: records and sum nodes are allocated with `lin_obj_alloc` (an LLVM allocation family) and their headers written inline, so LLVM can delete dead constructions | codegen, `lin-runtime` | binarytrees −17.5% Ir |
-| Two runtime flavours: atomic counts only in programs that spawn threads; `nounwind` user functions unless they do | ADR-022, ADR-028 | plain RC on the single-threaded hot path (~4% saved) |
+**Context.** Retains and releases used to be placed by hand at about 200 lowering sites, and the recurring bug was a
+hand-placed decision disagreeing with codegen or the conversion table.
 
-### 2.3 Calls, closures and control flow
+**Decision.** `lin_ir::rc_insert` (after `repr::run`, before `rc_elide`) derives all reference counting from two
+facts per instruction: what each definition gives (owned +1, a view of a parent, stable, immortal, a phi) and what
+each use does (borrow or consume). Placement is Perceus-style: an owning alias class holds a token while live; a
+non-last consuming use retains first; the last use moves the token; a borrow-only last use is followed by a
+release; a class that dies on one branch is released on that edge. A view live across a call or store pins its
+own reference unless the record is immutable (ADR-146) or the callee cannot free it. Boxed unions are modelled as
+shell plus payload, self tail calls as back edges into owned parameter slots, and function-typed parameters are
+always borrowed. A class the pass cannot model is a compile error, so there is no hand-placed fallback.
+#### ADR-041: Closures own their captures
+
+A closure environment holds one reference per heap or union capture and releases them when the closure is freed,
+driven by a static capture descriptor in the closure (also read by thread transfer). Borrowed captures dangled as
+soon as a closure outlived its scope. Copying elements out of a live array retains them; moving out of a temp
+being freed does not.
+#### ADR-083: Reference counting follows the representation, not the static type
+
+A value whose proven representation is a packed pointer (record, packed array, sum node, nullable record or sum) is
+retained and released through its own header, null-guarded, whatever the static type of the instruction
+(`Repr::is_packed_pointer()`). A packed `T` stored in a `T | Null` slot is the same pointer with a union type; the
+tagged-box path would read its refcount word as a tag.
+#### ADR-114: Captured `var` cells are refcounted
+
+A heap `var` cell is `[rc | size | drop_fn | value]`. Its creator and every closure that may outlive it hold a
+reference; the last one runs a generated per-type drop. A closure capturing a cell is not thread-transferable. A
+closure stored in the `var` it captures is a cycle and leaks.
+
+#### Elision and avoidance
+
+| Technique | Where | Introduced | Effect |
+|---|---|---|---|
+| **RC elision.** Retain/Release pairs with no interfering instruction between them are removed; interference uses a post-dominator walk, and any other release counts as interference | `lin-ir/src/rc_elide.rs` | `c5901a59` | |
+| **Convention-aware elision.** `Borrow`/`Inout` parameters (non-escaping array arguments, e.g. `set(arr, i, v)`) are not interference, including calls into imports (conventions threaded across modules) | `rc_elide.rs` | `a8a2b23a`, `ef05dede` | nbody 779 → 358 ms; RAPTOR GROUP −5% |
+| **Borrowed container bases.** The container of an `Index`/`IndexSet` is borrowed | lowering | `d4d0123e` | |
+| **Read-only borrowed results.** A field, element or map-get result used only for reads is a borrowed view (no clone or retain), for unions too | `rc_elide.rs`, `rc_insert` | `e97c95d0`, `a99da7de`, `049df279` | RAPTOR clones −53%, −8–12% |
+| **Immutable globals are borrowed.** Reads of a top-level `val` take no reference | lowering | `fab1fd9f` | nbody 1319 → 779 ms |
+| **Immutable pinned records** (ADR-146): borrowed reads need no reference across calls | `rc_insert::immutable_pinned` | #906 | |
+| **A sealed array passed through as `AnyVal[]`** is an alias, not a retain/release pair | `rc_insert` | `131a9f0e` | |
+| **Moves at last use.** A packed-record literal takes over last-use field values; `push` of a last-use record takes over its reference | `rc_insert`, lowering | #794, #814 | |
+| **Escape analysis: stack records.** A non-escaping all-scalar record lives in an entry-block alloca and its RC instructions are deleted | `lin-ir/src/escape.rs` | `escape::analyze` | `records` 3.5 s → 0.58 s |
+| **Escape analysis: stack cells.** A non-escaping `var` cell, and a loop-captured scalar cell on the local-use signal alone, is an alloca promoted to a register | `escape::analyze_cells` | `e448ecb0`, `320f21cc` | RAPTOR GROUP −31% |
+| **Destination passing.** A function returning a record it just built gets an `f$dps(dest, …)` entry writing into the caller's stack storage | `lin-ir/src/dps.rs` | #806 | interp −8% Ir |
+| **Copy records** (ADR-147) | `lin-ir/src/copy.rs` | #906 | |
+| **`frozen()` is immortal**: retain/release become reads; deep RC walks skip frozen graphs | runtime | `fd549282` | |
+| **Inline RC.** Retain/release are inlined with a non-atomic hot path; inline retain of keep-packed sum elements; a closure with a plain count above one is released inline; one runtime release call per pair release site | codegen `rc.rs` | `60cdef6a`, #832, `8a632d10`, `73196ccf` | |
+| **Leaf release fast paths** for arrays and maps, with the drop out of line; split fast paths for tagged release and clone | runtime | #362, #421 | |
+| **Two runtime flavours.** In a program that spawns threads, each top-level value's graph is promoted once to *shared* (an atomic count word) and `lin-runtime-shared` is linked; every other program links the plain archive, which has no shared paths | `lin-runtime` feature `shared-rc` | #673 | about 4% on RC-heavy single-threaded code |
+| **Dead boxed-union results.** A statement-position `match`/`if` no longer boxes arm values nobody reads | `lin-ir/src/dead_union_result.rs` | `10307620` | |
+
+### 2.3 Allocation and memory layout
+
+| Technique | Where | Introduced | Effect |
+|---|---|---|---|
+| **mimalloc** is the default allocator; ≤ 8-byte-aligned layouts call `mi_malloc`/`mi_zalloc` directly | `lin-runtime` | `8baa04ca`, #361 | RAPTOR LOAD −42% |
+| **LLVM-visible raw allocator.** Records and sum nodes are allocated by `lin_obj_alloc` (an LLVM allocation family) with the header written inline, so LLVM forwards the count store and deletes dead constructions | codegen, runtime `sealed.rs` | #734 | binarytrees −17.5% Ir |
+| **No zeroing.** Construction writes every byte itself; map slot tables and slice storage are not zeroed; runtime-built blocks use `alloc_zeroed` | codegen, runtime | #734, `2da467fb`, `73dcc5ca`, #364 | |
+| **Closure and environment in one block** | codegen `call.rs` | `fd9a96c9` | |
+| **Static heap descriptors** passed to record-array allocation | codegen | #619 | |
+| **Generated drop functions** per record layout and sum type, and per-layout element-drop loops for record arrays, instead of the runtime's descriptor walk | codegen | #632, #798 | binarytrees −22% Ir |
+| **Bounded-recursion drops.** Children are released recursively to depth 64, deeper subtrees by a cold iterative loop | runtime | #278 | constant stack without the iterative cost on shallow trees |
+| **Map value unboxing.** Homogeneous `LinMap`s store 8-byte payloads; mixed maps keep 16-byte `TaggedVal`s | runtime `map.rs` | `e0f76ff3`, `c4a19fc8` | no value RC for scalar maps |
+| **Array length preallocation**: `reduce`/`map` over range sources count and preallocate | lowering | #793 | |
+
+### 2.4 Calls, closures and combinators
 
 #### ADR-016: Tail calls by loop transform
 
@@ -260,13 +349,18 @@ header; `mem2reg` turns the slots into phis, giving a native loop in constant st
 §28.3). Mutual tail recursion is not optimised. The tail position is marked by the checker (`is_tail`).
 
 **Rejected.** A trampoline: a heap allocation per call and more call-site machinery.
-
 #### ADR-019: Iterators and inline `for` loops
 
 `for` over an array is an inline index loop; `range(a, b).for(f)` fuses into an `i32` counter loop
 (`lower_range_for`) with no iterator allocated; a literal lambda body is spliced into the loop rather than
 called. A general `Iterator` is a runtime struct driven through its protocol functions.
+#### ADR-043: Generics are specialised in the importing module
 
+A call to a generic function from another module clones the generic body out of that module's typed IR,
+substitutes the concrete types, re-homes it into the caller's module (body slots remapped, free references
+rewritten to imports, intrinsics or foreign bindings of the source module) and emits a native local
+specialisation. Only the importer has both the body and the concrete types; the imported module's compilation and
+cache entry are untouched. Imported modules keep their generic originals so a boxed fallback always exists.
 #### ADR-044: Generic combinators and literal-lambda inlining
 
 `map`/`filter`/`reduce` are generic (`map<T, U>(arr: T[], f: (T) => U): U[]`), so a monomorphic call site
@@ -280,7 +374,6 @@ source); `map` moves its fresh results.
 Measured about 10x at `-O2` on `array_pipeline`; the `pipeline` workload runs in tens of ms where Rust,
 Go and Node materialise every stage. The win comes from removing the closure call: LLVM cannot elide the
 boxed closure ABI's per-element allocation and indirect call.
-
 #### ADR-065: One combinator loop emitter, flatMap fusion, lambda-set devirtualisation
 
 - `emit_combinator_loop` (`lin-ir/src/lower/combinator.rs`) is the single counted-loop scaffold for every
@@ -295,37 +388,108 @@ boxed closure ABI's per-element allocation and indirect call.
 The ownership-convention part of this ADR (`Convention` facts consumed site by site) is superseded by the
 ownership insertion pass (ADR-126); `LIN_OWNERSHIP_SHADOW` remains as a report-only check.
 
-#### Other call and control-flow techniques
+#### Call and combinator techniques
 
-| Technique | Where | Effect |
-|---|---|---|
-| Monomorphisation of generics, including `Number` (ADR-014) and imported generics (ADR-043) | `lin-ir/src/monomorphize.rs` | native code per type, no boxing |
-| Typed closure entry: closures over scalar, `String` and packed-record signatures carry a second entry taking raw arguments; anonymous closures return raw scalars or owned strings | codegen `call.rs`, `lin-ir/src/unbox_closure_ret.rs` | 2 → 0 allocations per call for `(Int64) => Int64` |
-| A capture-free local function is called by name, not through a closure | lowering | |
-| Native specialisations of `sortBy`/`minBy`/`maxBy`/`partition`/`sort`/`groupBy`/… over record arrays; `sortBy` as a runtime index sort | stdlib + lowering | |
-| Bounds-check elision: forward dataflow proves `0 <= i < len` and emits a plain load | `lin-ir/src/bounds_elide.rs` | nbody −10% |
-| Positive-only indexing: a negative index is out of bounds (`arr[-1]` faults; use `.at(-1)`), so a check is one unsigned compare | codegen, runtime | |
-| Unchecked sum-array reads where the array provably holds only packed nodes | `lin-ir/src/array_form.rs` | bytecode 35 → 25 ms |
-| Module `var`s kept in registers across loops that only call the runtime | codegen | |
-| Redundant-read elimination, box/unbox cancellation, narrow-then-rebox cancellation, dead boxed-union results, pure-value sinking | `redundant_read.rs`, `box_unbox_elide.rs`, `union_roundtrip.rs`, `dead_union_result.rs`, `sink_pure_val.rs` | |
-| One pass pipeline for the entry module and every import (stdlib included) | `lin-ir/src/pipeline.rs` | a hot loop in an imported module −63% Ir |
-| Static `is` on unions; `is Error` as one fused inline test; typed structural equality per layout; inline compares against literals | codegen `match.rs`, `arith.rs` | `micro_record_eq` −85% Ir; optres −56% Ir |
-| Math intrinsics: `sqrt`/`abs`/`floor`/`ceil` lower to LLVM intrinsics | codegen | |
+| Technique | Where | Introduced | Effect |
+|---|---|---|---|
+| **Monomorphisation** of generics (incl. `Number`, ADR-014), and specialisation of imported generics in the importer (ADR-043) | `lin-ir/src/monomorphize.rs` | | native code per type |
+| **Typed closure entries.** Closures over scalar, `String` and packed-record signatures carry a second entry taking raw arguments | codegen `call.rs` | #683, #925 | 2 → 0 allocations per call for `(Int64) => Int64` |
+| **Raw closure returns.** Anonymous closures return raw scalars or owned strings instead of a box | `lin-ir/src/unbox_closure_ret.rs` | #733, #825 | |
+| **Callback devirtualisation.** A named no-capture callback to any generic higher-order function is substituted into a specialisation; non-generic higher-order functions are cloned per known callback; capture-free lambdas passed to repeatedly called callbacks are lifted; specs are shared by lambda identity and capped in size | monomorphizer | `8eba5dc6`, `1adae2e4`, #627 | `find`/`some` 2.5x |
+| **Literal lambdas inline** at combinator call sites, capturing ones included; bare named callbacks are eta-expanded so they take the same path; stored capturing lambdas inline too | lowering `combinator.rs` | `991859b5`, `1a69b175`, `79cb0bbd`, `4a06cab0` | |
+| **Combinator fusion.** `range().map().filter().reduce()` and record-array sources fuse into one counted loop with no intermediates; `flatMap` fuses as a nested loop | lowering `combinator.rs` | `e4f020e8`, `e3c7cebd`, `a261568b`, `599dfe20` | `array_pipeline` ~10x; `pipeline` 43 ms vs Rust 3.5 s |
+| **Range loops.** `range(a, b[, step]).for(f)` is an `i32` counter loop, also after monomorphisation | lowering `lower_range_for` | `08caa622`, `32576991`, `95bc6e24` | |
+| **`while` loops.** `while(() => Boolean)` and `.while(…)` inline into direct loops; bodies capturing a packed-array element view inline | lowering | `7d8da9fb`, `d7b341cf`, `20b2155b` | |
+| **`for`/`.for()` through the `lin_for` intrinsic** for inline dispatch | lowering | `4a7b7f59` | |
+| **Inline `entries` slot walk** for typed maps; `[k, v]` pair tuples are not allocated for destructuring callbacks | lowering `lower_entries_inline` | `db405f77`, `cfa3d5fd` | |
+| **`some`/`every`/`find` as intrinsics** (no `while` thunk) | stdlib, lowering | `46527cf5` | RAPTOR PREP 41 s → 10 s at the time |
+| **Heap-accumulator `reduce` inlined** (map/object accumulator through a phi loop) | lowering | `af08bb7e` | RAPTOR −3.5% |
+| **Packed-array views.** `for`/`length`/`map`/`reduce`/`some`/`every`/`join` read fields in place from packed record arrays; `arr[i]["f"]` is one fused read for packed and boxed arrays | lowering, codegen `SealedArrayFieldGet`, `BoxedArrayFieldGet` | `a28c1097`, `ca5832ea`, `a7ea9daa`, `0c914f93`, `f93ebd0e`, `4de24771` | in-place iteration ~4.5x |
+| **Native record-array specialisations** of `sortBy`, `minBy`, `maxBy`, `partition`, `sort`, `reverse`, `unique`, `take`, `drop`, `filter`, `slice`, `chunk`, `groupBy`; pointer-copy slice/copy | stdlib + lowering | #838, #927, #926, #625 | |
+| **Sorting.** `sortBy` sorts a key array by a runtime index sort (no closure call per comparison; direct compare for uniform numeric keys, `i64` keys kept); `minBy`/`maxBy` are typed folds; literal comparators get an inline unboxed merge sort | runtime, lowering | #678, #720, #629, #732, `7d47ec83`, `98df4f97` | |
+| **Typed `sum`/`product`** overloads | stdlib | #732 | |
+| **Capture-free local functions are called by name**, with their declared return | lowering | #869 | |
+| **Direct dispatch of `find`/`some`/`every` with bare-function predicates** | lowering | `c6146e27` | |
 
-### 2.4 Runtime and strings
+### 2.5 Indexing, bounds and loops
 
-| Technique | Where | Effect |
-|---|---|---|
-| mimalloc is the default allocator (`mimalloc-allocator` feature) | `lin-runtime` | RAPTOR LOAD −49% |
-| SwissTable `LinMap` with control-byte probes, inline capacity check, scalar fast paths | `lin-runtime/src/map.rs` | ~17% on hot small maps |
-| The string hash is cached in the `LinString` header and checked before `memcmp` | runtime, codegen | RAPTOR −25% |
-| Strings parsed from CSV are interned in a thread-local table, so equal keys are the same object and compare by pointer | `lin-runtime` | RAPTOR GROUP −22% |
-| Cached ASCII state makes `charCode`/`at`/`length` O(1) on ASCII strings | runtime | |
-| Map-key fusion: a substring used only as a map key is looked up from the source bytes; `m[k] = f(m[k])` is one upsert probe (string and integer keys) | `lin-ir/src/substr_map_fuse.rs`, `getset_map_fuse.rs` | knucleotide 216 → 115 ms |
-| Single-allocation typed interpolation; digit writes straight into the buffer | runtime `strbuf` | |
-| Open-coded array length, flat push and tagged-slot stores | codegen | |
+| Technique | Where | Introduced | Effect |
+|---|---|---|---|
+| **Inline flat-array reads** instead of runtime accessor calls; the bounds check is one unsigned compare | codegen `data/index.rs` | `4905054c`, `b9829914` | |
+| **Inline flat-array push and set**, guarded on a non-null array of the exact width | codegen `data/array.rs` | `bf31df1f`, #623 | |
+| **Open-coded array length** as a TBAA-tagged header load | codegen | #616 | |
+| **Bounds-check elision.** A forward dataflow proves `0 <= i < len` (also for `arrayAllocateFilled` lengths and range-for reads, with IRCE) and emits a plain load; this lets LLVM vectorise flat loops | `lin-ir/src/bounds_elide.rs` | `7bc94d4e`, `7dd2883f`, `bb36459b`, `ef1ce4ac` | nbody −10% |
+| **Cold out-of-bounds paths** are `noreturn` and TBAA-tagged so LICM hoists around them | codegen | `ede1f22a` | |
+| **Positive-only indexing.** A negative index is out of bounds for reads and writes (`arr[-1]` faults; `.at(-1)` counts from the end), so a check is one unsigned compare | codegen, runtime | `65d951ec`, #909 | |
+| **Unchecked sum-array reads** where the array provably holds only packed nodes (literals, `map`/`push` builds, locals, module literals read by index, arrays handed only to read-only callees) | `lin-ir/src/array_form.rs` | #918 | bytecode 35 → 25 ms |
+| **Keep-packed sum arrays.** Sum array elements are stored as packed nodes, read zero-copy and inline, retained inline; assigning a node into a sum array keeps it packed | codegen, runtime | #680, #849, #832, #823 | `Shape[]` read+match 380 → 41 ms |
+| **Inline array case of an `AnyVal` integer index** | codegen | `56e4ded2` | |
+| **Module `var`s in registers.** Module vars are internal globals and `main` is `norecurse`, so LLVM localises vars only `main` touches and keeps them in registers across loops that only call the runtime | codegen | `4dd2bfce`, #863 | |
+| **Redundant-read elimination** for `Index`/`FieldGet` (escape-gated CSE; scalar-nullable map reads included) | `lin-ir/src/redundant_read.rs` | `e29e288c`, #193 | |
+| **Box/unbox cancellation** peephole | `lin-ir/src/box_unbox_elide.rs` | `a92c31a6` | |
+| **Pure-value sinking** into the one branch that uses it | `lin-ir/src/sink_pure_val.rs` | `02b58f1a` | |
+| **One pass pipeline** for the entry module and every import, stdlib included | `lin-ir/src/pipeline.rs` | #827 | a hot loop in an imported module −63% Ir |
 
-### 2.5 Whole-program facts
+### 2.6 Strings
+
+| Technique | Where | Introduced | Effect |
+|---|---|---|---|
+| **Cached string hash.** The FNV-1a hash lives in the `LinString` header (shared between runtime and literal emitter); codegen loads it and hash-gates `memcmp` | runtime, codegen, `lin-common` | `94b3ca7b`, `9ddcf6b6` | RAPTOR −25% |
+| **Cached ASCII state** in the hash word makes `charCode`/`at`/`length`/`slice` O(1) on ASCII strings (amortised, tracked for several strings) | runtime `string.rs` | #620, `b61d8c79`, `92c0f79e` | |
+| **Word-at-a-time hashing and ASCII scans**; `length` counts codepoints eight bytes per step | runtime | #745, #824 | |
+| **Interning.** String literals are immortal; CSV field strings are interned in a thread-local table so equal keys compare by pointer; one-character and ASCII `charAt`/`at` strings are shared immortals | runtime | `42da6a14`, `9ab457a6`, #837, #421 | RAPTOR GROUP −22% |
+| **Inline compares against literals**; `lin_string_eq` marked read-only | codegen | #618 | |
+| **Interpolation in one allocation.** Interpolation is one `lin_string_build_n` call; typed parts are sized by digit count and formatted straight into the result; `xs.map(f).join(sep)` fuses into one buffer | lowering, runtime `strbuf` | `25dadf10`, #735, `3d43340a`, `b33dcd1a`, `27550dba` | |
+| **Direct digit writes** (`lin_strbuf_push_i64`), float formatting through a stack buffer, a display stringifier into one buffer | runtime | #868, `e14223a7`, `8834758a` | |
+| **One-pass intrinsics** for `utf8Bytes`, `fromCodePoints`, `tryParseInt32`/`Float64`; O(1) `byteAt`; `split` without a boxed iterator | runtime | `10b2339e`, `bb365056`, `6a506cf5`, `b8be27f1`, `f628bb20` | |
+
+### 2.7 Maps
+
+| Technique | Where | Introduced | Effect |
+|---|---|---|---|
+| **SwissTable `LinMap`** with control-byte probes, hash-filtered key compares, `INITIAL_CAP` 8 | runtime `map.rs` | `5a7632a0`, `819a7e1b` | ~17% on hot small maps |
+| **Integer keys** stored raw; dense array representation for unsigned keys; folded-multiply int hash; int get without thread-local access | runtime | `cf213742`, #745 | |
+| **Fast paths**: inline first-probe get for string keys with an inline literal/pointer-equal key check, inline capacity check with a cold grow path, scalar set fast path, string values taking the set fast path | codegen, runtime | `6a056526`, `ce7e5169`, #617, #745, #867 | |
+| **Map-key fusion.** A substring used only as a map key is looked up from the source bytes | `lin-ir/src/substr_map_fuse.rs` | `76bb5cff` | knucleotide 216 → 159 ms |
+| **Get-then-set fusion.** `m[k] = f(m[k])` is one upsert probe for string and integer keys | `lin-ir/src/getset_map_fuse.rs` | `cb878d6d`, #755, #787 | knucleotide 159 → 115 ms |
+
+### 2.8 Records and sums: operations
+
+| Technique | Where | Introduced | Effect |
+|---|---|---|---|
+| **Constant-offset field reads** everywhere a record is statically typed, including `TAG_RECORD` projections and nested reads | codegen | `57dacb04`, `79c5e0c5`, `fbcb35c9`, `151aef51` | RAPTOR PREP −42% (`151aef51`) |
+| **By-name field access** on records and sum nodes through descriptors, for dynamic consumers, without materialising | runtime `sealed.rs`, `sumnode.rs` | `f1a05e8a`, `2de32d2c` | |
+| **Typed structural equality.** One generated compare per record layout and sum type (scalars first, recursion bounded), same-layout packed records compared in place in `lin_tagged_eq`, union-vs-literal as a tag test plus inline compare | codegen | #675, #818 | `micro_record_eq` −85% Ir |
+| **Static `is`.** Tests decided by the static type emit no runtime probe; `is T` on `R \| Null` is a pointer test; redundant `is`/null checks are elided; scalar-scrutinee literal matches compare natively; pattern literal constraints compare inline | codegen `match.rs`, lowering | #911, `2be0b77c`, `f12e4a56`, `6420c5ed`, #679 | |
+| **Fused `is Error`.** A discriminant object test is one inline tag test plus one compare per discriminant; narrow-then-rebox of a union member cancels | codegen, `lin-ir/src/union_roundtrip.rs` | #821 | optres −56% Ir |
+| **Checked `AnyVal` unboxing kept cheap.** The primary tag is tested inline (Float32 too); a match arm whose `is` test already proved the kind skips the check; `lin_anyval_expect` is marked as not clobbering memory | codegen | `048cac4e`, `9e5a5ad3`, `63cdce05` | |
+| **Runtime-built records** are packed straight from field values, in the caller's layout (ADR-139) | runtime | `059f1157`, #530 | |
+
+### 2.9 Code generation and linking
+
+| Technique | Where | Introduced | Effect |
+|---|---|---|---|
+| **Internal linkage** for user functions; `nounwind` unless the program spawns threads | codegen | `0370efdb`, `d7b63895` | |
+| **Memory-effect attributes** on runtime declarations; module-local inlinable bodies for `lin_get_tag`/`lin_unbox_*` | codegen `runtime.rs` | `4f81326f`, #363 | |
+| **`alwaysinline` small leaf user functions** (never on recursion cycles) and box/dispatch shims; mid-body allocas hoisted to the entry block | codegen | `cb68de94`, `fc9eba70` | |
+| **Immutable top-level `val` globals** are interned constants GlobalOpt can fold | codegen | `b0977c6d` | |
+| **Math intrinsics.** `sqrt`/`abs`/`floor`/`ceil` lower to LLVM intrinsics | codegen | `ffe4991e` | nbody −5% |
+| **Stable layout.** Functions and non-fallthrough blocks are aligned to 64 bytes (`LIN_LAYOUT_FLAGS`), so timings do not depend on where the linker places code | codegen | #322, #365 | |
+| **Dead-code stripping** at link (`--gc-sections` / `-dead_strip`); the bundled musl runtime archive is shrunk | `lin-compile` | `3c392575`, #72 | test-suite link 109 s → 22 s |
+| **Profile-guided optimisation**, opt-in (`LIN_PGO_GEN=1`, `LIN_PGO_USE=<profdata>`) | `lin-codegen` | `16a94cf6` | |
+
+### 2.10 Runtime, stdlib and tooling
+
+| Technique | Where | Introduced | Effect |
+|---|---|---|---|
+| **CSV loading.** Unquoted bytes bulk-copied, field buffers pooled, intern table borrowed once per row, string maps committed up front, unused columns skipped, header keys interned | runtime, `std/csv` | `4c277336`, `840284d7`, `c3137b30`, #867, `0acff3a0`, `5bcafebd` | |
+| **Algorithmic stdlib fixes.** csv scanners O(N²) → O(N), `buildQuery` via `join`, `chunk` via `slice`, `sliding` O(w), `unique` single probe, `append`/`prepend`/`groupBy` as runtime intrinsics | stdlib | `90406c8c`, `5961181b`, `baa5fc2a`, `673951df`, `d8e50b0e`, `3ee9c9f6` | csv ~60x on large input |
+| **Faster `fromJson`.** Map values validated by a slot-table pass, union probes without path clones, object fields read by byte key | runtime `decode.rs` | #217, `a0dae76f`, `9c7a72a4` | `micro_fromjson_map` −41% |
+| **Threads.** Scalar worker replies and cached-box messages cross threads without a copy | runtime | #449 | |
+| **`std/datetime`** day-of-year from a month table | runtime | `9c93a602` | |
+| **Tooling.** `lin test` compiles test files in parallel; the language server keeps checked imports and analyses cached across edits; the checker skips speculative re-checks of context-independent map spreads | `lin`, `lin-lsp`, `lin-check` | `2731d407`, `7c4a3923`, `1cf43bbc`, #54 | |
+
+### 2.11 Whole-program facts
 
 #### ADR-146: Record immutability is inferred whole-program
 
@@ -353,7 +517,6 @@ no gain, and unsound once a callee is inlined into a loop that rebuilds the reco
 
 **Open.** Making mutation opt-in on the type (`mut`) is undecided, and must be decided before a layout's
 *representation* depends on the fact (see the inline-array result in §3).
-
 #### ADR-147: Immutable all-scalar records are held by value
 
 **Context.** A small all-scalar record (an instruction, a point, a `{ found, index }` result) was always a
@@ -377,7 +540,6 @@ wherever it is kept (stored into an array, record, closure or box).
 **Effect.** `bytecode` −15% wall (no count per fetched instruction); a two-field record returned through a
 recursive function 5.6x with no allocation; other workloads generate identical IR. `LIN_COPY_REPORT=1`
 names the use that keeps a value a reference.
-
 #### ADR-148: Literal unions are held as `Int32` / `String`
 
 **Decision.** After type checking, a union made only of integer literals (each fitting `Int32`) becomes
@@ -409,13 +571,51 @@ new carrier type and table-driven printing, JSON and equality in the runtime (#9
 
 #### Other whole-program facts
 
-- **Return aliasing** (`lin-ir/src/box_shell.rs`): whether any function of the program may return an alias
-  of its union parameter, computed over all modules before any is finished; when none can, an indirect
-  call's union result is known fresh and guarded shell frees disappear.
-- **Callers visible** (`PassSet::callers_visible`): in the entry module every call is visible, so argument
-  facts (non-negative indexes for bounds elision) can be derived from call sites.
-- **Array form** (`array_form.rs`, §2.3) and **destination passing** (`dps.rs`, §2.2) are proved over the
-  module from what it shows.
+- **Return aliasing** (`lin-ir/src/box_shell.rs`): whether any function of the program may return an alias of its
+  union parameter, computed over all modules before any is finished; when none can, an indirect call's union result
+  is known fresh and guarded shell frees disappear (a record round trip of a union parameter is not an alias, #467).
+- **Callers visible** (`PassSet::callers_visible`): in the entry module every call is visible, so argument facts
+  (non-negative indexes for bounds elision) can be derived from call sites.
+- **Array form** (§2.5) and **destination passing** (§2.2) are proved over the module from what it shows.
+
+### 2.12 Soundness machinery
+
+Optimisations over representation and ownership are only as good as the checks that keep them sound. These make a
+wrong conversion or count a reported error instead of a use-after-free.
+
+#### ADR-109: Producer-declared representations are checked
+
+The repr pass exposes each temp's declared (producer) representation and its carry class; `declared_violations`
+asserts in every debug build that the join never changes what a producer declared. `LinFunction::user_params()` is
+the one mapping of tail-call arguments to parameters (skipping a closure's environment). Mixed-width scalar carries
+get an explicit numeric `Coerce` (folded ADR-119), so no class mixes scalar representations.
+#### ADR-110: A named conversion table
+
+Every representation-changing crossing between two static types is a named row in `lin-ir/src/lower/conv.rs`
+(`NumCast`, `IntResize`, `Box`, `Unbox`, `SealedRecordBox`, `SumReproject`, `NullableRecordProject`,
+`NestedArrayReproject`, …) returned by `conv::convert(from, to)`, and each row states the ownership of its result
+(`Value`, `Fresh`, `Borrowed`). Conversions that depend on the source temp's representation are an ordered list of
+named executors (folded ADR-112). The table is the ownership authority for conversion results (folded ADR-111); a
+boxed branch merging into a sum takes the `SumReproject` row (folded ADR-113). `LIN_CONV_DRIFT=1` checks that
+codegen performs no conversion the table does not name.
+#### ADR-116: The exact ownership verifier
+
+`lin_ir::rc_exact` models, per alias class, how many references a function holds along every path, independently of
+the insertion pass. Producers state what they give, consuming uses take one, `Retain`/`Release` adjust the count;
+it reports unowned consumes and releases, leaks, use-after-release and path-dependent counts. Checking every return
+against the held count verifies the calling convention on both sides of every call without a whole-program pass.
+`LIN_VERIFY_RC=exact` fails the build; CI runs it over the stdlib, examples, integration suite and RAPTOR tests;
+triaged open findings are in `rc_exact::KNOWN_FINDINGS`. The boundary fuzzer's leak oracle measures growth between
+1 and 4 repetitions, so one-time initialisation is not reported (folded ADR-115).
+#### ADR-122: One slot classifier, one descriptor walk, one store, one load
+
+`Codegen::field_slot` (`Scalar`, `Ptr(Str|Array|Map|Sealed|SumNode)`, `Tagged`) is the only classification of a
+record field's slot; `sealed::for_each_slot` and `sumnode::for_each_variant_slot` are the only descriptor decoders in
+the runtime (folded ADR-123); `Codegen::store_field_slot` is the only slot store (it retains the new value before
+releasing the old) and `Codegen::load_projected_field` the only projection read (folded ADR-124). A new slot class is
+a new enum variant, and every exhaustive match fails to compile until it is handled.
+
+---
 
 ---
 

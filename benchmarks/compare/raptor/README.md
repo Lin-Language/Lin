@@ -61,6 +61,7 @@ Each port has a CLI that loads the feed and plans one journey, printing the same
 | Go | `go/` | `go run ./cmd/run` |
 | Rust | `rust/` | `cargo run --release --bin run --` |
 | Python | `python/` | `python3 run.py` |
+| Lin | `lin-manually-typed/` | no single-query runner; `src/bench.lin` is the benchmark (run from the repo root with `target/release/lin run benchmarks/compare/raptor/lin-manually-typed/src/bench.lin`) |
 
 The cross-language benchmark entry points and results are in [`BENCHMARKS.md`](./BENCHMARKS.md);
 the loader semantics every port mirrors are in [`LOADER_CONTRACT.md`](./LOADER_CONTRACT.md).
