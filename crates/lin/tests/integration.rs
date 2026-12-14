@@ -14492,6 +14492,77 @@ fn test_ffi_end_to_end_c_library() {
     assert!(stdout.contains("|3,4| = 5"), "Expected '|3,4| = 5', got: {}", stdout);
 }
 
+#[test]
+fn test_ffi_string_argument_read_through_lin_h() {
+    // A foreign function receives a `String` as a pointer to the runtime string header; the
+    // `LinString` in `lin.h` must describe that layout (len and inline bytes).
+    let ws = workspace_root();
+    let lin_bin = lin_bin();
+    if !lin_bin.exists() {
+        eprintln!("SKIP: lin binary not built; run `cargo build -p lin` first");
+        return;
+    }
+    let c_src = ws.join("target/ffi_lin_h_str.c");
+    let obj = ws.join("target/ffi_lin_h_str.o");
+    let lib = ws.join("target/ffi_lin_h_str.a");
+    let lin_src = ws.join("target/ffi_lin_h_str.lin");
+    let bin = ws.join("target/ffi_lin_h_str");
+    std::fs::write(&c_src, concat!(
+        "#include \"lin.h\"\n",
+        "int32_t lin_h_str_len(const LinString *s) { return (int32_t)s->len; }\n",
+        "int32_t lin_h_str_sum(const LinString *s) {\n",
+        "  int32_t t = 0;\n",
+        "  for (uint32_t i = 0; i < s->len; i++) t += s->data[i];\n",
+        "  return t;\n",
+        "}\n",
+    )).unwrap();
+    let cc = Command::new("cc")
+        .args(["-c", "-I", ws.join("crates/lin-runtime").to_str().unwrap(),
+               c_src.to_str().unwrap(), "-o", obj.to_str().unwrap()])
+        .status();
+    if cc.map(|s| !s.success()).unwrap_or(true) {
+        eprintln!("SKIP: failed to compile C library");
+        return;
+    }
+    let ar = Command::new("ar").args(["rcs", lib.to_str().unwrap(), obj.to_str().unwrap()]).status();
+    if ar.map(|s| !s.success()).unwrap_or(true) {
+        eprintln!("SKIP: failed to create static archive");
+        return;
+    }
+    std::fs::write(&lin_src, concat!(
+        "import { print } from \"std/io\"\n",
+        "import { toString } from \"std/string\"\n",
+        "import foreign \"target/ffi_lin_h_str.a\"\n",
+        "  val lin_h_str_len: (String) => Int32\n",
+        "  val lin_h_str_sum: (String) => Int32\n",
+        "print(toString(lin_h_str_len(\"hello, world\")))\n",
+        "print(toString(lin_h_str_sum(\"AB\")))\n",
+    )).unwrap();
+    let compile = Command::new(&lin_bin)
+        .args(["build", "target/ffi_lin_h_str.lin", "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to run lin build");
+    assert!(compile.status.success(), "lin build failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new(&bin).output().expect("failed to run ffi binary");
+    assert!(run_out.status.success());
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["12", "131"]);
+    for f in [&c_src, &obj, &lib, &lin_src, &bin] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn test_ffi_string_return_type_rejected() {
+    // `String` is argument-only in a foreign signature; the checker must reject it as a return.
+    let out = run_expect_err(r#"
+import foreign "target/does_not_matter.a"
+  val make_text: (Int32) => String
+"#);
+    assert!(out.contains("illegal FFI type") && out.contains("String (argument only)"), "{out}");
+}
+
 // End-to-end richer-FFI + concurrency keystone tests: the examples/sdl/ project drives the REAL
 // SDL3 3.4.10 C ABI (SDL_Init / SDL_CreateWindow / SDL_RenderFillRect / SDL_RenderReadPixels / …)
 // against the committed REAL libSDL3.so (examples/sdl/libs/, soname chain
