@@ -1052,3 +1052,44 @@ fn test_runtime_fault_in_async_keeps_location_in_error() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout.contains(".lin:6:") && stdout.contains(": Runtime error: array index 9 out of bounds (len 3)"), "{stdout}");
 }
+
+#[test]
+fn test_runtime_fault_locations_are_per_site_not_per_shared_helper() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { map } from "std/iter"
+val first = await(async(() =>
+  val a: Int32[] = [1, 2, 3]
+  val i: Int32 = 7
+  [1].map(x => a[i] + x)
+))
+val second = await(async(() =>
+  val a: Int32[] = [1, 2, 3]
+  val i: Int32 = 8
+  [1].map(x => a[i] + x)
+))
+val third = await(async(() =>
+  val z: Int32 = 0
+  [1].map(x => x / z)
+))
+print(first["message"])
+print(second["message"])
+print(third["message"])
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&path, src).unwrap();
+    let c = lin_cmd().args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_file(&path);
+    assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
+    let out = std::process::Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert!(lines[0].contains(".lin:7:") && lines[0].ends_with("array index 7 out of bounds (len 3)"), "{stdout}");
+    assert!(lines[1].contains(".lin:12:") && lines[1].ends_with("array index 8 out of bounds (len 3)"), "{stdout}");
+    assert!(lines[2].contains(".lin:16:") && lines[2].ends_with("division by zero"), "{stdout}");
+}

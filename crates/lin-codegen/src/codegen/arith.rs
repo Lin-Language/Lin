@@ -126,9 +126,12 @@ impl<'ctx> Codegen<'ctx> {
     /// cold fault calls.
     pub(crate) fn fault_loc_arg(&self) -> inkwell::values::PointerValue<'ctx> {
         let null = self.context.ptr_type(inkwell::AddressSpace::default()).const_null();
-        let (Some(span), Some((path, text))) = (self.fault_span, self.fault_source.as_ref()) else {
+        let (Some((owner, span)), Some((path, text))) = (self.fault_span, self.fault_source.as_ref()) else {
             return null;
         };
+        if self.builder.get_insert_block().and_then(|b| b.get_parent()) != Some(owner) {
+            return null;
+        }
         let (line, col) = span.line_col(text);
         self.compile_string_lit(&format!("{path}:{line}:{col}")).into_pointer_value()
     }

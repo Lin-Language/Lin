@@ -151,7 +151,9 @@ pub struct Codegen<'ctx> {
     /// not tracked (stdlib imports), whose faults stay unlocated.
     fault_source: Option<(String, std::rc::Rc<str>)>,
     /// Span of the instruction currently being compiled, if it maps to `fault_source`.
-    fault_span: Option<lin_common::Span>,
+    /// Only honoured while the insert point is still in that LLVM function, so a shared helper
+    /// emitted lazily mid-instruction never embeds the location of whichever site first triggered it.
+    fault_span: Option<(FunctionValue<'ctx>, lin_common::Span)>,
     /// Coverage: import module path (as the IR/monomorphizer names it, e.g. `./gen`) → its source
     /// file index in the coverage emitter. Populated when an instrumented import is compiled. Used
     /// to attribute a cross-module monomorphized specialization's regions (whose block spans index
@@ -1787,7 +1789,7 @@ impl<'ctx> Codegen<'ctx> {
                     // the machine instructions emitted below map back to the `.lin` line. No-op for
                     // non-debug builds (debug_info is None) or instructions without a span.
                     self.fault_span = match block.instr_spans.get(instr_idx) {
-                        Some(Some(span)) if func.coverage_origin.is_none() => Some(*span),
+                        Some(Some(span)) if func.coverage_origin.is_none() => Some((llvm_fn, *span)),
                         _ => None,
                     };
                     if let Some(di) = &self.debug_info {
