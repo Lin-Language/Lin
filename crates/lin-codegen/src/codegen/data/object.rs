@@ -148,7 +148,7 @@ impl<'ctx> Codegen<'ctx> {
     /// must match `lin_runtime::sealed::read_named_field`):
     /// ```text
     /// NamedDesc  = [ u32 field_count | NamedField * field_count ]
-    /// NamedField = [ u32 offset | u32 nkind | u64 nested_named_desc_ptr | u16 name_len | name_bytes ]
+    /// NamedField = [ u32 offset | u32 nkind | u64 nested_named_desc_ptr | LinString{ u32 rc | u32 len | u64 hash | name_bytes } | pad-to-8 ]
     /// ```
     /// `nested_named_desc_ptr` is the nested record's NamedDesc (only for `NKIND_SEALED`; NULL else),
     /// making materialize recurse. Cached by the field (name, offset, kind) sequence so identical
@@ -251,25 +251,7 @@ impl<'ctx> Codegen<'ctx> {
             // u64 nested_named_desc_ptr (a real pointer global, or NULL) — at row_start+8, kept aligned.
             members.push(nested.into());
             member_tys.push(ptr_ty.into());
-            // u16 name_len
-            members.push(i16_ty.const_int(k.len() as u64, false).into());
-            member_tys.push(i16_ty.into());
-            // name bytes as an [N x i8] array
-            let bytes: Vec<inkwell::values::IntValue<'ctx>> =
-                k.bytes().map(|b| i8_ty.const_int(b as u64, false)).collect();
-            let name_arr = i8_ty.const_array(&bytes);
-            member_tys.push(name_arr.get_type().into());
-            members.push(name_arr.into());
-            // Pad the row to a multiple of 8 bytes. Row content so far = 4+4+8+2+name_len = 18+name_len.
-            let row_len = 18 + k.len();
-            let pad_len = (8 - (row_len % 8)) % 8;
-            if pad_len > 0 {
-                let pad_bytes: Vec<inkwell::values::IntValue<'ctx>> =
-                    (0..pad_len).map(|_| i8_ty.const_int(0, false)).collect();
-                let pad_arr = i8_ty.const_array(&pad_bytes);
-                member_tys.push(pad_arr.get_type().into());
-                members.push(pad_arr.into());
-            }
+            self.push_named_row_name(&mut members, &mut member_tys, k);
         }
         (members, member_tys)
         };
@@ -282,6 +264,38 @@ impl<'ctx> Codegen<'ctx> {
         global.set_constant(true);
         global.set_alignment(8); // macOS ld64: pointer fixups in the blob must be 8-byte aligned.
         global.as_pointer_value()
+    }
+
+    /// Append the field-name tail of a NamedField row: an inline immortal `LinString`
+    /// `{ i32 IMMORTAL_RC | i32 len | i64 hash | name bytes }` (layout of `compile_string_lit`) padded
+    /// so the row ends 8-aligned. The runtime uses the in-descriptor string directly as a map key,
+    /// so field names are never interned at run time. Row content so far = 16 + 16 + name_len.
+    fn push_named_row_name(
+        &self,
+        members: &mut Vec<inkwell::values::BasicValueEnum<'ctx>>,
+        member_tys: &mut Vec<inkwell::types::BasicTypeEnum<'ctx>>,
+        name: &str,
+    ) {
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        members.push(i32_ty.const_int(0x8000_0000, false).into());
+        member_tys.push(i32_ty.into());
+        members.push(i32_ty.const_int(name.len() as u64, false).into());
+        member_tys.push(i32_ty.into());
+        members.push(i64_ty.const_int(lin_common::hash::hash_word(name.as_bytes()), false).into());
+        member_tys.push(i64_ty.into());
+        let bytes: Vec<inkwell::values::IntValue<'ctx>> =
+            name.bytes().map(|b| i8_ty.const_int(b as u64, false)).collect();
+        let name_arr = i8_ty.const_array(&bytes);
+        member_tys.push(name_arr.get_type().into());
+        members.push(name_arr.into());
+        let pad_len = (8 - ((32 + name.len()) % 8)) % 8;
+        if pad_len > 0 {
+            let pad_arr = i8_ty.const_array(&(0..pad_len).map(|_| i8_ty.const_int(0, false)).collect::<Vec<_>>());
+            member_tys.push(pad_arr.get_type().into());
+            members.push(pad_arr.into());
+        }
     }
 
     /// The NamedDesc of one sum variant's payload, with each row at the field's offset INSIDE THE NODE
@@ -341,18 +355,7 @@ impl<'ctx> Codegen<'ctx> {
             member_tys.push(i32_ty.into());
             members.push((*nested).into());
             member_tys.push(ptr_ty.into());
-            members.push(i16_ty.const_int(k.len() as u64, false).into());
-            member_tys.push(i16_ty.into());
-            let bytes: Vec<inkwell::values::IntValue<'ctx>> = k.bytes().map(|b| i8_ty.const_int(b as u64, false)).collect();
-            let name_arr = i8_ty.const_array(&bytes);
-            member_tys.push(name_arr.get_type().into());
-            members.push(name_arr.into());
-            let pad_len = (8 - ((18 + k.len()) % 8)) % 8;
-            if pad_len > 0 {
-                let pad_arr = i8_ty.const_array(&(0..pad_len).map(|_| i8_ty.const_int(0, false)).collect::<Vec<_>>());
-                member_tys.push(pad_arr.get_type().into());
-                members.push(pad_arr.into());
-            }
+            self.push_named_row_name(&mut members, &mut member_tys, k);
         }
         let desc_ty = self.context.struct_type(&member_tys, true);
         let global = self.module.add_global(desc_ty, None, &key);

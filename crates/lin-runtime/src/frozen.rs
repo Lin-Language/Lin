@@ -747,18 +747,9 @@ mod tests {
         b.extend_from_slice(&2u32.to_le_bytes()); // field count
         b.extend_from_slice(&0u32.to_le_bytes()); // header pad
         for (name, off) in [("x", 24u32), ("y", 28u32)] {
-            b.extend_from_slice(&off.to_le_bytes());
-            b.extend_from_slice(&NKIND_INT32.to_le_bytes());
-            b.extend_from_slice(&0u64.to_le_bytes()); // nested_ptr = NULL
-            b.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            b.extend_from_slice(name.as_bytes());
-            let row_len = 18 + name.len();
-            let pad = (8 - (row_len % 8)) % 8;
-            b.extend(std::iter::repeat(0u8).take(pad));
+            crate::sealed::push_named_row(&mut b, off, NKIND_INT32, 0, name);
         }
-        // Leaked: field names are interned by (ptr, len) and must outlive the program (see
-        // `lin_string_literal`), as production descriptors (rodata / leaked JSON blobs) do.
-        Box::leak(b.into_boxed_slice())
+        crate::sealed::leak_descriptor(b)
     }
 
     /// Build a NamedDesc for a heap-field record R { name: String, n: Int32 }.
@@ -768,18 +759,9 @@ mod tests {
         b.extend_from_slice(&2u32.to_le_bytes()); // field count
         b.extend_from_slice(&0u32.to_le_bytes()); // header pad
         for (name, off, nkind) in [("name", 24u32, NKIND_STRING), ("n", 32u32, NKIND_INT32)] {
-            b.extend_from_slice(&off.to_le_bytes());
-            b.extend_from_slice(&nkind.to_le_bytes());
-            b.extend_from_slice(&0u64.to_le_bytes()); // nested_ptr = NULL
-            b.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            b.extend_from_slice(name.as_bytes());
-            let row_len = 18 + name.len();
-            let pad = (8 - (row_len % 8)) % 8;
-            b.extend(std::iter::repeat(0u8).take(pad));
+            crate::sealed::push_named_row(&mut b, off, nkind, 0, name);
         }
-        // Leaked: field names are interned by (ptr, len) and must outlive the program (see
-        // `lin_string_literal`), as production descriptors (rodata / leaked JSON blobs) do.
-        Box::leak(b.into_boxed_slice())
+        crate::sealed::leak_descriptor(b)
     }
 
     /// Build a heap-only descriptor for R { name: String } (one heap field: name@24, KIND_STRING).
@@ -1154,14 +1136,7 @@ mod tests {
                 b.extend_from_slice(&1u32.to_le_bytes()); // field count
                 b.extend_from_slice(&0u32.to_le_bytes()); // header pad
                 let name = "x";
-                b.extend_from_slice(&24u32.to_le_bytes()); // field offset
-                b.extend_from_slice(&NKIND_INT32.to_le_bytes());
-                b.extend_from_slice(&0u64.to_le_bytes()); // nested_ptr
-                b.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                b.extend_from_slice(name.as_bytes());
-                let row_len = 18 + name.len();
-                let pad = (8 - (row_len % 8)) % 8;
-                b.extend(std::iter::repeat(0u8).take(pad));
+                crate::sealed::push_named_row(&mut b, 24u32, NKIND_INT32, 0, name);
                 b
             };
             // Build a named desc for the LARGE record: L { x: Int32, y: Int32, z: Int32 } —
@@ -1171,14 +1146,7 @@ mod tests {
                 b.extend_from_slice(&3u32.to_le_bytes()); // field count
                 b.extend_from_slice(&0u32.to_le_bytes()); // header pad
                 for (name, off) in [("x", 24u32), ("y", 28u32), ("z", 32u32)] {
-                    b.extend_from_slice(&off.to_le_bytes());
-                    b.extend_from_slice(&NKIND_INT32.to_le_bytes());
-                    b.extend_from_slice(&0u64.to_le_bytes());
-                    b.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                    b.extend_from_slice(name.as_bytes());
-                    let row_len = 18 + name.len();
-                    let pad = (8 - (row_len % 8)) % 8;
-                    b.extend(std::iter::repeat(0u8).take(pad));
+                    crate::sealed::push_named_row(&mut b, off, NKIND_INT32, 0, name);
                 }
                 b
             };
@@ -1232,9 +1200,8 @@ mod tests {
         lin_enable_store_sealing();
         use crate::array::{lin_array_push, lin_array_release};
         use crate::map::{lin_map_alloc, lin_map_set, KEY_KIND_STRING};
-        use crate::string::lin_string_literal;
         unsafe {
-            let key = lin_string_literal(b"k".as_ptr(), 1);
+            let key = crate::string::lin_string_from_bytes(b"k".as_ptr(), 1);
 
             let mortal_map = lin_map_alloc(0, KEY_KIND_STRING);
             let inner = lin_array_alloc(4);
@@ -1255,6 +1222,7 @@ mod tests {
             assert!((*pushed).refcount >= crate::string::SHARED_FLAG, "array push into a sealed array");
 
             lin_array_release(shared_arr);
+            crate::string::lin_string_release(key);
         }
     }
 

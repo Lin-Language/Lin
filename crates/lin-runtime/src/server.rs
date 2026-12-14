@@ -248,7 +248,7 @@ pub(crate) unsafe fn response_to_map(tv: *const TaggedVal) -> Option<(*const Lin
             let field_count = u32::from_le_bytes([*named_desc, *named_desc.add(1), *named_desc.add(2), *named_desc.add(3)]) as u32;
             let map = crate::map::lin_map_alloc_mixed(field_count, crate::map::KEY_KIND_STRING);
             crate::sealed::record_walk_fields(named_desc, |name_bytes, offset, nkind, nested| {
-                let key = crate::string::lin_string_literal(name_bytes.as_ptr(), name_bytes.len() as u32);
+                let key = crate::sealed::field_name_key(name_bytes);
                 let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
                 if boxed.is_null() {
                     use crate::tagged::{TaggedVal, TAG_NULL};

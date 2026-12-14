@@ -1793,10 +1793,47 @@ fn verify_flat_nullable_in(func: &LinFunction, skip_removed: bool) -> Vec<String
     bad
 }
 
+/// True iff a temp of type `ty` and representation `repr` is held as a value that is not an LLVM pointer, so a
+/// guarded release of it (`ReleaseIfDistinct`) emits nothing. The representation decides when it knows; `ty` is
+/// only the fallback for a temp the analysis left `Unknown` / `Bottom`. Shared by `rc_insert` (not a use) and
+/// codegen (skips the release), so the two cannot disagree on a scalar-typed temp that is held boxed.
+pub fn held_as_non_pointer(repr: &Repr, ty: &Type) -> bool {
+    match repr {
+        Repr::FlatScalar(_) | Repr::FlatNullable { .. } => true,
+        Repr::Boxed(_) | Repr::Packed(_) | Repr::FlatBox { .. } | Repr::Copy(_) => false,
+        Repr::Unknown | Repr::Bottom => matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Scalar),
+    }
+}
+
+/// True iff storing a temp of representation `repr` through `IndexSet` into a container of type `obj_ty` hands a
+/// boxed union to `lin_map_set{,_int,_tagged_key}` (or the record setter) as is: those copy the tag and retain
+/// the payload, so the caller keeps its box and `rc_insert` models the store as a borrow. Codegen's `emit_map_set`
+/// must pass a union-typed box through and release only boxes it made itself; it asserts this on the same predicate.
+pub fn map_store_borrows_boxed_union(obj_ty: &Type, repr: &Repr) -> bool {
+    matches!(obj_ty, Type::Map { .. } | Type::Object { .. } | Type::Named(_)) && matches!(repr, Repr::Boxed(_))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use indexmap::IndexMap;
+
+    #[test]
+    fn held_as_non_pointer_follows_the_repr_before_the_type() {
+        assert!(held_as_non_pointer(&Repr::FlatScalar(ScalarTy::I32), &Type::Int32));
+        assert!(held_as_non_pointer(&Repr::FlatNullable { scalar: Type::Int32 }, &Type::Null));
+        assert!(!held_as_non_pointer(&Repr::boxed_opaque(), &Type::Int32), "a scalar held boxed is a pointer");
+        assert!(held_as_non_pointer(&Repr::Unknown, &Type::Int32));
+        assert!(!held_as_non_pointer(&Repr::Unknown, &Type::Str));
+    }
+
+    #[test]
+    fn a_boxed_value_stored_into_a_map_is_a_borrow() {
+        let map = Type::Map { key: Box::new(Type::Str), value: Box::new(Type::Int32), name: None };
+        assert!(map_store_borrows_boxed_union(&map, &Repr::boxed_opaque()));
+        assert!(!map_store_borrows_boxed_union(&map, &Repr::FlatScalar(ScalarTy::I32)));
+        assert!(!map_store_borrows_boxed_union(&Type::Array(Box::new(Type::Int32)), &Repr::boxed_opaque()));
+    }
 
     fn pt_fields() -> IndexMap<String, Type> {
         let mut m = IndexMap::new();

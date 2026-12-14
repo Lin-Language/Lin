@@ -1670,13 +1670,22 @@ impl Checker {
                         let mut msg = format!(
                             "Argument {} has type {}, expected {}",
                             i + 1,
-                            arg_ty,
-                            param_ty
+                            crate::compat::alias_display_type(&arg_ty, &self.env),
+                            crate::compat::alias_display_type(param_ty, &self.env)
                         );
                         if let Some(breakdown) = self.explain_mismatch(&arg_ty, param_ty) {
                             msg.push_str(&breakdown);
                         }
-                        return Err(self.with_rigid_type_param_help(Diagnostic::error(args[i].span(), msg), &arg_ty, param_ty));
+                        let mut diag = self.with_rigid_type_param_help(Diagnostic::error(args[i].span(), msg), &arg_ty, param_ty);
+                        if let (Type::Function { ret: vr, .. }, Type::Function { ret: tr, .. }) = (&arg_ty, param_ty) {
+                            if matches!(tr.as_ref(), Type::Array(_))
+                                && !matches!(vr.as_ref(), Type::Array(_) | Type::FixedArray(_))
+                                && matches!(func, Expr::Ident(n, _) if n == "flatMap")
+                            {
+                                diag = diag.with_help("flatMap's callback must return an array; use map to return a single value".to_string());
+                            }
+                        }
+                        return Err(diag);
                     }
                 }
 

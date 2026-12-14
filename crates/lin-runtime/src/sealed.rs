@@ -511,7 +511,8 @@ pub unsafe extern "C" fn lin_sealed_release_self(ptr: *mut u8) {
 // ```text
 // NamedDesc  = [ u32 field_count | NamedField * field_count ]   (little-endian, byte-addressed)
 // NamedField = [ u32 byte_offset | u32 nkind | u64 nested_named_desc_ptr |
-//                u16 name_len | name_bytes(name_len) ]          (variable length; walked, not strided)
+//                LinString{ u32 rc=IMMORTAL | u32 len | u64 hash | name_bytes(len) } | pad-to-8 ]
+//                                                                (variable length; walked, not strided)
 // ```
 //
 // `byte_offset` is STRUCT-relative (from the standalone struct base, including the 16-byte header),
@@ -534,7 +535,9 @@ pub use lin_common::tags::{
 /// of the NEXT row (so the caller can walk to the next field).
 ///
 /// Layout per row (matches `Codegen::sealed_named_descriptor`):
-///   [ u32 offset | u32 nkind | u64 nested_ptr | u16 name_len | name_bytes | pad-to-8 ]
+///   [ u32 offset | u32 nkind | u64 nested_ptr | LinString{ u32 rc | u32 len | u64 hash | name_bytes } | pad-to-8 ]
+/// The name is an immortal, hash-precomputed `LinString` embedded in the row at `cur + 16`, usable
+/// directly as a map key (see [`field_name_key`]).
 /// Each row is padded to a multiple of 8 bytes (and the blob header is an 8-byte `[u32 count | u32
 /// pad]`) so that every `nested_ptr` lands on an 8-byte boundary — macOS ld64 rejects misaligned
 /// pointer relocations. Hence the returned next-offset is rounded UP to the next multiple of 8.
@@ -543,11 +546,48 @@ unsafe fn read_named_field(base: *const u8, cur: usize) -> (u32, u32, *const u8,
     let offset = (base.add(cur) as *const u32).read_unaligned();
     let nkind = (base.add(cur + 4) as *const u32).read_unaligned();
     let nested = (base.add(cur + 8) as *const usize).read_unaligned() as *const u8;
-    let name_len = (base.add(cur + 16) as *const u16).read_unaligned() as usize;
-    let name_off = cur + 18;
+    let name_len = (base.add(cur + 20) as *const u32).read_unaligned() as usize;
+    let name_off = cur + 32;
     let name = std::str::from_utf8_unchecked(std::slice::from_raw_parts(base.add(name_off), name_len));
     let next = (name_off + name_len + 7) & !7; // round the row stride up to a multiple of 8
     (offset, nkind, nested, name, next)
+}
+
+/// The immortal `LinString` embedded in the descriptor row whose name bytes are `name`. `name` MUST
+/// be a name slice handed out by [`read_named_field`] / [`record_walk_fields`] (it is the tail of the
+/// row's `LinString`); retaining or releasing the result is a no-op.
+#[inline]
+pub(crate) unsafe fn field_name_key(name: &[u8]) -> *mut crate::string::LinString {
+    name.as_ptr().sub(crate::string::HEADER_SIZE) as *mut crate::string::LinString
+}
+
+/// Append one NamedField row in the descriptor layout (see [`read_named_field`]) to `b`. Used by
+/// runtime-built descriptors (JSON decode, tests); codegen emits the same bytes as a rodata global.
+pub(crate) fn push_named_row(b: &mut Vec<u8>, offset: u32, nkind: u32, nested: u64, name: &str) {
+    b.extend_from_slice(&offset.to_le_bytes());
+    b.extend_from_slice(&nkind.to_le_bytes());
+    b.extend_from_slice(&nested.to_le_bytes());
+    b.extend_from_slice(&crate::string::IMMORTAL_RC.to_le_bytes());
+    b.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    b.extend_from_slice(&lin_common::hash::hash_word(name.as_bytes()).to_le_bytes());
+    b.extend_from_slice(name.as_bytes());
+    let pad_len = (8 - ((32 + name.len()) % 8)) % 8;
+    b.extend(std::iter::repeat(0u8).take(pad_len));
+}
+
+/// Leak a descriptor blob into 8-byte-aligned storage (the embedded name strings hold an atomic
+/// hash word), matching the lifetime of codegen's rodata descriptors.
+pub(crate) fn leak_descriptor(b: Vec<u8>) -> &'static [u8] {
+    let words: Vec<u64> = b
+        .chunks(8)
+        .map(|c| {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            u64::from_ne_bytes(w)
+        })
+        .collect();
+    let leaked: &'static mut [u64] = Box::leak(words.into_boxed_slice());
+    unsafe { std::slice::from_raw_parts(leaked.as_ptr() as *const u8, b.len()) }
 }
 
 /// Allocate a fresh standalone sealed struct from a 0xFE inline payload, copy the payload bytes
@@ -832,9 +872,7 @@ pub unsafe fn pack_named_payload_from_map(
     named_desc: *const u8,
 ) {
     pack_named_payload_impl(slot, named_desc, |name| {
-        // Intern the field-name string once per type (same rationale as materialize_named_payload_to_map).
-        let key = crate::string::lin_string_literal(name.as_ptr(), name.len() as u32);
-        crate::map::lin_map_get(map, key)
+        crate::map::lin_map_get(map, field_name_key(name.as_bytes()))
     });
 }
 
@@ -1741,36 +1779,21 @@ mod named_desc_tests {
     use super::*;
     use crate::tagged::{TAG_MAP, TAG_INT32, TAG_STR, TAG_FLOAT64, TAG_RECORD};
 
-    /// Build a NamedDesc byte blob matching `Codegen::sealed_named_descriptor`:
-    /// `[u32 count | u32 pad | { u32 offset, u32 nkind, u64 nested_ptr, u16 name_len, name_bytes,
-    ///   pad-to-8 } * count]`. The 8-byte header + per-row pad-to-8 keep every `nested_ptr` 8-aligned
-    /// (macOS ld64 requires it); the runtime walks the blob byte-by-byte, rounding each row up to 8.
-    ///
-    /// The blob is LEAKED (`&'static`), matching production descriptors (codegen rodata globals,
-    /// `json.rs`'s leaked runtime blobs): the field-name bytes inside it are handed to
-    /// `lin_string_literal`, whose intern table is keyed by `(data ptr, len)` and requires the bytes
-    /// to stay valid and unchanged for the program's lifetime. A dropped `Vec` lets a later test's
-    /// descriptor reuse the address and get an earlier test's interned name back (the flake that
-    /// followed #485). Use [`build_named_desc_vec`] only when a test needs to free the buffer.
+    /// Build a NamedDesc byte blob matching `Codegen::sealed_named_descriptor`
+    /// (`[u32 count | u32 pad | NamedField * count]`, see [`read_named_field`] for the row layout).
+    /// Leaked into 8-aligned storage, like production descriptors (codegen rodata globals,
+    /// `json.rs`'s leaked runtime blobs).
     pub(super) fn build_named_desc(fields: &[(&str, u32, u32, *const u8)]) -> &'static [u8] {
-        Box::leak(build_named_desc_vec(fields).into_boxed_slice())
+        super::leak_descriptor(build_named_desc_vec(fields))
     }
 
-    /// Owned (freeable) variant of [`build_named_desc`]. Only for tests that never intern the
-    /// field names (e.g. the heap-descriptor memo's address-reuse test).
+    /// Owned (freeable) variant of [`build_named_desc`].
     pub(super) fn build_named_desc_vec(fields: &[(&str, u32, u32, *const u8)]) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(&(fields.len() as u32).to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes()); // header pad → 8-byte header
         for (name, offset, nkind, nested) in fields {
-            b.extend_from_slice(&offset.to_le_bytes());
-            b.extend_from_slice(&nkind.to_le_bytes());
-            b.extend_from_slice(&(*nested as u64).to_le_bytes());
-            b.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            b.extend_from_slice(name.as_bytes());
-            let row_len = 18 + name.len();
-            let pad_len = (8 - (row_len % 8)) % 8;
-            b.extend(std::iter::repeat(0u8).take(pad_len)); // pad row to a multiple of 8
+            super::push_named_row(&mut b, *offset, *nkind, *nested as u64, name);
         }
         b
     }
@@ -2301,8 +2324,8 @@ mod repr_invariant_tests {
         unsafe {
             let named = build_named_desc(&[("v", 24, NKIND_TAGGED, std::ptr::null())]);
             let map = crate::map::lin_map_alloc(1, crate::map::KEY_KIND_STRING);
-            let key = crate::string::lin_string_literal(b"v".as_ptr(), 1);
-            let val = crate::string::lin_string_literal(b"hello".as_ptr(), 5);
+            let key = crate::string::lin_string_from_bytes(b"v".as_ptr(), 1);
+            let val = crate::string::lin_string_from_bytes(b"hello".as_ptr(), 5);
             let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_STR, _pad: [0; 7], payload: val as u64 };
             crate::map::lin_map_set(map, key, &tv);
             // Garbage that LOOKS like a live string reference: releasing it would crash.
@@ -2315,6 +2338,8 @@ mod repr_invariant_tests {
             assert_eq!(packed.payload, val as u64);
             crate::tagged::release_tagged_payload_pub(packed);
             crate::map::lin_map_release(map);
+            crate::string::lin_string_release(key);
+            crate::string::lin_string_release(val);
         }
     }
 
@@ -2423,7 +2448,46 @@ mod runtime_record_ffi_tests {
 /// A fresh, empty source→copy pointer map.
 #[no_mangle]
 pub extern "C" fn lin_ptrmap_new() -> *mut u8 {
-    Box::into_raw(Box::new(HashMap::<usize, usize>::new())) as *mut u8
+    Box::into_raw(Box::new(PtrMap { map: HashMap::new(), work: Vec::new() })) as *mut u8
+}
+
+/// The source→copy map plus the worklist of `(source, destination slot, step function)` triples
+/// the re-projection still has to visit, so a deep structure never recurses on the stack.
+struct PtrMap {
+    map: HashMap<usize, usize>,
+    work: Vec<[usize; 3]>,
+}
+
+/// Current length of the worklist.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not yet be freed.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_work_len(map: *mut u8) -> usize {
+    (*(map as *const PtrMap)).work.len()
+}
+
+/// Queue a nested record to copy: `src` into the field slot `slot` using step function `step`.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not yet be freed.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_work_push(map: *mut u8, src: *const u8, slot: *mut u8, step: *const u8) {
+    (*(map as *mut PtrMap)).work.push([src as usize, slot as usize, step as usize]);
+}
+
+/// Pop the newest queued item into `out` (three words) while the worklist is longer than `base`.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new`, and `out` must point at three writable words.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_work_pop(map: *mut u8, base: usize, out: *mut [usize; 3]) -> bool {
+    let w = &mut (*(map as *mut PtrMap)).work;
+    if w.len() <= base {
+        return false;
+    }
+    *out = w.pop().unwrap();
+    true
 }
 
 /// The copy recorded for `key`, or null.
@@ -2432,7 +2496,7 @@ pub extern "C" fn lin_ptrmap_new() -> *mut u8 {
 /// `map` must come from `lin_ptrmap_new` and not yet be freed.
 #[no_mangle]
 pub unsafe extern "C" fn lin_ptrmap_get(map: *mut u8, key: *const u8) -> *mut u8 {
-    let m = &*(map as *const HashMap<usize, usize>);
+    let m = &(*(map as *const PtrMap)).map;
     m.get(&(key as usize)).map_or(std::ptr::null_mut(), |v| *v as *mut u8)
 }
 
@@ -2442,7 +2506,7 @@ pub unsafe extern "C" fn lin_ptrmap_get(map: *mut u8, key: *const u8) -> *mut u8
 /// `map` must come from `lin_ptrmap_new` and not yet be freed.
 #[no_mangle]
 pub unsafe extern "C" fn lin_ptrmap_insert(map: *mut u8, key: *const u8, value: *const u8) {
-    let m = &mut *(map as *mut HashMap<usize, usize>);
+    let m = &mut (*(map as *mut PtrMap)).map;
     m.insert(key as usize, value as usize);
 }
 
@@ -2452,7 +2516,7 @@ pub unsafe extern "C" fn lin_ptrmap_insert(map: *mut u8, key: *const u8, value: 
 /// `map` must come from `lin_ptrmap_new` and not be used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn lin_ptrmap_free(map: *mut u8) {
-    drop(Box::from_raw(map as *mut HashMap<usize, usize>));
+    drop(Box::from_raw(map as *mut PtrMap));
 }
 
 /// `LIN_VERIFY_IMMUT` (see `docs/COMPILER.md`): a named descriptor whose header pad word is non-zero belongs to a layout the

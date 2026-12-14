@@ -1073,7 +1073,7 @@ pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const 
             };
             let lmap = crate::map::lin_map_alloc_mixed(field_count, crate::map::KEY_KIND_STRING);
             crate::sealed::record_walk_fields(named_desc_ptr, |name_bytes, offset, nkind, nested| {
-                let key = crate::string::lin_string_literal(name_bytes.as_ptr(), name_bytes.len() as u32);
+                let key = crate::sealed::field_name_key(name_bytes);
                 let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
                 if boxed.is_null() {
                     let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -1133,7 +1133,7 @@ pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const 
             };
             let lmap = crate::map::lin_map_alloc_mixed(field_count, crate::map::KEY_KIND_STRING);
             crate::sealed::record_walk_fields(named_desc_ptr, |name_bytes, offset, nkind, nested| {
-                let key = crate::string::lin_string_literal(name_bytes.as_ptr(), name_bytes.len() as u32);
+                let key = crate::sealed::field_name_key(name_bytes);
                 let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
                 if boxed.is_null() {
                     let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -1492,7 +1492,7 @@ pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagg
                 };
                 let lmap = crate::map::lin_map_alloc_mixed(field_count, crate::map::KEY_KIND_STRING);
                 crate::sealed::record_walk_fields(named_desc_ptr, |name_bytes, offset, nkind, nested| {
-                    let key = crate::string::lin_string_literal(name_bytes.as_ptr(), name_bytes.len() as u32);
+                    let key = crate::sealed::field_name_key(name_bytes);
                     let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
                     if boxed.is_null() {
                         let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -1547,7 +1547,7 @@ pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagg
             };
             let lmap = crate::map::lin_map_alloc_mixed(field_count, crate::map::KEY_KIND_STRING);
             crate::sealed::record_walk_fields(named_desc_ptr, |name_bytes, offset, nkind, nested| {
-                let key = crate::string::lin_string_literal(name_bytes.as_ptr(), name_bytes.len() as u32);
+                let key = crate::sealed::field_name_key(name_bytes);
                 let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
                 if boxed.is_null() {
                     let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -2452,6 +2452,14 @@ unsafe fn write_index(arr: *const LinArray, idx: i64) -> i64 {
 pub unsafe extern "C-unwind" fn lin_flat_array_oob(arr: *const LinArray, idx: i64) -> ! {
     let len = (*arr).len as i64;
     crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
+}
+
+/// `lin_flat_array_oob` with the faulting expression's static `path:line:col` (`loc`, null if unknown).
+/// Called only from the cold out-of-bounds block of an inline bounds check.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_flat_array_oob_at(arr: *const LinArray, idx: i64, loc: *const crate::string::LinString) -> ! {
+    let len = (*arr).len as i64;
+    crate::fault::runtime_fault_at(loc, &format!("Runtime error: array index {} out of bounds (len {})", idx, len));
 }
 
 // --- i32 ---
