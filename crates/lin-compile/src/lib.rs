@@ -281,13 +281,20 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
     let CheckedFrontEnd {
         source,
         module_name,
-        typed_module,
-        imported_modules,
+        mut typed_module,
+        mut imported_modules,
         import_order,
         import_sources,
         entry_key,
         warnings,
     } = check_front_end(&opts.source_path)?;
+
+    if std::env::var_os("LIN_NO_LIT_ERASE").is_none() {
+        lin_ir::lit_erase::erase_int_lit_unions(&mut typed_module);
+        for m in imported_modules.values_mut() {
+            lin_ir::lit_erase::erase_int_lit_unions(m);
+        }
+    }
 
     // Surface any type-check warnings (e.g. exhaustiveness, did-you-mean) rendered against the
     // main module's source.
@@ -355,6 +362,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
 
     // Point coverage at the main module's source (canonical absolute path so llvm-cov can
     // locate the file when reporting).
+    cg.set_fault_source(&opts.source_path.to_string_lossy(), &source);
     if opts.coverage {
         let abs = std::fs::canonicalize(&opts.source_path)
             .unwrap_or_else(|_| opts.source_path.clone())
@@ -490,7 +498,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         cg.set_seal_globals(spawns_threads);
         for (path, ir) in staged {
             let imp_module = imported_modules.get(path).unwrap();
-            let src = if opts.coverage { import_sources.get(path) } else { None };
+            let src = import_sources.get(path);
             let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
             cg.finish_import_from_ir(path, ir, imp_module, src, replaced);
         }

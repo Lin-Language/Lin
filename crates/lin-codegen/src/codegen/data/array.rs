@@ -214,18 +214,11 @@ impl<'ctx> Codegen<'ctx> {
         // perform its own wrap+check (byte-identical fault message either way).
         self.builder.position_at_end(oob_b);
         let void_ty = self.context.void_type();
-        if nonneg {
-            let oob_fn = self.get_or_declare_fn("lin_flat_array_oob",
-                void_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-            self.add_fn_attrs(oob_fn, &["noreturn"]);
-            self.builder.call(oob_fn, &[arr_ptr.into(), idx.into()], "flat_oob_call");
-        } else {
-            let suffix = Self::flat_suffix(elem_ty);
-            let get_fn = self.get_or_declare_fn(&format!("lin_flat_array_get_{}", suffix),
-                llvm_elem_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-            self.add_fn_attrs(get_fn, &["noreturn"]);
-            self.builder.call(get_fn, &[arr_ptr.into(), idx.into()], "flat_get_oob");
-        }
+        let oob_fn = self.get_or_declare_fn("lin_flat_array_oob_at",
+            void_ty.fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+        self.add_fn_attrs(oob_fn, &["noreturn"]);
+        let loc = self.fault_loc_arg();
+        self.builder.call(oob_fn, &[arr_ptr.into(), idx.into(), loc.into()], "flat_oob_call");
         self.builder.unreachable();
 
         // Fast path: data = *(ptr*)(arr + 24); return data[actual]
@@ -424,10 +417,11 @@ impl<'ctx> Codegen<'ctx> {
             let is_neg = self.builder.int_compare(IntPredicate::SLT, idx, i64_ty.const_zero(), "fset_idx_neg");
             self.builder.conditional_branch(is_neg, neg_b, cont_b);
             self.builder.position_at_end(neg_b);
-            let oob_fn = self.get_or_declare_fn("lin_flat_array_oob",
-                self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+            let oob_fn = self.get_or_declare_fn("lin_flat_array_oob_at",
+                self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
             self.add_fn_attrs(oob_fn, &["noreturn"]);
-            self.builder.call(oob_fn, &[arr_ptr.into(), idx.into()], "");
+            let loc = self.fault_loc_arg();
+            self.builder.call(oob_fn, &[arr_ptr.into(), idx.into(), loc.into()], "");
             self.builder.unreachable();
         }
 

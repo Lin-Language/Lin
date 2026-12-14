@@ -115,8 +115,8 @@ impl<'ctx> Codegen<'ctx> {
             }
             None => {
                 let msg = self.compile_string_lit("internal error: recursive nullable record held a non-record box");
-                let zero_i32 = self.context.i32_type().const_zero();
-                self.builder.call(self.rt.panic, &[msg.into(), zero_i32.into(), zero_i32.into()], "");
+                let no_loc = self.context.ptr_type(inkwell::AddressSpace::default()).const_null();
+                self.builder.call(self.rt.panic, &[msg.into(), no_loc.into()], "");
                 self.builder.unreachable();
                 None
             }
@@ -632,9 +632,11 @@ impl<'ctx> Codegen<'ctx> {
         }
         // Array indexing when the object is an array type or the key is numeric (any int
         // width — e.g. an Int32 literal index like `lines[0]`, not just i64).
-        let is_array_access = matches!(obj_ty, Type::Array(_) | Type::FixedArray(_))
-            || key_ty.is_numeric()
-            || (key.is_int_value() && key.get_type() != self.context.bool_type().into());
+        let record_with_int_key = matches!(obj_ty, Type::Object { .. }) && key.is_int_value();
+        let is_array_access = !record_with_int_key
+            && (matches!(obj_ty, Type::Array(_) | Type::FixedArray(_))
+                || key_ty.is_numeric()
+                || (key.is_int_value() && key.get_type() != self.context.bool_type().into()));
         if is_array_access {
             // Key may arrive as a raw int or a boxed TaggedVal* — unbox to i64.
             if !key.is_int_value() && !key.is_pointer_value() {
@@ -709,8 +711,8 @@ impl<'ctx> Codegen<'ctx> {
                     this.builder.position_at_end(here);
                     bb
                 };
-                let oob_fn = self.get_or_declare_fn("lin_flat_array_oob",
-                    self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+                let oob_fn = self.get_or_declare_fn("lin_flat_array_oob_at",
+                    self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
                 self.add_fn_attrs(oob_fn, &["noreturn"]);
                 let off = |n: u64| i64_ty.const_int(n, false);
                 if checked {
@@ -761,7 +763,8 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.conditional_branch(in_bounds, slot_bb, neg_bb);
                 }
                 self.builder.position_at_end(neg_bb);
-                self.builder.call(oob_fn, &[cont_p.into(), at.into()], "");
+                let loc = self.fault_loc_arg();
+                self.builder.call(oob_fn, &[cont_p.into(), at.into(), loc.into()], "");
                 self.builder.unreachable();
                 self.builder.position_at_end(slot_bb);
                 let byte_off = self.builder.int_mul(at, off(16), "ir_aget_kp_boff");
@@ -1056,6 +1059,13 @@ impl<'ctx> Codegen<'ctx> {
                 return unboxed;
             }
             return ptr_ty.const_null().into();
+        }
+        if record_with_int_key {
+            let k64 = self.builder.int_s_extend_or_bit_cast(key.into_int_value(), self.context.i64_type(), "ir_ikey64");
+            let ks = self.builder.call(self.rt.int_to_string, &[k64.into()], "ir_ikey_str").try_as_basic_value().unwrap_basic();
+            let got = self.compile_ir_index(obj, ks, obj_ty, &Type::Str, result_ty, obj_repr, nonneg, proven_inbounds);
+            self.builder.call(self.rt.string_release, &[ks.into()], "");
+            return got;
         }
         // Object key access. lin_map_get expects a raw *LinString key; unbox a boxed key.
         let key_str = if key_ty.is_string_ish() {

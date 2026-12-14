@@ -999,3 +999,97 @@ fn test_group_by_over_a_record_array_keeps_the_records_typed() {
     assert!(!body.contains("@lin_push_dyn("), "groupBy pushes through the dynamic path:\n{body}");
     assert!(!body.contains("@lin_box_record("), "groupBy boxes each record:\n{body}");
 }
+
+// #892: runtime faults report `file:line:col` of the faulting expression, resolved at compile time into
+// a static location passed only to the cold fault call.
+fn assert_fault_at(err: &str, line: u32, col: u32, msg: &str) {
+    let want = format!(".lin:{line}:{col}: Runtime error: {msg}");
+    assert!(err.contains(&want), "expected `{want}` in: {err}");
+}
+
+#[test]
+fn test_runtime_fault_array_read_oob_reports_location() {
+    let src = "import { print } from \"std/io\"\nval a: Int32[] = [10, 20, 30]\nval i: Int32 = 5\nprint(\"x\")\nval b = a[i]\n";
+    assert_fault_at(&run_failing_binary(src), 5, 10, "array index 5 out of bounds (len 3)");
+}
+
+#[test]
+fn test_runtime_fault_array_write_oob_reports_location() {
+    let src = "import { print } from \"std/io\"\nval a: Int32[] = [10, 20, 30]\nval i: Int32 = 0 - 2\nprint(\"x\")\na[i] = 1\n";
+    assert_fault_at(&run_failing_binary(src), 5, 2, "array index -2 out of bounds (len 3)");
+}
+
+#[test]
+fn test_runtime_fault_division_and_modulo_by_zero_report_location() {
+    let div = "import { print } from \"std/io\"\nval z: Int32 = 0\nval f = (x: Int32): Int32 =>\n  x / z\nprint(f(1))\n";
+    assert_fault_at(&run_failing_binary(div), 4, 5, "division by zero");
+    let rem = "import { print } from \"std/io\"\nval z: Int32 = 0\nval f = (x: Int32): Int32 =>\n  x % z\nprint(f(1))\n";
+    assert_fault_at(&run_failing_binary(rem), 4, 5, "modulo by zero");
+}
+
+#[test]
+fn test_runtime_fault_lin_panic_reports_location() {
+    let src = "import { print } from \"std/io\"\nval n: AnyVal = 5\nprint(\"before\")\nval [z, ...zr] = n\n";
+    let err = run_failing_binary(src);
+    assert!(err.contains(".lin:4:") && err.contains(": Runtime error: cannot destructure a non-array value"), "{err}");
+    assert!(!err.contains("Runtime error at"), "{err}");
+}
+
+#[test]
+fn test_runtime_fault_in_async_keeps_location_in_error() {
+    let src = "import { print } from \"std/io\"\nimport { async, await } from \"std/async\"\nval r = await(async(() =>\n  val a: Int32[] = [1, 2, 3]\n  val i: Int32 = 9\n  a[i]\n))\nprint(r[\"message\"])\n";
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&path, src).unwrap();
+    let c = lin_cmd().args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_file(&path);
+    assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
+    let out = std::process::Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains(".lin:6:") && stdout.contains(": Runtime error: array index 9 out of bounds (len 3)"), "{stdout}");
+}
+
+#[test]
+fn test_runtime_fault_locations_are_per_site_not_per_shared_helper() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { map } from "std/iter"
+val first = await(async(() =>
+  val a: Int32[] = [1, 2, 3]
+  val i: Int32 = 7
+  [1].map(x => a[i] + x)
+))
+val second = await(async(() =>
+  val a: Int32[] = [1, 2, 3]
+  val i: Int32 = 8
+  [1].map(x => a[i] + x)
+))
+val third = await(async(() =>
+  val z: Int32 = 0
+  [1].map(x => x / z)
+))
+print(first["message"])
+print(second["message"])
+print(third["message"])
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = ws.join(format!("target/lin_test_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_{}", id));
+    fs::write(&path, src).unwrap();
+    let c = lin_cmd().args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_file(&path);
+    assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
+    let out = std::process::Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert!(lines[0].contains(".lin:7:") && lines[0].ends_with("array index 7 out of bounds (len 3)"), "{stdout}");
+    assert!(lines[1].contains(".lin:12:") && lines[1].ends_with("array index 8 out of bounds (len 3)"), "{stdout}");
+    assert!(lines[2].contains(".lin:16:") && lines[2].ends_with("division by zero"), "{stdout}");
+}

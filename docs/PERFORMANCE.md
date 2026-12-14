@@ -1491,6 +1491,16 @@ trusts three of them, and the fourth writes through the array. The win is theref
 that build a sum array locally and dispatch over it. Arrays that arrive from the runtime, are returned,
 captured, stored in containers or written through an alias stay on the checked path.
 
+### 5.36 Literal unions held as `Int32` / `String` (issue #920, ADR-148) - 2026-12-14
+
+`lin_ir::lit_erase` replaces every integer-literal union by `Int32` and every string-literal union by `String` after type checking, so the values are unboxed (integers) or plain strings and records/arrays with such fields store the carrier type. `LIN_NO_LIT_ERASE=1` turns it off for A/B builds.
+
+Release, interleaved 9 pairs under `perf-lock`, every run at load < 16, digests identical (group 26203913, range 773022892), min per phase, off -> on: RAPTOR LOAD 1230 -> 1226 ms, PREP 635 -> 624, GROUP 329 -> 321, RANGE 956 -> 931. That is inside the run-to-run spread (individual GROUP runs span 321-442 ms); the issue's 1.6% Ir for `DayOfWeek` in `getTrip` is the most it could be. Earlier runs on a loaded machine showed a 2x gap that was load, not the change.
+
+interp types `Token.kind` as `String`, so it is unchanged. A scratch copy typing it as a string-literal union costs 1403.9M Ir without the pass and 932.6M with it (the `String` version is 932.6M): the pass removes the penalty for writing the idiomatic type but does not beat `String`. The #886 gain needs a small-integer index for strings (#933).
+
+Sweep: 82 benchmark programs emit identical LLVM IR with and without the pass (line-sorted; the emitter's order is not deterministic); only `micro_sum_field_array` (a `Dice` union) differs, 144.90M -> 144.87M Ir.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the
