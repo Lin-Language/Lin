@@ -204,6 +204,12 @@ pub struct Codegen<'ctx> {
     str_literal_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
     /// Immortal constant array globals keyed by (element tag, element bytes); see `const_array_global`.
     const_array_globals: std::cell::RefCell<HashMap<(u8, Vec<u8>), inkwell::values::PointerValue<'ctx>>>,
+    /// The entry module's static numeric arrays (`lin_ir::static_array`); see `static_array_header`.
+    static_arrays: lin_ir::static_array::StaticArrays,
+    static_array_headers: std::cell::RefCell<HashMap<usize, (inkwell::values::PointerValue<'ctx>, inkwell::values::PointerValue<'ctx>)>>,
+    /// Functions of the module being compiled that are inlined and fully unrolled
+    /// (`lin_ir::unroll_hint`).
+    unroll_hint: std::collections::HashSet<lir::FuncId>,
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
     /// compare against a constant operand.
     str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
@@ -318,6 +324,9 @@ impl<'ctx> Codegen<'ctx> {
             nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
             const_array_globals: std::cell::RefCell::new(HashMap::new()),
+            static_arrays: Default::default(),
+            static_array_headers: std::cell::RefCell::new(HashMap::new()),
+            unroll_hint: Default::default(),
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             eq_fns: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
@@ -508,6 +517,10 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Set by the driver before any module is compiled. See `seal_globals`.
+    pub fn set_static_arrays(&mut self, s: lin_ir::static_array::StaticArrays) {
+        self.static_arrays = s;
+    }
+
     pub fn set_seal_globals(&mut self, v: bool) {
         self.seal_globals = v;
     }
@@ -1240,6 +1253,7 @@ impl<'ctx> Codegen<'ctx> {
         // can fault releases the references the frame still holds there.
         let unwind_sets = if self.uses_async && self.unwind_pads { Some(lin_ir::rc_exact::unwind_cleanup_sets(module)) } else { None };
         let trusted_sum_reads = lin_ir::array_form::trusted_sum_reads(module);
+        self.unroll_hint = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::constant_trip_tail_loops(module) } else { Default::default() };
 
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
@@ -1338,6 +1352,9 @@ impl<'ctx> Codegen<'ctx> {
             // PERF: mark small leaf user helpers `alwaysinline` so the O2 inliner cannot veto them
             // (sound only for leaves — see `maybe_mark_alwaysinline`).
             self.maybe_mark_alwaysinline(func, llvm_fn);
+            if self.unroll_hint.contains(&func.id) {
+                self.add_fn_attrs(llvm_fn, &["alwaysinline"]);
+            }
             self.named_fns.insert(name.clone(), llvm_fn);
             // Nothing calls the C entry point, so LLVM may localise a module global that only `main` touches.
             if name == "main" {
@@ -3454,6 +3471,19 @@ impl<'ctx> Codegen<'ctx> {
                             let _ = ty;
                             temp_map.insert(*dst, obj_ptr.into());
                         }
+                        Instruction::MakeArray { dst, elements, elem_ty, .. } if self.static_arrays.inits.contains_key(&(func.id, *dst)) => {
+                            let slot = self.static_arrays.inits[&(func.id, *dst)];
+                            let (hdr, data) = self.static_array_storage(slot);
+                            let llvm_elem_ty = self.llvm_type(elem_ty);
+                            for (i, e_temp) in elements.iter().enumerate() {
+                                if let Some(&ev) = temp_map.get(e_temp) {
+                                    let p = unsafe { self.builder.in_bounds_gep(llvm_elem_ty, data, &[i64_ty.const_int(i as u64, false)], "sarr_elem_p") };
+                                    let st = self.builder.store(p, ev);
+                                    self.tbaa_tag_elem_instr(st, elem_ty);
+                                }
+                            }
+                            temp_map.insert(*dst, hdr.into());
+                        }
                         Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
                             if let Some(data) = const_arrays.get(dst) {
                                 let (tag, width) = if Self::is_flat_scalar(elem_ty) {
@@ -3980,6 +4010,11 @@ impl<'ctx> Codegen<'ctx> {
                             ldi.set_alignment(1).unwrap();
                             let b = self.builder.build_int_truncate(ld.into_int_value(), self.context.bool_type(), "flag_b").unwrap();
                             temp_map.insert(*dst, b.into());
+                        }
+                        Instruction::GlobalValSet { slot, .. } if self.static_arrays.slots.contains_key(slot) => {}
+                        Instruction::GlobalValGet { dst, slot, .. } if self.static_arrays.slots.contains_key(slot) => {
+                            let (hdr, _) = self.static_array_storage(*slot);
+                            temp_map.insert(*dst, hdr.into());
                         }
                         Instruction::GlobalValSet { slot, value, ty, immutable } => {
                             if let Some(&v) = temp_map.get(value) {
@@ -4672,7 +4707,10 @@ impl<'ctx> Codegen<'ctx> {
                             }
                         }
                         if let Some(first_ir_bb) = func.blocks.first().and_then(|b| ir_block_to_llvm.get(&b.id)) {
-                            self.builder.unconditional_branch(*first_ir_bb);
+                            let br = self.builder.unconditional_branch(*first_ir_bb);
+                            if self.unroll_hint.contains(&func.id) {
+                                self.mark_loop_unroll_full(br);
+                            }
                         } else {
                             self.builder.unreachable();
                         }

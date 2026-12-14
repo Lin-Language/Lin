@@ -513,6 +513,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         // use-after-release imbalances to stderr. Never mutates `ir_module`.
         lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         lin_ir::rc_verify::verify_if_enabled(&ir_module, &opts.source_path.to_string_lossy());
+        cg.set_static_arrays(lin_ir::static_array::analyze(&ir_module));
         cg.compile_module_from_ir(&ir_module);
     }
 
