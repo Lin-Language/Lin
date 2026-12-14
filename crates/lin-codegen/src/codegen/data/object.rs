@@ -827,8 +827,9 @@ impl<'ctx> Codegen<'ctx> {
 
     /// A record literal whose every field is a compile-time constant, of a layout no instruction of
     /// the program writes (`lin_ir::immut`), is one immortal global instead of an allocation per
-    /// evaluation: its reference count is `IMMORTAL_RC`, so retain and release are no-ops and the
-    /// header size 0 marks it as never freed. Fields are scalars, string literals (themselves
+    /// evaluation: its reference count is `IMMORTAL_RC`, so retain and release are no-ops and it is
+    /// never freed. The header keeps the real size, which a cross-thread transfer copies by.
+    /// Fields are scalars, string literals (themselves
     /// immortal globals) and nested records of this kind. Returns `None` for anything else.
     pub(crate) fn static_record(
         &mut self,
@@ -850,7 +851,7 @@ impl<'ctx> Codegen<'ctx> {
             }
         };
         members.push(ctx.i32_type().const_int(Self::SEALED_IMMORTAL_RC as u64, false).into());
-        members.push(ctx.i32_type().const_zero().into());
+        members.push(ctx.i32_type().const_int(Self::sealed_struct_size(fields), false).into());
         members.push(self.sealed_descriptor(fields).into());
         members.push(self.sealed_named_descriptor(fields).into());
         for (name, fty) in fields.iter() {
@@ -860,7 +861,7 @@ impl<'ctx> Codegen<'ctx> {
             let at = (offset + align - 1) / align * align;
             pad_to(&mut members, &mut offset, at);
             let member: BasicValueEnum<'ctx> = match Self::field_slot(fty) {
-                FieldSlot::Scalar if !fty.is_pure_int_lit_union() && fty.bit_width().is_some() => {
+                FieldSlot::Scalar if !fty.is_pure_int_lit_union() && (fty.bit_width().is_some() || matches!(fty, Type::Bool)) => {
                     if val.is_int_value() {
                         let iv = val.into_int_value();
                         let w = iv.get_type().get_bit_width();

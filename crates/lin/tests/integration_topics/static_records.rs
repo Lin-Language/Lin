@@ -7,37 +7,44 @@ use super::*;
 const CONSTANT_LITERALS: &str = r#"
 import { print } from "std/io"
 import { toString } from "std/string"
-import { push, length } from "std/array"
+import { push, length, slice, reverse } from "std/array"
 import { range, for } from "std/iter"
 import { async, await } from "std/async"
 
 type Tok = { "kind": String, "text": String, "n": Int32, "w": Float64, "b": Boolean, "small": UInt8 }
 type Pair = { "tok": Tok, "id": Int64 }
 
-val mk = (i: Int32): Tok =>
-  if i % 2 == 0 then
-    { "kind": "even", "text": "e", "n": 424242, "w": 1.5, "b": true, "small": 200 }
-  else
-    { "kind": "odd", "text": "o", "n": -3, "w": 2.5, "b": false, "small": 7 }
-
 val pair = (): Pair => { "tok": { "kind": "k", "text": "t", "n": 9, "w": 0.25, "b": true, "small": 1 }, "id": 77i64 }
 
+val mk = (i: Int32): Tok[] =>
+  val out: Tok[] = []
+  if i % 2 == 0 then
+    push(out, { "kind": "even", "text": "e", "n": 424242, "w": 1.5, "b": true, "small": 200 })
+  else
+    push(out, { "kind": "odd", "text": "o", "n": -3, "w": 2.5, "b": false, "small": 7 })
+  out
+
 val toks: Tok[] = []
-range(0, 6).for(i => push(toks, mk(i)))
+range(0, 6).for(i => push(toks, mk(i)[0]))
 print(toString(toks))
 print(toString(toks[0] == toks[2]))
 print(toString(toks[0] == toks[1]))
 val boxed: AnyVal = toks[1]
 print(toString(boxed))
 print(toString(toks[2]["n"] + toks[3]["n"]))
-print(toString(toks[4]["kind"] + toks[5]["text"]))
+print("${toks[4]["kind"]}${toks[5]["text"]}")
+val global: Tok = { "kind": "g", "text": "G", "n": 5, "w": 0.5, "b": false, "small": 3 }
+print(toString(global))
+print(toString(slice(toks, 1, 3)))
+print(toString(reverse(toks)[0]))
 val p = pair()
 val q = pair()
 print(toString(p == q))
 print(toString(p))
 print(toString(q["tok"]["w"]))
-print(toString(await(async(() => toks[0]["n"] + length(toks)))))
-print(toString(await(async(() => mk(2)))))
+val sendFirst = (t: Tok) => await(async(() => t["n"]))
+print(toString(sendFirst(toks[0])))
+print(toString(await(async(() => mk(2)[0]))))
 "#;
 
 const WRITTEN_LAYOUT: &str = r#"
