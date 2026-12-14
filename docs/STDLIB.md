@@ -1714,7 +1714,7 @@ val product: (arr: Number[]) -> Number
 
 Returns the product of all elements in `arr`. Returns `1` for an empty array.
 
-Overloaded: `Int32[]`, `Int64[]` and `Float64[]` take a native typed fold (no boxing); every other element type (narrow integers, mixed literals, `AnyVal[]`) uses the generic `<T>(arr: T[]) -> T` fallback with the same results. Integer overflow wraps. A test `replace` of the name mocks every overload.
+Overloaded once per numeric element type (`Int8`/`Int16`/`Int32`/`Int64`, `UInt8`/`UInt16`/`UInt32`/`UInt64`, `Float32`/`Float64`), each a native typed fold (no boxing) returning the element type, plus a `Number[]` overload so `Number`-generic callers (`(xs: Number[]) => xs.sum()`) work. A non-numeric element type (`String[]`, `Int32[][]`) is rejected when the call is compiled (`lin build`), not by `lin check`. Integer overflow wraps. A test `replace` of the name mocks every overload.
 
 ```txt
 product([1, 2, 3, 4])      // 24
@@ -1913,7 +1913,7 @@ val sum: (arr: Number[]) -> Number
 
 Returns the sum of all elements in `arr`. Returns `0` for an empty array.
 
-Overloaded: `Int32[]`, `Int64[]` and `Float64[]` take a native typed fold (no boxing); every other element type (narrow integers, mixed literals, `AnyVal[]`) uses the generic `<T>(arr: T[]) -> T` fallback with the same results. Integer overflow wraps. A test `replace` of the name mocks every overload.
+Overloaded once per numeric element type (`Int8`/`Int16`/`Int32`/`Int64`, `UInt8`/`UInt16`/`UInt32`/`UInt64`, `Float32`/`Float64`), each a native typed fold (no boxing) returning the element type, plus a `Number[]` overload so `Number`-generic callers (`(xs: Number[]) => xs.sum()`) work. A non-numeric element type (`String[]`, `Int32[][]`) is rejected when the call is compiled (`lin build`), not by `lin check`. Integer overflow wraps. A test `replace` of the name mocks every overload.
 
 ```txt
 sum([1, 2, 3, 4])      // 10
