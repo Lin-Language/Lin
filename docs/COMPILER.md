@@ -284,6 +284,10 @@ A record layout the program never writes behaves the same under value and refere
 
 `LIN_COPY_REPORT=1` prints, per function, each value of an eligible layout and whether it is held by value, with the first use that keeps it a reference. `LIN_NO_COPY=1` turns the pass off (`LIN_NO_IMMUT=1` does too).
 
+### Literal unions (`lit_erase.rs`, ADR-148)
+
+A union made only of integer literals (`type DayOfWeek = 0 | 1 | ... | 6`) or only of string literals (`type Kind = "num" | "op"`) is held as a plain `Int32` / `String`. `lit_erase::erase_int_lit_unions` rewrites every such type in the typed IR of the entry module and of every import, after type checking and before monomorphization and lowering; nothing downstream sees the union. The `fromJson` target, `is`/`has` pattern types and `Map` key types keep the declared union (validation and the dense integer-key layout depend on it). A read out of a union-typed receiver keeps its union result and is wrapped in an explicit `Coerce` to the erased type. `LIN_NO_LIT_ERASE=1` disables the pass (used for A/B builds and the `literal_unions` tests).
+
 ## Stage 5 — LLVM Codegen (`lin-codegen`)
 
 The codegen crate uses [`inkwell`](https://github.com/TheDan64/inkwell) (safe Rust bindings to the LLVM C API) to compile a `LinModule` (the flat IR) to LLVM IR. The entry points are `compile_module_from_ir` (main module) and `compile_import_from_ir` (imports).

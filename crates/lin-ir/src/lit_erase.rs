@@ -1,4 +1,4 @@
-//! Integer-literal unions held as plain integers (ADR-150).
+//! Integer-literal unions held as plain integers (ADR-148).
 //!
 //! A union made only of integer literals (`type DayOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6`) has one
 //! runtime value per member and each member is an `Int32`. Its checked, boxed `TaggedVal*` form
