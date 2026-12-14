@@ -1356,6 +1356,58 @@ pub(crate) fn retag_fresh_literal_for_anyval(expr: &TypedExpr) -> Option<TypedEx
     }
 }
 
+/// A direct self tail call is typed with the function's return ALIAS (`Named`), not the record the
+/// alias names, so an `if`/`match` that merges it with a record literal is typed `Alias | { .. }`:
+/// one runtime type under two names. Lowered as a union, the literal is boxed into it and projected
+/// back out at the return. When every arm that reaches the merge builds its record fresh (a literal
+/// or a call result), re-type the merge as the record, so the literal is the returned allocation.
+/// An arm that yields an existing binding keeps the union: its coercion is the copy that lets a
+/// record carried round the tail-call loop live in a reused stack slot.
+pub(crate) fn collapse_alias_union_tail(expr: &TypedExpr, ret: &Type) -> Option<TypedExpr> {
+    let Type::Object { name: Some(alias), .. } = ret else { return None };
+    Type::sealed_fields(ret)?;
+    if !is_alias_union(&expr.ty(), alias, ret) {
+        return None;
+    }
+    fresh_record_tail(expr, alias, ret)
+}
+
+fn is_alias_union(ty: &Type, alias: &str, rec: &Type) -> bool {
+    matches!(ty, Type::Union(ms) if ms.len() == 2
+        && ms.iter().any(|m| matches!(m, Type::Named(n) if n == alias))
+        && ms.iter().any(|m| matches!(m, Type::Object { .. }) && m.layout_eq(rec)))
+}
+
+fn fresh_record_tail(expr: &TypedExpr, alias: &str, rec: &Type) -> Option<TypedExpr> {
+    let ty = expr.ty();
+    let diverges = matches!(&ty, Type::Named(n) if n == alias);
+    let merged = is_alias_union(&ty, alias, rec);
+    let retyped = || if merged { rec.clone() } else { ty.clone() };
+    match expr {
+        TypedExpr::Call { is_tail: true, .. } if diverges => Some(expr.clone()),
+        TypedExpr::MakeObject { .. } | TypedExpr::Call { .. } if ty.layout_eq(rec) => Some(expr.clone()),
+        TypedExpr::Block { stmts, expr: tail, span, .. } if diverges || merged || ty.layout_eq(rec) => {
+            let t = fresh_record_tail(tail, alias, rec)?;
+            Some(TypedExpr::Block { stmts: stmts.clone(), expr: Box::new(t), ty: retyped(), span: *span })
+        }
+        TypedExpr::If { cond, then_br, else_br, span, .. } if diverges || merged || ty.layout_eq(rec) => {
+            let t = fresh_record_tail(then_br, alias, rec)?;
+            let e = fresh_record_tail(else_br, alias, rec)?;
+            Some(TypedExpr::If { cond: cond.clone(), then_br: Box::new(t), else_br: Box::new(e), result_type: retyped(), span: *span })
+        }
+        TypedExpr::Match { scrutinee, arms, span, .. } if diverges || merged || ty.layout_eq(rec) => {
+            let mut new_arms = Vec::with_capacity(arms.len());
+            for a in arms {
+                let mut a2 = a.clone();
+                a2.body = fresh_record_tail(&a.body, alias, rec)?;
+                new_arms.push(a2);
+            }
+            Some(TypedExpr::Match { scrutinee: scrutinee.clone(), arms: new_arms, result_type: retyped(), span: *span })
+        }
+        _ => None,
+    }
+}
+
 /// #154: an object literal coerced to a record type whose field is `AnyVal` (or `AnyVal[]`): retag
 /// each such field's fresh scalar array literal so it is built tagged. Returns `None` when nothing
 /// changes.

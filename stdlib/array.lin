@@ -119,7 +119,7 @@ export val reverse = <T>(arr: T[]): T[] =>
 
 // Write `item` into `arr` at index `idx`, mutating in place.
 // @param arr   the array to mutate.
-// @param idx   the slot to write (no bounds checking here).
+// @param idx   the slot to write, counted from 0; a negative index is out of bounds.
 // @param item  the element to store; must be assignable to `T`.
 // @returns `null`.
 export val set = <T>(arr: T[], idx: Int32, item: T): Null =>

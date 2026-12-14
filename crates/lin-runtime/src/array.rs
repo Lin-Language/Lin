@@ -445,14 +445,14 @@ pub unsafe extern "C" fn lin_sealed_array_push_struct_retaining(arr: *mut LinArr
 /// `arr[idx] = record`: overwrite element `idx`'s payload with `stride` bytes from standalone sealed
 /// struct `obj` (skipping its header). For a record with heap fields the OLD element's heap fields
 /// are released first and the NEW ones retained (Stage 3b); a scalar-only record (NULL desc) is a
-/// straight overwrite. Python-style negative index; OOB is a silent no-op (spec §6.1: set never
-/// faults). `obj` stays owned by its caller (borrowed source: retains the copied heap fields).
+/// straight overwrite. A negative index is out of bounds (a fault); an index past the end is a
+/// silent no-op. `obj` stays owned by its caller (borrowed source: retains the copied heap fields).
 #[no_mangle]
-pub unsafe extern "C" fn lin_sealed_array_set(arr: *mut LinArray, idx: i64, obj: *const u8) {
+pub unsafe extern "C-unwind" fn lin_sealed_array_set(arr: *mut LinArray, idx: i64, obj: *const u8) {
     if arr.is_null() || obj.is_null() { return; }
     let len = (*arr).len as i64;
-    let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len { return; }
+    let actual = write_index(arr, idx);
+    if actual >= len { return; }
     let stride = (*arr).elem_stride;
     let desc = (*arr).elem_desc;
     let slot = ((*arr).data as *mut u8).add((actual as u64 * stride) as usize);
@@ -693,8 +693,8 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_get_ptr(arr: *const LinArra
 pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_set(arr: *mut LinArray, idx: i64, new_sptr: *mut u8) {
     if arr.is_null() || new_sptr.is_null() { return; }
     let len = (*arr).len as i64;
-    let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len {
+    let actual = write_index(arr, idx);
+    if actual >= len {
         crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
     }
     #[cfg(feature = "shared-rc")]
@@ -1362,8 +1362,8 @@ unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const
     use crate::tagged::*;
     if arr.is_null() { return; }
     let len = (*arr).len as i64;
-    let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len { return; }
+    let actual = write_index(arr, idx);
+    if actual >= len { return; }
     let et = (*arr).elem_tag;
     if !matches!(et, TAG_INT32 | TAG_INT64 | TAG_UINT32 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64
         | TAG_UINT8 | TAG_INT8 | TAG_UINT16 | TAG_INT16 | TAG_BOOL) {
@@ -1405,9 +1405,7 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
     let moved = if arr.is_null() {
         false
     } else {
-        let len = (*arr).len as i64;
-        let actual = if idx < 0 { len + idx } else { idx };
-        (*arr).elem_tag == 0xFF && actual >= 0 && actual < len
+        (*arr).elem_tag == 0xFF && idx >= 0 && idx < (*arr).len as i64
     };
     lin_array_set(arr, idx, tagged as *const crate::tagged::TaggedVal);
     if moved {
@@ -1417,15 +1415,15 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
     }
 }
 
-/// Set the element at index (in-place mutation). Supports negative indices.
-/// Handles both flat and tagged arrays. No-op if index is out of bounds.
+/// Set the element at index (in-place mutation). Handles both flat and tagged arrays. A negative
+/// index is out of bounds (a fault); an index past the end is a no-op.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
     use crate::tagged::*;
     if arr.is_null() { return; }
     let len = (*arr).len as i64;
-    let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len { return; }
+    let actual = write_index(arr, idx);
+    if actual >= len { return; }
     #[cfg(feature = "shared-rc")]
     store_tagged_into_immortal(arr, tagged);
     let elem_tag = (*arr).elem_tag;
@@ -2437,6 +2435,16 @@ pub unsafe extern "C" fn lin_flat_array_eq_f64(a: *const LinArray, b: *const Lin
 // elem_tag stores TAG_INT32/TAG_INT64/TAG_FLOAT32/TAG_FLOAT64 so the equality
 // function can dispatch to the right comparison without extra type info.
 
+/// The slot an array write addresses. `[]` writes are positive-only, like reads: a negative index is
+/// out of bounds, never a position counted from the end.
+#[inline]
+unsafe fn write_index(arr: *const LinArray, idx: i64) -> i64 {
+    if idx < 0 {
+        lin_flat_array_oob(arr, idx)
+    }
+    idx
+}
+
 // Unconditional OOB trap for the positive-only `[]` path: called by codegen when a bounds check
 // fires on an index that was declared nonneg (so the runtime's negative-wrap path must not run).
 // Always calls runtime_fault — never returns.
@@ -2810,8 +2818,8 @@ macro_rules! flat_set_slice {
         #[no_mangle]
         pub unsafe extern "C-unwind" fn $set(arr: *mut LinArray, idx: i64, val: $t) {
             let len = (*arr).len as i64;
-            let actual = if idx < 0 { len + idx } else { idx };
-            if actual < 0 || actual >= len {
+            let actual = write_index(arr, idx);
+            if actual >= len {
                 crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
             }
             let data = (*arr).data as *mut $t;
@@ -2903,8 +2911,8 @@ macro_rules! flat_small_int {
         #[no_mangle]
         pub unsafe extern "C-unwind" fn $set(arr: *mut LinArray, idx: i64, val: $t) {
             let len = (*arr).len as i64;
-            let actual = if idx < 0 { len + idx } else { idx };
-            if actual < 0 || actual >= len {
+            let actual = write_index(arr, idx);
+            if actual >= len {
                 crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
             }
             let data = (*arr).data as *mut $t;
