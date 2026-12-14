@@ -185,10 +185,11 @@ Every refcount word with the sign bit set is non-plain: exactly `IMMORTAL_RC` is
 
 ## Compiler RC strategy
 
-RC is inserted, optimised, and lowered entirely through the **LinIR pipeline**, the sole lowering path. The driver is `compile` in `lin-compile/src/lib.rs`; the post-lowering pass list is `lin_ir::pipeline::run` (`lin-ir/src/pipeline.rs`), which runs on the entry module and on every imported module (stdlib included) in the same order.
+RC is inserted, optimised, and lowered entirely through the **LinIR pipeline**, the sole lowering path. The driver is `compile_once` in `lin-compile/src/lib.rs`; the post-lowering pass list is `lin_ir::pipeline::run` (`lin-ir/src/pipeline.rs`), which runs on the entry module and on every imported module (stdlib included) in the same order.
 
 ```
 TypedModule (per module)
+  → lit_erase::erase_int_lit_unions            : integer-literal unions become Int32 (ADR-148; LIN_NO_LIT_ERASE=1 skips)
   → monomorphize + sink_pure_val + lower       : flat IR with no RC instructions (lower_entry_module_with_imports,
                                                  lower_import_module_with_imports)
   → union_roundtrip, dead_union_result         : cancel narrow-then-rebox pairs, drop unused boxed join results
@@ -215,7 +216,7 @@ then lin_ir::pipeline::run, per module:
   → compile_module_from_ir / finish_import_from_ir (lin-codegen) : each Retain/Release → a repr-dispatched release
 ```
 
-Every stage runs on every build; the only switches are the debugging ones named here (`LIN_NO_IMMUT`, `LIN_NO_COPY`) and the verification gates (`LIN_VERIFY_RC`, `LIN_VERIFY_IMMUT`, `LIN_VERIFY_ARRAY_FORM`). `PassSet::IMPORTED` differs from `PassSet::ENTRY` only in `callers_visible: false`: an import's exported functions are also called from other modules, so `bounds_elide` does not derive argument facts from the calls it can see. Codegen consults `lin_ir::array_form` to skip the form check on sum-array reads it proved safe. A module that `rc_insert` cannot fully model (an *untaken* obligation) stops the build with an internal compiler error.
+Every stage runs on every build; the only switches are the debugging ones named here (`LIN_NO_LIT_ERASE`, `LIN_NO_IMMUT`, `LIN_NO_COPY`) and the verification gates (`LIN_VERIFY_RC`, `LIN_VERIFY_IMMUT`, `LIN_VERIFY_ARRAY_FORM`). `PassSet::IMPORTED` differs from `PassSet::ENTRY` only in `callers_visible: false`: an import's exported functions are also called from other modules, so `bounds_elide` does not derive argument facts from the calls it can see. Codegen consults `lin_ir::array_form` to skip the form check on sum-array reads it proved safe. A module that `rc_insert` cannot fully model (an *untaken* obligation) stops the build with an internal compiler error.
 
 ### Lowering (`lin-ir/src/lower`) and the ownership pass (`lin-ir/src/rc_insert.rs`)
 

@@ -1610,6 +1610,8 @@ val add = (a: Int32, b: Int32): Int32 =>
   a + b
 ```
 
+Each parameter (a name, an optional `: Type`, an optional `= default`, or a destructuring pattern, §17.7) must be followed by `,` or `)`; any other token there, such as a stray `]` or `}` or a missing comma, is a parse error.
+
 Return types may be inferred where possible.
 
 ```txt
