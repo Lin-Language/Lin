@@ -79,6 +79,38 @@ fn test_record_carried_round_a_tail_call_is_on_the_stack_only_where_that_is_soun
     }
 }
 
+/// Live allocations of `source` must not grow with the number of tail-call iterations (`scale` rewrites
+/// the fixture's iteration counts), unoptimised so no allocation is folded away, with the pass on and off.
+fn assert_tail_call_records_do_not_leak(source: &str, scale: impl Fn(&str, u32) -> String, tag: &str) {
+    for (mode, env) in [("copy", &[("LIN_NO_OPT", "1")][..]), ("nocopy", &[("LIN_NO_OPT", "1"), ("LIN_NO_COPY", "1")][..])] {
+        let small = leak_counts_with_leak_runtime_env(&scale(source, 1), &format!("{tag}_{mode}_a"), env);
+        let big = leak_counts_with_leak_runtime_env(&scale(source, 10), &format!("{tag}_{mode}_b"), env);
+        let (Some((small, _)), Some((big, _))) = (small, big) else {
+            eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+            return;
+        };
+        assert_eq!(small, big, "{tag} ({mode}): a record carried round a tail call leaked per iteration");
+    }
+}
+
+fn scale_tail_calls(source: &str, by: u32) -> String {
+    source
+        .replace("rotate(5i64,", &format!("rotate({}i64,", 5 * by))
+        .replace("swap(3i64,", &format!("swap({}i64,", 3 * by))
+        .replace("late(4i64,", &format!("late({}i64,", 4 * by))
+}
+
+#[test]
+fn test_record_carried_round_a_tail_call_on_the_heap_is_released() {
+    // A heap all-scalar record a back edge stores into a parameter slot is owned by the loop: it is
+    // released when the next iteration replaces it and at the loop's exit.
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    assert_tail_call_records_do_not_leak(include_str!("../copy_records/written_layout_tail_call.lin"), scale_tail_calls, "tail_written");
+    assert_tail_call_records_do_not_leak(include_str!("../copy_records/tail_call_slots.lin"), scale_tail_calls, "tail_slots");
+}
+
 #[test]
 fn test_copy_record_element_read_is_a_snapshot() {
     // An element read out of an array keeps its value when the slot is overwritten or the array grows.

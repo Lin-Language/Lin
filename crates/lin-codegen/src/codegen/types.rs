@@ -458,6 +458,32 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Whether user parameter slot `slot` of a self-tail-calling `func`, of an all-scalar sealed record
+    /// type, can hold a heap record a back edge stored: some tail call passes it an argument that is
+    /// neither the slot's own parameter nor a stack-resident literal (`MakeObject { stack: true }`).
+    /// Such a record is released like any other loop-owned value. A slot fed only by stack literals
+    /// gets no release, which would keep the stack record from being promoted to registers.
+    pub(crate) fn tco_slot_holds_heap_scalar_record(func: &lin_ir::ir::LinFunction, slot: usize, ty: &Type) -> bool {
+        use lin_ir::ir::{Instruction, Terminator};
+        if Self::sealed_fields(ty).is_none() || Self::sealed_record_is_heap_bearing(ty) {
+            return false;
+        }
+        let Some((param, _)) = func.user_params().get(slot) else { return false };
+        let stack_literals: std::collections::HashSet<lin_ir::ir::Temp> = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter_map(|i| match i {
+                Instruction::MakeObject { dst, stack: true, .. } => Some(*dst),
+                _ => None,
+            })
+            .collect();
+        func.blocks.iter().any(|b| match &b.terminator {
+            Terminator::TailCall { args, .. } => args.get(slot).is_some_and(|a| a != param && !stack_literals.contains(a)),
+            _ => false,
+        })
+    }
+
     /// True if a TCO-loop param of type `ty` holds an owned, heap-refcounted value whose PRIOR
     /// slot value must be released before a tail-call back-edge overwrites it (the per-iteration
     /// TCO leak fix). This is the owning set (`ty_is_concrete_rc` ∪ `is_union_type`) plus
@@ -473,11 +499,8 @@ impl<'ctx> Codegen<'ctx> {
     /// and walks the heap fields). Whether the loop owns the slot's value is `rc_insert`'s protocol
     /// (`tco_exact_slots` / `TailCall::fresh`).
     ///
-    /// A PURELY-scalar sealed record (`sealed_record_is_heap_bearing` is false) is RC-SUPPRESSED and
-    /// often stack-resident (an immortal-rc `sealed_stack` alloca): it holds no owned heap reference,
-    /// so emitting `lin_sealed_release` on it is at best a no-op and at worst defeats SROA promotion
-    /// of the stack value (the sealed-records Stage-4 RC-suppression milestone). It therefore stays
-    /// OUT and keeps its pre-existing (no per-iteration release) behavior.
+    /// A purely scalar sealed record is decided per slot by [`Self::tco_slot_holds_heap_scalar_record`]:
+    /// one the escape pass built in a stack slot has no count to drop, one built on the heap does.
     pub(crate) fn tco_param_needs_release(ty: &Type) -> bool {
         if Self::sealed_fields(ty).is_some() {
             // A sealed record participates in TCO param-slot release ONLY when it carries heap
