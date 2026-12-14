@@ -137,7 +137,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Convert a BORROWED `TaggedVal*` read out of a map slot into the raw `T | Null` representation
-    /// (ADR-095): a null pointer (missing key) OR a stored `TAG_NULL` becomes a null raw pointer
+    /// (PERFORMANCE.md § Nullable records): a null pointer (missing key) OR a stored `TAG_NULL` becomes a null raw pointer
     /// without being dereferenced; any other value is projected into a fresh +1 sealed struct.
     pub(crate) fn nullable_record_from_borrowed_tagged(
         &mut self,
@@ -193,14 +193,14 @@ impl<'ctx> Codegen<'ctx> {
     /// it outlives the box, and the box is released — otherwise the box would leak every evaluation.
     pub(crate) fn finish_owned_box_result(&mut self, res: BasicValueEnum<'ctx>, result_ty: &Type) -> BasicValueEnum<'ctx> {
         if let Some(sum_ty) = Self::nullable_sum_type(result_ty) {
-            // ADR-099: owned box -> raw `S | Null` (a fresh +1 node, or null); drop the box.
+            // PERFORMANCE.md § Nullable sums: owned box -> raw `S | Null` (a fresh +1 node, or null); drop the box.
             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
             let projected = self.project_nullable_sumnode(res, &Type::TypeVar(u32::MAX), &sum_ty, llvm_fn);
             self.builder.call(self.rt.tagged_release, &[res.into()], "");
             return projected;
         }
         if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
-            // Owned box -> raw `T | Null` (ADR-095): project (fresh +1 struct, or null), drop the box.
+            // Owned box -> raw `T | Null` (PERFORMANCE.md § Nullable records): project (fresh +1 struct, or null), drop the box.
             let fields = fields.clone();
             let projected = self.nullable_record_from_borrowed_tagged(res, &fields);
             self.builder.call(self.rt.tagged_release, &[res.into()], "");
@@ -271,7 +271,7 @@ impl<'ctx> Codegen<'ctx> {
         // pending the call ABI; see `repr::type_seed`), so this branch is never taken on the present
         // corpus. It is the wired index/dispatch site the ABI follow-up activates.
         if let Some(sum_ty) = obj_repr.nullable_sumnode_sum_ty() {
-            // ADR-099: `(S | Null)[k]` — a null receiver reads Null (safe access); a node is
+            // PERFORMANCE.md § Nullable sums: `(S | Null)[k]` — a null receiver reads Null (safe access); a node is
             // materialized like the SumNode arm below. The result is a +1 box (or null).
             let sum_ty = sum_ty.clone();
             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -322,7 +322,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.map_release, &[obj_box.into()], "");
             if Self::nullable_sum_type(result_ty).is_some() {
                 // A recursive child read through an un-narrowed receiver (`z["c"]`, typed
-                // `S | Null` — ADR-099/100): the owned box → a fresh +1 node, or null.
+                // `S | Null` — PERFORMANCE.md § Nullable sums): the owned box → a fresh +1 node, or null.
                 return self.finish_owned_box_result(cloned, result_ty);
             }
             return cloned;
@@ -513,13 +513,13 @@ impl<'ctx> Codegen<'ctx> {
                 };
             }
         }
-        // Typed index-signature map `{ String: T }` (ADR-055): `m[k]` is an O(1) hashed lookup.
+        // Typed index-signature map `{ String: T }` (ADR-026): `m[k]` is an O(1) hashed lookup.
         // The key is a String (raw LinString*, or unbox a Json/union-boxed key); the result is
         // `T | Null` — `lin_map_get` returns null for a missing key, which `unbox_tagged_val_to_type`
         // maps to the language Null.
         if let Type::Map { key: map_key_ty, value: map_elem, .. } = obj_ty {
             let _ = map_elem;
-            // GENERIC-keyed map `{ K: V }` read in a type-erased (boxed) generic body (ADR-090):
+            // GENERIC-keyed map `{ K: V }` read in a type-erased (boxed) generic body (ADR-026):
             // the key's static type is a TypeVar, so whether the map is String- or Int-keyed is
             // only known at runtime. Dispatch on the boxed key's tag (`lin_map_get_tagged_key`)
             // rather than assuming a String key, which would read an int key box as a LinString.
@@ -852,7 +852,7 @@ impl<'ctx> Codegen<'ctx> {
                 phi.add_incoming(&[(&fast, fast_bb), (&node, slow_end)]);
                 return phi.as_basic_value();
             }
-            // `(T | Null)[]` element with a sealed-record `T` (ADR-095): the type-determined
+            // `(T | Null)[]` element with a sealed-record `T` (PERFORMANCE.md § Nullable records): the type-determined
             // representation of a `T | Null` value is a RAW struct pointer or null, never a
             // `TaggedVal*`. Read the owned element box and project it (fresh +1 struct / null).
             if let (Some(fields), true) = (Self::nr_like_fields(result_ty), Self::array_like_container(obj_ty)) {
@@ -1084,7 +1084,7 @@ impl<'ctx> Codegen<'ctx> {
         if Self::is_union_type(obj_ty) {
             // A `{ String: T } | Null` index (e.g. the inner read of a NESTED typed map
             // `outer[a][b]`, where `outer[a]` is `{ String: T } | Null` and is NOT spellable as
-            // an `is`-pattern to narrow, ADR-055 §5.1.1) runs through this union path. Its runtime
+            // an `is`-pattern to narrow, ADR-026 §5.1.1) runs through this union path. Its runtime
             // value is a TAG_MAP, so dispatch on the tag: TAG_MAP → `lin_map_get` (O(1) hashed),
             // TAG_RECORD → `lin_record_get_field` (descriptor-driven field read, Stage 6a),
             // otherwise Null.
@@ -1232,14 +1232,14 @@ impl<'ctx> Codegen<'ctx> {
         self.unbox_tagged_val_to_type(tagged, result_ty)
     }
 
-    /// Store `value` into a typed index-signature map (`lin_map_set`, ADR-055).
+    /// Store `value` into a typed index-signature map (`lin_map_set`, ADR-026).
     ///
     /// `elem_ty` is the map's value type `T` (from `Type::Map(T)`); `val_ty` is the source
     /// expression's static type, which may be a NARROWER numeric (e.g. an `Int32` variable stored
     /// into a `{ String: Int64 }` map). The value is normalised to `T`'s representation before
-    /// storage so the slot reads back `T`-correct regardless of the source width (ADR-055).
+    /// storage so the slot reads back `T`-correct regardless of the source width (ADR-026).
     ///
-    /// FLAT-SCALAR UNBOXING (ADR-055 follow-up): when `T` is a flat scalar (`is_flat_scalar` —
+    /// FLAT-SCALAR UNBOXING (ADR-026 follow-up): when `T` is a flat scalar (`is_flat_scalar` —
     /// Int8/16/32/64, UInt8/16/32/64, Float32/64), the scalar is marshalled through a STACK
     /// `TaggedVal` (tag+payload = `T`'s boxed-scalar convention, identical to what an array slot
     /// stores) rather than `box_value`'s HEAP box. `lin_map_set` copies the 16 bytes INLINE into the
@@ -1277,7 +1277,7 @@ impl<'ctx> Codegen<'ctx> {
         // TAG_SUMNODE scrutinee), out of this change's scope.
         if value.is_pointer_value() {
             if let Some(sum_ty) = val_repr.nullable_sumnode_sum_ty() {
-                // ADR-099: a nullable `*SumNode` stores as the null box or a materialized map.
+                // PERFORMANCE.md § Nullable sums: a nullable `*SumNode` stores as the null box or a materialized map.
                 let sum_ty = sum_ty.clone();
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                 let boxed = self.box_nullable_sumnode(value.into_pointer_value(), &sum_ty, llvm_fn);
@@ -1784,11 +1784,11 @@ impl<'ctx> Codegen<'ctx> {
                     self.emit_map_set(obj, key_str, value, val_ty, &Type::TypeVar(u32::MAX), &lin_ir::repr::Repr::boxed_opaque());
                 }
             }
-            // Typed index-signature map `{ K: V }` (ADR-055 + numeric-key): O(1) hashed insert/overwrite.
+            // Typed index-signature map `{ K: V }` (ADR-026 + numeric-key): O(1) hashed insert/overwrite.
             // Pass the map's value type `V` so a flat-scalar `V` is stored UNBOXED (inline in the
             // slot's TaggedVal, no heap box) and a narrower source value is widened to `V`.
             Type::Map { key: map_key_ty, value: elem, .. } => {
-                // GENERIC-keyed map in a type-erased generic body (ADR-090): dispatch on the boxed
+                // GENERIC-keyed map in a type-erased generic body (ADR-026): dispatch on the boxed
                 // key's runtime tag (the set twin of the `lin_map_get_tagged_key` read).
                 if matches!(map_key_ty.as_ref(), Type::TypeVar(_))
                     && !key_ty.is_string_ish()
@@ -2122,7 +2122,7 @@ impl<'ctx> Codegen<'ctx> {
     /// String-keyed store into a union/`T|Null` container that may hold a Json object/map (TAG_MAP)
     /// or sealed record (TAG_RECORD). This is the write analogue of the tag-dispatched read in
     /// `compile_ir_index`: a NESTED typed map's inner write (`outer[a][b] = v`, where `outer[a]`
-    /// is `{ String: T } | Null` — not `is`-narrowable, ADR-055 §5.1.1) reaches here with `obj_ty`
+    /// is `{ String: T } | Null` — not `is`-narrowable, ADR-026 §5.1.1) reaches here with `obj_ty`
     /// a union containing a `Map(elem)` variant. When such a variant is present, dispatch on the
     /// runtime tag: TAG_MAP → `emit_map_set` (O(1) hashed insert). Both branches RETAIN the inner
     /// payload, so the ownership contract is identical on either branch. With no Map variant this is
@@ -2202,7 +2202,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Build the `TaggedVal*` a map-literal entry value is inserted with (`lin_map_set[_int]`
     /// retains the inner, so the literal's own temp keeps its +1):
     /// - flat-scalar `V`: a stack TaggedVal carrying `V`'s tag/payload, widening a narrower value
-    ///   to `V` first (ADR-055 follow-up) — no heap box, no RC;
+    ///   to `V` first (ADR-026 follow-up) — no heap box, no RC;
     /// - a union/Json value: already a `TaggedVal*`, passed through;
     /// - a heap value (String/Array/Object/Map): a stack TaggedVal around the pointer.
     /// Repr-aware twin of `map_literal_value_tagged`: a value that is physically a `*SumNode`
@@ -2300,7 +2300,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.int_s_extend_or_bit_cast(iv, i64_ty, "ir_aidx_i64")
             }
         } else if key.is_pointer_value() {
-            // A dynamic key (`xs[j["k"]]`, ADR-143) is checked before its payload is read as an index:
+            // A dynamic key (`xs[j["k"]]`, ADR-009) is checked before its payload is read as an index:
             // the inline `TAG_INT32` test is the hot path, another integer width that fits goes through
             // the cold `lin_anyval_expect`, and any other kind is a clean fault (not a pointer read as
             // a huge index).
@@ -2358,7 +2358,7 @@ impl<'ctx> Codegen<'ctx> {
         // For pure-IntLit-union: fld_ty == result_ty (both Union) so coerce is skipped — raw i32
         // returned. compile_ir_field_get boxes it to TaggedVal*(TAG_INT32).
         // A recursive field slot (`Named("T") | Null`) read at the UNROLLED type (`<T body> | Null`,
-        // ADR-095) is the same raw nullable pointer: no conversion.
+        // PERFORMANCE.md § Nullable records) is the same raw nullable pointer: no conversion.
         let nr_like = |t: &Type| Self::nullable_sealed_record_type(t).is_some() || Self::is_named_nullable_union(t);
         // A nullable-record slot (`Z | Null`, raw packed pointer or null) read at its NARROWED inner
         // record type `Z` (a place narrowed by `if rec["i"] != null`, #141): the raw pointer IS the
@@ -2703,7 +2703,7 @@ impl<'ctx> Codegen<'ctx> {
         // variants — correct when the same field name appears in multiple variants at different
         // offsets (e.g. after heap-field slots shift the position of a shared trailing scalar).
         // Guard on the repr so a mis-seeded boxed value never reads at a raw payload offset.
-        // ADR-099: a `S | Null`-labelled temp read as `S` / a variant (a carry class joined with a
+        // PERFORMANCE.md § Nullable sums: a `S | Null`-labelled temp read as `S` / a variant (a carry class joined with a
         // nullable phi) is the same non-null `*SumNode` here.
         let sum_ptr_ty = obj_repr.sumnode_sum_ty().or_else(|| obj_repr.nullable_sumnode_sum_ty()).cloned();
         if let Some(sum_ty) = sum_ptr_ty.as_ref() {

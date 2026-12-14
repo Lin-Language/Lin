@@ -1,6 +1,6 @@
 //! Async / await / parallel / worker / threadPool runtime support.
 //!
-//! Real OS-thread concurrency (ADR-027). `async(thunk)` spawns a `std::thread` that runs the
+//! Real OS-thread concurrency (ADR-041). `async(thunk)` spawns a `std::thread` that runs the
 //! thunk inside a fault-isolation boundary (`fault::with_async_boundary`); a runtime fault
 //! becomes an `Error` value surfaced at `await` rather than aborting the process. The thunk's
 //! captured env is deep-copied (Option C) so the worker owns a private graph and the parent's
@@ -49,7 +49,7 @@ impl Drop for PromiseState {
 #[repr(C)]
 pub struct LinPromise {
     /// ATOMIC reference count (a promise can be captured by a thunk and awaited on another
-    /// thread). Starts at 1 (the creator's reference); freed when it reaches 0. ADR-103.
+    /// thread). Starts at 1 (the creator's reference); freed when it reaches 0. ADR-041.
     rc: AtomicU32,
     inner: Arc<(Mutex<PromiseState>, Condvar)>,
     /// The worker's join handle; taken (and joined) by the first awaiter. Dropped (detached) if
@@ -386,7 +386,7 @@ pub unsafe extern "C" fn lin_make_promise(value: *mut u8) -> *mut LinPromise {
 
 /// Spawn the thunk closure `thunk` (a `*LinClosure` { rc, _pad, fn_ptr, env_ptr, .. }) on a
 /// new OS thread and return a `LinPromise` for its result. The thunk's captured env is
-/// deep-copied (Option C, ADR-027) so the worker owns a private graph and the parent's
+/// deep-copied (Option C, ADR-041) so the worker owns a private graph and the parent's
 /// non-atomic refcounts are never touched concurrently.
 ///
 /// If the env is NOT transferable (no capture descriptor, or it captures a function/iterator —
@@ -429,7 +429,7 @@ pub unsafe extern "C-unwind" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromi
     let inner_for_thread = Arc::clone(&inner);
     // Capture the pointers as usize (unconditionally Send) and recast inside; the safety
     // invariant — env_copy is a thread-private deep copy, fn_ptr is read-only code — is
-    // upheld manually (ADR-027 Option C).
+    // upheld manually (ADR-041 Option C).
     let fn_addr = fn_ptr as usize;
     let env_addr = env_copy as usize;
     let desc_addr = cap_desc as usize;
@@ -462,7 +462,7 @@ pub unsafe extern "C-unwind" fn lin_async_spawn(thunk: *mut u8) -> *mut LinPromi
 /// reference to the stream (the caller keeps and releases its own), so the worker owns
 /// the whole pipeline graph — disjoint from the parent's, keeping non-atomic RC sound. A fault
 /// inside a transform closure is caught at the async boundary (`with_async_boundary`) and surfaces
-/// as the awaited `Error` (ADR-045 / §32.2.2). The worker closes the fd exactly once.
+/// as the awaited `Error` (ADR-030 / §32.2.2). The worker closes the fd exactly once.
 ///
 /// A null stream resolves immediately to Null. Unlike `lin_async_spawn`, there is no closure env
 /// to deep-copy — the single moved resource pointer IS the whole transfer, so this always runs on
@@ -506,7 +506,7 @@ pub unsafe extern "C-unwind" fn lin_stream_promise(s: *mut u8) -> *mut LinPromis
 /// Await a promise: block until the worker publishes a result, join the thread, and return
 /// the resolved `TaggedVal*` (or a freshly-built `Error` object on fault). The result is an
 /// independently-owned DEEP COPY: the promise keeps (and later frees) its own value, so awaiting
-/// the same promise again returns the same result (ADR-103). Null promise → null (Json null).
+/// the same promise again returns the same result (ADR-041). Null promise → null (Json null).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_await_promise(promise: *mut LinPromise) -> *mut u8 {
     await_impl(promise, false)
@@ -956,6 +956,28 @@ unsafe fn run_thunk_inline(fn_ptr: *mut u8, env_ptr: *mut u8) -> *mut LinPromise
     }
 }
 
+/// `std/test` fault guard: call the thunk closure `thunk` (`() => T | Error`) on the CURRENT
+/// thread inside a fault boundary. Returns the thunk's (tagged) result, or an `Error` value
+/// carrying the fault message when a runtime fault unwound to here, so one faulting test fails
+/// alone instead of exiting the whole test binary.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_test_guard(thunk: *mut u8) -> *mut u8 {
+    crate::fault::install_quiet_fault_hook();
+    if thunk.is_null() {
+        return std::ptr::null_mut();
+    }
+    let fn_ptr = *(thunk.add(8) as *const *mut u8);
+    let env_ptr = *(thunk.add(16) as *const *mut u8);
+    let outcome = crate::fault::with_async_boundary(|| {
+        let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
+        call(env_ptr)
+    });
+    match outcome {
+        Ok(v) => v,
+        Err(msg) => make_error_tagged(&msg),
+    }
+}
+
 /// Deep-copy `v` for a settled result, or an `Error` value when something in it cannot cross a
 /// thread boundary (the partial copy is already released).
 unsafe fn clone_or_error(v: *const u8) -> *mut u8 {
@@ -1369,7 +1391,7 @@ mod parallel_tests {
     }
 }
 
-/// `v is Worker` / `v is ThreadPool` (ADR-132): does the boxed value `p` hold a `TAG_HANDLE` of the
+/// `v is Worker` / `v is ThreadPool` (ADR-040): does the boxed value `p` hold a `TAG_HANDLE` of the
 /// given kind (1 = thread pool, 2 = worker)? Null and every other tag are false.
 #[no_mangle]
 pub unsafe extern "C" fn lin_is_handle_kind(p: *const u8, kind: u32) -> u8 {

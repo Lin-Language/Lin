@@ -32,7 +32,7 @@ enum Commands {
 }
 
 fn main() {
-    // Hidden internal entry points (ADR-089), handled before clap so their arguments (raw ld.lld
+    // Hidden internal entry points (COMPILER.md § Bundled linker), handled before clap so their arguments (raw ld.lld
     // flags) are passed through untouched: the embedded linker, and the runtime stamp that
     // scripts/build-toolchain.sh records in the bundled toolchain.
     let first = std::env::args_os().nth(1);

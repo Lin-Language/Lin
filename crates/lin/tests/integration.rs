@@ -97,7 +97,7 @@ fn strip_archive_copy(stem: &str) -> Option<PathBuf> {
     Some(stripped)
 }
 
-/// A `lin` Command pre-armed with the `LIN_ALLOW_INTRINSICS` escape hatch (ADR-060) so the
+/// A `lin` Command pre-armed with the `LIN_ALLOW_INTRINSICS` escape hatch (ADR-032) so the
 /// compiler's own intrinsic-exercising fixtures (which write user-level `.lin` sources that call
 /// `lin_*` directly) keep type-checking. Tests that must exercise the gate REJECTING an intrinsic
 /// build a bare `Command::new(lin_bin())` instead, WITHOUT this env var.
@@ -927,7 +927,7 @@ print(toString(factorial(0)))
     assert_eq!(output, vec!["120", "1"]);
 }
 
-// ADR-082: a LOCAL (nested-in-a-function-body) recursive function-`val` whose RETURN type is a
+// A LOCAL (nested-in-a-function-body) recursive function-`val` whose RETURN type is a
 // union must be forward-declared so its body can call itself — exactly like the non-union case.
 // Before the fix, a local function whose enclosing function declared a Union/Named/Object return
 // went through the expected-type-directed block-check path (`check_expr` block-push), which —
@@ -1032,10 +1032,10 @@ print(toString(outer(10, 5)))
     assert_eq!(output2, vec!["20"]);
 }
 
-// ADR-082: the type-check fix also enables MUTUAL local recursion (two inner function-vals calling
+// The type-check fix also enables MUTUAL local recursion (two inner function-vals calling
 // each other) with union returns to TYPE-CHECK. (Runtime mutual local recursion is gated by a
 // separate, pre-existing closure-env construction-order limitation that also affects non-union
-// mutual local recursion — see ADR-082; this test asserts only the type-check.)
+// mutual local recursion; this test asserts only the type-check.)
 #[test]
 fn test_mutual_local_recursive_union_fn_typechecks() {
     let (ok, out) = check_source(r#"type T = { "x": Int32 }
@@ -1048,7 +1048,7 @@ val r = outer(10)
     assert!(ok, "mutual local recursion with union returns should type-check:\n{}", out);
 }
 
-// ADR-082 follow-up: a self-tail-recursive function with a UNION return that passes a FRESHLY-
+// Follow-up: a self-tail-recursive function with a UNION return that passes a FRESHLY-
 // CREATED record as a NullableRecord accumulator arg. The fresh `{ "x": n }` literal is typed
 // UNSEALED by the checker; the param slot's repr is NullableRecord (a raw packed-struct pointer).
 // Before the fix the unresolved-`Named` union param (`T | Null` on a TOP-LEVEL directly-called fn)
@@ -1257,7 +1257,7 @@ print(toString(total))
     assert_eq!(output, vec!["225"]);
 }
 
-// Sealed-record KIND_MAP heap field (ADR-063): a NAMED record whose fields include a typed
+// Sealed-record KIND_MAP heap field (PERFORMANCE.md § Representation is determined by the type): a NAMED record whose fields include a typed
 // index-signature map `{ String: T }` now PACKS into a sealed struct — the Map lives inline as an
 // owned `*LinMap` pointer slot (descriptor kind KIND_MAP=4 / NKIND_MAP=9), exactly like a String/
 // Array heap field. This is the RAPTOR `Service { days, dates }` shape. The struct must construct
@@ -2108,7 +2108,7 @@ print(toString(sum))
 
 // Path-8 Step 8.1: a heap-FIELD (String) record fused chain — the per-element materialize retains the
 // String field and `lin_sealed_release` releases it; the fused path must keep that RC balanced. id>1
-// keeps trips 2,3 → dist 4,6 → 10. (ASan scaling is the leak guard in the sealed-harness; this pins
+// keeps trips 2,3 → dist 4,6 → 10. (ASan scaling is the leak guard; this pins
 // the value, which a wrong heap-field RC free would corrupt.)
 #[test]
 fn test_fused_heap_field_record_chain() {
@@ -2981,7 +2981,7 @@ print(toString(out))
 #[test]
 fn test_captured_var_array_inplace_push_in_for() {
     // Repro 1 (natural form): a captured `var` array mutated in place by `push` inside a `.for`
-    // loop accumulates correctly across iterations (the heap slot is shared by reference, ADR-012).
+    // loop accumulates correctly across iterations (the heap slot is shared by reference, ADR-024).
     // `push` is in-place and returns Null, so the accumulator is NOT reassigned — `push(acc, x)`,
     // not `acc = push(acc, x)` (the latter would assign Null, a genuine — and correct — type error).
     let output = run(r#"import { range, for } from "std/iter"
@@ -3051,7 +3051,7 @@ print(toString(d.runsOn("Tuesday")))
 #[test]
 fn test_bare_string_literal_refines_to_literal_union() {
     // A bare string literal narrows to a member of an expected closed string-literal union
-    // (ADR-034 pushdown, extended from a single `StrLit` to a union of them) — in val-binding,
+    // (ADR-010 pushdown, extended from a single `StrLit` to a union of them) — in val-binding,
     // argument, and return positions. Previously the literal stayed `String` and was rejected
     // against the union target ("got String"). A non-member literal is still an error.
     let output = run(r#"import { print } from "std/io"
@@ -3222,7 +3222,7 @@ val f = (m: M, k: Int32): Boolean => m[k] ?? false
 
 #[test]
 fn test_keys_over_non_string_keyed_map_returns_native_key_type() {
-    // ADR-086 (revised): `keys`/`values`/`entries` accept a map with ANY key type (`{ UInt8: V }`,
+    // ADR-026 (revised): `keys`/`values`/`entries` accept a map with ANY key type (`{ UInt8: V }`,
     // `{ DateNumber: V }`, …), not just `{ String: V }`. `keys()` returns the keys in their NATIVE
     // type `K[]` — a `{ UInt8: V }` map yields a `UInt8[]` of INTEGERS (3, 10), usable to re-index
     // the map and in arithmetic, NOT a stringified `String[]`.
@@ -3276,7 +3276,7 @@ m.keys().for(key => print(key))
 
 #[test]
 fn test_values_entries_return_native_key_and_value_types() {
-    // ADR-090: `values`/`entries` are generic over the map's key and value types. A `{ UInt8: Float64 }`
+    // ADR-026: `values`/`entries` are generic over the map's key and value types. A `{ UInt8: Float64 }`
     // map yields `Float64[]` and `[UInt8, Float64][]` — the annotations only type-check because the
     // results really are those types, and the arithmetic reads them natively (flat Float64 values,
     // integer keys that re-index the map). `fromEntries` round-trips the integer-keyed map.
@@ -3317,7 +3317,7 @@ i.entries(([k, w]) => print("${ toString(k - 1) } ${ w }"))
 
 #[test]
 fn test_values_entries_sealed_record_values_and_nulls() {
-    // ADR-090: a sealed-record value type yields a PACKED `Point[]` (built by typed `push`, so the
+    // ADR-026: a sealed-record value type yields a PACKED `Point[]` (built by typed `push`, so the
     // layout matches what the repr pass assumes), and a null-valued entry is kept, not dropped.
     let output = run(r#"import { print } from "std/io"
 import { values, entries } from "std/object"
@@ -3344,7 +3344,7 @@ print(toString(nm.entries()))
 
 #[test]
 fn test_values_entries_record_and_anyval_default_to_string_anyval() {
-    // ADR-090: a record / `AnyVal` object gives `K = String`, `V = AnyVal` (sound: its values reach
+    // ADR-026: a record / `AnyVal` object gives `K = String`, `V = AnyVal` (sound: its values reach
     // the generic body boxed). Non-object arguments are still rejected.
     let output = run(r#"import { print } from "std/io"
 import { values, entries } from "std/object"
@@ -3382,7 +3382,7 @@ print(toString(five.values()))
 
 #[test]
 fn test_generic_map_key_stays_invariant_outside_overload_selection() {
-    // ADR-090 review regression: a `{ K: V }` map param must NOT admit a map of a DIFFERENT key
+    // ADR-026 review regression: a `{ K: V }` map param must NOT admit a map of a DIFFERENT key
     // type anywhere except via instantiation. Both programs used to type-check and then crash
     // (segfault / misaligned pointer) reading an int-keyed map as a String-keyed one.
     let err = run_expect_err(r#"import { print } from "std/io"
@@ -3422,7 +3422,7 @@ both(u, u)
 
 #[test]
 fn test_record_into_user_generic_map_param_is_rejected() {
-    // ADR-090 review regression: a record / AnyVal object flows into a generic `{ K: V }` param
+    // ADR-026 review regression: a record / AnyVal object flows into a generic `{ K: V }` param
     // ONLY for std/object's read-only keys/values/entries. A user generic could bind `V` from
     // another argument and read/write the record at the wrong type.
     let err = run_expect_err(r#"import { print } from "std/io"
@@ -3437,7 +3437,7 @@ print(r)
 
 #[test]
 fn test_record_gate_resolves_the_import_binding_not_the_name() {
-    // ADR-090 review regression: the record admission is keyed on the callee's BINDING, not its
+    // ADR-026 review regression: the record admission is keyed on the callee's BINDING, not its
     // name. A nested generic named `values` that shadows the std/object import must not admit a
     // record (it would read the `String` field as the `Int32` `V` bound from `d`).
     let err = run_expect_err(r#"import { print } from "std/io"
@@ -3471,7 +3471,7 @@ print(size({}))
 
 #[test]
 fn test_empty_object_literal_does_not_seed_generic_map_key() {
-    // ADR-090 review regression: an empty `{}` into a user generic `{ K: V }` must not pin
+    // ADR-026 review regression: an empty `{}` into a user generic `{ K: V }` must not pin
     // `K := String, V := AnyVal` ahead of the other arguments; it is typed AS the resolved map
     // (so an `{ Int32: V }` instance gets a real Int-keyed map that it can write and re-read).
     let out = run(r#"import { print } from "std/io"
@@ -3495,7 +3495,7 @@ print(size({}))
 
 #[test]
 fn test_empty_object_literal_rejects_non_key_k_and_supports_partial_application() {
-    // ADR-090 review regression: with `{}` no longer pinning `K`, another argument must not bind
+    // ADR-026 review regression: with `{}` no longer pinning `K`, another argument must not bind
     // it to a non-key type (these used to panic codegen or build silently).
     for (call, key) in [
         ("h({}, 1.5, 1)", "Float64"),
@@ -3523,7 +3523,7 @@ print(p("x", 4))
 
 #[test]
 fn test_generic_map_key_never_binds_a_non_key_type() {
-    // ADR-090 review: the tagged-key runtime path faults on a non-key (Null/Bool/Float) key, which
+    // ADR-026 review: the tagged-key runtime path faults on a non-key (Null/Bool/Float) key, which
     // must be unreachable from well-typed code — a nullable key argument is rejected statically.
     let err = run_expect_err(r#"val setIt = <K, V>(m: { K: V }, k: K, v: V): Null => m[k] = v
 var m: { Int32: Int32 } = {}
@@ -3544,7 +3544,7 @@ print(a(s)[0] + b(s)[0])
 
 #[test]
 fn test_same_named_generics_across_modules_get_distinct_specializations() {
-    // ADR-090 review regression: an imported generic (`values as ov`) and a LOCAL generic of the
+    // ADR-026 review regression: an imported generic (`values as ov`) and a LOCAL generic of the
     // same source name, specialized at the same type, must not mint the same symbol.
     let out = run(r#"import { print } from "std/io"
 import { values as ov } from "std/object"
@@ -3559,7 +3559,7 @@ print(toString(ov(s)[0] + values(s)))
 
 #[test]
 fn test_entries_callback_non_inlinable_over_int_keyed_map() {
-    // ADR-090 review regression: a NON-inlinable callback (a closure returned by a call) sends
+    // ADR-026 review regression: a NON-inlinable callback (a closure returned by a call) sends
     // `entries(m, f)` through the type-erased generic body, which must dispatch the map lookup on
     // the runtime key tag (it used to read the UInt8 key box as a String and segfault).
     let out = run(r#"import { print } from "std/io"
@@ -3588,7 +3588,7 @@ im.entries(mkI(2))
 
 #[test]
 fn test_values_entries_never_take_boxed_fallback_under_spec_budget() {
-    // ADR-090 review regression: with the specialization budget exhausted, a generic falls back to
+    // ADR-026 review regression: with the specialization budget exhausted, a generic falls back to
     // its type-erased body, whose TAGGED `V[]` result a flat `Float64[]` / `Int32[]` reader would
     // misread (it read 0). std/object's array-returning wrappers are exempt from the budget.
     let (_stderr, out) = run_with_spec_budget(r#"import { print } from "std/io"
@@ -3616,7 +3616,7 @@ m.entries(([k, x]) => print(toString(k * 2)))
 
 #[test]
 fn test_same_named_generic_overloads_get_distinct_specializations() {
-    // ADR-090 review regression: two same-module overloads of one generic, instantiated at the
+    // ADR-026 review regression: two same-module overloads of one generic, instantiated at the
     // SAME type args, must mint distinct specialization symbols (they used to collide and codegen
     // bound one overload's call to the other's body).
     let out = run(r#"import { print } from "std/io"
@@ -3631,7 +3631,7 @@ print(toString(pick(xs) + pick(xs, 2)))
 
 #[test]
 fn test_chained_nested_map_index_resolves_value_type_and_narrows() {
-    // ADR-087: a chained index `idx[a][b]` over a nested map `{ String: { K: V } }` resolves to
+    // A chained index `idx[a][b]` over a nested map `{ String: { K: V } }` resolves to
     // `V | Null` — identical to binding the intermediate — rather than collapsing to a fresh
     // TypeVar (`?T | Null`), which previously defeated downstream `is`/narrowing. Here the inner
     // value is a union; the chained read must narrow to `Transfer` and read its field back.
@@ -3772,7 +3772,7 @@ val f = (o: Outer, j: String): Int32 =>
 }
 
 // ---------------------------------------------------------------------------
-// ADR-076: ASSIGNMENT-based index-place narrowing. After a write of a non-null value to a stable
+// ADR-015: ASSIGNMENT-based index-place narrowing. After a write of a non-null value to a stable
 // index place `m[k]`, a later read of that SAME place narrows to the assigned (non-null) type —
 // the `m[k] = m[k] ?? []; m[k].push(x)` idiom — until invalidated (reassign an identifier the path
 // mentions, a write through the same base prefix, a call that could mutate the map, or block exit).
@@ -4118,7 +4118,7 @@ print("fwhole: ${flts.toString()}")    // [1.0, 2.0, 3.0]
     );
 }
 
-/// #110 / ADR-102: mutable containers are invariant in their numeric element type.
+/// #110 / ADR-020: mutable containers are invariant in their numeric element type.
 #[test]
 fn test_mutable_containers_invariant_in_numeric_element() {
     let err = run_expect_err(r#"val f = (m: { String: Int32 }): Int32 => 1
@@ -4143,7 +4143,7 @@ print(m["a"])
     assert_eq!(out, vec!["6", "2", "1"]);
 }
 
-/// #230 / ADR-104: record fields are invariant in their numeric type.
+/// #230 / ADR-020: record fields are invariant in their numeric type.
 #[test]
 fn test_record_fields_invariant_in_numeric_type() {
     let err = run_expect_err(r#"val f = (w: { "x": Int32 }): Int32 => w["x"]
@@ -5914,7 +5914,7 @@ fn test_cyclic_imports_value_init_cycle_still_errors() {
 
 #[test]
 fn test_cyclic_imports_exported_type_alias_across_cycle() {
-    // ADR-083: an exported `type` alias defined in one cycle member, imported and used in TYPE
+    // ADR-033: an exported `type` alias defined in one cycle member, imported and used in TYPE
     // position by another member of the same SCC, must resolve (not "Unknown type 'T'"). `a`
     // defines `type T` and imports the VALUE `useT` from `b`; `b` imports the TYPE `T` from `a`
     // and annotates a parameter with it. Both must check, and the record must flow across the
@@ -5941,7 +5941,7 @@ print(toString(g()))
 
 #[test]
 fn test_cyclic_imports_exported_map_alias_indexed_across_cycle() {
-    // ADR-084 follow-up: an exported MAP alias (`type ST = { String: UInt32 }`) defined in one SCC
+    // ADR-033 follow-up: an exported MAP alias (`type ST = { String: UInt32 }`) defined in one SCC
     // member, imported by a peer and used as a PARAMETER type that the peer then INDEXES. Before the
     // type-alias seeding became a fixpoint that tolerated unresolved member bodies, the first sweep
     // checked the peer with `ST` still a placeholder TypeVar, so `src[k]` lost its value type and
@@ -6006,7 +6006,7 @@ print(toString(go()))
 
 #[test]
 fn test_cyclic_imports_exported_type_alias_three_module_cycle() {
-    // ADR-083, 3-module SCC A -> B -> C -> A: a `type P` defined in A is imported and used in
+    // ADR-033, 3-module SCC A -> B -> C -> A: a `type P` defined in A is imported and used in
     // TYPE position by C (two hops away around the cycle). The cross-cycle type import must
     // resolve and the value flows back through B's pass-through call.
     let dir = std::env::temp_dir().join(format!("lin_cyc_type3_{}", std::process::id()));
@@ -6034,7 +6034,7 @@ print(toString(a()))
 
 #[test]
 fn test_cyclic_imports_mutually_referencing_type_aliases() {
-    // ADR-083: two type aliases that reference each other ACROSS the cycle — `Outer` (in m1)
+    // ADR-033: two type aliases that reference each other ACROSS the cycle — `Outer` (in m1)
     // wraps `Inner` (in m2), and `Inner`'s defining module imports `Outer`. Both modules export
     // a type the other imports in type position; both must resolve and the nested record must
     // round-trip.
@@ -6061,7 +6061,7 @@ print(toString(readN(mk())))
 
 #[test]
 fn test_acyclic_undefined_type_still_errors() {
-    // Guard: the cross-cycle type-alias seeding (ADR-083) must NOT mask a genuinely undefined
+    // Guard: the cross-cycle type-alias seeding (ADR-033) must NOT mask a genuinely undefined
     // type in an ordinary acyclic module — that still has to be a clean "Unknown type" error.
     let dir = std::env::temp_dir().join(format!("lin_acyc_undeftype_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
@@ -6397,7 +6397,7 @@ fn test_cache_invalidated_when_import_signature_changes() {
 
 #[test]
 fn test_cyclic_imports_peer_dependent_return_boundary_gap() {
-    // Documents the KNOWN boundary-soundness gap in cyclic-import inference (ADR-052).
+    // Documents the KNOWN boundary-soundness gap in cyclic-import inference (ADR-033).
     // A 3-module cycle a -> b -> c -> a where the only literal lives in `fromC`, and
     // `fromA`/`fromB` get their return type only by calling through a peer.
     //
@@ -6407,7 +6407,7 @@ fn test_cyclic_imports_peer_dependent_return_boundary_gap() {
     // bind the (actually-String) result to Int32 with NO type error. That missed error is
     // the gap. If a future change iterates Phase 2 to convergence (or fails closed by
     // requiring an annotation), the second half of this test should start failing — update
-    // ADR-052 and flip the assertion when it does.
+    // ADR-033 and flip the assertion when it does.
     let dir = std::env::temp_dir().join(format!("lin_cyc_peerret_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(dir.join("a.lin"),
@@ -6446,14 +6446,14 @@ print(toString(k))
         String::from_utf8_lossy(&check.stderr), String::from_utf8_lossy(&check.stdout));
     let _ = std::fs::remove_dir_all(&dir);
     assert!(check.status.success(),
-        "ADR-052 boundary gap: binding a peer-dependent cyclic return to Int32 is currently \
-         accepted. If this now FAILS, the gap was closed — flip this assertion and update ADR-052. \
+        "ADR-033 boundary gap: binding a peer-dependent cyclic return to Int32 is currently \
+         accepted. If this now FAILS, the gap was closed — flip this assertion and update ADR-033. \
          got: {check_out}");
 }
 
 #[test]
 fn test_intrinsic_rejected_in_user_code() {
-    // ADR-060: `lin_*` compiler intrinsics must not be callable from user code; they are
+    // ADR-032: `lin_*` compiler intrinsics must not be callable from user code; they are
     // resolvable only when type-checking a trusted stdlib module (or with the LIN_ALLOW_INTRINSICS
     // test escape hatch). This test invokes `lin check` WITHOUT the escape hatch.
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -6497,7 +6497,7 @@ fn test_intrinsic_rejected_in_user_code() {
     );
 }
 
-/// Issue #77 (ADR-096): integer arithmetic checked against a wider / signed integer type widens its
+/// Issue #77 (ADR-019): integer arithmetic checked against a wider / signed integer type widens its
 /// operands first, so `UInt8 - UInt8` into an `Int32` slot is a signed difference, not a wrap.
 #[test]
 fn test_contextual_int_widening() {
@@ -6524,7 +6524,7 @@ print(toString(s))
     assert_eq!(output, vec!["-3", "-6", "-1", "-3", "-3", "[[3, 9], [4, 5], [1, 4], [2, 1]]"]);
 }
 
-/// ADR-096 follow-ups: wide roots over narrow subtrees, `if`/`match` arms, `%`, generic bodies
+/// ADR-019 follow-ups: wide roots over narrow subtrees, `if`/`match` arms, `%`, generic bodies
 /// after monomorphisation, and explicit narrowing casts (which must keep truncating semantics).
 #[test]
 fn test_contextual_int_widening_roots_branches_generics_casts() {
@@ -6565,7 +6565,7 @@ print(toString(xs.sort(([i1, f1], [i2, f2]) => if i1 == i2 then f1 - f2 else f2 
     );
 }
 
-/// Issue #83 (ADR-096): annotated `val`/`var` (and reassignment) of a concrete integer type inside a
+/// Issue #83 (ADR-019): annotated `val`/`var` (and reassignment) of a concrete integer type inside a
 /// generic body widen after monomorphisation; unannotated bindings and cast arguments stay narrow.
 #[test]
 fn test_contextual_int_widening_generic_annotated_bindings() {
@@ -6630,7 +6630,7 @@ print(toString(recPlain(a, b)))
     assert_eq!(output, vec!["-3", "-3", "-3", "253"]);
 }
 
-/// ADR-096 re-review: std/number casts keep their argument's own width (same-width casts included),
+/// ADR-019 re-review: std/number casts keep their argument's own width (same-width casts included),
 /// user functions with a wider param DO widen, generic concrete-declared returns widen. A generic
 /// `takes32((x - y) + z)` whose operand does not fit `Int32` (`z: UInt32`) is an implicit narrowing
 /// at that instantiation and so a compile error (spec §21, #525 review); it used to compile and
@@ -6673,7 +6673,7 @@ print(h(a, b, z))
     assert!(err.contains("argument 1 has type UInt32, expected Int32, an implicit narrowing"), "got:\n{err}");
 }
 
-/// ADR-096: a narrow expected type, or no expected type, keeps wraparound semantics.
+/// ADR-019: a narrow expected type, or no expected type, keeps wraparound semantics.
 #[test]
 fn test_contextual_int_widening_narrow_context_still_wraps() {
     let output = run(r#"import { print } from "std/io"
@@ -6895,7 +6895,7 @@ fn test_generic_phantom_union_param_and_record_field_pinned() {
     //
     // It also exercises the field-substitution + per-variant union index fixes: `mapOk(ok(21), dbl)`
     // infers `U = Int32`, giving `Result<Int32, E>`, and `["value"]` resolves PRECISELY to
-    // `Int32 | Null` (the `failure` arm has no `value` — §6.1 safe-bracket / ADR-044 R1), matching
+    // `Int32 | Null` (the `failure` arm has no `value` — §6.1 safe-bracket / PERFORMANCE.md § Combinator inlining and fusion), matching
     // the `MaybeInt = Int32 | Null` annotation. The program compiles and runs.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -7056,7 +7056,7 @@ print(toString(length(obj)))
     assert_eq!(output, vec!["0", "0"]);
 }
 
-// ADR-058: an evidence-free empty array literal (no annotation, no contextual type, no contents)
+// ADR-012: an evidence-free empty array literal (no annotation, no contextual type, no contents)
 // cannot infer its element type and must be a compile error pointing the user at an annotation.
 #[test]
 fn test_context_free_empty_array_errors() {
@@ -7070,7 +7070,7 @@ print("unreachable")
     );
 }
 
-// ADR-058: same for an evidence-free empty map/object literal.
+// ADR-012: same for an evidence-free empty map/object literal.
 #[test]
 fn test_context_free_empty_object_errors() {
     let err = run_expect_err(r#"import { print } from "std/io"
@@ -7083,7 +7083,7 @@ print("unreachable")
     );
 }
 
-// ADR-058: a `var` (mutable) evidence-free empty literal must error the same way.
+// ADR-012: a `var` (mutable) evidence-free empty literal must error the same way.
 #[test]
 fn test_context_free_empty_var_errors() {
     let err = run_expect_err(r#"import { print } from "std/io"
@@ -7096,7 +7096,7 @@ print("unreachable")
     );
 }
 
-// ADR-058: an empty literal WITH contextual evidence still works — an annotation on the binding,
+// ADR-012: an empty literal WITH contextual evidence still works — an annotation on the binding,
 // a typed function parameter (argument position), and a typed function return are all evidence.
 #[test]
 fn test_empty_literal_with_context_still_works() {
@@ -7120,7 +7120,7 @@ print(toString(length(mkEmpty())))
     assert_eq!(output, vec!["0", "0", "0", "0"]);
 }
 
-// ADR-058 (deferred Phase 2): `push` stays `(AnyVal, AnyVal)`, so its element type is still NOT
+// ADR-012 (deferred Phase 2): `push` stays `(AnyVal, AnyVal)`, so its element type is still NOT
 // checked — `push(intArr, "str")` type-checks today. Making `push` generic (`<T>(arr: T[],
 // item: T)`) to close that hole is blocked on a separate monomorphized-body/`lin_push`-intrinsic
 // representation bug (see the comment on `push` in stdlib/array.lin). This test PINS the current
@@ -7137,7 +7137,7 @@ print(toString(length(xs)))
     assert_eq!(output, vec!["1"]);
 }
 
-// ADR-058: the untyped-accumulator idiom WITH an annotation works end to end — build an array via
+// ADR-012: the untyped-accumulator idiom WITH an annotation works end to end — build an array via
 // `push` in a loop and read it back, including a String[] accumulator (heap-element push).
 #[test]
 fn test_annotated_push_accumulator_end_to_end() {
@@ -7576,7 +7576,7 @@ print(toString(add5(10)))
 
 #[test]
 fn test_map_returns_capturing_closures() {
-    // Regression (ADR-041 owning captures): a `map` callback that RETURNS a closure capturing
+    // Regression (PERFORMANCE.md § Closure captures owning captures): a `map` callback that RETURNS a closure capturing
     // the callback parameter. The returned thunks ESCAPE into the result array; each must own
     // its captured value (the element box), not borrow a per-iteration box that is freed and
     // reused. Before the owning-capture fix, calling a thunk returned garbage (`[[object]…]`)
@@ -7757,7 +7757,7 @@ data.for(x =>
 }
 
 // Inside a parenthesised lambda body, a multi-statement `if`-then block must keep ALL its
-// statements (the ADR-003 newline-suppression bug used to drop all but the first, making the
+// statements (the ADR-001 newline-suppression bug used to drop all but the first, making the
 // rest run unconditionally). The offside rule (column > the `if` keyword) delimits the block.
 #[test]
 fn test_multi_statement_if_then_in_inline_lambda() {
@@ -7806,7 +7806,7 @@ print(toString(b))
     assert_eq!(output, vec!["11", "200"]);
 }
 
-// A `match` expression inside a parenthesised lambda body must parse: ADR-003 suppresses the
+// A `match` expression inside a parenthesised lambda body must parse: ADR-001 suppresses the
 // Indent/Dedent that the top-level arm-block relies on, so the parser falls back to the offside
 // rule (arms line up at one column). Single-expression arm bodies. Regression for the
 // "unexpected token Arrow" bug.
@@ -7890,7 +7890,7 @@ range(0, 2).for(i =>
 
 // A multiline JSON object literal passed as an argument is delimited by `{`/`}`/`,`, NOT by the
 // offside column. The column guard must not fire inside a literal (literals have their own
-// parser). Sanity that the offside change didn't disturb ADR-003 multiline literals in parens.
+// parser). Sanity that the offside change didn't disturb ADR-001 multiline literals in parens.
 #[test]
 fn test_multiline_json_literal_in_parens_unaffected() {
     let output = run(r#"import { print } from "std/io"
@@ -7907,7 +7907,7 @@ show({
 }
 
 // A dot-chain split across newlines inside a parenthesised lambda body must parse as ONE
-// expression (ADR-005). The offside guard only runs BETWEEN statements, never within a single
+// expression (ADR-001). The offside guard only runs BETWEEN statements, never within a single
 // `parse_expr()`, so continuation lines of one expression are never split.
 #[test]
 fn test_dot_chain_across_newlines_in_inline_lambda() {
@@ -7929,9 +7929,9 @@ run()
 
 // A line-leading `[` after a statement inside an inline lambda body starts a NEW array-literal
 // statement, not a postfix index on the previous expression. Inside `()` the line break is
-// suppressed as a token (ADR-003), so the parser relies on each token's `newline_before` flag.
+// suppressed as a token (ADR-001), so the parser relies on each token's `newline_before` flag.
 // Without this, `f` below parsed as `push(acc, 4)[ ... ]` and the body's value was the index
-// result (Null) instead of the array. Mirrors the post-Dedent `[` suppression of ADR-010.
+// result (Null) instead of the array. Mirrors the post-Dedent `[` suppression of ADR-001.
 #[test]
 fn test_line_leading_array_after_statement_in_inline_lambda() {
     let output = run(r#"import { print } from "std/io"
@@ -9143,7 +9143,7 @@ print(toString(sum))
 
 #[test]
 fn test_typed_map_index_signature() {
-    // Typed index-signature map `{ String: T }` (ADR-055): the hashed `LinMap` backing.
+    // Typed index-signature map `{ String: T }` (ADR-026): the hashed `LinMap` backing.
     // Insert/lookup of distinct keys, overwrite (length stays put), missing key -> Null,
     // and keys()/values() over the map. The empty `{}` literal infers `{ String: Int32 }`
     // from its annotation context.
@@ -9217,7 +9217,7 @@ print(lookup(d6))
 #[test]
 fn test_json_not_assignable_to_typed_map() {
     // Type-soundness: there is intentionally NO implicit `AnyVal -> { String: T }` coercion
-    // (§5.1.1, §6.3, ADR-055). A `AnyVal` value's runtime payload is a `LinObject` (or any tag),
+    // (§5.1.1, §6.3, ADR-026). A `AnyVal` value's runtime payload is a `LinObject` (or any tag),
     // NOT a `LinMap`; relabelling it to the index-signature map type at the call boundary does
     // not convert the representation, so the callee would then read `LinObject` memory as a
     // `LinMap` and corrupt it. The value must be decoded via `fromJson` / narrowing instead.
@@ -9483,7 +9483,7 @@ print(toString(loop(20000i64, 0i64)))
 
 #[test]
 fn test_typed_map_flat_scalar() {
-    // Consolidated ADR-055 flat-scalar typed-map behaviours (5 former one-build tests → one
+    // Consolidated ADR-026 flat-scalar typed-map behaviours (5 former one-build tests → one
     // program; each case keeps a uniquely-named map/binding and its assertions, preserved in
     // order). Flat-scalar value types store the scalar UNBOXED inline in the slot (no per-value
     // heap box); the union `T|Null` carries the boxed-scalar tag for T on read-back.
@@ -9576,7 +9576,7 @@ fn test_typed_map_nested() {
     // Regression: a NESTED typed map `{ String: { String: Int32 } }`. The inner write
     // `outer[k][k2] = v` and the chained read `outer[k][k2]` go through codegen's union/`T|Null`
     // string-key write + index paths (the inner `outer[k]` is `{ String: Int32 } | Null`, which is
-    // NOT spellable as an `is`-pattern to narrow — ADR-055 §5.1.1 — so it stays a union at the
+    // NOT spellable as an `is`-pattern to narrow — ADR-026 §5.1.1 — so it stays a union at the
     // store/read site). Before the fix those paths only dispatched TAG_OBJECT, so a TAG_MAP inner
     // container had its nested writes silently dropped (reads returned the default) — and at scale
     // the mistyped pointer became a misaligned-pointer crash. With the fix the writes land and read
@@ -9611,7 +9611,7 @@ run()
 
 #[test]
 fn test_typed_map_field_in_record() {
-    // Regression (ADR-055 §5.1.1): a `{ String: T }` typed map living as a FIELD of an enclosing
+    // Regression (ADR-026 §5.1.1): a `{ String: T }` typed map living as a FIELD of an enclosing
     // record. Before the fix, the directed object-checking path in `check_object_against` only
     // engaged when an expected field was a `StrLit` singleton, so a record like `Resp` with a
     // `headers: { String: String }` field (no StrLit field) fell back to undirected inference —
@@ -9776,7 +9776,7 @@ print(toString(result))
 
 #[test]
 fn test_await_result_must_handle_error() {
-    // §24.2.2 enforcement (ADR-045): await yields `T | Error`, so assigning it to a bare
+    // §24.2.2 enforcement (ADR-030): await yields `T | Error`, so assigning it to a bare
     // binding that does not handle the Error case is a compile-time type error. The diagnostic
     // names the union vs. the bare target. (Goes through the full `build` pipeline because the
     // standalone `check` subcommand does not resolve imports.)
@@ -9809,7 +9809,7 @@ match await(p)
 
 #[test]
 fn test_promise_type_annotation_roundtrip() {
-    // `Promise<T>` is a first-class opaque type (ADR-045 update): a promise handle can be stored
+    // `Promise<T>` is a first-class opaque type (ADR-030 update): a promise handle can be stored
     // in an explicitly-annotated `Promise<T>` binding and a `Promise<T>[]` array, then awaited.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -9921,7 +9921,7 @@ print(toString(r1 + r2))
 "#);
     assert_eq!(output, vec!["300"]);
 }
-/// #372 / ADR-131: a record stored into an anonymous generic record (`{ "v": T }` with `T` a record) is a
+/// #372 / ADR-025: a record stored into an anonymous generic record (`{ "v": T }` with `T` a record) is a
 /// COPY, and reading it back through the wrapper is a copy again, so writes never cross the wrapper. A
 /// concrete wrapper type (`{ "v": P }`) stores the same record. Documented in SPECIFICATION.md §5.9.1;
 /// this pins the behaviour so a change to it is a deliberate decision.
@@ -11586,7 +11586,7 @@ fn test_narrowing_a_non_sum_anyval_to_a_sum_reports_a_type_error() {
     // #410: projecting an AnyVal whose discriminant matches no variant used to read the last
     // variant's fields out of a foreign map and recurse until the stack overflowed (segfault).
     // The original reproduction: the AnyVal is the Error reply of a request to a closed worker
-    // (typed `AnyVal` handler since ADR-137).
+    // (typed `AnyVal` handler since ADR-040).
     let err = run_expect_err(r#"import { worker, request, close } from "std/async"
 
 type Num = { "k": "num", "v": Int32 }
@@ -12312,7 +12312,7 @@ match obj
 
 #[test]
 fn test_if_is_error_narrows_then_branch_non_json_union() {
-    // ADR-031: the TRUE branch of `if x is Error` must narrow a NON-AnyVal `T | Error` scrutinee to
+    // ADR-030: the TRUE branch of `if x is Error` must narrow a NON-AnyVal `T | Error` scrutinee to
     // `Error` (the matched member), so returning `x` where `Error` is expected type-checks. The
     // FALSE branch narrows to the value type `T`. Previously the then-branch was left as the full
     // `T | Error` union and only happened to work for AnyVal (which is universally assignable);
@@ -12455,7 +12455,7 @@ print(toString(length(get(box))))
 
 #[test]
 fn test_shared_rejects_non_accessor_op() {
-    // ADR-029: Shared<T> is accessor-only. Passing a Shared value to a non-accessor (here
+    // ADR-043: Shared<T> is accessor-only. Passing a Shared value to a non-accessor (here
     // `push`, which wants an array/AnyVal) is a compile-time type error — the Shared box never
     // auto-unwraps to its inner type or to AnyVal.
     let err = run_expect_err(r#"import { print } from "std/io"
@@ -13377,7 +13377,7 @@ print(readFile("{o2}"))
 }
 
 // Stage 8 (streams): a fault inside a transform on a `.promise()` worker is caught at the async
-// boundary and surfaces as an `Error` at `await` (ADR-045 / §32.2.2), NOT a crash.
+// boundary and surfaces as an `Error` at `await` (ADR-030 / §32.2.2), NOT a crash.
 #[test]
 fn test_stream_promise_fault_isolation() {
     let tmp = std::env::temp_dir().join(format!("lin_ctest_pf_{}.txt", std::process::id()));
@@ -13971,7 +13971,7 @@ print(toString(kept[0]["y"]))
 // `lin_push_dyn`, `lin_array_set`) now dispatch on `elem_tag == 0xFE` and PACK the boxed LinObject
 // element into a fresh packed slot via the array's NAMED descriptor (`pack_named_payload_from_object`
 // — the exact WRITE-direction inverse of `lin_array_get_tagged`'s 0xFE materialize-on-read branch,
-// ADR-063 mechanism (i)). `run()` asserts a clean exit, so this test guards both halves: correct
+// PERFORMANCE.md § Representation is determined by the type mechanism (i)). `run()` asserts a clean exit, so this test guards both halves: correct
 // values AND no heap corruption at drop. Kept UN-batched (heap-corruption isolation test).
 #[test]
 fn test_sealed_record_array_as_map_value_push_no_heap_corruption() {
@@ -14514,6 +14514,77 @@ fn test_ffi_end_to_end_c_library() {
     assert!(stdout.contains("|3,4| = 5"), "Expected '|3,4| = 5', got: {}", stdout);
 }
 
+#[test]
+fn test_ffi_string_argument_read_through_lin_h() {
+    // A foreign function receives a `String` as a pointer to the runtime string header; the
+    // `LinString` in `lin.h` must describe that layout (len and inline bytes).
+    let ws = workspace_root();
+    let lin_bin = lin_bin();
+    if !lin_bin.exists() {
+        eprintln!("SKIP: lin binary not built; run `cargo build -p lin` first");
+        return;
+    }
+    let c_src = ws.join("target/ffi_lin_h_str.c");
+    let obj = ws.join("target/ffi_lin_h_str.o");
+    let lib = ws.join("target/ffi_lin_h_str.a");
+    let lin_src = ws.join("target/ffi_lin_h_str.lin");
+    let bin = ws.join("target/ffi_lin_h_str");
+    std::fs::write(&c_src, concat!(
+        "#include \"lin.h\"\n",
+        "int32_t lin_h_str_len(const LinString *s) { return (int32_t)s->len; }\n",
+        "int32_t lin_h_str_sum(const LinString *s) {\n",
+        "  int32_t t = 0;\n",
+        "  for (uint32_t i = 0; i < s->len; i++) t += s->data[i];\n",
+        "  return t;\n",
+        "}\n",
+    )).unwrap();
+    let cc = Command::new("cc")
+        .args(["-c", "-I", ws.join("crates/lin-runtime").to_str().unwrap(),
+               c_src.to_str().unwrap(), "-o", obj.to_str().unwrap()])
+        .status();
+    if cc.map(|s| !s.success()).unwrap_or(true) {
+        eprintln!("SKIP: failed to compile C library");
+        return;
+    }
+    let ar = Command::new("ar").args(["rcs", lib.to_str().unwrap(), obj.to_str().unwrap()]).status();
+    if ar.map(|s| !s.success()).unwrap_or(true) {
+        eprintln!("SKIP: failed to create static archive");
+        return;
+    }
+    std::fs::write(&lin_src, concat!(
+        "import { print } from \"std/io\"\n",
+        "import { toString } from \"std/string\"\n",
+        "import foreign \"target/ffi_lin_h_str.a\"\n",
+        "  val lin_h_str_len: (String) => Int32\n",
+        "  val lin_h_str_sum: (String) => Int32\n",
+        "print(toString(lin_h_str_len(\"hello, world\")))\n",
+        "print(toString(lin_h_str_sum(\"AB\")))\n",
+    )).unwrap();
+    let compile = Command::new(&lin_bin)
+        .args(["build", "target/ffi_lin_h_str.lin", "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to run lin build");
+    assert!(compile.status.success(), "lin build failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new(&bin).output().expect("failed to run ffi binary");
+    assert!(run_out.status.success());
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["12", "131"]);
+    for f in [&c_src, &obj, &lib, &lin_src, &bin] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn test_ffi_string_return_type_rejected() {
+    // `String` is argument-only in a foreign signature; the checker must reject it as a return.
+    let out = run_expect_err(r#"
+import foreign "target/does_not_matter.a"
+  val make_text: (Int32) => String
+"#);
+    assert!(out.contains("illegal FFI type") && out.contains("String (argument only)"), "{out}");
+}
+
 // End-to-end richer-FFI + concurrency keystone tests: the examples/sdl/ project drives the REAL
 // SDL3 3.4.10 C ABI (SDL_Init / SDL_CreateWindow / SDL_RenderFillRect / SDL_RenderReadPixels / …)
 // against the committed REAL libSDL3.so (examples/sdl/libs/, soname chain
@@ -15007,9 +15078,9 @@ val basePath =
 
 #[test]
 fn test_if_else_wrapped_inside_parens_parses_and_round_trips() {
-    // Regression (LIN_ISSUES #7): a WRAPPED (multi-line) `if/else` as the RHS of a `val`
+    // Regression: a WRAPPED (multi-line) `if/else` as the RHS of a `val`
     // INSIDE a parenthesised closure body (`.for(... => …)`) used to fail with
-    // `unexpected token Else`. ADR-003 suppresses Indent/Dedent inside `()`, so the branch
+    // `unexpected token Else`. ADR-001 suppresses Indent/Dedent inside `()`, so the branch
     // offside floor must anchor on the indentation of the LINE the `if` sits on, not on the
     // `if` keyword's (far-right) column — else the then-branch collapses to empty and the
     // newline `else` is orphaned. The one-line form always parsed; only the wrapped form broke.
@@ -15039,7 +15110,7 @@ run()
 #[test]
 fn test_nested_if_else_if_in_parens_outer_else_attaches_to_outer_if() {
     // Regression: a nested `if … else if …` chain inside a parenthesised lambda body
-    // (`.for(... => …)`, where ADR-003 suppresses Indent/Dedent) used to mis-attach the OUTER
+    // (`.for(... => …)`, where ADR-001 suppresses Indent/Dedent) used to mis-attach the OUTER
     // `else if` to the nearest INNER `if`, making it DEAD whenever the inner condition path was
     // not taken. With no Dedent to close the inner `if`, the `else` was bound greedily; the fix
     // is an offside guard — an `else` whose line-start column is left of the chain's `if` belongs
@@ -15330,7 +15401,7 @@ fn test_fmt_preserves_postfix_base_parens() {
     assert_eq!(fmt("val b = (x + y)[0]\n").trim(), "val b = (x + y)[0]");
     assert_eq!(fmt("val c = (f + g)(3)\n").trim(), "val c = (f + g)(3)");
     // Atomic / chain bases keep NO parens. (Lambda params are always parenthesised for
-    // round-trip safety — ADR-006 / d6e7bdb.)
+    // round-trip safety — ADR-002 / d6e7bdb.)
     assert_eq!(fmt("val d = arr.map(x => x).length()\n").trim(), "val d = arr.map(x => x).length()");
 }
 
@@ -15907,7 +15978,7 @@ fn test_fmt_rule3_parser_rejects_trailing_commas() {
     let obj = parse_diagnostics("val o = { \"a\": 1, }\n");
     assert!(obj.iter().any(|m| m.contains("trailing comma is not allowed in object")),
         "object trailing comma not rejected: {:?}", obj);
-    // A function call `f(x,)` (partial application, ADR-026) is STILL accepted.
+    // A function call `f(x,)` (partial application, ADR-049) is STILL accepted.
     let call = parse_diagnostics("val g = f(x,)\n");
     assert!(call.is_empty(), "f(x,) partial application must stay valid: {:?}", call);
     // Non-trailing commas are fine.
@@ -16082,7 +16153,7 @@ fn test_fmt_val_run_eq_alignment_preserved() {
 fn is_self_contained(source: &str) -> bool {
     !source.lines().any(|l| {
         let t = l.trim_start();
-        // A top-level `replace` (ADR-046) is only legal in a `*.test.lin`, which the temp-file
+        // A top-level `replace` (ADR-036) is only legal in a `*.test.lin`, which the temp-file
         // check cannot reproduce.
         t.starts_with("replace ")
             || (t.starts_with("import") && (t.contains("\"./") || t.contains("\"../")))
@@ -16572,7 +16643,7 @@ print(toString(x + 1i64))
 
 #[test]
 fn test_mixed_int32_int64_arithmetic_widens_int32_operand() {
-    // Regression (LIN_ISSUES #3): `x * 1000003i64` where `x: Int32` used to compute the
+    // Regression: `x * 1000003i64` where `x: Int32` used to compute the
     // product in Int32 (overflowing to -194043216) and only THEN widen the result to Int64.
     // The `i64` literal operand was being re-typed DOWN to Int32 to match `x` before the op.
     // A mixed Int32 * Int64 op must now widen the Int32 operand to Int64 so the arithmetic
@@ -16762,7 +16833,7 @@ print(toString(hi["w"]))
 
 #[test]
 fn test_generic_combinator_pipeline_inlined() {
-    // ADR-044: generic map/filter/reduce + the capture-less-lambda inliner. The monomorphic scalar
+    // PERFORMANCE.md § Combinator inlining and fusion: generic map/filter/reduce + the capture-less-lambda inliner. The monomorphic scalar
     // pipeline `range(0,n).map(x=>x*2).filter(x=>x%3==0).reduce(0,(a,x)=>a+x)` lowers to a fully
     // unboxed flat loop (verified separately: zero per-element box/unbox in `main`). Here we assert
     // the VALUE is correct over a small n so a representation/RC bug in the inliner shows up.
@@ -16778,7 +16849,7 @@ print(toString(total))
 
 #[test]
 fn test_generic_combinator_inline_vs_closure_paths() {
-    // ADR-044: the inliner fires ONLY for a capture-less literal lambda; a capturing lambda and a
+    // PERFORMANCE.md § Combinator inlining and fusion: the inliner fires ONLY for a capture-less literal lambda; a capturing lambda and a
     // stored/passed `Function` value must keep the (correct, boxed) closure path. Also exercises the
     // tagged String element path and a non-scalar (array) reduce accumulator (the boxed AnyVal-phi
     // path). All four must produce the right values.
@@ -17025,7 +17096,7 @@ print(prepend(ss, "z")[0])           // z
     );
 }
 
-// Generic push/append/prepend are `<T>(arr: T[], item: T)` (ADR-059), so the element type is
+// Generic push/append/prepend are `<T>(arr: T[], item: T)` (ADR-012), so the element type is
 // enforced — closing the prior soundness hole where a `AnyVal` `push` accepted any item. Pushing a
 // String into an Int32[] is now a COMPILE ERROR.
 #[test]
@@ -17419,7 +17490,7 @@ print(toString(length(strs)))
 
 #[test]
 fn test_group_by_even_odd_and_empty() {
-    // groupBy now returns a typed index-signature map `{ String: T[] }` (ADR-055): ONE hash lookup
+    // groupBy now returns a typed index-signature map `{ String: T[] }` (ADR-026): ONE hash lookup
     // per item + push. Grouping by even/odd
     // splits correctly. The map itself stringifies as `{}` (TAG_MAP now has structural toString);
     // the per-key array values print normally.
@@ -18292,7 +18363,7 @@ fn test_tco_loop_union_param_thread_no_leak_or_uaf() {
     // through a TAIL-RECURSIVE param fed by `arr[i]`. The loop's final `cur` box was never
     // released (it leaked ~112B/call), and a naive loop-exit release double-freed either the
     // borrowed pass-through `arr` param or a buffer permuted between slots (the merge-sort
-    // ping-pong). This asserts the CORRECT result; the ASan CI leg / sealed-harness verify the
+    // ping-pong). This asserts the CORRECT result; the ASan CI leg verifies the
     // no-leak / no-double-free guarantees.
     let out = run(r#"import { print } from "std/io"
 import { push } from "std/array"
@@ -18303,7 +18374,7 @@ val scan = (arr: AnyVal, j: Int32, n: Int32, cur: T | Null): Int32 =>
       is T => cur["a"]
       else => -1
   else
-    // ADR-143: an `AnyVal` element is narrowed to the record before it is bound to a `T` slot.
+    // ADR-009: an `AnyVal` element is narrowed to the record before it is bound to a `T` slot.
     val e = arr[j]
     match e
       is T =>
@@ -18648,7 +18719,7 @@ val sch = { "host": { "type": "string" }, "port": { "type": "number" } }
 }
 
 // ---------------------------------------------------------------------------
-// fromJson type-directed decode (ADR-031)
+// fromJson type-directed decode (ADR-028)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -18724,7 +18795,7 @@ val pairLen = Pair.fromJson(["a", 7, 9])
 print(if pairOk["type"] == "error" then "ERR" else "OK ${pairOk[0]} ${pairOk[1]}")
 print(if pairLen["type"] == "error" then "LEN_ERR" else "OK")
 
-// union_variant: first structurally-matching variant wins (ADR-031)
+// union_variant: first structurally-matching variant wins (ADR-028)
 val unionOk = Shape.fromJson({ "k": "circle", "r": 1.5 })
 val unionNone = Shape.fromJson({ "k": "x", "z": 9 })
 print(if unionOk["type"] == "error" then "ERR" else "OK ${unionOk["k"]}")
@@ -18742,7 +18813,7 @@ print("${errVal["type"]}")
 print(if errVal["message"] == null then "NO_MSG" else "HAS_MSG")
 print("${errVal["path"]}")
 
-// is_error_discriminates: `is Error` (ADR-031) distinguishes a decode FAILURE from a
+// is_error_discriminates: `is Error` (ADR-028) distinguishes a decode FAILURE from a
 // successfully-decoded value: the Error object carries `"type": "error"`, a decoded Person does
 // not. `is Error` desugars to the value-constrained object pattern `{ "type": "error", .. }`.
 val good = Person.fromJson({ "name": "Ada", "age": 36 })
@@ -18782,7 +18853,7 @@ print(if bad is Error then "bad:ERR" else "bad:OK")
 
 #[test]
 fn test_from_json_match_is_error_idiom() {
-    // The idiom `match result | is Error => .. | is Person => ..`. As of ADR-036 the arm order
+    // The idiom `match result | is Error => .. | is Person => ..`. As of ADR-029 the arm order
     // is no longer load-bearing (`is Person` checks required fields, so it does not match the
     // Error object), but the Error-first form remains valid. Exhaustiveness accepts `is Error`
     // as covering the Error variant of `Person | Error`.
@@ -18803,12 +18874,12 @@ main()
     assert!(out[1].starts_with("err:"), "expected decode error, got {}", out[1]);
 }
 
-// Cast-hole closing (ADR-045): AnyVal -> concrete structured object is now a type error.
+// Cast-hole closing (ADR-009): AnyVal -> concrete structured object is now a type error.
 
 #[test]
 fn test_json_to_concrete_now_errors() {
     // The TWO-STEP form: a AnyVal-typed identifier assigned to a structured concrete object is a
-    // type error (ADR-045). NOTE: this form already worked before the headline fix — see
+    // type error (ADR-030). NOTE: this form already worked before the headline fix — see
     // test_json_call_result_to_concrete_now_errors for the real call-result hazard.
     let err = run_expect_err(r#"type Person = { "name": String, "age": Int32 }
 val j: AnyVal = { "name": "Bob", "age": 30 }
@@ -18823,7 +18894,7 @@ val p: Person = j
 
 #[test]
 fn test_json_call_result_to_concrete_now_errors() {
-    // HEADLINE case (ADR-045): the RHS is a *call* whose return type is AnyVal (here the stdlib
+    // HEADLINE case (ADR-009): the RHS is a *call* whose return type is AnyVal (here the stdlib
     // `readJson`), assigned to a structured concrete object. This must be a type error. Before
     // the fix this type-checked clean because the bidirectional `val` path propagated the
     // expected concrete type down and a zero/AnyVal-param function was misclassified as opaque,
@@ -18857,7 +18928,7 @@ val p: Person = getJson()
 
 #[test]
 fn test_json_arg_to_concrete_param_errors() {
-    // Passing a AnyVal value into a concrete structured-object parameter is rejected (ADR-045).
+    // Passing a AnyVal value into a concrete structured-object parameter is rejected (ADR-009).
     let err = run_expect_err(r#"type Person = { "name": String, "age": Int32 }
 val greet = (p: Person): String => p["name"]
 val j: AnyVal = { "name": "Bob", "age": 30 }
@@ -19006,7 +19077,7 @@ print(neqThen(null).toString())
 
 #[test]
 fn test_null_narrow_json_map_read() {
-    // The motivating case (ADR-055): reading a `{ String: Int32 }` value yields `Int32 | Null`;
+    // The motivating case (ADR-026): reading a `{ String: Int32 }` value yields `Int32 | Null`;
     // binding it and null-testing narrows it to Int32 in the non-null branch. Covers all four
     // forms over a real index-signature map read (present key + missing key).
     let out = run(r#"import { print } from "std/io"
@@ -19121,7 +19192,7 @@ print(guarded("hi").toString())
 
 #[test]
 fn test_is_objecttype_expr_checks_required_fields() {
-    // Regression (ADR-036): the EXPRESSION form `x is Person` must check that the object has
+    // Regression (ADR-029): the EXPRESSION form `x is Person` must check that the object has
     // Person's required fields, not just that it is some object (bare TAG_OBJECT). Previously a
     // non-Person object matched, then the narrowed `x["name"]` faulted/returned null.
     let out = run(r#"import { print } from "std/io"
@@ -19138,8 +19209,8 @@ print(if other is Person then "other:yes" else "other:no")
 
 #[test]
 fn test_is_person_first_arm_no_longer_faults() {
-    // Regression (ADR-036): with required-field checking, `is Person` as the FIRST arm no longer
-    // swallows a decode-error object — the ADR-033 ordering footgun is gone. A decode failure
+    // Regression (ADR-029): with required-field checking, `is Person` as the FIRST arm no longer
+    // swallows a decode-error object — the ADR-028 ordering footgun is gone. A decode failure
     // (which lacks name/age) falls through to the Error arm instead of faulting on r["name"].
     let out = run(r#"import { print } from "std/io"
 import { fromJson } from "std/json"
@@ -19156,11 +19227,11 @@ main()
     assert_eq!(out, vec!["ok:Ada", "err"]);
 }
 
-// ── `is <ObjectType>` deep type validation (ADR-036) ──────────────────────────
+// ── `is <ObjectType>` deep type validation (ADR-029) ──────────────────────────
 
 #[test]
 fn test_is_objecttype_deep_validation() {
-    // Consolidated `is <ObjectType>` deep type validation (ADR-035/036; 4 former one-build tests →
+    // Consolidated `is <ObjectType>` deep type validation (ADR-029; 4 former one-build tests →
     // one program, uniquely-named types, assertions preserved in order). `is T` deep-validates
     // field TYPES (not just presence), recurses into nested objects, narrows soundly on a match,
     // and inherits fromJson's number policy.
@@ -19216,7 +19287,7 @@ main()
 
 #[test]
 fn test_is_error_still_discriminates_after_deep() {
-    // ADR-035 regression: `is Error` (a value-constrained object pattern, NOT TypeCheckDeep) is
+    // ADR-029 regression: `is Error` (a value-constrained object pattern, NOT TypeCheckDeep) is
     // untouched and still discriminates a decode failure from a decoded value, in either arm order.
     let out = run(r#"import { print } from "std/io"
 import { fromJson } from "std/json"
@@ -19299,7 +19370,7 @@ narrow(intVal)
     );
 }
 
-// ── singleton string-literal types (ADR-034) ──────────────────────────────────
+// ── singleton string-literal types (ADR-010) ──────────────────────────────────
 
 #[test]
 fn test_literal_type_good_assignment() {
@@ -19345,7 +19416,7 @@ print("x")
 
 #[test]
 fn test_literal_assignable_to_string() {
-    // A literal-typed value widens to String (ADR-035 rule 2).
+    // A literal-typed value widens to String (ADR-010 rule 2).
     let out = run(r#"import { print } from "std/io"
 type Tag = "ok"
 val t: Tag = "ok"
@@ -19501,7 +19572,7 @@ print("${b["value"]} ${o["x"]}")
 
 #[test]
 fn test_from_json_strlit_discriminates_union() {
-    // ADR-033: fromJson validates the exact literal value of a StrLit field, so a tagged-union
+    // ADR-028: fromJson validates the exact literal value of a StrLit field, so a tagged-union
     // decode discriminates by the discriminant tag. Correct tags decode to the right variant;
     // first-match-wins probes each variant's KIND_STRLIT check.
     let out = run(r#"import { print } from "std/io"
@@ -19522,7 +19593,7 @@ print(show({ "type": "failure", "error": "boom" }))
 
 #[test]
 fn test_from_json_strlit_rejects_wrong_tag() {
-    // ADR-033: a wrong discriminant value is a decode error (was a silent mis-decode under the
+    // ADR-028: a wrong discriminant value is a decode error (was a silent mis-decode under the
     // old KIND_STRING placeholder), with a path-located message.
     let out = run(r#"import { print } from "std/io"
 import { fromJson } from "std/json"
@@ -19539,7 +19610,7 @@ match r
 
 #[test]
 fn test_from_json_plain_string_field_accepts_any() {
-    // ADR-033 (KIND_STRLIT) must NOT regress plain String fields: they still encode as KIND_STRING and accept
+    // ADR-028 (KIND_STRLIT) must NOT regress plain String fields: they still encode as KIND_STRING and accept
     // any string value (only StrLit fields are value-checked).
     let out = run(r#"import { print } from "std/io"
 import { fromJson } from "std/json"
@@ -20289,7 +20360,7 @@ print(twice("hi"))
 #[test]
 fn test_generic_alias_passed_to_a_concrete_function_param_is_instantiated() {
     // A generic (or an alias of one) handed to a parameter with a CONCRETE function type is
-    // instantiated at that use site (ADR-134); it used to be the "first-class value" diagnostic.
+    // instantiated at that use site (ADR-017); it used to be the "first-class value" diagnostic.
     // The diagnostic remains for an expected type that is not concrete (see
     // `test_generic_function_value_with_no_concrete_expected_type_is_a_clear_error`).
     let out = run(r#"import { print } from "std/io"
@@ -20663,7 +20734,7 @@ print(toString(r.reduce(0, (acc, x) => acc + x)))
 
 #[test]
 fn test_stdlib_generic_accessors_at_set_indexof() {
-    // ADR-044: stdlib `at`/`set`/`indexOf` carry generic `<T>(T[], …)` signatures. They must stay
+    // PERFORMANCE.md § Combinator inlining and fusion: stdlib `at`/`set`/`indexOf` carry generic `<T>(T[], …)` signatures. They must stay
     // representation-consistent and correct on both a flat concrete-scalar `Int32[]` and a tagged
     // `String[]`, including negative-index wrap and the in-place `set` round-trip.
     let out = run(r#"import { print } from "std/io"
@@ -20704,7 +20775,7 @@ fn regex_lite_find_t_id(ir: &str) -> Option<String> {
 
 #[test]
 fn test_map_callback_returns_curried_closure_full_apply() {
-    // ADR-044: a `map` callback that RETURNS a closure (curried `i => () => i`) is a FULL
+    // PERFORMANCE.md § Combinator inlining and fusion: a `map` callback that RETURNS a closure (curried `i => () => i`) is a FULL
     // application of the 1-arg callback, not under-application — the indirect-call path must CALL it
     // (returning the thunk), not bundle it into a partial-application closure. Before the arg-count
     // vs arity disambiguation it returned garbage (a pointer reinterpreted as the value).
@@ -20721,7 +20792,7 @@ print(toString(thunks[2]()))
 
 #[test]
 fn test_reduce_over_push_built_flat_typed_array_reads_correctly() {
-    // ADR-044: a `[]`+push builder typed `Int32[]` allocates a TAGGED array; `reduce` over it must
+    // PERFORMANCE.md § Combinator inlining and fusion: a `[]`+push builder typed `Int32[]` allocates a TAGGED array; `reduce` over it must
     // read at the runtime representation (tagged), not flat — a flat read would misread garbage.
     // `combinator_read_elem_ty` only flat-reads provably-flat producers; a `[]`+push source falls
     // back to the tagged read.
@@ -20742,7 +20813,7 @@ print(toString(reduce(build(), 0, (a, x) => a + x)))
 
 #[test]
 fn test_filter_then_reduce_flat_pipeline_correct() {
-    // ADR-044: filter's keep/skip block split exercises the `emit_index_loop` phi back-edge patch
+    // PERFORMANCE.md § Combinator inlining and fusion: filter's keep/skip block split exercises the `emit_index_loop` phi back-edge patch
     // (the back-edge predecessor is the skip block, not the nominal body block). A range→filter→
     // reduce flat pipeline must produce the right sum and valid IR.
     let out = run(r#"import { print } from "std/io"
@@ -20756,7 +20827,7 @@ print(toString(total))
 
 #[test]
 fn test_filter_object_array_no_double_free() {
-    // ADR-044 R2 regression: `filter` over an array of OBJECTS pushes each kept element (BORROWED
+    // PERFORMANCE.md § Combinator inlining and fusion regression: `filter` over an array of OBJECTS pushes each kept element (BORROWED
     // from the source array) into the result array. The tagged push (`lin_array_push_tagged`) MOVES
     // the TaggedVal without bumping the inner refcount, so the kept element must be RETAINED first —
     // otherwise both the source and the filtered array reference the same object at refcount 1 and
@@ -20816,7 +20887,7 @@ print(toString(n))
     assert_eq!(out, vec!["0", "0", "0", "0"]);
 }
 
-// ADR-046: `replace` is a TEST-ONLY mock. In a normal `lin build` program (this harness writes a
+// ADR-036: `replace` is a TEST-ONLY mock. In a normal `lin build` program (this harness writes a
 // `.lin`, not a `.test.lin`) it must be a hard compile error — a shipped binary must never silently
 // swap a real import. The positive cases (mocking user modules + stdlib, internal call-sites seeing
 // the mock, spies, val mocks, type-drift rejection) are exercised end-to-end by `lin test` over
@@ -20837,7 +20908,7 @@ print(readFile("x"))
     );
 }
 
-// ADR-046 amendment (#58): exports the compiler lowers inline (never a swappable `Named` call) used
+// ADR-036 amendment (#58): exports the compiler lowers inline (never a swappable `Named` call) used
 // to have `replace` silently ignored; they are now a compile error. Ordinary exports stay mockable.
 fn check_test_lin(body: &str) -> (bool, String) {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -21950,6 +22021,98 @@ val s = suite("hang", [
 run(s)
 "#;
 
+/// The SECOND of three tests indexes out of bounds: only it fails, the other two still run.
+const FAULTING_FIXTURE: &str = r#"import { expect, toBe, test, suite, run } from "std/test"
+
+val xs = [1, 2, 3]
+val idx = xs.length() + 4
+
+val s = suite("fault", [
+  test("before fault", () =>
+    [expect(1).toBe(1)]
+  ),
+  test("faulting test", () =>
+    [expect(xs[idx]).toBe(1)]
+  ),
+  test("after fault", () =>
+    [expect(2).toBe(2)]
+  )
+])
+
+run(s)
+"#;
+
+#[test]
+fn test_runtime_fault_fails_only_the_running_test() {
+    let fixture = write_test_fixture(&format!(
+        "import {{ length }} from \"std/array\"\n{}",
+        FAULTING_FIXTURE
+    ));
+    let ws = workspace_root();
+    let out = lin_cmd()
+        .args(["test", fixture.to_str().unwrap(), "--reporter", "json"])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin test - run `cargo build -p lin` first");
+    let _ = fs::remove_file(&fixture);
+    assert!(!out.status.success(), "a faulting test must fail the file");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let records: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let status_of = |name: &str| {
+        records
+            .iter()
+            .find(|r| r["event"] == "test" && r["name"] == name)
+            .map(|r| r["status"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(status_of("before fault").as_deref(), Some("pass"), "{}", stdout);
+    assert_eq!(status_of("faulting test").as_deref(), Some("fail"), "{}", stdout);
+    assert_eq!(status_of("after fault").as_deref(), Some("pass"), "{}", stdout);
+    assert!(
+        stdout.contains("array index") && stdout.contains("out of bounds"),
+        "the fault message must be reported; got:\n{}",
+        stdout
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_crashed_test_binary_reports_signal_and_test_name() {
+    let fixture = write_test_fixture(
+        r#"import { expect, toBe, test, suite, run } from "std/test"
+import { shell } from "std/process"
+
+val s = suite("crash", [
+  test("fine", () =>
+    [expect(1).toBe(1)]
+  ),
+  test("killed", () =>
+    val r = shell("kill -KILL $PPID; sleep 5")
+    [expect(1).toBe(1)]
+  )
+])
+
+run(s)
+"#,
+    );
+    let ws = workspace_root();
+    let out = lin_cmd()
+        .args(["test", fixture.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin test - run `cargo build -p lin` first");
+    let _ = fs::remove_file(&fixture);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("crashed: killed (signal 9) during test \"killed\""),
+        "expected a crash report naming the signal and test; got:\n{}",
+        stderr
+    );
+}
+
 #[test]
 fn test_timeout_names_the_hung_test_human_reporter() {
     use std::time::{Duration, Instant};
@@ -22098,7 +22261,7 @@ fn test_background_process_holding_pipes_does_not_stall_runner() {
     );
 }
 
-// ── `Number` as a numerically-bounded generic parameter (ADR-014, reversed) ─────────────────────
+// ── `Number` as a numerically-bounded generic parameter (ADR-008, reversed) ─────────────────────
 // `(x: Number)` is sugar for `<T: numeric>(x: T)`: the body type-checks (the bound permits
 // arithmetic), and monomorphization specializes per call-site family to native unboxed ops.
 
@@ -22176,7 +22339,7 @@ print(toString(twice(1.25)))
 
 #[test]
 fn test_number_mixed_family_in_one_call_widens() {
-    // Mixed numeric families in ONE call of a `Number`-returning function are SUPPORTED (ADR-014,
+    // Mixed numeric families in ONE call of a `Number`-returning function are SUPPORTED (ADR-008,
     // reversed): `add$Int32_Float64` is monomorphized and the arithmetic re-widens to the same
     // family the concrete `(a:Int32,b:Float64)` equivalent produces. `add(10, 2.5)` ⇒ Float64
     // `12.5`; `add(10, 2)` stays Int (both Int32); `add(1.5, 2.5)` is Float64. Native widening
@@ -22194,7 +22357,7 @@ print(toString(add(2.5, 10)))
 
 #[test]
 fn test_number_nested_array_map_specializes() {
-    // Nested `Number` (ADR-014, reversed, bug #4): `Number[]` and a `Number` callback over it.
+    // Nested `Number` (ADR-008, reversed, bug #4): `Number[]` and a `Number` callback over it.
     // `resolve_type_with_number_in` recurses into the Array element; the callback's `Number` param
     // reuses the receiver element's bounded var (so its family is pinned by the argument) and its
     // body type is surfaced as the lambda return, letting the outer call infer. `f([1,2,3])` ⇒
@@ -22225,8 +22388,8 @@ print(toString(firstTwo([5, 6])))
 
 #[test]
 fn test_number_json_arg_accepted_direct_and_projected_consistent() {
-    // ADR-014 (reversed) §AnyVal: a `AnyVal` value is ACCEPTED at a `Number` parameter — consistent
-    // with the `AnyVal → Int32` scalar coercion gap (ADR-032), monomorphizing to the default `Int32`
+    // ADR-008 (reversed) §AnyVal: a `AnyVal` value is ACCEPTED at a `Number` parameter — consistent
+    // with the `AnyVal → Int32` scalar coercion gap (ADR-009), monomorphizing to the default `Int32`
     // family with an unchecked unbox. This was previously INCONSISTENT: a DIRECT `AnyVal`
     // (`val x: AnyVal = 42`, the bare `TypeVar(u32::MAX)` marker) was REJECTED while a `AnyVal`
     // PROJECTION (`config["count"]`, a fresh inference var) slipped past the bound guard and ran.
@@ -22460,7 +22623,7 @@ print(describeM(null))
 // is BEHAVIOR-INERT: a named-typed value and a structurally-equal anonymous literal still
 // inter-operate exactly as before — assign across in BOTH directions, pass into the named param
 // position, read fields, and compare equal (including a WIDER literal with an extra field, which
-// structural compatibility still permits). See ADR-055 (Stage 0.5: inert sealed marker).
+// structural compatibility still permits). See ADR-026 (Stage 0.5: inert sealed marker).
 #[test]
 fn test_sealed_marker_is_inert_named_vs_anonymous_interop() {
     let out = run(r#"
@@ -22491,7 +22654,7 @@ print("extra=${wide["extra"]}")
     );
 }
 
-// ───────────────────────── Intersection types `&` (ADR-061) ─────────────────────────
+// ───────────────────────── Intersection types `&` (ADR-013) ─────────────────────────
 // Record-only intersection: `A & B` merges field maps into a plain Type::Object. `&` binds
 // tighter than `|`. Named `type T = A & B` inherits named=sealed via expand_named_body.
 
@@ -22635,7 +22798,7 @@ fn test_fmt_intersection_roundtrips() {
 
 // ───────────────────────── Sealed records — Stage 1 ─────────────────────────
 // Unboxed packed-struct layout + constant-offset field access for sealed all-scalar record
-// types. See ADR-055 + SPECIFICATION §5.9.1 (sealed records, Stage 1).
+// types. See ADR-026 + SPECIFICATION §5.9.1 (sealed records, Stage 1).
 
 #[test]
 fn test_sealed_scalar_construct_and_field_read() {
@@ -23810,7 +23973,7 @@ val scanProj = (arr: AnyVal, i: Int32, n: Int32, trip: Trip | Null): Int32 =>
       is Trip => trip["dep"]
       else => -1
   else
-    // ADR-143: an `AnyVal` element is narrowed to the record before it is bound to a `Trip` slot.
+    // ADR-009: an `AnyVal` element is narrowed to the record before it is bound to a `Trip` slot.
     val e = arr[i]
     match e
       is Trip =>
@@ -24466,7 +24629,7 @@ val _ = main()
 
 #[test]
 fn test_empty_array_literal_adopts_dotcall_param_repr() {
-    // REGRESSION (ADR-062 representation drift): an inferred EMPTY array literal `[]` infers
+    // REGRESSION (PERFORMANCE.md § Representation is determined by the type representation drift): an inferred EMPTY array literal `[]` infers
     // bottom-up to `Array(Never)` and lowers to a BOXED buffer; a concrete packed/flat-scalar `T[]`
     // param's callee does packed stride-N push/get → a producer/consumer representation DRIFT (latent
     // packed-array UAF). `infer_call` already routed an array-literal ARGUMENT through expected-type
@@ -24497,7 +24660,7 @@ val _ = main()
     assert_eq!(out, vec!["1 1 4"]);
 }
 
-/// Regression (LIN_ISSUES #2): a top-level mutable `var` in an IMPORTED module, mutated by an
+/// Regression: a top-level mutable `var` in an IMPORTED module, mutated by an
 /// EXPORTED function, used to panic codegen ("Binary: undefined lhs temp Temp(0)") because the
 /// import lowering never set up the module global / its initialiser — the exported mutator
 /// referenced an SSA temp that the (non-existent) `main` would have produced. The var must now be
@@ -24755,7 +24918,7 @@ type Listeners = { String: Int32 }
 val main = (): Null =>
   val b = mk()
   b["listeners"]["tick"] = 1
-  // ADR-143: an `AnyVal` field is narrowed to the typed map (object → map materialize) first.
+  // ADR-009: an `AnyVal` field is narrowed to the typed map (object → map materialize) first.
   val l = b["listeners"]
   match l
     is Listeners =>
@@ -25357,7 +25520,7 @@ main()
 
 #[test]
 fn test_keeppacked_map_sumvalue_round_trip_no_uaf() {
-    // Regression (ADR-062 Stage 3, double-free): a `{ String: Expr }` map value read into a
+    // Regression (PERFORMANCE.md § Representation is determined by the type, double-free): a `{ String: Expr }` map value read into a
     // `val back`, then narrowed by `match back` and passed to `eval(back)`, double-freed the
     // projected SumNode — the narrowed concrete variant flowing into `eval`'s sum param was BOTH
     // released by the owning model (`lin_sumnode_release`) AND classified as a caller-owned box
@@ -25655,7 +25818,7 @@ main()
 // `.for`/combinator call site that CAPTURES an outer binding is spliced inline (no boxed
 // per-element closure call). The captured slot resolves through the enclosing builder's
 // cell/global/local binding, so captured-`var` mutation hits the same shared cell/global
-// (ADR-012). These tests guard the correctness surfaces: var-cell accumulation, an inlined
+// (ADR-024). These tests guard the correctness surfaces: var-cell accumulation, an inlined
 // body that EMITS ITS OWN BLOCKS (the spike's CFG-latch hang), a captured top-level global var,
 // and the unchanged fallback paths (Stream `.for` / a non-literal closure value).
 
@@ -25811,7 +25974,7 @@ main()
     assert_eq!(output, vec!["15"]);
 }
 
-// A Stream `.for` with a capturing body must NOT be eagerly inlined (ADR-051: a Stream is driven
+// A Stream `.for` with a capturing body must NOT be eagerly inlined (ADR-038: a Stream is driven
 // lazily by the runtime). The body closure escapes into the StreamFor runtime call unchanged.
 #[test]
 fn test_capturing_stream_for_unchanged_path() {
@@ -25949,7 +26112,7 @@ main()
     assert_eq!(output, vec!["190000"]);
 }
 
-// ── Null-coalescing operator `??` (ADR-066) ───────────────────────────────────
+// ── Null-coalescing operator `??` (ADR-005) ───────────────────────────────────
 // `a ?? b` ≡ `if a != null then a else b`: `a` once, `b` only when `a` is Null.
 // Coalesces Null ONLY — an Error value flows through. Lowers to the proven if/else
 // + `!= null` desugaring (no hand-rolled union-temp RC).
@@ -26031,7 +26194,7 @@ print("${a ?? b ?? 7}")
 fn test_coalesce_map_read_usable_as_bare_type() {
     // `m[k] ?? default` on a `{ String: Int32 }`: present and absent keys, and the result is a
     // bare `Int32` usable in arithmetic with no further narrowing.
-    // ADR-076: the present key is read DIRECTLY — after `m["a"] = 5` it narrows to a non-null
+    // ADR-026: the present key is read DIRECTLY — after `m["a"] = 5` it narrows to a non-null
     // `Int32`, so `m["a"] ?? 99` would be a dead-default error. The absent-key coalesces (`"b"`,
     // never assigned) keep the genuine `?? default` path.
     let output = run(r#"import { print } from "std/io"
@@ -26089,7 +26252,7 @@ print(d)
 
 #[test]
 fn test_coalesce_continuation_line() {
-    // The RHS may sit on a continuation line, mirroring `||`/`&&` (ADR-005).
+    // The RHS may sit on a continuation line, mirroring `||`/`&&` (ADR-001).
     let output = run(r#"import { print } from "std/io"
 val a: Int32 | Null = null
 val r = a
@@ -26220,7 +26383,7 @@ print(toString(length(xs)))
 fn test_coalesce_mismatched_default_still_unions() {
     // When the RHS default is genuinely a different type, `??` still produces a union result
     // (the documented `stripped | D` behaviour is preserved — no regression).
-    // ADR-076: the present-key read is sourced from a function-PARAM map (`use`), so it stays the
+    // ADR-026: the present-key read is sourced from a function-PARAM map (`use`), so it stays the
     // nullable map-read `Int32 | Null` and the mismatched `?? "fallback"` is a live union — an
     // assign-then-coalesce of the SAME key would narrow to non-null `Int32` and make the default
     // dead. The absent-key coalesce (`"missing"`) is unaffected either way.
@@ -26247,7 +26410,7 @@ use(m)
 #[test]
 fn test_fmt_roundtrips_coalesce() {
     // The formatter must print `??` back faithfully, and keep parens around a parenthesised
-    // logical RHS / right-nested `??` (ADR-065). Idempotent.
+    // logical RHS / right-nested `??` (ADR-005). Idempotent.
     let chain = "val r = a ?? b ?? 7\n";
     assert_eq!(fmt(chain), chain, "?? chain must round-trip");
     assert_eq!(fmt(&fmt(chain)), fmt(chain), "?? formatting must be idempotent");
@@ -26417,7 +26580,7 @@ main()
 // records (stack-resident, RC-suppressed); a heap-bearing sealed record participates in TCO param
 // release via the packed `emit_sealed_release` path. The result must be correct (a missing/wrong
 // release would corrupt the packed struct read back next iteration or double-free → crash). The
-// ASan leak-scaling proof is via the tools/sealed-harness-style measurement; this guards
+// ASan leak-scaling proof is via the leak-count runtime; this guards
 // correctness + no-UAF under `cargo test`.
 #[test]
 fn test_sealed_heap_record_tail_recursive_param_no_leak() {
@@ -26709,7 +26872,7 @@ print(last)
     assert_eq!(out, vec!["a:item4:4"]);
 }
 
-// Regression (ADR-083): a `while`-thunk closure that captures an outer `var last: Record | Null`
+// Regression (PERFORMANCE.md § RC follows representation): a `while`-thunk closure that captures an outer `var last: Record | Null`
 // (a NullableRecord — physically a raw nullable sealed-struct pointer) AND, in the same body,
 // (a) ASSIGNS a sealed record to that var (`lastFound = t`) and (b) CALLS a heap-touching function
 // over a multi-map record corrupted memory. The captured var's slot holds a NullableRecord, but
@@ -27365,7 +27528,7 @@ main()
 #[test]
 fn test_map_bare_record_value_coalesce_and_named_narrow() {
     // ?? coalesce read (bare-T result) and a 5.9.1 named-narrow projection store — both panicked.
-    // ADR-076: a present-key read AFTER `m["k"] = w` now narrows to the assigned non-null `Wide`,
+    // ADR-026: a present-key read AFTER `m["k"] = w` now narrows to the assigned non-null `Wide`,
     // so `m["k"] ?? d` there would be a "left operand is never null" error (the default is dead).
     // The bare-T present-key read is exercised directly; `m["absent"] ?? d` keeps the genuine
     // coalesce-over-`Null` path (the absent key is not narrowed).
@@ -27647,7 +27810,7 @@ val main = () =>
   print(toString(length(got)))
 main()
 "#);
-    // ADR-076: after `routes["r1"] = stops`, the re-read narrows to the assigned non-null `Stop[]`,
+    // ADR-015: after `routes["r1"] = stops`, the re-read narrows to the assigned non-null `Stop[]`,
     // so it is directly assignable to a `Stop[]` binding (a `?? []` default would now be dead).
     assert_eq!(out, vec!["2"]);
 }
@@ -27849,7 +28012,7 @@ run(s)
     assert!(pass, "expected a passing test record; got:\n{records:?}");
 }
 
-// ---- Function overloading (ADR-074 / spec §14.6) ----
+// ---- Function overloading (ADR-014 / spec §14.6) ----
 
 #[test]
 fn test_overload_resolves_by_param_types() {
@@ -27898,6 +28061,28 @@ fn test_overload_duplicate_signature_is_error() {
 val f = (a: Int32): String => "x"
 "#);
     assert!(err.contains("duplicate definition"), "got: {err}");
+}
+
+#[test]
+fn test_sum_product_reject_non_numeric_elements_929() {
+    for call in ["sum", "product"] {
+        let err = run_expect_err(&format!(
+            r#"import {{ {call} }} from "std/array"
+import {{ print }} from "std/io"
+val xs: Int32[][] = [[1], [2]]
+print(xs.{call}())
+"#
+        ));
+        assert!(err.contains("does not type-check") && err.contains(&format!("`{call}`")), "got: {err}");
+    }
+    let err = run_expect_err(
+        r#"import { sum } from "std/array"
+import { print } from "std/io"
+val xs: String[] = ["a"]
+print(xs.sum())
+"#,
+    );
+    assert!(err.contains("does not type-check") && err.contains("`sum`"), "got: {err}");
 }
 
 #[test]
@@ -28067,7 +28252,7 @@ print(toString(add5(3)))
 
 #[test]
 fn test_overload_cross_module() {
-    // ADR-074 cross-module: an imported overload set resolves at the importer's call sites.
+    // ADR-014 cross-module: an imported overload set resolves at the importer's call sites.
     let dir = std::env::temp_dir().join(format!("lin_overload_xmod_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(dir.join("shapes.lin"),
@@ -28105,7 +28290,7 @@ print(e("x"))
 
 #[test]
 fn test_overload_cross_module_merged_by_receiver_type() {
-    // ADR-074 cross-module merge: importing the SAME function name from TWO separate modules
+    // ADR-014 cross-module merge: importing the SAME function name from TWO separate modules
     // must form a single overload set (not shadow). Selection at the call site by receiver type.
     let dir = std::env::temp_dir().join(format!("lin_overload_xmod_merge_recv_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
@@ -28130,7 +28315,7 @@ print(b.create("x"))
 
 #[test]
 fn test_overload_cross_module_merged_by_arity() {
-    // ADR-074 cross-module merge: same-name imports from two modules, distinguished by arity.
+    // ADR-014 cross-module merge: same-name imports from two modules, distinguished by arity.
     let dir = std::env::temp_dir().join(format!("lin_overload_xmod_merge_arity_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     std::fs::write(dir.join("m1.lin"),
@@ -28150,7 +28335,7 @@ print(add(3, 4))
 
 #[test]
 fn test_overload_numeric_signedness_tiebreak() {
-    // ADR-075: incomparable UInt64 vs Int64 overloads — an unsigned arg prefers the unsigned
+    // ADR-014: incomparable UInt64 vs Int64 overloads — an unsigned arg prefers the unsigned
     // overload, a signed/computed one the signed overload, via the numeric-conversion tie-break.
     let out = run(r#"import { print } from "std/io"
 val f = (v: UInt64): String => "u64"
@@ -28338,9 +28523,9 @@ val a: M = m[0]
     );
 }
 
-// ── Function-as-AnyVal rejection: integration tests (ADR-088) ────────────────────────────────────
+// ── Function-as-AnyVal rejection: integration tests (ADR-009) ────────────────────────────────────
 //
-// These tests verify that the stdlib signatures repaired in Parts A/B of ADR-088 still compile and
+// These tests verify that the stdlib signatures repaired by the function-into-`AnyVal` rejection (ADR-009) still compile and
 // run correctly after the signature tightening, and that the Function-vs-AnyVal guard fires at the
 // call site when a bare function is passed where only data is valid.
 
@@ -28423,7 +28608,7 @@ acceptsData(n => n + 1)
         output
     );
 }
-// ADR-085: expected-RESULT-type-driven generic inference, propagated through method chains.
+// ADR-017: expected-RESULT-type-driven generic inference, propagated through method chains.
 // `Object.fromEntries(stops.map(stop => [stop, v]))` — the TS-faithful, fully-UNANNOTATED form —
 // must type-check and run. The lambda's `[stop, 100]` infers as a TUPLE (not the unioned
 // `(String|Int32)[]`) because the call's expected result `{ String: UInt32 }` solves
@@ -28445,7 +28630,7 @@ print(toString(m["b"]))
     assert_eq!(output, vec!["100", "100"]);
 }
 
-// ADR-085: the same chain nested inside a one-element ARRAY literal whose expected element type is
+// ADR-017: the same chain nested inside a one-element ARRAY literal whose expected element type is
 // the map `{ String: UInt32 }`. The expected element flows into the inner `.map(...).fromEntries()`
 // exactly as a direct binding does, so `k[0]["a"]` reads back the value.
 #[test]
@@ -28461,7 +28646,7 @@ print(toString(k[0]["a"]))
     assert_eq!(output, vec!["100"]);
 }
 
-// ADR-085: the empty-map-VALUE case — the tuple's second element is an empty `{}` whose type must
+// ADR-017: the empty-map-VALUE case — the tuple's second element is an empty `{}` whose type must
 // be taken from the expected inner-map type `{ String: String }`. The chain type-checks, a stop key
 // is present, and its inner map is empty.
 #[test]
@@ -28481,7 +28666,7 @@ if missing != null then print("has-zzz") else print("no-zzz")
     assert_eq!(output, vec!["has-a", "no-zzz"]);
 }
 
-// ADR-085 SOUNDNESS guard: the expected-result-driven seeding must NOT back-propagate through a
+// ADR-017 SOUNDNESS guard: the expected-result-driven seeding must NOT back-propagate through a
 // UNION declared return. `at<T, D>(…): T | D` with the default OMITTED is `T | Null`; binding
 // `ints.at(9)` to a bare `Int32` must STILL be rejected (a `Union` return is excluded from
 // seeding, so `D` is not unsoundly pinned to `Int32` from the expected `Int32`).
@@ -28500,7 +28685,7 @@ print("unreachable")
     );
 }
 
-// ADR-085: the PREFIX-call mirror of the dot-chain — `fromEntries(map(stops, stop => [stop, v]))`.
+// ADR-017: the PREFIX-call mirror of the dot-chain — `fromEntries(map(stops, stop => [stop, v]))`.
 // The expected result `{ String: UInt32 }` drives `fromEntries`'s `T`, whose substituted parameter
 // type is then pushed into the nested `map(...)` CALL argument, solving `map`'s `U` so the lambda's
 // tuple is formed. No annotations anywhere.
@@ -28518,7 +28703,7 @@ print(toString(m["a"]))
     assert_eq!(output, vec!["100"]);
 }
 
-// ADR-085 + ADR-058: `reduce(xs, {}, f): Q` where Q is a typed map — the empty `{}` init must
+// ADR-017 + ADR-012: `reduce(xs, {}, f): Q` where Q is a typed map — the empty `{}` init must
 // be accepted without an explicit annotation when the function's declared return type pins U.
 // Before this fix, the expected-result seed bound U = Q but the {} routing still fell through to
 // plain inference (Object{}), and the compat check fired "Expected type Q, got {}" at .reduce.
@@ -28536,7 +28721,7 @@ if m["a"] == null then print("null") else print("non-null")
     assert_eq!(output, vec!["null"]);
 }
 
-// ADR-085 + ADR-058: a genuinely uninferrable empty literal in a call argument must point the
+// ADR-017 + ADR-012: a genuinely uninferrable empty literal in a call argument must point the
 // caret AT the `{}` / `[]` and emit the annotation-required message, not a misleading
 // "Expected type X, got {}" at the enclosing call span.
 #[test]
@@ -28548,11 +28733,11 @@ print("unreachable")
 "#);
     assert!(
         err.contains("cannot infer the value type of an empty map/object literal"),
-        "expected the ADR-058 annotation-required diagnostic at the `{{}}` site, got: {err}"
+        "expected the ADR-012 annotation-required diagnostic at the `{{}}` site, got: {err}"
     );
 }
 
-// ADR-058 amendment: an empty `{}` seed takes its type from an explicitly-annotated lambda
+// ADR-012 amendment: an empty `{}` seed takes its type from an explicitly-annotated lambda
 // parameter in the same call (`reduce`'s `U` is pinned by `acc: { String: Int32 }`).
 #[test]
 fn test_empty_map_seed_typed_from_callback_annotation() {
@@ -28573,7 +28758,7 @@ print(freq2["b"])
     assert_eq!(output, vec![r#"{"a": 1, "b": 2}"#, "20"]);
 }
 
-// ADR-058 amendment: same for an empty `[]` seed.
+// ADR-012 amendment: same for an empty `[]` seed.
 #[test]
 fn test_empty_array_seed_typed_from_callback_annotation() {
     let output = run(r#"import { print } from "std/io"
@@ -28595,7 +28780,7 @@ print(ints[2])
     assert_eq!(output, vec![r#"["a!", "b!", "b!"]"#, "3", "6"]);
 }
 
-// ADR-058 amendment: an empty `[]` into a receiver-polymorphic generic `T[]` param next to a
+// ADR-012 amendment: an empty `[]` into a receiver-polymorphic generic `T[]` param next to a
 // scalar-annotated callback must bind `T` from the annotation (it used to stay unbound and crash
 // codegen / emit mismatched LLVM calls).
 #[test]
@@ -28656,7 +28841,7 @@ print(catU(acc, [["z", 6]]))
     );
 }
 
-// ADR-058 amendment: the empty literal only ADOPTS the type the call settled on — with a concrete
+// ADR-012 amendment: the empty literal only ADOPTS the type the call settled on — with a concrete
 // sibling (`u: UInt8`) present the result is the same as with no annotation on the callback.
 #[test]
 fn test_empty_array_arg_with_concrete_sibling() {
@@ -28675,9 +28860,9 @@ print(s)
     assert_eq!(output, vec!["[200]", "1", "[200]"]);
 }
 
-// ADR-058 amendment: when the call settles a generic param to a map, an empty `{}` adopts it, so a
+// ADR-012 amendment: when the call settles a generic param to a map, an empty `{}` adopts it, so a
 // genuinely incompatible SIBLING is what gets reported — a record (records are never maps,
-// ADR-088) or an `AnyVal` (no implicit `AnyVal → { String: T }` coercion, spec §5.1.1) — rather
+// PERFORMANCE.md § Records are never string-keyed maps) or an `AnyVal` (no implicit `AnyVal → { String: T }` coercion, spec §5.1.1) — rather
 // than a misleading "add a type annotation" at the annotated `{}`.
 #[test]
 fn test_empty_object_arg_reports_real_sibling_mismatch() {
@@ -28697,7 +28882,7 @@ print(f({}, j, (x: { String: Int32 }) => true))
     assert!(!err.contains("cannot infer the value type"), "got: {err}");
 }
 
-// ADR-058 amendment: when the resolved param is a union with several array arms, an empty `[]`
+// ADR-012 amendment: when the resolved param is a union with several array arms, an empty `[]`
 // adopts the arm whose declared form mentions the type parameter (`T[]`, not `String[]`).
 #[test]
 fn test_empty_array_arg_into_multi_array_union_param() {
@@ -28728,7 +28913,7 @@ print(k(2, [1, 5]))
     assert_eq!(output, vec!["2", "3", "1", "2"]);
 }
 
-// ADR-058 amendment: a `[]` typed at a sibling's width (`UInt8`) before the callback rebinds `T`
+// ADR-012 amendment: a `[]` typed at a sibling's width (`UInt8`) before the callback rebinds `T`
 // to `Int64` must end up with the callee's `Int64[]` representation (pushing a wide value back
 // in the caller reads it intact).
 #[test]
@@ -28749,7 +28934,7 @@ print(r[2])
     assert_eq!(output, vec!["[200, 200, 5000000000]", "5000000000"]);
 }
 
-// ADR-058 amendment: a type parameter resolved to a UNION (`U = { String: Int32 } | Null`) still
+// ADR-012 amendment: a type parameter resolved to a UNION (`U = { String: Int32 } | Null`) still
 // gives an empty `{}` seed its map arm.
 #[test]
 fn test_empty_object_seed_into_nullable_map_accumulator() {
@@ -28784,7 +28969,7 @@ k(1, [1, 5])
     assert_eq!(output, vec!["42", "1000000000", "5000000000"]);
 }
 
-// ADR-058 amendment: with no annotation anywhere, the hint does not fire and behaviour is
+// ADR-012 amendment: with no annotation anywhere, the hint does not fire and behaviour is
 // unchanged. An empty `{}` seed keeps its bottom-up empty-record typing — it is NOT a
 // `{ String: Int32 }` map, so a map-style body still fails to check — and an un-annotated `[]`
 // seed keeps being solved from the callback body as before.
@@ -28818,7 +29003,7 @@ print(out)
 }
 
 // ---------------------------------------------------------------------------
-// Destructuring lambda parameters (ADR-079) — bare + parenthesized, array + object.
+// Destructuring lambda parameters (ADR-002) — bare + parenthesized, array + object.
 // ---------------------------------------------------------------------------
 
 /// Bare array-destructuring lambda in argument position: `[a, b] => …` binds `a`,`b`.
@@ -28926,7 +29111,7 @@ print(obj["a"])
     assert!(ok, "expected literals to parse cleanly, got:\n{}", output);
 }
 
-// ── ADR-078: inner-scope shadowing is a hard error ──────────────────────────
+// ── ADR-016: inner-scope shadowing is a hard error ──────────────────────────
 
 /// A nested `val` that reuses an outer `val` name is a compile-time error.
 #[test]
@@ -30133,7 +30318,7 @@ print(same)
 
 #[test]
 fn test_sum_nullable_child_slots_functions_closures_async() {
-    // Issue #87 stage 2 (ADR-100): `Ex | Null` variant children are inline nullable `*SumNode` slots.
+    // Issue #87 stage 2 (PERFORMANCE.md § Nullable sum children): `Ex | Null` variant children are inline nullable `*SumNode` slots.
     // Children built by functions and literals (null and non-null, depth >= 3), match + child reads,
     // plain and tail-recursive walks, `==`, toString, closure capture, `async` (deep copy of a tree
     // with null slots), a match arm rebuilding a node from its own children, `map`, a `{ String: Ex | Null }`
@@ -30229,7 +30414,7 @@ match back
 
 #[test]
 fn test_sum_nullable_child_slots_combinators_and_arrays() {
-    // Issue #87 stage 2 (ADR-100): arrays of a sum with nullable children through `map` (identity,
+    // Issue #87 stage 2 (PERFORMANCE.md § Nullable sum children): arrays of a sum with nullable children through `map` (identity,
     // scalar, rebuilding), `filter`, `reduce`, `for` and direct index reads.
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { map, filter, for, reduce } from "std/iter"
@@ -30271,7 +30456,7 @@ print(ev(xs[0]))
 
 #[test]
 fn test_sum_nullable_child_slots_loop_mem_capped() {
-    // Issue #87 stage 2 (ADR-100): build / walk / rebuild / compare / stringify / map+reduce trees with
+    // Issue #87 stage 2 (PERFORMANCE.md § Nullable sum children): build / walk / rebuild / compare / stringify / map+reduce trees with
     // nullable sum children (mixed with a non-null child) in a loop under the memory cap. Each line
     // leaked on the SumNode path before (match-merge rebuild, `==` boxes, combinator elements).
     let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
@@ -30321,7 +30506,7 @@ print(same)
 
 #[test]
 fn test_sum_match_result_arm_of_wider_union_is_projected() {
-    // ADR-100 review: a `match` whose result is a sum owns one reference per arm only when every arm
+    // PERFORMANCE.md § Nullable sum children: a `match` whose result is a sum owns one reference per arm only when every arm
     // is a same-layout sum value or a literal. Here the `else` arm is a generic `err(...)` returning a
     // WIDER union (`error: String | Null`), which must still be projected into the sum (it printed
     // `{}` / `null` when that arm's boxed value reached the merge as a node).
@@ -30345,7 +30530,7 @@ print(mapOk(b, dbl)["error"])
 
 #[test]
 fn test_sum_review_borrowed_arms_conversions_and_map_results() {
-    // PR #198 review (ADR-100): match arms forwarding a borrowed local / `var` / captured sum, a
+    // PR #198 review (PERFORMANCE.md § Nullable sum children): match arms forwarding a borrowed local / `var` / captured sum, a
     // `swap` of a non-`Add` argument, a nullable child slot filled through a projection
     // (`mk(1): Num` into `Ex | Null` — the projection was released by the scope while the node held
     // it), and `map(z => c)` returning a captured sum (it was released per element). The memory cap
@@ -30805,10 +30990,10 @@ print(runB())
 
 #[test]
 fn test_sum_nullable_child_slots_are_unboxed() {
-    // Issue #87 stage 2 (ADR-100): a sum whose variant children are `Expr | Null` is a SumNode (the
+    // Issue #87 stage 2 (PERFORMANCE.md § Nullable sum children): a sum whose variant children are `Expr | Null` is a SumNode (the
     // gate admits the nullable self-child because `Expr` is a registered sum alias), and a walk reads
     // the child by constant offset — no boxed-map lookups. A variant record's OWN nullable alias
-    // (`B | Null` inside `B`) is not the sum: since stage 3 (ADR-101) it is a nullable record slot.
+    // (`B | Null` inside `B`) is not the sum: since stage 3 (PERFORMANCE.md § Nullable record fields in sums) it is a nullable record slot.
     let ir = build_ir(r#"import { print } from "std/io"
 type Num = { "k": "num", "v": Int64 }
 type Add = { "k": "add", "l": Expr | Null, "r": Expr | Null }
@@ -30835,13 +31020,13 @@ type E = A | B
 val e1: E = { "k": "b", "c": { "k": "b", "c": null, "n": 1 }, "n": 2 }
 print(e1)
 "#);
-    // Stage 3 (ADR-101): the variant's own `B | Null` is a nullable RECORD slot, so the sum is a SumNode.
+    // Stage 3 (PERFORMANCE.md § Nullable record fields in sums): the variant's own `B | Null` is a nullable RECORD slot, so the sum is a SumNode.
     assert!(sums::has_sumnode_alloc(&ir2), "a variant's own nullable alias is a nullable record slot");
 }
 
 #[test]
 fn test_sum_nullable_child_slots_cached_import() {
-    // Issue #87 stage 2 (ADR-100): the sum gate consults the sum-alias registry. A module defining the
+    // Issue #87 stage 2 (PERFORMANCE.md § Nullable sum children): the sum gate consults the sum-alias registry. A module defining the
     // sum is served from `.lin-cache` on the second build; its recorded aliases must be re-registered
     // so the importer (which never names `Expr`) still sees an unboxed sum and runs correctly.
     let dir = std::env::temp_dir().join(format!("lin_sum_alias_cache_{}", std::process::id()));
@@ -30879,8 +31064,8 @@ export val total = (d: Int32): Int64 => sumN(build(d))
 
 #[test]
 fn test_sum_nullable_record_fields_construct_read_eq_containers() {
-    // Issue #87 stage 3 (ADR-101): a sum whose variants carry a NULLABLE RECORD field (`Meta | Null`)
-    // is a SumNode with an inline nullable sealed-record slot (it was a boxed union, ADR-095 rule 4).
+    // Issue #87 stage 3 (PERFORMANCE.md § Nullable record fields in sums): a sum whose variants carry a NULLABLE RECORD field (`Meta | Null`)
+    // is a SumNode with an inline nullable sealed-record slot (it was a boxed union, PERFORMANCE.md § Nullable records rule 4).
     // Construction with null and non-null records (literals and calls), match + read, a tail-recursive
     // walk, depth >= 3, `==`, toString / interpolation, arrays, maps, AnyVal and `fromJson` round trips,
     // closure capture and `async`.
@@ -30996,7 +31181,7 @@ print(await(p))
 
 #[test]
 fn test_sum_variant_own_nullable_alias_slots() {
-    // Issue #87 stage 3 (ADR-101): a variant record that refers to its OWN alias (`B | Null` inside
+    // Issue #87 stage 3 (PERFORMANCE.md § Nullable record fields in sums): a variant record that refers to its OWN alias (`B | Null` inside
     // `type B`, with `E = A | B`) stores the child as a nullable RECORD slot (a raw `*sealed B`, the
     // same value a `B | Null` has everywhere else), not as a sum child. Construction, match + child read,
     // a 20000-deep tail-recursive walk, `==`, interpolation, arrays, maps, AnyVal, `fromJson`, closures,
@@ -31100,7 +31285,7 @@ print(tot(mk(20000)))
 
 #[test]
 fn test_sum_unnarrowed_field_reads() {
-    // Issue #87 stage 3 (ADR-101): `e["f"]` on a sum or `S | Null` value WITHOUT matching first reads
+    // Issue #87 stage 3 (PERFORMANCE.md § Nullable record fields in sums): `e["f"]` on a sum or `S | Null` value WITHOUT matching first reads
     // the field off the node (a tag switch; a variant without the field reads Null) instead of
     // materializing the whole subtree. Fields common to every variant, fields of some variants,
     // children (nullable and not), nullable records, strings, scalars; walks that never match
@@ -31221,7 +31406,7 @@ print(await(p))
 
 #[test]
 fn test_sum_stage3_shapes_loop_mem_capped() {
-    // Issue #87 stage 3 (ADR-101): build / walk / compare / stringify trees with nullable record fields,
+    // Issue #87 stage 3 (PERFORMANCE.md § Nullable record fields in sums): build / walk / compare / stringify trees with nullable record fields,
     // a variant self-alias chain and un-narrowed reads in a loop under the memory cap.
     let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -31297,7 +31482,7 @@ print(same)
 
 #[test]
 fn test_sum_stage3_shapes_are_unboxed() {
-    // Issue #87 stage 3 (ADR-101): a nullable record field and a variant's own nullable alias keep the
+    // Issue #87 stage 3 (PERFORMANCE.md § Nullable record fields in sums): a nullable record field and a variant's own nullable alias keep the
     // sum a SumNode, and the walks read straight off the node: no boxed-map lookups and no subtree
     // materialization, including an un-narrowed `e["id"]` / `e["l"]` read.
     let fn_body = |ir: &str, name: &str| -> String {
@@ -31356,7 +31541,7 @@ print(tot(e1))
 
 #[test]
 fn test_sum_variant_self_alias_cached_import() {
-    // Issue #87 stage 3 (ADR-101): the sum gate admits a variant's own `B | Null` only when `B` is a
+    // Issue #87 stage 3 (PERFORMANCE.md § Nullable record fields in sums): the sum gate admits a variant's own `B | Null` only when `B` is a
     // registered RECORD alias. A module served from `.lin-cache` must re-register its record aliases
     // (`TypedModule.sum_aliases`), or a warm build would box a sum a cold build unboxed.
     let dir = std::env::temp_dir().join(format!("lin_sum_record_alias_cache_{}", std::process::id()));
@@ -31395,7 +31580,7 @@ export val total = (n: Int64): Int64 => match mk(n)
 
 #[test]
 fn test_borrowed_nullable_record_field_returned_is_owned() {
-    // ADR-101: a function returning a nullable-record field read straight off its parent (a borrowed
+    // PERFORMANCE.md § Nullable record fields in sums: a function returning a nullable-record field read straight off its parent (a borrowed
     // pointer) must hand the caller its own reference; it over-released the child before (the caller
     // releases the call result), a use-after-free once the parent was dropped. Also: printing such a
     // read boxes it into a fresh box that is now released (it leaked one box per print).
@@ -31446,7 +31631,7 @@ print(sp2)
 
 #[test]
 fn test_sum_unnarrowed_nullable_record_chains() {
-    // ADR-101: a chained read through a nullable record (or a variant self-alias) field read off an
+    // PERFORMANCE.md § Nullable record fields in sums: a chained read through a nullable record (or a variant self-alias) field read off an
     // un-narrowed sum (`e["meta"]["line"]`, `z["c"]["c"]["x"]`) takes the null-guarded offset path;
     // the raw slot pointer was read as a boxed union and every chain read `null`.
     let output = run_rc_strict(r#"import { print } from "std/io"
@@ -31642,10 +31827,10 @@ print(r)
 
 #[test]
 fn test_nullable_sumnode_values() {
-    // Issue #87 stage 1 (ADR-099): an `S | Null` value (S an eligible sum) is a raw nullable
+    // Issue #87 stage 1 (PERFORMANCE.md § Nullable sums): an `S | Null` value (S an eligible sum) is a raw nullable
     // `*SumNode`. Params, returns, `if`/`match` results, `==`, `var`s, arrays, map reads, record
     // fields, Json round trips, tail calls, closures and generics. The `fromJson` line printed `100`
-    // before #159 / ADR-099 (the narrowed boxed result was read as a node).
+    // before #159 / PERFORMANCE.md § Nullable sums (the narrowed boxed result was read as a node).
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push, length } from "std/array"
@@ -31794,7 +31979,7 @@ print(evN(id(b)))
 
 #[test]
 fn test_nullable_sumnode_combinators_and_boundaries() {
-    // ADR-099: `S | Null` elements through the iterator combinators (boxed closure ABI), a
+    // PERFORMANCE.md § Nullable sums: `S | Null` elements through the iterator combinators (boxed closure ABI), a
     // string interpolation, a typed `S | Null` map, a TCO accumulator, a tail-recursive walk over
     // child reads, and a module-level `S | Null` var narrowed inside a closure. `firstK(t)` printed
     // `{}` before.
@@ -31888,7 +32073,7 @@ print(steps)
 
 #[test]
 fn test_nullable_sumnode_closure_returns() {
-    // ADR-099: an `S | Null` result of an INDIRECT closure call (the boxed closure ABI) is projected
+    // PERFORMANCE.md § Nullable sums: an `S | Null` result of an INDIRECT closure call (the boxed closure ABI) is projected
     // into a raw nullable `*SumNode`, and a closure body merging a captured `*SumNode` with `null`
     // keeps a NullableSumNode phi (a SumNode one materialized the null: a segfault).
     let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
@@ -31930,7 +32115,7 @@ print(acc)
 
 #[test]
 fn test_nullable_sumnode_sub_union_narrowing() {
-    // ADR-099: variant tags are positional, so `S | Null` narrowed to a SUB-union (`A | B` of
+    // PERFORMANCE.md § Nullable sums: variant tags are positional, so `S | Null` narrowed to a SUB-union (`A | B` of
     // `A | B | C`) is a real re-projection, not a pointer reinterpretation. (A boxed-union read
     // printed `-1 -1` for the first two before.)
     let output = run_rc_strict(r#"import { print } from "std/io"
@@ -32321,7 +32506,7 @@ print(otherTotal(5))
 #[test]
 fn test_generic_recursive_sum_alias_is_rejected() {
     // #215 review: a GENERIC recursive sum alias is rejected by the resolver, so no generic
-    // recursive sum ever reaches the sum gate (it would not be registered as a sum alias, ADR-099
+    // recursive sum ever reaches the sum gate (it would not be registered as a sum alias, PERFORMANCE.md § Nullable sums
     // item 8). If generic recursive aliases become legal, they must be registered per instantiation.
     let err = run_expect_err(r#"import { print } from "std/io"
 type Leaf<T> = { "k": "leaf", "v": T }
@@ -32472,7 +32657,7 @@ print(f(wb))
 fn test_nullable_sumnode_recursive_sub_union_does_not_crash() {
     // #162 review / #163: a recursive sub-union (`Neg | Add` narrowed out of `Ex`) keeps `Named("Ex")`
     // children, so projecting into it recursed until the stack overflowed. The narrowed value is now
-    // a boxed union (ADR-099 item 8) and `Op | Null` is the declared alias's own layout, whose
+    // a boxed union (PERFORMANCE.md § Nullable sums) and `Op | Null` is the declared alias's own layout, whose
     // children are `Ex` nodes, so the values are right too.
     let output = run_rc_strict(r#"import { print } from "std/io"
 type Num = { "k": "num", "v": Int32 }
@@ -32504,7 +32689,7 @@ print(route({ "k": "num", "v": 5 }))
 
 #[test]
 fn test_nullable_sumnode_loop_does_not_leak() {
-    // ADR-099: every `S | Null` producer / consumer in a loop under a 70 MB cap — projections,
+    // PERFORMANCE.md § Nullable sums: every `S | Null` producer / consumer in a loop under a 70 MB cap — projections,
     // boxes and retains must all balance (each iteration materializes a 511-node tree).
     let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
 import { push, length } from "std/array"
@@ -33113,7 +33298,7 @@ if q != null then print(q["y"])
 fn test_record_spreads_under_expected_string_map() {
     // Under an annotated `{ String: V }`, a spread may be an inline record literal (checked
     // against the map itself), a record value or named record whose fields fit `V`, or a
-    // nullable map — the same sources the unannotated form accepts (ADR-092).
+    // nullable map — the same sources the unannotated form accepts (ADR-027).
     let output = run(r#"import { print } from "std/io"
 val k = "b"
 val s: { String: Int32 } = { ...{ "a": 1 }, [k]: 2 }
@@ -33319,7 +33504,7 @@ g(m)
 
 #[test]
 fn test_uint64_map_entries_and_keys_are_unsigned() {
-    // An unsigned-keyed map's keys are UInt64, not Int64 (was "-1"). Since ADR-090 `entries`
+    // An unsigned-keyed map's keys are UInt64, not Int64 (was "-1"). Since ADR-026 `entries`
     // returns the NATIVE key type (`[UInt64, Int32][]`), so the key prints as an unsigned integer.
     let output = run(r#"import { print } from "std/io"
 import { entries } from "std/object"
@@ -33598,7 +33783,7 @@ print(toString(result))
 fn test_range_for_fusion_no_tagged_array() {
     // `range(a, b).for(f)` must FUSE into a native i32 counter loop (no heap range array, no
     // `lin_array_get_tagged` per element). The 2-arg `range` export from `std/iter` is overloaded
-    // (ADR-074), so its import slot carries the mangled symbol `std_iter_range$Int32_Int32_NN` —
+    // (ADR-014), so its import slot carries the mangled symbol `std_iter_range$Int32_Int32_NN` —
     // `range_for_bounds` must strip the `$...` suffix before checking the trailing export name.
     let ir = build_ir(r#"
 import { range, for } from "std/iter"
@@ -33658,7 +33843,7 @@ fn test_flat_producer_specs_read_flat_not_tagged() {
     // `is_provably_flat_producer` must recognise overloaded / monomorphized flat producers so a
     // downstream combinator reads their result with flat scalar reads (`lin_flat_array_get_*`), not
     // `lin_array_get_tagged` + unbox. Two distinct resolution paths, both previously missed:
-    //  - `range().map()`: the `range` base is an ADR-074 overload whose `import_fn_slots` symbol
+    //  - `range().map()`: the `range` base is an ADR-014 overload whose `import_fn_slots` symbol
     //    carries a `$Int32_Int32_NN` suffix — the trailing-name match must strip `$…` first.
     //  - `arrayAllocateFilled()`: a monomorphized `std/array` generic that resolves via
     //    `global_fn_slots` (rehomed local spec) — tagged as a flat-producer spec at module pre-scan.
@@ -34637,7 +34822,7 @@ val scan = (arr: AnyVal, j: Int32, n: Int32, cur: T | Null): Int32 =>
       is T => cur["a"]
       else => -1
   else
-    // ADR-143: an `AnyVal` element is narrowed to the record before it is bound to a `T` slot.
+    // ADR-009: an `AnyVal` element is narrowed to the record before it is bound to a `T` slot.
     val e = arr[j]
     match e
       is T =>
@@ -35231,7 +35416,7 @@ fn test_file_that_never_calls_run_fails() {
 fn test_lambda_return_widens_unsigned_to_expected_int32() {
     // A sort comparator whose body is `UInt8` arithmetic flows into the callback's declared
     // `Int32` return. The lambda return used to skip the int-width coercion, so codegen boxed an
-    // `i8` as `lin_box_int32(i8)` (invalid LLVM). Since ADR-096 `y - x` is computed in `Int32`
+    // `i8` as `lin_box_int32(i8)` (invalid LLVM). Since ADR-019 `y - x` is computed in `Int32`
     // (contextual widening), so both sorts give the intended descending order.
     let output = run(r#"import { print } from "std/io"
 import { sort } from "std/array"
@@ -35377,7 +35562,7 @@ print(m[k] ?? -1)
 }
 
 // ---------------------------------------------------------------------------------------------
-// Bundled link toolchain (ADR-089): lld + static musl, no system C compiler needed.
+// Bundled link toolchain (COMPILER.md § Bundled linker): lld + static musl, no system C compiler needed.
 //
 // These tests need an assembled toolchain (`scripts/build-toolchain.sh`, default output
 // `target/lin-toolchain`, or `$LIN_TOOLCHAIN_DIR`) and are SKIPPED (pass with a note) when there
@@ -35767,7 +35952,7 @@ fn test_int_keyed_map_object_pattern_rejected_in_params_and_match_and_aliases() 
 }
 
 // ---------------------------------------------------------------------------
-// ADR-094: a `val` function literal is checked AGAINST its function-type annotation (issue #38)
+// ADR-018: a `val` function literal is checked AGAINST its function-type annotation (issue #38)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -35910,7 +36095,7 @@ val r = apply((x, i: String) => x)
 
 #[test]
 fn test_anyval_map_not_assignable_to_concrete_map() {
-    // Issue #30 / ADR-093: `{ String: AnyVal } -> { String: Int64 }` does no value conversion,
+    // Issue #30 / ADR-009: `{ String: AnyVal } -> { String: Int64 }` does no value conversion,
     // so it must be rejected (the string would be read back as an Int64).
     let err = run_expect_err(r#"import { print } from "std/io"
 val m: { String: AnyVal } = { "q": "str" }
@@ -35984,7 +36169,7 @@ print(toString(z))
 
 #[test]
 fn test_anyval_container_target_containing_anyval_still_allowed() {
-    // ADR-093: a target that itself mentions AnyVal (union / alias) is not "concrete".
+    // ADR-009: a target that itself mentions AnyVal (union / alias) is not "concrete".
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 type Blob = AnyVal
@@ -36016,7 +36201,7 @@ fn test_anyval_in_union_alias_fixed_and_record_not_assignable_to_concrete() {
 
 #[test]
 fn test_val_fn_annotation_function_alias_keeps_unannotated_literal_generic() {
-    // `val id: Function = (x) => x` must stay callable at several types (as before ADR-094).
+    // `val id: Function = (x) => x` must stay callable at several types (as before ADR-018).
     let out = run(r#"import { print } from "std/io"
 val id: Function = (x) => x
 print(id(1))
@@ -41863,7 +42048,7 @@ print(toString(["pear", "fig"].sortBy(s => s)))
 
 /// `hash`, `keys`, `merge`, `omit` and `mapValues` over sum-array elements viewed as `AnyVal` objects (#591).
 /// The element is narrowed to the map type with `match ... is Obj` before the typed map ops: an `AnyVal` read
-/// does not flow into a typed map implicitly (ADR-143/ADR-055). The narrowed value is the same sum-node
+/// does not flow into a typed map implicitly (ADR-009/ADR-026). The narrowed value is the same sum-node
 /// payload, so every op below runs over exactly the runtime shape #591 covers.
 #[test]
 fn test_sum_array_elements_through_hash_keys_merge_omit_map_values() {
@@ -42676,7 +42861,7 @@ fn test_wrapping_div_mod_shift_all_widths() {
     assert_eq!(opt, expected);
 }
 
-// ADR-103 (#170): promises are refcounted. Each loop iteration returns a ~16 KB result through the
+// ADR-041 (#170): promises are refcounted. Each loop iteration returns a ~16 KB result through the
 // promise, so a promise (or its result) that is never freed blows the 70 MB cap well before the loop ends.
 #[test]
 fn test_async_promise_loop_does_not_leak() {
@@ -44383,7 +44568,7 @@ print(total(local))
 }
 
 /// Stage 3: two modules that each declare a same-named recursive sum `Expr` with DIFFERENT layouts
-/// (ADR-100's registry collision) stay correct on a warm build as well as a cold one.
+/// (the sum-alias registry collision, PERFORMANCE.md § Nullable sum children) stay correct on a warm build as well as a cold one.
 #[test]
 fn test_same_named_sums_in_two_imports_cold_and_warm() {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -44659,7 +44844,7 @@ fn test_diagnostics_never_show_declaration_ids() {
     assert!(!text.contains('@'), "{text}");
 }
 
-// --- Stage 6 (ADR-114): captured-var cells are refcounted; closure env / branch / reduce leaks ---
+// --- Stage 6 (PERFORMANCE.md § Captured var cells): captured-var cells are refcounted; closure env / branch / reduce leaks ---
 
 /// A `var` captured by a closure that escapes (bound to a `val`, called later) used to leak its heap
 /// cell on every call of the creating function; the cell is now refcounted. Capped memory: 3M calls
@@ -44855,7 +45040,7 @@ print(f())
     assert_eq!(out, vec!["world2"]);
 }
 
-/// A closure stored in the `var` it captures: the call works. The cycle (cell -> closure -> env -> cell, ADR-114) is
+/// A closure stored in the `var` it captures: the call works. The cycle (cell -> closure -> env -> cell, PERFORMANCE.md § Captured var cells) is
 /// broken before the function returns so the program is leak-free under the sanitizer.
 #[test]
 fn test_recursive_closure_through_captured_var_works() {
@@ -44872,7 +45057,7 @@ print(toString(total(10)))
     assert_eq!(out, vec!["55"]);
 }
 
-/// KNOWN LEAK (ADR-114): a closure stored in the `var` it captures forms a reference cycle
+/// KNOWN LEAK (PERFORMANCE.md § Captured var cells): a closure stored in the `var` it captures forms a reference cycle
 /// (cell -> closure -> env -> cell) that refcounting alone cannot free. Run with `--ignored` to
 /// see it; fixing it needs a weak reference from the env to its own cell.
 #[cfg(target_os = "linux")]
@@ -45069,7 +45254,7 @@ val f = (mm: { String: Int32 } | Null): Int32 =>
   print(keys(m))
   m["a"] ?? 0
 print(f(j))
-// An AnyVal record reaches a record with a typed optional field only through a decode (ADR-138).
+// An AnyVal record reaches a record with a typed optional field only through a decode (ADR-021).
 type G = { "x": { String: Int32 } | Null }
 val g = (o: G): Int32 =>
   val m = o["x"] ?? {}
@@ -45086,7 +45271,7 @@ print(f(real))
 }
 
 // ---------------------------------------------------------------------------------------------
-// Exact ownership verifier (ADR-116): leaks it found, each pinned under the 60 MB memory cap.
+// Exact ownership verifier (PERFORMANCE.md § Exact ownership verifier): leaks it found, each pinned under the 60 MB memory cap.
 // ---------------------------------------------------------------------------------------------
 
 /// Build `source` under `LIN_VERIFY_RC=exact` (the exact ownership verifier fails the build on any
@@ -45385,7 +45570,7 @@ print(total)
     assert_eq!(out, vec!["4000000"]);
 }
 
-// ── Simplification stage 7 (ADR-118): total sealing — every named record is a packed struct ─────
+// ── Simplification stage 7 (ADR-025): total sealing — every named record is a packed struct ─────
 
 #[test]
 fn test_s7_record_with_nullable_function_and_anyval_fields_is_packed_and_correct() {
@@ -45859,7 +46044,7 @@ print(go(mkAny(), 100000))
 
 #[test]
 fn test_anyval_tagged_array_to_flat_param_is_a_converted_copy() {
-    // #313 (ADR-117): an `AnyVal` holding a TAGGED array (a parsed `[1, 2, 3]`) passed to a flat-array
+    // #313 (ADR-009): an `AnyVal` holding a TAGGED array (a parsed `[1, 2, 3]`) passed to a flat-array
     // parameter is narrowed to a converted COPY, so the callee's `push` and element stores do NOT
     // propagate to the caller. (Converting in place was rejected as unsound: statically `AnyVal[]` /
     // tuple holders read the 16-byte tagged stride, and a read-only callee would permanently narrow the
@@ -45887,7 +46072,7 @@ print(a)
 
 #[test]
 fn test_anyval_tagged_array_to_flat_param_frozen_and_shared_copy() {
-    // #313 (ADR-117): the flat view of a frozen array reads correctly, and inside `withLock` a push
+    // #313 (ADR-009): the flat view of a frozen array reads correctly, and inside `withLock` a push
     // through a flat-array parameter lands in the converted copy, not the shared box.
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { push, length } from "std/array"
@@ -47613,7 +47798,7 @@ print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
     );
 }
 
-/// Compile and run (the ownership insertion pass, ADR-126, always runs) with the exact
+/// Compile and run (the ownership insertion pass, PERFORMANCE.md § Ownership insertion, always runs) with the exact
 /// verifier checking its output. With `asan`, the program is also instrumented and linked against the
 /// mimalloc-free ASan runtime (so a use-after-free is reported rather than silently reusing memory);
 /// returns `None` (test skipped) when that runtime has not been built (`scripts/build-asan-runtime.sh`).
@@ -50029,7 +50214,7 @@ print(toString(total))
     }
 }
 
-// ADR-127: `sortBy` keys must be orderable. An object key (or an array of objects) would compare
+// ADR-031: `sortBy` keys must be orderable. An object key (or an array of objects) would compare
 // equal to every other key at runtime and silently keep the input order, so it is a compile error.
 #[test]
 fn test_sortby_object_key_is_compile_error() {
@@ -50166,7 +50351,7 @@ fn lin_version_rejects_a_malformed_version() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("not a version"));
 }
 
-// ADR-128: `is` with a string/integer literal type narrows a `String`/`Int32` (or `String | X`)
+// ADR-010: `is` with a string/integer literal type narrows a `String`/`Int32` (or `String | X`)
 // to the literal(s), and the runtime test compares the VALUE (a literal type has no tag of its own).
 #[test]
 fn test_is_literal_type_narrows_string() {
@@ -50215,7 +50400,7 @@ print(intLit(4))
     );
 }
 
-// ADR-128: a `String` read at the literal union it was narrowed to is boxed with its own reference
+// ADR-010: a `String` read at the literal union it was narrowed to is boxed with its own reference
 // to the string. Stored into arrays (borrowed param, split elements, flatMap) it must not alias the
 // caller's string: this double-freed ("refcount underflow") before the read took a reference.
 #[test]
@@ -50256,7 +50441,7 @@ print(target)
     assert_eq!(out, vec!["[\"r\", \"o\"]", "[\"g\", \"o\", \"v\"]", "[\"b\", \"y\"]", "[\"r\", \"o\", \"y\", \"g\", \"b\"]"]);
 }
 
-// ADR-128: over a literal-union scrutinee, a literal test narrows the else branch / later arms to
+// ADR-010: over a literal-union scrutinee, a literal test narrows the else branch / later arms to
 // the remaining members.
 #[test]
 fn test_is_literal_narrows_literal_union_remainder() {
@@ -50278,7 +50463,7 @@ print(flip("y"))
     assert_eq!(out, vec!["red", "y", "o", "y"]);
 }
 
-// ADR-128: the narrowed literal type is still checked — a non-member literal is rejected, and the
+// ADR-010: the narrowed literal type is still checked — a non-member literal is rejected, and the
 // un-narrowed else branch keeps `String`.
 #[test]
 fn test_is_literal_narrowing_still_rejects() {
@@ -50303,7 +50488,7 @@ val f = (c: String): "r" =>
     assert!(err.contains("Expected"), "{err}");
 }
 
-// ADR-128: a literal in an `if`/`match` branch, block tail or callback body keeps its literal type
+// ADR-010: a literal in an `if`/`match` branch, block tail or callback body keeps its literal type
 // when the expected type is a literal union mixed with other members (`StopId | Null`).
 #[test]
 fn test_literal_in_branch_checked_against_expected_literal_union() {
@@ -50391,7 +50576,7 @@ fn test_from_json_array_type_receiver_errors_and_fmt() {
     assert_eq!(fmt(src), src);
 }
 
-// ADR-129: a generic `T | X` parameter unified with a `Y | X` argument binds `T = Y` for any
+// ADR-017: a generic `T | X` parameter unified with a `Y | X` argument binds `T = Y` for any
 // concrete shared member `X` (not only `Null`), in the checker and the monomorphizer alike.
 #[test]
 fn test_generic_union_param_strips_shared_concrete_member() {
@@ -50427,7 +50612,7 @@ fn test_diagnostic_parenthesises_array_of_union() {
     assert!(!err.contains("Int32 | Null[]"), "{err}");
 }
 
-// ADR-128: a narrowed `Int32` read at a literal union (`n is Port => n` with `Port = 80000 | 90000`)
+// ADR-010: a narrowed `Int32` read at a literal union (`n is Port => n` with `Port = 80000 | 90000`)
 // boxes the integer into a fresh shell (only small integers come from the immortal cache). The
 // box is owned by the read, so it moves into the result instead of being cloned and orphaned
 // (the old shape, `lin_tagged_clone` of an unfreed box, leaked 16 B per call).
@@ -50452,7 +50637,7 @@ print(hits)
     assert!(!body.contains("lin_tagged_clone"), "the narrowed read's box must move, not be cloned:\n{body}");
 }
 
-// ADR-128: `is <int literal type>` on an `Int64` / `UInt8` / `AnyVal` place tests by value but
+// ADR-010: `is <int literal type>` on an `Int64` / `UInt8` / `AnyVal` place tests by value but
 // does not narrow (the literal is an `Int32` at runtime); the matched arm keeps the place's own
 // type, as `if` does, instead of retyping a raw scalar slot as a boxed union.
 #[test]
@@ -50484,7 +50669,7 @@ print(showAny("c"))
     assert_eq!(out, vec!["port 81", "other 81", "port 80", "other 7", "port 443", "mode b", "other 7", "other c"]);
 }
 
-// ADR-128: a literal union reached through aliases (`Wrapped = StopId`) narrows and checks the
+// ADR-010: a literal union reached through aliases (`Wrapped = StopId`) narrows and checks the
 // same as the direct alias: aliases resolve to their structural type before either test runs.
 #[test]
 fn test_literal_union_alias_of_alias_narrows_everywhere() {
@@ -50512,7 +50697,7 @@ print(ids)
     assert_eq!(out, vec!["B", "null", "A", "null", "true", "false", "B", "[\"A\", \"B\"]"]);
 }
 
-// ADR-128: a union mixing a literal and a record (`"none" | { "k": Int32 }`) deep-checks the
+// ADR-010: a union mixing a literal and a record (`"none" | { "k": Int32 }`) deep-checks the
 // record member's field types: `{ "k": "str" }` is not a `T`, through `if` and `match`.
 #[test]
 fn test_is_mixed_literal_record_union_checks_field_types() {
@@ -50534,7 +50719,7 @@ print(viaMatch("nope"))
     assert_eq!(out, vec!["T", "T", "not T", "not T", "not T", "T", "not T"]);
 }
 
-// ADR-128: callbacks keep their literal tails through a block, `??` and an array literal when
+// ADR-010: callbacks keep their literal tails through a block, `??` and an array literal when
 // the expected return mentions a literal type; other tails infer as before.
 #[test]
 fn test_callback_literal_tail_shapes() {
@@ -50989,7 +51174,7 @@ print("${n}")
     }
 }
 
-// ADR-132: `is Worker` / `is ThreadPool` are real runtime tests that tell the handle kinds apart.
+// ADR-040: `is Worker` / `is ThreadPool` are real runtime tests that tell the handle kinds apart.
 #[test]
 fn test_is_opaque_handle_kinds_at_runtime() {
     let output = run(r#"import { print } from "std/io"
@@ -51075,7 +51260,7 @@ match fromJson(T2, jm)
     }
 }
 
-// ADR-135 (#476): a generic `T` bound from the first argument and widened by a later one must
+// ADR-017 (#476): a generic `T` bound from the first argument and widened by a later one must
 // specialise at the SAME type the checker chose; the monomorphizer used to keep the first binding
 // and read a boxed union / Float64 argument as a raw Int32 (garbage, lost fractions).
 #[test]
@@ -51116,7 +51301,7 @@ main()
     );
 }
 
-// ADR-135 (#476 review): the two binding passes must agree in every position — across a function
+// ADR-017 (#476 review): the two binding passes must agree in every position — across a function
 // argument (`apply2`/`map2` with the #475 instantiation of `show`/`half`), through a recursive alias
 // (compatibility is evaluated against the type env, not env-less), and WITHIN one argument
 // (`rec2({ "x": 1, "y": 2.5 })`, the later field widens `T`).
@@ -51161,7 +51346,7 @@ main()
     );
 }
 
-// ADR-135 (#476 re-review): the union-leftover binding arm (`T | Null` against a union field) must
+// ADR-017 (#476 re-review): the union-leftover binding arm (`T | Null` against a union field) must
 // rebind like the plain TypeVar arm: `{ "a": 1, "b": x }` with `x: Float64 | Null` is `T = Float64`
 // in the checker, and the monomorphizer used to keep `Int32` (first wins) for the specialisation.
 #[test]
@@ -51181,7 +51366,7 @@ main()
     assert_eq!(output, vec!["1.0|2.5"]);
 }
 
-// ADR-134: a generic function named as a call argument is instantiated at the use site against
+// ADR-017: a generic function named as a call argument is instantiated at the use site against
 // the callee's expected function type. Before, it was eta-expanded over its own unbound type
 // parameter and silently miscompiled (`filter(xs, isBig)` gave `[]`, `map(xs, id)` gave nulls).
 #[test]
@@ -51238,7 +51423,7 @@ print(toString(takes(isBig)))
     assert!(err.contains("used as a first-class value"), "got: {err}");
 }
 
-// ADR-133: a bare `AnyVal` argument binds the type parameters of a generic container
+// ADR-017: a bare `AnyVal` argument binds the type parameters of a generic container
 // param (tuple, array, plain `T`) to `AnyVal` instead of failing "cannot infer a concrete
 // type" at monomorphization. (A bare `AnyVal` holding a FUNCTION can no longer be built: #474 rejects
 // widening a function to `AnyVal`, so the callable param forms are unreachable from user code.)
@@ -51270,7 +51455,7 @@ main()
     );
 }
 
-// ADR-133: the AnyVal binding never overrides a concrete sibling binding, in either argument order,
+// ADR-017: the AnyVal binding never overrides a concrete sibling binding, in either argument order,
 // so the checker and the monomorphizer agree on `T` (a disagreement stored a string as 0).
 #[test]
 fn test_bare_anyval_tuple_does_not_override_a_concrete_binding() {
@@ -51506,7 +51691,7 @@ print(toString(p))
     assert_eq!(out[0], "2");
 }
 
-// ADR-137: `type Worker<Msg, Reply> = opaque` — a worker handle records its handler's message and
+// ADR-040: `type Worker<Msg, Reply> = opaque` — a worker handle records its handler's message and
 // reply types, so `request`/`message` are checked against them.
 #[test]
 fn test_parameterised_worker_types_request_and_message() {
@@ -51738,7 +51923,7 @@ val r = request(w, { "cb": cb })
 close(w)
 print("unreachable")
 "#);
-    // With a typed `request` (ADR-137) the closure-carrying record cannot reach the worker's
+    // With a typed `request` (ADR-040) the closure-carrying record cannot reach the worker's
     // `AnyVal` message either: it is rejected against the handle's message type.
     assert!(
         request.contains("expected AnyVal") || request.contains(r#"expected Worker<{ "cb": (Int32) => Int32 }, AnyVal>"#),
@@ -51760,7 +51945,7 @@ print(toString(bs[0]["id"]))
     assert_eq!(out, vec!["1", "1"]);
 }
 
-// ADR-137 review: a bare `is Worker` over a union of two Worker instantiations cannot tell them
+// ADR-040 review: a bare `is Worker` over a union of two Worker instantiations cannot tell them
 // apart at runtime, so it must be rejected rather than narrowing to the first member (which sent
 // a String to the Int32 handler and printed garbage).
 #[test]
@@ -51794,7 +51979,7 @@ close(wi)
     assert!(err2.contains("`is Worker` cannot tell"), "unexpected error: {err2}");
 }
 
-// ADR-137 review: `if x is Worker then ...` narrows `Worker<..> | Null` to the Worker member (the
+// ADR-040 review: `if x is Worker then ...` narrows `Worker<..> | Null` to the Worker member (the
 // `if` path used to resolve the bare name, fail, and silently drop the narrowing), and an `is` on
 // a generic alias of a Worker (`type W1<T> = Worker<T, T>`) fills the opaque's two arguments.
 #[test]
@@ -51824,7 +52009,7 @@ close(wi)
     assert_eq!(out, vec!["42", "2", "3", "4", "s", "w", "none"]);
 }
 
-// ADR-137 review: an annotated binding seeds a bare-lambda handler's `Msg`/`Reply`; with no
+// ADR-040 review: an annotated binding seeds a bare-lambda handler's `Msg`/`Reply`; with no
 // annotation at all, the error is reported at the `worker(...)` call (not a later `request`).
 #[test]
 fn test_worker_handler_types_infer_from_binding_annotation() {
@@ -51850,7 +52035,7 @@ close(w)
     assert!(!err.contains("generic function 'request'"), "error leaked to the request call: {err}");
 }
 
-// ADR-137 re-review: a bare `is Worker` on a value whose type is (or includes) a type parameter
+// ADR-040 re-review: a bare `is Worker` on a value whose type is (or includes) a type parameter
 // is rejected. `T` may be specialised to a Worker with OTHER arguments, which the runtime test
 // cannot tell apart, and the monomorphizer does not re-check the narrowing: these used to
 // narrow to `Worker<Int32, Int32>` (or fall back to `Worker<AnyVal, AnyVal>`) and send the wrong
@@ -51900,7 +52085,7 @@ close(wi)
     }
 }
 
-// ADR-137 re-review: a guard-free `is Worker` arm removes the Worker member from later arms, so
+// ADR-040 re-review: a guard-free `is Worker` arm removes the Worker member from later arms, so
 // the `else` arm of `Worker<Int32, Int32> | String` sees a `String`.
 #[test]
 fn test_is_worker_arm_excludes_the_worker_member_from_else() {
@@ -51921,7 +52106,7 @@ close(wi)
     assert_eq!(out, vec!["2", "s!"]);
 }
 
-// #492 / ADR-138: an OPEN record type (an unsealed `{}` annotation, an anonymous-record parameter)
+// #492 / ADR-021: an OPEN record type (an unsealed `{}` annotation, an anonymous-record parameter)
 // may be a widened view of a record that carries a field of ANOTHER type, so it must not fill a
 // missing optional field of a target record: `f(e)` used to read the String "hello" as an Int32.
 #[test]
@@ -51992,7 +52177,7 @@ print(toString(f(j)))
     assert!(err.contains("`Opts.fromJson(v)`") && err.contains("`match v is Opts"), "missing hint: {err}");
 }
 
-// #492 / ADR-138: EXACT sources still fill missing optional fields with null: a record literal
+// #492 / ADR-021: EXACT sources still fill missing optional fields with null: a record literal
 // (empty or not, as an argument, a default, or an annotated binding) and a sealed record (a
 // literal-typed `val`, a named record type), which holds exactly its type's fields.
 #[test]
@@ -52147,7 +52332,7 @@ print("${toString(isNullP(s))} ${toString(isStrP(a))}")
     }
 }
 
-// #505 review (ADR-138): sources that are NOT exact must not fill a missing optional field.
+// #505 review (ADR-021): sources that are NOT exact must not fill a missing optional field.
 // Each of these compiled on the first version of the fix and read the String "hello" as an Int32.
 #[test]
 fn test_inexact_record_sources_do_not_fill_a_missing_optional_field() {
@@ -52187,7 +52372,7 @@ print(toString(f(e)))
     }
 }
 
-// #505 review (ADR-138): a record literal is exact for overload selection too, so `g({})` picks
+// #505 review (ADR-021): a record literal is exact for overload selection too, so `g({})` picks
 // the record overload (it was "no matching overload").
 #[test]
 fn test_overloaded_call_accepts_a_literal_omitting_an_optional_field() {
@@ -52463,7 +52648,7 @@ print(f(true))
     assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"a\": \"b\"}\n{}\n");
 }
 
-/// #508 (ADR-141): inside its own body an unbounded type parameter is rigid. Using a `T` as a
+/// #508 (ADR-022): inside its own body an unbounded type parameter is rigid. Using a `T` as a
 /// concrete type is a compile error at the generic definition: a concrete argument, a concrete
 /// declared return, an annotated binding, an array element, and an arithmetic / logical operator.
 /// Before, these monomorphized into garbage output, an LLVM verifier failure or a codegen panic.
@@ -52647,7 +52832,7 @@ print(g("s"))
 /// specialisation.
 #[test]
 fn test_generic_specialisation_verifier_rejects_ill_typed_instantiation() {
-    // `Number` is not rigid in the checker (ADR-096 widens a `Number` into a concrete integer
+    // `Number` is not rigid in the checker (ADR-019 widens a `Number` into a concrete integer
     // target), so a `Float64` instantiation flowing into an integer is caught here.
     let cases: &[(&str, &str, &str)] = &[
         (
@@ -52716,7 +52901,7 @@ fn test_generic_number_instantiation_rejects_implicit_narrowing() {
 }
 
 /// #525 review: the lossless widenings of §21 still flow in instantiated `Number` code, and
-/// arithmetic at the operands' width keeps ADR-096's contextual widening into a wider slot.
+/// arithmetic at the operands' width keeps ADR-019's contextual widening into a wider slot.
 #[test]
 fn test_generic_number_instantiation_keeps_lossless_widenings() {
     let src = r#"import { print } from "std/io"
@@ -52741,7 +52926,7 @@ print(d(one, five))
 }
 
 /// #525 review: a comparator lambda whose untyped params take a `Number` element hint keeps the
-/// expected `Int32` return, so ADR-096 widens `b - a` at `UInt8` instead of wrapping.
+/// expected `Int32` return, so ADR-019 widens `b - a` at `UInt8` instead of wrapping.
 #[test]
 fn test_generic_number_comparator_widens_to_expected_return() {
     let src = r#"import { print } from "std/io"
@@ -52932,7 +53117,7 @@ fn test_generic_diagnostics_do_not_leak_type_var_ids() {
     }
 }
 
-/// #508 (ADR-141): the rigid rule only applies inside the function's own body and only to concrete
+/// #508 (ADR-022): the rigid rule only applies inside the function's own body and only to concrete
 /// targets. Generic targets, `AnyVal`, `==`, `Number` arithmetic, a callee's leftover unbound
 /// parameter (`E` of `ok(1)`) and a generic function passed by name keep working.
 #[test]
@@ -53045,7 +53230,7 @@ range(0, {n}).for(i => takeP(mkP(i)) + len(mkN(i), 0) + len(chain(i), 0) + asFie
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): per-call leak");
 }
 
-/// ADR-142: `unwrapOr` is `<T, D>(T | Error | Null, D): T | D`, so its result is the success type when the default
+/// ADR-030: `unwrapOr` is `<T, D>(T | Error | Null, D): T | D`, so its result is the success type when the default
 /// is a `T`, and `T | D` otherwise (a `null` default gives `T | Null`, as before the retyping).
 #[test]
 fn test_unwrapor_is_typed_as_the_success_type() {
@@ -53072,7 +53257,7 @@ val n: Int32 = parse("2").unwrapOr("none")
     assert!(err.contains("Int32 | String"), "expected the result to be typed Int32 | String: {err}");
 }
 
-/// ADR-142 review (u1): a `null` default binds `D` to `Null`, so `parse(s).unwrapOr(null)` over an
+/// ADR-030 review (u1): a `null` default binds `D` to `Null`, so `parse(s).unwrapOr(null)` over an
 /// `Int32 | Error` is an `Int32 | Null` (it compiled and printed `null` before the retyping, and must again).
 #[test]
 fn test_unwrapor_with_a_null_default_is_nullable() {
@@ -53089,8 +53274,8 @@ print(c)
     assert_eq!(run(src), vec!["null", "3", "null"]);
 }
 
-/// ADR-142 review (u7, u8): over an `AnyVal` receiver `unwrapOr`'s result is `AnyVal | D`. Into an `Int32`
-/// slot with an `Int32` default that is a checked unbox (ADR-143), so a `String` behind the key is a clear
+/// ADR-030 review (u7, u8): over an `AnyVal` receiver `unwrapOr`'s result is `AnyVal | D`. Into an `Int32`
+/// slot with an `Int32` default that is a checked unbox (ADR-009), so a `String` behind the key is a clear
 /// runtime fault (it used to be read as an integer, then segfault); into a `String` slot with an `Int32`
 /// default it is a compile error, because the default's arm is not a `String`.
 #[test]
@@ -53151,7 +53336,7 @@ fn run_failing_binary_stdout(src: &str) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
-/// ADR-143 (#536, u9): an `AnyVal` value crossing into a concretely typed slot (a parameter, an
+/// ADR-009 (#536, u9): an `AnyVal` value crossing into a concretely typed slot (a parameter, an
 /// annotated `val`, a generic bound to `AnyVal` returned into an `Int32`) is a checked unbox: a value of the
 /// wrong kind is a clear runtime fault instead of its payload being read as an integer.
 #[test]
@@ -53173,7 +53358,7 @@ fn test_anyval_into_a_typed_slot_is_a_checked_unbox() {
     assert_eq!(ok, vec!["42", "21.0", "21", "21", "1.5"]);
 }
 
-/// ADR-142: a generic predicate passed to a combinator inside a generic body is instantiated in each
+/// ADR-017: a generic predicate passed to a combinator inside a generic body is instantiated in each
 /// specialisation; the dropped generic original is not reported as a first-class use. (A genuinely
 /// unanchored value use is still reported: `test_generic_function_value_with_no_concrete_expected_type_is_a_clear_error`.)
 #[test]
@@ -53197,7 +53382,7 @@ print(toString(countErrors(ys)))
     assert_eq!(run(src), vec!["2", "1"]);
 }
 
-/// ADR-143 (#529 review): an `AnyVal` read written into a concretely typed field, map value or
+/// ADR-009 (#529 review): an `AnyVal` read written into a concretely typed field, map value or
 /// element of a LITERAL is the same checked unbox as a binding. The literal used to store the box
 /// pointer raw (`MakeObject { fields: [("x", box)] }` into a packed `{ "x": Int32 }`), so the read
 /// printed garbage. Covers a packed record, a boxed record, a call argument, a nested literal, an
@@ -53223,7 +53408,7 @@ fn test_anyval_field_of_a_literal_is_a_checked_unbox() {
     }
 }
 
-/// ADR-143 (#529 review, p09): a closure declared `Int32` whose body is a captured `AnyVal` returns
+/// ADR-009 (#529 review, p09): a closure declared `Int32` whose body is a captured `AnyVal` returns
 /// it through the boxed closure ABI; the box's kind is checked before it is returned.
 #[test]
 fn test_closure_returning_a_captured_anyval_checks_the_box() {
@@ -53234,7 +53419,7 @@ fn test_closure_returning_a_captured_anyval_checks_the_box() {
 }
 
 /// #529 review (dijkstra +8.6%): `push(adj[i], { "to": j, "w": w })` with `adj` an untyped
-/// `arrayAllocate` binds `T` to the record, as before ADR-143, so the call is specialised at the
+/// `arrayAllocate` binds `T` to the record, as before ADR-009, so the call is specialised at the
 /// record (no per-element `lin_push_dyn` box). A scalar item still takes the dynamic push, which
 /// converts at run time.
 #[test]
@@ -53410,7 +53595,7 @@ print(toString(y + 1))
     assert_eq!(run(src), vec!["10", "4"]);
 }
 
-/// #529 review: a computed-key map literal's values are converted like a static key's (ADR-143), so an
+/// #529 review: a computed-key map literal's values are converted like a static key's (ADR-009), so an
 /// `AnyVal` value into `{ String: Int32 }` is a checked unbox.
 #[test]
 fn test_computed_key_map_literal_value_is_a_checked_unbox() {
@@ -53501,7 +53686,7 @@ close(w)
     }
 }
 
-// ADR-139: `lin-runtime` FFI decls returning a sealed record get the record's descriptors as hidden
+// PERFORMANCE.md § Runtime-built records: `lin-runtime` FFI decls returning a sealed record get the record's descriptors as hidden
 // trailing args and build it in the caller's layout. regex `find`/`findAll` (`Match | Null`,
 // `Match[]`) and fs `stat`/`lstat` (`FileStat | Error`) return typed records directly. Field reads,
 // display, null/error results, symlinks, and per-call ownership.
@@ -53573,7 +53758,7 @@ range(0, {n}).for(i => stat("{f}.missing"))
     assert_eq!(a, b, "live allocations grew with call count ({a} -> {b}): runtime-built record leak");
 }
 
-// ADR-139, second batch: http `fetch`/`fetchWith`/`postJson`/`fetchJson` (`HttpResponse | Error`),
+// PERFORMANCE.md § Runtime-built records, second batch: http `fetch`/`fetchWith`/`postJson`/`fetchJson` (`HttpResponse | Error`),
 // url `parse` (`Url | Error`), net `udpRecvFrom`/`tcpAccept` (`Datagram`/`TcpPeer | Null | Error`),
 // process `exec`/`shell` (`ExecResult | Error`) and `memInfo` (`MemInfo | Error`) return records
 // the runtime builds in the caller's layout. Output, error paths, and per-call ownership.
@@ -53979,7 +54164,7 @@ print(walk(conv(mk(1, mk(2, null))), ""))
 /// #501 review: a `var`-built cyclic list (`a["next"] = b; b["next"] = a`, and a self-loop) converted
 /// to another layout keeps its cycle in the copy instead of copying forever. A converted `Node2` (same
 /// layout, other name) copies only the head and SHARES the chain: a write through the copy's `next`
-/// is visible through the original (spec §5.9.1, ADR-140).
+/// is visible through the original (spec §5.9.1, ADR-025).
 #[test]
 fn test_cyclic_recursive_record_reprojection_preserves_the_cycle() {
     let src = r#"import { print } from "std/io"
@@ -54788,7 +54973,7 @@ print("done")
     assert_eq!(a, b, "live allocations grew with iterations ({a} -> {b})");
 }
 
-// Stage 9 (ADR-126): the three shapes the insertion pass now owns: an object rest (`{ a, ...rest }`, a new boxed map
+// Stage 9 (PERFORMANCE.md § Ownership insertion): the three shapes the insertion pass now owns: an object rest (`{ a, ...rest }`, a new boxed map
 // that only reads its source), a boxed union stored into an `AnyVal` container by an int key (the runtime clones it,
 // the caller keeps its box) and the generic `max` / `min` merge (a guarded shell free against a merge of fresh
 // clones). Live allocations must not grow with the iteration count.
@@ -54830,7 +55015,7 @@ print(j)
     }
 }
 
-// Stage 9 (ADR-126): a read of an int-literal union field out of a record (`mk(i)["status"]`) is a fresh
+// Stage 9 (PERFORMANCE.md § Ownership insertion): a read of an int-literal union field out of a record (`mk(i)["status"]`) is a fresh
 // `lin_box_int32` box (`rc_exact::field_get_fresh`), whether the record is packed, a non-null nullable record or a
 // sealed record held boxed. The insertion pass and the exact model must both own it.
 #[test]
@@ -55964,7 +56149,7 @@ range(0, {n}).for(i =>
 // (`{ next }`). Monomorphization left the binding as `Named("Node") | Null`, so the specialized
 // body read the field off its boxed (anon-layout) record parameter as a boxed union and handed the
 // box back where the caller expects the raw nullable `*sealed Node`. The binding is now unrolled one
-// level (ADR-095), and a nullable sealed-record field of a boxed record destructures through the
+// level (PERFORMANCE.md § Nullable records), and a nullable sealed-record field of a boxed record destructures through the
 // projecting `o["k"]` read instead of a borrowed `FieldGet`.
 #[test]
 fn test_generic_over_recursive_records_self_reference_field() {
@@ -56255,7 +56440,7 @@ print(length(n["ks"]))
     assert_eq!(run(src), expected);
 }
 
-// Stage 9 (ADR-126): `rc_insert` owns the result of a stream TERMINAL whose boxed `U | Error` outcome is
+// Stage 9 (PERFORMANCE.md § Ownership insertion): `rc_insert` owns the result of a stream TERMINAL whose boxed `U | Error` outcome is
 // produced while the stream and the reducer closure are still live. `lin_stream_reduce` returns
 // `make_error_tagged`, the value its reducer returned, or -- for an empty stream -- the `init` accumulator it
 // consumed; never the stream's or the closure's box. Until the pass modelled that, the result counted as an
@@ -56292,7 +56477,7 @@ print(t)
     }
 }
 
-// Stage 9 (ADR-126): the boxed union result of a stream intrinsic that only BORROWS its stream and closure
+// Stage 9 (PERFORMANCE.md § Ownership insertion): the boxed union result of a stream intrinsic that only BORROWS its stream and closure
 // (`find` -> `T | Null | Error`, `some` / `every` -> `Boolean | Error`) is an owned +1 of the caller's: the
 // runtime returns `make_error_tagged`, a cached `lin_box_bool` static, null, or the item it pulled (owned +1).
 #[test]
@@ -56326,7 +56511,7 @@ print(t)
     }
 }
 
-// Stage 9 (ADR-126): a boxed union handed to a runtime FFI symbol audited to only READ it
+// Stage 9 (PERFORMANCE.md § Ownership insertion): a boxed union handed to a runtime FFI symbol audited to only READ it
 // (`rc_insert::RUNTIME_BORROWS_UNION_ARGS`): the `Decimal` / `BigInt` operators read their operands through
 // `borrow` and return a new box, and `sortBy`'s key comparison (`lin_array_elem_sort_cmp`) only reads the key
 // array. The operand classes are the pass's.
@@ -56380,7 +56565,7 @@ print(t)
     }
 }
 
-// ADR-126 (stage 9, the flip): an imported module `val` is read through its `{key}_{name}__valref` wrapper,
+// PERFORMANCE.md § Ownership insertion (stage 9, the flip): an imported module `val` is read through its `{key}_{name}__valref` wrapper,
 // which returns the module global BORROWED. `rc_insert` treated that `Return` as a consume, so a boxed union
 // global (a `Decimal` / `BigInt` constant, a `Weekday`) was left untaken ("cell read that is consumed") and a
 // plain one took a reference on every read that nothing released. Each is read here in consumed positions
@@ -56425,7 +56610,7 @@ print(toString(zero))
     }
 }
 /// #563: an array-pattern element over a recursive nullable record (`(T | Null)[]`) is unrolled one
-/// level (ADR-095) like `xs[0]` is, in a match, a `val`, a parameter and a parameter array pattern.
+/// level (PERFORMANCE.md § Nullable records) like `xs[0]` is, in a match, a `val`, a parameter and a parameter array pattern.
 /// The match bound a box as a raw record pointer (heap-buffer-overflow).
 #[test]
 fn test_array_pattern_elements_over_recursive_nullable_record_are_unrolled() {
@@ -57702,7 +57887,7 @@ print(anyv(num(5)))
 
 // The push drops the caller's reference to a sum node the ownership pass consumes into it. (The legs that skipped
 // the pass for `push` / `rebuild` to exercise the lowerer's scope-exit Release went with the lowerer's RC: a skipped
-// function now has no RC at all, ADR-126.) The `AnyVal[]` array stores a materialized copy, so a consumed node must
+// function now has no RC at all, PERFORMANCE.md § Ownership insertion.) The `AnyVal[]` array stores a materialized copy, so a consumed node must
 // be released there too.
 #[test]
 fn test_push_of_sum_node_matches_the_ownership_passs_accounting_under_asan() {
@@ -59194,4 +59379,20 @@ range(0, 5, 2).for(i => print(i))"#,
         run(&src),
         vec!["5", "4", "3", "2", "1", "[0, 2, 4, 6]", "6", "0", "2", "4"]
     );
+}
+
+#[test]
+fn test_nullable_boolean_operand_of_and_or_null_no_segfault() {
+    // `Boolean | Null` operands of `&&` / `||` (ADR-145), called with null, on either side:
+    // null reads as false. Crash-isolation: a regression null-derefs in `lin_unbox_bool`.
+    let out = run(r#"
+import { print } from "std/io"
+val andL = (b: Boolean | Null) => b && true
+val orL = (b: Boolean | Null) => b || true
+val andR = (b: Boolean | Null) => true && b
+val orR = (b: Boolean | Null) => false || b
+print("${andL(null)} ${andL(true)} ${orL(null)} ${orL(false)}")
+print("${andR(null)} ${andR(true)} ${orR(null)} ${orR(true)}")
+"#);
+    assert_eq!(out, vec!["false true true true".to_string(), "false true false true".to_string()]);
 }

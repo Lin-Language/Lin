@@ -80,6 +80,8 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     // each read against its definition: a new `StreamBox`, an `alloc_tagged` / `json_to_tagged` value, a
     // `make_error_tagged` error or null, a `DecimalBox` / `BigInt` box, never an argument
     "lin_stream_for",
+    // the thunk's own owned result, or a new `make_error_tagged` error
+    "lin_test_guard",
     "lin_stream_csv_rows",
     "lin_stream_csv_records",
     "lin_stream_csv_records_projected",
@@ -578,7 +580,7 @@ mod tests {
     }
 
     /// A callee that returns a fresh clone of its union parameter, the parameter itself or a copy of it does not hand the
-    /// caller's shell back (`rc_insert` clones a returned class the function does not own, ADR-126 stage 9); one that
+    /// caller's shell back (`rc_insert` clones a returned class the function does not own, PERFORMANCE.md § Ownership insertion stage 9); one that
     /// returns the result of an unresolved call on it does.
     #[test]
     fn the_guarded_shell_free_is_dropped_only_for_a_callee_that_returns_an_owned_value() {

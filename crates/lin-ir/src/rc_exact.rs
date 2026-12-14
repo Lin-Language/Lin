@@ -1,4 +1,4 @@
-//! The exact ownership verifier (simplification stage 6, layer 2; ADR-116).
+//! The exact ownership verifier (simplification stage 6, layer 2; PERFORMANCE.md § Exact ownership verifier).
 //!
 //! `rc_verify` (the older verifier) is deliberately under-approximate: any pass of an owned value to a
 //! call, container or closure "escapes" it and stops it being checked, and only owning producers are
@@ -1536,7 +1536,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 // (`lin_iter` and the stream builders keep it, `lin_stream_for` does not), so a function
                 // argument to one is not judged either way.
                 // (`lin_stream_for` retains the body closure it calls, so it only borrows it: checked like a Lin callee)
-                let runtime_symbol = matches!(callee, CallTarget::Named(n) if n.starts_with("lin_") && n != "lin_stream_for");
+                let runtime_symbol = matches!(callee, CallTarget::Named(n) if n.starts_with("lin_") && n != "lin_stream_for" && n != "lin_test_guard");
                 // The runtime symbols the lowerer emits by name that take over a reference.
                 if let CallTarget::Named(n) = callee {
                     let consumed: &[usize] = match n.as_str() {
@@ -1782,7 +1782,7 @@ pub fn report(module: &LinModule, where_: &str, fail: bool) {
 }
 
 /// Findings the verifier makes that are triaged but not fixed (each is a real leak or a model gap
-/// recorded in ADR-116): `(module path substring, function name substring)`. A finding here is printed
+/// recorded in PERFORMANCE.md § Exact ownership verifier): `(module path substring, function name substring)`. A finding here is printed
 /// as `known:` and does not fail `LIN_VERIFY_RC=exact`; anything else does. Remove an entry when its
 /// cause is fixed.
 const KNOWN_FINDINGS: &[(&str, &str)] = &[
@@ -2050,7 +2050,7 @@ mod tests {
 
     #[test]
     fn a_function_typed_parameter_is_a_borrow() {
-        // The caller keeps its reference across the call (ADR-126 stage 9h): the callee neither owes a release
+        // The caller keeps its reference across the call (PERFORMANCE.md § Ownership insertion stage 9h): the callee neither owes a release
         // nor may it release the parameter without first retaining it.
         let fty = Type::Function { params: vec![], ret: Box::new(Type::Null), required: 0, lset: lin_check::types::LambdaSet::Top, opaque: false };
         let clean = func(vec![blk(0, vec![], Terminator::Return(None))], vec![(Temp(0), fty.clone())], vec![], Type::Null);

@@ -479,14 +479,22 @@ primitive (histogram buckets, "values between X and Y"). Precondition: `arr` is 
 val sum = (arr: Int32[]): Int32
 val sum = (arr: Int64[]): Int64
 val sum = (arr: Float64[]): Float64
-val sum = <T>(arr: T[]): T
+val sum = (arr: Int8[]): Int8
+val sum = (arr: Int16[]): Int16
+val sum = (arr: UInt8[]): UInt8
+val sum = (arr: UInt16[]): UInt16
+val sum = (arr: UInt32[]): UInt32
+val sum = (arr: UInt64[]): UInt64
+val sum = (arr: Float32[]): Float32
+val sum = (arr: Number[]): Number
 ```
 
 Sum the elements of `arr`.
 - **`arr`** — an array of numeric elements.
 - **Returns** the sum (`0` for an empty array).
-`Int32[]`, `Int64[]` and `Float64[]` use a native typed fold; any other element type falls back to
-the generic overload below.
+There is one native typed-fold overload per numeric element type; a non-numeric element type
+(`String[]`, `Int32[][]`, ...) is a compile-time error. The `Number[]` overload serves
+`Number`-generic callers; its seed is derived from the elements so it takes the instantiated width.
 
 #### `product`
 
@@ -494,14 +502,22 @@ the generic overload below.
 val product = (arr: Int32[]): Int32
 val product = (arr: Int64[]): Int64
 val product = (arr: Float64[]): Float64
-val product = <T>(arr: T[]): T
+val product = (arr: Int8[]): Int8
+val product = (arr: Int16[]): Int16
+val product = (arr: UInt8[]): UInt8
+val product = (arr: UInt16[]): UInt16
+val product = (arr: UInt32[]): UInt32
+val product = (arr: UInt64[]): UInt64
+val product = (arr: Float32[]): Float32
+val product = (arr: Number[]): Number
 ```
 
 Multiply the elements of `arr` together.
 - **`arr`** — an array of numeric elements.
 - **Returns** the product (`1` for an empty array).
-`Int32[]`, `Int64[]` and `Float64[]` use a native typed fold; any other element type falls back to
-the generic overload below.
+There is one native typed-fold overload per numeric element type; a non-numeric element type
+(`String[]`, `Int32[][]`, ...) is a compile-time error. The `Number[]` overload serves
+`Number`-generic callers; its seed is derived from the elements so it takes the instantiated width.
 
 #### `min`
 

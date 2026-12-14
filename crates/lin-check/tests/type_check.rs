@@ -8,7 +8,7 @@ fn parse_and_check(source: &str) -> Result<lin_check::TypedModule, Vec<lin_commo
     let mut parser = Parser::new(tokens);
     let module = parser.parse_module();
     let mut checker = Checker::new();
-    // These compiler-internal unit tests legitimately drive `lin_*` intrinsics directly (ADR-060).
+    // These compiler-internal unit tests legitimately drive `lin_*` intrinsics directly (ADR-032).
     checker.allow_intrinsics = true;
     checker.check_module(&module)
 }
@@ -471,7 +471,7 @@ val handle = (b: Boolean): R =>
     assert!(result.is_err(), "wrong-shaped object arm must still error");
 }
 
-// Guard against over-broadening (ADR-045): a DIRECT `AnyVal` body returned as a structured object
+// Guard against over-broadening (ADR-009): a DIRECT `AnyVal` body returned as a structured object
 // (not via a match/if arm with a concrete-object companion) must still error — the relaxation is
 // scoped to checked match/if arms, not bare bodies.
 #[test]
@@ -482,7 +482,7 @@ val other = (): AnyVal => { "status": 200, "headers": { "a": 1 }, "body": "ok" }
 val handle = (): R => other()
 "#;
     let result = parse_and_check(src);
-    assert!(result.is_err(), "bare AnyVal body vs structured object return must still error (ADR-045)");
+    assert!(result.is_err(), "bare AnyVal body vs structured object return must still error (ADR-009)");
 }
 
 // A SCALAR numeric annotation on an ARRAY literal is a genuine type error and must STAY one —
@@ -652,7 +652,7 @@ fn test_unused_lambda_param_from_for_callback_recorded() {
     );
 }
 
-// ── Function-as-AnyVal rejection tests (Part A of ADR-088 / compat.rs fix) ──────────────────────
+// ── Function-as-AnyVal rejection tests (ADR-009 / compat.rs) ──────────────────────
 //
 // Passing a lambda/function where `AnyVal` is declared as the param type should be a compile-time
 // type error. The root cause: before this fix, `Function` was compatible with TypeVar(u32::MAX)
@@ -1088,7 +1088,7 @@ fn test_erase_lambda_sets_resets_opaque_marker() {
     assert!(!Type::opaque_function().erase_lambda_sets().is_opaque_function());
 }
 
-// ---- `type Name = opaque` nominal handle types (ADR-132) ----
+// ---- `type Name = opaque` nominal handle types (ADR-040) ----
 
 fn error_messages(src: &str) -> String {
     match parse_and_check(src) {
@@ -1116,7 +1116,7 @@ fn test_opaque_declaration_rejected_in_user_module() {
 #[test]
 fn test_opaque_declaration_allows_type_parameters_in_a_trusted_module() {
     let msg = error_messages("type Handle<T> = opaque");
-    assert!(msg.is_empty(), "a parameterised opaque type is accepted in a trusted module (ADR-137): {msg}");
+    assert!(msg.is_empty(), "a parameterised opaque type is accepted in a trusted module (ADR-040): {msg}");
 }
 
 #[test]

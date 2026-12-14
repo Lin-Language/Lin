@@ -1,4 +1,4 @@
-//! The ownership insertion pass (simplification stage 9; ADR-126).
+//! The ownership insertion pass (simplification stage 9; PERFORMANCE.md § Ownership insertion).
 //!
 //! Lowering used to place every `Retain` / `Release` by hand (`register_owned`, `own_for_read`,
 //! scope-exit releases, keep sets). That is deleted (stage 9 item 8): the lowerer emits no RC, and this
@@ -186,7 +186,7 @@ pub fn run(module: &mut LinModule, imported: &HashMap<String, bool>, closed_worl
             }
         }
     }
-    // The pass is the only source of RC (ADR-126, stage 9 item 8): a class it does not model has no RC at all, so
+    // The pass is the only source of RC (PERFORMANCE.md § Ownership insertion, stage 9 item 8): a class it does not model has no RC at all, so
     // the driver fails the compilation with an internal compiler error (`Stats::untaken`, `untaken_error`), not a
     // silent leak or use after free, whatever the knobs (`LIN_RC_INSERT_STATS` only adds the stats line below first).
     // (`scripts/rc-untaken-check.sh` keeps the repository's corpus at zero of them.) Classes cut off by the
@@ -1764,6 +1764,8 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_regex_replace",
     "lin_regex_split",
     "lin_stream_for",
+    // only calls the thunk closure (never keeps it)
+    "lin_test_guard",
     "lin_fs_write_json",
     "lin_fs_write_json_compact",
     "lin_http_fetch_with",
@@ -2011,7 +2013,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                 } else if matches!(ty_of(func, *a), Type::Function { .. }) {
                     // (`lin_stream_for` retains the body closure it calls: `retain_closure`, stream.rs; `lin_immortalize`
                     // seals a closure-valued module `val` in place, see `RUNTIME_BORROWS_UNION_ARGS`)
-                    if runtime && !matches!(callee, CallTarget::Named(n) if n == "lin_stream_for" || n == "lin_immortalize") { Use::Unknown("function arg of a runtime symbol") } else { Use::Borrow }
+                    if runtime && !matches!(callee, CallTarget::Named(n) if n == "lin_stream_for" || n == "lin_immortalize" || n == "lin_test_guard") { Use::Unknown("function arg of a runtime symbol") } else { Use::Borrow }
                 } else {
                     Use::Borrow
                 };

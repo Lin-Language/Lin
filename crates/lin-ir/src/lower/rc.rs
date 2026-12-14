@@ -23,7 +23,7 @@ pub(crate) fn is_rc_type(ty: &Type) -> bool {
 pub(crate) fn sum_recursive_child_field_ty(obj_ty: &Type, field: &str) -> Option<Type> {
     let Type::Object { fields, .. } = obj_ty else { return None };
     let fty = fields.get(field)?;
-    // ADR-100: a NULLABLE child (`S | Null`, the checker's one-level unrolling of a
+    // PERFORMANCE.md § Nullable sum children: a NULLABLE child (`S | Null`, the checker's one-level unrolling of a
     // `Named(self) | Null` slot) is the same `*SumNode` slot, possibly null — the read is a
     // borrowed `NullableSumNode` load. (The caller only takes this path for a sum scrutinee.)
     if crate::repr::sum_type_eligible(fty) || crate::repr::nullable_sum(fty).is_some() {
@@ -41,7 +41,7 @@ pub(crate) fn sum_recursive_child_field_ty(obj_ty: &Type, field: &str) -> Option
 /// caller then falls back to the regular `lower_expr` path). Does NOT add a reference (the FieldGet
 /// site handles the borrowed-child retain-on-escape).
 /// Non-emitting twin of [`lower_sum_scrutinee_raw`]: whether `object` is a slot read that the raw
-/// sum path can serve (a sum or ADR-099 `S | Null` slot).
+/// sum path can serve (a sum or PERFORMANCE.md § Nullable sums `S | Null` slot).
 pub(crate) fn is_sum_scrutinee_slot(object: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
     let TypedExpr::LocalGet { slot, .. } = object else { return false };
     if ctx.global_var_slots.contains(slot) || builder.cell_slots.contains_key(slot) {
@@ -68,7 +68,7 @@ pub(crate) fn lower_sum_scrutinee_raw(
     if crate::repr::sum_type_eligible(&stored_ty) {
         Some((t, stored_ty))
     } else if let Some(sum_ty) = crate::repr::nullable_sum(&stored_ty) {
-        // ADR-099: a `S | Null` slot read inside a narrowed variant arm is non-null; re-type the
+        // PERFORMANCE.md § Nullable sums: a `S | Null` slot read inside a narrowed variant arm is non-null; re-type the
         // same pointer as the sum (an identity Coerce, borrowed — no reference taken).
         let dst = builder.alloc_temp(sum_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: t, from_ty: stored_ty, to_ty: sum_ty.clone() });
@@ -176,7 +176,7 @@ pub(crate) fn param_elem_needs_materialize(param_ty: &Type) -> bool {
 /// `arg_box_is_caller_owned_shell` / `arg_box_is_caller_owned_scalar_shell` classification. Without
 /// this exclusion the arg is BOTH released (sum release) AND shell-freed (`lin_tagged_free_box`
 /// reading the SumNode's offset-0 RC as a 16-byte box → mismatched-size dealloc + double free; an
-/// ASan heap-use-after-free for a `{String:Expr}` map / sum-union arg read-back, ADR-062 Stage 3).
+/// ASan heap-use-after-free for a `{String:Expr}` map / sum-union arg read-back, PERFORMANCE.md § Representation is determined by the type).
 pub(crate) fn sum_arg_projected(arg_ty: &Type, param_ty: &Type) -> bool {
     crate::repr::sum_type_eligible(param_ty)
         && !crate::repr::sum_type_eligible(arg_ty)
@@ -197,7 +197,7 @@ pub(crate) fn to_contains_sealed_array(ty: &Type) -> bool {
         match ty {
             Type::Array(t) | Type::Iterator(t) | Type::Shared(t) => contains(t),
             Type::Map { value: t, .. } => contains(t),
-            // ADR-099 (mirrors `Codegen::ty_contains_sealed`): a `S | Null` element is boxed.
+            // PERFORMANCE.md § Nullable sums (mirrors `Codegen::ty_contains_sealed`): a `S | Null` element is boxed.
             Type::Union(_) if is_nullable_sum(ty) => false,
             Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(contains),
             _ => false,

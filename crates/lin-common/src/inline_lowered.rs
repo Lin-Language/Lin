@@ -1,7 +1,7 @@
 //! Stdlib exports that the compiler lowers INLINE (redirecting the call to an intrinsic / fused loop
 //! keyed on the import symbol) instead of always emitting a `Named` call to the compiled symbol.
 //!
-//! ADR-046 `replace` works by swapping the canonical symbol's definition, so it cannot reach a call
+//! ADR-036 `replace` works by swapping the canonical symbol's definition, so it cannot reach a call
 //! that lowering redirects: the mock would be silently ignored. `lin-check` rejects `replace` of
 //! these names, EXCEPT `STD_ITER_STREAM_ONLY` (redirected for Stream receivers only; mockable on
 //! arrays, with a Stream-receiver call of a replaced one a compile error); `lin-ir`'s `stream_combinator_intrinsic_name` is built directly from

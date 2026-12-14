@@ -24,5 +24,5 @@ libc = "0.2"
 tiny_http = { workspace = true }
 
 [features]
-# See lin-compile's `embedded-lld` (ADR-089). Release builds enable it on Linux.
+# See lin-compile's `embedded-lld` (COMPILER.md § Bundled linker). Release builds enable it on Linux.
 embedded-lld = ["lin-compile/embedded-lld"]

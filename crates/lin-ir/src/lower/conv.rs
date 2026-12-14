@@ -193,7 +193,7 @@ fn is_nullable_narrowing(from: &Type, to: &Type) -> bool {
 /// representations. `None` = identity.
 pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
     use ConvKind::*;
-    // ADR-099 NullableSumNode: `S | Null` is a raw nullable `*SumNode`. Between it and `S` (or
+    // PERFORMANCE.md § Nullable sums NullableSumNode: `S | Null` is a raw nullable `*SumNode`. Between it and `S` (or
     // another `S | Null`) with the SAME tag assignment, `Null`, or the recursive `Named` alias, the
     // pointer carries unchanged. Anything else (a boxed union / Json, a variant record, a sum with a
     // different tag layout) is a real conversion (box / project).
@@ -420,7 +420,7 @@ pub fn contains_sealed(ty: &Type) -> bool {
     match ty {
         Type::Array(t) | Type::Iterator(t) | Type::Shared(t) => contains_sealed(t),
         Type::Map { value: t, .. } => contains_sealed(t),
-        // ADR-099: a `S | Null` value is a raw `*SumNode` / null, stored BOXED in a container.
+        // PERFORMANCE.md § Nullable sums: a `S | Null` value is a raw `*SumNode` / null, stored BOXED in a container.
         Type::Union(_) if Type::nullable_sum(ty).is_some() => false,
         Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(contains_sealed),
         _ => false,
@@ -451,7 +451,7 @@ pub enum ReprConv {
     /// A `Named("T") | Null` the repr pass proves BOXED, going to a plain boxed destination: it
     /// already IS the box, forward it (re-wrapping would box a box, #181).
     NamedBoxedPassthrough,
-    /// Source is a raw nullable `*SumNode` (ADR-099).
+    /// Source is a raw nullable `*SumNode` (PERFORMANCE.md § Nullable sums).
     NullableSumSource,
     /// Destination is `S | Null` (a raw nullable `*SumNode`).
     NullableSumTarget,
