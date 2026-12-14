@@ -281,13 +281,20 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
     let CheckedFrontEnd {
         source,
         module_name,
-        typed_module,
-        imported_modules,
+        mut typed_module,
+        mut imported_modules,
         import_order,
         import_sources,
         entry_key,
         warnings,
     } = check_front_end(&opts.source_path)?;
+
+    if std::env::var_os("LIN_NO_LIT_ERASE").is_none() {
+        lin_ir::lit_erase::erase_int_lit_unions(&mut typed_module);
+        for m in imported_modules.values_mut() {
+            lin_ir::lit_erase::erase_int_lit_unions(m);
+        }
+    }
 
     // Surface any type-check warnings (e.g. exhaustiveness, did-you-mean) rendered against the
     // main module's source.

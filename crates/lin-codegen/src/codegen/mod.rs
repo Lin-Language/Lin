@@ -2354,6 +2354,11 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::ReleaseIfDistinct { val, other } => {
                             if let Some(&v) = temp_map.get(val) {
+                                debug_assert_eq!(
+                                    v.is_pointer_value(),
+                                    !lin_ir::repr::held_as_non_pointer(&func.repr_of(*val), &func.temp_types.get(val).cloned().unwrap_or(Type::Null)),
+                                    "rc_insert and codegen disagree on whether t{} is a pointer", val.0
+                                );
                                 if v.is_pointer_value() {
                                     // `other` is the loop's discarded callback-return box. When it is
                                     // also a pointer the element box MAY alias it (a body returning the
@@ -3814,6 +3819,10 @@ impl<'ctx> Codegen<'ctx> {
                             if let (Some(&obj_v), Some(&val_v)) =
                                 (temp_map.get(object), temp_map.get(value))
                             {
+                                debug_assert!(
+                                    !(lin_ir::repr::map_store_borrows_boxed_union(obj_ty, &func.repr_of(*value)) && Self::is_union_type(val_ty)) || val_v.is_pointer_value(),
+                                    "a boxed union stored into a map must reach emit_map_set as a box it passes through"
+                                );
                                 // Get-set fusion: if a prior Index on the same key emitted
                                 // a upsert_slot, write the new value directly to the slot.
                                 // upsert_slot_map is keyed by key_temp (the Index's key temp).

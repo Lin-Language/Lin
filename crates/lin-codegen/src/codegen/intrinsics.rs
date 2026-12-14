@@ -194,10 +194,10 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.uint_to_string, &[u64_val.into()], "utos")
                     .try_as_basic_value().unwrap_basic()
             }
-            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::IntLit(_)
             | Type::UInt8 | Type::UInt16 | Type::UInt32 => {
                 let i64_ty = self.context.i64_type();
-                let i64_val = if ty.is_signed() {
+                let i64_val = if ty.is_signed() || matches!(ty, Type::IntLit(_)) {
                     self.builder.int_s_extend_or_bit_cast(val.into_int_value(), i64_ty, "iext")
                 } else {
                     self.builder.int_z_extend_or_bit_cast(val.into_int_value(), i64_ty, "iext")

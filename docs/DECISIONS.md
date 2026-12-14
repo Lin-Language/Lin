@@ -4323,3 +4323,18 @@ Before this the checker accepted any operand and codegen coerced it to `Bool`, w
 - *A tail call is a copy.* The previous stack promotion reused one slot per literal across the iterations of a self tail call, so a parameter passed on to another slot, or read after the literal replacing it was built, saw the next iteration's value (`rotate(n - 1, b, { ... })` returned the wrong answer). By-value arguments are snapshotted into storage owned by the parameter slots, all read before any is written. Where a record cannot be held by value (a written layout, or one wider than the limit), the escape pass keeps the reused slot only in the shape that is sound: one parameter in the class, the literal built last in its block and passed straight to that parameter's slot. Any other record carried round a tail call is built on the heap.
 
 **Consequences.** Whether a value is held by value depends on the whole program twice: one field write anywhere makes the layout mutable (ADR-146), and one keeping use makes that value a reference. Neither changes behaviour. `LIN_COPY_REPORT=1` names the use. `LIN_VERIFY_RC=exact`, ASan and `LIN_VERIFY_IMMUT=1` cover the pass over the whole suite; `crates/lin/tests/integration_topics/copy_records.rs` pins the semantics (snapshots, tail-call slots, merges, returns, escapes, threads, generics, the width limit, no allocation for a returned record).
+
+## ADR-148: Literal unions are held as `Int32` / `String` after type checking (#920)
+
+**Decision.** After type checking, a union whose members are all integer literals (each fitting `Int32`) is replaced by `Int32`, and a union whose members are all string literals by `String`, everywhere in the typed IR the lowerer and monomorphizer see (`lin_ir::lit_erase`). This is a representation choice, not a language change: the checker still enforces membership at every source-level assignment, call and return.
+
+**Why.** Such a value is one of a fixed set of scalars or strings, yet it was a heap `TaggedVal*` (and, as a record field, a 16-byte tagged slot). Erasing to the carrier type makes values unboxed and unreferenced, equality and `match` plain integer or string compares, record fields plain scalar or string slots, and arrays flat. Every boundary (print, interpolation, `AnyVal`, mixed unions, JSON, thread transfer) is the existing crossing for `Int32` / `String`, so none needed new code.
+
+**Invariants.**
+- The pass runs on the entry module and every import before monomorphization, so both sides of a call agree.
+- Positions that validate at run time keep the declared type: the `fromJson` target and its named definitions, `is`/`has` pattern types. A `fromJson` of an out-of-set value is still rejected.
+- `Map` key types are not erased (a closed non-negative integer-literal key selects the dense layout).
+- A read through a union-typed receiver (a sum discriminant, a field present in every variant) produces a boxed union from the variants, so it keeps its type and is converted by an explicit `Coerce`.
+- `LIN_NO_LIT_ERASE=1` restores the boxed form; `crates/lin/tests/literal_unions.rs` requires both builds to print the same output.
+
+**Not done.** The issue proposed a small-integer index for string unions (integer compare, no string at all). That needs a new carrier type plus table-driven printing, JSON and equality in the runtime descriptors. The #886 experiment measured -10.4% Ir on interp for a non-string `Token.kind`; erasing to `String` only removes the penalty of writing the union (see `docs/PERFORMANCE.md` 5.36).

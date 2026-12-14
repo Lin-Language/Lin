@@ -887,3 +887,54 @@ mod bare_arm_hint_tests {
         assert!(!msgs.iter().any(|m| m.contains("RParen")), "{msgs:?}");
     }
 }
+
+#[cfg(test)]
+mod param_list_delimiter_tests {
+    use super::*;
+    use lin_lex::Lexer;
+
+    fn diags(source: &str) -> Vec<Diagnostic> {
+        let tokens = Lexer::new(source, 0).tokenize();
+        let mut parser = Parser::new(tokens);
+        let _ = parser.parse_module();
+        parser.diagnostics
+    }
+
+    #[test]
+    fn stray_closers_in_param_list_are_parse_errors() {
+        for (src, tok) in [
+            ("val f = [1, 2].map((_, x]) => x)\n", "']'"),
+            ("val f = (a, b}) => a\n", "'}'"),
+            ("val f = (a b) => a\n", "identifier"),
+        ] {
+            let d = diags(src);
+            assert!(
+                d.iter().any(|d| d.message.contains("in parameter list; expected ',' or ')'") && d.message.contains(tok)),
+                "{src:?}: {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stray_bracket_span_points_at_bracket() {
+        let src = "val f = [1, 2].map((_, x]) => x)\n";
+        let d = diags(src);
+        let e = d.iter().find(|d| d.message.contains("parameter list")).expect("diag");
+        let at = src.find("x]").unwrap() + 1;
+        assert_eq!(e.span.start as usize, at, "{e:?}");
+    }
+
+    #[test]
+    fn valid_param_lists_still_parse() {
+        for src in [
+            "val f = (a, b) => a\n",
+            "val f = (a,\n  b) => a\n",
+            "val f = ({ x, y }: P, [a, b]) => a\n",
+            "val f = (a: Int32 = 1, b = 2) => a\n",
+            "val f = (a, b,) => a\n",
+            "val f = [1, 2].map((_, x) => x)\n",
+        ] {
+            assert!(diags(src).is_empty(), "{src:?}: {:?}", diags(src));
+        }
+    }
+}

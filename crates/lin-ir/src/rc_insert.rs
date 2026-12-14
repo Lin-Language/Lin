@@ -1919,9 +1919,7 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &C
         IndexSet { value, obj_ty, .. } if *value == t => {
             if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) && base == Use::Consume {
                 Use::ConsumeP
-            } else if matches!(obj_ty, Type::Map { .. } | Type::Object { .. } | Type::Named(_))
-                && matches!(func.repr_of(t), crate::repr::Repr::Boxed(_))
-            {
+            } else if crate::repr::map_store_borrows_boxed_union(obj_ty, &func.repr_of(t)) {
                 // a boxed union stored into a map / open object goes to `lin_map_set{,_int,_tagged_key}`
                 // as is, which copies the tag and retains the payload: the caller keeps its box. A record
                 // written through `IndexSet` (one with a recursive-sum field, say, which is not lowered to
@@ -2145,7 +2143,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         FreeBoxShell { val } => v.push((*val, Use::Unknown("box shell"))),
         // codegen emits nothing for a guarded release of a value that is not a pointer (a scalar element of a combinator
         // loop): not a use of either operand
-        ReleaseIfDistinct { val, .. } if is_value_ty(&ty_of(func, *val)) || matches!(func.repr_of(*val), crate::repr::Repr::FlatScalar(_) | crate::repr::Repr::FlatNullable { .. }) => {}
+        ReleaseIfDistinct { val, .. } if crate::repr::held_as_non_pointer(&func.repr_of(*val), &ty_of(func, *val)) => {}
         // a guarded shell free against a merge of fresh boxes always frees (`fresh_box_merges`): a plain shell free of `val`
         // (a borrow, like `FreeBoxShell`; the pass strips it and ends the class itself) and a pointer comparison with `other`
         FreeBoxShellIfDistinct { val, other } if !is_scalar_temp(func, *other) && is_unconditional_shell_free(func, cx, instr) == Some(*val) => {
