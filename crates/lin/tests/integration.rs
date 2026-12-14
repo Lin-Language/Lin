@@ -23305,6 +23305,7 @@ fn build_ir(source: &str) -> String {
         // IR-shape assertions are about the un-instrumented IR (ASan adds allocas/calls).
         .env_remove("LIN_SANITIZE")
         .env_remove("LIN_VERIFY_STATIC_IS")
+        .env_remove("LIN_VERIFY_ARRAY_FORM")
         .env_remove("LIN_UNWIND_PADS")
         .current_dir(&ws)
         .output()
