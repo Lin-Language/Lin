@@ -2522,9 +2522,10 @@ keywords (see `docs/STDLIB.md`):
   combinator, which builds a fixture, injects it into the test body, and tears it
   down — failures are values, so teardown always runs.
 
-A failed assertion is a value; a runtime error (§20.1) is not. A runtime error inside a test body
-ends the whole test program at that point: the remaining tests and any teardown do not run, and
-`lin test` reports the file as failed with the error message (issue #893).
+Each test body runs inside a fault boundary (the same one as an `async` thunk, on the calling
+thread). A runtime error (§20.1) inside a test body fails only that test, reported as
+`runtime fault: <message>`; the remaining tests run. A test binary killed by a signal is reported
+by `lin test` as `crashed: … during test "<name>"`.
 
 ## 23. Scoping
 
@@ -2612,7 +2613,7 @@ match result
   is Int32 => print("got ${result}")
 ```
 
-An async fault surfaces as an `Error` value whose discriminant is the string-literal `"type": "error"`; since string literals in type position are singleton types (§19, decision-list 33), this tag is the same compile-time-checked discriminant used by user-defined tagged unions. A runtime error inside the thunk (array out of bounds, integer division by zero, non-exhaustive match, etc.) is caught at the OS thread boundary and surfaces as an `Error` value at the `await` call site rather than halting the program. This makes `async` a **fault isolation boundary**; the other fault boundaries are a worker's message handler (§24.6.5) and a `serve` handler (§25.5). They are the only places in Lin where runtime errors become recoverable values. The general rule that runtime errors are uncatchable (§20.1) does not apply inside an async thunk.
+An async fault surfaces as an `Error` value whose discriminant is the string-literal `"type": "error"`; since string literals in type position are singleton types (§19, decision-list 33), this tag is the same compile-time-checked discriminant used by user-defined tagged unions. A runtime error inside the thunk (array out of bounds, integer division by zero, non-exhaustive match, etc.) is caught at the OS thread boundary and surfaces as an `Error` value at the `await` call site rather than halting the program. This makes `async` a **fault isolation boundary**; the other fault boundaries are a worker's message handler (§24.6.5), a `serve` handler (§25.5) and a `std/test` test body (§22.9). They are the only places in Lin where runtime errors become recoverable values. The general rule that runtime errors are uncatchable (§20.1) does not apply inside an async thunk.
 
 Because `await` returns `T | Error`, assigning its result to a bare target type is a compile-time error until the `Error` case is handled:
 
