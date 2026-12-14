@@ -3155,7 +3155,7 @@ Only the following types are legal in `import foreign` signatures:
 | `Float64`                   | `double`                            |
 | `Boolean`                   | `uint8_t` (0 = false, 1 = true)     |
 | `Null` (return type only)   | `void`                              |
-| `String`                    | `LinString` (pointer + length, see §26.4) |
+| `String` (parameter only)   | `const LinString *` (see §26.4) |
 
 All other Lin types (`AnyVal`, object types, array types, `Iterator`, `Function`, etc.) are not legal in foreign signatures. Attempting to declare one is a compile-time error.
 
@@ -3165,12 +3165,14 @@ Lin strings are UTF-8 length-prefixed values and do not carry a null terminator.
 
 ```c
 typedef struct {
-    const uint8_t *ptr;
-    size_t         len;
+    uint32_t refcount;  /* runtime-managed */
+    uint32_t len;       /* number of bytes */
+    uint64_t hash;      /* runtime-managed cache */
+    uint8_t  data[];    /* UTF-8 bytes, inline after the header */
 } LinString;
 ```
 
-The C function receives a `LinString` by value. The pointed-to bytes are owned by the Lin runtime and must not be freed or stored past the function call. If the C side needs to retain the data it must copy it.
+The C function receives a pointer to a `LinString`. The string, including its bytes, is owned by the Lin runtime and must not be freed, modified or stored past the function call. If the C side needs to retain the data it must copy it.
 
 Returning a `String` from a foreign function is not supported. A function that needs to return text should write into a caller-supplied buffer or use an `Int32` return code and a side channel.
 
