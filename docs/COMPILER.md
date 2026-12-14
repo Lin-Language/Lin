@@ -284,6 +284,10 @@ A record layout the program never writes behaves the same under value and refere
 
 `LIN_COPY_REPORT=1` prints, per function, each value of an eligible layout and whether it is held by value, with the first use that keeps it a reference. `LIN_NO_COPY=1` turns the pass off (`LIN_NO_IMMUT=1` does too).
 
+### Literal unions (`lit_erase.rs`, ADR-148)
+
+A union made only of integer literals (`type DayOfWeek = 0 | 1 | ... | 6`) or only of string literals (`type Kind = "num" | "op"`) is held as a plain `Int32` / `String`. `lit_erase::erase_int_lit_unions` rewrites every such type in the typed IR of the entry module and of every import, after type checking and before monomorphization and lowering; nothing downstream sees the union. The `fromJson` target, `is`/`has` pattern types and `Map` key types keep the declared union (validation and the dense integer-key layout depend on it). A read out of a union-typed receiver keeps its union result and is wrapped in an explicit `Coerce` to the erased type. `LIN_NO_LIT_ERASE=1` disables the pass (used for A/B builds and the `literal_unions` tests).
+
 ## Stage 5 — LLVM Codegen (`lin-codegen`)
 
 The codegen crate uses [`inkwell`](https://github.com/TheDan64/inkwell) (safe Rust bindings to the LLVM C API) to compile a `LinModule` (the flat IR) to LLVM IR. The entry points are `compile_module_from_ir` (main module) and `compile_import_from_ir` (imports).
@@ -362,6 +366,10 @@ struct TaggedVal {
 The struct is exactly 16 bytes with `tag` at offset 0 and `payload` at offset 8 — a layout codegen and several hot paths hard-code (a tagged array's `LinArrayElem` is byte-identical, so 16 bytes are `memcpy`'d between them). The runtime pins this with a compile-time `assert!`.
 
 `match` over a union type emits an LLVM `switch i8 %tag` (O(1) jump table) rather than a chain of `icmp`/`br` pairs.
+
+### Fault locations
+
+`Codegen::fault_loc_arg` turns the span of the instruction being compiled (`BasicBlock::instr_spans`) into a static `path:line:col` `LinString` constant. It is passed only to cold fault calls: `lin_panic(msg, loc)` (division/modulo by zero, destructuring a non-array, non-exhaustive match) and `lin_flat_array_oob_at(arr, idx, loc)` (the out-of-line block of an inline bounds check). `runtime_fault_at` prefixes the message with the location, so a fault caught at an async boundary keeps it in the resulting `Error`. The hot path takes no extra argument, and `loc` is null (message unprefixed) for modules whose source is not tracked (stdlib) and for faults raised inside the runtime's general accessors (`lin_array_get`, record/sum field accessors, ...).
 
 ### Unboxed scalar arrays
 

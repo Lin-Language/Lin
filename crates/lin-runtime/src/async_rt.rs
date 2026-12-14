@@ -690,8 +690,8 @@ unsafe fn is_error_value(v: *mut u8) -> bool {
             // Sealed struct: look up "type" field via lin_record_get_field (descriptor-walk, no LinMap).
             let sealed = tv.payload as *const u8;
             if sealed.is_null() { return false; }
-            let k = crate::string::lin_string_literal(b"type".as_ptr(), 4);
-            let field_box = crate::sealed::lin_record_get_field(sealed, k);
+            let k = crate::string::StackStr::new(b"type");
+            let field_box = crate::sealed::lin_record_get_field(sealed, k.as_ptr());
             if field_box.is_null() { return false; }
             let is_err = {
                 let got = &*(field_box as *const TaggedVal);
@@ -704,8 +704,8 @@ unsafe fn is_error_value(v: *mut u8) -> bool {
             return is_err;
         }
         crate::tagged::TAG_SUMNODE => {
-            let k = crate::string::lin_string_literal(b"type".as_ptr(), 4);
-            let field_box = crate::sumnode::lin_sumnode_get_field(tv.payload as *mut u8, k);
+            let k = crate::string::StackStr::new(b"type");
+            let field_box = crate::sumnode::lin_sumnode_get_field(tv.payload as *mut u8, k.as_ptr());
             if field_box.is_null() { return false; }
             let got = &*(field_box as *const TaggedVal);
             let is_err = got.tag == TAG_STR
