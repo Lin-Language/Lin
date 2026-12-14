@@ -1,4 +1,4 @@
-//! Static numeric arrays (`lin_ir::static_array`, ADR-148) and the unrolled constant-trip tail loops
+//! Static numeric arrays (`lin_ir::static_array`) and the unrolled constant-trip tail loops
 //! (`lin_ir::unroll_hint`).
 //!
 //! Each program is run as built and with the pass off (`LIN_NO_STATIC_ARRAY=1`, `LIN_NO_UNROLL_HINT=1`)
