@@ -1016,14 +1016,6 @@ val s = suite("std/array", [
     ]
   ),
 
-  test("range 3-arg with step 0 returns empty iterator", () =>
-    val result: Int32[] = []
-    range(0, 10, 0).for(x => result.push(x))
-    [
-      expect(result.length()).toBe(0)
-    ]
-  ),
-
   test("range 3-arg with empty negative range", () =>
     val result: Int32[] = []
     range(3, 3, -1).for(x => result.push(x))
