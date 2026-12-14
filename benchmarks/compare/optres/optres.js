@@ -1,10 +1,11 @@
 // optres.js — optional values as `number | null` and results as `number | Error
 // object`, returned from small functions, forwarded through a second function and
 // tested on every iteration. Prints "RESULT=<int>". See optres.lin for the
-// definition. The result (~2.9e15) is < 2^53, so it is exact in a Number.
+// definition. The result (~1.7e16) exceeds 2^53, so the final combination is done in BigInt
+// (each running sum is < 2^53).
 'use strict';
 
-const EVENTS = 20000000;
+const EVENTS = 150000000;
 const M = 1000003;
 
 const DIV_ZERO = { type: 'error', message: 'division by zero' };
@@ -40,7 +41,9 @@ function main() {
     else errs += 1;
   }
 
-  console.log(`RESULT=${sumA + sumB + misses * 1000003 + errs * 1000000007}`);
+  console.log(
+    `RESULT=${BigInt(sumA) + BigInt(sumB) + BigInt(misses) * 1000003n + BigInt(errs) * 1000000007n}`,
+  );
 }
 
 main();

@@ -4,7 +4,7 @@
 // i*i = 2.25e12 and the result is acc*1000000007 + steps < 1.1e15 (< 2^53): exact.
 'use strict';
 
-const N = 1500000;
+const N = 80000000;
 
 function main() {
   const program = [

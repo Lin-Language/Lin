@@ -13,13 +13,13 @@
 // stdout line "RESULT=<int>".
 //
 // RESULT = sumA + sumB + misses*1000003 + errs*1000000007.
-// Parameters (identical across all languages): EVENTS=20000000, M=1000003.
+// Parameters (identical across all languages): EVENTS=150000000, M=1000003.
 import { print } from "std/io"
 import { toString } from "std/string"
 import { error } from "std/object"
 import { for, range } from "std/iter"
 
-val EVENTS = 20000000
+val EVENTS = 150000000
 val M = 1000003i64
 
 val DIV_ZERO = error("division by zero")

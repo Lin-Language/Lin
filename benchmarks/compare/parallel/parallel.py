@@ -4,7 +4,7 @@
 import sys
 
 START = 27
-ITERS = 1200000000
+ITERS = 1700000000
 CHUNKS = 8
 
 

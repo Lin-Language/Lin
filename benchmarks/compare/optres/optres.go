@@ -8,7 +8,7 @@ import (
 	"fmt"
 )
 
-const events = 20000000
+const events = 150000000
 const m int64 = 1000003
 
 var errDivZero = errors.New("division by zero")

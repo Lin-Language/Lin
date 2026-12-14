@@ -9,7 +9,7 @@ import (
 )
 
 const rowCount = 60000
-const rounds = 30
+const rounds = 600
 const top = 500
 
 type row struct {
