@@ -506,10 +506,17 @@ jobs:
             --skip test_string_interpolation_parts_alloca_only_in_entry_block \
             --skip test_record_allocation_dead_after_inlining_is_deleted
 
+      - name: Run the adversarial suite with generated code instrumented (LIN_SANITIZE=address)
+        env:
+          LIN_SANITIZE: address
+          LIN_REQUIRE_ASAN_RUNTIME: "1"
+          ASAN_OPTIONS: detect_leaks=1
+        run: cargo test -p lin --test adversarial --no-fail-fast
+
       - name: Run stdlib + example suites with generated code instrumented
         env:
           LIN_SANITIZE: address
-          ASAN_OPTIONS: detect_leaks=0
+          ASAN_OPTIONS: detect_leaks=1
         run: |
           dirs=$(ls -d crates/lin/tests/*/)
           ./target/debug/lin test stdlib/ examples/ $dirs --timeout 300
