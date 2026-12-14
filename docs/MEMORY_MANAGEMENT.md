@@ -136,7 +136,17 @@ pub struct TaggedVal { pub tag: u8, pub _pad: [u8; 7], pub payload: u64 }  // 16
 
 ### Opaque handles
 
-Some tags name opaque runtime handles, not ordinary RC graphs: `TAG_PROMISE` (16) and `TAG_HANDLE` (17) are non-refcounted; `TAG_STREAM` (19), `TAG_BIGNUM` (22), `TAG_DECIMAL` (23), `TAG_TAR_ENTRY` (24) carry their own box refcounts; `TAG_SHARED` (18) is **atomic**-refcounted (see threads section). These are released through `lin_tagged_release`'s tag-specific arms.
+Some tags name opaque runtime handles, not ordinary RC graphs. Every one carries its own refcount: `TAG_PROMISE` (16), `TAG_HANDLE` (17: a thread pool, a worker or a compiled regex, told apart by the handle's first word `HANDLE_KIND_*`) and `TAG_SHARED` (18) are **atomically** refcounted, since they can be reached from several threads; `TAG_STREAM` (19), `TAG_BIGNUM` (22), `TAG_DECIMAL` (23), `TAG_TAR_ENTRY` (24) carry their own box refcounts. Compiled code holds each as a `TaggedVal` box; retain and release go through `lin_tagged_retain` / `lin_tagged_release`, whose tag-specific arms call the handle's own retain/release (`lin_promise_retain`/`_release`, `handle_retain`/`handle_release`, …).
+
+**Promises** (`async_rt.rs`, ADR-103). A `LinPromise` is `{ rc: AtomicU32, inner: Arc<(Mutex<PromiseState>, Condvar)>, handle: Mutex<Option<JoinHandle>> }`, created with `rc = 1` (the creator's reference) by every spawn and combinator (`lin_async_spawn`, `lin_pool_async_one`, `lin_race`, `lin_timeout`, `lin_retry`, a stream's `promise`) and boxed by `lin_box_promise`. The rules:
+
+- **Spawn.** The thunk is borrowed: its env is deep-copied for the worker thread (`transfer_clone_env`), and the caller keeps and releases its own closure. The worker thread holds its own `Arc` on the shared state, not a reference on the `LinPromise`.
+- **Await borrows.** `await` (`lin_await_promise`) takes the promise borrowed (`Await => [Borrow] -> Own` in `ownership_verify::intrinsic_conventions`) and returns an independently owned deep copy of the result (`transfer_clone_checked`), so the promise keeps its value and awaiting it again returns the same result. The first awaiter takes the join handle and joins the thread. A thunk that returned a promise is flattened: the inner promise is awaited and the outer box released. A fault becomes a fresh `Error` value.
+- **Combinators borrow.** `race`, `timeout` and `parallel` borrow their promise (or array) arguments and return a fresh promise or array; the winning or settled value is deep-copied out.
+- **Crossing threads shares.** A promise inside a value that crosses a thread boundary (a thunk's or worker handler's captured env, a `message`/`request` payload, a result) is not copied: `transfer_payload` takes an atomic +1 and the receiving side's copy releases it through the `TAG_PROMISE` arm. Pool and worker handles (`TAG_HANDLE`) cross the same way.
+- **Last release.** When the count reaches zero, `lin_promise_release` joins the worker if it has already finished, otherwise detaches it, then frees the `LinPromise`. The resolved value is owned by `PromiseState` and freed when the last holder of the shared state goes, the promise or the worker thread, so a promise dropped unawaited frees its value as soon as the worker publishes it.
+- **Pools and workers.** The last release of a pool or worker handle never blocks: a pool sets its queue's shutdown flag and detaches its threads, and a worker is closed without joining (the thread drains its queue, runs the shutdown handler and exits).
+
 
 ### Values held outside the heap
 
