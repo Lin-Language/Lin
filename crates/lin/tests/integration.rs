@@ -27872,7 +27872,7 @@ val xs: Int32[][] = [[1], [2]]
 print(xs.{call}())
 "#
         ));
-        assert!(err.contains("no matching overload"), "got: {err}");
+        assert!(err.contains("does not type-check") && err.contains(&format!("`{call}`")), "got: {err}");
     }
     let err = run_expect_err(
         r#"import { sum } from "std/array"
@@ -27881,7 +27881,7 @@ val xs: String[] = ["a"]
 print(xs.sum())
 "#,
     );
-    assert!(err.contains("no matching overload"), "got: {err}");
+    assert!(err.contains("does not type-check") && err.contains("`sum`"), "got: {err}");
 }
 
 #[test]

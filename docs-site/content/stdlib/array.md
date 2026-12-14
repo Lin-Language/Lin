@@ -486,13 +486,15 @@ val sum = (arr: UInt16[]): UInt16
 val sum = (arr: UInt32[]): UInt32
 val sum = (arr: UInt64[]): UInt64
 val sum = (arr: Float32[]): Float32
+val sum = (arr: Number[]): Number
 ```
 
 Sum the elements of `arr`.
 - **`arr`** — an array of numeric elements.
 - **Returns** the sum (`0` for an empty array).
 There is one native typed-fold overload per numeric element type; a non-numeric element type
-(`String[]`, `Int32[][]`, ...) is a compile-time error.
+(`String[]`, `Int32[][]`, ...) is a compile-time error. The `Number[]` overload serves
+`Number`-generic callers; its seed is derived from the elements so it takes the instantiated width.
 
 #### `product`
 
@@ -507,13 +509,15 @@ val product = (arr: UInt16[]): UInt16
 val product = (arr: UInt32[]): UInt32
 val product = (arr: UInt64[]): UInt64
 val product = (arr: Float32[]): Float32
+val product = (arr: Number[]): Number
 ```
 
 Multiply the elements of `arr` together.
 - **`arr`** — an array of numeric elements.
 - **Returns** the product (`1` for an empty array).
 There is one native typed-fold overload per numeric element type; a non-numeric element type
-(`String[]`, `Int32[][]`, ...) is a compile-time error.
+(`String[]`, `Int32[][]`, ...) is a compile-time error. The `Number[]` overload serves
+`Number`-generic callers; its seed is derived from the elements so it takes the instantiated width.
 
 #### `min`
 
