@@ -33,7 +33,7 @@ pub struct CompileOptions {
     pub debug: bool,
     /// Profile-Guided Optimization mode. Defaults to `PgoMode::None` (standard O2, byte-identical
     /// to the previous behaviour). Set by `LIN_PGO_GEN=1` (instrument) or
-    /// `LIN_PGO_USE=<profdata>` (use merged profile). See `docs/PERFORMANCE.md §5.8`.
+    /// `LIN_PGO_USE=<profdata>` (use merged profile).
     pub pgo: PgoMode,
 }
 
@@ -214,7 +214,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
 
 /// Emit Path-11 lambda-set call-site statistics to stderr. Reports the main module and the union
 /// of all imported modules (stdlib + user imports) separately, then a grand total. Static counts
-/// (one per syntactic call site) — see FINDINGS.md for the dynamic-weighting caveat.
+/// (one per syntactic call site), not weighted by how often each runs.
 fn emit_lambda_set_stats(
     module_name: &str,
     main: &lin_check::TypedModule,

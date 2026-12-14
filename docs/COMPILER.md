@@ -625,3 +625,74 @@ Three tools exist to catch the representation/ownership bug class (a value chang
 `crates/lin-runtime-shared` compiles the same sources as `crates/lin-runtime` (its `[lib] path` points at them) with the `shared-rc` feature, producing `liblin_runtime_shared.a`. The feature adds atomic reference counts for values reachable from module globals (refcount word `0xC000_0000 | count`), the store hooks that promote a value stored into such a container, and the out-of-line `lin_rc_shared_retain` / `lin_sealed_shared_release` / `lin_sumnode_shared_release` / `lin_enable_store_sealing` / `lin_seal_stored` entry points. Without the feature the runtime keeps the original single immortal test in every retain and release.
 
 `lin build` links the shared archive only when the program, or any module it imports, contains a call to an intrinsic for which `Intrinsic::spawns_threads()` is true (`async`, `parallel`, `race`, `timeout`, `retry`, `threadPool`, `worker`, `serve`, a stream `.promise()`). The same fact makes the codegen emit the shared branch in its inline retain/release sequences, a `lin_enable_store_sealing()` call at the start of `main`, and `lin_immortalize` after each top-level `val` store. Archive lookup: `LIN_RUNTIME_LIB_SHARED` if set, else `liblin_runtime_shared.a` in the directory of the selected plain archive (the repo `target/<profile>`, the installed `lib` dir, the toolchain `sysroot`); a missing shared archive is a link error. Both archives are produced by `cargo build -p lin-runtime -p lin-runtime-shared` (`cargo build --workspace` builds both), by `scripts/build-toolchain.sh` for the musl sysroot, and by the leak-count and ASan scripts.
+
+## Design notes
+
+Compiler-internal decisions that are neither language design nor performance. Language decisions are in
+`DECISIONS.md`; implementation techniques for speed and the machinery that keeps them sound are in
+`PERFORMANCE.md`.
+
+### ADR-004: String interpolation is one compound token
+
+An interpolated string lexes to a single `InterpString(Vec<InterpPart>)` token whose expression parts carry their
+own token streams, parsed in isolation. Splicing interpolation tokens into the main stream interacted with the
+pending-token queue and indentation tracking.
+
+### ADR-007: Each module is checked alone against its imports' signatures
+
+A module is type-checked in its own scope; its imports are resolved first and seen through their
+`ModuleSignature`s (exported names, types, overloads, declarations). Checked modules are cached in `.lin-cache` by
+source hash, import signatures and compiler fingerprint. Import cycles are checked together as a strongly connected
+component with a seed-then-recheck pass (`check_scc`); peer type aliases are seeded in a second sweep so value
+signatures carry the right representations.
+
+### ADR-017: The runtime is a static archive
+
+`lin-runtime` is a Rust `staticlib` of C-ABI symbols that generated LLVM IR declares; binaries are self-contained
+(fully static on Linux with the bundled toolchain, ADR-089). There are two flavours, plain and shared-refcount (see
+"Runtime flavours" above).
+
+### ADR-018: Closure capture analysis during type checking
+
+Captures are found while checking: a read of a binding defined outside the innermost function's entry scope depth
+is a capture. Captures are sorted by slot so environment layouts are deterministic.
+
+### ADR-080: Delimiter-aware top-level error recovery
+
+After a failed top-level statement, `synchronize()` stops only at a Newline/Dedent or at a statement keyword in
+column 1, so an error deep inside a delimited group (where newlines are suppressed) skips past the whole group
+instead of resuming inside it. A depth counter was rejected: the opening brackets are consumed before recovery
+starts, and a parser-wide counter would be corrupted by the postfix save/restore backtracking.
+
+### ADR-089: Embedded lld and a static musl sysroot on Linux
+
+On Linux `lin build` links fully static musl executables with LLD built into `lin` (feature `embedded-lld`, LLVM 22
+libraries, run as `lin __lin-lld` in a child process) and a sysroot shipped beside it (`crt*.o`, `libc.a`,
+`libunwind.a`, a musl build of `lin-runtime`), so users need no C compiler. The toolchain is stamped with a hash of
+the runtime sources and used only on an exact match. Codegen keeps the gnu triple; the object only references
+`lin_*` and plain C/libm symbols. `LIN_LINKER=auto` uses the bundled toolchain when usable, else the system `cc`;
+coverage/PGO builds, user `import foreign` libraries and an explicit `LIN_RUNTIME_LIB` always use `cc`.
+Rejected: shipping rustup's `rust-lld` (dynamically linked against a 200 MB `libLLVM.so` of another LLVM version), a
+separate static `ld.lld` (a second copy of LLVM), a glibc sysroot (static glibc is unsupported; dynamic linking
+needs the host's dev files).
+
+### ADR-106: One type classification
+
+`lin_check::classify::classify(&Type) -> TypeClass` (`Scalar`, `Heap(kind)`, `NullableRecord`, `NullableSum`, `Sum`,
+`NamedNullable`, `Boxed(kind)`) is the single answer to "what kind of runtime value is this type"; the class
+predicates of `lin-ir` and `lin-codegen` are queries on it, and deliberate differences between their views are
+separately named queries.
+
+### ADR-107: Module-qualified declaration identity
+
+Every `type` declaration has the id `Name@<tag>`, the tag a hash of the declaring module's path relative to the
+project root (`std/…` for the stdlib), so identical files at different paths stay distinct, comment edits do not move
+ids, and ids are the same on every machine. `Type::Named` references and record/map names carry the id; display strips
+the tag. Each module persists its declarations, and importers are seeded with those of every module resolved so far.
+
+### ADR-108: Imports are keyed by canonical module identity
+
+While the import graph is built every import path is rewritten to the module's canonical key (`std/…` or
+`./path/from/project/root`), so the checker, signatures, cache, `replace` and symbol mangling key on identity and
+each module compiles once. User-module symbol prefixes append a hash of the key, since sanitising path characters
+alone is lossy.
