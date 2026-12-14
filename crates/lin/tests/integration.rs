@@ -58923,6 +58923,7 @@ fn test_array_index_must_be_integer_891() {
         "import { every } from \"std/iter\"\nval cells = [[1, 2], [3, 4]]\nval pairs = [[0, 1], [1, 0]]\nval r = pairs.every((y, x) => cells[y][x] == 1)\n",
         "val a = [1, 2, 3]\nval f: Float64 = 1.0\nval z = a[f]\n",
         "val a: Int32[] | Null = [1, 2, 3]\nval z = a[\"x\"]\n",
+        "var a = [1, 2, 3]\nval i = [0, 1]\na[i] = 5\n",
     ] {
         let err = run_expect_err(src);
         assert!(err.contains("array index must be an integer"), "got: {err} for {src}");

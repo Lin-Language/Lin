@@ -3872,6 +3872,9 @@ impl Checker {
             }
             _ => obj_ty,
         };
+        if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
+            self.check_array_index_key(&typed_key.ty(), key.span())?;
+        }
         // A *record* has no vivification (spec §6.1: only absent map levels are created), so a
         // write through a possibly-null record has nowhere to go. Reject it and ask for narrowing.
         if was_nullable && matches!(obj_ty, Type::Object { .. }) {
