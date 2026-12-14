@@ -771,3 +771,21 @@ print(ys)
         assert_eq!(out, expected);
     }
 }
+
+// #577 item 3: reading a `String | Null` field through an anonymous-record parameter, specialised to a caller whose field is
+// narrower (`String`), leaked the box built for the union result.
+#[test]
+fn test_union_field_read_through_an_anon_param_specialisation_does_not_leak() {
+    let src = r##"import { print } from "std/io"
+val f = (o: { "s": String | Null }) => o["s"]
+print(f({ "s": "hi", "a": 1 }))
+print(f({ "s": null, "a": 1 }))
+print(f({ "s": "yo" }))
+"##;
+    let expected = vec!["hi", "null", "yo"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
