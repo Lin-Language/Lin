@@ -21979,8 +21979,8 @@ val s = suite("crash", [
   test("fine", () =>
     [expect(1).toBe(1)]
   ),
-  test("segfaults", () =>
-    val r = shell("kill -SEGV $PPID; sleep 5")
+  test("killed", () =>
+    val r = shell("kill -KILL $PPID; sleep 5")
     [expect(1).toBe(1)]
   )
 ])
@@ -21998,7 +21998,7 @@ run(s)
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("crashed: segmentation fault (signal 11) during test \"segfaults\""),
+        stderr.contains("crashed: killed (signal 9) during test \"killed\""),
         "expected a crash report naming the signal and test; got:\n{}",
         stderr
     );

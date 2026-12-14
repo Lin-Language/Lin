@@ -616,7 +616,11 @@ fn run_binary(
         }
         // A timeout keeps whatever partial output the binary produced — that's what names the
         // test that hung.
-        Some(status) => match crash_description(&status) {
+        Some(status) => match crash_description(&status).or_else(|| {
+            stderr
+                .contains("AddressSanitizer:DEADLYSIGNAL")
+                .then(|| "fatal signal (caught by AddressSanitizer)".to_string())
+        }) {
             Some(what) => {
                 let during = match hung_test_name(&stdout) {
                     Some(name) => format!(" during test {:?}", name),
