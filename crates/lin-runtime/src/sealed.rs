@@ -2448,7 +2448,46 @@ mod runtime_record_ffi_tests {
 /// A fresh, empty source→copy pointer map.
 #[no_mangle]
 pub extern "C" fn lin_ptrmap_new() -> *mut u8 {
-    Box::into_raw(Box::new(HashMap::<usize, usize>::new())) as *mut u8
+    Box::into_raw(Box::new(PtrMap { map: HashMap::new(), work: Vec::new() })) as *mut u8
+}
+
+/// The source→copy map plus the worklist of `(source, destination slot, step function)` triples
+/// the re-projection still has to visit, so a deep structure never recurses on the stack.
+struct PtrMap {
+    map: HashMap<usize, usize>,
+    work: Vec<[usize; 3]>,
+}
+
+/// Current length of the worklist.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not yet be freed.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_work_len(map: *mut u8) -> usize {
+    (*(map as *const PtrMap)).work.len()
+}
+
+/// Queue a nested record to copy: `src` into the field slot `slot` using step function `step`.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new` and not yet be freed.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_work_push(map: *mut u8, src: *const u8, slot: *mut u8, step: *const u8) {
+    (*(map as *mut PtrMap)).work.push([src as usize, slot as usize, step as usize]);
+}
+
+/// Pop the newest queued item into `out` (three words) while the worklist is longer than `base`.
+///
+/// # Safety
+/// `map` must come from `lin_ptrmap_new`, and `out` must point at three writable words.
+#[no_mangle]
+pub unsafe extern "C" fn lin_ptrmap_work_pop(map: *mut u8, base: usize, out: *mut [usize; 3]) -> bool {
+    let w = &mut (*(map as *mut PtrMap)).work;
+    if w.len() <= base {
+        return false;
+    }
+    *out = w.pop().unwrap();
+    true
 }
 
 /// The copy recorded for `key`, or null.
@@ -2457,7 +2496,7 @@ pub extern "C" fn lin_ptrmap_new() -> *mut u8 {
 /// `map` must come from `lin_ptrmap_new` and not yet be freed.
 #[no_mangle]
 pub unsafe extern "C" fn lin_ptrmap_get(map: *mut u8, key: *const u8) -> *mut u8 {
-    let m = &*(map as *const HashMap<usize, usize>);
+    let m = &(*(map as *const PtrMap)).map;
     m.get(&(key as usize)).map_or(std::ptr::null_mut(), |v| *v as *mut u8)
 }
 
@@ -2467,7 +2506,7 @@ pub unsafe extern "C" fn lin_ptrmap_get(map: *mut u8, key: *const u8) -> *mut u8
 /// `map` must come from `lin_ptrmap_new` and not yet be freed.
 #[no_mangle]
 pub unsafe extern "C" fn lin_ptrmap_insert(map: *mut u8, key: *const u8, value: *const u8) {
-    let m = &mut *(map as *mut HashMap<usize, usize>);
+    let m = &mut (*(map as *mut PtrMap)).map;
     m.insert(key as usize, value as usize);
 }
 
@@ -2477,7 +2516,7 @@ pub unsafe extern "C" fn lin_ptrmap_insert(map: *mut u8, key: *const u8, value: 
 /// `map` must come from `lin_ptrmap_new` and not be used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn lin_ptrmap_free(map: *mut u8) {
-    drop(Box::from_raw(map as *mut HashMap<usize, usize>));
+    drop(Box::from_raw(map as *mut PtrMap));
 }
 
 /// `LIN_VERIFY_IMMUT` (see `docs/COMPILER.md`): a named descriptor whose header pad word is non-zero belongs to a layout the
