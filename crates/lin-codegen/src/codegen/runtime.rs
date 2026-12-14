@@ -161,7 +161,7 @@ const OBJ_ALLOC_FAMILY: &str = "lin_obj";
 //   lin_box_*(borrow inner)                        -> own      (fresh shell; inner borrowed)
 //   lin_int_to_string / float / bool / tagged_to_string(borrow) -> own (fresh string)
 //
-// Entries the author is UNSURE about (see FINDINGS.md §3): lin_array_allocate_filled fill-value
+// Entries not confirmed against their runtime definitions: lin_array_allocate_filled fill-value
 // (borrow vs own per-slot retain), lin_value_key, lin_to_json. The async/worker/stream/compress/
 // archive families and lin_from_json are NOT audited this round (the verifier flags them as
 // `unaudited-intrinsic` gaps) — they are off the RAPTOR/interp hot paths Leg 1 targets.

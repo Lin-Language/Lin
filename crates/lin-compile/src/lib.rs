@@ -214,7 +214,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
 
 /// Emit Path-11 lambda-set call-site statistics to stderr. Reports the main module and the union
 /// of all imported modules (stdlib + user imports) separately, then a grand total. Static counts
-/// (one per syntactic call site) — see FINDINGS.md for the dynamic-weighting caveat.
+/// (one per syntactic call site), not weighted by how often each runs.
 fn emit_lambda_set_stats(
     module_name: &str,
     main: &lin_check::TypedModule,

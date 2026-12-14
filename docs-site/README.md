@@ -60,5 +60,3 @@ GitHub Pages project site is served from `https://lin-language.github.io/Lin/`.
 `.github/workflows/docs.yml` builds the compiler, compiles and runs the generator,
 and publishes `docs-site/output/` to GitHub Pages on every push to `master`.
 
-See `KNOWN_ISSUES.md` for compiler bugs found (and worked around) while writing the
-builder.

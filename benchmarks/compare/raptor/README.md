@@ -48,12 +48,22 @@ language.
 The Lin suite uses the freshly built `lin` binary, so build the workspace first:
 `cargo build --workspace`.
 
-## Per-language notes
+## Single-query runners
 
-Each directory has a `NOTES.md` with the exact command, passing count, what was
-skipped, and any language-specific decisions. The Lin notes also record a compiler
-bug found during the port (a top-level `var` mutated by an exported function in an
-imported module miscompiles) and its workaround.
+Each port has a CLI that loads the feed and plans one journey, printing the same diffable
+`JOURNEY` blocks and final `RESULT` line on stdout (timings go to stderr). Arguments are
+`[dataDir] [origin] [destination] [YYYY-MM-DD] [HH:MM]`, defaulting to
+`../data TBW NRW 2025-09-02 08:00`:
+
+| Language | From | Command |
+|----------|------|---------|
+| Node.js (reference) | `node/` | `node run.js` |
+| Go | `go/` | `go run ./cmd/run` |
+| Rust | `rust/` | `cargo run --release --bin run --` |
+| Python | `python/` | `python3 run.py` |
+
+The cross-language benchmark entry points and results are in [`BENCHMARKS.md`](./BENCHMARKS.md);
+the loader semantics every port mirrors are in [`LOADER_CONTRACT.md`](./LOADER_CONTRACT.md).
 
 ## Toolchains (devcontainer)
 
