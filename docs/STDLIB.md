@@ -77,6 +77,8 @@ This document specifies the standard library for the Lin language. All modules a
 | [`split`](#split) | `(String, String) -> String[]` | Split by delimiter |
 | [`startsWith`](#startsWith) | `(String, String) -> Boolean` | Test whether string begins with prefix |
 | [`substringBytes`](#substringBytes) | `(String, Int32, Int32) -> String` | Extract a slice by UTF-8 byte offsets |
+| [`stripIndent`](#stripIndent) | `(String) -> String` | Remove the common leading indentation of a multi-line string |
+| [`stripMargin`](#stripMargin) | `(String, String = "\|") -> String` | Remove leading whitespace and a margin marker from each line |
 | [`substring`](#substring) | `(String, Int32, Int32 = length(s)) -> String` | Extract a slice by codepoint indices |
 | [`toLower`](#toLower) | `(String) -> String` | Convert to lowercase |
 | [`toString`](#toString) | `(AnyVal) -> String` | Convert any value to its string representation |
@@ -327,7 +329,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`set`](#shared--get--set--withlock) | `<T>(Shared<T>, T) -> Null` | Replace a `Shared`'s value |
 | [`shared`](#shared--get--set--withlock) | `<T>(T) -> Shared<T>` | Create opt-in shared mutable state |
 | [`threadPool`](#threadPool) | `(Int32) -> ThreadPool` | Create a thread pool with n workers |
-| [`timeout`](#timeout) | `<T>(Promise<T>, Int32) -> Promise<T>` | Add a millisecond timeout to a promise |
+| [`timeout`](#timeout) | `<T>(Promise<T>, Int32) -> Promise<T \| Null>` | Add a millisecond timeout to a promise |
 | [`withLock`](#shared--get--set--withlock) | `<T, R>(Shared<T>, (T) -> R) -> R` | Atomic read-modify-write on a `Shared` |
 | [`worker`](#worker) | `<Msg, Reply>((Msg) -> Reply, () -> Null) -> Worker<Msg, Reply>` | Create a background worker |
 
@@ -810,6 +812,44 @@ Returns `true` if `s` begins with `prefix`.
 ```txt
 startsWith("hello", "hel")   // true
 startsWith("hello", "llo")   // false
+```
+
+---
+
+### stripIndent
+
+```txt
+val stripIndent: (s: String) -> String
+```
+
+Removes the common leading indentation from a multi-line string, so a literal can be indented to match the surrounding code. The first line is ignored when computing the indent (it sits right after the opening quote) and has its leading whitespace trimmed. Every later line loses the smallest leading-whitespace width found among the non-blank lines. Whitespace-only lines come out empty. A leading blank line and a trailing whitespace-only line are dropped, so both the "content on the first line" and the "newline after the quote" styles work. Each whitespace character counts as 1 (tabs and spaces are not normalised). An interpolated value containing newlines takes part in the indent calculation.
+
+```txt
+"#...#
+ .....
+ #...#".stripIndent()        // "#...#\n.....\n#...#"
+
+"
+  line one
+    nested
+  line two
+".stripIndent()              // "line one\n  nested\nline two"
+```
+
+---
+
+### stripMargin
+
+```txt
+val stripMargin: (s: String, marker: String = "|") -> String
+```
+
+On each line, removes the leading whitespace and then `marker`, if the line has one; lines without the marker are left unchanged. Because the marker is explicit, content that should start with whitespace is preserved. A leading blank line and a trailing whitespace-only line are dropped, as in `stripIndent`.
+
+```txt
+"#...#
+ |.....
+ |  #..".stripMargin()        // "#...#\n.....\n  #.."
 ```
 
 ---
@@ -4907,10 +4947,10 @@ not capture `var`). A fault inside the thunk is isolated and surfaces as an `Err
 ### timeout
 
 ```txt
-val timeout: <T>(Promise<T>, Int32) -> Promise<T>
+val timeout: <T>(Promise<T>, Int32) -> Promise<T | Null>
 ```
 
-Returns a promise that adds a millisecond timeout to `promise`. If `promise` does not resolve within `ms` milliseconds, awaiting the result yields `Null` (timed out); otherwise it passes the original value through.
+Returns a promise that adds a millisecond timeout to `promise`. If `promise` does not resolve within `ms` milliseconds, awaiting the result yields `Null` (timed out), so its type is `T | Null | Error` and `await(timeout(p, ms)) ?? default` is accepted; otherwise it passes the original value through.
 
 ---
 
@@ -5696,6 +5736,19 @@ TIMEOUT  slow.test.lin  (30.00s)
 In `--reporter json` mode the same information rides on the `file` record's `message`
 (`test binary exceeded the timeout during test "<name>"`). Consumers that ignore unknown `event`
 values are unaffected by the `start` record, so the schema version is unchanged.
+
+**Runtime faults and crashes.** Each test body runs inside a fault boundary (the same one
+`async` thunks use). A runtime fault in a body (array index out of bounds, division by zero, a
+non-exhaustive `match`, ...) fails only that test: it is reported with its name and the fault
+message as `runtime fault: <message>`, and the remaining tests still run. If the test binary is
+killed by a signal (a segfault, an abort), `lin test` reports it, naming the signal and, from the
+last `start` marker, the test that was running:
+
+```txt
+FAIL  crash.test.lin  (0.04s)
+  --- stderr ---
+  crashed: segmentation fault (signal 11) during test "parses nested input"
+```
 
 **Running a subset by name.** Pass `--filter-test "<name>"` (repeatable) to run only the named
 test(s) within the matched files; every other test is *skipped* — its body is never evaluated

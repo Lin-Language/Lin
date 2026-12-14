@@ -4,7 +4,7 @@
 // one exception is `byteAt`, a low-level O(1) UTF-8 byte accessor for fast byte/ASCII scanning.
 //
 //   import { trim, toUpper, toLower, split, join, replace, replaceAll, contains, startsWith, endsWith, substring, indexOf } from "std/string"
-import { for } from "std/iter"
+import { for, map, filter, reduce } from "std/iter"
 
 import foreign "lin-runtime"
   val lin_string_trim: (String) => String
@@ -304,6 +304,61 @@ export val padEnd = (s: String, width: Int32, pad: String = " "): String =>
     val padLen = _length(pad)
     val padded = lin_string_repeat(pad, (needed / padLen) + 1)
     "${s}${_substring(padded, 0, needed)}"
+
+val _dropEdgeBlankLines = (body: String[]): String =>
+  val n = lin_length(body)
+  lin_string_join_arr(
+    body.filter((l, i) => n < 2 || !((i == 0 || i == n - 1) && lin_string_is_blank(l))),
+    "\n"
+  )
+
+// Remove the common leading indentation from a multi-line string, so a literal can be indented to
+// match the surrounding code. The first line is ignored when computing the indent (it sits right
+// after the opening quote) and has its leading whitespace trimmed; every later line loses the
+// smallest leading-whitespace width found among the non-blank lines. Whitespace-only lines come
+// out empty, and a leading blank line and a trailing whitespace-only line are dropped. Each
+// whitespace character counts as 1 (tabs and spaces are not normalised), and an interpolated
+// value containing newlines takes part in the indent calculation.
+// @param s  the multi-line string.
+// @returns `s` with the common indentation removed.
+// @example "a\n  b\n  c".stripIndent()            // "a\nb\nc"
+// @example "\n  one\n    two\n  ".stripIndent()   // "one\n  two"
+export val stripIndent = (s: String): String =>
+  val parts = lin_string_split(s, "\n")
+  val indent = parts.reduce(-1, (acc, l, i) =>
+    if i == 0 || lin_string_is_blank(l) then
+      acc
+    else
+      val w = _length(l) - _length(lin_string_trim_start(l))
+      if acc < 0 || w < acc then w else acc
+  )
+  val cut = if indent < 0 then 0 else indent
+  _dropEdgeBlankLines(parts.map((l, i) =>
+    if i == 0 then
+      lin_string_trim_start(l)
+    else if lin_string_is_blank(l) then
+      ""
+    else
+      _substring(l, cut, _length(l))
+  ))
+
+// On each line, remove the leading whitespace and then `marker`, if the line has one; lines
+// without the marker are left unchanged. Unlike `stripIndent` this is explicit, so content that
+// should start with whitespace is kept. A leading blank line and a trailing whitespace-only line
+// are dropped.
+// @param s       the multi-line string.
+// @param marker  the margin marker (default `"|"`).
+// @returns `s` with the margins removed.
+// @example "a\n |b\n |  c".stripMargin()   // "a\nb\n  c"
+export val stripMargin = (s: String, marker: String = "|"): String =>
+  val mlen = _length(marker)
+  _dropEdgeBlankLines(lin_string_split(s, "\n").map(l =>
+    val t = lin_string_trim_start(l)
+    if lin_string_starts_with(t, marker) then
+      _substring(t, mlen, _length(t))
+    else
+      l
+  ))
 
 // Decode a `UInt8[]` of UTF-8 bytes into a validated `String`. This is the inverse of `byteAt`:
 // where `byteAt` walks a `String`'s UTF-8 bytes, `fromUtf8` reassembles a byte buffer back into a

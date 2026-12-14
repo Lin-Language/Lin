@@ -1536,7 +1536,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 // (`lin_iter` and the stream builders keep it, `lin_stream_for` does not), so a function
                 // argument to one is not judged either way.
                 // (`lin_stream_for` retains the body closure it calls, so it only borrows it: checked like a Lin callee)
-                let runtime_symbol = matches!(callee, CallTarget::Named(n) if n.starts_with("lin_") && n != "lin_stream_for");
+                let runtime_symbol = matches!(callee, CallTarget::Named(n) if n.starts_with("lin_") && n != "lin_stream_for" && n != "lin_test_guard");
                 // The runtime symbols the lowerer emits by name that take over a reference.
                 if let CallTarget::Named(n) = callee {
                     let consumed: &[usize] = match n.as_str() {

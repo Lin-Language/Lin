@@ -9,9 +9,11 @@
  * Lin uses the standard C ABI: the value is passed directly in a register.
  * No special struct is needed.
  *
- * For String arguments, Lin passes a pointer to a LinString struct. The bytes
- * are UTF-8, not NUL-terminated. Copy the bytes if you need to retain them
- * after the call returns.
+ * For String arguments, Lin passes a pointer to a LinString: the runtime string
+ * header followed inline by the bytes. The bytes are UTF-8, not NUL-terminated;
+ * read them as `s->data[0 .. s->len]`. Copy the bytes if you need to retain
+ * them after the call returns. A String may not be returned from a foreign
+ * function.
  */
 
 #ifndef LIN_H
@@ -25,13 +27,15 @@ extern "C" {
 #endif
 
 /**
- * Heap-allocated UTF-8 string value.
- * Owned by the Lin runtime; do not free.
- * The `data` pointer is valid only for the duration of the call.
+ * Heap-allocated UTF-8 string value (mirrors `LinString` in lin-runtime's string.rs).
+ * Owned by the Lin runtime; do not free, modify or retain a pointer to it.
+ * The bytes follow the header inline and are valid only for the duration of the call.
  */
 typedef struct {
-    int64_t len;   /* Number of bytes (not code points) */
-    uint8_t *data; /* UTF-8 encoded bytes, NOT NUL-terminated */
+    uint32_t refcount; /* Runtime-managed; do not touch */
+    uint32_t len;      /* Number of bytes (not code points) */
+    uint64_t hash;     /* Cached hash, 0 = not yet computed; do not touch */
+    uint8_t  data[];   /* UTF-8 encoded bytes, NOT NUL-terminated */
 } LinString;
 
 /**
