@@ -780,3 +780,40 @@ print("${s[0]["x"]}${lo["x"]}${hi["x"]}${ps[0][0]["x"]}")
         );
     }
 }
+
+const GROUP_BY_RECORDS_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length, groupBy } from "std/array"
+import { for, range } from "std/iter"
+import { values } from "std/object"
+type Row = { "id": Int32, "region": String }
+val rows: Row[] = []
+range(0, 400).for(i => push(rows, { "id": i, "region": "r${toString(i % 7)}" }))
+val groups = rows.groupBy(r => r["region"])
+var total = 0
+values(groups).for(g => total = total + length(g) * 1000 + g[0]["id"])
+print(toString(total))
+"#;
+
+#[test]
+fn test_group_by_over_a_record_array_keeps_the_records_typed() {
+    // 400 rows into 7 groups: 400 * 1000 plus the first id of each group (0..6).
+    assert_eq!(run(GROUP_BY_RECORDS_SRC), vec!["400021"]);
+    assert_eq!(run_rc_exact(GROUP_BY_RECORDS_SRC), vec!["400021"]);
+    let ir = build_ir(GROUP_BY_RECORDS_SRC);
+    let mut body = String::new();
+    let mut in_fn = false;
+    for line in ir.lines() {
+        in_fn = in_fn || (line.starts_with("define ") && line.contains("groupBy$S"));
+        if in_fn {
+            body.push_str(line);
+            body.push('\n');
+            if line == "}" {
+                break;
+            }
+        }
+    }
+    assert!(!body.is_empty(), "groupBy was not specialised over the record array");
+    assert!(!body.contains("@lin_push_dyn("), "groupBy pushes through the dynamic path:\n{body}");
+    assert!(!body.contains("@lin_box_record("), "groupBy boxes each record:\n{body}");
+}
