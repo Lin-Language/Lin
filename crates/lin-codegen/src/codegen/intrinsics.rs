@@ -571,8 +571,7 @@ impl<'ctx> Codegen<'ctx> {
                             && (matches!(&arr_ty, Type::TypeVar(_))
                                 || matches!(&arr_ty, Type::Array(e) if matches!(**e, Type::TypeVar(_))))
                         {
-                            // A sealed record pushed into a Json/AnyVal array (`groupBy`'s
-                            // `push(group, item)`, `group` an AnyVal from `lin_map_get_or_insert_array`):
+                            // A sealed record pushed into a Json/AnyVal array:
                             // wrap it O(1) as TAG_RECORD, the same box the sealed→AnyVal Coerce uses
                             // (Stage 6a), instead of materialising an O(fields) LinMap per push.
                             self.builder.call(self.rt.box_record, &[elem.into()], "boxrec")

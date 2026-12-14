@@ -1744,8 +1744,7 @@ fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, Use)>
 /// their operands (`copy_all_retaining`, `lin_push_dyn`).
 ///
 /// Also (each read in `lin-runtime`): `lin_array_slice_dyn`, `lin_array_unique` and `lin_keys_any` only read their operand
-/// and build a new value; `lin_map_get_or_insert_array` reads its map (a missing entry is stored by `lin_map_set`, which
-/// retains) and the key; `lin_stream_cycle` and `lin_stream_repeat` take their own reference with `lin_tagged_clone`.
+/// and build a new value; `lin_stream_cycle` and `lin_stream_repeat` take their own reference with `lin_tagged_clone`.
 const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_iterable_length",
     "lin_array_concat_dyn",
@@ -1754,7 +1753,6 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_array_slice_dyn",
     "lin_array_unique",
     "lin_keys_any",
-    "lin_map_get_or_insert_array",
     "lin_stream_cycle",
     "lin_stream_repeat",
     "lin_tagged_sort_cmp",

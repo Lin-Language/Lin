@@ -15,7 +15,6 @@ import foreign "lin-runtime"
   val lin_array_slice_dyn: (AnyVal, Int32, Int32) => AnyVal
   val lin_array_append_dyn: (AnyVal, AnyVal) => AnyVal
   val lin_array_prepend_dyn: (AnyVal, AnyVal) => AnyVal
-  val lin_map_get_or_insert_array: (AnyVal, String) => AnyVal
   val lin_array_unique: (AnyVal) => AnyVal
   val lin_tagged_sort_cmp: (AnyVal, AnyVal) => Int32
   val lin_sort_perm: (AnyVal[]) => Int32[]
@@ -564,10 +563,12 @@ export val groupBy = <T>(arr: T[], keyFn: (T) => String): { String: T[] } =>
   var result: { String: T[] } = {}
   arr.for(item =>
     val key = keyFn(item)
-    // One hash lookup: fetch the group array for `key`, creating it if absent, then push in
-    // place (no separate null-check + assign double lookup).
-    val group = lin_map_get_or_insert_array(result, key)
-    push(group, item)
+    // A group already in the map is read as a `T[]` aliasing the stored array, so the typed
+    // `push` extends it in place; only the first item of a key stores a new array.
+    val group = result[key]
+    match group
+      is Null => result[key] = [item]
+      else => push(group, item)
   )
   result
 

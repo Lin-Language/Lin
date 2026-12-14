@@ -707,19 +707,50 @@ impl<'ctx> Codegen<'ctx> {
         })
     }
 
-    /// Signature id of a closure type over the v1 set, or `None` when any parameter or the return
-    /// type falls outside it (or there are more than six parameters). The id is a nibble encoding of
-    /// the return type followed by the parameter types, so it is non-zero, collision-free and the
-    /// same in every module of a program.
-    pub(crate) fn closure_sig_id(params: &[Type], ret: &Type) -> Option<u32> {
-        if params.len() > 6 {
+    /// A packed record passed as a borrowed raw pointer: the typed entry takes it exactly as a direct
+    /// call does, so no box is built and nothing is released after the call.
+    fn closure_sig_record_param(ty: &Type) -> bool {
+        Self::sealed_fields(ty).is_some() && Self::same_slot_record_layout(ty, ty)
+    }
+
+    /// Parameter types that name the same closure signature: a packed record matches any record of its
+    /// layout (the name is only a label), every other type must be equal.
+    fn closure_sig_type_eq(a: &Type, b: &Type) -> bool {
+        let norm = |t: &Type| if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() };
+        if Self::sealed_fields(a).is_some() && Self::sealed_fields(b).is_some() {
+            return a.layout_eq(b);
+        }
+        norm(a) == norm(b)
+    }
+
+    fn closure_sig_key(t: &Type) -> String {
+        match Self::sealed_fields(t) {
+            Some(f) => format!("{{{}}}", f.iter().map(|(k, ft)| format!("{k}:{}", Self::closure_sig_key(ft))).collect::<Vec<_>>().join(",")),
+            None => format!("{:?}", if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() }),
+        }
+    }
+
+    /// Signature id of a closure type admitted to the typed entry, or `None` when any parameter or
+    /// the return type falls outside it. Scalar/string signatures of up to six parameters get a nibble
+    /// encoding of the return type followed by the parameter types, so they are the same in every
+    /// module. A signature that also takes packed-record parameters is interned program-wide with the
+    /// top bit set, which keeps the two id spaces apart.
+    pub(crate) fn closure_sig_id(&mut self, params: &[Type], ret: &Type) -> Option<u32> {
+        let norm = |t: &Type| if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() };
+        let mut id = Self::closure_sig_code(ret)?;
+        let nibble = params.len() <= 6 && params.iter().all(|p| Self::closure_sig_code(p).is_some());
+        if nibble {
+            for p in params {
+                id = (id << 4) | Self::closure_sig_code(p)?;
+            }
+            return Some(id);
+        }
+        if !params.iter().all(|p| Self::closure_sig_code(p).is_some() || Self::closure_sig_record_param(p)) {
             return None;
         }
-        let mut id = Self::closure_sig_code(ret)?;
-        for p in params {
-            id = (id << 4) | Self::closure_sig_code(p)?;
-        }
-        Some(id)
+        let key = format!("{}->{:?}", params.iter().map(Self::closure_sig_key).collect::<Vec<_>>().join(","), norm(ret));
+        let next = 0x8000_0000 | self.closure_sig_intern.len() as u32;
+        Some(*self.closure_sig_intern.entry(key).or_insert(next))
     }
 
     pub(crate) fn typed_closure_fn_type(&self, params: &[Type], ret: &Type) -> inkwell::types::FunctionType<'ctx> {
@@ -746,11 +777,11 @@ impl<'ctx> Codegen<'ctx> {
         body_params: &[Type],
         body_ret: &Type,
     ) -> Option<(u32, PointerValue<'ctx>)> {
-        let id = Self::closure_sig_id(params, ret)?;
+        let id = self.closure_sig_id(params, ret)?;
         let norm = |t: &Type| if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() };
         // Types that lower to the same LLVM integer (Int32/UInt32, ...) must match exactly: the
         // boxed wrapper converts by Lin type, so a signedness mismatch has to stay on that path.
-        if params.len() != body_params.len() || params.iter().zip(body_params).any(|(d, b)| norm(d) != norm(b)) {
+        if params.len() != body_params.len() || params.iter().zip(body_params).any(|(d, b)| !Self::closure_sig_type_eq(d, b)) {
             return None;
         }
         let body_returns_boxed = matches!(body_ret, Type::TypeVar(u32::MAX));
@@ -821,16 +852,16 @@ impl<'ctx> Codegen<'ctx> {
         })
     }
 
-    pub(crate) fn typed_call_sig(&self, callee_ty: &Type, arg_tys: &[Type], ret_ty: &Type) -> Option<u32> {
+    pub(crate) fn typed_call_sig(&mut self, callee_ty: &Type, arg_tys: &[Type], ret_ty: &Type) -> Option<u32> {
         let Type::Function { params, ret, opaque: false, .. } = callee_ty else { return None };
         if params.len() != arg_tys.len() {
             return None;
         }
         let norm = |t: &Type| if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() };
-        if norm(ret) != norm(ret_ty) || params.iter().zip(arg_tys).any(|(p, a)| norm(p) != norm(a)) {
+        if norm(ret) != norm(ret_ty) || params.iter().zip(arg_tys).any(|(p, a)| !Self::closure_sig_type_eq(p, a)) {
             return None;
         }
-        Self::closure_sig_id(params, ret)
+        self.closure_sig_id(params, ret)
     }
 
     /// Store the capture-descriptor pointer at closure offset 40 (`lin_closure_release` reads it
