@@ -49,7 +49,7 @@ pub(crate) fn combinator_read_elem_ty(iterable: &TypedExpr, builder: &FuncBuilde
 /// `lin_length_dyn` there reports an Object's key count / String's length, so the loop would run and
 /// misread the non-array payload as array memory (UB — the docs-builder crash). Routing the bound
 /// through `lin_iterable_length` (array length, else 0) makes a non-array iterable a no-op loop,
-/// keeping the combinator sound for any Json value. Concrete scalar-array pipelines (the ADR-044
+/// keeping the combinator sound for any Json value. Concrete scalar-array pipelines (the PERFORMANCE.md § Combinator inlining and fusion
 /// fast path) are unaffected — they take the `Intrinsic::Length` branch.
 pub(crate) fn emit_iterable_len(iterable_temp: Temp, iterable_ty: &Type, builder: &mut FuncBuilder) -> Temp {
     let len = builder.alloc_temp(Type::Int64);
@@ -86,7 +86,7 @@ pub(crate) fn is_provably_flat_producer(expr: &TypedExpr, builder: &FuncBuilder,
                     return is_flat_producer_name(intr);
                 }
                 if let Some((sym, _)) = ctx.import_fn_slots.get(slot) {
-                    // Imported export symbol is `{module_key}_{name}`, possibly with an ADR-074
+                    // Imported export symbol is `{module_key}_{name}`, possibly with an ADR-014
                     // overload / monomorph suffix (`std_iter_range$Int32_Int32_84`). Strip the `$…`
                     // before matching the trailing export name — else an overloaded producer
                     // (`range`, the 3-arg rangeStep) is missed and its result reads tagged, not flat.
@@ -106,7 +106,7 @@ pub(crate) fn is_provably_flat_producer(expr: &TypedExpr, builder: &FuncBuilder,
     }
 }
 
-/// Is `sym` an import of `std/iter`'s `range`? A symbol is `{module_key}_{export}` with an ADR-074
+/// Is `sym` an import of `std/iter`'s `range`? A symbol is `{module_key}_{export}` with an ADR-014
 /// overload suffix (`$Int32_Int32_84`) after the export name; a user module's own `range` has a
 /// different module key and must keep its own semantics.
 fn is_std_iter_range_symbol(sym: &str) -> bool {
@@ -185,7 +185,7 @@ pub(crate) fn is_flat_producer_export(name: &str) -> bool {
 }
 
 /// True when a (possibly overload/monomorph-mangled) function NAME demangles to a flat-producer
-/// export. Strips the `$…` (ADR-074 overload / monomorph) suffix and the leading `module_` prefix
+/// export. Strips the `$…` (ADR-014 overload / monomorph) suffix and the leading `module_` prefix
 /// before matching. Used to recognise a flat-producer specialization that resolves through
 /// `global_fn_slots` — e.g. a monomorphized `arrayAllocateFilled$Int32` rehomed as a local spec,
 /// which neither `intrinsic_slots` nor `import_fn_slots` holds.
@@ -203,7 +203,7 @@ pub(crate) fn is_range_spec_name(name: &str) -> bool {
     base == "range"
 }
 
-/// A capture-less literal lambda usable for INLINING into a combinator loop (ADR-044): a
+/// A capture-less literal lambda usable for INLINING into a combinator loop (PERFORMANCE.md § Combinator inlining and fusion): a
 /// `TypedExpr::Function` with no captures. Returns its params + body so the caller can bind each
 /// param to a loop temp and lower the body inline — no closure alloc, no boxed indirect call. A
 /// capturing lambda or a non-literal callback (a stored/passed `Function` value) returns `None` and
@@ -221,7 +221,7 @@ pub(crate) fn inlinable_lambda(expr: &TypedExpr) -> Option<(&[TypedParam], &Type
 /// params + body. The captured outer slots are NOT rebound by the inliner — when the body is spliced
 /// into the enclosing function, its `LocalGet`/`CellGet`/`CellSet`/`GlobalValGet`/`GlobalValSet` on a
 /// captured slot resolve THROUGH the enclosing builder's `slots`/`cell_slots`/`global_var_slots` to
-/// the very binding the closure captured by reference. This preserves ADR-012 shared-`var`-cell
+/// the very binding the closure captured by reference. This preserves ADR-024 shared-`var`-cell
 /// semantics AUTOMATICALLY: a captured local `var` is a `MakeCell` heap cell in the enclosing builder
 /// (`cell_slots`), and a captured top-level `var` is a module global (`global_var_slots`); an inlined
 /// `CellSet`/`GlobalValSet` hits the same cell/global the boxed closure would have.
@@ -652,7 +652,7 @@ pub(crate) fn alloc_output_array_with_capacity(
 
 /// Push `val` (typed `val_ty`) into an output array allocated by `alloc_output_array`.
 /// Flat arrays take the raw scalar; tagged arrays take a Json-boxed value. The reference the
-/// output array holds is the ownership pass's to provide (ADR-126).
+/// output array holds is the ownership pass's to provide (PERFORMANCE.md § Ownership insertion).
 pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type, val: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
     let push_dst = builder.alloc_temp(Type::Null);
     match flat {
@@ -750,7 +750,7 @@ pub(crate) fn flat_scalar_array_repr_differs(from: &Type, to: &Type) -> bool {
 }
 
 /// Box a value to Json (TaggedVal*) if it is a concrete (non-union) type.
-/// `fromJson` decode (ADR-031). Lower the Json value, box it to the tagged representation if
+/// `fromJson` decode (ADR-028). Lower the Json value, box it to the tagged representation if
 /// concrete, then emit `CallIntrinsic { FromJson(target) }`. The runtime borrows the input and
 /// returns either the SAME pointer retained (+1) on success or a fresh `Error` object — so the
 /// result is unconditionally +1 owned, and the input keeps its own ownership
@@ -981,7 +981,7 @@ pub(crate) fn lower_iter(args: &[TypedExpr], result_type: &Type, builder: &mut F
 /// How `emit_combinator_loop` obtains the per-iteration element it hands to the body callback.
 pub(crate) enum ElemAccess<'a> {
     /// MATERIALIZE the element via `Instruction::Index` (`iterable[i]`) into a fresh temp of the
-    /// given type, then pass that temp to the body. The standard tagged/flat read (ADR-044).
+    /// given type, then pass that temp to the body. The standard tagged/flat read (PERFORMANCE.md § Combinator inlining and fusion).
     Materialize(&'a Type),
     /// PATH-1 packed VIEW: do NOT materialize — pass the (already-lowered) `iterable` temp itself
     /// to the body so it can register a packed-element view and read fields by const-offset.
@@ -1249,7 +1249,7 @@ pub(crate) fn combinator_callee_name(expr: &TypedExpr, builder: &FuncBuilder, ct
     let trailing = if let Some(intr) = builder.intrinsic_slots.get(slot) {
         intr.strip_prefix("lin_").unwrap_or(intr)
     } else if let Some((sym, _)) = ctx.import_fn_slots.get(slot) {
-        // Strip the ADR-074 overload / monomorph suffix (`$Int32_…`) before the trailing-name
+        // Strip the ADR-014 overload / monomorph suffix (`$Int32_…`) before the trailing-name
         // match, else an overloaded combinator import (`range`, `while`) is missed and its
         // fusion-chain stage is not recognised.
         sym.split('$').next().unwrap_or(sym).rsplit('_').next()?
@@ -1261,7 +1261,7 @@ pub(crate) fn combinator_callee_name(expr: &TypedExpr, builder: &FuncBuilder, ct
         "filter" => "filter",
         "reduce" => "reduce",
         "for" => "for",
-        // `while` has a condition-only 1-arg overload `(f: () => Boolean)` (ADR-081). Only
+        // `while` has a condition-only 1-arg overload `(f: () => Boolean)` (ADR-038). Only
         // treat this slot as the ITERABLE combinator when ≥2 args are present (iterable + pred);
         // a 1-arg call is a plain Lin function call into the stdlib 1-arg overload body and must
         // NOT be routed to `lower_while`, which unconditionally reads `args[1]`.
@@ -1845,7 +1845,7 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
     }
     // Read elements at the source's PROVABLE runtime representation: flat-scalar only when the
     // source is a provably-flat producer, else the tagged Json read (sound for a `[]`+push array
-    // mistyped as flat). See `combinator_read_elem_ty` (ADR-044).
+    // mistyped as flat). See `combinator_read_elem_ty` (PERFORMANCE.md § Combinator inlining and fusion).
     let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
     let iterable = lower_expr(&args[0], builder, ctx);
 
@@ -1870,7 +1870,7 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
     // INLINE FAST PATH (capturing-closure inline): a literal side-effecting lambda — capturing OR not —
     // is spliced into the loop body, its param bound to the element, with no closure alloc and no
     // per-element box ABI / indirect call. Captured slots resolve through the enclosing builder's
-    // bindings (ADR-012 cell/global semantics preserved); the back-edge is patched latch-relative by
+    // bindings (ADR-024 cell/global semantics preserved); the back-edge is patched latch-relative by
     // `emit_index_loop` even when the inlined body emits its own blocks (inner combinator / match / if).
     if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[1], builder, ctx) {
         let lam_params = lam_params.to_vec();
@@ -2005,7 +2005,7 @@ pub(crate) fn lower_range_for(
     // spliced into the loop body. Its element param binds to the UNBOXED i32 counter; captured slots
     // resolve through the enclosing builder's slots/cell_slots/global_var_slots (the SAME bindings the
     // closure would have captured), so a captured `var` mutation hits the same shared global/cell —
-    // ADR-012 intact. No closure alloc, no per-element box, no indirect call, no return-box release.
+    // ADR-024 intact. No closure alloc, no per-element box, no indirect call, no return-box release.
     let inline_lam = inlinable_local_fn(callback, builder, ctx);
     // Lower the (boxed) callback closure ONLY when we are NOT inlining — otherwise the closure value
     // is unused.
@@ -2135,7 +2135,7 @@ pub(crate) fn lower_range_for(
 pub(crate) fn lower_while(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[1]);
-    // Read at the source's PROVABLE representation (ADR-044): tagged Json read unless provably flat,
+    // Read at the source's PROVABLE representation (PERFORMANCE.md § Combinator inlining and fusion): tagged Json read unless provably flat,
     // so a `[]`+push array mistyped as a flat `T[]` is read correctly (not as raw flat scalars).
     let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
     let iterable = lower_expr(&args[0], builder, ctx);
@@ -2144,7 +2144,7 @@ pub(crate) fn lower_while(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
     // spliced into the loop body, its param bound to the element, with no closure alloc and no
     // per-element box ABI / indirect call. The body's `Boolean` result drives the keep/stop split
     // directly: `true` continues, `false` (or exhaustion) exits. Captured slots resolve through the
-    // enclosing builder's bindings (ADR-012). Unlike `for`/`map`/`filter`, `while` must EXIT early on
+    // enclosing builder's bindings (ADR-024). Unlike `for`/`map`/`filter`, `while` must EXIT early on
     // a false predicate, not just skip — so it drives `emit_combinator_loop` with `LoopFlow::ContinueIf`
     // (the helper wires the body's `keep` Bool into a `CondJump → latch / exit`).
     if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[1], builder, ctx) {
@@ -3308,7 +3308,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
     };
     // Read at the source's PROVABLE representation: a flat scalar only for a provably-flat producer
     // (range/map/filter result, flat literal), else the tagged Json read — sound for a `[]`+push
-    // array mistyped as a flat `T[]` (ADR-044).
+    // array mistyped as a flat `T[]` (PERFORMANCE.md § Combinator inlining and fusion).
     let elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
 
     // FUSED CHAIN (path-6 6a, Step 8.1 array-producing terminal): base.map/filter chain into THIS
@@ -3369,7 +3369,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         return out;
     }
 
-    // INLINE FAST PATH (ADR-044 + capturing-closure inline): a literal lambda — capturing OR not — is
+    // INLINE FAST PATH (PERFORMANCE.md § Combinator inlining and fusion + capturing-closure inline): a literal lambda — capturing OR not — is
     // spliced directly into the loop, its param bound to the element temp and its body lowered inline,
     // with no closure alloc and no per-element box/unbox/indirect call. Captured slots resolve through
     // the enclosing builder's bindings (see `inlinable_capturing_lambda`); the CFG back-edge is patched
@@ -3434,7 +3434,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
         // any future call site where result_type is unexpectedly a stream/union/dynamic type.
         _ => Type::TypeVar(u32::MAX),
     };
-    // Read at the source's PROVABLE representation (ADR-044): flat scalar for a provably-flat
+    // Read at the source's PROVABLE representation (PERFORMANCE.md § Combinator inlining and fusion): flat scalar for a provably-flat
     // producer, else tagged Json (sound for a `[]`+push array mistyped as flat).
     let elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
 
@@ -3539,7 +3539,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
         return out;
     }
 
-    // INLINE FAST PATH (ADR-044 + capturing-closure inline): a literal predicate lambda — capturing
+    // INLINE FAST PATH (PERFORMANCE.md § Combinator inlining and fusion + capturing-closure inline): a literal predicate lambda — capturing
     // OR not — is spliced into the loop; its body's Bool result drives the keep/skip split directly —
     // no closure, no boxed call. Captured slots resolve through the enclosing builder's bindings; the
     // keep/skip blocks the body and the predicate join emit are patched latch-relative by
@@ -3843,7 +3843,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
 
     let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[2]);
-    // Read at the source's PROVABLE representation (ADR-044): a flat scalar for a provably-flat
+    // Read at the source's PROVABLE representation (PERFORMANCE.md § Combinator inlining and fusion): a flat scalar for a provably-flat
     // producer, else the tagged Json read (sound for a `[]`+push array mistyped as flat).
     let elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
     let init_ty = args[1].ty();
@@ -3855,7 +3855,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     };
     let iterable = if let Some((_, len)) = &counter { *len } else { lower_expr(&args[0], builder, ctx) };
 
-    // INLINE FAST PATH (ADR-044): a capture-less literal reducer lambda with a CONCRETE SCALAR
+    // INLINE FAST PATH (PERFORMANCE.md § Combinator inlining and fusion): a capture-less literal reducer lambda with a CONCRETE SCALAR
     // accumulator carries the accumulator UNBOXED through the loop phi and inlines the lambda body
     // each iteration — no per-element box/unbox/closure call. Gated to a scalar `result_type` (the
     // accumulator representation): a union/Json/heap accumulator keeps the boxed Json-phi path below
@@ -4719,7 +4719,7 @@ fn stmt_uses_slot(slot: usize, stmt: &TypedStmt) -> bool {
 //   (a) `obj` is a `Type::Map` receiver (a raw `LinMap*` in IR), AND
 //   (b) `f` is an inlinable capturing lambda
 //
-// …we bypass the stdlib body (a `lin_keys` loop doing a per-key lookup and pair build — ADR-090)
+// …we bypass the stdlib body (a `lin_keys` loop doing a per-key lookup and pair build — ADR-026)
 // and emit a direct slot-walk loop instead:
 //
 //   len = lin_map_raw_len(map)

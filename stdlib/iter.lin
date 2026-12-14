@@ -77,7 +77,7 @@ export val while = <T>(arr: T[] | Iterator | Stream, f: (T, Int32) => Boolean) =
   // cannot round-trip a parametric `Iterator<T>`).
   lin_while(arr, f)
 
-// Condition-only `while` loop: call `f` repeatedly until it returns `false` (ADR-081).
+// Condition-only `while` loop: call `f` repeatedly until it returns `false` (ADR-038).
 // @param f   a zero-argument closure `() => Boolean`; the loop continues while it returns `true`.
 // @returns `null`.
 // @example while(() => i = i + 1; i < 5)   // imperative loop; loops until i reaches 5

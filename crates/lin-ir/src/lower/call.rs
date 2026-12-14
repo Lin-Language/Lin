@@ -300,7 +300,7 @@ pub(crate) fn lower_call(
             }
             // ENTRIES INLINE: `obj.entries(f)` over a typed `{ K: V }` map receiver (Type::Map)
             // with an inlinable capturing lambda (monomorphize keeps this call on the generic symbol,
-            // ADR-090). Bypasses the stdlib body (a `lin_keys` loop with a per-key lookup + pair build),
+            // ADR-026). Bypasses the stdlib body (a `lin_keys` loop with a per-key lookup + pair build),
             // replacing it with a direct LinMap
             // slot-walk loop driven by `lin_map_raw_len`/`lin_map_raw_key_at`/`lin_map_raw_value_at`.
             // Falls through to the Named-call path when the receiver is not a Type::Map or the
@@ -338,7 +338,7 @@ pub(crate) fn lower_call(
                     arg
                 })
                 .collect();
-            // A `lin-runtime` decl returning a sealed record gets its descriptors (ADR-139).
+            // A `lin-runtime` decl returning a sealed record gets its descriptors (PERFORMANCE.md § Runtime-built records).
             if let Some(rec) = ctx.runtime_record_ret_slots.get(slot) {
                 if partial {
                     runtime_ffi::reject_indirect_use(&sym, "partially applied", span);
@@ -588,7 +588,7 @@ pub(crate) fn lower_call(
         // Coerce from boxed → SumNode; codegen compiles this to `sumnode_project_from_boxed`,
         // producing a fresh +1 *SumNode the caller uses. The intermediate box is owned (above)
         // and released at scope-exit. The Coerce result is a `Fresh` projection
-        // (`ConvKind::SumReproject`, ADR-111) the call site owns, like the nullable-record bridge
+        // (`ConvKind::SumReproject`, PERFORMANCE.md § Conversion table) the call site owns, like the nullable-record bridge
         // below: left unregistered it leaked one node per evaluation (#290, `closure` x `E`).
         let coerce_dst = builder.alloc_temp(result_type.clone());
         builder.emit(Instruction::Coerce {
@@ -607,7 +607,7 @@ pub(crate) fn lower_call(
     // physical value is a boxed `TaggedVal*`. The downstream `is Trip` narrowing then calls
     // `lin_box_record` on the already-boxed value (double-box) → schema match fails → the record
     // is mistaken for null. This is exactly why a LOCAL recursive `getTrip`-style scan returning
-    // `Trip | Null` (now type-checkable, ADR-082) produced wrong runtime results.
+    // `Trip | Null` (now type-checkable) produced wrong runtime results.
     //
     // Fix (mirrors the SumNode bridge): emit the Call with `ret_ty = TypeVar(MAX)` so the repr
     // pass seeds the result `Boxed`, then Coerce boxed → NullableRecord. Codegen compiles that
@@ -615,7 +615,7 @@ pub(crate) fn lower_call(
     // else `sealed_project_from` into a fresh packed struct — yielding the raw NullableRecord
     // pointer the consumer expects. The intermediate box is registered owned (closure union
     // returns are a fresh +1) so scope-exit releases it after the Coerce consumes it.
-    // ADR-099: an `S | Null` result takes the same bridge — the boxed return is projected into a
+    // PERFORMANCE.md § Nullable sums: an `S | Null` result takes the same bridge — the boxed return is projected into a
     // raw nullable `*SumNode` (TAG_NULL → null, else a fresh +1 node).
     // Stage 7 (#291): a PACKED RECORD result takes the same bridge. The closure returns a boxed
     // `TAG_RECORD`; the Coerce re-types it as the record (the same struct, retained, when the layout
@@ -772,7 +772,7 @@ pub(crate) fn lower_intrinsic_call(
     };
     let mut lowered_args: Vec<Temp> = args.iter().map(|a| lower_expr(a, builder, ctx)).collect();
 
-    // ADR-099: a `S | Null` element stored into a container (push / set / object_set) is a raw
+    // PERFORMANCE.md § Nullable sums: a `S | Null` element stored into a container (push / set / object_set) is a raw
     // nullable `*SumNode`; containers hold boxed values, so box it first — a fresh +1 materialized
     // map (or the null box) INDEPENDENT of the source, which keeps its own registration. The
     // retaining stores (`Push` / `ObjectSetDyn`) take their own inner reference, so the box is fully

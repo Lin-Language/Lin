@@ -1,4 +1,4 @@
-//! Post-monomorphization soundness backstop (#508 review, ADR-141).
+//! Post-monomorphization soundness backstop (#508 review, ADR-022).
 //!
 //! The checker type-checks a generic body ONCE, with its type parameters rigid. That rule catches the
 //! common misuses early, but it cannot be made complete cheaply (every place a `TypeVar` is treated
@@ -70,7 +70,7 @@ impl Verifier<'_> {
         self.flows_from(None, value, target, span, what)
     }
 
-    /// `flows`, for a value produced by `e`: a record literal without a spread is exact (ADR-138),
+    /// `flows`, for a value produced by `e`: a record literal without a spread is exact (ADR-021),
     /// as the checker treated it.
     fn flows_from(&mut self, e: Option<&TypedExpr>, value: &Type, target: &Type, span: Span, what: &str) {
         if self.found.is_some() || !concrete(value) || !concrete(target) {
@@ -93,7 +93,7 @@ impl Verifier<'_> {
             }
         }
         // A record literal's recorded field types can be stale after substitution re-widened a
-        // field value (ADR-096: `{ "d": x - y }` against `{ "d": Int64 }`); use the values' own.
+        // field value (ADR-019: `{ "d": x - y }` against `{ "d": Int64 }`); use the values' own.
         if let (Some(TypedExpr::MakeObject { fields, spreads, ty: Type::Object { fields: ft, sealed, name }, .. }), Type::Object { fields: tf, .. }) = (e, target) {
             if spreads.is_empty() {
                 for (k, v) in fields {
@@ -123,7 +123,7 @@ impl Verifier<'_> {
         // the rule non-generic code is checked by): implicit narrowing is a compile error, so
         // `(x: Number): Int32 => x` at `Int64`, `UInt64` from `Int32`, `Float64` into `Float32` and
         // any float into an integer are rejected (#525). Arithmetic at the operands' own width still
-        // wraps (ADR-096); only the flow of its result into a narrower slot is checked. An integer
+        // wraps (ADR-019); only the flow of its result into a narrower slot is checked. An integer
         // literal whose value fits the target is fine (a literal took the instantiated type).
         // A number whose type an unsuffixed integer literal chose (`acc + 1`, `if c then 0 else
         // n`) is typed by the generic body's literal rules, which can differ from the concrete
@@ -431,7 +431,7 @@ impl Verifier<'_> {
                     self.expr(v);
                     if let Some(t) = field_tys.as_ref().and_then(|ft| ft.get(name)) {
                         // A numeric entry against the literal's own recorded type is not checked
-                        // here: re-widening (ADR-096) makes that type stale (`{ "d": x - y }` in an
+                        // here: re-widening (ADR-019) makes that type stale (`{ "d": x - y }` in an
                         // `Int64` slot records `UInt8`), and the slot the literal flows into checks
                         // each entry against the real target (`flows_from` descends literals).
                         if !(v.ty().is_numeric() && t.is_numeric()) {
@@ -571,7 +571,7 @@ fn binop_symbol(op: BinOp) -> &'static str {
 
 /// Validate one specialised function (`func`, already substituted). `declared_ret` is its return
 /// type as written, when that was concrete: substitution re-syncs a numeric return to the body's
-/// type (ADR-014), so `(x: Number): Int32 => x` at `Number = Float64` ends up returning `Float64`,
+/// type (ADR-008), so `(x: Number): Int32 => x` at `Number = Float64` ends up returning `Float64`,
 /// which must still fit the declared `Int32`. `None` when it is sound.
 pub(crate) fn verify_specialisation(
     func: &TypedExpr,

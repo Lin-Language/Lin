@@ -127,7 +127,7 @@ impl Parser {
             }
             // A bare DESTRUCTURING lambda in argument position: a balanced `[ … ]` or `{ … }`
             // followed (skipping newlines) by `=>` is the single destructuring param of a lambda.
-            // Recognised ONLY in argument position (ADR-006), so an array/record LITERAL argument
+            // Recognised ONLY in argument position (ADR-002), so an array/record LITERAL argument
             // (no trailing `=>`) is unaffected — `xs.push([1, 2])`, `f({ "a": 1 })`, and
             // `[1, 2].length()` all fall through to literal parsing.
             TokenKind::LBracket | TokenKind::LBrace => self.balanced_close_then_arrow(),
@@ -232,7 +232,7 @@ impl Parser {
     ///
     /// IMPORTANT: the column is only checked BETWEEN statements, never within a single
     /// `parse_expr()` call. Continuation lines of one expression (`x\n  + y`) and dot-chains
-    /// across newlines (`foo\n  .bar()`, ADR-005) are consumed whole by one `parse_expr()` and
+    /// across newlines (`foo\n  .bar()`, ADR-001) are consumed whole by one `parse_expr()` and
     /// are therefore never split by this guard.
     fn parse_inline_block_inner(&mut self, min_col: Option<u32>) -> Expr {
         let span = self.current_span();

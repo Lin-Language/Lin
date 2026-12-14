@@ -1,4 +1,4 @@
-//! Once-initialisation of a module's top-level definitions (ADR-120, #298): an entry module's that a
+//! Once-initialisation of a module's top-level definitions (ADR-033, #298): an entry module's that a
 //! dependency imports back, and every imported module's `val`s/`var`s. A definition may be reached
 //! first by `main` or by another thread through an importer; it must run exactly once. A thread that
 //! re-enters it while it runs is reading the definition during its own initialisation, which is a

@@ -33,7 +33,7 @@ impl<'ctx> Codegen<'ctx> {
             // Every object type, sealed or not, is an opaque pointer — sealed records are packed
             // structs, unsealed objects are `LinMap*`; both are pointer-sized at the LLVM level.
             Type::Object { .. } => self.context.ptr_type(AddressSpace::default()).into(),
-            // A typed index-signature map (`{ String: T }`, ADR-055) is a `LinMap*` — an opaque
+            // A typed index-signature map (`{ String: T }`, ADR-026) is a `LinMap*` — an opaque
             // pointer to the hashed container.
             Type::Map { .. } => self.context.ptr_type(AddressSpace::default()).into(),
             Type::Union(_) => {
@@ -78,7 +78,7 @@ impl<'ctx> Codegen<'ctx> {
     /// included: its runtime value is a boxed `TaggedVal*(TAG_SHARED)`, so box/unbox sites must
     /// treat it as an already-boxed tagged value (never re-box or reinterpret it as a scalar).
     pub(crate) fn is_union_type(ty: &Type) -> bool {
-        // ADR-099: `S | Null` (S an eligible sum) is a raw nullable `*SumNode`, not a TaggedVal.
+        // PERFORMANCE.md § Nullable sums: `S | Null` (S an eligible sum) is a raw nullable `*SumNode`, not a TaggedVal.
         lin_check::classify::classify(ty).is_boxed_union_codegen()
     }
 
@@ -440,7 +440,7 @@ impl<'ctx> Codegen<'ctx> {
     /// the same owning model as `Array`. Omitting it leaked every `range(...)`/combinator-iterator
     /// result, since the lowerer then never released it at scope exit.)
     pub(crate) fn ty_is_concrete_rc(ty: &Type) -> bool {
-        // ADR-099: a `S | Null` sum value is a raw refcounted `*SumNode` (or null).
+        // PERFORMANCE.md § Nullable sums: a `S | Null` sum value is a raw refcounted `*SumNode` (or null).
         lin_check::classify::classify(ty).is_concrete_rc_codegen()
     }
 
@@ -833,14 +833,14 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// True when `fty` is a recursive self-child field: a `Type::Named(self_name)` slot, or a
-    /// NULLABLE one (`Named(self_name) | Null`, ADR-100) — both are an 8-byte `*SumNode` slot (the
+    /// NULLABLE one (`Named(self_name) | Null`, PERFORMANCE.md § Nullable sum children) — both are an 8-byte `*SumNode` slot (the
     /// nullable one may hold null; the drop/freeze/clone walks are null-safe). Use
     /// [`Self::is_sum_nullable_child`] where null needs its own arm (materialize, project).
     pub(crate) fn is_sum_recursive_child(fty: &Type, self_name: &str) -> bool {
         matches!(fty, Type::Named(n) if n == self_name) || Self::is_sum_nullable_child(fty, self_name)
     }
 
-    /// True when `fty` is a NULLABLE RECORD slot of a sum variant (ADR-101): `P | Null` with `P` a
+    /// True when `fty` is a NULLABLE RECORD slot of a sum variant (PERFORMANCE.md § Nullable record fields in sums): `P | Null` with `P` a
     /// sealed record (resolved), or the `Named(n) | Null` self-reference of a variant record's own
     /// alias. The slot holds a raw nullable `*sealed P` (`KIND_SEALED`). Callers test
     /// [`Self::is_sum_recursive_child`] FIRST: a nullable SUM child is also `Named(n) | Null`.
@@ -848,7 +848,7 @@ impl<'ctx> Codegen<'ctx> {
         Self::nullable_sealed_record_type(fty).is_some() || Self::is_named_nullable_union(fty)
     }
 
-    /// The record of a nullable record slot of a sum variant (ADR-101): the resolved `P` of a
+    /// The record of a nullable record slot of a sum variant (PERFORMANCE.md § Nullable record fields in sums): the resolved `P` of a
     /// `P | Null` field, or — for a variant record's own `Named(n) | Null` — the enclosing
     /// variant itself (`variant_full`, its fields including the discriminant). The sum gate only
     /// admits a `Named(n) | Null` slot whose `n` is that variant's own record, so no name lookup
@@ -897,7 +897,7 @@ impl<'ctx> Codegen<'ctx> {
         Type::nullable_sealed_record(ty)
     }
 
-    /// ADR-099 NullableSumNode gate: `Some(S)` iff `ty` is an eligible sum `S` plus `Null`
+    /// PERFORMANCE.md § Nullable sums NullableSumNode gate: `Some(S)` iff `ty` is an eligible sum `S` plus `Null`
     /// (flattened or nested). Delegates to the canonical `Type::nullable_sum`.
     pub(crate) fn nullable_sum_type(ty: &Type) -> Option<Type> {
         Type::nullable_sum(ty)
@@ -917,7 +917,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// `Union([Named(n), Null])` where `n` names a registered sum/union alias: an 8-byte nullable
-    /// pointer slot inside a sum node (ADR-100 nullable child). Outside a sum node such a slot is NOT a
+    /// pointer slot inside a sum node (PERFORMANCE.md § Nullable sum children nullable child). Outside a sum node such a slot is NOT a
     /// sealed-record pointer (#224), which is why `field_slot` no longer claims it.
     pub(crate) fn is_nullable_sum_alias_ref(fty: &Type) -> bool {
         let Type::Union(ms) = fty else { return false };
@@ -938,7 +938,7 @@ impl<'ctx> Codegen<'ctx> {
     /// recursive child — both are RC heap pointers). Scalars use their natural width.
     pub(crate) fn sumnode_slot_size(fty: &Type) -> u64 {
         if matches!(fty, Type::Named(_)) || Type::nullable_sum(fty).is_some() || Self::is_nullable_sum_alias_ref(fty) {
-            // recursive child: owned *SumNode pointer slot. A NULLABLE child (ADR-100) is the same
+            // recursive child: owned *SumNode pointer slot. A NULLABLE child (PERFORMANCE.md § Nullable sum children) is the same
             // slot — `Named(self) | Null` (KIND_SEALED below would agree) or, in a narrowed
             // variant whose child the checker unrolled, the `S | Null` union itself.
             8

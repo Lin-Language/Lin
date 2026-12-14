@@ -8,7 +8,7 @@ Two parsing styles: the bare `parseInt32`/`parseFloat64` raise a runtime error o
 try-variants. `toInt32`/`toFloat64`/`toFloat32` convert between the numeric types (truncating or
 widening). The fixed-width casts (toUInt8/toInt8/…/toUInt64) truncate/reinterpret to the target
 width — the building blocks for the bit-level packing in std/bytes. Each is an OVERLOAD PAIR
-(ADR-074/075): a `UInt64` overload for an already-unsigned source, and an `Int64` overload so a
+(ADR-014): a `UInt64` overload for an already-unsigned source, and an `Int64` overload so a
 value computed in `Int64` can be narrowed into a small field (it cannot reach the UInt64 overload,
 because `Int64 -> UInt64` is not an implicit coercion — it could wrap a negative).
 
@@ -266,7 +266,7 @@ val toInt32 = (v: Int64): Int32
 ```
 
 Truncate a signed `Int64` to an Int32 (low 32 bits, two's-complement) — the integer→Int32 cast
-the `Float64` overload above does not cover (ADR-074/075 overload of `toInt32`).
+the `Float64` overload above does not cover (ADR-014 overload of `toInt32`).
 
 **Example:**
 
@@ -308,7 +308,7 @@ val toUInt8 = (v: Int64): UInt8
 ```
 
 Integer narrowing casts. Each truncates its input to the target width with two's-complement
-semantics. Every width has TWO overloads, distinguished by argument type (ADR-074/075):
+semantics. Every width has TWO overloads, distinguished by argument type (ADR-014):
   * a `UInt64` overload — for an already-unsigned value (or one masked down to a byte/word);
     any narrower UNSIGNED integer widens into it without losing range, then truncates.
   * an `Int64` overload — for a signed/computed integer; a value computed in `Int64` (or any

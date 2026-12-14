@@ -1,4 +1,4 @@
-//! Whole-program inferred immutability of record layouts (issue #885, ADR-146).
+//! Whole-program inferred immutability of record layouts (issue #885, PERFORMANCE.md § Immutability inference).
 //!
 //! Records are reference types: a field write is visible through every alias. But a record whose
 //! fields no instruction of the program can write after construction behaves the same under value

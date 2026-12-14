@@ -95,7 +95,7 @@ Tag every variant with a **string-literal** discriminant (`"type": "success"`) s
 ## Null-coalescing `??`
 
 `a ?? b` evaluates to `a` when `a` is non-null, and to `b` otherwise (spec §8.3,
-ADR-066). `a` is evaluated **once**, and `b` only when `a` is `Null`
+ADR-005). `a` is evaluated **once**, and `b` only when `a` is `Null`
 (short-circuit). It is the idiomatic way to default a nullable read — for example
 a missing map key, which reads as `Null`:
 
