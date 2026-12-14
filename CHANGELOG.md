@@ -1,6 +1,358 @@
 # Changelog
 
 All notable changes to Lin are documented here.
+## [3.0.0](https://github.com/Lin-Language/Lin/compare/v2.0.0...v3.0.0) - 2026-12-14
+
+### Bug Fixes
+
+- **check**: The key of an index on a nullable map is checked against the map's key type (#580)
+- Imported modules do not infer parameter signs from the calls they contain
+- **vscode**: Address review of no-launch.json run/debug
+- **codegen**: ArrayAllocateFilled boxes a raw nullable-record fill (#702)
+- **codegen**: A runtime string key on a nullable sealed record reads the field (#568)
+- **ir**: A runtime-key read on a nullable sealed record is a fresh owned box (#568)
+- **codegen**: No zero result for a null nullable-record receiver; redundant-read treats the read as fresh (#568)
+- **mono**: Prune is-arms of a different numeric type (#542)
+- **check**: A self-call re-instantiates the callee's type parameters with fresh variables (#711)
+- **check**: ~x in a generic Number body is typed as the operand (#574)
+- **ir**: A record read out of a typed map is a fresh projection the read owns (#544)
+- **ir**: A record carried round a self tail call keeps its stack slot only where nothing can still read the old value
+- **check**: Ordering comparisons are rejected on non-ordered types (#540)
+- **ir**: Build a tail-recursive function's base-arm record literal sealed
+- **ir**: A heap all-scalar record a tail call stores into a parameter slot is released
+- **codegen**: ArrayAllocateFilled with a sum-node fill stores keep-packed slots
+- **ir**: A narrowed field read under a union result is coerced, not boxed by the read (#577)
+- **ir**: The cells of captured vars are released ahead of a self tail call
+- **ir**: Reading a record-typed field of an open record is a fresh read
+- **lower**: Pass an array-alias parameter of a forward-declared callee unboxed (#919)
+- **lower**: Resolve every unresolved alias parameter of a forward-declared callee (#919)
+- Resolve the records.rs merge of the two #917 tests
+- **bench**: Refresh the shared runtime archive in compare.sh
+- **parse**: Reject stray delimiters in function parameter lists (#928)
+- **check**: Explain callback return-type mismatches, show aliases by name, hint flatMap (#931)
+- **fmt**: Keep string literals as written (#894)
+- **codegen**: Deep reprojection uses a worklist, not recursion (#527)
+- **codegen**: Runtime faults report file:line:col (#892)
+- **codegen**: Only embed a fault location in the function it was resolved for (#892)
+- **check**: Reject non-integer array indexes (#891)
+- **check**: Reject non-integer array index in index assignment (#891)
+- **range**: Range with step 0 faults (#930)
+- Lin.h LinString matches the runtime layout; reject String return on foreign fns (#951, #952)
+- **test**: A runtime fault fails only the running test (#893)
+- Type timeout as Promise<T | Null> to match its runtime and spec (#950)
+- **stdlib**: Sum/product reject non-numeric element types (#929)
+- **stdlib**: Keep Number[] callers of sum/product working (#929)
+- Lin_unbox_bool reads null as false so Boolean | Null && / || operands don't segfault (#949)
+
+### Documentation
+
+- Describe the single pass pipeline; refresh the infer_conventions comment
+- Bytecode re-measured on current master
+- The static is verifier
+- **codegen**: Keep each TCO release helper's doc comment on its own function
+- **compiler**: Describe the widened sum-array trust rule
+- **performance**: Sum-array unchecked reads, measurements and reach
+- Bring SPECIFICATION.md and MEMORY_MANAGEMENT.md up to date with the compiler
+- PERFORMANCE 5.36 literal-union erasure measurements
+- Lit_erase in the pass list; parameter-list delimiters
+- **memory**: Promise and handle refcounting
+- Restructure DECISIONS.md (language design) and PERFORMANCE.md (optimisation catalogue + benchmarking)
+- Delete working docs (findings, briefs, port notes, fixed-issue logs) and the obsolete sealed-record harness
+- DECISIONS.md keeps only language design; implementation ADRs move to PERFORMANCE.md and COMPILER.md design notes; full optimisation catalogue; review fixes
+- Regenerate stdlib site pages (#930)
+- **spec**: Non-integer index is a compile error, range step 0 faults, fault locations
+- **spec**: A runtime fault fails only the running test (#944)
+- **spec**: List test bodies among fault boundaries
+- DECISIONS.md holds only language-design ADRs (renumbered 001-049); PERFORMANCE.md is the optimisation catalogue and benchmarking guide; delete working docs
+- Restore lost rules, rationale and limitations; fix misdirected and half-rewritten ADR references; regression tests for the docs-builder workarounds and the for-over-heap-array leak
+
+### Features
+
+- **vscode**: Install CodeLLDB alongside the extension via extensionPack
+- **vscode**: F5 / Ctrl+F5 / run button work on .lin files with no launch.json
+- **string**: Add stripIndent and stripMargin (#897)
+
+### Other
+
+- Merge pull request #890 from Lin-Language/ci/vscode-extension-publish
+
+ci: publish the VS Code extension only on stable releases and extension changes, with its own version
+- Merge pull request #895 from Lin-Language/feat/vscode-codelldb-extension-pack
+
+feat(vscode): install CodeLLDB alongside the extension via extensionPack
+- Merge pull request #896 from Lin-Language/fix/shared-rc-adopt-test-garbage
+
+test(runtime): adopt real elements in the shared-array test, not uninitialised slots
+- Merge remote-tracking branch 'origin/master' into fix/580-float-key-int-map
+- Merge pull request #879 from Lin-Language/fix/580-float-key-int-map
+
+fix(check): the key of an index on a nullable map is checked against the map's key type (#580)
+- Merge origin/master into perf/597-one-pipeline
+- Merge origin/master into perf/597-one-pipeline
+- Merge remote-tracking branch 'origin/master' into perf/597-one-pipeline
+- Merge pull request #827 from Lin-Language/perf/597-one-pipeline
+
+perf: one IR pass pipeline for the entry module and imports
+- Merge pull request #898 from Lin-Language/feat/vscode-f5-no-launch-json
+
+feat(vscode): F5 / Ctrl+F5 / run button work on .lin files with no launch.json
+- Merge pull request #899 from Lin-Language/fix/702-arrayalloc-nullable-record
+
+fix(codegen): arrayAllocateFilled over a nullable sealed record (#702 item 1)
+- Merge remote-tracking branch 'origin/master' into fix/568-nullable-record-runtime-key
+- Merge remote-tracking branch 'origin/master' into fix/568-nullable-record-runtime-key
+- Merge pull request #878 from Lin-Language/fix/568-nullable-record-runtime-key
+
+fix(codegen): a runtime string key on a nullable sealed record reads the field (#568)
+- **mono**: Prune is-arms of a different numeric type (#542), untested
+- Merge remote-tracking branch 'origin/master' into fix/542-numeric-is-arm
+- Merge pull request #900 from Lin-Language/fix/542-numeric-is-arm
+
+fix(mono): prune is-arms of a different numeric type (#542)
+- Merge origin/master into fix/574-unary-generic-number
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/generics.rs
+- Merge pull request #901 from Lin-Language/fix/574-unary-generic-number
+
+fix(check): ~x in a generic Number body follows the instantiated width (#574)
+- Merge origin/master into fix/711-t-changing-self-call
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/generics.rs
+- Merge pull request #902 from Lin-Language/fix/711-t-changing-self-call
+
+fix(check): reject a T-changing self-call against the declared return (#711 item 2)
+- Merge pull request #903 from Lin-Language/fix/544-open-record-map-read-leak
+
+fix(ir): a record read out of a typed map is a fresh projection the read owns (#544)
+- Review fixes
+- Merge pull request #905 from Lin-Language/fix/540-ordering-non-ordered
+
+fix(check)!: reject ordering comparisons on non-ordered types (#540)
+- Merge pull request #907 from Lin-Language/perf/881-parallel-mod
+
+perf(bench): parallel uses % for the parity test, like the other ports
+- Merge remote-tracking branch 'origin/master' into perf/885-copy-records
+- Merge pull request #904 from Lin-Language/fix/881-tco-literal-cliff
+
+fix(ir): build a tail-recursive function's base-arm record literal sealed
+- Merge remote-tracking branch 'origin/master' into perf/881-positive-only-writes
+- Merge pull request #909 from Lin-Language/perf/881-positive-only-writes
+
+perf(codegen)!: array writes are positive-only
+- Merge remote-tracking branch 'origin/master' into perf/885-copy-records
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__bytecode__bytecode.txt
+- Merge remote-tracking branch 'origin/master' into perf/882-pairs-static-is
+- Merge remote-tracking branch 'origin/master' into perf/882-pairs-static-is
+- Merge pull request #911 from Lin-Language/perf/882-pairs-static-is
+
+perf(codegen): pairs as scalars, static `is` on unions, shell-free pair construction
+- Merge remote-tracking branch 'origin/master' into perf/885-copy-records
+
+# Conflicts:
+#	docs/COMPILER.md
+- Merge pull request #906 from Lin-Language/perf/885-copy-records
+
+perf(ir): infer record immutability and hold immutable all-scalar records by value
+- Merge pull request #913 from Lin-Language/fix/arrayallocfilled-sum-fill
+
+fix(codegen): arrayAllocateFilled with a sum-node fill stores keep-packed slots
+- Merge remote-tracking branch 'origin/master' into fix/885-copy-tailcall-leaks-wt
+- Merge remote-tracking branch 'origin/master' into fix/577-anon-spec-literals
+- Merge pull request #915 from Lin-Language/fix/577-anon-spec-literals
+
+fix(ir): no leak reading a union field through an anon-record param specialisation (#577 item 3)
+- Merge remote-tracking branch 'origin/master' into fix/885-copy-tailcall-leaks-wt
+- Merge pull request #916 from Lin-Language/fix/885-copy-tailcall-leaks
+
+fix(ir): a heap all-scalar record a tail call stores into a parameter slot is released
+- Merge origin/master into perf/883-stage2
+- Merge pull request #918 from Lin-Language/perf/883-stage2
+
+perf(codegen): unchecked element reads of provably packed sum arrays
+- Merge remote-tracking branch 'origin/master' into perf/884-typed-closure-entry
+- Merge remote-tracking branch 'origin/master' into fix/917-tailcall-cell-leak
+- Merge pull request #921 from Lin-Language/fix/917-tailcall-cell-leak
+
+fix(ir): the cells of captured vars are released ahead of a self tail call
+- Merge remote-tracking branch 'origin/master' into perf/884-typed-closure-entry
+- Merge remote-tracking branch 'origin/master' into fix/917-open-record-read-leak
+- Merge origin/master into fix/917-open-record-read-leak
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge pull request #922 from Lin-Language/fix/917-open-record-read-leak
+
+fix(ir): reading a record-typed field of an open record is a fresh read
+- Merge remote-tracking branch 'origin/master' into perf/884-typed-closure-entry
+- Merge remote-tracking branch 'origin/master' into fix/919-int32-param-null
+- Merge remote-tracking branch 'origin/master' into fix/919-int32-param-null
+- Merge pull request #923 from Lin-Language/fix/919-int32-param-null
+
+fix(lower): pass alias-typed params of forward-declared callees unboxed (#919)
+- Merge branch 'fix/917-tailcall-cell-leak' into ci/asan-leak-detection-everywhere
+- Merge remote-tracking branch 'origin/master' into ci/asan-leak-detection-everywhere
+- Merge pull request #924 from Lin-Language/ci/asan-leak-detection-everywhere
+
+ci: run the stdlib/examples and adversarial ASan steps with leak detection on
+- Merge remote-tracking branch 'origin/master' into perf/884-seal-audit
+- Merge remote-tracking branch 'origin/master' into perf/884-seal-audit
+- Merge pull request #927 from Lin-Language/perf/884-seal-audit
+
+perf(array): specialise sort, reverse, unique, take, drop, filter, slice and chunk over record arrays
+- Merge remote-tracking branch 'origin/master' into perf/884-typed-closure-entry
+- Merge branch 'master' into perf/884-typed-closure-entry
+- Merge branch 'master' into perf/884-typed-closure-entry
+- Merge remote-tracking branch 'origin/perf/884-typed-closure-entry' into perf/884-typed-closure-entry
+- Merge remote-tracking branch 'origin/master' into perf/884-groupby-typed
+- Merge remote-tracking branch 'origin/master' into perf/884-groupby-typed
+- Merge origin/master into perf/884-groupby-typed
+- Merge origin/master into perf/884-groupby-typed
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__analytics__analytics.txt
+#	benchmarks/ir-snapshots/micro_sealed_array_passthrough.txt
+#	crates/lin/tests/integration_topics/arrays.rs
+- Merge remote-tracking branch 'origin/perf/884-groupby-typed' into perf/884-groupby-typed
+- Merge pull request #926 from Lin-Language/perf/884-groupby-typed
+
+perf(array): groupBy keeps record groups typed end to end
+- Merge origin/master into perf/884-typed-closure-entry
+- Merge pull request #925 from Lin-Language/perf/884-typed-closure-entry
+
+perf(closures): typed closure entry for packed-record parameters
+- Merge pull request #932 from Lin-Language/chore/bench-500ms
+
+chore(bench): run every compare workload for at least 500 ms
+- Merge pull request #935 from Lin-Language/fix/928-stray-bracket-params
+
+fix(parse): reject stray delimiters in function parameter lists (#928)
+- Merge remote-tracking branch 'origin/master' into perf/920-literal-unions
+- Merge remote-tracking branch 'origin/master' into perf/920-literal-unions
+- Merge pull request #934 from Lin-Language/perf/920-literal-unions
+
+perf(ir): hold integer- and string-literal unions as Int32 / String (ADR-148)
+- Merge pull request #937 from Lin-Language/fix/931-callback-return-diag
+
+fix(check): explain callback return-type mismatches, show aliases by name, hint flatMap (#931)
+- Merge pull request #940 from Lin-Language/fix/894-fmt-strings
+
+fix(fmt): keep string literals as written (#894)
+- Merge pull request #943 from Lin-Language/fix/520-rc-cleanups
+
+refactor(ir): share the scalar release predicate with codegen; assert the map-store borrow (#520)
+- Merge remote-tracking branch 'origin/master' into docs/spec-memory-current
+- Merge pull request #945 from Lin-Language/perf/486-const-field-names
+
+perf(codegen): record field names are compile-time constants in descriptors (#486)
+- Merge remote-tracking branch 'origin/master' into docs/spec-memory-current
+- Merge remote-tracking branch 'origin/master' into docs/decisions-performance-rewrite
+- Merge origin/master (ADR-148) into docs/decisions-performance-rewrite
+- Merge pull request #942 from Lin-Language/fix/527-reproject-worklist
+
+fix(codegen): deep reprojection uses a worklist, not recursion (#527)
+- Merge pull request #946 from Lin-Language/fix/892-fault-locations
+
+fix(codegen): runtime faults report file:line:col (#892)
+- Merge remote-tracking branch 'origin/master' into docs/decisions-performance-rewrite
+- Merge origin/master into fix/891-array-index
+- Merge pull request #941 from Lin-Language/fix/891-array-index
+
+fix(check): reject non-integer array indexes (#891)
+- Merge origin/master into fix/930-range-step-zero
+
+# Conflicts:
+#	crates/lin/tests/integration.rs
+- Merge pull request #938 from Lin-Language/fix/930-range-step-zero
+
+fix(range): range with step 0 faults (#930)
+- Merge remote-tracking branch 'origin/master' into docs/decisions-performance-rewrite
+- Merge pull request #947 from Lin-Language/docs/decisions-performance-rewrite
+
+docs: restructure DECISIONS.md (language design) and PERFORMANCE.md (optimisation catalogue + benchmarking)
+- Revert "Merge pull request #947 from Lin-Language/docs/decisions-performance-rewrite"
+
+This reverts commit 9ed5f45661fe8df7ea981f634c15b40e39520ac1, reversing
+changes made to b9717f72921a8cb052bc5f9f149a3efaad9a34d1.
+- Merge pull request #957 from Lin-Language/revert/947
+
+Revert "docs: restructure DECISIONS.md and PERFORMANCE.md" (#947)
+- Merge remote-tracking branch 'origin/master' into docs/spec-memory-current
+- Merge remote-tracking branch 'origin/master' into feat/897-strip-indent
+- Merge pull request #939 from Lin-Language/feat/897-strip-indent
+
+feat(string): add stripIndent and stripMargin (#897)
+- Merge pull request #955 from Lin-Language/fix/951-952-ffi-string
+
+fix: lin.h LinString layout and String return on foreign fns (#951, #952)
+- Merge origin/master into docs/spec-memory-current (#939, #955)
+- Merge branch 'master' into fix/893-test-fault
+- Merge branch 'master' into fix/893-test-fault
+- Merge branch 'fix/893-test-fault' of github.com:Lin-Language/Lin into fix/893-test-fault
+- Merge pull request #944 from Lin-Language/fix/893-test-fault
+
+fix(test): a runtime fault fails only the running test (#893)
+- Merge remote-tracking branch 'origin/master' into docs/spec-memory-current
+- Merge pull request #954 from Lin-Language/fix/950-timeout-error
+
+fix: timeout is typed Promise<T | Null> to match runtime (#950)
+- Merge remote-tracking branch 'origin/master' into docs/spec-memory-current
+- Merge origin/master; timeout is Promise<T | Null> (#954)
+- Merge remote-tracking branch 'origin/master' into fix/929-numeric-fold-generic
+- Merge branch 'master' into fix/929-numeric-fold-generic
+- Merge remote-tracking branch 'origin/fix/929-numeric-fold-generic' into fix/929-numeric-fold-generic
+- Merge origin/master into fix/929-numeric-fold-generic
+
+# Conflicts:
+#	benchmarks/ir-snapshots/micro_sortby_minby.txt
+- Merge pull request #936 from Lin-Language/fix/929-numeric-fold-generic
+
+fix(stdlib)!: sum/product reject non-numeric element types (#929)
+- Merge origin/master into fix/949-bool-null-and
+
+# Conflicts:
+#	crates/lin/tests/integration.rs
+- Merge pull request #953 from Lin-Language/fix/949-bool-null-and
+
+fix: Boolean | Null operand of && / || segfaults on null (#949)
+- Merge remote-tracking branch 'origin/master' into docs/spec-memory-current
+- Merge remote-tracking branch 'origin/master' into docs/adr-renumber
+- Merge pull request #958 from Lin-Language/docs/adr-renumber
+
+docs: renumber DECISIONS.md to language-design ADRs only; PERFORMANCE.md becomes the optimisation catalogue (redo of #947)
+- Merge origin/master (#958 ADR renumbering) into docs/spec-memory-current
+- Merge pull request #948 from Lin-Language/docs/spec-memory-current
+
+docs: bring SPECIFICATION.md and MEMORY_MANAGEMENT.md up to date with the compiler
+
+### Performance
+
+- Run the full post-lowering pass pipeline on imported modules
+- **ir**: Infer record immutability whole-program (#885, ADR-146)
+- **ir**: Hold immutable all-scalar records and sums by value (#885, ADR-147)
+- **bench**: Parallel uses % for the parity test, like the other ports
+- **codegen**: Array writes are positive-only
+- **codegen**: Pairs merge as scalars, static `is` on unions, records enter a pair without a box
+- **codegen**: One runtime release call per pair release site
+- **closures**: Typed closure entry for packed-record parameters
+- **codegen**: Unchecked element reads of index-only module sum-array literals
+- **codegen**: Trust element reads of sum arrays built by map/push, locals, and read-only callees
+- **closures**: Release a closure with a plain count above one inline
+- **array**: Sort, reverse, unique, take, drop, filter, slice and chunk specialise over record arrays
+- **array**: GroupBy keeps record groups typed end to end
+- **ir**: Hold integer- and string-literal unions as Int32 / String after checking (WIP, #920)
+- **ir**: ADR-148 and docs for literal-union erasure; re-bank snapshots
+- **codegen**: Record field names are compile-time constants in descriptors (#486)
+- **stdlib**: Number[] product seeds without slicing (#929)
+
+### Refactor
+
+- One post-lowering pass pipeline for the entry module and imports
+- Name the closure release guard
+- **ir**: Share the scalar release predicate with codegen; assert the map-store borrow (#520)
 ## [2.0.0](https://github.com/Lin-Language/Lin/compare/v1.3.0...v2.0.0) - 2026-12-13
 
 ### Bug Fixes
@@ -484,6 +836,7 @@ Claude-Session: https://claude.ai/code/session_0162eiCfzQqRZueLaDgeX2UP
 - **lower**: Sum values bound by array patterns, boxed-scrutinee sum children and val destructuring ...rest over a sum (#709)
 - **mono**: A reassigned var's closures are frozen with its initial value (#728)
 - **lower**: A recursive record array assigned to a same-shape alias is converted, not copied (#701)
+- **install**: Treat liblin_runtime_shared.a as optional so master's install.sh works with v1.3.0
 
 ### Documentation
 
@@ -2675,6 +3028,9 @@ fix(mono): closures escaping an anon-record specialisation through a var or a re
 - Merge pull request #877 from Lin-Language/fix/701-recursive-alias-array
 
 fix(lower): a recursive record array assigned to a same-shape alias is converted, not copied (#701)
+- Merge pull request #160 from Lin-Language/release/next
+
+chore: release v2.0.0
 
 ### Performance
 
