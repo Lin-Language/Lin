@@ -167,7 +167,7 @@ fn check_union_exhaustiveness(
 
     // Collect all types that are explicitly covered by `is T` arms.
     let covered: Vec<&Type> = arms.iter().filter_map(|a| {
-        // `TypeCheckDeep` (ADR-035, `is <ObjectType>`) covers its variant exactly like `TypeCheck`.
+        // `TypeCheckDeep` (ADR-034, `is <ObjectType>`) covers its variant exactly like `TypeCheck`.
         match &a.pattern {
             TypedMatchPattern::Is(TypedPattern::TypeCheck(ty, _)) => Some(ty),
             TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(ty, _, _)) => Some(ty),
@@ -189,7 +189,7 @@ fn check_union_exhaustiveness(
     };
 
     // `is Error` desugars to a value-constrained object pattern `{ "type": "error", .. }`
-    // (ADR-031), so it is NOT a `TypeCheck` arm. Recognise it here so it counts as covering the
+    // (ADR-004), so it is NOT a `TypeCheck` arm. Recognise it here so it counts as covering the
     // `Error` object variant of a `T | Error` union; otherwise a `match | is T | is Error`
     // would be reported non-exhaustive.
     let covers_error = arms.iter().any(|a| {
@@ -206,7 +206,7 @@ fn check_union_exhaustiveness(
     // arm to the variant by its discriminant VALUE instead, which is depth-insensitive and the
     // sound identity for a tagged sum. Only used when every variant carries a DISTINCT StrLit at a
     // shared key (`union_discriminant_key`); otherwise we keep the conservative structural check.
-    // A `Null` member (`Expr | Null`, ADR-099) carries no discriminant and is covered by `is Null`
+    // A `Null` member (`Expr | Null`, PERFORMANCE.md § Nullable sums) carries no discriminant and is covered by `is Null`
     // structurally, so it does not disqualify the key of the record members.
     let non_null: Vec<Type> = variants.iter().filter(|v| !matches!(v, Type::Null)).cloned().collect();
     let discriminant_key = union_discriminant_key(&non_null);
@@ -485,7 +485,7 @@ fn variant_discriminant(ty: &Type, key: &str) -> Option<String> {
 }
 
 /// True if `p` is the desugared `is Error` pattern: an object pattern that constrains the
-/// `"type"` field to the literal `"error"` (ADR-031).
+/// `"type"` field to the literal `"error"` (ADR-004).
 fn is_error_pattern(p: &TypedPattern) -> bool {
     if let TypedPattern::Object { fields, .. } = p {
         fields.iter().any(|f| {

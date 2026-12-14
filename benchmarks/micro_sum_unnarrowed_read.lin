@@ -1,6 +1,6 @@
-// Micro: reading sum fields WITHOUT matching first (issue #87 stage 3, ADR-101): `e["id"]` (a field
+// Micro: reading sum fields WITHOUT matching first (issue #87 stage 3, PERFORMANCE.md § Nullable record fields in sums): `e["id"]` (a field
 // every variant carries) and `e["l"]` / `e["x"]` (children some variants carry) on an un-narrowed
-// `Ex | Null`. Builds a depth-16 tree and walks it 20 times. Before ADR-101 each read materialized
+// `Ex | Null`. Builds a depth-16 tree and walks it 20 times. Before PERFORMANCE.md § Nullable record fields in sums each read materialized
 // the receiver's whole subtree into a map to look one key up (O(subtree) per read).
 import { print } from "std/io"
 import { for, range } from "std/iter"

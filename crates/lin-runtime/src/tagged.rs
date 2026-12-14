@@ -29,7 +29,7 @@ use std::alloc::{Layout, alloc};
 //     Float32 scalar (payload = the f32 bits in the low 32 bits, exact — no rounding). Boxed
 //     Float64 scalars are TAG_FLOAT64 with an f64-bits payload. Display formats a TAG_FLOAT32 at
 //     f32 precision (`0.1`); every numeric consumer widens it exactly via `tagged_as_f64`.
-//   TAG_PROMISE — `*LinPromise`, ATOMIC refcount (ADR-103); the last release frees it and its result.
+//   TAG_PROMISE — `*LinPromise`, ATOMIC refcount (ADR-041); the last release frees it and its result.
 //   TAG_HANDLE — opaque runtime handle (header `{ kind, rc }`): a thread pool is atomically refcounted
 //     (the last release shuts its queue down); a worker is refcounted too (the last release closes it without joining, then frees it);
 //     a compiled regex likewise (the last release frees the pattern).
@@ -221,7 +221,7 @@ pub unsafe extern "C" fn lin_box_function(p: *mut u8) -> *mut u8 {
     alloc_tagged(TAG_FUNCTION, p as u64)
 }
 
-/// Box a `LinMap*` (the typed index-signature container, ADR-055) as a TaggedVal(TAG_MAP).
+/// Box a `LinMap*` (the typed index-signature container, ADR-026) as a TaggedVal(TAG_MAP).
 #[no_mangle]
 pub unsafe extern "C" fn lin_box_map(p: *mut u8) -> *mut u8 {
     alloc_tagged(TAG_MAP, p as u64)
@@ -369,7 +369,7 @@ pub unsafe extern "C" fn lin_tagged_int_fits(p: *const u8, kind: u32) -> u8 {
     (v >= lo && v <= hi) as u8
 }
 
-/// What an `AnyVal` value must be to cross into a concretely typed slot (ADR-143, #536). The
+/// What an `AnyVal` value must be to cross into a concretely typed slot (ADR-009, #536). The
 /// generated code tests the target's primary tag inline and only calls [`lin_anyval_expect`] when
 /// that test fails, so these codes name the slow-path rule, not the tag.
 pub const ANYVAL_EXPECT_INT8: u32 = 0;
@@ -414,7 +414,7 @@ fn anyval_kind_name(tag: u8) -> &'static str {
     }
 }
 
-/// The slow path of the checked `AnyVal` -> concrete boundary (ADR-143, #536). Returns when the
+/// The slow path of the checked `AnyVal` -> concrete boundary (ADR-009, #536). Returns when the
 /// boxed value `p` is a valid `expect` value even though its tag is not the target's primary tag
 /// (an integer of another width that fits, any number for a float, a packed record for an
 /// object); otherwise raises a runtime fault naming the target type `expected` and the value's
@@ -722,7 +722,7 @@ unsafe fn sort_elem(arr: *const crate::array::LinArray, i: usize) -> TaggedVal {
 
 /// The `sortBy` key comparison (std/array, via a `lin-runtime` FFI import). Returns -1, 0 or 1.
 /// Only READS its operands (no retain/release; both are borrowed). A consistent total order over
-/// every runtime value (ADR-127):
+/// every runtime value (ADR-031):
 ///   - primitive numbers exactly by value (Int/Float mix with no f64 rounding); NaN after every
 ///     other number,
 ///   - `BigInt`s by value among themselves, `Decimal`s by value among themselves,
@@ -816,7 +816,7 @@ unsafe fn sort_perm_uniform_numeric(views: &[TaggedVal]) -> Option<Vec<u32>> {
 
 /// `sortBy` permutation (std/array, via a `lin-runtime` FFI import): the stable ascending order of the
 /// indices `0..keys.len()` by `keys[i]`, as a fresh flat `Int32[]`. Orders with `lin_tagged_sort_cmp`
-/// (ADR-127) over borrowed views of the keys, so there is no closure call or allocation per comparison.
+/// (ADR-031) over borrowed views of the keys, so there is no closure call or allocation per comparison.
 /// `keys` is the raw key array (the stdlib declares the parameter as `AnyVal[]`, so the caller creates no
 /// union box that it would have to release); it is only read. Faults on a null array and on a packed
 /// record-element key array, which has no key order (object keys are rejected at the `sortBy` call site; reaching one here must not
@@ -1207,7 +1207,7 @@ pub(crate) fn is_scalar_tag(tag: u8) -> bool {
 }
 
 /// Public wrapper for release_tagged_payload, used by map.rs (the typed-map container reuses the
-/// exact object value RC discipline; see ADR-055).
+/// exact object value RC discipline; see ADR-026).
 #[inline(always)]
 pub unsafe fn release_tagged_payload_pub(tv: &TaggedVal) {
     if !is_scalar_tag(tv.tag) {
@@ -1463,7 +1463,7 @@ mod cache_tests {
         }
     }
 
-    // Regression: the combinator element-reclaim leak (ADR-063 Stage 3b read path). `for`/`while`/
+    // Regression: the combinator element-reclaim leak (PERFORMANCE.md § Representation is determined by the type Stage 3b read path). `for`/`while`/
     // `reduce` over a heap-bearing tagged array read each element via `lin_array_get_tagged`, which
     // returns a fresh box WITH its inner heap payload RETAINED (+1). The old reclaim freed only the
     // box SHELL (`lin_tagged_free_box_if_distinct`), leaking the retained inner of every heap element

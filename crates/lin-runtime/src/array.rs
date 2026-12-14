@@ -7,7 +7,7 @@ use std::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
 /// elem_tag == TAG_INT32/INT64/FLOAT32/FLOAT64 → flat scalar elements (raw T-sized layout).
 /// elem_tag == 0xFE (SEALED_ARRAY_TAG) → inline contiguous HEADER-LESS sealed-record payloads of
 ///   `elem_stride` bytes each, with `elem_desc` the heap-only field descriptor (sealed-records Stage
-///   3) and `elem_named_desc` the NAMED full-field descriptor (ADR-063 Stage 3b mechanism (i),
+///   3) and `elem_named_desc` the NAMED full-field descriptor (PERFORMANCE.md § Representation is determined by the type Stage 3b mechanism (i),
 ///   read only by the boxed materialize-on-read path). For ALL other tags
 ///   `elem_stride`/`elem_desc`/`elem_named_desc` are 0/NULL and unused (never read).
 ///
@@ -31,7 +31,7 @@ pub struct LinArray {
     pub elem_desc: *const u8,
     /// NAMED full-field descriptor (`lin_runtime::sealed` NamedDesc layout): EVERY field with its
     /// name + offset + kind, used ONLY by `lin_array_get_tagged`'s 0xFE materialize-on-read branch
-    /// (ADR-063 mechanism (i)). NULL when the array is not a sealed-record array.
+    /// (PERFORMANCE.md § Representation is determined by the type mechanism (i)). NULL when the array is not a sealed-record array.
     pub elem_named_desc: *const u8,
     /// Generated element-drop loop `void(slots: *mut *mut u8, len: u64)` of a pointer-backed (0xFD)
     /// record array whose element type was static where it was allocated, or NULL (runtime-built
@@ -148,7 +148,7 @@ pub unsafe fn lin_array_clone_flat(src: *const LinArray) -> *mut LinArray {
 }
 
 /// Build a FLAT scalar array of element-tag `elem_tag` from `len` raw i64 keys, narrowing each
-/// key to the element's width. Used by `lin_keys_flat` (ADR-086, revised): an Int-keyed map's
+/// key to the element's width. Used by `lin_keys_flat` (ADR-026, revised): an Int-keyed map's
 /// keys are stored as i64, but a statically `K[]`-typed (e.g. `UInt8[]`) consumer reads a FLAT
 /// width-K array. `elem_tag` MUST be one of the integer flat tags (TAG_INT8/UINT8/…/INT64/UINT64);
 /// `flat_elem_size_align` selects the element byte width and the data buffer is freed by
@@ -250,7 +250,7 @@ pub unsafe extern "C" fn lin_array_release(arr: *mut LinArray) {
     }
     // Frozen (immortal) arrays carry a saturated refcount and must never be freed or
     // decremented — they are deep-frozen, shared read-only across threads, and program-lifetime
-    // (Frozen<T>, ADR-030). The read-only guard makes retain/release no-ops, so concurrent reads
+    // (Frozen<T>, ADR-044). The read-only guard makes retain/release no-ops, so concurrent reads
     // of a frozen graph from N threads never write the refcount → race-free with non-atomic RC.
     debug_assert!((*arr).refcount > 0, "lin_array_release: refcount underflow (double free)");
     crate::string::rc_dec_then!(arr as *mut u32, {
@@ -519,7 +519,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_elem_fault(out: *mut LinArray, 
 }
 
 /// `lin_sealed_ptr_array_alloc` with the heap descriptor supplied by a caller that already has it
-/// (a runtime-built `R[]` FFI result, ADR-139), skipping the memoised derivation.
+/// (a runtime-built `R[]` FFI result, PERFORMANCE.md § Runtime-built records), skipping the memoised derivation.
 pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
     if (initial_cap as i64) < 0 {
         crate::fault::runtime_fault(&format!("Runtime error: array length {} is negative", initial_cap as i64));
@@ -736,7 +736,7 @@ pub unsafe extern "C" fn lin_sealed_ptr_array_to_tagged(arr: *const LinArray) ->
         }
         debug_assert!(
             (*slot).tag == TAG_RECORD || (*slot).tag == TAG_NULL,
-            "record element must be TAG_RECORD, never TAG_MAP (ADR-088)"
+            "record element must be TAG_RECORD, never TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps)"
         );
     }
     (*out).len = len;
@@ -773,7 +773,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_to_tagged(
 /// (TAG_RECORD[]). Dispatches on `elem_tag` at runtime — safe to call on either representation.
 /// Used by codegen's `sealed_array_to_tagged` for container-sourced arrays whose repr is unknown.
 ///
-/// INVARIANT (ADR-088): every element of the output array carries TAG_RECORD, never TAG_MAP.
+/// INVARIANT (PERFORMANCE.md § Records are never string-keyed maps): every element of the output array carries TAG_RECORD, never TAG_MAP.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sealed_any_to_tagged(arr: *const LinArray) -> *mut LinArray {
     crate::repr_verify::repr_note("lin_sealed_any_to_tagged");
@@ -793,7 +793,7 @@ pub unsafe extern "C" fn lin_sealed_any_to_tagged(arr: *const LinArray) -> *mut 
                 let slot = (*out).data.add(i as usize);
                 debug_assert!(
                     (*tv).tag == crate::tagged::TAG_RECORD || (*tv).tag == crate::tagged::TAG_NULL,
-                    "record element must be TAG_RECORD, never TAG_MAP (ADR-088)"
+                    "record element must be TAG_RECORD, never TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps)"
                 );
                 std::ptr::copy_nonoverlapping(tv as *const u8, slot as *mut u8, std::mem::size_of::<crate::tagged::TaggedVal>());
                 // Free the box shell — the 16 bytes were copied into the slot; the inner ref
@@ -928,7 +928,7 @@ pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *co
     }
     // A FLAT scalar destination (`elem_tag` a scalar `TAG_*`): its slots are raw 1-8 byte values,
     // not 16-byte tagged elements, so the tagged write below would overflow the buffer. It is
-    // reached when an `AnyVal` array is handed to a typed push (`push(anyval, record)`, ADR-143).
+    // reached when an `AnyVal` array is handed to a typed push (`push(anyval, record)`, ADR-009).
     // Convert like the dynamic push does, then drop the moved-in reference (a flat slot keeps
     // only a scalar).
     if flat_elem_size_align((*arr).elem_tag).0 != std::mem::size_of::<LinArrayElem>() {
@@ -1614,7 +1614,7 @@ pub unsafe extern "C" fn lin_array_length(arr: *const LinArray) -> i64 {
 /// only when the box actually holds an Array (TAG_ARRAY); for any other runtime kind (Object,
 /// String, Null, scalar, …) it returns 0, so the combinator iterates ZERO times rather than
 /// misreading the non-array payload as a `LinArray` (a `LinObject`/`LinString` read through the
-/// flat/tagged array element path is undefined behaviour — the docs-builder crash, ADR-044 follow-up).
+/// flat/tagged array element path is undefined behaviour — the docs-builder crash, PERFORMANCE.md § Combinator inlining and fusion follow-up).
 ///
 /// This keeps `for`/`filter` over a statically-`Json` value SOUND when its runtime value isn't an
 /// array (e.g. an `ls()` error object that slipped past a misspelled `isFailure` guard): a no-op
@@ -1704,7 +1704,7 @@ pub unsafe extern "C-unwind" fn lin_array_get_tagged(arr: *const LinArray, idx: 
             );
             debug_assert!(
                 (*out_tv).tag == TAG_RECORD || (*out_tv).tag == TAG_NULL,
-                "record element must be TAG_RECORD, never TAG_MAP (ADR-088)"
+                "record element must be TAG_RECORD, never TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps)"
             );
             return out_tv;
         }
@@ -1720,7 +1720,7 @@ pub unsafe extern "C-unwind" fn lin_array_get_tagged(arr: *const LinArray, idx: 
             let out_tv = crate::tagged::lin_box_record(sptr) as *mut TaggedVal;
             debug_assert!(
                 (*out_tv).tag == TAG_RECORD || (*out_tv).tag == TAG_NULL,
-                "record element must be TAG_RECORD, never TAG_MAP (ADR-088)"
+                "record element must be TAG_RECORD, never TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps)"
             );
             return out_tv;
         }

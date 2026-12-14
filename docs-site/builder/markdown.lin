@@ -8,7 +8,7 @@
 // parser and the renderer stay independent and each block is a plain data record.
 import { split, join, startsWith, endsWith, contains, replaceAll, trim, substring, indexOf, toLower } from "std/string"
 import { append, length, slice, push } from "std/array"
-import { for, concat, while } from "std/iter"
+import { for, while } from "std/iter"
 
 // ---------------------------------------------------------------------------
 // Inline formatting (applied at render time to heading/paragraph/list/quote text)
@@ -67,11 +67,7 @@ val processLinks = (text: String): String =>
       val linkText = before.substring(open + 1, before.length())
       val url = substring(after, 0, close)
       val rest = after.substring(close + 1, after.length())
-      // Bind the recursive result before interpolating: calling processLinks inline
-      // inside the interpolation releases the sibling substring locals early (the same
-      // projection/recursion RC bug recorded in KNOWN_ISSUES.md).
-      val tail = processLinks(rest)
-      "${prefix}<a href=\"${url}\">${linkText}</a>${tail}"
+      "${prefix}<a href=\"${url}\">${linkText}</a>${processLinks(rest)}"
 
 // Inline code spans: wrap `code` in <code>…</code>, escaping the code's content so
 // characters like < and & render verbatim. Done separately from wrapAlternating so the
@@ -508,10 +504,7 @@ export val parseBlocks = (source: String): AnyVal =>
   source.split("\n").for(line => state = parseLine(state, line))
   // Close an unterminated code fence, then flush trailing buffers.
   val finalState = flushBuffers(closeOpenCode(state))
-  // `concat` returns an independent array. Returning the bare projection
-  // `finalState["blocks"]` instead hits a codegen use-after-free: the container is
-  // released before the projected array is cloned for the result (see KNOWN_ISSUES.md).
-  concat([], finalState["blocks"])
+  finalState["blocks"]
 
 // ---------------------------------------------------------------------------
 // Phase 2: render the JSON block model to an HTML fragment

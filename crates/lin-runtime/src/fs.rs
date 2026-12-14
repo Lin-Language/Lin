@@ -28,7 +28,7 @@ unsafe fn make_error_map(msg: &str) -> *mut u8 {
     alloc_tagged(TAG_MAP, map as u64)
 }
 
-/// Build a `fromJson` decode error as an owned `TaggedVal*(Map)` (ADR-031). Shape:
+/// Build a `fromJson` decode error as an owned `TaggedVal*(Map)` (ADR-004). Shape:
 /// `{ "type": "error", "message": <msg>, "path": <path> }`. Returns TAG_MAP.
 pub unsafe fn make_decode_error(msg: &str, path: &str) -> *mut u8 {
     let map = map_set_str(map_set_str(map_set_str(lin_map_alloc(4, 0), "type", "error"), "message", msg), "path", path);
@@ -155,7 +155,7 @@ pub unsafe extern "C" fn lin_fs_is_dir(path: *const u8) -> u8 {
     std::path::Path::new(&path_str).is_dir() as u8
 }
 
-/// A `FileStat | Error` success value (ADR-139): the sealed `FileStat` in the caller's layout,
+/// A `FileStat | Error` success value (PERFORMANCE.md § Runtime-built records): the sealed `FileStat` in the caller's layout,
 /// boxed as `TaggedVal(TAG_RECORD)` (the box takes the struct's only reference).
 unsafe fn make_filestat(
     meta: &std::fs::Metadata,
@@ -196,7 +196,7 @@ unsafe fn make_filestat(
 }
 
 /// File metadata, following symlinks (reports the target). Declared `=> FileStat | Error`, so
-/// (ADR-139) the call passes `FileStat`'s descriptors: on success the result is a boxed sealed
+/// (PERFORMANCE.md § Runtime-built records) the call passes `FileStat`'s descriptors: on success the result is a boxed sealed
 /// `FileStat` (isSymlink always false here), on failure the error object.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_fs_stat(path: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {

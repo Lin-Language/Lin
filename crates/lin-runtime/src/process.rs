@@ -105,7 +105,7 @@ unsafe fn read_string_array(arr: *const u8) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// An `ExecResult | Error` success value (ADR-139): `{ status, stdout, stderr }` in the caller's
+/// An `ExecResult | Error` success value (PERFORMANCE.md § Runtime-built records): `{ status, stdout, stderr }` in the caller's
 /// sealed `ExecResult` layout, boxed as `TAG_RECORD`.
 unsafe fn make_exec_result(status: i32, stdout: &str, stderr: &str, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     use crate::sealed::fv;
@@ -134,7 +134,7 @@ unsafe fn run_to_completion(mut cmd: Command, named_desc: *const u8, heap_desc: 
 
 /// exec: (command: String, args: String[]) => ExecResult | Error.
 /// Runs `command` with `args`, waits, and returns its status + captured stdout/stderr. The call
-/// passes `ExecResult`'s descriptors (ADR-139).
+/// passes `ExecResult`'s descriptors (PERFORMANCE.md § Runtime-built records).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_process_exec(
     command: *const u8,

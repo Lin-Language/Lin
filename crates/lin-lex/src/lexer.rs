@@ -13,7 +13,7 @@ pub struct Lexer {
     brace_depth: usize,
     interp_depth: Vec<usize>,
     /// `//` line comments captured as they are skipped, on a side channel so the token
-    /// stream is byte-identical with or without comments (ADR-025 reversal). Consumed by
+    /// stream is byte-identical with or without comments (ADR-048 reversal). Consumed by
     /// the formatter to re-attach comments after a reformat. See `comments()`.
     comments: Vec<Comment>,
 }
@@ -55,7 +55,7 @@ impl Lexer {
         // Mark each token whose preceding gap (since the previous token ended) contains a
         // source newline. Explicit `Newline` tokens already signal line breaks at the top
         // level; this additionally surfaces breaks that were suppressed inside `()`/`[]`/`{}`
-        // (ADR-003), which the parser needs to keep a line-leading `[`/`(` from gluing onto the
+        // (ADR-001), which the parser needs to keep a line-leading `[`/`(` from gluing onto the
         // previous expression as an index/call. Spans are char offsets into `source`.
         let mut prev_end = 0usize;
         for tok in tokens.iter_mut() {
@@ -187,14 +187,14 @@ impl Lexer {
             return;
         }
         // A line beginning with `??` is a null-coalescing continuation of the previous expression
-        // (ADR-065), exactly like a `&&`/`||` continuation line above. Suppress INDENT/DEDENT so the
+        // (PERFORMANCE.md § Combinator loop emitter, flatMap fusion and devirtualisation), exactly like a `&&`/`||` continuation line above. Suppress INDENT/DEDENT so the
         // `??` glues to the previous logical line instead of opening a block.
         if ch == '?' && self.peek_at(1) == Some('?') {
             return;
         }
         // A line beginning with `.method` is a dot-chain continuation of the previous
         // expression, not a new block (spec §2.2; mirrors the `&&`/`||` suppression above
-        // and ADR-005/013). Suppressing INDENT/DEDENT here keeps the enclosing block's
+        // and ADR-001/013). Suppressing INDENT/DEDENT here keeps the enclosing block's
         // indentation accounting balanced when the chain is bound to a `val` inside a
         // function body (the postfix loop still chains via skip_newlines_and_indent).
         // Restricted to `.` followed by an identifier char so the range/spread `...`
@@ -749,7 +749,7 @@ impl Lexer {
             '^' => TokenKind::Caret,
             '~' => TokenKind::Tilde,
             '?' if self.pos < self.source.len() && self.source[self.pos] == '?' => {
-                // `??` null-coalescing (ADR-065). A lone `?` is left to the Ident catch-all
+                // `??` null-coalescing (PERFORMANCE.md § Combinator loop emitter, flatMap fusion and devirtualisation). A lone `?` is left to the Ident catch-all
                 // below so it stays an unknown-character lex error exactly as today.
                 self.pos += 1;
                 TokenKind::QuestionQuestion
@@ -905,7 +905,7 @@ val y = 2
 
     #[test]
     fn double_question_is_one_token() {
-        // `??` lexes as a single QuestionQuestion (ADR-065), distinct from two unknown `?` chars.
+        // `??` lexes as a single QuestionQuestion (PERFORMANCE.md § Combinator loop emitter, flatMap fusion and devirtualisation), distinct from two unknown `?` chars.
         let toks = tokens("a ?? b");
         let kinds: Vec<_> = toks.iter().map(|t| &t.kind).collect();
         assert!(
@@ -921,7 +921,7 @@ val y = 2
     #[test]
     fn single_question_is_not_double_question() {
         // A lone `?` must NOT produce a QuestionQuestion token (it stays the unknown-char Ident
-        // catch-all, an error the parser reports — no bare `?` operator exists; ADR-065).
+        // catch-all, an error the parser reports — no bare `?` operator exists; PERFORMANCE.md § Combinator loop emitter, flatMap fusion and devirtualisation).
         let toks = tokens("a ? b");
         assert!(
             !toks.iter().any(|t| t.kind == TokenKind::QuestionQuestion),

@@ -1,5 +1,5 @@
 // Micro: stdlib FFI results that are records built by the runtime (regex Match, fs FileStat). The
-// runtime now builds them in the caller's sealed layout (ADR-139) instead of returning AnyVal maps.
+// runtime now builds them in the caller's sealed layout (PERFORMANCE.md § Runtime-built records) instead of returning AnyVal maps.
 import { print } from "std/io"
 import { toString } from "std/string"
 import { length } from "std/array"

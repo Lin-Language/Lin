@@ -21,7 +21,7 @@ import { sleep } from "std/time"
 // and recv only runs after a successful send has buffered the bytes on loopback.
 // Poll a non-blocking listener until accept() yields a connection (or the retry
 // budget is exhausted). Forward-declared at module scope so the self-recursion
-// type-checks (a function-valued `val` is pre-scanned; ADR-012).
+// type-checks (a function-valued `val` is pre-scanned; ADR-024).
 val acceptWithRetry = (lis: Int32, tries: Int32): TcpPeer | Null | Error =>
   val acc = tcpAccept(lis)
   if acc == null && tries > 0 then

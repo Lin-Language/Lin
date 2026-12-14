@@ -34,7 +34,7 @@ Environment variables for `lin build`:
 - `LIN_LAYOUT_FLAGS="<llvm opts>"` — override the LLVM codegen layout options (default `--align-all-functions=6`, only codegen options are supported (help/version/print-* are rejected); keeps benchmark timings independent of where the linker places code; issue #321). `benchmarks/layout-check.sh` measures layout sensitivity
 - `LIN_NO_AVX512=1` — tune the object code for `x86-64-v3` (AVX2) and strip every AVX-512 feature from the host feature list, in both the optimisation pipeline and the object emission. Build a probe with it when you profile with `valgrind --tool=callgrind`: valgrind cannot decode AVX-512, so a binary compiled for an AVX-512 host dies with SIGILL, and `LIN_NO_OPT=1` (the old workaround) changes what is being measured. Not for release builds; it slows vectorisable code.
 - `LIN_SANITIZE=address` — instrument the generated code for AddressSanitizer (`sanitize_address` on every function + the `asan` pass), link with clang `-fsanitize=address` against the mimalloc-free ASan runtime from `scripts/build-asan-runtime.sh` (found relative to cwd, the `lin` executable's repo, or `LIN_ASAN_RUNTIME_LIB`; an explicit `LIN_RUNTIME_LIB` still wins, and a missing ASan runtime fails the build rather than falling back to the normal runtime). Use it to hunt heap use-after-frees (docs/COMPILER.md, Stage 7)
-- `LIN_LINKER=auto|bundled|system` — link with the bundled lld + static-musl toolchain or the system `cc` (default `auto`: bundled when present on Linux, except for `import foreign`/coverage builds). ADR-089.
+- `LIN_LINKER=auto|bundled|system` — link with the bundled lld + static-musl toolchain or the system `cc` (default `auto`: bundled when present on Linux, except for `import foreign`/coverage builds). COMPILER.md § Bundled linker.
 - `LIN_LINK_VERBOSE=1` — print the exact link command and the linker's raw status/stdout/stderr (the user-facing link error is deliberately jargon-free)
 - `LIN_TOOLCHAIN_DIR=<dir>` — location of the bundled toolchain (default `<dir of lin>/toolchain`). It only works with a `lin` built with `--features embedded-lld` (links LLVM 22's lld into lin; needs `liblld-22-dev`). Assemble one with `cargo build -p lin --features embedded-lld && scripts/build-toolchain.sh` (→ `target/lin-toolchain`; needs rustup's musl target and `musl-tools`). The toolchain is stamped for the exact lin + runtime sources it was built with and rejected otherwise. Dev builds don't have one next to `target/debug/lin` (and the test harness sets `LIN_RUNTIME_LIB`, which forces `cc`), so the test suite links with `cc`; the bundled-toolchain integration tests skip unless a fresh toolchain exists (`LIN_REQUIRE_BUNDLED_TOOLCHAIN=1` turns the skip into a failure, as in CI).
 
@@ -42,7 +42,7 @@ New integration tests go in the matching topic module `crates/lin/tests/integrat
 
 CI runs on GitHub Actions (`.github/workflows/ci.yml`): `cargo build`, `cargo test --workspace`, `lin fmt --check` over `stdlib/`/`examples/`/`benchmarks/`, and all non-network `examples/*.lin` on every push.
 
-A source formatter exists: `cargo run -p lin -- fmt <paths>` rewrites `.lin` files to canonical form in place; `lin fmt --check <paths>` verifies without writing (used by CI). It is comment-preserving and AST-faithful — it must never change program meaning, which is enforced by the corpus type-check + run-equivalence gate in the formatter tests (`crates/lin/tests/integration.rs`). See ADR-025 for comment handling.
+A source formatter exists: `cargo run -p lin -- fmt <paths>` rewrites `.lin` files to canonical form in place; `lin fmt --check <paths>` verifies without writing (used by CI). It is comment-preserving and AST-faithful — it must never change program meaning, which is enforced by the corpus type-check + run-equivalence gate in the formatter tests (`crates/lin/tests/integration.rs`). See ADR-048 for comment handling.
 
 ## Releasing
 
@@ -88,29 +88,29 @@ source (.lin)
   → LLVM optimisation passes (default: O2)
   → emit .o object file
   → link with lin-runtime.a → native binary
-    (Linux with bundled toolchain: lld embedded in lin + static musl sysroot; otherwise system cc — ADR-089)
+    (Linux with bundled toolchain: lld embedded in lin + static musl sysroot; otherwise system cc — COMPILER.md § Bundled linker)
 ```
 
 Imports are resolved recursively before the main module is checked. Each imported module is type-checked once and cached in `.lin-cache/` by a key of source hash + import signatures + a compiler build fingerprint (build.rs hash of the front-end/stdlib sources), so a rebuilt compiler never reuses stale entries. If the cache hit is valid, the `TypedModule` is deserialised instead of re-checked. A separate `ModuleSignature` (`.sig` file) records just the exported name→type map; dependents only need that to verify their own usage, not the full IR.
 
 ## Key design choices to be aware of
 
-These are non-obvious and easy to break. Full rationale lives in `docs/DECISIONS.md` — read it before making structural changes.
+These are non-obvious and easy to break. Language-design rationale lives in the ADRs of `docs/DECISIONS.md`; implementation and performance techniques (e.g. tail calls, inline loops, ownership insertion) are described in `docs/PERFORMANCE.md`, and compiler internals (e.g. the interpolation token, the bundled linker) in the design notes of `docs/COMPILER.md`. Read the relevant record before making structural changes.
 
-- **Indentation lexing is suppressed inside `{ }`, `( )`, `[ ]`.** This lets JSON object literals span lines without triggering block parsing. Don't add INDENT/DEDENT logic inside delimiter-balanced spans (ADR-003).
-- **String interpolation is one compound token** (`InterpString(Vec<InterpPart>)`) whose `Expr` parts each carry their own sub-token-stream. The parser recurses into those sub-streams (ADR-004).
-- **Dot-chaining across newlines uses save/restore lookahead** in the parser's postfix loop. Don't aggressively skip newlines — it breaks block structure (ADR-005). After a `Dedent`, postfix `[` and `(` are suppressed but `.` is allowed (ADR-010).
-- **Bare-identifier lambdas (`x => x * 2`) are only recognised in argument position.** `is_bare_lambda()` looks ahead from inside argument parsing (ADR-006).
-- **`val` whose RHS is a function literal is forward-declared** before codegen via a pre-scan, so mutual recursion works between top-level functions (ADR-012). Non-function `val` cannot self-reference (spec §7.3).
-- **TCO uses an alloca/loop transform in codegen.** Direct self-recursive calls in tail position are emitted as jumps back to a `tco_loop` header. Mutual TCO is not implemented (ADR-016, spec §27.3).
-- **`var` is captured by reference** — a heap-allocated mutable slot shared by all closures over the same binding (spec §27.2, ADR-012).
+- **Indentation lexing is suppressed inside `{ }`, `( )`, `[ ]`.** This lets JSON object literals span lines without triggering block parsing. Don't add INDENT/DEDENT logic inside delimiter-balanced spans (ADR-001).
+- **String interpolation is one compound token** (`InterpString(Vec<InterpPart>)`) whose `Expr` parts each carry their own sub-token-stream. The parser recurses into those sub-streams (COMPILER.md § String interpolation token).
+- **Dot-chaining across newlines uses save/restore lookahead** in the parser's postfix loop. Don't aggressively skip newlines — it breaks block structure (ADR-001). After a `Dedent`, postfix `[` and `(` are suppressed but `.` is allowed (ADR-001).
+- **Bare-identifier lambdas (`x => x * 2`) are only recognised in argument position.** `is_bare_lambda()` looks ahead from inside argument parsing (ADR-002).
+- **`val` whose RHS is a function literal is forward-declared** before codegen via a pre-scan, so mutual recursion works between top-level functions (ADR-024). Non-function `val` cannot self-reference (spec §7.3).
+- **TCO uses an alloca/loop transform in codegen.** Direct self-recursive calls in tail position are emitted as jumps back to a `tco_loop` header. Mutual TCO is not implemented (PERFORMANCE.md § Tail calls, spec §27.3).
+- **`var` is captured by reference** — a heap-allocated mutable slot shared by all closures over the same binding (spec §27.2, ADR-024).
 - **Bracket access is safe by default.** Missing object key → `Null`; `Null` propagates through chains; array OOB is a runtime error (spec §6.1).
-- **Prefer generics and named/intersection (`&`) record types over `AnyVal` in `.lin` code.** `AnyVal` is a dynamic escape hatch for genuinely unknowable shapes (untyped wire data, recursive ASTs) — it disables type checking and is a perf cliff (field access on `AnyVal` is an optimisation barrier; typed records inline to a constant slot load). Default to monomorphised generics `<T>` for shape-agnostic code and named records (composed with `&`, ADR-061) for known shapes.
-- **Compiler builtins use `lin_*` names; user-facing names come from stdlib.** All polymorphic primitives (`lin_print`, `lin_for`, `lin_iter`, `lin_length`, `lin_to_string`, `lin_push`, `lin_keys`, and all concurrency: `lin_async` etc.) are dispatched specially in codegen. They are not visible to user code (now ENFORCED in the checker: `lin_*` names resolve only when type-checking a trusted stdlib module — ADR-060). Stdlib files re-export them under their clean names: `std/io` exports `print`, `std/iter` exports the iterable combinators `map`/`filter`/`reduce`/`for`/`range` (and dispatches them on the receiver's type — eager over Array/Iterator, lazy over `Stream`; ADR-051), `std/array` exports array-shaped ops `push`/`length`/`slice`/`sort`/…, `std/object` exports `keys`, `std/string` exports `toString`, `std/async` exports `async`/`await` etc. User code must import them explicitly (ADR-002, ADR-008).
-- **Inline blocks inside parentheses.** Lambdas like `x => val y = x*2; y` passed to `.for(...)` have no INDENT/DEDENT (suppressed by ADR-003). `parse_function_body` detects `val`/`var` as the multi-statement-body signal (ADR-011).
-- **Imports: `std/...` resolves into the embedded stdlib sources; everything else is resolved relative to the importing file's directory with `.lin` appended** (ADR-013). Module init is lazy; cycles within a single init chain are a compile-time error.
-- **`async(f)` thunks must not capture `var` bindings** and must not return `Function` or `Iterator` values. Both are compile-time errors in `lin-check`. The checker tracks mutable global slots separately (`mutable_global_slots`) because global vars are not recorded as captures (ADR-022).
-- **`import foreign "path"` declares external C symbols.** The compiler emits LLVM `declare` directives and passes library paths to the linker (ADR-021). Real FFI calls work only via `lin build`.
+- **Prefer generics and named/intersection (`&`) record types over `AnyVal` in `.lin` code.** `AnyVal` is a dynamic escape hatch for genuinely unknowable shapes (untyped wire data, recursive ASTs) — it disables type checking and is a perf cliff (field access on `AnyVal` is an optimisation barrier; typed records inline to a constant slot load). Default to monomorphised generics `<T>` for shape-agnostic code and named records (composed with `&`, ADR-013) for known shapes.
+- **Compiler builtins use `lin_*` names; user-facing names come from stdlib.** All polymorphic primitives (`lin_print`, `lin_for`, `lin_iter`, `lin_length`, `lin_to_string`, `lin_push`, `lin_keys`, and all concurrency: `lin_async` etc.) are dispatched specially in codegen. They are not visible to user code (now ENFORCED in the checker: `lin_*` names resolve only when type-checking a trusted stdlib module — ADR-032). Stdlib files re-export them under their clean names: `std/io` exports `print`, `std/iter` exports the iterable combinators `map`/`filter`/`reduce`/`for`/`range` (and dispatches them on the receiver's type — eager over Array/Iterator, lazy over `Stream`; ADR-038), `std/array` exports array-shaped ops `push`/`length`/`slice`/`sort`/…, `std/object` exports `keys`, `std/string` exports `toString`, `std/async` exports `async`/`await` etc. User code must import them explicitly (ADR-032, ADR-032).
+- **Inline blocks inside parentheses.** Lambdas like `x => val y = x*2; y` passed to `.for(...)` have no INDENT/DEDENT (suppressed by ADR-001). `parse_function_body` detects `val`/`var` as the multi-statement-body signal (ADR-001).
+- **Imports: `std/...` resolves into the embedded stdlib sources; everything else is resolved relative to the importing file's directory with `.lin` appended** (ADR-033). Module init is lazy; cycles within a single init chain are a compile-time error.
+- **`async(f)` thunks must not capture `var` bindings** and must not return `Function` or `Iterator` values. Both are compile-time errors in `lin-check`. The checker tracks mutable global slots separately (`mutable_global_slots`) because global vars are not recorded as captures (ADR-042).
+- **`import foreign "path"` declares external C symbols.** The compiler emits LLVM `declare` directives and passes library paths to the linker (ADR-047). Real FFI calls work only via `lin build`.
 - **`import foreign "lin-runtime"` is a reserved internal path** used by stdlib files to declare their FFI dependencies on `lin-runtime.a` symbols (e.g. `lin_string_trim`, `lin_fs_read`). The compiler recognises this path, skips normal FFI type validation (to allow Array/Object return types), and doesn't add it to `foreign_lib_paths` (it's always linked). User code cannot use this path meaningfully — the runtime symbols are only accessible through the stdlib wrappers.
 
 ## Adding a language feature
@@ -119,7 +119,7 @@ The typical path:
 
 1. **Tokens** — add `TokenKind` variants in `lin-lex/src/token.rs`, lex them in `lin-lex/src/lexer.rs`. Remember the indentation suppression invariants for new delimiters.
 2. **AST** — add `Expr`/`Stmt`/`Pattern`/`TypeExpr` variants in `lin-parse/src/ast.rs`. Each variant carries its own `Span`. Add a branch in `Expr::span()`.
-3. **Parser** — wire into the `lin-parse/src/parser/` module tree (expressions in `expr.rs`, statements in `stmt.rs`, etc.). For postfix operators, mind the DEDENT suppression rule (ADR-010). For continuation-line constructs, use the `skip_continuation_newline` pattern (ADR-005).
+3. **Parser** — wire into the `lin-parse/src/parser/` module tree (expressions in `expr.rs`, statements in `stmt.rs`, etc.). For postfix operators, mind the DEDENT suppression rule (ADR-001). For continuation-line constructs, use the `skip_continuation_newline` pattern (ADR-001).
 4. **Type checker** — add handling in the `lin-check/src/checker/` module tree (expression inference in `expr.rs`, statements in `stmt.rs`, etc.).
 5. **Codegen** — add handling in the `lin-codegen/src/codegen/` module tree (instruction dispatch in `mod.rs`; intrinsics in `intrinsics.rs`, etc.). If a new runtime intrinsic is needed, add it to `lin-runtime/src/` and declare it in `codegen/runtime.rs`'s `RuntimeFns`.
 6. **Tests** — add an end-to-end test in the matching `crates/lin/tests/integration_topics/<topic>.rs` (never appended to `integration.rs`) and a fixture in `examples/`.
@@ -139,7 +139,7 @@ Make sure it is included in the `docs/STDLIB.md` documentation. Add a test case 
 
 1. `docs/SPECIFICATION.md` — what the language is meant to be.
 2. `docs/STDLIB.md` — specification of the stdlib.
-3. `docs/DECISIONS.md` — every non-obvious implementation choice and why. **Read this before touching the lexer or parser.**
-4. `docs/PERFORMANCE.md` — measured perf/memory characteristics, the path-n learnings, and open levers.
+3. `docs/DECISIONS.md` — the language-design decisions and why; `docs/COMPILER.md` design notes for compiler internals. **Read these before touching the lexer or parser.**
+4. `docs/PERFORMANCE.md` — the benchmarking process, the catalogue of optimisations, measured-negative results and current standing.
 5. `crates/lin/tests/integration.rs` — what currently works end-to-end.
 6. `examples/*.lin` — example programs.

@@ -8,11 +8,11 @@ use crate::typed_ir::*;
 use crate::types::Type;
 
 /// Cost assigned to a non-numeric (or unknown) conversion in the overload numeric tie-break
-/// (ADR-075). Constant across candidates so non-numeric argument positions never drive the ranking —
+/// (ADR-014). Constant across candidates so non-numeric argument positions never drive the ranking —
 /// only numeric widenings (which get smaller, differentiated costs) decide a tie.
 const NEUTRAL_CONV_COST: u32 = 50;
 
-/// Classify a numeric type as `(sign-class, width-rank)` for conversion ranking (ADR-075):
+/// Classify a numeric type as `(sign-class, width-rank)` for conversion ranking (ADR-014):
 /// sign-class 0 = signed int, 1 = unsigned int, 2 = float; width-rank 1..4 by bit width. `None` for
 /// non-numeric types.
 fn numeric_class(t: &Type) -> Option<(u8, u32)> {
@@ -31,7 +31,7 @@ fn numeric_class(t: &Type) -> Option<(u8, u32)> {
     })
 }
 
-/// The cost of converting numeric `arg` into numeric `param` (ADR-075), lower = closer. An exact
+/// The cost of converting numeric `arg` into numeric `param` (ADR-014), lower = closer. An exact
 /// match is 0; a same-signedness widening is cheapest (1 + width gap); a cross-signedness widening or
 /// an int→float conversion costs more. `None` if either type is non-numeric. Used to break overload
 /// ties that subtype specificity leaves unresolved (e.g. `UInt64` vs `Int64` params, which are
@@ -57,7 +57,7 @@ fn numeric_conv_cost(arg: &Type, param: &Type) -> Option<u32> {
 }
 
 /// Render a function type as a readable `(P1, P2) => Ret` signature for overload diagnostics
-/// (ADR-074). Non-function types fall back to their plain display.
+/// (ADR-014). Non-function types fall back to their plain display.
 /// True when `t` mentions a quantified generic parameter (a `TypeVar` numbered from the generic
 /// base, not an inference variable or the Json wildcard).
 fn mentions_quantified_tv(t: &Type) -> bool {
@@ -84,13 +84,13 @@ fn overload_signature(ty: &Type) -> String {
     }
 }
 
-/// Whether an argument type may satisfy a `Number` (numeric-bounded) parameter (ADR-014, reversed).
+/// Whether an argument type may satisfy a `Number` (numeric-bounded) parameter (ADR-008, reversed).
 /// Accepts:
 ///   * a concrete numeric family (the monomorphizable case),
 ///   * a generic/unsolved type var (the bound flows on to the outer specialization, or is zonked to
 ///     a concrete family), AND
-///   * the `Json` wildcard (`TypeVar(u32::MAX)`) — a dynamic `Json` value (ADR-014 §Json policy).
-///     This matches the existing `Json → Int32` scalar coercion (ADR-032): a `Json` argument is
+///   * the `Json` wildcard (`TypeVar(u32::MAX)`) — a dynamic `Json` value (ADR-008 §Json policy).
+///     This matches the existing `Json → Int32` scalar coercion (ADR-009): a `Json` argument is
 ///     ACCEPTED at a `Number` parameter and monomorphizes to the default `Int32` family, unboxing
 ///     unchecked. Previously a DIRECT `Json` (the bare `u32::MAX` marker) was rejected here while a
 ///     `Json` PROJECTION (`config["k"]`, a fresh inference var) slipped past — an inconsistency now
@@ -190,7 +190,7 @@ impl Checker {
         }
     }
 
-    /// `fromJson` special form (ADR-031). `T.fromJson(value)` desugars to a DotCall and
+    /// `fromJson` special form (ADR-004). `T.fromJson(value)` desugars to a DotCall and
     /// `fromJson(T, value)` to a Call; both reach here BEFORE arg0/receiver is inferred as a
     /// value (a type name like `Person` is not a runtime value). Fires only when:
     ///   * the callee/method surface name is `fromJson`, AND
@@ -426,7 +426,7 @@ impl Checker {
     /// then applied PER ARGUMENT to every definitely-stream argument (mirroring the IR's
     /// `move_streamish_arg`), which handles `concat`'s two stream args automatically.
     fn callee_reads_object_as_map(&self, typed_func: &TypedExpr) -> bool {
-        // ADR-090: the read-only std/object wrappers that admit a record / `AnyVal` object into
+        // ADR-026: the read-only std/object wrappers that admit a record / `AnyVal` object into
         // their generic `{ K: V }` param. Keyed on the callee's resolved BINDING SLOT — the import
         // binding itself — so a user generic of the same name, a shadowing local, or an alias
         // (`val ks = keys`) is never admitted: only a DIRECT call of the imported wrapper is.
@@ -434,7 +434,7 @@ impl Checker {
     }
 
     /// Can a `sortBy` key of type `ty` be ordered by the runtime key comparison
-    /// (`lin_tagged_sort_cmp`, ADR-127)? False only for types that DEFINITELY hold an
+    /// (`lin_tagged_sort_cmp`, ADR-031)? False only for types that DEFINITELY hold an
     /// unorderable value: objects/maps, functions, iterators, streams, promises and opaque
     /// handles, including as an array element, or a union none of whose members is orderable.
     /// Type variables
@@ -514,7 +514,7 @@ impl Checker {
     }
 
     /// Seed `subs` with type-parameter bindings obtained by unifying a call's EXPECTED RESULT type
-    /// against the function's DECLARED return type (ADR-085). This is the expected-result-driven
+    /// against the function's DECLARED return type (ADR-017). This is the expected-result-driven
     /// half of generic inference: it pre-binds the type parameters a return-position-only generic
     /// (like `fromEntries<T>(…): { String: T }`) leaves unsolved by the arguments alone, and pins
     /// the result-determined params of an intermediate combinator (`map`'s `U`) so a lambda
@@ -548,7 +548,7 @@ impl Checker {
         // `at<T,D>(…): T | D` / `find(…): T | Null` shape). `collect_type_subs`'s Union arm matches
         // EVERY member against the whole expected actual, so `Int32` expected vs `T | D` would bind
         // BOTH `T = Int32` AND `D = Int32` — collapsing `at(9)`'s sound `Int32 | Null` to bare
-        // `Int32` (ADR-085 must NOT change which params a union return leaves free). A union return
+        // `Int32` (ADR-017 must NOT change which params a union return leaves free). A union return
         // is inherently ambiguous to invert (which member did the expected come from?), so we leave
         // it entirely to the argument-driven path. Containers (`Array`/`Map`/tuple/record) and a
         // single concrete return invert unambiguously and are seeded.
@@ -710,12 +710,12 @@ impl Checker {
         partial: bool,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
-        // Expected-result-type-driven generic inference (ADR-085). CONSUME the stashed expected
+        // Expected-result-type-driven generic inference (ADR-017). CONSUME the stashed expected
         // result type immediately, so it applies ONLY to this (outermost) call and never leaks into
         // the nested argument inference below (each arg goes through `infer_expr` → `infer_call`,
         // which would otherwise re-read it). `None` for a non-directed call — the fallback path.
         let expected_result = self.expected_call_result.take();
-        // fromJson special form: `fromJson(T, value)` (ADR-031). Intercept before the callee
+        // fromJson special form: `fromJson(T, value)` (ADR-004). Intercept before the callee
         // is inferred, since arg0 is a type name, not a value.
         if let Expr::Ident(name, _) = func {
             if name == "fromJson" && !partial && args.len() == 2 {
@@ -727,7 +727,7 @@ impl Checker {
         // Function expression and arguments are not in tail position.
         let prev_tail = self.in_tail_position;
         self.in_tail_position = false;
-        // ADR-074: when the callee names a function overload set, select the overload by argument
+        // ADR-014: when the callee names a function overload set, select the overload by argument
         // types here and pin the callee to the chosen overload's slot. The arg-checking block
         // below then runs unchanged against the selected signature.
         let typed_func = match func {
@@ -765,7 +765,7 @@ impl Checker {
                 // fresh inference var. This must NOT match a *concrete* signature that merely
                 // returns `Json` (`TypeVar(MAX)`), e.g. `(): Json` or `(path: String): Json`:
                 // those have a KNOWN return type (Json) that must flow through the Json→concrete
-                // cast-hole gate (ADR-045), not be freshened into a permissive inference var.
+                // cast-hole gate (ADR-030), not be freshened into a permissive inference var.
                 // The opaque annotation is uniquely identified by having ≥1 param that is the
                 // Json wildcard `TypeVar(MAX)` (a real signature never spells a param as Json's
                 // sentinel — Json params are written `Json`, which is also TypeVar(MAX), but
@@ -844,7 +844,7 @@ impl Checker {
 
                 // First pass: infer non-function arguments to collect TypeVar substitutions.
                 let mut subs = std::collections::HashMap::new();
-                // Expected-result-type-driven seeding (ADR-085). Before inferring any argument,
+                // Expected-result-type-driven seeding (ADR-017). Before inferring any argument,
                 // unify the call's expected result type (if any) with the function's DECLARED
                 // return to pre-bind type parameters (e.g. `fromEntries`'s `T` from the expected
                 // `{ String: UInt32 }`). Those bindings then flow into each parameter's expected
@@ -913,7 +913,7 @@ impl Checker {
                         // A CALL / DOT-CALL argument whose (seeded-substituted) parameter type is now
                         // fully determined (no generic type var left) gets that type pushed down via
                         // `check_expr` so its OWN generic inference is expected-result-driven — the
-                        // prefix-form mirror of the dot-call receiver push (ADR-085). This is what
+                        // prefix-form mirror of the dot-call receiver push (ADR-017). This is what
                         // makes the nested `fromEntries(map(stops, stop => [stop, 100]))` work: the
                         // expected `{ String: UInt32 }` solves `fromEntries`'s `T`, so `map(...)`'s
                         // param becomes the concrete `[String, UInt32][]`, which then drives `map`.
@@ -1061,7 +1061,7 @@ impl Checker {
                         } else if matches!(arg, Expr::If { .. } | Expr::Match { .. } | Expr::Block(..))
                             && !substituted_param.contains_type_var()
                         {
-                            // ADR-143: an `if` / `match` / block argument whose branch is a literal
+                            // ADR-009: an `if` / `match` / block argument whose branch is a literal
                             // with `AnyVal` parts (`use(if c then { "x": j["a"] } else { "x": 2 })`)
                             // infers bottom-up as `{ "x": AnyVal }`. LAST RESORT, like the tuple case:
                             // the bottom-up typing is kept whenever it already fits the param; only
@@ -1109,7 +1109,7 @@ impl Checker {
                         let defer_empty_array_sub = matches!(arg, Expr::Array(elems, _, _) if elems.is_empty())
                             && matches!(param_ty, Type::Array(e) if matches!(**e, Type::TypeVar(id) if id != u32::MAX));
                         // An EMPTY `{}` literal into a generic `{ K: V }` param carries no key/value
-                        // evidence: do not let it seed `K := String, V := AnyVal` (ADR-090) ahead of
+                        // evidence: do not let it seed `K := String, V := AnyVal` (ADR-026) ahead of
                         // the other arguments. It is typed AS the resolved map below.
                         let defer_empty_object_map_sub =
                             matches!(empty_literal_kind(arg), Some(super::helpers::EmptyLiteralKind::Object))
@@ -1286,7 +1286,7 @@ impl Checker {
                     // first-pass deferral: skip re-collecting a literal's Int32 once the slot is bound.
                     let literal_into_bound_tv = matches!(arg, Expr::IntLit(_, None, _))
                         && matches!(&params[i], Type::TypeVar(id) if *id != u32::MAX && subs.contains_key(id));
-                    // An empty `{}` into a generic `{ K: V }` param stays deferred (ADR-090): it
+                    // An empty `{}` into a generic `{ K: V }` param stays deferred (ADR-026): it
                     // must not seed `K`/`V` here either (see `defer_empty_object_map_sub`).
                     let empty_object_into_generic_map =
                         matches!(empty_literal_kind(arg), Some(super::helpers::EmptyLiteralKind::Object))
@@ -1303,7 +1303,7 @@ impl Checker {
                 self.in_tail_position = prev_tail;
 
                 // A bare `AnyVal` argument against a generic tuple param binds its still
-                // unbound type parameters to `AnyVal`, AFTER every other argument (ADR-133).
+                // unbound type parameters to `AnyVal`, AFTER every other argument (ADR-017).
                 for (p, a) in params.iter().zip(typed_args.iter()) {
                     weak_anyval_bind(p, &a.ty(), &mut subs);
                 }
@@ -1339,7 +1339,7 @@ impl Checker {
                     }
                 }
 
-                // Deferred EMPTY `{}` literals into a generic `{ K: V }` param (ADR-090): fall back to
+                // Deferred EMPTY `{}` literals into a generic `{ K: V }` param (ADR-026): fall back to
                 // `K = String, V = AnyVal` only for a type parameter NO other argument bound, then
                 // re-type the literal AS the resolved map, so it is allocated with the right key kind
                 // (an `{ Int32: V }` param gets an Int map, not a String one). Runs for a partial
@@ -1475,7 +1475,7 @@ impl Checker {
                             typed_args[i] = TypedExpr::FloatLit(*v, Type::Float32, *lit_span);
                         }
                     }
-                    // String-literal counterpart (ADR-034): a bare string literal infers to `Str`,
+                    // String-literal counterpart (ADR-010): a bare string literal infers to `Str`,
                     // but a parameter of a closed string-literal union (e.g. `DayOfWeek =
                     // "Monday" | … | "Sunday"`, possibly behind a `Named` alias) accepts it when its
                     // value is one of the members — re-type the argument to that member's `StrLit`
@@ -1498,7 +1498,7 @@ impl Checker {
                     }
                 }
 
-                // Enforce the NUMERIC bound (ADR-014, reversed). A `Number` parameter resolved to a
+                // Enforce the NUMERIC bound (ADR-008, reversed). A `Number` parameter resolved to a
                 // numerically-constrained generic TypeVar; at this call site it is being bound to the
                 // argument's concrete family. That family must be numeric (an `Int*`/`UInt*`/`Float*`),
                 // OR another numeric-constrained / unconstrained generic TypeVar (the bound flows on to
@@ -1528,7 +1528,7 @@ impl Checker {
                     }
                 }
 
-                // Last-resort typing for an EMPTY `{}` / `[]` argument of a GENERIC param (ADR-058
+                // Last-resort typing for an EMPTY `{}` / `[]` argument of a GENERIC param (ADR-012
                 // amendment). After ALL other inference — siblings, int-literal defaults, the
                 // expected-result seed, and every callback (whose annotations bind the shared type
                 // parameter, e.g. `reduce({}, (acc: { String: Int32 }, x) => …)` binds `U`) — a
@@ -1540,7 +1540,7 @@ impl Checker {
                 // already fit (so a `{}` record accumulator keeps its existing typing).
                 self.retype_degenerate_empty_literal_args(args, params, &concrete_params, &subs, &mut typed_args);
 
-                // Contextual integer widening (ADR-096): an arithmetic argument bound for a wider /
+                // Contextual integer widening (ADR-019): an arithmetic argument bound for a wider /
                 // signed integer param computes in the param's type, not at the operands' width.
                 // EXCEPT for arguments to the std/number numeric CAST functions (`toUInt8`..`toUInt64`,
                 // `toInt8`..`toInt64`, `toFloat32/64`): a cast asks for the value of its argument at
@@ -1553,7 +1553,7 @@ impl Checker {
                     }
                 }
                 // A cast argument whose type is still a generic `Number` var (generic body) is pinned
-                // with an identity coercion so the monomorphizer (which re-applies ADR-096 once types
+                // with an identity coercion so the monomorphizer (which re-applies ADR-019 once types
                 // are concrete) recognises it as a cast argument and leaves it narrow.
                 if is_cast {
                     for i in 0..typed_args.len() {
@@ -1597,7 +1597,7 @@ impl Checker {
                 // re-instantiates the generic's OWN type parameters — `depth(if n > 2 then x else
                 // null, n - 1)` inside `<T>(x: T, …)` instantiates `T = T | Null`, and `nest([x],
                 // …)` instantiates `T = T[]`. The callee's `T` is a slot to bind, not a concrete
-                // target, so the rigid rule (ADR-141) must not fire for it, exactly as it does not
+                // target, so the rigid rule (ADR-022) must not fire for it, exactly as it does not
                 // for a call of some OTHER generic (whose parameter ids are not rigid here). The
                 // suspension covers only the compatibility checks below — the arguments were
                 // already typed above, so a rigid misuse INSIDE an argument is still reported.
@@ -1623,14 +1623,14 @@ impl Checker {
                     if super::expr::type_is_streamish(&arg_ty) && param_accepts_stream(param_ty) {
                         continue;
                     }
-                    // A record / `AnyVal` into a generic-keyed `{ K: V }` param (ADR-086/090). It is
+                    // A record / `AnyVal` into a generic-keyed `{ K: V }` param (ADR-026/090). It is
                     // admitted ONLY by std/object's read-only `keys`/`values`/`entries` wrappers,
                     // whose `K`/`V` occur nowhere else in the params, so the value is read through a
                     // `String`-keyed copy (`lin_to_map`) with `K = String, V = AnyVal`. A user generic
                     // could bind `V` from another argument (`<K, V>(m: { K: V }, d: V)`) and read a
                     // record field at the wrong type, so it is rejected — a record is not a map.
                     // A bare empty `{}` literal is an empty map (no fields to misread) and keeps
-                    // its pre-ADR-090 acceptance.
+                    // its pre-ADR-026 acceptance.
                     if super::helpers::is_generic_keyed_map(&params[i])
                         && (matches!(arg_ty, Type::Object { .. }) || arg_ty.is_any_val())
                     {
@@ -1661,7 +1661,7 @@ impl Checker {
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /
                         // `Array(Never)`, the real issue is that the type cannot be inferred —
-                        // the ADR-058 empty-literal annotation requirement. Emit the actionable
+                        // the ADR-012 empty-literal annotation requirement. Emit the actionable
                         // "add a type annotation" diagnostic at the `{}` / `[]` span rather than
                         // a generic argument-mismatch error pointing at an unrelated enclosing call.
                         if let Some(kind) = empty_literal_kind(&args[i]) {
@@ -1690,7 +1690,7 @@ impl Checker {
                 }
 
                 // Mixed numeric families in ONE call of a `Number`-returning function (e.g.
-                // `(a:Number,b:Number)=>a+b` at `add(10, 2.5)`) ARE supported (ADR-014, reversed):
+                // `(a:Number,b:Number)=>a+b` at `add(10, 2.5)`) ARE supported (ADR-008, reversed):
                 // monomorphization specializes `add$Int32_Float64` and re-widens the arithmetic
                 // result to the same family the concrete `(a:Int32,b:Float64)` equivalent produces
                 // (Float64 here). No guard — the previous reject was a workaround for a codegen ABI
@@ -1707,7 +1707,7 @@ impl Checker {
                 // sibling's body produces, so every repr decision agrees.
                 //
                 // SCOPE: skip a DIRECT SELF-recursive call in TAIL position. Such a call is
-                // TAIL-call-optimized (CLAUDE.md / ADR-016: a direct self tail call becomes a
+                // TAIL-call-optimized (CLAUDE.md / PERFORMANCE.md § Tail calls: a direct self tail call becomes a
                 // back-edge), so its return value is never read cross-frame — the value flows
                 // straight into the next iteration's param slot, never through a record-shaped
                 // coercion. Keeping the `Named` result there preserves the Stage-4 escape analysis's
@@ -1813,7 +1813,7 @@ impl Checker {
             }
         };
 
-        // `lin_keys` result-element default (ADR-086, revised). The `lin_keys` intrinsic is typed
+        // `lin_keys` result-element default (ADR-026, revised). The `lin_keys` intrinsic is typed
         // `<K>({ K: V } | {} | AnyVal) => K[]`, where the key var `K` (9170) binds from a
         // concrete-keyed Map argument so `{ UInt8: V }.keys()` yields a `UInt8[]`. When the argument
         // is a RECORD `{}` / `AnyVal` (whose keys are strings) the map arm never matches and `K`
@@ -1831,7 +1831,7 @@ impl Checker {
             }
         }
 
-        // `sortBy` key orderability (ADR-127). The runtime key comparison orders numbers, strings,
+        // `sortBy` key orderability (ADR-031). The runtime key comparison orders numbers, strings,
         // booleans and arrays of those; an object (or other non-orderable) key would compare equal
         // to every other key and silently leave the input order unchanged, so reject it here. Keyed
         // on the import binding's slot, so a user function named `sortBy` is unaffected. A dynamic
@@ -1983,7 +1983,7 @@ impl Checker {
         })
     }
 
-    /// ADR-074: select the overload of `name` to call, given the argument expressions. Returns the
+    /// ADR-014: select the overload of `name` to call, given the argument expressions. Returns the
     /// chosen overload's `(slot, function_type)`. Argument types are obtained by a SPECULATIVE
     /// inference pass that is rolled back (scopes truncated, stream-consumption restored) so the
     /// real arg-checking in `infer_call` runs exactly once with no double side effects. Lambda
@@ -2034,7 +2034,7 @@ impl Checker {
         // An argument that failed inference on its own (e.g. an undefined variable) has a genuine
         // error independent of the overload: if selection can't proceed, report THAT instead of a
         // misleading "no matching overload" (#85).
-        // A record-literal argument is exact (ADR-138): `g({})` fits a `{ "a": Int32 | Null }`
+        // A record-literal argument is exact (ADR-021): `g({})` fits a `{ "a": Int32 | Null }`
         // overload, as it does when the call is not overloaded.
         let arg_exact: Vec<bool> = args.iter().map(Self::is_exact_record_literal).collect();
         match self.select_overload(&candidates, &arg_tys, &arg_exact, partial, name, span) {
@@ -2044,13 +2044,13 @@ impl Checker {
     }
 
     /// Overload applicability of one argument: `arg_compatible`, or for an exact record literal
-    /// (`exact`) the literal rule of ADR-138, so an omitted field may fill an optional parameter field.
+    /// (`exact`) the literal rule of ADR-021, so an omitted field may fill an optional parameter field.
     fn overload_arg_compatible(&self, at: &Type, param: &Type, exact: bool) -> bool {
         self.arg_compatible(at, param)
             || (exact && crate::compat::is_compatible_record_literal(at, param, Some(&self.env), self.lenient_json))
     }
 
-    /// Pure overload-resolution core (ADR-074): pick the unique most-specific applicable candidate.
+    /// Pure overload-resolution core (ADR-014): pick the unique most-specific applicable candidate.
     fn select_overload(
         &self,
         candidates: &[(usize, Type)],
@@ -2074,7 +2074,7 @@ impl Checker {
                     return false;
                 }
                 // A generic candidate is applicable when the args fit its params INSTANTIATED from
-                // the arg types (ADR-090): a `{ K: V }` param is invariant in its key, so the raw
+                // the arg types (ADR-026): a `{ K: V }` param is invariant in its key, so the raw
                 // `{ ?K: ?V }` never matches a concrete `{ UInt8: Float64 }` — the instantiated
                 // `{ UInt8: Float64 }` does. The raw param is still tried first (unchanged
                 // behaviour for every non-generic / already-matching candidate).
@@ -2222,7 +2222,7 @@ impl Checker {
         if winners.len() == 1 {
             return Ok((**winners[0]).clone());
         }
-        // ADR-075: numeric-conversion tie-break. Subtype specificity leaves some numeric overloads
+        // ADR-014: numeric-conversion tie-break. Subtype specificity leaves some numeric overloads
         // unresolved because their parameter types are mutually incomparable (e.g. `UInt64` and
         // `Int64` — a narrower value widens into both). Rank the remaining applicable candidates by
         // how cheaply each argument converts to its parameter: a candidate wins if its conversions
@@ -2376,7 +2376,7 @@ impl Checker {
         partial: bool,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
-        // Expected-result-type-driven generic inference (ADR-085). CONSUME the stashed expected
+        // Expected-result-type-driven generic inference (ADR-017). CONSUME the stashed expected
         // result type immediately so it applies ONLY to this dot-call and never leaks into nested
         // (argument/receiver) inference. Used both to pre-seed type-parameter substitutions and to
         // derive an expected type for the RECEIVER call (propagating through method chains).
@@ -2409,7 +2409,7 @@ impl Checker {
             }
         }
 
-        // fromJson special form: `T.fromJson(value)` (ADR-031). Intercept before the receiver
+        // fromJson special form: `T.fromJson(value)` (ADR-004). Intercept before the receiver
         // is inferred as a value, since `T` is a type name, not a runtime value.
         if method == "fromJson" && !partial {
             if let Some(arg_exprs) = args {
@@ -2427,13 +2427,13 @@ impl Checker {
         // callee-resolution path (`infer_call`). Cluster 3 (docs/COMPILER_COHERENCE.md): this
         // collapses the hand-mirrored second copy of the call rule that historically drifted out of
         // sync -- bug #4 (the dot-call capture drop, fixed in 0fc257a3) was one such forgotten rule.
-        // Every rule `infer_call` runs (overload selection ADR-074, expected-result seeding +
-        // receiver-push ADR-085, literal-representation adoption, numeric-bound enforcement,
+        // Every rule `infer_call` runs (overload selection ADR-014, expected-result seeding +
+        // receiver-push ADR-017, literal-representation adoption, numeric-bound enforcement,
         // stream-arg affine consume + combinator retyping, method-name span colouring and capture
         // recording via `infer_ident`) now applies to the dot form FOR FREE, with no second body to
         // maintain.
         //
-        // ADR-085 receiver-push preservation: the receiver becomes arg 0 of the synthesized call.
+        // ADR-017 receiver-push preservation: the receiver becomes arg 0 of the synthesized call.
         // `infer_call` seeds type-param substitutions from the expected result against the method's
         // declared return BEFORE inferring any argument; then, for a `Call`/`DotCall` arg whose
         // substituted parameter is fully determined, it pushes that type down via `check_expr` (the
@@ -2455,7 +2455,7 @@ impl Checker {
             )
             .collect();
         let synthetic_func = Expr::Ident(method.to_string(), method_span);
-        // Re-stash the expected result so `infer_call` consumes it for ADR-085 seeding/push (it was
+        // Re-stash the expected result so `infer_call` consumes it for ADR-017 seeding/push (it was
         // `take`n at the top of this fn to keep it out of the early special-form paths above).
         self.expected_call_result = expected_result;
         self.infer_call(&synthetic_func, &synthetic_args, partial, span)

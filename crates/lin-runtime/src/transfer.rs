@@ -1,4 +1,4 @@
-//! Transfer-by-deep-copy for crossing a thread boundary (ADR-027, Option C).
+//! Transfer-by-deep-copy for crossing a thread boundary (ADR-041, Option C).
 //!
 //! When a value or a thunk's captured environment crosses into another OS thread, Lin
 //! copies it so each thread owns a private, disjoint object graph — refcounts stay
@@ -15,7 +15,7 @@
 //!     other box is a new allocation. `Shared`/`Frozen` boxes (Phases 6-7) will be shared by
 //!     atomic-refcount bump, not copied through — handled when those types land.
 //!   * `transfer_clone_env(env_ptr, desc)` — deep-copies a closure's env allocation using the
-//!     codegen-emitted capture descriptor (passed in from the closure's offset-40 slot, ADR-041)
+//!     codegen-emitted capture descriptor (passed in from the closure's offset-40 slot, PERFORMANCE.md § Closure captures)
 //!     recording each slot's kind.
 
 use crate::tagged::{TaggedVal, TAG_STR, TAG_ARRAY};
@@ -48,7 +48,7 @@ unsafe fn clone_string(s: *const LinString) -> *mut LinString {
 /// cloned key; release the cloned value payload via a temporary box) to leave exactly the map's own
 /// +1 per entry. Frozen/immortal maps are shared read-only (zero-copy), mirroring clone_array.
 /// Deep-clone ONE tagged value for cross-thread transfer, returning a fully independent
-/// `(tag, payload)` that shares NO pointer with `src` (the transfer invariant, ADR-028).
+/// `(tag, payload)` that shares NO pointer with `src` (the transfer invariant, ADR-041).
 /// TAG_RECORD transfers as a fresh deep-copied sealed struct (TAG_RECORD) via clone_sealed (no
 /// intermediate LinMap). TAG_SUMNODE materialises to a fresh LinMap and transfers as TAG_MAP.
 /// Every other tag keeps its tag with a deep-cloned payload via `transfer_payload` (scalars
@@ -141,7 +141,7 @@ pub(crate) unsafe fn clone_sumnode(src: *mut u8) -> *mut u8 {
     // ALIAS the source — fixed below via the variant's SumDesc heap-field table.
     // Copy from the inline TAG (offset 16, inside the 24-byte header) on: `lin_sumnode_alloc`
     // sets only rc / size / desc, so starting at the payload (24) left every clone tagged as
-    // variant 0 (a cross-thread `*SumNode` read back as the wrong variant, ADR-099).
+    // variant 0 (a cross-thread `*SumNode` read back as the wrong variant, PERFORMANCE.md § Nullable sums).
     let tag_off = crate::sumnode::SUMNODE_TAG_OFFSET;
     if size > tag_off {
         std::ptr::copy_nonoverlapping(src.add(tag_off), fresh.add(tag_off), size - tag_off);
@@ -221,7 +221,7 @@ unsafe fn clone_slot(slot: crate::sealed::Slot) {
     }
 }
 
-/// Deep-copy a SEALED-RECORD packed array (`elem_tag == 0xFE`, ADR-063 Stage 3b) for cross-thread
+/// Deep-copy a SEALED-RECORD packed array (`elem_tag == 0xFE`, PERFORMANCE.md § Representation is determined by the type Stage 3b) for cross-thread
 /// transfer. Share-nothing: allocate a fresh `0xFE` array with the SAME `elem_stride`, `elem_desc`
 /// (heap-only RC descriptor) and `elem_named_desc` (the boxed-reader materialise descriptor),
 /// byte-copy the contiguous packed element buffer (every SCALAR field correct in one move), then —
@@ -289,9 +289,9 @@ pub(crate) unsafe fn clone_array(src: *const LinArray) -> *mut LinArray {
         return std::ptr::null_mut();
     }
     // Frozen arrays are immutable and shared read-only across threads: share by reference (zero-copy),
-    // never deep-copy through (Frozen<T>, ADR-030). Safe because their contents and refcount are never
+    // never deep-copy through (Frozen<T>, ADR-044). Safe because their contents and refcount are never
     // written. An array reachable from a module global (shared count) is writable, so it is copied like
-    // any other: share-nothing (ADR-028).
+    // any other: share-nothing (ADR-041).
     if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) {
         return src as *mut LinArray;
     }
@@ -301,7 +301,7 @@ pub(crate) unsafe fn clone_array(src: *const LinArray) -> *mut LinArray {
         // Sealed-record packed array: deep-copy the packed buffer + each element's heap fields,
         // preserving stride/desc/named_desc. `lin_array_clone_flat` (below) would MIS-SIZE the
         // buffer (it assumes a flat scalar width, not `elem_stride`) and drop the descriptors,
-        // corrupting a packed record-array crossing a thread boundary (ADR-063 transfer bug).
+        // corrupting a packed record-array crossing a thread boundary (PERFORMANCE.md § Representation is determined by the type transfer bug).
         return clone_sealed_array(src);
     }
     if elem_tag == crate::array::SEALED_PTR_ARRAY_TAG {
@@ -340,13 +340,13 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
         TAG_ARRAY => clone_array(payload as *const LinArray) as u64,
         TAG_MAP => clone_map(payload as *const crate::map::LinMap) as u64,
         // A promise embedded in a transferred value (a captured `Promise`) is SHARED, not copied:
-        // atomic +1; the worker's env release drops it through the TAG_PROMISE arm (ADR-103).
+        // atomic +1; the worker's env release drops it through the TAG_PROMISE arm (ADR-041).
         crate::tagged::TAG_PROMISE => {
             crate::async_rt::lin_promise_retain(payload as *const u8);
             payload
         }
         TAG_SHARED => {
-            // Nesting/boundary rule (ADR-028 §2.3.1): a Shared box embedded in a transferred
+            // Nesting/boundary rule (ADR-041 §2.3.1): a Shared box embedded in a transferred
             // value is NOT deep-copied through — bump its atomic refcount and SHARE the box.
             crate::shared::lin_shared_retain_box(payload as *const u8);
             payload
@@ -495,7 +495,7 @@ pub unsafe extern "C-unwind" fn lin_transfer_clone(p: *const u8) -> *mut u8 {
 // Capture descriptor kind codes (one byte per captured env slot, env slot `i` at byte offset
 // `8 + i*8`). These mirror `lin_ir::ir::CaptureRelease::code()` — the SAME descriptor drives
 // both closure-release and this thread-transfer path. The descriptor pointer lives in the
-// CLOSURE at offset 40 (ADR-041); the async caller passes it in explicitly.
+// CLOSURE at offset 40 (PERFORMANCE.md § Closure captures); the async caller passes it in explicitly.
 pub const CAP_NONE: u8 = 0; // scalar (copy verbatim) or a borrowed var-cell pointer
 pub const CAP_STR: u8 = 1; // *mut LinString
 pub const CAP_ARRAY: u8 = 2; // *mut LinArray
@@ -514,7 +514,7 @@ pub const CAP_MOVE: u8 = 6;
 /// (all fields are scalars, no inner heap to clone) and released via `lin_sealed_release_self`
 /// (reads the size from offset 4). Mirrors `ir::CaptureRelease::Sealed`.
 pub const CAP_SEALED: u8 = 7;
-/// ADR-099: a captured `S | Null` sum value (a raw nullable `*SumNode`). Deep-copied across a
+/// PERFORMANCE.md § Nullable sums: a captured `S | Null` sum value (a raw nullable `*SumNode`). Deep-copied across a
 /// thread boundary by `clone_sumnode` (null-safe) and released via `lin_sumnode_release_self`.
 /// Mirrors `ir::CaptureRelease::SumNode`.
 pub const CAP_SUMNODE: u8 = 8;
@@ -593,7 +593,7 @@ pub(crate) unsafe fn privatize_closure_env(closure: *mut u8) -> bool {
 /// True if a captured closure value can be safely deep-copied for cross-thread transfer: its env
 /// (offset 16) is either null, or every capture in it is itself transferable (recursing into nested
 /// `CAP_CLOSURE` captures). A captured `var`-cell (lowered as `CAP_NONE`, a borrowed pointer) is
-/// already banned from async thunks by the checker (ADR-022), so the recursion only ever sees
+/// already banned from async thunks by the checker (ADR-042), so the recursion only ever sees
 /// owning, deep-copyable captures.
 unsafe fn closure_is_transferable(closure: *const u8) -> bool {
     if closure.is_null() {
@@ -870,7 +870,7 @@ mod tests {
     use super::*;
     use crate::tagged::{alloc_tagged, TAG_INT32};
 
-    // ADR-063 KIND_MAP: `clone_map` deep-copies a `LinMap` share-nothing for cross-thread transfer.
+    // PERFORMANCE.md § Representation is determined by the type KIND_MAP: `clone_map` deep-copies a `LinMap` share-nothing for cross-thread transfer.
     // Asserts: (1) the clone is a DISTINCT map with the same key/value content, (2) a STRING value is
     // a PRIVATE copy (distinct pointer, share-nothing), (3) RC is balanced — dropping the source does
     // NOT free the clone's string, and dropping the clone frees only its own. A by-pointer share
@@ -942,7 +942,7 @@ mod tests {
         }
     }
 
-    // ADR-063: a SEALED-RECORD packed array (elem_tag 0xFE) with a STRING heap field, deep-copied
+    // PERFORMANCE.md § Representation is determined by the type: a SEALED-RECORD packed array (elem_tag 0xFE) with a STRING heap field, deep-copied
     // for cross-thread transfer via `clone_array` -> `clone_sealed_array`. Asserts: (1) the clone is a
     // distinct 0xFE array preserving stride/desc/named_desc, (2) its String field is a PRIVATE copy
     // (a distinct pointer, share-nothing), (3) RC is balanced — dropping the source array does NOT

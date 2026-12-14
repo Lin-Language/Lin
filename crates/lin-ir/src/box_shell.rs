@@ -578,7 +578,7 @@ mod tests {
     }
 
     /// A callee that returns a fresh clone of its union parameter, the parameter itself or a copy of it does not hand the
-    /// caller's shell back (`rc_insert` clones a returned class the function does not own, ADR-126 stage 9); one that
+    /// caller's shell back (`rc_insert` clones a returned class the function does not own, PERFORMANCE.md § Ownership insertion stage 9); one that
     /// returns the result of an unresolved call on it does.
     #[test]
     fn the_guarded_shell_free_is_dropped_only_for_a_callee_that_returns_an_owned_value() {

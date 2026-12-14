@@ -16,7 +16,7 @@ pub struct Parser {
     /// Used to detect whether an error occurred during a statement so we can synchronize.
     error_count_at_stmt_start: usize,
     /// When true, `parse_is_has_expr` will NOT consume a trailing `is`/`has` infix operator.
-    /// Set only while parsing an inline (inside-parens) match scrutinee, where ADR-003
+    /// Set only while parsing an inline (inside-parens) match scrutinee, where ADR-001
     /// suppresses the Newline that would otherwise terminate the scrutinee before the first
     /// `has`/`is` arm. Reset to false on entry to any delimited group (`(`/`[`/`{`) so a
     /// parenthesised `match (x is Foo) ...` scrutinee still parses the inner `is` test.
@@ -41,7 +41,7 @@ pub struct Parser {
     /// OWN nesting level (i.e. not inside parentheses — a parenthesised group resets it to false on
     /// entry to the `(`). `parse_coalesce_expr` reads this immediately after parsing each `??`
     /// operand to enforce the JS-style "no unparenthesised mix of `??` with `&&`/`||`" rule
-    /// (ADR-065). It is a transient signal, snapshotted and reset by `parse_coalesce_expr`.
+    /// (PERFORMANCE.md § Combinator loop emitter, flatMap fusion and devirtualisation). It is a transient signal, snapshotted and reset by `parse_coalesce_expr`.
     produced_unparenthesized_logical: bool,
     /// Original source as chars (token spans are char offsets). Optional: only used to quote
     /// the exact source text of a token in diagnostic hints. Set via `with_source`.
@@ -126,7 +126,7 @@ impl Parser {
     }
 
     /// True when the current token begins a new source line (a newline precedes it), even one
-    /// suppressed inside `()`/`[]`/`{}` (ADR-003). Used to stop a line-leading postfix `[`/`(`
+    /// suppressed inside `()`/`[]`/`{}` (ADR-001). Used to stop a line-leading postfix `[`/`(`
     /// from gluing onto the previous expression as an index/call inside an inline lambda body.
     pub(crate) fn at_line_start(&self) -> bool {
         self.pos < self.tokens.len() && self.tokens[self.pos].newline_before
@@ -191,7 +191,7 @@ impl Parser {
 
     /// 1-based source column of the current token (0 at end of stream). Used ONLY by the
     /// inline-block / control-flow-branch parsers to apply the offside rule inside `()`/`[]`/`{}`
-    /// where ADR-003 suppresses Indent/Dedent/Newline. Does not consult or alter the token
+    /// where ADR-001 suppresses Indent/Dedent/Newline. Does not consult or alter the token
     /// stream shape.
     pub(crate) fn current_column(&self) -> u32 {
         if self.pos < self.tokens.len() {
@@ -210,7 +210,7 @@ impl Parser {
     /// to the right, but its wrapped branches are indented relative to the enclosing statement
     /// (`val`), not the keyword. Anchoring on the keyword column would set an impossibly high
     /// floor and collapse the branch to empty (then orphan the `else`). Inside `()`/`[]`/`{}`
-    /// the lexer still records real columns (ADR-003 suppresses Indent/Dedent, not columns).
+    /// the lexer still records real columns (ADR-001 suppresses Indent/Dedent, not columns).
     pub(crate) fn line_start_column(&self) -> u32 {
         if self.pos >= self.tokens.len() {
             return 0;
@@ -387,7 +387,7 @@ impl Parser {
         // Skip to the next top-level statement boundary so a localized syntax error doesn't cascade
         // through the rest of the module.
         //
-        // INDENT/DEDENT/Newline tokens are SUPPRESSED inside `( ) [ ] { }` (ADR-003). So a syntax
+        // INDENT/DEDENT/Newline tokens are SUPPRESSED inside `( ) [ ] { }` (ADR-001). So a syntax
         // error DEEP inside a delimited group (e.g. a broken lambda passed to `xs.for( … )`) leaves
         // the next statement keyword INSIDE that still-open group — often an indented `var`/`val` in
         // the construct's body. Stopping there resumes parsing in the middle of the broken construct
@@ -484,7 +484,7 @@ mod hang_regression_tests {
     #[test]
     fn delimiter_aware_recovery_keeps_later_top_level_declarations() {
         // A syntax error DEEP inside a delimited call — where Newline/Dedent are suppressed
-        // (ADR-003) and the construct body contains an indented `var`/`val` keyword — must not
+        // (ADR-001) and the construct body contains an indented `var`/`val` keyword — must not
         // cascade. `synchronize()` must skip PAST the whole broken group (only stopping at a
         // statement keyword at module column 1, or a Newline/Dedent which can only appear once we
         // are outside every delimiter) so the `type`/`val` declarations AFTER the broken construct

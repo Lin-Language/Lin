@@ -79,7 +79,7 @@ pub struct Checker {
     /// Pre-resolved import types: (module_path, export_name) -> Type.
     /// When set, used instead of fresh TypeVars for import bindings.
     pub import_types: std::collections::HashMap<(String, String), Type>,
-    /// Imported function overload sets (ADR-074 cross-module): (module_path, name) → all members
+    /// Imported function overload sets (ADR-014 cross-module): (module_path, name) → all members
     /// as (function type, mangled emitted symbol). Seeded from `ModuleSignature.overloads`. When an
     /// imported name appears here it is registered as an overload set in the env, so the ordinary
     /// call-site overload resolution applies and each member lowers to its own `Named` target.
@@ -122,14 +122,14 @@ pub struct Checker {
     /// Dropping (never consuming) is FINE — the RC finalizer closes the fd; only double-use errors.
     consumed_streams: std::collections::HashSet<usize>,
     /// When true, a `Json` value is permitted to flow into a fully-concrete target without
-    /// an explicit `fromJson` decode (ADR-045). Set only for the trusted stdlib, whose
+    /// an explicit `fromJson` decode (ADR-030). Set only for the trusted stdlib, whose
     /// wrappers forward `Json` handles into concrete intrinsic/foreign params by design.
     /// User modules check with `false`, so `val p: Person = readJson(...)` is a type error.
     pub lenient_json: bool,
     /// When true, `lin_*` compiler intrinsics may be referenced by name (as call targets or
     /// values). True for trusted stdlib modules (which re-export them under clean names) and when
     /// the `LIN_ALLOW_INTRINSICS` test escape hatch is set; false for user code, which must use the
-    /// stdlib wrappers (ADR-002/ADR-008, ADR-060). Set by the compile pipeline from `is_stdlib`.
+    /// stdlib wrappers (ADR-032/ADR-032, ADR-032). Set by the compile pipeline from `is_stdlib`.
     pub allow_intrinsics: bool,
     /// Phase 0 monomorphized generics: maps a generic function's binding name to the
     /// (type-param name → quantified TypeVar id) assignment chosen during forward declaration.
@@ -138,12 +138,12 @@ pub struct Checker {
     /// behave like intrinsic generic slots: never globally solved, instantiated per call site via
     /// a local subs map (`collect_and_save_subs` skips ≥9000).
     /// Each entry is keyed by the function literal's span as well as the name, so the members of
-    /// a generic OVERLOAD set (several `val f = <K>(...)` in one scope, ADR-074) each keep their
+    /// a generic OVERLOAD set (several `val f = <K>(...)` in one scope, ADR-014) each keep their
     /// own ids instead of all binding the last member's.
     generic_fn_params: std::collections::HashMap<String, Vec<(Span, Vec<(String, u32)>)>>,
     /// Next free quantified-generic TypeVar id (≥9000, above the intrinsic slot 9000).
     next_generic_tv: u32,
-    /// Quantified-generic TypeVar ids carrying a NUMERIC bound (ADR-014, reversed). A `Number`
+    /// Quantified-generic TypeVar ids carrying a NUMERIC bound (ADR-008, reversed). A `Number`
     /// parameter annotation resolves to a FRESH constrained generic TypeVar in this set: arithmetic
     /// is permitted on it (the bound guarantees a numeric family), and at each call site the binding
     /// concrete type must satisfy the bound (a `String`/`Bool`/… argument is rejected). Each `Number`
@@ -160,21 +160,21 @@ pub struct Checker {
     /// allocation intrinsic so no other binding's representation changes. See ADR for rationale.
     array_alloc_elem_hint: Option<(String, Type)>,
     /// Origin of each value-import binding, keyed by the LOCAL name it is bound under (honouring
-    /// `as` aliases). `(module_path, export_name)`. Used by `replace <name> = ...` (ADR-046) to
+    /// `as` aliases). `(module_path, export_name)`. Used by `replace <name> = ...` (ADR-036) to
     /// resolve which imported export a mock targets, so lowering can override its canonical symbol.
     import_origins: std::collections::HashMap<String, (String, String)>,
     /// Env slots of the import bindings of std/object's read-only `keys`/`values`/`entries`
     /// (every overload member). Only a call whose callee resolves to one of THESE slots may pass a
-    /// record / `AnyVal` object into a generic `{ K: V }` param (ADR-090) — a shadowing local of
+    /// record / `AnyVal` object into a generic `{ K: V }` param (ADR-026) — a shadowing local of
     /// the same name has a different slot.
     pub(crate) object_map_reader_slots: std::collections::HashSet<usize>,
     /// Env slots of the import bindings of std/array's `sortBy`. A call through one of these
-    /// slots has its key function's return type checked for orderability (ADR-127): an object
+    /// slots has its key function's return type checked for orderability (ADR-031): an object
     /// key would silently compare equal at runtime, so it is a compile-time error.
     pub(crate) sort_key_slots: std::collections::HashSet<usize>,
     /// Import binding slots of std/array's `push` (`dynamic_container_record_item_bind`).
     pub(crate) std_push_slots: std::collections::HashSet<usize>,
-    /// Collected `replace` overrides (ADR-046), threaded into `TypedModule::replacements`.
+    /// Collected `replace` overrides (ADR-036), threaded into `TypedModule::replacements`.
     replacements: Vec<crate::typed_ir::Replacement>,
     /// Sum aliases this module's own type decls registered (persisted as `TypedModule.sum_aliases`).
     own_sum_aliases: Vec<(String, Type)>,
@@ -204,7 +204,7 @@ pub struct Checker {
     /// `infer_ident` never records, since only USES populate `span_type_map`). Metadata-only.
     param_def_span_types: Vec<(Span, Type)>,
     /// (call span, result type) of every call whose result is a parameterised opaque handle
-    /// (`worker(...)` → `Worker<Msg, Reply>`, ADR-137) with a type-variable argument. Re-checked
+    /// (`worker(...)` → `Worker<Msg, Reply>`, ADR-040) with a type-variable argument. Re-checked
     /// after inference finishes: an argument still unsolved then (`val w = worker(n => n + 1, ...)`)
     /// can never be specialised, so it is reported AT the call rather than at a later `request`.
     handle_calls: Vec<HandleCall>,
@@ -233,7 +233,7 @@ pub struct Checker {
     /// keyed by name. Populated during `forward_declare_types` so error messages can show
     /// the source-level shape of a Named type even before `check_stmt` has resolved it.
     pub(crate) raw_type_decls: std::collections::HashMap<String, lin_parse::ast::TypeExpr>,
-    /// Expected RESULT type for the IMMEDIATELY-NEXT generic call/dot-call inference (ADR-085).
+    /// Expected RESULT type for the IMMEDIATELY-NEXT generic call/dot-call inference (ADR-017).
     /// Set by `check_expr` just before it falls through to `infer_expr` for a `Call`/`DotCall`
     /// whose context supplies an expected type; CONSUMED (taken) at the top of `infer_call`/
     /// `infer_dot_call` so it never leaks into nested argument inference. Drives expected-result-
@@ -463,7 +463,7 @@ impl Checker {
         self.forward_declare_types(module);
 
         // Pre-scan: forward-declare all top-level val bindings whose RHS is a
-        // function literal so mutual recursion works (mirrors ADR-012).
+        // function literal so mutual recursion works (mirrors ADR-024).
         self.forward_declare_functions(module);
 
         let mut stmts = Vec::new();
@@ -504,7 +504,7 @@ impl Checker {
             self.register_module_sum_aliases(module);
         }
 
-        // ADR-144: a function that runs on another thread must not reach shared mutable module state.
+        // ADR-042: a function that runs on another thread must not reach shared mutable module state.
         self.check_thread_global_access(&stmts);
 
         // #89: a `replace` of a stream-redirected combinator cannot reach a Stream-receiver call.
@@ -518,7 +518,7 @@ impl Checker {
                 self.diagnostics.push(Diagnostic::error(
                     span,
                     format!(
-                        "`{0}` is mocked in this test, but calls on a Stream use the built-in lazy version; the mock would be ignored (ADR-046).",
+                        "`{0}` is mocked in this test, but calls on a Stream use the built-in lazy version; the mock would be ignored (ADR-036).",
                         export
                     ),
                 ));
@@ -728,7 +728,7 @@ impl Checker {
     /// before any value is checked or lowered — not only once an annotation names the alias.
     /// The expansion mirrors the resolver's (`visiting` pre-seeded with the alias' own name).
     fn register_module_sum_aliases(&mut self, module: &Module) {
-        // ADR-101: sealed RECORD aliases first — a sum whose variant record refers to its own
+        // PERFORMANCE.md § Nullable record fields in sums: sealed RECORD aliases first — a sum whose variant record refers to its own
         // alias (`B | Null`) is only eligible once `B` is known to be a record.
         // Registry entries are keyed by the declaration's module-qualified id (stage 3).
         for stmt in &module.statements {
@@ -782,7 +782,7 @@ impl Checker {
 
     /// Resolve this module's EXPORTED `type` aliases against the current import-type seeding, WITHOUT
     /// type-checking any value/function bodies. Used by the cyclic-SCC fixpoint in `lin-compile`
-    /// (ADR-084) to harvest a member's type aliases even when its bodies don't yet type-check — e.g.
+    /// (ADR-033) to harvest a member's type aliases even when its bodies don't yet type-check — e.g.
     /// a param annotated with a peer alias that is still a placeholder TypeVar produces a spurious
     /// body error in the first sweep, which `check_module` would surface as `Err`, dropping the
     /// (perfectly resolvable) alias map. Mirrors `check_module`'s type-namespace prescans
@@ -917,7 +917,7 @@ impl Checker {
     }
 
     /// `types_compatible` for the value of EXPRESSION `expr`: a record literal without a spread is
-    /// exact, so a field it omits may fill an optional target field (ADR-138). A spread copies an
+    /// exact, so a field it omits may fill an optional target field (ADR-021). A spread copies an
     /// arbitrary, possibly widened, value's fields, so a spreading literal is not exact.
     pub(crate) fn expr_types_compatible(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
         if Self::is_exact_record_literal(expr) {
@@ -942,7 +942,7 @@ impl Checker {
     /// leniency is confined to call arguments — plain assignment (`val a: T[] = someIterator`)
     /// still rejects, since an iterator is not indexable.
     /// `arg_compatible` for an argument EXPRESSION: a fresh, non-empty array / map literal is
-    /// never aliased, so the invariance of mutable containers (ADR-102) does not apply to its
+    /// never aliased, so the invariance of mutable containers (ADR-020) does not apply to its
     /// top-level element type (`[1, 2].map((x: Int64) => ...)` binds `T = Int64`).
     pub(crate) fn fresh_arg_compatible(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
         match (expr, value, target) {
@@ -954,12 +954,12 @@ impl Checker {
             {
                 self.types_compatible(v1, v2)
             }
-            // A record literal (empty or not) is exact, so an omitted field is absent (ADR-138).
+            // A record literal (empty or not) is exact, so an omitted field is absent (ADR-021).
             (Expr::Object(fs, _, _), Type::Object { fields: vf, .. }, Type::Object { fields: tf, .. })
                 if !fs.iter().any(|f| matches!(f, lin_parse::ast::ObjectField::Spread(_))) =>
             {
                 // A fresh record literal is never aliased, so record-field numeric invariance
-                // (ADR-104) does not apply to its own numeric fields (nor to nested fresh literals);
+                // (ADR-020) does not apply to its own numeric fields (nor to nested fresh literals);
                 // each field is otherwise checked as usual.
                 tf.iter().all(|(k, tt)| match vf.get(k) {
                     Some(vt) if vt.is_numeric() && tt.is_numeric() => true,
@@ -993,7 +993,7 @@ impl Checker {
     }
 
     /// The help for a mismatch whose value is (or holds) a rigid type parameter of the generic
-    /// function being checked (#508, ADR-141): it may be any type, so it cannot stand in for a
+    /// function being checked (#508, ADR-022): it may be any type, so it cannot stand in for a
     /// concrete one. `None` for any other mismatch.
     pub(crate) fn rigid_type_param_help(&self, value: &Type) -> Option<String> {
         let id = Self::find_rigid(value)?;
@@ -1038,7 +1038,7 @@ impl Checker {
         self.explain_mismatch_from(value, target, false)
     }
 
-    /// `explain_mismatch`, for a value that may be a record literal (`exact_literal`, ADR-138).
+    /// `explain_mismatch`, for a value that may be a record literal (`exact_literal`, ADR-021).
     pub(crate) fn explain_mismatch_from(&self, value: &Type, target: &Type, exact_literal: bool) -> Option<String> {
         let reasons = crate::compat::explain_incompatibility(
             value,
@@ -1124,7 +1124,7 @@ impl Checker {
                             _ => self.env.define_type(local_name.clone(), params, body),
                         }
                     } else if !self.fully_resolved_import_paths.contains(path) {
-                        // Cyclic-import Phase 1 (ADR-083): the peer module that exports this name is
+                        // Cyclic-import Phase 1 (PERFORMANCE.md § RC follows representation): the peer module that exports this name is
                         // still mid-resolution, so its `type` decls are not seeded yet. If this name
                         // turns out to be an imported TYPE alias, leaving it undefined makes any
                         // type-position use ("(t: T)") fail with "Unknown type 'T'", which aborts
@@ -1156,7 +1156,7 @@ impl Checker {
         params: &[String],
         body: &lin_parse::ast::TypeExpr,
     ) -> Result<Type, Diagnostic> {
-        // `type Name = opaque` declares a NOMINAL OPAQUE HANDLE type (ADR-132): a distinct
+        // `type Name = opaque` declares a NOMINAL OPAQUE HANDLE type (ADR-040): a distinct
         // runtime-backed type whose only operations are the stdlib functions that take or return
         // it. Only the trusted stdlib may declare one (it is how `std/async` names its `Worker` /
         // `ThreadPool`, `std/event` its `Emitter`); identity is the declaration id, so two modules
@@ -1173,7 +1173,7 @@ impl Checker {
                 let id = Type::decl_id(name, &self.module_tag);
                 Type::register_opaque_id(&id);
                 // A parameterised handle (`type Worker<Msg, Reply> = opaque`) keeps each declared param as
-                // a `Named(param)` argument; `substitute` replaces them at each use-site (ADR-137).
+                // a `Named(param)` argument; `substitute` replaces them at each use-site (ADR-040).
                 let args = params.iter().map(|p| Type::Named(p.clone())).collect();
                 return Ok(Type::Opaque(id, args));
             }
@@ -1218,7 +1218,7 @@ impl Checker {
     }
 
     /// Forward-declare `val name = (...) => ...` functions in `stmts` so that
-    /// they can call each other (mutual recursion, ADR-012 equivalent).
+    /// they can call each other (mutual recursion, ADR-024 equivalent).
     /// Called for module-level statements and for every block body, enabling
     /// hoisting of inner function literals within a closure or function body.
     pub(crate) fn forward_declare_functions_in(&mut self, stmts: &[lin_parse::ast::Stmt]) {
@@ -1276,7 +1276,7 @@ impl Checker {
                             lset: crate::types::LambdaSet::Top,
                             opaque: false,
                         };
-                        // ADR-094: a `val` binding annotated with a (non-opaque) function type is
+                        // ADR-018: a `val` binding annotated with a (non-opaque) function type is
                         // typed by that ANNOTATION everywhere — callers, self-recursive calls inside
                         // the body, exports — so the forward-declared signature is the annotation,
                         // not the literal's own parameter list. The literal is then checked against
@@ -1298,7 +1298,7 @@ impl Checker {
                                 }
                             }
                         }
-                        // ADR-074: register as a function overload. A name with several function
+                        // ADR-014: register as a function overload. A name with several function
                         // definitions in this scope forms an overload set; resolution at the call
                         // site selects by argument types. The first definition is the primary.
                         let (slot, dup) =
@@ -1328,7 +1328,7 @@ impl Checker {
     }
 
     /// Forward-declare top-level `val name = (...) => ...` functions so that
-    /// they can call each other (mutual recursion, ADR-012 equivalent).
+    /// they can call each other (mutual recursion, ADR-024 equivalent).
     fn forward_declare_functions(&mut self, module: &Module) {
         self.forward_declare_functions_in(&module.statements);
     }

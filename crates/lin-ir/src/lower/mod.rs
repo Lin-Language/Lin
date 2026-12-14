@@ -322,7 +322,7 @@ pub fn lower_entry_module_with_imports(
     let main_fn = builder.finish();
     ctx.functions.push(main_fn);
 
-    // ADR-046: emit each test `replace` body under the import export's CANONICAL mangled symbol
+    // ADR-036: emit each test `replace` body under the import export's CANONICAL mangled symbol
     // (`{module_key}_{name}` for functions, `{sym}__val` for vals). The replaced export's own
     // module skipped emitting that symbol (see `lower_import_module_with_imports`'s
     // `replaced_exports` handling), so the single LLVM definition is the mock — every caller,
@@ -673,7 +673,7 @@ pub fn lower_import_module_with_imports(
         } = stmt
         {
             ctx.global_fn_params.insert(*slot, params.iter().map(|p| p.ty.clone()).collect());
-            // ADR-046: a `replace`d export is NOT emitted here. Route its slot through
+            // ADR-036: a `replace`d export is NOT emitted here. Route its slot through
             // `import_fn_slots` to the canonical symbol so even THIS module's internal sibling
             // calls become `Named` calls to the symbol the main (test) module will define. The
             // single LLVM symbol then resolves to the mock for every caller. No FuncId / body.
@@ -691,7 +691,7 @@ pub fn lower_import_module_with_imports(
             fn_names.insert(fid, format!("{}_{}", module_key, name));
             // Stdlib-internal combinator call (e.g. `map`'s body calls the sibling `for`):
             // record the callback arg index so cells captured by the closure passed to it stay
-            // freeable. Restricted to `std/iter`, which owns the combinator exports (ADR-077);
+            // freeable. Restricted to `std/iter`, which owns the combinator exports (ADR-015);
             // a Stream receiver bypasses this path entirely (the stream redirect returns before
             // the callback arg is lowered, so a lazily-retained stream callback never gets the
             // safe context — see the stream-combinator dispatch in `lower_call`).
@@ -929,7 +929,7 @@ pub(crate) struct LowerCtx {
     /// Param types drive arg boxing (concrete → Json param).
     import_fn_slots: HashMap<usize, (String, Vec<Type>)>,
     /// `lin-runtime` FFI slots whose declared return type carries a sealed record: slot -> that
-    /// record. A call through one gets the record's descriptors as hidden trailing args (ADR-139,
+    /// record. A call through one gets the record's descriptors as hidden trailing args (PERFORMANCE.md § Runtime-built records,
     /// `runtime_ffi`).
     runtime_record_ret_slots: HashMap<usize, Type>,
     /// Import binding slots for non-function exported vals. slot → (val-wrapper symbol
@@ -946,7 +946,7 @@ pub(crate) struct LowerCtx {
     literal_val_slots: std::collections::HashSet<usize>,
     /// `var` slots that are mutably captured by an inner closure. These are stored as
     /// heap cells (MakeCell) shared by reference; reads/writes go through CellGet/CellSet
-    /// and closures capture the cell pointer (ADR-012).
+    /// and closures capture the cell pointer (ADR-024).
     mutable_cell_slots: std::collections::HashSet<usize>,
     /// `var` slots of an OWNING (rc/union) type that are REASSIGNED inside conditional control
     /// flow (an `if`/`match` branch). A plain SSA temp cannot model release-old-on-overwrite and
@@ -1063,7 +1063,7 @@ pub(crate) struct AdapterSpec {
 
 impl LowerCtx {
     /// True if `slot` should be lowered as a heap CELL rather than a plain SSA temp: either it is
-    /// mutably captured by a closure (ADR-012) or it is an owning-typed `var` reassigned inside a
+    /// mutably captured by a closure (ADR-024) or it is an owning-typed `var` reassigned inside a
     /// branch (release-old + post-join coherence). A top-level (module-global) var is excluded —
     /// it is handled through its module global slot, which is already join-coherent.
     fn slot_is_cell(&self, slot: usize) -> bool {
@@ -1290,7 +1290,7 @@ impl FuncBuilder {
     }
 
     fn emit(&mut self, mut instr: Instruction) {
-        // The lowerer emits no reference counting (ADR-126, stage 9 item 8): `rc_insert` derives all of it.
+        // The lowerer emits no reference counting (PERFORMANCE.md § Ownership insertion, stage 9 item 8): `rc_insert` derives all of it.
         debug_assert!(
             !matches!(
                 instr,
@@ -1304,7 +1304,7 @@ impl FuncBuilder {
             ),
             "the lowerer emitted RC: {instr:?}"
         );
-        // ADR-099 boundary: an intrinsic / dynamic type test dispatches on its operands' boxed
+        // PERFORMANCE.md § Nullable sums boundary: an intrinsic / dynamic type test dispatches on its operands' boxed
         // (`TaggedVal*`) form, but a `S | Null` operand is a raw nullable `*SumNode`. Box it (a fresh
         // +1 materialized map, or the null box) for the duration of the scope.
         let ns_operands: Vec<Temp> = match &instr {

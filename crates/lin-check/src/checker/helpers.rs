@@ -110,7 +110,7 @@ pub(crate) fn check_int_literal_fits(v: i64, ty: &Type, span: Span) -> Result<()
 /// `String` or a string literal (`{ "type": "error", "message": String, "code": Int32 }`,
 /// `{ "type": "error", "message": "boom" }`) is always matched by the
 /// runtime `is Error` discriminant (`{ "type": "error", "message": _ }`), so `T | Error | Null`
-/// against `Int32 | ME` binds `T = Int32` (`unwrapOr`, ADR-142).
+/// against `Int32 | ME` binds `T = Int32` (`unwrapOr`, ADR-030).
 fn cancels_as_error(pattern: &Type, actual: &Type) -> bool {
     if pattern != &crate::resolve::error_type() {
         return false;
@@ -192,7 +192,7 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         // Index-signature map unification (`{ String: T }` vs `{ String: UInt32 }`): bind the
         // value type parameter element-wise. Needed for expected-result-type-driven inference of a
         // return-only generic whose `T` lives in a map value — `fromEntries<T>(…): { String: T }`
-        // unified against the expected `{ String: UInt32 }` binds `T = UInt32` (ADR-085).
+        // unified against the expected `{ String: UInt32 }` binds `T = UInt32` (ADR-017).
         (Type::Map { key: pk, value: pv, .. }, Type::Map { key: ak, value: av, .. }) => {
             collect_type_subs(pk, ak, subs);
             // Self-recursive map alias: bind to the unrolled map, same as lin-ir's `collect_subs`.
@@ -207,7 +207,7 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         // call.rs rejects a record into any other generic map param). A record's / dynamic object's
         // keys are strings, so `K = String`; its values reach the generic body BOXED (a record's
         // field types are heterogeneous in general), so `V` binds to the `AnyVal` wildcard — the
-        // sound, representation-consistent element type (ADR-090). Without this both stay unbound
+        // sound, representation-consistent element type (ADR-026). Without this both stay unbound
         // and leak to the call site as `?T`.
         (Type::Map { key: pk, value: pv, .. }, Type::Object { .. })
             if is_quantified_tv(pk) && is_quantified_tv(pv) =>
@@ -233,7 +233,7 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
         }
         (Type::Union(pts), actual) => {
             // `T | Null` against an `X | Null` actual: the shared `Null` arm cancels, so the bare
-            // variable binds `X`, not the whole `X | Null` (#195). Generalised (ADR-129): every
+            // variable binds `X`, not the whole `X | Null` (#195). Generalised (ADR-017): every
             // CONCRETE pattern member (one mentioning no type variable) that is also an actual
             // member cancels — `T | Error` vs `Int32 | Error` binds `T = Int32`, `T | String` vs
             // `Int32 | String` binds `T = Int32`. Mirrors lin-ir's `collect_subs` leftover rule.
@@ -293,7 +293,7 @@ pub(crate) fn collect_type_subs(pattern: &Type, actual: &Type, subs: &mut std::c
     }
 }
 
-/// A bare `AnyVal` argument against a generic tuple `[String, T]` param (ADR-133; a function param
+/// A bare `AnyVal` argument against a generic tuple `[String, T]` param (ADR-017; a function param
 /// `(T) => U` is not handled: since #474 a function cannot be widened to `AnyVal`, so a bare `AnyVal`
 /// never holds a callable and that shape is unreachable from user code): bind every type parameter inside the pattern that is NOT already bound to the
 /// `AnyVal` wildcard. This is deliberately a separate, LAST pass that never overrides an existing
@@ -321,7 +321,7 @@ pub fn weak_anyval_bind(pattern: &Type, actual: &Type, subs: &mut std::collectio
 /// path), but when another argument fills a bare `T` param with an anonymous, unsealed record
 /// (`push(adj[i], { "to": j, "w": w })` with `adj` an `AnyVal`), `T` binds to that record instead.
 /// A boxed record array has the same representation as the tagged array the `AnyVal` holds, so the
-/// container crosses with only the checked `AnyVal -> Rec[]` unbox (ADR-143), no copy, and the call
+/// container crosses with only the checked `AnyVal -> Rec[]` unbox (ADR-009), no copy, and the call
 /// specialises at the record (`push$Obj_...`) instead of boxing every element (`lin_push_dyn`).
 /// Sealed / named records and scalars keep `AnyVal`: their arrays are laid out differently, so the
 /// crossing would copy the container and lose writes. Runs after `weak_anyval_bind`, in the checker
@@ -484,7 +484,7 @@ pub(crate) fn is_definitely_non_transferable(ty: &Type) -> bool {
 /// fields and no spreads) — used in a position where there is NO contextual type to fix its
 /// element/value type. Such a literal otherwise infers a degenerate type (`Array(Never)` /
 /// empty record `{}`) that silently misbehaves and cannot be checked against pushes, so we
-/// require an explicit annotation instead (ADR-058). Returns the kind of empty literal so the
+/// require an explicit annotation instead (ADR-012). Returns the kind of empty literal so the
 /// caller can phrase a tailored error, or `None` if the expression is not an evidence-free empty.
 ///
 /// Scope is deliberately syntactic and narrow: only a *bare* empty literal triggers it. A literal
@@ -745,7 +745,7 @@ mod tests {
         subs.get(&9001).cloned()
     }
 
-    /// ADR-129: concrete pattern members shared with the actual union cancel before `T` binds.
+    /// ADR-017: concrete pattern members shared with the actual union cancel before `T` binds.
     #[test]
     fn union_pattern_cancels_shared_concrete_members() {
         let t = Type::TypeVar(9001);

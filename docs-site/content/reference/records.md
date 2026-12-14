@@ -88,7 +88,7 @@ val people: Person[] = [{ "name": "Alice", "age": 30 }]
 
 ## Records are value types with a fixed shape
 
-A **named** record type is *sealed* (spec §5.9.1, ADR-069): a value whose static
+A **named** record type is *sealed* (spec §5.9.1, PERFORMANCE.md § Representation is determined by the type): a value whose static
 type is `Person` holds **exactly** `Person`'s fields — no more. This is a
 representation guarantee. The compiler lays a named record out as a **flat packed
 struct** with fields at constant offsets, not as a dynamic dictionary. Field
@@ -168,7 +168,7 @@ keys (a pass-through envelope), type the value `AnyVal`, not a named record.
 ## Intersection types (`&`)
 
 Two **record** types may be combined with `&` to form the record containing
-**all** of both operands' fields (spec §5.4 "Record intersection", ADR-061):
+**all** of both operands' fields (spec §5.4 "Record intersection", ADR-013):
 
 ```lin
 type Person = { "name": String, "age": Int32 }

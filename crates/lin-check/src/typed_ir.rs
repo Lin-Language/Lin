@@ -17,7 +17,7 @@ pub struct TypedModule {
     /// type position (the value-import mechanism via `ModuleSignature::exports` is the analogue).
     #[serde(default)]
     pub exported_types: HashMap<String, (Vec<String>, Type)>,
-    /// Test-only mock overrides (`replace <name> = <expr>`, ADR-046). Each entry records the
+    /// Test-only mock overrides (`replace <name> = <expr>`, ADR-036). Each entry records the
     /// imported export's CANONICAL mangled symbol (`{module_key}_{name}` for functions, the same
     /// base for vals — the `__val` suffix is added at lowering) and the type-checked replacement
     /// body. Lowering emits each body under that symbol and suppresses the original module's
@@ -38,7 +38,7 @@ pub struct TypedModule {
     pub spec_origins: HashMap<usize, String>,
     /// The sum-type aliases THIS module's own top-level `type` decls registered (name, expanded
     /// union). A cache hit re-registers them (`Type::restore_sum_aliases`) so the sum gate — which
-    /// consults the registry to admit nullable sum children (ADR-100) — decides exactly as a fresh
+    /// consults the registry to admit nullable sum children (PERFORMANCE.md § Nullable sum children) — decides exactly as a fresh
     /// check did. Aliases registered by other modules are restored from THEIR entries, never
     /// copied here (a warm build must not see aliases a cold one would not). Side-channel metadata.
     #[serde(default)]
@@ -63,7 +63,7 @@ pub struct TypedModule {
     pub lenient_json: bool,
 }
 
-/// One `replace <name> = <expr>` override (ADR-046). See `TypedModule::replacements`.
+/// One `replace <name> = <expr>` override (ADR-036). See `TypedModule::replacements`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Replacement {
     /// The export's canonical mangled symbol base, `{module_key}_{name}` (e.g. `std_fs_readFile`).
@@ -95,7 +95,7 @@ pub enum TypedStmt {
         value: TypedExpr,
         ty: Type,
         /// True when the binding carried an explicit type annotation (`val d: Int64 = …`). The
-        /// monomorphizer re-applies contextual integer widening (ADR-096) only to annotated
+        /// monomorphizer re-applies contextual integer widening (ADR-019) only to annotated
         /// bindings, since an unannotated generic binding's type is re-synced from its body.
         #[serde(default)]
         annotated: bool,
@@ -155,7 +155,7 @@ pub struct ImportSlot {
     pub name: String,
     pub slot: usize,
     pub ty: Type,
-    /// For an imported member of a function overload set (ADR-074), the exact mangled symbol the
+    /// For an imported member of a function overload set (ADR-014), the exact mangled symbol the
     /// exporting module emitted (`base$tokens_slot`). Lowering forms the `Named` call target
     /// `{module_key}_{symbol}` from it instead of from `name`. `None` for ordinary imports.
     #[serde(default)]
@@ -176,7 +176,7 @@ pub struct ForeignSlot {
     pub valid: bool,
 }
 
-/// One entry of an object literal, in SOURCE order (ADR-092). Indexes into the corresponding
+/// One entry of an object literal, in SOURCE order (ADR-027). Indexes into the corresponding
 /// `MakeObject` vector: `Field(i)` → `fields[i]`, `Spread(i)` → `spreads[i]`, `Computed(i)` →
 /// `computed_fields[i]`. Entries are evaluated and inserted in this order so a later entry
 /// (explicit, computed, or spread) overrides an earlier one (spec §3.3).
@@ -187,7 +187,7 @@ pub enum ObjEntry {
     Computed(usize),
 }
 
-/// The legacy (pre-ADR-092) entry order — spreads, then static fields, then computed fields —
+/// The legacy (pre-ADR-027) entry order — spreads, then static fields, then computed fields —
 /// used when a `MakeObject` carries no explicit `order` (synthesized literals).
 pub fn default_obj_entry_order(n_fields: usize, n_spreads: usize, n_computed: usize) -> Vec<ObjEntry> {
     (0..n_spreads).map(ObjEntry::Spread)
@@ -201,7 +201,7 @@ pub enum TypedExpr {
     IntLit(i64, Type, Span),
     FloatLit(f64, Type, Span),
     /// A string literal. The `Type` is normally `Str`, but bidirectional refinement
-    /// (ADR-034) may narrow it to a `StrLit` singleton when checked against an expected
+    /// (ADR-010) may narrow it to a `StrLit` singleton when checked against an expected
     /// literal type. The runtime representation is identical either way.
     StringLit(String, Type, Span),
     BoolLit(bool, Span),
@@ -254,7 +254,7 @@ pub enum TypedExpr {
         result_type: Type,
         span: Span,
     },
-    /// `T.fromJson(value)` / `fromJson(T, value)` — type-directed decode (ADR-031).
+    /// `T.fromJson(value)` / `fromJson(T, value)` — type-directed decode (ADR-004).
     /// `target` is the resolved concrete `Type` T (drives the runtime schema descriptor);
     /// `value` is the Json input; `result_type` is `T | Error` and flows to the surrounding
     /// assignment/return check.
@@ -264,7 +264,7 @@ pub enum TypedExpr {
         result_type: Type,
         /// Resolved bodies of every `Named` type reachable from `target`, so codegen can
         /// build the recursive schema descriptor without a type environment. Recursion points
-        /// in `target`/these bodies remain `Type::Named(n)` and are looked up here (ADR-031).
+        /// in `target`/these bodies remain `Type::Named(n)` and are looked up here (ADR-004).
         named_defs: Vec<(String, Type)>,
         span: Span,
     },
@@ -302,7 +302,7 @@ pub enum TypedExpr {
         /// infers to a `Type::Map`; static-key fields still go into `fields`.
         #[serde(default)]
         computed_fields: Vec<(TypedExpr, TypedExpr)>,
-        /// Source order of all entries (ADR-092). Empty ⇒ `default_obj_entry_order`.
+        /// Source order of all entries (ADR-027). Empty ⇒ `default_obj_entry_order`.
         #[serde(default)]
         order: Vec<ObjEntry>,
         ty: Type,
@@ -464,7 +464,7 @@ pub enum TypedMatchPattern {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum TypedPattern {
     TypeCheck(Type, Span),
-    /// `is <Name>` where the resolved type is a non-empty object (ADR-036). Behaves exactly
+    /// `is <Name>` where the resolved type is a non-empty object (ADR-029). Behaves exactly
     /// like `TypeCheck(ty, span)` for narrowing/zonking/exhaustiveness, but lowers to a
     /// `MatchesSchema` deep type-validation instead of a bare tag/presence check. Carries the
     /// resolved bodies of every reachable `Named` type (`named_defs`) so IR lowering — which

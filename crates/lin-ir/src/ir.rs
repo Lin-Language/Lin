@@ -114,19 +114,19 @@ pub enum Intrinsic {
     /// HTTP server (`serve`, spec §25.5). `serve(handler, port)` → `lin_serve(h_fn, h_env,
     /// h_has, port)`. Blocks forever; the handler is invoked once per request.
     Serve,
-    // Shared<T> — opt-in shared mutable state (ADR-028 §2.3.1). shared(v) boxes a private copy;
+    // Shared<T> — opt-in shared mutable state (ADR-041 §2.3.1). shared(v) boxes a private copy;
     // get/set/withLock are the only accessors (copy out / copy in / locked in-place mutate).
     SharedNew,
     SharedGet,
     SharedSet,
     SharedWithLock,
-    // Frozen<T> — opt-in shared read-only state (ADR-028 §2.3.2): deep immortal seal of a graph.
+    // Frozen<T> — opt-in shared read-only state (ADR-041 §2.3.2): deep immortal seal of a graph.
     Freeze,
     Request,
     Message,
     Close,
     // Stream<T> — opaque, effectful, fallible pull-source owning an OS resource (streams brief,
-    // ADR-047). `StreamOpen` opens a file source → `Stream<UInt8[]> | Error`; `StreamRead` pulls
+    // ADR-033). `StreamOpen` opens a file source → `Stream<UInt8[]> | Error`; `StreamRead` pulls
     // the next chunk → `UInt8[] | Null | Error` (Null = EOF); `StreamClose` closes the resource
     // (idempotent). Dispatch is modelled on the `Shared*` family.
     StreamOpen,
@@ -208,7 +208,7 @@ pub enum Intrinsic {
     // `.promise()` (Stage 8): MOVE the pipeline onto a worker thread that drives it to EOF →
     // Promise<Null | Error>. The stream arg is moved (caller release suppressed).
     StreamPromise,
-    /// `fromJson` type-directed decode (ADR-031). Carries the resolved target `Type` T and the
+    /// `fromJson` type-directed decode (ADR-004). Carries the resolved target `Type` T and the
     /// resolved bodies of every reachable `Named` type (so codegen can build a recursive schema
     /// descriptor with no type environment). Runtime: `lin_from_json(value, descriptor) -> ptr`
     /// returns the input value retained (+1) on success, or a fresh `Error` object on the first
@@ -222,7 +222,7 @@ pub enum Intrinsic {
     /// the NAMED full-field descriptor, `heap == true` the heap-field-only descriptor (null when the
     /// record has no heap fields). Only emitted as the hidden trailing arguments of a call to a
     /// `lin-runtime` FFI decl whose declared return type carries a sealed record
-    /// (`lower::runtime_ffi::record_return_target`, ADR-139), so the runtime can build the record in
+    /// (`lower::runtime_ffi::record_return_target`, PERFORMANCE.md § Runtime-built records), so the runtime can build the record in
     /// the exact layout codegen reads.
     SealedDesc {
         record: Box<Type>,
@@ -249,7 +249,7 @@ impl Intrinsic {
     }
 }
 
-/// How a closure env releases one captured slot when the closure is freed (ADR-041: owning
+/// How a closure env releases one captured slot when the closure is freed (PERFORMANCE.md § Closure captures: owning
 /// captures). The env owns one reference per owning capture; `lin_closure_release` walks the
 /// emitted capture descriptor and applies the matching release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,12 +272,12 @@ pub enum CaptureRelease {
     /// struct as object entries (a heap-buffer-overflow). Deep-copied across threads by a flat
     /// byte copy (`transfer::CAP_SEALED`).
     Sealed,
-    /// ADR-099: a captured `S | Null` sum value — a raw nullable `*SumNode`. Retained on capture
+    /// PERFORMANCE.md § Nullable sums: a captured `S | Null` sum value — a raw nullable `*SumNode`. Retained on capture
     /// (`lin_rc_retain`, null-safe), released by `lin_closure_release` via the null-safe
     /// `lin_sumnode_release_self`, and DEEP-copied across a thread boundary (`clone_sumnode`, so
     /// the worker never shares the non-atomic refcounts). Mirrors `transfer::CAP_SUMNODE`.
     SumNode,
-    /// MOVED resource capture (streams brief §9, ADR-047): a `Stream` (or `Stream | Error`) crosses
+    /// MOVED resource capture (streams brief §9, ADR-033): a `Stream` (or `Stream | Error`) crosses
     /// the thread boundary by MOVE, not copy. The pointer is handed off verbatim — NO clone on
     /// capture, NO retain — and the SOURCE must not release it (the affine check guarantees it is
     /// never touched again). The WORKER owns it and releases it (`lin_tagged_release`, whose
@@ -474,7 +474,7 @@ pub enum Instruction {
         spreads: Vec<Temp>,
         /// Runtime-computed key–value pairs; only present when `ty` is a `Type::Map`.
         computed_fields: Vec<(Temp, Temp)>,
-        /// Source order of all entries (ADR-092); codegen inserts in this order so later entries
+        /// Source order of all entries (ADR-027); codegen inserts in this order so later entries
         /// override earlier ones. Empty ⇒ `default_obj_entry_order` (spreads, fields, computed).
         order: Vec<lin_check::typed_ir::ObjEntry>,
         ty: Type,
@@ -550,7 +550,7 @@ pub enum Instruction {
     GlobalValGet { dst: Temp, slot: usize, ty: Type, immutable: bool },
     /// dst = heap cell holding `init` (a `var` mutably captured by a closure). The cell
     /// pointer is shared by reference: closures capture it and read/write the live value
-    /// through CellGet/CellSet (ADR-012). `ty` is the stored value's type.
+    /// through CellGet/CellSet (ADR-024). `ty` is the stored value's type.
     ///
     /// `stack`: when true, the escape pass (`escape::analyze_cells`) has PROVEN this cell never
     /// escapes its creating frame (it has a matching `FreeCell` AND its pointer is used ONLY by
@@ -630,7 +630,7 @@ pub enum Instruction {
     /// result = val has pattern? (returns bool)
     HasPattern { dst: Temp, val: Temp, pattern: HasDesc },
     /// result = `val` deeply conforms to `target`? (returns bool) — `is <ObjectType>` deep
-    /// type validation (ADR-036). Reuses the `fromJson` structural walker via
+    /// type validation (ADR-029). Reuses the `fromJson` structural walker via
     /// `lin_matches_schema(value, descriptor)`: codegen emits the same schema descriptor it
     /// builds for `Intrinsic::FromJson` (from `target` + the resolved `named_defs` bodies of
     /// reachable Named types) and calls the runtime to recursively validate field TYPES, not
@@ -647,7 +647,7 @@ pub enum Instruction {
     Unbox { dst: Temp, val: Temp, result_ty: Type },
     /// Bind a pattern variable: dst = source val.
     Bind { dst: Temp, src: Temp, ty: Type },
-    /// dst = a by-value snapshot of the packed record or sum node `src` (`copy`, ADR-147): the payload
+    /// dst = a by-value snapshot of the packed record or sum node `src` (`copy`, PERFORMANCE.md § Copy records): the payload
     /// is copied out of the heap object into storage private to `dst` (`Repr::Copy`). `src` is only read.
     CopyOut { dst: Temp, src: Temp, ty: Type },
     /// Write the payload of `src` (a packed heap object or a by-value temp) into the by-value storage
@@ -778,7 +778,7 @@ pub struct LinFunction {
     /// Per-temp physical representation table, indexed by `Temp.0` (`repr[t.0]` is temp `t`'s repr).
     /// Empty until the representation-inference pass (`repr::run`) populates it; codegen reads it at
     /// every packed-vs-boxed DECIDE / ASSUME site instead of re-deriving from the static `Type`.
-    /// See ADR-069 (`docs/DECISIONS.md`, which supersedes ADR-062).
+    /// See PERFORMANCE.md § Representation is determined by the type (`docs/DECISIONS.md`, which supersedes PERFORMANCE.md § Representation is determined by the type).
     pub repr: Vec<crate::repr::Repr>,
     /// Coverage attribution origin. `Some(path)` for a CROSS-MODULE monomorphized specialization
     /// (`name$Int32`) whose body was cloned from another module's generic definition: its block

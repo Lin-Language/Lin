@@ -498,7 +498,7 @@ pub unsafe extern "C" fn lin_sealed_release_self(ptr: *mut u8) {
     lin_sealed_release(ptr, size);
 }
 
-// ── Named full-field descriptor + materialize-on-read (ADR-063 Stage 3b mechanism (i)) ───────────
+// ── Named full-field descriptor + materialize-on-read (PERFORMANCE.md § Representation is determined by the type Stage 3b mechanism (i)) ───────────
 //
 // The heap-only `SealedDesc` above lists only HEAP fields by (offset, kind) — enough for the RC
 // drop/retain walks, but NAMELESS and missing scalars. To present a packed HEADER-LESS sealed-record
@@ -616,7 +616,7 @@ pub unsafe fn sealed_elem_payload_to_record_box(
     alloc_tagged(TAG_RECORD, sptr as u64) as *mut crate::tagged::TaggedVal
 }
 
-/// WRITE-direction inverse of `materialize_named_payload` (ADR-063 mechanism (i), the fail-safe
+/// WRITE-direction inverse of `materialize_named_payload` (PERFORMANCE.md § Representation is determined by the type mechanism (i), the fail-safe
 /// boxed view): pack a keyed `LinObject`'s fields into the HEADER-LESS packed element `slot` of a
 /// 0xFE sealed-record array, via the array's NAMED descriptor.
 ///
@@ -1009,7 +1009,7 @@ pub unsafe fn alloc_sealed_struct_from_map(
     sptr
 }
 
-/// The sealed record a `lin-runtime` FFI decl returns (ADR-139), packed straight from its field
+/// The sealed record a `lin-runtime` FFI decl returns (PERFORMANCE.md § Runtime-built records), packed straight from its field
 /// values (no intermediate map). `named_desc`/`heap_desc` are the caller's static descriptors,
 /// passed as the call's hidden trailing arguments, so the struct has exactly the layout the caller's
 /// codegen reads. Each field is written with the same per-kind conversion as a map-sourced pack.
@@ -1039,7 +1039,7 @@ pub unsafe fn record_from_fields(
     sptr
 }
 
-/// An `R | Error` (or `R | Null | Error`) FFI success value (ADR-139): the record built as by
+/// An `R | Error` (or `R | Null | Error`) FFI success value (PERFORMANCE.md § Runtime-built records): the record built as by
 /// `record_from_fields`, boxed as `TaggedVal(TAG_RECORD)` (the box takes the struct's only reference).
 pub unsafe fn boxed_record_from_fields(
     fields: &[(&str, crate::tagged::TaggedVal)],
@@ -1086,7 +1086,7 @@ pub mod fv {
 
 /// Fault unless `fields` fills exactly the fields of `named_desc` (no missing, extra or duplicate
 /// names) with tags `pack_named_payload_impl` converts for each field's kind. The runtime builders
-/// and the Lin record decls are written separately (ADR-139), so this is what catches drift between
+/// and the Lin record decls are written separately (PERFORMANCE.md § Runtime-built records), so this is what catches drift between
 /// them. One descriptor walk plus a name scan per field: the same work as the pack itself.
 #[inline(never)]
 unsafe fn check_runtime_fields(fields: &[(&str, crate::tagged::TaggedVal)], named_desc: *const u8) {
@@ -1152,7 +1152,7 @@ unsafe fn check_runtime_fields(fields: &[(&str, crate::tagged::TaggedVal)], name
     }
 }
 
-/// An `R[]` FFI result (ADR-139): a pointer-backed (0xFD) sealed array of `records`, each built as
+/// An `R[]` FFI result (PERFORMANCE.md § Runtime-built records): a pointer-backed (0xFD) sealed array of `records`, each built as
 /// by `record_from_fields`. Returns the raw array at rc 1.
 pub unsafe fn record_array_from_fields<'a>(
     records: impl Iterator<Item = Vec<(&'a str, crate::tagged::TaggedVal)>>,
@@ -1770,7 +1770,7 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
 
 #[cfg(test)]
 mod named_desc_tests {
-    //! ADR-063 Stage 3b mechanism (i): exercise `lin_array_get_tagged`'s 0xFE materialize-on-read
+    //! PERFORMANCE.md § Representation is determined by the type Stage 3b mechanism (i): exercise `lin_array_get_tagged`'s 0xFE materialize-on-read
     //! branch. The gate is scalar-only, so no corpus `.lin` program drives a 0xFE array through the
     //! DYNAMIC boxed reader yet — these tests hand-build a 0xFE `LinArray` + a NAMED descriptor (the
     //! exact byte layout `Codegen::sealed_named_descriptor` emits) and assert get_tagged returns a
@@ -2161,7 +2161,7 @@ mod named_desc_tests {
 
 #[cfg(test)]
 mod repr_invariant_tests {
-    //! INVARIANT (ADR-088): a sealed record is never represented as a string-keyed LinMap.
+    //! INVARIANT (PERFORMANCE.md § Records are never string-keyed maps): a sealed record is never represented as a string-keyed LinMap.
     //! If any test here fails, someone re-introduced record→TAG_MAP storage — fix the producer,
     //! do not change the assertion.
     //!
@@ -2220,7 +2220,7 @@ mod repr_invariant_tests {
             assert_eq!((*tagged_arr).len, 1);
             let slot = (*tagged_arr).data.add(0);
             assert_eq!((*slot).tag, TAG_RECORD,
-                "0xFD element must be TAG_RECORD — not TAG_MAP (ADR-088 invariant)");
+                "0xFD element must be TAG_RECORD — not TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps invariant)");
 
             // RC-balance: release tagged output (drops TAG_RECORD box + sealed struct) then source.
             crate::array::lin_array_release(tagged_arr);
@@ -2250,12 +2250,12 @@ mod repr_invariant_tests {
             assert_eq!((*tagged_arr).len, 1);
             let slot = (*tagged_arr).data.add(0);
             assert_eq!((*slot).tag, TAG_RECORD,
-                "0xFE element must be TAG_RECORD — not TAG_MAP (ADR-088 invariant)");
+                "0xFE element must be TAG_RECORD — not TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps invariant)");
 
             // lin_array_get_tagged on a 0xFE element must also yield TAG_RECORD.
             let tv = crate::array::lin_array_get_tagged(arr, 0);
             assert_eq!((*tv).tag, TAG_RECORD,
-                "lin_array_get_tagged(0xFE) must be TAG_RECORD — not TAG_MAP (ADR-088 invariant)");
+                "lin_array_get_tagged(0xFE) must be TAG_RECORD — not TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps invariant)");
             crate::tagged::lin_tagged_release(tv as *mut u8);
 
             // RC-balance.
@@ -2304,7 +2304,7 @@ mod repr_invariant_tests {
                 as *const crate::tagged::TaggedVal;
             assert!(!field_tv.is_null());
             assert_eq!((*field_tv).tag, TAG_RECORD,
-                "nested sealed record field must be TAG_RECORD — not TAG_MAP (ADR-088 invariant)");
+                "nested sealed record field must be TAG_RECORD — not TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps invariant)");
 
             // RC-balance cleanup.
             // Release field box: lin_sealed_release_self(inner_st) → inner_st rc=1.
@@ -2361,7 +2361,7 @@ mod repr_invariant_tests {
     }
 }
 
-/// Pairs each runtime-built-record FFI symbol (ADR-139) with its real Rust signature: every entry is
+/// Pairs each runtime-built-record FFI symbol (PERFORMANCE.md § Runtime-built records) with its real Rust signature: every entry is
 /// a compile-time assertion that the symbol takes its declared args PLUS the two hidden
 /// `(named_desc, heap_desc)` pointers codegen appends, and the list must match
 /// `lin_common::tags::RUNTIME_RECORD_FFI` (the list lowering checks the stdlib decls against).

@@ -352,7 +352,7 @@ impl<'ctx> Codegen<'ctx> {
                             i64_ty.fn_type(&[ptr_ty.into()], false));
                         self.builder.call(map_len_fn, &[arg.into()], "ir_olen").try_as_basic_value().unwrap_basic()
                     }
-                    // Typed index-signature map `{ K: V }` (ADR-055 + numeric-key): entry count.
+                    // Typed index-signature map `{ K: V }` (ADR-026 + numeric-key): entry count.
                     Type::Map { .. } => {
                         let map_len_fn = self.get_or_declare_fn("lin_map_length",
                             i64_ty.fn_type(&[ptr_ty.into()], false));
@@ -384,7 +384,7 @@ impl<'ctx> Codegen<'ctx> {
                     // dynamic arrays and elements) is routed to `lin_push_dyn` directly. Scalars carry
                     // no refcount, so no RC balancing is needed (the boxed element shell is a fresh
                     // cached/heap box freed after the move). This is the `[]`+push
-                    // flat-representation consistency fix (ADR-044).
+                    // flat-representation consistency fix (PERFORMANCE.md § Combinator inlining and fusion).
                     //
                     // A SEALED-RECORD ARRAY: pointer-backed (0xFD). The element value arrives as a
                     // STANDALONE sealed-struct pointer (the monomorphized `push$<T>` body constructs
@@ -531,7 +531,7 @@ impl<'ctx> Codegen<'ctx> {
                             && Self::is_sum_type(&elem_ty)
                             && elem.is_pointer_value()
                             && arg_reprs.get(1).map_or(false, |r| r.sumnode_sum_ty().is_some());
-                        // A `T | Null` (sealed record) element is a RAW struct pointer-or-null (ADR-095), not
+                        // A `T | Null` (sealed record) element is a RAW struct pointer-or-null (PERFORMANCE.md § Nullable records), not
                         // a TaggedVal*, though `is_union_type` says union: box it (TAG_RECORD / TAG_NULL).
                         let elem_repr = arg_reprs.get(1);
                         let nr_fields = Self::nullable_sealed_record_type(&elem_ty).cloned()
@@ -1486,7 +1486,7 @@ impl<'ctx> Codegen<'ctx> {
             // Dispatch: result `K[]` with a FLAT-SCALAR integer `K` (a non-`String`-keyed map,
             //   e.g. `{ UInt8: V }.keys() : UInt8[]`) → box the map as TAG_MAP and call
             //   `lin_keys_flat(map, elem_tag)`, which builds a FLAT width-K scalar array of the
-            //   native integer keys (ADR-086, revised). Codegen knows the static `K`; the runtime
+            //   native integer keys (ADR-026, revised). Codegen knows the static `K`; the runtime
             //   only knows the i64 storage, so the width conversion happens HERE.
             // Otherwise (String-keyed map / record / AnyVal → `String[]`):
             //   union/Json → lin_tagged_keys (handles TAG_MAP, TAG_RECORD, TAG_SUMNODE);
@@ -1762,7 +1762,7 @@ impl<'ctx> Codegen<'ctx> {
                     arr
                 }
             }
-            // fromJson(value, descriptor) => T | Error (ADR-031). Emit the compile-time schema
+            // fromJson(value, descriptor) => T | Error (ADR-004). Emit the compile-time schema
             // descriptor as a static i8 global, then call the generic runtime walker. `args[0]`
             // is the (already boxed-to-Json) input value. The result is owned by the caller
             // (the input retained on success, or a fresh Error).
@@ -1779,7 +1779,7 @@ impl<'ctx> Codegen<'ctx> {
                     .unwrap_basic()
             }
             // The static descriptor of a sealed record, as an i64 address: a hidden argument of a
-            // `lin-runtime` FFI call that builds that record (ADR-139). The SAME globals the
+            // `lin-runtime` FFI call that builds that record (PERFORMANCE.md § Runtime-built records). The SAME globals the
             // record's own allocations use, so the runtime-built value takes the fast pointer-equal
             // descriptor path wherever it is narrowed or projected.
             Intrinsic::SealedDesc { record, heap } => {
@@ -1902,7 +1902,7 @@ impl<'ctx> Codegen<'ctx> {
     /// width, and tagged/Array/Object values use the correct runtime dispatch.
     /// `ty` MUST be the input value's type, not the (always-Str) result type.
     /// `compile_to_string_value`, but a RAW nullable sealed record (repr `Packed(NullableRecord)`:
-    /// a struct pointer or null, ADR-095) is boxed (TAG_RECORD / TAG_NULL) first — the type alone
+    /// a struct pointer or null, PERFORMANCE.md § Nullable records) is boxed (TAG_RECORD / TAG_NULL) first — the type alone
     /// (`P | Null`) cannot tell it from an already-boxed `TaggedVal*`, so the repr decides (#172).
     pub(crate) fn to_string_repr_aware(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, repr: Option<&lin_ir::repr::Repr>) -> BasicValueEnum<'ctx> {
         let raw_nr = val.is_pointer_value()
@@ -1940,7 +1940,7 @@ impl<'ctx> Codegen<'ctx> {
 }
 
 // ---------------------------------------------------------------------------
-// fromJson schema-descriptor encoding (ADR-031)
+// fromJson schema-descriptor encoding (ADR-004)
 //
 // The descriptor is a flat byte blob describing the target type tree. The runtime walker
 // `lin_from_json` interprets it in lockstep with the Json value. All multi-byte integers are
@@ -2168,7 +2168,7 @@ impl<'a> DescEncoder<'a> {
             Type::Str => self.put_u8(KIND_STRING),
             // A string-literal type validates the JSON value is a string AND equals the exact
             // literal — this is what makes `Result.fromJson(...)` reject a wrong discriminant
-            // tag at decode time, so union variants discriminate correctly (ADR-034).
+            // tag at decode time, so union variants discriminate correctly (ADR-010).
             Type::StrLit(s) => {
                 self.put_u8(KIND_STRLIT);
                 let lb = s.as_bytes();
@@ -2188,7 +2188,7 @@ impl<'a> DescEncoder<'a> {
             Type::Float32 => { self.put_u8(KIND_FLOAT); self.put_u8(4); }
             Type::Float64 => { self.put_u8(KIND_FLOAT); self.put_u8(8); }
             // Json / unconstrained TypeVar / opaque handles / functions / iterators / Shared:
-            // accept any. `Shared<T>` is an opaque mutable-state box (ADR-029), not a JSON shape,
+            // accept any. `Shared<T>` is an opaque mutable-state box (ADR-043), not a JSON shape,
             // so a `fromJson` target containing it imposes no structural check.
             Type::TypeVar(_)
             | Type::Iterator(_)

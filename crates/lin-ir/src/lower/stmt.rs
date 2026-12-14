@@ -182,7 +182,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             let module_key = mangle_module_key(path);
             for b in bindings {
                 if let (false, Type::Function { params, .. }) = (b.is_value, &b.ty) {
-                    // ADR-074: an imported overload member carries the exporting module's exact
+                    // ADR-014: an imported overload member carries the exporting module's exact
                     // mangled function name in `symbol`; use it so the target matches the emitted
                     // `{module_key}_{Function.name}`. Ordinary imports use the plain export name.
                     let local_sym = b.symbol.as_deref().unwrap_or(&b.name);
@@ -191,7 +191,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     // Imported stdlib combinator (map/for/filter/…): a closure passed as its
                     // callback argument is consumed synchronously and never escapes — record the
                     // callback arg index so captured cells stay freeable. Restricted to the
-                    // `std/iter` module, which owns the combinator exports (ADR-077), so a
+                    // `std/iter` module, which owns the combinator exports (ADR-015), so a
                     // same-named export from elsewhere isn't trusted. A Stream receiver bypasses
                     // this path (the stream redirect in `lower_call` returns before the callback
                     // arg is lowered), so a lazily-retained stream callback never gets the context.

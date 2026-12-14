@@ -183,7 +183,7 @@ val s = suite("std/number", [
   ]),
 
   // ── to* on a SIGNED Int64 source : fixed-width truncating casts ────────────
-  // The to* family is overloaded (ADR-074/075): a signed/computed integer argument selects the
+  // The to* family is overloaded (ADR-014/075): a signed/computed integer argument selects the
   // `Int64` overload (two's-complement truncation), the path an unsigned argument's `UInt64` overload
   // cannot provide since Int64 -> UInt64 is not an implicit coercion. A suffixless integer literal is
   // Int32, which widens only into the `Int64` overload, so these resolve there.

@@ -50,7 +50,7 @@ impl Checker {
                 ], Type::Null),
         );
 
-        // keys: <K>({ K: V } | {} | AnyVal) => K[]  (ADR-086, revised).
+        // keys: <K>({ K: V } | {} | AnyVal) => K[]  (ADR-026, revised).
         // The result element type is the receiver map's KEY type `K`: a `{ UInt8: V }` map yields a
         // `UInt8[]` of native integer keys (usable to re-index the map and in arithmetic), a
         // `{ String: V }` map yields `String[]` (unchanged). The param is a UNION so a record literal
@@ -236,7 +236,7 @@ impl Checker {
                 Type::Array(Box::new(Type::func(vec![], async_t.clone()))),
             ])], Type::Promise(Box::new(async_t.clone()))));
         // await: <T>(Promise<T>) => T | Error. Resolves the handle to its payload, or the fault
-        // arm (ADR-045). The result type is the `T | Error` UNION — not bare `T` — so the value
+        // arm (ADR-030). The result type is the `T | Error` UNION — not bare `T` — so the value
         // stays tagged at runtime: a faulted await returns an Error object, and unboxing the result
         // as a raw `T` (e.g. i32) would corrupt it. 9101 links the Promise<T> payload to the result.
         self.define_intrinsic("lin_await", Type::func(
@@ -245,7 +245,7 @@ impl Checker {
         // parallel: ((Promise<T> | () => T)[]) => (T | Error)[]. The runtime dispatches on each
         // element's tag (TAG_FUNCTION -> spawn thunk; TAG_PROMISE -> await existing promise). The
         // result is a TAGGED array (a faulted task yields an Error in its slot), so its element type is
-        // the union `T | Error`, never a bare `T` that zonking could flatten to a scalar array (ADR-136).
+        // the union `T | Error`, never a bare `T` that zonking could flatten to a scalar array (ADR-041).
         self.define_intrinsic("lin_parallel", Type::func(vec![Type::Array(Box::new(Type::Union(vec![Type::Promise(Box::new(Type::TypeVar(9102))), Type::func(vec![], Type::TypeVar(9102))])))], Type::Array(Box::new(Type::Union(vec![Type::TypeVar(9102), crate::resolve::error_type()])))));
         // race: (Promise<T>[]) => Promise<T> — resolves with the first promise to settle.
         self.define_intrinsic("lin_race", Type::func(
@@ -267,8 +267,8 @@ impl Checker {
                 Type::TypeVar(9120),
                 Type::func(vec![], Type::TypeVar(9121)),
             ], Type::Promise(Box::new(Type::TypeVar(9121)))));
-        // Shared<T> accessors (ADR-028 §2.3.1). The opaque Shared<T> type is modelled with a
-        // The opaque `Shared<T>` type (ADR-029): the four accessors below are the ONLY operations.
+        // Shared<T> accessors (ADR-041 §2.3.1). The opaque Shared<T> type is modelled with a
+        // The opaque `Shared<T>` type (ADR-043): the four accessors below are the ONLY operations.
         // `Shared<T>` is invariant and never auto-unwraps to `T`/`AnyVal`, so any other op on it
         // (push, indexing, …) is a compile-time type error. Each accessor shares a single TypeVar
         // `T` between its `Shared<T>` and the bare `T`, so inference links the two.
@@ -288,7 +288,7 @@ impl Checker {
                 Type::func(vec![shared_t()], Type::TypeVar(9138)),
             ], Type::TypeVar(9138)));
         // frozen: <T>(T) => T  (deep immortal seal; the value keeps its plain type so readers use
-        // it transparently). Frozen<T> read-only coercion / mutation-inference is deferred (ADR-030).
+        // it transparently). Frozen<T> read-only coercion / mutation-inference is deferred (ADR-044).
         self.define_intrinsic("lin_freeze", Type::func(vec![Type::TypeVar(9140)], Type::TypeVar(9140)));
         // worker: ((Msg) => Reply, () => Null) => Worker
         self.define_intrinsic("lin_worker", Type::func(vec![
@@ -302,7 +302,7 @@ impl Checker {
         // worker.close(): (Worker) => Null
         self.define_intrinsic("lin_close", Type::func(vec![Type::TypeVar(9109)], Type::Null));
 
-        // Stream<T> — opaque, effectful, fallible pull-source (streams brief, ADR-047). These
+        // Stream<T> — opaque, effectful, fallible pull-source (streams brief, ADR-033). These
         // intrinsic signatures are the SOLE source of a `Stream<T>` type: `Stream` is not
         // spellable in source annotations (no `resolve.rs` case), so stdlib wrappers obtain it by
         // inference from these returns. Reading yields `T | Null | Error` (Null = EOF, the
@@ -369,7 +369,7 @@ impl Checker {
             Type::func(vec![any_stream()], any_stream()));
         // tar splitting (std/archive). `untar(s, body)` is a TERMINAL: it drives the whole archive on
         // the calling thread, calling `body(meta, data)` per entry where `meta` is an Object and
-        // `data` is a `Stream<UInt8[]>` SUB-STREAM (a legal stream PARAMETER position per ADR-049).
+        // `data` is a `Stream<UInt8[]>` SUB-STREAM (a legal stream PARAMETER position per ADR-045).
         // Returns `Null | Error`. The body's return is ignored, so it is typed `AnyVal` (TypeVar(MAX)).
         // `manifest(s)`/`files(s)` are ADAPTERS returning a fresh `Stream` (of Objects). All three
         // CONSUME the parent stream (the affine move is type-based in the IR; the checker mirrors it
