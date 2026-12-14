@@ -1469,6 +1469,28 @@ By value is faster at every width, so the limit of 8 fields is a bound on snapsh
 
 **What it does not move.** `interp`'s tokens and AST nodes hold strings, analytics' rows are shared between arrays, nbody's time is in its fixed-length arrays: none is an all-scalar value that is only read. RAPTOR's hot scans already read fields straight out of the array (`SealedArrayFieldGet`), so by-value temps appear only in setup and result code there: over 9 interleaved runs of `bench.lin` (digests exact in all 18) the medians are LOAD 1395 -> 1384 ms, PREP 891 -> 924, GROUP 592 -> 563, RANGE 1768 -> 1672, and an earlier 11-run session gave 1324 -> 1347, 844 -> 849, 482 -> 489, 1488 -> 1460: every difference is inside the spread of one variant's own samples. Storing such records inline in arrays and parent records is #886.
 
+### 5.35 Sum-array element reads without form checks (issue #883, stage 2) - 2026-12-14
+
+An element read of an `S[]` over a sum type tests the slot's form and falls back to a general runtime
+call, because an array that came from `fromJson`, a checked `AnyVal` unbox, `await`, `Shared`, `groupBy`
+or `entries` holds maps. The fallback is a call inside the dispatch loop, which also stops LLVM hoisting
+the array's slot and header loads. `lin_ir::array_form` marks the reads whose array is known to hold only
+packed nodes (literals, `ArrayAlloc` + conforming `Push`, module slots assigned once, and arrays that are
+only handed to read-only callees); they compile to a null test, a bounds test and two loads.
+`LIN_VERIFY_ARRAY_FORM=1` compiles the checks back in and aborts on a trusted miss (0 over the integration
+suite, `lin test stdlib/ examples/`, RAPTOR tests, 85 benchmark programs and the RAPTOR bench).
+
+Release, min of 7 interleaved, vs master `5bc335f0`: bytecode 35.4 -> 24.9 ms (Lin/Rust 2.19 -> 1.54),
+Ir 1082.0M -> 621.5M (Rust 448.8M); `micro_sum_array_read` 30.8 -> 8.0 ms, `micro_copy_elem_read`
+21.2 -> 13.1 ms. Every other compare workload has identical LLVM IR (modulo constant ordering), so its
+deltas are noise.
+
+Reach: in the corpus (`benchmarks/`, `benchmarks/compare/`, `examples/`, `docs-site/builder`, RAPTOR,
+stdlib) only four programs contain a sum-array element read at all (bytecode and three micros); the rule
+trusts three of them, and the fourth writes through the array. The win is therefore specific to programs
+that build a sum array locally and dispatch over it. Arrays that arrive from the runtime, are returned,
+captured, stored in containers or written through an alias stay on the checked path.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the
