@@ -33,7 +33,7 @@ pub struct CompileOptions {
     pub debug: bool,
     /// Profile-Guided Optimization mode. Defaults to `PgoMode::None` (standard O2, byte-identical
     /// to the previous behaviour). Set by `LIN_PGO_GEN=1` (instrument) or
-    /// `LIN_PGO_USE=<profdata>` (use merged profile). See `docs/PERFORMANCE.md §5.8`.
+    /// `LIN_PGO_USE=<profdata>` (use merged profile).
     pub pgo: PgoMode,
 }
 
