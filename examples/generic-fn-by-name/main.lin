@@ -1,4 +1,4 @@
-// A generic function can be passed BY NAME where a concrete function type is expected (ADR-134):
+// A generic function can be passed BY NAME where a concrete function type is expected (ADR-017):
 // the checker instantiates it at the use site against the callee's expected parameter type.
 import { print } from "std/io"
 import { toString } from "std/string"

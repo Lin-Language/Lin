@@ -104,13 +104,13 @@ val fastest = await(race([async(() => fetchFrom("a")), async(() => fetchFrom("b"
 #### `timeout`
 
 ```lin
-val timeout = <T>(p: Promise<T>, ms: Int32): Promise<T>
+val timeout = <T>(p: Promise<T>, ms: Int32): Promise<T | Null>
 ```
 
-Return a promise that fails with a timeout `Error` if `p` does not settle within `ms`.
+Return a promise that resolves with `Null` if `p` does not settle within `ms`.
 - **`p`** — the promise handle to bound.
 - **`ms`** — the timeout in milliseconds.
-- **Returns** an opaque `Promise` handle; awaiting it yields `p`'s value or a timeout `Error`.
+- **Returns** an opaque `Promise` handle; awaiting it yields `p`'s value, `Null` on timeout, or `p`'s `Error`.
 
 **Example:**
 

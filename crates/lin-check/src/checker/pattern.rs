@@ -10,7 +10,7 @@ use crate::types::Type;
 
 impl Checker {
     /// Build the `Error` discriminant pattern `{ "type": "error", "message": _ }` used to
-    /// desugar `is Error` (ADR-031). Field presence is checked for both keys; `"type"` carries
+    /// desugar `is Error` (ADR-030). Field presence is checked for both keys; `"type"` carries
     /// the literal value constraint `"error"` so a decoded value (which never has
     /// `"type" == "error"`) does not match.
     fn error_discriminant_pattern(&self, span: lin_common::Span) -> TypedPattern {
@@ -156,9 +156,9 @@ impl Checker {
     }
 
     /// The type the scrutinee binding narrows to inside an `is`-arm.
-    ///   - `is T` (`TypeCheck`/`TypeCheckDeep`, ADR-036) narrows to `T` — except when every member
+    ///   - `is T` (`TypeCheck`/`TypeCheckDeep`, ADR-029) narrows to `T` — except when every member
     ///     of `T` is a literal (`is StopId` with `StopId = "r" | "o"`), and for a literal pattern
-    ///     (`is "r"`): those narrow to the literals the scrutinee can hold (ADR-128).
+    ///     (`is "r"`): those narrow to the literals the scrutinee can hold (ADR-010).
     ///   - `is Error` narrows to the union's `Error` member.
     ///   - Anything else (a binding/destructure, or a literal test that cannot narrow) falls back
     ///     to the complement of preceding excluded arms, if any — this still tightens the
@@ -212,7 +212,7 @@ impl Checker {
         match scrutinee_ty {
             Type::Union(members) if members.contains(&err) => Some(err),
             // A stream source defers its open failure, so a bare `Stream<..>` value can still be
-            // an Error object at runtime (ADR-097): `is Error` narrows it to the Error shape.
+            // an Error object at runtime (ADR-046): `is Error` narrows it to the Error shape.
             Type::Stream(_) => Some(err),
             _ => None,
         }
@@ -282,7 +282,7 @@ impl Checker {
     }
 
     /// The type an `is <Name>` test checks for. Usually just the named type, but `is Worker`
-    /// (ADR-137) names a parameterised opaque handle without its arguments: the runtime test only
+    /// (ADR-040) names a parameterised opaque handle without its arguments: the runtime test only
     /// checks the handle kind, so the arguments come from the scrutinee's matching union member
     /// (else `AnyVal`, which is only reachable when no member can be that handle, so the arm is
     /// dead). When the scrutinee holds more than one instantiation of that handle
@@ -291,7 +291,7 @@ impl Checker {
     /// `<T>(x: T | Worker<Int32, Int32>)`, or an unannotated lambda parameter) is ambiguous the
     /// same way: it may be specialised to a Worker with OTHER arguments, and the monomorphizer
     /// does not re-check the narrowing, so it is also an error. (`AnyVal` is not such a member: a
-    /// handle never converts to `AnyVal`, ADR-132.) Shared by the `match` arm, the `if x is ...`
+    /// handle never converts to `AnyVal`, ADR-040.) Shared by the `match` arm, the `if x is ...`
     /// and the match-complement narrowing paths.
     pub(crate) fn resolve_is_type_name(&self, name: &str, span: Span, scrutinee_ty: &Type) -> Result<Type, String> {
         // A bare generic alias whose body is a parameterised opaque handle: `Worker` itself, or an
@@ -336,7 +336,7 @@ impl Checker {
         match pattern {
             Pattern::TypeName(name, span) => {
                 let ty = self.resolve_is_type_name(name, *span, scrutinee_ty).map_err(|e| Diagnostic::error(*span, e))?;
-                // `is Error` / `match | is Error` (ADR-031): `Error` is a structural object
+                // `is Error` / `match | is Error` (ADR-030): `Error` is a structural object
                 // alias `{ "type": "error", "message": String }`. A bare tag check would match
                 // ANY object (e.g. a successfully-decoded `Person`), so `is Error` could not
                 // discriminate a decode failure from a decoded value. Desugar `is Error` into a
@@ -347,7 +347,7 @@ impl Checker {
                 if name == "Error" {
                     return Ok(self.error_discriminant_pattern(*span));
                 }
-                // `is <Opaque>` (ADR-132): only the handle kinds the runtime can tell apart (`Worker`,
+                // `is <Opaque>` (ADR-040): only the handle kinds the runtime can tell apart (`Worker`,
                 // `ThreadPool`) and the boxed numeric/archive kinds have a runtime test. Any other
                 // opaque type (e.g. `Regex`, a handle kind no `is` test reads) has no tag, so the test could never
                 // succeed; reject it rather than silently evaluating to false.
@@ -357,9 +357,9 @@ impl Checker {
                         format!("`is {}` is not supported: a `{}` value has no runtime tag to test", bad, bad),
                     ));
                 }
-                // `is <Name>` resolving to a non-empty object type (ADR-036): validate field
+                // `is <Name>` resolving to a non-empty object type (ADR-029): validate field
                 // TYPES recursively at runtime, not just the field presence the earlier rule
-                // (now folded into ADR-036) checked. A bare
+                // (now folded into ADR-029) checked. A bare
                 // presence check let `{ "name": 1, "age": "x" }` match `Person`, then the arm
                 // narrowed the binding and a subsequent `x["age"] + 1` operated on the wrong
                 // runtime type — unsound. Reuse the `fromJson` structural walker by carrying the
@@ -447,7 +447,7 @@ impl Checker {
                     } else {
                         self.env.fresh_type_var()
                     };
-                    // ADR-095: a recursive record's `Named | Null` field is unrolled one level at the
+                    // PERFORMANCE.md § Nullable records: a recursive record's `Named | Null` field is unrolled one level at the
                     // read, exactly as `n["next"]` is (#538).
                     let field_ty = self.unroll_named_nullable_record(field_ty);
 
@@ -531,7 +531,7 @@ impl Checker {
                     } else {
                         self.env.fresh_type_var()
                     };
-                    // ADR-095: a recursive record's `Named | Null` (#563) or bare `Named` (#569) element is unrolled
+                    // PERFORMANCE.md § Nullable records: a recursive record's `Named | Null` (#563) or bare `Named` (#569) element is unrolled
                     // one level, as `xs[0]` is.
                     let elem_ty = self.unroll_named_record_elem(self.unroll_named_nullable_record(elem_ty));
                     // An uppercase identifier naming a type (and not a value in scope) is an
@@ -614,7 +614,7 @@ impl Checker {
         }
     }
 
-    /// ADR-074: find the forward-declared overload slot of `name` that this val (with parameter
+    /// ADR-014: find the forward-declared overload slot of `name` that this val (with parameter
     /// types `params`) defines. Matches the first STILL-UNBOUND candidate whose parameters are
     /// type-compatible (treating un-annotated `TypeVar` params as wildcards). The unbound gate
     /// resolves order among equally-matching candidates: the Nth source definition binds the Nth
@@ -648,7 +648,7 @@ impl Checker {
     ) -> Result<usize, Diagnostic> {
         match pattern {
             Pattern::Ident(name, span) => {
-                // ADR-074: when `name` is a function overload set, this val re-binds its OWN
+                // ADR-014: when `name` is a function overload set, this val re-binds its OWN
                 // forward-declared slot — matched by parameter types, not the primary's slot —
                 // so each overload keeps its distinct slot (hence FuncId/symbol).
                 if self.env.is_overloaded(name) {
@@ -757,7 +757,7 @@ impl Checker {
                             format!("Cannot destructure non-array type {}", ty),
                         ));
                     };
-                    // ADR-095: a recursive record's `Named | Null` (#563) or bare `Named` (#569) element is unrolled
+                    // PERFORMANCE.md § Nullable records: a recursive record's `Named | Null` (#563) or bare `Named` (#569) element is unrolled
                     // one level, as `xs[0]` is.
                     let elem_ty = self.unroll_named_record_elem(self.unroll_named_nullable_record(elem_ty));
                     self.bind_pattern(elem, &elem_ty, mutable)?;

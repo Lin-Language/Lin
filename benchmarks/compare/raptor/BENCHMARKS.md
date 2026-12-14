@@ -29,7 +29,7 @@ Run it yourself: `benchmarks/compare/raptor/bench.sh` (see "Reproducing" below).
 
 ## Results (single machine, back-to-back, min ms)
 
-The four fast languages, measured by `bench.sh` back-to-back (Lin is run separately; its row is below):
+The four other languages, measured by `bench.sh` back-to-back:
 
 ```
 lang     |      LOAD      PREP |     GROUP     RANGE |     setup     query
@@ -40,37 +40,21 @@ rust     |    1036.4     504.7 |    7054.8   20344.9 |    1541.1   27399.7
 python   |    6710.3    2779.1 |   11739.5   48249.2 |    9489.4   59988.7
 ```
 
-The Lin row that used to be here (LOAD ≈ 28.8 s, PREP ≈ 30.3 s, GROUP ≈ 99.6 s, RANGE ≈ 299.5 s) predates
-this table's runner being fixed to build and run a release compiler and runtime, and is stale; re-measure with
-`LANGS=lin benchmarks/compare/raptor/bench.sh` before quoting a Lin number.
+Lin is not in this table: measure it with `LANGS=lin benchmarks/compare/raptor/bench.sh` (release
+compiler and runtime; method in `docs/PERFORMANCE.md`).
 
 ### Correctness gate (all languages agree)
 
 Every language computes identical order-independent digests, so they all did the same
-work:
+work. Each journey contributes `(dep % 1e9 * 1000003 + arr % 1e9 * 31 + legs) % 1000000007` (64-bit), where `dep`/`arr`
+are its departure and arrival times and `legs` its leg count, summed modulo 1000000007 over the journeys of a workload.
+The digest covers times and leg counts, not leg contents; the Lin unit suite checks those. Results:
 
 - Full GROUP (24 queries): **39 journeys, digest = 26203913** — all five ✓
 - Full RANGE (next-20 ×5): **100 journeys, digest = 773022892** — all five ✓
 - Combined: **139 journeys, group=26203913 range=773022892** — node, go, rust, python,
   **lin** all agree. Lin now completes the full GROUP+RANGE workload (not a reduced
   sub-run), byte-identical to the other four.
-
-### Lin: ~70× faster on query since the hashed-map migration
-
-The Lin numbers in this section are from the stale run noted above (debug-linked runtime), so read them only as relative figures. They are after the typed `{ String: T }` index-signature maps (ADR-082,
-hashed O(1) containers) replaced the O(n) association-list `Json` objects throughout the
-port — the lever called out in `LIN_ISSUES.md` #4. Versus the earlier assoc-list run:
-
-| phase | old (`Json` assoc-list) | now (hashed maps) | speedup |
-|-------|-------------------------|-------------------|---------|
-| LOAD  | ~48–67 s                | 28.8 s            | ~1.7–2.3× |
-| PREP  | ~145 s                  | 30.3 s            | ~4.8× |
-| GROUP | ~295 s **per query** (~7000 s / 24) | 99.6 s for all 24 | ~70× |
-| RANGE | never completed         | 299.5 s (completes) | — |
-
-The previously-recorded "~1000× slower per query / RANGE not run to completion" no longer
-holds: Lin completes the full faithful benchmark and lands in the same order of magnitude
-as the dynamic languages.
 
 ## Observations
 
@@ -82,18 +66,6 @@ as the dynamic languages.
   perf-tuned Rust port could close this, but the goal was a faithful 1:1 port.)
 - **Python** is the slowest of the fast four (~5–7× Go on setup, ~3.5× on query) —
   expected for CPython on an allocation- and dict-heavy workload.
-- **Lin completes the full benchmark correctly and is now in the same order of magnitude
-  as the dynamic languages** — ~23× slower than Go on query, ~6.6× slower than Python.
-  This is after the typed `{ String: T }` hashed-map migration (ADR-082) eliminated the
-  O(n) `Json` key-lookup bottleneck that `LIN_ISSUES.md` #4 identified: PREP dropped from
-  ~145 s to ~30 s (~4.8×) and GROUP from ~295 s/query to ~4.2 s/query (~70×). The earlier
-  "~1000×" figure and the 80 GB / many-hours behaviour (a separate O(n²)-sort bug) are
-  both resolved — see `lin/NOTES.md`.
-- **Lin's remaining cost is dominated by RANGE** (299.5 s of the 399 s query total): the
-  profile-query loop re-plans repeatedly, advancing past each earliest departure, so it
-  amplifies whatever per-scan cost remains. That scan cost — not dictionary lookup — is
-  now the frontier for Lin on this workload.
-
 ## Reproducing
 
 ```bash
@@ -115,6 +87,6 @@ Each language's `bench` entry point:
 - go:     `go run ./cmd/bench [dataDir]`
 - rust:   `cargo run --release --bin bench -- [dataDir]`
 - python: `python3 bench.py [dataDir]`
-- lin:    `target/release/lin run bench.lin` (or build it; data dir hardcoded)
+- lin:    `target/release/lin run lin-manually-typed/src/bench.lin` (data dir hardcoded)
 
 All emit the same `LOAD/PREP/GROUP/RANGE/DIGEST` line format, which `bench.sh` parses.

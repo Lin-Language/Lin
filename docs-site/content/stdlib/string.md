@@ -539,6 +539,54 @@ Right-pad `s` with `pad` until it is at least `width` characters wide.
 padEnd("hi", 5, ".")   // "hi..."
 ```
 
+#### `stripIndent`
+
+```lin
+val stripIndent = (s: String): String
+```
+
+Remove the common leading indentation from a multi-line string, so a literal can be indented to
+match the surrounding code. The first line is ignored when computing the indent (it sits right
+after the opening quote) and has its leading whitespace trimmed; every later line loses the
+smallest leading-whitespace width found among the non-blank lines. Whitespace-only lines come
+out empty, and a leading blank line and a trailing whitespace-only line are dropped. Each
+whitespace character counts as 1 (tabs and spaces are not normalised), and an interpolated
+value containing newlines takes part in the indent calculation.
+- **`s`** — the multi-line string.
+- **Returns** `s` with the common indentation removed.
+
+**Example:**
+
+```lin
+"a\n  b\n  c".stripIndent()            // "a\nb\nc"
+```
+
+**Example:**
+
+```lin
+"\n  one\n    two\n  ".stripIndent()   // "one\n  two"
+```
+
+#### `stripMargin`
+
+```lin
+val stripMargin = (s: String, marker: String = "|"): String
+```
+
+On each line, remove the leading whitespace and then `marker`, if the line has one; lines
+without the marker are left unchanged. Unlike `stripIndent` this is explicit, so content that
+should start with whitespace is kept. A leading blank line and a trailing whitespace-only line
+are dropped.
+- **`s`** — the multi-line string.
+- **`marker`** — the margin marker (default `"|"`).
+- **Returns** `s` with the margins removed.
+
+**Example:**
+
+```lin
+"a\n |b\n |  c".stripMargin()   // "a\nb\n  c"
+```
+
 #### `fromUtf8`
 
 ```lin
