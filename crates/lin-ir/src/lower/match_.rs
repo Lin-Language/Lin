@@ -905,6 +905,7 @@ pub(crate) fn lower_match(
                 is_nullable_sum(&t) || crate::repr::sum_type_eligible(&t)
             }));
 
+    let mut fall_off_unreachable = false;
     for (i, arm) in arms.iter().enumerate() {
         // An arm that can never match a raw sum (#493) is not lowered at all: its bindings would read
         // the node as an array/box. Control falls through to the next arm from the current block.
@@ -926,6 +927,27 @@ pub(crate) fn lower_match(
         // Test the pattern. `scrut_ty` is threaded so a closed-concrete-union
         // scrutinee can take the cheap discriminator fast path for an `is V` arm.
         let matched = lower_match_pattern(&arm.pattern, scrut_temp, &scrut_ty, &arm.body, builder, ctx);
+        // Falling off the last arm of an exhaustive match over a raw sum node is impossible: every arm
+        // before it failed, the checker proved the unguarded arms cover every variant, and a `SumNode` of
+        // this sum type only ever carries one of its own tags (built from a variant literal, or projected
+        // by a checked narrowing / `fromJson`). Leaving the fall-off unreachable instead of a panic lets
+        // LLVM drop the tag range check in front of the jump table.
+        if is_last
+            && arm.guard.is_none()
+            && !ns_raw
+            && !nr_raw
+            && scrut_temp == raw_scrut
+            && crate::repr::sum_type_eligible(&scrut_ty)
+            && builder.temp_types.get(&scrut_temp).is_some_and(|t| *t == scrut_ty)
+            && matches!(&matched, PatternTest::Cond(c) if builder
+                .blocks
+                .iter()
+                .find(|b| b.id == builder.current_block)
+                .and_then(|b| b.instructions.last())
+                .is_some_and(|i| matches!(i, Instruction::SumTagEq { dst, val, .. } if dst == c && *val == scrut_temp)))
+        {
+            fall_off_unreachable = true;
+        }
 
         match matched {
             PatternTest::Always => {
@@ -1004,8 +1026,10 @@ pub(crate) fn lower_match(
     }
 
     // If we fall off the last arm without matching, emit a panic.
-    let panic_msg = builder.const_temp(Const::Str("non-exhaustive match".to_string()));
-    builder.emit(Instruction::Panic { msg: panic_msg });
+    if !fall_off_unreachable {
+        let panic_msg = builder.const_temp(Const::Str("non-exhaustive match".to_string()));
+        builder.emit(Instruction::Panic { msg: panic_msg });
+    }
     builder.terminate(Terminator::Unreachable);
 
     builder.switch_to(merge_block);

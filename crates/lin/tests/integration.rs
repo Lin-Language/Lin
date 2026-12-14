@@ -18626,6 +18626,44 @@ val sch = { "host": { "type": "string" }, "port": { "type": "number" } }
 }
 
 // ---------------------------------------------------------------------------
+/// A match over every variant of a sum type has no tag test on its last arm: each variant, including
+/// values decoded from `AnyVal` and a value built by a function, reaches its own arm, and a decoded
+/// value with a tag outside the sum is an `Error` and never a node.
+#[test]
+fn test_sum_match_last_arm_without_tag_test() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { fromJson } from "std/json"
+import { map } from "std/iter"
+type Push = { "op": "push", "arg": Int64 }
+type Load = { "op": "load", "slot": Int32 }
+type Add = { "op": "add" }
+type Halt = { "op": "halt" }
+type Ins = Push | Load | Add | Halt
+val show = (i: Ins): String =>
+  match i
+    is Push => "push ${toString(i["arg"])}"
+    is Load => "load ${toString(i["slot"])}"
+    is Add => "add"
+    is Halt => "halt"
+val raw: AnyVal = [
+  { "op": "push", "arg": 5 },
+  { "op": "load", "slot": 2 },
+  { "op": "add" },
+  { "op": "halt" }
+]
+val decoded = Ins[].fromJson(raw)
+print(if decoded is Error then "ERR" else decoded.map(show).toString())
+val bad: AnyVal = [{ "op": "push", "arg": 1 }, { "op": "jump" }]
+val rejected = Ins[].fromJson(bad)
+print(if rejected is Error then "rejected" else "accepted")
+val one: AnyVal = { "op": "halt" }
+val h = Ins.fromJson(one)
+print(if h is Error then "ERR" else show(h))
+"#);
+    assert_eq!(out, vec![r#"["push 5", "load 2", "add", "halt"]"#, "rejected", "halt"]);
+}
+
 // fromJson type-directed decode (ADR-031)
 // ---------------------------------------------------------------------------
 

@@ -3413,6 +3413,11 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             if succs[bi].len() > 1 {
                 for s in &succs[bi] {
                     let si = idx_of[s];
+                    // A bare `Unreachable` target is a fall-off the lowering proved cannot happen (the last
+                    // arm of an exhaustive sum match). Releasing there would keep a real path alive for LLVM.
+                    if func.blocks[si].instructions.is_empty() && matches!(func.blocks[si].terminator, Terminator::Unreachable) {
+                        continue;
+                    }
                     let rel: Vec<usize> = live_out[bi].iter().filter(|c| !live_in[si].get(*c) && classes[*c].token() && classes[*c].ok()).collect();
                     if !rel.is_empty() {
                         edge_releases.push((bi, *s, rel));
