@@ -1062,6 +1062,15 @@ pub(crate) fn index_result_fresh(obj_ty: &Type, key_ty: &Type, result_ty: &Type)
             && matches!(result_ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Object { .. } | Type::Map { .. }
                 | Type::Function { .. } | Type::Shared(_) | Type::Stream(_) | Type::Promise(_) | Type::Opaque(..)))
         || array_open_object_elem_read(obj_ty, result_ty)
+        || index_tagged_open_object_field_read(obj_ty, key_ty, result_ty)
+}
+
+/// [`tagged_open_object_field_read`] for a read that reaches `Index` (the key is an expression, so only its
+/// type is known): a record whose field of the result's type is held in a tagged slot, read at a string key.
+pub(crate) fn index_tagged_open_object_field_read(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
+    open_object_key_ty(key_ty)
+        && matches!(obj_ty, Type::Object { fields, .. } if fields.values().any(|t| t == result_ty && t.is_sealed_tagged_field()))
+        && open_object_result(result_ty)
 }
 
 /// An OPEN-object element read out of an array (`rs[i]` over `{ "b": Int32 }[]`): codegen reads the element box
