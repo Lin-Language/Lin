@@ -96,7 +96,7 @@ impl<'ctx> Codegen<'ctx> {
         let miss_pred = self.builder.get_insert_block().unwrap();
         self.builder.position_at_end(hit_bb);
         // Only a TAG_RECORD box wraps the struct itself. Anything else (a materialized TAG_MAP, a
-        // Json value) cannot be re-projected without the record's field layout — trap rather than
+        // AnyVal value) cannot be re-projected without the record's field layout — trap rather than
         // misread the payload as a sealed struct.
         let tag = self.builder.call(self.rt.get_tag, &[tagged.into()], "nrn_tag")
             .try_as_basic_value().unwrap_basic().into_int_value();
@@ -346,7 +346,7 @@ impl<'ctx> Codegen<'ctx> {
             let res = self.emit_union_get_int(obj, idx, "ir_any_iget");
             return self.finish_owned_box_result(res, result_ty);
         }
-        // When the object is statically Json/union, `obj` is a TaggedVal* wrapping the
+        // When the object is statically AnyVal/union, `obj` is a TaggedVal* wrapping the
         // real Array/Object pointer — unbox it to the raw container pointer before
         // calling the runtime accessors (which expect LinArray*/LinObject*).
         let container = if Self::is_union_type(obj_ty) {
@@ -354,8 +354,8 @@ impl<'ctx> Codegen<'ctx> {
         } else {
             obj
         };
-        // When the object is Json/union AND the key is a runtime-boxed value whose kind isn't
-        // statically known (e.g. `arr[j]` where j is a closure param typed Json — it could be
+        // When the object is AnyVal/union AND the key is a runtime-boxed value whose kind isn't
+        // statically known (e.g. `arr[j]` where j is a closure param typed AnyVal — it could be
         // an int array-index or a string object-key at runtime), dispatch on the KEY's tag:
         // int → array get, otherwise → object get. The static `is_array_access` test below
         // would misclassify this as object access and a runtime array would return null.
@@ -364,7 +364,7 @@ impl<'ctx> Codegen<'ctx> {
         // assumes array indexing (`lin_array_get_tagged`). A CONCRETE map-only union (e.g.
         // `{UInt32: V} | Null`, the inner result of a chained `m[a][b]`) must NOT take this path:
         // array-getting a map returns Null (the chained-index-in-closure bug). It falls through to
-        // the typed int-keyed-map path below instead. Genuine `AnyVal`/Json (or a union that really
+        // the typed int-keyed-map path below instead. Genuine `AnyVal` (or a union that really
         // includes an array variant) still dispatches here.
         let obj_could_be_array = obj_ty.is_any_val()
             || matches!(obj_ty, Type::Union(vs)
@@ -514,7 +514,7 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         // Typed index-signature map `{ String: T }` (ADR-026): `m[k]` is an O(1) hashed lookup.
-        // The key is a String (raw LinString*, or unbox a Json/union-boxed key); the result is
+        // The key is a String (raw LinString*, or unbox an AnyVal/union-boxed key); the result is
         // `T | Null` — `lin_map_get` returns null for a missing key, which `unbox_tagged_val_to_type`
         // maps to the language Null.
         if let Type::Map { key: map_key_ty, value: map_elem, .. } = obj_ty {
@@ -590,7 +590,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             // GENERAL read. `container` is a RAW pointer (the `{ String: T }` ABI passes the unboxed
             // container, not a boxed TaggedVal), so its tag is NOT readable here — we rely on the
-            // Json→Map coercion boundary (`compile_ir_coerce`) having already materialized any
+            // AnyVal→Map coercion boundary (`compile_ir_coerce`) having already materialized any
             // object-shaped source into a real `LinMap`, so a `Type::Map` value is always a `LinMap`
             // at runtime. Inline the first-probe hit path (cached hash_word + slot check); fall back to the
             // runtime `lin_map_get` for misses, collisions, and unusual value_kind states.
@@ -1075,11 +1075,11 @@ impl<'ctx> Codegen<'ctx> {
         } else {
             key
         };
-        // When the object is statically Json/union, its runtime value may NOT be an object
+        // When the object is statically AnyVal/union, its runtime value may NOT be an object
         // (e.g. `results["type"]` where results is actually an array). Guard the lookup with
         // a tag check — dispatch on TAG_MAP/TAG_RECORD; otherwise return Null. Without this,
         // lin_map_get would read a LinArray*/scalar as a LinMap* and crash. Mirrors the
-        // AST compile_index string-key-on-Json path.
+        // AST compile_index string-key-on-AnyVal path.
         if Self::is_union_type(obj_ty) {
             // A `{ String: T } | Null` index (e.g. the inner read of a NESTED typed map
             // `outer[a][b]`, where `outer[a]` is `{ String: T } | Null` and is NOT spellable as
@@ -1182,7 +1182,7 @@ impl<'ctx> Codegen<'ctx> {
             //
             // TWO ownership paths depending on result_ty:
             //
-            // (A) result_ty is Union/Json: the TaggedVal* IS the typed result (already a box).
+            // (A) result_ty is Union/AnyVal: the TaggedVal* IS the typed result (already a box).
             //     `unbox_tagged_val_to_type` passes it through unchanged.  We must NOT release
             //     the box — the caller now owns the +1.  (No retain needed either.)
             //
@@ -1247,7 +1247,7 @@ impl<'ctx> Codegen<'ctx> {
     /// the flat scalar array store. (The stack TaggedVal is reclaimed automatically; `lin_map_set`
     /// never takes ownership of the passed pointer, it copies from it.)
     ///
-    /// Otherwise (a heap value `T`, or a union/Json value): identical ownership contract to
+    /// Otherwise (a heap value `T`, or a union/AnyVal value): identical ownership contract to
     /// `emit_object_set` — a concrete heap value is freshly heap-boxed and the box shell released
     /// after the set (net zero on the inner; the slot's reference is the one `rc_insert` hands over at
     /// the store), a union value (already a `TaggedVal*`) passes straight through.
@@ -1263,7 +1263,7 @@ impl<'ctx> Codegen<'ctx> {
         // (Driven by these helper calls directly; the matching IR opcodes were never emitted and were
         // removed.)
         // UNBOXED SUM TYPE: a SumNode value stored into a `{ String: Expr }` map is MATERIALIZED to a
-        // boxed `LinMap` (TAG_MAP) — the universal Json representation the map slot and the boxed
+        // boxed `LinMap` (TAG_MAP) — the universal AnyVal representation the map slot and the boxed
         // `Expr | Null` read-back expect. The materialized map is +1 owned; `lin_map_set` retains
         // the inner into the slot, so we release the transient box after.
         //
@@ -1642,7 +1642,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// `object[key] = value` for the IR path. Mirrors the AST `compile_index_set`:
-    /// dispatch on the object's static type; for Json/union objects, dispatch at
+    /// dispatch on the object's static type; for AnyVal/union objects, dispatch at
     /// runtime on the key's tag (int key ⇒ array set, string key ⇒ map set),
     /// unboxing the boxed container first. Stores go through the shared `emit_map_set`/
     /// `emit_array_set` helpers so the boxing/retain/release sequence is IDENTICAL to the
@@ -1765,7 +1765,7 @@ impl<'ctx> Codegen<'ctx> {
                 if obj.is_pointer_value() && key.is_pointer_value() {
                     let key_str = resolve_obj_key(self, key);
                     // Use emit_map_set with a boxed-opaque repr; the concrete open object holds
-                    // any-typed tagged values like a Json map.
+                    // any-typed tagged values like an AnyVal map.
                     self.emit_map_set(obj, key_str, value, val_ty, &Type::TypeVar(u32::MAX), &lin_ir::repr::Repr::boxed_opaque());
                 }
             }
@@ -2118,7 +2118,7 @@ impl<'ctx> Codegen<'ctx> {
     }
     }
 
-    /// String-keyed store into a union/`T|Null` container that may hold a Json object/map (TAG_MAP)
+    /// String-keyed store into a union/`T|Null` container that may hold an AnyVal object/map (TAG_MAP)
     /// or sealed record (TAG_RECORD). This is the write analogue of the tag-dispatched read in
     /// `compile_ir_index`: a NESTED typed map's inner write (`outer[a][b] = v`, where `outer[a]`
     /// is `{ String: T } | Null` — not `is`-narrowable, ADR-026 §5.1.1) reaches here with `obj_ty`
@@ -2136,7 +2136,7 @@ impl<'ctx> Codegen<'ctx> {
         obj_ty: &Type,
     ) {
         // Find a Map{value:elem} variant in the union, if any.
-        // For TypeVar (Json), ALWAYS emit a tag-dispatch because the container may be a LinMap
+        // For TypeVar (AnyVal), ALWAYS emit a tag-dispatch because the container may be a LinMap
         // (TAG_MAP) or a sealed record (TAG_RECORD).
         let is_json_dynamic = matches!(obj_ty, Type::TypeVar(_));
         let map_elem: Option<Type> = match obj_ty {
@@ -2145,12 +2145,12 @@ impl<'ctx> Codegen<'ctx> {
                 _ => None,
             }),
             Type::Map { value: e, .. } => Some((**e).clone()),
-            // For TypeVar (Json), use a dynamic-fallback elem type so the dispatch is emitted.
+            // For TypeVar (AnyVal), use a dynamic-fallback elem type so the dispatch is emitted.
             Type::TypeVar(_) => Some(Type::TypeVar(u32::MAX)),
             _ => None,
         };
         let Some(elem) = map_elem else {
-            // No Map variant and not Json-dynamic: route through lin_map_set.
+            // No Map variant and not AnyVal-dynamic: route through lin_map_set.
             self.emit_map_set(container, key_str, value, val_ty, &Type::TypeVar(u32::MAX), &lin_ir::repr::Repr::boxed_opaque());
             return;
         };
@@ -2202,7 +2202,7 @@ impl<'ctx> Codegen<'ctx> {
     /// retains the inner, so the literal's own temp keeps its +1):
     /// - flat-scalar `V`: a stack TaggedVal carrying `V`'s tag/payload, widening a narrower value
     ///   to `V` first (ADR-026 follow-up) — no heap box, no RC;
-    /// - a union/Json value: already a `TaggedVal*`, passed through;
+    /// - a union/AnyVal value: already a `TaggedVal*`, passed through;
     /// - a heap value (String/Array/Object/Map): a stack TaggedVal around the pointer.
     /// Repr-aware twin of `map_literal_value_tagged`: a value that is physically a `*SumNode`
     /// (repr `Packed(SumNode)`) is not a `TaggedVal*`/boxable scalar — materialize it to a boxed
@@ -2609,7 +2609,7 @@ impl<'ctx> Codegen<'ctx> {
             return ptr_ty.const_null().into();
         }
         // The array operand is the boxed array. It may be a raw `LinArray*` (a typed array local) or
-        // a boxed `Json` (TaggedVal*); array_get expects the raw `LinArray*`, so unbox a boxed array
+        // a boxed `AnyVal` (TaggedVal*); array_get expects the raw `LinArray*`, so unbox a boxed array
         // first the same way the generic Index path does.
         let arr_raw = if Self::is_union_type(arr_ty) {
             self.builder.call(self.rt.unbox_ptr, &[arr.into()], "bafg_arr_unbox").try_as_basic_value().unwrap_basic()
@@ -2771,7 +2771,7 @@ impl<'ctx> Codegen<'ctx> {
             return ptr_ty.const_null().into();
         }
         if obj.is_pointer_value() {
-            // A Json/union object arrives as a boxed TaggedVal* whose runtime value may be a
+            // An AnyVal/union object arrives as a boxed TaggedVal* whose runtime value may be a
             // TAG_MAP or TAG_RECORD (e.g. a sealed record laundered through AnyVal, then read by a
             // `match has { "type": ... }` discriminant FieldGet). A blind `lin_map_get` on the
             // unboxed pointer treats a sealed struct as a LinMap and crashes (`find_slot_string`
@@ -2839,7 +2839,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Read a SEALED-RECORD-ARRAY field (`Pt[]`) out of a MAP-BACKED (boxed) object slot, returning an
     /// OWNED (+1) packed array. A literal-built object stores the still-packed `0xFD`/`0xFE` array
-    /// there, but a `fromJson` / `is`-narrowed Json value carries the TAGGED array of boxed maps (the
+    /// there, but a `fromJson` / `is`-narrowed AnyVal value carries the TAGGED array of boxed maps (the
     /// decoder cannot build packed structs), and typed code then reads it at the packed stride (#265).
     /// Dispatch on the buffer's runtime `elem_tag`: packed -> retain the SAME buffer (+1); tagged ->
     /// rebuild a FRESH packed array (+1). The slot is NEVER mutated, so a shared / `frozen()` /

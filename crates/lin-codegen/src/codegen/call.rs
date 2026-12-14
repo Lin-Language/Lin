@@ -23,7 +23,7 @@ impl<'ctx> Codegen<'ctx> {
     /// We generate a wrapper `__cls_wrap_N(ptr _env, T1, T2, ...) -> R` that forwards the call.
     /// IR-path variant of `wrap_named_fn_as_closure`: the wrapper returns a boxed
     /// TaggedVal* (ptr), matching the uniform closure ABI the IR indirect-call path uses
-    /// (where every closure returns Json and the caller unboxes). The wrapped function's
+    /// (where every closure returns AnyVal and the caller unboxes). The wrapped function's
     /// concrete scalar/pointer return is boxed before returning.
     /// Build (or reuse) a boxed-ABI wrapper `__cls_wrapb_<fn>(ptr env, args...) -> ptr` that
     /// ignores the env, forwards `args` to `named_fn`, and boxes the concrete return into a
@@ -32,10 +32,10 @@ impl<'ctx> Codegen<'ctx> {
     ///
     /// `lin_ret_ty` gives the wrapped function's true Lin return type when known. This
     /// disambiguates a raw pointer return (Str/Array/Object — must be boxed) from an
-    /// already-boxed Json/union return (passed through). Without it, only the LLVM return kind
+    /// already-boxed AnyVal/union return (passed through). Without it, only the LLVM return kind
     /// is available and every pointer is assumed already-boxed, which crashes the indirect
     /// caller when it unboxes a raw String*. Pass `None` for closures that already use the
-    /// uniform boxed (Json) return ABI.
+    /// uniform boxed (AnyVal) return ABI.
     pub(crate) fn boxed_abi_wrapper_ret(
         &mut self,
         named_fn: FunctionValue<'ctx>,
@@ -120,7 +120,7 @@ impl<'ctx> Codegen<'ctx> {
                     } else if pt.is_float_type() {
                         if pt.into_float_type() == self.context.f32_type() { Type::Float32 } else { Type::Float64 }
                     } else {
-                        // A pointer param of unknown Lin type — assume already-boxed Json.
+                        // A pointer param of unknown Lin type — assume already-boxed AnyVal.
                         Type::TypeVar(u32::MAX)
                     }
                 }
@@ -130,7 +130,7 @@ impl<'ctx> Codegen<'ctx> {
                 fwd_args.push(view.into());
                 continue;
             }
-            // Union/Json params are already a boxed `ptr` — pass through (unbox_value returns the
+            // Union/AnyVal params are already a boxed `ptr` — pass through (unbox_value returns the
             // pointer unchanged for these). Concrete types are unboxed to their scalar/raw
             // pointer representation matching the body's declared param type.
             // A `T | Null` (sealed record `T`) param is a RAW nullable struct pointer in the body
@@ -189,13 +189,13 @@ impl<'ctx> Codegen<'ctx> {
         }
         // Box the concrete return to a TaggedVal*. Prefer the true Lin return type; fall back
         // to inferring from the LLVM return kind (scalars only — a bare pointer of unknown Lin
-        // type is assumed already-boxed Json).
+        // type is assumed already-boxed AnyVal).
         let boxed: BasicValueEnum<'ctx> = match named_ret_ty {
             Some(rt) => {
                 let rv = call.try_as_basic_value().basic().unwrap();
                 let lin_ty = match lin_ret_ty {
                     // Known Lin return type: box exactly per that type (Str/Array/Object are raw
-                    // pointers that MUST be boxed; union/Json values are already boxed).
+                    // pointers that MUST be boxed; union/AnyVal values are already boxed).
                     Some(t) => t.clone(),
                     None if rt.is_int_type() => {
                         match rt.into_int_type().get_bit_width() { 1 => Type::Bool, 8 => Type::Int8, 16 => Type::Int16, 64 => Type::Int64, _ => Type::Int32 }
@@ -203,7 +203,7 @@ impl<'ctx> Codegen<'ctx> {
                     None if rt.is_float_type() => {
                         if rt.into_float_type() == self.context.f32_type() { Type::Float32 } else { Type::Float64 }
                     }
-                    // Already a pointer of unknown Lin type — assume boxed Json (TypeVar).
+                    // Already a pointer of unknown Lin type — assume boxed AnyVal (TypeVar).
                     None => Type::TypeVar(u32::MAX),
                 };
                 self.box_direct_return(rv, &lin_ty)
@@ -220,7 +220,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Box the value a direct-ABI function returned into the uniform `TaggedVal*` closure return, dropping
     /// the callee's +1 wherever boxing copies instead of adopting (a raw nullable record, a `*SumNode`,
-    /// `S | Null`, a sealed record). Union/Json/Named values already arrive boxed and pass through.
+    /// `S | Null`, a sealed record). Union/AnyVal/Named values already arrive boxed and pass through.
     fn box_direct_return(&mut self, rv: BasicValueEnum<'ctx>, lin_ty: &Type) -> BasicValueEnum<'ctx> {
         if rv.is_struct_value() && rv.get_type() == self.fb_struct_type().into() {
             return self.fb_to_box(rv.into_struct_value()).into();
@@ -495,7 +495,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             for (i, rp) in remaining_params.iter().enumerate() {
                 // Each remaining arg arrives boxed (ptr); unbox to its concrete type before
-                // forwarding to the direct-ABI `llvm_fn` (union/Json params pass through).
+                // forwarding to the direct-ABI `llvm_fn` (union/AnyVal params pass through).
                 let p = wrapper_fn.get_nth_param(1 + i as u32).unwrap();
                 let unboxed = self.unbox_value(p, rp);
                 call_args.push(unboxed.into());

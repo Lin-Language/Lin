@@ -497,7 +497,7 @@ pub unsafe extern "C" fn lin_unbox_bool(p: *const u8) -> u8 {
     (*(p as *const TaggedVal)).payload as u8
 }
 
-/// Unbox a pointer payload (Str, Object, Array, Function). A null TaggedVal* is the Json
+/// Unbox a pointer payload (Str, Object, Array, Function). A null TaggedVal* is the AnyVal
 /// null value — unboxing it yields a null container pointer (safe-access: indexing null
 /// propagates null rather than dereferencing).
 #[no_mangle]
@@ -880,7 +880,7 @@ pub(crate) unsafe fn tagged_as_f64(tag: u8, payload: u64) -> f64 {
 /// Arithmetic on two boxed numeric TaggedVal*, dispatching on the runtime tags.
 /// `op`: 0=Add 1=Sub 2=Mul 3=Div 4=Mod. Returns a freshly boxed numeric TaggedVal*.
 ///
-/// Codegen uses this for `a OP b` when both operands are boxed union/Json values
+/// Codegen uses this for `a OP b` when both operands are boxed union/AnyVal values
 /// (e.g. fields destructured from an object by a `has` pattern): their concrete
 /// numeric type is only known at runtime, so unboxing to a fixed type in codegen
 /// would reinterpret a float's bits as an integer. If either operand is a float,
@@ -899,13 +899,13 @@ pub unsafe extern "C-unwind" fn lin_tagged_arith(a: *const u8, b: *const u8, op:
     let ap = if av.is_null() { 0u64 } else { (*av).payload };
     let bp = if bv.is_null() { 0u64 } else { (*bv).payload };
 
-    // Dynamic `Json`/union arithmetic must FAULT on a non-numeric operand instead of silently
+    // Dynamic `AnyVal`/union arithmetic must FAULT on a non-numeric operand instead of silently
     // coercing it to 0. The motivating case is a missing object key: `obj["absent"]` reads as
     // `Null` (TAG_NULL), and `obj["present"] + obj["absent"]` previously read the null payload
     // as `0`, so `5 + null` produced `5` and `5 * null` produced `0` — silent wrong results.
-    // The static path already rejects `Int32 + Null`; this brings the dynamic-Json path in line
+    // The static path already rejects `Int32 + Null`; this brings the dynamic-AnyVal path in line
     // (a clear runtime error, NOT JS-style NaN), mirroring array OOB faulting (spec §6.1 / §20.1).
-    // (#5: dynamic Json arithmetic with a missing key.)
+    // (#5: dynamic AnyVal arithmetic with a missing key.)
     let tag_is_numeric =
         |t: u8| (t >= TAG_INT32 && t <= TAG_FLOAT64) || t == TAG_UINT64;
     if !tag_is_numeric(at) || !tag_is_numeric(bt) {
@@ -952,7 +952,7 @@ pub unsafe extern "C-unwind" fn lin_tagged_arith(a: *const u8, b: *const u8, op:
     let ai = ap as i64;
     let bi = bp as i64;
     // Integer division/modulo by zero must FAULT, exactly like the native (statically-typed) int
-    // path (codegen's `emit_int_zero_check`). Routing dynamic-`Json` arithmetic through this helper
+    // path (codegen's `emit_int_zero_check`). Routing dynamic-`AnyVal` arithmetic through this helper
     // (#5) must not silently turn `n / 0` into `0` — that would, e.g., swallow a worker-handler
     // div-by-zero that the boundary is supposed to surface as an Error (§24.6.5). Float div-by-zero
     // is left to IEEE (inf/NaN), matching the native float path which has no zero check.
@@ -1069,7 +1069,7 @@ pub unsafe extern "C" fn lin_tagged_free_box_if_distinct(p: *mut u8, other: *mut
 /// returned (an alias of) that very box — in which case the loop's separate full release of the
 /// return box already reclaimed it. Releasing only the shell here (the old behaviour) leaked the
 /// retained inner heap value of every heap-bearing element (Object/String/Array) — the
-/// String-packed-sealed `for` leak AND the pre-existing genuine `Json[]`-of-objects `for` leak.
+/// String-packed-sealed `for` leak AND the pre-existing genuine `AnyVal[]`-of-objects `for` leak.
 /// Null/cached-box safe (via `lin_tagged_release`).
 #[no_mangle]
 pub unsafe extern "C" fn lin_tagged_release_if_distinct(p: *mut u8, other: *mut u8) {
@@ -1468,7 +1468,7 @@ mod cache_tests {
     // `reduce` over a heap-bearing tagged array read each element via `lin_array_get_tagged`, which
     // returns a fresh box WITH its inner heap payload RETAINED (+1). The old reclaim freed only the
     // box SHELL (`lin_tagged_free_box_if_distinct`), leaking the retained inner of every heap element
-    // — the String-packed-sealed `for` leak AND the pre-existing genuine `Json[]`-of-objects leak.
+    // — the String-packed-sealed `for` leak AND the pre-existing genuine `AnyVal[]`-of-objects leak.
     // `lin_tagged_release_if_distinct` is the full-release fix: it releases inner + shell, but only
     // when the box is DISTINCT from the loop's discarded callback-return box (else that box's own
     // release already reclaimed it — guarding the double-free).

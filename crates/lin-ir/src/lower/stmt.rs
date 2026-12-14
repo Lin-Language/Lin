@@ -83,7 +83,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     builder.local_fn_exprs.insert(*slot, value.clone());
                 }
                 // Store the value in the slot's declared representation: a concrete value
-                // bound to a Json/union slot must be boxed so later reads (LocalGet, is/has)
+                // bound to an AnyVal/union slot must be boxed so later reads (LocalGet, is/has)
                 // see a TaggedVal*. A sealed scalar-record slot bound to an object literal is
                 // constructed directly as a packed struct (fast path inside lower_value_into_slot).
                 if matches!(value, TypedExpr::Function { .. }) {
@@ -118,7 +118,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 // Cell type: a `var x = null` is typed `Null` by the checker even when later
                 // reassigned to other types (the checker doesn't widen it). A `Null` cell
                 // would store/read a null pointer and box every read back to null. Promote
-                // such cells to `Json` (TypeVar) so the cell holds boxed values across the
+                // such cells to `AnyVal` (TypeVar) so the cell holds boxed values across the
                 // closure boundary — matching the AST path's pointer-cell model. Boxing of
                 // the init and of each reassigned value is handled by coerce_to_slot_type.
                 let cell_ty = if matches!(ty, Type::Null) { Type::TypeVar(u32::MAX) } else { ty.clone() };

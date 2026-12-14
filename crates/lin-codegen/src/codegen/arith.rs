@@ -651,7 +651,7 @@ impl<'ctx> Codegen<'ctx> {
         // Sealed scalar-record equality (sealed-records Stage 1). MUST come before the boxed-union
         // arms below: a sealed Object is not `is_union_type`, but boxing it via `box_value`
         // (Type::Object → box_map) would treat its packed-struct ptr as a LinMap and corrupt.
-        // Order-independent per spec §3.4 (a sealed value == a same-shape boxed Json/object).
+        // Order-independent per spec §3.4 (a sealed value == a same-shape boxed AnyVal/object).
         if matches!(op, BinOp::Eq | BinOp::NotEq) {
             let l_sealed = Self::sealed_scalar_fields(lty).is_some();
             let r_sealed = Self::sealed_scalar_fields(rty).is_some();
@@ -687,10 +687,10 @@ impl<'ctx> Codegen<'ctx> {
                     let eq = self.sealed_eq_cross(lv, rv, &lf, &rf);
                     return if matches!(op, BinOp::NotEq) { self.builder.not(eq, "sealed_cne").into() } else { eq.into() };
                 }
-                // Mixed (sealed vs Json/unsealed, or two different sealed shapes): box BOTH sides
+                // Mixed (sealed vs AnyVal/unsealed, or two different sealed shapes): box BOTH sides
                 // to a TaggedVal* and use the order-independent tagged equality. A MATERIALIZED
                 // (sealed) side wraps a FRESH +1 LinMap owned by the box — reclaim it fully
-                // afterwards (shell + inner). A NON-materialized (unsealed/Json) side wraps a
+                // afterwards (shell + inner). A NON-materialized (unsealed/AnyVal) side wraps a
                 // BORROWED value — its owner (the enclosing scope) frees it, so reclaim only the
                 // 16-byte box SHELL here, never the inner (the historical UAF, ASan-caught).
                 let ptr_t = self.context.ptr_type(AddressSpace::default());
@@ -808,7 +808,7 @@ impl<'ctx> Codegen<'ctx> {
                 } else { eq.into() };
             }
         }
-        // Equality / ordering where EITHER operand is a boxed union (Json/TypeVar). These
+        // Equality / ordering where EITHER operand is a boxed union (AnyVal/TypeVar). These
         // must be ORDER-SYMMETRIC: `lit == proj` and `proj == lit` have to agree. The boxed
         // operand is a TaggedVal* whose representation differs from a concrete value (e.g. a
         // raw `LinString*` literal, or an i64), so routing through the typed `compile_eq` /
@@ -862,7 +862,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
         }
-        // When operands are boxed (Json/union), use tagged runtime ops for equality and
+        // When operands are boxed (AnyVal/union), use tagged runtime ops for equality and
         // ordering (which tolerate mixed/null payloads), and unbox to a concrete numeric
         // type for arithmetic. Mirrors the AST path's TypeVar handling in compile_binary_op.
         if Self::is_union_type(lty) && lv.is_pointer_value() {
@@ -911,7 +911,7 @@ impl<'ctx> Codegen<'ctx> {
                     return self.builder.int_compare(pred, ord, zero, "ir_tcmp_b").into();
                 }
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                    // Arithmetic on a boxed union/Json operand: the concrete numeric type
+                    // Arithmetic on a boxed union/AnyVal operand: the concrete numeric type
                     // (Int32/Int64/Float64/…) is only known at runtime, so unboxing to a
                     // fixed type here would reinterpret e.g. a Float64's bits as an integer.
                     // Dispatch on the runtime tags via lin_tagged_arith, which returns a
@@ -958,7 +958,7 @@ impl<'ctx> Codegen<'ctx> {
                     let lconc = self.unbox_tagged_val_to_type(lv, &Type::Int32);
                     let rconc = if rv.is_pointer_value() { self.unbox_tagged_val_to_type(rv, &Type::Int32) } else { rv };
                     let concrete = self.compile_binary_op_values(lconc, rconc, op, &Type::Int32, &Type::Int32, &Type::Int32);
-                    // If the surrounding context expects a union/Json value, re-box the
+                    // If the surrounding context expects a union/AnyVal value, re-box the
                     // concrete result (heap) so it can be stored/returned uniformly.
                     return if Self::is_union_type(result_ty) {
                         self.box_value(concrete, &Type::Int32)

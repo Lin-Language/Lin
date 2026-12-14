@@ -16,7 +16,7 @@ use std::fmt;
 /// (a singleton). When two function values merge at a union join (`if`/`match` branches selecting
 /// among lambdas), their sets union (`LambdaSet::join`). `Top` is the ⊤ element — an unknown /
 /// unbounded inhabitant set: it is the DEFAULT for every function type the checker does not
-/// populate (annotations, intrinsic signatures, FFI, function values read out of `Json` or
+/// populate (annotations, intrinsic signatures, FFI, function values read out of `AnyVal` or
 /// returned from opaque/recursive positions), and it is absorbing under join.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum LambdaSet {
@@ -164,7 +164,7 @@ pub enum Type {
     Iterator(Box<Type>),
     /// `Shared<T>` — opt-in shared *mutable* state (ADR-043). An opaque box over `T`; the ONLY
     /// operations are the `shared`/`get`/`set`/`withLock` accessors. It is deliberately NOT
-    /// structurally compatible with `T` or with `Json` (see `compat.rs`), so any other operation
+    /// structurally compatible with `T` or with `AnyVal` (see `compat.rs`), so any other operation
     /// on a `Shared<T>` — `push`, indexing, auto-unwrap — is a compile-time type error. It is
     /// constructed only by the `shared` intrinsic's return type; it cannot be spelled in source
     /// annotations (no `resolve.rs` case), so user code can never name it directly.
@@ -172,7 +172,7 @@ pub enum Type {
     /// `Stream<T>` — an opaque, lazy, effectful pull-source that owns an OS resource (a file
     /// descriptor, socket, …) (ADR-046, streams brief). A sibling to `Iterator` but distinct:
     /// the iterator protocol's `cond`/`current` must be pure, whereas a stream is effectful and
-    /// fallible. Like `Shared`, it is NOT structurally compatible with `T` or `Json` (see
+    /// fallible. Like `Shared`, it is NOT structurally compatible with `T` or `AnyVal` (see
     /// `compat.rs`), so any operation other than the stream API is a compile-time type error.
     /// It is NON-TRANSFERABLE across threads by copy (it owns a resource); crossing a thread
     /// boundary is a MOVE (CAP_MOVE, Stage 7). Covariant in `T`. Constructed only by the stream
@@ -181,9 +181,9 @@ pub enum Type {
     /// `Promise<T>` — an opaque handle to a value being computed on a background thread
     /// (`async`/`parallel`/`race`/`timeout`/`retry`/`poolAsync`). A sibling to `Shared`/`Stream`:
     /// an opaque boxed pointer (`TaggedVal*(TAG_PROMISE)` at runtime), NOT structurally compatible
-    /// with `T` or `Json`, so the only operation is resolving it via `await` (which yields
+    /// with `T` or `AnyVal`, so the only operation is resolving it via `await` (which yields
     /// `T | Error`). Covariant in `T`. Spellable in source as `Promise<T>` / bare `Promise`
-    /// (= `Promise<Json>`); see `resolve.rs`.
+    /// (= `Promise<AnyVal>`); see `resolve.rs`.
     Promise(Box<Type>),
     /// `Opaque(name)` — a named opaque handle type backed at runtime by a `TaggedVal*` box whose
     /// inner tag uniquely identifies the handle kind. Opaque handles are nominal (name-equality,
@@ -579,9 +579,9 @@ impl Type {
     }
 
     /// True if this type contains any `TypeVar` anywhere in its structure
-    /// (including the Json marker `TypeVar(u32::MAX)`, generic params, and fresh
+    /// (including the AnyVal marker `TypeVar(u32::MAX)`, generic params, and fresh
     /// inference vars). A type with no TypeVar is "fully concrete" — the only
-    /// targets a `Json` value may NOT flow into without an explicit decode (ADR-009).
+    /// targets an `AnyVal` value may NOT flow into without an explicit decode (ADR-009).
     pub fn contains_type_var(&self) -> bool {
         match self {
             Type::TypeVar(_) => true,
@@ -593,7 +593,7 @@ impl Type {
             Type::Function { params, ret, .. } => {
                 params.iter().any(|t| t.contains_type_var()) || ret.contains_type_var()
             }
-            // Named types are opaque references; their bodies may contain Json but
+            // Named types are opaque references; their bodies may contain AnyVal but
             // are resolved/unfolded elsewhere. Treat a bare Named as non-vargenic
             // here (a concrete user type like `Person`).
             Type::Named(_) => false,
@@ -923,11 +923,11 @@ impl Type {
     /// #249: a nested-array coerce `X[][] -> S[][]` (`inner_from = X[]`, `inner_to = S[]`) where `S` is
     /// an eligible SUM is a plain pointer pass-through when the source is already a TYPED array
     /// (e.g. a generic combinator's `chunk` result): sum values live boxed inside arrays, so no
-    /// element-wise sealed re-projection exists to rebuild. A Json / `AnyVal` source (`AnyVal[]`)
+    /// element-wise sealed re-projection exists to rebuild. An `AnyVal` source (`AnyVal[]`)
     /// keeps the element-wise rebuild. Shared by codegen's `compile_ir_coerce` and the lowerer's
     /// `nested_sealed_repr_change` so the two gates cannot drift.
     pub fn nested_sum_array_passthrough(inner_from: &Type, inner_to: &Type) -> bool {
-        // An element is a typed (non-Json) source view: a concrete type or a generic placeholder
+        // An element is a typed (non-AnyVal) source view: a concrete type or a generic placeholder
         // `TypeVar(n)`, never the `AnyVal` wildcard or a bare union.
         fn typed(t: &Type) -> bool {
             !t.is_any_val() && !matches!(t, Type::Union(_))
@@ -1918,7 +1918,7 @@ impl fmt::Display for Type {
                 Ok(())
             }
             // `TypeVar(u32::MAX)` is the dynamic `AnyVal` marker — render it as `AnyVal` (the former
-            // `Json`; reset §2.5), not a raw id. Other ids are unresolved generic/inference variables;
+            // `AnyVal`; reset §2.5), not a raw id. Other ids are unresolved generic/inference variables;
             // they render as `?T<id>` so the LSP's `clean_type_string` can assign distinct positional
             // names (`T`/`U`/…) while deduping repeats of the same var.
             Type::TypeVar(id) if *id == u32::MAX => write!(f, "AnyVal"),

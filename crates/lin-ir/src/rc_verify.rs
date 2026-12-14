@@ -191,7 +191,7 @@ fn owning_producer_def(instr: &Instruction) -> Option<Temp> {
         // Two exclusions, both deliberate to stay conservative:
         //   - a SCALAR result (`Int`/`Bool`/`Float`/`Null`) carries no heap reference — tracking it
         //     would leak-flag a scalar that is correctly never released;
-        //   - a UNION / `TypeVar` (Json) / `Named` result flows through the lowerer's box/clone/coerce
+        //   - a UNION / `TypeVar` (AnyVal) / `Named` result flows through the lowerer's box/clone/coerce
         //     ownership machinery (`CloneBox`/`Coerce`/`FreeBoxShell`), where this verifier cannot
         //     reliably tell a legitimate move from a leak. So a boxed-union call result is NOT tracked
         //     (it is conservatively assumed accounted-for by that machinery). This drops the

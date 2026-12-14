@@ -63,7 +63,7 @@ unsafe fn read_byte_buf(arr: *const u8) -> Vec<u8> {
             bytes.push(*data.add(i));
         }
     } else {
-        // Fallback for tagged / other-width arrays (e.g. a Json array of small ints): box each
+        // Fallback for tagged / other-width arrays (e.g. an AnyVal array of small ints): box each
         // element, take its low byte, and free the transient box (matches fs.rs). The box may be
         // an immutable cached small-int static (lin_array_get_tagged routes flat ints through the
         // box cache), so free it via lin_tagged_release (cached-box-safe) — NOT a raw dealloc,

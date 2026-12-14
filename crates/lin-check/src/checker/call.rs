@@ -59,7 +59,7 @@ fn numeric_conv_cost(arg: &Type, param: &Type) -> Option<u32> {
 /// Render a function type as a readable `(P1, P2) => Ret` signature for overload diagnostics
 /// (ADR-014). Non-function types fall back to their plain display.
 /// True when `t` mentions a quantified generic parameter (a `TypeVar` numbered from the generic
-/// base, not an inference variable or the Json wildcard).
+/// base, not an inference variable or the AnyVal wildcard).
 fn mentions_quantified_tv(t: &Type) -> bool {
     match t {
         Type::TypeVar(id) => *id >= 9000 && *id != u32::MAX,
@@ -89,16 +89,16 @@ fn overload_signature(ty: &Type) -> String {
 ///   * a concrete numeric family (the monomorphizable case),
 ///   * a generic/unsolved type var (the bound flows on to the outer specialization, or is zonked to
 ///     a concrete family), AND
-///   * the `Json` wildcard (`TypeVar(u32::MAX)`) — a dynamic `Json` value (ADR-008 §Json policy).
-///     This matches the existing `Json → Int32` scalar coercion (ADR-009): a `Json` argument is
+///   * the `AnyVal` wildcard (`TypeVar(u32::MAX)`) — a dynamic `AnyVal` value (ADR-008 §Json policy).
+///     This matches the existing `AnyVal → Int32` scalar coercion (ADR-009): an `AnyVal` argument is
 ///     ACCEPTED at a `Number` parameter and monomorphizes to the default `Int32` family, unboxing
-///     unchecked. Previously a DIRECT `Json` (the bare `u32::MAX` marker) was rejected here while a
-///     `Json` PROJECTION (`config["k"]`, a fresh inference var) slipped past — an inconsistency now
-///     removed. A `Json` holding a non-number unboxes as garbage, the SAME accepted, documented
-///     unsoundness as `Json → Int32` today; `fromJson` is the validated extraction path.
+///     unchecked. Previously a DIRECT `AnyVal` (the bare `u32::MAX` marker) was rejected here while a
+///     `AnyVal` PROJECTION (`config["k"]`, a fresh inference var) slipped past — an inconsistency now
+///     removed. An `AnyVal` holding a non-number unboxes as garbage, the SAME accepted, documented
+///     unsoundness as `AnyVal → Int32` today; `fromJson` is the validated extraction path.
 /// REJECTS only genuinely non-numeric concrete types (`String`/`Bool`/`Object`/array).
 /// Whether a callback's EXPECTED function type (after `apply_type_subs`) has every PARAMETER type
-/// resolved to a FULLY CONCRETE type — no `TypeVar` anywhere, INCLUDING the `Json` wildcard
+/// resolved to a FULLY CONCRETE type — no `TypeVar` anywhere, INCLUDING the `AnyVal` wildcard
 /// (`u32::MAX`). When so, the generic params that pin those slots have all been bound by an earlier
 /// (type-pinning) argument to concrete types (e.g. `(Int32, Int32) => U` for `sort(xs, cmp)` once
 /// `T = Int32` from `xs`), so the back-inferred lambda-param hints are EXACT and a body type error
@@ -108,10 +108,10 @@ fn overload_signature(ty: &Type) -> String {
 ///   * The RETURN type is IGNORED — `map`'s `(T, Int32) => U` legitimately leaves `U` unresolved
 ///     until the body determines it (`U` is solved FROM the lambda return), so a free return must
 ///     not force a strict check.
-///   * A parameter that is (or contains) the `Json` wildcard is a PERMISSIVE/dynamic hint, not an
-///     exact concrete type — e.g. `reduce`'s accumulator `U` resolving to `Json | Int32` when the
-///     receiver's element is itself a `Json`-tainted inference union. Body ops there (`acc + x`)
-///     are intentionally permissive under the dynamic-`Json` policy, so we keep the inference
+///   * A parameter that is (or contains) the `AnyVal` wildcard is a PERMISSIVE/dynamic hint, not an
+///     exact concrete type — e.g. `reduce`'s accumulator `U` resolving to `AnyVal | Int32` when the
+///     receiver's element is itself an `AnyVal`-tainted inference union. Body ops there (`acc + x`)
+///     are intentionally permissive under the dynamic-`AnyVal` policy, so we keep the inference
 ///     fallback rather than reject. Requiring `!contains_type_var()` (which counts the wildcard)
 ///     excludes exactly these cases.
 ///   * A parameter that is (or contains) `Never` is NOT a real pin either: it comes from an EMPTY
@@ -154,8 +154,8 @@ fn type_contains_never(ty: &Type) -> bool {
 fn arg_satisfies_numeric_bound(arg_ty: &Type) -> bool {
     match arg_ty {
         t if t.is_numeric() => true,
-        // Any type var, INCLUDING the `Json` wildcard (`u32::MAX`): a generic/unsolved bound flows
-        // on; a `Json` value monomorphizes to the default `Int32` family (see doc above).
+        // Any type var, INCLUDING the `AnyVal` wildcard (`u32::MAX`): a generic/unsolved bound flows
+        // on; an `AnyVal` value monomorphizes to the default `Int32` family (see doc above).
         Type::TypeVar(_) => true,
         _ => false,
     }
@@ -216,7 +216,7 @@ impl Checker {
         let target = match type_arg {
             // Resolve in the type namespace. If it is not a known type, this is not a fromJson
             // special form — defer (the normal path will report whatever is appropriate). Built-in
-            // type names (String, Int32, Json, ...) resolve here even without a user `type` decl.
+            // type names (String, Int32, AnyVal, ...) resolve here even without a user `type` decl.
             Expr::Ident(type_name, _) => match crate::resolve::resolve_type(
                 &lin_parse::ast::TypeExpr::Named(type_name.to_string(), span),
                 &self.env,
@@ -239,7 +239,7 @@ impl Checker {
             _ => return None,
         };
 
-        // Infer the value argument as a value; it must be Json-compatible.
+        // Infer the value argument as a value; it must be AnyVal-compatible.
         // The value is wrapped by the conversion, so a call inside it is never a tail call.
         let outer_tail = std::mem::replace(&mut self.in_tail_position, false);
         let typed_value = self.check_expr(value_arg, &Type::TypeVar(u32::MAX));
@@ -358,8 +358,8 @@ impl Checker {
         }
         match export_name.as_str() {
             // Lazy adapters: receiver-dependent element type wrapped in a fresh Stream. The
-            // array_ret is `U[]` (map) / `T[]` (filter) / a bare `Json` (the pure-Lin wrappers
-            // declare `Json`); unwrap an array element to re-wrap as Stream<…>, else Stream<Json>.
+            // array_ret is `U[]` (map) / `T[]` (filter) / a bare `AnyVal` (the pure-Lin wrappers
+            // declare `AnyVal`); unwrap an array element to re-wrap as Stream<…>, else Stream<AnyVal>.
             // These all back onto a lazy `lin_stream_*` adapter (the IR redirects on a stream
             // receiver), so the result is the next Stream node in the pipeline — keeping the chain
             // typed as a Stream so a following `.take`/`.reduce`/… also sees a definite-stream
@@ -394,7 +394,7 @@ impl Checker {
                 let elem = match &array_ret {
                     Type::Array(inner) => (**inner).clone(),
                     Type::Stream(inner) => (**inner).clone(),
-                    // KEEP: array_ret is already AnyVal (the pure-Lin std/iter wrappers declare Json);
+                    // KEEP: array_ret is already AnyVal (the pure-Lin std/iter wrappers declare AnyVal);
                     // element type is legitimately dynamic — wrapping it in Stream<AnyVal> is correct.
                     _ => Type::TypeVar(u32::MAX),
                 };
@@ -404,7 +404,7 @@ impl Checker {
             // surface `U | Error`.
             "reduce" => Type::flatten_union(vec![array_ret, crate::resolve::error_type()]),
             // Terminal: first matching item or Null if none; a read fault → Error. `T | Null | Error`
-            // (the array `find` already returns `T | Null` ≈ Json, so just add the Error arm).
+            // (the array `find` already returns `T | Null` ≈ AnyVal, so just add the Error arm).
             "find" => Type::flatten_union(vec![array_ret, Type::Null, crate::resolve::error_type()]),
             // Terminals returning a Boolean over the stream: `Boolean | Error`.
             "some" | "every" => Type::flatten_union(vec![Type::Bool, crate::resolve::error_type()]),
@@ -524,7 +524,7 @@ impl Checker {
     ///   * No-op when there is no expected type (`None`) — the bottom-up path is unchanged.
     ///   * Only entries whose VALUE is fully concrete (no generic type var, no `Never`) are kept,
     ///     so a partially-known expected type never poisons `subs` with another free var. The
-    ///     `Json` wildcard (`u32::MAX`) is allowed as a value (it is the dynamic/erased element).
+    ///     `AnyVal` wildcard (`u32::MAX`) is allowed as a value (it is the dynamic/erased element).
     ///   * `collect_type_subs` already skips the `u32::MAX` PATTERN var, and structurally walks
     ///     arrays / maps / unions / tuples / records, so a `{ String: T }` expected vs declared
     ///     binds `T`, and a `U[]` declared vs `[String, UInt32][]` expected binds `U`.
@@ -563,7 +563,7 @@ impl Checker {
         super::helpers::collect_type_subs(declared_ret, &expected, &mut seeded);
         for (id, ty) in seeded {
             // Keep only fully-determined bindings: a generic var or `Never` value would just defer
-            // the hole. The `Json` wildcard is concrete enough (the dynamic element representation).
+            // the hole. The `AnyVal` wildcard is concrete enough (the dynamic element representation).
             if ty.contains_type_var()
                 && !matches!(ty, Type::TypeVar(n) if n == u32::MAX)
             {
@@ -572,7 +572,7 @@ impl Checker {
             if type_contains_never(&ty) {
                 continue;
             }
-            // Never seed a sentinel slot: the `Json` wildcard pattern is already skipped by
+            // Never seed a sentinel slot: the `AnyVal` wildcard pattern is already skipped by
             // `collect_type_subs`; a numeric-bounded generic is left to the argument-driven path so
             // the call-site numeric-family monomorphization is driven by the actual argument.
             if id == u32::MAX || self.is_numeric_tv(id) {
@@ -763,13 +763,13 @@ impl Checker {
                 // Opaque `Function` annotation (resolve.rs: `func([TypeVar(MAX)], TypeVar(MAX))`):
                 // a bare `Function` type means "any function" — accept any arity and return a
                 // fresh inference var. This must NOT match a *concrete* signature that merely
-                // returns `Json` (`TypeVar(MAX)`), e.g. `(): Json` or `(path: String): Json`:
-                // those have a KNOWN return type (Json) that must flow through the Json→concrete
+                // returns `AnyVal` (`TypeVar(MAX)`), e.g. `(): AnyVal` or `(path: String): AnyVal`:
+                // those have a KNOWN return type (AnyVal) that must flow through the AnyVal→concrete
                 // cast-hole gate (ADR-009), not be freshened into a permissive inference var.
                 // The opaque annotation is uniquely identified by having ≥1 param that is the
-                // Json wildcard `TypeVar(MAX)` (a real signature never spells a param as Json's
-                // sentinel — Json params are written `Json`, which is also TypeVar(MAX), but
-                // such functions take Json IN and the freshen-return behaviour was only ever
+                // AnyVal wildcard `TypeVar(MAX)` (a real signature never spells a param as AnyVal's
+                // sentinel — AnyVal params are written `AnyVal`, which is also TypeVar(MAX), but
+                // such functions take AnyVal IN and the freshen-return behaviour was only ever
                 // intended for the bare `Function` annotation). We therefore require a non-empty
                 // param list whose params are ALL TypeVar(MAX) AND a TypeVar(MAX) return.
                 // The legacy shape (all params + ret are the AnyVal wildcard) also covers a WRITTEN
@@ -868,7 +868,7 @@ impl Checker {
                         //
                         // Gated to TypeVar-free params so the generic-substitution and
                         // `Number`-param paths (whose params resolve to constrained
-                        // TypeVars, and the Json wildcard `TypeVar(MAX)`) still go through
+                        // TypeVars, and the AnyVal wildcard `TypeVar(MAX)`) still go through
                         // plain inference — there is no concrete expected type to check
                         // against, and `collect_and_save_subs` below still needs the
                         // bottom-up arg type to drive substitution.
@@ -1176,14 +1176,14 @@ impl Checker {
                         }
                     }
                 }
-                // A genuinely-`Json` (dynamic) argument flowing into a bare-TypeVar param that a
+                // A genuinely-`AnyVal` (dynamic) argument flowing into a bare-TypeVar param that a
                 // CONTAINER arg already pinned to a concrete type (`push(uint8Arr, jsonVal)`,
-                // `push(out: Field[], field["bytes"]…)`) must REBIND that TypeVar to `Json` so the
-                // call monomorphizes DYNAMICALLY: a `$Json` push routes through `lin_push_dyn`, which
+                // `push(out: Field[], field["bytes"]…)`) must REBIND that TypeVar to `AnyVal` so the
+                // call monomorphizes DYNAMICALLY: a `$AnyVal` push routes through `lin_push_dyn`, which
                 // converts the boxed element into the array's runtime element slot at RUNTIME (the
                 // representation the non-generic `push` used). Keeping the concrete binding instead
                 // forces an unbox-coercion the monomorphized scalar-param body can't express → a
-                // `box_value` on a Json pointer (`zext ptr`) at codegen. Only a NON-first (item) arg
+                // `box_value` on an AnyVal pointer (`zext ptr`) at codegen. Only a NON-first (item) arg
                 // triggers this; the container arg keeps its concrete element type.
                 for (i, param_ty) in params.iter().enumerate() {
                     if i == 0 { continue; }
@@ -1502,7 +1502,7 @@ impl Checker {
                 // numerically-constrained generic TypeVar; at this call site it is being bound to the
                 // argument's concrete family. That family must be numeric (an `Int*`/`UInt*`/`Float*`),
                 // OR another numeric-constrained / unconstrained generic TypeVar (the bound flows on to
-                // the outer specialization). A `String`/`Bool`/`Object`/array/`Json` argument is a
+                // the outer specialization). A `String`/`Bool`/`Object`/array/`AnyVal` argument is a
                 // compile error — caught HERE rather than via `arg_compatible`, which would otherwise
                 // accept any type into a bare TypeVar param.
                 for (i, param_ty) in params.iter().enumerate() {
@@ -1579,10 +1579,10 @@ impl Checker {
                 // ONE carve-out: a STREAMISH ARGUMENT flowing into a STREAM-ACCEPTING param. A
                 // stream source intrinsic returns `Stream<T> | Error` (the fault-propagation shape),
                 // and the stdlib stream adapters/combinators declare their stream params as either
-                // `Stream` (e.g. `gzip = (s: Stream)`, `readText = (s: Stream)`) or the `Json`
-                // wildcard (e.g. `concat = (a: Json, b: Json)`). `arg_compatible` does NOT accept a
+                // `Stream` (e.g. `gzip = (s: Stream)`, `readText = (s: Stream)`) or the `AnyVal`
+                // wildcard (e.g. `concat = (a: AnyVal, b: AnyVal)`). `arg_compatible` does NOT accept a
                 // `Stream<T>` (nor `Stream<T> | Error`) against either: a Stream must never widen to
-                // `Json` (compat.rs), and the `| Error` arm fails the union all-arms rule against a
+                // `AnyVal` (compat.rs), and the `| Error` arm fails the union all-arms rule against a
                 // bare `Stream<U>`. Compatibility/consumption for stream arguments is instead governed
                 // by the dedicated streamish logic (`streamish_combinator_ret`,
                 // `consume_definite_stream_args`). Stream pipelines are written almost exclusively in
@@ -2141,7 +2141,7 @@ impl Checker {
         }
 
         // A `Stream` argument whose element type is a wildcard/`AnyVal` (an opaque `(s: Stream)`,
-        // or an adapter like `pairwise`/`sliding`/`flatMap` typed `Stream<Json>`) is compatible
+        // or an adapter like `pairwise`/`sliding`/`flatMap` typed `Stream<AnyVal>`) is compatible
         // with a concrete-element `Stream<UInt8[]>` parameter only because the wildcard is
         // permissive. It must not select that concrete overload when a generic-element
         // `Stream<T>` candidate also applies: take the generic one.
@@ -2516,8 +2516,8 @@ fn is_std_archive_consuming_export(export_name: &str) -> bool {
 }
 
 /// True when `param_ty` can structurally ACCEPT a `Stream` argument: a `Stream<U>` (incl. the
-/// bare `Stream` = `Stream<Json>` the stdlib adapters declare), the `Json`/inference wildcard
-/// (`TypeVar` — the `Json`-typed combinator params like `concat`'s, or an unsubstituted generic),
+/// bare `Stream` = `Stream<AnyVal>` the stdlib adapters declare), the `AnyVal`/inference wildcard
+/// (`TypeVar` — the `AnyVal`-typed combinator params like `concat`'s, or an unsubstituted generic),
 /// or a union that has any such member (a streamish iterable union). Used by the dot-call arg
 /// compatibility carve-out: a streamish argument flowing into a stream-accepting param is governed
 /// by the dedicated streamish typing/consume logic, not the structural `arg_compatible` check.
