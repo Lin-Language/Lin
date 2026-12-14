@@ -156,6 +156,9 @@ pub struct Codegen<'ctx> {
     /// descriptor (closure offset 32) so an indirect under-arity call dispatches to the
     /// correct default-fill adapter. Repopulated per `compile_module_from_ir`.
     cls_descriptors: HashMap<lir::FuncId, inkwell::values::PointerValue<'ctx>>,
+    /// Typed-closure-entry signature ids for signatures outside the nibble-encodable set, interned
+    /// program-wide (one `Codegen` compiles every module) so equal signatures share an id.
+    closure_sig_intern: HashMap<String, u32>,
     /// True if the whole program may spawn an async boundary (it references any of the
     /// concurrency intrinsics). When set, user-emitted Lin functions are NOT marked
     /// `nounwind`: a runtime fault inside an async thunk unwinds through Lin frames to the
@@ -302,6 +305,7 @@ impl<'ctx> Codegen<'ctx> {
             },
             current_source: None,
             cls_descriptors: HashMap::new(),
+            closure_sig_intern: HashMap::new(),
             cov_import_file_idx: HashMap::new(),
             debug,
             debug_info: None,
