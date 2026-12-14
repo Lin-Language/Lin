@@ -78,7 +78,8 @@ LIN="target/release/lin"
 if want_lang lin; then
   echo "Building lin (release)..." >&2
   if [[ "${FAST_BUILD:-}" != "1" ]]; then
-    rm -f target/release/liblin_runtime.a target/release/deps/liblin_runtime-*.a
+    rm -f target/release/liblin_runtime.a target/release/deps/liblin_runtime-*.a \
+      target/release/liblin_runtime_shared.a target/release/deps/liblin_runtime_shared-*.a
   fi
   cargo build --release -p lin-runtime -p lin-runtime-shared -p lin >&2
   RT_ARCHIVE="$(find target/release -maxdepth 1 -name liblin_runtime.a | head -1)"
