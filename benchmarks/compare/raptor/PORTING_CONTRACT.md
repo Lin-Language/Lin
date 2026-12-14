@@ -148,6 +148,11 @@ calls within one scan — preserve it. A fresh RouteScanner is created per `scan
   finalize returns Record<key, Set<string>>. Replicate the Set + ordering. The spec
   feeds the same synthetic kConnections shape. `getPath` uses `unshift` (prepend).
 
+### 13. A stored `0` is falsy in the scan
+`previousArrival` returning `undefined` *or* `0` is falsy in JS (`if (previousArrival)`), and origin departure times
+use `origins[stop] || MAX_SAFE_INTEGER`, so a stored `0` becomes infinity. Ports treat "absent or 0" as not set
+(e.g. Go: `ok && previousArrival != 0`).
+
 ## Test harness expectations
 
 Each language's tests must be runnable by the lead with a single documented command
@@ -171,12 +176,4 @@ are traceable. Match each language's local idiom:
 - `go/`     — go.mod, raptor.go (or split), raptor_test.go
 - `rust/`   — Cargo.toml (standalone), src/lib.rs (+ modules), tests inline or tests/
 - `python/` — raptor.py (or package), test_raptor.py
-- `lin/`    — *.lin sources + *.test.lin
-
-## Deliverable per agent
-1. Full port of all listed modules.
-2. Unit tests mirroring the reference, ALL PASSING.
-3. A short NOTES.md in your language dir: exact test command, what you skipped & why,
-   any semantic decision you had to make. Report the passing test count.
-DO NOT add a perf/benchmark main yet — the lead wires that up after correctness lands.
-DO NOT modify anything outside your `benchmarks/compare/raptor/<lang>/` directory.
+- `lin-manually-typed/` — *.lin sources + *.test.lin

@@ -90,7 +90,7 @@ val pick = m["y"] ?? m["x"] ?? "default"
 
 **It coalesces `Null` only — never `Error`.** A left operand of type `T | Null | Error` that holds an `Error` flows that `Error` **through** to the result; it is *not* replaced by the default, so a real failure is never silently swallowed.
 
-**A statically never-null left operand is a compile error** (ADR-066). `5 ?? 1` makes the default dead code, so the compiler reports *"left operand of `??` is never null"*. The left type must be able to be `Null` — `Null` itself, a union containing `Null`, or `AnyVal`.
+**A statically never-null left operand is a compile error** (ADR-005). `5 ?? 1` makes the default dead code, so the compiler reports *"left operand of `??` is never null"*. The left type must be able to be `Null` — `Null` itself, a union containing `Null`, or `AnyVal`.
 
 ## Bitwise
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fails if `rc_insert` leaves ANY ownership class "untaken" (unmodelled) over the test corpus.
 #
-# `rc_insert` is the sole source of reference counting (ADR-126): the lowerer emits none, so a class the
+# `rc_insert` is the sole source of reference counting (PERFORMANCE.md § Ownership insertion): the lowerer emits none, so a class the
 # pass does not model would get no RC at all. A compilation with one fails with an internal compiler error
 # that names the function, the type and the reason. `LIN_RC_INSERT_STATS=1` (diagnostics only; the
 # compilation still fails) makes every compilation print a stats line first, which is what this gate reads,

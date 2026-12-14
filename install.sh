@@ -124,7 +124,7 @@ else
   $SUDO rm -f "$LIB_DIR/liblin_runtime_shared.a"
 fi
 $SUDO chmod +x "$LIB_DIR/lin" "$LIB_DIR/lin-lsp"
-# Linux releases bundle a self-contained link toolchain (lld + static musl, ADR-089) so programs
+# Linux releases bundle a self-contained link toolchain (lld + static musl, COMPILER.md § Bundled linker) so programs
 # can be built without a system C compiler. Replace any previous copy wholesale.
 $SUDO rm -rf "$LIB_DIR/toolchain"
 if [ -d "$tmp/toolchain" ]; then

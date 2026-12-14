@@ -65,7 +65,7 @@ val config: { String: String } = { "fallback": "default.txt" }
 val path = config["path"] ?? config["fallback"] ?? "none.txt"
 ```
 
-`??` coalesces `null` only — an `Error` value flows through unchanged, so it never silently swallows a real failure. If the left operand can never be `null`, the default is dead code, and the compiler reports it (see ADR-066 / spec §8.3).
+`??` coalesces `null` only — an `Error` value flows through unchanged, so it never silently swallows a real failure. If the left operand can never be `null`, the default is dead code, and the compiler reports it (see ADR-005 / spec §8.3).
 
 ## The built-in `Error` type
 

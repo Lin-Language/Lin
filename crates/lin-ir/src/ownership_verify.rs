@@ -367,7 +367,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // So init = Own (CONSUMED). s Borrow; retain_closure(f) → Borrow. Fresh boxed U|Error out (Own).
         // NOTE: nothing hands the init temp's reference over explicitly — this relies on init being a fresh
         // transient box (a scalar boxed by codegen, or a fresh-alloc) so there is no scope-registered
-        // owner to double-free. See FINDINGS: a NON-fresh heap init (e.g. an owned `var` passed to
+        // owner to double-free. A NON-fresh heap init (e.g. an owned `var` passed to
         // reduce) would be released by BOTH the runtime and the caller's scope. CONFIDENT on the
         // convention; the double-free risk is a SEPARATE codegen question, not a table error.
         StreamReduce => IntrinsicConv::new(vec![Borrow, Own, Borrow], Own),
@@ -637,8 +637,8 @@ fn infer_fn(func: &mut LinFunction) {
     // Return convention: today's lowering always normalizes an escaping result to an owned +1
     // (`rc_insert` clones interior pointers with `CloneBox` before they escape; fresh allocs
     // are +1). So the honest inference is `Own` for every function — and that is also the
-    // conservative default that keeps behaviour unchanged. We KEEP it Own and document (FINDINGS)
-    // that genuine borrow-returns do not arise in the current IR because the lowerer pre-clones.
+    // conservative default that keeps behaviour unchanged. We KEEP it Own:
+    // genuine borrow-returns do not arise in the current IR because the lowerer pre-clones.
     func.ret_convention = Convention::Own;
 }
 

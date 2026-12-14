@@ -104,7 +104,7 @@ unsafe fn buf_parts(buf: *const u8) -> Option<(*mut u8, usize)> {
     Some((data, len))
 }
 
-/// A `{ <key>: Int32, "addr": String, "port": Int32 } | Null | Error` success value (ADR-139):
+/// A `{ <key>: Int32, "addr": String, "port": Int32 } | Null | Error` success value (PERFORMANCE.md § Runtime-built records):
 /// `Datagram` (`key` = "len") or `TcpPeer` (`key` = "fd") in the caller's sealed layout, boxed as
 /// `TAG_RECORD`.
 unsafe fn make_n_addr_port(key: &'static str, n: i32, addr: &str, port: i32, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
@@ -153,7 +153,7 @@ pub unsafe extern "C" fn lin_udp_recv(fd: i32, buf: *const u8) -> *mut u8 {
 }
 
 /// udpRecvFrom: (fd, buf) => Datagram | Null | Error. The call passes `Datagram`'s descriptors
-/// (ADR-139).
+/// (PERFORMANCE.md § Runtime-built records).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_udp_recv_from(fd: i32, buf: *const u8, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let (data, cap) = match buf_parts(buf) {
@@ -246,7 +246,7 @@ pub unsafe extern "C" fn lin_tcp_listen(port: i32) -> *mut u8 {
 }
 
 /// tcpAccept: (fd) => TcpPeer | Null | Error. The accepted stream is registered under its own fd.
-/// Null = would-block (listener is non-blocking). The call passes `TcpPeer`'s descriptors (ADR-139).
+/// Null = would-block (listener is non-blocking). The call passes `TcpPeer`'s descriptors (PERFORMANCE.md § Runtime-built records).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_tcp_accept(fd: i32, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     let result = with_registry(|m| match m.get(&fd) {

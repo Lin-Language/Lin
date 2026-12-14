@@ -100,7 +100,7 @@ A literal is accepted where its literal type is expected (also inside `if`/`matc
 
 ## Intersection types
 
-The record-only intersection operator `&` combines two record types into a single record type holding **all** the fields of both. It lets you extend a named record with extra fields without re-typing the base (ADR-061; `docs/SPECIFICATION.md` "Record intersection (`&`)"):
+The record-only intersection operator `&` combines two record types into a single record type holding **all** the fields of both. It lets you extend a named record with extra fields without re-typing the base (ADR-013; `docs/SPECIFICATION.md` "Record intersection (`&`)"):
 
 ```lin
 type Person = { "name": String, "age": Int32 }
@@ -316,7 +316,7 @@ f(e)                         // compile error: e may still have an "a" that is n
 
 ## Numeric widening
 
-Numeric types widen automatically in arithmetic. The result type is the smallest type that can fully represent **every value of both operands** (ADR-072). When operands differ in width *or* signedness, the result widens past both — because neither operand's type can represent the full range of the other:
+Numeric types widen automatically in arithmetic. The result type is the smallest type that can fully represent **every value of both operands** (ADR-019). When operands differ in width *or* signedness, the result widens past both — because neither operand's type can represent the full range of the other:
 
 ```lin
 val a: Int32 = 100
@@ -345,7 +345,7 @@ Only arithmetic nodes are recomputed in the wider type. A call, field read, shif
 
 ## Explicit numeric narrowing
 
-There is **no implicit narrowing** — a wider value never silently flows into a narrower type. To store a wide computed value into a narrow field, convert it explicitly with the `to*` conversion family from `std/number`. Each integer-narrowing cast is **overloaded** by argument type (ADR-073, folded into `to*` as overloads by ADR-075):
+There is **no implicit narrowing** — a wider value never silently flows into a narrower type. To store a wide computed value into a narrow field, convert it explicitly with the `to*` conversion family from `std/number`. Each integer-narrowing cast is **overloaded** by argument type (ADR-014, folded into `to*` as overloads by ADR-014):
 
 - a `UInt64` overload — for an already-*unsigned* (or bit-masked) source;
 - an `Int64` overload — for a *signed/computed* `Int64` source. (`Int64 → UInt64` is not an implicit coercion, since it could wrap a negative, so a computed `Int64` resolves to this overload.)

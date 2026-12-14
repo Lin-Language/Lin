@@ -78,7 +78,7 @@ Over-application (more arguments than the function expects) is a compile-time er
 
 ## Overloading
 
-Several functions — or function-typed `val`s — in the **same scope** may share a name, provided they differ in their **parameter types**. They form an *overload set*; each call selects one member from the static types of its arguments (ADR-074/075; `docs/SPECIFICATION.md` §14.6).
+Several functions — or function-typed `val`s — in the **same scope** may share a name, provided they differ in their **parameter types**. They form an *overload set*; each call selects one member from the static types of its arguments (ADR-014; `docs/SPECIFICATION.md` §14.6).
 
 ```lin
 type Circle = { "radius": Float64 }

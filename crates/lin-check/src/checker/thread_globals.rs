@@ -1,4 +1,4 @@
-//! ADR-144: code that runs on another thread must not reach shared mutable module state.
+//! ADR-042: code that runs on another thread must not reach shared mutable module state.
 //!
 //! A thunk handed to `async` / `parallel` / `retry` / `poolAsync`, a `worker` handler and an
 //! `emitter` reducer run on another OS thread. Their CAPTURES are deep-copied at the boundary
@@ -234,10 +234,10 @@ impl Walk<'_> {
 }
 
 impl Checker {
-    /// ADR-144 (see the module docs): reject a thread-spawned function that reaches a shared mutable
+    /// ADR-042 (see the module docs): reject a thread-spawned function that reaches a shared mutable
     /// module-level binding.
     pub(super) fn check_thread_global_access(&mut self, stmts: &[TypedStmt]) {
-        // slot -> (thunk argument indices, whether ADR-022's call-site check already reports a
+        // slot -> (thunk argument indices, whether ADR-042's call-site check already reports a
         // module-level `var` named directly in the thunk: `async` only).
         let mut spawn_slots: HashMap<usize, (&'static [usize], bool)> = HashMap::new();
         let mut frozen_slots: HashSet<usize> = HashSet::new();
@@ -451,7 +451,7 @@ impl Checker {
                     continue;
                 }
                 let h = &hazards[&slot];
-                // ADR-022's own check (`first_mutable_capture`, which also looks inside lambdas nested
+                // ADR-042's own check (`first_mutable_capture`, which also looks inside lambdas nested
                 // in the thunk since #819) reports a module `var` the `async` thunk names itself; this
                 // pass reports the rest (reached through module functions, other spawns, aggregates).
                 if adr022 && h.is_var && via.is_empty() {

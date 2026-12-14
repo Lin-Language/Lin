@@ -47,7 +47,7 @@ pub enum Stmt {
     },
     /// Test-only mock: `replace <name> = <expr>`. `name` must be a previously-imported
     /// export; `value` becomes the definition emitted for that export's symbol across the
-    /// whole test program (ADR-046). Only valid in a `.test.lin`.
+    /// whole test program (ADR-036). Only valid in a `.test.lin`.
     Replace {
         name: String,
         value: Expr,
@@ -103,7 +103,7 @@ pub enum Expr {
         right: Box<Expr>,
         span: Span,
     },
-    /// Null-coalescing `left ?? right` (ADR-065). Kept as a dedicated form (not desugared in
+    /// Null-coalescing `left ?? right` (ADR-005). Kept as a dedicated form (not desugared in
     /// the parser) so the formatter round-trips `??` exactly as written. Semantics:
     /// `if left != null then left else right` — `left` evaluated once, `right` only when `left`
     /// is Null. Coalesces `Null` only; an `Error` value flows through unchanged.
@@ -216,7 +216,7 @@ pub enum Expr {
 
 impl Expr {
     /// The OPENING-token span, byte-identical to what it has always returned. Consumed by the
-    /// formatter's comment-attachment (ADR-025), coverage-region mapping, and the LSP type map.
+    /// formatter's comment-attachment (ADR-048), coverage-region mapping, and the LSP type map.
     /// Do NOT widen this; use `full_span()` for the full source extent.
     pub fn span(&self) -> Span {
         match self {
@@ -385,14 +385,14 @@ pub enum TypeExpr {
     Array(Box<TypeExpr>, Span),
     FixedArray(Vec<TypeExpr>, Span),
     Union(Vec<TypeExpr>, Span),
-    /// Record intersection `A & B` (ADR-061). Record-only: each operand must resolve to an
+    /// Record intersection `A & B` (ADR-013). Record-only: each operand must resolve to an
     /// object/record type; the result is the union of their fields (conflicting field types =
     /// error). Binds tighter than `|`. Resolved into a plain `Type::Object` at resolution time —
     /// no runtime/codegen representation of its own.
     Intersection(Vec<TypeExpr>, Span),
     Function(Vec<TypeExpr>, Box<TypeExpr>, Span),
     Object(Vec<(String, TypeExpr)>, Span),
-    /// A typed index-signature object type `{ String: T }` (ADR-055): a dictionary keyed by
+    /// A typed index-signature object type `{ String: T }` (ADR-026): a dictionary keyed by
     /// arbitrary strings, each mapping to value type `T`. The first box is the KEY type-expr, the
     /// second is the VALUE type-expr. The key type-expr must resolve to `String` (it may be a type
     /// alias such as `StopID = String`); this is validated at type-resolution time. The key

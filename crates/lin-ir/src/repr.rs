@@ -1,10 +1,10 @@
-//! Representation-inference pass — the single owner of the packed-vs-boxed decision (ADR-069,
-//! which supersedes ADR-062).
+//! Representation-inference pass — the single owner of the packed-vs-boxed decision (PERFORMANCE.md § Representation is determined by the type,
+//! which supersedes PERFORMANCE.md § Representation is determined by the type).
 //!
 //! This computes, per function, a side table `Vec<Repr>` indexed by `Temp.0` giving the *physical
 //! representation* each temp carries at runtime — packed sealed struct / packed sealed array / boxed
 //! TaggedVal / unboxed flat scalar — stored on `LinFunction.repr`. Codegen reads `func.repr[t]` at
-//! the decide/assume sites instead of re-deriving from `Type`. See ADR-069 in `docs/DECISIONS.md`.
+//! the decide/assume sites instead of re-deriving from `Type`. See PERFORMANCE.md § Representation is determined by the type in `docs/DECISIONS.md`.
 //!
 //! # Consumed by codegen
 //!
@@ -68,7 +68,7 @@ pub enum Layout {
     /// No box, no tag word, no SumNode header. Retain = `lin_rc_retain(ptr)` (if non-null);
     /// release = `lin_sealed_release(ptr)` (if non-null). A null check replaces tag dispatch.
     NullableRecord { fields: IndexMap<String, Type> },
-    /// ADR-099 NullableSumNode: a `S | Null` union where `S` is a Stage-eligible sum type. The
+    /// PERFORMANCE.md § Nullable sums NullableSumNode: a `S | Null` union where `S` is a Stage-eligible sum type. The
     /// physical representation is a SINGLE nullable `*SumNode` — `null` for the Null case, the
     /// node itself otherwise (the same pointer a `Layout::SumNode { sum_ty }` value carries). No
     /// box. Retain = `lin_rc_retain` (null-safe); release = `lin_sumnode_release` (null-safe). A
@@ -79,7 +79,7 @@ pub enum Layout {
 /// What a `Boxed` slot wraps.
 ///
 /// Today there is exactly one inhabitant: `Opaque`. The retired keep-packed direction (Path-9,
-/// ADR-063) needed a `WrapsPacked(Layout)` variant for a boxed slot whose payload pointer is a
+/// PERFORMANCE.md § Representation is determined by the type) needed a `WrapsPacked(Layout)` variant for a boxed slot whose payload pointer is a
 /// still-packed buffer, but its only consumer (`codegen/rc.rs`) treated it identically to `Opaque`
 /// and the IR ops that produced it (`BoxKeepPacked`/`UnboxKeepPacked`) were never emitted, so it was
 /// inert. It was removed when that machinery was deleted. The enum is retained (rather than collapsing
@@ -210,7 +210,7 @@ impl Repr {
         }
     }
 
-    /// `Some(sum_ty)` iff this repr is a nullable `*SumNode` (`Layout::NullableSumNode`, ADR-099).
+    /// `Some(sum_ty)` iff this repr is a nullable `*SumNode` (`Layout::NullableSumNode`, PERFORMANCE.md § Nullable sums).
     pub fn nullable_sumnode_sum_ty(&self) -> Option<&Type> {
         match self {
             Repr::Packed(Layout::NullableSumNode { sum_ty }) => Some(sum_ty),
@@ -264,7 +264,7 @@ fn join(a: &Repr, b: &Repr) -> Repr {
         (Packed(Layout::NullableRecord { .. }), Packed(Layout::NullableRecord { fields: f2 })) if f2.is_empty() => a.clone(),
         (Packed(Layout::NullableRecord { fields: f1 }), Packed(Layout::PackedStruct { .. })) if f1.is_empty() => a.clone(),
         (Packed(Layout::PackedStruct { .. }), Packed(Layout::NullableRecord { fields: f2 })) if f2.is_empty() => b.clone(),
-        // NullableSumNode vs SumNode of the same sum (ADR-099): a non-null `*SumNode` IS a valid
+        // NullableSumNode vs SumNode of the same sum (PERFORMANCE.md § Nullable sums): a non-null `*SumNode` IS a valid
         // NullableSumNode (same pointer), so the nullable form wins (mirrors NullableRecord above).
         (Packed(Layout::NullableSumNode { sum_ty: s1 }), Packed(Layout::SumNode { sum_ty: s2 })) if Type::same_sum_tags(s1, s2) => a.clone(),
         (Packed(Layout::SumNode { sum_ty: s1 }), Packed(Layout::NullableSumNode { sum_ty: s2 })) if Type::same_sum_tags(s1, s2) => b.clone(),
@@ -296,7 +296,7 @@ fn join(a: &Repr, b: &Repr) -> Repr {
         // param, carry-coerce result, or phi from the NullableRecord Coerce arms). Preserve it.
         (Packed(Layout::NullableRecord { .. }), Boxed(_)) => a.clone(),
         (Boxed(_), Packed(Layout::NullableRecord { .. })) => b.clone(),
-        // NullableSumNode vs Boxed: likewise type-determined (ADR-099).
+        // NullableSumNode vs Boxed: likewise type-determined (PERFORMANCE.md § Nullable sums).
         (Packed(Layout::NullableSumNode { .. }), Boxed(_)) => a.clone(),
         (Boxed(_), Packed(Layout::NullableSumNode { .. })) => b.clone(),
         // All other Packed vs Boxed, Packed vs FlatScalar, Boxed vs FlatScalar: representation
@@ -349,7 +349,7 @@ pub fn sum_type_eligible(ty: &Type) -> bool {
     Type::sum_type_eligible(ty)
 }
 
-/// ADR-099 NullableSumNode gate: `Some(S)` iff `ty` is an eligible sum `S` plus `Null`.
+/// PERFORMANCE.md § Nullable sums NullableSumNode gate: `Some(S)` iff `ty` is an eligible sum `S` plus `Null`.
 /// Delegates to `Type::nullable_sum`.
 pub fn nullable_sum(ty: &Type) -> Option<Type> {
     Type::nullable_sum(ty)
@@ -398,7 +398,7 @@ fn type_seed(ty: &Type) -> Repr {
     if sum_type_eligible(ty) {
         return Repr::Packed(Layout::SumNode { sum_ty: ty.clone() });
     }
-    // ADR-099: `S | Null` (S an eligible sum) → a nullable `*SumNode`.
+    // PERFORMANCE.md § Nullable sums: `S | Null` (S an eligible sum) → a nullable `*SumNode`.
     if let Some(sum_ty) = nullable_sum(ty) {
         return Repr::Packed(Layout::NullableSumNode { sum_ty });
     }
@@ -497,7 +497,7 @@ fn seeds_same_pointer(a: &Repr, b: &Repr) -> bool {
         // Two NullableRecord reprs: compatible if either has empty fields (Named alias).
         (Repr::Packed(Layout::NullableRecord { fields: f1 }),
          Repr::Packed(Layout::NullableRecord { fields: f2 })) => f1 == f2 || f1.is_empty() || f2.is_empty(),
-        // ADR-099: a `*SumNode` arg into a `S | Null` param is the same pointer.
+        // PERFORMANCE.md § Nullable sums: a `*SumNode` arg into a `S | Null` param is the same pointer.
         (Repr::Packed(Layout::SumNode { sum_ty: s1 }),
          Repr::Packed(Layout::NullableSumNode { sum_ty: s2 })) => Type::same_sum_tags(s1, s2),
         (Repr::Packed(Layout::NullableSumNode { sum_ty: s1 }),
@@ -560,7 +560,7 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
 
     // STEP 1 — build carry classes (representation-preserving edges only).
     let mut uf = UnionFind::new(func.temp_count);
-    // ADR-099: a `*SumNode` (`S`) flowing into a `S | Null` phi / copy (or back) is the same
+    // PERFORMANCE.md § Nullable sums: a `*SumNode` (`S`) flowing into a `S | Null` phi / copy (or back) is the same
     // pointer, but the two classes must stay apart: the nullable class is a NullableSumNode, while
     // the `S` producer (e.g. a SumNode `MakeObject` decide site) stays a SumNode. Such an edge is
     // not unified; codegen needs no conversion (both are raw node pointers). An `S`-typed carry def
@@ -759,7 +759,7 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
             }
         }
     }
-    // ADR-099: a `S | Null` value's representation is TYPE-DETERMINED. Seed the unseeded carry defs
+    // PERFORMANCE.md § Nullable sums: a `S | Null` value's representation is TYPE-DETERMINED. Seed the unseeded carry defs
     // (a `Phi` / `Copy` / `Bind` typed `S | Null`) too, so a class whose only seeded members are a
     // non-null `*SumNode` (an `if b then e else null` merge) is still a NullableSumNode — never a
     // SumNode that a null could reach.
@@ -839,7 +839,7 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // constrains the OBJECT operand, never the dst, so this seed cannot trip the oracle.
                 set(seeds, *dst, Repr::Packed(Layout::SumNode { sum_ty: result_ty.clone() }));
             } else if let Some(sum_ty) = nullable_sum(result_ty) {
-                // ADR-099: an `S | Null` result is PROJECTED by codegen into a raw nullable
+                // PERFORMANCE.md § Nullable sums: an `S | Null` result is PROJECTED by codegen into a raw nullable
                 // `*SumNode` on every receiver path (`unbox_tagged_val_to_type` /
                 // `finish_owned_box_result`), so the dst is a NullableSumNode.
                 set(seeds, *dst, Repr::Packed(Layout::NullableSumNode { sum_ty }));
@@ -895,7 +895,7 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
                 // `evalNode(node["left"])` reads the child as Packed(SumNode) and re-enters the switch.
                 set(seeds, *dst, Repr::Packed(Layout::SumNode { sum_ty: result_ty.clone() }));
             } else if let Some(sum_ty) = nullable_sum(result_ty) {
-                // ADR-099: an `S | Null` field read (off a boxed object) is projected into a raw
+                // PERFORMANCE.md § Nullable sums: an `S | Null` field read (off a boxed object) is projected into a raw
                 // nullable `*SumNode`.
                 set(seeds, *dst, Repr::Packed(Layout::NullableSumNode { sum_ty }));
             } else if let Some(nrfields) = nullable_sealed_record(result_ty) {
@@ -1288,7 +1288,7 @@ pub fn oracle_check(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
 pub fn verify(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
     let mut bad = Vec::new();
     let fname = func.name.clone().unwrap_or_else(|| format!("fn#{}", func.id.0));
-    // ADR-099: a `S | Null` value is TYPE-DETERMINED to be a raw nullable `*SumNode` — every
+    // PERFORMANCE.md § Nullable sums: a `S | Null` value is TYPE-DETERMINED to be a raw nullable `*SumNode` — every
     // defined temp (and param) of that type must carry a NullableSumNode repr. A Boxed one means a
     // producer hands a `TaggedVal*` to consumers that read a node pointer; a SumNode one means a
     // null could reach a consumer that does not null-check.
@@ -2843,7 +2843,7 @@ pub fn named_record_array_into_packed(from: &Type, to: &Type) -> bool {
 
 /// True when an `Index` receiver of this static type is a typed `{ K: V }` map, or a union made only
 /// of maps / arrays / `Null` that contains one (e.g. `{ K: V } | Null` after safe-access). Codegen reads
-/// a `T | Null` result out of such a receiver as a fresh +1 raw sealed pointer (ADR-095). A union that
+/// a `T | Null` result out of such a receiver as a fresh +1 raw sealed pointer (PERFORMANCE.md § Nullable records). A union that
 /// also has an object/record member keeps the boxed representation.
 pub fn index_receiver_is_map(ty: &Type) -> bool {
     match ty {

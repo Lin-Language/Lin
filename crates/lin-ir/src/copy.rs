@@ -1,4 +1,4 @@
-//! Copy records: immutable all-scalar records and sums held by value (issue #885, ADR-147).
+//! Copy records: immutable all-scalar records and sums held by value (issue #885, PERFORMANCE.md § Copy records).
 //!
 //! A record layout that no instruction of the program writes (`immut`) behaves the same under value
 //! and reference semantics. Where such a layout is small and holds only scalars, a temp of it need

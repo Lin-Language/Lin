@@ -1,5 +1,5 @@
 // Micro: url `parse` and process `memInfo`, whose records the runtime builds in the caller's
-// sealed layout (ADR-139) instead of returning AnyVal maps the wrapper copies field by field.
+// sealed layout (PERFORMANCE.md § Runtime-built records) instead of returning AnyVal maps the wrapper copies field by field.
 import { print } from "std/io"
 import { toString } from "std/string"
 import { for, range } from "std/iter"

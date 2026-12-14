@@ -134,7 +134,7 @@ must happen on the thread that called `SDL_Init`. That is *why there is no rende
 SDL calls stay on the main thread.
 
 Lin's `async` is **share-nothing**: a thunk's captured `val`s are **deep-copied** into the worker
-and its result is **deep-copied** back (ADR-028 §2.3). So the division of labour is exactly what SDL
+and its result is **deep-copied** back (ADR-041 §2.3). So the division of labour is exactly what SDL
 wants: workers traffic in **values** (a `World` snapshot in, a planned `Vec2` out), while
 **handles stay on the main thread**. In `ai_worker.lin` the `async` thunk captures only a `val
 world` of plain data and returns a plain record — no `Ptr` handle and no `var` ever crosses the
