@@ -58915,3 +58915,14 @@ fn test_alias_param_and_return_through_mutual_recursion_under_asan() {
         }
     }
 }
+
+#[test]
+fn test_stray_bracket_in_lambda_params_is_parse_error() {
+    let err = run_expect_err("import { map } from \"std/iter\"\nval f = [1, 2].map((_, x]) => x)\n");
+    assert!(
+        err.contains("unexpected ']' in parameter list; expected ',' or ')'"),
+        "expected parameter-list diagnostic, got: {}",
+        err
+    );
+    assert!(!err.contains("expected a function with 2 parameters"), "arity error leaked: {}", err);
+}
