@@ -1151,7 +1151,7 @@ Destructuring a nullable record `R | Null` with an object pattern (`val { "name"
 
 > **Implementation status.** Writes follow this rule for every array. Reads currently fault on a negative index only for `Int32[]`, `Int64[]` and `Float64[]` arrays; a negative read of any other array (`String[]`, `UInt8[]`, `Boolean[]`, record arrays, …) still wraps and returns element `len + i` (issue #910). Do not rely on the wrap.
 
-An index must be an integer: a `Float` or other non-integer index is not part of the language (the checker does not reject it yet, and `lin build` then fails with an internal compiler error; issue #891).
+An array index must be an integer: a `Float` or other non-integer index is a compile-time error (`array index must be an integer`).
 
 Because `Null` propagates, you may chain accesses through unknown structures without intermediate checks:
 
@@ -2131,7 +2131,7 @@ range: (Int64, Int64) => Int32[]
 range: (Int64, Int64, Int64) => Int32[]     // start, end (exclusive), step
 ```
 
-The bounds take any integer type and are truncated to `Int32`. A step of `0` yields an empty sequence.
+The bounds take any integer type and are truncated to `Int32`. A step of `0` is a runtime error (`range: step must not be 0`).
 
 ```txt
 range(0, 10).for(i =>
@@ -2319,9 +2319,7 @@ A small number of language-level operations can fail at runtime. They terminate 
 
 Object key access never causes a runtime error — missing keys produce `Null` (§7). The explicit numeric casts (§21) never fail.
 
-A runtime error writes a one-line message to stderr (for example `Runtime error: array index 5 out of bounds (len 1)`) and exits with status 1. The message does not yet carry a source location (issue #892).
-
-A fault at a statically known site reports its source location as `path/to/file.lin:LINE:COL: Runtime error: <message>`, where `LINE:COL` is the faulting operator (the `[` of an index, the `/` or `%` of a division). Inside an `async` thunk the same text is the `message` of the resulting `Error`. Faults raised inside the runtime's general (non-inlined) array and record accessors carry no location and print `Runtime error: <message>` alone.
+A runtime error writes a one-line message to stderr and exits with status 1. A fault at a statically known site reports its source location as `path/to/file.lin:LINE:COL: Runtime error: <message>`, where `LINE:COL` is the faulting operator (the `[` of an index, the `/` or `%` of a division). Inside an `async` thunk the same text is the `message` of the resulting `Error`. Faults raised inside the runtime's general (non-inlined) array and record accessors carry no location and print `Runtime error: <message>` alone.
 
 Floating-point operations follow IEEE 754: division by zero produces `±Infinity` or `NaN`, not an error. Integer `%` follows the sign of the dividend (Rust convention).
 
@@ -3604,7 +3602,7 @@ Compile-time errors are presented with:
 
 The parser recovers after an error and the checker keeps going, so one run can report several errors; a phase with errors stops compilation before the next phase.
 
-Runtime errors print a one-line message and exit with status 1 (§20.1); they carry no source location or call stack yet (issue #892).
+Runtime errors print a one-line message and exit with status 1 (§20.1). A fault at a statically known site is prefixed with its `file:line:col`; there is no call stack.
 
 ## 30. Implementation Notes
 
@@ -3723,5 +3721,5 @@ val parseAge = (input: String): Result<Int32, String> =>
 - **Bytecode or JIT target.** Native code via LLVM only.
 - **Tooling.** The formatter (`lin fmt`) preserves comments (ADR-025); LSP is in progress; a first-class test runner command (`lin test`) exists for `*.test.lin`.
 - **Full numeric widening matrix.** §21 specifies the principle; the complete pairwise table is deferred.
-- **Runtime error locations.** Runtime errors do not report a source location (issue #892).
+- **Runtime error locations.** Faults raised inside the runtime's general array and record accessors, and faults in stdlib modules, carry no source location.
 - **`pool.serve`.** Concurrent (pool-dispatched) HTTP serving is not yet implemented; `serve` is sequential (§25.5).
