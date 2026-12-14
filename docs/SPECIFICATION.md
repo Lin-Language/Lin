@@ -124,13 +124,14 @@ is
 has
 when
 import
-from
 as
 foreign
 null
 true
 false
 ```
+
+`from` (the separator in `import { … } from "…"`), `replace` (§22.8) and `keyof` (§5.10) are contextual: they have their meaning only in that position and are ordinary identifiers everywhere else.
 
 ### 2.5 String Literals
 
@@ -303,10 +304,12 @@ default `Int32` family and unboxes **unchecked** — an `AnyVal` holding a non-i
 garbage, the same accepted unsoundness as `val n: Int32 = jsonValue`. For a range-checked decode use
 `Int32.fromJson(v)` (which returns `T | Error`).
 
-Limitations: `Number` in a **higher-order function-typed parameter** (e.g.
-`(f: (Number) => Number, x: Number) => f(x)`) cannot yet be inferred at the call site (the same
-inference gap that affects an explicit `<T>` callback param); use a concrete numeric family there.
-See §21 for coercion and inference rules.
+`Number` also works in a **function-typed parameter**: `(f: (Number) => Number, x: Number) => f(x)`
+specializes from its arguments (`app(v => v * 2, 3)` ⇒ `Int32`, `app(v => v * 2, 1.5)` ⇒ `Float64`).
+
+`Number` is a constraint on a parameter or return, not a value type: `val n: Number = 3` is a
+compile-time error (annotate the binding with a concrete family). See §21 for coercion and
+inference rules.
 
 ### 3.3 Strict JSON Object Literals
 
@@ -441,11 +444,11 @@ type AnyVal =
 
 The last form above is informal shorthand: an `AnyVal`-valued object is any object whose fields are themselves `AnyVal`. A *typed* index signature with a concrete value type does exist as real syntax — `{ String: T }` (§5.1.1).
 
-`AnyVal` is **JSON-shaped and cannot smuggle an opaque handle**: `Stream<T>`, `Promise<T>`, `Shared<T>`, and `TarEntry` are rejected from widening into it (a live handle has RC/identity/serialization semantics a dynamic value type cannot honour). Code that must hold or forward an opaque or shape-agnostic value uses a **generic `<T>`** (a real type parameter *does* carry handles) or a **union** for a closed set — not `AnyVal`. There is intentionally no universal `Any` top type. (`Function`/`Iterator` currently still widen into `AnyVal`; tightening that is an open coherence question.)
+`AnyVal` is **JSON-shaped and cannot smuggle an opaque handle**: `Stream<T>`, `Promise<T>`, `Shared<T>`, and `TarEntry` are rejected from widening into it (a live handle has RC/identity/serialization semantics a dynamic value type cannot honour). Code that must hold or forward an opaque or shape-agnostic value uses a **generic `<T>`** (a real type parameter *does* carry handles) or a **union** for a closed set — not `AnyVal`. There is intentionally no universal `Any` top type. A function value does not widen into `AnyVal` either; `Iterator` currently still does.
 
 `Error` is a built-in structural alias for the conventional error value `{ "type": "error", "message": String }` (§20). It composes in unions and is discriminated with `is Error`. As a structural alias it is **not** a sealed named record (§5.9.1): an `Error`-typed value may carry extra fields, and `is Error` permits them. Its `"type"` field is the literal `"error"`, the tag `is Error` tests at runtime, so a record with any other tag (`{ "type": "parse", "message": ... }`) is not an `Error` and is a compile error where one is expected. Annotate a record bound to a `val` (`val e: Error = { "type": "error", ... }`) so its tag keeps the literal type instead of widening to `String`.
 
-`Function` is an opaque type that accepts a function of any arity. `Iterator<T>` is the opaque runtime traversal type (§18). `Shared<T>` is the opt-in shared-mutable-state box used with the concurrency accessors (§24.5). `TarEntry` is a generation-stamped, refcounted handle to a single tar archive entry, minted by `std/archive.entries` (§27 / ADR-068). It is non-transferable across thread boundaries.
+`Function` is an opaque type that accepts a function of any arity. `Iterator<T>` is the opaque runtime traversal type (§18). `Shared<T>` is the opt-in shared-mutable-state box used with the concurrency accessors (§24.7.1). `TarEntry` is a generation-stamped, refcounted handle to a single tar archive entry, minted by `std/archive.entries` (§27 / ADR-068). It is non-transferable across thread boundaries.
 
 ### 4.1 Conceptual vs. resolvable type names
 
@@ -453,7 +456,7 @@ Several names that appear in prose and in conceptual signatures are **not** reso
 
 | Name | Status | Use instead |
 | --- | --- | --- |
-| `Number` | conceptual union over numeric families; not resolvable | `AnyVal`, or a concrete family (`Int32`, `Float64`, …) |
+| `Number` | a numeric bound, valid only as a parameter or return annotation (§3.2); not a value type | a concrete family (`Int32`, `Float64`, …) for a binding |
 | `Iterable<T>` | conceptual ("arrays and iterators"); not resolvable | `Iterator<T>`, or `AnyVal[]` for arrays |
 | `ThreadPool` | nominal opaque handle type from `std/async`; does not convert to `AnyVal` | `ThreadPool` (see §24.5) |
 | `Worker<Msg, Reply>` | the nominal opaque `Worker` from `std/async`, parameterised by the handler's message and reply types (invariant; bare `Worker` is an error; does not convert to `AnyVal`) | `Worker<String, Int32>` (see §24.6) |
@@ -544,7 +547,7 @@ compile-time error (`an index-signature key must be a type name, not an integer 
 This is an ordinary fixed record (not a map): structurally identical to the hand-written form and
 interchangeable with it. Indexing it by a key of the *same* literal union is **provably total** —
 `calendar[dow]` has type `Boolean`, with no `| Null`, because every member of the union is a present
-field (§6.1's missing-key `Null` cannot arise). A key identifier that resolves to neither `String`
+field (§7.1's missing-key `Null` cannot arise). A key identifier that resolves to neither `String`
 nor a string-literal union is a compile-time error
 (`Index-signature key type must be String or a union of string literals, but it resolves to …`).
 
@@ -554,7 +557,7 @@ key alias from one to the other changes the type. See ADR-055.
 
 - `m[k]` requires `k` to match the map's **key type** (`String` for a `{ String: T }` map, the
   integer family for a `{ Int: T }` map) and yields `T | Null` (a missing key is `Null`, consistent
-  with the §6.1 safe-bracket rule). This holds for **every** key type: `String` and all eight
+  with the §7.1 safe-bracket rule). This holds for **every** key type: `String` and all eight
   integer families, including the compact unsigned-key maps (`{ UInt8: T }` and so on). A missing
   key reads back as `Null`, never as `0` or a stale value, even when `T` is itself a narrow scalar.
   The one refinement is flow narrowing. Inside `if m[k] != null then …`, or after a write
@@ -566,7 +569,7 @@ key alias from one to the other changes the type. See ADR-055.
   `??` (§8.3); for a keyed default the dot-applicable `object.get(m, k, default)` (`std/object`)
   remains the convenience. Both give the default an independent type `D`, so the result is `T | D`
   (and `T | Null` when the default is omitted); a same-typed default collapses `T | D` to a bare `T`.
-- `m[k] = v` requires `v : T` and `k : String`.
+- `m[k] = v` requires `v : T` and `k` of the map's key type.
 - An empty `{}` literal infers `{ String: T }` from its context (the annotated binding / return
   type, or — in a generic call — an explicitly annotated parameter of a lambda argument that shares
   the same type parameter, e.g. `nums.reduce({}, (acc: { String: Int32 }, id) => …)`). An
@@ -582,13 +585,12 @@ key alias from one to the other changes the type. See ADR-055.
   non-string-literal/dynamic key is not widened — it defers to ordinary inference.)
 - `keys(m) : String[]`, `values(m) : T[]`, `entries(m) : [String, T][]` are available via `std/object`. For a map of any key type `{ K: V }` they return `K[]`, `V[]` and `[K, V][]` in the native types (ADR-086, ADR-090).
 - There is no implicit `AnyVal → { String: T }` coercion — convert an `AnyVal` value through
-  `fromJson`/narrowing exactly as for any other concrete type (§6.3, §19).
+  `fromJson`/narrowing exactly as for any other concrete type (§7.2).
 - An index-signature type cannot be used as the pattern of an `is`/`has` type test in v1 (its
   type form is not spellable in pattern position).
 
 A `{ String: T }` value is backed at runtime by a hashed container giving **O(1) average**
-lookup/insert (in contrast to an `AnyVal`/`{}` record, whose small association-list layout is O(n) per
-access — optimal for the handful-of-fields case, catastrophic for a large dictionary). See ADR-055.
+lookup/insert. See ADR-055.
 
 ### 5.2 Array Types
 
@@ -757,7 +759,8 @@ Generic types are **covariant** in their parameters where they appear in produce
 Concretely:
 
 - **Arrays and maps are invariant in their element/value type** (simplification stage 7). `Person[]` is NOT assignable to `AnyVal[]`, and `{ String: Person }` is NOT assignable to `{ String: AnyVal }`: a typed container is never viewed in place at another element type. The WHOLE container may still be passed where `AnyVal` is expected (`val x: AnyVal = people`), a fresh literal adopts the expected element type (`val xs: AnyVal[] = [1, "a"]`), and code that accepts any array is written generically (`<T>(xs: T[])`).
-- **Arrays and maps are invariant in their numeric element/value type** (ADR-102). They are mutable, so `UInt8[]` is NOT assignable to `Int32[]`, and `{ String: UInt8 }` is NOT assignable to `{ String: Int32 }`: the receiver could write `1000` through the wider view and leave the narrow container holding an out-of-range value. Widen with an explicit copy (`.map(...)`, `fromEntries`) or change the declared type. Fresh literals are unaffected (`val xs: Int32[] = [1, 2]` checks the literal against the expected type; nothing is aliased). Passing an `Int32[]` to `AnyVal` (the whole value) is still allowed. - **Record fields are likewise invariant in their numeric type** (ADR-104), at any depth (nested records, records inside arrays/maps, union members). `{ "x": UInt8 }` is NOT assignable to `{ "x": Int32 }`, since writing `1000` through the wider alias would leave the narrow field out of range. Width subtyping on extra fields is unchanged (`{ "x": Int32, "y": String }` is assignable to `{ "x": Int32 }`), as are fresh literals checked against an expected type. Convert explicitly (build a new record with `toInt32(...)`) or change the declared type.
+- **Arrays and maps are invariant in their numeric element/value type** (ADR-102). They are mutable, so `UInt8[]` is NOT assignable to `Int32[]`, and `{ String: UInt8 }` is NOT assignable to `{ String: Int32 }`: the receiver could write `1000` through the wider view and leave the narrow container holding an out-of-range value. Widen with an explicit copy (`.map(...)`, `fromEntries`) or change the declared type. Fresh literals are unaffected (`val xs: Int32[] = [1, 2]` checks the literal against the expected type; nothing is aliased). Passing an `Int32[]` to `AnyVal` (the whole value) is still allowed.
+- **Record fields are likewise invariant in their numeric type** (ADR-104), at any depth (nested records, records inside arrays/maps, union members). `{ "x": UInt8 }` is NOT assignable to `{ "x": Int32 }`, since writing `1000` through the wider alias would leave the narrow field out of range. Width subtyping on extra fields is unchanged (`{ "x": Int32, "y": String }` is assignable to `{ "x": Int32 }`), as are fresh literals checked against an expected type. Convert explicitly (build a new record with `toInt32(...)`) or change the declared type.
 - `Iterator<Person>` is assignable to `Iterator<AnyVal>`.
 - **Narrowing an `AnyVal` to a flat-array parameter** (`Int32[]`, `UInt8[]`, `Float64[]`, ...) aliases the original array only when its runtime element representation already matches the parameter. Otherwise (for example a parsed `[1, 2, 3]`, or an array of another numeric kind) the callee receives a **converted copy**, so its mutations (`push`, element stores, filling a buffer) do not propagate to the caller (ADR-117). To mutate a shared array, type it at its source, or use an `AnyVal[]` or generic `<T>` parameter, which alias.
 - `(Person) => Int32` is assignable to `(Bob) => Int32` for any `Bob` compatible with `Person`.
@@ -845,6 +848,10 @@ nullable field reads as `null`. Arrays *of* records (`Person[]`)
 are pointer-backed (each element a shared sealed pointer), so `push` shares rather
 than copies. Records have **reference semantics** — `val b = a` makes `b` and `a`
 the same record, and mutation through a parameter is visible to all aliases.
+Every record is mutable: there is no `mut` or read-only modifier. The compiler infers which
+record types no code of the program ever writes and may then hold such a record by value
+instead of by reference (ADR-146, ADR-147); a record that is never written behaves the same
+either way, so this is an optimisation, not a language rule.
 A value of an eligible sum type (a discriminated union such as `Circle | Rect`) stored in an
 array is shared the same way: `push(shapes, s)` stores `s` itself, not a copy, so a field
 written through another view of the element (an `AnyVal` view of the array, say) is visible
@@ -1142,6 +1149,10 @@ Destructuring a nullable record `R | Null` with an object pattern (`val { "name"
 
 **`[]` array indexing is positive-only.** An index may be any integer type, and it is read by its numeric value: an unsigned index is never reinterpreted as negative, so `arr[b]` with `b: UInt8 = 200` reads element 200. A negative index `arr[-1]` is a runtime out-of-bounds error, not a wrap-around. Use `std/array`'s `at(arr, -1)` for safe negative/wraparound access (e.g. `arr.at(-1)` returns the last element, `arr.at(-5, default)` returns the default when out of range). Index **assignment** is positive-only in the same way: `arr[-1] = x` (and `std/array`'s `set(arr, -1, x)`) is a runtime out-of-bounds error, not a write to the last element. This is about array positions only: a negative integer is an ordinary key of an integer-keyed map, so `m[-1] = x` stores under the key `-1`.
 
+> **Implementation status.** Writes follow this rule for every array. Reads currently fault on a negative index only for `Int32[]`, `Int64[]` and `Float64[]` arrays; a negative read of any other array (`String[]`, `UInt8[]`, `Boolean[]`, record arrays, …) still wraps and returns element `len + i` (issue #910). Do not rely on the wrap.
+
+An index must be an integer: a `Float` or other non-integer index is not part of the language (the checker does not reject it yet, and `lin build` then fails with an internal compiler error; issue #891).
+
 Because `Null` propagates, you may chain accesses through unknown structures without intermediate checks:
 
 ```txt
@@ -1240,10 +1251,10 @@ match r
 Typing rules:
 
 - The left operand's type **must include `Null`** — `Null` itself, a union containing `Null`, or `AnyVal` (which is dynamically nullable). Otherwise it is a compile-time error (*"left operand of `??` is never null"*), since the default would be dead. A bare `Null` left operand is allowed (the result is just the right operand's type).
-- The result type is `(left type with Null stripped) | D`, where `D` is the right operand's type. When `D` is assignable to the stripped left type, the union **collapses to the bare stripped type** — so `counts[k] ?? 0` (with `counts[k] : Int32 | Null` and `0 : Int32`) is a plain `Int32`, usable in arithmetic without further narrowing. This mirrors the documented behaviour of `object.get` (§6.1).
+- The result type is `(left type with Null stripped) | D`, where `D` is the right operand's type. When `D` is assignable to the stripped left type, the union **collapses to the bare stripped type** — so `counts[k] ?? 0` (with `counts[k] : Int32 | Null` and `0 : Int32`) is a plain `Int32`, usable in arithmetic without further narrowing. This mirrors the documented behaviour of `object.get` (§5.1.1).
 - For an `AnyVal` left operand the result is `AnyVal | D` (which normalises to `AnyVal`, since `AnyVal` already subsumes any concrete `D`).
 
-`??` is the operator form of the *defaulted read*; for a keyed map/object default the dot-applicable `object.get(m, k, default)` (§6.1, `std/object`) remains the convenience, and the two agree on the collapse-to-bare-`T` rule.
+`??` is the operator form of the *defaulted read*; for a keyed map/object default the dot-applicable `object.get(m, k, default)` (§5.1.1, `std/object`) remains the convenience, and the two agree on the collapse-to-bare-`T` rule.
 
 ## 9. Equality
 
@@ -1682,7 +1693,7 @@ combine(1, "x")   // Int32, String overload
 **Resolution rules.** For a call `f(a₁ … aₙ)` where `f` is an overload set:
 
 1. A candidate is **applicable** if its arity matches (after default parameters
-   are filled, §15.6, and allowing for callback arity-width subtyping, §5.5) and
+   are filled, §15.6, and allowing for callback arity-width subtyping, §5.8) and
    every argument's type is assignable to the corresponding parameter's type.
 2. The **most specific** applicable candidate is chosen: candidate `A` is
    preferred over `B` when every parameter of `A` is a subtype of the
@@ -1761,7 +1772,7 @@ The type of `addTen` is `(Int32) => Int32`.
 
 A call without a trailing comma is a complete call. If it supplies fewer
 arguments than the function declares, the omitted trailing parameters must have
-default values (see §15.6), which are filled in; otherwise it is an error (§15.5).
+default values (see §15.6), which are filled in; otherwise it is an error (§15.2).
 The trailing comma is what distinguishes "call now, using defaults for the rest"
 from "partially apply." A trailing comma on a fully-saturated argument list has
 no effect.
@@ -1830,7 +1841,7 @@ Rules:
 
 - Default values are filled left-to-right for the omitted trailing parameters.
   A complete call must still supply at least the **required** (non-defaulted)
-  parameters; supplying fewer is an error (§15.5).
+  parameters; supplying fewer is an error (§15.2).
 - Default-fill applies uniformly to direct calls, dot-application
   (`x.f(...)`, §16), and calls through a first-class function value
   (`val g = greet; g("World")`).
@@ -2009,7 +2020,7 @@ val sumPair = ([a, b]: Int32[]): Int32 =>
 
 In **argument position** a single destructuring parameter may also be written *bare*, without the
 surrounding parentheses — the destructuring analogue of the bare single-identifier lambda `x => …`
-(§24, §18). Both forms are equivalent:
+(§18). Both forms are equivalent:
 
 ```txt
 // bare (argument position only)
@@ -2111,11 +2122,14 @@ iterOf: <T>(T[]) => Iterator<T>
 
 ### 18.4 Range Iteration
 
-`range` returns an iterator. It is an ordinary library function.
+`range` is an ordinary library function in `std/iter`. It builds the half-open integer sequence as an `Int32[]` (empty when `start >= end`); a three-argument overload takes a step, counting down for a negative step.
 
 ```txt
-range: (Int32, Int32) => Iterator<Int32>
+range: (Int64, Int64) => Int32[]
+range: (Int64, Int64, Int64) => Int32[]     // start, end (exclusive), step
 ```
+
+The bounds take any integer type and are truncated to `Int32`. A step of `0` yields an empty sequence.
 
 ```txt
 range(0, 10).for(i =>
@@ -2165,7 +2179,7 @@ This is not used because JSON-shaped types should describe JSON-shaped data. Ite
 
 ### 18.7 Receiver-Dispatched Combinators
 
-The iterable combinators — `map`, `filter`, `reduce`, `for`, `while`, `take`, `drop`, `flatMap`, `takeWhile`, `dropWhile`, `flatten`, `concat`, `find`, `some`, `every` — and the iterator constructors `range`, `iter`, `iterOf` are a **single** vocabulary that works over any iterable source: an array, an `Iterator`, or a `Stream` (§27.9). They live in one module, `std/iter`, and **dispatch on the static type of the receiver** (their first argument, in dot-application terms). This is Lin's first-argument-dispatch model (§4.4) applied to the combinator set.
+The iterable combinators — `map`, `filter`, `reduce`, `for`, `while`, `take`, `drop`, `flatMap`, `takeWhile`, `dropWhile`, `flatten`, `concat`, `find`, `some`, `every` — and the iterator constructors `range`, `iter`, `iterOf` are a **single** vocabulary that works over any iterable source: an array, an `Iterator`, or a `Stream` (§27.9). They live in one module, `std/iter`, and **dispatch on the static type of the receiver** (their first argument, in dot-application terms). This is Lin's first-argument-dispatch model (§16) applied to the combinator set.
 
 The same name behaves differently depending on the receiver:
 
@@ -2293,16 +2307,17 @@ The built-in `Error` type is the conventional error value (§4): the structural 
 
 ### 20.1 Runtime Errors
 
-A small number of language-level operations can fail at runtime. They terminate the program with a diagnostic — they do not produce a value, and they cannot be caught (the one exception is inside an `async` thunk, which is a fault-isolation boundary; see §24.2.2). They are reserved for unrecoverable program errors:
+A small number of language-level operations can fail at runtime. They terminate the program with a diagnostic — they do not produce a value, and they cannot be caught (the exception is a fault-isolation boundary — an `async` thunk, a worker's message handler, a `serve` handler; see §24.2.2). They are reserved for unrecoverable program errors:
 
 | Operation                                 | Result on failure |
 | ---                                       | --- |
 | Array index out of bounds                 | runtime error |
 | Integer division by zero (`/`, `%`)       | runtime error |
-| Explicit narrowing cast that loses information | runtime error |
 | Non-exhaustive `match` (no arm matched and no `else`) | runtime error |
 
-Object key access never causes a runtime error — missing keys produce `Null` (§7).
+Object key access never causes a runtime error — missing keys produce `Null` (§7). The explicit numeric casts (§21) never fail.
+
+A runtime error writes a one-line message to stderr (for example `Runtime error: array index 5 out of bounds (len 1)`) and exits with status 1. The message does not yet carry a source location (issue #892).
 
 Floating-point operations follow IEEE 754: division by zero produces `±Infinity` or `NaN`, not an error. Integer `%` follows the sign of the dividend (Rust convention).
 
@@ -2325,7 +2340,7 @@ Numeric values automatically widen between numeric types when used in arithmetic
 
 **Contextual integer widening.** Without a type context, arithmetic on two same-width narrow operands is computed at that width, so `a - b` over `UInt8` values wraps on underflow (`1 - 5 = 252`). But when an integer arithmetic expression (`+ - * / %`, and unary `-`) is *checked against* an expected integer type that is wider than the operands, or signed while the operands are unsigned, its operands are widened to the expected type **first** and the arithmetic is computed in that type. This applies recursively into sub-expressions, through `if`/`match` arms and blocks, and below a root that already has (or exceeds) the expected type, so `(a - b) * 2` in an `Int32` slot computes entirely in `Int32`, as does `153 * month + day` in an `Int64` slot with `month: UInt8`. Inside an instantiated generic function it applies to call arguments, to a concrete declared return type, and to annotated `val`/`var` bindings, reassignments, record/array literal entries and indexed stores (`arr[i] = x - y`) of a concrete integer type (`val d: Int64 = x - y` with `x, y: Number` instantiated as `UInt8` is `-3`); only an unannotated binding or a `Number`-var return, whose type is derived from the body, stays narrow. Arguments to the std/number cast functions (`toUInt8`…`toUInt64`, `toInt8`…`toInt64`, `toFloat32/64`) are never widened, so a cast sees its argument at the argument's own width. The expected type comes from a `val`/`var` annotation, a function's declared return, a lambda's expected return (e.g. a `sort` comparator's `Int32`), or a call argument's parameter type. Consequently `val d: Int32 = a - b` with `UInt8` `a = 1`, `b = 4` is `-3`, and a comparator `([a, x], [b, y]) => y - x` over `UInt8` values sorts correctly. Where the expected type is the narrow type itself (`val c: UInt8 = a - b`) or there is no expected type (`val x = a - b`), the arithmetic keeps its narrow, wrapping semantics — byte maths and checksums are unaffected. Only arithmetic nodes are rewritten: a non-arithmetic operand (a call, field read, bitwise or shift expression) is widened as a value, not recomputed. (ADR-096. The former unsigned-subtraction warning is removed: wherever it would have fired, the arithmetic is now widened.)
 
-Explicit narrowing — assigning a wider numeric to a narrower one, or any floating-point to an integer — requires an explicit cast via stdlib and is a runtime error if the value cannot be represented exactly (for the float→int casts). Implicit narrowing is a compile-time error. This includes generic `Number` code once it is instantiated (§5.6, ADR-141): `(x: Number): Int32 => x` builds for an `Int32` or narrower argument but is an error at the call that passes an `Int64`, `UInt32`, `Float64` …, as is passing such an `x` on to an `Int32` parameter. The lossless widenings are: an integer into an integer of the same signedness and no smaller width, an unsigned integer into a strictly wider signed one, any integer into a float, and a float into a float of no smaller width. Signed into unsigned (`Int32` into `UInt64`), `UInt64` into `Int64`, and `Float64` into `Float32` are narrowings.
+Explicit narrowing — assigning a wider numeric to a narrower one, or any floating-point to an integer — requires an explicit cast via stdlib. Implicit narrowing is a compile-time error. This includes generic `Number` code once it is instantiated (§5.6, ADR-141): `(x: Number): Int32 => x` builds for an `Int32` or narrower argument but is an error at the call that passes an `Int64`, `UInt32`, `Float64` …, as is passing such an `x` on to an `Int32` parameter. The lossless widenings are: an integer into an integer of the same signedness and no smaller width, an unsigned integer into a strictly wider signed one, any integer into a float, and a float into a float of no smaller width. Signed into unsigned (`Int32` into `UInt64`), `UInt64` into `Int64`, and `Float64` into `Float32` are narrowings.
 
 The explicit-narrowing mechanism is a family of `std/number` cast functions, each truncating to the named width with two's-complement (`as`-cast) semantics:
 
@@ -2349,7 +2364,7 @@ Each integer-narrowing name is an **overload pair** distinguished by the argumen
 - The **`UInt64` overload** takes an already-unsigned value: any narrower *unsigned* integer, or a value first masked down to a byte/word, widens into it without range loss before truncation, and a bare integer literal in range is accepted directly.
 - The **`Int64` overload** takes a signed or *computed* integer. `Int64 -> UInt64` is deliberately not an implicit coercion (it could wrap a negative), so a value computed in `Int64` — or held in any narrower *signed* integer — can never reach the `UInt64` overload and resolves here instead. Use it to store a wide computed result into a narrow field, e.g. a `month: UInt8` derived from `Int64` calendar arithmetic.
 
-Both overloads produce identical low bits with the same two's-complement (`as`-cast) truncation; the argument type only records whether the source was unsigned or signed. Truncation never fails — an out-of-range value silently keeps its low bits. `toInt32` follows the same shape with a `Float64` overload in place of the unsigned one: `(Float64) => Int32` truncates a float toward zero, `(Int64) => Int32` truncates a wide signed integer to its low 32 bits. These casts are the byte-extraction primitives used by `std/bytes` (§27.3) and are generally useful wherever explicit width control is needed.
+Both overloads produce identical low bits with the same two's-complement (`as`-cast) truncation; the argument type only records whether the source was unsigned or signed. Truncation never fails — an out-of-range value silently keeps its low bits. `toInt32` follows the same shape with a `Float64` overload in place of the unsigned one: `(Float64) => Int32` truncates a float toward zero and saturates out-of-range values to the `Int32` bounds (`NaN` becomes `0`), `(Int64) => Int32` truncates a wide signed integer to its low 32 bits. These casts are the byte-extraction primitives used by `std/bytes` (§27.3) and are generally useful wherever explicit width control is needed.
 
 > **Caution.** Reading a narrow integer field *back* into wide arithmetic does **not** auto-widen the expression: a suffixless literal next to a narrow operand adopts that operand's width (per the literal-inference rule below), so `153 * month` with `month: UInt8` computes at `UInt8` width and silently overflows. (When the whole expression is checked against a wider integer type — `val t: Int64 = 153 * month` — the operands are widened first, see contextual widening above.) Either widen the field read first (`val m: Int64 = d["month"]`) or keep hot-path numeric fields at `Int64` and narrow only at the storage boundary.
 
@@ -2503,6 +2518,10 @@ keywords (see `docs/STDLIB.md`):
   combinator, which builds a fixture, injects it into the test body, and tears it
   down — failures are values, so teardown always runs.
 
+A failed assertion is a value; a runtime error (§20.1) is not. A runtime error inside a test body
+ends the whole test program at that point: the remaining tests and any teardown do not run, and
+`lin test` reports the file as failed with the error message (issue #893).
+
 ## 23. Scoping
 
 Bindings are lexical.
@@ -2553,7 +2572,7 @@ val p = async(() =>
 
 A thunk may capture `val` bindings freely, including functions, provided the function itself does not close over `var` bindings. Functions that close over no `var` bindings are safe to share across threads.
 
-A thunk also may not reach shared mutable module state. If the thunk, or any function of the same module it calls (directly or transitively), reads a module-level `var`, or a module-level `val` whose value is a heap aggregate (an array, record, object or map) that is not `frozen(...)`, it is a compile-time error. The same rule applies to every function that runs on another thread: the thunks of `async`, `parallel`, `retry` and `poolAsync`, and the handlers of `worker`. A module-level value that every thread reads is one program-wide value (§24.7.4), and its reference counts are not thread-safe, so two threads reading it can corrupt it.
+A thunk also may not reach shared mutable module state. If the thunk, or any function of the same module it calls (directly or transitively), reads a module-level `var`, or a module-level `val` whose value is a heap aggregate (an array, record, object or map) that is not `frozen(...)`, it is a compile-time error. The same rule applies to every function that runs on another thread: the thunks of `async`, `parallel`, `retry` and `poolAsync`, and the handlers of `worker`. A module-level value is one program-wide value (§24.7.4) that nothing synchronises, so a thread reading an aggregate while another thread changes it is a data race.
 
 ```txt
 val tree: Tree[] = loadTree()
@@ -2589,7 +2608,7 @@ match result
   is Int32 => print("got ${result}")
 ```
 
-An async fault surfaces as an `Error` value whose discriminant is the string-literal `"type": "error"`; since string literals in type position are singleton types (§19, decision-list 33), this tag is the same compile-time-checked discriminant used by user-defined tagged unions. A runtime error inside the thunk (array out of bounds, integer division by zero, non-exhaustive match, etc.) is caught at the OS thread boundary and surfaces as an `Error` value at the `await` call site rather than halting the program. This makes `async` a **fault isolation boundary** — the only place in Lin where runtime errors become recoverable values. The general rule that runtime errors are uncatchable (§20.1) does not apply inside an async thunk.
+An async fault surfaces as an `Error` value whose discriminant is the string-literal `"type": "error"`; since string literals in type position are singleton types (§19, decision-list 33), this tag is the same compile-time-checked discriminant used by user-defined tagged unions. A runtime error inside the thunk (array out of bounds, integer division by zero, non-exhaustive match, etc.) is caught at the OS thread boundary and surfaces as an `Error` value at the `await` call site rather than halting the program. This makes `async` a **fault isolation boundary**; the other fault boundaries are a worker's message handler (§24.6.5) and a `serve` handler (§25.5). They are the only places in Lin where runtime errors become recoverable values. The general rule that runtime errors are uncatchable (§20.1) does not apply inside an async thunk.
 
 Because `await` returns `T | Error`, assigning its result to a bare target type is a compile-time error until the `Error` case is handled:
 
@@ -2646,20 +2665,12 @@ The thunks in `parallel` are subject to the same `var`-capture restriction as `a
 
 ### 24.4 Promise Combinators
 
-These are built-in functions on promises. All return a new promise:
+These are `std/async` functions on promises. Each returns a new promise:
 
 ```txt
-map:     <T, U>(promise, (T) => U) => promise
-race:    <T>(promise[]) => promise
-timeout: <T>(promise, Int32) => promise        // resolved value or Null on timeout
-retry:   <T>(() => T, Int32) => promise
-```
-
-**`map`** — transforms the resolved value without blocking:
-
-```txt
-val doubled = async(() => 21).map(v => v * 2)
-val v = await(doubled)   // 42
+race:    <T>(Promise<T>[]) => Promise<T>
+timeout: <T>(Promise<T>, Int32) => Promise<T>   // resolved value, or null on timeout
+retry:   <T>(() => T, Int32) => Promise<T>
 ```
 
 **`race`** — resolves with the first promise to complete; the others continue running but their results are discarded:
@@ -2672,7 +2683,7 @@ val first = race([
 val data = await(first)
 ```
 
-**`timeout`** — resolves with the original value if the promise completes within the given number of milliseconds, or `Null` if it does not. The timed-out thread is abandoned (not cancelled — Lin has no cancellation). The awaited result type is `T | Error | Null`:
+**`timeout`** — resolves with the original value if the promise completes within the given number of milliseconds, or `null` if it does not. The timed-out thread is abandoned (not cancelled — Lin has no cancellation). The awaited result can be `T`, an `Error` or `null`; the checker currently types it `T | Error` like any other `await`, so the `is Null` arm below is not yet required or checked:
 
 ```txt
 val result = await(timeout(p, 5000))
@@ -2755,12 +2766,12 @@ w.message("Hello")
 `request` is synchronous — it enqueues the message and blocks until the handler returns, then returns the reply:
 
 ```txt
-request: <Msg, Reply>(worker, Msg) => Reply
+request: <Msg, Reply>(worker, Msg) => Reply | Error
 
-val reply: String = w.request("ping")
+val reply = w.request("ping")   // String | Error
 ```
 
-The handler's return value is the reply. If the handler returns `Null`, `request` and `message` are equivalent.
+The handler's return value is the reply. `request` returns an `Error` when the handler faults, when the message or the reply cannot cross the thread boundary (§24.6.6), or when the worker is closed.
 
 #### 24.6.3 Closing
 
@@ -2770,7 +2781,7 @@ close: <Msg, Reply>(worker) => Null
 w.close()
 ```
 
-`close` waits for any in-progress message to finish, calls the shutdown handler, then terminates the worker thread. Sending a message or request to a closed worker is a runtime error.
+`close` waits for any in-progress message to finish, calls the shutdown handler, then terminates the worker thread. A `request` to a closed worker returns an `Error` (`worker is closed`); a `message` to a closed worker is dropped.
 
 #### 24.6.4 Worker State and `var`
 
@@ -2804,7 +2815,7 @@ A captured `Stream` that can cross threads (§24.6.6) is shared with a reference
 
 #### 24.6.5 Worker Lifetime and Errors
 
-A runtime error inside a message handler kills the worker. The current `request` call (if any) causes the program to halt with the worker's diagnostic. Subsequent `message` or `request` calls to a dead worker are also runtime errors.
+Each message is handled inside a fault boundary (§24.2.2). A runtime error inside the handler ends the handling of that message only: the `request` that sent it returns the fault as an `Error` (a faulting `message` has no caller to report to), and the worker goes on serving later messages.
 
 #### 24.6.6 Transferability
 
@@ -2814,7 +2825,7 @@ Messages and replies are deep-copied across the thread boundary, with these exce
 
 ### 24.7 Shared State
 
-Lin's concurrency is **share-nothing by default**. A value that crosses a thread boundary — a thunk's captured `val` environment, and the transferable result returned through a promise — is **deep-copied**, so each thread owns a private, disjoint object graph. Nothing is shared, which is what keeps reference counting non-atomic and the single-threaded hot path free (ADR-028, "Option C"). The set of boundary-crossing values is exactly the transferable types (§24.2): JSON-shaped, acyclic, with no `Function`/`Iterator`/cycles, so a deep copy is total and bounded.
+Lin's concurrency is **share-nothing by default**. A value that crosses a thread boundary — a thunk's captured `val` environment, and the transferable result returned through a promise — is **deep-copied**, so each thread owns a private, disjoint object graph. Nothing is shared, which is what keeps reference counting non-atomic and the single-threaded hot path free (ADR-028, "Option C"). Module-level values are the exception: every thread can read them, so in a program that spawns threads they carry thread-safe reference counts (§24.7.4). The set of boundary-crossing values is exactly the transferable types (§24.2): JSON-shaped, acyclic, with no `Function`/`Iterator`/cycles, so a deep copy is total and bounded.
 
 There is **no** mutex/atomics primitive. When share-nothing is the wrong fit — many threads reading or updating one large structure — Lin offers two **opt-in shared boxes** instead, each paying its cost only where used: `Shared<T>` for shared *mutable* state (§24.7.1) and `frozen` for shared *read-only* state (§24.7.2). Mutable state that has behaviour or a lifecycle is better modelled with a `Worker` that owns it and serialises access through its message queue (§24.7.3, ADR-028).
 
@@ -2894,7 +2905,7 @@ val results = parallel(
 
 **`frozen(v)` returns the plain type `T`, so readers are oblivious to freezing** — the frozen value is passed wherever a `T` is expected and indexing into it (`timetable["WAT"]["routes"][3]`) is plain pointer-chasing into the shared graph, no lock, no copy.
 
-**Read-only-ness is by lifetime, not yet by the type system.** The design's compile-time *read-only coercion* — accepting a `Frozen<T>` in a `T` slot only if the callee provably does not mutate it, via an interprocedural mutation-inference pass — is **deferred** (it needs a dedicated `Type::Frozen` variant; ADR-030). Today `frozen(v): T` keeps the plain type, so reads "just work", but *mutating* a frozen value is **not** a compile error: the mutation is silently a no-op on the immortal node (and is lost) rather than diagnosed. Treat frozen data as read-only by convention.
+**Read-only-ness is by lifetime, not yet by the type system.** The design's compile-time *read-only coercion* — accepting a `Frozen<T>` in a `T` slot only if the callee provably does not mutate it, via an interprocedural mutation-inference pass — is **deferred** (it needs a dedicated `Type::Frozen` variant; ADR-030). Today `frozen(v): T` keeps the plain type, so reads "just work", but *mutating* a frozen value is **not** a compile error, and a write through a statically typed place (`arr.push(x)`, `arr[i] = x`, `m[k] = v`, `r["f"] = v`) is performed in place; only a runtime-keyed field write on a frozen record faults. Treat frozen data as read-only by convention: writing it while other threads read it is a data race.
 
 **Lifetime — immortal ⇒ never freed.** `frozen` is for load-once, program-lifetime reference data: one O(size) seal at startup, then free for the program's life. A `frozen()` value created-and-discarded in a loop **leaks**. `frozen(v)` requires `v` transferable/acyclic, same as `shared`. A frozen graph is acyclic and immutable, so unlike `Shared<T>` it adds no deadlock and no new cycle hazard.
 
@@ -2909,7 +2920,7 @@ Rule of thumb: reach for `Worker` when the state has logic or a lifecycle; `Shar
 
 #### 24.7.4 Module-level values read from several threads
 
-A top-level `val` is one program-lifetime value shared by every thread that reads it: the value built by its initialiser is made immortal (its reference counts are never changed), so concurrent reads are safe. Values stored into a shared aggregate (a map or array held by a module-level `val`) after initialisation are ordinary values and are not protected; mutating a module-level aggregate from several threads is a data race the program must avoid (issue #673). Because the compiler cannot prove which values a module-level aggregate holds after initialisation, a function that runs on another thread may only reach a module-level aggregate that is `frozen(...)` (§24.2.1); a module-level `var` is never reachable from one.
+A top-level `val` is one program-lifetime value shared by every thread that reads it. In a program that spawns threads, everything reachable from a top-level `val` — the value its initialiser built, and every value stored into it later — carries a thread-safe reference count, so concurrent reads are safe (issue #673). The contents themselves are not synchronised: changing a module-level aggregate while another thread reads it is a data race. Because the compiler cannot prove which values a module-level aggregate holds after initialisation, a function that runs on another thread may only reach a module-level aggregate that is `frozen(...)` (§24.2.1); a module-level `var` is never reachable from one.
 
 ### 24.8 `print` Ordering
 
@@ -2923,12 +2934,12 @@ All workers and async thunks share a single stdout. `print` is line-atomic: a fu
 | `await(p)` | Block until promise resolves | Yes | `T \| Error` |
 | `parallel(f1, f2, ...)` | Fork/join, all results needed | Yes | `[T \| Error, ...]` |
 | `race(ps)` | First result wins | No (until `await`) | `T \| Error` |
-| `timeout(p, ms)` | Bound wait time | No (until `await`) | `T \| Error \| Null` |
+| `timeout(p, ms)` | Bound wait time | No (until `await`) | `T \| Error` (`null` on timeout) |
 | `retry(f, n)` | Retry on runtime error | No (until `await`) | `T \| Error` |
 | `poolAsync(threadPool(n), f)` | High-fan-out work, bounded threads | No (until `await`) | `T \| Error` |
 | `worker(onMsg, onShutdown)` | Long-lived stateful thread | No | — |
 | `w.message(x)` | Fire-and-forget message | No | `Null` |
-| `w.request(x)` | Synchronous request/reply | Yes | `Reply` |
+| `w.request(x)` | Synchronous request/reply | Yes | `Reply \| Error` |
 | `shared(v)` | Opt-in shared *mutable* state | No | — |
 | `get(s)` / `set(s, v)` / `withLock(s, f)` | Read / replace / atomic update a `Shared<T>` | Yes (briefly, under lock) | `T` / `Null` / `R` |
 | `frozen(v)` | Opt-in shared *read-only* state (load-once) | No | — |
@@ -2939,7 +2950,7 @@ All workers and async thunks share a single stdout. `print` is line-atomic: a fu
 
 ## 25. IO, Filesystem, and HTTP Intrinsics
 
-The functions in `std/io`, `std/fs`, and `std/http` cannot be implemented in Lin because they require OS-level syscalls and network access. They are registered as host-language (Rust) intrinsics and exposed to Lin programs via the module system exactly like any other export. Their conventions are specified here; full signatures are in `docs/STDLIB.md`.
+The functions in `std/io`, `std/fs`, and `std/http` cannot be implemented in Lin because they require OS-level syscalls and network access. They are thin Lin wrappers over runtime functions (declared with `import foreign "lin-runtime"`, or compiler intrinsics such as `lin_print`), exposed to Lin programs via the module system exactly like any other export. Their conventions are specified here; full signatures are in `docs/STDLIB.md`.
 
 ### 25.1 Design Principles
 
@@ -2947,61 +2958,42 @@ All three modules follow the same conventions:
 
 1. **Blocking by default.** Every function runs synchronously. Use `async` at the call site when concurrency is needed.
 2. **`T | Error` for fallible operations.** A function that may fail at the OS or network level returns `T | Error`, where `Error` is the conventional error value `{ "type": "error", "message": String }` (see §20, §24.2.2), detected with `is Error`. HTTP error status codes are not transport errors and do not produce `Error`.
-3. **`Iterator` for sequences.** Line-oriented reads return iterators rather than loading everything into memory.
-4. **No hidden global state.** Stdin, stdout, and the filesystem are the implicit context; there are no open-handle values exposed to user code.
+3. **Whole values by default, streams for bounded memory.** `readFile`, `readLines` and `lines` return the whole content (a `String` or a `String[]`); `readStream`/`stdinStream` (§27.9) read incrementally.
+4. **Paths, not handles.** The functions here take paths and URLs; handle-based IO (sockets, processes, streams) is in §27.
 
-### 25.2 `std/io` Intrinsics
-
-The following are implemented as Rust intrinsics. `print` is additionally available as a global without importing.
+### 25.2 `std/io`
 
 ```txt
-__ioPrint:    (AnyVal)   => Null      // formats and writes to stdout + newline
-__ioReadLine: ()       => String | Null   // one line from stdin, Null on EOF
-__ioLines:    ()       => Iterator        // iterator over stdin lines
-__ioReadAll:  ()       => String          // all of stdin as one string
+print:       (AnyVal) => Null              // formats and writes to stdout + newline (intrinsic lin_print)
+printErr:    (AnyVal) => Null              // the same, to stderr
+readLine:    () => String | Null           // one line from stdin, Null on EOF
+lines:       () => String[]                // every remaining stdin line
+readAll:     () => String                  // all of stdin as one string
+args:        () => String[]                // command-line arguments
+exit:        (Int32) => Null
+stdinStream: () => Stream<UInt8[]>
 ```
 
-The Lin stdlib wrappers in `std/io` delegate directly to these intrinsics:
+`print` must be imported like every other export; nothing is a global.
+
+### 25.3 `std/fs`
 
 ```txt
-export val print    = (v: AnyVal): Null           => __ioPrint(v)
-export val readLine = (): String | Null         => __ioReadLine()
-export val lines    = (): Iterator              => __ioLines()
-export val readAll  = (): String                => __ioReadAll()
+readFile:   (path: String)                    => String | Error
+writeFile:  (path: String, content: String)   => Null | Error
+appendFile: (path: String, content: String)   => Null | Error
+readLines:  (path: String)                    => String[] | Error
+readJson:   (path: String)                    => AnyVal | Error
+writeJson:  (path: String, value: AnyVal, opts: WriteJsonOpts | Null) => Null | Error
+exists:     (path: String)                    => Boolean
 ```
 
-### 25.3 `std/fs` Intrinsics
+Each wrapper calls one runtime function (`readFile` is `lin_fs_read_file(path)`, and so on). `std/fs` also provides directory, metadata and streaming functions (`docs/STDLIB.md`).
+
+### 25.4 `std/http`
 
 ```txt
-__fsReadFile:   (path: String)                    => String | Error
-__fsWriteFile:  (path: String, content: String)   => Null | Error
-__fsAppendFile: (path: String, content: String)   => Null | Error
-__fsReadLines:  (path: String)                    => Iterator | Error
-__FSreadJson:   (path: String)                    => AnyVal | Error
-__FSwriteJson:  (path: String, value: AnyVal)       => Null | Error
-__fsExists:     (path: String)                    => Boolean
-```
-
-The Lin stdlib wrappers in `std/fs` delegate directly:
-
-```txt
-export val readFile   = (path: String): String | Error          => __fsReadFile(path)
-export val writeFile  = (path: String, content: String): Null | Error  => __fsWriteFile(path, content)
-export val appendFile = (path: String, content: String): Null | Error  => __fsAppendFile(path, content)
-export val readLines  = (path: String): Iterator | Error        => __fsReadLines(path)
-export val readJson   = (path: String): AnyVal | Error            => __FSreadJson(path)
-export val writeJson  = (path: String, value: AnyVal): Null | Error => __FSwriteJson(path, value)
-export val exists     = (path: String): Boolean                 => __fsExists(path)
-```
-
-### 25.4 `std/http` Intrinsics
-
-```txt
-type HttpResponse = {
-  "status":  Int32,
-  "headers": { ...String },
-  "body":    String
-}
+type HttpResponse = { "status": Int32, "headers": { String: String }, "body": String }
 
 type HttpOptions = {
   "method":  String | Null,
@@ -3011,44 +3003,35 @@ type HttpOptions = {
 ```
 
 ```txt
-__httpFetch:     (url: String)                          => HttpResponse | Error
-__httpFetchWith: (url: String, options: HttpOptions)    => HttpResponse | Error
-```
+export val fetch = (url: String): HttpResponse | Error =>
+  lin_http_fetch(url)
 
-The higher-level functions `fetchJson` and `postJson` are written in Lin on top of these two intrinsics:
-
-```txt
-export val fetch     = (url: String): HttpResponse | Error          => __httpFetch(url)
-export val fetchWith = (url: String, opts: HttpOptions): HttpResponse | Error =>
-  __httpFetchWith(url, opts)
+export val fetchWith = (url: String, options: HttpOptions): HttpResponse | Error =>
+  lin_http_fetch_with(url, options)
 
 export val fetchJson = (url: String): AnyVal | Error =>
-  val resp = __httpFetch(url)
-  if resp is Error then resp
-  else if resp["status"] >= 200 && resp["status"] < 300 then
-    parseJson(resp["body"])
-  else
-    { "type": "error", "message": "HTTP ${resp["status"]}" }
+  val response = lin_http_fetch(url)
+  if response is Error then response else lin_parse_json(response["body"])
 
 export val postJson = (url: String, body: AnyVal): HttpResponse | Error =>
-  __httpFetchWith(url, {
-    "method":  "POST",
+  lin_http_fetch_with(url, {
+    "method": "POST",
     "headers": { "Content-Type": "application/json" },
-    "body":    toString(body)
+    "body": lin_to_string(body)
   })
 ```
 
-`parseJson` is an intrinsic (`__parseJson: (String) => AnyVal | Error`) that parses a JSON string into a Lin value. It is not part of the public stdlib API but is available internally to `std/http`.
+`fetchJson` parses the body whatever the status code. `lin_parse_json` (a runtime function declared by `std/http`) parses a JSON string into an `AnyVal`, or an `Error` when the text is not valid JSON.
 
 ### 25.5 HTTP Server (`serve`)
 
-Server support lives in `std/http` alongside the client. The serving loop itself is the one intrinsic; everything else (`json`, `text`, `redirect`, `notFound`, `badRequest`, `matchPath`, `parseBody`) is written in Lin on top of the `HttpResponse` type and `__parseJson`.
+Server support lives in `std/http` alongside the client. The serving loop itself is the one intrinsic; everything else (`json`, `text`, `redirect`, `notFound`, `badRequest`, `matchPath`, `parseBody`) is written in Lin on top of the `HttpResponse` type.
 
 ```txt
-__serverServe: (handler: (HttpRequest) => HttpResponse, port: Int32) => Null
+lin_serve: (handler: (HttpRequest) => HttpResponse, port: Int32) => Null
 ```
 
-`__serverServe` binds a TCP listener on `port`, then serves connections **sequentially** (one request at a time): it parses each incoming HTTP/1.1 request into an `HttpRequest`, invokes `handler`, and writes the returned `HttpResponse` back on the wire. It blocks indefinitely (it only returns — as an `Error`-shaped value — if the port cannot be bound). The handler runs inside a fault-isolation boundary: a faulting handler yields a `500` response and the server keeps serving.
+`lin_serve` binds a TCP listener on `port`, then serves connections **sequentially** (one request at a time): it parses each incoming HTTP/1.1 request into an `HttpRequest`, invokes `handler`, and writes the returned `HttpResponse` back on the wire. It blocks indefinitely (it only returns — as an `Error`-shaped value — if the port cannot be bound). The handler runs inside a fault-isolation boundary: a faulting handler yields a `500` response and the server keeps serving.
 
 The handler argument comes **first** so the dot-call form reads naturally: `router.serve(3000)` desugars (first-argument application, §16.1) to `serve(router, 3000)`. Both forms are equivalent.
 
@@ -3058,42 +3041,32 @@ The Lin stdlib wrappers in `std/http`:
 
 ```txt
 export val serve = (handler: (HttpRequest) => HttpResponse, port: Int32): Null =>
-  __serverServe(handler, port)
+  lin_serve(handler, port)
 
-export val json = (status: Int32, body: AnyVal): HttpResponse => {
-  "status":  status,
-  "headers": { "Content-Type": "application/json" },
-  "body":    toString(body)
-}
+export val json = (status: Int32, data: AnyVal): HttpResponse =>
+  { "status": status, "headers": { "Content-Type": "application/json" }, "body": lin_to_string(data) }
 
-export val text = (status: Int32, body: String): HttpResponse => {
-  "status":  status,
-  "headers": { "Content-Type": "text/plain; charset=utf-8" },
-  "body":    body
-}
+export val text = (status: Int32, body: String): HttpResponse =>
+  { "status": status, "headers": { "Content-Type": "text/plain; charset=utf-8" }, "body": body }
 
-export val redirect = (url: String): HttpResponse => {
-  "status":  302,
-  "headers": { "Location": url },
-  "body":    ""
-}
+export val redirect = (location: String): HttpResponse =>
+  { "status": 302, "headers": { "Location": location }, "body": "" }
 
-export val notFound: HttpResponse =
-  { "status": 404, "headers": {}, "body": "Not Found" }
+export val notFound: HttpResponse = { "status": 404, "headers": {}, "body": "Not Found" }
 
 export val badRequest = (message: String): HttpResponse =>
   { "status": 400, "headers": {}, "body": message }
 
 export val parseBody = (req: { "body": String }): AnyVal | Error =>
-  __parseJson(req["body"])
+  lin_parse_json(req["body"])
 
-type PathParams = { String: String }
+export type PathParams = { String: String }
 
 export val matchPath = (path: String, pattern: String): PathParams | Null =>
-  __serverPathMatch(pattern, path)
+  lin_server_path_match(pattern, path)
 ```
 
-`__serverPathMatch` is a Rust intrinsic that splits both strings on `/`, matches literal segments exactly, captures `:name` segments by name, and returns `Null` on any mismatch. `matchPath` takes the **path first** so it reads as `req["path"].matchPath("/users/:id")` in dot-call form.
+`lin_server_path_match` is a runtime function that splits both strings on `/`, matches literal segments exactly, captures `:name` segments by name, and returns `Null` on any mismatch. `matchPath` takes the **path first** so it reads as `req["path"].matchPath("/users/:id")` in dot-call form.
 
 ## 26. Foreign Function Interface
 
@@ -3103,7 +3076,7 @@ Lin provides a C-compatible FFI so that programs can call into native libraries 
 
 1. **C ABI only.** Lin speaks the C calling convention. C libraries are called directly. Rust libraries must expose their public API as `extern "C"` functions (with `#[no_mangle]`).
 2. **Explicit, flat signatures.** Only a restricted set of Lin types are legal in `foreign` signatures — those that map cleanly onto C types. Richer Lin values cannot cross the boundary without explicit conversion.
-3. **Static linking.** Foreign declarations are resolved at `lin build` time by the linker. There is no runtime `dlopen`.
+3. **Resolved at link time.** Foreign declarations are resolved by the linker when `lin build` links the program: a static archive or object (`.a`, `.o`) is linked in, and a shared library (`.so`, `.dylib`) is linked dynamically with an rpath relative to the output binary. There is no runtime `dlopen`.
 4. **Unsafe by nature.** The compiler trusts the declared types. A mismatch between the declared Lin type and the actual C signature is undefined behaviour. It is the programmer's responsibility to get it right.
 
 ### 26.2 `import foreign` Syntax
@@ -3153,24 +3126,27 @@ Only the following types are legal in `import foreign` signatures:
 | `Float64`                   | `double`                            |
 | `Boolean`                   | `uint8_t` (0 = false, 1 = true)     |
 | `Null` (return type only)   | `void`                              |
-| `String`                    | `LinString` (pointer + length, see §26.4) |
+| `Ptr`                       | `void *` (`Ptr` is an alias of `Int64`) |
+| `String` (argument only)    | pointer to the runtime string, see §26.4 |
 
 All other Lin types (`AnyVal`, object types, array types, `Iterator`, `Function`, etc.) are not legal in foreign signatures. Attempting to declare one is a compile-time error.
 
 ### 26.4 String Passing Convention
 
-Lin strings are UTF-8 length-prefixed values and do not carry a null terminator. Passing a `String` across the FFI boundary uses the `LinString` struct, which the C header `lin.h` defines as:
+Lin strings are UTF-8, length-prefixed and not NUL-terminated. A `String` argument is passed as a pointer to the runtime's string header:
 
 ```c
 typedef struct {
-    const uint8_t *ptr;
-    size_t         len;
+    uint32_t refcount;
+    uint32_t len;      /* byte length */
+    uint64_t hash;     /* runtime-internal */
+    uint8_t  data[];   /* UTF-8 bytes, not NUL-terminated */
 } LinString;
 ```
 
-The C function receives a `LinString` by value. The pointed-to bytes are owned by the Lin runtime and must not be freed or stored past the function call. If the C side needs to retain the data it must copy it.
+The string is owned by the Lin runtime and is valid only for the duration of the call; the C side must not free or keep it, and copies the bytes if it needs them later. For a C API that expects a NUL-terminated `const char *`, pass a `Ptr` built with `std/ffi`'s `cstr`/`withCstr` instead.
 
-Returning a `String` from a foreign function is not supported. A function that needs to return text should write into a caller-supplied buffer or use an `Int32` return code and a side channel.
+Returning a `String` from a foreign function is not supported. A function that needs to return text should write into a caller-supplied buffer (`std/ffi`'s `alloc` and `peek*`), or return a `Ptr`.
 
 ### 26.5 Rust Libraries
 
@@ -3196,7 +3172,7 @@ import foreign "./libadd.a"
   val addInts: (Int32, Int32) => Int32
 ```
 
-The `lin build` command must be given the path to the compiled `.a` or `.so` file; it passes it to the linker as a `-l` flag.
+The path in `import foreign` names the compiled `.a` or `.so` file; a relative path is resolved against the directory `lin build` runs in. `lin build` passes an archive to the linker as is, and a shared library as `-L<dir> -l<name>` plus an rpath.
 
 ### 26.6 Static Analysis
 
@@ -3540,7 +3516,7 @@ Partial application produces a value carrying the original function pointer and 
 
 ### 28.8 Memory Management
 
-Heap values (strings, arrays, objects, closures) use deterministic reference counting inserted by the compiler; a Perceus-style elision pass removes most RC operations on the common functional-style path. Reference cycles between long-lived heap objects are not collected and will leak — break a cycle by nulling a field before the data becomes unreachable (ADR-024).
+Heap values (strings, arrays, objects, records, closures) use deterministic reference counting inserted by the compiler, which also removes redundant count operations and keeps values that provably do not escape (and immutable all-scalar records) out of the heap. Reference counts are not atomic, except that in a program that spawns threads the values reachable from module-level bindings carry atomic counts (§24.7.4). Reference cycles between long-lived heap objects are not collected and will leak — break a cycle by nulling a field before the data becomes unreachable (ADR-024). `docs/MEMORY_MANAGEMENT.md` describes the implementation.
 
 ### 28.9 `toString`
 
@@ -3562,13 +3538,12 @@ The key order used by `std/array`'s `sortBy` is a separate, wider order (boolean
 
 ### 28.11 `length()`
 
-`length()` is defined for:
+`length()` (`std/array`) takes any value and returns an `Int32`:
 
-- `String` → number of codepoints (`Int32`).
-- `T[]` → number of elements (`Int32`).
-- `AnyVal` → for arrays, element count; for objects, key count; for any other variant, runtime error.
-
-It is **not** defined on plain objects of declared shape — those have a fixed schema.
+- `String` → number of codepoints.
+- `T[]` → number of elements.
+- an object, map or record → number of keys / fields.
+- anything else (a number, `Boolean`, `Null`) → `0`.
 
 ## 29. Compilation Model
 
@@ -3581,7 +3556,8 @@ source (.lin files)
   -> parser
   -> surface AST
   -> type checking (lin-check) -> typed module
-  -> flat 3-address IR (lin-ir) -> RC elision
+  -> monomorphization, then flat 3-address IR (lin-ir)
+  -> representation and ownership passes (reference-count insertion and elision, escape analysis)
   -> code generation (LLVM via lin-codegen)
   -> single native binary
 ```
@@ -3600,9 +3576,10 @@ lin-lang/
     lin-lex/                 lexer, indentation tokenizer
     lin-parse/               parser, surface AST
     lin-check/               type checker, typed IR
-    lin-ir/                  flat 3-address IR, liveness, RC elision
+    lin-ir/                  monomorphizer, flat 3-address IR, representation and ownership passes
     lin-codegen/             LLVM backend via inkwell
     lin-runtime/             static library linked into every binary
+    lin-runtime-shared/      the same runtime with atomic shared refcounts, for thread-spawning programs
     lin-compile/             compilation pipeline orchestration
     lin/                     the CLI binary
     lin-lsp/                 language server (in progress)
@@ -3615,14 +3592,15 @@ The backend is the LLVM native-code compiler in `lin-codegen`. Source compiles t
 
 ### 29.2 Diagnostics
 
-The compiler halts at the first error in a given phase. Errors are presented with:
+Compile-time errors are presented with:
 
 - the source span (file, line, column),
 - the surrounding source excerpt,
-- the rule violated,
-- where applicable, a call stack for runtime errors.
+- the rule violated, often with a help line.
 
-The first-error policy keeps the implementation simple; multi-error recovery is deferred (Appendix B).
+The parser recovers after an error and the checker keeps going, so one run can report several errors; a phase with errors stops compilation before the next phase.
+
+Runtime errors print a one-line message and exit with status 1 (§20.1); they carry no source location or call stack yet (issue #892).
 
 ## 30. Implementation Notes
 
@@ -3692,7 +3670,7 @@ val parseAge = (input: String): Result<Int32, String> =>
 ### B.1 Decided
 
 1. `export` may be used on `val`, `var`, and `type` declarations.
-2. `AnyVal` is a built-in type. `Number` is a *conceptual* union over the numeric families used in prose/signatures, **not** a resolvable type-annotation name (§3.2, §4.1).
+2. `AnyVal` is a built-in type. `Number` is a numeric bound on a parameter or return (a generic specialised per call), not a value type (§3.2, §4.1).
 3. `Unknown` and `Never` are not built-in types.
 4. `is Person` checks every declared field is present and correctly typed (recursively; extra fields allowed — ADR-036); `has Person` or `has { ... }` checks only that the requested fields are present (types not validated). Both allow extra fields; arrays match length-exactly (§12.1).
 5. `is` on generic type applications is unsupported.
@@ -3701,7 +3679,7 @@ val parseAge = (input: String): Result<Int32, String> =>
 8. Assignment expressions evaluate to the assigned value.
 9. Operators are built-in, not ordinary functions. Exactly two unary operators — bitwise `~` and logical `!`. A leading `-` is not a unary operator: it is part of a numeric literal or parse-time sugar for `0 - x` (§2.7, §8.1, §27.2, ADR-031).
 10. `Iterator<T>` is an opaque runtime type. "Iterable" is conceptual (arrays and iterators), not a resolvable name.
-11. Arrays can be iterated directly by `for` and the `std/array` combinators.
+11. Arrays can be iterated directly by `for` and the `std/iter` combinators.
 12. Array types are `T[]` (unbounded) and `[T1, T2, ...]` (fixed-length).
 13. Strings use `"..."` with `${expr}` interpolation and standard escapes; UTF-8, length-prefixed; codepoint-aware indexing via stdlib (`at`).
 14. Source files use the `.lin` extension; LF line endings only.
@@ -3717,18 +3695,18 @@ val parseAge = (input: String): Result<Int32, String> =>
 24. Generic inference uses bidirectional type checking.
 25. Exhaustiveness is a compile-time error for closed `is`/literal unions and a warning otherwise; non-exhaustive runtime fall-through is a runtime error.
 26. Numeric widening is always to a type that can fully represent both operand ranges; widening is applied everywhere (operators, calls, returns, assignments) but narrowing is never implicit.
-27. The standard-library module list and signatures live in `docs/STDLIB.md`; names are imported explicitly (nothing is auto-imported as a global). `range`/`iterOf` are in `std/array`; there is no `std/iter` or `std/result` module.
+27. The standard-library module list and signatures live in `docs/STDLIB.md`; names are imported explicitly (nothing is auto-imported as a global). `range`/`iter`/`iterOf` and the iterable combinators are in `std/iter`; there is no `std/result` module.
 28. Two-space indentation; `&&`/`||` may begin a continuation line at any deeper indent.
 29. Imports are resolved eagerly at compile time; each module is checked once and cached (cyclic members are checked together). Cyclic function references are supported (§22.5); only a cyclic value initialisation is a compile-time error. A diamond is not a cycle.
-30. Bracket access is safe: missing object key → `Null`, `Null` propagates; array OOB is a runtime error.
+30. Bracket access is safe: missing object key → `Null`, `Null` propagates; array OOB (including any negative index) is a runtime error.
 31. Generic types are covariant in producer positions, contravariant in consumer positions.
-32. Type-expression precedence: `[]` > `<>` > `=>` > `|`.
-33. Literal types: a string literal in **type** position is a singleton type (`type Tag = "ok"` admits only the value `"ok"`). A string literal as a **value** still infers to its base type (`val x = "Dave"` is `String`); the singleton is obtained by checking it against an expected literal type. A literal widens to `String`; `String` does not narrow to a literal. Numeric/boolean literal types are not supported.
-34. Runtime errors halt the program; they cannot be caught, except inside an `async` thunk (§24.2.2).
+32. Type-expression precedence: `[]` / `T[K]` > `<>` > `keyof` > `=>` > `&` > `|` (§5.7).
+33. Literal types: a string literal in **type** position is a singleton type (`type Tag = "ok"` admits only the value `"ok"`). A string literal as a **value** still infers to its base type (`val x = "Dave"` is `String`); the singleton is obtained by checking it against an expected literal type. A literal widens to `String`; `String` does not narrow to a literal. Integer literal types exist on the same terms (`type Port = 80 | 443`, §13); boolean literal types are not supported.
+34. Runtime errors halt the program; they cannot be caught, except inside a fault boundary (an `async` thunk and the other §24 primitives, a worker's message handler, a `serve` handler), where the fault becomes an `Error` value (§24.2.2, §24.6.5, §25.5).
 35. Integer division by zero is a runtime error; floating-point follows IEEE 754.
 36. `toString` is defined for every primitive (§28.9); used implicitly by string interpolation.
-37. `length()` works on `String`, `T[]`, and `AnyVal` (array or object variants).
-38. Comparison `<`, `<=`, `>`, `>=` uses codepoint order for strings, mathematical order for numbers.
+37. `length()` works on any value: codepoints of a `String`, elements of an array, keys of an object or record, `0` otherwise (§28.11).
+38. Comparison `<`, `<=`, `>`, `>=` uses codepoint order for strings, mathematical order for numbers, and is a compile-time error on any other type (§28.10).
 39. Source files use LF line endings; CRLF is rejected.
 40. Blank lines inside indented blocks are allowed and ignored.
 
@@ -3736,10 +3714,10 @@ val parseAge = (input: String): Result<Int32, String> =>
 
 - **`Float8` / `Float16`.** Listed in earlier drafts; not implemented. Only `Float32`/`Float64` exist.
 - **Parameterised `Worker<Msg, Reply>`** is implemented (§24.1, ADR-137). `ThreadPool` stays non-parameterised.
-- **`Number` / `Iterable<T>` as resolvable names.** Conceptual only; use `AnyVal` or concrete families / `Iterator<T>`.
+- **`Iterable<T>` as a resolvable name.** Conceptual only; use `Iterator<T>`, `T[]` or a generic.
 - **Mutual tail-call optimisation.** Only direct self-recursive tail calls are optimised (§28.3).
 - **Bytecode or JIT target.** Native code via LLVM only.
-- **Tooling.** Formatter exists but does not preserve comments (ADR-025); LSP is in progress; a first-class test runner command (`lin test`) exists for `*.test.lin`.
+- **Tooling.** The formatter (`lin fmt`) preserves comments (ADR-025); LSP is in progress; a first-class test runner command (`lin test`) exists for `*.test.lin`.
 - **Full numeric widening matrix.** §21 specifies the principle; the complete pairwise table is deferred.
-- **Multi-error reporting.** First-error-then-halt policy; recoverable parsing/checking is deferred.
+- **Runtime error locations.** Runtime errors do not report a source location (issue #892).
 - **`pool.serve`.** Concurrent (pool-dispatched) HTTP serving is not yet implemented; `serve` is sequential (§25.5).
