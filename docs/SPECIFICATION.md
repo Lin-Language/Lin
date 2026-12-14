@@ -2674,7 +2674,7 @@ These are `std/async` functions on promises. Each returns a new promise:
 
 ```txt
 race:    <T>(Promise<T>[]) => Promise<T>
-timeout: <T>(Promise<T>, Int32) => Promise<T>   // resolved value, or null on timeout
+timeout: <T>(Promise<T>, Int32) => Promise<T | Null>   // resolved value, or null on timeout
 retry:   <T>(() => T, Int32) => Promise<T>
 ```
 
@@ -2688,7 +2688,7 @@ val first = race([
 val data = await(first)
 ```
 
-**`timeout`** — resolves with the original value if the promise completes within the given number of milliseconds, or `null` if it does not. The timed-out thread is abandoned (not cancelled — Lin has no cancellation). The awaited result can be `T`, an `Error` or `null`; the checker currently types it `T | Error` like any other `await`, so the `is Null` arm below is not yet required or checked:
+**`timeout`** — resolves with the original value if the promise completes within the given number of milliseconds, or `null` if it does not. The timed-out thread is abandoned (not cancelled — Lin has no cancellation). The awaited result type is `T | Null | Error`:
 
 ```txt
 val result = await(timeout(p, 5000))
@@ -2939,7 +2939,7 @@ All workers and async thunks share a single stdout. `print` is line-atomic: a fu
 | `await(p)` | Block until promise resolves | Yes | `T \| Error` |
 | `parallel(f1, f2, ...)` | Fork/join, all results needed | Yes | `[T \| Error, ...]` |
 | `race(ps)` | First result wins | No (until `await`) | `T \| Error` |
-| `timeout(p, ms)` | Bound wait time | No (until `await`) | `T \| Error` (`null` on timeout) |
+| `timeout(p, ms)` | Bound wait time | No (until `await`) | `T \| Null \| Error` |
 | `retry(f, n)` | Retry on runtime error | No (until `await`) | `T \| Error` |
 | `poolAsync(threadPool(n), f)` | High-fan-out work, bounded threads | No (until `await`) | `T \| Error` |
 | `worker(onMsg, onShutdown)` | Long-lived stateful thread | No | — |
