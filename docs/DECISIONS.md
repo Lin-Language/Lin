@@ -160,7 +160,7 @@ line states the rule it left behind).
 | 145 | `&&` and `\|\|` take only Boolean operands | D |
 | 146 | Record immutability is inferred whole-program | P |
 | 147 | Immutable all-scalar records are held by value | P |
-| 148 | Literal unions are held as `Int32` / `String` | pending (open PR #934; its entry lands in `PERFORMANCE.md` when merged) |
+| 148 | Literal unions are held as `Int32` / `String` | P |
 
 ---
 

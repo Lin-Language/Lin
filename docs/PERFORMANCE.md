@@ -230,7 +230,7 @@ seconds to milliseconds.
 | Integer-literal unions as 4-byte `i32` record slots (`Type::is_pure_int_lit_union`) | codegen `types.rs` | let RAPTOR's `RouteScanner` pack; −12% GROUP |
 | Typed maps: SwissTable `LinMap`; integer keys stored raw (dense layout for unsigned keys); flat-scalar values stored inline in the slot, no box | `lin-runtime/src/map.rs`, codegen | O(1) vs the deleted O(n) association list (100–490x at 10k–80k keys); no value RC for scalar maps |
 | Immortal constants: string literals as rodata `LinString`s, read-only scalar tables and empty array literals as constants, static closures, cached small-int and one-character strings | codegen `literals.rs`, runtime | no runtime call or allocation per literal use |
-| Copy records (ADR-147) and literal-union erasure (ADR-148, pending) | §2.5 | |
+| Copy records (ADR-147) and literal-union erasure (ADR-148) | §2.5 | |
 
 ### 2.2 Ownership and reference counting
 
@@ -380,7 +380,32 @@ names the use that keeps a value a reference.
 
 #### ADR-148: Literal unions are held as `Int32` / `String`
 
-*Pending: the decision is in open PR #934 and is not on master. When it merges, its entry belongs here.*
+**Decision.** After type checking, a union made only of integer literals (each fitting `Int32`) becomes
+`Int32` and a union made only of string literals becomes `String`, everywhere in the typed IR the
+monomorphizer and lowerer see (`lin_ir::lit_erase`, run on the entry module and every import before
+monomorphization, so both sides of a call agree). It is a representation choice, not a language change:
+the checker still enforces membership at every assignment, call and return.
+
+**Why.** Such a value was a heap `TaggedVal*` (a 16-byte tagged slot as a record field) although it is one
+of a fixed set of scalars or strings. As the carrier type it is unboxed and uncounted, equality and `match`
+are plain integer or string compares, record fields are plain slots and arrays are flat. Every boundary
+(printing, `AnyVal`, mixed unions, JSON, thread transfer) is the existing `Int32` / `String` crossing.
+
+**Invariants.**
+- Positions that validate at run time keep the declared type: the `fromJson` target and its definitions,
+  and `is`/`has` pattern types.
+- `Map` key types are not erased (a closed non-negative integer-literal key selects the dense layout).
+- A read through a union-typed receiver (a sum discriminant, a field present in every variant) keeps its
+  union type and is converted by an explicit `Coerce`.
+- `LIN_NO_LIT_ERASE=1` restores the boxed form; `crates/lin/tests/literal_unions.rs` requires both builds
+  to print the same output.
+
+**Effect.** It removes the cost of writing the idiomatic type rather than beating the carrier: RAPTOR's
+phases are unchanged within noise, and an interp variant typing `Token.kind` as a string-literal union
+drops from 1404M to 933M Ir, the same as `String`. 82 of 83 benchmark programs emit identical IR.
+
+**Not done.** A small-integer index for string-literal unions (integer compare, no string at all) needs a
+new carrier type and table-driven printing, JSON and equality in the runtime (#933).
 
 #### Other whole-program facts
 
