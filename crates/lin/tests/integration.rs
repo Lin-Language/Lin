@@ -28172,6 +28172,52 @@ val f = (m: { UInt8: M }, k: UInt8): String[] =>
     );
 }
 
+/// #931: a callback returning a scalar where an array is expected must say what was expected
+/// (not end in an empty "the return type doesn't match:"), show the alias by name, and hint at
+/// `map` for flatMap.
+#[test]
+fn test_check_callback_return_mismatch_explained_with_alias_and_flatmap_hint() {
+    let (ok, output) = check_source(
+        r#"import { flatMap } from "std/iter"
+type P = [Int32, Int32]
+val ps: P[] = [[1, 2]]
+val r = ps.flatMap((p: P) => 1)
+"#,
+    );
+    assert!(!ok, "expected type error");
+    assert!(
+        output.contains("Argument 2 has type (P, Int32) => Int32, expected (P, Int32) => _[]"),
+        "alias should print by name, got:\n{output}"
+    );
+    assert!(
+        output.contains("the return type doesn't match:")
+            && output.contains("expected an array (`_[]`), found `Int32`"),
+        "missing concrete explanation, got:\n{output}"
+    );
+    assert!(
+        output.contains("flatMap's callback must return an array; use map to return a single value"),
+        "missing flatMap hint, got:\n{output}"
+    );
+}
+
+/// #931: a nested mismatch header is always followed by a concrete leaf explanation.
+#[test]
+fn test_check_nested_leaf_mismatch_has_explanation() {
+    let (ok, output) = check_source(
+        r#"import { map } from "std/iter"
+val xs: Int32[] = [1]
+val f = (g: (Int32) => String[]): Int32 => 1
+val r = f((x: Int32) => "a")
+"#,
+    );
+    assert!(!ok, "expected type error");
+    assert!(
+        output.contains("expected an array (`String[]`), found `String`"),
+        "got:\n{output}"
+    );
+    assert!(!output.contains("flatMap's callback"), "hint must be flatMap-only, got:\n{output}");
+}
+
 /// A simple scalar-vs-scalar mismatch must NOT produce a drill-down (message stays byte-identical).
 #[test]
 fn test_check_no_drill_down_scalar_mismatch() {
