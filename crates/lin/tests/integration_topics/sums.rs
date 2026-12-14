@@ -3,6 +3,48 @@
 #[allow(unused_imports)]
 use super::*;
 
+// `arrayAllocateFilled(n, node)` over a sum type stored the raw node pointer as if it were a box, so
+// every element read failed with "value is not of the expected sum type". The node is stored in a
+// keep-packed slot, one reference per slot.
+#[test]
+fn test_array_allocate_filled_with_a_sum_node() {
+    let src = r##"import { print } from "std/io"
+import { arrayAllocateFilled, set } from "std/array"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "w": String }
+type S = A | B
+val mk = (i: Int32): S => if i % 2 == 0 then { "k": "a", "v": i } else { "k": "b", "w": "x${i}" }
+val show = (s: S): String =>
+  match s
+    is A => "a${s["v"]}"
+    is B => s["w"]
+val filled: S[] = arrayAllocateFilled(3, mk(4))
+print(show(filled[2]))
+set(filled, 1, mk(3))
+print(show(filled[1]))
+print(filled)
+val strs: S[] = arrayAllocateFilled(2, mk(7))
+print(show(strs[0]))
+val none: S[] = arrayAllocateFilled(0, mk(1))
+print(none)
+"##;
+    let expected = run(src);
+    assert_eq!(
+        expected,
+        vec![
+            "a4",
+            "x3",
+            r#"[{"k": "a", "v": 4}, {"k": "b", "w": "x3"}, {"k": "a", "v": 4}]"#,
+            "x7",
+            "[]",
+        ]
+    );
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
 // #826: a sum node assigned into an element of an `AnyVal[]` (or any array of boxes) is boxed like a
 // pushed one; the bare node pointer used to be stored in the slot and printed as an integer.
 #[test]
