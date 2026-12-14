@@ -37,6 +37,9 @@ Three environment variables (all set by `lin test`, none meant to be set by hand
   what lets `lin test` name the test that was running when a hanging binary hit its timeout
   and was killed.
 
+Each test body runs inside a fault boundary: a runtime fault (array index out of bounds, division
+by zero, ...) fails only that test, reported as `runtime fault: <message>`, and the rest still run.
+
 ## Reference
 
 #### `Pass`
