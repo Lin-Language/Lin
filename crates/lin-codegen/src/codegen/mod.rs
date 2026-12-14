@@ -190,6 +190,9 @@ pub struct Codegen<'ctx> {
     /// Set around one `compile_ir_index`: by-value storage the read may copy the element into
     /// instead of returning a counted reference. The read takes it when it does.
     index_copy_into: Option<(lin_ir::repr::Layout, PointerValue<'ctx>)>,
+    /// The element read being compiled is of a sum array known to hold only packed nodes
+    /// (`lin_ir::array_form`): it needs no form check.
+    index_trusted_form: bool,
     /// Set while the body of a cycle-safe deep re-projection worker is emitted (#501): see
     /// `NrrpCtx` in `match.rs`.
     nrrp_ctx: Option<r#match::NrrpCtx<'ctx>>,
@@ -311,6 +314,7 @@ impl<'ctx> Codegen<'ctx> {
             debug_info: None,
             current_dbg_loc: std::cell::Cell::new(None),
             index_copy_into: None,
+            index_trusted_form: false,
             nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
             const_array_globals: std::cell::RefCell::new(HashMap::new()),
@@ -1235,6 +1239,7 @@ impl<'ctx> Codegen<'ctx> {
         // An async boundary catches a fault that unwound through this frame: the cleanup of each instruction that
         // can fault releases the references the frame still holds there.
         let unwind_sets = if self.uses_async && self.unwind_pads { Some(lin_ir::rc_exact::unwind_cleanup_sets(module)) } else { None };
+        let trusted_sum_reads = lin_ir::array_form::trusted_sum_reads(module);
 
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
@@ -1463,64 +1468,7 @@ impl<'ctx> Codegen<'ctx> {
             // A packed sum node coerced to its own boxed sum type solely to be an element of an array
             // literal of that sum type is stored keep-packed (`TAG_SUMNODE`) instead of materialised to a
             // `LinMap`: the box is consumed only by the `MakeArray` move and its shell free.
-            let kp_array_elem_coerce: std::collections::HashSet<lir::Temp> = {
-                let mut uses: StdMap<lir::Temp, usize> = StdMap::new();
-                let mut arr_elem_uses: StdMap<lir::Temp, usize> = StdMap::new();
-                let mut shell_frees: StdMap<lir::Temp, usize> = StdMap::new();
-                for blk in &func.blocks {
-                    for ins in &blk.instructions {
-                        for t in lin_ir::substr_map_fuse::temps_used(ins) {
-                            *uses.entry(t).or_insert(0) += 1;
-                        }
-                        match ins {
-                            Instruction::MakeArray { dst, elements, .. } => {
-                                if matches!(func.temp_types.get(dst), Some(Type::Array(_))) {
-                                    for e in elements { *arr_elem_uses.entry(*e).or_insert(0) += 1; }
-                                }
-                            }
-                            Instruction::FreeBoxShell { val } => { *shell_frees.entry(*val).or_insert(0) += 1; }
-                            _ => {}
-                        }
-                    }
-                    match &blk.terminator {
-                        lir::Terminator::Return(Some(t)) => { *uses.entry(*t).or_insert(0) += 1; }
-                        lir::Terminator::CondJump { cond, .. } => { *uses.entry(*cond).or_insert(0) += 1; }
-                        lir::Terminator::Switch { val, .. } => { *uses.entry(*val).or_insert(0) += 1; }
-                        lir::Terminator::TailCall { args, .. } => {
-                            for a in args { *uses.entry(*a).or_insert(0) += 1; }
-                        }
-                        _ => {}
-                    }
-                }
-                let mut set = std::collections::HashSet::new();
-                for blk in &func.blocks {
-                    for ins in &blk.instructions {
-                        if let Instruction::MakeArray { dst, elements, .. } = ins {
-                            let Some(Type::Array(arr_elem)) = func.temp_types.get(dst) else { continue };
-                            for e in elements {
-                                let used = uses.get(e).copied().unwrap_or(0);
-                                if arr_elem_uses.get(e).copied() != Some(1)
-                                    || used != 1 + shell_frees.get(e).copied().unwrap_or(0)
-                                {
-                                    continue;
-                                }
-                                if let Some(Instruction::Coerce { src, from_ty, .. }) = blk.instructions.iter()
-                                    .find(|i| matches!(i, Instruction::Coerce { dst: d, .. } if d == e))
-                                {
-                                    if func.repr_of(*src).sumnode_sum_ty().is_some()
-                                        && func.repr_of(*e).sumnode_sum_ty().is_none()
-                                        && Self::is_sum_type(from_ty)
-                                        && Type::same_sum_tags(arr_elem, from_ty)
-                                    {
-                                        set.insert(*e);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                set
-            };
+            let kp_array_elem_coerce = lin_ir::array_form::keep_packed_literal_elems(func);
             let const_arrays = Self::const_array_temps(func);
             // A string literal boxed only to be compared (`Coerce` of a literal to a union whose sole
             // uses are `==`/`!=` operands and `FreeBoxShell`) is never materialised: the compare is
@@ -3840,7 +3788,9 @@ impl<'ctx> Codegen<'ctx> {
                                         }
                                         _ => None,
                                     };
+                                    self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
                                     result = Some(self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *nonneg, *proven_inbounds));
+                                    self.index_trusted_form = false;
                                     if let Some((by_value, storage)) = fused {
                                         if self.index_copy_into.take().is_none() {
                                             temp_map.insert(by_value, storage.into());
