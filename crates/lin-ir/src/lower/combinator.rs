@@ -1973,6 +1973,31 @@ pub(crate) fn lower_range_for(
         coerce_scalar_exact(step_raw, &se.ty(), &Type::Int32, builder)
     });
 
+    // A step of 0 is a runtime fault, checked once before the loop; a nonzero constant step folds it away.
+    if let Some(step_val) = step {
+        let nonzero_literal = matches!(step_e, Some(TypedExpr::IntLit(v, _, _)) if *v as i32 != 0);
+        if !nonzero_literal {
+            let zero = builder.const_temp(Const::Int(0, Type::Int32));
+            let is_zero = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::Binary {
+                dst: is_zero, op: BinOp::Eq, lhs: step_val, rhs: zero,
+                operand_ty: Type::Int32, ty: Type::Bool,
+            });
+            let fault_block = builder.alloc_block("range_step_zero");
+            let ok_block = builder.alloc_block("range_step_ok");
+            builder.terminate(Terminator::CondJump { cond: is_zero, then_block: fault_block, else_block: ok_block });
+            builder.switch_to(fault_block);
+            let msg = builder.const_temp(Const::Str("range: step must not be 0".to_string()));
+            let fault_dst = builder.alloc_temp(Type::Null);
+            builder.emit(Instruction::Call {
+                dst: fault_dst, callee: CallTarget::Named("lin_type_fault".to_string()),
+                args: vec![msg], ret_ty: Type::Null,
+            });
+            builder.terminate(Terminator::Unreachable);
+            builder.switch_to(ok_block);
+        }
+    }
+
     let elem_ty = Type::Int32;
     let boxed = Type::TypeVar(u32::MAX);
 
@@ -2024,7 +2049,7 @@ pub(crate) fn lower_range_for(
         }
         // 3-arg range with general step: continue while (end - i) and step have the same sign,
         // i.e. (end - i) * step > 0. This is equivalent to the stdlib's direction-switch logic
-        // (step > 0 → i < end, step < 0 → i > end, step == 0 → never), is a single comparison
+        // (step > 0 → i < end, step < 0 → i > end; step == 0 faults before the loop), is a single comparison
         // in the loop header, and LLVM simplifies it to `i < end` for a constant step=1.
         Some(step_val) => {
             let diff = builder.alloc_temp(Type::Int32);

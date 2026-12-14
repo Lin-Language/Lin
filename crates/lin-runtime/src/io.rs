@@ -103,12 +103,12 @@ pub unsafe extern "C" fn lin_exit(code: i32) -> ! {
 // the process on unwind since Rust 1.81). Outside a boundary it still process::exit's, never
 // unwinding, so the ABI change is invisible there.
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_panic(msg: *const LinString, file_id: i32, offset: i32) {
+pub unsafe extern "C-unwind" fn lin_panic(msg: *const LinString, loc: *const LinString) {
     let slice = std::slice::from_raw_parts((*msg).data.as_ptr(), (*msg).len as usize);
     let string = std::str::from_utf8_unchecked(slice);
     // Inside an async boundary this unwinds to the thread boundary (caught → Error);
     // at the top level it prints and exits (uncatchable, spec §20.1).
-    crate::fault::runtime_fault(&format!("Runtime error at {}:{}: {}", file_id, offset, string));
+    crate::fault::runtime_fault_at(loc, &format!("Runtime error: {}", string));
 }
 
 /// Raise a runtime type fault with `msg` verbatim and no source location. Used by generated code

@@ -121,6 +121,21 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Emit a runtime panic if the integer value `val` is zero.
+    /// The static `path:line:col` string of the instruction being compiled, as a `LinString*`
+    /// constant, or null when the instruction has no tracked source location. Only ever passed to
+    /// cold fault calls.
+    pub(crate) fn fault_loc_arg(&self) -> inkwell::values::PointerValue<'ctx> {
+        let null = self.context.ptr_type(inkwell::AddressSpace::default()).const_null();
+        let (Some((owner, span)), Some((path, text))) = (self.fault_span, self.fault_source.as_ref()) else {
+            return null;
+        };
+        if self.builder.get_insert_block().and_then(|b| b.get_parent()) != Some(owner) {
+            return null;
+        }
+        let (line, col) = span.line_col(text);
+        self.compile_string_lit(&format!("{path}:{line}:{col}")).into_pointer_value()
+    }
+
     pub(crate) fn emit_int_zero_check(&mut self, val: BasicValueEnum<'ctx>, msg: &str) {
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let zero = val.into_int_value().get_type().const_zero();
@@ -130,8 +145,8 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(is_zero, panic_bb, ok_bb);
         self.builder.position_at_end(panic_bb);
         let panic_msg = self.compile_string_lit(msg);
-        let zero_i32 = self.context.i32_type().const_zero();
-        self.builder.call(self.rt.panic, &[panic_msg.into(), zero_i32.into(), zero_i32.into()], "");
+        let loc = self.fault_loc_arg();
+        self.builder.call(self.rt.panic, &[panic_msg.into(), loc.into()], "");
         self.builder.unreachable();
         self.builder.position_at_end(ok_bb);
     }

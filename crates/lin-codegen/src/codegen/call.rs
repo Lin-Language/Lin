@@ -150,8 +150,8 @@ impl<'ctx> Codegen<'ctx> {
             // whole wrapper body an abort with a message rather than forwarding a made-up value.
             if matches!(lin_ty, Type::Never) {
                 let msg = self.compile_string_lit("internal error: callback invoked with a value of type Never (its element type was never inferred)");
-                let zero_i32 = self.context.i32_type().const_zero();
-                self.builder.call(self.rt.panic, &[msg.into(), zero_i32.into(), zero_i32.into()], "");
+                let no_loc = self.context.ptr_type(inkwell::AddressSpace::default()).const_null();
+                self.builder.call(self.rt.panic, &[msg.into(), no_loc.into()], "");
                 self.builder.unreachable();
                 if let Some(sb) = saved_block {
                     self.builder.position_at_end(sb);
