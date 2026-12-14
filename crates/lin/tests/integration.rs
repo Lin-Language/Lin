@@ -51579,7 +51579,7 @@ print("failures=${toString(failures)}")
     assert_eq!(out.last().map(String::as_str), Some("failures=2"));
 }
 
-// #484: `lin_string_literal` interned into a thread-local map that was dropped at thread exit, which
+// #484: the (since removed) runtime literal-intern table was a thread-local map that was dropped at thread exit, which
 // orphaned the immortal strings it held; LeakSanitizer reported the field-name keys that
 // `pack_named_payload_from_map` interns at run time (pushing a record into a recursive-alias array).
 #[test]
@@ -51641,6 +51641,60 @@ main()
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, expected);
     }
+}
+
+// #486: record field names are immortal constants inside the descriptors, so packing a record into
+// a recursive-alias array (`pack_named_payload_from_map`) and printing it allocates nothing per call.
+#[test]
+fn test_record_field_names_are_descriptor_constants_no_per_call_alloc() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ push }} from "std/array"
+import {{ range, for }} from "std/iter"
+
+type L = {{ "v": Int32, "next": L | Null }}
+
+val once = (i: Int32): String =>
+  val r: L = {{ "v": i, "next": null }}
+  var ls: L[] = []
+  push(ls, r)
+  toString(ls)
+
+range(0, {n}).for(i => once(i))
+print(once(7))
+"#);
+    assert_eq!(run(&prog(3)), vec!["[{\"v\": 7, \"next\": null}]"]);
+    assert_no_per_call_leak(prog, "descriptor_field_names");
+}
+
+// #486: the same packing inside worker threads (linked against lin-runtime-shared) still reads the
+// field names from the rodata descriptor, with no per-call allocation and identical output.
+#[test]
+fn test_record_field_names_are_descriptor_constants_in_threads() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ push }} from "std/array"
+import {{ range, for }} from "std/iter"
+import {{ async, await }} from "std/async"
+
+type L = {{ "v": Int32, "next": L | Null }}
+
+val render = (i: Int32): String =>
+  val r: L = {{ "v": i, "next": null }}
+  var ls: L[] = []
+  push(ls, r)
+  toString(ls)
+
+range(0, {n}).for(i =>
+  val a = async(() => render(i))
+  val b = async(() => render(i))
+  await(a)
+  await(b)
+)
+print(await(async(() => render(7))))
+"#);
+    assert_eq!(run(&prog(3)), vec!["[{\"v\": 7, \"next\": null}]"]);
+    assert_no_per_call_leak(prog, "descriptor_field_names_threads");
 }
 
 /// #477 review: the stdlib exemption for a function-containing value reaching an `AnyVal` parameter is a NAMED allowlist of
