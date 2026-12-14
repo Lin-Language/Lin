@@ -32,6 +32,9 @@
 //   Test bodies run eagerly and nothing is printed until the suite finishes, so this marker is
 //   what lets `lin test` name the test that was running when a hanging binary hit its timeout
 //   and was killed.
+//
+// Each test body runs inside a fault boundary: a runtime fault (array index out of bounds, division
+// by zero, ...) fails only that test, reported as `runtime fault: <message>`, and the rest still run.
 import { print } from "std/io"
 import { toString, join, split } from "std/string"
 import { length } from "std/array"
@@ -40,6 +43,9 @@ import { exit } from "std/io"
 import { getEnv } from "std/env"
 import { toJsonString, toJson } from "std/json"
 import { startTimer, elapsed } from "std/time"
+
+import foreign "lin-runtime"
+  val lin_test_guard: (() => Assertion[] | Error) => Assertion[] | Error
 
 // A passing assertion.
 export type Pass = { "type": "pass" }
@@ -236,8 +242,11 @@ export val test = (name: String, body: () => Assertion[]): TestResult =>
   if _isSelected(name) then
     _traceStart(name)
     val timer = startTimer()
-    val results = body()
-    _evalResult(name, results, elapsed(timer))
+    val guarded = lin_test_guard(() => body())
+    if guarded is Error then
+      _evalResult(name, [_fail("runtime fault: ${guarded["message"]}")], elapsed(timer))
+    else
+      _evalResult(name, guarded, elapsed(timer))
   else
     { "type": "skip", "name": name }
 

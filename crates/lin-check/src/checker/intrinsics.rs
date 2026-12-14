@@ -251,10 +251,10 @@ impl Checker {
         self.define_intrinsic("lin_race", Type::func(
             vec![Type::Array(Box::new(Type::Promise(Box::new(Type::TypeVar(9103)))))],
             Type::Promise(Box::new(Type::TypeVar(9103)))));
-        // timeout: (Promise<T>, Int32) => Promise<T> — same handle, fails if the deadline passes.
+        // timeout: (Promise<T>, Int32) => Promise<T | Null> — the settled value is Null if the deadline passes.
         self.define_intrinsic("lin_timeout", Type::func(
             vec![Type::Promise(Box::new(Type::TypeVar(9104))), Type::Int32],
-            Type::Promise(Box::new(Type::TypeVar(9104)))));
+            Type::Promise(Box::new(Type::Union(vec![Type::TypeVar(9104), Type::Null])))));
         // retry: (() => T, Int32) => Promise<T> — re-runs the thunk up to N times.
         self.define_intrinsic("lin_retry", Type::func(vec![
                 Type::func(vec![], Type::TypeVar(9105)),

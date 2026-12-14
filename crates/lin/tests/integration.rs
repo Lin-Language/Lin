@@ -14494,6 +14494,77 @@ fn test_ffi_end_to_end_c_library() {
     assert!(stdout.contains("|3,4| = 5"), "Expected '|3,4| = 5', got: {}", stdout);
 }
 
+#[test]
+fn test_ffi_string_argument_read_through_lin_h() {
+    // A foreign function receives a `String` as a pointer to the runtime string header; the
+    // `LinString` in `lin.h` must describe that layout (len and inline bytes).
+    let ws = workspace_root();
+    let lin_bin = lin_bin();
+    if !lin_bin.exists() {
+        eprintln!("SKIP: lin binary not built; run `cargo build -p lin` first");
+        return;
+    }
+    let c_src = ws.join("target/ffi_lin_h_str.c");
+    let obj = ws.join("target/ffi_lin_h_str.o");
+    let lib = ws.join("target/ffi_lin_h_str.a");
+    let lin_src = ws.join("target/ffi_lin_h_str.lin");
+    let bin = ws.join("target/ffi_lin_h_str");
+    std::fs::write(&c_src, concat!(
+        "#include \"lin.h\"\n",
+        "int32_t lin_h_str_len(const LinString *s) { return (int32_t)s->len; }\n",
+        "int32_t lin_h_str_sum(const LinString *s) {\n",
+        "  int32_t t = 0;\n",
+        "  for (uint32_t i = 0; i < s->len; i++) t += s->data[i];\n",
+        "  return t;\n",
+        "}\n",
+    )).unwrap();
+    let cc = Command::new("cc")
+        .args(["-c", "-I", ws.join("crates/lin-runtime").to_str().unwrap(),
+               c_src.to_str().unwrap(), "-o", obj.to_str().unwrap()])
+        .status();
+    if cc.map(|s| !s.success()).unwrap_or(true) {
+        eprintln!("SKIP: failed to compile C library");
+        return;
+    }
+    let ar = Command::new("ar").args(["rcs", lib.to_str().unwrap(), obj.to_str().unwrap()]).status();
+    if ar.map(|s| !s.success()).unwrap_or(true) {
+        eprintln!("SKIP: failed to create static archive");
+        return;
+    }
+    std::fs::write(&lin_src, concat!(
+        "import { print } from \"std/io\"\n",
+        "import { toString } from \"std/string\"\n",
+        "import foreign \"target/ffi_lin_h_str.a\"\n",
+        "  val lin_h_str_len: (String) => Int32\n",
+        "  val lin_h_str_sum: (String) => Int32\n",
+        "print(toString(lin_h_str_len(\"hello, world\")))\n",
+        "print(toString(lin_h_str_sum(\"AB\")))\n",
+    )).unwrap();
+    let compile = Command::new(&lin_bin)
+        .args(["build", "target/ffi_lin_h_str.lin", "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to run lin build");
+    assert!(compile.status.success(), "lin build failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new(&bin).output().expect("failed to run ffi binary");
+    assert!(run_out.status.success());
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["12", "131"]);
+    for f in [&c_src, &obj, &lib, &lin_src, &bin] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn test_ffi_string_return_type_rejected() {
+    // `String` is argument-only in a foreign signature; the checker must reject it as a return.
+    let out = run_expect_err(r#"
+import foreign "target/does_not_matter.a"
+  val make_text: (Int32) => String
+"#);
+    assert!(out.contains("illegal FFI type") && out.contains("String (argument only)"), "{out}");
+}
+
 // End-to-end richer-FFI + concurrency keystone tests: the examples/sdl/ project drives the REAL
 // SDL3 3.4.10 C ABI (SDL_Init / SDL_CreateWindow / SDL_RenderFillRect / SDL_RenderReadPixels / …)
 // against the committed REAL libSDL3.so (examples/sdl/libs/, soname chain
@@ -21930,6 +22001,98 @@ val s = suite("hang", [
 run(s)
 "#;
 
+/// The SECOND of three tests indexes out of bounds: only it fails, the other two still run.
+const FAULTING_FIXTURE: &str = r#"import { expect, toBe, test, suite, run } from "std/test"
+
+val xs = [1, 2, 3]
+val idx = xs.length() + 4
+
+val s = suite("fault", [
+  test("before fault", () =>
+    [expect(1).toBe(1)]
+  ),
+  test("faulting test", () =>
+    [expect(xs[idx]).toBe(1)]
+  ),
+  test("after fault", () =>
+    [expect(2).toBe(2)]
+  )
+])
+
+run(s)
+"#;
+
+#[test]
+fn test_runtime_fault_fails_only_the_running_test() {
+    let fixture = write_test_fixture(&format!(
+        "import {{ length }} from \"std/array\"\n{}",
+        FAULTING_FIXTURE
+    ));
+    let ws = workspace_root();
+    let out = lin_cmd()
+        .args(["test", fixture.to_str().unwrap(), "--reporter", "json"])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin test - run `cargo build -p lin` first");
+    let _ = fs::remove_file(&fixture);
+    assert!(!out.status.success(), "a faulting test must fail the file");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let records: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let status_of = |name: &str| {
+        records
+            .iter()
+            .find(|r| r["event"] == "test" && r["name"] == name)
+            .map(|r| r["status"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(status_of("before fault").as_deref(), Some("pass"), "{}", stdout);
+    assert_eq!(status_of("faulting test").as_deref(), Some("fail"), "{}", stdout);
+    assert_eq!(status_of("after fault").as_deref(), Some("pass"), "{}", stdout);
+    assert!(
+        stdout.contains("array index") && stdout.contains("out of bounds"),
+        "the fault message must be reported; got:\n{}",
+        stdout
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_crashed_test_binary_reports_signal_and_test_name() {
+    let fixture = write_test_fixture(
+        r#"import { expect, toBe, test, suite, run } from "std/test"
+import { shell } from "std/process"
+
+val s = suite("crash", [
+  test("fine", () =>
+    [expect(1).toBe(1)]
+  ),
+  test("killed", () =>
+    val r = shell("kill -KILL $PPID; sleep 5")
+    [expect(1).toBe(1)]
+  )
+])
+
+run(s)
+"#,
+    );
+    let ws = workspace_root();
+    let out = lin_cmd()
+        .args(["test", fixture.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin test - run `cargo build -p lin` first");
+    let _ = fs::remove_file(&fixture);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("crashed: killed (signal 9) during test \"killed\""),
+        "expected a crash report naming the signal and test; got:\n{}",
+        stderr
+    );
+}
+
 #[test]
 fn test_timeout_names_the_hung_test_human_reporter() {
     use std::time::{Duration, Instant};
@@ -27878,6 +28041,28 @@ fn test_overload_duplicate_signature_is_error() {
 val f = (a: Int32): String => "x"
 "#);
     assert!(err.contains("duplicate definition"), "got: {err}");
+}
+
+#[test]
+fn test_sum_product_reject_non_numeric_elements_929() {
+    for call in ["sum", "product"] {
+        let err = run_expect_err(&format!(
+            r#"import {{ {call} }} from "std/array"
+import {{ print }} from "std/io"
+val xs: Int32[][] = [[1], [2]]
+print(xs.{call}())
+"#
+        ));
+        assert!(err.contains("does not type-check") && err.contains(&format!("`{call}`")), "got: {err}");
+    }
+    let err = run_expect_err(
+        r#"import { sum } from "std/array"
+import { print } from "std/io"
+val xs: String[] = ["a"]
+print(xs.sum())
+"#,
+    );
+    assert!(err.contains("does not type-check") && err.contains("`sum`"), "got: {err}");
 }
 
 #[test]

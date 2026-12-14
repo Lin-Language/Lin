@@ -329,7 +329,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`set`](#shared--get--set--withlock) | `<T>(Shared<T>, T) -> Null` | Replace a `Shared`'s value |
 | [`shared`](#shared--get--set--withlock) | `<T>(T) -> Shared<T>` | Create opt-in shared mutable state |
 | [`threadPool`](#threadPool) | `(Int32) -> ThreadPool` | Create a thread pool with n workers |
-| [`timeout`](#timeout) | `<T>(Promise<T>, Int32) -> Promise<T>` | Add a millisecond timeout to a promise |
+| [`timeout`](#timeout) | `<T>(Promise<T>, Int32) -> Promise<T \| Null>` | Add a millisecond timeout to a promise |
 | [`withLock`](#shared--get--set--withlock) | `<T, R>(Shared<T>, (T) -> R) -> R` | Atomic read-modify-write on a `Shared` |
 | [`worker`](#worker) | `<Msg, Reply>((Msg) -> Reply, () -> Null) -> Worker<Msg, Reply>` | Create a background worker |
 
@@ -1714,7 +1714,7 @@ val product: (arr: Number[]) -> Number
 
 Returns the product of all elements in `arr`. Returns `1` for an empty array.
 
-Overloaded: `Int32[]`, `Int64[]` and `Float64[]` take a native typed fold (no boxing); every other element type (narrow integers, mixed literals, `AnyVal[]`) uses the generic `<T>(arr: T[]) -> T` fallback with the same results. Integer overflow wraps. A test `replace` of the name mocks every overload.
+Overloaded once per numeric element type (`Int8`/`Int16`/`Int32`/`Int64`, `UInt8`/`UInt16`/`UInt32`/`UInt64`, `Float32`/`Float64`), each a native typed fold (no boxing) returning the element type, plus a `Number[]` overload so `Number`-generic callers (`(xs: Number[]) => xs.sum()`) work. A non-numeric element type (`String[]`, `Int32[][]`) is rejected when the call is compiled (`lin build`), not by `lin check`. Integer overflow wraps. A test `replace` of the name mocks every overload.
 
 ```txt
 product([1, 2, 3, 4])      // 24
@@ -1913,7 +1913,7 @@ val sum: (arr: Number[]) -> Number
 
 Returns the sum of all elements in `arr`. Returns `0` for an empty array.
 
-Overloaded: `Int32[]`, `Int64[]` and `Float64[]` take a native typed fold (no boxing); every other element type (narrow integers, mixed literals, `AnyVal[]`) uses the generic `<T>(arr: T[]) -> T` fallback with the same results. Integer overflow wraps. A test `replace` of the name mocks every overload.
+Overloaded once per numeric element type (`Int8`/`Int16`/`Int32`/`Int64`, `UInt8`/`UInt16`/`UInt32`/`UInt64`, `Float32`/`Float64`), each a native typed fold (no boxing) returning the element type, plus a `Number[]` overload so `Number`-generic callers (`(xs: Number[]) => xs.sum()`) work. A non-numeric element type (`String[]`, `Int32[][]`) is rejected when the call is compiled (`lin build`), not by `lin check`. Integer overflow wraps. A test `replace` of the name mocks every overload.
 
 ```txt
 sum([1, 2, 3, 4])      // 10
@@ -4947,10 +4947,10 @@ not capture `var`). A fault inside the thunk is isolated and surfaces as an `Err
 ### timeout
 
 ```txt
-val timeout: <T>(Promise<T>, Int32) -> Promise<T>
+val timeout: <T>(Promise<T>, Int32) -> Promise<T | Null>
 ```
 
-Returns a promise that adds a millisecond timeout to `promise`. If `promise` does not resolve within `ms` milliseconds, awaiting the result yields `Null` (timed out); otherwise it passes the original value through.
+Returns a promise that adds a millisecond timeout to `promise`. If `promise` does not resolve within `ms` milliseconds, awaiting the result yields `Null` (timed out), so its type is `T | Null | Error` and `await(timeout(p, ms)) ?? default` is accepted; otherwise it passes the original value through.
 
 ---
 
@@ -5736,6 +5736,19 @@ TIMEOUT  slow.test.lin  (30.00s)
 In `--reporter json` mode the same information rides on the `file` record's `message`
 (`test binary exceeded the timeout during test "<name>"`). Consumers that ignore unknown `event`
 values are unaffected by the `start` record, so the schema version is unchanged.
+
+**Runtime faults and crashes.** Each test body runs inside a fault boundary (the same one
+`async` thunks use). A runtime fault in a body (array index out of bounds, division by zero, a
+non-exhaustive `match`, ...) fails only that test: it is reported with its name and the fault
+message as `runtime fault: <message>`, and the remaining tests still run. If the test binary is
+killed by a signal (a segfault, an abort), `lin test` reports it, naming the signal and, from the
+last `start` marker, the test that was running:
+
+```txt
+FAIL  crash.test.lin  (0.04s)
+  --- stderr ---
+  crashed: segmentation fault (signal 11) during test "parses nested input"
+```
 
 **Running a subset by name.** Pass `--filter-test "<name>"` (repeatable) to run only the named
 test(s) within the matched files; every other test is *skipped* — its body is never evaluated
