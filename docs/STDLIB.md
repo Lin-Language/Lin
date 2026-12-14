@@ -5737,6 +5737,19 @@ In `--reporter json` mode the same information rides on the `file` record's `mes
 (`test binary exceeded the timeout during test "<name>"`). Consumers that ignore unknown `event`
 values are unaffected by the `start` record, so the schema version is unchanged.
 
+**Runtime faults and crashes.** Each test body runs inside a fault boundary (the same one
+`async` thunks use). A runtime fault in a body (array index out of bounds, division by zero, a
+non-exhaustive `match`, ...) fails only that test: it is reported with its name and the fault
+message as `runtime fault: <message>`, and the remaining tests still run. If the test binary is
+killed by a signal (a segfault, an abort), `lin test` reports it, naming the signal and, from the
+last `start` marker, the test that was running:
+
+```txt
+FAIL  crash.test.lin  (0.04s)
+  --- stderr ---
+  crashed: segmentation fault (signal 11) during test "parses nested input"
+```
+
 **Running a subset by name.** Pass `--filter-test "<name>"` (repeatable) to run only the named
 test(s) within the matched files; every other test is *skipped* — its body is never evaluated
 (so no side effects, and no `withFixture` setup/teardown) and it emits no record. A skipped test
