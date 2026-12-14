@@ -58915,3 +58915,69 @@ fn test_alias_param_and_return_through_mutual_recursion_under_asan() {
         }
     }
 }
+
+fn range_step_zero_src(body: &str) -> String {
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ for, map, reduce, range }} from "std/iter"
+import {{ length }} from "std/array"
+
+val zero = (): Int32 => length(["x"]) - 1
+{body}
+"#
+    )
+}
+
+#[test]
+fn test_range_step_zero_faults_in_eager_map() {
+    let err = run_expecting_fault(&range_step_zero_src("print(range(0, 3, zero()).map(i => i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_step_zero_faults_in_reduce() {
+    let err = run_expecting_fault(&range_step_zero_src("print(range(0, 3, zero()).reduce(0, (a, i) => a + i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_step_zero_faults_in_materialised_array() {
+    let err = run_expecting_fault(&range_step_zero_src("val r = range(0, 3, zero())\nprint(length(r))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_step_zero_faults_in_fused_for() {
+    let err = run_expecting_fault(&range_step_zero_src("range(0, 3, zero()).for(i => print(i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_step_zero_faults_in_fused_for_even_when_empty() {
+    let err = run_expecting_fault(&range_step_zero_src("range(5, 0, zero()).for(i => print(i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_literal_step_zero_faults() {
+    let err = run_expecting_fault(&range_step_zero_src("range(0, 3, 0).for(i => print(i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+    let err = run_expecting_fault(&range_step_zero_src("print(range(0, 3, 0).map(i => i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_nonzero_steps_still_work() {
+    let src = range_step_zero_src(
+        r#"val neg = zero() - 1
+val pos = zero() + 2
+range(5, 0, neg).for(i => print(i))
+print(range(0, 7, pos).map(i => i))
+print(range(3, 0, -1).reduce(0, (a, i) => a + i))
+range(0, 5, 2).for(i => print(i))"#,
+    );
+    assert_eq!(
+        run(&src),
+        vec!["5", "4", "3", "2", "1", "[0, 2, 4, 6]", "6", "0", "2", "4"]
+    );
+}

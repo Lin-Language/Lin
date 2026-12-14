@@ -1324,7 +1324,8 @@ Resolved by arity into two overloads:
   (the fast `lin_range` builtin), so prefer it for the common counting case.
 - **3-arg** `range(start, end, step)` returns an iterator from `start` toward `end` (exclusive),
   advancing by `step`. A positive `step` counts up while `i < end`; a negative `step` counts down
-  while `i > end`; a `step` of `0` yields an empty iterator.
+  while `i > end`. A `step` of `0` is a runtime fault (`range: step must not be 0`), as in Python,
+  rather than a silently empty result; this holds for the eager forms and for `range(...).for(...)`.
 
 ```txt
 range(0, 3).for(i => print(toString(i)))        // prints 0, 1, 2
