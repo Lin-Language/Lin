@@ -442,6 +442,7 @@ pub(crate) fn lower_call(
                 // consumed by the jump and BECOMES the next iteration's param-slot value. `rc_insert`
                 // owns the RC on both sides of the back-edge (`box_shell` for a caller-owned shell).
                 let fresh = Vec::new();
+                free_cells_before_tail_call(builder);
                 builder.terminate(Terminator::TailCall { args: lowered_args.clone(), fresh });
                 // Dead block to keep IR valid.
                 let post = builder.alloc_block("tco_post");
@@ -546,6 +547,7 @@ pub(crate) fn lower_call(
         // `rc_insert` releases the per-iteration temps on the live block before the jump; an
         // owned arg's +1 moves into the param slot.
         let fresh = Vec::new();
+        free_cells_before_tail_call(builder);
         builder.terminate(Terminator::TailCall { args: lowered_args.clone(), fresh });
         let post = builder.alloc_block("tco_post");
         builder.diverged_blocks.insert(post);
