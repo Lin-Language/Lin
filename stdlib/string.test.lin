@@ -535,14 +535,20 @@ val s = suite("std/string", [
 
   test("stripIndent handles the content-on-first-line style", () =>
     [
-      expect("#...#\n .....\n #...#".stripIndent()).toBe("#...#\n.....\n#...#"),
+      expect("#...#
+ .....
+ #...#".stripIndent()).toBe("#...#\n.....\n#...#"),
       expect("a\n    x\n  y".stripIndent()).toBe("a\n  x\ny")
     ]
   ),
 
   test("stripIndent handles the newline-after-quote style and drops edge blank lines", () =>
     [
-      expect("\n  line one\n    nested\n  line two\n".stripIndent()).toBe("line one\n  nested\nline two"),
+      expect("
+  line one
+    nested
+  line two
+".stripIndent()).toBe("line one\n  nested\nline two"),
       expect("\n  a\n  ".stripIndent()).toBe("a")
     ]
   ),
@@ -577,7 +583,9 @@ val s = suite("std/string", [
 
   test("stripMargin removes whitespace and the marker, leaving other lines unchanged", () =>
     [
-      expect("#...#\n |.....\n |  #..".stripMargin()).toBe("#...#\n.....\n  #.."),
+      expect("#...#
+ |.....
+ |  #..".stripMargin()).toBe("#...#\n.....\n  #.."),
       expect("a\n  b\n |c".stripMargin()).toBe("a\n  b\nc"),
       expect("|x".stripMargin()).toBe("x")
     ]
