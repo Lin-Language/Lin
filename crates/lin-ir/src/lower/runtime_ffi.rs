@@ -61,6 +61,14 @@ pub(crate) fn record_return_target(ret: &Type) -> Option<Type> {
     }
 }
 
+/// Whether the `lin-runtime` decl `name` declared to return `ret` hands back a FLAT scalar array: the
+/// symbol is in `lin_common::tags::RUNTIME_FLAT_ARRAY_RETURNS` (audited: the runtime builds it with
+/// a flat allocator) and the declared element is an inline scalar.
+pub(crate) fn returns_flat_scalar_array(name: &str, ret: &Type) -> bool {
+    lin_common::tags::RUNTIME_FLAT_ARRAY_RETURNS.contains(&name)
+        && matches!(ret, Type::Array(elem) if super::combinator::is_inline_scalar(elem))
+}
+
 /// Check a `lin-runtime` decl against `lin_common::tags::RUNTIME_RECORD_FFI`, the list whose Rust
 /// signatures lin-runtime asserts at compile time: a decl that gets hidden args must be listed with
 /// its declared arity, and a listed symbol must still return a record. Otherwise the call and the

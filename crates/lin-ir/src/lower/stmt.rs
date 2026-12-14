@@ -92,6 +92,9 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 let t = lower_value_into_slot(value, ty, builder, ctx);
                 ctx.pending_self_slot = None;
                 builder.slots.insert(*slot, t);
+                if is_runtime_flat_call(value, ctx) {
+                    builder.flat_val_slots.insert(*slot);
+                }
                 // DEBUG (Phase 3): declare this `val` as a named DWARF local so it shows by name
                 // in the debugger under `--debug`. Metadata-only (see `Instruction::DebugDeclare`).
                 if let Some(n) = name {
@@ -224,6 +227,9 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                         if path == "lin-runtime" {
                             let rec = super::runtime_ffi::record_return_target(ret);
                             super::runtime_ffi::check_runtime_decl(&b.name, params.len(), rec.is_some(), *span);
+                            if super::runtime_ffi::returns_flat_scalar_array(&b.name, ret) {
+                                ctx.runtime_flat_ret_slots.insert(b.slot);
+                            }
                             if let Some(rec) = rec {
                                 ctx.runtime_record_ret_slots.insert(b.slot, rec);
                             }

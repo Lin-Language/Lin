@@ -80,8 +80,12 @@ pub(crate) fn is_provably_flat_producer(expr: &TypedExpr, builder: &FuncBuilder,
         // map/filter (their lowering allocates a flat output for a flat-scalar element), and the
         // flat array allocators. Recognised by the callee slot resolving to one of those intrinsics
         // OR a stdlib export of that name (the importer's `import_fn_slots`).
+        TypedExpr::LocalGet { slot, .. } => builder.flat_val_slots.contains(slot),
         TypedExpr::Call { func, .. } => {
             if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
+                if ctx.runtime_flat_ret_slots.contains(slot) {
+                    return true;
+                }
                 if let Some(intr) = builder.intrinsic_slots.get(slot) {
                     return is_flat_producer_name(intr);
                 }
@@ -104,6 +108,12 @@ pub(crate) fn is_provably_flat_producer(expr: &TypedExpr, builder: &FuncBuilder,
         }
         _ => false,
     }
+}
+
+/// True when `expr` is a direct call of an audited `lin-runtime` function that returns a flat scalar array.
+pub(crate) fn is_runtime_flat_call(expr: &TypedExpr, ctx: &LowerCtx) -> bool {
+    matches!(expr, TypedExpr::Call { func, .. }
+        if matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. } if ctx.runtime_flat_ret_slots.contains(slot)))
 }
 
 /// Is `sym` an import of `std/iter`'s `range`? A symbol is `{module_key}_{export}` with an ADR-074

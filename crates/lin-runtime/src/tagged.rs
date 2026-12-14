@@ -814,6 +814,46 @@ unsafe fn sort_perm_uniform_numeric(views: &[TaggedVal]) -> Option<Vec<u32>> {
     }
 }
 
+/// `lin_sort_perm` for a flat `Int32`/`Int64`/`Float64` key array: reads the keys straight from the flat
+/// buffer (no per-key `TaggedVal` view) and writes the permutation into the output array's buffer in
+/// place. Same order as `sort_perm_uniform_numeric`: ascending, ties by original index, NaN after every
+/// number. `None` for any other element form.
+unsafe fn sort_perm_flat_numeric(arr: *const crate::array::LinArray, et: u8, n: usize) -> Option<*mut crate::array::LinArray> {
+    let out = match et {
+        TAG_INT32 | TAG_INT64 | TAG_FLOAT64 => crate::array::lin_flat_array_alloc_i32(n as u64),
+        _ => return None,
+    };
+    let od = (*out).data as *mut i32;
+    match et {
+        TAG_INT32 => {
+            let d = (*arr).data as *const i32;
+            let mut keyed: Vec<(i32, u32)> = (0..n).map(|i| (*d.add(i), i as u32)).collect();
+            keyed.sort_unstable();
+            for (j, &(_, i)) in keyed.iter().enumerate() {
+                *od.add(j) = i as i32;
+            }
+        }
+        TAG_INT64 => {
+            let d = (*arr).data as *const i64;
+            let mut keyed: Vec<(i64, u32)> = (0..n).map(|i| (*d.add(i), i as u32)).collect();
+            keyed.sort_unstable();
+            for (j, &(_, i)) in keyed.iter().enumerate() {
+                *od.add(j) = i as i32;
+            }
+        }
+        _ => {
+            let d = (*arr).data as *const f64;
+            let mut keyed: Vec<(f64, u32)> = (0..n).map(|i| (*d.add(i), i as u32)).collect();
+            keyed.sort_unstable_by(|a, b| sort_cmp_floats(a.0, b.0).then(a.1.cmp(&b.1)));
+            for (j, &(_, i)) in keyed.iter().enumerate() {
+                *od.add(j) = i as i32;
+            }
+        }
+    }
+    (*out).len = n as _;
+    Some(out)
+}
+
 /// `sortBy` permutation (std/array, via a `lin-runtime` FFI import): the stable ascending order of the
 /// indices `0..keys.len()` by `keys[i]`, as a fresh flat `Int32[]`. Orders with `lin_tagged_sort_cmp`
 /// (ADR-127) over borrowed views of the keys, so there is no closure call or allocation per comparison.
@@ -835,6 +875,9 @@ pub unsafe extern "C-unwind" fn lin_sort_perm(arr: *const crate::array::LinArray
     let n = (*arr).len as usize;
     if n > i32::MAX as usize {
         crate::fault::runtime_fault("sortBy: too many elements to sort");
+    }
+    if let Some(out) = sort_perm_flat_numeric(arr, et, n) {
+        return out;
     }
     let views: Vec<TaggedVal> = (0..n).map(|i| sort_elem(arr, i)).collect();
     if let Some(order) = sort_perm_uniform_numeric(&views) {
@@ -2023,6 +2066,41 @@ mod sort_order_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sort_perm_flat_numeric_keys_are_stable_and_in_place() {
+        use crate::array::*;
+        unsafe fn perm(keys: *mut LinArray) -> Vec<i32> {
+            let out = lin_sort_perm(keys);
+            assert_eq!((*out).elem_tag, TAG_INT32);
+            let v = (0..(*out).len as usize).map(|i| *((*out).data as *const i32).add(i)).collect();
+            lin_array_release(out);
+            lin_array_release(keys);
+            v
+        }
+        unsafe {
+            let a = lin_flat_array_alloc_i32(0);
+            assert_eq!(perm(a), Vec::<i32>::new());
+
+            let a = lin_flat_array_alloc_i32(4);
+            for k in [3, -1, 3, -7, 0, 3] {
+                lin_flat_array_push_i32(a, k);
+            }
+            assert_eq!(perm(a), vec![3, 1, 4, 0, 2, 5]);
+
+            let a = lin_flat_array_alloc_i64(4);
+            for k in [5i64, 1 << 40, 5, -(1 << 40)] {
+                lin_flat_array_push_i64(a, k);
+            }
+            assert_eq!(perm(a), vec![3, 0, 2, 1]);
+
+            let a = lin_flat_array_alloc_f64(4);
+            for k in [1.5, f64::NAN, -0.0, 0.0, 1.5, f64::NAN, -3.5] {
+                lin_flat_array_push_f64(a, k);
+            }
+            assert_eq!(perm(a), vec![6, 2, 3, 0, 4, 1, 5]);
         }
     }
 
