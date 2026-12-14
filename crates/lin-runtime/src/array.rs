@@ -2454,6 +2454,14 @@ pub unsafe extern "C-unwind" fn lin_flat_array_oob(arr: *const LinArray, idx: i6
     crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
 }
 
+/// `lin_flat_array_oob` with the faulting expression's static `path:line:col` (`loc`, null if unknown).
+/// Called only from the cold out-of-bounds block of an inline bounds check.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_flat_array_oob_at(arr: *const LinArray, idx: i64, loc: *const crate::string::LinString) -> ! {
+    let len = (*arr).len as i64;
+    crate::fault::runtime_fault_at(loc, &format!("Runtime error: array index {} out of bounds (len {})", idx, len));
+}
+
 // --- i32 ---
 
 #[no_mangle]
