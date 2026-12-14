@@ -14789,6 +14789,22 @@ fn fmt(source: &str) -> String {
 }
 
 #[test]
+fn test_fmt_keeps_string_literals_as_written() {
+    let cases = [
+        "val grid = \"#..#\n.##.\n#..#\"\n",
+        "val s = \"tab\there \\u{e9} \\\"q\\\"\"\n",
+        "val a = \"x\n${1 + 2}\ny\"\n",
+        "val b = \"a\tb ${\"in}ner\"} \\u{e9}\n  ${ 1 }\\${x}\"\n",
+    ];
+    for src in cases {
+        let out = fmt(src);
+        let expected = src.replace("${ 1 }", "${1}");
+        assert_eq!(out, expected, "literal text changed");
+        assert_eq!(fmt(&out), out, "not idempotent");
+    }
+}
+
+#[test]
 fn test_fmt_preserves_blank_line_between_leading_comments() {
     // A blank line the author leaves BETWEEN two leading comment lines is preserved (one blank;
     // runs collapse to one) — so a module-header comment block stays visually separated from the
