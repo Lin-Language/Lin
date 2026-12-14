@@ -2321,6 +2321,8 @@ Object key access never causes a runtime error — missing keys produce `Null` (
 
 A runtime error writes a one-line message to stderr (for example `Runtime error: array index 5 out of bounds (len 1)`) and exits with status 1. The message does not yet carry a source location (issue #892).
 
+A fault at a statically known site reports its source location as `path/to/file.lin:LINE:COL: Runtime error: <message>`, where `LINE:COL` is the faulting operator (the `[` of an index, the `/` or `%` of a division). Inside an `async` thunk the same text is the `message` of the resulting `Error`. Faults raised inside the runtime's general (non-inlined) array and record accessors carry no location and print `Runtime error: <message>` alone.
+
 Floating-point operations follow IEEE 754: division by zero produces `±Infinity` or `NaN`, not an error. Integer `%` follows the sign of the dividend (Rust convention).
 
 **Integer overflow in division and shifts wraps (like Rust release builds).** These cases are fully defined and give the same result at every optimisation level and whether the operands are compile-time constants or runtime values:

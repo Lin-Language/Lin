@@ -53878,6 +53878,39 @@ print(walk(l, ""))
     }
 }
 
+/// #527: deep re-projection must not recurse on the stack for any recursive field: a reordered tree
+/// with a 300k-node right spine (the non-first recursive field) and a mutually recursive A/B list
+/// with 1M links both overflowed it.
+#[test]
+fn test_deep_reprojection_uses_worklist_not_recursion() {
+    let src = r#"import { print } from "std/io"
+type T = { "l": T | Null, "r": T | Null, "k": Int32 }
+type TR = { "k": Int32, "r": TR | Null, "l": TR | Null }
+type A = { "b": B | Null, "a": Int32 }
+type B = { "a2": A | Null, "s": String }
+type AR = { "a": Int32, "b": BR | Null }
+type BR = { "s": String, "a2": AR | Null }
+val spine = (n: Int32, acc: TR | Null): TR | Null => if n == 0 then acc else spine(n - 1, { "k": n, "r": acc, "l": null })
+val convT = (t: TR | Null): T | Null => t
+val spineSum = (t: T | Null, c: Int32): Int32 => if t == null then c else spineSum(t["r"], c + t["k"] % 7)
+val chain = (n: Int32, acc: AR | Null): AR | Null =>
+  if n == 0 then acc else chain(n - 1, { "a": n, "b": { "s": "s", "a2": acc } })
+val convA = (x: AR | Null): A | Null => x
+val links = (x: A | Null, c: Int32): Int32 =>
+  if x == null then c else
+    val b = x["b"]
+    if b == null then c + 1 else links(b["a2"], c + 2)
+print(spineSum(convT(spine(300000, null)), 0))
+print(links(convA(chain(500000, null)), 0))
+"#;
+    let expected = vec!["899998", "1000000"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
 /// #501: a recursive record that differs from the target only by NAME (same fields, same order all the
 /// way down) keeps its nested pointers: at most the head node is copied, never a walk of the list.
 #[test]
@@ -59033,6 +59066,38 @@ fn test_alias_param_and_return_through_mutual_recursion_under_asan() {
 }
 
 #[test]
+fn test_array_index_must_be_integer_891() {
+    for src in [
+        "val a = [[1, 2], [3, 4]]\nval i = [0, 1]\nval z = a[i]\n",
+        "import { every } from \"std/iter\"\nval cells = [[1, 2], [3, 4]]\nval pairs = [[0, 1], [1, 0]]\nval r = pairs.every((y, x) => cells[y][x] == 1)\n",
+        "val a = [1, 2, 3]\nval f: Float64 = 1.0\nval z = a[f]\n",
+        "val a: Int32[] | Null = [1, 2, 3]\nval z = a[\"x\"]\n",
+        "var a = [1, 2, 3]\nval i = [0, 1]\na[i] = 5\n",
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains("array index must be an integer"), "got: {err} for {src}");
+    }
+}
+
+#[test]
+fn test_array_index_accepts_integer_like_keys_891() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Day = 0 | 1 | 2
+val a = [10, 20, 30]
+val i32: Int32 = 1
+val i64: Int64 = 2
+val u8: UInt8 = 0
+val d: Day = 1
+val m: { String: Int32 } = { "k": 5 }
+val k = "k"
+val any: AnyVal = { "n": 2 }
+print(toString(a[i32] + a[i64] + a[u8] + a[d] + (m[k] ?? 0) + a[any["n"]]))
+"#);
+    assert_eq!(out, vec!["115"]);
+}
+
+#[test]
 fn test_stray_bracket_in_lambda_params_is_parse_error() {
     let err = run_expect_err("import { map } from \"std/iter\"\nval f = [1, 2].map((_, x]) => x)\n");
     assert!(
@@ -59041,4 +59106,70 @@ fn test_stray_bracket_in_lambda_params_is_parse_error() {
         err
     );
     assert!(!err.contains("expected a function with 2 parameters"), "arity error leaked: {}", err);
+}
+
+fn range_step_zero_src(body: &str) -> String {
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ for, map, reduce, range }} from "std/iter"
+import {{ length }} from "std/array"
+
+val zero = (): Int32 => length(["x"]) - 1
+{body}
+"#
+    )
+}
+
+#[test]
+fn test_range_step_zero_faults_in_eager_map() {
+    let err = run_expecting_fault(&range_step_zero_src("print(range(0, 3, zero()).map(i => i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_step_zero_faults_in_reduce() {
+    let err = run_expecting_fault(&range_step_zero_src("print(range(0, 3, zero()).reduce(0, (a, i) => a + i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_step_zero_faults_in_materialised_array() {
+    let err = run_expecting_fault(&range_step_zero_src("val r = range(0, 3, zero())\nprint(length(r))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_step_zero_faults_in_fused_for() {
+    let err = run_expecting_fault(&range_step_zero_src("range(0, 3, zero()).for(i => print(i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_step_zero_faults_in_fused_for_even_when_empty() {
+    let err = run_expecting_fault(&range_step_zero_src("range(5, 0, zero()).for(i => print(i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_literal_step_zero_faults() {
+    let err = run_expecting_fault(&range_step_zero_src("range(0, 3, 0).for(i => print(i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+    let err = run_expecting_fault(&range_step_zero_src("print(range(0, 3, 0).map(i => i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_nonzero_steps_still_work() {
+    let src = range_step_zero_src(
+        r#"val neg = zero() - 1
+val pos = zero() + 2
+range(5, 0, neg).for(i => print(i))
+print(range(0, 7, pos).map(i => i))
+print(range(3, 0, -1).reduce(0, (a, i) => a + i))
+range(0, 5, 2).for(i => print(i))"#,
+    );
+    assert_eq!(
+        run(&src),
+        vec!["5", "4", "3", "2", "1", "[0, 2, 4, 6]", "6", "0", "2", "4"]
+    );
 }

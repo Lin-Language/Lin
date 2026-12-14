@@ -56,6 +56,20 @@ pub fn runtime_fault(message: &str) -> ! {
     }
 }
 
+/// Raise a runtime fault located at `loc`, a static `path:line:col` `LinString` (null when the site has
+/// no tracked location). The location is part of the message, so a fault caught at an async boundary
+/// keeps it in the resulting `Error`.
+#[cold]
+#[inline(never)]
+pub unsafe fn runtime_fault_at(loc: *const crate::string::LinString, message: &str) -> ! {
+    if loc.is_null() {
+        runtime_fault(message)
+    } else {
+        let bytes = std::slice::from_raw_parts((*loc).data.as_ptr(), (*loc).len as usize);
+        runtime_fault(&format!("{}: {}", String::from_utf8_lossy(bytes), message))
+    }
+}
+
 /// `catch_unwind` for every site that intercepts a runtime fault. A fault that unwinds out of a
 /// once-guarded definition's initialiser (begun inside `f`) leaves it Running forever, so such
 /// definitions are poisoned and their waiters woken. Use this instead of a bare

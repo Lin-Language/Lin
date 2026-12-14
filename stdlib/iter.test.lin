@@ -1,9 +1,10 @@
 import { expect, toBe, test, suite, run } from "std/test"
+import { async, await } from "std/async"
 import { toString } from "std/string"
 import { push, length } from "std/array"
 import { writeFile } from "std/fs"
 import { readStream, lines } from "std/stream"
-import { sliding, pairwise, zipWith, intersperse, dedup, count, repeat, cycle, take, map, for, while, findMap } from "std/iter"
+import { sliding, pairwise, zipWith, intersperse, dedup, count, repeat, cycle, take, map, for, while, findMap, range } from "std/iter"
 
 // Empty-literal sources need an annotation to pin the element type (ADR-058): an unannotated `[]`
 // is `Never[]`, which a `T`-element combinator rejects. These module-level empties stand in for the
@@ -22,6 +23,11 @@ val collectStrs = (s: Stream): String[] =>
   val acc: String[] = []
   s.for(x => push(acc, x))
   acc
+
+val faulted = (r: Int32[] | Error): Boolean =>
+  match r
+    is Error => true
+    else => false
 
 val s = suite("std/iter combinators", [
   // ---- sliding (eager) ----
@@ -274,6 +280,21 @@ val s = suite("std/iter combinators", [
     [
       expect(result).toBe(300),
       expect(calls).toBe(3)
+    ]
+  ),
+
+  test("range with a step of 0 faults", () =>
+    val z = length(emptyI)
+    [
+      expect(faulted(await(async(() => range(0, 3, z).map(i => i))))).toBe(true),
+      expect(faulted(await(async(() => range(0, 3, z * 2))))).toBe(true)
+    ]
+  ),
+
+  test("range with nonzero steps still works", () =>
+    [
+      expect(range(5, 0, -2).map(i => i)).toBe([5, 3, 1]),
+      expect(range(0, 5, 2).map(i => i)).toBe([0, 2, 4])
     ]
   )
 ])

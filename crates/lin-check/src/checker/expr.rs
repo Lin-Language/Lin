@@ -1182,6 +1182,24 @@ impl Checker {
         }
     }
 
+    /// An array/tuple index must be an integer (any width, an integer-literal type, or a union of
+    /// them). Unresolved inference variables and `AnyVal` are accepted: they are resolved later.
+    fn check_array_index_key(&self, key_ty: &Type, key_span: Span) -> Result<(), Diagnostic> {
+        fn ok(t: &Type) -> bool {
+            match t {
+                Type::TypeVar(_) => true,
+                Type::Union(vs) => vs.iter().all(ok),
+                t => t.is_int_ish(),
+            }
+        }
+        let resolved = self.resolve_named_body(key_ty).unwrap_or_else(|| key_ty.clone());
+        if ok(&resolved) {
+            return Ok(());
+        }
+        Err(Diagnostic::error(key_span, format!("array index must be an integer, found `{}`", key_ty))
+            .with_help("index an array with an `Int32`/`Int64`/… value; use `.at(i)` or an integer expression"))
+    }
+
     pub(crate) fn infer_index(&mut self, object: &Expr, key: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
         let typed_obj = self.infer_expr(object)?;
         let typed_key = self.infer_expr(key)?;
@@ -1207,6 +1225,9 @@ impl Checker {
             ).with_help(
                 "an array index must be a non-null integer — narrow it first, e.g. `arr[i ?? 0]` or guard with `if i != null then arr[i] …`",
             ));
+        }
+        if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
+            self.check_array_index_key(&typed_key.ty(), key.span())?;
         }
         let result_type = match &obj_ty {
             Type::Array(elem) => self.unroll_named_record_elem(*elem.clone()),
@@ -1297,8 +1318,12 @@ impl Checker {
                                     Type::Union(fields.values().cloned().collect())
                                 }
                             }
-                            Type::Array(elem) => *elem.clone(),
+                            Type::Array(elem) => {
+                                self.check_array_index_key(&typed_key.ty(), key.span())?;
+                                *elem.clone()
+                            }
                             Type::FixedArray(elems) => {
+                                self.check_array_index_key(&typed_key.ty(), key.span())?;
                                 if let TypedExpr::IntLit(idx, _, _) = typed_key {
                                     elems.get(idx as usize).cloned().unwrap_or(Type::Null)
                                 } else {
@@ -3847,6 +3872,9 @@ impl Checker {
             }
             _ => obj_ty,
         };
+        if matches!(obj_ty, Type::Array(_) | Type::FixedArray(_)) {
+            self.check_array_index_key(&typed_key.ty(), key.span())?;
+        }
         // A *record* has no vivification (spec §6.1: only absent map levels are created), so a
         // write through a possibly-null record has nowhere to go. Reject it and ask for narrowing.
         if was_nullable && matches!(obj_ty, Type::Object { .. }) {
