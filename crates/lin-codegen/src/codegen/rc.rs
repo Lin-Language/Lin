@@ -287,8 +287,8 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(is_null, cont_bb, check_bb);
         self.builder.position_at_end(check_bb);
         let rc = self.builder.load(i32_ty, ptr, "clsrel_rc").into_int_value();
-        let shared_one = self.builder.int_compare(IntPredicate::SGT, rc, i32_ty.const_int(1, false), "clsrel_gt1");
-        self.builder.conditional_branch(shared_one, dec_bb, slow_bb);
+        let above_one = self.builder.int_compare(IntPredicate::SGT, rc, i32_ty.const_int(1, false), "clsrel_gt1");
+        self.builder.conditional_branch(above_one, dec_bb, slow_bb);
         self.builder.position_at_end(dec_bb);
         let new_rc = self.builder.int_sub(rc, i32_ty.const_int(1, false), "clsrel_new");
         self.builder.store(ptr, new_rc);
