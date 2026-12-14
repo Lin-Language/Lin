@@ -77,6 +77,8 @@ This document specifies the standard library for the Lin language. All modules a
 | [`split`](#split) | `(String, String) -> String[]` | Split by delimiter |
 | [`startsWith`](#startsWith) | `(String, String) -> Boolean` | Test whether string begins with prefix |
 | [`substringBytes`](#substringBytes) | `(String, Int32, Int32) -> String` | Extract a slice by UTF-8 byte offsets |
+| [`stripIndent`](#stripIndent) | `(String) -> String` | Remove the common leading indentation of a multi-line string |
+| [`stripMargin`](#stripMargin) | `(String, String = "\|") -> String` | Remove leading whitespace and a margin marker from each line |
 | [`substring`](#substring) | `(String, Int32, Int32 = length(s)) -> String` | Extract a slice by codepoint indices |
 | [`toLower`](#toLower) | `(String) -> String` | Convert to lowercase |
 | [`toString`](#toString) | `(AnyVal) -> String` | Convert any value to its string representation |
@@ -810,6 +812,44 @@ Returns `true` if `s` begins with `prefix`.
 ```txt
 startsWith("hello", "hel")   // true
 startsWith("hello", "llo")   // false
+```
+
+---
+
+### stripIndent
+
+```txt
+val stripIndent: (s: String) -> String
+```
+
+Removes the common leading indentation from a multi-line string, so a literal can be indented to match the surrounding code. The first line is ignored when computing the indent (it sits right after the opening quote) and has its leading whitespace trimmed. Every later line loses the smallest leading-whitespace width found among the non-blank lines. Whitespace-only lines come out empty. A leading blank line and a trailing whitespace-only line are dropped, so both the "content on the first line" and the "newline after the quote" styles work. Each whitespace character counts as 1 (tabs and spaces are not normalised). An interpolated value containing newlines takes part in the indent calculation.
+
+```txt
+"#...#
+ .....
+ #...#".stripIndent()        // "#...#\n.....\n#...#"
+
+"
+  line one
+    nested
+  line two
+".stripIndent()              // "line one\n  nested\nline two"
+```
+
+---
+
+### stripMargin
+
+```txt
+val stripMargin: (s: String, marker: String = "|") -> String
+```
+
+On each line, removes the leading whitespace and then `marker`, if the line has one; lines without the marker are left unchanged. Because the marker is explicit, content that should start with whitespace is preserved. A leading blank line and a trailing whitespace-only line are dropped, as in `stripIndent`.
+
+```txt
+"#...#
+ |.....
+ |  #..".stripMargin()        // "#...#\n.....\n  #.."
 ```
 
 ---

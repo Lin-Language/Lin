@@ -1,5 +1,5 @@
 import { expect, toBe, test, suite, run } from "std/test"
-import { toString, trim, trimStart, trimEnd, toUpper, toLower, substring, indexOf, lastIndexOf, isBlank, contains, startsWith, endsWith, split, join, replace, replaceAll, repeat, at, lines, codePointAt, fromCodePoints, padStart, padEnd, byteAt, charCode, lengthBytes, substringBytes, fromUtf8 } from "std/string"
+import { toString, trim, trimStart, trimEnd, toUpper, toLower, substring, indexOf, lastIndexOf, isBlank, contains, startsWith, endsWith, split, join, replace, replaceAll, repeat, at, lines, codePointAt, fromCodePoints, padStart, padEnd, byteAt, charCode, lengthBytes, substringBytes, fromUtf8, stripIndent, stripMargin } from "std/string"
 import { map, range, for } from "std/iter"
 import { length, push } from "std/array"
 
@@ -530,6 +530,64 @@ val s = suite("std/string", [
       expect(m2[builtMixed]).toBe(3),
       expect(length(built)).toBe(5),
       expect(length(builtMixed)).toBe(4)
+    ]
+  ),
+
+  test("stripIndent handles the content-on-first-line style", () =>
+    [
+      expect("#...#\n .....\n #...#".stripIndent()).toBe("#...#\n.....\n#...#"),
+      expect("a\n    x\n  y".stripIndent()).toBe("a\n  x\ny")
+    ]
+  ),
+
+  test("stripIndent handles the newline-after-quote style and drops edge blank lines", () =>
+    [
+      expect("\n  line one\n    nested\n  line two\n".stripIndent()).toBe("line one\n  nested\nline two"),
+      expect("\n  a\n  ".stripIndent()).toBe("a")
+    ]
+  ),
+
+  test("stripIndent ignores the first line for the indent and trims its leading whitespace", () =>
+    [
+      expect("   a\n  b\n  c".stripIndent()).toBe("a\nb\nc"),
+      expect("a\n b\n    c".stripIndent()).toBe("a\nb\n   c")
+    ]
+  ),
+
+  test("stripIndent whitespace-only inner lines do not count and come out empty", () =>
+    [
+      expect("a\n    b\n \n    c".stripIndent()).toBe("a\nb\n\nc"),
+      expect("a\n  b\n\n  c".stripIndent()).toBe("a\nb\n\nc")
+    ]
+  ),
+
+  test("stripIndent single-line, empty and tab handling", () =>
+    [
+      expect("  hello".stripIndent()).toBe("hello"),
+      expect("".stripIndent()).toBe(""),
+      expect("x\n\ta\n\t\tb".stripIndent()).toBe("x\na\n\tb"),
+      expect("x\n\ta\n  b".stripIndent()).toBe("x\na\n b")
+    ]
+  ),
+
+  test("stripIndent works on interpolated values", () =>
+    val v = "two"
+    [expect("a\n  one ${v}\n  three".stripIndent()).toBe("a\none two\nthree")]
+  ),
+
+  test("stripMargin removes whitespace and the marker, leaving other lines unchanged", () =>
+    [
+      expect("#...#\n |.....\n |  #..".stripMargin()).toBe("#...#\n.....\n  #.."),
+      expect("a\n  b\n |c".stripMargin()).toBe("a\n  b\nc"),
+      expect("|x".stripMargin()).toBe("x")
+    ]
+  ),
+
+  test("stripMargin accepts a custom marker and drops edge blank lines", () =>
+    [
+      expect("\n  >one\n  >  two\n  ".stripMargin(">")).toBe("one\n  two"),
+      expect("a\n##b".stripMargin("##")).toBe("a\nb"),
+      expect("\n |a\n |b\n".stripMargin()).toBe("a\nb")
     ]
   )
 ])
