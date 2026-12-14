@@ -193,7 +193,7 @@ fn parse_port(s: &str) -> Result<i32, String> {
     s.parse::<i32>().map_err(|_| format!("port out of range: '{s}'"))
 }
 
-/// Parse a URL string. Declared `=> Url | Error`, so (ADR-139) the call passes `Url`'s descriptors
+/// Parse a URL string. Declared `=> Url | Error`, so (PERFORMANCE.md § Runtime-built records) the call passes `Url`'s descriptors
 /// and the result is a boxed sealed `Url` (scheme/userinfo/host/port/path/query/fragment), or the
 /// canonical `{ "type":"error", "message": ... }` value on a syntax violation.
 #[no_mangle]

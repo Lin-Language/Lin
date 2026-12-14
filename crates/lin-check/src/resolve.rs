@@ -68,7 +68,7 @@ fn resolve_type_inner(
             Ok(Type::flatten_union(resolved?))
         }
         TypeExpr::Intersection(operands, span) => {
-            // Record intersection `A & B` (ADR-061): record-only. Each operand must resolve to an
+            // Record intersection `A & B` (ADR-013): record-only. Each operand must resolve to an
             // object/record type; the result is a plain `Type::Object` with the UNION of their
             // fields. A field present in more than one operand must have the SAME type (dedup) or
             // it is a hard error. The result is UNSEALED here exactly like an inline object literal
@@ -112,7 +112,7 @@ fn resolve_type_inner(
         TypeExpr::Object(fields, _span) => {
             // An object type spelled inline (anonymous structural shape, NOT a named record
             // declaration) is UNSEALED. Only the named-type unfold path (`expand_named_body` /
-            // generic `substitute`) seals. See ADR-057.
+            // generic `substitute`) seals. See PERFORMANCE.md § Packed records.
             let mut resolved = IndexMap::new();
             for (key, type_expr) in fields {
                 let ty = resolve_type_inner(type_expr, env, visiting)?;
@@ -124,7 +124,7 @@ fn resolve_type_inner(
             // `{ K: V }` — index-signature form. The key type-expr (which may be a type alias) is
             // resolved here, where aliases are expanded, and dispatches on what it denotes:
             //
-            //   - `String` → a typed index-signature object (ADR-055): a dynamic `{ String: V }`
+            //   - `String` → a typed index-signature object (ADR-026): a dynamic `{ String: V }`
             //     map backed by the hashed `LinMap` at runtime, arbitrary string keys.
             //   - a CLOSED string-literal union (e.g. `DayOfWeek = "Monday" | … | "Sunday"`), or a
             //     single string-literal singleton → SUGAR for a fixed record with one field per
@@ -196,7 +196,7 @@ fn resolve_type_inner(
                 // A QUANTIFIED GENERIC key type-parameter `<K>` in `{ K: V }`. This is NOT spellable
                 // as a free inference var — only a function's own type parameter resolves into this
                 // ≥9001 range (`bind_type_params`). It lets a generic function be parametric over the
-                // map's key type (the `keys` wrapper: `<K, V>(obj: { K: V }): K[]` — ADR-086 revised).
+                // map's key type (the `keys` wrapper: `<K, V>(obj: { K: V }): K[]` — ADR-026 revised).
                 // At each call site `K` binds to the receiver's CONCRETE key type, which was itself
                 // already constrained to String/integer when that map type was built, so no unsound
                 // key escapes. A genuine free inference var (id < 9001) still hits the error below.
@@ -599,16 +599,16 @@ fn resolve_named_cycle(
         // raw handles and prevent accidental Int64↔Ptr confusion; this alias is the prototype shortcut.
         "Ptr" => Ok(Type::Int64),
         "String" => Ok(Type::Str),
-        // `AnyVal` is the dynamic top type (the former `Json` — reset §2.5, ADR-062 successor):
+        // `AnyVal` is the dynamic top type (the former `Json` — reset §2.5, PERFORMANCE.md § Representation is determined by the type successor):
         // a JSON-shaped value whose shape is not statically known. `Json` is retained as a
         // deprecated alias so existing code keeps compiling; both resolve to the same wildcard.
         "AnyVal" => Ok(any_val_type()),
         // `Error` is the conventional error value (spec §20, §24.2.2) and a structural object
-        // alias (ADR-031): an object carrying a `type` discriminant and a `message`. Both the
+        // alias (ADR-004): an object carrying a `type` discriminant and a `message`. Both the
         // async runtime (on a caught thunk fault) and `fromJson` produce this shape — the
         // decode-error value additionally carries `"path"`, which width subtyping permits.
         // Modelled as an Object (not a new `Type` variant) so the ~20 exhaustive `Type` matches
-        // don't change (cf. ADR-029); `is Error` is a field-presence + `"type" == "error"` check.
+        // don't change (cf. ADR-043); `is Error` is a field-presence + `"type" == "error"` check.
         "Error" => Ok(error_type()),
         // Function is an opaque type annotation — any arity is acceptable.
         // Params and ret use TypeVar(u32::MAX) so compat check treats it as accepting any function.
@@ -616,7 +616,7 @@ fn resolve_named_cycle(
         // Iterator without type argument: use Json wildcard element type
         "Iterator" => Ok(Type::Iterator(Box::new(any_val_type()))),
         // Shared without a type argument: Shared<Json>. The opaque shared-mutable-state box
-        // (ADR-029); only the shared/get/set/withLock accessors operate on it.
+        // (ADR-043); only the shared/get/set/withLock accessors operate on it.
         "Shared" => Ok(Type::Shared(Box::new(any_val_type()))),
         // Stream without a type argument: Stream<Json>. The opaque pull-source (streams brief).
         // NOTE: the brief's locked decision was "not spellable in source"; we relaxed that to
@@ -652,7 +652,7 @@ fn resolve_named_cycle(
                     let expanded = expand_named_body(&decl.body.clone(), env, visiting)?;
                     visiting.remove(name);
                     visiting.remove(&key);
-                    // ADR-099 / #163: remember which discriminants the alias really has, so
+                    // PERFORMANCE.md § Nullable sums / #163: remember which discriminants the alias really has, so
                     // a sub-union that still carries `Named(key)` children is not taken for it.
                     if visiting.is_empty() {
                         let _ = Type::register_record_alias(&key, &expanded);
@@ -668,7 +668,7 @@ fn resolve_named_cycle(
                 }
             } else if name == "Number" {
                 // `Number` is a parameter/return CONSTRAINT (a numerically-bounded generic,
-                // ADR-014), not a value type — it only lowers to a bounded var in a function
+                // ADR-008), not a value type — it only lowers to a bounded var in a function
                 // signature. Reaching here means it was used in a binding/other position (e.g.
                 // `val total: Number = 0`), where it has no concrete representation. Point the
                 // user at a concrete family rather than the misleading "Unknown type 'Number'".
@@ -843,7 +843,7 @@ fn substitute(
     }
 }
 
-/// The structural shape of a decode `Error` (ADR-031). An open object with the two stable
+/// The structural shape of a decode `Error` (ADR-028). An open object with the two stable
 /// fields user code can rely on; the runtime value also carries `"path"`, which width
 /// subtyping permits. Used as the second variant of `fromJson`'s `T | Error` result.
 pub fn error_type() -> Type {
@@ -865,7 +865,7 @@ pub fn any_val_type() -> Type {
 
 #[cfg(test)]
 mod sealed_marker_tests {
-    //! Stage 0.5 focused marker tests (ADR-057): prove the `sealed` flag is
+    //! Stage 0.5 focused marker tests (PERFORMANCE.md § Packed records): prove the `sealed` flag is
     //! SET correctly on resolution without affecting behavior. The bulk of run-equivalence is
     //! carried by the full corpus; these pin the marker's value at the seal point.
     use super::*;
@@ -897,7 +897,7 @@ mod sealed_marker_tests {
 
     #[test]
     fn anonymous_object_literal_is_sealed() {
-        // An inline `{ "x": Int32 }` annotation is a packed record (ADR-121); only a function parameter
+        // An inline `{ "x": Int32 }` annotation is a packed record (ADR-025); only a function parameter
         // position stays structural (`Type::open_param`).
         let mut obj_fields = Vec::new();
         obj_fields.push(("x".to_string(), TypeExpr::Named("Int32".to_string(), Span::dummy())));
@@ -929,7 +929,7 @@ mod sealed_marker_tests {
 
     #[test]
     fn intersection_merges_record_fields_sealed() {
-        // `{ "a": Int32 } & { "b": Int32 }` resolves to a Type::Object with BOTH fields, SEALED (ADR-121).
+        // `{ "a": Int32 } & { "b": Int32 }` resolves to a Type::Object with BOTH fields, SEALED (ADR-025).
         let te = TypeExpr::Intersection(
             vec![obj_te(&[("a", "Int32")]), obj_te(&[("b", "Int32")])],
             Span::dummy(),

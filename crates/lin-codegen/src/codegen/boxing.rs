@@ -192,7 +192,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// A union-typed result whose VALUE is not a boxed `TaggedVal*` but a raw representation: a sum
-    /// type or its nullable form (a raw `*SumNode`, ADR-099) or a nullable sealed record.
+    /// type or its nullable form (a raw `*SumNode`, PERFORMANCE.md § Nullable sums) or a nullable sealed record.
     pub(crate) fn raw_union_repr_result(ty: &Type) -> bool {
         Self::is_sum_type(ty) || Self::nullable_sum_type(ty).is_some() || Self::nullable_sealed_record_type(ty).is_some()
     }
@@ -283,7 +283,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.box_map, &[val.into()], "boxmap_obj")
                     .try_as_basic_value().unwrap_basic()
             }
-            // Typed index-signature map (`{ K: V }`, ADR-055 + numeric-key): box the LinMap* as TAG_MAP.
+            // Typed index-signature map (`{ K: V }`, ADR-026 + numeric-key): box the LinMap* as TAG_MAP.
             Type::Map { .. } => {
                 self.builder.call(self.rt.box_map, &[val.into()], "boxmap")
                     .try_as_basic_value().unwrap_basic()
@@ -333,7 +333,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.box_map, &[map.into()], "boxsummap")
                     .try_as_basic_value().unwrap_basic()
             }
-            // ADR-099: a `S | Null` value (flattened or nested) is a raw nullable `*SumNode`: null
+            // PERFORMANCE.md § Nullable sums: a `S | Null` value (flattened or nested) is a raw nullable `*SumNode`: null
             // box, or a fresh materialized map box.
             Type::Union(_) if Self::nullable_sum_type(val_ty).is_some() && val.is_pointer_value() => {
                 let sum_ty = Self::nullable_sum_type(val_ty).unwrap();
@@ -430,7 +430,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// A static type whose runtime value may be any boxed value: `AnyVal`, an unresolved type variable
     /// (after monomorphisation, a dynamic box), or a union with such a member (`AnyVal | Int32`). A
-    /// conversion out of one to a concrete type is checked (ADR-143); a narrowing out of an ordinary
+    /// conversion out of one to a concrete type is checked (ADR-009); a narrowing out of an ordinary
     /// union is not, because the checker proved the member.
     pub(crate) fn is_dynamic_source(ty: &Type) -> bool {
         match ty {
@@ -440,7 +440,7 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// The checked `AnyVal` -> concrete boundary (ADR-143, #536): before a boxed `AnyVal` value is
+    /// The checked `AnyVal` -> concrete boundary (ADR-009, #536): before a boxed `AnyVal` value is
     /// unboxed / projected into a slot of the concrete type `to_ty`, test that its runtime kind
     /// matches. The target's primary tag is tested inline; any other tag calls the cold
     /// `lin_anyval_expect`, which accepts the other valid encodings (an integer of another width that
@@ -469,7 +469,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Str | Type::StrLit(_) => (11, Some(TAG_STR)),
             Type::Array(_) | Type::FixedArray(_) => (12, Some(TAG_ARRAY)),
             // A map with a type-variable key is the tag-aware `keys`/`values`/`entries` bridge
-            // (ADR-090): a non-object reads as empty there, so it is not a kind error.
+            // (ADR-026): a non-object reads as empty there, so it is not a kind error.
             Type::Map { key, .. } if matches!(**key, Type::TypeVar(_)) => return,
             Type::Object { .. } | Type::Map { .. } => (13, Some(TAG_MAP)),
             Type::Function { .. } => (14, Some(TAG_FUNCTION)),
@@ -654,7 +654,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.unbox_ptr, &[ptr_val.into()], "uptr")
                     .try_as_basic_value().unwrap_basic()
             }
-            // ADR-099: a boxed value read at `S | Null` is PROJECTED into a raw nullable `*SumNode`
+            // PERFORMANCE.md § Nullable sums: a boxed value read at `S | Null` is PROJECTED into a raw nullable `*SumNode`
             // (a fresh +1 node, or null) — the type-determined representation.
             Type::Union(_) if Self::nullable_sum_type(target_ty).is_some() => {
                 let sum_ty = Self::nullable_sum_type(target_ty).unwrap();
@@ -1010,7 +1010,7 @@ impl<'ctx> Codegen<'ctx> {
                 // so the TAG_RECORD arm uses const-offset GEP instead of descriptor walk.
                 self.sealed_project_from_hint(tagged, &Type::TypeVar(u32::MAX), &fields, Some(&fields))
             }
-            // Typed index-signature map (`{ String: T }`, ADR-055): a `m[k]` whose value type is
+            // Typed index-signature map (`{ String: T }`, ADR-026): a `m[k]` whose value type is
             // itself a Map is boxed as TAG_MAP. Unbox the payload back to the raw `LinMap*` so a
             // nested store (`m[a][b] = v`) and a chained read both operate on the SHARED inner
             // container, not on the TaggedVal box (which a missing arm here would leak through,
@@ -1023,7 +1023,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) | Type::Function { .. } | Type::Map { .. } => {
                 self.builder.call(self.rt.unbox_ptr, &[ptr.into()], "ir_uptr").try_as_basic_value().unwrap_basic()
             }
-            // ADR-099: a (borrowed) box read at `S | Null` is PROJECTED into a raw nullable
+            // PERFORMANCE.md § Nullable sums: a (borrowed) box read at `S | Null` is PROJECTED into a raw nullable
             // `*SumNode` — a fresh +1 node, or null — the type-determined representation.
             Type::Union(_) if Self::nullable_sum_type(ty).is_some() => {
                 let sum_ty = Self::nullable_sum_type(ty).unwrap();

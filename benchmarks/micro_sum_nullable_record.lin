@@ -1,6 +1,6 @@
 // Micro: a recursive sum whose variants carry a nullable RECORD field (`Meta | Null`, issue #87
-// stage 3, ADR-101). Builds a depth-20 binary tree (1M leaves), half the nodes with a `Meta`, and
-// sums it, reading the record through the narrowed variant. Before ADR-101 the nullable record
+// stage 3, PERFORMANCE.md § Nullable record fields in sums). Builds a depth-20 binary tree (1M leaves), half the nodes with a `Meta`, and
+// sums it, reading the record through the narrowed variant. Before nullable record fields in sums were unboxed (PERFORMANCE.md § Nullable record fields in sums) the nullable record
 // field made the whole sum a boxed union (every node a string-keyed map).
 import { print } from "std/io"
 type Meta = { "line": Int32, "col": Int32 }

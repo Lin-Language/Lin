@@ -13,7 +13,7 @@ source.lin
   └─ lin-check     Type checker    Module → TypedModule
   └─ lin-ir        Lowering        TypedModule → LinModule (flat 3-address IR)
        └─ liveness Liveness        backwards dataflow → per-instruction live sets
-       └─ rc_insert ownership      LinModule → LinModule (retain/release derived from liveness; always on, ADR-126)
+       └─ rc_insert ownership      LinModule → LinModule (retain/release derived from liveness; always on, PERFORMANCE.md § Ownership insertion)
        └─ rc_elide RC elision      LinModule → LinModule (paired Retain/Release removed)
   └─ lin-codegen   LLVM backend    LinModule → LLVM IR (via inkwell)
        └─ O2 passes                LLVM IR → optimised LLVM IR
@@ -31,8 +31,8 @@ The lexer produces a flat `Vec<Token>` from source text. Each token carries a `S
 
 Key behaviours:
 - Synthetic `Indent` / `Dedent` tokens track block boundaries at two-space level changes.
-- Indentation synthesis is suppressed inside balanced `{ }`, `( )`, `[ ]` — allowing multi-line object literals and function arguments without spurious block tokens (ADR-003).
-- `InterpString(Vec<InterpPart>)` is a single compound token whose `Expr` parts each carry their own sub-token stream; the parser recurses into them (ADR-004).
+- Indentation synthesis is suppressed inside balanced `{ }`, `( )`, `[ ]` — allowing multi-line object literals and function arguments without spurious block tokens (ADR-001).
+- `InterpString(Vec<InterpPart>)` is a single compound token whose `Expr` parts each carry their own sub-token stream; the parser recurses into them (§ String interpolation token).
 
 ---
 
@@ -105,7 +105,7 @@ TypedExpr::IntLit(i64, Type, Span)
          | Function { params, body, ret_type, captures, span }
          | MakeObject { fields, spreads, computed_fields, order, ty, span }
                                                          -- computed_fields: `[k]: v` entries (maps only);
-                                                         -- order: entries in source order (ADR-092)
+                                                         -- order: entries in source order (ADR-027)
          | MakeArray { elements, ty, span }
          | Index { object, key, result_type, span }
          | IndexSet { object, key, value, span }          -- arr[i] = v / obj[k] = v
@@ -121,7 +121,7 @@ Variables are **slot-indexed** rather than name-indexed. `LocalGet { slot }` ref
 
 ### Key checker passes
 
-The `Checker` is one `impl` split across a `checker/` module tree by concern: `checker/mod.rs` (struct + `check_module` + module-level passes), `stmt.rs`, `expr.rs` (expression inference), `ops.rs` (binary/unary), `call.rs`, `function.rs`, `pattern.rs`, `intrinsics.rs`, `helpers.rs` (free functions), `thread_globals.rs` (the ADR-144 check that a function run on another thread reaches no shared mutable module state). The passes below cross-cut those files.
+The `Checker` is one `impl` split across a `checker/` module tree by concern: `checker/mod.rs` (struct + `check_module` + module-level passes), `stmt.rs`, `expr.rs` (expression inference), `ops.rs` (binary/unary), `call.rs`, `function.rs`, `pattern.rs`, `intrinsics.rs`, `helpers.rs` (free functions), `thread_globals.rs` (the ADR-042 check that a function run on another thread reaches no shared mutable module state). The passes below cross-cut those files.
 
 | Pass | Where | What |
 |------|-------|-------|
@@ -129,7 +129,7 @@ The `Checker` is one `impl` split across a `checker/` module tree by concern: `c
 | Bidirectional inference | `checker/expr.rs` | `check(expr, expected)` pushes types down; `infer(expr) → Type` synthesises bottom-up |
 | Numeric widening | `widen.rs` | Binary ops emit a `Coerce` node when one operand needs widening |
 | Structural compatibility | `compat.rs` | `is_compatible(value_ty, target_ty)` — used for assignments, call-site checking |
-| Flow-sensitive narrowing | `checker/expr.rs` | After `is`/`has` tests, refines union types in true branches; a literal-type test narrows `String`/`Int32` to the literal(s) (ADR-128) |
+| Flow-sensitive narrowing | `checker/expr.rs` | After `is`/`has` tests, refines union types in true branches; a literal-type test narrows `String`/`Int32` to the literal(s) (ADR-010) |
 | Exhaustiveness checking | `exhaustiveness.rs` | Maranget matrix-decomposition algorithm; produces a counterexample witness if non-exhaustive |
 | TypeVar zonking | `zonk.rs` | Post-inference walk that replaces all solved `TypeVar(id)` with their concrete types; unsolved vars are errors |
 | Closure analysis | `checker/function.rs` | Identifies free variables; mutable `var` captures become heap cells (`is_mutable: true`) |
@@ -148,7 +148,7 @@ For undefined variables, the checker computes the Wagner-Fischer edit distance b
   <sha256(source)>.sig      -- bincode-serialised ModuleSignature
 ```
 
-Every cache file starts with a stamp (magic + `CACHE_FORMAT_VERSION` + compiler version + compiler fingerprint); a mismatched stamp is a cache miss. `CACHE_FORMAT_VERSION` is bumped whenever a serialised type changes shape (bincode is not self-describing) — it is currently 15 (v15: `Type::Named` carries a module-qualified declaration id and `TypedModule`/`ModuleSignature` gained `module_tag` and `decls`, ADR-107; v12/v13: `TypedModule.sum_aliases`, the sum aliases a module registered, which a cache hit re-registers; ADR-100; v14: the list also holds the module's sealed record aliases, ADR-101). The compiler fingerprint (`LIN_COMPILER_FINGERPRINT`, hashed by `lin-compile/build.rs` over the `.rs` sources and `Cargo.toml` of the six crates lin-common, lin-lex, lin-parse, lin-check, lin-ir and lin-compile, the `stdlib/*.lin` sources (dot-directories such as `stdlib/.lin-cache` are skipped), the workspace `Cargo.toml`, and `Cargo.lock`) is also folded into the cache key and stamp, so any ordinary compiler or stdlib change invalidates old caches automatically (issue #138). A module's cache key is its source, the resolved-signature hashes of its imports and its identity tag (ADR-107: a hash of its path relative to the entry module's directory). The tag does not depend on the source text, so editing only a comment in a module changes that module's own key but leaves every dependent's key alone (the signature hash is unchanged).
+Every cache file starts with a stamp (magic + `CACHE_FORMAT_VERSION` + compiler version + compiler fingerprint); a mismatched stamp is a cache miss. `CACHE_FORMAT_VERSION` is bumped whenever a serialised type changes shape (bincode is not self-describing) — it is currently 15 (v15: `Type::Named` carries a module-qualified declaration id and `TypedModule`/`ModuleSignature` gained `module_tag` and `decls`, § Declaration identity; v12/v13: `TypedModule.sum_aliases`, the sum aliases a module registered, which a cache hit re-registers; PERFORMANCE.md § Nullable sum children; v14: the list also holds the module's sealed record aliases, PERFORMANCE.md § Nullable record fields in sums). The compiler fingerprint (`LIN_COMPILER_FINGERPRINT`, hashed by `lin-compile/build.rs` over the `.rs` sources and `Cargo.toml` of the six crates lin-common, lin-lex, lin-parse, lin-check, lin-ir and lin-compile, the `stdlib/*.lin` sources (dot-directories such as `stdlib/.lin-cache` are skipped), the workspace `Cargo.toml`, and `Cargo.lock`) is also folded into the cache key and stamp, so any ordinary compiler or stdlib change invalidates old caches automatically (issue #138). A module's cache key is its source, the resolved-signature hashes of its imports and its identity tag (§ Declaration identity: a hash of its path relative to the entry module's directory). The tag does not depend on the source text, so editing only a comment in a module changes that module's own key but leaves every dependent's key alone (the signature hash is unchanged).
 
 A `ModuleSignature` is just the exported `name → Type` map. Dependents only need the signature to verify their own usage; if the signature is unchanged after a source edit, dependents are not re-checked even if the implementation changed (analogous to Haskell `.hi` files).
 
@@ -196,7 +196,7 @@ GlobalValGet / GlobalValSet { ... }                -- top-level non-fn val slots
 MakeCell / CellGet / CellSet { ... }               -- heap cells for mutable `var` captures
 Retain { val, ty }
 Release { val, ty }
-IsType { dst, val, ty }                            -- tag test; a literal type (`is "r"`, `is StopId`) is lowered to value compares instead (ADR-128)
+IsType { dst, val, ty }                            -- tag test; a literal type (`is "r"`, `is StopId`) is lowered to value compares instead (ADR-010)
 HasPattern { dst, val, pattern: HasDesc }
 Box { dst, val, ty }
 Unbox { dst, val, result_ty }
@@ -226,7 +226,7 @@ Unreachable
 - Nested `Function` nodes → lifted into new `LinFunction`s; the outer function emits `MakeClosure`. Captured `var` bindings become heap cells (`MakeCell`/`CellGet`/`CellSet`).
 - `StringInterp` → a chain of `CallIntrinsic(ToString)` + `CallIntrinsic(StringConcat)` instructions.
 
-The lowerer emits no reference counting: no `Retain`, `Release`, `CloneBox` or guarded shell free (a `debug_assert` in `FuncBuilder::emit` enforces it). Every reference count in the program is placed by the ownership pass below (ADR-126).
+The lowerer emits no reference counting: no `Retain`, `Release`, `CloneBox` or guarded shell free (a `debug_assert` in `FuncBuilder::emit` enforces it). Every reference count in the program is placed by the ownership pass below (PERFORMANCE.md § Ownership insertion).
 
 ### Liveness analysis (`liveness.rs`)
 
@@ -239,21 +239,26 @@ live_out[b] = ∪ { live_in[s] | s ∈ successors(b) }
 
 Iterated to fixpoint. Also computes per-instruction `live_before` sets (live set immediately before each instruction) used by the RC elision pass.
 
-### Ownership insertion pass (`rc_insert.rs`, ADR-126)
+### Ownership insertion pass (`rc_insert.rs`, PERFORMANCE.md § Ownership insertion)
 
-Derives `Retain`/`Release` from two per-instruction facts instead of the lowerer's scope frames: what each *definition* gives the function (`Owned` +1, `View(parent)`, `Stable`, `RetainAtDef`, `Phi`, `Immortal`) and what each *use* does to its operand (`Borrow` or `Consume`). Per alias class (`Copy`/`Bind`/identity `Coerce` share one count) the rule is Perceus: an owning class holds one token exactly while it is live; a consume that is not the last use retains first, the last use moves the token, a borrow-only last use is followed by a release, and a class that dies on one arm is released on that edge (edges are split when the target has other predecessors). A view (a `FieldGet`/`Index` result) stays valid because every use of it is also a use of its parent; a view live across a call or store pins its own reference at the read. Conversions are taken from `conv::convert` (a fresh unbox or projection is an owned result, a borrowed unbox is pinned, an alias `Box` of a string/array/map whose uses are all borrows keeps its payload alive until the shell is freed). Self tail calls are modelled (a tail argument is a consume marked `fresh`, a passed-through parameter costs nothing), and a borrowed union read keeps its container alive until its last use. Boxed unions (`TaggedVal*`) are classes too (ADR-126 stage 9d): each holds a 16-byte shell and a payload reference (an owned call result / clone / scalar box holds both, an alias box of a string / array / map holds the shell only and keeps its payload class alive, a parameter or slot read holds neither); an array element store takes the payload only, a return / phi edge / cell / closure capture takes the whole box (the last use of an owner moves it, an alias box is retained first, anything else is cloned and the operand redirected). `box_shell` resolves guarded frees against a call result when the callee provably cannot hand back its union argument (an indirect call: when no function of the program, imports included, can); the same facts decide whether a call result is an owned class. The pass is the sole source of RC (ADR-126, stage 9 items 8-9): the lowerer emits none, so its derivation is the only one. A class the pass leaves *untaken* (a def or use outside its tables) would get no RC at all, so compiling it is an internal compiler error that names the function, the value's type and the reason. It is a compile error of that file (`CompileError::Internal`), not a panic, so `lin test` still runs and reports the other files. `LIN_RC_INSERT_STATS=1` is diagnostics only: it prints the counts first, and the compilation still fails. `LIN_RC_INSERT_FORCE_UNTAKEN=<substr>` treats every class of the matching functions as untaken, which is how the tests exercise that path. `scripts/rc-untaken-check.sh` reads those counts over the corpus CI runs the RC verifiers on, plus every benchmark, compare workload, example project, docs-site program and the inline programs of `crates/lin/tests/integration.rs` (extracted by `scripts/extract-inline-programs.py`), and fails when any class is untaken, naming each reason (a CI step). `LIN_RC_INSERT_WHY=bad` prints an `[rc-bad]` line per untaken class (function, reason, type) to locate one. A boxed union read out of a container (`Index`, `FieldGet`, sealed/boxed array field reads) is borrowed. When a function's first analysis leaves a class untaken, the pass re-runs it once with each such read materialised by a `CloneBox` into an owned box of its own, the lowerer's old "own a union read" step (`materialize_union_reads`). A boxed union read of a mutable variable (a `CellGet`, or a `GlobalValGet` of a mutable module slot) is always materialised, since any assignment of the variable frees the box it points at; `rc_elide` removes the clones no such assignment can reach. It runs after `repr::run` and before `rc_elide`, always on (there is no opt-out); `LIN_RC_INSERT_STATS=1` reports taken classes and why the rest were not, `LIN_DUMP_FINAL_IR=<fn>` prints the final IR, and `LIN_RC_INSERT_{ONLY,SKIP,CLASSES,DUMP}` bisect a miscompile to a function and a class. The exact verifier (`LIN_VERIFY_RC=exact`) checks its output.
+Derives `Retain`/`Release` from two per-instruction facts instead of the lowerer's scope frames: what each *definition* gives the function (`Owned` +1, `View(parent)`, `Stable`, `RetainAtDef`, `Phi`, `Immortal`) and what each *use* does to its operand (`Borrow` or `Consume`). Per alias class (`Copy`/`Bind`/identity `Coerce` share one count) the rule is Perceus: an owning class holds one token exactly while it is live; a consume that is not the last use retains first, the last use moves the token, a borrow-only last use is followed by a release, and a class that dies on one arm is released on that edge (edges are split when the target has other predecessors). A view (a `FieldGet`/`Index` result) stays valid because every use of it is also a use of its parent; a view live across a call or store pins its own reference at the read. Conversions are taken from `conv::convert` (a fresh unbox or projection is an owned result, a borrowed unbox is pinned, an alias `Box` of a string/array/map whose uses are all borrows keeps its payload alive until the shell is freed). Self tail calls are modelled (a tail argument is a consume marked `fresh`, a passed-through parameter costs nothing), and a borrowed union read keeps its container alive until its last use. Boxed unions (`TaggedVal*`) are classes too: each holds a 16-byte shell and a payload reference (an owned call result / clone / scalar box holds both, an alias box of a string / array / map holds the shell only and keeps its payload class alive, a parameter or slot read holds neither); an array element store takes the payload only, a return / phi edge / cell / closure capture takes the whole box (the last use of an owner moves it, an alias box is retained first, anything else is cloned and the operand redirected). `box_shell` resolves guarded frees against a call result when the callee provably cannot hand back its union argument (an indirect call: when no function of the program, imports included, can); the same facts decide whether a call result is an owned class. The pass is the sole source of RC (PERFORMANCE.md § Ownership insertion, stage 9 items 8-9): the lowerer emits none, so its derivation is the only one. A class the pass leaves *untaken* (a def or use outside its tables) would get no RC at all, so compiling it is an internal compiler error that names the function, the value's type and the reason. It is a compile error of that file (`CompileError::Internal`), not a panic, so `lin test` still runs and reports the other files. `LIN_RC_INSERT_STATS=1` is diagnostics only: it prints the counts first, and the compilation still fails. `LIN_RC_INSERT_FORCE_UNTAKEN=<substr>` treats every class of the matching functions as untaken, which is how the tests exercise that path. `scripts/rc-untaken-check.sh` reads those counts over the corpus CI runs the RC verifiers on, plus every benchmark, compare workload, example project, docs-site program and the inline programs of `crates/lin/tests/integration.rs` (extracted by `scripts/extract-inline-programs.py`), and fails when any class is untaken, naming each reason (a CI step). `LIN_RC_INSERT_WHY=bad` prints an `[rc-bad]` line per untaken class (function, reason, type) to locate one. A boxed union read out of a container (`Index`, `FieldGet`, sealed/boxed array field reads) is borrowed. When a function's first analysis leaves a class untaken, the pass re-runs it once with each such read materialised by a `CloneBox` into an owned box of its own, the lowerer's old "own a union read" step (`materialize_union_reads`). A boxed union read of a mutable variable (a `CellGet`, or a `GlobalValGet` of a mutable module slot) is always materialised, since any assignment of the variable frees the box it points at; `rc_elide` removes the clones no such assignment can reach. It runs after `repr::run` and before `rc_elide`, always on (there is no opt-out); `LIN_RC_INSERT_STATS=1` reports taken classes and why the rest were not, `LIN_DUMP_FINAL_IR=<fn>` prints the final IR, and `LIN_RC_INSERT_{ONLY,SKIP,CLASSES,DUMP}` bisect a miscompile to a function and a class. The exact verifier (`LIN_VERIFY_RC=exact`) checks its output.
+
+**When a borrowed view stays valid.** A borrowed read stays valid until a write that may reach its container: an
+aliased store, a cell or slot store, a call not proven heap-pure, or an intrinsic given the container at `Inout`/`Own`
+or given code to run (`Parallel` and `Race` excepted, and a non-escaping local container is never reached). `rc_insert`,
+`rc_elide` and `rc_exact` must all apply this same definition.
+
+**Two freshness predicates.** `box_shell::allocates_fresh_result` answers pointer identity (may the result be the
+caller's argument?), for the `*IfDistinct` guards; `result_is_own_reference` answers ownership. They must stay
+separate: `StreamReduce` may return its `init` argument, so it is outside the first but inside the second.
 
 ### RC elision pass (`rc_elide.rs`)
 
-Implements a conservative approximation of Perceus (Reinking et al., PLDI 2021):
-
-For each `Retain(t)` in a block, search forward for its matched `Release(t)`. If the path between them contains no call, heap allocation (`MakeObject`, `MakeArray`, `MakeClosure`), or another `Release(t)`, both instructions are removed — the value was never shared across a potential reuse point, so the retain/release pair was a no-op.
-
-Only types that participate in RC (`Str`, `Array`, `Object`, `Function`) are candidates.
+Removes `Retain(t)`/`Release(t)` pairs that protect nothing: the path between them (followed along the post-dominator chain) contains no interfering instruction. Interference is judged per container: a write interferes only when it may reach `t`'s container (`read_parent`); a call interferes unless its parameter conventions (`Borrow`/`Inout`, threaded across modules) show it cannot take or free `t`; any other `Release` counts as interference, because releasing a parent can free the value the pair protects. Every refcounted representation is a candidate.
 
 ---
 
-### Immutability inference (`immut.rs`, ADR-146)
+### Immutability inference (`immut.rs`, PERFORMANCE.md § Immutability inference)
 
 A whole-program analysis, run once every module is lowered and before the pass pipeline (`immutability_facts` in `lin-compile`): which record layouts can no instruction of the program write a field of after construction. The result (`immut::Facts`, on `LinModule::immutable`) is read by the ownership passes, by `redundant_read` and by `copy`.
 
@@ -270,7 +275,7 @@ Consumers:
 
 Flags: `LIN_IMMUT_REPORT=1` lists every layout that is not immutable with the first write that reaches it (reason, module, line, function), and every immutable all-scalar layout. `LIN_NO_IMMUT=1` turns the analysis and its consumers off. `LIN_VERIFY_IMMUT=1` is the run-time verifier (see the safety nets below); only the values `1` and `force` turn it on.
 
-### Copy records (`copy.rs`, ADR-147)
+### Copy records (`copy.rs`, PERFORMANCE.md § Copy records)
 
 A record layout the program never writes behaves the same under value and reference semantics, so a temp of it need not be a counted reference to a heap object. `lin_ir::copy` runs once the immutability facts are known, over every module of the program together and before ownership insertion, and gives such temps `Repr::Copy(layout)`: storage private to the function that holds the object's bytes.
 
@@ -284,7 +289,7 @@ A record layout the program never writes behaves the same under value and refere
 
 `LIN_COPY_REPORT=1` prints, per function, each value of an eligible layout and whether it is held by value, with the first use that keeps it a reference. `LIN_NO_COPY=1` turns the pass off (`LIN_NO_IMMUT=1` does too).
 
-### Literal unions (`lit_erase.rs`, ADR-148)
+### Literal unions (`lit_erase.rs`, PERFORMANCE.md § Literal-union erasure)
 
 A union made only of integer literals (`type DayOfWeek = 0 | 1 | ... | 6`) or only of string literals (`type Kind = "num" | "op"`) is held as a plain `Int32` / `String`. `lit_erase::erase_int_lit_unions` rewrites every such type in the typed IR of the entry module and of every import, after type checking and before monomorphization and lowering; nothing downstream sees the union. The `fromJson` target, `is`/`has` pattern types and `Map` key types keep the declared union (validation and the dense integer-key layout depend on it). A read out of a union-typed receiver keeps its union result and is wrapped in an explicit `Coerce` to the erased type. `LIN_NO_LIT_ERASE=1` disables the pass (used for A/B builds and the `literal_unions` tests).
 
@@ -341,13 +346,15 @@ The old `TypedExpr`-direct backend kept a per-slot `SlotStorage` map. On the IR 
 
 Pure (non-capturing) functions are compiled as top-level LLVM functions. Closures are compiled with an implicit first parameter `env_ptr: ptr` that points to a heap-allocated struct containing captured values. At call sites, the callee is called as `callee(env_ptr, args...)`.
 
-For mutual recursion, top-level named functions are forward-declared before their bodies are compiled (matching ADR-012).
+For mutual recursion, top-level named functions are forward-declared before their bodies are compiled (matching ADR-024).
+
+Every `alloca` goes in the function's entry block (`entry_block_alloca`). An alloca emitted in a loop body or an inlined body allocates stack on every iteration and overflows long loops; this has happened more than once.
 
 ### Tail-call optimisation
 
-The checker marks direct self-recursive tail calls, and the lowering pass emits a `TailCall { args }` terminator for them. When a function contains any `TailCall`, codegen allocates one alloca per parameter in the entry block, stores the incoming params, and creates a `tco_loop` header that loads the params back into temps. `TailCall` lowers to: evaluate the arg temps → store into the param allocas → branch to the header. No trampoline is needed. Mutual TCO is not implemented (ADR-016).
+The checker marks direct self-recursive tail calls, and the lowering pass emits a `TailCall { args }` terminator for them. When a function contains any `TailCall`, codegen allocates one alloca per parameter in the entry block, stores the incoming params, and creates a `tco_loop` header that loads the params back into temps. `TailCall` lowers to: evaluate the arg temps → store into the param allocas → branch to the header. No trampoline is needed. Mutual TCO is not implemented (PERFORMANCE.md § Tail calls).
 
-Ownership across the back-edge follows `rc_insert`'s protocol and nothing else. Only the slots in `LinFunction::tco_exact_slots` (parameters whose class the pass takes) get a `tco_owns` flag. At a `TailCall`, a passed-through parameter is skipped. For any other owned slot the old value is released if the flag says the loop owns it, the new value is stored, and the flag is set to whether the argument is listed in `TailCall::fresh` (it carries its own +1). At loop exit an owned slot is released. A slot outside `tco_exact_slots` (a scalar, an immortal value) has no TCO ownership. The pre-ADR-126 heuristic, with its entry-pointer and new-pointer alias guards for slots the pass did not take, is gone.
+Ownership across the back-edge follows `rc_insert`'s protocol and nothing else. Only the slots in `LinFunction::tco_exact_slots` (parameters whose class the pass takes) get a `tco_owns` flag. At a `TailCall`, a passed-through parameter is skipped. For any other owned slot the old value is released if the flag says the loop owns it, the new value is stored, and the flag is set to whether the argument is listed in `TailCall::fresh` (it carries its own +1). At loop exit an owned slot is released. A slot outside `tco_exact_slots` (a scalar, an immortal value) has no TCO ownership. The pre-PERFORMANCE.md § Ownership insertion heuristic, with its entry-pointer and new-pointer alias guards for slots the pass did not take, is gone.
 
 ### Union types and tagged dispatch
 
@@ -406,7 +413,7 @@ Heap values use **reference counting**. The refcount is stored as the first `u32
 
 Strings, arrays, and objects each have type-specific `*_release` functions that decrement the refcount, free the struct if zero, and recursively release nested values. Each `*_release` carries a debug-only `debug_assert!(refcount > 0)` underflow guard so a double-release shows up as a diagnosable panic under debug/ASan builds (no release-build cost).
 
-**Cached scalar boxes.** Boxing a scalar (`lin_box_int32`/`_int64`/`_bool`) is on the hot path of every map/filter/reduce callback. Small integers (`[-128, 1024)`) and booleans are pre-allocated as immutable `static` `TaggedVal`s; `lin_box_*` returns a pointer into that table instead of calling the allocator, and `lin_tagged_release` skips any pointer that lies inside the table (CPython-style interning). This eliminates roughly one `malloc` per element in numeric pipelines.
+**Cached scalar boxes.** Boxing a scalar (`lin_box_int32`/`_int64`/`_bool`) is on the hot path of every map/filter/reduce callback. Small integers (`[-128, 65536)`) and booleans are pre-allocated as immutable `static` `TaggedVal`s; `lin_box_*` returns a pointer into that table instead of calling the allocator, and `lin_tagged_release` skips any pointer that lies inside the table (CPython-style interning). This eliminates roughly one `malloc` per element in numeric pipelines.
 
 ### Data structures
 
@@ -544,7 +551,7 @@ lin_rc_release(ptr: *u32, size: usize, align: usize) -> void
 
 ## Stage 7 — Linking
 
-After codegen emits a `.o` object file, `lin-compile` links it with the runtime into a standalone native binary, via one of two paths (ADR-089, `crates/lin-compile/src/toolchain.rs`):
+After codegen emits a `.o` object file, `lin-compile` links it with the runtime into a standalone native binary, via one of two paths (§ Bundled linker, `crates/lin-compile/src/toolchain.rs`):
 
 - **Bundled toolchain (Linux)** — when a `toolchain/` directory sits next to the `lin` executable (or `LIN_TOOLCHAIN_DIR` names one) and `lin` was built with the `embedded-lld` feature, LLD's ELF driver — linked into `lin` itself, from the same LLVM 22 used for codegen — runs as `lin __lin-lld …` and links the object with the toolchain's musl `liblin_runtime.a`, musl `libc.a`, `libunwind.a` and crt objects into a fully static executable. No system C compiler or linker is involved. The toolchain's `STAMP` must equal `lin __toolchain-stamp` (Lin version + runtime source hash) or it is not used. Release builds ship this toolchain; `scripts/build-toolchain.sh` assembles it.
 - **System `cc`** — otherwise (always on macOS; on Linux for `import foreign` programs, coverage/PGO builds, an explicit `LIN_RUNTIME_LIB`, or `LIN_LINKER=system`), `lin-compile` invokes `cc` to link with the host `liblin_runtime.a`, found next to the executable or by searching the standard cargo target directories (`target/debug/`, `target/release/`, etc.).
@@ -615,19 +622,19 @@ pub struct CompileOptions {
 
 Three tools exist to catch the representation/ownership bug class (a value changing physical form at a boundary, with one side getting the conversion or the ownership wrong):
 
-- **Boundary fuzzer** (`crates/lin/tests/boundary_fuzz.rs`). Generates programs that push a value of a random type through a random chain of identity crossings (call, generic call, closure, array/map/record store-and-read, `var`, captured `var`, `if` merge, self tail call, `map`/`filter`/`reduce`) and checks: (1) the output equals the chain-free program's, (3) `LIN_NO_OPT=1` prints the same, (4) the chain builds under `LIN_VERIFY_RC=strict` (run the suite with `LIN_SANITIZE=address` for ASan), (5) the per-repetition growth of live allocations (the same binary run with 1 and 4 repetitions, so one-time lazy initialisation cancels) equals the chain-free program's, (6) writing through the result is visible through the original. `cargo test -p lin --test boundary_fuzz` is the fixed-seed smoke run (also in CI); `scripts/fuzz-boundaries.sh [count] [start]` is the long run. Pairs known to be broken on master are listed in `KNOWN_LEAKS` (now empty: #290 and #292 are fixed, ADR-114/115) / `KNOWN_CRASHES` (the #289/#291 copy-semantics pairs) at the top of the test and are skipped; shrink those tables as they are fixed.
+- **Boundary fuzzer** (`crates/lin/tests/boundary_fuzz.rs`). Generates programs that push a value of a random type through a random chain of identity crossings (call, generic call, closure, array/map/record store-and-read, `var`, captured `var`, `if` merge, self tail call, `map`/`filter`/`reduce`) and checks: (1) the output equals the chain-free program's, (3) `LIN_NO_OPT=1` prints the same, (4) the chain builds under `LIN_VERIFY_RC=strict` (run the suite with `LIN_SANITIZE=address` for ASan), (5) the per-repetition growth of live allocations (the same binary run with 1 and 4 repetitions, so one-time lazy initialisation cancels) equals the chain-free program's, (6) writing through the result is visible through the original. `cargo test -p lin --test boundary_fuzz` is the fixed-seed smoke run (also in CI); `scripts/fuzz-boundaries.sh [count] [start]` is the long run. Pairs known to be broken on master are listed in `KNOWN_LEAKS` (now empty: #290 and #292 are fixed, PERFORMANCE.md § Captured var cells and § Exact ownership verifier) / `KNOWN_CRASHES` (the #289/#291 copy-semantics pairs) at the top of the test and are skipped; shrink those tables as they are fixed.
 - **Leak-count oracle** (`lin-runtime` feature `leak-count`, `scripts/build-leakcount-runtime.sh`). A counting global allocator that prints `LEAK_COUNT: live_allocs=N live_bytes=M` to stderr at exit. Absolute numbers include whatever the runtime and program-lifetime globals keep on purpose, so compare two runs; `LIN_RUNTIME_LIB=target/leakcount-runtime/debug/liblin_runtime.a lin build ...` selects it. The script also builds `liblin_runtime_shared.a` beside it (the shared-refcount flavour), and one stamp covers both. The archive carries a `.stamp` (hash of the `crates/lin-runtime` and `crates/lin-runtime-shared` sources + the script's cargo flags; `scripts/build-leakcount-runtime.sh --stamp` prints the current one); the integration tests (`crates/lin/tests/common/leak_runtime.rs`) rebuild it once, under a file lock, when the stamp is missing or stale (#700). The ASan runtime is not stamped.
 - **Type classification** (`lin_check::classify`, stage 1). `classify(&Type) -> TypeClass` is the single place that decides what kind of runtime value a static type is (scalar, heap pointer, nullable record, nullable sum, sum, named-nullable, boxed). The predicates the lowerer, the ownership passes and codegen used to hand-write (`is_union_ty`, `Codegen::is_union_type`, `is_union_owning_ty`, `is_union_clonebox_ty`, `is_concrete_rc_ty`, `is_rc_type`, `ty_is_concrete_rc`, `needs_owning`, `is_packed_child_ty`, `is_heap_ty`, `needs_owning_conv`, `is_named_nullable_union`) are one-line queries on it. Their historical differences are kept as explicitly named query variants on `TypeClass` (documented there). The frozen copies of the old bodies and the `LIN_CLASSIFY_DRIFT` gate that compared them (zero disagreements over the corpus for the whole of stages 1-7) were deleted in stage 8.
-- **Conversion table** (`lower/conv.rs`, stage 5 step 1, ADR-110). `conv::plan(from, to) -> Option<ConvKind>` names every representation-changing crossing the lowerer recognises; the old `*_repr_differs` predicates are queries on it. (the frozen pre-stage-5 predicates it was once drift-checked against were deleted in stage 8;) `LIN_CONV_TRACE=1` prints one line per query and per emitted `Coerce` (aggregate with `sort | uniq -c` for the matrix a corpus exercises). Step 2 (ADR-111): `Box`/`Unbox` are separate kinds, `conv::convert` also states the result's `Ownership` (cross-checked against the lowerer's registrations), and the codegen `Coerce` handler executes the scalar kinds from the table and checks that identity crossings stay identities (`LIN_CONV_DRIFT`).
-- **Repr-aware conversions** (`conv::repr_conversions`, stage 5 step 3, ADR-112). The ordered list of conversions that depend on the source temp's repr; codegen's `compile_ir_coerce_with_repr` walks it. `conv::convert(..).result` is also the ownership authority for a conversion's result (`coerce_to_slot_type_owning_bind` registers any `Fresh` result).
-- **Declared-repr checker** (`repr::declared_violations`, stage 4, ADR-109). Each temp's repr is declared by its producer; the carry-class join may only fill in inherited temps. The checker (a `debug_assert` in `repr::run`, so every debug-binary run enforces it) fails on any producer whose declaration the join changed (one exemption: phis over scalars of different widths). `LIN_REPR_DRIFT=1` prints where the resolved repr differs from the producer declaration or from `type_seed(static type)`: the work list for stage 5. A closure self-tail-call's args map to `LinFunction::user_params()` (no env pointer), not `params`.
-- **Tagged record slots** (stage 7, ADR-118). Every named record is a packed struct: a field that is not a scalar or a pointer slot (`Scalar | Null`, `String | Null`, `T[] | Null`, any other union, `AnyVal`, a function, an opaque handle, an anonymous nested record) is a 16-byte inline `TaggedVal` (`Type::is_sealed_tagged_field`, `KIND_TAGGED`/`NKIND_TAGGED`). A read is `FieldGet` returning the slot's address (a borrowed `TaggedVal*`) that the lowerer owns like any union read (`own_tagged_field_read`: `CloneBox` / `Retain` / fresh projection), a write is `lin_tagged_slot_set`, or an inline tag and payload store (retain new, then `lin_tagged_payload_release` of a heap old payload) for a concrete scalar, string, array or map. A type that mentions a generic type variable or a `Named` cycle-breaker is not eligible, so such a record stays boxed until it is specialised. The sum-node variant gate keeps the pre-stage-7 predicate `is_sealed_field_legacy`. `benchmarks/record_nullable_fields.lin` is the micro benchmark (a hash lookup per field read before, a constant-offset load now).
-- **Record slot classifier** (`Codegen::field_slot`, stage 8 step 1, ADR-122). The one place that decides which physical slot a record field type occupies (`Scalar`, `Ptr(Str | Array | Map | Sealed | SumNode)`, `Tagged`). Heap and named descriptor kinds, slot sizes and every codegen field dispatch are queries on it, so a new slot class is a compile error at each exhaustive `match` instead of a missed `if`.
-- **Immutability verifier** (`LIN_VERIFY_IMMUT=1`, ADR-146). The build sets a flag in the named descriptor of every record layout (and in the variant table of every sum) the analysis found immutable; every field write (the inline store of `compile_ir_field_set`, `lin_record_set_field`, `lin_sumnode_set_field`) tests the written object's flag and aborts with `IMMUT VIOLATION: write to a field of ...`. A descriptor travels with its object through every copy and thread transfer, so the check does not depend on where the object was allocated. `LIN_IMMUT_LOG=<file>` also records each violation; `LIN_VERIFY_IMMUT=force` claims every layout immutable, to prove the check fires. Off by default: a normal build emits no check and the flags are zero. `crates/lin/tests/immutability.rs` runs the flow-rule programs under it.
+- **Conversion table** (`lower/conv.rs`, stage 5 step 1, PERFORMANCE.md § Conversion table). `conv::plan(from, to) -> Option<ConvKind>` names every representation-changing crossing the lowerer recognises; the old `*_repr_differs` predicates are queries on it. (the frozen pre-stage-5 predicates it was once drift-checked against were deleted in stage 8;) `LIN_CONV_TRACE=1` prints one line per query and per emitted `Coerce` (aggregate with `sort | uniq -c` for the matrix a corpus exercises). Step 2 (PERFORMANCE.md § Conversion table): `Box`/`Unbox` are separate kinds, `conv::convert` also states the result's `Ownership` (cross-checked against the lowerer's registrations), and the codegen `Coerce` handler executes the scalar kinds from the table and checks that identity crossings stay identities (`LIN_CONV_DRIFT`).
+- **Repr-aware conversions** (`conv::repr_conversions`, stage 5 step 3, PERFORMANCE.md § Conversion table). The ordered list of conversions that depend on the source temp's repr; codegen's `compile_ir_coerce_with_repr` walks it. `conv::convert(..).result` is also the ownership authority for a conversion's result (`coerce_to_slot_type_owning_bind` registers any `Fresh` result).
+- **Declared-repr checker** (`repr::declared_violations`, stage 4, PERFORMANCE.md § Declared representations). Each temp's repr is declared by its producer; the carry-class join may only fill in inherited temps. The checker (a `debug_assert` in `repr::run`, so every debug-binary run enforces it) fails on any producer whose declaration the join changed (one exemption: phis over scalars of different widths). `LIN_REPR_DRIFT=1` prints where the resolved repr differs from the producer declaration or from `type_seed(static type)`: the work list for stage 5. A closure self-tail-call's args map to `LinFunction::user_params()` (no env pointer), not `params`.
+- **Tagged record slots** (stage 7, ADR-025). Every named record is a packed struct: a field that is not a scalar or a pointer slot (`Scalar | Null`, `String | Null`, `T[] | Null`, any other union, `AnyVal`, a function, an opaque handle, an anonymous nested record) is a 16-byte inline `TaggedVal` (`Type::is_sealed_tagged_field`, `KIND_TAGGED`/`NKIND_TAGGED`). A read is `FieldGet` returning the slot's address (a borrowed `TaggedVal*`) that the lowerer owns like any union read (`own_tagged_field_read`: `CloneBox` / `Retain` / fresh projection), a write is `lin_tagged_slot_set`, or an inline tag and payload store (retain new, then `lin_tagged_payload_release` of a heap old payload) for a concrete scalar, string, array or map. A type that mentions a generic type variable or a `Named` cycle-breaker is not eligible, so such a record stays boxed until it is specialised. The sum-node variant gate keeps the pre-stage-7 predicate `is_sealed_field_legacy`. `benchmarks/record_nullable_fields.lin` is the micro benchmark (a hash lookup per field read before, a constant-offset load now).
+- **Record slot classifier** (`Codegen::field_slot`, stage 8 step 1, PERFORMANCE.md § Slot classifier). The one place that decides which physical slot a record field type occupies (`Scalar`, `Ptr(Str | Array | Map | Sealed | SumNode)`, `Tagged`). Heap and named descriptor kinds, slot sizes and every codegen field dispatch are queries on it, so a new slot class is a compile error at each exhaustive `match` instead of a missed `if`.
+- **Immutability verifier** (`LIN_VERIFY_IMMUT=1`, PERFORMANCE.md § Immutability inference). The build sets a flag in the named descriptor of every record layout (and in the variant table of every sum) the analysis found immutable; every field write (the inline store of `compile_ir_field_set`, `lin_record_set_field`, `lin_sumnode_set_field`) tests the written object's flag and aborts with `IMMUT VIOLATION: write to a field of ...`. A descriptor travels with its object through every copy and thread transfer, so the check does not depend on where the object was allocated. `LIN_IMMUT_LOG=<file>` also records each violation; `LIN_VERIFY_IMMUT=force` claims every layout immutable, to prove the check fires. Off by default: a normal build emits no check and the flags are zero. `crates/lin/tests/immutability.rs` runs the flow-rule programs under it.
 - **Sum-array form** (`lin_ir::array_form`, `LIN_VERIFY_ARRAY_FORM=1`, #883). An `S[]` over a sum type usually holds packed nodes of `S`, but not always: an array from `fromJson`, a checked `AnyVal` unbox, `await`, a `Shared`, `groupBy` or `entries` holds its elements as maps, and a write through a dynamically typed alias can store a map into any array. So an element read tests the slot's form (tagged array, `TAG_SUMNODE`, non-null node, the sum's descriptor) and falls back to a general runtime read. `array_form::trusted_sum_reads` finds the reads that need neither. An array qualifies when every definition is a conforming producer and every use is harmless. Producers: an array literal (no spread) whose elements the literal stores as packed nodes, an `ArrayAlloc` that is only grown by `Push` of a packed node (or a boxed value of the same sum, which the push projects to a node), a copy of a module slot assigned exactly once (immutable) from such an array, and a parameter of a function that only does harmless things with it. Harmless uses: an element read, `Length`, a conforming `Push`, refcount instructions, a copy, the one store into its slot, and passing it as an argument to a function in the same module whose parameter is itself harmless (a fixpoint over the module). Everything else (returned, captured, coerced, stored in a container, an element write, a call through a closure or to another module, a phi, a mutable binding) makes the array and every slot or parameter it flows into untrusted. A parameter is never itself read unchecked: only arrays whose producer is visible are. A module's slots are reached only by its own `GlobalValGet` / `GlobalValSet` (an exported value goes through a wrapper function, whose `Return` disqualifies it), so the module's IR is the whole story. Such a read is a null test, a bounds test and two loads, with no call, which also lets LLVM hoist the array and its header out of a dispatch loop. With `LIN_VERIFY_ARRAY_FORM=1` the checks are compiled back in: a trusted read that misses aborts (`TRUSTED READ MISSED`), and when `LIN_VERIFY_ARRAY_FORM_LOG=<file>` is set at run time every other read that takes the general path is recorded there (a survey of which arrays arrive in map form). Run the integration suite, `lin test stdlib/ examples/`, RAPTOR and the benchmarks under it after widening the rule.
 - **Static `is` verifier** (`LIN_VERIFY_STATIC_IS=1`, #882). An object pattern whose outcome the scrutinee's static union type decides (`HasDesc::by_type`: every object member of the union declares the pattern's fields as non-nullable and its string discriminants as literal types, and no other member is an object at run time; `is Error` on `Int64 | Error` or `String | Error`) compiles to the object tag test alone. With the variable set, the structural probe is compiled beside the tag test and the program aborts (`LIN_VERIFY_STATIC_IS: ...`) when the two disagree, which would mean a value entered a union without satisfying its static type (a checked `AnyVal` unbox, `fromJson`, a runtime or foreign function). Run the integration suite, `lin test stdlib/ examples/` and RAPTOR under it after changing any way a value enters a union. `Error` stays open and structural; the fold comes from the static type, not from sealing.
-- **Exact ownership verifier** (`lin_ir::rc_exact`, stage 6 step 3, ADR-116). `LIN_VERIFY_RC=exact` (report and fail) or `exact-report` (report only) counts, per temp and per path, the references the function holds, from the conversion table's ownership rows, the intrinsic convention table and the conventions codegen applies internally, and reports a leak, a release or consume of a reference it does not hold, a use after the last release, and a count that differs across a merge; a `Return` is checked against the held count, so the callee/caller convention is checked on both sides of every call. `LIN_VERIFY_RC_DUMP=<fn>` dumps the function, `LIN_RC_EXACT_TRACE=<fn>` the per-block states, `LIN_VERIFY_RC_COVERAGE=1` the share of refcounted temps modelled. Findings that are triaged but not fixed live in `rc_exact::KNOWN_FINDINGS`. Sum nodes are not modelled yet.
-- **Full-IR comparison** (`scripts/ir_compare.py BASE_LIN NEW_LIN`). The gate for refactor stages ("byte-identical LLVM IR on the benchmark corpus"): builds every benchmark with both binaries, with and without `LIN_NO_OPT`, and compares the complete IR. It canonicalises definition order (two builds with the same binary already differ in the order of globals and functions) and, unless `--strict-names` is given, the module tags and content hashes that declaration identity (ADR-107) embeds in descriptor/projector symbol names.
+- **Exact ownership verifier** (`lin_ir::rc_exact`, stage 6 step 3, PERFORMANCE.md § Exact ownership verifier). `LIN_VERIFY_RC=exact` (report and fail) or `exact-report` (report only) counts, per temp and per path, the references the function holds, from the conversion table's ownership rows, the intrinsic convention table and the conventions codegen applies internally, and reports a leak, a release or consume of a reference it does not hold, a use after the last release, and a count that differs across a merge; a `Return` is checked against the held count, so the callee/caller convention is checked on both sides of every call. `LIN_VERIFY_RC_DUMP=<fn>` dumps the function, `LIN_RC_EXACT_TRACE=<fn>` the per-block states, `LIN_VERIFY_RC_COVERAGE=1` the share of refcounted temps modelled. Findings that are triaged but not fixed live in `rc_exact::KNOWN_FINDINGS`. Sum nodes are not modelled yet.
+- **Full-IR comparison** (`scripts/ir_compare.py BASE_LIN NEW_LIN`). The gate for refactor stages ("byte-identical LLVM IR on the benchmark corpus"): builds every benchmark with both binaries, with and without `LIN_NO_OPT`, and compares the complete IR. It canonicalises definition order (two builds with the same binary already differ in the order of globals and functions) and, unless `--strict-names` is given, the module tags and content hashes that declaration identity (§ Declaration identity) embeds in descriptor/projector symbol names.
 - **Benchmark IR snapshot gate** (`scripts/ir_snapshot.py`, snapshots in `benchmarks/ir-snapshots/`). Per benchmark function, the number of `@lin_*` runtime call sites at `LIN_NO_OPT=1`. `--check` (CI) fails when a count rises; `--update` rewrites the snapshots in the PR that changes them. This catches boxing/allocation/RC/hash-lookup regressions that timing noise on a shared machine hides.
 
 ## Runtime flavours: plain and shared-refcount (#673)
@@ -635,3 +642,88 @@ Three tools exist to catch the representation/ownership bug class (a value chang
 `crates/lin-runtime-shared` compiles the same sources as `crates/lin-runtime` (its `[lib] path` points at them) with the `shared-rc` feature, producing `liblin_runtime_shared.a`. The feature adds atomic reference counts for values reachable from module globals (refcount word `0xC000_0000 | count`), the store hooks that promote a value stored into such a container, and the out-of-line `lin_rc_shared_retain` / `lin_sealed_shared_release` / `lin_sumnode_shared_release` / `lin_enable_store_sealing` / `lin_seal_stored` entry points. Without the feature the runtime keeps the original single immortal test in every retain and release.
 
 `lin build` links the shared archive only when the program, or any module it imports, contains a call to an intrinsic for which `Intrinsic::spawns_threads()` is true (`async`, `parallel`, `race`, `timeout`, `retry`, `threadPool`, `worker`, `serve`, a stream `.promise()`). The same fact makes the codegen emit the shared branch in its inline retain/release sequences, a `lin_enable_store_sealing()` call at the start of `main`, and `lin_immortalize` after each top-level `val` store. Archive lookup: `LIN_RUNTIME_LIB_SHARED` if set, else `liblin_runtime_shared.a` in the directory of the selected plain archive (the repo `target/<profile>`, the installed `lib` dir, the toolchain `sysroot`); a missing shared archive is a link error. Both archives are produced by `cargo build -p lin-runtime -p lin-runtime-shared` (`cargo build --workspace` builds both), by `scripts/build-toolchain.sh` for the musl sysroot, and by the leak-count and ASan scripts.
+
+## Design notes
+
+Compiler-internal decisions that are neither language design nor performance. Language decisions are in
+`DECISIONS.md`; implementation techniques for speed and the machinery that keeps them sound are in
+`PERFORMANCE.md`.
+
+### String interpolation token
+
+An interpolated string lexes to a single `InterpString(Vec<InterpPart>)` token whose expression parts carry their
+own token streams, parsed in isolation. Splicing interpolation tokens into the main stream interacted with the
+pending-token queue and indentation tracking.
+
+### Per-module checking
+
+A module is type-checked in its own scope; its imports are resolved first and seen through their
+`ModuleSignature`s (exported names, types, overloads, declarations). Checked modules are cached in `.lin-cache` by
+source hash, import signatures and compiler fingerprint. Import cycles are checked together as a strongly connected
+component with a seed-then-recheck pass (`check_scc`); peer type aliases are seeded in a second sweep so value
+signatures carry the right representations. Cycle members are never loaded from the `.typed` cache (their types
+depend on their peers), but their `.sig` is still written for dependents outside the cycle.
+
+### Runtime archive
+
+`lin-runtime` is a Rust `staticlib` of C-ABI symbols that generated LLVM IR declares; binaries are self-contained
+(fully static on Linux with the bundled toolchain, § Bundled linker). There are two flavours, plain and shared-refcount (see
+"Runtime flavours" above).
+
+### Closure capture analysis
+
+Captures are found while checking: a read of a binding defined outside the innermost function's entry scope depth
+is a capture. Captures are sorted by slot so environment layouts are deterministic.
+
+### Null-coalescing lowers to existing forms
+
+`a ?? b` lowers in the checker to `{ val tmp = a; if tmp != null then tmp else b }`, so it reuses the `if` and
+null-test narrowing, ownership and RC paths unchanged; codegen has no `??` case. `Expr::Coalesce` exists only so the
+formatter can write `??` back out as written. New syntactic sugar should follow this pattern.
+
+### `fromJson` and `is <Record>` share one schema interpreter
+
+Codegen emits a compact static schema descriptor per call site (`DescEncoder`), and one runtime interpreter walks
+value and descriptor together (`lin_from_json`, `lin_matches_schema`). This keeps generated code O(1) per site and
+makes recursive types a table back-edge. Rejected: per-site inline LLVM validation (code bloat, recursive helpers)
+and per-type generated validators (heavy IR, cycle handling).
+
+### Error recovery
+
+After a failed top-level statement, `synchronize()` stops only at a Newline/Dedent or at a statement keyword in
+column 1, so an error deep inside a delimited group (where newlines are suppressed) skips past the whole group
+instead of resuming inside it. A depth counter was rejected: the opening brackets are consumed before recovery
+starts, and a parser-wide counter would be corrupted by the postfix save/restore backtracking.
+
+### Bundled linker
+
+On Linux `lin build` links fully static musl executables with LLD built into `lin` (feature `embedded-lld`, LLVM 22
+libraries, run as `lin __lin-lld` in a child process) and a sysroot shipped beside it (`crt*.o`, `libc.a`,
+`libunwind.a`, a musl build of `lin-runtime`), so users need no C compiler. The toolchain is stamped with a hash of
+the runtime sources and used only on an exact match. Codegen keeps the gnu triple; the object only references
+`lin_*` and plain C/libm symbols. `LIN_LINKER=auto` uses the bundled toolchain when usable, else the system `cc`;
+coverage/PGO builds, user `import foreign` libraries and an explicit `LIN_RUNTIME_LIB` always use `cc`.
+Rejected: shipping rustup's `rust-lld` (dynamically linked against a 200 MB `libLLVM.so` of another LLVM version), a
+separate static `ld.lld` (a second copy of LLVM), a glibc sysroot (static glibc is unsupported; dynamic linking
+needs the host's dev files).
+
+### Type classification
+
+`lin_check::classify::classify(&Type) -> TypeClass` (`Scalar`, `Heap(kind)`, `NullableRecord`, `NullableSum`, `Sum`,
+`NamedNullable`, `Boxed(kind)`) is the single answer to "what kind of runtime value is this type"; the class
+predicates of `lin-ir` and `lin-codegen` are queries on it, and deliberate differences between their views are
+separately named queries.
+
+### Declaration identity
+
+Every `type` declaration has the id `Name@<tag>`, the tag a hash of the declaring module's path relative to the
+project root (`std/…` for the stdlib), so identical files at different paths stay distinct, comment edits do not move
+ids, and ids are the same on every machine. `Type::Named` references and record/map names carry the id; display strips
+the tag. Each module persists its declarations, and importers are seeded with those of every module resolved so far.
+
+### Canonical module identity
+
+While the import graph is built every import path is rewritten to the module's canonical key (`std/…` or
+`./path/from/project/root`), so the checker, signatures, cache, `replace` and symbol mangling key on identity and
+each module compiles once. User-module symbol prefixes append a hash of the key, since sanitising path characters
+alone is lossy.

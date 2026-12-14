@@ -114,7 +114,7 @@ pub struct Codegen<'ctx> {
     // Named functions (for call resolution and TCO detection)
     named_fns: HashMap<String, FunctionValue<'ctx>>,
     /// Sealed record bodies by alias name, harvested from every temp type of every compiled module.
-    /// A `Named(n) | Null` field (the cycle-breaking self/outer/mutual reference, ADR-095) hides
+    /// A `Named(n) | Null` field (the cycle-breaking self/outer/mutual reference, PERFORMANCE.md § Nullable records) hides
     /// record `n`'s fields from the type it appears in and codegen has no type environment, so a
     /// projection that must rebuild such a child looks `n` up here (issue #105).
     named_records: HashMap<String, indexmap::IndexMap<String, Type>>,
@@ -171,7 +171,7 @@ pub struct Codegen<'ctx> {
     /// concurrency intrinsics). When set, user-emitted Lin functions are NOT marked
     /// `nounwind`: a runtime fault inside an async thunk unwinds through Lin frames to the
     /// thread boundary's `catch_unwind` (spec §24.2.2), so `nounwind` would be unsound on
-    /// any function reachable from a thunk — and any function can be (ADR-027, doc §2.4.3
+    /// any function reachable from a thunk — and any function can be (ADR-041, doc §2.4.3
     /// option a). Conservatively program-wide; the non-async hot path keeps `nounwind`.
     uses_async: bool,
     /// Emit unwind cleanup blocks: the program really calls an intrinsic that spawns an async boundary.
@@ -607,7 +607,7 @@ impl<'ctx> Codegen<'ctx> {
         path: &str,
         module: &TypedModule,
         imports: &HashMap<String, TypedModule>,
-        // ADR-046: export names of THIS module that a test `replace` overrides. Their bodies are
+        // ADR-036: export names of THIS module that a test `replace` overrides. Their bodies are
         // not emitted here; the main module supplies the canonical symbol instead.
         replaced_exports: &std::collections::HashSet<String>,
         all_replaced: &HashMap<String, std::collections::HashSet<String>>,
@@ -713,7 +713,7 @@ impl<'ctx> Codegen<'ctx> {
         // `imported_val_wrappers[(path, name)]` zero-arg wrapper.
         for stmt in &module.statements {
             if let TypedStmt::Val { value, name: Some(name), .. } = stmt {
-                // ADR-046: a replaced export's symbol is defined by the main module, not here;
+                // ADR-036: a replaced export's symbol is defined by the main module, not here;
                 // it's registered when the main module compiles. Skip it.
                 if replaced_exports.contains(name) {
                     continue;
@@ -1621,7 +1621,7 @@ impl<'ctx> Codegen<'ctx> {
             // function's first IR block (the loop header) instead of recursing on the stack.
             let has_tail_call = func.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }));
             let mut param_allocs: Vec<PointerValue<'ctx>> = Vec::new();
-            // Per parameter slot the ownership pass drives (`func.tco_exact_slots`, ADR-126): a bool slot that is
+            // Per parameter slot the ownership pass drives (`func.tco_exact_slots`, PERFORMANCE.md § Ownership insertion): a bool slot that is
             // true exactly when the CURRENT value in `param_allocs[i]` is owned by the TCO loop, i.e. a back edge
             // stored a `fresh` argument (its own +1) into it. Parameters are borrowed, so the entry value is never
             // released here; nor is a parameter passed straight through. Every other slot holds a value nothing
@@ -1993,7 +1993,7 @@ impl<'ctx> Codegen<'ctx> {
                             if matches!(op, lin_parse::ast::BinOp::Eq | lin_parse::ast::BinOp::NotEq) {
                                 let lrepr = func.repr_of(*lhs);
                                 let rrepr = func.repr_of(*rhs);
-                                // ADR-099 NullableSumNode operand (a raw `*SumNode` or null). Against
+                                // PERFORMANCE.md § Nullable sums NullableSumNode operand (a raw `*SumNode` or null). Against
                                 // `null` the answer is a pointer-null test; otherwise box each sum-ish
                                 // side to a fresh +1 TaggedVal (null box / materialized map), compare
                                 // with `lin_tagged_eq`, and release the fresh boxes.
@@ -2105,7 +2105,7 @@ impl<'ctx> Codegen<'ctx> {
                                 // NullableRecord arm), independent of the record's refcount.
                                 // A PackedStruct operand whose STATIC type is a nullable-record union
                                 // (`val tn: T | Null = t` reuses the struct temp) is the same raw sealed
-                                // pointer as a NullableRecord (ADR-095). Its counterpart (a bare
+                                // pointer as a NullableRecord (PERFORMANCE.md § Nullable records). Its counterpart (a bare
                                 // PackedStruct / NullableRecord) is boxed the same way below.
                                 let nr_ty = |t: &Type| Self::nullable_sealed_record_type(t).is_some() || Self::is_named_nullable_union(t);
                                 let raw_sealed = |r: &lin_ir::repr::Repr| r.nullable_record_fields().is_some() || r.packed_struct_fields().is_some();
@@ -2201,7 +2201,7 @@ impl<'ctx> Codegen<'ctx> {
                                         // flows into a `Trip | Null` slot (shared raw-pointer repr, no
                                         // Coerce). Routing it to lin_tagged_retain would read offset 0
                                         // as a TAG byte and offset 8 as an inner payload pointer —
-                                        // type-confusion + UAF (ADR-083).
+                                        // type-confusion + UAF (PERFORMANCE.md § RC follows representation).
                                         self.emit_rc_retain_inline(v.into_pointer_value());
                                     } else if Self::is_union_type(ty) {
                                         // A boxed TaggedVal*: bump the INNER payload's rc
@@ -2300,7 +2300,7 @@ impl<'ctx> Codegen<'ctx> {
                                 // SAME pointer. Must precede the `is_union_type(ty)` arm — a packed
                                 // value carrying a union STATIC type (e.g. a `Trip` PackedStruct
                                 // stored into a `Trip | Null` slot) would otherwise be handed to
-                                // lin_tagged_clone, which reads offset 0 as a tag byte → UAF (ADR-083).
+                                // lin_tagged_clone, which reads offset 0 as a tag byte → UAF (PERFORMANCE.md § RC follows representation).
                                 if func.repr_of(*src).is_packed_pointer() && v.is_pointer_value() {
                                     self.emit_rc_retain_inline(v.into_pointer_value());
                                     temp_map.insert(*dst, v);
@@ -2578,7 +2578,7 @@ impl<'ctx> Codegen<'ctx> {
                             // callee the pair analysis could not see into: convert by the callee's convention.
                             let mut fb_shells: Vec<PointerValue<'ctx>> = Vec::new();
                             {
-                                // Every parameter is borrowed (ADR-126): the caller keeps its reference across the call.
+                                // Every parameter is borrowed (PERFORMANCE.md § Ownership insertion): the caller keeps its reference across the call.
                                 let (callee_llvm, _convs): (Option<FunctionValue<'ctx>>, Vec<lir::Convention>) = match callee {
                                     CallTarget::Direct(fid) => (
                                         ir_fn_to_llvm.get(fid).copied(),
@@ -2649,7 +2649,7 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                 }
                                 CallTarget::Named(name) if name == "lin_string_byte_at" && arg_vals.len() == 2 => {
-                                    // INLINE the O(1) byte accessor (mirrors flat_array_get, ADR-044):
+                                    // INLINE the O(1) byte accessor (mirrors flat_array_get, PERFORMANCE.md § Combinator inlining and fusion):
                                     // lin_string_byte_at is a hot per-byte call in Lin-side string
                                     // scanning. The runtime fn is a non-inlinable staticlib call; emit
                                     // the bounds-checked indexed load inline so LLVM keeps the string
@@ -3188,7 +3188,7 @@ impl<'ctx> Codegen<'ctx> {
                             temp_map.insert(*dst, result);
                         }
                         Instruction::MakeObject { dst, fields, spreads, computed_fields, order, ty, stack } => {
-                            // Entries in SOURCE order (ADR-092): a later entry — explicit, computed or
+                            // Entries in SOURCE order (ADR-027): a later entry — explicit, computed or
                             // spread — overrides an earlier one. A synthesized literal with no recorded
                             // order uses the legacy spreads → fields → computed order.
                             let entry_order: Vec<lin_check::typed_ir::ObjEntry> = if order.is_empty() {
@@ -3196,7 +3196,7 @@ impl<'ctx> Codegen<'ctx> {
                             } else {
                                 order.clone()
                             };
-                            // Typed index-signature map `{ K: V }` (ADR-055 + numeric-key): allocate
+                            // Typed index-signature map `{ K: V }` (ADR-026 + numeric-key): allocate
                             // a hashed `LinMap` and insert each entry. For String-keyed maps a static
                             // key is an interned LinString; for Int-keyed maps a static key is a raw
                             // i64 constant (encoded as its decimal string in the IR field name, parsed
@@ -3447,7 +3447,7 @@ impl<'ctx> Codegen<'ctx> {
                                 std::collections::HashMap::new()
                             };
 
-                            // Fields and spreads in SOURCE order (ADR-092): a later spread overrides
+                            // Fields and spreads in SOURCE order (ADR-027): a later spread overrides
                             // an earlier explicit field and vice versa (spec §3.3).
                             for entry in &entry_order {
                                 let idx = match *entry {
@@ -3489,7 +3489,7 @@ impl<'ctx> Codegen<'ctx> {
                                         } else {
                                             self.box_value(val, &val_ty)
                                         };
-                                        // ADR-099: a null `S | Null` value stores as Null (the null
+                                        // PERFORMANCE.md § Nullable sums: a null `S | Null` value stores as Null (the null
                                         // box), not a TAG_SUMNODE box around a null node.
                                         let set_val: BasicValueEnum<'ctx> = if keep_packed && Self::nullable_sum_type(&val_ty).is_some() {
                                             let pi = self.builder.ptr_to_int(val.into_pointer_value(), i64_ty, "ns_fld_p2i");
@@ -3655,7 +3655,7 @@ impl<'ctx> Codegen<'ctx> {
                                             && Self::is_union_type(elem_ty)
                                             && (er.nullable_record_fields().is_some() || er.packed_struct_fields().is_some())
                                         {
-                                            // Raw sealed pointer (or null) into a union-typed slot (ADR-095).
+                                            // Raw sealed pointer (or null) into a union-typed slot (PERFORMANCE.md § Nullable records).
                                             self.push_raw_nullable_record(arr_v, ev.into_pointer_value());
                                         } else if let Some(sum_ty) = packed_sum_arr_elem.as_ref().filter(|_| {
                                             ev.is_pointer_value()
@@ -3791,7 +3791,7 @@ impl<'ctx> Codegen<'ctx> {
                                         .zip(capture_kinds.iter())
                                         .filter_map(|(c, k)| temp_map.get(c).copied().map(|v| (v, k.code())))
                                         .unzip();
-                                    // Per-capture release kinds (ADR-041 owning captures). The env
+                                    // Per-capture release kinds (PERFORMANCE.md § Closure captures owning captures). The env
                                     // OWNS one reference per owning capture, so the capture
                                     // descriptor is ALWAYS emitted: `lin_closure_release` walks it
                                     // to release heap captures on free, and the async transfer path
@@ -4314,7 +4314,7 @@ impl<'ctx> Codegen<'ctx> {
                                 // it, but fall back to a materialize+disc-string compare otherwise so
                                 // a mis-seeded boxed value can never read garbage).
                                 let result = if func.repr_of(*val).nullable_sumnode_sum_ty().is_some() && v.is_pointer_value() {
-                                    // ADR-099: a nullable `*SumNode` — null never matches a variant.
+                                    // PERFORMANCE.md § Nullable sums: a nullable `*SumNode` — null never matches a variant.
                                     let want = Self::sumnode_variant_tag(sum_ty, disc_value)
                                         .expect("SumTagEq: unknown variant");
                                     let pv = v.into_pointer_value();
@@ -4487,7 +4487,7 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                 }
                                 let src_repr = func.repr_of(*src);
-                                // ADR-143 (#536): an `AnyVal` box (or an unresolved type variable, which
+                                // ADR-009 (#536): an `AnyVal` box (or an unresolved type variable, which
                                 // after monomorphisation is a dynamic box too) crossing into a concrete slot is a
                                 // CHECKED unbox: a value of the wrong kind is a runtime fault, never a
                                 // reinterpretation of its payload.
@@ -4698,13 +4698,13 @@ impl<'ctx> Codegen<'ctx> {
                     }
                     Terminator::TailCall { args, fresh } => {
                         // TCO: store the new argument values into the param allocas and branch back to the loop
-                        // header (the function's first IR block). The protocol is the ownership pass's (ADR-126,
+                        // header (the function's first IR block). The protocol is the ownership pass's (PERFORMANCE.md § Ownership insertion,
                         // `tco_exact_slots`): an argument that is the slot's own parameter temp is passed through
                         // (the slot keeps what it has); every other argument of a driven slot is stored over the old
                         // value, which is released first when the loop owns it; the slot then owns the new value
                         // exactly when it is `fresh` (it carries its own +1; anything else is an immortal literal).
                         // CLOSURE ENV OFFSET: a closure's physical param 0 is the implicit env pointer, so user arg
-                        // `i` lines up with physical slot `i + env_offset`; the env slot is loop-invariant (ADR-082).
+                        // `i` lines up with physical slot `i + env_offset`; the env slot is loop-invariant.
                         let env_offset = tco_env_offset;
                         let mut new_vals: Vec<Option<BasicValueEnum<'ctx>>> =
                             args.iter().map(|t| temp_map.get(t).copied()).collect();
@@ -4933,7 +4933,7 @@ static LLVM_OPTIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// `(block, temp) -> types` where `block` is entered only through the TRUE edge of a
 /// `temp is type` test: the single-predecessor `then_block` of a `CondJump` on an `IsType` /
 /// `MatchesSchema` result (the arm of `match v is T => ...`). A checked `AnyVal` unbox of `temp` to
-/// `type` there (ADR-143) is already proven by the test, so it is not repeated.
+/// `type` there (ADR-009) is already proven by the test, so it is not repeated.
 fn anyval_tested_in_block(func: &lir::LinFunction) -> std::collections::HashMap<(lir::BlockId, lir::Temp), Vec<lin_check::types::Type>> {
     use lir::{Instruction, Terminator};
     let mut preds: std::collections::HashMap<lir::BlockId, usize> = std::collections::HashMap::new();
@@ -4971,7 +4971,7 @@ fn anyval_tested_in_block(func: &lir::LinFunction) -> std::collections::HashMap<
 }
 
 /// Boxed temps whose static type is known although the IR types them as the dynamic box
-/// (`TypeVar(MAX)`), mapped to that type. A checked `AnyVal` unbox (ADR-143) of one into exactly that
+/// (`TypeVar(MAX)`), mapped to that type. A checked `AnyVal` unbox (ADR-009) of one into exactly that
 /// type is not a dynamic crossing, so it is not checked:
 /// - an element read off a concretely typed array (`Index` over `E[]` whose result the lowerer boxes,
 ///   as the `for` lowering does), which is an `E`;

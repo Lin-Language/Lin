@@ -1,4 +1,4 @@
-//! Bundled Linux link toolchain (ADR-089).
+//! Bundled Linux link toolchain (COMPILER.md § Bundled linker).
 //!
 //! On Linux, `lin build` can link user programs WITHOUT a system C compiler or linker. Two parts:
 //!

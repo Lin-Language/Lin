@@ -33,7 +33,7 @@ pub struct CompileOptions {
     pub debug: bool,
     /// Profile-Guided Optimization mode. Defaults to `PgoMode::None` (standard O2, byte-identical
     /// to the previous behaviour). Set by `LIN_PGO_GEN=1` (instrument) or
-    /// `LIN_PGO_USE=<profdata>` (use merged profile). See `docs/PERFORMANCE.md §5.8`.
+    /// `LIN_PGO_USE=<profdata>` (use merged profile).
     pub pgo: PgoMode,
 }
 
@@ -145,7 +145,7 @@ struct CheckedFrontEnd {
 /// (which proceeds to codegen) and `check()` (which stops here), so the two never diverge on
 /// how imports are resolved or how the module cache is consulted.
 fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> {
-    // A new compilation: forget the previous one's resolved sum aliases (ADR-099 / #163).
+    // A new compilation: forget the previous one's resolved sum aliases (PERFORMANCE.md § Nullable sums / #163).
     lin_check::types::Type::clear_sum_aliases();
     // 1. Read source
     let source = std::fs::read_to_string(source_path).map_err(|e| {
@@ -214,7 +214,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
 
 /// Emit Path-11 lambda-set call-site statistics to stderr. Reports the main module and the union
 /// of all imported modules (stdlib + user imports) separately, then a grand total. Static counts
-/// (one per syntactic call site) — see FINDINGS.md for the dynamic-weighting caveat.
+/// (one per syntactic call site), not weighted by how often each runs.
 fn emit_lambda_set_stats(
     module_name: &str,
     main: &lin_check::TypedModule,
@@ -249,14 +249,14 @@ fn emit_lambda_set_stats(
 pub fn check(opts: &CheckOptions) -> Result<Vec<lin_common::Diagnostic>, CompileError> {
     let front = check_front_end(&opts.source_path)?;
 
-    // Mirror `compile()`'s ADR-046 gate: `replace` is only valid in a `*.test.lin` file.
+    // Mirror `compile()`'s ADR-036 gate: `replace` is only valid in a `*.test.lin` file.
     let is_test_file = opts.source_path.to_string_lossy().ends_with(".test.lin");
     if !is_test_file && !front.typed_module.replacements.is_empty() {
         let span = front.typed_module.replacements[0].span;
         return Err(CompileError::TypeCheck(vec![lin_common::Diagnostic::error(
             span,
             "`replace` is only allowed in a `*.test.lin` file (it mocks an import for tests). \
-             Remove it from this program (ADR-046)."
+             Remove it from this program (ADR-036)."
                 .to_string(),
         )]));
     }
@@ -302,7 +302,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         w.render(&opts.source_path.to_string_lossy(), &source);
     }
 
-    // ADR-046: `replace` is a TEST-ONLY mock — valid only in a `*.test.lin`. Gating on the
+    // ADR-036: `replace` is a TEST-ONLY mock — valid only in a `*.test.lin`. Gating on the
     // FILENAME (not the subcommand) means it holds for every entry point: `lin run`/`lin build`
     // on a normal program reject it (a shipped binary must never silently swap an import like
     // stdlib `fs`), while `lin test` AND the ASan CI leg (which runs `lin build <f>.test.lin`)
@@ -316,7 +316,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         return Err(CompileError::TypeCheck(vec![lin_common::Diagnostic::error(
             span,
             "`replace` is only allowed in a `*.test.lin` file (it mocks an import for tests). \
-             Remove it from this program (ADR-046)."
+             Remove it from this program (ADR-036)."
                 .to_string(),
         )]));
     }
@@ -343,7 +343,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
     // async boundary — it references any concurrency intrinsic (the `lin_async`/`lin_parallel`/
     // `lin_worker`/… family, reachable only via `std/async`). When it does, codegen must NOT
     // mark user functions `nounwind`, because a runtime fault inside a thunk unwinds through
-    // Lin frames to the thread boundary (spec §24.2.2, ADR-027). Scan the main module and every
+    // Lin frames to the thread boundary (spec §24.2.2, ADR-041). Scan the main module and every
     // import's intrinsic map.
     let async_intrinsics = [
         "lin_async", "lin_await", "lin_parallel", "lin_race", "lin_timeout", "lin_retry",
@@ -378,7 +378,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         cg.set_main_source(&abs, &source);
     }
 
-    // ADR-046: group the main module's test `replace` overrides by the import path they target,
+    // ADR-036: group the main module's test `replace` overrides by the import path they target,
     // so each imported module is compiled WITHOUT emitting the replaced export's body — the main
     // module supplies the canonical symbol instead.
     let mut replaced_by_path: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
@@ -629,7 +629,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
 // Bumped to 2: Stage 0.5 of sealed-records changed `Type::Object` from a tuple variant
 // `Object(IndexMap)` to a struct variant `Object { fields, sealed }`, altering the bincode
 // layout of every serialized `Type`. A `.typed`/`.sig` written by a v1 binary must be rejected
-// rather than mis-deserialized. See ADR-057 (Type serialization changed → cache version bump).
+// rather than mis-deserialized. See PERFORMANCE.md § Packed records (Type serialization changed → cache version bump).
 // v3 (Path-11): `Type::Function` gained an inert `lset: LambdaSet` field and `TypedExpr::Function`
 // gained `lambda_id: u32`, changing the bincode layout of every serialized `Type`/`TypedStmt`.
 // A `.typed`/`.sig` written by a v2 binary must be rejected (stale layout → mis-decode).
@@ -641,10 +641,10 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
 // (newtype variant). The bincode discriminant shifts for every variant after `Promise`, and the
 // payload of what was `TarEntry` changes from unit → string. Stale v5 caches must be rejected.
 // v7 (feat/computed-key-int-maps): `TypedExpr::MakeObject` gained `order: Vec<ObjEntry>`
-// (source-order object-literal entries, ADR-092); bincode is not self-describing, so bump.
+// (source-order object-literal entries, ADR-027); bincode is not self-describing, so bump.
 // v8 (fix/object-pattern-type-subpatterns): `TypedPatternField` gained `type_test`
 // (per-field `is T` test in object patterns); bincode is not self-describing, so bump.
-// v9 (feat/contextual-int-widening, ADR-096): integer arithmetic checked against a wider/signed
+// v9 (feat/contextual-int-widening, ADR-019): integer arithmetic checked against a wider/signed
 // expected type is now computed in that type; cached typed modules carry the old semantics.
 // v10 (fix/contextual-widening-annotated): cached typed modules carry the old widening semantics.
 // v11 (fix/nested-array-destructure): object/array patterns nest (`TypedPatternField.type_test`
@@ -654,12 +654,12 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
 // NOTE: `COMPILER_FINGERPRINT` (a build.rs hash of the lex/parse/check/ir/stdlib sources, issue
 // #138; covers lin-common/lex/parse/check/ir/compile + stdlib `*.lin`) is folded into both the stamp and the key salt, so ordinary compiler changes invalidate
 // the cache automatically. `CACHE_FORMAT_VERSION` is now only a belt-and-braces layout marker.
-// v12 (perf/nullable-sum-child-slots, ADR-100): `TypedModule` gained `sum_aliases`.
+// v12 (perf/nullable-sum-child-slots, PERFORMANCE.md § Nullable sum children): `TypedModule` gained `sum_aliases`.
 // v13: `sum_aliases` holds (name, expanded union) for this module's own aliases only.
-// v14 (ADR-101): `sum_aliases` also holds this module's sealed RECORD aliases (name, record).
+// v14 (PERFORMANCE.md § Nullable record fields in sums): `sum_aliases` also holds this module's sealed RECORD aliases (name, record).
 // v15 (simplification stage 3): `Type::Named` carries a module-qualified declaration id
 // (`Name@<tag>`); `TypedModule`/`ModuleSignature` gained `module_tag`, `TypedModule` gained `decls`.
-// v16 (ADR-137): `Type::Opaque` gained type arguments (`Opaque(String, Vec<Type>)`), shifting its
+// v16 (ADR-040): `Type::Opaque` gained type arguments (`Opaque(String, Vec<Type>)`), shifting its
 // bincode payload.
 const CACHE_FORMAT_VERSION: u32 = 16;
 
@@ -939,7 +939,7 @@ fn check_module_with_imports(
     // Every import here is a fully-resolved `TypedModule`, so unknown-export validation is safe.
     checker.fully_resolved_import_paths = imported_modules.keys().cloned().collect();
     // The trusted stdlib forwards Json handles into concrete intrinsic/foreign params by
-    // design, so it checks Json->concrete leniently (ADR-045). User code does not.
+    // design, so it checks Json->concrete leniently (ADR-009). User code does not.
     checker.lenient_json = lenient_json;
     // `lin_*` intrinsics are accessible only to trusted stdlib modules; the LIN_ALLOW_INTRINSICS
     // env var is a test-only escape hatch for the compiler's own intrinsic-exercising fixtures.
@@ -1007,7 +1007,7 @@ fn check_module_with_seeded_imports(
     }
     // Provisional peer TYPE aliases — same role for the type namespace. Without this, a cross-cycle
     // `import { T } from "./peer"` used in type position resolves to "Unknown type 'T'" because the
-    // peer module is not in `imported_modules` yet (ADR-083).
+    // peer module is not in `imported_modules` yet (PERFORMANCE.md § RC follows representation).
     for ((path, name), decl) in seeded_types {
         import_type_decls.insert((path.clone(), name.clone()), decl.clone());
     }
@@ -1520,7 +1520,7 @@ fn resolve_singleton(
 
     // Cache fast path.
     if let Some(cached) = load_cache(&key, &m.base_dir) {
-        // Re-register the sum aliases a fresh check of this module would have (ADR-100).
+        // Re-register the sum aliases a fresh check of this module would have (PERFORMANCE.md § Nullable sum children).
         lin_check::types::Type::restore_sum_aliases(&cached.sum_aliases);
         let sig = load_signature(&key, &m.base_dir)
             .unwrap_or_else(|| ModuleSignature::from_module(&cached));
@@ -1640,7 +1640,7 @@ fn check_scc(
     // (1a) Phase 1, sweep A: extract every member's exported TYPE aliases. Functions/values flow
     // through `provisional` (import_types) below; exported `type T = ...` aliases must flow
     // separately into `import_type_decls`, or a cross-cycle `import { T } from "./peer"` used in
-    // type position resolves to "Unknown type 'T'" (ADR-083).
+    // type position resolves to "Unknown type 'T'" (PERFORMANCE.md § RC follows representation).
     //
     // This is a FIXPOINT, and it harvests type aliases WITHOUT requiring the member's value/function
     // BODIES to type-check (`collect_exported_type_decls`). The body-tolerance matters: a member
@@ -1843,7 +1843,7 @@ fn classify_link_failure(raw: &str) -> String {
     // means a component the compiler should have provided is missing — a compiler/stdlib bug, not
     // a user mistake. With the checker's "module has no export" error (Fix 1) this is now
     // unreachable from a user import typo, but keep the safety net.
-    // GNU ld spells it "undefined reference to `sym'"; lld (the bundled toolchain, ADR-089)
+    // GNU ld spells it "undefined reference to `sym'"; lld (the bundled toolchain, COMPILER.md § Bundled linker)
     // spells it "error: undefined symbol: sym" (or "undefined hidden/protected symbol: sym" for a
     // symbol with non-default visibility).
     let undefined_marker = [
@@ -2009,7 +2009,7 @@ fn sanitize_address_enabled() -> bool {
 fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: bool, pgo: &PgoMode, debug: bool, shared_runtime: bool) -> Result<(), CompileError> {
     let pgo_gen = matches!(pgo, PgoMode::Generate);
 
-    // Pick the link path (ADR-089): the embedded lld + bundled static-musl sysroot when installed
+    // Pick the link path (COMPILER.md § Bundled linker): the embedded lld + bundled static-musl sysroot when installed
     // next to `lin` (Linux only), otherwise the system `cc`. Some builds always need the system
     // toolchain: coverage/PGO instrumentation (clang's profile runtime), user `import foreign`
     // libraries (a fully static musl binary can't link glibc shared libraries / host archives),
@@ -2224,7 +2224,7 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     Ok(())
 }
 
-/// Link through the bundled lld + static-musl toolchain (ADR-089). Produces a fully static
+/// Link through the bundled lld + static-musl toolchain (COMPILER.md § Bundled linker). Produces a fully static
 /// executable; needs no system C compiler. The runtime archive is the toolchain's own musl build
 /// (`<toolchain>/sysroot/liblin_runtime.a`) — `LIN_RUNTIME_LIB` / `find_runtime_lib()` locate the
 /// HOST (glibc) runtime for the system-`cc` path and are deliberately not consulted here.
@@ -2779,7 +2779,7 @@ ld: warning: b";
 
     #[test]
     fn lld_undefined_symbol_is_classified_as_internal() {
-        // The bundled toolchain's lld wording (ADR-089).
+        // The bundled toolchain's lld wording (COMPILER.md § Bundled linker).
         let raw = "\
 ld.lld: error: undefined symbol: lin_process_spawn
 >>> referenced by main.o:(main)";

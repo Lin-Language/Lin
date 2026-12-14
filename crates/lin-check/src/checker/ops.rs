@@ -38,7 +38,7 @@ impl Checker {
                 if (v as i128) < lo || (v as i128) > hi {
                     // Literal-vs-literal (`5000000000 + 1`): the other side is just a default-typed
                     // literal, not a genuine width constraint. Keep this literal at its own (wider)
-                    // inferred type; the OTHER literal then adopts it (and ADR-096 widens to the
+                    // inferred type; the OTHER literal then adopts it (and ADR-019 widens to the
                     // expected type). Only a non-literal operand of a too-narrow type is an error.
                     if !other_suffixed && matches!(other, TypedExpr::IntLit(..)) {
                         return Ok(());
@@ -55,7 +55,7 @@ impl Checker {
         Ok(())
     }
 
-    /// Contextual integer widening (ADR-096, spec §21). `typed` is being checked against the integer
+    /// Contextual integer widening (ADR-019, spec §21). `typed` is being checked against the integer
     /// `target`. Every integer arithmetic node (`+ - * / %`, incl. the `0 - x` unary-negation form)
     /// whose result type is narrower than `target` (or unsigned where `target` is signed) is
     /// recomputed IN `target`: its operands are widened first. The rewrite recurses through nested
@@ -257,7 +257,7 @@ impl Checker {
         let left_ty = typed_left.ty();
         let right_ty = typed_right.ty();
 
-        // A `Number`-bounded generic TypeVar operand (ADR-014, reversed) drives an arithmetic op's
+        // A `Number`-bounded generic TypeVar operand (ADR-008, reversed) drives an arithmetic op's
         // result type so it FLOWS THROUGH monomorphization: `x % 2` where `x: <T:numeric>` must yield
         // `T`, not the literal's Int32 — so the `$Float64` specialization lowers the op to a native
         // `frem`. The OTHER (literal) operand stays its own type; codegen widens an `Int32` literal
@@ -317,7 +317,7 @@ impl Checker {
         let result_type = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                 // A union with an `AnyVal` member (`AnyVal | Int32`, an `unwrapOr` over an `AnyVal`
-                // receiver) is as dynamic as `AnyVal` itself (ADR-143).
+                // receiver) is as dynamic as `AnyVal` itself (ADR-009).
                 let has_any = |t: &Type| matches!(t, Type::TypeVar(_))
                     || matches!(t, Type::Union(ms) if ms.iter().any(|m| m.is_any_val()));
                 let left_is_any = has_any(&left_ty);

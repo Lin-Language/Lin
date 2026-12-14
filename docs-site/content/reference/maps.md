@@ -9,7 +9,7 @@ see [Types](/reference/types.html).
 ## Map type syntax `{ K: V }`
 
 A map type is written with a **key type** and a **value type** separated by a
-colon (spec §5.1.1, ADR-055). The key is written as a bare type, not a quoted
+colon (spec §5.1.1, ADR-026). The key is written as a bare type, not a quoted
 string — that is how the index-signature form is distinguished from a fixed
 record:
 
@@ -117,7 +117,7 @@ counts["apple"] = 3          // ok: key is String, value is Int32
 ## Building a map with computed keys: `{ [k]: v }`
 
 An object literal key written in square brackets is a **computed key**: it is
-evaluated at runtime (spec §3.3, ADR-092). A literal with a computed key always
+evaluated at runtime (spec §3.3, ADR-027). A literal with a computed key always
 builds a map `{ K: V }`, never a record — its key set is not known statically.
 Combined with a spread it gives an expression-style "copy with one entry
 changed":
@@ -195,7 +195,7 @@ Each step copies the accumulator. For a large fold, an in-place `m[k] = v` on a
 ## Nested-write auto-vivification
 
 A nested index-assignment **auto-vivifies absent intermediate map levels** (spec
-§7.1, ADR-076). When an intermediate level along the write path is absent, an
+§7.1, ADR-026). When an intermediate level along the write path is absent, an
 empty map of that level's statically-known value type is created and stored back,
 then the write proceeds — so a nested write always succeeds rather than being
 silently dropped:
@@ -226,7 +226,7 @@ path).
 A map read is nullable (`V | Null`), so the "default the slot, then mutate it"
 idiom needs the re-read to be known non-null. Lin narrows it: after an
 assignment `m[k] = e` with a **non-null** `e`, a later read of `m[k]` narrows to
-the assigned non-null type (spec §7.2, ADR-077). This makes the array-bucket
+the assigned non-null type (spec §7.2, ADR-015). This makes the array-bucket
 idiom type-check:
 
 ```lin

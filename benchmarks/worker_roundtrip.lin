@@ -11,7 +11,7 @@ import { worker, request, close, Worker } from "std/async"
 import { for, range } from "std/iter"
 // Confined accumulator: each request adds its message to a running total kept on
 // the worker thread, and replies with the new total. The `var` is captured by the
-// handler (the worker gets its own copy), not a module-level `var` (ADR-144).
+// handler (the worker gets its own copy), not a module-level `var` (ADR-042).
 val makeAcc = (): Worker<Int32, Int32> =>
   var total = 0
   worker(

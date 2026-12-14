@@ -14,7 +14,7 @@ Weekday   = 0 | 1 | … | 6                                — day of week (0=Su
 OffsetDateTime = DateTime & { offsetMinutes }            — a DateTime at a fixed UTC offset (java.time OffsetDateTime)
 ```
 
-Because `DateTime` is the record intersection `Date & Time` (ADR-061), every `DateTime` is *also*
+Because `DateTime` is the record intersection `Date & Time` (ADR-013), every `DateTime` is *also*
 a `Date` and a `Time` by structural width-subtyping — you can pass one straight to any `Date`/`Time`
 function, which reads only the fields it needs. (Likewise an `OffsetDateTime` is structurally a
 `DateTime`.) All fields are `Int64`, so arithmetic composes without casts; `year` may be negative

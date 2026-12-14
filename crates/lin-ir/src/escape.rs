@@ -84,7 +84,7 @@ pub fn analyze(module: &mut LinModule) {
 ///
 /// # What this pass does
 ///
-/// A `var` mutably captured by a closure lowers to `MakeCell` — a heap `lin_alloc` (ADR-012: a
+/// A `var` mutably captured by a closure lowers to `MakeCell` — a heap `lin_alloc` (ADR-024: a
 /// `var` is captured BY REFERENCE, a shared heap slot). A heap pointer is OPAQUE to LLVM's alias
 /// analysis, so in a hot fused loop (`range(0,N).for(i => sum = sum + arr[i])`) the cell defeats
 /// LICM, mem2reg, and bounds_elide: every iteration redundantly stores `sum` and reloads `arr`'s
@@ -93,7 +93,7 @@ pub fn analyze(module: &mut LinModule) {
 ///
 /// # Soundness (the absolute rule)
 ///
-/// A cell pointer escapes its frame iff a surviving closure captures it (ADR-012). That is the ONLY
+/// A cell pointer escapes its frame iff a surviving closure captures it (ADR-024). That is the ONLY
 /// escape route in normal lowering — cell pointers are never returned or stored into containers;
 /// only their VALUE is read via `CellGet`. Stack-allocating a cell that actually escapes is a
 /// use-after-return (a silent corruption class `cargo test` does NOT catch — only ASan). So the
@@ -113,7 +113,7 @@ pub fn analyze(module: &mut LinModule) {
 ///
 ///   1. **FreeCell signal (the lowerer's own proof).** `lower/func.rs` emits a scope-exit
 ///      `FreeCell` for a cell ONLY when every closure capturing it was lowered as a synchronous,
-///      non-retained combinator callback. (Since ADR-114 heap cells are refcounted and a `FreeCell` is
+///      non-retained combinator callback. (Since PERFORMANCE.md § Captured var cells heap cells are refcounted and a `FreeCell` is
 ///      emitted for escaping cells too, so this signal no longer implies non-escaping; signal 2
 ///      below is what keeps a captured cell on the heap.)
 ///
@@ -503,7 +503,7 @@ fn classify_instr(
                 // Mark the source as escaping ONLY for TypeVar targets to prevent stack-allocation
                 // of a sealed struct whose pointer will be stored in a persistent TAG_RECORD box.
                 //
-                // A UNION target boxes a packed record BY POINTER since ADR-118 (`lin_box_record`, so a
+                // A UNION target boxes a packed record BY POINTER since ADR-025 (`lin_box_record`, so a
                 // record read back out of the union is the same record): the source escapes there too
                 // (an un-annotated `{ "k": i }` returned as `AnyVal` through an `if` merge was
                 // stack-allocated and released after return). Only an unsealed-object / map target

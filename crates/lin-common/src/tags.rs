@@ -34,11 +34,11 @@ pub const TAG_PROMISE: u8 = 16;
 pub const TAG_HANDLE: u8 = 17;
 pub const TAG_SHARED: u8 = 18;
 pub const TAG_STREAM: u8 = 19;
-/// Typed index-signature map `{ String: T }` — the hashed `LinMap` container (ADR-055).
+/// Typed index-signature map `{ String: T }` — the hashed `LinMap` container (ADR-026).
 pub const TAG_MAP: u8 = 20;
 /// KEEP-PACKED unboxed sum node (`*SumNode`, `crate::sumnode`) wrapped by-pointer in a 16-byte
 /// `TaggedVal` so an unboxed sum value can live in a BOXED record/object FIELD slot WITHOUT
-/// materializing to a `LinMap` (the keep-packed-through-record-fields optimization, ADR-062
+/// materializing to a `LinMap` (the keep-packed-through-record-fields optimization, PERFORMANCE.md § Representation is determined by the type
 /// Stage 4 follow-up). A SumNode has the SEALED header shape (`[rc|size|desc|tag|pad|payload]`), NOT
 /// the `LinMap` shape, so the slot MUST carry this distinct tag — dispatching its release/retain
 /// to `lin_sumnode_*` and its display/equality/serialization/transfer to a MATERIALIZE-on-demand
@@ -142,7 +142,7 @@ pub const fn nkind_size_align(nkind: u32) -> (u32, u32) {
     }
 }
 
-/// Every `import foreign "lin-runtime"` decl that returns a runtime-built sealed record (ADR-139),
+/// Every `import foreign "lin-runtime"` decl that returns a runtime-built sealed record (PERFORMANCE.md § Runtime-built records),
 /// with its DECLARED argument count. Codegen appends two hidden descriptor args to each call, so
 /// the Rust symbol takes `declared + 2` arguments. Both sides check against this list: lin-runtime
 /// asserts each symbol's real signature at compile time (`sealed::runtime_record_ffi!`), and

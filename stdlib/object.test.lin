@@ -72,9 +72,9 @@ val s = suite("std/object", [
     ]
   ),
 
-  // ADR-086 (revised): keys over a non-String-keyed map returns the keys in their NATIVE type
+  // ADR-026 (revised): keys over a non-String-keyed map returns the keys in their NATIVE type
   // (a `{ UInt8: V }` map yields a `UInt8[]` of integers), usable to re-index the map and in
-  // arithmetic. `entries` keys are native too (ADR-090).
+  // arithmetic. `entries` keys are native too (ADR-026).
   test("keys over an int-keyed map are native integers", () =>
     var m: { UInt8: String } = {}
     m[3] = "three"
@@ -94,7 +94,7 @@ val s = suite("std/object", [
     ]
   ),
 
-  // ADR-090: `values`/`entries` are generic over the map's key and value types — `V[]` and
+  // ADR-026: `values`/`entries` are generic over the map's key and value types — `V[]` and
   // `[K, V][]` in their NATIVE types. Arithmetic on the results proves they are natively typed (an
   // `AnyVal` element would not type-check in `+`/`*`).
   test("values/entries over a String-keyed map are natively typed", () =>
@@ -171,7 +171,7 @@ val s = suite("std/object", [
   ),
 
   // A plain record / `AnyVal` object: keys are `String`, values `AnyVal` (a record's field types are
-  // heterogeneous in general, and it reaches the generic body boxed — ADR-090).
+  // heterogeneous in general, and it reaches the generic body boxed — ADR-026).
   test("values/entries over a record yield String keys and AnyVal values", () =>
     val r = { "a": 1, "b": "x" }
     val v = r.values()
@@ -524,7 +524,7 @@ val s = suite("std/object", [
     ]
   ),
 
-  // --- typed index-signature map `{ String: T }` (ADR-055) ---
+  // --- typed index-signature map `{ String: T }` (ADR-026) ---
   // The hashed LinMap backing: O(1) lookup, T-typed values, missing key -> Null.
   test("typed map: insert and lookup", () =>
     var counts: { String: Int32 } = {}
@@ -587,7 +587,7 @@ val s = suite("std/object", [
     ]
   ),
 
-  // --- flat-scalar UNBOXED values (ADR-055 follow-up) ---
+  // --- flat-scalar UNBOXED values (ADR-026 follow-up) ---
   // A flat-scalar `T` stores the value unboxed inline in the slot (no per-value heap box).
   test("typed map: Int64 flat-scalar value reads back T-correct", () =>
     var m: { String: Int64 } = {}
@@ -747,7 +747,7 @@ val resultSuite = suite("std/object", [
     expect(isError(null)).toBe(false)
   ]),
 
-  // A decoded object that merely HAS a "type" field is NOT an Error (ADR-031):
+  // A decoded object that merely HAS a "type" field is NOT an Error (ADR-030):
   // `is Error` requires type == "error".
   test("isError is false for a non-error object with a type field", () => [
     expect(isError({ "type": "user", "name": "alice" })).toBe(false)

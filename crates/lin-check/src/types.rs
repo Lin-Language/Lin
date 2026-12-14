@@ -9,7 +9,7 @@ use std::fmt;
 /// structural compatibility (`compat.rs` ignores it via `..`), `Display`, and the monomorphization
 /// instantiation key (which erases it — see `Type::erase_lambda_sets`). Adding it therefore cannot
 /// perturb any equality/compat/codegen-driven behaviour — exactly the discipline the `sealed` flag
-/// (ADR-057) and `StrLit` (ADR-034) established for representation/metadata markers.
+/// (PERFORMANCE.md § Packed records) and `StrLit` (ADR-010) established for representation/metadata markers.
 ///
 /// Each syntactic lambda (and named function) is assigned a unique `u32` id by the checker
 /// (`Checker::next_lambda_id`). A bare lambda value's function type carries `Known([id])`
@@ -84,7 +84,7 @@ pub enum Type {
     /// A singleton string-literal type, e.g. `"success"`. At runtime a `StrLit`
     /// value is represented identically to a `Str` (TAG_STR, same boxing/RC/toString);
     /// the literal only constrains type-checking (compat, bidirectional refinement,
-    /// exhaustiveness). See ADR-035.
+    /// exhaustiveness). See ADR-034.
     StrLit(String),
     /// A singleton integer-literal type, e.g. `3` or `-1` in type position. At runtime an
     /// `IntLit` value is represented identically to an `Int32` (plain integer, no boxing, no RC);
@@ -94,7 +94,7 @@ pub enum Type {
     Array(Box<Type>),
     FixedArray(Vec<Type>),
     /// A structural object type. `sealed` is an INERT representation marker (Stage 0.5 of the
-    /// sealed-records design, ADR-057): it is `true` ONLY when this
+    /// sealed-records design, PERFORMANCE.md § Packed records): it is `true` ONLY when this
     /// object originates from resolving a NAMED record-type declaration (`type T = { … }`) in
     /// `resolve.rs`, and `false` for every anonymous object literal type, inferred structural
     /// type, and built-in structural alias (e.g. `Error`).
@@ -118,7 +118,7 @@ pub enum Type {
         #[serde(default)]
         name: Option<String>,
     },
-    /// A typed index-signature object type `{ K: V }` (ADR-055): an object used as a
+    /// A typed index-signature object type `{ K: V }` (ADR-026): an object used as a
     /// dictionary — arbitrary keys all mapping to value type `V`. Distinct from a fixed
     /// `Object` record. Backed at runtime by the hashed `LinMap` container (O(1) average lookup),
     /// NOT the assoc-list `LinObject`. `obj[k]` yields `V | Null`; `obj[k] = v` requires `v : V`.
@@ -162,7 +162,7 @@ pub enum Type {
         opaque: bool,
     },
     Iterator(Box<Type>),
-    /// `Shared<T>` — opt-in shared *mutable* state (ADR-029). An opaque box over `T`; the ONLY
+    /// `Shared<T>` — opt-in shared *mutable* state (ADR-043). An opaque box over `T`; the ONLY
     /// operations are the `shared`/`get`/`set`/`withLock` accessors. It is deliberately NOT
     /// structurally compatible with `T` or with `Json` (see `compat.rs`), so any other operation
     /// on a `Shared<T>` — `push`, indexing, auto-unwrap — is a compile-time type error. It is
@@ -170,7 +170,7 @@ pub enum Type {
     /// annotations (no `resolve.rs` case), so user code can never name it directly.
     Shared(Box<Type>),
     /// `Stream<T>` — an opaque, lazy, effectful pull-source that owns an OS resource (a file
-    /// descriptor, socket, …) (ADR-047, streams brief). A sibling to `Iterator` but distinct:
+    /// descriptor, socket, …) (ADR-046, streams brief). A sibling to `Iterator` but distinct:
     /// the iterator protocol's `cond`/`current` must be pure, whereas a stream is effectful and
     /// fallible. Like `Shared`, it is NOT structurally compatible with `T` or `Json` (see
     /// `compat.rs`), so any operation other than the stream API is a compile-time type error.
@@ -209,7 +209,7 @@ pub enum Type {
 /// adding the Stage-0.5 sealed flag cannot perturb any equality-driven behavior (union
 /// dedup/flatten via `Vec::contains`, narrowing/exhaustiveness comparisons, `temp_types`
 /// identity, zonk fixpoints, cache keys). The flag rides along structurally but is invisible to
-/// `==`. See ADR-057 (Stage 0.5) and ADR-034 (the `StrLit` precedent).
+/// `==`. See PERFORMANCE.md § Packed records (Stage 0.5) and ADR-010 (the `StrLit` precedent).
 impl PartialEq for Type {
     fn eq(&self, other: &Self) -> bool {
         use Type::*;
@@ -449,7 +449,7 @@ impl Type {
 
     /// True when an integer MAP KEY type is unsigned — an unsigned integer, or a union whose
     /// members all are (mirrors `is_int_map_key`). The runtime then formats the map's keys as
-    /// `u64` (`KEY_FLAG_UNSIGNED`, ADR-092).
+    /// `u64` (`KEY_FLAG_UNSIGNED`, ADR-027).
     pub fn is_unsigned_map_key(&self) -> bool {
         match self {
             t if t.is_unsigned() => true,
@@ -485,7 +485,7 @@ impl Type {
         self.is_integer() || self.is_float()
     }
 
-    /// THE single source of truth for Stage-3b sealed-record-array field packability (ADR-063): a
+    /// THE single source of truth for Stage-3b sealed-record-array field packability (PERFORMANCE.md § Representation is determined by the type): a
     /// field of a sealed record may live inline in a contiguous, header-less element buffer
     /// (`elem_tag` 0xFE) iff this returns true. Stage 3b lands by WIDENING this ONE predicate as the
     /// verification harness clears each field shape — never by adding per-shape branches in the RC
@@ -525,7 +525,7 @@ impl Type {
             || Type::sum_type_eligible(self)
             || matches!(self, Type::Object { fields, sealed: true, .. }
                 if !fields.is_empty() && fields.values().all(|f| f.is_sealed_array_field_packable()))
-            // ADR-095: a nullable-record field (`R | Null`, resolved or a self-recursive `Named`) is an
+            // PERFORMANCE.md § Nullable records: a nullable-record field (`R | Null`, resolved or a self-recursive `Named`) is an
             // 8-byte nullable struct pointer slot with null-safe RC in the descriptor, exactly as in a
             // standalone sealed record. Keeping it out of the gate made `O[]` a BOXED array whose
             // elements were COPIED out of the sealed struct (breaking reference semantics, #271) and
@@ -542,7 +542,7 @@ impl Type {
 
     /// True for `Str` and for any string-literal singleton (`StrLit`). Used wherever
     /// a runtime-string representation is what matters (equality, comparison, boxing,
-    /// RC), since a `StrLit` is a `Str` at runtime. See ADR-035.
+    /// RC), since a `StrLit` is a `Str` at runtime. See ADR-010.
     pub fn is_string_ish(&self) -> bool {
         matches!(self, Type::Str | Type::StrLit(_))
     }
@@ -581,7 +581,7 @@ impl Type {
     /// True if this type contains any `TypeVar` anywhere in its structure
     /// (including the Json marker `TypeVar(u32::MAX)`, generic params, and fresh
     /// inference vars). A type with no TypeVar is "fully concrete" — the only
-    /// targets a `Json` value may NOT flow into without an explicit decode (ADR-045).
+    /// targets a `Json` value may NOT flow into without an explicit decode (ADR-009).
     pub fn contains_type_var(&self) -> bool {
         match self {
             Type::TypeVar(_) => true,
@@ -675,7 +675,7 @@ impl Type {
         }
     }
 
-    // ── Packed-repr gate predicates (ADR-063 / ADR-069) ────────────────────────
+    // ── Packed-repr gate predicates (PERFORMANCE.md § Representation is determined by the type / PERFORMANCE.md § Representation is determined by the type) ────────────────────────
     //
     // These are the SINGLE source of truth for the packed-vs-boxed decision. Every
     // crate that decides whether a value is packed (lin-ir, lin-codegen) calls these
@@ -996,9 +996,9 @@ impl Type {
                         names.insert(n.clone());
                     }
                     // A nullable self-reference (`E | Null`) also names the recursive alias (a
-                    // nullable child slot, ADR-100) — unless `n` is a variant record's OWN alias
+                    // nullable child slot, PERFORMANCE.md § Nullable sum children) — unless `n` is a variant record's OWN alias
                     // (`type B = { "k": "b", "c": B | Null }` inside `E = A | B`): that is a
-                    // nullable RECORD field (ADR-101), not a reference to the sum.
+                    // nullable RECORD field (PERFORMANCE.md § Nullable record fields in sums), not a reference to the sum.
                     if let Type::Union(ms) = fty {
                         if ms.len() == 2 && ms.iter().any(|m| matches!(m, Type::Null)) {
                             if let Some(Type::Named(n)) = ms.iter().find(|m| matches!(m, Type::Named(_))) {
@@ -1030,7 +1030,7 @@ impl Type {
         for v in variants {
             // The built-in `Error` is a structural alias that may carry extra fields (a decode
             // error's `"path"`), so it is never a packed sum variant, even though its `"type"` tag
-            // is a literal (ADR-144): `T | Error` over a tagged sum `T` stays a boxed union.
+            // is a literal (ADR-030): `T | Error` over a tagged sum `T` stays a boxed union.
             if let Type::Object { fields, .. } = v {
                 if fields.len() == 2
                     && fields.get("type") == Some(&Type::StrLit("error".to_string()))
@@ -1073,13 +1073,13 @@ impl Type {
                         .is_some_and(|n| matches!(fty, Type::Named(name) if name == n));
                     // A nullable self-reference (`E | Null`, `E` = this sum) is NOT a sealed record
                     // field even though `is_sealed_heap_field` accepts any `Named | Null`: the child
-                    // is itself a SUM, so a raw nullable sealed-record slot would be misread (ADR-095).
+                    // is itself a SUM, so a raw nullable sealed-record slot would be misread (PERFORMANCE.md § Nullable records).
                     // The same holds for ANY nullable-record field (`P | Null`): the SumNode
                     // descriptor/construct/materialize paths only know `*SumNode` children and
                     // non-null heap fields, so a nullable-record slot inside a SumNode variant
                     // built garbage / crashed. Such a sum falls back to the boxed union.
                     //
-                    // EXCEPTION (ADR-100, issue #87 stage 2): a nullable self-reference whose `Named(n)`
+                    // EXCEPTION (PERFORMANCE.md § Nullable sum children, issue #87 stage 2): a nullable self-reference whose `Named(n)`
                     // provably names THIS sum — `n` is a resolved sum alias registered with exactly
                     // this union's discriminant list — is a NULLABLE CHILD SLOT (a raw `*SumNode` or
                     // null). A `Named(n) | Null` whose `n` is a variant record's own alias
@@ -1088,7 +1088,7 @@ impl Type {
                     if self_name.as_deref().is_some_and(|n| Type::is_nullable_named(fty, n)) {
                         continue;
                     }
-                    // ADR-101 (issue #87 stage 3): a NULLABLE RECORD field (`P | Null`, `P` a
+                    // PERFORMANCE.md § Nullable record fields in sums (issue #87 stage 3): a NULLABLE RECORD field (`P | Null`, `P` a
                     // sealed record — resolved, or the `Named(n) | Null` self-reference of a
                     // variant record's own alias) is a raw nullable sealed pointer slot
                     // (`KIND_SEALED`, null-safe in every runtime walk). A `Named(n) | Null` is only
@@ -1165,7 +1165,7 @@ impl Type {
         ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n.as_str()) } else { None })
     }
 
-    /// Record a resolved non-generic type alias whose body is a SEALED RECORD (ADR-101). The sum
+    /// Record a resolved non-generic type alias whose body is a SEALED RECORD (PERFORMANCE.md § Nullable record fields in sums). The sum
     /// gate reads this to tell a variant record's own nullable self-reference (`B | Null` inside
     /// `type B = { "k": "b", "c": B | Null }`) from a nullable sum child. Returns true when `name`
     /// is (now) registered.
@@ -1195,7 +1195,7 @@ impl Type {
 
     /// True iff a sealed record alias `name` was registered with exactly the fields `variant`
     /// has (ordered names and types) — i.e. `Named(name)` inside that variant names the variant's
-    /// own record (ADR-101). Layout-keyed, never a bare-name lookup.
+    /// own record (PERFORMANCE.md § Nullable record fields in sums). Layout-keyed, never a bare-name lookup.
     /// The record fields behind a raw nullable-record type: the inline `{..} | Null` form, or the
     /// self-recursive `Named(n) | Null` form when `n` is a registered sealed record alias with one
     /// layout (`register_record_alias`; restored for cached modules). The ONE resolver codegen and the
@@ -1276,7 +1276,7 @@ impl Type {
         record
     }
 
-    /// NullableSumNode gate (ADR-099): `Some(S)` iff `ty` is exactly an eligible sum type `S` plus
+    /// NullableSumNode gate (PERFORMANCE.md § Nullable sums): `Some(S)` iff `ty` is exactly an eligible sum type `S` plus
     /// `Null` — physically a raw `*SumNode` or null. Accepts both the flattened form the checker
     /// produces for `S | Null` (`Union([V1, …, Vn, Null])`, every `Vi` a variant record of `S`) and
     /// a nested `Union([S, Null])`. The returned `S` is the sum union in member order (the SumNode
@@ -1304,7 +1304,7 @@ impl Type {
     /// the sum gate (`sum_type_discriminant`, #163). Returns true when the alias is (now) registered.
     pub fn register_sum_alias(name: &str, ty: &Type) -> bool {
         Type::register_union_alias(name, ty);
-        // A sum with NULLABLE self-children (`Expr | Null` inside a variant, ADR-100) is only
+        // A sum with NULLABLE self-children (`Expr | Null` inside a variant, PERFORMANCE.md § Nullable sum children) is only
         // eligible once its alias is registered (the gate checks the registry to tell a nullable
         // sum child from a variant record's own nullable self-reference), so register the
         // CANDIDATE first and withdraw it if the sum turns out ineligible.
@@ -1493,7 +1493,7 @@ impl Type {
     }
 
     /// True iff a sum alias `name` was registered with the discriminant list `tags` AND the same
-    /// node layout as `sum` (ADR-100 review): two modules may each define an `Expr`, so a bare
+    /// node layout as `sum` (PERFORMANCE.md § Nullable sum children): two modules may each define an `Expr`, so a bare
     /// name is not an identity — the registered union must have `sum`'s variants, field names,
     /// field order and slot types (a recursive child matches in any expansion).
     /// True iff some sum registered under `name` has every variant of the union `sub` (same
@@ -1667,7 +1667,7 @@ impl Type {
     /// Re-register sum aliases a module recorded (`TypedModule.sum_aliases`, a cached module load):
     /// exactly the aliases that module's own check registered.
     pub fn restore_sum_aliases(entries: &[(String, Type)]) {
-        // Records first: a sum's gate may depend on a record alias (ADR-101).
+        // Records first: a sum's gate may depend on a record alias (PERFORMANCE.md § Nullable record fields in sums).
         for (n, ty) in entries {
             if matches!(ty, Type::Object { .. }) {
                 Type::insert_record_alias(n, ty);
@@ -1748,7 +1748,7 @@ impl Type {
     }
 
     /// True iff `a` and `b` are both sum-ish (`S` / `S | Null`) with the SAME node layout, so a
-    /// `*SumNode` of one is a valid `*SumNode` of the other (ADR-099): the same positional tag
+    /// `*SumNode` of one is a valid `*SumNode` of the other (PERFORMANCE.md § Nullable sums): the same positional tag
     /// assignment AND, per variant, the same payload fields in the same order with the same slot
     /// types (a recursive child — `Named` or a nested sum — is an 8-byte node pointer either way, so
     /// different recursive expansions of one sum agree). A sub-union (`Num | Neg` of
@@ -1785,7 +1785,7 @@ thread_local! {
     static OPAQUE_IDS: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> =
         RefCell::new(std::collections::HashMap::new());
     /// Resolved sum-type aliases (`type Ex = Num | Neg | Add`) → their discriminant lists, filled by
-    /// the resolver and read by the sum gate (#163, ADR-099 item 8).
+    /// the resolver and read by the sum gate (#163, PERFORMANCE.md § Nullable sums).
     /// A name maps to every discriminant list registered under it (two modules may each define
     /// an `Expr`), so the registry only grows during a compilation.
     /// Each entry keeps the expanded union too, so lookups compare layout, not just the name.
@@ -1795,7 +1795,7 @@ thread_local! {
     /// `Named(n) | Null` slot over one of them is a union, never a raw sealed-record pointer (#224).
     static UNION_ALIASES: RefCell<std::collections::HashMap<String, Vec<Type>>> =
         RefCell::new(std::collections::HashMap::new());
-    /// Resolved non-generic SEALED RECORD aliases (ADR-101): the sum gate admits a variant field
+    /// Resolved non-generic SEALED RECORD aliases (PERFORMANCE.md § Nullable record fields in sums): the sum gate admits a variant field
     /// `Named(n) | Null` as a nullable record slot only when `n` is one of these.
     static RECORD_ALIASES: RefCell<std::collections::HashMap<String, Vec<IndexMap<String, Type>>>> =
         RefCell::new(std::collections::HashMap::new());
@@ -1967,7 +1967,7 @@ mod layout_tests {
         assert!(!Type::same_layout(fields(&xy), fields(&yx)), "field order is part of the layout");
     }
 
-    /// ADR-118: an `Iterator` is a raw array pointer, not a boxed value, so it is not a tagged field.
+    /// ADR-025: an `Iterator` is a raw array pointer, not a boxed value, so it is not a tagged field.
     #[test]
     fn iterator_is_not_a_tagged_field() {
         assert!(!Type::Iterator(Box::new(Type::Int32)).is_sealed_tagged_field());
