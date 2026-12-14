@@ -164,8 +164,9 @@ impl<'ctx> Codegen<'ctx> {
             let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "flat_data");
             self.tbaa_tag_hdr(data_raw); // TBAA: header field — doesn't alias element stores → LICM-hoistable
             let data_ptr = data_raw.into_pointer_value();
+            let uidx = self.unsigned_index(idx);
             let elem_ptr = unsafe {
-                self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[idx], "flat_elem_p")
+                self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[uidx], "flat_elem_p")
             };
             let elem = self.builder.load(llvm_elem_ty, elem_ptr, "flat_get");
             self.tbaa_tag_elem(elem, elem_ty);
@@ -187,7 +188,7 @@ impl<'ctx> Codegen<'ctx> {
         // invariant were violated, a negative idx reinterpreted as a huge unsigned — sound and
         // IRCE-eligible). On the general path the negative-wrap select is still emitted.
         let actual = if nonneg {
-            idx
+            self.unsigned_index(idx)
         } else {
             // actual = idx < 0 ? len + idx : idx   (matches the runtime's negative-index handling)
             let zero = i64_ty.const_zero();
@@ -236,6 +237,27 @@ impl<'ctx> Codegen<'ctx> {
         let elem = self.builder.load(llvm_elem_ty, elem_ptr, "flat_get");
         self.tbaa_tag_elem(elem, elem_ty);
         elem
+    }
+
+    /// The index to use on the in-bounds path of a positive-only access. An index that was sign-extended
+    /// from `Int32` is rebuilt as a zero-extension of the same 32 bits: a negative value then becomes a
+    /// huge unsigned number and fails the unsigned bounds compare like any other out-of-range index,
+    /// and the zext is free on x86-64 (a 32-bit move already clears the upper half). The caller keeps the
+    /// original signed `idx` for the cold fault path so the message still reports the negative value.
+    pub(crate) fn unsigned_index(&mut self, idx: inkwell::values::IntValue<'ctx>) -> inkwell::values::IntValue<'ctx> {
+        use inkwell::values::{AnyValue, InstructionOpcode};
+        if let Some(inst) = idx.as_instruction() {
+            if inst.get_opcode() == InstructionOpcode::SExt {
+                if let Some(inkwell::values::BasicValueEnum::IntValue(src)) =
+                    inst.get_operand(0).and_then(|o| o.value())
+                {
+                    if src.get_type().get_bit_width() == 32 {
+                        return self.builder.int_z_extend(src, idx.get_type(), "idx_zx");
+                    }
+                }
+            }
+        }
+        idx
     }
 
     /// Push a dynamically-typed value (TypeVar or Union) into a tagged LinArray*.
@@ -380,8 +402,9 @@ impl<'ctx> Codegen<'ctx> {
             let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "fset_data");
             self.tbaa_tag_hdr(data_raw); // TBAA: header field — doesn't alias element stores → LICM-hoistable
             let data_ptr = data_raw.into_pointer_value();
+            let uidx = self.unsigned_index(idx);
             let elem_ptr = unsafe {
-                self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[idx], "fset_elem_p")
+                self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[uidx], "fset_elem_p")
             };
             let store_iv = self.builder.store(elem_ptr, value);
             self.tbaa_tag_elem_instr(store_iv, elem_ty);
@@ -397,7 +420,7 @@ impl<'ctx> Codegen<'ctx> {
         self.tbaa_tag_hdr(len_raw);
         let len = len_raw.into_int_value();
 
-        let actual = idx;
+        let actual = self.unsigned_index(idx);
         let oob = self.builder.int_compare(IntPredicate::UGE, actual, len, "fset_oob");
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
