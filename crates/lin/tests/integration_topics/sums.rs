@@ -45,6 +45,134 @@ print(none)
     }
 }
 
+// #883: an element read of a module-level sum-array literal that is only ever indexed makes no form
+// check and has no general-read fallback (`lin_ir::array_form`), so nothing in a dispatch loop over it
+// is a call. The same program runs under `LIN_VERIFY_ARRAY_FORM`, which compiles the checks back in
+// and aborts if such a read misses.
+#[test]
+fn test_read_of_an_index_only_module_sum_array_is_unchecked() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { while } from "std/iter"
+type Push = { "op": "push", "arg": Int64 }
+type Add = { "op": "add" }
+type Jmp = { "op": "jmp", "target": Int32 }
+type Halt = { "op": "halt" }
+type Ins = Push | Add | Jmp | Halt
+val program: Ins[] = [
+  { "op": "push", "arg": 5i64 },
+  { "op": "add" },
+  { "op": "jmp", "target": 3 },
+  { "op": "halt" }
+]
+var pc = 0
+var acc = 0i64
+var running = true
+while(() =>
+  if running then
+    val ins = program[pc]
+    pc = pc + 1
+    match ins
+      is Push => acc = acc + ins["arg"]
+      is Add => acc = acc + 1i64
+      is Jmp => pc = ins["target"]
+      is Halt => running = false
+    true
+  else
+    false
+)
+print(toString(acc))
+"##;
+    assert_eq!(run(src), vec!["6"]);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_ARRAY_FORM", "1")]), vec!["6"]);
+    assert_eq!(run_rc_exact(src), vec!["6"]);
+    let ir = build_ir(src);
+    let main = ir_function(&ir, "main");
+    assert!(!main.contains("@lin_array_get_tagged"), "the read of `program` must have no general-read fallback:\n{main}");
+    assert!(!main.contains("ir_aget_kp_issum"), "the read of `program` must not test the slot's form:\n{main}");
+    // Out of range is still the bounds fault.
+    let err = run_expecting_fault(&src.replace(r#"{ "op": "jmp", "target": 3 }"#, r#"{ "op": "jmp", "target": 9 }"#));
+    assert!(err.contains("array index 9 out of bounds (len 4)"), "{err}");
+}
+
+// #883: a sum array that the module does anything else with keeps the checked read, because it can
+// then hold an element that is not a packed node: here a map written through an `AnyVal` alias, a
+// decoded array, and arrays that are passed on, reassigned or built by a spread.
+#[test]
+fn test_sum_array_reads_stay_checked_when_the_array_escapes() {
+    let prelude = r##"import { print } from "std/io"
+import { push } from "std/array"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "w": String }
+type S = A | B
+val show = (s: S): String =>
+  match s
+    is A => "a${s["v"]}"
+    is B => s["w"]
+"##;
+    let cases: [(&str, &str, &[&str]); 6] = [
+        (
+            "written through an AnyVal alias",
+            r#"val xs: S[] = [{ "k": "a", "v": 1 }, { "k": "b", "w": "q" }]
+val alias: AnyVal = xs
+alias[0] = { "k": "b", "w": "patched" }
+print(show(xs[0]))
+print(show(xs[1]))"#,
+            &["patched", "q"],
+        ),
+        (
+            "decoded from AnyVal",
+            r#"val raw: AnyVal = [{ "k": "a", "v": 7 }, { "k": "b", "w": "z" }]
+val xs: S[] = raw
+print(show(xs[0]))
+print(show(xs[1]))"#,
+            &["a7", "z"],
+        ),
+        (
+            "passed to a function",
+            r#"val xs: S[] = [{ "k": "a", "v": 1 }]
+val grow = (ys: S[]): Null =>
+  val any: AnyVal = ys
+  any[0] = { "k": "a", "v": 42 }
+  null
+grow(xs)
+print(show(xs[0]))"#,
+            &["a42"],
+        ),
+        (
+            "a mutable binding",
+            r#"var xs: S[] = [{ "k": "a", "v": 1 }]
+val raw: AnyVal = [{ "k": "b", "w": "later" }]
+xs = raw
+print(show(xs[0]))"#,
+            &["later"],
+        ),
+        (
+            "built with a spread of a decoded array",
+            r#"val raw: AnyVal = [{ "k": "b", "w": "s" }]
+val decoded: S[] = raw
+val xs: S[] = [{ "k": "a", "v": 1 }, ...decoded]
+print(show(xs[1]))"#,
+            &["s"],
+        ),
+        (
+            "pushed to",
+            r#"val xs: S[] = [{ "k": "a", "v": 1 }]
+push(xs, { "k": "b", "w": "p" })
+print(show(xs[1]))"#,
+            &["p"],
+        ),
+    ];
+    for (name, body, want) in cases {
+        let src = format!("{prelude}{body}\n");
+        let want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+        assert_eq!(run(&src), want, "{name}");
+        assert_eq!(run_env(&src, &[("LIN_VERIFY_ARRAY_FORM", "1")]), want, "{name} (verifier)");
+        let main = ir_function(&build_ir(&src), "main");
+        assert!(main.contains("ir_aget_kp_issum"), "{name}: the read must keep its form check:\n{main}");
+    }
+}
+
 // #826: a sum node assigned into an element of an `AnyVal[]` (or any array of boxes) is boxed like a
 // pushed one; the bare node pointer used to be stored in the slot and printed as an integer.
 #[test]
@@ -167,8 +295,8 @@ fn test_discarded_match_result_is_not_boxed() {
     for sym in ["@lin_box_int32(", "@lin_box_null(", "@lin_box_bool("] {
         assert_eq!(body.matches(sym).count(), 0, "the discarded match result is still boxed ({sym})");
     }
-    // the one release is the slow path of the `ops[i % 4]` element read
-    assert_eq!(body.matches("@lin_tagged_release(").count(), 1, "unexpected box releases in step");
+    // `ops` is a module-level literal that is only indexed, so its element read has no general path
+    assert_eq!(body.matches("@lin_tagged_release(").count(), 0, "unexpected box releases in step");
     let few = leak_counts_with_leak_runtime_env(DISCARDED_MATCH_RESULT_SRC, "disc_match_a", &[]);
     let many = leak_counts_with_leak_runtime_env(&DISCARDED_MATCH_RESULT_SRC.replace("range(0, 400)", "range(0, 800)"), "disc_match_b", &[]);
     if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
