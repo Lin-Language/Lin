@@ -1,7 +1,7 @@
 // closures.rs — closure-heavy event pipeline: boxed capturing closures stored in a
 // struct inside a Vec, folded by a user-defined higher-order fn and composed into one
 // nested closure. Prints "RESULT=<int>". See closures.lin for the definition.
-const EVENTS: i64 = 1_500_000;
+const EVENTS: i64 = 6_000_000;
 const HANDLERS: i64 = 16;
 const M: i64 = 1000003;
 

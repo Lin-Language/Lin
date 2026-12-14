@@ -3,7 +3,7 @@
 # one nested closure. Prints "RESULT=<int>". See closures.lin for the definition.
 from functools import reduce
 
-EVENTS = 1500000
+EVENTS = 6000000
 HANDLERS = 16
 M = 1000003
 

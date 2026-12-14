@@ -4,7 +4,7 @@
 // Every intermediate is < 2^53 (x < 1000003, so x*x + k < 1.1e12): exact in a Number.
 'use strict';
 
-const EVENTS = 1500000;
+const EVENTS = 6000000;
 const HANDLERS = 16;
 const M = 1000003;
 

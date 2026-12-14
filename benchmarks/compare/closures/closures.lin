@@ -9,14 +9,14 @@
 // exactly one stdout line "RESULT=<int>".
 //
 // RESULT = sum over events of (applyAll(x) + chain(x)), in 64 bits.
-// Parameters (identical across all languages): EVENTS=1500000, HANDLERS=16,
+// Parameters (identical across all languages): EVENTS=6000000, HANDLERS=16,
 // M=1000003.
 import { print } from "std/io"
 import { toString } from "std/string"
 import { push } from "std/array"
 import { for, range, reduce } from "std/iter"
 
-val EVENTS = 1500000
+val EVENTS = 6000000
 val HANDLERS = 16
 val M = 1000003i64
 

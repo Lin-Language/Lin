@@ -5,7 +5,7 @@ package main
 
 import "fmt"
 
-const events = 1500000
+const events = 6000000
 const handlerCount = 16
 const m int64 = 1000003
 

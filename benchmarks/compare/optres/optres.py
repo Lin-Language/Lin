@@ -1,7 +1,7 @@
 # optres.py — optional values as `int | None` and results as `int | error dict`,
 # returned from small functions, forwarded through a second function and tested on
 # every iteration. Prints "RESULT=<int>". See optres.lin for the definition.
-EVENTS = 20000000
+EVENTS = 150000000
 M = 1000003
 
 DIV_ZERO = {"type": "error", "message": "division by zero"}

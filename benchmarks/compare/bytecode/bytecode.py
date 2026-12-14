@@ -1,7 +1,7 @@
 # bytecode.py — stack-machine VM over a list of tagged instruction dicts, dispatched
 # on "op" once per executed instruction. Prints "RESULT=<int>".
 # See bytecode.lin for the program and the RESULT definition.
-N = 1500000
+N = 80000000
 
 
 def main():

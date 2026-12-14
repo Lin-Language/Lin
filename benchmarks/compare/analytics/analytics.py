@@ -2,7 +2,7 @@
 # over a list of row dicts, each stage materialising a new list or dict.
 # Prints "RESULT=<int>". See analytics.lin for the definition.
 ROWS = 60000
-ROUNDS = 30
+ROUNDS = 600
 TOP = 500
 
 

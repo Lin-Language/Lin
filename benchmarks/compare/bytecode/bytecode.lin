@@ -9,13 +9,13 @@
 //
 // RESULT = acc * 1000000007 + steps, where `steps` counts every executed
 // instruction (4 setup + 15*N loop + 1 halt). Parameters (identical across all
-// languages): N=1500000.
+// languages): N=80000000.
 import { print } from "std/io"
 import { toString } from "std/string"
 import { set, arrayAllocateFilled } from "std/array"
 import { while } from "std/iter"
 
-val N = 1500000i64
+val N = 80000000i64
 
 type Push = { "op": "push", "arg": Int64 }
 type Load = { "op": "load", "slot": Int32 }

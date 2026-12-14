@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 const ROWS: i32 = 60000;
-const ROUNDS: i32 = 30;
+const ROUNDS: i32 = 600;
 const TOP: usize = 500;
 
 struct Row {

@@ -1,7 +1,7 @@
 // optres.rs — Option<i64> and Result<i64, &str> returned from small functions,
 // forwarded through a second function and matched on every iteration.
 // Prints "RESULT=<int>". See optres.lin for the definition.
-const EVENTS: i64 = 20_000_000;
+const EVENTS: i64 = 150_000_000;
 const M: i64 = 1000003;
 
 const DIV_ZERO: &str = "division by zero";

@@ -5,7 +5,7 @@ package main
 
 import "fmt"
 
-const n int64 = 1500000
+const n int64 = 80000000
 
 type ins interface{}
 

@@ -3,10 +3,10 @@
 # of the Lin/calc algorithm: same grammar, same AST shape, same truncating integer
 # division. Prints exactly one stdout line "RESULT=<int>".
 #
-# Parameters (identical across all languages): REPS=300000 over 8 fixed exprs.
+# Parameters (identical across all languages): REPS=600000 over 8 fixed exprs.
 import sys
 
-REPS = 300000
+REPS = 600000
 
 EXPRS = [
     "2 + 3 * 4",

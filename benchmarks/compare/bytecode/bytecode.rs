@@ -1,7 +1,7 @@
 // bytecode.rs — stack-machine VM over an array of a tagged-union instruction enum,
 // matched once per executed instruction. Prints "RESULT=<int>".
 // See bytecode.lin for the program and the RESULT definition.
-const N: i64 = 1_500_000;
+const N: i64 = 80_000_000;
 
 enum Ins {
     Push(i64),
