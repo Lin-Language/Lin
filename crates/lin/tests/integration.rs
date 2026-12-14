@@ -58833,3 +58833,85 @@ fn test_exact_is_not_run_when_rc_insert_classes_are_cut_off() {
     let _ = fs::remove_file(&bin);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// A parameter typed with an alias (`type Toks = Int32[]`) of a function declared later was passed through the
+/// forward signature's unresolved `Named` alias, which lowering took for a union and boxed: the callee read a
+/// tagged box as its array and crashed on a null data pointer (#919). Every kind of alias target must reach the
+/// callee exactly as the callee's own declaration spells it.
+fn alias_mutual_recursion_cases() -> Vec<(&'static str, String, &'static str)> {
+    let param = |decl: &str, ty: &str, init: &str, read: &str| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ length }} from "std/array"
+{decl}
+
+val f = (t: {ty}, n: Int32): Int32 =>
+  if n > 3 then
+    {read}
+  else
+    g(t, n + 1) + 1
+
+val g = (t: {ty}, n: Int32): Int32 =>
+  f(t, n)
+
+val init: {ty} = {init}
+print(toString(g(init, 0)))
+"##
+        )
+    };
+    let ret = |decl: &str, ty: &str, init: &str, read: &str| {
+        format!(
+            r##"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ length }} from "std/array"
+{decl}
+
+val f = (n: Int32): {ty} =>
+  if n > 3 then
+    {init}
+  else
+    g(n + 1)
+
+val g = (n: Int32): {ty} =>
+  f(n)
+
+val r = g(0)
+print(toString({read}))
+"##
+        )
+    };
+    vec![
+        ("array param", param("type Toks = Int32[]", "Toks", "[4, 5, 6]", "length(t) + t[1]"), "12"),
+        ("map param", param("type M = { String: Int32 }", "M", "{ \"a\": 5 }", "(if t[\"a\"] == null then 0 else t[\"a\"])"), "9"),
+        ("scalar param", param("type Id = UInt32", "Id", "7", "0"), "4"),
+        ("nullable param", param("type R = { \"x\": Int32 }\ntype NR = R | Null", "NR", "{ \"x\": 9 }", "(if t != null then t[\"x\"] else 0)"), "13"),
+        ("tuple param", param("type P = [Int32, String]", "P", "[4, \"a\"]", "t[0]"), "8"),
+        ("record param", param("type R = { \"x\": Int32, \"y\": Int32 }", "R", "{ \"x\": 9, \"y\": 1 }", "t[\"x\"]"), "13"),
+        ("array return", ret("type Toks = Int32[]", "Toks", "[4, 5, 6]", "length(r) * 10 + r[1]"), "35"),
+        ("map return", ret("type M = { String: Int32 }", "M", "{ \"a\": 5 }", "(if r[\"a\"] == null then 0 else r[\"a\"])"), "5"),
+        ("scalar return", ret("type Id = UInt32", "Id", "7", "r"), "7"),
+        ("nullable return", ret("type R = { \"x\": Int32 }\ntype NR = R | Null", "NR", "{ \"x\": 9 }", "(if r != null then r[\"x\"] else 0)"), "9"),
+        ("tuple return", ret("type P = [Int32, String]", "P", "[4, \"a\"]", "r[0]"), "4"),
+        ("record return", ret("type R = { \"x\": Int32, \"y\": Int32 }", "R", "{ \"x\": 9, \"y\": 1 }", "r[\"x\"]"), "9"),
+    ]
+}
+
+#[test]
+fn test_alias_param_and_return_through_mutual_recursion() {
+    for (name, src, expected) in alias_mutual_recursion_cases() {
+        assert_eq!(run(&src), vec![expected], "{name}");
+        assert_eq!(run_rc_exact(&src), vec![expected], "{name} (exact)");
+    }
+}
+
+#[test]
+fn test_alias_param_and_return_through_mutual_recursion_under_asan() {
+    for (name, src, expected) in alias_mutual_recursion_cases() {
+        for asan in [false, true] {
+            if let Some(out) = run_asan_case(&src, asan, asan) {
+                assert_eq!(out, vec![expected], "{name}");
+            }
+        }
+    }
+}

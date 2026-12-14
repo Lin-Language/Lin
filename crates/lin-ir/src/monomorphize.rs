@@ -96,25 +96,17 @@ fn mentions_sealed(ty: &Type) -> bool {
     }
 }
 
-/// Generic stdlib combinators that are UNSOUND when native-specialized at a packed sealed element
-/// type and must be routed through the type-erased boxed fallback (§3 materialize-to-boxed). These
-/// build a `T`-typed buffer (`arrayAllocateFilled`) or store/return whole `T` elements that their
-/// body then reads/writes through the boxed `Object[]`/`Json` machinery — a boxed-vs-packed mismatch.
-/// Determined empirically against the native-spec output over a `type Pt = {…}` array on master
-/// (`sort`→`7 7 7 7` and `reverse`/`unique`/`take`/`drop`/`filter` returned garbage element fields;
-/// `sortBy`/`minBy`/`maxBy`/`partition` were listed too but read and return sealed elements soundly now
-/// that record arrays are pointer-backed, so they specialise natively). All return a `T`-containing type, so the boxed
-/// result re-coerces back to the sealed representation via the sealed-array / nested-array Coerce arms.
-/// (`slice`/`chunk` happened to read correctly on master but ALSO return whole `T` and are included
-/// for safety — the boxed path is correct, just unbenchmarked-faster.) Projection-style combinators
-/// (`map`/`reduce`/`scan`/`find`/`some`/`every`/`flatMap`/`groupBy`/`countBy`/`indexOf`/`zip`) are NOT
-/// listed: they read the packed element soundly natively and/or return a non-`T` result the boxed
-/// re-coerce cannot reconstruct.
+/// Generic stdlib combinators that cannot be native-specialized at a packed sealed element type and
+/// are routed through the type-erased boxed fallback, which materializes the sealed value to its boxed
+/// view at the argument boundary and re-coerces the result back.
+///
+/// `zip` is the only one left. Specialised over packed records, its body calls `take(a, n)` through the
+/// erased generic `take`, and the tagged array that returns is then read by the specialised body as a
+/// pointer-backed record array (a crash). `sort`, `reverse`, `unique`, `take`, `drop`, `filter`, `slice`
+/// and `chunk` were listed for a packed inline layout that compiled code no longer builds; record arrays
+/// are pointer-backed, and each of them specialises soundly (pinned in `integration_topics/arrays.rs`).
 fn combinator_unsound_over_sealed(name: &str) -> bool {
-    matches!(name,
-        "sort"
-        | "reverse" | "unique" | "take" | "drop" | "filter"
-        | "slice" | "chunk" | "zip")
+    name == "zip"
 }
 
 /// Generic stdlib functions that MUTATE their receiver (arg0) IN PLACE through the runtime array it
@@ -3693,23 +3685,10 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         && all_quantified
                         && subs.values().all(|t| !mentions_generic_tv(t));
 
-                    // SEALED-RECORD BOUNDARY (Problem A / Stage 3b): some generic combinators are
-                    // UNSOUND when native-specialized at a packed sealed element type — their body
-                    // builds a `T`-typed merge/result buffer (`arrayAllocateFilled(n, arr[0])`) or
-                    // stores/returns whole `T` elements, then reads/writes them through the boxed
-                    // `Object[]`/`Json` machinery (`set`/`lin_array_get_tagged`),
-                    // a boxed-vs-packed mismatch → silent corruption / misaligned deref (verified on
-                    // master: `sort` → `7 7 7 7`, `sortBy` → segfault; also `minBy`/`maxBy`/`partition`/
-                    // `reverse`/`unique`/`take`/`drop`). Route THOSE through the type-erased boxed
-                    // fallback, which materializes the sealed array to its boxed view at the arg boundary
-                    // (`box_value`) and re-coerces the boxed `T`-containing result back to the sealed
-                    // representation (the sealed-array / nested-array Coerce arms). Combinators that only
-                    // PROJECT each element through a callback to a DIFFERENT-typed result (`map`→`U[]`,
-                    // `reduce`→`U`, `scan`→`U[]`, `find`, `some`, `every`, `flatMap`, `groupBy`/`countBy`)
-                    // read the packed element soundly in their native spec AND keep a result the boxed
-                    // re-coerce could not reconstruct (a flat-scalar `U[]`, a `{String: …}` map) — they
-                    // are NOT routed. The gate is conservative (correctness fallback); it only fires for
-                    // a genuinely-packed sealed arg AND a known-unsound combinator name.
+                    // SEALED-RECORD BOUNDARY: a combinator listed in `combinator_unsound_over_sealed` is
+                    // routed through the type-erased boxed fallback when its type arguments hold a packed
+                    // record: the call materializes the sealed array to its boxed view at the argument
+                    // boundary and re-coerces the boxed result back to the sealed representation.
                     let sealed_arg = subs.values().any(mentions_sealed);
                     let unsound_combinator = combinator_unsound_over_sealed(&g_name(state, gslot));
 
