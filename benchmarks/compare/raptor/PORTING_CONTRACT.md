@@ -171,4 +171,12 @@ are traceable. Match each language's local idiom:
 - `go/`     — go.mod, raptor.go (or split), raptor_test.go
 - `rust/`   — Cargo.toml (standalone), src/lib.rs (+ modules), tests inline or tests/
 - `python/` — raptor.py (or package), test_raptor.py
-- `lin-manually-typed/` — *.lin sources + *.test.lin
+- `lin/`    — *.lin sources + *.test.lin
+
+## Deliverable per agent
+1. Full port of all listed modules.
+2. Unit tests mirroring the reference, ALL PASSING.
+3. A short NOTES.md in your language dir: exact test command, what you skipped & why,
+   any semantic decision you had to make. Report the passing test count.
+DO NOT add a perf/benchmark main yet — the lead wires that up after correctness lands.
+DO NOT modify anything outside your `benchmarks/compare/raptor/<lang>/` directory.

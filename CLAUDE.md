@@ -95,7 +95,7 @@ Imports are resolved recursively before the main module is checked. Each importe
 
 ## Key design choices to be aware of
 
-These are non-obvious and easy to break. Language-design rationale lives in `docs/DECISIONS.md`; implementation and performance ADRs (e.g. ADR-016 TCO, ADR-019 inline loops, ADR-126 ownership insertion) are in `docs/PERFORMANCE.md`, and compiler-internal ones (e.g. ADR-004, ADR-089) in the design notes of `docs/COMPILER.md`. The table at the top of `docs/DECISIONS.md` says where every ADR number lives. Read the relevant record before making structural changes.
+These are non-obvious and easy to break. Full rationale lives in `docs/DECISIONS.md` — read it before making structural changes.
 
 - **Indentation lexing is suppressed inside `{ }`, `( )`, `[ ]`.** This lets JSON object literals span lines without triggering block parsing. Don't add INDENT/DEDENT logic inside delimiter-balanced spans (ADR-003).
 - **String interpolation is one compound token** (`InterpString(Vec<InterpPart>)`) whose `Expr` parts each carry their own sub-token-stream. The parser recurses into those sub-streams (ADR-004).
@@ -139,7 +139,7 @@ Make sure it is included in the `docs/STDLIB.md` documentation. Add a test case 
 
 1. `docs/SPECIFICATION.md` — what the language is meant to be.
 2. `docs/STDLIB.md` — specification of the stdlib.
-3. `docs/DECISIONS.md` — the language-design decisions and why; `docs/COMPILER.md` design notes for compiler internals. **Read these before touching the lexer or parser.**
-4. `docs/PERFORMANCE.md` — the benchmarking process, the catalogue of optimisations, measured-negative results and current standing.
+3. `docs/DECISIONS.md` — every non-obvious implementation choice and why. **Read this before touching the lexer or parser.**
+4. `docs/PERFORMANCE.md` — measured perf/memory characteristics, the path-n learnings, and open levers.
 5. `crates/lin/tests/integration.rs` — what currently works end-to-end.
 6. `examples/*.lin` — example programs.

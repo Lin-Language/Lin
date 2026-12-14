@@ -11,6 +11,7 @@ on:
       - docs/**
       - CHANGELOG.md
       - README.md
+      - FINDINGS.md
       - CLAUDE.md
 
 env:

@@ -2108,7 +2108,7 @@ print(toString(sum))
 
 // Path-8 Step 8.1: a heap-FIELD (String) record fused chain — the per-element materialize retains the
 // String field and `lin_sealed_release` releases it; the fused path must keep that RC balanced. id>1
-// keeps trips 2,3 → dist 4,6 → 10. (ASan scaling is the leak guard; this pins
+// keeps trips 2,3 → dist 4,6 → 10. (ASan scaling is the leak guard in the sealed-harness; this pins
 // the value, which a wrong heap-field RC free would corrupt.)
 #[test]
 fn test_fused_heap_field_record_chain() {
@@ -14985,7 +14985,7 @@ val basePath =
 
 #[test]
 fn test_if_else_wrapped_inside_parens_parses_and_round_trips() {
-    // Regression: a WRAPPED (multi-line) `if/else` as the RHS of a `val`
+    // Regression (LIN_ISSUES #7): a WRAPPED (multi-line) `if/else` as the RHS of a `val`
     // INSIDE a parenthesised closure body (`.for(... => …)`) used to fail with
     // `unexpected token Else`. ADR-003 suppresses Indent/Dedent inside `()`, so the branch
     // offside floor must anchor on the indentation of the LINE the `if` sits on, not on the
@@ -16550,7 +16550,7 @@ print(toString(x + 1i64))
 
 #[test]
 fn test_mixed_int32_int64_arithmetic_widens_int32_operand() {
-    // Regression: `x * 1000003i64` where `x: Int32` used to compute the
+    // Regression (LIN_ISSUES #3): `x * 1000003i64` where `x: Int32` used to compute the
     // product in Int32 (overflowing to -194043216) and only THEN widen the result to Int64.
     // The `i64` literal operand was being re-typed DOWN to Int32 to match `x` before the op.
     // A mixed Int32 * Int64 op must now widen the Int32 operand to Int64 so the arithmetic
@@ -18270,7 +18270,7 @@ fn test_tco_loop_union_param_thread_no_leak_or_uaf() {
     // through a TAIL-RECURSIVE param fed by `arr[i]`. The loop's final `cur` box was never
     // released (it leaked ~112B/call), and a naive loop-exit release double-freed either the
     // borrowed pass-through `arr` param or a buffer permuted between slots (the merge-sort
-    // ping-pong). This asserts the CORRECT result; the ASan CI leg verifies the
+    // ping-pong). This asserts the CORRECT result; the ASan CI leg / sealed-harness verify the
     // no-leak / no-double-free guarantees.
     let out = run(r#"import { print } from "std/io"
 import { push } from "std/array"
@@ -24475,7 +24475,7 @@ val _ = main()
     assert_eq!(out, vec!["1 1 4"]);
 }
 
-/// Regression: a top-level mutable `var` in an IMPORTED module, mutated by an
+/// Regression (LIN_ISSUES #2): a top-level mutable `var` in an IMPORTED module, mutated by an
 /// EXPORTED function, used to panic codegen ("Binary: undefined lhs temp Temp(0)") because the
 /// import lowering never set up the module global / its initialiser — the exported mutator
 /// referenced an SSA temp that the (non-existent) `main` would have produced. The var must now be
@@ -26395,7 +26395,7 @@ main()
 // records (stack-resident, RC-suppressed); a heap-bearing sealed record participates in TCO param
 // release via the packed `emit_sealed_release` path. The result must be correct (a missing/wrong
 // release would corrupt the packed struct read back next iteration or double-free → crash). The
-// ASan leak-scaling proof is via the leak-count runtime; this guards
+// ASan leak-scaling proof is via the tools/sealed-harness-style measurement; this guards
 // correctness + no-UAF under `cargo test`.
 #[test]
 fn test_sealed_heap_record_tail_recursive_param_no_leak() {
