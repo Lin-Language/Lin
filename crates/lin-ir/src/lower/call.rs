@@ -391,7 +391,7 @@ pub(crate) fn lower_call(
                 for (p, d) in param_tys.iter_mut().zip(declared.iter()) {
                     let named_record_array = matches!(p, Type::Array(e) if matches!(e.as_ref(), Type::Named(_)));
                     if (matches!(p, Type::Named(_))
-                        && (crate::repr::sum_type_eligible(d) || is_nullable_sum(d)))
+                        && (crate::repr::sum_type_eligible(d) || is_nullable_sum(d) || matches!(d, Type::Array(_))))
                         || (named_record_array && is_sealed_scalar_array(d))
                     {
                         *p = d.clone();

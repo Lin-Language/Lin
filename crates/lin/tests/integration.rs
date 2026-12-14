@@ -58833,3 +58833,48 @@ fn test_exact_is_not_run_when_rc_insert_classes_are_cut_off() {
     let _ = fs::remove_file(&bin);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// A mutually recursive function's parameter typed with an alias of an array (`type Toks = Int32[]`) was passed
+/// boxed by an earlier sibling, so the callee read a tagged box as the array: a null data pointer and a crash (#919).
+const ALIAS_ARRAY_PARAM_MUTUAL_RECURSION: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+
+type Toks = Int32[]
+type Cur = { "sum": Int32, "pos": Int32 }
+
+val kindAt = (t: Toks, pos: Int32): Int32 =>
+  if pos >= length(t) then
+    9
+  else
+    t[pos]
+
+val f = (t: Toks, pos: Int32): Cur =>
+  if pos > 3 then
+    { "sum": kindAt(t, pos), "pos": pos }
+  else
+    val r = g(t, pos + 1)
+    { "sum": r["sum"] + kindAt(t, pos), "pos": r["pos"] }
+
+val g = (t: Toks, pos: Int32): Cur =>
+  val r = f(t, pos)
+  { "sum": r["sum"], "pos": r["pos"] }
+
+val init: Toks = []
+push(init, 1)
+push(init, 2)
+push(init, 3)
+push(init, 4)
+print(toString(g(init, 0)["sum"]))
+"##;
+
+#[test]
+fn test_alias_of_array_param_through_mutual_recursion() {
+    assert_eq!(run(ALIAS_ARRAY_PARAM_MUTUAL_RECURSION), vec!["19"]);
+    assert_eq!(run_rc_exact(ALIAS_ARRAY_PARAM_MUTUAL_RECURSION), vec!["19"]);
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(ALIAS_ARRAY_PARAM_MUTUAL_RECURSION, asan, asan) {
+            assert_eq!(out, vec!["19"]);
+        }
+    }
+}
