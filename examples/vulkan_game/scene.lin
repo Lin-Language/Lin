@@ -1,0 +1,160 @@
+// scene — turns a Game into draw calls: builds and uploads the meshes once, then each frame
+// positions a chase camera behind the craft and draws the arena, orbs, drifters, craft and a HUD
+// of lives and score pips.
+import { sin } from "std/math"
+import { toFloat64 } from "std/number"
+import { range, for } from "std/iter"
+import { Vec3, vec3, add, scale, normalize } from "./vec3"
+import { Mat4, IDENTITY, mul, translation, scaling, rotationY, lookAt, perspective, orthographic } from "./mat4"
+import { cube, sphere, ground, craft } from "./mesh"
+import { ARENA, ORB_HEIGHT, Game, forward } from "./game"
+import { Renderer, uploadMesh, setScene, beginFrame, draw, endFrame } from "./renderer"
+
+export val SKY: Vec3 = {
+  "x": 0.2,
+  "y": 0.4,
+  "z": 0.8
+}
+val GAME_OVER_SKY: Vec3 = {
+  "x": 0.4,
+  "y": 0.1,
+  "z": 0.15
+}
+
+val FIELD_OF_VIEW = 1.05
+val CAMERA_BACK = 9.0
+val CAMERA_HEIGHT = 6.5
+val CAMERA_LOOK_AHEAD = 4.0
+val CRAFT_HEIGHT = 0.4
+val WALL_HEIGHT = 1.2
+val WALL_THICKNESS = 0.6
+val HUD_MARGIN = 16.0
+val HUD_PIP = 16.0
+val HUD_SCORE_PIPS = 40
+val HUD_DEPTH = 0.01
+
+export type Meshes = { "ground": Int32, "wall": Int32, "orb": Int32, "drifter": Int32, "craft": Int32, "craftHurt": Int32, "life": Int32, "point": Int32 }
+
+// Upload every mesh and set the light; Null if any upload fails.
+export val buildMeshes = (r: Renderer): Meshes | Null =>
+  setScene(
+    r,
+    normalize(vec3(-0.4, -1.0, -0.3)),
+    vec3(0.9, 0.9, 0.85),
+    vec3(0.3, 0.32, 0.38)
+  )
+  val groundId = uploadMesh(r, ground(ARENA, 10, vec3(0.2, 0.34, 0.24), vec3(0.14, 0.25, 0.18)))
+  val wallId = uploadMesh(r, cube(vec3(0.45, 0.5, 0.62), 0.0))
+  val orbId = uploadMesh(r, sphere(10, 14, vec3(1.0, 0.82, 0.2), 1.0))
+  val drifterId = uploadMesh(r, cube(vec3(0.75, 0.2, 0.3), 0.0))
+  val craftId = uploadMesh(r, craft(vec3(0.85, 0.9, 0.95), vec3(1.0, 0.5, 0.1)))
+  val hurtId = uploadMesh(r, craft(vec3(1.0, 0.2, 0.2), vec3(1.0, 0.2, 0.2)))
+  val lifeId = uploadMesh(r, cube(vec3(1.0, 0.25, 0.3), 1.0))
+  val pointId = uploadMesh(r, cube(vec3(1.0, 0.82, 0.2), 1.0))
+  if groundId == null || wallId == null || orbId == null || drifterId == null || craftId == null || hurtId == null || lifeId == null || pointId == null then
+    null
+  else
+    {
+      "ground": groundId,
+      "wall": wallId,
+      "orb": orbId,
+      "drifter": drifterId,
+      "craft": craftId,
+      "craftHurt": hurtId,
+      "life": lifeId,
+      "point": pointId
+    }
+
+// Camera behind and above the craft, looking just ahead of it.
+export val viewProjection = (g: Game, aspect: Float64): Mat4 =>
+  val ship = g["ship"]
+  val ahead = forward(ship["heading"])
+  val eye = add(add(ship["pos"], scale(ahead, -CAMERA_BACK)), vec3(0.0, CAMERA_HEIGHT, 0.0))
+  val target = add(ship["pos"], scale(ahead, CAMERA_LOOK_AHEAD))
+  mul(
+    perspective(FIELD_OF_VIEW, aspect, 0.1, 200.0),
+    lookAt(eye, target, vec3(0.0, 1.0, 0.0))
+  )
+
+// Where the craft's body is drawn.
+export val craftCentre = (g: Game): Vec3 =>
+  add(g["ship"]["pos"], vec3(0.0, CRAFT_HEIGHT, 0.0))
+
+val drawModel = (r: Renderer, viewProj: Mat4, mesh: Int32, model: Mat4): Null =>
+  draw(r, mesh, mul(viewProj, model), model)
+
+val drawWalls = (r: Renderer, m: Meshes, viewProj: Mat4): Null =>
+  val span = 2.0 * ARENA + WALL_THICKNESS
+  val y = WALL_HEIGHT / 2.0
+  drawModel(
+    r,
+    viewProj,
+    m["wall"],
+    mul(translation(vec3(0.0, y, ARENA)), scaling(span, WALL_HEIGHT, WALL_THICKNESS))
+  )
+  drawModel(r, viewProj, m["wall"], mul(translation(vec3(0.0, y, -ARENA)), scaling(span, WALL_HEIGHT, WALL_THICKNESS)))
+  drawModel(
+    r,
+    viewProj,
+    m["wall"],
+    mul(translation(vec3(ARENA, y, 0.0)), scaling(WALL_THICKNESS, WALL_HEIGHT, span))
+  )
+  drawModel(r, viewProj, m["wall"], mul(translation(vec3(-ARENA, y, 0.0)), scaling(WALL_THICKNESS, WALL_HEIGHT, span)))
+
+// Lives on the left, one pip per point scored on the right, in pixel coordinates over the scene.
+val drawHud = (r: Renderer, m: Meshes, g: Game): Null =>
+  val hud = orthographic(toFloat64(r["width"]), toFloat64(r["height"]))
+  val pip = (mesh: Int32, x: Float64): Null =>
+    val model = mul(
+      translation(vec3(x, HUD_MARGIN + HUD_PIP / 2.0, HUD_DEPTH)),
+      scaling(HUD_PIP, HUD_PIP, 0.001)
+    )
+    draw(r, mesh, mul(hud, model), model)
+  range(0, g["lives"]).for(i => pip(m["life"], HUD_MARGIN + i * (HUD_PIP + 6.0) + HUD_PIP / 2.0))
+  range(0, g["score"] % HUD_SCORE_PIPS).for(i =>
+    pip(
+      m["point"],
+      toFloat64(r["width"]) - HUD_MARGIN - i * (HUD_PIP - 4.0) - HUD_PIP / 2.0
+    )
+  )
+
+// Render one frame of the game into the renderer (and present it when a window is attached).
+export val drawGame = (r: Renderer, m: Meshes, g: Game): Boolean =>
+  val aspect = toFloat64(r["width"]) / toFloat64(r["height"])
+  val viewProj = viewProjection(g, aspect)
+  val t = g["tick"]
+  val ship = g["ship"]
+  val started = beginFrame(r, if g["lives"] <= 0 then GAME_OVER_SKY else SKY)
+  if started then
+    drawModel(r, viewProj, m["ground"], IDENTITY)
+    drawWalls(r, m, viewProj)
+    g["orbs"].for((o, i) =>
+      val bob = ORB_HEIGHT + 0.2 * sin(t * 0.08 + i * 1.3)
+      drawModel(
+        r,
+        viewProj,
+        m["orb"],
+        mul(translation(vec3(o["x"], bob, o["z"])), scaling(0.9, 0.9, 0.9))
+      )
+    )
+    g["drifters"].for((d, i) =>
+      val size = d["size"]
+      val model = mul(
+        mul(
+          translation(vec3(d["pos"]["x"], size / 2.0, d["pos"]["z"])),
+          rotationY(t * 0.01 * (i + 1))
+        ),
+        scaling(size, size, size)
+      )
+      drawModel(r, viewProj, m["drifter"], model)
+    )
+    val flash = g["invulnerable"] > 0 && (t / 4) % 2 == 0
+    val craftModel = mul(
+      mul(translation(craftCentre(g)), rotationY(ship["heading"])),
+      scaling(1.2, 1.2, 1.2)
+    )
+    drawModel(r, viewProj, if flash then m["craftHurt"] else m["craft"], craftModel)
+    drawHud(r, m, g)
+    endFrame(r)
+  else
+    false

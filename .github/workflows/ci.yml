@@ -218,6 +218,9 @@ jobs:
               # (Dijkstra used to be a standalone example with an argv-driven main.lin; it is now
               # the web-server's /route endpoint, so there is no separate dijkstra run step.)
               examples/web-server) echo "SKIP $m (serve blocks forever; covered by tests)"; continue ;;
+              # vulkan_game/main.lin opens a window and needs a Vulkan driver; its headless
+              # mode is covered by the Rust test test_vulkan_game_headless (skipped without Vulkan).
+              examples/vulkan_game) echo "SKIP $m (needs a display + Vulkan; covered by tests)"; continue ;;
             esac
             echo "==> $m"
             cargo run -p lin --quiet -- run "$m" || exit 1

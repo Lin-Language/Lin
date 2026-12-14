@@ -1,0 +1,91 @@
+// sdl — the slice of SDL3 the game uses: a window to present into and the keyboard. The vendored
+// libSDL3 (libs/) is the one the shim also calls for its Vulkan surface support, so both share
+// the same SDL instance. As with renderer.lin, importers must declare their own
+// `import foreign "examples/vulkan_game/libs/libSDL3.so"` block to get it linked.
+import { while } from "std/iter"
+import { withCstr, alloc, peekU8, peekU32 } from "std/ffi"
+import { Input } from "./game"
+
+import foreign "examples/vulkan_game/libs/libSDL3.so"
+  val SDL_SetHint: (Ptr, Ptr) => Int32
+  val SDL_Init: (UInt64) => Int32
+  val SDL_CreateWindow: (Ptr, Int32, Int32, UInt64) => Ptr
+  val SDL_SetWindowTitle: (Ptr, Ptr) => Int32
+  val SDL_PollEvent: (Ptr) => Int32
+  val SDL_GetKeyboardState: (Ptr) => Ptr
+  val SDL_Delay: (UInt32) => Null
+  val SDL_DestroyWindow: (Ptr) => Null
+  val SDL_Quit: () => Null
+
+val INIT_VIDEO: UInt64 = 32
+val WINDOW_VULKAN: UInt64 = 268435456
+val EVENT_QUIT = 256
+val EVENT_BYTES = 128
+
+export val SCANCODE_A = 4
+export val SCANCODE_D = 7
+export val SCANCODE_S = 22
+export val SCANCODE_W = 26
+export val SCANCODE_ESCAPE = 41
+export val SCANCODE_RIGHT = 79
+export val SCANCODE_LEFT = 80
+export val SCANCODE_DOWN = 81
+export val SCANCODE_UP = 82
+
+// Force SDL's video driver (e.g. "offscreen" for headless runs) before `initVideo`.
+export val setVideoDriver = (name: String): Null =>
+  withCstr("SDL_VIDEO_DRIVER", key => withCstr(name, value => SDL_SetHint(key, value)))
+  null
+
+export val initVideo = (): Boolean =>
+  SDL_Init(INIT_VIDEO) != 0
+
+// A window the Vulkan renderer can present to; 0 if SDL could not create one.
+export val createWindow = (title: String, width: Int32, height: Int32): Ptr =>
+  withCstr(title, t => SDL_CreateWindow(t, width, height, WINDOW_VULKAN))
+
+export val setTitle = (window: Ptr, title: String): Null =>
+  withCstr(title, t => SDL_SetWindowTitle(window, t))
+  null
+
+export val destroyWindow = (window: Ptr): Null =>
+  SDL_DestroyWindow(window)
+
+export val shutdown = (): Null =>
+  SDL_Quit()
+
+export val delay = (ms: UInt32): Null =>
+  SDL_Delay(ms)
+
+// Raw memory for SDL_PollEvent to fill in.
+export val newEventBuffer = (): Ptr =>
+  alloc(EVENT_BYTES)
+
+// Drain the event queue; true if the window was asked to close.
+export val pollQuit = (events: Ptr): Boolean =>
+  var quit = false
+  while(() =>
+    val got = SDL_PollEvent(events) != 0
+    if got && peekU32(events, 0) == EVENT_QUIT then quit = true
+    got
+  )
+  quit
+
+// The keyboard's current state: an array of bools indexed by scancode. Owned by SDL.
+export val keyboard = (): Ptr =>
+  SDL_GetKeyboardState(0)
+
+export val isDown = (keys: Ptr, scancode: Int64): Boolean =>
+  peekU8(keys, scancode) != 0
+
+// Arrow keys or WASD: left/right turn the craft (positive turn is anticlockwise seen from above,
+// which is to the left of the chase camera), up/down thrust.
+export val readInput = (keys: Ptr): Input =>
+  val left = isDown(keys, SCANCODE_LEFT) || isDown(keys, SCANCODE_A)
+  val right = isDown(keys, SCANCODE_RIGHT) || isDown(keys, SCANCODE_D)
+  val up = isDown(keys, SCANCODE_UP) || isDown(keys, SCANCODE_W)
+  val down = isDown(keys, SCANCODE_DOWN) || isDown(keys, SCANCODE_S)
+  {
+    "turn": (if left then 1.0 else 0.0) - (if right then 1.0 else 0.0),
+    "thrust": (if up then 1.0 else 0.0) - (if down then 0.5 else 0.0)
+  }

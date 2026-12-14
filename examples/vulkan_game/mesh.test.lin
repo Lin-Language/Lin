@@ -1,0 +1,44 @@
+import { expect, toBe, test, suite, run } from "std/test"
+import { length } from "std/array"
+import { vec3 } from "./vec3"
+import { VERTEX_FLOATS, cube, sphere, ground, craft } from "./mesh"
+
+val white = vec3(1.0, 1.0, 1.0)
+
+val vertexCount = (m: Float64[]): Int64 => m.length() / VERTEX_FLOATS
+
+val s = suite("mesh", [
+  test("a cube has 12 triangles", () =>
+    [expect(vertexCount(cube(white, 0.0))).toBe(36)]
+  ),
+
+  test("a sphere has two triangles per ring/segment patch", () =>
+    [expect(vertexCount(sphere(6, 8, white, 1.0))).toBe(6 * 8 * 6)]
+  ),
+
+  test("the ground has two triangles per tile", () =>
+    [expect(vertexCount(ground(10.0, 4, white, white))).toBe(4 * 4 * 6)]
+  ),
+
+  test("the craft is built from 8 triangles", () =>
+    [expect(vertexCount(craft(white, white))).toBe(24)]
+  ),
+
+  test("cube normals are unit length axes", () =>
+    val m = cube(white, 0.0)
+    val nx = m[3]
+    val ny = m[4]
+    val nz = m[5]
+    [expect(nx * nx + ny * ny + nz * nz).toBe(1.0)]
+  ),
+
+  test("emissive flag is stored on every vertex", () =>
+    val m = sphere(3, 4, white, 1.0)
+    [
+      expect(m[9]).toBe(1.0),
+      expect(m[VERTEX_FLOATS * 5 + 9]).toBe(1.0)
+    ]
+  )
+])
+
+run(s)
