@@ -413,10 +413,7 @@ impl<'ctx> Codegen<'ctx> {
                         if lin_ir::rc_insert::push_takes_over_packed_elem(arr_repr, elem_repr) {
                             // 0xFD pointer-backed array: the array takes over the element's reference (the pass
                             // consumes the operand; `push_takes_over_packed_elem`).
-                            let push_fn = self.get_or_declare_fn(
-                                "lin_sealed_ptr_array_push_owned",
-                                self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                            self.builder.call(push_fn, &[arr.into(), elem.into()], "");
+                            self.sealed_ptr_array_push_owned_inline(arr, elem);
                             return ptr_ty.const_null().into();
                         }
                     }
