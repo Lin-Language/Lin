@@ -2311,7 +2311,7 @@ The built-in `Error` type is the conventional error value (§4): the structural 
 
 ### 20.1 Runtime Errors
 
-A small number of language-level operations can fail at runtime. They terminate the program with a diagnostic — they do not produce a value, and they cannot be caught (the exception is a fault-isolation boundary — an `async` thunk, a worker's message handler, a `serve` handler; see §24.2.2). They are reserved for unrecoverable program errors:
+A small number of language-level operations can fail at runtime. They terminate the program with a diagnostic — they do not produce a value, and they cannot be caught (the exception is a fault-isolation boundary — an `async` thunk, a worker's message handler, a `serve` handler, a `std/test` test body; see §24.2.2). They are reserved for unrecoverable program errors:
 
 | Operation                                 | Result on failure |
 | ---                                       | --- |
@@ -3709,7 +3709,7 @@ val parseAge = (input: String): Result<Int32, String> =>
 31. Generic types are covariant in producer positions, contravariant in consumer positions.
 32. Type-expression precedence: `[]` / `T[K]` > `<>` > `keyof` > `=>` > `&` > `|` (§5.7).
 33. Literal types: a string literal in **type** position is a singleton type (`type Tag = "ok"` admits only the value `"ok"`). A string literal as a **value** still infers to its base type (`val x = "Dave"` is `String`); the singleton is obtained by checking it against an expected literal type. A literal widens to `String`; `String` does not narrow to a literal. Integer literal types exist on the same terms (`type Port = 80 | 443`, §13); boolean literal types are not supported.
-34. Runtime errors halt the program; they cannot be caught, except inside a fault boundary (an `async` thunk and the other §24 primitives, a worker's message handler, a `serve` handler), where the fault becomes an `Error` value (§24.2.2, §24.6.5, §25.5).
+34. Runtime errors halt the program; they cannot be caught, except inside a fault boundary (an `async` thunk and the other §24 primitives, a worker's message handler, a `serve` handler, a `std/test` test body), where the fault becomes an `Error` value (§24.2.2, §24.6.5, §25.5).
 35. Integer division by zero is a runtime error; floating-point follows IEEE 754.
 36. `toString` is defined for every primitive (§28.9); used implicitly by string interpolation.
 37. `length()` works on any value: codepoints of a `String`, elements of an array, keys of an object or record, `0` otherwise (§28.11).
