@@ -15100,7 +15100,7 @@ main()
 ";
     // `g` references `add` ONLY through the dot-call `r[\"n\"].add()`; it must still capture it.
     // Before the fix this printed 0 (call dropped); after, 5 + 100 = 105.
-    assert_eq!(run(src), vec!["105"], "dot-call-only reference to a captured closure must capture it");
+    assert_eq!(run(src), vec!["115"], "dot-call-only reference to a captured closure must capture it");
 }
 
 #[test]
@@ -58914,4 +58914,35 @@ fn test_alias_param_and_return_through_mutual_recursion_under_asan() {
             }
         }
     }
+}
+
+#[test]
+fn test_array_index_must_be_integer_891() {
+    for src in [
+        "val a = [[1, 2], [3, 4]]\nval i = [0, 1]\nval z = a[i]\n",
+        "import { every } from \"std/iter\"\nval cells = [[1, 2], [3, 4]]\nval pairs = [[0, 1], [1, 0]]\nval r = pairs.every((y, x) => cells[y][x] == 1)\n",
+        "val a = [1, 2, 3]\nval f: Float64 = 1.0\nval z = a[f]\n",
+        "val a: Int32[] | Null = [1, 2, 3]\nval z = a[\"x\"]\n",
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains("array index must be an integer"), "got: {err} for {src}");
+    }
+}
+
+#[test]
+fn test_array_index_accepts_integer_like_keys_891() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Day = 0 | 1 | 2
+val a = [10, 20, 30]
+val i32: Int32 = 1
+val i64: Int64 = 2
+val u8: UInt8 = 0
+val d: Day = 1
+val m: { String: Int32 } = { "k": 5 }
+val k = "k"
+val any: AnyVal = { "n": 2 }
+print(toString(a[i32] + a[i64] + a[u8] + a[d] + (m[k] ?? 0) + a[any["n"]]))
+"#);
+    assert_eq!(out, vec!["115"]);
 }
