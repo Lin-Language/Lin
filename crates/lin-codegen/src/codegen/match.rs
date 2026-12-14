@@ -646,7 +646,7 @@ impl<'ctx> Codegen<'ctx> {
     /// A non-recursive record cannot nest deeper than its type, so its helper projects directly, as
     /// does a recursive one none of whose own record fields needs re-projecting. Otherwise (a field
     /// type mentions a `Named` record and some nested nullable-record field's layout differs) it goes
-    /// through `nrrp_worker_fn`, which is cycle-safe and walks the self-recursive tail field in a loop.
+    /// through `nrrp_worker_fn`, which is cycle-safe and drains an explicit worklist rather than recursing.
     fn nullable_record_reproject_fn(&mut self, from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> inkwell::values::FunctionValue<'ctx> {
         let fname = format!("__lin_nrrp_{}", Self::nrrp_key(from, to));
         if let Some(f) = self.module.get_function(&fname) {
@@ -718,16 +718,10 @@ impl<'ctx> Codegen<'ctx> {
         fields.values().any(mentions)
     }
 
-    /// The cycle-safe worker `ptr(ptr src, ptr map)` behind a recursive pair's helper. `map` takes
-    /// each source struct already copied in this conversion to its copy:
-    ///
-    /// - a source found in `map` is not copied again; the copy gets another reference to the existing
-    ///   copy, so a cycle in the source (`a["next"] = a` through a `var`) is the same cycle in the copy;
-    /// - the copy is entered into `map` BEFORE any nested record field is filled, so a field that
-    ///   points back at its own record (or at an ancestor) finds it;
-    /// - the self-recursive TAIL field (the first nested field of this same layout pair, `next` of a
-    ///   list) is followed in a loop rather than by a call, so a long list costs no stack; any other
-    ///   nested field recurses into the worker of its own pair.
+    /// The cycle-safe worker `ptr(ptr src, ptr map)` behind a recursive pair's helper. It copies
+    /// `src` with the pair's step function, then drains the map's explicit worklist (heap, not the
+    /// call stack) until it is back to the length it had on entry, so a deep or long structure costs
+    /// no stack whatever shape its recursive fields take. Returns the copy of `src`.
     fn nrrp_worker_fn(&mut self, from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> inkwell::values::FunctionValue<'ctx> {
         let key = Self::nrrp_key(from, to);
         let fname = format!("__lin_nrrpw_{key}");
@@ -736,54 +730,109 @@ impl<'ctx> Codegen<'ctx> {
         }
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
+        let void_ty = self.context.void_type();
         let f = self.module.add_function(&fname, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false), None);
+        let step = self.nrrp_step_fn(from, to);
         let saved_bb = self.builder.get_insert_block();
         let saved_loc = if self.debug_info.is_some() { self.current_dbg_loc.get() } else { None };
         self.unset_dbg_loc();
-        let get_fn = self.get_or_declare_fn("lin_ptrmap_get", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-        let ins_fn = self.get_or_declare_fn("lin_ptrmap_insert", self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+        let base_fn = self.get_or_declare_fn("lin_ptrmap_work_len", i64_ty.fn_type(&[ptr_ty.into()], false));
+        let pop_fn = self.get_or_declare_fn("lin_ptrmap_work_pop", self.context.bool_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
 
         let entry = self.context.append_basic_block(f, "entry");
         let loop_bb = self.context.append_basic_block(f, "nrw_loop");
-        let nn_bb = self.context.append_basic_block(f, "nrw_nn");
-        let hit_bb = self.context.append_basic_block(f, "nrw_hit");
-        let miss_bb = self.context.append_basic_block(f, "nrw_miss");
-        let null_bb = self.context.append_basic_block(f, "nrw_null");
+        let run_bb = self.context.append_basic_block(f, "nrw_run");
         let done_bb = self.context.append_basic_block(f, "nrw_done");
         self.builder.position_at_end(entry);
         let src = f.get_nth_param(0).unwrap().into_pointer_value();
         let map = f.get_nth_param(1).unwrap().into_pointer_value();
-        // `head` receives the first copy; `slot` is the address the next copy is stored to (first
-        // `head`, then the tail field of the previous copy).
         let head = self.builder.build_alloca(ptr_ty, "nrw_head").unwrap();
         self.builder.store(head, ptr_ty.const_null());
-        let slot_var = self.builder.build_alloca(ptr_ty, "nrw_slotv").unwrap();
-        self.builder.store(slot_var, head);
+        let item = self.builder.build_alloca(i64_ty.array_type(3), "nrw_item").unwrap();
+        let base = self.builder.call(base_fn, &[map.into()], "nrw_base").try_as_basic_value().unwrap_basic();
+        self.builder.call(step, &[src.into(), head.into(), map.into()], "");
         self.builder.unconditional_branch(loop_bb);
 
         self.builder.position_at_end(loop_bb);
-        let cur = self.builder.build_phi(ptr_ty, "nrw_cur").unwrap();
-        cur.add_incoming(&[(&src, entry)]);
-        let cur_p = cur.as_basic_value().into_pointer_value();
-        let slot = self.builder.load(ptr_ty, slot_var, "nrw_slot").into_pointer_value();
-        let pi = self.builder.ptr_to_int(cur_p, i64_ty, "nrw_p2i");
-        let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "nrw_isnull");
+        let more = self.builder.call(pop_fn, &[map.into(), base.into(), item.into()], "nrw_more").try_as_basic_value().unwrap_basic().into_int_value();
+        self.builder.conditional_branch(more, run_bb, done_bb);
+
+        self.builder.position_at_end(run_bb);
+        let i8_ty = self.context.i8_type();
+        let word = |b: &Self, n: u64| unsafe { b.builder.gep(i8_ty, item, &[i64_ty.const_int(n * 8, false)], "nrw_w") };
+        let isrc = { let p = word(self, 0); self.builder.load(ptr_ty, p, "nrw_isrc") };
+        let islot = { let p = word(self, 1); self.builder.load(ptr_ty, p, "nrw_islot") };
+        let istep = { let p = word(self, 2); self.builder.load(ptr_ty, p, "nrw_istep") }.into_pointer_value();
+        let step_ty = void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false);
+        self.builder.indirect_call(step_ty, istep, &[isrc.into(), islot.into(), map.into()], "");
+        self.builder.unconditional_branch(loop_bb);
+
+        self.builder.position_at_end(done_bb);
+        let r = self.builder.load(ptr_ty, head, "nrw_ret");
+        self.builder.build_return(Some(&r)).unwrap();
+        if let Some(bb) = saved_bb {
+            self.builder.position_at_end(bb);
+        }
+        if let Some(loc) = saved_loc {
+            self.set_dbg_loc(loc);
+        }
+        f
+    }
+
+    /// The step `void(ptr src, ptr slot, ptr map)` of a layout pair: store into `slot` the copy of
+    /// one source struct. `map` takes each source struct already copied in this conversion to its copy:
+    ///
+    /// - a source found in `map` is not copied again; `slot` gets another reference to the existing
+    ///   copy, so a cycle in the source (`a["next"] = a` through a `var`) is the same cycle in the copy;
+    /// - the copy is entered into `map` BEFORE any nested record field is filled, so a field that
+    ///   points back at its own record (or at an ancestor) finds it;
+    /// - each nested re-projected record field of the copy is not visited here: its source value, the
+    ///   address of its slot in the copy and the step of its own pair are pushed on the map's worklist
+    ///   for the worker to run.
+    fn nrrp_step_fn(&mut self, from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> inkwell::values::FunctionValue<'ctx> {
+        let key = Self::nrrp_key(from, to);
+        let fname = format!("__lin_nrrps_{key}");
+        if let Some(f) = self.module.get_function(&fname) {
+            return f;
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let void_ty = self.context.void_type();
+        let f = self.module.add_function(&fname, void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false), None);
+        let saved_bb = self.builder.get_insert_block();
+        let saved_loc = if self.debug_info.is_some() { self.current_dbg_loc.get() } else { None };
+        self.unset_dbg_loc();
+        let get_fn = self.get_or_declare_fn("lin_ptrmap_get", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let ins_fn = self.get_or_declare_fn("lin_ptrmap_insert", void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+        let push_fn = self.get_or_declare_fn("lin_ptrmap_work_push", void_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+
+        let entry = self.context.append_basic_block(f, "entry");
+        let nn_bb = self.context.append_basic_block(f, "nrs_nn");
+        let hit_bb = self.context.append_basic_block(f, "nrs_hit");
+        let miss_bb = self.context.append_basic_block(f, "nrs_miss");
+        let null_bb = self.context.append_basic_block(f, "nrs_null");
+        self.builder.position_at_end(entry);
+        let cur_p = f.get_nth_param(0).unwrap().into_pointer_value();
+        let slot = f.get_nth_param(1).unwrap().into_pointer_value();
+        let map = f.get_nth_param(2).unwrap().into_pointer_value();
+        let pi = self.builder.ptr_to_int(cur_p, i64_ty, "nrs_p2i");
+        let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, pi, i64_ty.const_zero(), "nrs_isnull");
         self.builder.conditional_branch(is_null, null_bb, nn_bb);
 
         self.builder.position_at_end(null_bb);
         self.builder.store(slot, ptr_ty.const_null());
-        self.builder.unconditional_branch(done_bb);
+        self.builder.build_return(None).unwrap();
 
         self.builder.position_at_end(nn_bb);
-        let found = self.builder.call(get_fn, &[map.into(), cur_p.into()], "nrw_found").try_as_basic_value().unwrap_basic().into_pointer_value();
-        let fi = self.builder.ptr_to_int(found, i64_ty, "nrw_fi");
-        let is_hit = self.builder.int_compare(inkwell::IntPredicate::NE, fi, i64_ty.const_zero(), "nrw_ishit");
+        let found = self.builder.call(get_fn, &[map.into(), cur_p.into()], "nrs_found").try_as_basic_value().unwrap_basic().into_pointer_value();
+        let fi = self.builder.ptr_to_int(found, i64_ty, "nrs_fi");
+        let is_hit = self.builder.int_compare(inkwell::IntPredicate::NE, fi, i64_ty.const_zero(), "nrs_ishit");
         self.builder.conditional_branch(is_hit, hit_bb, miss_bb);
 
         self.builder.position_at_end(hit_bb);
         self.emit_rc_retain_inline(found);
         self.builder.store(slot, found);
-        self.builder.unconditional_branch(done_bb);
+        self.builder.build_return(None).unwrap();
 
         self.builder.position_at_end(miss_bb);
         // Copy this record with every nested re-projected record field left null (`NrrpCtx` defers
@@ -793,36 +842,14 @@ impl<'ctx> Codegen<'ctx> {
         let deferred = std::mem::replace(&mut self.nrrp_ctx, saved_ctx).map(|c| c.deferred).unwrap_or_default();
         self.builder.call(ins_fn, &[map.into(), cur_p.into(), new.into()], "");
         self.builder.store(slot, new);
-        let mut tail: Option<(String, Type)> = None;
         for (k, src_fty, dst_fty) in deferred {
             let Some((pf, pt)) = self.nullable_record_layouts(&src_fty, &dst_fty) else { continue };
-            if tail.is_none() && Self::nrrp_key(&pf, &pt) == key {
-                tail = Some((k, src_fty));
-                continue;
-            }
             let raw = self.sealed_field_get(cur_p.into(), &k, from, &src_fty);
-            let w = self.nrrp_worker_fn(&pf, &pt);
-            let v = self.builder.call(w, &[raw.into(), map.into()], "nrw_field").try_as_basic_value().unwrap_basic();
+            let step = if Self::nrrp_key(&pf, &pt) == key { f } else { self.nrrp_step_fn(&pf, &pt) };
             let fp = self.nrrp_field_ptr(new, to, &k);
-            self.builder.store(fp, v);
+            self.builder.call(push_fn, &[map.into(), raw.into(), fp.into(), step.as_global_value().as_pointer_value().into()], "");
         }
-        match tail {
-            Some((k, src_fty)) => {
-                let fp = self.nrrp_field_ptr(new, to, &k);
-                self.builder.store(slot_var, fp);
-                let next = self.sealed_field_get(cur_p.into(), &k, from, &src_fty);
-                let back = self.builder.get_insert_block().unwrap();
-                self.builder.unconditional_branch(loop_bb);
-                cur.add_incoming(&[(&next, back)]);
-            }
-            None => {
-                self.builder.unconditional_branch(done_bb);
-            }
-        }
-
-        self.builder.position_at_end(done_bb);
-        let r = self.builder.load(ptr_ty, head, "nrw_ret");
-        self.builder.build_return(Some(&r)).unwrap();
+        self.builder.build_return(None).unwrap();
         if let Some(bb) = saved_bb {
             self.builder.position_at_end(bb);
         }
