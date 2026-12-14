@@ -1157,6 +1157,15 @@ fn capture_value_ty(cap: &Capture, builder: &FuncBuilder) -> Type {
 /// `FreeCell`, so freeing it there is sound (#273: `drop`'s `var i` cell leaked 4 B/call). A function
 /// with a tail-call back-edge is excluded (its body re-runs).
 fn block_dominates_exit_acyclic(blocks: &[BasicBlock], cand: BlockId, exit: BlockId) -> bool {
+    if blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
+        return false;
+    }
+    block_dominates_exit_ignoring_tail_calls(blocks, cand, exit)
+}
+
+/// `block_dominates_exit_acyclic` without the tail-call exclusion: a `TailCall` has no successor, so
+/// the check holds for the blocks of one iteration of a self-tail-calling function.
+fn block_dominates_exit_ignoring_tail_calls(blocks: &[BasicBlock], cand: BlockId, exit: BlockId) -> bool {
     use std::collections::{HashMap, HashSet};
     let index: HashMap<BlockId, usize> = blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     let succs = |b: &BasicBlock| -> Vec<BlockId> {
@@ -1171,9 +1180,6 @@ fn block_dominates_exit_acyclic(blocks: &[BasicBlock], cand: BlockId, exit: Bloc
             _ => vec![],
         }
     };
-    if blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
-        return false;
-    }
     let (Some(_), Some(_)) = (index.get(&cand), index.get(&exit)) else { return false };
     // Reachability from `start` avoiding `skip`.
     let reach = |start: BlockId, skip: Option<BlockId>| -> HashSet<BlockId> {
@@ -1224,5 +1230,22 @@ pub fn cell_content_kind(ty: &Type) -> CaptureRelease {
         _ if is_nullable_sum(ty) => CaptureRelease::SumNode,
         _ if is_nullable_sealed_record(ty) => CaptureRelease::Sealed,
         _ => CaptureRelease::None,
+    }
+}
+
+/// Drop the creator's reference to every captured `var` cell of this function that is initialised on
+/// every path to the current block, ahead of a self `TailCall`. The jump re-runs the body, so the
+/// function-exit `FreeCell` (reached only by a `Return`) never sees these cells. A closure that
+/// captured one holds its own reference.
+pub(super) fn free_cells_before_tail_call(builder: &mut FuncBuilder) {
+    let current = builder.current_block;
+    let to_free: Vec<(Temp, Type)> = builder
+        .created_cells
+        .iter()
+        .filter(|(_, _, blk)| *blk == BlockId(0) || block_dominates_exit_ignoring_tail_calls(&builder.blocks, *blk, current))
+        .map(|(c, ty, _)| (*c, ty.clone()))
+        .collect();
+    for (cell, ty) in to_free {
+        builder.emit(Instruction::FreeCell { cell, ty, stack: false });
     }
 }

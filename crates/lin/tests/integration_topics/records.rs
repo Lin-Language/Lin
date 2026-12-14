@@ -790,6 +790,36 @@ print(f({ "s": "yo" }))
     }
 }
 
+// #917: a `var` captured by a closure, declared in a function that tail-calls itself, left the creator's reference to its cell
+// behind on every iteration (the function-exit free is reached only by a `return`).
+#[test]
+fn test_captured_var_cell_in_a_self_tail_calling_function_does_not_leak_per_iteration() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+val inArm = (i: Int32, acc: Int32): Int32 =>
+  if i == 0 then
+    acc
+  else
+    var n = i
+    val g = () => n
+    inArm(i - 1, acc + g())
+val atTop = (i: Int32, acc: Int32): Int32 =>
+  var n = i
+  val g = () => n
+  if i == 0 then
+    acc
+  else
+    atTop(i - 1, acc + g())
+print("${{inArm({n}, 0)}} ${{atTop({n}, 0)}}")
+"#
+            )
+        },
+        "tail_call_captured_var_cell",
+    );
+}
+
 // #917: a read of a field holding an anonymous record, out of a record that nests one, is unboxed into a fresh map the
 // reader owns; the exact model took it for a borrow of the field and never released it.
 #[test]
