@@ -27863,6 +27863,28 @@ val f = (a: Int32): String => "x"
 }
 
 #[test]
+fn test_sum_product_reject_non_numeric_elements_929() {
+    for call in ["sum", "product"] {
+        let err = run_expect_err(&format!(
+            r#"import {{ {call} }} from "std/array"
+import {{ print }} from "std/io"
+val xs: Int32[][] = [[1], [2]]
+print(xs.{call}())
+"#
+        ));
+        assert!(err.contains("no matching overload"), "got: {err}");
+    }
+    let err = run_expect_err(
+        r#"import { sum } from "std/array"
+import { print } from "std/io"
+val xs: String[] = ["a"]
+print(xs.sum())
+"#,
+    );
+    assert!(err.contains("no matching overload"), "got: {err}");
+}
+
+#[test]
 fn test_overload_no_matching_is_error() {
     let err = run_expect_err(r#"import { print } from "std/io"
 import { toString } from "std/string"

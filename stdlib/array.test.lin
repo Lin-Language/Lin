@@ -749,6 +749,27 @@ val s = suite("std/array", [
     ]
   ),
 
+  test("sum and product cover every numeric element type", () =>
+    val i8: Int8[] = [1, 2, 3]
+    val i16: Int16[] = [1, 2, 3]
+    val u16: UInt16[] = [1, 2, 3]
+    val u32: UInt32[] = [1, 2, 3]
+    val u64: UInt64[] = [1, 2, 3]
+    val f32: Float32[] = [1.5, 2.0]
+    [
+      expect(i8.sum()).toBe(6),
+      expect(i16.sum()).toBe(6),
+      expect(u16.sum()).toBe(6),
+      expect(u32.sum()).toBe(6),
+      expect(u64.sum()).toBe(6),
+      expect(f32.sum()).toBe(3.5),
+      expect(i8.product()).toBe(6),
+      expect(u32.product()).toBe(6),
+      expect(u64.product()).toBe(6),
+      expect(f32.product()).toBe(3.0)
+    ]
+  ),
+
   test("product of integers", () =>
     val result = [1, 2, 3, 4].product()
     [
