@@ -367,6 +367,10 @@ The struct is exactly 16 bytes with `tag` at offset 0 and `payload` at offset 8 
 
 `match` over a union type emits an LLVM `switch i8 %tag` (O(1) jump table) rather than a chain of `icmp`/`br` pairs.
 
+### Fault locations
+
+`Codegen::fault_loc_arg` turns the span of the instruction being compiled (`BasicBlock::instr_spans`) into a static `path:line:col` `LinString` constant. It is passed only to cold fault calls: `lin_panic(msg, loc)` (division/modulo by zero, destructuring a non-array, non-exhaustive match) and `lin_flat_array_oob_at(arr, idx, loc)` (the out-of-line block of an inline bounds check). `runtime_fault_at` prefixes the message with the location, so a fault caught at an async boundary keeps it in the resulting `Error`. The hot path takes no extra argument, and `loc` is null (message unprefixed) for modules whose source is not tracked (stdlib) and for faults raised inside the runtime's general accessors (`lin_array_get`, record/sum field accessors, ...).
+
 ### Unboxed scalar arrays
 
 When the element type of an array is a known concrete scalar (any of `Int8`/`UInt8`, `Int16`/`UInt16`, `Int32`/`UInt32`, `Int64`/`UInt64`, `Float32`, `Float64` — see `is_flat_scalar`), the codegen emits flat (unboxed) array operations keyed on a width/signedness suffix:

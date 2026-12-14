@@ -146,6 +146,14 @@ pub struct Codegen<'ctx> {
     /// when coverage is off or the current module's source isn't tracked (suppresses
     /// instrumentation, e.g. for stdlib imports).
     current_source: Option<(u32, std::rc::Rc<str>)>,
+    /// Display path + text of the module being compiled, used to turn an instruction span into the
+    /// static `path:line:col` location a runtime fault reports. `None` for modules whose source is
+    /// not tracked (stdlib imports), whose faults stay unlocated.
+    fault_source: Option<(String, std::rc::Rc<str>)>,
+    /// Span of the instruction currently being compiled, if it maps to `fault_source`.
+    /// Only honoured while the insert point is still in that LLVM function, so a shared helper
+    /// emitted lazily mid-instruction never embeds the location of whichever site first triggered it.
+    fault_span: Option<(FunctionValue<'ctx>, lin_common::Span)>,
     /// Coverage: import module path (as the IR/monomorphizer names it, e.g. `./gen`) → its source
     /// file index in the coverage emitter. Populated when an instrumented import is compiled. Used
     /// to attribute a cross-module monomorphized specialization's regions (whose block spans index
@@ -307,6 +315,8 @@ impl<'ctx> Codegen<'ctx> {
                 None
             },
             current_source: None,
+            fault_source: None,
+            fault_span: None,
             cls_descriptors: HashMap::new(),
             closure_sig_intern: HashMap::new(),
             cov_import_file_idx: HashMap::new(),
@@ -522,6 +532,11 @@ impl<'ctx> Codegen<'ctx> {
         self.uses_async = v;
     }
 
+    /// Set the main module's display path + text so runtime faults can report `path:line:col`.
+    pub fn set_fault_source(&mut self, path: &str, text: &str) {
+        self.fault_source = Some((path.to_string(), std::rc::Rc::from(text)));
+    }
+
     /// Set the main module's source path + text for coverage. Index 0 of the coverage
     /// emitter's source list is reserved for the main module.
     pub fn set_main_source(&mut self, path: &str, text: &str) {
@@ -630,6 +645,10 @@ impl<'ctx> Codegen<'ctx> {
         // suppresses instrumentation for them (the compile pre-resolver only tracks
         // non-stdlib import sources).
         let saved_source = self.current_source.take();
+        let saved_fault_source = std::mem::replace(
+            &mut self.fault_source,
+            src.map(|(p, text)| (p.clone(), std::rc::Rc::from(text.as_str()))),
+        );
         if self.coverage.is_some() {
             self.current_source = match src {
                 Some((p, text)) => {
@@ -646,6 +665,7 @@ impl<'ctx> Codegen<'ctx> {
         self.compile_module_from_ir(&ir_module);
         self.ir_anon_prefix = saved_prefix;
         self.current_source = saved_source;
+        self.fault_source = saved_fault_source;
 
         // Register each exported binding's emitted LLVM symbol so importers resolve it.
         // Function exports → `imported_fns[(path, name)]`; non-function vals → the
@@ -1768,6 +1788,10 @@ impl<'ctx> Codegen<'ctx> {
                     // to a DILocation scoped to this function's subprogram and set it as current so
                     // the machine instructions emitted below map back to the `.lin` line. No-op for
                     // non-debug builds (debug_info is None) or instructions without a span.
+                    self.fault_span = match block.instr_spans.get(instr_idx) {
+                        Some(Some(span)) if func.coverage_origin.is_none() => Some((llvm_fn, *span)),
+                        _ => None,
+                    };
                     if let Some(di) = &self.debug_info {
                         if let Some(Some(span)) = block.instr_spans.get(instr_idx) {
                             if let Some(loc) = di.location_for(self.context, func.id, span.start) {
@@ -4439,8 +4463,8 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::Panic { msg } => {
                             if let Some(&msg_v) = temp_map.get(msg) {
                                 if msg_v.is_pointer_value() {
-                                    let zero = i32_ty.const_zero();
-                                    self.builder.call(self.rt.panic, &[msg_v.into(), zero.into(), zero.into()], "");
+                                    let loc = self.fault_loc_arg();
+                                    self.builder.call(self.rt.panic, &[msg_v.into(), loc.into()], "");
                                 }
                             }
                             // Note: no terminator here — the block's IR Terminator (an

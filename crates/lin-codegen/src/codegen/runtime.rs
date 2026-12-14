@@ -388,7 +388,7 @@ impl<'ctx> RuntimeFns<'ctx> {
         );
         let panic = module.add_function(
             "lin_panic",
-            void_type.fn_type(&[string_ptr_type.into(), i32_type.into(), i32_type.into()], false),
+            void_type.fn_type(&[string_ptr_type.into(), string_ptr_type.into()], false),
             None,
         );
         // lin_type_fault(msg): like lin_panic but with no source location (sum projector faults).

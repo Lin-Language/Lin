@@ -345,6 +345,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 let bad_block = builder.alloc_block("destr_arr_bad");
                 builder.terminate(Terminator::CondJump { cond: is_arr, then_block: ok_block, else_block: bad_block });
                 builder.switch_to(bad_block);
+                builder.set_span(value.span());
                 let msg = builder.const_temp(Const::Str("cannot destructure a non-array value as an array".to_string()));
                 builder.emit(Instruction::Panic { msg });
                 builder.terminate(Terminator::Unreachable);

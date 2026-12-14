@@ -37,6 +37,7 @@ import foreign "lin-runtime"
   // Truncate an Int64 range bound to the native Int32 loop counter. Declared directly (rather than
   // importing std/number's `toInt32`) to keep std/iter self-contained / import-cycle-free.
   val lin_narrow_int32: (Int64) => Int32
+  val lin_type_fault: (String) => Null
 // Maintainer note: the combinators here were relocated verbatim out of std/array (Stage 1 of the
 // std/iter unification); their eager Array/Iterator bodies are unchanged. std/iter is the
 // LOWER-LEVEL module: it must NOT import from std/array (that would form an array->iter->array import
@@ -111,7 +112,7 @@ export val range = (start: Int64, end: Int64) =>
 // (ranges are always finite), so element type is `Int32` just like the 2-arg form.
 // @param start  the first value (inclusive).
 // @param end    the bound (exclusive).
-// @param step   the increment; positive counts up, negative counts down, `0` yields an empty sequence.
+// @param step   the increment; positive counts up, negative counts down, `0` is a runtime fault (`range: step must not be 0`).
 // @returns an `Int32[]` of the stepped range.
 // @example range(0, 10, 2).for(i => print(i))   // 0, 2, 4, 6, 8
 // @example range(5, 0, -1).map(i => i)           // [5, 4, 3, 2, 1]
@@ -121,6 +122,7 @@ export val range = (start: Int64, end: Int64, step: Int64): Int32[] =>
   val s = lin_narrow_int32(start)
   val e = lin_narrow_int32(end)
   val st = lin_narrow_int32(step)
+  if st == 0 then lin_type_fault("range: step must not be 0")
   val result: Int32[] = []
   var cur = s
   if st > 0 then

@@ -121,7 +121,7 @@ this 3-arg form handles an explicit (possibly negative) step. Materialises an ea
 (ranges are always finite), so element type is `Int32` just like the 2-arg form.
 - **`start`** — the first value (inclusive).
 - **`end`** — the bound (exclusive).
-- **`step`** — the increment; positive counts up, negative counts down, `0` yields an empty sequence.
+- **`step`** — the increment; positive counts up, negative counts down, `0` is a runtime fault (`range: step must not be 0`).
 - **Returns** an `Int32[]` of the stepped range.
 
 **Example:**
