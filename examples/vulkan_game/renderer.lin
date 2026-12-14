@@ -1,0 +1,124 @@
+// renderer — the Lin face of the C shim (clib/vkshim.c, built to libs/libvkshim.so). The shim owns
+// the Vulkan plumbing (instance, device, pipeline, swapchain, readback); this module marshals Lin
+// data across the FFI: meshes and matrices are poked into raw buffers as float32, pixels are
+// peeked back as bytes.
+//
+// `import foreign` bindings are file-local, so any program importing this module must also declare
+// its own `import foreign "examples/vulkan_game/libs/libvkshim.so"` block so the library is linked
+// into the binary (see main.lin).
+import { toFloat32, toInt32 } from "std/number"
+import { range, for, find, map } from "std/iter"
+import { alloc, free, withCstr, peekU8, pokeF32 } from "std/ffi"
+import { fromCodePoints } from "std/string"
+import { length } from "std/array"
+import { Vec3 } from "./vec3"
+import { Mat4 } from "./mat4"
+import { Mesh } from "./mesh"
+
+import foreign "examples/vulkan_game/libs/libvkshim.so"
+  val vks_create: (Ptr, Int32, Int32, Ptr) => Ptr
+  val vks_device_name: (Ptr) => Ptr
+  val vks_swapchain_active: (Ptr) => Int32
+  val vks_upload_mesh: (Ptr, Ptr, Int32) => Int32
+  val vks_set_scene: (Ptr, Ptr) => Null
+  val vks_begin_frame: (Ptr, Float32, Float32, Float32) => Int32
+  val vks_draw: (Ptr, Int32, Ptr, Ptr) => Null
+  val vks_end_frame: (Ptr) => Int32
+  val vks_pixels: (Ptr) => Ptr
+  val vks_save_png: (Ptr, Ptr) => Int32
+  val vks_destroy: (Ptr) => Null
+
+val FLOAT_BYTES = 4
+val MATRIX_FLOATS = 16
+val SCENE_FLOATS = 12
+val NAME_LIMIT = 256
+
+export type Renderer = { "handle": Ptr, "width": Int32, "height": Int32, "mvp": Ptr, "model": Ptr, "scene": Ptr }
+
+export type Rgb = { "r": UInt8, "g": UInt8, "b": UInt8 }
+
+// A Vulkan context rendering `width` x `height` frames with the SPIR-V shaders in `shaderDir`. A
+// non-zero `window` (an SDL window created with SDL_WINDOW_VULKAN) is presented to when the driver
+// can make a surface for it; Null when Vulkan cannot be set up at all.
+export val createRenderer = (window: Ptr, width: Int32, height: Int32, shaderDir: String): Renderer | Null =>
+  val handle = withCstr(shaderDir, dir => vks_create(window, width, height, dir))
+  if handle == 0 then
+    null
+  else
+    {
+      "handle": handle,
+      "width": width,
+      "height": height,
+      "mvp": alloc(MATRIX_FLOATS * FLOAT_BYTES),
+      "model": alloc(MATRIX_FLOATS * FLOAT_BYTES),
+      "scene": alloc(SCENE_FLOATS * FLOAT_BYTES)
+    }
+
+val readCString = (p: Ptr): String =>
+  val size = range(0, NAME_LIMIT).find(i => peekU8(p, i) == 0) ?? NAME_LIMIT
+  fromCodePoints(range(0, size).map(i => toInt32(peekU8(p, i))))
+
+export val deviceName = (r: Renderer): String =>
+  readCString(vks_device_name(r["handle"]))
+
+// True when frames are also presented to a window's swapchain, not just rendered offscreen.
+export val presenting = (r: Renderer): Boolean =>
+  vks_swapchain_active(r["handle"]) != 0
+
+// Copy a mesh into a GPU vertex buffer; returns its id for `draw`, or Null if the shim is full.
+export val uploadMesh = (r: Renderer, mesh: Mesh): Int32 | Null =>
+  val bytes = mesh.length() * FLOAT_BYTES
+  val buf = alloc(bytes)
+  range(0, mesh.length()).for(i => pokeF32(buf, i * FLOAT_BYTES, toFloat32(mesh[i])))
+  val id = vks_upload_mesh(r["handle"], buf, mesh.length() / 10)
+  free(buf)
+  if id < 0 then null else id
+
+val poke3 = (buf: Ptr, offset: Int64, v: Vec3, w: Float64): Null =>
+  pokeF32(buf, offset, toFloat32(v["x"]))
+  pokeF32(buf, offset + 4, toFloat32(v["y"]))
+  pokeF32(buf, offset + 8, toFloat32(v["z"]))
+  pokeF32(buf, offset + 12, toFloat32(w))
+
+// Directional light (the direction the light travels), its colour, and the ambient term.
+export val setScene = (r: Renderer, lightDir: Vec3, lightColor: Vec3, ambient: Vec3): Null =>
+  poke3(r["scene"], 0, lightDir, 0.0)
+  poke3(r["scene"], 16, lightColor, 0.0)
+  poke3(r["scene"], 32, ambient, 0.0)
+  vks_set_scene(r["handle"], r["scene"])
+
+// Upload a row-major matrix as the column-major floats GLSL expects.
+val pokeMatrix = (buf: Ptr, m: Mat4): Null =>
+  range(0, 4).for(
+    col => range(0, 4).for(row => pokeF32(buf, (col * 4 + row) * FLOAT_BYTES, toFloat32(m[row * 4 + col])))
+  )
+
+export val beginFrame = (r: Renderer, sky: Vec3): Boolean =>
+  vks_begin_frame(r["handle"], toFloat32(sky["x"]), toFloat32(sky["y"]), toFloat32(sky["z"])) != 0
+
+export val draw = (r: Renderer, mesh: Int32, mvp: Mat4, model: Mat4): Null =>
+  pokeMatrix(r["mvp"], mvp)
+  pokeMatrix(r["model"], model)
+  vks_draw(r["handle"], mesh, r["mvp"], r["model"])
+
+export val endFrame = (r: Renderer): Boolean =>
+  vks_end_frame(r["handle"]) != 0
+
+// The colour of pixel (x, y) in the last finished frame.
+export val pixel = (r: Renderer, x: Int32, y: Int32): Rgb =>
+  val base = (y * r["width"] + x) * 4
+  val rgba = vks_pixels(r["handle"])
+  {
+    "r": peekU8(rgba, base),
+    "g": peekU8(rgba, base + 1),
+    "b": peekU8(rgba, base + 2)
+  }
+
+export val savePng = (r: Renderer, path: String): Boolean =>
+  withCstr(path, p => vks_save_png(r["handle"], p)) != 0
+
+export val destroyRenderer = (r: Renderer): Null =>
+  vks_destroy(r["handle"])
+  free(r["mvp"])
+  free(r["model"])
+  free(r["scene"])

@@ -14608,6 +14608,82 @@ fn test_sdl_ai_worker_headless() {
     assert!(stdout.contains("done"), "got: {}", stdout);
 }
 
+// examples/vulkan_game: a small 3D game (Lin game logic + maths + meshes) rendering with Vulkan
+// through a thin C shim and the vendored libSDL3. The headless mode runs a fixed number of frames
+// with a scripted pilot on an offscreen Vulkan target (Mesa lavapipe in CI), reads the pixels
+// back, asserts on them and writes a PNG. Skipped when there is no Vulkan loader or no usable
+// Vulkan driver (the binary exits 3), so machines without Vulkan stay green.
+fn vulkan_loader_present() -> bool {
+    ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib/x86_64-linux-gnu"]
+        .iter()
+        .any(|d| std::path::Path::new(d).join("libvulkan.so.1").exists())
+}
+
+#[test]
+fn test_vulkan_game_headless() {
+    let ws = workspace_root();
+    let lin_bin = lin_bin();
+    if !lin_bin.exists() {
+        eprintln!("SKIP: lin binary not built; run `cargo build -p lin` first");
+        return;
+    }
+    if !cfg!(target_os = "linux") {
+        eprintln!("SKIP: the vendored libSDL3/libvkshim are Linux ELFs; Vulkan game test runs on Linux only");
+        return;
+    }
+    if !ws.join("examples/vulkan_game/libs/libvkshim.so").exists() || !vulkan_loader_present() {
+        eprintln!("SKIP: libvkshim.so not present or no Vulkan loader (libvulkan.so.1) installed");
+        return;
+    }
+    let example_path = ws.join("examples/vulkan_game/main.lin");
+    let output_bin = ws.join("target").join("vulkan_game_test");
+    let compile_out = Command::new(&lin_bin)
+        .args(["build", example_path.to_str().unwrap(), "-o", output_bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to run lin build");
+    assert!(
+        compile_out.status.success(),
+        "lin build vulkan_game failed: {}",
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+    let screenshot = ws.join("target").join("vulkan_game_test.png");
+    let _ = fs::remove_file(&screenshot);
+    // The shaders are found relative to the repository root, so run from there; LD_LIBRARY_PATH is
+    // cleared to prove the baked-in rpath finds the vendored libSDL3 and libvkshim.
+    let run_out = Command::new(&output_bin)
+        .args(["--headless", "--frames", "180", "--screenshot", screenshot.to_str().unwrap()])
+        .current_dir(&ws)
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .expect("failed to run vulkan_game binary");
+    let stdout = String::from_utf8_lossy(&run_out.stdout).into_owned();
+    if run_out.status.code() == Some(3) {
+        eprintln!("SKIP: no usable Vulkan driver (install mesa-vulkan-drivers for lavapipe): {}", stdout);
+        return;
+    }
+    assert!(
+        run_out.status.success(),
+        "vulkan_game headless failed: status={} stdout={} stderr={}",
+        run_out.status,
+        stdout,
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert!(stdout.contains("rendered 180 frames"), "got: {}", stdout);
+    assert!(!stdout.contains("FAIL"), "got: {}", stdout);
+    for check in [
+        "PASS sky colour at the top-left corner",
+        "PASS lit green ground fills much of the view",
+        "PASS the craft is drawn where the camera projects it",
+        "PASS a life pip is drawn in the HUD corner",
+        "PASS a score pip is drawn in the opposite HUD corner",
+    ] {
+        assert!(stdout.contains(check), "missing `{}` in: {}", check, stdout);
+    }
+    let png = fs::read(&screenshot).expect("screenshot not written");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "screenshot is not a PNG");
+}
+
 // Cross-platform proof that the vendored-shared-library rpath mechanism is RELOCATABLE on whatever
 // OS this test runs on (ubuntu-22.04 and macos-latest in CI). Unlike the SDL tests, this builds its
 // OWN tiny shared library from C source at test time — so there is no committed platform binary, and
