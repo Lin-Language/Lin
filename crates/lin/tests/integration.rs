@@ -59358,3 +59358,19 @@ range(0, 5, 2).for(i => print(i))"#,
         vec!["5", "4", "3", "2", "1", "[0, 2, 4, 6]", "6", "0", "2", "4"]
     );
 }
+
+#[test]
+fn test_nullable_boolean_operand_of_and_or_null_no_segfault() {
+    // `Boolean | Null` operands of `&&` / `||` (ADR-145), called with null, on either side:
+    // null reads as false. Crash-isolation: a regression null-derefs in `lin_unbox_bool`.
+    let out = run(r#"
+import { print } from "std/io"
+val andL = (b: Boolean | Null) => b && true
+val orL = (b: Boolean | Null) => b || true
+val andR = (b: Boolean | Null) => true && b
+val orR = (b: Boolean | Null) => false || b
+print("${andL(null)} ${andL(true)} ${orL(null)} ${orL(false)}")
+print("${andR(null)} ${andR(true)} ${orR(null)} ${orR(true)}")
+"#);
+    assert_eq!(out, vec!["false true true true".to_string(), "false true false true".to_string()]);
+}
