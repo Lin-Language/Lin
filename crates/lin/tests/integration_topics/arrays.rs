@@ -816,4 +816,184 @@ fn test_group_by_over_a_record_array_keeps_the_records_typed() {
     assert!(!body.is_empty(), "groupBy was not specialised over the record array");
     assert!(!body.contains("@lin_push_dyn("), "groupBy pushes through the dynamic path:\n{body}");
     assert!(!body.contains("@lin_box_record("), "groupBy boxes each record:\n{body}");
+
+const SEALED_COMBINATOR_SHAPES_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length, sort, reverse, unique, slice, chunk, sortBy } from "std/array"
+import { take, drop, filter, map, for, range, concat } from "std/iter"
+import { keys } from "std/object"
+
+type Pt = { "x": Int32, "y": Int32 }
+type Row = { "id": Int32, "name": String }
+type Tree = { "v": Int32, "next": Tree | Null }
+
+val p = (a: Int32, b: Int32): Pt => { "x": a, "y": b }
+val showP = (xs: Pt[]): String => toString(xs.map(q => q["x"] * 10 + q["y"]))
+
+// nullable element
+val ns: (Pt | Null)[] = [p(3, 1), null, p(1, 2), null, p(3, 1)]
+val showNP = (xs: (Pt | Null)[]): String => toString(xs.map(q => match q
+  is Null => -1
+  else => q["x"] * 10 + q["y"]))
+print(showNP(reverse(ns)))
+print(showNP(unique(ns)))
+print(showNP(take(ns, 3)))
+print(showNP(drop(ns, 2)))
+print(showNP(slice(ns, 1, 4)))
+print(showNP(filter(ns, q => q != null)))
+print(toString(chunk(ns, 2).map(c => showNP(c))))
+
+// nested arrays of records
+val pp: Pt[][] = [[p(1, 1), p(2, 2)], [], [p(3, 3)]]
+val showPP = (xs: Pt[][]): String => toString(xs.map(c => showP(c)))
+print(showPP(reverse(pp)))
+print(showPP(take(pp, 2)))
+print(showPP(drop(pp, 1)))
+print(showPP(slice(pp, 0, 2)))
+print(showPP(filter(pp, c => length(c) > 0)))
+print(showPP(sort(pp, (a, b) => length(a) - length(b))))
+print(toString(chunk(pp, 2).map(c => showPP(c))))
+
+// tuples with records
+val tp: [Pt, Int32][] = [[p(1, 1), 5], [p(2, 2), 4], [p(3, 3), 6]]
+val showTP = (xs: [Pt, Int32][]): String => toString(xs.map(t => t[0]["x"] * 100 + t[1]))
+print(showTP(reverse(tp)))
+print(showTP(take(tp, 2)))
+print(showTP(slice(tp, 1, 3)))
+print(showTP(sort(tp, (a, b) => a[1] - b[1])))
+print(showTP(filter(tp, t => t[1] > 4)))
+
+// maps of records
+val ms: { String: Pt }[] = [{ "a": p(1, 2) }, { "b": p(3, 4), "c": p(5, 6) }]
+val showM = (xs: { String: Pt }[]): String => toString(xs.map(m => length(keys(m))))
+print(showM(reverse(ms)))
+print(showM(take(ms, 1)))
+print(showM(slice(ms, 0, 2)))
+
+// recursive record
+val t1: Tree = { "v": 1, "next": null }
+val t2: Tree = { "v": 2, "next": t1 }
+val ts: Tree[] = [t1, t2, t1]
+val showT = (xs: Tree[]): String => toString(xs.map(t => t["v"]))
+print(showT(reverse(ts)))
+print(showT(unique(ts)))
+print(showT(take(ts, 2)))
+print(showT(slice(ts, 1, 3)))
+print(showT(sort(ts, (a, b) => b["v"] - a["v"])))
+print(toString(chunk(ts, 2).map(c => showT(c))))
+
+// records with record array fields
+type Team = { "name": String, "members": Row[] }
+val teams: Team[] = [{ "name": "t1", "members": [{ "id": 1, "name": "a" }] }, { "name": "t2", "members": [] }]
+val showTeam = (xs: Team[]): String => toString(xs.map(t => "${t["name"]}:${length(t["members"])}"))
+print(showTeam(reverse(teams)))
+print(showTeam(slice(teams, 0, 1)))
+print(showTeam(take(teams, 1)))
+print(showTeam(drop(teams, 1)))
+print(showTeam(unique(teams)))
+// generic user function over sealed T
+val rev2 = <T>(xs: T[]): T[] => reverse(xs)
+print(showP(rev2([p(1, 2), p(3, 4)])))
+print(showTeam(rev2(teams)))
+"#;
+
+const SEALED_COMBINATOR_SPECS_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length, sort, reverse, unique, slice, chunk, zip } from "std/array"
+import { take, drop, filter } from "std/iter"
+type Pt = { "x": Int32, "name": String }
+val pts: Pt[] = []
+push(pts, { "x": 2, "name": "b" })
+push(pts, { "x": 1, "name": "a" })
+push(pts, { "x": 2, "name": "b" })
+val a = sort(pts, (p, q) => p["x"] - q["x"])
+val b = reverse(pts)
+val c = unique(pts)
+val d = take(pts, 2)
+val e = drop(pts, 1)
+val f = filter(pts, p => p["x"] > 1)
+val g = slice(pts, 1, 3)
+val h = chunk(pts, 2)
+print("${a[0]["x"]}${b[0]["x"]}${length(c)}${length(d)}${length(e)}${length(f)}${length(g)}${length(h)}")
+"#;
+
+#[test]
+fn test_array_combinators_specialise_natively_over_a_sealed_record_array() {
+    // `sort`, `reverse`, `unique`, `take`, `drop`, `filter`, `slice` and `chunk` were once routed through the
+    // erased generic body for a packed record element type. Pointer-backed record arrays are read soundly
+    // by their native specialisation, which keeps the element typed instead of materialising a tagged copy.
+    assert_eq!(run(SEALED_COMBINATOR_SPECS_SRC), vec!["12222222"]);
+    let ir = build_ir(SEALED_COMBINATOR_SPECS_SRC);
+    for name in ["reverse", "unique", "take", "drop", "filter", "slice", "chunk"] {
+        assert!(
+            ir.lines().any(|l| l.starts_with("define") && l.contains(&format!("{name}$S"))),
+            "{name} was not specialised over the record array"
+        );
+    }
+}
+
+#[test]
+fn test_array_combinators_over_sealed_shapes_match_their_boxed_results() {
+    // Nullable records, arrays of record arrays, tuples holding a record, maps of records, a recursive record
+    // and records with a record-array field, through every combinator that now specialises natively.
+    let expected: Vec<&str> = vec![
+        r#"[31, -1, 12, -1, 31]"#,
+        r#"[31, -1, 12]"#,
+        r#"[31, -1, 12]"#,
+        r#"[12, -1, 31]"#,
+        r#"[-1, 12, -1]"#,
+        r#"[31, 12, 31]"#,
+        r#"["[31, -1]", "[12, -1]", "[31]"]"#,
+        r#"["[33]", "[]", "[11, 22]"]"#,
+        r#"["[11, 22]", "[]"]"#,
+        r#"["[]", "[33]"]"#,
+        r#"["[11, 22]", "[]"]"#,
+        r#"["[11, 22]", "[33]"]"#,
+        r#"["[]", "[33]", "[11, 22]"]"#,
+        r#"["["[11, 22]", "[]"]", "["[33]"]"]"#,
+        r#"[306, 204, 105]"#,
+        r#"[105, 204]"#,
+        r#"[204, 306]"#,
+        r#"[204, 105, 306]"#,
+        r#"[105, 306]"#,
+        r#"[2, 1]"#,
+        r#"[1]"#,
+        r#"[1, 2]"#,
+        r#"[1, 2, 1]"#,
+        r#"[1, 2]"#,
+        r#"[1, 2]"#,
+        r#"[2, 1]"#,
+        r#"[2, 1, 1]"#,
+        r#"["[1, 2]", "[1]"]"#,
+        r#"["t2:0", "t1:1"]"#,
+        r#"["t1:1"]"#,
+        r#"["t1:1"]"#,
+        r#"["t2:0"]"#,
+        r#"["t1:1", "t2:0"]"#,
+        r#"[34, 12]"#,
+        r#"["t2:0", "t1:1"]"#
+    ];
+    let out = run(SEALED_COMBINATOR_SHAPES_SRC);
+    assert_eq!(out, expected);
+    assert_eq!(run_rc_exact(SEALED_COMBINATOR_SHAPES_SRC), expected);
+}
+
+#[test]
+fn test_zip_over_sealed_record_arrays_goes_through_the_boxed_fallback() {
+    // `zip` stays on the erased body for packed records: its specialisation reads the result of the erased
+    // `take(a, n)` as a pointer-backed array (see `combinator_unsound_over_sealed`).
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, zip } from "std/array"
+import { map } from "std/iter"
+type Pt = { "x": Int32, "y": Int32 }
+val a: Pt[] = [{ "x": 1, "y": 2 }, { "x": 3, "y": 4 }, { "x": 9, "y": 9 }]
+val b: Pt[] = [{ "x": 5, "y": 6 }, { "x": 7, "y": 8 }]
+val z = zip(a, b)
+print(toString(length(z)))
+print(toString(z.map(pr => pr[0]["x"] + pr[1]["y"])))
+"#;
+    assert_eq!(run(src), vec!["2", "[7, 11]"]);
+    let ir = build_ir(src);
+    assert!(!ir.lines().any(|l| l.starts_with("define") && l.contains("zip$S")), "zip must not specialise over packed records");
 }
