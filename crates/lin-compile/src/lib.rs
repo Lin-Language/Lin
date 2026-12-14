@@ -369,6 +369,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
 
     // Point coverage at the main module's source (canonical absolute path so llvm-cov can
     // locate the file when reporting).
+    cg.set_fault_source(&opts.source_path.to_string_lossy(), &source);
     if opts.coverage {
         let abs = std::fs::canonicalize(&opts.source_path)
             .unwrap_or_else(|_| opts.source_path.clone())
@@ -504,7 +505,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         cg.set_seal_globals(spawns_threads);
         for (path, ir) in staged {
             let imp_module = imported_modules.get(path).unwrap();
-            let src = if opts.coverage { import_sources.get(path) } else { None };
+            let src = import_sources.get(path);
             let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
             cg.finish_import_from_ir(path, ir, imp_module, src, replaced);
         }

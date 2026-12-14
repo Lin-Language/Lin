@@ -1861,8 +1861,8 @@ pub(crate) unsafe fn string_map_shape(tagged: *const u8, exclude_error: bool) ->
             if sealed.is_null() {
                 return true;
             }
-            let kt = crate::string::lin_string_literal(b"type".as_ptr(), 4);
-            let t = crate::sealed::lin_record_get_field(sealed, kt);
+            let kt = crate::string::StackStr::new(b"type");
+            let t = crate::sealed::lin_record_get_field(sealed, kt.as_ptr());
             if t.is_null() {
                 return true;
             }
@@ -1873,8 +1873,8 @@ pub(crate) unsafe fn string_map_shape(tagged: *const u8, exclude_error: bool) ->
             if !is_err_type {
                 return true;
             }
-            let km = crate::string::lin_string_literal(b"message".as_ptr(), 7);
-            let m = crate::sealed::lin_record_get_field(sealed, km);
+            let km = crate::string::StackStr::new(b"message");
+            let m = crate::sealed::lin_record_get_field(sealed, km.as_ptr());
             let has_msg = !m.is_null();
             if has_msg {
                 lin_tagged_release(m);

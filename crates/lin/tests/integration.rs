@@ -51671,7 +51671,7 @@ print("failures=${toString(failures)}")
     assert_eq!(out.last().map(String::as_str), Some("failures=2"));
 }
 
-// #484: `lin_string_literal` interned into a thread-local map that was dropped at thread exit, which
+// #484: the (since removed) runtime literal-intern table was a thread-local map that was dropped at thread exit, which
 // orphaned the immortal strings it held; LeakSanitizer reported the field-name keys that
 // `pack_named_payload_from_map` interns at run time (pushing a record into a recursive-alias array).
 #[test]
@@ -51733,6 +51733,60 @@ main()
     if let Some(output) = run_asan_case(src, true, true) {
         assert_eq!(output, expected);
     }
+}
+
+// #486: record field names are immortal constants inside the descriptors, so packing a record into
+// a recursive-alias array (`pack_named_payload_from_map`) and printing it allocates nothing per call.
+#[test]
+fn test_record_field_names_are_descriptor_constants_no_per_call_alloc() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ push }} from "std/array"
+import {{ range, for }} from "std/iter"
+
+type L = {{ "v": Int32, "next": L | Null }}
+
+val once = (i: Int32): String =>
+  val r: L = {{ "v": i, "next": null }}
+  var ls: L[] = []
+  push(ls, r)
+  toString(ls)
+
+range(0, {n}).for(i => once(i))
+print(once(7))
+"#);
+    assert_eq!(run(&prog(3)), vec!["[{\"v\": 7, \"next\": null}]"]);
+    assert_no_per_call_leak(prog, "descriptor_field_names");
+}
+
+// #486: the same packing inside worker threads (linked against lin-runtime-shared) still reads the
+// field names from the rodata descriptor, with no per-call allocation and identical output.
+#[test]
+fn test_record_field_names_are_descriptor_constants_in_threads() {
+    let prog = |n: u32| format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ push }} from "std/array"
+import {{ range, for }} from "std/iter"
+import {{ async, await }} from "std/async"
+
+type L = {{ "v": Int32, "next": L | Null }}
+
+val render = (i: Int32): String =>
+  val r: L = {{ "v": i, "next": null }}
+  var ls: L[] = []
+  push(ls, r)
+  toString(ls)
+
+range(0, {n}).for(i =>
+  val a = async(() => render(i))
+  val b = async(() => render(i))
+  await(a)
+  await(b)
+)
+print(await(async(() => render(7))))
+"#);
+    assert_eq!(run(&prog(3)), vec!["[{\"v\": 7, \"next\": null}]"]);
+    assert_no_per_call_leak(prog, "descriptor_field_names_threads");
 }
 
 /// #477 review: the stdlib exemption for a function-containing value reaching an `AnyVal` parameter is a NAMED allowlist of
@@ -53909,6 +53963,39 @@ print(walk(l, ""))
         "n2", "n1/1;n2/2;n3/3;", "n1/1;n2/2;n3/3;", "n1/1;n2/2;n3/3;", "4321", "1(x:2(y:.))", "20000",
         "n1/1;n2/2;n3/3;",
     ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #527: deep re-projection must not recurse on the stack for any recursive field: a reordered tree
+/// with a 300k-node right spine (the non-first recursive field) and a mutually recursive A/B list
+/// with 1M links both overflowed it.
+#[test]
+fn test_deep_reprojection_uses_worklist_not_recursion() {
+    let src = r#"import { print } from "std/io"
+type T = { "l": T | Null, "r": T | Null, "k": Int32 }
+type TR = { "k": Int32, "r": TR | Null, "l": TR | Null }
+type A = { "b": B | Null, "a": Int32 }
+type B = { "a2": A | Null, "s": String }
+type AR = { "a": Int32, "b": BR | Null }
+type BR = { "s": String, "a2": AR | Null }
+val spine = (n: Int32, acc: TR | Null): TR | Null => if n == 0 then acc else spine(n - 1, { "k": n, "r": acc, "l": null })
+val convT = (t: TR | Null): T | Null => t
+val spineSum = (t: T | Null, c: Int32): Int32 => if t == null then c else spineSum(t["r"], c + t["k"] % 7)
+val chain = (n: Int32, acc: AR | Null): AR | Null =>
+  if n == 0 then acc else chain(n - 1, { "a": n, "b": { "s": "s", "a2": acc } })
+val convA = (x: AR | Null): A | Null => x
+val links = (x: A | Null, c: Int32): Int32 =>
+  if x == null then c else
+    val b = x["b"]
+    if b == null then c + 1 else links(b["a2"], c + 2)
+print(spineSum(convT(spine(300000, null)), 0))
+print(links(convA(chain(500000, null)), 0))
+"#;
+    let expected = vec!["899998", "1000000"];
     assert_eq!(run(src), expected);
     assert_eq!(run_env(src, &[("LIN_VERIFY_RC", "exact")]), expected);
     if let Some(output) = run_asan_case(src, true, true) {

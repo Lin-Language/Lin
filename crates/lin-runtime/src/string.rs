@@ -26,7 +26,7 @@ pub struct LinString {
 /// Refcount sentinel for *immortal* (interned) string literals.
 ///
 /// String literals are compile-time constants; we allocate one shared `LinString` per distinct
-/// literal for the whole program run (see `lin_string_literal`) instead of re-allocating on every
+/// literal for the whole program run (a rodata constant, see `compile_string_lit`) instead of re-allocating on every
 /// evaluation. To keep that shared box alive under arbitrary retain/release traffic without a
 /// layout change (the `LinString` layout is pinned by codegen — refcount:u32, len:u32, data), we
 /// mark it immortal by setting its refcount into the top of the u32 range.
@@ -259,11 +259,11 @@ pub fn rc_not_frozen(rc: u32) -> bool {
 }
 
 /// A fast, non-cryptographic hasher for INTERNAL runtime caches keyed by unique pointers / small
-/// ints (the literal-intern cache, descriptor memos). The standard library's default hasher is
+/// ints (descriptor memos, the CSV intern table). The standard library's default hasher is
 /// SipHash — cryptographic-grade, there to defend a `HashMap` against adversarial key collisions —
 /// which is irrelevant for these internal, pointer-keyed caches that never see user-controlled keys.
-/// Profiling RAPTOR (callgrind) showed `lin_string_literal`'s SipHash lookups were ~13% of total
-/// program cost (~453M calls/run). This FxHash-style multiply-mix is ~5–10× cheaper and
+/// Profiling RAPTOR (callgrind) showed SipHash lookups in the (since removed) literal-intern cache
+/// were ~13% of total program cost. This FxHash-style multiply-mix is ~5–10× cheaper and
 /// collision-free enough for unique-pointer keys. Use via `HashMap::<K, V, FastBuildHasher>::default()`.
 #[derive(Default)]
 pub(crate) struct FastHasher(u64);
@@ -389,36 +389,6 @@ pub extern "C" fn lin_csv_intern_report() {
     eprintln!("[csv-intern] hits={hits} misses={misses} distinct_strings={distinct}");
 }
 
-thread_local! {
-    /// Per-thread front cache for string literals, keyed by the literal's `(data pointer, len)`.
-    ///
-    /// Callers pass a pointer to bytes with static lifetime (see the contract on
-    /// [`lin_string_literal`]), so the pointer identifies the content. A hit is a
-    /// plain thread-local read plus a hash lookup: no lock, no atomics. The map holds only
-    /// POINTERS; it does not own the strings, so it is freed at thread exit like any thread-local
-    /// table (every worker thread started by `async`/`.promise()` frees its own on exit).
-    ///
-    /// Ownership lives in [`GLOBAL_LITERALS`]. Interned strings are immortal (refcount =
-    /// IMMORTAL_RC) and immutable; both retain (`lin_string_inc_ref`) and release
-    /// (`lin_string_release`) no-op on them, so an immortal literal pointer may freely escape its
-    /// originating thread (e.g. `transfer::clone_string` passes immortal strings through by
-    /// pointer): nothing ever mutates its bytes or refcount, and the global table keeps it alive.
-    static LITERAL_CACHE: RefCell<LiteralMap> = RefCell::new(HashMap::default());
-}
-
-/// The process-wide owner of every interned literal. Consulted only on a thread-local miss (once
-/// per distinct literal per thread), so the lock is off the hot path. Being a `static`, it is
-/// always reachable, so LeakSanitizer sees the strings as reachable rather than leaked no matter
-/// which (possibly already exited) thread interned them. Values are `*mut LinString` stored as
-/// `usize` so the map is `Send`. Entries are keyed by
-/// the literal's `(data pointer, length)`, so growth tracks the number of distinct literal
-/// addresses interned, not the number of threads or calls; entries are never freed (immortal).
-/// Callers must only pass pointers that stay valid for the program's lifetime.
-static GLOBAL_LITERALS: std::sync::OnceLock<std::sync::Mutex<HashMap<(usize, u32), usize, FastBuildHasher>>> =
-    std::sync::OnceLock::new();
-
-type LiteralMap = HashMap<(usize, u32), *mut LinString, FastBuildHasher>;
-
 /// Increment a string's refcount, leaving immortal (interned) strings untouched.
 /// All retain paths that touch a `LinString` go through this so an immortal string can never
 /// overflow its refcount. Null-safe. Inlined to keep the ordinary path a single branch + add.
@@ -430,77 +400,30 @@ pub unsafe fn lin_string_inc_ref(s: *mut LinString) {
     rc_inc!(s as *mut u32);
 }
 
-/// Return a cached, immortal `LinString` for the bytes at `data` with length `len`. First call for
-/// a given `(data, len)` allocates and caches; subsequent calls return the same pointer. The returned
-/// string has refcount `IMMORTAL_RC` and is never freed (see `lin_string_release`).
-///
-/// # Static-data contract
-///
-/// The table is keyed by the POINTER, not the content, so `data[..len]` must stay valid and
-/// unchanged for the rest of the program: never pass a stack buffer, a `Vec` that is later dropped,
-/// or any memory that can be freed or rewritten. A freed address reused for different bytes would
-/// return the earlier bytes' string. Every production caller meets this: field names inside named
-/// record descriptors (codegen rodata globals, or `json.rs`'s `Box::leak`ed runtime blobs) and Rust
-/// `b"..."` literals. (Codegen itself emits literals as constant `LinString` globals and does not
-/// call this.) Dynamic strings must use `lin_string_from_bytes`. Debug builds check the content on
-/// every hit to catch violations.
-///
-/// Thread-local entries can never dangle: they point at strings owned by [`GLOBAL_LITERALS`], which
-/// never removes or frees an entry.
-#[no_mangle]
-pub unsafe extern "C" fn lin_string_literal(data: *const u8, len: u32) -> *mut LinString {
-    // Key on (pointer, len), not pointer alone. A zero-length global (`""`, empty interpolation
-    // segment) has no storage, so the linker can place it at the *same address* as the adjacent
-    // non-empty global; keying on the pointer alone would then return the empty string for a
-    // distinct non-empty literal. The length disambiguates those aliasing cases. Identical-content
-    // literals that LLVM constant-merges share ptr+len and are correctly deduped.
-    let key = (data as usize, len);
-    LITERAL_CACHE.with(|cache| {
-        if let Some(&s) = cache.borrow().get(&key) {
-            debug_assert_literal_matches(s, data, len);
-            return s;
-        }
-        // Thread-local miss: consult (or populate) the process-wide owner, then remember it locally.
-        let global = GLOBAL_LITERALS.get_or_init(|| std::sync::Mutex::new(HashMap::default()));
-        let mut g = global.lock().unwrap_or_else(|e| e.into_inner());
-        let ptr = match g.get(&key) {
-            Some(&p) => {
-                debug_assert_literal_matches(p as *mut LinString, data, len);
-                p as *mut LinString
-            }
-            None => {
-                let ptr = lin_string_alloc(len);
-                (*ptr).refcount = IMMORTAL_RC;
-                if len > 0 {
-                    std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len as usize);
-                }
-                // Precompute and cache the hash so lin_map_get/set can use it without recomputing.
-                let bytes = std::slice::from_raw_parts(data, len as usize);
-                LinString::store_hash(ptr, string_hash_word(bytes));
-                g.insert(key, ptr as usize);
-                ptr
-            }
-        };
-        drop(g);
-        cache.borrow_mut().insert(key, ptr);
-        ptr
-    })
+/// A constant-size immortal `LinString` living on the stack, for runtime-internal field lookups by a
+/// fixed Rust-literal name (`"type"`, `"message"`). Its refcount is `IMMORTAL_RC` and its hash is
+/// precomputed, so retain/release/hash never write to it. The pointer is only valid while the
+/// `StackStr` is alive: do not store it in anything that outlives the lookup.
+#[repr(C)]
+pub(crate) struct StackStr<const N: usize> {
+    refcount: u32,
+    len: u32,
+    hash: u64,
+    data: [u8; N],
 }
 
-/// Debug-only check of `lin_string_literal`'s static-data contract: a cache hit must hold the same
-/// bytes the caller passed. Compiles to nothing in release builds.
-#[inline(always)]
-unsafe fn debug_assert_literal_matches(s: *const LinString, data: *const u8, len: u32) {
-    if cfg!(debug_assertions) && len > 0 {
-        let cached = std::slice::from_raw_parts((*s).data.as_ptr(), len as usize);
-        let passed = std::slice::from_raw_parts(data, len as usize);
-        assert!(
-            cached == passed,
-            "lin_string_literal: interned bytes at {data:p} changed ({:?} cached, {:?} passed); \
-             callers must pass static, immutable data",
-            String::from_utf8_lossy(cached),
-            String::from_utf8_lossy(passed),
-        );
+impl<const N: usize> StackStr<N> {
+    pub(crate) fn new(bytes: &[u8; N]) -> Self {
+        StackStr {
+            refcount: IMMORTAL_RC,
+            len: N as u32,
+            hash: lin_common::hash::hash_word(bytes),
+            data: *bytes,
+        }
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut LinString {
+        self as *const Self as *mut LinString
     }
 }
 
@@ -633,7 +556,7 @@ pub(crate) fn string_hash_word(bytes: &[u8]) -> u64 {
 // ---------------------------------------------------------------------------
 
 /// LinString header size in bytes (refcount:u32 + len:u32 + hash:u64 = 16 bytes).
-const HEADER_SIZE: usize = std::mem::size_of::<LinString>();
+pub(crate) const HEADER_SIZE: usize = std::mem::size_of::<LinString>();
 /// Alignment requirement for LinString allocations (u64 in header = 8 bytes).
 const HEADER_ALIGN: usize = std::mem::align_of::<u64>();
 
