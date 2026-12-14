@@ -215,6 +215,10 @@ pub struct Codegen<'ctx> {
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
     /// compare against a constant operand.
     str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
+    /// Immortal constant record globals (`static_record`), keyed by layout + field values.
+    static_record_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
+    /// The pointers in `static_record_globals`, so a record literal nested in another can recognise them.
+    static_record_ptrs: std::cell::RefCell<std::collections::HashSet<inkwell::values::PointerValue<'ctx>>>,
     /// Generated equality functions by canonical layout key (`data/eq.rs`).
     eq_fns: std::cell::RefCell<HashMap<String, FunctionValue<'ctx>>>,
     /// VA.1 CPR return-flattening: the set of IR functions that return a simple scalar nullable
@@ -329,6 +333,8 @@ impl<'ctx> Codegen<'ctx> {
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
             const_array_globals: std::cell::RefCell::new(HashMap::new()),
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
+            static_record_globals: std::cell::RefCell::new(HashMap::new()),
+            static_record_ptrs: std::cell::RefCell::new(std::collections::HashSet::new()),
             eq_fns: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
@@ -3341,7 +3347,14 @@ impl<'ctx> Codegen<'ctx> {
                                     // (no heap field needs RC) — the escape pass only sets `stack`
                                     // for all-scalar records, but re-check here so a heap-field record
                                     // can never reach the alloca path.
-                                    let obj = if (*stack || repr.is_copy()) && sf.values().all(Self::is_sealed_scalar_field) {
+                                    let static_obj = if !*stack && !repr.is_copy() && module.immutable_value(ty) {
+                                        self.static_record(sf, &field_vals)
+                                    } else {
+                                        None
+                                    };
+                                    let obj = if let Some(p) = static_obj {
+                                        p
+                                    } else if (*stack || repr.is_copy()) && sf.values().all(Self::is_sealed_scalar_field) {
                                         self.sealed_construct_stack(sf, &field_vals, llvm_fn)
                                     } else if *stack && fields.is_empty() {
                                         // Destination-passing shell: stack storage a `$dps` call fills in.
