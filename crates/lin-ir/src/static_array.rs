@@ -315,8 +315,10 @@ pub fn analyze(module: &LinModule) -> StaticArrays {
         };
         if !no_spreads {
             reject("literal has a spread", &mut verdicts);
-        } else if len == 0 || len > MAX_LEN {
-            reject("literal is empty or longer than the static limit", &mut verdicts);
+        } else if len == 0 {
+            reject("literal is empty", &mut verdicts);
+        } else if len > MAX_LEN {
+            reject(&format!("literal has {len} elements, more than the static limit of {MAX_LEN}"), &mut verdicts);
         } else if elem_ty != **elem {
             reject("literal element type differs from the declared one", &mut verdicts);
         } else {

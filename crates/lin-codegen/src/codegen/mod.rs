@@ -212,12 +212,14 @@ pub struct Codegen<'ctx> {
     str_literal_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
     /// Immortal constant array globals keyed by (element tag, element bytes); see `const_array_global`.
     const_array_globals: std::cell::RefCell<HashMap<(u8, Vec<u8>), inkwell::values::PointerValue<'ctx>>>,
-    /// The entry module's static numeric arrays (`lin_ir::static_array`); see `static_array_header`.
+    /// The entry module's static numeric arrays (`lin_ir::static_array`); see `static_array_storage`.
     static_arrays: lin_ir::static_array::StaticArrays,
     static_array_headers: std::cell::RefCell<HashMap<usize, (inkwell::values::PointerValue<'ctx>, inkwell::values::PointerValue<'ctx>)>>,
     /// Functions of the module being compiled that are inlined and fully unrolled
     /// (`lin_ir::unroll_hint`).
     unroll_hint: std::collections::HashSet<lir::FuncId>,
+    /// Whether any module compiled so far carried an unroll hint (decides the diagnostic handler).
+    unroll_hint_used: bool,
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
     /// compare against a constant operand.
     str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
@@ -248,20 +250,31 @@ pub struct Codegen<'ctx> {
     pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
 }
 
-/// The CPU the object code is tuned for: the host's, or `x86-64-v3` (AVX2) under `LIN_NO_AVX512=1`, so a
-/// binary can run under valgrind, which cannot decode AVX-512.
-extern "C" fn ignore_non_error_diagnostics(info: llvm_sys::prelude::LLVMDiagnosticInfoRef, _: *mut std::ffi::c_void) {
+/// Errors LLVM reported through the diagnostic handler while the optimisation pipeline ran.
+static PASS_ERRORS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Diagnostic handler installed around the optimisation pipeline of a program that carries an
+/// `llvm.loop.unroll.full` hint. A hinted function inlined where its start is a runtime value cannot be
+/// unrolled, which LLVM reports as a "loop not unrolled" warning; that one is dropped. A handler replaces
+/// LLVM's default (which exits on an error), so errors are recorded here and fail the compile.
+extern "C" fn pass_diagnostic_handler(info: llvm_sys::prelude::LLVMDiagnosticInfoRef, _: *mut std::ffi::c_void) {
     unsafe {
-        if llvm_sys::core::LLVMGetDiagInfoSeverity(info) == llvm_sys::LLVMDiagnosticSeverity::LLVMDSError {
-            let msg = llvm_sys::core::LLVMGetDiagInfoDescription(info);
-            if !msg.is_null() {
-                eprintln!("LLVM error: {}", std::ffi::CStr::from_ptr(msg).to_string_lossy());
-                llvm_sys::core::LLVMDisposeMessage(msg);
-            }
+        let msg = llvm_sys::core::LLVMGetDiagInfoDescription(info);
+        if msg.is_null() {
+            return;
+        }
+        let text = std::ffi::CStr::from_ptr(msg).to_string_lossy().into_owned();
+        llvm_sys::core::LLVMDisposeMessage(msg);
+        match llvm_sys::core::LLVMGetDiagInfoSeverity(info) {
+            llvm_sys::LLVMDiagnosticSeverity::LLVMDSError => PASS_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).push(text),
+            llvm_sys::LLVMDiagnosticSeverity::LLVMDSWarning if !text.contains("loop not unrolled") => eprintln!("warning: {text}"),
+            _ => {}
         }
     }
 }
 
+/// The CPU the object code is tuned for: the host's, or `x86-64-v3` (AVX2) under `LIN_NO_AVX512=1`, so a
+/// binary can run under valgrind, which cannot decode AVX-512.
 fn target_cpu(host: &str) -> String {
     if std::env::var_os("LIN_NO_AVX512").is_some_and(|v| v == "1") { "x86-64-v3".to_string() } else { host.to_string() }
 }
@@ -349,6 +362,7 @@ impl<'ctx> Codegen<'ctx> {
             static_arrays: Default::default(),
             static_array_headers: std::cell::RefCell::new(HashMap::new()),
             unroll_hint: Default::default(),
+            unroll_hint_used: false,
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             eq_fns: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
@@ -538,11 +552,13 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// Set by the driver before any module is compiled. See `seal_globals`.
+    /// Set by the driver before the entry module is compiled: the static numeric arrays chosen by
+    /// `lin_ir::static_array::analyze`.
     pub fn set_static_arrays(&mut self, s: lin_ir::static_array::StaticArrays) {
         self.static_arrays = s;
     }
 
+    /// Set by the driver before any module is compiled. See `seal_globals`.
     pub fn set_seal_globals(&mut self, v: bool) {
         self.seal_globals = v;
     }
@@ -810,16 +826,23 @@ impl<'ctx> Codegen<'ctx> {
             }
         };
 
-        // `llvm.loop.unroll.full` on a loop LLVM cannot unroll (a hinted function inlined where its
-        // start is a runtime value) is reported as a warning; only errors are the user's concern.
-        unsafe {
-            use inkwell::context::AsContextRef;
-            llvm_sys::core::LLVMContextSetDiagnosticHandler(self.module.get_context().as_ctx_ref(), Some(ignore_non_error_diagnostics), std::ptr::null_mut());
-        }
         let options = PassBuilderOptions::create();
-        self.module
-            .run_passes(&pipeline, &machine, options)
-            .map_err(|e| e.to_string())
+        use inkwell::context::AsContextRef;
+        let ctx = self.module.get_context().as_ctx_ref();
+        let previous = unsafe { (llvm_sys::core::LLVMContextGetDiagnosticHandler(ctx), llvm_sys::core::LLVMContextGetDiagnosticContext(ctx)) };
+        if self.unroll_hint_used {
+            PASS_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            unsafe { llvm_sys::core::LLVMContextSetDiagnosticHandler(ctx, Some(pass_diagnostic_handler), std::ptr::null_mut()) };
+        }
+        let result = self.module.run_passes(&pipeline, &machine, options).map_err(|e| e.to_string());
+        if self.unroll_hint_used {
+            unsafe { llvm_sys::core::LLVMContextSetDiagnosticHandler(ctx, previous.0, previous.1) };
+            let errors = std::mem::take(&mut *PASS_ERRORS.lock().unwrap_or_else(|e| e.into_inner()));
+            if !errors.is_empty() {
+                return Err(errors.join("\n"));
+            }
+        }
+        result
     }
 
     pub fn emit_object_file(&self, output_path: &Path) -> Result<(), String> {
@@ -1292,6 +1315,7 @@ impl<'ctx> Codegen<'ctx> {
         let unwind_sets = if self.uses_async && self.unwind_pads { Some(lin_ir::rc_exact::unwind_cleanup_sets(module)) } else { None };
         let trusted_sum_reads = lin_ir::array_form::trusted_sum_reads(module);
         self.unroll_hint = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::constant_trip_tail_loops(module) } else { Default::default() };
+        self.unroll_hint_used |= !self.unroll_hint.is_empty();
 
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();

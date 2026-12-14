@@ -223,3 +223,88 @@ fn test_tail_loop_started_from_a_runtime_value_is_not_hinted() {
     assert!(!always_inline(&ll, "pairs"));
     assert!(!ll.contains("llvm.loop.unroll.full"));
 }
+
+const NEST_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val twice = (n: Int32): Int32 => n + n
+
+val inner = (i: Int32, acc: Int32): Int32 =>
+  if i >= 4 then acc else inner(i + 1, acc + twice(i))
+
+val outer = (j: Int32, acc: Int32): Int32 =>
+  if j >= 4 then acc else outer(j + 1, acc + inner(0, 0))
+
+print(toString(outer(0, 0)))
+"#;
+
+#[test]
+fn test_hinted_loops_may_call_leaves_and_other_hinted_loops() {
+    same_both_ways(NEST_SRC, &["48"]);
+    let (_, ll) = build_with(NEST_SRC, &[], true);
+    assert!(always_inline(&ll, "inner"));
+    assert!(always_inline(&ll, "outer"));
+}
+
+#[test]
+fn test_hinted_loop_calling_a_non_leaf_function_is_not_hinted() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val step = (i: Int32): Int32 => if i > 100 then i else step(i + 7)
+
+val loop = (i: Int32, acc: Int32): Int32 =>
+  if i >= 4 then acc else loop(i + 1, acc + step(i))
+
+print(toString(loop(0, 0)))
+"#;
+    same_both_ways(src, &["419"]);
+    let (_, ll) = build_with(src, &[], true);
+    assert!(!always_inline(&ll, "loop"), "a loop that calls a function with a loop of its own is not inlined");
+}
+
+#[test]
+fn test_hinted_function_on_a_call_cycle_builds() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val ping = (i: Int32, acc: Int32): Int32 =>
+  if i >= 4 then acc else pong(i + 1, acc + 1)
+
+val pong = (i: Int32, acc: Int32): Int32 =>
+  if i >= 4 then acc else ping(i + 1, acc + 2)
+
+print(toString(ping(0, 0)))
+"#;
+    same_both_ways(src, &["6"]);
+}
+
+#[test]
+fn test_counter_bound_far_from_the_start_does_not_overflow() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val f = (i: Int64, n: Int32): Int64 =>
+  if i >= 9223372036854775807 || n >= 3 then i else f(i + 1, n + 1)
+
+print(toString(f(-5, 0)))
+"#;
+    same_both_ways(src, &["-2"]);
+    let (_, ll) = build_with(src, &[], true);
+    assert!(!always_inline(&ll, "f"), "a bound that far from the start is not a small trip count");
+}
+
+#[test]
+fn test_unrolled_loop_started_at_runtime_builds_without_llvm_warnings() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src = ws.join(format!("target/lin_test_static_warn_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_static_warn_{id}"));
+    fs::write(&src, LOOP_SRC).unwrap();
+    let out = lin_cmd().args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("loop not unrolled"), "{stderr}");
+}

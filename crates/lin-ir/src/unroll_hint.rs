@@ -18,6 +18,9 @@
 //! chosen too, for `alwaysinline` only: once its callees are unrolled it is too big for LLVM to
 //! inline on its own, and left as a call it keeps the loop state in memory across the call.
 //!
+//! A hinted function calls only leaves and other hinted functions, no two of which call each other,
+//! and its expanded size stays within [`MAX_EXPANDED`] (`prune`).
+//!
 //! Codegen then marks the function `alwaysinline` and its back edges `llvm.loop.unroll.full`.
 //! Global inliner and unroller thresholds are left alone: raising them regresses unrelated code.
 //! `LIN_NO_UNROLL_HINT=1` turns the hint off.
@@ -30,6 +33,9 @@ use crate::ir::*;
 
 /// The largest function, in IR instructions, that is inlined and unrolled.
 pub const MAX_INSTRS: usize = 160;
+/// The most IR instructions a hinted function's inlined and unrolled body may come to, nested hinted
+/// loops and the leaves they call included.
+pub const MAX_EXPANDED: usize = 4096;
 /// The largest driver function, in IR instructions, that is inlined with the loops it calls.
 pub const MAX_DRIVER_INSTRS: usize = 24;
 /// The farthest a counter's starting constant may be from the constant it is compared with.
@@ -104,6 +110,7 @@ fn counters(f: &LinFunction) -> Vec<(usize, i64)> {
 /// The functions of `module` to inline and fully unroll.
 pub fn constant_trip_tail_loops(module: &LinModule) -> HashSet<FuncId> {
     let mut out = HashSet::new();
+    let mut trips: HashMap<FuncId, u64> = HashMap::new();
     if disabled() {
         return out;
     }
@@ -128,14 +135,19 @@ pub fn constant_trip_tail_loops(module: &LinModule) -> HashSet<FuncId> {
         if cs.is_empty() || calls.is_empty() || calls.len() > MAX_CALL_SITES {
             continue;
         }
+        let mut trip = 1u64;
         let all_const = calls.iter().all(|(caller, args)| {
             let consts = const_defs(caller);
             cs.iter().all(|&(p, bound)| {
-                args.get(p).and_then(|a| consts.get(a)).is_some_and(|start| (bound - start).abs() <= MAX_TRIP)
+                let Some(start) = args.get(p).and_then(|a| consts.get(a)) else { return false };
+                let dist = bound.abs_diff(*start);
+                trip = trip.max(dist);
+                dist <= MAX_TRIP as u64
             })
         });
         if all_const {
             out.insert(f.id);
+            trips.insert(f.id, trip);
         }
     }
     loop {
@@ -158,7 +170,102 @@ pub fn constant_trip_tail_loops(module: &LinModule) -> HashSet<FuncId> {
             }
         }
         if out.len() == before {
-            return out;
+            break;
+        }
+    }
+    prune(module, &mut out, &trips);
+    out
+}
+
+fn size_of(f: &LinFunction) -> usize {
+    f.blocks.iter().map(|b| b.instructions.len() + 1).sum()
+}
+
+/// A function with no call to a function of this module and no loop of its own (a call to a symbol
+/// defined elsewhere, an imported function, cannot lead back to it): inlining it adds its body once and nothing else.
+fn is_leaf(module: &LinModule, f: &LinFunction) -> bool {
+    !f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. }))
+        && !f.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| match i {
+            Instruction::Call { callee: CallTarget::Named(n), .. } => module.functions.iter().any(|g| g.name.as_deref() == Some(n.as_str())),
+            Instruction::Call { .. } => true,
+            _ => false,
+        })
+}
+
+/// Drop every hinted function that is not safe to mark `alwaysinline`: one that calls anything but a
+/// leaf or another hinted function (inlining a function that can reach itself is an LLVM error), one on a
+/// call cycle, and one whose inlined, unrolled body would exceed [`MAX_EXPANDED`] IR instructions. The
+/// cost of a loop is its trip count times its own size plus its callees', a leaf callee counting its size
+/// once per call. Removing a function can disqualify its callers, so this runs to a fixed point.
+fn prune(module: &LinModule, out: &mut HashSet<FuncId>, trips: &HashMap<FuncId, u64>) {
+    loop {
+        let mut cost: HashMap<FuncId, Option<usize>> = HashMap::new();
+        fn visit(
+            module: &LinModule,
+            id: FuncId,
+            out: &HashSet<FuncId>,
+            trips: &HashMap<FuncId, u64>,
+            cost: &mut HashMap<FuncId, Option<usize>>,
+            visiting: &mut HashSet<FuncId>,
+        ) -> Option<usize> {
+            if let Some(c) = cost.get(&id) {
+                return *c;
+            }
+            if !visiting.insert(id) {
+                return None;
+            }
+            let f = module.function(id)?;
+            let mut total = size_of(f);
+            let mut ok = true;
+            for ins in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+                let Instruction::Call { callee, .. } = ins else { continue };
+                let target = match callee {
+                    CallTarget::Direct(g) => match module.function(*g) {
+                        Some(gf) => Some(gf),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    CallTarget::Named(n) => module.functions.iter().find(|g| g.name.as_deref() == Some(n.as_str())),
+                    CallTarget::Indirect(_) => {
+                        ok = false;
+                        break;
+                    }
+                };
+                let c = match target {
+                    None => Some(1),
+                    Some(gf) if out.contains(&gf.id) => visit(module, gf.id, out, trips, cost, visiting),
+                    Some(gf) if is_leaf(module, gf) => Some(size_of(gf)),
+                    Some(_) => None,
+                };
+                match c {
+                    Some(c) => total = total.saturating_add(c),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            visiting.remove(&id);
+            let result = ok.then(|| total.saturating_mul(trips.get(&id).copied().unwrap_or(1) as usize));
+            cost.insert(id, result);
+            result
+        }
+        let mut ids: Vec<FuncId> = out.iter().copied().collect();
+        ids.sort_by_key(|f| f.0);
+        let mut bad = Vec::new();
+        for id in ids {
+            let c = visit(module, id, out, trips, &mut cost, &mut HashSet::new());
+            if c.is_none_or(|c| c > MAX_EXPANDED) {
+                bad.push(id);
+            }
+        }
+        if bad.is_empty() {
+            return;
+        }
+        for id in bad {
+            out.remove(&id);
         }
     }
 }
