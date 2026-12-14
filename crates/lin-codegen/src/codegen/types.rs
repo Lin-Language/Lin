@@ -458,23 +458,6 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// True if a TCO-loop param of type `ty` holds an owned, heap-refcounted value whose PRIOR
-    /// slot value must be released before a tail-call back-edge overwrites it (the per-iteration
-    /// TCO leak fix). This is the owning set (`ty_is_concrete_rc` ∪ `is_union_type`) plus
-    /// HEAP-BEARING sealed records, but MINUS purely-scalar sealed records.
-    ///
-    /// Path 9 packs heap-field records (e.g. `Trip { id: String, stops: StopTime[] }`) as
-    /// `lin_sealed_*` structs. When such a record is threaded through a self-tail-recursive
-    /// param slot, each iteration overwrites the slot with a fresh packed struct WITHOUT releasing
-    /// the prior one — the old struct + ALL its heap fields (stopTimes buffer, maps, strings) leak
-    /// once per iteration (linear scaling). Including heap-bearing sealed records here arms the
-    /// back-edge and loop-exit releases (`emit_tco_release_owned` / `emit_tco_release_exit`) for them
-    /// (both route through `emit_release_repr` → `emit_sealed_release`, which decrements the header rc
-    /// and walks the heap fields). Whether the loop owns the slot's value is `rc_insert`'s protocol
-    /// (`tco_exact_slots` / `TailCall::fresh`).
-    ///
-    /// A purely scalar sealed record is decided per slot by [`Self::tco_slot_holds_heap_scalar_record`]:
-    /// one the escape pass built in a stack slot has no count to drop, one built on the heap does.
     /// Whether user parameter slot `slot` of a self-tail-calling `func`, of an all-scalar sealed record
     /// type, can hold a heap record a back edge stored: some tail call passes it an argument that is
     /// neither the slot's own parameter nor a stack-resident literal (`MakeObject { stack: true }`).
@@ -501,6 +484,23 @@ impl<'ctx> Codegen<'ctx> {
         })
     }
 
+    /// True if a TCO-loop param of type `ty` holds an owned, heap-refcounted value whose PRIOR
+    /// slot value must be released before a tail-call back-edge overwrites it (the per-iteration
+    /// TCO leak fix). This is the owning set (`ty_is_concrete_rc` ∪ `is_union_type`) plus
+    /// HEAP-BEARING sealed records, but MINUS purely-scalar sealed records.
+    ///
+    /// Path 9 packs heap-field records (e.g. `Trip { id: String, stops: StopTime[] }`) as
+    /// `lin_sealed_*` structs. When such a record is threaded through a self-tail-recursive
+    /// param slot, each iteration overwrites the slot with a fresh packed struct WITHOUT releasing
+    /// the prior one — the old struct + ALL its heap fields (stopTimes buffer, maps, strings) leak
+    /// once per iteration (linear scaling). Including heap-bearing sealed records here arms the
+    /// back-edge and loop-exit releases (`emit_tco_release_owned` / `emit_tco_release_exit`) for them
+    /// (both route through `emit_release_repr` → `emit_sealed_release`, which decrements the header rc
+    /// and walks the heap fields). Whether the loop owns the slot's value is `rc_insert`'s protocol
+    /// (`tco_exact_slots` / `TailCall::fresh`).
+    ///
+    /// A purely scalar sealed record is decided per slot by [`Self::tco_slot_holds_heap_scalar_record`]:
+    /// one the escape pass built in a stack slot has no count to drop, one built on the heap does.
     pub(crate) fn tco_param_needs_release(ty: &Type) -> bool {
         if Self::sealed_fields(ty).is_some() {
             // A sealed record participates in TCO param-slot release ONLY when it carries heap
