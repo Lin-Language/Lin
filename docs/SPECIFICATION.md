@@ -148,6 +148,8 @@ val poem = "Roses are red,
 Violets are blue."
 ```
 
+Everything between the quotes is kept, including the indentation of continuation lines. `std/string`'s `stripIndent` and `stripMargin` remove it when it is only there for layout (`docs/STDLIB.md`).
+
 #### 2.5.1 Escape Sequences
 
 Inside a string literal, the following escape sequences are recognised:
@@ -3129,7 +3131,7 @@ Only the following types are legal in `import foreign` signatures:
 | `Boolean`                   | `uint8_t` (0 = false, 1 = true)     |
 | `Null` (return type only)   | `void`                              |
 | `Ptr`                       | `void *` (`Ptr` is an alias of `Int64`) |
-| `String` (argument only)    | pointer to the runtime string, see §26.4 |
+| `String` (parameter only)   | `const LinString *` (see §26.4) |
 
 All other Lin types (`AnyVal`, object types, array types, `Iterator`, `Function`, etc.) are not legal in foreign signatures. Attempting to declare one is a compile-time error.
 
@@ -3139,16 +3141,18 @@ Lin strings are UTF-8, length-prefixed and not NUL-terminated. A `String` argume
 
 ```c
 typedef struct {
-    uint32_t refcount;
-    uint32_t len;      /* byte length */
-    uint64_t hash;     /* runtime-internal */
-    uint8_t  data[];   /* UTF-8 bytes, not NUL-terminated */
+    uint32_t refcount;  /* runtime-managed */
+    uint32_t len;       /* number of bytes */
+    uint64_t hash;      /* runtime-managed cache */
+    uint8_t  data[];    /* UTF-8 bytes, inline after the header */
 } LinString;
 ```
 
-The string is owned by the Lin runtime and is valid only for the duration of the call; the C side must not free or keep it, and copies the bytes if it needs them later. For a C API that expects a NUL-terminated `const char *`, pass a `Ptr` built with `std/ffi`'s `cstr`/`withCstr` instead.
+The C function receives a pointer to a `LinString`. The string, including its bytes, is owned by the Lin runtime and must not be freed, modified or stored past the function call. If the C side needs to retain the data it must copy it.
 
-Returning a `String` from a foreign function is not supported. A function that needs to return text should write into a caller-supplied buffer (`std/ffi`'s `alloc` and `peek*`), or return a `Ptr`.
+For a C API that expects a NUL-terminated `const char *`, pass a `Ptr` built with `std/ffi`'s `cstr`/`withCstr` instead.
+
+Declaring a `String` return type on a foreign function is a compile-time error. A function that needs to return text should write into a caller-supplied buffer (`std/ffi`'s `alloc` and `peek*`), or return a `Ptr`.
 
 ### 26.5 Rust Libraries
 

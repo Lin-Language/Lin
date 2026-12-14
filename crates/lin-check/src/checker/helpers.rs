@@ -520,7 +520,7 @@ impl EmptyLiteralKind {
     }
 }
 
-/// Returns true if `ty` is a legal FFI value type per spec §26.3.
+/// Returns true if `ty` is a legal FFI parameter type per spec §26.3.
 /// Legal: Int8–Int64, UInt8–UInt64, Float32, Float64, Boolean, Null, String.
 pub(crate) fn is_legal_ffi_value_type(ty: &Type) -> bool {
     matches!(ty,
@@ -532,11 +532,14 @@ pub(crate) fn is_legal_ffi_value_type(ty: &Type) -> bool {
 }
 
 /// Returns true if `ty` is a legal FFI binding type per spec §26.3.
-/// The binding must be a function type whose params and return are legal value types.
+/// The binding must be a function type whose params are legal value types and whose return is
+/// one too, except `String` (argument only: the runtime has no ownership contract for a returned one).
 pub(crate) fn is_legal_ffi_type(ty: &Type) -> bool {
     match ty {
         Type::Function { params, ret, .. } => {
-            params.iter().all(is_legal_ffi_value_type) && is_legal_ffi_value_type(ret)
+            params.iter().all(is_legal_ffi_value_type)
+                && is_legal_ffi_value_type(ret)
+                && !matches!(**ret, Type::Str)
         }
         _ => false,
     }
