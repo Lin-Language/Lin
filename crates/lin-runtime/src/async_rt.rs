@@ -956,6 +956,28 @@ unsafe fn run_thunk_inline(fn_ptr: *mut u8, env_ptr: *mut u8) -> *mut LinPromise
     }
 }
 
+/// `std/test` fault guard: call the thunk closure `thunk` (`() => T | Error`) on the CURRENT
+/// thread inside a fault boundary. Returns the thunk's (tagged) result, or an `Error` value
+/// carrying the fault message when a runtime fault unwound to here, so one faulting test fails
+/// alone instead of exiting the whole test binary.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_test_guard(thunk: *mut u8) -> *mut u8 {
+    crate::fault::install_quiet_fault_hook();
+    if thunk.is_null() {
+        return std::ptr::null_mut();
+    }
+    let fn_ptr = *(thunk.add(8) as *const *mut u8);
+    let env_ptr = *(thunk.add(16) as *const *mut u8);
+    let outcome = crate::fault::with_async_boundary(|| {
+        let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
+        call(env_ptr)
+    });
+    match outcome {
+        Ok(v) => v,
+        Err(msg) => make_error_tagged(&msg),
+    }
+}
+
 /// Deep-copy `v` for a settled result, or an `Error` value when something in it cannot cross a
 /// thread boundary (the partial copy is already released).
 unsafe fn clone_or_error(v: *const u8) -> *mut u8 {

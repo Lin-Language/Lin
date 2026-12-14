@@ -1764,6 +1764,8 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_regex_replace",
     "lin_regex_split",
     "lin_stream_for",
+    // only calls the thunk closure (never keeps it)
+    "lin_test_guard",
     "lin_fs_write_json",
     "lin_fs_write_json_compact",
     "lin_http_fetch_with",
@@ -2013,7 +2015,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
                 } else if matches!(ty_of(func, *a), Type::Function { .. }) {
                     // (`lin_stream_for` retains the body closure it calls: `retain_closure`, stream.rs; `lin_immortalize`
                     // seals a closure-valued module `val` in place, see `RUNTIME_BORROWS_UNION_ARGS`)
-                    if runtime && !matches!(callee, CallTarget::Named(n) if n == "lin_stream_for" || n == "lin_immortalize") { Use::Unknown("function arg of a runtime symbol") } else { Use::Borrow }
+                    if runtime && !matches!(callee, CallTarget::Named(n) if n == "lin_stream_for" || n == "lin_immortalize" || n == "lin_test_guard") { Use::Unknown("function arg of a runtime symbol") } else { Use::Borrow }
                 } else {
                     Use::Borrow
                 };

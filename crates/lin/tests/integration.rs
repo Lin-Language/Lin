@@ -21912,6 +21912,98 @@ val s = suite("hang", [
 run(s)
 "#;
 
+/// The SECOND of three tests indexes out of bounds: only it fails, the other two still run.
+const FAULTING_FIXTURE: &str = r#"import { expect, toBe, test, suite, run } from "std/test"
+
+val xs = [1, 2, 3]
+val idx = xs.length() + 4
+
+val s = suite("fault", [
+  test("before fault", () =>
+    [expect(1).toBe(1)]
+  ),
+  test("faulting test", () =>
+    [expect(xs[idx]).toBe(1)]
+  ),
+  test("after fault", () =>
+    [expect(2).toBe(2)]
+  )
+])
+
+run(s)
+"#;
+
+#[test]
+fn test_runtime_fault_fails_only_the_running_test() {
+    let fixture = write_test_fixture(&format!(
+        "import {{ length }} from \"std/array\"\n{}",
+        FAULTING_FIXTURE
+    ));
+    let ws = workspace_root();
+    let out = lin_cmd()
+        .args(["test", fixture.to_str().unwrap(), "--reporter", "json"])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin test - run `cargo build -p lin` first");
+    let _ = fs::remove_file(&fixture);
+    assert!(!out.status.success(), "a faulting test must fail the file");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let records: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let status_of = |name: &str| {
+        records
+            .iter()
+            .find(|r| r["event"] == "test" && r["name"] == name)
+            .map(|r| r["status"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(status_of("before fault").as_deref(), Some("pass"), "{}", stdout);
+    assert_eq!(status_of("faulting test").as_deref(), Some("fail"), "{}", stdout);
+    assert_eq!(status_of("after fault").as_deref(), Some("pass"), "{}", stdout);
+    assert!(
+        stdout.contains("array index") && stdout.contains("out of bounds"),
+        "the fault message must be reported; got:\n{}",
+        stdout
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_crashed_test_binary_reports_signal_and_test_name() {
+    let fixture = write_test_fixture(
+        r#"import { expect, toBe, test, suite, run } from "std/test"
+import { shell } from "std/process"
+
+val s = suite("crash", [
+  test("fine", () =>
+    [expect(1).toBe(1)]
+  ),
+  test("segfaults", () =>
+    val r = shell("kill -SEGV $PPID; sleep 5")
+    [expect(1).toBe(1)]
+  )
+])
+
+run(s)
+"#,
+    );
+    let ws = workspace_root();
+    let out = lin_cmd()
+        .args(["test", fixture.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin test - run `cargo build -p lin` first");
+    let _ = fs::remove_file(&fixture);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("crashed: segmentation fault (signal 11) during test \"segfaults\""),
+        "expected a crash report naming the signal and test; got:\n{}",
+        stderr
+    );
+}
+
 #[test]
 fn test_timeout_names_the_hung_test_human_reporter() {
     use std::time::{Duration, Instant};

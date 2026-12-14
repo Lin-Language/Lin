@@ -349,6 +349,13 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
             uses_async = true;
         }
     }
+    // `std/test` guards each test body with the foreign `lin_test_guard`, which is also an unwind boundary.
+    let imports_test_guard = |m: &lin_check::typed_ir::TypedModule| {
+        m.statements.iter().any(|s| matches!(s,
+            lin_check::typed_ir::TypedStmt::ForeignImport { bindings, .. }
+                if bindings.iter().any(|b| b.name == "lin_test_guard")))
+    };
+    uses_async |= imports_test_guard(&typed_module) || imported_modules.values().any(|m| imports_test_guard(m));
     // `LIN_UNWIND_PADS=1` emits the unwind cleanup for every program, so the whole test corpus can exercise it.
     let force_pads = std::env::var("LIN_UNWIND_PADS").is_ok_and(|v| v == "1");
     cg.set_uses_async(uses_async || force_pads);

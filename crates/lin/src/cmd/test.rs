@@ -616,9 +616,43 @@ fn run_binary(
         }
         // A timeout keeps whatever partial output the binary produced — that's what names the
         // test that hung.
-        Some(_) => (Outcome::Fail, stdout, stderr),
+        Some(status) => match crash_description(&status) {
+            Some(what) => {
+                let during = match hung_test_name(&stdout) {
+                    Some(name) => format!(" during test {:?}", name),
+                    None => " before the first test started".to_string(),
+                };
+                let sep = if stderr.is_empty() { "" } else { "\n" };
+                (Outcome::Fail, stdout, format!("{}{}crashed: {}{}", stderr, sep, what, during))
+            }
+            None => (Outcome::Fail, stdout, stderr),
+        },
         None => (Outcome::Timeout, stdout, stderr),
     }
+}
+
+/// Name the signal that killed a test binary, e.g. `segmentation fault (signal 11)`.
+#[cfg(unix)]
+fn crash_description(status: &std::process::ExitStatus) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    let sig = status.signal()?;
+    let name = match sig {
+        4 => "illegal instruction",
+        6 => "aborted",
+        7 => "bus error",
+        8 => "arithmetic exception",
+        9 => "killed",
+        11 => "segmentation fault",
+        13 => "broken pipe",
+        15 => "terminated",
+        _ => "terminated by signal",
+    };
+    Some(format!("{} (signal {})", name, sig))
+}
+
+#[cfg(not(unix))]
+fn crash_description(_status: &std::process::ExitStatus) -> Option<String> {
+    None
 }
 
 /// Total number of tests (passed + failed, skips excluded) reported by the `summary` records
