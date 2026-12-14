@@ -907,9 +907,55 @@ fn explain_walk(
             }
         }
 
-        // Leaf types: push nothing (caller already shows both types).
-        _ => {}
+        // A leaf mismatch under a header such as "the return type doesn't match:" would leave the
+        // header dangling; at the top level the caller already shows both types.
+        _ => {
+            if out.last().is_some_and(|l| l.ends_with(':')) {
+                let want = match target {
+                    Type::Array(_) => format!("an array (`{target}`)"),
+                    Type::FixedArray(_) => format!("a tuple (`{target}`)"),
+                    Type::Object { .. } => format!("a record (`{target}`)"),
+                    Type::Map { .. } => format!("a map (`{target}`)"),
+                    Type::Function { .. } => format!("a function (`{target}`)"),
+                    _ => format!("`{target}`"),
+                };
+                out.push(format!("expected {want}, found `{value}`"));
+            }
+        }
     }
+}
+
+/// Replace every array / tuple subtree that is structurally a non-generic type alias in scope
+/// with a reference to that alias, so diagnostics print `P` rather than its expansion. Display
+/// only: the result is never used for compatibility checks.
+pub fn alias_display_type(ty: &Type, env: &TypeEnv) -> Type {
+    let alias = |t: &Type| {
+        env.type_decls
+            .iter()
+            .find(|(k, d)| !k.contains('@') && d.params.is_empty() && d.body == *t)
+            .map(|(k, _)| Type::Named(k.clone()))
+    };
+    fn go(t: &Type, alias: &dyn Fn(&Type) -> Option<Type>) -> Type {
+        if matches!(t, Type::Array(_) | Type::FixedArray(_)) {
+            if let Some(n) = alias(t) {
+                return n;
+            }
+        }
+        match t {
+            Type::Array(e) => Type::Array(Box::new(go(e, alias))),
+            Type::FixedArray(es) => Type::FixedArray(es.iter().map(|e| go(e, alias)).collect()),
+            Type::Union(ms) => Type::Union(ms.iter().map(|e| go(e, alias)).collect()),
+            Type::Function { params, ret, required, lset, opaque } => Type::Function {
+                params: params.iter().map(|e| go(e, alias)).collect(),
+                ret: Box::new(go(ret, alias)),
+                required: *required,
+                lset: lset.clone(),
+                opaque: *opaque,
+            },
+            other => other.clone(),
+        }
+    }
+    go(ty, &alias)
 }
 
 #[cfg(test)]
