@@ -1678,6 +1678,7 @@ pub(crate) unsafe fn seal_stored_into_global_record(rec: *const u8, val: *const 
 
 /// [`lin_record_set_field`] over an explicit NamedDesc (see [`record_get_field_found_desc`]).
 pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
+    immut_check_desc(named_desc);
     if *(sealed as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
     }
@@ -2452,4 +2453,36 @@ pub unsafe extern "C" fn lin_ptrmap_insert(map: *mut u8, key: *const u8, value: 
 #[no_mangle]
 pub unsafe extern "C" fn lin_ptrmap_free(map: *mut u8) {
     drop(Box::from_raw(map as *mut HashMap<usize, usize>));
+}
+
+/// `LIN_VERIFY_IMMUT` (see `docs/COMPILER.md`): a named descriptor whose header pad word is non-zero belongs to a layout the
+/// whole-program analysis inferred immutable; a write to such a record is a hole in the analysis.
+pub unsafe fn immut_check_desc(named_desc: *const u8) {
+    if named_desc.is_null() || *(named_desc.add(4) as *const u32) == 0 {
+        return;
+    }
+    let mut names: Vec<String> = Vec::new();
+    record_walk_fields(named_desc, |name, _, _, _| names.push(String::from_utf8_lossy(name).into_owned()));
+    immut_violation(&format!("record {{{}}}", names.join(",")));
+}
+
+pub fn immut_violation(what: &str) -> ! {
+    let msg = format!("IMMUT VIOLATION: write to a field of {what}, a layout inferred immutable");
+    eprintln!("{msg}");
+    if let Ok(path) = std::env::var("LIN_IMMUT_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+            let _ = writeln!(f, "{msg} [{exe}]");
+        }
+    }
+    std::process::abort();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_immut_check_record(sealed: *const u8) {
+    if sealed.is_null() {
+        return;
+    }
+    immut_check_desc(*((sealed.add(16)) as *const *const u8));
 }

@@ -263,6 +263,8 @@ pub fn instr_use_def(instr: &Instruction) -> (Vec<Temp>, Vec<Temp>) {
         Instruction::Box { dst, val, .. } => (vec![*val], vec![*dst]),
         Instruction::Unbox { dst, val, .. } => (vec![*val], vec![*dst]),
         Instruction::Bind { dst, src, .. } => (vec![*src], vec![*dst]),
+        Instruction::CopyOut { dst, src, .. } => (vec![*src], vec![*dst]),
+        Instruction::CopyInto { dest, src, .. } => (vec![*dest, *src], vec![]),
         Instruction::Panic { msg } => (vec![*msg], vec![]),
         // DEBUG-ONLY metadata marker: it neither uses nor defines a temp for ownership/liveness
         // purposes (`temp` is already defined by the preceding binding instruction; this only

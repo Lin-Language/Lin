@@ -113,6 +113,14 @@ compound_n/Int8	OK 1 | -2 | -128
 compound_n/UInt32	OK 1 | 5 | 0
 compound_n/UInt64	OK 1 | 5 | 10000000001
 compound_n/UInt8	OK 1 | 5 | 0
+copy_rec/Float32	OK 2.0 | -4.0 | 6.0
+copy_rec/Float64	OK 2.0 | -4.0 | 6.0
+copy_rec/Int16	OK 2 | -4 | -1
+copy_rec/Int64	OK 2 | -4 | 18000000001
+copy_rec/Int8	OK 2 | -4 | -1
+copy_rec/UInt32	OK 2 | 9 | 4294967295
+copy_rec/UInt64	OK 2 | 9 | 20000000001
+copy_rec/UInt8	OK 2 | 9 | 255
 cr1/-	OK 300
 cr2/-	OK 301
 cr3/-	OK [301, 5]

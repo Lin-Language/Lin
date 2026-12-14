@@ -1,0 +1,107 @@
+// Micro: records of 2, 3, 4 and 6 words passed to and returned from a non-inlined (recursive) call.
+// `LIN_COPY_MAX_FIELDS=<n>` moves the by-value limit, `LIN_NO_COPY=1` passes every width by reference
+// (issue #885).
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+type W2 = { "a": Int64, "b": Int64 }
+type W3 = { "a": Int64, "b": Int64, "c": Int64 }
+type W4 = { "a": Int64, "b": Int64, "c": Int64, "d": Int64 }
+type W6 = { "a": Int64, "b": Int64, "c": Int64, "d": Int64, "e": Int64, "f": Int64 }
+
+val f2 = (w: W2, depth: Int32): W2 =>
+  if depth > 0 then
+    val r = f2(w, depth - 1)
+    { "a": r["b"], "b": r["a"] + 1i64 }
+  else
+    { "a": w["a"] + 1i64, "b": w["b"] }
+
+val f3 = (w: W3, depth: Int32): W3 =>
+  if depth > 0 then
+    val r = f3(w, depth - 1)
+    {
+      "a": r["c"],
+      "b": r["a"] + 1i64,
+      "c": r["b"]
+    }
+  else
+    {
+      "a": w["a"] + 1i64,
+      "b": w["b"],
+      "c": w["c"]
+    }
+
+val f4 = (w: W4, depth: Int32): W4 =>
+  if depth > 0 then
+    val r = f4(w, depth - 1)
+    {
+      "a": r["d"],
+      "b": r["a"] + 1i64,
+      "c": r["b"],
+      "d": r["c"]
+    }
+  else
+    {
+      "a": w["a"] + 1i64,
+      "b": w["b"],
+      "c": w["c"],
+      "d": w["d"]
+    }
+
+val f6 = (w: W6, depth: Int32): W6 =>
+  if depth > 0 then
+    val r = f6(w, depth - 1)
+    {
+      "a": r["f"],
+      "b": r["a"] + 1i64,
+      "c": r["b"],
+      "d": r["c"],
+      "e": r["d"],
+      "f": r["e"]
+    }
+  else
+    {
+      "a": w["a"] + 1i64,
+      "b": w["b"],
+      "c": w["c"],
+      "d": w["d"],
+      "e": w["e"],
+      "f": w["f"]
+    }
+
+var s = 0i64
+range(0, 4000000).for(i =>
+  val k: Int64 = i
+  val a = f2({ "a": k, "b": s % 7i64 }, 2)
+  val b = f3(
+    {
+      "a": k,
+      "b": a["a"],
+      "c": a["b"]
+    },
+    2
+  )
+  val c = f4(
+    {
+      "a": k,
+      "b": b["a"],
+      "c": b["b"],
+      "d": b["c"]
+    },
+    2
+  )
+  val d = f6(
+    {
+      "a": k,
+      "b": c["a"],
+      "c": c["b"],
+      "d": c["c"],
+      "e": c["d"],
+      "f": 1i64
+    },
+    2
+  )
+  s = (s + a["a"] + b["b"] + c["c"] + d["d"] + d["f"]) % 1000000007i64
+)
+print("RESULT=${toString(s)}")

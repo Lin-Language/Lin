@@ -1,0 +1,32 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map, filter } from "std/iter"
+import { push, length, sortBy } from "std/array"
+
+type P = { "x": Int32, "y": Int32 }
+type Line = { "a": P, "b": P, "w": Int32 }
+
+val ORIGIN: P = { "x": 100, "y": 200 }
+
+val manhattan = (p: P): Int32 => p["x"] + p["y"]
+val len = (l: Line): Int32 => manhattan(l["b"]) - manhattan(l["a"]) + l["w"]
+val shift = (p: P, d: Int32): P => { "x": p["x"] + d, "y": p["y"] - d }
+val viaClosure = (p: P): () => Int32 => () => p["x"] * p["y"]
+
+val ps: P[] = range(0, 6).map(i => shift(ORIGIN, i))
+val big = ps.filter(p => manhattan(p) == 300 && p["x"] > 102)
+val line: Line = {
+  "a": ps[1],
+  "b": ps[4],
+  "w": 5
+}
+val sorted = ps.sortBy(p => 0 - p["x"])
+val g = viaClosure(ps[2])
+
+print(toString(length(big)))
+print(toString(len(line)))
+print(toString(sorted[0]))
+print(toString(g()))
+print(toString(ps[3] == shift(ORIGIN, 3)))
+print(toString(manhattan(ORIGIN)))
+print(toString(line))

@@ -1,0 +1,19 @@
+import { print } from "std/io"
+
+type A = { "name": String | Null, "x": Int32 }
+type B = { "label": String | Null, "y": Int32 }
+
+val a: A = { "name": "a", "x": 1 }
+val b: B = { "label": null, "y": 2 }
+
+val show = (v: AnyVal): Null =>
+  print(v)
+  null
+
+val poke = (v: AnyVal): Null =>
+  v["x"] = 5
+  null
+
+poke(a)
+show(b)
+print(a)

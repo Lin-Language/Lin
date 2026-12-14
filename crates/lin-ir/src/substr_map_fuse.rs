@@ -220,6 +220,8 @@ pub fn temps_used(instr: &Instruction) -> Vec<Temp> {
         Instruction::MatchesSchema { val, .. } => out.push(*val),
         Instruction::Box { val, .. } => out.push(*val),
         Instruction::Unbox { val, .. } => out.push(*val),
+        Instruction::CopyOut { src, .. } => out.push(*src),
+        Instruction::CopyInto { dest, src, .. } => { out.push(*dest); out.push(*src); }
         Instruction::Bind { src, .. } => out.push(*src),
         Instruction::Panic { msg } => out.push(*msg),
         Instruction::SealedArrayFieldGet { array, index, .. } => { out.push(*array); out.push(*index); }

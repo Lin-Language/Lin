@@ -894,9 +894,16 @@ pub(crate) struct Writes {
     /// symbols of OTHER modules (imports) the whole-program analysis found unable to mutate the heap; empty unless the
     /// program is a closed world
     imported_pure: HashSet<String>,
+    /// the program's immutable layouts (`LinModule::immutable`)
+    immutable: Option<std::sync::Arc<crate::immut::Facts>>,
 }
 
 impl Writes {
+    /// Whether a value of static type `ty` is a record or sum node no instruction of the program writes a field of.
+    pub(crate) fn immutable_value(&self, ty: &Type) -> bool {
+        self.immutable.as_ref().is_some_and(|f| f.immutable_value(ty))
+    }
+
     pub(crate) const CELL: usize = usize::MAX;
 
     /// The facts for `module` alone, or with the whole-program facts `rc_insert::run` recorded on it (`heap_facts`).
@@ -1005,7 +1012,7 @@ impl Writes {
             may_write.insert(key, set);
             closure_writer.insert(key, flag);
         }
-        Writes { by_name, may_write, closure_writer, heap_mutators, known: module.functions.iter().map(|f| f.id).collect(), imported_pure }
+        Writes { by_name, may_write, closure_writer, heap_mutators, known: module.functions.iter().map(|f| f.id).collect(), imported_pure, immutable: module.immutable.clone() }
     }
 
     /// Can this call neither mutate nor free memory a borrowed view into a container points at? A call of a function of
@@ -1108,6 +1115,9 @@ fn set_view_calls(func: &LinFunction, writes: &Writes) {
         let mut local_of: HashMap<Temp, bool> = HashMap::new();
         for (v, c) in views {
             let local = *local_of.entry(c).or_insert_with(|| crate::rc_insert::local_container(func, c));
+            if crate::rc_insert::immutable_pinned(func, writes, c) {
+                continue;
+            }
             let hit: HashSet<Temp> = calls.iter().filter(|i| crate::rc_insert::may_change_container(func, writes, c, local, i)).filter_map(|i| match i {
                 Instruction::Call { dst, .. } | Instruction::CallIntrinsic { dst, .. } => Some(*dst),
                 _ => None,
@@ -1800,7 +1810,7 @@ fn clonebox_src_invalidates(func: &LinFunction, roots: &HashMap<Temp, Temp>, src
         });
         let hit = container.is_some_and(|container| {
             VIEW_WRITES.with(|c| match c.borrow().as_ref() {
-                Some(w) => crate::rc_insert::may_change_container(func, w, container, crate::rc_insert::local_container(func, container), instr),
+                Some(w) => !crate::rc_insert::immutable_pinned(func, w, container) && crate::rc_insert::may_change_container(func, w, container, crate::rc_insert::local_container(func, container), instr),
                 None => crate::rc_insert::clobbers(&func.temp_types, instr),
             })
         });
@@ -1997,6 +2007,8 @@ pub(crate) fn substitute_temp_in_instr(instr: &mut Instruction, old: Temp, new: 
         Instruction::Box { val, .. } => { sub!(val); }
         Instruction::Unbox { val, .. } => { sub!(val); }
         Instruction::Bind { src, .. } => { sub!(src); }
+        Instruction::CopyOut { src, .. } => { sub!(src); }
+        Instruction::CopyInto { dest, src, .. } => { sub!(dest); sub!(src); }
         Instruction::Panic { msg } => { sub!(msg); }
         // No-use instructions: Const, GlobalValGet, MakeNamedClosure, DebugDeclare
         _ => {}
@@ -2175,7 +2187,7 @@ mod tests {
             global_fn_slots: std::collections::HashMap::new(),
             intrinsics: std::collections::HashMap::new(),
             default_descriptors: std::collections::HashMap::new(),
-            heap_facts: None,
+            heap_facts: None, immutable: None,
         }
     }
 
@@ -3266,7 +3278,7 @@ mod tests {
         let kept = |reader: LinFunction, others: Vec<LinFunction>| {
             let mut functions = vec![reader];
             functions.extend(others);
-            let mut module = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+            let mut module = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None };
             elide_rc(&mut module, &HashMap::new());
             count_clonebox(&module.functions[0], Temp(1))
         };
@@ -3304,7 +3316,7 @@ mod tests {
             maker.temp_types.insert(Temp(7), Type::Null);
             functions.push(maker);
         }
-        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None }
+        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None }
     }
 
     fn clone_read(callee: CallTarget, via_alias: bool) -> Vec<Instruction> {
@@ -3370,7 +3382,7 @@ mod tests {
             let mut writer = make_clonebox_fn(FuncId(1), vec![Instruction::GlobalValSet { slot: 3, value: Temp(5), ty: Type::Str, immutable: false }]);
             writer.temp_types.insert(Temp(5), Type::Str);
             let neutral = make_clonebox_fn(FuncId(2), vec![]);
-            let mut m = LinModule { functions: vec![reader, writer, neutral], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None };
+            let mut m = LinModule { functions: vec![reader, writer, neutral], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None };
             elide_rc(&mut m, &HashMap::new());
             let retains = m.functions[0].blocks[0].instructions.iter().filter(|i| matches!(i, Instruction::Retain { .. })).count();
             assert_eq!(retains, kept, "callee {callee:?}");

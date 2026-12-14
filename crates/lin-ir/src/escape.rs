@@ -32,8 +32,11 @@
 //!   - `TailCall { args }` arg position `i` ↔ the function's parameter `i`. A self-tail-call
 //!     re-enters the SAME function, so an arg flows into the corresponding param's slot for the next
 //!     loop iteration. This unifies a construction-that-feeds-the-tail-call with the param it
-//!     becomes — the records.lin shape. (All TailCalls in the IR are self-tail-calls; see the
-//!     lowerer, which only emits `TailCall` for a direct self-recursive tail call.)
+//!     becomes. Such a record lives in one reused slot that the next iteration's literal
+//!     overwrites, so the class is kept on the stack only where nothing can still read the old
+//!     value (one parameter in the class, the literal built last in its block and passed straight
+//!     to that parameter's slot); otherwise it escapes. (An immutable layout is held by value by
+//!     `copy`, which snapshots it at the tail call.)
 //!
 //! A carry class ESCAPES if ANY member temp is used by an ESCAPING consumer. An escaping consumer is
 //! ANYTHING that could make the value (or an alias of it) outlive the frame OR observe/own its heap
@@ -52,9 +55,6 @@
 //!     `SealedArrayFieldGet`,
 //!   - the source of a representation-PRESERVING carry edge (handled above as carry, not escape),
 //!   - dropped (`Release { val }` — the value's death; a no-op on a stack/immortal record),
-//!   - passed into a self-`TailCall` arg whose corresponding param's carry class ALSO does not
-//!     escape (handled by the carry-class unification: the param is in the same class, so its uses
-//!     are folded in).
 //!
 //! Note that `Index { key }` and `FieldGet`/`Index` used as a KEY position do not arise for a
 //! sealed record (its key is a literal). We classify a temp used anywhere OTHER than the listed
@@ -262,7 +262,8 @@ fn analyze_fn(func: &mut LinFunction) {
     for (bi, block) in func.blocks.iter().enumerate() {
         for (ii, instr) in block.instructions.iter().enumerate() {
             if let Instruction::MakeObject { dst, spreads, ty, .. } = instr {
-                if spreads.is_empty() && is_stack_eligible_type(ty) {
+                // A by-value temp (`copy`) already has storage of its own.
+                if spreads.is_empty() && is_stack_eligible_type(ty) && !func.is_copy_temp(*dst) {
                     candidates.push((bi, ii, *dst));
                 }
             }
@@ -331,6 +332,37 @@ fn analyze_fn(func: &mut LinFunction) {
                 }
             }
             Terminator::Return(None) | Terminator::Jump(_) | Terminator::Unreachable => {}
+        }
+    }
+
+    // A record carried round a self tail call lives in one reused slot per literal, which the next
+    // iteration's literal overwrites. That is only sound while nothing can still read the old value:
+    // the class holds one parameter, each of its literals is built in a block that ends in the tail
+    // call and is that call's argument for that parameter's slot, and nothing in the block reads the
+    // class after the literal. Otherwise (a parameter passed on to another slot, or read after the
+    // literal that replaces it) the class stays on the heap. (An immutable layout is held by value by
+    // `copy`, which snapshots it at the tail call, so it never gets here.)
+    if func.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
+        let params: Vec<Temp> = func.user_params().iter().map(|(p, _)| *p).collect();
+        for (slot, p) in params.iter().enumerate() {
+            let root = uf.find(*p);
+            let mut sound = params.iter().filter(|q| uf.find(**q) == root).count() == 1;
+            for (bi, ii, dst) in &candidates {
+                if !sound || uf.find(*dst) != root {
+                    continue;
+                }
+                let block = &func.blocks[*bi];
+                let feeds_slot = matches!(&block.terminator, Terminator::TailCall { args, .. }
+                    if args.get(slot) == Some(dst) && args.iter().filter(|a| uf.find_const(**a) == root).count() == 1);
+                let read_after = block.instructions[*ii + 1..].iter().any(|i| {
+                    !matches!(i, Instruction::Retain { .. } | Instruction::Release { .. })
+                        && crate::liveness::instr_use_def(i).0.iter().any(|u| uf.find_const(*u) == root)
+                });
+                sound = feeds_slot && !read_after;
+            }
+            if !sound {
+                mark(&mut escaping, *p);
+            }
         }
     }
 
@@ -409,6 +441,18 @@ fn analyze_fn(func: &mut LinFunction) {
             block.instr_spans = kept_spans;
         }
     }
+}
+
+/// Whether a representation-changing `Coerce` out of an all-scalar sealed record only READS its source:
+/// codegen copies the fields into a fresh object, so the source pointer is not kept. (Into the record's
+/// own `R | Null`, a union that keeps a packed record by pointer, or a type variable, the pointer itself
+/// flows on.) The gates are the ones codegen uses, so the two cannot disagree.
+pub(crate) fn coerce_copies_scalar_record(from_ty: &Type, to_ty: &Type) -> bool {
+    is_stack_eligible_type(from_ty)
+        && !carry::coerce_is_carry(from_ty, to_ty)
+        && Type::nullable_sealed_record(to_ty).is_none()
+        && !to_ty.union_keep_packed_record_safe()
+        && !matches!(to_ty, Type::TypeVar(_))
 }
 
 /// Classify one instruction: add carry edges (union) and mark escaping uses. EVERY use of a temp

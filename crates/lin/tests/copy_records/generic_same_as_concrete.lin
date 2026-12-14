@@ -1,0 +1,43 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push, length } from "std/array"
+
+type P = { "x": Int32, "y": Int32 }
+type Circle = { "kind": "circle", "r": Float64 }
+type Rect = { "kind": "rect", "w": Float64, "h": Float64 }
+type Shape = Circle | Rect
+
+val pair = <T>(a: T, b: T): T[] => [a, b]
+val pickG = <T>(xs: T[], i: Int32): T => xs[i]
+val twice = <T>(x: T, f: (T) => T): T => f(f(x))
+val idG = <T>(x: T): T => x
+
+val pickP = (xs: P[], i: Int32): P => xs[i]
+val twiceP = (x: P, f: (P) => P): P => f(f(x))
+
+val area = (s: Shape): Float64 =>
+  match s
+    is Circle => s["r"] * s["r"] * 3.0
+    is Rect => s["w"] * s["h"]
+
+val bump = (p: P): P => { "x": p["x"] + 1, "y": p["y"] * 2 }
+val a: P = { "x": 1, "y": 2 }
+val b: P = { "x": 3, "y": 4 }
+val ps = pair(a, b)
+val g = pickG(ps, 1)
+val c = pickP(ps, 1)
+print(toString(g["x"] + g["y"] == c["x"] + c["y"]))
+val tg = twice(a, bump)
+val tc = twiceP(a, bump)
+print(toString(tg))
+print(toString(tc))
+print(toString(idG(b)["y"]))
+val circle: Shape = { "kind": "circle", "r": 2.0 }
+val rect: Shape = {
+  "kind": "rect",
+  "w": 2.0,
+  "h": 5.0
+}
+val shapes: Shape[] = pair(circle, rect)
+print(toString(area(pickG(shapes, 0)) + area(pickG(shapes, 1)) + area(idG(shapes[1]))))

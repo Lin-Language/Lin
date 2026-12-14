@@ -166,7 +166,8 @@ fn uses_of(instr: &Instruction, t: Temp) -> usize {
         Instruction::SumTagEq { val, .. } => usize::from(*val == t),
         Instruction::HasPattern { val, .. } => usize::from(*val == t),
         Instruction::MatchesSchema { val, .. } => usize::from(*val == t),
-        Instruction::Bind { src, .. } => usize::from(*src == t),
+        Instruction::Bind { src, .. } | Instruction::CopyOut { src, .. } => usize::from(*src == t),
+        Instruction::CopyInto { dest, src, .. } => usize::from(*dest == t) + usize::from(*src == t),
         Instruction::Panic { msg } => usize::from(*msg == t),
         Instruction::Phi { incomings, .. } => incomings.iter().filter(|(v, _)| *v == t).count(),
         // Defs only / pure metadata — no uses.
@@ -365,7 +366,11 @@ fn all_uses(instr: &Instruction) -> Vec<Temp> {
         Instruction::SumTagEq { val, .. } => uses.push(*val),
         Instruction::HasPattern { val, .. } => uses.push(*val),
         Instruction::MatchesSchema { val, .. } => uses.push(*val),
-        Instruction::Bind { src, .. } => uses.push(*src),
+        Instruction::Bind { src, .. } | Instruction::CopyOut { src, .. } => uses.push(*src),
+        Instruction::CopyInto { dest, src, .. } => {
+            uses.push(*dest);
+            uses.push(*src);
+        }
         Instruction::Panic { msg } => uses.push(*msg),
         Instruction::Phi { incomings, .. } => {
             for (v, _) in incomings { uses.push(*v); }

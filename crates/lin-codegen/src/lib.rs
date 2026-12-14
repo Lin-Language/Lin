@@ -19,3 +19,6 @@ pub enum PgoMode {
     /// produced by `llvm-profdata merge`. Set `LIN_PGO_USE=<path>` to activate.
     Use { path: String },
 }
+pub fn record_layout_key(fields: &indexmap::IndexMap<String, lin_check::types::Type>) -> String {
+    Codegen::record_layout_key(fields)
+}

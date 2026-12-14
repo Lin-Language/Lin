@@ -274,6 +274,22 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
     #[cfg(feature = "shared-rc")]
     crate::sealed::seal_stored_into_global_record(node, val);
     let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
+    // `LIN_VERIFY_IMMUT`: the variant table's last entry is non-null for a sum inferred immutable.
+    {
+        let desc = desc_of(node);
+        if !desc.is_null() {
+            let vtab = *(desc.add(8) as *const *const *const u8);
+            if !vtab.is_null() {
+                let n = *(desc.add(SUMDESC_TABLE_OFFSET) as *const u32) as usize;
+                if !(*vtab.add(2 + 2 * n)).is_null() {
+                    let disc = discriminant_of(node)
+                        .map(|(_, dv)| String::from_utf8_lossy(std::slice::from_raw_parts((*dv).data.as_ptr(), (*dv).len as usize)).into_owned())
+                        .unwrap_or_default();
+                    crate::sealed::immut_violation(&format!("sum node (variant `{disc}`, field `{}`)", String::from_utf8_lossy(key_bytes)));
+                }
+            }
+        }
+    }
     let nd = variant_named_desc(node);
     match crate::sealed::record_find_field(nd, key_bytes) {
         Some((_, nkind, _)) if nkind != lin_common::tags::NKIND_SUMNODE => {

@@ -1,0 +1,29 @@
+import { print } from "std/io"
+import { for } from "std/iter"
+type P = { "x": Int32, "y": Int32 }
+type Q = { "p": P, "tag": String | Null, "any": AnyVal }
+val p: P = { "x": 1, "y": 2 }
+val q: Q = {
+  "p": p,
+  "tag": null,
+  "any": p
+}
+val m: { String: P } = { "a": p }
+m["a"]["x"] = 5
+print(p)
+q["p"]["y"] = 6
+print(p)
+val a = q["any"]
+a["x"] = 7
+print(p)
+val ps: P[] = [p, p]
+ps.for(e => e["x"] = e["x"] + 1)
+print(p)
+val f = (): Null =>
+  p["y"] = 100
+  null
+f()
+print(p)
+val n: P | Null = p
+if n != null then n["x"] = 9 else null
+print(p)

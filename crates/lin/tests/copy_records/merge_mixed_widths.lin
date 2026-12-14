@@ -1,0 +1,48 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+
+type V = { "a": Int8, "b": Boolean, "c": Float32, "d": Int64, "e": UInt16, "f": Float64 }
+
+val table: V[] = [
+  {
+    "a": 1i8,
+    "b": true,
+    "c": 1.5f32,
+    "d": 10i64,
+    "e": 100u16,
+    "f": 0.25
+  },
+  {
+    "a": 0i8 - 2i8,
+    "b": false,
+    "c": 2.5f32,
+    "d": 20i64,
+    "e": 200u16,
+    "f": 0.5
+  }
+]
+
+val pick = (i: Int32, k: Int32): V =>
+  if k % 3 == 0 then
+    {
+      "a": 7i8,
+      "b": k % 2 == 0,
+      "c": 0.5f32,
+      "d": 70i64,
+      "e": 700u16,
+      "f": 7.0
+    }
+  else
+    table[i % 2]
+
+val weigh = (v: V): Float64 =>
+  val base: Float64 = if v["b"] then 1.0 else 2.0
+  base + v["f"] + v["d"] + v["a"] + v["e"] + v["c"]
+
+var total = 0.0
+range(0, 12).for(i =>
+  val v = if i % 4 == 0 then table[1] else pick(i, i + 1)
+  total = total + weigh(v)
+)
+print(toString(total))

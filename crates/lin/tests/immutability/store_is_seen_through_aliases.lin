@@ -1,0 +1,25 @@
+import { print } from "std/io"
+type P = { "x": Int32, "y": Int32 }
+type Q = { "a": Int32 }
+type R = { "r": Int32 }
+val p: P = { "x": 1, "y": 2 }
+val q: Q = { "a": 1 }
+val r: R = { "r": 1 }
+val o: AnyVal = {}
+o["rec"] = p
+o["n"] = 1
+print(o)
+val alias: AnyVal = o
+val inner = alias["rec"]
+print(inner)
+val o2: AnyVal = {}
+o2["q"] = q
+val o3 = o2
+o3["q"]["a"] = 99
+print(q)
+val o4: AnyVal = {}
+val o5 = o4
+o4["r"] = r
+val got = o5["r"]
+got["r"] = 123
+print(r)

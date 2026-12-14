@@ -1,0 +1,36 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await, parallel, worker, request, close, frozen } from "std/async"
+import { for, range, map, reduce } from "std/iter"
+
+type P = { "x": Int64, "y": Int64 }
+
+val weight = (p: P, k: Int64): Int64 => p["x"] * k + p["y"]
+val make = (i: Int64): P => { "x": i, "y": i * i }
+
+val tasks = range(0, 8).map(i =>
+  val p = make(i)
+  async(() => weight(p, 2i64))
+)
+var total = 0i64
+tasks.for(t =>
+  val r = t.await()
+  match r
+    is Int64 => total = total + r
+    else => total = total - 1000000i64
+)
+print(toString(total))
+val moved = async(() => make(9i64)).await()
+match moved
+  is P => print(toString(weight(moved, 1i64)))
+  else => print("error")
+
+val w = worker((p: P): P => { "x": p["y"], "y": p["x"] + 1i64 }, () => null)
+val reply = w.request(make(5i64))
+match reply
+  is P => print(toString(weight(reply, 10i64)))
+  else => print("error")
+w.close()
+val table: P[] = frozen(range(0, 5).map(i => make(i)))
+val row = table[4]
+print(toString(weight(row, 3i64)))

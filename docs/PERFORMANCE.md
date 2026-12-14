@@ -1383,6 +1383,92 @@ Per section (setup 21.5M Ir included in each): heap-field record 88.2M -> 27.6M,
 
 **Measured** (release, callgrind Ir, same base with and without `LIN_NO_DPS`): interp 19.368G -> 17.800G (-8.1%); closures 2790.6M -> 2790.6M (unchanged); every other benchmark's IR snapshot is unchanged. The no-Cursor ceiling measured by rewriting the parser to a module-level position was -18.1%.
 
+### 5.33 Inferred immutability: the analysis and its first consumers (issue #885, ADR-146) — 2026-12-13
+
+The whole-program immutability analysis (`lin_ir::immut`) and three consumers of it: borrowed field reads out of an immutable, pinned record need no reference across calls (`rc_insert` / `rc_elide`), `redundant_read` keeps such reads across calls, and codegen marks the loads `!invariant.load`.
+
+**Result: no measurable change.** Release build, wall clock under `perf-lock`, interleaved, min of 7. `base` is the same compiler with `LIN_NO_IMMUT=1`, `rc` has the RC and CSE consumers only (`LIN_NO_INVARIANT_LOADS=1`), `full` has all three.
+
+| Workload | base ms | rc | full |
+|---|---:|---:|---:|
+| bytecode | 47.0 | +0.5% | -2.4% |
+| interp | 514.2 | +1.4% | -0.7% |
+| analytics | 81.8 | +2.8% | +3.2% |
+| records | 1414.0 | +0.1% | +0.5% |
+| optres | 235.5 | +0.1% | +0.9% |
+| binarytrees | 996.8 | -2.0% | -0.3% |
+| dijkstra | 997.2 | +1.2% | +0.6% |
+| closures | 166.5 | +1.1% | +2.1% |
+| nbody | 1310.6 | +1.5% | +0.6% |
+| hashjoin | 944.1 | -7.2% | -1.4% |
+| csvparse | 1016.1 | -4.5% | -5.2% |
+| pipeline | 34.2 | +0.3% | -0.8% |
+
+Every difference is inside the run-to-run noise of the machine at the time (other agents were building): `hashjoin` shows -7.2% with fewer consumers and -1.4% with more. RAPTOR (`bench.lin`, 9 interleaved runs, digests exact in every variant) is noisier still: the GROUP samples of one variant range from 420 to 757 ms, so no phase can be told apart.
+
+Why: the loads these consumers remove are few. A hot record field read is already a constant-offset load LLVM merges within a region without calls, and the borrowed reads the RC consumer frees are only those of boxed-union fields. The measured costs in these workloads (the #888 plan) are allocation and reference counting of the records themselves, which need the immutable layout to change representation (Copy records, #885 step 2), not just to be known.
+
+The analysis costs a few milliseconds per build (0.1 s on RAPTOR with a debug-profile compiler).
+
+(The `!invariant.load` consumer and its flag were removed afterwards: no gain here, and unsound once a callee is inlined into a loop that rebuilds the record in a reused stack slot; ADR-146.)
+
+### 5.34 Copy records: immutable all-scalar records and sums held by value (issue #885, ADR-147) — 2026-12-13
+
+`lin_ir::copy` holds a value of an immutable, all-scalar layout (at most 8 fields) by value wherever it is only read: built in place, read out of an array without a reference, passed by pointer to storage, returned through a `$copy` entry. A value that is stored, captured, boxed or compared stays the counted heap object it was. Mechanism in `docs/COMPILER.md`, decisions in ADR-147.
+
+**Measured.** Release build; `base` is master `041440ac` built in the same session, `new` is this branch. Wall clock under `perf-lock` on a quiet machine, the three binaries of a workload interleaved, min of 7.
+
+| Workload | base ms | new ms | Rust ms | base / Rust | new / Rust | new / base |
+|---|---:|---:|---:|---:|---:|---:|
+| bytecode | 45.3 | 41.1 | 14.7 | 3.09 | 2.80 | 0.906 |
+| records | 1416.6 | 1412.8 | 1408.4 | 1.01 | 1.00 | 0.997 |
+| nbody | 1316.8 | 1313.7 | 734.1 | 1.79 | 1.79 | 0.998 |
+| interp | 512.1 | 502.4 | 325.4 | 1.57 | 1.54 | 0.981 |
+| optres | 238.9 | 235.3 | 81.8 | 2.92 | 2.88 | 0.985 |
+| analytics | 82.9 | 82.5 | 38.8 | 2.14 | 2.13 | 0.996 |
+| binarytrees | 1010.4 | 1053.4 | 1262.6 | 0.80 | 0.83 | 1.042 |
+| closures | 170.7 | 173.2 | 157.3 | 1.09 | 1.10 | 1.015 |
+| dijkstra | 1017.9 | 1020.5 | 888.9 | 1.15 | 1.15 | 1.003 |
+| parallel | 647.6 | 652.7 | 401.2 | 1.61 | 1.63 | 1.008 |
+| recursion | 1126.1 | 1142.7 | 1146.1 | 0.98 | 1.00 | 1.015 |
+| pipeline | 34.5 | 34.0 | | | | 0.985 |
+| knucleotide | 631.0 | 619.8 | 1012.2 | 0.62 | 0.61 | 0.982 |
+| revcomp | 722.0 | 719.2 | 653.6 | 1.10 | 1.10 | 0.996 |
+| csvparse | 1032.5 | 970.9 | 1003.5 | 1.03 | 0.97 | 0.940 |
+| hashjoin | 879.6 | 951.9 | 1027.0 | 0.86 | 0.93 | 1.082 |
+
+(`pipeline`'s Rust time is not comparable. `base` is one merged fix behind the master this branch contains, `142eb45f`.)
+
+Only `bytecode` has a hot value of an eligible layout (the fetched `Ins`), and it is the only workload that moves: **-9.4% wall, -12.1% instructions** (callgrind, `LIN_NO_AVX512=1`: 1425.7M -> 1253.2M). Re-measured after master gained positive-only array writes (`92a4d0eb`, #909), min of 9: 40.7 -> 34.6 ms (**-15%**, 2.71x -> 2.31x Rust), 1239.5M -> 1082.0M instructions (-12.7%). That is the per-fetch retain / release, which the #888 plan measured at -9% by editing the IR; the element is now copied out of its array slot and never counted. The rest of bytecode's gap is the form checks and header reloads of #883. `records` carries its `State` round a tail call by value now instead of in a reused stack slot, and generates the same machine code as before.
+
+Micro-benchmarks (same method):
+
+| Program | base ms | new ms | |
+|---|---:|---:|---|
+| `micro_copy_return` (a two-field record built in a recursive function, returned, read, passed on) | 377.5 | 67.3 | 5.6x; no allocation per iteration (was 4), pinned by `test_copy_record_returned_from_a_call_is_not_allocated` |
+| `micro_copy_width` (2, 3, 4 and 6 words through a non-inlined call) | 317.7 | 147.6 | 2.2x |
+| `micro_copy_elem_read` (a sum element and a record element read per iteration) | 21.8 | 19.5 | -10% wall, -9.6% instructions (597.2M -> 539.8M) |
+
+**How wide.** One program per width, by value (`LIN_COPY_MAX_FIELDS=16`) against by reference (`LIN_NO_COPY=1`) in the same compiler. `ret`: a record of `Int64` passed to and returned from a recursive function. `elem`: an element of an array of `Int32` records handed whole to a recursive reader of two of its fields.
+
+| `Int64` fields | 2 | 3 | 4 | 6 | 8 | 12 | 16 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ret` by reference, ms | 118.2 | 116.8 | 147.2 | 143.1 | 181.2 | 159.8 | 194.1 |
+| `ret` by value, ms | 27.8 | 28.3 | 93.6 | 78.5 | 123.0 | 124.9 | 131.2 |
+
+| `Int32` fields | 2 | 3 | 4 | 6 | 8 | 12 | 16 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `elem` by reference, ms | 9.5 | 9.9 | 9.6 | 10.0 | 9.7 | 9.9 | 10.0 |
+| `elem` by value, ms | 7.6 | 7.5 | 7.4 | 7.8 | 7.5 | 7.5 | 7.4 |
+
+By value is faster at every width, so the limit of 8 fields is a bound on snapshot cost, not a measured crossover.
+
+**Everything else is unchanged, deterministically.** Of the 84 programs under `benchmarks/` (the micro-benchmarks and the cross-language workloads), 9 differ from master in optimised IR at all, the three new ones included: `bytecode`, `micro_sum_array_read` (-25% instructions), `micro_sum_array_set` (-3%), `micro_sortby_minby` (-0.6%), `micro_closure_record_ret` (+0.2%) and `micro_stdlib_ffi_records` (0.0%), and in every one the runtime calls only drop (bytecode: nine `lin_sumnode_free` / `lin_sumnode_release_deep` sites fewer; `micro_sortby_minby`: one allocation and its drop fewer per comparison). The other 75 generate identical IR, so their wall-clock differences in an interleaved run are the machine: in the table above `hashjoin` (+8%), `csvparse` (-6%) and `binarytrees` (+4%) are IR-identical, as is `micro_string_literal_eq`, which measured 34.8 against 40.8 ms in the same run.
+
+`LIN_NO_IMMUT=1` / `LIN_NO_COPY=1` are same-binary switches for bisecting. They are not master: the escape pass no longer builds a tail-call-carried record in a reused stack slot when a parameter is passed on to another slot or read after the literal (ADR-147), with or without the pass.
+
+**What it does not move.** `interp`'s tokens and AST nodes hold strings, analytics' rows are shared between arrays, nbody's time is in its fixed-length arrays: none is an all-scalar value that is only read. RAPTOR's hot scans already read fields straight out of the array (`SealedArrayFieldGet`), so by-value temps appear only in setup and result code there: over 9 interleaved runs of `bench.lin` (digests exact in all 18) the medians are LOAD 1395 -> 1384 ms, PREP 891 -> 924, GROUP 592 -> 563, RANGE 1768 -> 1672, and an earlier 11-run session gave 1324 -> 1347, 844 -> 849, 482 -> 489, 1488 -> 1460: every difference is inside the spread of one variant's own samples. Storing such records inline in arrays and parent records is #886.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the

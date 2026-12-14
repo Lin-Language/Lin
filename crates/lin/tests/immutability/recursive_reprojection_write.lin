@@ -1,0 +1,21 @@
+import { print } from "std/io"
+type Node = { "v": Int32, "next": Node | Null }
+type Node2 = { "next": Node2 | Null, "v": Int32 }
+type H = { "head": Node | Null }
+val l: Node = { "v": 1, "next": { "v": 2, "next": { "v": 3, "next": null } } }
+val conv = (n: Node | Null): Node2 | Null => n
+val c = conv(l)
+if c != null then
+  val nx = c["next"]
+  if nx != null then nx["v"] = 99 else null
+else
+  null
+print(l)
+type K = "v"
+val setk = (n: Node, k: K, v: Int32): Null =>
+  n[k] = v
+  null
+setk(l, "v", 77)
+print(l)
+val { v, ...rest } = l
+print(rest)

@@ -1,0 +1,41 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { push, length } from "std/array"
+
+type P = { "x": Int64, "y": Int64 }
+
+val mk = (k: Int64, depth: Int32): P =>
+  if depth > 0 then
+    mk(k + 1i64, depth - 1)
+  else
+    { "x": k, "y": k * 2i64 }
+
+val deep = (k: Int64, depth: Int32): P =>
+  if depth > 0 then
+    val inner = deep(k + 1i64, depth - 1)
+    { "x": inner["x"] + 1i64, "y": inner["y"] }
+  else
+    { "x": k, "y": k * 2i64 }
+
+val step = (p: P, k: Int64): P => { "x": p["x"] + k, "y": p["y"] ^ k }
+
+val keep: P[] = []
+val first = (ps: P[]): P => ps[0]
+
+var acc = 0i64
+var cur: P = { "x": 1i64, "y": 2i64 }
+range(0, 1000).for(i =>
+  val k: Int64 = i
+  val p = mk(k, i % 3)
+  val q = deep(k, i % 4)
+  cur = step(cur, p["x"])
+  if i % 100 == 0 then
+    push(keep, step(q, 1i64))
+  acc = acc + p["x"] * 3i64 + p["y"] + q["x"] - q["y"]
+)
+val f = first(keep)
+print(toString(acc + cur["x"] + cur["y"]))
+print(toString(length(keep)))
+print(toString(f["x"] + f["y"]))
+print(toString(keep[9]))

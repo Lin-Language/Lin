@@ -457,6 +457,30 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         // A fault is only caught (and so only needs its frames' cleanup) where the program really spawns an
         // async boundary, not merely where a library that could is imported.
         cg.set_unwind_pads(force_pads || lin_ir::ir::program_spawns_threads(&std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect::<Vec<_>>()));
+        // Whole-program immutability (`lin_ir::immut`): which record layouts are never written after
+        // construction. Every module's passes and codegen read the same facts.
+        let immutable = if std::env::var_os("LIN_NO_IMMUT").is_some() {
+            None
+        } else {
+            Some(std::sync::Arc::new(immutability_facts(&staged, &ir_module, &typed_module, &imported_modules, &import_sources, &opts.source_path, &source)))
+        };
+        // `LIN_VERIFY_IMMUT=1`: every field write checks, at run time, that its record's layout is not one of
+        // these. `=force` claims every layout immutable (a self-test that the check fires).
+        match std::env::var("LIN_VERIFY_IMMUT").as_deref() {
+            Ok("force") => cg.verify_immut = immutable.as_ref().map(|f| std::sync::Arc::new(f.all.clone())),
+            Ok("1") => cg.verify_immut = immutable.as_ref().map(|f| std::sync::Arc::new(f.immutable.clone())),
+            _ => {}
+        }
+        // Hold immutable all-scalar records and sums by value (`lin_ir::copy`). It runs on every module before
+        // the whole-program facts below are computed and before ownership insertion.
+        ir_module.immutable = immutable.clone();
+        for (_, ir) in staged.iter_mut() {
+            ir.immutable = immutable.clone();
+        }
+        {
+            let mut modules: Vec<&mut lin_ir::LinModule> = staged.iter_mut().map(|(_, m)| m).chain(std::iter::once(&mut ir_module)).collect();
+            lin_ir::copy::run(&mut modules);
+        }
         // Phase 2: with the whole program lowered, compute the return-alias facts once and finish every module.
         cg.import_ret_alias = {
             let mods: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();
@@ -2800,4 +2824,62 @@ mod runtime_bc_tests {
         assert!(!runtime_bc_matches("lin_runtime-0123abcd.bc", true));
         assert!(!runtime_bc_matches("lin_runtime-0123abcd.o", false));
     }
+}
+
+/// Run the whole-program immutability analysis (`lin_ir::immut`) over every lowered module and
+/// return its facts. `LIN_IMMUT_REPORT=1` prints each layout that is NOT immutable with the first
+/// write that reaches it (reason, module, line, function) to stderr.
+fn immutability_facts(
+    staged: &[(&String, lin_ir::LinModule)],
+    entry: &lin_ir::LinModule,
+    typed_module: &TypedModule,
+    imported_modules: &HashMap<String, TypedModule>,
+    import_sources: &HashMap<String, (String, String)>,
+    source_path: &Path,
+    source: &str,
+) -> lin_ir::immut::Facts {
+    use lin_ir::immut::{analyze, Kind, ModuleInput, Options};
+    let entry_path = source_path.to_string_lossy().to_string();
+    let mut mods: Vec<ModuleInput> = staged.iter().map(|(p, m)| ModuleInput { path: p.as_str(), module: m }).collect();
+    mods.push(ModuleInput { path: &entry_path, module: entry });
+    let mut user_foreign = std::collections::HashSet::new();
+    for tm in imported_modules.values().chain(std::iter::once(typed_module)) {
+        for stmt in &tm.statements {
+            if let lin_check::typed_ir::TypedStmt::ForeignImport { path, bindings, .. } = stmt {
+                if path != "lin-runtime" {
+                    user_foreign.extend(bindings.iter().map(|b| b.name.clone()));
+                }
+            }
+        }
+    }
+    let record_key: lin_ir::immut::RecordKey = lin_codegen::record_layout_key;
+    let analysis = analyze(&mods, &Options { record_key, user_foreign, debug: std::env::var_os("LIN_IMMUT_DEBUG").is_some() });
+    if std::env::var_os("LIN_IMMUT_REPORT").is_some() {
+        let line_of = |module: usize, span: Option<lin_common::Span>| -> u32 {
+            let path = mods[module].path;
+            let text: Option<&str> = if module + 1 == mods.len() {
+                Some(source)
+            } else if let Some((_, text)) = import_sources.get(path) {
+                Some(text.as_str())
+            } else {
+                STDLIB_MODULES.iter().find(|(n, _)| *n == path).map(|(_, t)| *t)
+            };
+            match (span, text) {
+                (Some(sp), Some(text)) => text.as_bytes()[..(sp.start as usize).min(text.len())].iter().filter(|b| **b == b'\n').count() as u32 + 1,
+                _ => 0,
+            }
+        };
+        let packed: Vec<&lin_ir::immut::Layout> = analysis.layouts.iter().filter(|l| l.kind != Kind::MapObject).collect();
+        let tainted: Vec<&&lin_ir::immut::Layout> = packed.iter().filter(|l| l.taint.is_some()).collect();
+        eprintln!("[immut] {}: {} record layouts, {} immutable, {} not", entry_path, packed.len(), packed.len() - tainted.len(), tainted.len());
+        for l in tainted {
+            let t = l.taint.as_ref().unwrap();
+            let via = if t.via.is_empty() { String::new() } else { format!(" ({})", t.via) };
+            eprintln!("[immut]   {} is written: {}{} at {}:{} in {}", l.display, t.reason.label(), via, mods[t.site.module].path, line_of(t.site.module, t.site.span), t.site.func);
+        }
+        for l in packed.iter().filter(|l| l.taint.is_none() && l.all_scalar && l.made) {
+            eprintln!("[immut]   {} is all-scalar ({} fields)", l.display, l.field_count);
+        }
+    }
+    analysis.facts(record_key)
 }

@@ -1007,6 +1007,8 @@ impl<'ctx> Codegen<'ctx> {
         }
         if !val.is_pointer_value() { return; }
         match repr {
+            // A by-value record or sum has no reference count.
+            Repr::Copy(_) => return,
             // PACKED sealed record → packed struct release (decrement rc, free on zero, per-heap-field
             // release walked inside emit_sealed_release).
             Repr::Packed(lin_ir::repr::Layout::PackedStruct { fields }) => {

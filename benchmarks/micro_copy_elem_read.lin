@@ -1,0 +1,42 @@
+// Micro: whole-element reads of an all-scalar record array and a sum array, each element read and
+// matched without leaving the loop (issue #885).
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+
+type Stop = { "arr": Int32, "dep": Int32, "seq": Int32, "flags": Int32 }
+type Wait = { "op": "wait", "secs": Int32 }
+type Ride = { "op": "ride", "from": Int32, "to": Int32 }
+type Walk = { "op": "walk", "metres": Int64 }
+type Leg = Wait | Ride | Walk
+
+val stops: Stop[] = range(0, 4096).map(i => { "arr": i * 60, "dep": i * 60 + 30, "seq": i % 17, "flags": i % 3 })
+val mkLeg = (i: Int32): Leg =>
+  if i % 3 == 0 then
+    { "op": "wait", "secs": i }
+  else if i % 3 == 1 then
+    {
+      "op": "ride",
+      "from": i,
+      "to": i + 7
+    }
+  else
+    { "op": "walk", "metres": 100i64 }
+val legs: Leg[] = range(0, 4096).map(mkLeg)
+
+val cost = (l: Leg): Int64 =>
+  match l
+    is Wait => l["secs"]
+    is Ride => l["to"] - l["from"]
+    is Walk => l["metres"] / 2i64
+
+var total = 0i64
+range(0, 3000).for(r =>
+  range(0, 4096).for(i =>
+    val s = stops[i]
+    val l = legs[i]
+    if s["flags"] != 1 then
+      total = total + s["dep"] - s["arr"] + s["seq"] + cost(l)
+  )
+)
+print("RESULT=${toString(total)}")

@@ -161,6 +161,21 @@ const SHAPES: &[(&str, &str, bool)] = &[
 /// #525 round-8 review's composition probes: a re-joined result flowing into a `var`, a closure, a
 /// `map`, another generic, a record, an array, an import, a long chain, a `Number | Null`.
 const TEMPLATES: &[(&str, &str, &[(&str, &str)])] = &[
+    // A record of the instantiated number built in one function, returned and read in another: at a
+    // concrete type the record is held by value (`lin_ir::copy`), in the generic body it is not.
+    ("copy_rec", r#"import { print } from "std/io"
+val mk = (n: @P@, m: @P@) => { "a": n, "b": m + 1 }
+val pick = (n: @P@)@RET@ =>
+  val r = mk(n, n)
+  val s = mk(r["b"], n)
+  if n > 0 then r["a"] + s["b"] else r["b"] + s["a"]
+val v0: @T@ = @V0@
+val v1: @T@ = @V1@
+val v2: @T@ = @V2@
+print(pick(v0))
+print(pick(v1))
+print(pick(v2))
+"#, &[]),
     ("arr_direct", r#"import { print } from "std/io"
 val f = (n: @P@) => [if n > 0 then n else 300, n]
 val v0: @T@ = @V0@
