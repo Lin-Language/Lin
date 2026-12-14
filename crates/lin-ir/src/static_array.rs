@@ -99,7 +99,7 @@ fn violations(
 ) -> HashMap<Key, String> {
     let mut carries: HashMap<Temp, Key> = roots.clone();
     let mut bad: HashMap<Key, String> = HashMap::new();
-    let mut note = |k: Key, why: String, bad: &mut HashMap<Key, String>| {
+    let note = |k: Key, why: String, bad: &mut HashMap<Key, String>| {
         bad.entry(k).or_insert(why);
     };
     loop {

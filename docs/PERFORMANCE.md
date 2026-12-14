@@ -1501,6 +1501,21 @@ interp types `Token.kind` as `String`, so it is unchanged. A scratch copy typing
 
 Sweep: 82 benchmark programs emit identical LLVM IR with and without the pass (line-sorted; the emitter's order is not deterministic); only `micro_sum_field_array` (a `Dice` union) differs, 144.90M -> 144.87M Ir.
 
+### 5.37 Static numeric arrays and unrolled constant-trip tail loops (issue #885, option G, ADR-149) - 2026-12-14
+
+nbody's seven `Float64[5]` module values become static storage (a constant immortal `LinArray` header over a private `[5 x double]`), and its pair loops (`advancePairs`, `advancePos`, `energyInner`, `energyOuter`, the thin `advance` driver) are inlined and fully unrolled. `LIN_STATIC_ARRAY_REPORT=1` shows which arrays qualify; `LIN_NO_STATIC_ARRAY=1` and `LIN_NO_UNROLL_HINT=1` turn the halves off.
+
+Ceiling first, on hand-edited LLVM IR (release, wall, interleaved min of 7 under `perf-lock`, Rust 757 ms): today 1278, static arrays alone 1210 (1.60x), raised global inline/unroll thresholds alone 1204, static arrays plus raised global thresholds 930, static arrays plus `alwaysinline` on the loops only 1199, static arrays plus `alwaysinline` plus `llvm.loop.unroll.full` 849-875 (1.12-1.16x). Neither half moves nbody alone. Global thresholds are not an option: with them dijkstra goes 1079 -> 1334 ms (+24%); bytecode, interp and records are within noise.
+
+Implemented, release, interleaved min of 9, digests identical (`RESULT=-171649496`; RAPTOR `group=26203913 range=773022892 journeys=139`):
+
+| | master | this change | Rust |
+|---|---:|---:|---:|
+| nbody wall (ms) | 1418 | 832 | 821 |
+| nbody binary size (bytes) | 8,960,080 | 8,960,040 | |
+
+Sweep of `benchmarks/compare` (min of 7 under `perf-lock`, master -> this change, ms): dijkstra 1253 -> 1133, bytecode 1154 -> 1262, records 1507 -> 1459, recursion 1207 -> 1187, binarytrees 953 -> 964, analytics 1010 -> 1034, closures 738 -> 782, csvparse 1028 -> 986, hashjoin 869 -> 876, interp 1072 -> 988, knucleotide 676 -> 645, optres 666 -> 690, pipeline 38 -> 38, revcomp 617 -> 627. The four apparent regressions (bytecode, analytics, closures, optres) are noise: re-run interleaved 9 times with the two halves switched off separately, bytecode is 1157 / 1141 (this change) / 1148 (no hint) / 1147 (no static), closures 630 / 622 / 621 / 621, optres 616 / 618 / 621 / 606, analytics 940 / 917 / 921 / 924. None of them uses the hint or a static array (bytecode's three module arrays are not flat scalars or not literals; `LIN_STATIC_ARRAY_REPORT=1` names each reason). knucleotide, revcomp and `micro_const_table` also get static arrays (their lookup tables); `scripts/ir_snapshot.py` shows the dropped `lin_flat_array_alloc_*` / `push` calls and nothing else changed.
+
 ## 6. Guidance for writing fast Lin
 
 1. **Prefer typed records and `&`-composed named types over `AnyVal`.** This is the

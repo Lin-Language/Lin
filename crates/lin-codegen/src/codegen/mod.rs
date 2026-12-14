@@ -250,6 +250,18 @@ pub struct Codegen<'ctx> {
 
 /// The CPU the object code is tuned for: the host's, or `x86-64-v3` (AVX2) under `LIN_NO_AVX512=1`, so a
 /// binary can run under valgrind, which cannot decode AVX-512.
+extern "C" fn ignore_non_error_diagnostics(info: llvm_sys::prelude::LLVMDiagnosticInfoRef, _: *mut std::ffi::c_void) {
+    unsafe {
+        if llvm_sys::core::LLVMGetDiagInfoSeverity(info) == llvm_sys::LLVMDiagnosticSeverity::LLVMDSError {
+            let msg = llvm_sys::core::LLVMGetDiagInfoDescription(info);
+            if !msg.is_null() {
+                eprintln!("LLVM error: {}", std::ffi::CStr::from_ptr(msg).to_string_lossy());
+                llvm_sys::core::LLVMDisposeMessage(msg);
+            }
+        }
+    }
+}
+
 fn target_cpu(host: &str) -> String {
     if std::env::var_os("LIN_NO_AVX512").is_some_and(|v| v == "1") { "x86-64-v3".to_string() } else { host.to_string() }
 }
@@ -798,6 +810,12 @@ impl<'ctx> Codegen<'ctx> {
             }
         };
 
+        // `llvm.loop.unroll.full` on a loop LLVM cannot unroll (a hinted function inlined where its
+        // start is a runtime value) is reported as a warning; only errors are the user's concern.
+        unsafe {
+            use inkwell::context::AsContextRef;
+            llvm_sys::core::LLVMContextSetDiagnosticHandler(self.module.get_context().as_ctx_ref(), Some(ignore_non_error_diagnostics), std::ptr::null_mut());
+        }
         let options = PassBuilderOptions::create();
         self.module
             .run_passes(&pipeline, &machine, options)
