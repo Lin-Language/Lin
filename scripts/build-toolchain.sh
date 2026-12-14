@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Assemble Lin's bundled Linux link toolchain (ADR-089).
+# Assemble Lin's bundled Linux link toolchain (COMPILER.md § Bundled linker).
 #
 # With it, `lin build` / `lin test` link programs on a machine with NO C compiler or linker: `lin`
 # itself contains LLD's ELF driver (the `embedded-lld` cargo feature) and this directory supplies a

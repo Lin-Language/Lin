@@ -82,7 +82,7 @@ fn byte_to_cp(s: &str, byte_off: usize) -> i32 {
     s[..byte_off].chars().count() as i32
 }
 
-/// The fields of a `Match` from a `regex::Captures`, for `sealed::record_from_fields` (ADR-139):
+/// The fields of a `Match` from a `regex::Captures`, for `sealed::record_from_fields` (PERFORMANCE.md § Runtime-built records):
 ///   { text:String, start:Int32, end:Int32, groups:(String|Null)[], named:{ String: String } }
 /// `groups[0]` is the whole match; a non-participating positional group is a genuine `Null`
 /// hole. `named` is a LinMap carrying only the named groups that matched, so an absent named group
@@ -177,7 +177,7 @@ unsafe fn find_all_fields(handle: *const u8, s: *const u8) -> Vec<Vec<(&'static 
     re.captures_iter(&hay).map(|caps| match_fields(&hay, re, &caps)).collect()
 }
 
-/// First (leftmost) match, or null. Declared `=> Match | Null`, so (ADR-139) the call passes
+/// First (leftmost) match, or null. Declared `=> Match | Null`, so (PERFORMANCE.md § Runtime-built records) the call passes
 /// `Match`'s descriptors and the result is the raw sealed `Match` struct (the `Match | Null`
 /// nullable-record representation).
 #[no_mangle]
@@ -193,7 +193,7 @@ pub unsafe extern "C-unwind" fn lin_regex_find(
     }
 }
 
-/// All non-overlapping matches left-to-right (empty if none). Declared `=> Match[]`, so (ADR-139)
+/// All non-overlapping matches left-to-right (empty if none). Declared `=> Match[]`, so (PERFORMANCE.md § Runtime-built records)
 /// the result is a raw pointer-backed sealed array of `Match` structs.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_regex_find_all(

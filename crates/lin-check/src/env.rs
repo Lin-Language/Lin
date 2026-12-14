@@ -27,7 +27,7 @@ pub struct VarInfo {
     pub declared_ty: Option<Type>,
     /// The span of the binding site (the name token in val/var/param).
     pub def_span: Option<Span>,
-    /// Additional function overloads sharing this name (ADR-074). Empty for the
+    /// Additional function overloads sharing this name (ADR-014). Empty for the
     /// overwhelming majority of bindings; non-empty only when several functions in
     /// the same scope share a name. The primary signature lives in `ty`/`slot`; each
     /// alternate carries its own slot + (function) type. Distinguished by parameter
@@ -35,7 +35,7 @@ pub struct VarInfo {
     pub overloads: Vec<OverloadAlt>,
 }
 
-/// One alternate in a function overload set (ADR-074). Each alternate is a distinct
+/// One alternate in a function overload set (ADR-014). Each alternate is a distinct
 /// top-level/local function with its own slot (hence its own FuncId/LLVM symbol).
 #[derive(Debug, Clone)]
 pub struct OverloadAlt {
@@ -154,7 +154,7 @@ impl TypeEnv {
         slot
     }
 
-    /// Register a function overload (ADR-074). If `name` already binds a function in the
+    /// Register a function overload (ADR-014). If `name` already binds a function in the
     /// CURRENT (innermost) scope, append `ty` as an additional overload sharing that name and
     /// return its fresh slot. Otherwise behave exactly like `define` (first definition →
     /// primary binding). Only ever called from the function pre-scan, so both the existing
@@ -349,7 +349,7 @@ impl TypeEnv {
 }
 
 /// The parameter types of a function type, or an empty vec for a non-function. Used by the
-/// overload machinery (ADR-074).
+/// overload machinery (ADR-014).
 fn fn_param_types(ty: &Type) -> Vec<Type> {
     match ty {
         Type::Function { params, .. } => params.clone(),

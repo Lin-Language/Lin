@@ -18,13 +18,13 @@ streaming, constant-memory decompress + untar of the input archive.
   `readStream(p).lines().map(trim).filter(nonBlank).writeLines(out).drain()` — holding
   at most one line in memory. `drain()` returns `Null | Error`; a failed source threads
   the `Error` in-band.
-- **Named type aliases + record intersection (`&`, ADR-061)**: `Record`
+- **Named type aliases + record intersection (`&`, ADR-013)**: `Record`
   (`{ name, score }`), `Stats`; the tagged result factors a shared discriminant into
   `Tagged = { "type": String }` and extends it per variant —
   `Success = Tagged & { value }`, `Failure = Tagged & { error }`.
 - **Tagged-union results**: `Parsed = Success | Failure`, consumed with
   `has { "type": "success", ... }` pattern matching.
-- **Typed dictionaries (`{ String: T }`, ADR-082)**: a grade-band histogram
+- **Typed dictionaries (`{ String: T }`, ADR-026)**: a grade-band histogram
   (`frequency.lin`) tallies records per letter band into `{ String: Int32 }`. Duplicate rows are dropped with `std/array.unique` (structural equality).
 - **Indexed combinators**: the ranked report rows are numbered with the 2-arg
   `map((r, i) => …)` form (the 0-based source index, opt-in by arity).

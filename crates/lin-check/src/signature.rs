@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use crate::types::Type;
 use crate::typed_ir::{TypedExpr, TypedModule, TypedStmt};
 
-/// One exported member of a function overload set (ADR-074 cross-module). `ty` is the function
+/// One exported member of a function overload set (ADR-014 cross-module). `ty` is the function
 /// type used for call-site resolution; `symbol` is the exact mangled function name the exporting
 /// module emitted (`TypedExpr::Function.name`), so a dependent can form the same `{module_key}_…`
 /// `Named` call target without recomputing the mangling.
@@ -25,7 +25,7 @@ pub struct ModuleSignature {
     /// imported type name used in a type annotation. Empty for modules with no exported types.
     #[serde(default)]
     pub type_exports: HashMap<String, (Vec<String>, Type)>,
-    /// Exported function overload sets (ADR-074), name → all members (primary first). Only present
+    /// Exported function overload sets (ADR-014), name → all members (primary first). Only present
     /// for names with ≥2 exported function definitions; absent (empty) for ordinary single exports.
     #[serde(default)]
     pub overloads: HashMap<String, Vec<OverloadExport>>,
@@ -61,7 +61,7 @@ impl ModuleSignature {
     pub fn from_module(module: &TypedModule) -> Self {
         let mut exports = HashMap::new();
         // Group exported function definitions by source name to recover overload sets. The mangled
-        // emitted symbol lives in the Val's `TypedExpr::Function.name` (ADR-074); the source name is
+        // emitted symbol lives in the Val's `TypedExpr::Function.name` (ADR-014); the source name is
         // `TypedStmt::Val.name`.
         let mut grouped: HashMap<String, Vec<OverloadExport>> = HashMap::new();
         let mut value_exports = std::collections::BTreeSet::new();

@@ -140,7 +140,7 @@ impl<'ctx> Codegen<'ctx> {
         go(fields, &mut Vec::new())
     }
 
-    /// Emit (and cache) the static NAMED full-field descriptor global for a sealed record (ADR-063
+    /// Emit (and cache) the static NAMED full-field descriptor global for a sealed record (PERFORMANCE.md § Representation is determined by the type
     /// Stage 3b mechanism (i)) and return a pointer to it. UNLIKE `sealed_descriptor` (heap-only,
     /// nameless), this lists EVERY field — scalar and heap — with its NAME, struct-relative byte
     /// offset and `NKIND_*` code, so the runtime boxed reader (`lin_array_get_tagged`'s 0xFE branch)
@@ -2092,7 +2092,7 @@ impl<'ctx> Codegen<'ctx> {
                 // owns an independent +1 that the descriptor's drop walk releases when the node is freed;
                 // the caller's temp keeps its own reference. A sum-class operand is the exception:
                 // `rc_insert` consumes it, so its reference is handed over instead of retained.
-                // A NULLABLE RECORD slot (ADR-101) holds the raw nullable `*sealed P`: a sealed
+                // A NULLABLE RECORD slot (PERFORMANCE.md § Nullable record fields in sums) holds the raw nullable `*sealed P`: a sealed
                 // `P`, a `P | Null` (resolved or `Named`) or `null` value is already that pointer
                 // (the lowerer coerced it to the slot type); `compile_ir_coerce` would box it
                 // into a union because it reads the slot type as a union.
@@ -2416,7 +2416,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             return self.compile_ir_coerce(loaded, &Type::Int32, result_ty);
         }
-        // A nullable record slot (ADR-101) read at another nullable-record form of the same record
+        // A nullable record slot (PERFORMANCE.md § Nullable record fields in sums) read at another nullable-record form of the same record
         // (`Named(B) | Null` slot, unrolled `{..B..} | Null` result) is the same raw pointer;
         // `compile_ir_coerce` has no repr here and would box it as a union.
         if Self::is_sum_nullable_record_field(&fld_ty) && Self::is_sum_nullable_record_field(result_ty) {
@@ -2581,7 +2581,7 @@ impl<'ctx> Codegen<'ctx> {
                         continue;
                     }
                     let boxed: BasicValueEnum<'ctx> = if nullable {
-                        // Nullable child slot (ADR-100): null → the null box (a null pointer, so
+                        // Nullable child slot (PERFORMANCE.md § Nullable sum children): null → the null box (a null pointer, so
                         // the release below is a no-op), else materialize as for a plain child.
                         let i64_ty = self.context.i64_type();
                         let pi = self.builder.ptr_to_int(child.into_pointer_value(), i64_ty, "sumnode_mat_c2i");
@@ -2629,7 +2629,7 @@ impl<'ctx> Codegen<'ctx> {
                 // record → materialized map; sum-type child → materialized map): in those cases
                 // the boxed value is independently owned, so `tagged_release` IS correct.
                 if Self::is_sum_nullable_record_field(fty) {
-                    // Nullable record slot (ADR-101): a raw nullable `*sealed P` (borrowed). Box
+                    // Nullable record slot (PERFORMANCE.md § Nullable record fields in sums): a raw nullable `*sealed P` (borrowed). Box
                     // it as the null box or a fresh TAG_RECORD box (which retains the struct);
                     // `map_set` takes its own copy, so release ours (shell + the extra retain).
                     let v = self.sumnode_field_get(node, k, payload, fty);
@@ -3111,7 +3111,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.conditional_branch(eq, arm_bb, next_bb);
             }
             self.builder.position_at_end(arm_bb);
-            // Fresh +1 nullable-record projections (ADR-101): `sumnode_construct` retains the String/Array/
+            // Fresh +1 nullable-record projections (PERFORMANCE.md § Nullable record fields in sums): `sumnode_construct` retains the String/Array/
             // sealed fields it stores, so the projector releases its own reference after the build. A
             // `*SumNode` child (recursive, or a sum-typed field) is adopted: its fresh +1 becomes the
             // node's, and is not released here.
@@ -3175,7 +3175,7 @@ impl<'ctx> Codegen<'ctx> {
                         // yield a +1 node, exactly like the former self-call.
                         let llvm_fn = func;
                         if self_name.as_deref().is_some_and(|n| Self::is_sum_nullable_child(fty, n)) {
-                            // Nullable child slot (ADR-100): a missing key / `TAG_NULL` → null.
+                            // Nullable child slot (PERFORMANCE.md § Nullable sum children): a missing key / `TAG_NULL` → null.
                             self.project_nullable_sumnode(tagged, &Type::TypeVar(u32::MAX), sum_ty, llvm_fn)
                         } else {
                             self.sumnode_project_from_boxed(tagged, &Type::TypeVar(u32::MAX), sum_ty, llvm_fn)
@@ -3184,7 +3184,7 @@ impl<'ctx> Codegen<'ctx> {
                         .then(|| Self::sum_nullable_record_slot(fty, &variant_full[idx]))
                         .flatten()
                     {
-                        // Nullable record slot (ADR-101): `TAG_NULL` / a missing key → null, else a
+                        // Nullable record slot (PERFORMANCE.md § Nullable record fields in sums): `TAG_NULL` / a missing key → null, else a
                         // fresh +1 sealed projection (released after the construct below).
                         let child = self.project_named_nullable_field(tagged, &rn, &rf);
                         fresh_records.push(child);

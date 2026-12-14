@@ -33,7 +33,7 @@ its place in the runner's domain.
 - **Precise types throughout** — named records (`Task`, `TaskResult`, `ExecResult`,
   `Config`, `RunReport`, `Summary`), a generic `Result<T, E>`, and unions; **no `Json`**
   in any of the example's own signatures.
-- **Mocking pure logic away from I/O** (`replace`, ADR-046) — `exec` and `getEnv` are
+- **Mocking pure logic away from I/O** (`replace`, ADR-036) — `exec` and `getEnv` are
   swapped for deterministic stubs in the tests, so concurrency, timeouts, retries and
   classification are all exercised hermetically (no real subprocesses, no host
   dependence). Pure data→text (`report.lin`) needs no mocking at all.

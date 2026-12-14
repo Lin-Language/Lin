@@ -49,7 +49,7 @@ type Emitter<T, S> = Worker<Msg<T>, S>
 ```
 
 An emitter handle from `emitter`: a worker handle, never a payload. Opaque and nominal, and
-parameterised by the event payload `T` and the accumulated state `S` (ADR-137), so `send`,
+parameterised by the event payload `T` and the accumulated state `S` (ADR-040), so `send`,
 `request` and `drain` check the payload against the emitter instead of accepting any value.
 (`Msg<T>` is the module-internal channel envelope.)
 

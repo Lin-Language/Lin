@@ -257,7 +257,7 @@ impl<'ctx> Codegen<'ctx> {
     /// type is `T | Null`) into a tagged LinArray* slot as `(TAG_RECORD, ptr)` / `(TAG_NULL, 0)`.
     /// The slot takes over the caller's +1 on the struct (the IR `Retain` emitted before MakeArray);
     /// no box shell is allocated. Reading it as a boxed `TaggedVal*` instead (the generic union path)
-    /// treats the struct header as a tag byte and stores garbage (ADR-095).
+    /// treats the struct header as a tag byte and stores garbage (PERFORMANCE.md § Nullable records).
     pub(crate) fn push_raw_nullable_record(&mut self, arr: BasicValueEnum<'ctx>, ptr: inkwell::values::PointerValue<'ctx>) {
         let i8_ty = self.context.i8_type();
         let i64_ty = self.context.i64_type();

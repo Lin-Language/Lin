@@ -1,4 +1,4 @@
-//! Copy records (`lin_ir::copy`, ADR-147): immutable all-scalar records and sums held by value.
+//! Copy records (`lin_ir::copy`, PERFORMANCE.md § Copy records): immutable all-scalar records and sums held by value.
 //!
 //! Each program in `tests/copy_records/` is run as built and with `LIN_NO_COPY=1` (every record a heap
 //! reference): both must print the expected output. `LIN_COPY_REPORT=1` then says which values the pass

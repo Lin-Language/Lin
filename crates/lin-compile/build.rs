@@ -4,7 +4,7 @@
 //!    runtime archive (lin-runtime + lin-common sources, their manifests, Cargo.lock). The bundled
 //!    link toolchain records the stamp of the `lin` it was built for (`<toolchain>/STAMP`, written
 //!    by `scripts/build-toolchain.sh` from `lin __toolchain-stamp`), and `lin` refuses a toolchain
-//!    whose musl runtime was built from different sources (ADR-089).
+//!    whose musl runtime was built from different sources (COMPILER.md § Bundled linker).
 //! 2. With the `embedded-lld` feature, compiles `src/lld_shim.cpp` against LLVM's lld (ELF driver)
 //!    so `lin` can link in-process with the SAME LLVM version it generates code with. Needs the
 //!    static lld libraries + headers (`liblld-22-dev` from apt.llvm.org) next to the LLVM that
