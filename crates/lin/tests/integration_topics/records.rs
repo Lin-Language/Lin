@@ -8707,8 +8707,7 @@ print(anyKids(ks))
     }
 }
 
-// A write through an alias of an anon param (a join of the param with itself) reaches the caller's record. A join
-// with a fresh record is a copy on master too (tracked with shared-storage views, #983).
+// A write through an alias of an anon param (a join of the param with itself) reaches the caller's record.
 #[test]
 fn test_write_through_param_alias_reaches_the_caller_record() {
     let src = r##"import { print } from "std/io"
@@ -8771,28 +8770,6 @@ print(toString(f5({ "b": 1, "a": "s" })))
     }
 }
 
-// A join of an anon param and a fresh record is a copy, as on master: a write through it does not reach the caller's
-// record. #983 (shared-storage views) is expected to flip this to aliasing.
-#[test]
-fn test_write_through_param_or_fresh_join_is_a_copy_until_shared_views() {
-    let src = r##"import { print } from "std/io"
-import { toString } from "std/string"
-val f = (o: { "b": Int32 }, c: Boolean): Int32 =>
-  val pick = if c then o else { "b": 99 }
-  pick["b"] = 100
-  o["b"]
-val w = { "b": 1, "a": "s" }
-print(f(w, true))
-print(toString(w))
-"##;
-    let expected = vec!["1", r#"{"b": 1, "a": "s"}"#];
-    assert_eq!(run(src), expected);
-    assert_eq!(run_rc_exact(src), expected);
-    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
-        assert_eq!(out, expected);
-    }
-}
-
 // #724 item 5: both slots of `[o, o]` returned from an anon-layout specialisation are the same record.
 #[test]
 fn test_anon_spec_array_of_the_same_record_shares_it() {
@@ -8811,6 +8788,125 @@ print(toString(h))
     let expected = vec![
         r#"[{"b": 7, "a": "s"}, {"b": 7, "a": "s"}]"#,
         r#"[{"b": 9, "a": "s"}, {"b": 2, "a": "t"}, {"b": 9, "a": "s"}]"#,
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// #983: a join of an anon param with a fresh record is held at the caller's layout, so a write through the join
+// reaches the caller's record when the param arm was taken, and only the fresh record's own fields exist when not.
+#[test]
+fn test_write_through_param_and_fresh_join_reaches_the_caller_record() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (o: { "b": Int32 }, c: Boolean): Int32 =>
+  val pick = if c then o else { "b": 5 }
+  pick["b"] = 100
+  o["b"]
+val w = { "b": 1, "a": "s" }
+print(f(w, true))
+print(toString(w))
+print(f(w, false))
+print(toString(w))
+val g = (o: { "b": Int32 }, c: Boolean) =>
+  val pick: { "b": Int32 } = if c then o else { "b": 5 }
+  pick["b"] = 7
+  pick
+val x = { "b": 1, "a": "s" }
+val r = g(x, true)
+r["b"] = 8
+print(toString(r))
+print(toString(x))
+val r2 = g(x, false)
+r2["b"] = 9
+print(toString(r2))
+print(toString(x))
+"##;
+    let expected = vec![
+        "100",
+        r#"{"b": 100, "a": "s"}"#,
+        "100",
+        r#"{"b": 100, "a": "s"}"#,
+        r#"{"b": 8, "a": "s"}"#,
+        r#"{"b": 8, "a": "s"}"#,
+        r#"{"b": 9}"#,
+        r#"{"b": 8, "a": "s"}"#,
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// #983: a write through a slot of an array an anon-layout specialisation returns reaches the caller's record and
+// every other slot holding it, and a fresh record beside it prints only its own fields.
+#[test]
+fn test_write_through_result_array_slot_reaches_the_caller_record() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+val mk = (o: { "b": Int32 }) => [o, o]
+val mix = (o: { "b": Int32 }) =>
+  val z: { "b": Int32 } = { "b": 3 }
+  [o, z, o]
+val lit = (o: { "b": Int32 }) => [{ "b": 4 }, o]
+val w = { "b": 1, "a": "s" }
+val g = mk(w)
+g[0]["b"] = 7
+print(toString(g))
+print(toString(w))
+val m = mix(w)
+m[2]["b"] = 8
+m[1]["b"] = 9
+print(toString(m))
+print(toString(w))
+val l = lit(w)
+l[1]["b"] = 5
+print(toString(l))
+print(toString(w))
+"##;
+    let expected = vec![
+        r#"[{"b": 7, "a": "s"}, {"b": 7, "a": "s"}]"#,
+        r#"{"b": 7, "a": "s"}"#,
+        r#"[{"b": 8, "a": "s"}, {"b": 9}, {"b": 8, "a": "s"}]"#,
+        r#"{"b": 8, "a": "s"}"#,
+        r#"[{"b": 4}, {"b": 5, "a": "s"}]"#,
+        r#"{"b": 5, "a": "s"}"#,
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// #983: the same inside a function body (a block-local binding), and a write through the record a specialisation
+// returns unchanged reaches the caller's record.
+#[test]
+fn test_write_through_returned_param_reaches_the_caller_record() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+val id = (o: { "b": Int32 }) => o
+val mk = (o: { "b": Int32 }) => [o, o]
+val t = (): String =>
+  val w = { "b": 1, "a": "s" }
+  val r = id(w)
+  r["b"] = 100
+  val g = mk(w)
+  g[1]["b"] = 101
+  "${toString(w)}${toString(g)}"
+print(t())
+val w = { "b": 1, "a": "s" }
+val r = id(w)
+r["b"] = 100
+print(toString(w))
+"##;
+    let expected = vec![
+        r#"{"b": 101, "a": "s"}[{"b": 101, "a": "s"}, {"b": 101, "a": "s"}]"#,
+        r#"{"b": 100, "a": "s"}"#,
     ];
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
