@@ -3,13 +3,15 @@ import { readStream, collect, readText, writeStream, drain } from "std/stream"
 import { gzip, gunzip, deflate, inflate } from "std/compress"
 import { writeFile, readFile, writeFileBytes } from "std/fs"
 import { length } from "std/array"
+import { pid } from "std/process"
 
+// Paths carry the pid so concurrent test processes never share fixture files.
 // Each test writes a plaintext fixture, compresses a stream over it to disk (as raw bytes), then
 // decompresses the on-disk compressed file back through a stream and asserts the round-trip.
 // Streams are affine (single-use), so a fresh stream is opened per stage.
-val plain = "/tmp/lin_compress_plain.txt"
-val gzPath = "/tmp/lin_compress_out.gz"
-val dfPath = "/tmp/lin_compress_out.deflate"
+val plain = "/tmp/lin_compress_plain.txt.${pid()}"
+val gzPath = "/tmp/lin_compress_out.gz.${pid()}"
+val dfPath = "/tmp/lin_compress_out.deflate.${pid()}"
 
 // `collect` / `readText` return `X | Error`; unwrap the success arm (Error stands in as a sentinel).
 val unwrapStr = (r: String | Error): String =>
