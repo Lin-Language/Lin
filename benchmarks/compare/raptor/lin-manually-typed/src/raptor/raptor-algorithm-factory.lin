@@ -10,7 +10,7 @@ import { makeRouteScannerFactory } from "./route-scanner"
 import { frozen } from "std/async"
 import { join } from "std/string"
 import { length, push, sort, arrayAllocateFilled } from "std/array"
-import { for, range, filter, some, map } from "std/iter"
+import { for, range, filter, some, map, while } from "std/iter"
 import { toUInt8, toUInt32, toInt32 } from "std/number"
 
 // Default interchange (transfer) time at a stop, in seconds.
@@ -81,21 +81,35 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
       )
       .join(",")
 
-  // Arrival time at a trip's final stop.
-  val finalArrivalOf = (stopTimes: StopTime[]): Time =>
-    stopTimes[stopTimes.length() - 1]["arrivalTime"]
+  // A trip overtakes a route when it calls earlier than the latest trip on it at any call. Raptor walks
+  // a route's trips backwards and stops at the first that departs too early, which is only sound if the
+  // trips are ordered at every call rather than just the last, so an overtaking trip goes on a route of
+  // its own. Trips are added in departure order, so the trip added last is the latest at every call.
+  val overtakes = (latest: StopTime[], calls: StopTime[]): Boolean =>
+    range(0, calls.length()).some(p =>
+      calls[p]["arrivalTime"] < latest[p]["arrivalTime"] || calls[p]["departureTime"] < latest[p]["departureTime"]
+    )
 
-  // The route key a trip belongs to. A trip that reaches its final stop EARLIER than an existing
-  // trip on the base route would overtake it, so it is split onto a distinct "overtakes" route.
-  val resolveRouteKey = (routeKey: String, stopTimes: StopTime[]): String =>
-    val existingId = routeIndexOf[routeKey]
-    if existingId == null then
-      routeKey
-    else
-      val existingTrips = tripsByRoute[existingId] ?? []
-      val finalArrival = finalArrivalOf(stopTimes)
-      val overtakes = existingTrips.some(t => finalArrival < finalArrivalOf(t["stopTimes"]))
-      if overtakes then "${routeKey}overtakes" else routeKey
+  // The route key a trip belongs to: the first route of its signature that it does not overtake. A
+  // signature carries as many routes as it needs, keyed by their position among the signature's routes.
+  val resolveRouteKey = (signature: String, stopTimes: StopTime[]): String =>
+    var order = 0
+    var routeKey = "${signature}#0"
+
+    while(() =>
+      val existingId = routeIndexOf[routeKey]
+      if existingId == null then
+        false
+      else
+        val existingTrips = tripsByRoute[existingId] ?? []
+        val overtaken = overtakes(existingTrips[existingTrips.length() - 1]["stopTimes"], stopTimes)
+        if overtaken then
+          order = order + 1
+          routeKey = "${signature}#${order}"
+        overtaken
+    )
+
+    routeKey
 
   // Build a fresh route's auxiliary indexes: stop→position (first position wins if a stop repeats),
   // each stop's transfers/interchange, and the stop→routes inverse index.

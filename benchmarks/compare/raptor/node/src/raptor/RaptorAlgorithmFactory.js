@@ -5,7 +5,21 @@ import { getDateNumber } from "../query/DateUtil.js";
 import { ScanResultsFactory } from "./ScanResultsFactory.js";
 
 const DEFAULT_INTERCHANGE_TIME = 0;
-const OVERTAKING_ROUTE_SUFFIX = "_OVR";
+
+/**
+ * A trip overtakes a route when it calls earlier than the latest trip on it at any call. Raptor walks a
+ * route's trips backwards and stops at the first that departs too early, which is only sound if the
+ * trips are ordered at every call, so an overtaking trip goes on a route of its own. Trips are added in
+ * departure order, so the trip added last is the latest at every call.
+ */
+function overtakes(latest, stopTimes) {
+  for (let p = 0; p < stopTimes.length; p++) {
+    if (stopTimes[p].arrivalTime < latest[p].arrivalTime || stopTimes[p].departureTime < latest[p].departureTime) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Prepares GTFS data for the raptor algorithm.
@@ -67,13 +81,14 @@ export class RaptorAlgorithmFactory {
     const numStops = stopNames.length;
 
     // --- Pass 1: group trips by route signature, assign integer route ids ---
-    const routeSigToId = new Map();  // signature -> int
+    const routeSigToIds = new Map(); // signature -> int[] (one route per overtaking order)
     const routeSigs = [];            // int -> signature string (for dedup)
 
     // Per-route accumulators (keyed by int route id)
     const routeNumStops = [];        // int route id -> numStops
     const routeTripsList = [];       // int route id -> Trip[] (in departure order)
     const routeStopSeq = [];         // int route id -> int[] stop sequence
+    const routeLatest = [];          // int route id -> stopTimes of the last trip added to it
     // Per-stop: set of int route ids (for pickUp stops)
     const stopRouteSet = [];
     for (let i = 0; i < numStops; i++) stopRouteSet.push(new Set());
@@ -87,29 +102,23 @@ export class RaptorAlgorithmFactory {
       const parts = trip.stopTimes.map(s =>
         internStop(s.stop) + "," + (s.pickUp ? 1 : 0) + "," + (s.dropOff ? 1 : 0)
       );
-      let sig = parts.join("|");
+      const sig = parts.join("|");
 
-      // Check overtaking
-      const existingId = routeSigToId.get(sig);
-      if (existingId !== undefined) {
-        // Check if this trip overtakes any already-assigned trip
-        const lastArrA = trip.stopTimes[trip.stopTimes.length - 1].arrivalTime;
-        for (const t of routeTripsList[existingId]) {
-          const lastArrB = t.stopTimes[t.stopTimes.length - 1].arrivalTime;
-          if (lastArrA < lastArrB) {
-            sig = sig + OVERTAKING_ROUTE_SUFFIX;
-            break;
-          }
-        }
+      // A signature can carry several routes: a trip joins the first one it does not overtake at any call
+      let candidates = routeSigToIds.get(sig);
+      if (candidates === undefined) {
+        candidates = [];
+        routeSigToIds.set(sig, candidates);
       }
 
-      let id = routeSigToId.get(sig);
+      let id = candidates.find(r => !overtakes(routeLatest[r], trip.stopTimes));
       if (id === undefined) {
         id = routeSigs.length;
-        routeSigToId.set(sig, id);
+        candidates.push(id);
         routeSigs.push(sig);
         routeNumStops.push(trip.stopTimes.length);
         routeTripsList.push([]);
+        routeLatest.push(trip.stopTimes);
         const stopSeq = trip.stopTimes.map(s => internStop(s.stop));
         routeStopSeq.push(stopSeq);
         const posMap = new Map();
@@ -124,6 +133,7 @@ export class RaptorAlgorithmFactory {
         }
       }
 
+      routeLatest[id] = trip.stopTimes;
       routeTripsList[id].push(trip);
       return id;
     }
@@ -209,8 +219,8 @@ export class RaptorAlgorithmFactory {
     }
 
     // --- Build transfers with integer indices ---
-    // transfersArr[stopIdx] = [{destIdx, duration, startTime, endTime, origin, destination}]
-    // We keep origin/destination strings for journey reconstruction but add int dest index.
+    // transfersArr[stopIdx] = [{destIdx, duration, startTime, endTime, leg}]
+    // `leg` is the feed's transfer, which is what a journey returns.
     const transfersArr = new Array(numStops).fill(null).map(() => []);
     for (const fromStop of Object.keys(transfers)) {
       const fromIdx = stopIndexOf.get(fromStop);
@@ -223,8 +233,7 @@ export class RaptorAlgorithmFactory {
           duration: t.duration,
           startTime: t.startTime,
           endTime: t.endTime,
-          origin: t.origin,
-          destination: t.destination,
+          leg: t,
         });
       }
     }

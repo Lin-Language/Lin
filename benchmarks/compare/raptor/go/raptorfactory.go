@@ -1,8 +1,22 @@
 package raptor
 
-import "sort"
+import (
+	"fmt"
+	"sort"
+)
 
-const overtakingRouteSuffix = "overtakes"
+// overtakes reports whether trip calls earlier than the latest trip on a route at any call. Raptor walks
+// a route's trips backwards and stops at the first that departs too early, which is only sound if the
+// trips are ordered at every call rather than just the last, so an overtaking trip goes on a route of its
+// own. Trips are added in departure order, so the trip added last is the latest at every call.
+func overtakes(latest, trip *Trip) bool {
+	for p, st := range trip.StopTimes {
+		if st.ArrivalTime < latest.StopTimes[p].ArrivalTime || st.DepartureTime < latest.StopTimes[p].DepartureTime {
+			return true
+		}
+	}
+	return false
+}
 
 // CreateRaptorAlgorithm prepares GTFS data for the algorithm. If date is
 // non-nil, trips are pre-filtered to those running on that date.
@@ -54,7 +68,8 @@ func CreateRaptorAlgorithm(trips []*Trip, transfers TransfersByOrigin, interchan
 		trips []*Trip
 	}
 	var routeList []*routeBuild
-	routeMap := map[RouteID]*routeBuild{}
+	// A signature can carry several routes: a trip joins the first one it does not overtake at any call.
+	routesBySig := map[RouteID][]*routeBuild{}
 
 	// Insertion-ordered useful stops (mirrors original usefulTransfersOrder).
 	usefulStopSeen := map[uint32]bool{}
@@ -67,9 +82,6 @@ func CreateRaptorAlgorithm(trips []*Trip, transfers TransfersByOrigin, interchan
 		}
 	}
 
-	// Track overtaking: tripsByRoute for the overtake check (temporary map).
-	tripsByRouteSig := map[RouteID][]*Trip{}
-
 	for _, trip := range sorted {
 		// Intern all stops on this trip.
 		for _, s := range trip.StopTimes {
@@ -78,27 +90,22 @@ func CreateRaptorAlgorithm(trips []*Trip, transfers TransfersByOrigin, interchan
 
 		// Build route signature.
 		sig := routeSig(trip)
-		routeId := sig
 
-		// Overtaking check (same as original).
-		arrivalTimeA := trip.StopTimes[len(trip.StopTimes)-1].ArrivalTime
-		for _, t := range tripsByRouteSig[routeId] {
-			arrivalTimeB := t.StopTimes[len(t.StopTimes)-1].ArrivalTime
-			if arrivalTimeA < arrivalTimeB {
-				routeId = sig + overtakingRouteSuffix
+		var rb *routeBuild
+		for _, candidate := range routesBySig[sig] {
+			if !overtakes(candidate.trips[len(candidate.trips)-1], trip) {
+				rb = candidate
 				break
 			}
 		}
-		tripsByRouteSig[sig] = append(tripsByRouteSig[sig], trip)
-
-		rb := routeMap[routeId]
 		if rb == nil {
+			routeId := fmt.Sprintf("%s#%d", sig, len(routesBySig[sig]))
 			rb = &routeBuild{sig: routeId}
 			// Build path (stop strings for this route).
 			for _, s := range trip.StopTimes {
 				rb.path = append(rb.path, s.Stop)
 			}
-			routeMap[routeId] = rb
+			routesBySig[sig] = append(routesBySig[sig], rb)
 			routeList = append(routeList, rb)
 			routeIndexOf[routeId] = uint32(len(routeList) - 1)
 

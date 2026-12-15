@@ -3,7 +3,7 @@ import { DayOfWeek, DateNumber } from "../gtfs/date"
 import { QueueFactory, getQueue } from "./queue-factory"
 import { RouteScanner, RouteScannerFactory, getTrip } from "./route-scanner"
 import { Arrivals, ConnectionIndex, ScanResults, createScanResults, addRound, previousArrival, setTrip, setTransfer, bestArrival, getMarkedStops, finalize } from "./scan-results"
-import { RouteIntId, RoutePosition, Timetable, arrivalTime, isDropOff } from "./timetable"
+import { RouteIntId, RoutePosition, Timetable, arrivalTime, isDropOff, isPickUp } from "./timetable"
 import { keys } from "std/object"
 import { length } from "std/array"
 import { while, range, for } from "std/iter"
@@ -69,6 +69,9 @@ val scanRoutes = (raptor: RaptorAlgorithm, results: ScanResults, routeScanner: R
     val interchange = tt["stops"]["interchange"]
     val stopTimes = tt["trips"]["stopTimes"]
 
+    // the scan position is only valid within one traversal of a route
+    routeScanner["routeScanPosition"][routeId.toInt32()] = -1
+
     range(boardingPointIndex, numStops).for(pi =>
       val pos = pi.toUInt8()
       val stopPi = routeStops[routeStopsBase + pi]
@@ -81,12 +84,12 @@ val scanRoutes = (raptor: RaptorAlgorithm, results: ScanResults, routeScanner: R
 
         if stopTimes.isDropOff(sti) && arrival < bestArrivals[stopPi] then
           results.setTrip(stopPi, arrival, routeId, tripIdx.toUInt32(), boardingPoint, pos)
-        else if prevArrival != 0 && prevArrival < arrival then
+        else if stopTimes.isPickUp(sti) && prevArrival != 0 && prevArrival < arrival then
           val newIdx = routeScanner.getTrip(tt, routeId, pos, prevArrival)
           if newIdx >= 0 then
             tripIdx = newIdx
             boardingPoint = pos
-      else if prevArrival != 0 then
+      else if prevArrival != 0 && stopTimes.isPickUp(stopTimesBase + pos.toUInt32()) then
         val newIdx = routeScanner.getTrip(tt, routeId, pos, prevArrival)
         if newIdx >= 0 then
           tripIdx = newIdx

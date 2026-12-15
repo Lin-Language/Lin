@@ -342,4 +342,68 @@ func TestDepartAfterQuery(t *testing.T) {
 			t.Fatalf("arrival = %d, want %d", result[0].ArrivalTime, 86400+3700+3600)
 		}
 	})
+
+	t.Run("does not board at a stop the route only sets down at", func(t *testing.T) {
+		trips := []*Trip{
+			// B is set down only, so the only way onto this route is at A
+			tripOf(st("A", nil, p(600)), st("B", p(700), nil), st("C", p(800), nil)),
+			tripOf(st("X", nil, p(800)), st("A", p(900), nil)),
+			tripOf(st("X", nil, p(810)), st("B", p(950), nil)),
+			tripOf(st("A", nil, p(1000)), st("B", p(1100), nil), st("C", p(1200), nil)),
+		}
+		result := plan(trips, nil, nil, "X", "C", "2018-10-16", 700, 0)
+		// reaching B at 950 must not let the journey join the 1000 from A there, it has to board at A
+		expected := []Journey{
+			j([]StopTime{st("X", nil, p(800)), st("A", p(900), nil)},
+				[]StopTime{st("A", nil, p(1000)), st("B", p(1100), nil), st("C", p(1200), nil)}),
+		}
+		assertJourneys(t, result, expected)
+	})
+
+	t.Run("separates a trip that overtakes at an intermediate call but not at the last", func(t *testing.T) {
+		trips := []*Trip{
+			tripOf(st("A", nil, p(1000)), st("B", p(1500), p(1600)), st("C", p(2000), nil)),
+			// reaches B first, but is caught up with again by C
+			tripOf(st("A", nil, p(1100)), st("B", p(1200), p(1300)), st("C", p(2100), nil)),
+		}
+		result := plan(trips, nil, nil, "A", "B", "2018-10-16", 900, 0)
+		expected := []Journey{
+			j([]StopTime{st("A", nil, p(1100)), st("B", p(1200), p(1300))}),
+		}
+		assertJourneys(t, result, expected)
+	})
+
+	t.Run("separates every overtaking trip, not just the first", func(t *testing.T) {
+		trips := []*Trip{
+			tripOf(st("A", nil, p(1000)), st("B", p(4000), nil)),
+			tripOf(st("A", nil, p(2000)), st("B", p(3500), nil)),
+			tripOf(st("A", nil, p(3000)), st("B", p(3200), nil)),
+		}
+		result := plan(trips, nil, nil, "A", "B", "2018-10-16", 900, 0)
+		expected := []Journey{
+			j([]StopTime{st("A", nil, p(3000)), st("B", p(3200), nil)}),
+		}
+		assertJourneys(t, result, expected)
+	})
+
+	t.Run("finds a trip when a route is traversed again from an earlier stop", func(t *testing.T) {
+		trips := []*Trip{
+			tripOf(st("A", nil, p(900)), st("M", p(915), p(915)), st("B", p(930), p(930)), st("C", p(1000), nil)),
+			tripOf(st("A", nil, p(1000)), st("M", p(1015), p(1015)), st("B", p(1030), p(1030)), st("C", p(1100), nil)),
+			tripOf(st("A", nil, p(1100)), st("M", p(1115), p(1115)), st("B", p(1130), p(1130)), st("C", p(1200), nil)),
+			// reaches B, so the route above is first traversed from B, boarding its second trip
+			tripOf(st("O", nil, p(1000)), st("B", p(1015), nil)),
+			// reaches A from B, so the route is traversed again from A a round later, where only its
+			// third trip can be caught. A scan position carried over from the traversal at B starts
+			// below that trip and finds nothing
+			tripOf(st("B", nil, p(1020)), st("A", p(1040), nil)),
+		}
+		result := plan(trips, nil, nil, "O", "M", "2018-10-16", 900, 0)
+		expected := []Journey{
+			j([]StopTime{st("O", nil, p(1000)), st("B", p(1015), nil)},
+				[]StopTime{st("B", nil, p(1020)), st("A", p(1040), nil)},
+				[]StopTime{st("A", nil, p(1100)), st("M", p(1115), p(1115))}),
+		}
+		assertJourneys(t, result, expected)
+	})
 }

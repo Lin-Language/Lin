@@ -593,4 +593,88 @@ describe("DepartAfterQuery", () => {
 
     expect(result[0].arrivalTime).toBe(86400 + 3700 + 3600);
   });
+
+  it("does not board at a stop the route only sets down at", () => {
+    const trips = [
+      // B is set down only, so the only way onto this route is at A
+      t(st("A", null, 600), st("B", 700, null), st("C", 800, null)),
+      t(st("X", null, 800), st("A", 900, null)),
+      t(st("X", null, 810), st("B", 950, null)),
+      t(st("A", null, 1000), st("B", 1100, null), st("C", 1200, null))
+    ];
+
+    const raptor = RaptorAlgorithmFactory.create(trips, {}, {});
+    const query = new DepartAfterQuery(raptor, journeyFactory);
+    const result = query.plan("X", "C", new Date("2018-10-16"), 700);
+
+    setDefaultTrip(result);
+
+    // reaching B at 950 must not let the journey join the 1000 from A there, it has to board at A
+    expect(result).toEqual([
+      j(
+        [st("X", null, 800), st("A", 900, null)],
+        [st("A", null, 1000), st("B", 1100, null), st("C", 1200, null)]
+      )
+    ]);
+  });
+
+  it("separates a trip that overtakes at an intermediate call but not at the last", () => {
+    const trips = [
+      t(st("A", null, 1000), st("B", 1500, 1600), st("C", 2000, null)),
+      // reaches B first, but is caught up with again by C
+      t(st("A", null, 1100), st("B", 1200, 1300), st("C", 2100, null))
+    ];
+
+    const raptor = RaptorAlgorithmFactory.create(trips, {}, {});
+    const query = new DepartAfterQuery(raptor, journeyFactory);
+    const result = query.plan("A", "B", new Date("2018-10-16"), 900);
+
+    setDefaultTrip(result);
+
+    expect(result).toEqual([j([st("A", null, 1100), st("B", 1200, 1300)])]);
+  });
+
+  it("separates every overtaking trip, not just the first", () => {
+    const trips = [
+      t(st("A", null, 1000), st("B", 4000, null)),
+      t(st("A", null, 2000), st("B", 3500, null)),
+      t(st("A", null, 3000), st("B", 3200, null))
+    ];
+
+    const raptor = RaptorAlgorithmFactory.create(trips, {}, {});
+    const query = new DepartAfterQuery(raptor, journeyFactory);
+    const result = query.plan("A", "B", new Date("2018-10-16"), 900);
+
+    setDefaultTrip(result);
+
+    expect(result).toEqual([j([st("A", null, 3000), st("B", 3200, null)])]);
+  });
+
+  it("finds a trip when a route is traversed again from an earlier stop", () => {
+    const trips = [
+      t(st("A", null, 900), st("M", 915, 915), st("B", 930, 930), st("C", 1000, null)),
+      t(st("A", null, 1000), st("M", 1015, 1015), st("B", 1030, 1030), st("C", 1100, null)),
+      t(st("A", null, 1100), st("M", 1115, 1115), st("B", 1130, 1130), st("C", 1200, null)),
+      // reaches B, so the route above is first traversed from B, boarding its second trip
+      t(st("O", null, 1000), st("B", 1015, null)),
+      // reaches A from B, so the route is traversed again from A a round later, where only its
+      // third trip can be caught. A scan position carried over from the traversal at B starts
+      // below that trip and finds nothing
+      t(st("B", null, 1020), st("A", 1040, null))
+    ];
+
+    const raptor = RaptorAlgorithmFactory.create(trips, {}, {});
+    const query = new DepartAfterQuery(raptor, journeyFactory);
+    const result = query.plan("O", "M", new Date("2018-10-16"), 900);
+
+    setDefaultTrip(result);
+
+    expect(result).toEqual([
+      j(
+        [st("O", null, 1000), st("B", 1015, null)],
+        [st("B", null, 1020), st("A", 1040, null)],
+        [st("A", null, 1100), st("M", 1115, 1115)]
+      )
+    ]);
+  });
 });

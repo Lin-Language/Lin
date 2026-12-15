@@ -1113,6 +1113,95 @@ mod depart_after_query_spec {
 
         assert_eq!(result[0].arrival_time, 86400 + 3700 + 3600);
     }
+
+    fn plan(trips: Vec<Rc<Trip>>, origin: &str, destination: &str, time: Time) -> Vec<Journey> {
+        plan_depart_after(
+            trips,
+            empty_transfers(),
+            empty_interchange(),
+            origin,
+            destination,
+            "2018-10-16",
+            time,
+            3,
+        )
+    }
+
+    #[test]
+    fn does_not_board_at_a_stop_the_route_only_sets_down_at() {
+        let trips = trips(vec![
+            // B is set down only, so the only way onto this route is at A
+            t(vec![s("A", N, some(600)), s("B", some(700), N), s("C", some(800), N)]),
+            t(vec![s("X", N, some(800)), s("A", some(900), N)]),
+            t(vec![s("X", N, some(810)), s("B", some(950), N)]),
+            t(vec![s("A", N, some(1000)), s("B", some(1100), N), s("C", some(1200), N)]),
+        ]);
+
+        let result = plan(trips, "X", "C", 700);
+
+        // reaching B at 950 must not let the journey join the 1000 from A there, it has to board at A
+        let expected = vec![j(vec![
+            ST(vec![s("X", N, some(800)), s("A", some(900), N)]),
+            ST(vec![s("A", N, some(1000)), s("B", some(1100), N), s("C", some(1200), N)]),
+        ])];
+
+        assert_journeys_eq(&result, &expected);
+    }
+
+    #[test]
+    fn separates_a_trip_that_overtakes_at_an_intermediate_call_but_not_at_the_last() {
+        let trips = trips(vec![
+            t(vec![s("A", N, some(1000)), s("B", some(1500), some(1600)), s("C", some(2000), N)]),
+            // reaches B first, but is caught up with again by C
+            t(vec![s("A", N, some(1100)), s("B", some(1200), some(1300)), s("C", some(2100), N)]),
+        ]);
+
+        let result = plan(trips, "A", "B", 900);
+
+        let expected = vec![j(vec![ST(vec![s("A", N, some(1100)), s("B", some(1200), some(1300))])])];
+
+        assert_journeys_eq(&result, &expected);
+    }
+
+    #[test]
+    fn separates_every_overtaking_trip_not_just_the_first() {
+        let trips = trips(vec![
+            t(vec![s("A", N, some(1000)), s("B", some(4000), N)]),
+            t(vec![s("A", N, some(2000)), s("B", some(3500), N)]),
+            t(vec![s("A", N, some(3000)), s("B", some(3200), N)]),
+        ]);
+
+        let result = plan(trips, "A", "B", 900);
+
+        let expected = vec![j(vec![ST(vec![s("A", N, some(3000)), s("B", some(3200), N)])])];
+
+        assert_journeys_eq(&result, &expected);
+    }
+
+    #[test]
+    fn finds_a_trip_when_a_route_is_traversed_again_from_an_earlier_stop() {
+        let trips = trips(vec![
+            t(vec![s("A", N, some(900)), s("M", some(915), some(915)), s("B", some(930), some(930)), s("C", some(1000), N)]),
+            t(vec![s("A", N, some(1000)), s("M", some(1015), some(1015)), s("B", some(1030), some(1030)), s("C", some(1100), N)]),
+            t(vec![s("A", N, some(1100)), s("M", some(1115), some(1115)), s("B", some(1130), some(1130)), s("C", some(1200), N)]),
+            // reaches B, so the route above is first traversed from B, boarding its second trip
+            t(vec![s("O", N, some(1000)), s("B", some(1015), N)]),
+            // reaches A from B, so the route is traversed again from A a round later, where only its
+            // third trip can be caught. A scan position carried over from the traversal at B starts
+            // below that trip and finds nothing
+            t(vec![s("B", N, some(1020)), s("A", some(1040), N)]),
+        ]);
+
+        let result = plan(trips, "O", "M", 900);
+
+        let expected = vec![j(vec![
+            ST(vec![s("O", N, some(1000)), s("B", some(1015), N)]),
+            ST(vec![s("B", N, some(1020)), s("A", some(1040), N)]),
+            ST(vec![s("A", N, some(1100)), s("M", some(1115), some(1115))]),
+        ])];
+
+        assert_journeys_eq(&result, &expected);
+    }
 }
 
 // ===========================================================================
@@ -1145,6 +1234,47 @@ mod group_station_spec {
         let mut result = query.plan(&origins, &destinations, UtcDate::parse(date), time);
         set_default_trip(&mut result);
         result
+    }
+
+    #[test]
+    fn returns_no_results_for_a_destination_the_feed_has_no_stop_for() {
+        let trips = vec![t(vec![
+            s("A", N, some(1000)),
+            s("B", some(1030), some(1035)),
+            s("C", some(1100), N),
+        ])];
+
+        assert_journeys_eq(&plan_group(trips, &["A"], &["Z"], "2019-04-18", 900), &[]);
+    }
+
+    #[test]
+    fn still_plans_to_the_destinations_the_feed_does_have() {
+        let trips = vec![t(vec![
+            s("A", N, some(1000)),
+            s("B", some(1030), some(1035)),
+            s("C", some(1100), N),
+        ])];
+
+        let result = plan_group(trips, &["A"], &["Z", "C"], "2019-04-18", 900);
+
+        let expected = vec![j(vec![ST(vec![
+            s("A", N, some(1000)),
+            s("B", some(1030), some(1035)),
+            s("C", some(1100), N),
+        ])])];
+
+        assert_journeys_eq(&result, &expected);
+    }
+
+    #[test]
+    fn returns_no_results_for_an_origin_the_feed_has_no_stop_for() {
+        let trips = vec![t(vec![
+            s("A", N, some(1000)),
+            s("B", some(1030), some(1035)),
+            s("C", some(1100), N),
+        ])];
+
+        assert_journeys_eq(&plan_group(trips, &["Z"], &["C"], "2019-04-18", 900), &[]);
     }
 
     #[test]
