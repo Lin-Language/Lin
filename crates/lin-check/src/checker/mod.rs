@@ -938,8 +938,7 @@ impl Checker {
     /// a function type with an `AnyVal` crossing in its signature is expected (#552). Trusted stdlib code
     /// declares its own dynamic signatures and is exempt.
     pub(crate) fn function_value_crosses_anyval(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
-        matches!(expr, Expr::Ident(..) | Expr::Index { .. })
-            && !self.lenient_json
+        !self.lenient_json
             && crate::compat::function_signature_anyval_crossing(value, target, Some(&self.env))
     }
 

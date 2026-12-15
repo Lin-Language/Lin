@@ -3389,3 +3389,32 @@ print(f({ "k": "a", "x": 5 }))
 "#);
     assert_eq!(out, vec!["5"]);
 }
+
+// #552: a lambda is checked against the return type its context fixes, instead of leaving a deferred `AnyVal`
+// return that the caller reads as the concrete type; a lambda over a dynamic value is rejected there.
+#[test]
+fn test_lambda_dynamic_body_is_checked_against_the_expected_return() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val toAny = (s: String): AnyVal => s
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+print(apply(x => toAny("notint")) * 2)
+"#);
+    assert!(err.contains("(Int32) => AnyVal, expected (Int32) => Int32"), "{err}");
+    let router = run_expect_err(r#"import { print } from "std/io"
+val router = (r: AnyVal): AnyVal => r
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+print(apply(router))
+"#);
+    assert!(router.contains("expected (Int32) => Int32"), "{router}");
+    let ok = run(r#"import { print } from "std/io"
+val toAny = (s: String): AnyVal => s
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+val dyn = (h: (AnyVal) => AnyVal): AnyVal => h(2)
+print(apply(x => x + 1))
+print(dyn(x => x))
+print(apply(x => match toAny("5")
+  is Int32 => 5
+  else => 0))
+"#);
+    assert_eq!(ok, vec!["2", "2", "0"]);
+}

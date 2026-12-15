@@ -119,12 +119,18 @@ join that set. Code that must carry handles or functions uses generics or unions
   the caller. Type the array at its source to share it.
 - **A generic parameter** given an `AnyVal` binds its still-unbound type parameters to `AnyVal`.
 
-**Still unchecked (#552).** An `AnyVal` passed to a union-typed slot (`Int32 | String`) is not tested against
-the union's members. A boxed-element container (`String[]`, `{ String: V }`, a record field) is checked for its
-own kind, not its elements' kinds (flat scalar arrays are converted element by element). No checking wrapper is
-built around a function value, in either direction: a `(Int32) => AnyVal` is accepted as a `(Int32) => Int32`; a
-`(Int32) => Int32` is accepted as an `(AnyVal) => Int32` and reads the box it is passed as an integer; an
-`(AnyVal) => AnyVal` is accepted where any function of the same arity is expected. A closure declared to return an
+**Checked at the boundary (#552).** An `AnyVal` passed to a union-typed slot (`Int32 | String`) is tested against the
+kinds of the union's members when it crosses (kind only: an integer member does not check width). A union made only of
+records is not tested, since the conversion into the record representation reads the discriminant itself. A function
+value is not wrapped, so a function whose signature has an `AnyVal` crossing is rejected where it meets a concrete
+function type: a `(Int32) => AnyVal` (or a lambda whose body is `AnyVal`) is not a `(Int32) => Int32`, and a
+`(Int32) => Int32` is not an `(AnyVal) => Int32`. This includes an all-`AnyVal` `(AnyVal) => AnyVal` handler: type the
+receiving API with the `AnyVal` signature it accepts. A lambda written directly against a concrete return type is
+checked by the runtime unbox of its body instead.
+
+**Still unchecked (#552).** A boxed-element container (`String[]`, `{ String: V }`, a record field) is checked for its
+own kind, not its elements' kinds (flat scalar arrays are converted element by element). A function value nested in a
+literal (an array or record of functions) is not checked against its element signature. A closure declared to return an
 array, record or map whose body is an `AnyVal` is not checked either. Decode with
 `T.fromJson(v)` when the shape is not known.
 

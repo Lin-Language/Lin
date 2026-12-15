@@ -1657,8 +1657,7 @@ impl Checker {
                     {
                         continue;
                     }
-                    let std_callee = matches!(func, Expr::Ident(n, _) if self.import_origins.get(n).is_some_and(|(m, _)| m.starts_with("std/")));
-                    if !self.fresh_arg_compatible_in(&args[i], &arg_ty, param_ty, !std_callee) {
+                    if !self.fresh_arg_compatible(&args[i], &arg_ty, param_ty) {
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /
                         // `Array(Never)`, the real issue is that the type cannot be inferred —

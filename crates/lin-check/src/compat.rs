@@ -530,9 +530,7 @@ pub fn function_signature_anyval_crossing(value: &Type, target: &Type, env: Opti
             if *opaque {
                 return false;
             }
-            let dynamic_params = vp.iter().all(|t| t.is_any_val());
-            anyval_into_concrete(vr, tr, env)
-                || (!dynamic_params && vp.iter().zip(tp.iter()).any(|(v, t)| anyval_into_concrete(t, v, env)))
+            anyval_into_concrete(vr, tr, env) || vp.iter().zip(tp.iter()).any(|(v, t)| anyval_into_concrete(t, v, env))
         }
         _ => false,
     }

@@ -690,6 +690,8 @@ Generic type application also uses angle brackets.
 type ParseInt32Result = Result<Int32, String>
 ```
 
+**A generic function as a value.** A bare generic function used as a value takes its type from the context that fixes it: an annotated binding (`val p: (Int32) => Boolean = isError`, also inside nested function bodies and lambdas), an argument, a declared return. With no such context (`[isNull, isError]`, `if c then isError else isNull`, unannotated) there is nothing to instantiate it at, and `lin check` rejects it; annotate the target (`val fs: ((AnyVal) => Boolean)[] = [...]`) or call it directly.
+
 **Inferring a type parameter inside a union.** When a parameter's type is a union of a type variable and concrete members (`T | Null`, `T | Error`, `(T | Null)[]`) and the argument is a union, the concrete members the two share cancel first and the variable binds the rest (ADR-017): `compact<T>(arr: (T | Null)[]): T[]` applied to an `(Int32 | Null)[]` binds `T = Int32`, and `<T>(x: T | String): T` applied to an `Int32 | String` binds `T = Int32`. With nothing shared, the variable binds the whole argument type.
 
 **A generic function body must be valid for every instantiation (ADR-022, #508).** Inside its own
@@ -767,6 +769,7 @@ Concretely:
 - **Narrowing an `AnyVal` to a flat-array parameter** (`Int32[]`, `UInt8[]`, `Float64[]`, ...) aliases the original array only when its runtime element representation already matches the parameter. Otherwise (for example a parsed `[1, 2, 3]`, or an array of another numeric kind) the callee receives a **converted copy**, so its mutations (`push`, element stores, filling a buffer) do not propagate to the caller (ADR-009). To mutate a shared array, type it at its source, or use an `AnyVal[]` or generic `<T>` parameter, which alias.
 - `(Person) => Int32` is assignable to `(Bob) => Int32` for any `Bob` compatible with `Person`.
 - A function returning `Person` is assignable to one returning `AnyVal`.
+- A function whose signature has an `AnyVal` crossing is **not** assignable to a concrete function type: `(Int32) => AnyVal` (or a lambda with an `AnyVal` body) is not a `(Int32) => Int32`, and `(Int32) => Int32` is not an `(AnyVal) => Int32` (#552). An `AnyVal` that reaches a union-typed slot is checked against the union's member kinds at the boundary.
 
 #### Callback arity-width subtyping
 

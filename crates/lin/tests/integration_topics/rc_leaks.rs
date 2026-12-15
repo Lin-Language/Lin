@@ -5474,8 +5474,8 @@ import { toString } from "std/string"
 type P = { "x": Int32, "y": Int32 }
 
 val show = (r: P | Null): Null => null
-val mkAny = (i: Int32): AnyVal => if i % 2 == 0 then { "x": i, "y": i } else null
-val xs: AnyVal[] = range(0, 1000).map(mkAny)
+val mkOpt = (i: Int32): P | Null => if i % 2 == 0 then { "x": i, "y": i } else null
+val xs: (P | Null)[] = range(0, 1000).map(mkOpt)
 range(0, 60000).for(k => xs.for(show))
 print(toString(xs.length()))
 "##, FLAT_NULLABLE_VMEM_CAP_KB);

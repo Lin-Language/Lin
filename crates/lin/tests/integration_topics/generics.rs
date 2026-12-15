@@ -4101,3 +4101,16 @@ print(viaVar(3))
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
 }
+
+// #535: an unanchored generic function value has no concrete type to instantiate at, so `lin check` rejects
+// it (imported generics included) with a hint to annotate, instead of only `lin build` failing.
+#[test]
+fn test_unanchored_imported_generic_function_value_is_rejected_by_check() {
+    for body in ["val ps = [isNull, isError]", "val q = if c then isError else isNull"] {
+        let err = run_expect_err(&format!(
+            "import {{ print }} from \"std/io\"\nimport {{ isError, isNull }} from \"std/object\"\nval c = true\n{body}\nprint(\"x\")\n"
+        ));
+        assert!(err.contains("where its type parameters are not determined"), "{body}: {err}");
+        assert!(err.contains("(AnyVal) => Boolean"), "{err}");
+    }
+}
