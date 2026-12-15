@@ -327,6 +327,14 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
     if param_elem_is_boxed_repr(from) && is_sealed_scalar_array(to) {
         return Some(SealedArrayBox);
     }
+    // Two packed sealed-record arrays whose element layouts differ (a view `{ "w": Int32 }[]` of a
+    // wider `{ "v", "w" }[]`): the buffer cannot be reinterpreted (field offsets differ), so the
+    // outer array is rebuilt element-wise like any other nested re-projection.
+    if let (Some(a), Some(b)) = (Type::sealed_array_elem(from), Type::sealed_array_elem(to)) {
+        if !Type::same_layout(a, b) {
+            return Some(NestedArrayReproject);
+        }
+    }
     None
 }
 

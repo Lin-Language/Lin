@@ -3299,3 +3299,95 @@ print(toString(xs.length()))
         assert_eq!(out, expected);
     }
 }
+
+// #711: `-1` into an unsigned type reports a negative literal, not the bit pattern of 18446744073709551615.
+#[test]
+fn test_negative_literal_into_unsigned_type_is_reported_as_negative() {
+    for ty in ["UInt8", "UInt32", "UInt64"] {
+        let err = run_expect_err(&format!("val x: {ty} = -1\n"));
+        assert!(err.contains("negative literal -1 cannot be a"), "{ty}: {err}");
+        assert!(!err.contains("18446744073709551615"), "{ty}: {err}");
+    }
+    let err = run_expect_err("import { print } from \"std/io\"\nval x: UInt32 = 18446744073709551615\nprint(x)\n");
+    assert!(err.contains("out of range for type UInt32") || err.contains("UInt64"), "{err}");
+    assert_eq!(run("import { print } from \"std/io\"\nval x: UInt64 = 18446744073709551615\nprint(x)\nval y: Int32 = -1\nprint(y)\n"), vec!["18446744073709551615", "-1"]);
+}
+
+// #711: a library exporting two overloads of a generic and a generic that calls them links and runs.
+#[test]
+fn test_overloaded_generic_siblings_across_modules() {
+    let lib = r##"import { length } from "std/array"
+export val f = <T>(x: T, y: T): T => x
+export val f = <T>(xs: T[]): Int32 => xs.length()
+export val g = <T>(x: T): T => f(x, x)
+export val h = <T>(x: T): Int32 => f([x, x])
+"##;
+    let src = r##"import { print } from "std/io"
+import { g, h, f } from "./{LIB}"
+print(g(3))
+print(g("s"))
+print(h(2.5))
+print(f([1, 2, 3]))
+print(f(1, 2))
+"##;
+    let expected = vec!["3", "s", "2", "3", "1"];
+    assert_eq!(run_asan_case_lib(src, Some(lib), false, false).expect("build"), expected);
+    if let Some(out) = run_asan_case_lib(src, Some(lib), true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// #736 items 2 and 6: a sum literal nested in an array literal inside another sum literal, and escaping var-cell
+// closures and module-level values, run clean under ASan with leak detection.
+#[test]
+fn test_nested_sum_literals_and_escaping_var_cells() {
+    let src = r##"import { print } from "std/io"
+import { length } from "std/array"
+import { toString } from "std/string"
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "s": Int32 }
+type Shape = Circle | Square
+type Group = { "kind": "group", "items": Shape[] } | Circle | Square
+val g: Group = { "kind": "group", "items": [{ "kind": "circle", "r": 1 }, { "kind": "square", "s": 2 }] }
+val area = (s: Group): Int32 => match s
+  is { "kind": "group" } => s["items"].length()
+  is Circle => s["r"]
+  is Square => s["s"]
+print(area(g))
+print(toString(g))
+type P = { "name": String, "n": Int32 }
+val mkCounter = (): (() => Int32) =>
+  var c = 0
+  () =>
+    c = c + 1
+    c
+val ctr = mkCounter()
+print(ctr())
+print(ctr())
+val mkP = (s: String): (() => P) =>
+  var p: P = { "name": s, "n": 0 }
+  () =>
+    p = { "name": p["name"], "n": p["n"] + 1 }
+    p
+val getP = mkP("a long enough name here to be heap")
+print(getP()["n"])
+print(getP()["n"])
+var modv: P = { "name": "module level long string value", "n": 1 }
+modv = { "name": "another module level long string", "n": 2 }
+print(modv["name"])
+"##;
+    let expected = vec![
+        "2",
+        r#"{"kind": "group", "items": [{"kind": "circle", "r": 1}, {"kind": "square", "s": 2}]}"#,
+        "1",
+        "2",
+        "1",
+        "2",
+        "another module level long string",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}

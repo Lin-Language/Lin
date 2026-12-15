@@ -8568,3 +8568,105 @@ ys.for(x => print(if x is Null then "N" else x["s"]))
         assert_eq!(out, expected);
     }
 }
+
+// #737 item 4: a record array handed to a view whose element layout differs (`{ "w": Int32 }[]` of a wider
+// record, an `AnyVal` field over a typed one) was read at the view's offsets, so it printed the wrong field.
+#[test]
+fn test_record_array_view_with_a_different_element_layout() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+type Flat = { "v": Int32, "w": Int32 }
+type Tree = { "v": Int32, "kids": Tree[] }
+type Kids = { "v": Int32, "kids": Int32[] }
+val narrow = (xs: { "w": Int32 }[]): String => toString(xs[0]["w"])
+val anyKids = (xs: { "v": Int32, "kids": AnyVal }[]): String => toString(xs[0]["kids"])
+val anyW = (xs: { "v": Int32, "w": AnyVal }[]): String => toString(xs[0]["w"])
+val fs: Flat[] = [{ "v": 1, "w": 7 }]
+val leaf: Tree = { "v": 2, "kids": [] }
+val ts: Tree[] = [{ "v": 1, "kids": [leaf, leaf] }, leaf]
+val ks: Kids[] = [{ "v": 1, "kids": [1, 2] }]
+print(narrow(fs))
+print(anyW(fs))
+print(anyKids(ts))
+print(anyKids(ks))
+"##;
+    let expected = vec![
+        "7",
+        "7",
+        r#"[{"v": 2, "kids": []}, {"v": 2, "kids": []}]"#,
+        "[1, 2]",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// #577 item 2: a fresh record typed with the anonymous parameter type, next to the parameter, is not widened to
+// the caller's layout (its extra fields were filled with null).
+#[test]
+fn test_fresh_record_beside_an_anon_param_keeps_its_own_fields() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { toString } from "std/string"
+val f1 = (o: { "b": Int32 }) =>
+  val z: { "b": Int32 } = { "b": 3 }
+  [o, z]
+val f2 = (o: { "b": Int32 }) => [o, { "b": 5 }]
+val f3 = (o: { "b": Int32 }, k: Int32) => match k
+  is 0 => o
+  else => { "b": 0 }
+val f4 = (o: { "b": Int32 }) =>
+  val a = [o]
+  val z: { "b": Int32 } = { "b": 8 }
+  a.push(z)
+  a
+val f5 = (o: { "b": Int32 }) => [o, o]
+print(toString(f1({ "b": 1, "a": "s" })))
+print(toString(f2({ "b": 1, "a": "s" })))
+print(toString(f3({ "b": 1, "a": "s" }, 0)))
+print(toString(f3({ "b": 1, "a": "s" }, 1)))
+print(toString(f4({ "b": 1, "a": "s" })))
+print(toString(f5({ "b": 1, "a": "s" })))
+"##;
+    let expected = vec![
+        r#"[{"b": 1, "a": "s"}, {"b": 3}]"#,
+        r#"[{"b": 1, "a": "s"}, {"b": 5}]"#,
+        r#"{"b": 1, "a": "s"}"#,
+        r#"{"b": 0}"#,
+        r#"[{"b": 1, "a": "s"}, {"b": 8}]"#,
+        r#"[{"b": 1, "a": "s"}, {"b": 1, "a": "s"}]"#,
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// #724 item 5: both slots of `[o, o]` returned from an anon-layout specialisation are the same record.
+#[test]
+fn test_anon_spec_array_of_the_same_record_shares_it() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+val mk = (o: { "b": Int32 }) => [o, o]
+val mk3 = (o: { "b": Int32 }, p: { "b": Int32 }) => [o, p, o]
+val w = { "b": 1, "a": "s" }
+val g = mk(w)
+g[0]["b"] = 7
+print(toString(g))
+val h = mk3({ "b": 1, "a": "s" }, { "b": 2, "a": "t" })
+h[2]["b"] = 9
+print(toString(h))
+"##;
+    let expected = vec![
+        r#"[{"b": 7, "a": "s"}, {"b": 7, "a": "s"}]"#,
+        r#"[{"b": 9, "a": "s"}, {"b": 2, "a": "t"}, {"b": 9, "a": "s"}]"#,
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
