@@ -302,6 +302,8 @@ mod records;
 mod copy_records;
 #[path = "integration_topics/arrays.rs"]
 mod arrays;
+#[path = "integration_topics/static_arrays.rs"]
+mod static_arrays;
 #[path = "integration_topics/maps.rs"]
 mod maps;
 #[path = "integration_topics/strings.rs"]
