@@ -740,7 +740,8 @@ impl<'ctx> Codegen<'ctx> {
                 // Positive-only: a negative index is out of bounds, and the general read below wraps.
                 let at = idx;
                 let at_u = self.unsigned_index(idx);
-                let in_bounds = self.builder.int_compare(IntPredicate::ULT, at_u, len, "ir_aget_kp_inb");
+                let bound = self.index_bound(idx, len);
+                let in_bounds = self.builder.int_compare(IntPredicate::ULT, at_u, bound, "ir_aget_kp_inb");
                 let neg_bb = self.context.append_basic_block(llvm_fn, "ir_aget_kp_neg");
                 if checked {
                     let elem_tag = self.builder.load(i8_ty, elem_tag_p, "ir_aget_kp_et").into_int_value();

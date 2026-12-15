@@ -201,7 +201,8 @@ impl<'ctx> Codegen<'ctx> {
         // On the nonneg path this is the canonical IRCE shape: `0 <= idx < len` (unsigned UGE).
         // On the general path it catches BOTH `actual < 0` (wrap reinterprets as huge u64) and
         // `actual >= len` — equivalent to the runtime's two signed compares, one instruction.
-        let oob = self.builder.int_compare(IntPredicate::UGE, actual, len, "flat_oob");
+        let bound = if nonneg { self.index_bound(idx, len) } else { len };
+        let oob = self.builder.int_compare(IntPredicate::UGE, actual, bound, "flat_oob");
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let ok_b = self.context.append_basic_block(llvm_fn, "flat_get_ok");
@@ -258,6 +259,26 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         idx
+    }
+
+    /// The length to compare an `unsigned_index` against. A zero-extended negative `Int32` is at least
+    /// 2^31, which a longer array would accept as an in-bounds element, so the bound is clamped to 2^31
+    /// for such an index (an `Int32` index cannot reach past it anyway). The clamp depends only on the
+    /// array length, so it is loop-invariant and hoists with the length load; the compare stays one
+    /// unsigned compare.
+    pub(crate) fn index_bound(&mut self, idx: inkwell::values::IntValue<'ctx>, len: inkwell::values::IntValue<'ctx>) -> inkwell::values::IntValue<'ctx> {
+        use inkwell::values::InstructionOpcode;
+        let from_i32 = idx.as_instruction().is_some_and(|inst| {
+            inst.get_opcode() == InstructionOpcode::SExt
+                && matches!(inst.get_operand(0).and_then(|o| o.value()),
+                    Some(inkwell::values::BasicValueEnum::IntValue(src)) if src.get_type().get_bit_width() == 32)
+        });
+        if !from_i32 {
+            return len;
+        }
+        let cap = len.get_type().const_int(1 << 31, false);
+        let small = self.builder.int_compare(IntPredicate::ULT, len, cap, "idx_bound_small");
+        self.builder.select(small, len, cap, "idx_bound").into_int_value()
     }
 
     /// Push a dynamically-typed value (TypeVar or Union) into a tagged LinArray*.
@@ -421,7 +442,8 @@ impl<'ctx> Codegen<'ctx> {
         let len = len_raw.into_int_value();
 
         let actual = self.unsigned_index(idx);
-        let oob = self.builder.int_compare(IntPredicate::UGE, actual, len, "fset_oob");
+        let bound = self.index_bound(idx, len);
+        let oob = self.builder.int_compare(IntPredicate::UGE, actual, bound, "fset_oob");
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let ok_b = self.context.append_basic_block(llvm_fn, "fset_ok");

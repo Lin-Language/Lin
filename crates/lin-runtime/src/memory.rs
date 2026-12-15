@@ -354,7 +354,5 @@ pub extern "C" fn lin_global_root(ptr: *const u8) {
     if ptr.is_null() {
         return;
     }
-    if let Ok(mut roots) = GLOBAL_ROOTS.lock() {
-        roots.push(ptr as usize);
-    }
+    GLOBAL_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).push(ptr as usize);
 }

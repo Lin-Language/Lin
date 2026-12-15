@@ -10536,3 +10536,66 @@ print(mapped)
 "####, &["r", "null", "o", "y", "null", "443", "y", "[\"r\", null]", "[\"r\", null]"]),
     ]);
 }
+
+fn emit_unoptimised_ir(source: &str, tag: &str, envs: &[(&str, &str)]) -> String {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_{tag}_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_{tag}_{id}"));
+    let ll_path = ws.join(format!("target/lin_test_{tag}_{id}.ll"));
+    fs::write(&src, source).unwrap();
+    let mut cmd = lin_cmd();
+    cmd.args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("failed to invoke lin");
+    let ll = fs::read_to_string(&ll_path).unwrap_or_default();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_file(&ll_path);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    ll
+}
+
+/// The exhaustive sum switch has an unreachable default in a normal build, and a trap under the
+/// verifier modes (and in a debug `lin`, which is how this suite runs), so a representation bug that
+/// hands a node an out-of-range tag is caught there instead of becoming undefined behaviour.
+#[test]
+fn test_exhaustive_sum_switch_traps_under_verifier_modes() {
+    let src = r#"import { print } from "std/io"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b" }
+type C = { "k": "c", "w": Int32 }
+type S = A | B | C
+val f = (s: S): Int32 =>
+  match s
+    is A => 1
+    is B => 2
+    is C => 3
+print("${f({ "k": "b" })}")
+"#;
+    let ll = emit_unoptimised_ir(src, "sum_trap", &[("LIN_VERIFY_RC", "1")]);
+    assert!(ll.contains("sumtag_unreachable"), "no tag switch was emitted:\n{ll}");
+    assert!(ll.contains("@llvm.trap"), "the switch default does not trap under a verifier mode");
+}
+
+/// A match the checker only warns about (a partial `has` arm covering a variant) keeps its
+/// "non-exhaustive match" fault; only a match whose unguarded `is V` arms name every variant gets an
+/// unreachable fall-off.
+#[test]
+fn test_partially_covered_sum_match_still_faults_with_message() {
+    let prelude = r#"import { print } from "std/io"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b" }
+type C = { "k": "c", "w": Int32 }
+type S = A | B | C
+val c: S = { "k": "c", "w": 5 }
+"#;
+    let partial_has = "val f = (s: S): Int32 =>\n  match s\n    is A => 1\n    is B => 2\n    has { \"k\": \"c\", \"w\": 0 } => 3\nprint(\"${f(c)}\")\n";
+    let err = run_expecting_fault(&format!("{prelude}{partial_has}"));
+    assert!(err.contains("non-exhaustive match"), "got {err}");
+}

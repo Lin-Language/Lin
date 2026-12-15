@@ -4005,3 +4005,51 @@ print(toString(length(xs)))
 "#);
     assert_eq!(out, vec!["2080", "68"]);
 }
+
+fn emit_unoptimised_ir(source: &str, tag: &str, envs: &[(&str, &str)]) -> String {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_{tag}_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_{tag}_{id}"));
+    let ll_path = ws.join(format!("target/lin_test_{tag}_{id}.ll"));
+    fs::write(&src, source).unwrap();
+    let mut cmd = lin_cmd();
+    cmd.args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("failed to invoke lin");
+    let ll = fs::read_to_string(&ll_path).unwrap_or_default();
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_file(&ll_path);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    ll
+}
+
+/// The in-bounds test of an `Int32` index is one unsigned compare of the zero-extended index against the
+/// length clamped to 2^31, so a negative index (zero-extended to at least 2^31) cannot land inside an
+/// array longer than 2^31 elements. A real array that long is too big for CI, so the clamp is asserted
+/// in the emitted IR, for reads and writes.
+#[test]
+fn test_int32_index_bounds_are_clamped_for_huge_arrays() {
+    let ll = emit_unoptimised_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+val neg = (n: Int32): Int32 => 0 - n
+val a = [1, 2, 3]
+var b = [1, 2, 3]
+val i = neg(1)
+b[i] = 4
+print(toString(a[i]))
+"#,
+        "idx_clamp",
+        &[],
+    );
+    assert!(ll.contains("%idx_bound = select"), "read bound is not clamped:\n{ll}");
+    assert!(ll.contains("2147483648"), "the clamp is not 2^31");
+    assert!(ll.contains("= zext i32"), "the index is not zero-extended");
+}
