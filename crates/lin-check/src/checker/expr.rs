@@ -553,16 +553,16 @@ impl Checker {
             // the FIRST checked element's concrete type as the array element so the literal's recorded
             // type is `[String, Int32][]`, not `[String, T][]` — that is what lets the monomorphizer
             // bind `T` positionally from the argument (`fromEntries`, keyed-pair builders). Gated to a
-            // FixedArray (tuple) expected element with a NON-Json TypeVar: a bare `Json[]` element
+            // FixedArray (tuple) expected element with a NON-AnyVal TypeVar: a bare `AnyVal[]` element
             // (`TypeVar(MAX)`) must keep its wildcard so a heterogeneous `[1, "two", true]` stays a
-            // tagged `Json[]`, and a plain `T[]`/`Int32[]` element is unaffected (no tuple to rebuild).
+            // tagged `AnyVal[]`, and a plain `T[]`/`Int32[]` element is unaffected (no tuple to rebuild).
             let tuple_elem_has_generic_tv = matches!(&**expected_elem, Type::FixedArray(ts)
                 if ts.iter().any(type_mentions_generic_tv));
             let elem_ty = if tuple_elem_has_generic_tv {
                 // Non-empty: adopt the first checked element's concrete tuple type. Empty: there is no
                 // element to pin the tuple's generic `T`, and the result is an empty container whose
                 // element representation is irrelevant — erase the tuple's generic TypeVars to the
-                // `Json` wildcard so a bare `fromEntries([])` still monomorphizes (to an empty map)
+                // `AnyVal` wildcard so a bare `fromEntries([])` still monomorphizes (to an empty map)
                 // rather than leaving `T` unconstrained ("cannot infer").
                 match typed_elements.first() {
                     Some(t) => t.ty(),
@@ -678,9 +678,9 @@ impl Checker {
         // Bidirectional-push fix for the match-arm-union-vs-declared-object bug: when the
         // expected type is structured (an object / named object / union), each branch is checked
         // against the expected type rather than inferred-then-unioned. This refines object
-        // literals structurally AND lets a `Json`-typed branch be accepted against a structured
+        // literals structurally AND lets an `AnyVal`-typed branch be accepted against a structured
         // object return type (see `check_branch_against` / `branch_value_compatible`), instead of
-        // forming `Json | {concrete}` and rejecting that union against the declared return.
+        // forming `AnyVal | {concrete}` and rejecting that union against the declared return.
         if let Expr::If { condition, then_branch, else_branch, span, .. } = expr {
             // An explicit `else null` is normally left to inference; but against a nullable MAP
             // type (`{ K: V } | Null`, e.g. a map-spread source — ADR-027) the object literal in
@@ -759,8 +759,8 @@ impl Checker {
 
         // Bidirectional-push for `match`: check each arm body against the expected type when the
         // expected type is structured. Same rationale as the `if` branch above — this is the root
-        // cause of the match-arm-union-vs-declared-object bug (a `Json` arm + a concrete-object
-        // arm declared `: R` was inferred independently, unioned into `Json | {concrete}`, and
+        // cause of the match-arm-union-vs-declared-object bug (an `AnyVal` arm + a concrete-object
+        // arm declared `: R` was inferred independently, unioned into `AnyVal | {concrete}`, and
         // that union rejected against `R`). Each arm is now checked against `R` directly.
         if let Expr::Match { scrutinee, arms, span, .. } = expr {
             if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
@@ -866,7 +866,7 @@ impl Checker {
         let actual_ty = inferred.ty();
 
         // Refine a fresh `arrayAllocate(n)` against an `Array(_)` expectation (Phase 4.5). The
-        // `lin_array_allocate` intrinsic returns the Json-wildcard array `Array(TypeVar(MAX))`.
+        // `lin_array_allocate` intrinsic returns the AnyVal-wildcard array `Array(TypeVar(MAX))`.
         // Inside a GENERIC combinator (e.g. `map<…, U>(...): U[] => arrayAllocate(n)`), the body
         // is checked against the abstract return `Array(U)`. We retype the wildcard result to
         // that expected `Array(elem)` so the element type is `U` (the generic param), NOT the
@@ -880,11 +880,11 @@ impl Checker {
         //
         // SOUND because (a) the value is a fresh allocation whose representation the compiler
         // fully controls end-to-end, and (b) it is gated STRICTLY to the `lin_array_allocate`
-        // intrinsic — no other `Json[]`-returning call (slice/concat/parse, whose runtime
+        // intrinsic — no other `AnyVal[]`-returning call (slice/concat/parse, whose runtime
         // representation we do NOT control) is ever refined. The codegen flat/tagged decision is
         // independently re-gated on `is_flat_scalar`, so a `String[]` or a still-abstract generic
         // element stays TAGGED. NO-OP for current code: the only caller today is the non-generic
-        // stdlib `arrayAllocate` wrapper, whose body is checked against `Json` (`Array(MAX)` =
+        // stdlib `arrayAllocate` wrapper, whose body is checked against `AnyVal` (`Array(MAX)` =
         // `Array(MAX)`), so the element is unchanged and the allocation stays tagged.
         if Self::is_fresh_array_allocate_call(expr) {
             if let (Type::Array(actual_elem), Type::Array(exp_elem)) = (&actual_ty, expected) {
@@ -937,9 +937,9 @@ impl Checker {
 
     /// True when `expr` is a direct call to the `lin_array_allocate` allocation intrinsic — a
     /// freshly-allocated array whose representation the compiler fully controls, so it is safe
-    /// to refine its (Json-wildcard) element type to a concrete expected scalar array type and
+    /// to refine its (AnyVal-wildcard) element type to a concrete expected scalar array type and
     /// emit a flat allocation. Only this exact intrinsic qualifies; the user-facing
-    /// `arrayAllocate` stdlib wrapper erases to `Json` and is non-generic, so refining at its
+    /// `arrayAllocate` stdlib wrapper erases to `AnyVal` and is non-generic, so refining at its
     /// call site would not change the (tagged) array it actually allocates internally.
     fn is_fresh_array_allocate_call(expr: &Expr) -> bool {
         match expr {
@@ -949,7 +949,7 @@ impl Checker {
     }
 
     /// Replace a `TypedExpr::Call`'s `result_type` with `new_ty`. Used to retype a fresh
-    /// `arrayAllocate` from the Json-wildcard array to a concrete scalar array type.
+    /// `arrayAllocate` from the AnyVal-wildcard array to a concrete scalar array type.
     fn retype_call_result(call: TypedExpr, new_ty: Type) -> TypedExpr {
         match call {
             TypedExpr::Call { func, args, is_tail, partial, span, .. } => TypedExpr::Call {
@@ -2343,7 +2343,7 @@ impl Checker {
     /// 2. **Distinct generic params**: two different quantified `TypeVar`s (`T9001 × D9002`) must
     ///    form a union — `types_compatible` collapses them to one and breaks monomorphization.
     /// 3. **Exactly-one-Null**: keep the union so the value-producing branch survives
-    ///    monomorphization; `Json | Null` collapses to `Json` (redundant, leaks the sentinel id).
+    ///    monomorphization; `AnyVal | Null` collapses to `AnyVal` (redundant, leaks the sentinel id).
     /// 4. **Dynamic top type**: one `AnyVal`/unconstrained-inference-var branch means the result
     ///    IS `AnyVal` — `types_compatible` would otherwise pick the concrete branch, giving the
     ///    `AnyVal` value a wrong static tag at the phi merge → crash/corruption on unbox.
@@ -2354,7 +2354,7 @@ impl Checker {
     /// Lambda-set stamping (`Path-11`) is applied by the caller AFTER this function so it can
     /// snapshot the branch sets before they are consumed by the merge.
     pub(crate) fn join_branch_types(&self, then_ty: Type, else_ty: Type) -> Type {
-        // TypeVar ids ≥ 9001 are quantified generic params; the Json wildcard is u32::MAX.
+        // TypeVar ids ≥ 9001 are quantified generic params; the AnyVal wildcard is u32::MAX.
         const GENERIC_TV_BASE: u32 = 9000;
 
         // Arm 1 — empty-array branch: `Array(Never)` (bottom array `[]`) must not win.
@@ -2401,7 +2401,7 @@ impl Checker {
         }
 
         // Arm 3 — exactly one branch is `Null`: form a union so the value-producing branch
-        // survives. Exception: `Json | Null` collapses to `Json` (Json subsumes Null; keeping the
+        // survives. Exception: `AnyVal | Null` collapses to `AnyVal` (AnyVal subsumes Null; keeping the
         // union would leak the `?T4294967295` sentinel into diagnostics).
         if (then_ty == Type::Null) != (else_ty == Type::Null) {
             let other = if then_ty == Type::Null { &else_ty } else { &then_ty };
@@ -2412,8 +2412,8 @@ impl Checker {
             };
         }
 
-        // An unsolved inference TypeVar (id < GENERIC_TV_BASE, not the Json wildcard, not in
-        // `solved_type_vars`) behaves like `AnyVal` for the merge: it holds a boxed Json value at
+        // An unsolved inference TypeVar (id < GENERIC_TV_BASE, not the AnyVal wildcard, not in
+        // `solved_type_vars`) behaves like `AnyVal` for the merge: it holds a boxed AnyVal value at
         // runtime. Treating it as concrete would give it the wrong static tag at the phi merge.
         let is_unconstrained_var = |t: &Type| matches!(t, Type::TypeVar(id)
             if *id < GENERIC_TV_BASE && *id != u32::MAX
@@ -2509,7 +2509,7 @@ impl Checker {
     /// error convention stays explicit).
     ///
     /// Typing: the left type must INCLUDE Null (bare `Null`, a union containing `Null`, or the
-    /// dynamic `Json`) — otherwise a "left operand of `??` is never null" diagnostic. The result is
+    /// dynamic `AnyVal`) — otherwise a "left operand of `??` is never null" diagnostic. The result is
     /// `(left minus Null) | D` (D = right's type), collapsed to the bare stripped type when D is
     /// assignable to it (mirroring `object.get`, SPECIFICATION.md §6.1).
     ///
@@ -2527,13 +2527,13 @@ impl Checker {
         let typed_left = typed_left?;
         let left_ty = typed_left.ty();
 
-        // The left type must be able to be Null. `Json` is dynamically nullable; a bare `Null` is
+        // The left type must be able to be Null. `AnyVal` is dynamically nullable; a bare `Null` is
         // allowed (then the value is always null and the result is just `right`'s type); a union is
         // null-inclusive iff it has a `Null` member.
         let is_bare_null = left_ty == Type::Null;
         let union_has_null = matches!(&left_ty, Type::Union(vs) if vs.iter().any(|v| *v == Type::Null));
-        let left_is_json = is_any_val(&left_ty);
-        if !is_bare_null && !union_has_null && !left_is_json {
+        let left_is_any_val = is_any_val(&left_ty);
+        if !is_bare_null && !union_has_null && !left_is_any_val {
             return Err(Diagnostic::error(
                 left.span(),
                 format!("left operand of `??` is never null (its type is {})", left_ty),
@@ -2543,11 +2543,11 @@ impl Checker {
             ));
         }
 
-        // The non-null contribution of the left operand. For `Json` it stays `Json` (which already
+        // The non-null contribution of the left operand. For `AnyVal` it stays `AnyVal` (which already
         // subsumes Null and is its own normalisation below); for a `T | Null` union it is the union
         // with `Null` removed (`without_null`); for a bare `Null` left there is nothing left, so the
         // then-branch is dead and the result is purely `right`'s type — model that as `Never`.
-        let stripped = if left_is_json {
+        let stripped = if left_is_any_val {
             left_ty.clone()
         } else if is_bare_null {
             Type::Never
@@ -2555,7 +2555,7 @@ impl Checker {
             left_ty.without_null().unwrap_or(Type::Never)
         };
 
-        // When the stripped left type is a concrete pushable type (not Never, not Json), try to
+        // When the stripped left type is a concrete pushable type (not Never, not AnyVal), try to
         // check the right operand against it so that a bare literal default (`?? {}`, `?? []`)
         // refines to the stripped type rather than inferring as an unrelated `{}` / `[]`.
         // We fall back to plain inference if the directed check fails (genuine different-shaped
@@ -2563,7 +2563,7 @@ impl Checker {
         //
         // Diagnostic-leak guard: check_expr_branch_inner only returns Err via Diagnostic return
         // (no self.diagnostics.push before Err for Object/Array arms), but snapshot defensively.
-        let (typed_right, right_ty) = if !left_is_json && stripped != Type::Never {
+        let (typed_right, right_ty) = if !left_is_any_val && stripped != Type::Never {
             let diag_len_before = self.diagnostics.len();
             match self.check_expr_branch_inner(right, &stripped) {
                 Ok(typed) => {
@@ -2585,12 +2585,12 @@ impl Checker {
         };
 
         // Result type = stripped | D, collapsed to `stripped` when D is assignable to it. A bare
-        // `Null` left collapses to `right`'s type (its stripped half is `Never`). For a `Json` left
-        // the union goes through `flatten_union`, which subsumes a concrete `D` into `Json` exactly
+        // `Null` left collapses to `right`'s type (its stripped half is `Never`). For an `AnyVal` left
+        // the union goes through `flatten_union`, which subsumes a concrete `D` into `AnyVal` exactly
         // as the documented `object.get`/if-merge normalisation does.
         let result_type = if is_bare_null {
             right_ty.clone()
-        } else if left_is_json {
+        } else if left_is_any_val {
             Type::flatten_union(vec![stripped.clone(), right_ty.clone()])
         } else if self.types_compatible(&right_ty, &stripped) {
             stripped.clone()
@@ -2603,8 +2603,8 @@ impl Checker {
         // can never collide with a user binding (it is not a valid identifier).
         let tmp_slot = self.env.define("$coalesce".to_string(), left_ty.clone(), false);
         // The then-branch reads the slot at its NON-NULL (stripped) type — mirroring how the real
-        // `if x != null then x` narrows `x` inside the then-branch. For a bare-`Null`/Json left this
-        // is `Never`/`Json` respectively; lowering coerces the branch to `result_type` regardless.
+        // `if x != null then x` narrows `x` inside the then-branch. For a bare-`Null`/AnyVal left this
+        // is `Never`/`AnyVal` respectively; lowering coerces the branch to `result_type` regardless.
         let then_get = TypedExpr::LocalGet { slot: tmp_slot, ty: stripped.clone(), span };
         let cond = TypedExpr::BinaryOp {
             left: Box::new(TypedExpr::LocalGet { slot: tmp_slot, ty: left_ty.clone(), span }),
@@ -2636,10 +2636,10 @@ impl Checker {
     }
 
     /// Check a single `if`/`match` branch body against the expected (declared return / context)
-    /// type, refining object/string literals structurally. A branch whose value is `Json`
+    /// type, refining object/string literals structurally. A branch whose value is `AnyVal`
     /// (`TypeVar(u32::MAX)`, the top/dynamic type) is accepted where any structured type is
-    /// expected: `Json` is accept-any in this checked-arm position, so a function declared to
-    /// return `R` may yield a `Json` value from one arm and a concrete `R`-shaped object from
+    /// expected: `AnyVal` is accept-any in this checked-arm position, so a function declared to
+    /// return `R` may yield an `AnyVal` value from one arm and a concrete `R`-shaped object from
     /// another. This is the bidirectional-push counterpart to the union-vs-declared-object bug;
     /// it deliberately does NOT relax `is_compatible_env` (ADR-030 still rejects a direct
     /// `val p: Person = jsonValue` decode).
@@ -2660,15 +2660,15 @@ impl Checker {
 
     /// Infer/refine a branch body, pushing the expected type in where it helps (object literals,
     /// nested `if`/`match`, string literals) but tolerating a mismatch here — the caller
-    /// (`check_branch_against`) makes the final compatibility decision (including the Json-arm
-    /// allowance). We can't call `check_expr` directly because it errors on a `Json` value vs a
+    /// (`check_branch_against`) makes the final compatibility decision (including the AnyVal-arm
+    /// allowance). We can't call `check_expr` directly because it errors on an `AnyVal` value vs a
     /// structured object target.
     fn check_expr_branch_inner(&mut self, body: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         match body {
             Expr::Object(..) | Expr::If { .. } | Expr::Match { .. } | Expr::StringLit(..)
             | Expr::IntLit(..) | Expr::FloatLit(..) | Expr::Array(..) | Expr::Block(..) | Expr::Function { .. } => {
                 // These have bidirectional handling in check_expr that does not spuriously reject
-                // a Json value (objects/literals refine; nested if/match recurse through this same
+                // an AnyVal value (objects/literals refine; nested if/match recurse through this same
                 // branch logic via expected_pushes_into_branches).
                 self.check_expr(body, expected)
             }
@@ -4126,7 +4126,7 @@ impl Checker {
 /// fires for literal-typed targets, leaving all other inference behaviour unchanged.
 /// True when the expected type is one we want pushed into `if`/`match` branch bodies for
 /// bidirectional checking: a structured object, a named (alias) type, a union, or anything that
-/// mentions a `StrLit` singleton (ADR-010). Plain scalars / arrays / iterators / `Json` keep the
+/// mentions a `StrLit` singleton (ADR-010). Plain scalars / arrays / iterators / `AnyVal` keep the
 /// old inference-then-unify path (pushing into them buys nothing and risks behaviour changes).
 /// An `Array` pushes when its element type would (sized scalar, record, map, nested array...), so
 /// array literals adopt the element type; `if`/`match` additionally require literal-only branch
@@ -4135,7 +4135,7 @@ pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
     match ty {
         Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::FixedArray(_) | Type::Map { .. } => true,
         // An array pushes only when its element type would (sized scalar, record, map, nested
-        // array, ...), so literals in it adopt the element type. `Int32[]` / `Json[]` do not push
+        // array, ...), so literals in it adopt the element type. `Int32[]` / `AnyVal[]` do not push
         // here; a body built only of array literals is routed separately by `array_literal_tails`.
         // `AnyVal[]` pushes too (stage 7, decision 4): a fresh literal in any branch must adopt the `AnyVal`
         // element type, since a concrete `T[]` no longer widens to `AnyVal[]` after the fact.
@@ -4389,13 +4389,13 @@ fn join_arm_lambda_sets(result: Type, arm_types: &[Type]) -> Type {
     }
 }
 
-/// Replace every GENERIC (quantified, non-Json-wildcard) `TypeVar` in `ty` with the `Json` wildcard.
+/// Replace every GENERIC (quantified, non-AnyVal-wildcard) `TypeVar` in `ty` with the `AnyVal` wildcard.
 /// Used to erase the unconstrained tuple element type of an empty array literal flowing into a
 /// `[String, T][]` param, so the empty container monomorphizes instead of leaving `T` unsolved.
 pub(crate) fn erase_generic_type_vars(ty: &Type) -> Type {
     match ty {
         // KEEP: intentional erasure of unsolved generic params to AnyVal so that an empty-container
-        // monomorphizes as $Json (safe tagged repr) rather than at a bogus concrete element type.
+        // monomorphizes as $AnyVal (safe tagged repr) rather than at a bogus concrete element type.
         Type::TypeVar(id) if *id != u32::MAX => Type::TypeVar(u32::MAX),
         Type::Array(t) => Type::Array(Box::new(erase_generic_type_vars(t))),
         Type::Iterator(t) => Type::Iterator(Box::new(erase_generic_type_vars(t))),
@@ -4422,7 +4422,7 @@ pub(crate) fn erase_generic_type_vars(ty: &Type) -> Type {
     }
 }
 
-/// True when `ty` mentions a GENERIC (quantified, non-Json-wildcard) `TypeVar`. The `Json` wildcard
+/// True when `ty` mentions a GENERIC (quantified, non-AnyVal-wildcard) `TypeVar`. The `AnyVal` wildcard
 /// `TypeVar(u32::MAX)` is excluded — it is a concrete dynamic type, not an unresolved type parameter.
 pub(crate) fn type_mentions_generic_tv(ty: &Type) -> bool {
     match ty {
@@ -5016,7 +5016,7 @@ mod tests {
         assert_eq!(result, Type::Union(vec![Type::Bool, Type::Null]));
     }
 
-    /// Arm 3 exception: `Null × AnyVal` collapses to `AnyVal` (Json subsumes Null).
+    /// Arm 3 exception: `Null × AnyVal` collapses to `AnyVal` (AnyVal subsumes Null).
     #[test]
     fn null_and_anyval_collapses_to_anyval() {
         let any_val = Type::TypeVar(u32::MAX);

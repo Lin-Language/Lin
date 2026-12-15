@@ -25,12 +25,12 @@ pub(crate) fn verify_array_form() -> bool {
 impl<'ctx> Codegen<'ctx> {
     pub(crate) fn compile_ir_is_type(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> inkwell::values::IntValue<'ctx> {
         let bool_ty = self.context.bool_type();
-        // `is <Json wildcard or unresolved generic TypeVar>`: after monomorphization an `is T`
-        // whose `T` resolved to the Json wildcard (or stayed a generically-erased TypeVar) means
-        // "the type is unknown / Json-erased". A boxed value of any tag conforms to Json, so the
+        // `is <AnyVal wildcard or unresolved generic TypeVar>`: after monomorphization an `is T`
+        // whose `T` resolved to the AnyVal wildcard (or stayed a generically-erased TypeVar) means
+        // "the type is unknown / AnyVal-erased". A boxed value of any tag conforms to AnyVal, so the
         // sound answer is "always true" — NOT the historical 0xFF sentinel that matched nothing
         // (the silent-wrong-result bug for `is <type-variable>`). A non-pointer (unboxed scalar)
-        // still cannot be a Json box here, so it stays false.
+        // still cannot be an AnyVal box here, so it stays false.
         if matches!(ty, Type::TypeVar(_)) {
             return if val.is_pointer_value() {
                 bool_ty.const_int(1, false)
@@ -68,7 +68,7 @@ impl<'ctx> Codegen<'ctx> {
         // `is <Union>` (e.g. a generic `is T` specialized to `Int32 | String`): match if the
         // runtime tag equals ANY member's tag. Members that are not a recognised scalar tag
         // (nested unions / TypeVars) are skipped here — a nested union is flattened by the
-        // checker, and a Json-erased member is the wildcard handled above.
+        // checker, and an AnyVal-erased member is the wildcard handled above.
         if let Type::Union(members) = ty {
             let mut acc = bool_ty.const_zero();
             for m in members {
@@ -153,7 +153,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Box a NullableRecord value (a raw sealed-struct pointer, or null) into a proper boxed
     /// `TaggedVal*`: `lin_box_null()` when the pointer is null, else `lin_box_record(ptr)`
     /// (TAG_RECORD, retains the struct). Used wherever a NullableRecord must cross into a boxed
-    /// (Json/union) world — the coerce path AND tagged equality — so the consumer reads a real tag
+    /// (AnyVal/union) world — the coerce path AND tagged equality — so the consumer reads a real tag
     /// rather than the struct's offset-0 refcount word. (For a frozen record that word's low byte is
     /// 0x00 = TAG_NULL, which is exactly the misread this prevents.)
     pub(crate) fn box_nullable_record(
@@ -220,7 +220,7 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
-    /// Project a boxed / Json value (`val`, statically `from_ty`) into a NullableSumNode (PERFORMANCE.md § Nullable sums):
+    /// Project a boxed / AnyVal value (`val`, statically `from_ty`) into a NullableSumNode (PERFORMANCE.md § Nullable sums):
     /// a null / `TAG_NULL` source becomes the null pointer, anything else goes through
     /// `sumnode_project_from_boxed` (a kept-packed `TAG_SUMNODE` is unwrapped + retained, a
     /// `TAG_MAP` is projected into a fresh node). The result is a fresh +1 node, or null.
@@ -408,8 +408,8 @@ impl<'ctx> Codegen<'ctx> {
     /// `TaggedVal` → UAF). Three directions:
     ///   - sum → SAME sum type: a no-op carry (same SumNode pointer).
     ///   - sum → a concrete VARIANT record (the `match`-arm narrowing): project to a sealed struct.
-    ///   - sum → Json / union / generic / anything else: materialize the node to a boxed `LinMap`,
-    ///     then box to a union/Json `TaggedVal` if the target is union/Json.
+    ///   - sum → AnyVal / union / generic / anything else: materialize the node to a boxed `LinMap`,
+    ///     then box to a union/AnyVal `TaggedVal` if the target is union/AnyVal.
     /// All other coercions (numeric, sealed-record, array, boxed sources) delegate to the existing
     /// type-driven `compile_ir_coerce`.
     pub(crate) fn compile_ir_coerce_with_repr(
@@ -524,7 +524,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
             return node;
         }
-        // → Json / union / generic: the fresh +1 box (or null).
+        // → AnyVal / union / generic: the fresh +1 box (or null).
         return boxed;
     }
 
@@ -909,7 +909,7 @@ impl<'ctx> Codegen<'ctx> {
         if matches!(to_ty, Type::Null) {
             return self.context.ptr_type(inkwell::AddressSpace::default()).const_null().into();
         }
-        // to_ty = Json / AnyVal / multi-variant union: box with null-guard
+        // to_ty = `AnyVal` / multi-variant union: box with null-guard
         if val.is_pointer_value() {
             return self.box_nullable_record(val.into_pointer_value(), llvm_fn);
         }
@@ -941,8 +941,8 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
             return node;
         }
-        // sum → Json / union / generic / unsealed object: materialize to a boxed LinMap, then
-        // box as TAG_MAP if the target is a union/Json wildcard.
+        // sum → AnyVal / union / generic / unsealed object: materialize to a boxed LinMap, then
+        // box as TAG_MAP if the target is a union/AnyVal wildcard.
         // A record target types its recursive child fields as sums, which read back by tag, so only this
         // node's own fields are copied and the child stays a packed node.
         if matches!(to_ty, Type::Object { .. }) && !Self::is_union_type(to_ty) {
@@ -955,7 +955,7 @@ impl<'ctx> Codegen<'ctx> {
         return obj;
     }
 
-    /// Destination is a sum type: a BOXED / Json / unsealed-object / concrete-variant-record source
+    /// Destination is a sum type: a BOXED / AnyVal / unsealed-object / concrete-variant-record source
     /// must build a fresh `SumNode` (the construction edge for `val c: Shape = { "kind": "circle", ... }`).
     fn conv_sum_target(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type, src_repr: &lin_ir::repr::Repr, llvm_fn: inkwell::values::FunctionValue<'ctx>) -> BasicValueEnum<'ctx> {
         // A source that is a concrete sealed VARIANT record (a packed struct) materializes to a
@@ -974,7 +974,7 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         // KEEP-PACKED-THROUGH-RECORD-FIELDS read-back is centralized in `sumnode_project_from_boxed`:
-        // for a BOXED union/Json source it tag-dispatches (TAG_SUMNODE → unwrap the kept-packed
+        // for a BOXED union/AnyVal source it tag-dispatches (TAG_SUMNODE → unwrap the kept-packed
         // `*SumNode` zero-copy; TAG_MAP → project a fresh node), and for a raw `LinMap*` (a
         // match-narrowed, already-unboxed scrutinee — `src_ty` not a union) it projects directly.
         // So this single call is correct for BOTH the cursor read (`parsed["node"]` boxed, the
@@ -997,7 +997,7 @@ impl<'ctx> Codegen<'ctx> {
         rec
     }
 
-    /// Project a non-sealed source (a raw unsealed `LinMap*`, or a boxed `TaggedVal*` Json/union
+    /// Project a non-sealed source (a raw unsealed `LinMap*`, or a boxed `TaggedVal*` AnyVal/union
     /// value) into a raw nullable sealed pointer for a NullableRecord destination (`{...} | Null` or
     /// the self-recursive `Named("T") | Null` alias, #181): `Null` -> null pointer, otherwise a fresh
     /// +1 sealed struct. `None` when `to_ty` is not such a destination.
@@ -1132,7 +1132,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
         }
-        // A raw unsealed object / Json value stored into a NullableRecord slot (a nested object literal
+        // A raw unsealed object / AnyVal value stored into a NullableRecord slot (a nested object literal
         // in a recursive record field, #181) must be PROJECTED into the slot's sealed pointer form.
         if val.is_pointer_value()
             && (matches!(from_ty, Type::Object { sealed: false, .. }) || matches!(from_ty, Type::TypeVar(_)))
@@ -1150,13 +1150,13 @@ impl<'ctx> Codegen<'ctx> {
         // per-type materializer in the SumNode's descriptor). No codegen-side guard is emitted here —
         // a sum-typed `from_ty` value reaching `compile_ir_coerce` may be a RAW `*SumNode` (not a box),
         // so a `get_tag` probe would misread it; the repr-aware `compile_ir_coerce_with_repr` already
-        // handles a Packed(SumNode) source's sum→Json materialize before delegating here.
+        // handles a Packed(SumNode) source's sum→AnyVal materialize before delegating here.
         // Numeric widening.
         if from_ty.is_numeric() && to_ty.is_numeric() {
             return self.compile_numeric_convert(val, from_ty, to_ty);
         }
         // NOTE (unboxed-sumtype Stage 1): the sum-type Coerce boundaries (sum→variant projection,
-        // sum→Json materialize, Json→sum reconstruction) are implemented as codegen helpers
+        // sum→AnyVal materialize, AnyVal→sum reconstruction) are implemented as codegen helpers
         // (`sumnode_project_to_sealed` / `sumnode_materialize_to_object` / `sumnode_project_from_boxed`)
         // but are NOT yet wired in here, because they must dispatch on the operand's REPR (proof the
         // value is physically a SumNode), not its TYPE — a tagged union's `Type` is `is_sum_type` true
@@ -1169,7 +1169,7 @@ impl<'ctx> Codegen<'ctx> {
         let from_sealed = Self::sealed_scalar_fields(from_ty).is_some();
         let to_sealed = Self::sealed_scalar_fields(to_ty).is_some();
         if to_sealed {
-            // PROJECTION: a wider/Json/unsealed/other-sealed source → a fresh sealed struct.
+            // PROJECTION: a wider/AnyVal/unsealed/other-sealed source → a fresh sealed struct.
             // Non-mutating; the source keeps its own ownership (released by its own scope).
             if let Some(target_fields) = Self::sealed_scalar_fields(to_ty) {
                 // Clone so the borrow checker is happy (target_fields borrows self via to_ty).
@@ -1184,7 +1184,7 @@ impl<'ctx> Codegen<'ctx> {
             // MATERIALIZATION: a sealed struct → dynamic/unsealed representation.
             if let Some(src_fields) = Self::sealed_scalar_fields(from_ty) {
                 let sf = src_fields.clone();
-                // Stage 6a: DIRECT O(1) wrap as TAG_RECORD for the sealed→Json/AnyVal Coerce.
+                // Stage 6a: DIRECT O(1) wrap as TAG_RECORD for the sealed→`AnyVal` Coerce.
                 // Only applied when the target is EXACTLY the JSON/AnyVal type (TypeVar(u32::MAX)
                 // or TypeVar in general), NOT for multi-variant Union types (which are synthetic
                 // merge unions for if-branches and expect TAG_MAP from lin_unbox_ptr).
@@ -1192,13 +1192,13 @@ impl<'ctx> Codegen<'ctx> {
                 // The restriction is necessary because: multi-variant unions created by if-merge
                 // phi nodes are immediately unboxed via `lin_unbox_ptr` + `Coerce(union → Object)`,
                 // and `lin_unbox_ptr` for TAG_RECORD returns the sealed struct ptr (not LinMap*)
-                // → crashes. Only genuine Json/AnyVal slots are fully TAG_RECORD-aware via tag dispatch.
+                // → crashes. Only genuine `AnyVal` slots are fully TAG_RECORD-aware via tag dispatch.
                 //
                 // `lin_box_record` retains the sealed struct (bumps its RC at offset 0) and
                 // returns a fresh +1 TaggedVal*(TAG_RECORD) wrapping the sealed ptr.
                 // Runtime consumers (lin_tagged_eq/to_string/push_json_value/transfer/field-access)
                 // all have TAG_RECORD arms that dispatch correctly via the named_desc at header offset 16.
-                // This is the ONE flow the BRIEF targets: `val j: Json = p` → O(1) wrap, no copy.
+                // This is the ONE flow the BRIEF targets: `val j: AnyVal = p` → O(1) wrap, no copy.
                 // Pre-6a was: sealed_materialize_to_map + box_value → TAG_MAP (O(n) copy).
                 if matches!(to_ty, Type::TypeVar(_)) && val.is_pointer_value() {
                     return self.builder.call(self.rt.box_record, &[val.into()], "boxrec")
@@ -1258,7 +1258,7 @@ impl<'ctx> Codegen<'ctx> {
         // each element (sext/zext/sitofp/fpext via the numeric arm above). Same precedent as the
         // mixed-numeric array literal `[0, 3.14]` coercion (lower's `scalar_numeric_repr_differs`),
         // extended to whole arrays. Handle BEFORE the sealed-array / generic arms.
-        // AnyVal/Json -> flat scalar array (`val xs: Int32[] = anyVal`, #154): the box may hold a
+        // `AnyVal` -> flat scalar array (`val xs: Int32[] = anyVal`, #154): the box may hold a
         // TAGGED (0xFF) array (e.g. a literal bound to AnyVal, or parsed JSON `[1, 2]`) or a flat
         // array of another kind. `lin_array_as_flat` returns a +1-owned flat array of the target
         // kind (same buffer retained when the kind already matches, else a converted copy).
@@ -1290,13 +1290,13 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         // ── Sealed-record ARRAY boundaries (sealed-records Stage 3) ───────────────────────
-        // A `MyType[]` is a contiguous unboxed buffer (elem_tag 0xFE); a Json/Object[] is a tagged
+        // A `MyType[]` is a contiguous unboxed buffer (elem_tag 0xFE); an AnyVal/Object[] is a tagged
         // array of boxed LinMaps. Crossing between them is a per-element PROJECTION /
         // MATERIALIZATION, not a pointer reinterpret. Handle BEFORE the generic union arms.
         let to_sealed_arr = Self::sealed_array_elem(to_ty).is_some();
         let from_sealed_arr = Self::sealed_array_elem(from_ty).is_some();
         if to_sealed_arr && !from_sealed_arr {
-            // Wider/Json/Object[] or union source → fresh sealed-record array (each element projected,
+            // Wider/AnyVal/Object[] or union source → fresh sealed-record array (each element projected,
             // or a keep-packed O(1) retain when the union's inner is already 0xFD/0xFE).
             if Self::is_union_type(from_ty) {
                 // Union/TypeVar source (match narrowing, call-arg unbox): the caller owns the union BOX
@@ -1305,7 +1305,7 @@ impl<'ctx> Codegen<'ctx> {
                 // the single release of the outer box is the sole decrement. The result temp's
                 // class in `rc_insert` (an owned conversion result) gets the release that matches the
                 // retain the caller added when it owned the narrowed value. `sealed_array_project_owned` handles both `Trip[]|Null → Trip[]` (O(1)) and
-                // `Json → Item[]` (O(n)), ALWAYS returning a FRESH +1-OWNED packed array (retain the
+                // `AnyVal → Item[]` (O(n)), ALWAYS returning a FRESH +1-OWNED packed array (retain the
                 // kept-packed buffer in the kp branch, fresh +1 in rebuild). This is required for an
                 // OWNING consumer — a FUNCTION RETURN of `: T[]` whose body is a union box (e.g.
                 // `f(): T[] => xs.flatMap(...).reduce(seed, …)`, where `reduce` over an empty array
@@ -1319,7 +1319,7 @@ impl<'ctx> Codegen<'ctx> {
                 // box to balance this retain.
                 return self.sealed_array_project_owned(val, from_ty, to_ty, true);
             }
-            // Non-union source (e.g. `Array<Json> → R[]` from a val binding's Coerce). The source array
+            // Non-union source (e.g. `Array<AnyVal> → R[]` from a val binding's Coerce). The source array
             // is independently registered_owned in the IR scope, so the lowerer emits TWO scope-exit
             // releases: one for the source (`ir_arr_alloc`) and one for the Coerce result (`dst`). In
             // the kp path the Coerce result aliases the source (same pointer) — if the kp branch
@@ -1336,7 +1336,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         if from_sealed_arr && !to_sealed_arr {
             if Self::is_union_type(to_ty) {
-                // KEEP-PACKED into a union/Json slot (e.g. a `[T[], ...]` FixedArray tuple element):
+                // KEEP-PACKED into a union/AnyVal slot (e.g. a `[T[], ...]` FixedArray tuple element):
                 // box the sealed-array pointer DIRECTLY (0xFD/0xFE preserved) instead of an O(n)
                 // eager materialize to a tagged `Object[]`. The materialize produced a 0xFF
                 // dynamic-tagged array, which (a) the typed fused field-get `arr[i].field` can't read
@@ -1360,23 +1360,23 @@ impl<'ctx> Codegen<'ctx> {
             if matches!(to_ty, Type::Array(e) if matches!(e.as_ref(), Type::Object { sealed: false, .. }) && Self::sealed_fields(e).is_none()) {
                 return self.sealed_array_to_map_array(val, from_ty);
             }
-            // Non-union target (a plain `Object[]` Json array): materialize to the tagged view.
+            // Non-union target (a plain `Object[]` AnyVal array): materialize to the tagged view.
             return self.sealed_array_to_tagged(val, from_ty);
         }
         // ── NESTED sealed-record array (Problem A / Stage 3b) ────────────────────────────────
         // A combinator returning a NESTED sealed structure — `partition: T[][]`, `groupBy: {String:
         // T[]}` (its map values), `chunk: T[][]` — routes through the type-erased boxed fallback,
-        // so the boxed `Json` result must be re-projected into the sealed `to_ty`. The one-level
+        // so the boxed `AnyVal` result must be re-projected into the sealed `to_ty`. The one-level
         // sealed-array arms above only fire when `to_ty` IS the sealed array; for an OUTER array
         // whose ELEMENTS contain a sealed array (or sealed record), recurse element-wise: rebuild a
         // tagged outer array, coercing each element from its boxed view into the inner sealed
-        // representation. Without this the boxed inner `Json[]` is read as a packed `Pt[]` →
+        // representation. Without this the boxed inner `AnyVal[]` is read as a packed `Pt[]` →
         // misaligned deref / double-free (the `partition`/`groupBy` crash).
         // Gate strictly on a REPRESENTATION CHANGE: only when the source's inner element is a BOXED
-        // view (a Json/union/TypeVar — the type-erased boxed-fallback result) while `inner_to` is a
+        // view (an AnyVal/union/TypeVar — the type-erased boxed-fallback result) while `inner_to` is a
         // concrete sealed-containing structure. A verbatim same-representation array (e.g. building a
         // `Neighbor[]` literal, both sides boxed `Object[]`) must NOT be rebuilt — that would re-project
-        // every element through the Json view and corrupt counts (observed: dijkstra `buildAdj`).
+        // every element through the AnyVal view and corrupt counts (observed: dijkstra `buildAdj`).
         if let (Type::Array(inner_to), Type::Array(inner_from)) = (to_ty, from_ty) {
             // Fire only when `inner_to` contains a sealed (packed) structure AND `inner_from` is NOT
             // that SAME packed representation — i.e. a genuine boxed→packed re-projection. A verbatim
@@ -1398,12 +1398,12 @@ impl<'ctx> Codegen<'ctx> {
                 "conversion table disagrees with the legacy nested-array gate: {from_ty:?} -> {to_ty:?}"
             );
         }
-        // Json/Object → typed map `{ String: T }` (ADR-026). A value reaching a map-typed context
-        // through the Json supertype — an empty object literal `{}`, a `Json` field read, a `Json`
+        // AnyVal/Object → typed map `{ String: T }` (ADR-026). A value reaching a map-typed context
+        // through the AnyVal supertype — an empty object literal `{}`, an `AnyVal` field read, an `AnyVal`
         // parameter — may be a TAG_MAP (LinMap*) or TAG_RECORD (packed sealed struct). The map
         // accessors require a real `LinMap`. MATERIALIZE via `lin_to_map` which handles both.
         // Skip when the source is already a map (`from_ty` is `Type::Map`): that is a verbatim
-        // pointer pass-through. The source may arrive boxed (union/Json TaggedVal*) — unbox to the
+        // pointer pass-through. The source may arrive boxed (union/AnyVal TaggedVal*) — unbox to the
         // raw pointer first. The fresh map is +1 owned (`rc_insert` defines the Coerce result owned).
         // `M | Null` -> `M` (a null-narrowing of a map the type already says is a map): a `TAG_MAP` box is a
         // payload unbox plus a retain, so the result is +1 on every path, like `lin_to_map`'s.
@@ -1442,7 +1442,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         if matches!(to_ty, Type::Map { .. }) && !matches!(from_ty, Type::Map { .. }) && val.is_pointer_value() {
             // The runtime value may be EITHER a real `LinMap` (a `{ String: T }` value flowing
-            // through the Json supertype — e.g. a nested map read as `T|Null`) or a TAG_RECORD
+            // through the AnyVal supertype — e.g. a nested map read as `T|Null`) or a TAG_RECORD
             // (a sealed struct). The two have incompatible layouts and the raw pointer carries no tag,
             // so dispatch on the BOXED value's tag at runtime via `lin_to_map`: TAG_MAP → retain +
             // return as-is (preserve identity, no copy); TAG_RECORD → materialize a fresh `LinMap`.

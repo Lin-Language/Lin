@@ -501,7 +501,7 @@ pub const CAP_STR: u8 = 1; // *mut LinString
 pub const CAP_ARRAY: u8 = 2; // *mut LinArray
 pub const CAP_OBJECT: u8 = 3; // *mut LinObject
 pub const CAP_CLOSURE: u8 = 4; // *mut LinClosure — NOT deep-copyable across a thread boundary
-pub const CAP_TAGGED: u8 = 5; // *mut TaggedVal (boxed Json/union) — deep-copy via lin_transfer_clone
+pub const CAP_TAGGED: u8 = 5; // *mut TaggedVal (boxed AnyVal/union) — deep-copy via lin_transfer_clone
 /// Captured STREAM (streams brief §9; the capture/IR name is "Move", from the affine source side).
 /// The closure env owns one reference to the boxed stream. Copying the env for another thread
 /// (a spawned thunk, a worker handler) SHARES it with an atomic retain — never steals it — so the

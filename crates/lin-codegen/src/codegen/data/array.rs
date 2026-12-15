@@ -515,7 +515,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(set_fn, &[arr_ptr.into(), idx_i64.into(), elem_tagged.into()], "");
     }
 
-    /// Project a Json/union/`Object[]` source into a sealed-record array, ALWAYS returning a FRESH
+    /// Project an AnyVal/union/`Object[]` source into a sealed-record array, ALWAYS returning a FRESH
     /// +1-OWNED packed buffer that the caller transfers ownership of (into a function return of
     /// `: T[]`, a sealed-record field it owns, a match-arm slot, etc.). Two paths, dispatched on the
     /// runtime `elem_tag` (byte 4): a KEEP-PACKED fast path when the unboxed source is ALREADY a
@@ -578,7 +578,7 @@ impl<'ctx> Codegen<'ctx> {
         self.emit_rc_retain_inline(src_raw.into_pointer_value());
         let kp_exit = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_b);
-        // Rebuild: a genuinely-boxed `Object[]` (e.g. a Json literal field) → element-wise rebuild into
+        // Rebuild: a genuinely-boxed `Object[]` (e.g. an AnyVal literal field) → element-wise rebuild into
         // a fresh +1 pointer-backed (0xFD) buffer.
         self.builder.position_at_end(rebuild_b);
         let mut rebuilt = self.sealed_array_rebuild_from_boxed(src_raw, arr_ty, strict);
@@ -700,7 +700,7 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
-    /// Materialize a whole SEALED-RECORD ARRAY into a tagged `Object[]` `LinArray*` (the Json view).
+    /// Materialize a whole SEALED-RECORD ARRAY into a tagged `Object[]` `LinArray*` (the AnyVal view).
     /// Dispatches at runtime on `elem_tag`: 0xFE (inline Phase-2) OR 0xFD (pointer-backed Stage-1).
     /// The returned tagged array is fresh +1 owned.
     pub(crate) fn sealed_array_to_tagged(&mut self, arr: BasicValueEnum<'ctx>, arr_ty: &Type) -> BasicValueEnum<'ctx> {

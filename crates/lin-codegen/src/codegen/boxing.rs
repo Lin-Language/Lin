@@ -13,7 +13,7 @@ impl<'ctx> Codegen<'ctx> {
     /// value is stored as a boxed-ABI wrapper (`__cls_wrapb_*` / `__papp_*`) that declares all
     /// params `ptr` and unboxes each to its concrete type.
     ///
-    /// An argument whose Lin type is already a union/Json is itself a boxed `ptr` — passed
+    /// An argument whose Lin type is already a union/AnyVal is itself a boxed `ptr` — passed
     /// through unchanged to avoid double-boxing. A concrete scalar / raw String*/Array*/Object*
     /// value is boxed. This keeps both ends of every indirect call agreeing on the all-ptr ABI
     /// regardless of which args the IR pre-boxed (the IR only boxes up to the value's *declared*
@@ -34,7 +34,7 @@ impl<'ctx> Codegen<'ctx> {
             BasicMetadataValueEnum::VectorValue(v) => v.into(),
             _ => self.context.ptr_type(AddressSpace::default()).const_null().into(),
         };
-        // Already a boxed Json/union value (a ptr) — pass through.
+        // Already a boxed AnyVal/union value (a ptr) — pass through.
         if Self::is_union_type(arg_ty) {
             return basic;
         }
@@ -132,7 +132,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Box an argument for a runtime function that takes a `TaggedVal*`. An already-boxed union
-    /// (Json / a generic union / TypeVar / Named / Shared / Stream) passes through, but a sum type
+    /// (AnyVal / a generic union / TypeVar / Named / Shared / Stream) passes through, but a sum type
     /// (`A | B | C` of records), its nullable form, and a raw nullable record (`raw_nr`) are unions
     /// by TYPE while their value is a RAW pointer (`*SumNode` / packed struct), so they must be boxed
     /// like any concrete value -- passing the raw pointer through made the runtime read a struct
@@ -267,11 +267,11 @@ impl<'ctx> Codegen<'ctx> {
             }
             // A SEALED SCALAR RECORD is a packed struct, NOT a LinMap/LinObject — box_map would
             // treat its ptr as a LinMap header and corrupt. Materialize to a fresh LinMap first,
-            // then box that as TAG_MAP. (This is the same conversion the Coerce(sealed → Json)
+            // then box that as TAG_MAP. (This is the same conversion the Coerce(sealed → AnyVal)
             // boundary performs; it is the safety net for any path that boxes a sealed value
             // directly, e.g. heterogeneous array elements or closure args.)
-            // NOTE (Stage 6a): the sealed→Json Coerce path in compile_ir_coerce emits lin_box_record
-            // DIRECTLY (bypassing this materialize path) when the target is a union/Json slot.
+            // NOTE (Stage 6a): the sealed→AnyVal Coerce path in compile_ir_coerce emits lin_box_record
+            // DIRECTLY (bypassing this materialize path) when the target is a union/AnyVal slot.
             Type::Object { .. } if Self::sealed_scalar_fields(val_ty).is_some() => {
                 let fields = Self::sealed_scalar_fields(val_ty).unwrap().clone();
                 let obj = self.sealed_materialize_to_map(val, &fields);
@@ -966,7 +966,7 @@ impl<'ctx> Codegen<'ctx> {
                 // target width (a no-op bitcast for Int32). Without the Int8/Int16 arms these fell
                 // through to `_ => tagged`, leaking the raw box pointer where a narrow scalar was
                 // expected — the gate-divergence inline path's `for(x => push(buf, x))` over a
-                // `UInt8[]`/`Int8[]` with a Json-typed lambda param (codegen signature mismatch).
+                // `UInt8[]`/`Int8[]` with an AnyVal-typed lambda param (codegen signature mismatch).
                 // IntLit(_) is Int32 at runtime; unbox the same way.
                 let v = self.builder.call(self.rt.unbox_int32, &[ptr.into()], "ir_i32").try_as_basic_value().unwrap_basic().into_int_value();
                 let ity = self.llvm_type(ty).into_int_type();
@@ -999,7 +999,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Str | Type::StrLit(_) => {
                 self.builder.call(self.rt.unbox_ptr, &[ptr.into()], "ir_ustr").try_as_basic_value().unwrap_basic()
             }
-            // Unboxing a boxed Json/object into a SEALED scalar record target = a PROJECTION:
+            // Unboxing a boxed AnyVal/object into a SEALED scalar record target = a PROJECTION:
             // the boxed value is a TaggedVal* (or raw LinMap*); project it into a fresh sealed
             // struct. Routed through the central projection helper so the source representation is
             // handled correctly (it unboxes a union box to the raw LinMap internally).
@@ -1030,7 +1030,7 @@ impl<'ctx> Codegen<'ctx> {
                 let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                 self.project_nullable_sumnode(tagged, &Type::TypeVar(u32::MAX), &sum_ty, llvm_fn)
             }
-            // UNBOXED SUM TYPE (unboxed-sumtype Stage 3): unboxing a boxed Json/object into a sum-typed
+            // UNBOXED SUM TYPE (unboxed-sumtype Stage 3): unboxing a boxed AnyVal/object into a sum-typed
             // target is a PROJECTION back into a fresh `*SumNode` — the consumer (a SumNode param / a
             // `match` over the packed scrutinee / a recursive eval) requires the packed repr the type
             // implies, NOT the boxed LinMap. Without this arm the sum union fell to `_ => tagged`,

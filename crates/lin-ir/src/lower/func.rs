@@ -57,7 +57,7 @@ pub(crate) fn register_default_adapters(
     // A default whose VALUE type cannot inhabit the (monomorphized) PARAM type. The canonical
     // hazard is a `Null` default into a concrete-scalar param: `Null` is a boxed `ptr`, while the
     // param is an unboxed `i32`/`f64`/string-ptr that a `Null` simply cannot represent. (A `Null`
-    // default into a `Null`, union, or `Json` param is fine — the param holds a ptr there.)
+    // default into a `Null`, union, or `AnyVal` param is fine — the param holds a ptr there.)
     fn default_cannot_inhabit_param(default_ty: &Type, param_ty: &Type) -> bool {
         matches!(default_ty, Type::Null)
             && !matches!(param_ty, Type::Null)
@@ -422,7 +422,7 @@ pub(crate) fn lower_function_expr_with_id(
             inner_builder.slots.insert(cap.outer_slot, cap_t);
             if cap.is_mutable {
                 // Inside the closure, this slot is a cell: reads/writes go through it.
-                // Promote a `Null`-typed cell to `Json` to match the outer MakeCell promotion
+                // Promote a `Null`-typed cell to `AnyVal` to match the outer MakeCell promotion
                 // (see TypedStmt::Var) — otherwise a `found = item` write would coerce the
                 // value to Null (storing a null pointer) and reads would always see null.
                 let inner_cell_ty = if matches!(cap.ty, Type::Null) { Type::TypeVar(u32::MAX) } else { cap.ty.clone() };
@@ -523,16 +523,16 @@ pub(crate) fn lower_function_expr_with_id(
     // Use the lowered temp's ACTUAL type for the return coercion, not the surface
     // `body.ty()`. They can disagree when the body reads a mutably-captured `var` whose
     // declared type was widened by reassignment: e.g. `var found = null; ...; found` has
-    // surface type `Null`, but the cell (and the CellGet temp) is `Json`. Trusting the
-    // stale `Null` would coerce the live Json value to a boxed null on return.
+    // surface type `Null`, but the cell (and the CellGet temp) is `AnyVal`. Trusting the
+    // stale `Null` would coerce the live AnyVal value to a boxed null on return.
     let body_ty = inner_builder.temp_types.get(&raw_ret).cloned().unwrap_or_else(|| body.ty());
     // Closure return ABI:
     // - `forced_ret` (set when this closure is a callback argument whose parameter declares
-    //   a concrete return, e.g. groupBy's `keyFn: (Json) => String`): return exactly that
+    //   a concrete return, e.g. groupBy's `keyFn: (AnyVal) => String`): return exactly that
     //   type so AST-compiled higher-order callees, which call back with the declared
     //   signature, get a raw (unboxed) value.
     // - otherwise an ANONYMOUS closure (no pre-assigned FuncId — i.e. not a top-level named
-    //   function) uses the uniform boxed (Json) ABI: it is only ever reached through the
+    //   function) uses the uniform boxed (AnyVal) ABI: it is only ever reached through the
     //   closure calling convention (incl. AST `build_closure_call_typed`, which reads the
     //   result's payload at offset 8), so it must always return a boxed TaggedVal*. This
     //   applies even to capture-less closures (which were previously mis-returning raw).
@@ -567,7 +567,7 @@ pub(crate) fn lower_function_expr_with_id(
     // must materialize via fpext/fptrunc/sext (`compile_ir_coerce`'s numeric-widening arm), just
     // like at a binding/slot store (`coerce_to_slot_type`). Without it the raw (e.g. `float`) value
     // flowed straight into the `Return`/box site and emitted invalid LLVM (a `float` operand where
-    // the signature declares `double`). `type_repr_differs` only covers the union/Json box boundary,
+    // the signature declares `double`). `type_repr_differs` only covers the union/AnyVal box boundary,
     // so the scalar-numeric case is checked separately — mirroring `coerce_to_slot_type`.
     let ret_coerced;
     // #206: an anonymous closure (uniform boxed-return ABI) whose body is an unboxed-sum value
@@ -615,10 +615,10 @@ pub(crate) fn lower_function_expr_with_id(
         raw_ret
     };
     // `raw_ret` is normally KEPT alongside `ret_temp`: when the return coercion BOXES a concrete
-    // heap value into a union/Json (`lin_box_object`/`_array`/`_str`/…), the box borrows
+    // heap value into a union/AnyVal (`lin_box_object`/`_array`/`_str`/…), the box borrows
     // `raw_ret`'s pointer WITHOUT bumping its rc, so releasing `raw_ret` would free what the
     // returned box wraps. The ONE case where keeping `raw_ret` is wrong is the REVERSE edge: an
-    // UNBOX of a union/Json body to a SCALAR (non-rc) result — e.g. a `Json` body `j[0]["x"]`
+    // UNBOX of a union/AnyVal body to a SCALAR (non-rc) result — e.g. an `AnyVal` body `j[0]["x"]`
     // returned as the declared `Int32`. There codegen reads the scalar value out of the box; the
     // returned `ret_temp` is a plain scalar that owns NO heap pointer, so the box `raw_ret` is a
     // fresh +1 `TaggedVal` that nothing else references. Keeping it ORPHANS it (a 16-byte per-call
@@ -658,7 +658,7 @@ pub(crate) fn lower_function_expr_with_id(
         && !is_union_ty(&body_ty)
         && is_rc_type(&body_ty)
         && anon_object_slot_repr_differs(&body_ty, &effective_ret);
-    // SEALED-ARRAY PROJECTION from a union box: a union/Json body (`raw_ret` is a `TaggedVal*` box)
+    // SEALED-ARRAY PROJECTION from a union box: a union/AnyVal body (`raw_ret` is a `TaggedVal*` box)
     // returned as a declared sealed-record array (`: T[]`). The return coercion is
     // `sealed_array_project_owned` (compile_ir_coerce's `to_sealed_arr && !from_sealed_arr` +
     // `is_union_type(from)` arm), which produces a FRESH +1-OWNED packed array (`ret_temp`) — it
@@ -671,7 +671,7 @@ pub(crate) fn lower_function_expr_with_id(
     let sealed_array_projection_from_union = ret_coerced
         && is_union_ty(&body_ty)
         && is_sealed_scalar_array(&effective_ret);
-    // SUM MATERIALIZATION: a `*SumNode` body returned through a non-sum (Json/union) slot is
+    // SUM MATERIALIZATION: a `*SumNode` body returned through a non-sum (AnyVal/union) slot is
     // DEEP-COPIED into a boxed map by the return coercion, so `ret_temp` does not alias `raw_ret`
     // and the node must be released at scope exit rather than kept.
     let sum_materialized_return = ret_coerced
@@ -679,7 +679,7 @@ pub(crate) fn lower_function_expr_with_id(
         && !crate::repr::sum_type_eligible(&effective_ret)
         && is_union_ty(&effective_ret);
     // NULLABLE-RECORD BOX: a `T | Null` sealed-record body (a raw nullable pointer; NOT `is_union_ty`)
-    // returned through a union/Json slot is boxed by codegen's `box_nullable_record` (`lin_box_record`),
+    // returned through a union/AnyVal slot is boxed by codegen's `box_nullable_record` (`lin_box_record`),
     // which RETAINS the struct -- `ret_temp` owns an independent +1. `raw_ret` (an owning read /
     // call result) keeps its own +1 and must be released at scope exit, not kept (it leaked one
     // reference per call).
@@ -692,7 +692,7 @@ pub(crate) fn lower_function_expr_with_id(
     // own +1 and must be released at scope exit (#490).
     let nullable_record_reproject_return = ret_coerced
         && matches!(super::conv::boundary(&body_ty, &effective_ret), Some(super::conv::ConvKind::NullableRecordReproject));
-    // SEALED-RECORD BOX: a packed sealed-record body returned through a union/Json slot is wrapped by
+    // SEALED-RECORD BOX: a packed sealed-record body returned through a union/AnyVal slot is wrapped by
     // codegen's sealed->union Coerce (`lin_box_record`, which RETAINS the struct, or a fresh
     // materialized map). Either way `ret_temp` owns an independent +1 and `raw_ret` (an owning
     // read / call result / retained param) keeps its own +1, so it must be released at scope exit,
@@ -812,7 +812,7 @@ pub(crate) fn lower_function_expr_with_id(
     //     do NOT retain it here, and do NOT release it on closure free.
     //   - a concrete-rc value (Str/Array/Object/Function) is retained in place (`Retain`), so the
     //     env holds an independent +1; `lin_closure_release` drops it via the capture descriptor.
-    //   - a union/Json value is CLONED (`CloneBox` → `lin_tagged_clone`) so the env owns its OWN
+    //   - a union/AnyVal value is CLONED (`CloneBox` → `lin_tagged_clone`) so the env owns its OWN
     //     `TaggedVal*` box (never an alias of a borrowed caller box, whose free would double-free
     //     the shared box); `lin_closure_release` frees that owned box.
     // Scalars need no ownership. This is the store-side discipline of `rc_insert`, applied to the

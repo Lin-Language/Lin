@@ -628,7 +628,7 @@ pub fn lower_import_module(module: &TypedModule, module_key: &str) -> LinModule 
 /// Like `lower_import_module`, but with the program's already-typed imported modules so an import
 /// that ITSELF makes cross-module generic calls (e.g. `examples/report` → `std/array.reduce`) gets
 /// those calls specialized here instead of falling to the boxed type-erased generic (which returns
-/// `Json` and crashes a concrete-scalar use site). Mirrors the top-level `lower_module_with_imports`
+/// `AnyVal` and crashes a concrete-scalar use site). Mirrors the top-level `lower_module_with_imports`
 /// monomorphization, but keeps every generic original (external importers may still call them
 /// boxed). No-op (byte-identical lowering) when the module neither defines nor uses any generic.
 pub fn lower_import_module_with_imports(
@@ -926,7 +926,7 @@ pub(crate) struct LowerCtx {
     /// slot → (mangled LLVM symbol name e.g. `std_io_print`, declared param types).
     /// Imported modules are compiled through the IR pipeline (`compile_import_from_ir`), so
     /// the symbol already exists; the IR `CallTarget::Named` resolver looks it up by name.
-    /// Param types drive arg boxing (concrete → Json param).
+    /// Param types drive arg boxing (concrete → AnyVal param).
     import_fn_slots: HashMap<usize, (String, Vec<Type>)>,
     /// `lin-runtime` FFI slots whose declared return type carries a sealed record: slot -> that
     /// record. A call through one gets the record's descriptors as hidden trailing args (PERFORMANCE.md § Runtime-built records,
