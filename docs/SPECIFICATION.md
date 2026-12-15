@@ -1172,7 +1172,7 @@ index["StopB"][1] = conn   // index["StopB"] is created as an empty { UInt8: Con
 
 This is the write-side counterpart of read null-propagation, and the asymmetry is deliberate: a *read* through an absent level retrieves nothing (`Null`) and does **not** mutate; a *write* exists to store, so it ensures the path. Vivification applies only to **map** intermediates (`{ K: V }`): record fields are total (nothing to create) and arrays cannot be vivified by key (an out-of-range array index is still a runtime error, §7.1). Only intermediate levels are created — the final-level set assigns the leaf as usual.
 
-A nested write whose intermediate is a stored **array** (`m[k][i] = v` over `{ K: T[] }`) writes THROUGH to the stored array (the map read yields the stored container, not a copy); an absent `k` makes the write a silent no-op.
+A nested write whose intermediate is a stored **array** (`m[k][i] = v` over `{ K: T[] }`) writes THROUGH to the stored array (the map read yields the stored container, not a copy); an absent `k` makes the write a silent no-op, whereas a present `k` whose array is too short for `i` is a runtime out-of-bounds error, as for any array write.
 
 ### 7.2 Static Typing of Access
 

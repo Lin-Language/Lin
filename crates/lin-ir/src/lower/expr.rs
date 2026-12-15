@@ -537,13 +537,14 @@ fn vivifiable_level_map_ty(parent_ty: &Type) -> Option<Type> {
 /// an absent key must be a no-op (an out-of-range set on an empty array is one). So: take an
 /// independent +1 on the stored array (CloneBox, unbox the clone, free its shell — the unboxed
 /// pointer is the SAME array the container holds) when present, or a fresh empty array when null,
-/// and phi the two owned arrays. Returns `None` when the object is not a nullable box of a plain array.
+/// and phi the two owned arrays. Returns `None` when the object is not a nullable box of a plain
+/// array; otherwise the container and the `is_null` flag (absent key).
 fn lower_nullable_array_container(
     object: &TypedExpr,
     obj_ty: &Type,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
-) -> Option<Temp> {
+) -> Option<(Temp, Temp)> {
     if !matches!(obj_ty, Type::Array(_) | Type::Map { .. }) {
         return None;
     }
@@ -597,7 +598,7 @@ fn lower_nullable_array_container(
 
     builder.switch_to(merge_block);
     builder.emit(Instruction::Phi { dst: result_dst, ty: obj_ty.clone(), incomings });
-    Some(result_dst)
+    Some((result_dst, is_null))
 }
 
 /// Lower an intermediate index-assignment level as GET-OR-CREATE so a nested write
@@ -1019,7 +1020,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     return box_literal_narrowed_read(dst, &gty, ty, builder);
                 }
                 // The global holds the var's declared representation; narrow to the requested
-                // concrete type if this use wants one (e.g. a Json global read as Int32).
+                // concrete type if this use wants one (e.g. an AnyVal global read as Int32).
                 let narrowed = is_union_ty(&gty) && !is_union_ty(ty);
                 // Stage 3: NullableRecord global `var x: T | Null` read at type `T` (post null-check).
                 let narrowed_from_nullable = is_nullable_sealed_record(&gty) && is_sealed_scalar_repr(ty);
@@ -1098,8 +1099,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
             }
             if let Some(&t) = builder.slots.get(slot) {
-                // If the slot holds a boxed (Json/union) value but this use wants a concrete
-                // type — e.g. a Json param narrowed to String inside a match arm — unbox it.
+                // If the slot holds a boxed (AnyVal/union) value but this use wants a concrete
+                // type — e.g. an AnyVal param narrowed to String inside a match arm — unbox it.
                 let stored_ty = builder.temp_types.get(&t).cloned().unwrap_or_else(|| ty.clone());
                 // ADR-010: a raw `String`/`Int32` slot read at a literal UNION it was narrowed to
                 // (`c is StopId`, `StopId = "r" | "o"`): the union is boxed, so box the value.
@@ -1302,7 +1303,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             }
             // Plain SSA-temp slot (a `var` neither captured into a heap cell nor a module global).
             // Coerce the value to the slot's DECLARED representation before rebinding: a `var sts:
-            // Json` holds a boxed TaggedVal*, so a concrete reassignment (`sts = groups[g]`, an
+            // AnyVal` holds a boxed TaggedVal*, so a concrete reassignment (`sts = groups[g]`, an
             // unboxed array) must be boxed to match — otherwise a later read (and any join phi over
             // the slot) sees a raw pointer where a box is expected (type/representation mismatch,
             // wrong-tag reads). The slot's previous value was registered owned at its definition /
@@ -1352,27 +1353,27 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let mut fresh_operand_boxes: Vec<Temp> = Vec::new();
 
             // ARITHMETIC ops need concrete (unboxed) operands. If a side's STATIC type is a
-            // union (Json/TypeVar) while the other is concrete — e.g. a loop/closure param
+            // union (AnyVal/TypeVar) while the other is concrete — e.g. a loop/closure param
             // typed `TypeVar` used as `Int32` in `total + i` — unbox it to the concrete operand
             // type first, or codegen runs an integer op on a raw pointer (crash). We do NOT do
             // this for equality/comparison ops: those have a dedicated union path in codegen
             // (lin_tagged_eq / lin_tagged_cmp) that tolerates boxed/null operands, and unboxing
-            // a possibly-null Json (e.g. `opts["k"] == true` where the key is absent) would be
+            // a possibly-null AnyVal (e.g. `opts["k"] == true` where the key is absent) would be
             // unsound.
             // BITWISE ops (`& | ^ << >>`) need concrete integer operands too — same as
-            // arithmetic. A boxed Json/union operand (e.g. `acc ^ bytes[i]` where `bytes[i]`
-            // projects an Int out of a Json array) must be unboxed first, or codegen runs the
+            // arithmetic. A boxed AnyVal/union operand (e.g. `acc ^ bytes[i]` where `bytes[i]`
+            // projects an Int out of an AnyVal array) must be unboxed first, or codegen runs the
             // integer op on a raw `TaggedVal*` pointer (a codegen-time type-mismatch crash).
             if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod
                           | BinOp::BAnd | BinOp::BOr | BinOp::BXor | BinOp::Shl | BinOp::Shr) {
                 // A DYNAMIC operand whose static type is still a bare `TypeVar` at lowering time —
-                // the `Json` wildcard (`TypeVar(u32::MAX)`) OR an unresolved/index-derived inference
+                // the `AnyVal` wildcard (`TypeVar(u32::MAX)`) OR an unresolved/index-derived inference
                 // var (e.g. `obj["k"]`, which may be Int, Float, or a missing-key Null) — must STAY
                 // BOXED. Unboxing it to a concrete int would dereference a possibly-null payload and
                 // crash (RAPTOR #5). A GENUINE resolved generic (a reduce accumulator, `total + i`
                 // where `total` resolved to Int32, …) is a CONCRETE type by lowering time (post
                 // monomorphization), NOT a `TypeVar`, so it is coerced/unboxed natively as before.
-                // Box the concrete side to `Json` too so BOTH operands arrive as `TaggedVal*`
+                // Box the concrete side to `AnyVal` too so BOTH operands arrive as `TaggedVal*`
                 // pointers; codegen's tagged-arith gate then routes the op through the null-safe
                 // `lin_tagged_arith` runtime path (preserving the runtime numeric family and
                 // faulting cleanly on a non-numeric operand). Boxing the concrete side here — rather
@@ -1386,7 +1387,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 let right_dyn = is_dyn(&right_ty);
                 if left_dyn || right_dyn {
                     let json = Type::TypeVar(u32::MAX);
-                    // Box whichever side is concrete (NOT a TypeVar) into a Json `TaggedVal*`; a
+                    // Box whichever side is concrete (NOT a TypeVar) into an AnyVal `TaggedVal*`; a
                     // side that is already a (possibly-boxed) TypeVar passes through unchanged.
                     // The fresh box is a TaggedVal* shell the tagged-arith op only READS and never
                     // takes ownership of — track it and reclaim the SHELL after the op (below), or
@@ -1494,16 +1495,16 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // because `Coerce` does not otherwise register its result.
             if is_sealed_scalar_repr(to) {
             } else if is_sealed_scalar_array(from) && needs_owning(to) {
-                // A sealed-record ARRAY coerced to Json/Object[] (Stage 3 boundary) MATERIALIZES a
+                // A sealed-record ARRAY coerced to AnyVal/Object[] (Stage 3 boundary) MATERIALIZES a
                 // FRESH +1 tagged `LinArray*` (`sealed_array_to_tagged`). Register the result so the
                 // owning model releases the materialized temp at scope exit (else it leaks — e.g.
-                // `length(sealedArr)` whose `Json` param coerces the array each call). The source
+                // `length(sealedArr)` whose `AnyVal` param coerces the array each call). The source
                 // sealed array keeps its own ownership.
             } else if is_sealed_scalar_array(to) && needs_owning(to) {
-                // A Json/Object[] PROJECTED into a sealed-record array (the reverse boundary) is a
+                // An AnyVal/Object[] PROJECTED into a sealed-record array (the reverse boundary) is a
                 // fresh +1 sealed array — register it for scope-exit release.
             } else if nested_sealed_repr_change(from, to) && needs_owning(to) {
-                // A NESTED sealed structure projected from the boxed `Json` view (Problem A / Stage
+                // A NESTED sealed structure projected from the boxed `AnyVal` view (Problem A / Stage
                 // 3b): `partition`/`chunk` (`T[][]`) routed through the type-erased boxed fallback
                 // returns a boxed result whose Coerce → `array_coerce_elementwise` rebuilds a FRESH
                 // +1 outer tagged array (and fresh inner sealed arrays). Register it so the owning
@@ -1619,10 +1620,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             }
             // This is the GENERAL (boxed) MakeObject path — a sealed scalar-record TARGET is
             // constructed directly as a packed struct elsewhere (`try_lower_sealed_literal`), so
-            // here `ty` is always a boxed object/Json. A field VALUE that is itself a sealed scalar
+            // here `ty` is always a boxed object/AnyVal. A field VALUE that is itself a sealed scalar
             // record is a packed struct, NOT a LinMap; storing it raw under TAG_RECORD makes the
             // object's serialize/release walk it as map entries → heap corruption. MATERIALIZE
-            // each sealed field value to a boxed LinMap (sealed→Json Coerce) first.
+            // each sealed field value to a boxed LinMap (sealed→AnyVal Coerce) first.
             // Entries are LOWERED (evaluated) in source order (ADR-027); an empty `order` (a
             // synthesized literal) uses the legacy spreads → fields → computed order.
             let entry_order = if order.is_empty() {
@@ -1678,7 +1679,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     }
                     // A spread source that is a SEALED scalar record is a packed struct, NOT a LinObject;
                     // the MakeObject spread codegen (`lin_object_extend`/spread) walks it as a LinObject
-                    // → null-ptr/heap corruption. MATERIALIZE it to a boxed LinObject first (sealed→Json
+                    // → null-ptr/heap corruption. MATERIALIZE it to a boxed LinObject first (sealed→AnyVal
                     // Coerce), so the spread sees the universal object representation. Stage 1 keeps
                     // spread on the "convert-to-boxed-view" path (design §3.5/§5).
                     lin_check::typed_ir::ObjEntry::Spread(si) => {
@@ -1715,7 +1716,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let kt = lower_expr(key_expr, builder, ctx);
                         let vt = lower_expr(val_expr, builder, ctx);
                         // Like a static field value: a SEALED scalar record value is a packed
-                        // struct, not a LinMap — materialize it (sealed→Json Coerce) before it is
+                        // struct, not a LinMap — materialize it (sealed→AnyVal Coerce) before it is
                         // stored in the map slot, or the slot holds raw packed bytes.
                         let vty = val_expr.ty();
                         let vt = if is_sealed_scalar_repr(&vty) {
@@ -1783,9 +1784,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // are NOT sealed-scalar-arrays (gated) and fall to the boxed branch below.
                 Type::Array(inner) if is_sealed_scalar_array(ty) => *inner.clone(),
                 // Arrays of HEAP-FIELD sealed records stay BOXED (Stage 3b deferred): store each
-                // element as a boxed `LinMap` (the universal Json element representation). Lower
+                // element as a boxed `LinMap` (the universal AnyVal element representation). Lower
                 // the element type to the UNSEALED object form so `coerce_to_slot_type` inserts a
-                // sealed→Json MATERIALIZATION per element (the sealed struct is NOT a LinMap —
+                // sealed→AnyVal MATERIALIZATION per element (the sealed struct is NOT a LinMap —
                 // pushing it raw under TAG_RECORD makes the array's release/serialize walk it as
                 // map entries → heap corruption).
                 Type::Array(inner) if is_sealed_scalar_repr(inner) => match inner.as_ref() {
@@ -1793,18 +1794,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     _ => unreachable!(),
                 },
                 // KEEP: UNBOXED SUM TYPE (unboxed-sumtype Stage 1): a `Shape[]` is a BOXED `Object[]`
-                // (the union element representation). Lower the element slot type to the dynamic Json
+                // (the union element representation). Lower the element slot type to the dynamic AnyVal
                 // wildcard so each element (a SumNode) is MATERIALIZED to a boxed `LinObject` by
                 // `coerce_to_slot_type` (the codegen Coerce reads the SumNode repr and materializes).
                 // The read-back (`compile_ir_index`, sum result) projects each boxed element back into
                 // a fresh SumNode, keeping the repr consistent end-to-end.
                 Type::Array(inner) if crate::repr::sum_type_eligible(inner) => Type::TypeVar(u32::MAX),
                 // PERFORMANCE.md § Nullable sums: a `(S | Null)[]` is likewise a boxed array; each raw nullable `*SumNode`
-                // element is boxed (null box / materialized map) into the Json element slot.
+                // element is boxed (null box / materialized map) into the AnyVal element slot.
                 Type::Array(inner) if is_nullable_sum(inner) => Type::TypeVar(u32::MAX),
                 Type::Array(inner) => *inner.clone(),
                 // KEEP: a fixed-length array (`[T1, T2, ...]`, §5.3) has heterogeneous positional types,
-                // so it is stored as a TAGGED (Json) array — each element boxes to TaggedVal* uniformly.
+                // so it is stored as a TAGGED (AnyVal) array — each element boxes to TaggedVal* uniformly.
                 // Index reads unbox per the positional result type. AnyVal slot lets every element coerce.
                 Type::FixedArray(_) => Type::TypeVar(u32::MAX),
                 _ => Type::Null,
@@ -1815,18 +1816,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // the source struct is released at scope exit. So we do NOT transfer ownership into the
             // container (the array has its own copy of the bytes, not the struct pointer).
             let sealed_arr = is_sealed_scalar_array(ty);
-            // Coerce each element to the array's element representation. For a Json/union
+            // Coerce each element to the array's element representation. For an AnyVal/union
             // element type (heterogeneous array) this boxes each concrete element to a
             // TaggedVal*, so codegen can push them uniformly.
-            // Each concrete element boxed into a UNION/Json element slot below produces a FRESH
+            // Each concrete element boxed into a UNION/AnyVal element slot below produces a FRESH
             // 16-byte `TaggedVal*` shell (`box_value`). `MakeArray`'s tagged push raw-COPIES that
             // shell's 16 bytes into the array slot (a MOVE of the value) and the array owns the
             // copy — but the SOURCE shell is then an orphan: its inner payload's ownership lives in
             // the array's copy (heap inner) or in the copied scalar bytes (scalar inner), so the
             // shell must be reclaimed or it leaks every element. This mirrors the `push()` / `for`
             // shell-reclaim convention (`free_arg_box_shells` / `FreeBoxShellIfDistinct`); without
-            // it a `[t, i]: Json[]` (RAPTOR's `setTrip` `[trip, start, end]` kConnections row, and
-            // even a plain `[1, 2]: Json[]`) leaks one shell per boxed element per build. Collect the
+            // it a `[t, i]: AnyVal[]` (RAPTOR's `setTrip` `[trip, start, end]` kConnections row, and
+            // even a plain `[1, 2]: AnyVal[]`) leaks one shell per boxed element per build. Collect the
             // freshly-boxed element shells and shell-free them AFTER the array is built (the 16 bytes
             // are already copied in). Shell-only is correct for every inner kind: a scalar box's
             // value is in the copied bytes; a heap box wraps a pointer the array copy / raw value
@@ -1896,7 +1897,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         && !is_nullable_sealed_record(&elem_ty)
                         && !matches!(elem_ty, Type::Named(_)))
                         || (is_nullable_sum(&ety) && !is_nullable_sum(&elem_ty))
-                        // A raw nullable record (`Row | Null`) boxed into a union/Json element slot is a
+                        // A raw nullable record (`Row | Null`) boxed into a union/AnyVal element slot is a
                         // FRESH +1 `TAG_RECORD` box over a RETAINED struct (`box_nullable_record`): the
                         // array takes that reference by move, so no extra container-insert retain
                         // (#273: `pairwise`'s `[prev, item]` leaked one struct per pair).
@@ -1926,7 +1927,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // pass `op_consumes_union = true` so a fresh union element is unregistered.
                     }
                     let boxed = coerce_to_slot_type(t, &ety, &elem_ty, builder);
-                    // A CONCRETE element boxed into a UNION/Json element slot just produced a FRESH
+                    // A CONCRETE element boxed into a UNION/AnyVal element slot just produced a FRESH
                     // `TaggedVal*` shell (`box_value`, incl. the sealed→union materialize), distinct
                     // from `t`. The push raw-copies its 16 bytes into the array slot, orphaning the
                     // source shell — schedule it for a shell-free after the array is built. (A union
@@ -2368,7 +2369,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // - Concrete heap result (`is_rc_type`, e.g. `Object[]`): the slot holds a stable
             //   array/object/string POINTER. Dup it (retain + register owned); the binding now
             //   holds the stable header, not the (movable) slot address.
-            // - Union/Json result: `lin_object_get` / `lin_array_get` return an INTERIOR pointer
+            // - Union/AnyVal result: `lin_object_get` / `lin_array_get` return an INTERIOR pointer
             //   into the container's entries/data buffer — that buffer MOVES when the container
             //   grows (object inline→heap migration, array realloc), so holding the interior
             //   pointer is a use-after-free. Relocate the value off the slot immediately:
@@ -2378,7 +2379,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             //   is balanced (cached scalar boxes are returned as-is by lin_tagged_clone and
             //   no-op on release, so no needless alloc on the scalar fast path).
             // UNBOXED SUM TYPE (Stage 3): an `obj[k]` / `arr[i]` whose RESULT is a sum type is
-            // PROJECTED back into a FRESH +1 `*SumNode` by codegen — the object/Json arm
+            // PROJECTED back into a FRESH +1 `*SumNode` by codegen — the object/AnyVal arm
             // (`unbox_tagged_val_to_type` → `sumnode_project_from_boxed`, boxing.rs:474) and the
             // array arm (data.rs:422) both `lin_sumnode_alloc` a brand-new, container-independent
             // node (a deep snapshot, NOT a borrowed interior pointer). So `dst` is ALREADY owned and
@@ -2510,7 +2511,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 return dst;
             }
             // Projection has VALUE (snapshot) semantics — materialize an owned value. See the
-            // Index case above for the full rationale. A union/Json field is an INTERIOR
+            // Index case above for the full rationale. A union/AnyVal field is an INTERIOR
             // `*TaggedVal` into the (movable) container storage, so relocate it into a fresh
             // owned box (`CloneBox` → `lin_tagged_clone`); a concrete heap field is a stable
             // pointer, dup it (retain); a scalar needs nothing (the owning-read trichotomy,
@@ -2686,7 +2687,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // HasPattern inspects an object via a boxed TaggedVal*; box a concrete object.
             // Heap-field SumNode Stage 3: if the union is SumNode-eligible, the physical value
             // is a `*SumNode` (TAG_SUMNODE). HasPattern needs a boxed TAG_MAP. Coerce to
-            // Json first so codegen materializes the SumNode → boxed LinMap at this boundary.
+            // AnyVal first so codegen materializes the SumNode → boxed LinMap at this boundary.
             let val_temp = if crate::repr::sum_type_eligible(&val_ty) {
                 let json = Type::TypeVar(u32::MAX);
                 let dst_coerce = builder.alloc_temp(json.clone());
@@ -2847,6 +2848,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // erased intermediate type (`TypeVar | Null`) with the real `Map | Null` it reconstructs;
             // codegen routes the leaf set off this type, so adopt the vivify-returned one when it fires.
             let mut obj_ty = obj_ty.clone();
+            let mut absent_container: Option<Temp> = None;
             let (obj_temp, key_temp, val_temp) =
                 if boxed_elem_write {
                     // `rows[i]["f"] = v` (or a nested `rows[i]["pt"]["x"] = v`) over a BOXED `Object[]` of
@@ -2883,7 +2885,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             t
                         }
                         None => match lower_nullable_array_container(object, &obj_ty, builder, ctx) {
-                            Some(t) => t,
+                            Some((t, is_null)) => {
+                                if matches!(obj_ty, Type::Array(_)) {
+                                    absent_container = Some(is_null);
+                                }
+                                t
+                            }
                             None => lower_expr(object, builder, ctx),
                         },
                     };
@@ -2927,7 +2934,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             //     style) store via `lin_object_set`, which RETAINS the inner ⇒ no consume.
             // A concrete heap value is consumed by every store regardless of this flag.
             // UNBOXED SUM TYPE (#194): a `Shape[]` / `(Shape | Null)[]` is a BOXED array (the element
-            // slot is the dynamic Json wildcard, see the MakeArray lowering), but a sum-typed VALUE is
+            // slot is the dynamic AnyVal wildcard, see the MakeArray lowering), but a sum-typed VALUE is
             // a raw `*SumNode` (or nullable one) — not a `TaggedVal*`. Storing it raw made the array
             // read the node pointer as a box (`true` / pointer-as-integer). Materialize it into a
             // fresh independent box first (as `MakeArray`/`push` do); the source keeps its own +1
@@ -2976,6 +2983,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // Array writes are positive-only, like reads: codegen faults on a negative index. A key
             // that is a provably non-negative range IV needs no such test.
             let set_nonneg = builder.nonneg_range_ivs.contains(&key_temp);
+            // A nested write through an absent map key is a no-op (spec §7.1): the leaf write runs
+            // only when the key was present, so its bounds check applies to the stored array alone.
+            let skip_merge = absent_container.map(|is_null| {
+                let skip_bb = builder.alloc_block("aset_absent");
+                let set_bb = builder.alloc_block("aset_present");
+                let merge_bb = builder.alloc_block("aset_mrg");
+                builder.terminate(Terminator::CondJump { cond: is_null, then_block: skip_bb, else_block: set_bb });
+                builder.switch_to(skip_bb);
+                builder.terminate(Terminator::Jump(merge_bb));
+                builder.switch_to(set_bb);
+                merge_bb
+            });
             builder.emit(Instruction::IndexSet {
                 object: obj_temp,
                 key: key_temp,
@@ -2986,6 +3005,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 nonneg: set_nonneg,
                 proven_inbounds: false,
             });
+            if let Some(merge_bb) = skip_merge {
+                builder.terminate(Terminator::Jump(merge_bb));
+                builder.switch_to(merge_bb);
+            }
             // The assignment EXPRESSION evaluates to the assigned value (spec §8 / §27 rule 8).
             // The container now owns ONE reference to the value (handed over by `rc_insert` at the
             // store, or taken by the runtime store). The result is the same temp: `rc_insert` keeps it

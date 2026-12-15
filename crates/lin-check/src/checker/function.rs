@@ -121,7 +121,7 @@ impl Checker {
     /// True when a function body is, or ends in, a direct `lin_array_allocate(n)` call — the one
     /// allocation intrinsic whose representation the compiler fully controls (Phase 4.5). Used to
     /// decide whether to CHECK the body against an `Array(_)` declared return so the fresh
-    /// allocation's Json-wildcard element type is refined to the declared element.
+    /// allocation's AnyVal-wildcard element type is refined to the declared element.
     fn body_is_fresh_array_allocate(body: &lin_parse::ast::Expr) -> bool {
         use lin_parse::ast::Expr;
         match body {
@@ -163,8 +163,8 @@ impl Checker {
     /// chain (`.map(stop => [stop, v])`). An ARRAY of tuples is included for the same reason, so a
     /// `flatMap(k => [[k, v]])` body forms tuple pairs. Every OTHER expected return (a free generic `U`, a bare
     /// scalar, an array/map/record) keeps plain bottom-up inference, so ordinary callbacks — whose
-    /// return is solved FROM the body — are completely unaffected. The Json wildcard is excluded by
-    /// the `contains_type_var` guard (it counts `u32::MAX`), keeping a heterogeneous `Json` tuple
+    /// return is solved FROM the body — are completely unaffected. The AnyVal wildcard is excluded by
+    /// the `contains_type_var` guard (it counts `u32::MAX`), keeping a heterogeneous `AnyVal` tuple
     /// hint from forcing a strict shape.
     fn expected_ret_drives_body(expected_ret: &Type) -> bool {
         let tuple_shaped = match expected_ret {
@@ -191,7 +191,7 @@ impl Checker {
     /// produces a flat allocation matching the flat reader (see `infer_function`).
     ///
     /// STRICT GATING (Phase 4.5 safety rule): the binding must be a direct `lin_array_allocate`
-    /// call — never a slice/concat/parse or any other `Json[]`-returning call whose runtime
+    /// call — never a slice/concat/parse or any other `AnyVal[]`-returning call whose runtime
     /// representation the compiler does NOT control. A wrongly-pinned non-flat producer would be
     /// read flat by the concrete consumer → garbage. When the pattern doesn't match exactly, this
     /// returns `None` and the binding stays `Array(MAX)` (tagged, correct).
@@ -405,7 +405,7 @@ impl Checker {
             Pattern::Array(elements, arr_rest, _) => {
                 self.reject_refutable_elements(elements);
                 // Element type: positional from a tuple/FixedArray (`[T0, T1]`), else the array's
-                // element (`T[]` → T). Unknown for any other param type → Json wildcard.
+                // element (`T[]` → T). Unknown for any other param type → AnyVal wildcard.
                 let elem_ty_at = |i: usize| -> Type {
                     match value_ty {
                         Type::FixedArray(types) => types.get(i).cloned().unwrap_or(Type::Null),
@@ -510,7 +510,7 @@ impl Checker {
         let _rigid = crate::compat::RigidTypeParams::enter(&type_param_guard.rigid);
 
         let mut typed_params = Vec::new();
-        // Destructuring stmts for params with non-Ident patterns (e.g. `{ name, age }: Json`).
+        // Destructuring stmts for params with non-Ident patterns (e.g. `{ name, age }: AnyVal`).
         let mut param_destr_stmts: Vec<TypedStmt> = Vec::new();
         // Tracks whether a preceding parameter carried a default — once one does, every
         // following parameter must too (optional params must be last).
@@ -699,13 +699,13 @@ impl Checker {
         // structured (an object/named/union, or one mentioning a `StrLit` singleton). This pushes
         // the expected type into `if`/`match` arms (see `check_branch_against`), which:
         //   - refines object/string literals against the declared shape (ADR-010), and
-        //   - lets one arm yield a `Json` value while another yields a concrete object literal,
+        //   - lets one arm yield an `AnyVal` value while another yields a concrete object literal,
         //     each checked against the declared return — fixing the match-arm-union-vs-declared-
         //     object bug (previously the arms were inferred independently, unioned into
-        //     `Json | {concrete}`, and that union rejected against `R`).
+        //     `AnyVal | {concrete}`, and that union rejected against `R`).
         // `checked_against_declared` records that `check_expr` already enforced compatibility, so
         // the post-pass `types_compatible(body_ty, declared)` re-check (which would reject the
-        // surviving `Json | {R}` union type) is skipped.
+        // surviving `AnyVal | {R}` union type) is skipped.
         let mut checked_against_declared = false;
         // Phase 4.5b: pin an INTERMEDIATE `val result = lin_array_allocate(n)` binding's element
         // type to the declared-return element. Save/restore the hint so nested functions and
@@ -854,7 +854,7 @@ impl Checker {
             }
             // Phase 4.5: a generic combinator whose body is `=> arrayAllocate(n)` and whose
             // declared return is an `Array(_)` must be CHECKED against that return so the fresh
-            // allocation's Json-wildcard element type is refined to the declared element (the
+            // allocation's AnyVal-wildcard element type is refined to the declared element (the
             // generic param `T`). Monomorphization then turns `Array(T)` into a concrete
             // `Array(Int32)`, letting codegen emit a flat allocation that matches the flat reader.
             // Inferring the body (the default) would leave it `Array(MAX)` (tagged) → mismatch.
@@ -1062,13 +1062,13 @@ impl Checker {
             } else if i < expected_params.len()
                 && matches!(expected_params[i], Type::TypeVar(n) if n == u32::MAX)
             {
-                // The expected param is the `Json` wildcard (`TypeVar(MAX)`) — e.g. the element
-                // param of the `for` wrapper's `(Json, Int32) => Json` callback. Bind the param
-                // DIRECTLY to `Json` rather than minting a fresh inference var: a fresh var here
+                // The expected param is the `AnyVal` wildcard (`TypeVar(MAX)`) — e.g. the element
+                // param of the `for` wrapper's `(AnyVal, Int32) => AnyVal` callback. Bind the param
+                // DIRECTLY to `AnyVal` rather than minting a fresh inference var: a fresh var here
                 // would be left unsolved for an ambiguous element (a `[]`+push array) and default
                 // to the wrong scalar (the regression that surfaced as an `i8` element). This
-                // matches the opaque `Function` behaviour, where a Json-wildcard param binds to
-                // Json directly. (A non-MAX generic `T`, e.g. map/filter's element, still mints a
+                // matches the opaque `Function` behaviour, where an AnyVal-wildcard param binds to
+                // AnyVal directly. (A non-MAX generic `T`, e.g. map/filter's element, still mints a
                 // fresh var below so the receiver can pin it.)
                 Type::TypeVar(u32::MAX)
             } else {
@@ -1283,7 +1283,7 @@ impl Checker {
             }
             // Phase 4.5: a generic combinator whose body is `=> arrayAllocate(n)` and whose
             // declared return is an `Array(_)` must be CHECKED against that return so the fresh
-            // allocation's Json-wildcard element type is refined to the declared element (the
+            // allocation's AnyVal-wildcard element type is refined to the declared element (the
             // generic param `T`). Monomorphization then turns `Array(T)` into a concrete
             // `Array(Int32)`, letting codegen emit a flat allocation that matches the flat reader.
             // Inferring the body (the default) would leave it `Array(MAX)` (tagged) → mismatch.
@@ -1477,7 +1477,7 @@ impl Checker {
             // free var and the outer call can't infer it (the bug-#4 nested-callback case).
             body_ty
         } else if matches!(expected_ret, Type::TypeVar(_)) {
-            // Expected return is a TypeVar (e.g. worker reply, promise result, or a Json/`Function`
+            // Expected return is a TypeVar (e.g. worker reply, promise result, or an AnyVal/`Function`
             // polymorphic slot). Use TypeVar so codegen boxes the concrete result — ensures a
             // consistent tagged calling convention when the closure is called through a
             // polymorphic slot.

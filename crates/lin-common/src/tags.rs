@@ -62,7 +62,7 @@ pub const TAG_DECIMAL: u8 = 23;
 /// (the TAG_TAR_ENTRY arm of tag-aware release). Non-transferable across worker threads (shares a
 /// live cursor; the checker + transfer path both reject it).
 pub const TAG_TAR_ENTRY: u8 = 24;
-/// STAGE 6a — sealed-record pointer wrapped in a TaggedVal for AnyVal/Json slots. The payload is
+/// STAGE 6a — sealed-record pointer wrapped in a TaggedVal for `AnyVal` slots. The payload is
 /// a `*sealed-struct` (same shape as a `lin_sealed_alloc` allocation: `[u32 rc | u32 size |
 /// u64 desc_ptr | payload...]`). The descriptor pointer is recoverable from the struct at offset 8
 /// (`SealedDesc`), which also provides field names+kinds for display/equality/field-access. This
@@ -141,6 +141,12 @@ pub const fn nkind_size_align(nkind: u32) -> (u32, u32) {
         _ => (8, 8),
     }
 }
+
+/// `lin-runtime` functions declared to return a flat scalar array (`Int32[]`, `UInt8[]`, ...) whose runtime
+/// implementation always builds the result with a flat allocator (`lin_flat_array_alloc_*`), never a
+/// tagged array. Lowering reads such a result with a typed flat load; a function may be listed only when
+/// that holds on every return path.
+pub const RUNTIME_FLAT_ARRAY_RETURNS: &[&str] = &["lin_sort_perm"];
 
 /// Every `import foreign "lin-runtime"` decl that returns a runtime-built sealed record (PERFORMANCE.md § Runtime-built records),
 /// with its DECLARED argument count. Codegen appends two hidden descriptor args to each call, so

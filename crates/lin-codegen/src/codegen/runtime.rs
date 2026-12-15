@@ -200,7 +200,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub box_sumnode: FunctionValue<'ctx>,
     /// Stage 6a: `lin_box_record(sealed_ptr: ptr) -> ptr` — wraps a typed sealed-struct pointer into
     /// a TAG_RECORD shell (a fresh +1 TaggedVal*). RETAINS the sealed struct (increments its RC).
-    /// Used when a typed record is widened into a Json/AnyVal dynamic slot.
+    /// Used when a typed record is widened into an `AnyVal` dynamic slot.
     pub box_record: FunctionValue<'ctx>,
     pub box_function: FunctionValue<'ctx>,
     pub get_tag: FunctionValue<'ctx>,
@@ -239,7 +239,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub map_set: FunctionValue<'ctx>,
     pub map_get: FunctionValue<'ctx>,
     pub map_release: FunctionValue<'ctx>,
-    /// `lin_union_force_to_map(tv: ptr) -> *LinMap` — normalise a union/Json boxed source to a
+    /// `lin_union_force_to_map(tv: ptr) -> *LinMap` — normalise a union/AnyVal boxed source to a
     /// fresh owned +1 `LinMap` (handles TAG_MAP/TAG_RECORD/TAG_SUMNODE). Caller releases.
     pub map_force: FunctionValue<'ctx>,
     /// `lin_map_eq(a: ptr, b: ptr) -> i8` — structural, order-independent equality for two maps.

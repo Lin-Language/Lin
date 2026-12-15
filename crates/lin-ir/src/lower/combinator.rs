@@ -20,7 +20,7 @@ pub(crate) fn is_inline_scalar(ty: &Type) -> bool {
 /// garbage. The static type can't distinguish a genuinely-flat producer (`range`/`map`/`filter`,
 /// flat literals) from a `[]`+push builder. So:
 ///   - for a PROVABLY-FLAT source, return the concrete scalar element type → fast flat read;
-///   - otherwise return the `Json` wildcard (`TypeVar(MAX)`) → the representation-agnostic TAGGED
+///   - otherwise return the `AnyVal` wildcard (`TypeVar(MAX)`) → the representation-agnostic TAGGED
 ///     read (`lin_array_get_tagged`, which dispatches on the array's runtime `elem_tag` and works
 ///     for BOTH flat and tagged arrays), keeping a `[]`+push array correct.
 ///
@@ -43,13 +43,13 @@ pub(crate) fn combinator_read_elem_ty(iterable: &TypedExpr, builder: &FuncBuilde
 /// `iterable` (already lowered to `iterable_temp`, typed `iterable_ty`).
 ///
 /// For a statically-concrete `Array`/`Iterator`/`FixedArray` the value is known to be an array, so
-/// the plain `Length` intrinsic (→ `lin_array_length`) is used. For a UNION/Json iterable the
+/// the plain `Length` intrinsic (→ `lin_array_length`) is used. For a UNION/AnyVal iterable the
 /// runtime value may NOT be an array (e.g. an `ls()` error Object that slipped past a guard) — and
 /// the element read below blindly unboxes the pointer and reads it as a `LinArray`. Using
 /// `lin_length_dyn` there reports an Object's key count / String's length, so the loop would run and
 /// misread the non-array payload as array memory (UB — the docs-builder crash). Routing the bound
 /// through `lin_iterable_length` (array length, else 0) makes a non-array iterable a no-op loop,
-/// keeping the combinator sound for any Json value. Concrete scalar-array pipelines (the PERFORMANCE.md § Combinator inlining and fusion
+/// keeping the combinator sound for any AnyVal value. Concrete scalar-array pipelines (the PERFORMANCE.md § Combinator inlining and fusion
 /// fast path) are unaffected — they take the `Intrinsic::Length` branch.
 pub(crate) fn emit_iterable_len(iterable_temp: Temp, iterable_ty: &Type, builder: &mut FuncBuilder) -> Temp {
     let len = builder.alloc_temp(Type::Int64);
@@ -80,8 +80,12 @@ pub(crate) fn is_provably_flat_producer(expr: &TypedExpr, builder: &FuncBuilder,
         // map/filter (their lowering allocates a flat output for a flat-scalar element), and the
         // flat array allocators. Recognised by the callee slot resolving to one of those intrinsics
         // OR a stdlib export of that name (the importer's `import_fn_slots`).
+        TypedExpr::LocalGet { slot, .. } => builder.flat_val_slots.contains(slot),
         TypedExpr::Call { func, .. } => {
             if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
+                if ctx.runtime_flat_ret_slots.contains(slot) {
+                    return true;
+                }
                 if let Some(intr) = builder.intrinsic_slots.get(slot) {
                     return is_flat_producer_name(intr);
                 }
@@ -104,6 +108,12 @@ pub(crate) fn is_provably_flat_producer(expr: &TypedExpr, builder: &FuncBuilder,
         }
         _ => false,
     }
+}
+
+/// True when `expr` is a direct call of an audited `lin-runtime` function that returns a flat scalar array.
+pub(crate) fn is_runtime_flat_call(expr: &TypedExpr, ctx: &LowerCtx) -> bool {
+    matches!(expr, TypedExpr::Call { func, .. }
+        if matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. } if ctx.runtime_flat_ret_slots.contains(slot)))
 }
 
 /// Is `sym` an import of `std/iter`'s `range`? A symbol is `{module_key}_{export}` with an ADR-014
@@ -293,7 +303,7 @@ pub(crate) fn capture_resolvable(cap: &Capture, builder: &FuncBuilder, ctx: &Low
     // Mutably-captured `var` materialized as a heap cell in the enclosing builder.
     if let Some(cell_ty) = builder.cell_slots.get(&slot) {
         // A cell read/write goes through this cell; require a matching representation. The inner cell
-        // type promotes a Null cell to Json (see the closure-env path), so treat a union cell as a
+        // type promotes a Null cell to AnyVal (see the closure-env path), so treat a union cell as a
         // match for a Null/union capture.
         if is_union_ty(cell_ty) {
             return true;
@@ -355,8 +365,8 @@ pub(crate) fn inline_lambda_body(
     let body_start_block = builder.current_block;
     for (i, param) in params.iter().enumerate() {
         if let Some((t, arg_ty)) = arg_temps.get(i) {
-            // Coerce the argument to the param's declared representation (e.g. unbox a Json
-            // element into a concrete scalar param, or box a scalar into a Json param). For the
+            // Coerce the argument to the param's declared representation (e.g. unbox an AnyVal
+            // element into a concrete scalar param, or box a scalar into an AnyVal param). For the
             // common monomorphic-scalar case the representations already match and this is a no-op.
             let bound = coerce_arg_to_param_repr(*t, arg_ty, &param.ty, builder);
             builder.slots.insert(param.slot, bound);
@@ -391,7 +401,7 @@ pub(crate) fn inline_lambda_body(
 /// reads — `try_lower_packed_elem_field` handles all `is_sealed_heap_field()` types with a
 /// const-offset load + Retain. Any OTHER use of the element (passing it whole to a call, storing
 /// it, indexing with a non-literal key, comparing it, returning it, spreading it) needs the
-/// materialized struct — and materializing-on-demand a `Json`-typed element to feed e.g.
+/// materialized struct — and materializing-on-demand an `AnyVal`-typed element to feed e.g.
 /// `push(out, p)` would defeat the no-materialize goal. So when the body uses the element as
 /// anything but a field read, this returns false and the caller falls back to the generic
 /// materialize path (identical to today's boxed behaviour — no regression). Bare-key reads (`p[i]`)
@@ -478,7 +488,7 @@ pub(crate) fn elem_used_only_for_scalar_fields(slot: usize, body: &TypedExpr) ->
 /// The optional index param (index 1, the 0-based source index) binds to `idx` as normal.
 ///
 /// The element struct is NEVER materialized when the body only does field reads — eliminating the
-/// per-element `lin_sealed_alloc`+memcpy AND the `Json`-param re-box+`lin_object_get`. The view is
+/// per-element `lin_sealed_alloc`+memcpy AND the `AnyVal`-param re-box+`lin_object_get`. The view is
 /// removed when this body returns (its lifetime is exactly this one inlined body), so a later
 /// combinator in the same function cannot mis-resolve the slot.
 pub(crate) fn inline_lambda_body_packed_view(
@@ -509,9 +519,9 @@ pub(crate) fn inline_lambda_body_packed_view(
 }
 
 /// Coerce `arg` (typed `arg_ty`) to the representation of `param_ty`: box a concrete value into a
-/// union/Json param, or unbox a union value into a concrete param; pass through when the
+/// union/AnyVal param, or unbox a union value into a concrete param; pass through when the
 /// representations already match. (A two-directional companion to `coerce_arg_to_param`, which only
-/// boxes — the inliner can also need to UNBOX, e.g. a Json element bound to a concrete scalar param.)
+/// boxes — the inliner can also need to UNBOX, e.g. an AnyVal element bound to a concrete scalar param.)
 pub(crate) fn coerce_arg_to_param_repr(arg: Temp, arg_ty: &Type, param_ty: &Type, builder: &mut FuncBuilder) -> Temp {
     // Two distinct numeric WIDTHS (e.g. an `Int32` element bound to an `Int64` callback param) are the
     // same *representation* (both unboxed scalars, so `type_repr_differs` is false) but NOT the same
@@ -532,8 +542,8 @@ pub(crate) fn coerce_arg_to_param_repr(arg: Temp, arg_ty: &Type, param_ty: &Type
 }
 
 /// Call a body closure temp with arguments, coercing each argument to the closure's
-/// declared parameter type (e.g. box a concrete element to Json when the callback param
-/// is Json) so the closure ABI lines up. Returns the result temp typed as the closure's
+/// declared parameter type (e.g. box a concrete element to AnyVal when the callback param
+/// is AnyVal) so the closure ABI lines up. Returns the result temp typed as the closure's
 /// declared return type.
 pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys: &[Type], ret_ty: &Type, builder: &mut FuncBuilder) -> Temp {
     // TRUNCATE to the closure's REAL arity: a combinator may offer MORE arguments (e.g. the
@@ -550,7 +560,7 @@ pub(crate) fn call_body_closure(body: Temp, raw_args: &[(Temp, Type)], param_tys
         .collect();
     // #270: a closure ALWAYS returns a boxed `TaggedVal*`. A declared `R | Null` (raw nullable `*R`
     // repr) result must go through the same boxed->raw bridge `lower_call`'s indirect path uses
-    // (call as Json, register the +1 box, `Coerce` to the raw nullable); a `Call` typed `R | Null`
+    // (call as AnyVal, register the +1 box, `Coerce` to the raw nullable); a `Call` typed `R | Null`
     // would seed the result `Packed(NullableRecord)` over a boxed pointer (garbage `{}` / segfault).
     let bridge_nr = is_nullable_sealed_record(ret_ty) || is_nullable_sum(ret_ty);
     let dst = if bridge_nr {
@@ -613,7 +623,7 @@ pub(crate) fn narrow_loop_index(i: Temp, builder: &mut FuncBuilder) -> Temp {
     dst
 }
 
-/// Coerce a concrete argument to a union/Json parameter (box it); pass through otherwise.
+/// Coerce a concrete argument to a union/AnyVal parameter (box it); pass through otherwise.
 pub(crate) fn coerce_arg_to_param(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>, builder: &mut FuncBuilder) -> Temp {
     match param_ty {
         Some(pty) if is_union_ty(pty) && !is_union_ty(arg_ty) => box_to_json(arg, arg_ty, builder),
@@ -651,14 +661,14 @@ pub(crate) fn alloc_output_array_with_capacity(
 }
 
 /// Push `val` (typed `val_ty`) into an output array allocated by `alloc_output_array`.
-/// Flat arrays take the raw scalar; tagged arrays take a Json-boxed value. The reference the
+/// Flat arrays take the raw scalar; tagged arrays take an AnyVal-boxed value. The reference the
 /// output array holds is the ownership pass's to provide (PERFORMANCE.md § Ownership insertion).
 pub(crate) fn push_output(out: Temp, flat: Option<FlatElemKind>, elem_ty: &Type, val: Temp, val_ty: &Type, builder: &mut FuncBuilder) {
     let push_dst = builder.alloc_temp(Type::Null);
     match flat {
         Some(kind) => {
             // Flat arrays store raw scalars at the OUTPUT element width. Coerce the value when it
-            // arrived BOXED (Json → unbox) OR as a concrete numeric of a DIFFERENT width than the
+            // arrived BOXED (AnyVal → unbox) OR as a concrete numeric of a DIFFERENT width than the
             // output element — e.g. an `Int32` element read from a `[1,2,3]` literal pushed into an
             // `Int64`-elem output, which happens when a combinator callback's WIDER param widens the
             // result element (`[1,2,3].map((x: Int64) => …)`, or a widening bare-fn callback whose
@@ -699,7 +709,7 @@ pub(crate) fn type_repr_differs(from: &Type, to: &Type) -> bool {
 
 /// True when two CONCRETE numeric types have a different unboxed machine representation, so a
 /// value of one must be converted (sitofp/fptrunc/sext/...) to be stored as the other. This is
-/// distinct from `type_repr_differs`, which only covers the union/Json box boundary.
+/// distinct from `type_repr_differs`, which only covers the union/AnyVal box boundary.
 ///
 /// The trigger case is a mixed numeric array literal like `[0, 3.14]`: the checker unifies the
 /// element type to Float64 (so the array uses the flat f64 scalar repr), but each integer
@@ -749,8 +759,8 @@ pub(crate) fn flat_scalar_array_repr_differs(from: &Type, to: &Type) -> bool {
     got.is_some()
 }
 
-/// Box a value to Json (TaggedVal*) if it is a concrete (non-union) type.
-/// `fromJson` decode (ADR-028). Lower the Json value, box it to the tagged representation if
+/// Box a value to AnyVal (TaggedVal*) if it is a concrete (non-union) type.
+/// `fromJson` decode (ADR-028). Lower the AnyVal value, box it to the tagged representation if
 /// concrete, then emit `CallIntrinsic { FromJson(target) }`. The runtime borrows the input and
 /// returns either the SAME pointer retained (+1) on success or a fresh `Error` object — so the
 /// result is unconditionally +1 owned, and the input keeps its own ownership
@@ -765,7 +775,7 @@ pub(crate) fn lower_from_json(
     ctx: &mut LowerCtx,
 ) -> Temp {
     let value_temp = lower_expr(value, builder, ctx);
-    // The runtime walker expects a TaggedVal*; box concrete scalars/strings to Json.
+    // The runtime walker expects a TaggedVal*; box concrete scalars/strings to AnyVal.
     let boxed = box_to_json(value_temp, &value.ty(), builder);
     let dst = builder.alloc_temp(result_type.clone());
     builder.emit(Instruction::CallIntrinsic {
@@ -850,8 +860,8 @@ pub(crate) fn lower_range(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
     let start_raw = lower_expr(&args[0], builder, ctx);
     let end_raw = lower_expr(&args[1], builder, ctx);
     // `lin_range` drives a NATIVE i32 loop counter, so its bounds must be concrete i32. A bound
-    // whose static type is the dynamic `Json` wildcard (e.g. `i * s` where `i` is a `Json`-typed
-    // `for`-lambda param, or arithmetic over a value read out of a Json array) arrives BOXED —
+    // whose static type is the dynamic `AnyVal` wildcard (e.g. `i * s` where `i` is an `AnyVal`-typed
+    // `for`-lambda param, or arithmetic over a value read out of an AnyVal array) arrives BOXED —
     // unbox it to Int32 here, else the boxed `TaggedVal*` flows into the i32 counter phi (a
     // representation mismatch the verifier rejects). `coerce_to_slot_type` is a no-op when the
     // bound is already a concrete int.
@@ -912,9 +922,9 @@ pub(crate) fn lower_range(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
     arr
 }
 
-/// `iter(init, cond, next, current)` → eagerly build a Json array by looping:
+/// `iter(init, cond, next, current)` → eagerly build an AnyVal array by looping:
 /// `s = init(); while cond(s) { push(current(s)); s = next(s) }`. The four callbacks are
-/// closures (uniform boxed ABI), so the state is carried as Json.
+/// closures (uniform boxed ABI), so the state is carried as AnyVal.
 pub(crate) fn lower_iter(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let json = Type::TypeVar(u32::MAX);
     let init = lower_expr(&args[0], builder, ctx);
@@ -922,7 +932,7 @@ pub(crate) fn lower_iter(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let next = lower_expr(&args[2], builder, ctx);
     let current = lower_expr(&args[3], builder, ctx);
 
-    // Output is a tagged Json array (elements boxed).
+    // Output is a tagged AnyVal array (elements boxed).
     let out = builder.alloc_temp(result_type.clone());
     builder.emit(Instruction::CallIntrinsic {
         dst: out, intrinsic: Intrinsic::ArrayAlloc, args: vec![], ret_ty: result_type.clone(),
@@ -1018,7 +1028,7 @@ pub(crate) enum LoopFlow {
 ///
 /// ELEMENT-BOX RC is the body's responsibility and is emitted INSIDE `body_fn` (the latch only holds
 /// the index increment): the reclaim discipline is identical to before — this helper centralizes the
-/// loop SCAFFOLDING, not the per-element ownership decision. (The `Index` op for a union/Json `elem`
+/// loop SCAFFOLDING, not the per-element ownership decision. (The `Index` op for a union/AnyVal `elem`
 /// allocates a fresh 16-byte `TaggedVal*` shell each iteration; `map`/`filter`/`for` reclaim it via
 /// their `free_combinator_*` calls, the move-vs-retain subtlety documented at those call sites.)
 pub(crate) fn emit_combinator_loop<F>(
@@ -1046,7 +1056,7 @@ pub(crate) fn emit_combinator_loop_with_len<F>(
 ) where
     F: FnOnce(Temp, Temp, &mut FuncBuilder, &mut LowerCtx) -> LoopFlow,
 {
-    // len = length(iterable) — tag-checked (0 for a non-array Json) when the iterable is union.
+    // len = length(iterable) — tag-checked (0 for a non-array AnyVal) when the iterable is union.
     let len = match known_len {
         Some(len) => len,
         None => emit_iterable_len(iterable, iterable_ty, builder),
@@ -1306,7 +1316,7 @@ pub(crate) fn extract_fuse_chain<'a>(
         // REPR GATE (Step 8.1 widening — sound subset): fuse when the value FLOWING INTO this stage
         // has a representation whose per-element materialize-and-reclaim the fused loop's RC discipline
         // covers (`fuse_elem_repr_reclaimable`): an inline scalar (no RC), a SEALED-SCALAR record
-        // (`free_combinator_sealed_elem` → `lin_sealed_release`), or a union/Json box
+        // (`free_combinator_sealed_elem` → `lin_sealed_release`), or a union/AnyVal box
         // (`free_combinator_elem_box_full`). This widens the original scalar-only gate to the
         // sealed-record sources the RAPTOR scan + any record-combinator code use, reusing the SAME
         // materialize-and-release the single-combinator path already trusts. A plain unsealed
@@ -1393,7 +1403,7 @@ pub(crate) fn peel_combinator_coerce<'a>(expr: &'a TypedExpr, builder: &FuncBuil
 ///   - an inline scalar (Int/Float/Bool) — no refcount, nothing to reclaim;
 ///   - a SEALED-SCALAR record — `Instruction::Index` materializes a fresh +1 packed struct,
 ///     reclaimed by `free_combinator_sealed_elem` (`lin_sealed_release`, heap-field-walking);
-///   - a union/Json box — a fresh +1 box, reclaimed (shell + retained inner) by
+///   - a union/AnyVal box — a fresh +1 box, reclaimed (shell + retained inner) by
 ///     `free_combinator_elem_box_full`;
 ///   - a plain heap value (`Str`/`Array`/`Object`/`Iterator`) — `Instruction::Index` on an array
 ///     source lowers to `lin_array_get` + `unbox_ptr`, a BORROWED interior pointer with NO +1. So
@@ -1516,7 +1526,7 @@ pub(crate) fn emit_fused_loop<T>(
 // reclaims the (now-superseded) input element and threads the fresh map output downstream; on the
 // PASS-THROUGH path the element flows downstream and the eventual terminal reclaims it. Reclaim is the
 // SAME discipline the single-combinator/linear-fused paths trust — `free_combinator_elem_box_full`
-// (union/Json shell+inner) + `free_combinator_sealed_elem` (sealed struct) — a NO-OP for an inline
+// (union/AnyVal shell+inner) + `free_combinator_sealed_elem` (sealed struct) — a NO-OP for an inline
 // scalar. The flatMap's `inner` array is a fresh owned `U[]` released after its inner loop completes.
 // Each inner element is a fresh `Index` materialize gated to a reclaimable repr (scalar/sealed/union),
 // reclaimed identically to a source element. No alias-tracking is needed because a map stage's output
@@ -1844,7 +1854,7 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
         }
     }
     // Read elements at the source's PROVABLE runtime representation: flat-scalar only when the
-    // source is a provably-flat producer, else the tagged Json read (sound for a `[]`+push array
+    // source is a provably-flat producer, else the tagged AnyVal read (sound for a `[]`+push array
     // mistyped as flat). See `combinator_read_elem_ty` (PERFORMANCE.md § Combinator inlining and fusion).
     let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
     let iterable = lower_expr(&args[0], builder, ctx);
@@ -1901,7 +1911,7 @@ pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut
             let _ =
                 inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
             // `for` discards the body result; release it if it owns a heap value (no-op for a scalar).
-            // ELEMENT-BOX RC: a union/Json source read (`lin_array_get_tagged`) allocated a fresh +1
+            // ELEMENT-BOX RC: a union/AnyVal source read (`lin_array_get_tagged`) allocated a fresh +1
             // element box (shell + a retained inner). A side-effecting `for` body NEVER moves the
             // element into a result (no `push`/`set` of `elem` itself — those are `map`/`filter`/the
             // body's own owned values), so the element box is genuinely dropped: FULLY release it
@@ -2135,7 +2145,7 @@ pub(crate) fn lower_range_for(
 pub(crate) fn lower_while(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[1]);
-    // Read at the source's PROVABLE representation (PERFORMANCE.md § Combinator inlining and fusion): tagged Json read unless provably flat,
+    // Read at the source's PROVABLE representation (PERFORMANCE.md § Combinator inlining and fusion): tagged AnyVal read unless provably flat,
     // so a `[]`+push array mistyped as a flat `T[]` is read correctly (not as raw flat scalars).
     let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
     let iterable = lower_expr(&args[0], builder, ctx);
@@ -2158,7 +2168,7 @@ pub(crate) fn lower_while(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &m
                 let idx = narrow_loop_index(i, b);
                 let (pred_raw, pred_ty) =
                     inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
-                // Coerce the predicate result to an i1 Bool (concrete-Bool body: no-op; a Json/boxed-bool
+                // Coerce the predicate result to an i1 Bool (concrete-Bool body: no-op; an AnyVal/boxed-bool
                 // body is unboxed via Coerce) — same as `lower_filter`'s inline path.
                 let keep = if matches!(pred_ty, Type::Bool) {
                     pred_raw
@@ -2241,7 +2251,7 @@ pub(crate) fn lower_zero_arg_while(
     // `inline_lambda_body` bind none (the lambda declares zero params). The body result is
     // `Boolean` (the loop-continuation predicate).
     let (pred_raw, pred_ty) = inline_lambda_body(&lam_params, &lam_body, &[], builder, ctx);
-    // Coerce to a concrete i1 Bool (a Json/boxed-bool body is unboxed via Coerce; a concrete
+    // Coerce to a concrete i1 Bool (an AnyVal/boxed-bool body is unboxed via Coerce; a concrete
     // Bool body is a no-op; same pattern as `lower_while` / `lower_filter` inline paths).
     let keep = if matches!(pred_ty, Type::Bool) {
         pred_raw
@@ -2873,7 +2883,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
         });
         builder.terminate(Terminator::Jump(header));
         builder.switch_to(exit);
-        // A union/Json element read is a fresh +1 box (`lin_array_get_tagged`); the kept one is the
+        // A union/AnyVal element read is a fresh +1 box (`lin_array_get_tagged`); the kept one is the
         // result, so the caller owns it — register it or every hit leaks the box + inner (#242).
         // A PACKED sealed-record element is kept as a `lin_box_record` box (+1, RETAINS the struct):
         // that fresh phi box is the caller's to release too, on top of the projection the coerce
@@ -3004,7 +3014,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
 
         builder.switch_to(exit);
         // Coerce result to the declared return type (T | Null).
-        // A union/Json element read is a fresh +1 box (`lin_array_get_tagged`); the kept one is the
+        // A union/AnyVal element read is a fresh +1 box (`lin_array_get_tagged`); the kept one is the
         // result, so the caller owns it — register it or every hit leaks the box + inner (#242).
         // A PACKED sealed-record element is kept as a `lin_box_record` box (+1, RETAINS the struct):
         // that fresh phi box is the caller's to release too, on top of the projection the coerce
@@ -3307,7 +3317,7 @@ pub(crate) fn lower_map(args: &[TypedExpr], result_type: &Type, builder: &mut Fu
         _ => Type::TypeVar(u32::MAX),
     };
     // Read at the source's PROVABLE representation: a flat scalar only for a provably-flat producer
-    // (range/map/filter result, flat literal), else the tagged Json read — sound for a `[]`+push
+    // (range/map/filter result, flat literal), else the tagged AnyVal read — sound for a `[]`+push
     // array mistyped as a flat `T[]` (PERFORMANCE.md § Combinator inlining and fusion).
     let elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
 
@@ -3435,7 +3445,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
         _ => Type::TypeVar(u32::MAX),
     };
     // Read at the source's PROVABLE representation (PERFORMANCE.md § Combinator inlining and fusion): flat scalar for a provably-flat
-    // producer, else tagged Json (sound for a `[]`+push array mistyped as flat).
+    // producer, else tagged AnyVal (sound for a `[]`+push array mistyped as flat).
     let elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
 
     // FUSED CHAIN (path-6 6a, Step 8.1 array-producing terminal): base.map/filter chain into THIS
@@ -3555,7 +3565,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             let (pred_raw, pred_ty) =
                 inline_lambda_body(&lam_params, &lam_body, &[(elem, elem_ty.clone()), (idx, Type::Int32)], b, c);
             // Coerce the predicate result to an i1 Bool (a concrete-Bool body needs no coercion;
-            // a Json/boxed-bool body is unboxed via Coerce).
+            // an AnyVal/boxed-bool body is unboxed via Coerce).
             let keep = if matches!(pred_ty, Type::Bool) {
                 pred_raw
             } else {
@@ -3655,8 +3665,8 @@ pub(crate) fn lower_fused_reduce_flatmap(
 }
 
 /// `reduce(iterable, init, f)` → fold `acc = f(acc, elem)` over the elements.
-/// The reducer `f` takes `(Json, Json)`, so the accumulator and element are carried as
-/// Json (boxed); the final accumulator is coerced back to `result_type`.
+/// The reducer `f` takes `(AnyVal, AnyVal)`, so the accumulator and element are carried as
+/// AnyVal (boxed); the final accumulator is coerced back to `result_type`.
 /// Fused base.<map/filter...>.reduce(init, f) over a scalar accumulator (path-6 6a): a single loop
 /// over the BASE source whose body reads the element, applies the transformer `stages` inline (a
 /// filter skip carries the accumulator UNCHANGED to the latch; a map rebinds the carried value), then
@@ -3844,7 +3854,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[2]);
     // Read at the source's PROVABLE representation (PERFORMANCE.md § Combinator inlining and fusion): a flat scalar for a provably-flat
-    // producer, else the tagged Json read (sound for a `[]`+push array mistyped as flat).
+    // producer, else the tagged AnyVal read (sound for a `[]`+push array mistyped as flat).
     let elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
     let init_ty = args[1].ty();
 
@@ -3858,7 +3868,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     // INLINE FAST PATH (PERFORMANCE.md § Combinator inlining and fusion): a capture-less literal reducer lambda with a CONCRETE SCALAR
     // accumulator carries the accumulator UNBOXED through the loop phi and inlines the lambda body
     // each iteration — no per-element box/unbox/closure call. Gated to a scalar `result_type` (the
-    // accumulator representation): a union/Json/heap accumulator keeps the boxed Json-phi path below
+    // accumulator representation): a union/AnyVal/heap accumulator keeps the boxed AnyVal-phi path below
     // (its phi must carry a uniform boxed ptr, and the inline machinery here assumes a value phi).
     if is_inline_scalar(result_type) {
         if let Some((lam_params, lam_body)) = inlinable_local_fn(&args[2], builder, ctx) {
@@ -3869,7 +3879,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
             // The init must match the accumulator representation (a concrete scalar).
             let init = coerce_arg_to_param_repr(init_raw, &init_ty, &acc_ty, builder);
 
-            // Tag-checked length (0 for a non-array Json) when union. See emit_iterable_len.
+            // Tag-checked length (0 for a non-array AnyVal) when union. See emit_iterable_len.
             let len = match &counter {
                 Some((_, len)) => *len,
                 None => emit_iterable_len(iterable, &iterable_ty, builder),
@@ -3963,7 +3973,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     }
 
     // HEAP-ACCUMULATOR INLINE PATH (CLOS2): a capturing/literal reducer lambda whose accumulator
-    // is a raw heap type (Map, open Object, sealed record) — NOT a scalar and NOT a union/Json box.
+    // is a raw heap type (Map, open Object, sealed record) — NOT a scalar and NOT a union/AnyVal box.
     // Carries the accumulator as a raw pointer through the phi; inlines the body with no closure
     // alloc and no boxed-ABI indirect dispatch. RC management:
     //   - init is lowered raw (no boxing) → phi starts at init (owned +1)
@@ -3976,7 +3986,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     //   - the final accumulator is registered owned at the exit block
     //
     // Gate: `result_type` is a CONCRETE non-union heap type (Map or non-sealed open Object); a
-    // sealed record accumulator would need a projection coerce not covered here; a union/Json
+    // sealed record accumulator would need a projection coerce not covered here; a union/AnyVal
     // accumulator must use the generic boxed-phi path. The body must be inlinable.
     //
     // RAPTOR `getQueue`: `markedStops.reduce({}, (queue, stop) => ...; queue)` — the reducer
@@ -4066,7 +4076,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     // DEVIRTUALIZED FAST PATH (path-8-B generalized): a BARE statically-known reducer
     // (`xs.reduce(init, add)`) calls it DIRECTLY per element — no closure shell, no boxed-ABI
     // wrapper, no indirect dispatch — so LLVM can inline the body. The accumulator phi uses the
-    // declared `result_type` when it is a scalar (unboxed); otherwise falls back to Json like the
+    // declared `result_type` when it is a scalar (unboxed); otherwise falls back to AnyVal like the
     // generic path below (a heap/union accumulator must ride a uniform boxed pointer through the phi).
     if let Some((target, native_params)) = bare_fn_call_target(&args[2], builder, ctx) {
         let native_ret = match args[2].ty() {
@@ -4139,8 +4149,8 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     }
 
     let init_raw = lower_expr(&args[1], builder, ctx);
-    // A sum-eligible init is physically a raw `*SumNode`; the boxed-Json phi (and the closure ABI's
-    // boxed params) need it materialized into a Json box first.
+    // A sum-eligible init is physically a raw `*SumNode`; the boxed-AnyVal phi (and the closure ABI's
+    // boxed params) need it materialized into an AnyVal box first.
     let init = if crate::repr::sum_type_eligible(&init_ty) {
         let boxed = builder.alloc_temp(json.clone());
         builder.emit(Instruction::Coerce {
@@ -4167,7 +4177,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     };
     let f = lower_callback_in_safe_ctx(&args[2], builder, ctx);
 
-    // Tag-checked length (0 for a non-array Json) when union. See emit_iterable_len.
+    // Tag-checked length (0 for a non-array AnyVal) when union. See emit_iterable_len.
     let len = emit_iterable_len(iterable, &iterable_ty, builder);
     let zero = builder.const_temp(Const::Int(0, Type::Int64));
 
@@ -4196,7 +4206,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     builder.terminate(Terminator::CondJump { cond, then_block: body, else_block: exit });
 
     builder.switch_to(body);
-    // Read the element at the TAGGED (Json) representation, not its concrete static type. The
+    // Read the element at the TAGGED (AnyVal) representation, not its concrete static type. The
     // per-iteration `ReleaseIfDistinct` below relies on the element being a freshly-OWNED +1 box
     // (the `lin_array_get_tagged` contract). A concrete heap element type (e.g. a monomorphized
     // `String` from a generic `reduce<T>`) would instead lower the Index to the BORROWED
@@ -4212,7 +4222,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     nonneg: false,
                 proven_inbounds: false,
     });
-    // acc_next = f(acc, elem[, i]). acc is carried as Json; coerce both args to the reducer's
+    // acc_next = f(acc, elem[, i]). acc is carried as AnyVal; coerce both args to the reducer's
     // declared param types. A 3-param reducer `(acc, item, i) => …` also receives the OPTIONAL
     // 0-based SOURCE index (narrowed Int64→Int32); a 2-param reducer omits it (its closure wrapper
     // has only two parameters, so passing a third would be ABI UB).
@@ -4238,7 +4248,7 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     // `if distinct` guard covers a reducer that returns the element verbatim (`(acc, x) => x`), where
     // `acc_next` would alias the element box and the phi/exit release already owns it. A flat-scalar
     // element box has no inner, so this degrades to a shell free.
-    // The accumulator's Json box is owned solely by the phi (the init box above, then each callback
+    // The accumulator's AnyVal box is owned solely by the phi (the init box above, then each callback
     // result), so the superseded one is dropped each iteration.
     let one = builder.const_temp(Const::Int(1, Type::Int64));
     builder.emit(Instruction::Binary {
@@ -4247,8 +4257,8 @@ pub(crate) fn lower_reduce(args: &[TypedExpr], result_type: &Type, builder: &mut
     builder.terminate(Terminator::Jump(header));
 
     builder.switch_to(exit);
-    // Coerce the Json accumulator back to the declared result type. A sum-eligible union is
-    // physically a `*SumNode`, not a boxed value, so it is projected out of the Json box.
+    // Coerce the AnyVal accumulator back to the declared result type. A sum-eligible union is
+    // physically a `*SumNode`, not a boxed value, so it is projected out of the AnyVal box.
     if is_union_ty(result_type) && !crate::repr::sum_type_eligible(result_type) {
         // The phi owns the final accumulator box (a fresh +1: the cloned init, or the last callback
         // result) and a union result hands it to the caller AS the value — register it so the

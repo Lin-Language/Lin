@@ -1,6 +1,6 @@
 //! `fromJson` generic type-directed decoder (ADR-028).
 //!
-//! `lin_from_json(value, descriptor)` validates a Json value (`TaggedVal*`) against a
+//! `lin_from_json(value, descriptor)` validates an AnyVal value (`TaggedVal*`) against a
 //! compile-time schema descriptor emitted by codegen (see
 //! `crates/lin-codegen/src/codegen/intrinsics.rs` `DescEncoder`). On success it returns an
 //! independently-owned clone of the input value (zero structural copy — the inner heap payload
@@ -81,7 +81,7 @@ impl Desc {
     }
 }
 
-/// `(tag, payload)` of a (possibly null) boxed Json value.
+/// `(tag, payload)` of a (possibly null) boxed AnyVal value.
 unsafe fn tag_payload(v: *const u8) -> (u8, u64) {
     if v.is_null() {
         return (TAG_NULL, 0);
@@ -343,7 +343,7 @@ unsafe fn validate(
                 return Err(format!("expected a string-keyed object at {}", path));
             }
             let val_off = desc.u32_at(node + 1) as usize;
-            // `Json`/`AnyVal` values: nothing to check per entry (keeps `is M` O(1)).
+            // `AnyVal` values: nothing to check per entry (keeps `is M` O(1)).
             if desc.u8_at(val_off) == KIND_JSON {
                 return Ok(());
             }
@@ -1094,7 +1094,7 @@ unsafe fn decode_object(
     Ok(Some(alloc_tagged(TAG_MAP, out as u64)))
 }
 
-/// Decode/validate `value` (a Json `TaggedVal*`) against the schema `desc`. Returns an owned
+/// Decode/validate `value` (an AnyVal `TaggedVal*`) against the schema `desc`. Returns an owned
 /// clone of `value` on success (or, for a string-keyed map target, a freshly built map carrying
 /// the target's value representation), or a fresh `Error` object on the first mismatch
 /// (ADR-004). The input is borrowed (never consumed).

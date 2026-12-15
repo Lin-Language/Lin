@@ -6,7 +6,7 @@ use super::*;
 
 /// Lower a condition expression to an i1 Bool temp. A condition whose static type is not
 /// already Bool (e.g. a call to an untyped `f: Function` predicate, which returns a boxed
-/// Json) is coerced — codegen lowers a Json→Bool Coerce via lin_unbox_bool. Without this,
+/// AnyVal) is coerced — codegen lowers an AnyVal→Bool Coerce via lin_unbox_bool. Without this,
 /// codegen's CondJump sees a non-i1 value and defaults the branch to `false`.
 pub(crate) fn lower_cond_as_bool(cond: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let t = lower_expr(cond, builder, ctx);
@@ -308,13 +308,13 @@ pub(crate) fn lower_short_circuit(
 // runtime call that re-validates every field of V (and nested types). That is
 // REDUNDANT precisely when the scrutinee's STATIC TYPE is a *closed concrete
 // union* — `Type::Union(variants)` (optionally with Null) where every non-Null
-// variant resolves to a concrete `Type::Object` containing NO TypeVar/Json
+// variant resolves to a concrete `Type::Object` containing NO TypeVar/AnyVal
 // anywhere. In that case the value is already type-guaranteed to conform to
 // exactly one variant, so `is V` only needs to DISTINGUISH V from its siblings,
 // not re-validate V's fields.
 //
 // SOUNDNESS: this is sound IFF the scrutinee really is such a closed concrete
-// union. For `Json`/`TypeVar`/any-typevar/open-or-non-object unions, the full
+// union. For `AnyVal`/`TypeVar`/any-typevar/open-or-non-object unions, the full
 // `MatchesSchema` is mandatory (ADR-029 narrowing depends on it). When in doubt
 // we return `None` and the caller emits the existing `MatchesSchema`.
 // -------------------------------------------------------------------------
@@ -387,7 +387,7 @@ pub(crate) fn resolve_union_alias<'a>(ty: &'a Type, named_defs: &'a [(String, Ty
 }
 
 /// Resolve `ty` through `Named` bodies for a contains-type-var check. Returns
-/// `true` if the resolved type contains any TypeVar/Json (so NOT fast-path-safe),
+/// `true` if the resolved type contains any TypeVar/AnyVal (so NOT fast-path-safe),
 /// or references a `Named` we cannot resolve (conservative). `seen` guards against
 /// cyclic recursive types (e.g. `Expr = Num | Add` where `Add` references `Expr`):
 /// a `Named` already on the resolution stack is a safe cycle, not a TypeVar.
@@ -837,7 +837,7 @@ pub(crate) fn lower_match(
             if is_sealed_scalar_repr(&scrut_ty)
                 || is_nullable_sealed_record(&scrut_ty)
             {
-                // The sealed->Json box owns its own +1 of the struct (`lin_box_record` retains,
+                // The sealed->AnyVal box owns its own +1 of the struct (`lin_box_record` retains,
                 // or a fresh materialised map): release shell AND inner at scope exit.
             } else {
                 // Every other box borrows the payload (the raw value keeps its own +1), so only
@@ -1103,7 +1103,7 @@ pub(crate) fn lower_match_pattern(
             // The scrutinee's RUNTIME representation — not its static type — decides the compare.
             // `lower_match` leaves a scalar scrutinee unboxed when every arm is a scalar literal
             // (`scrutinee_needs_boxing`); everything else arrives as a boxed `TaggedVal*` whose
-            // temp type is the Json wildcard or a union.
+            // temp type is the AnyVal wildcard or a union.
             let scrut_repr_ty = builder
                 .temp_types
                 .get(&scrut)
@@ -1127,7 +1127,7 @@ pub(crate) fn lower_match_pattern(
                 });
                 return PatternTest::Cond(dst);
             }
-            // Box the literal to Json so both operands are TaggedVal* for lin_tagged_eq
+            // Box the literal to AnyVal so both operands are TaggedVal* for lin_tagged_eq
             // (the scrutinee is already boxed).
             let lit_temp = box_to_json(lit_raw, &lit_ty, builder);
             let dst = builder.alloc_temp(Type::Bool);
@@ -1159,8 +1159,8 @@ pub(crate) fn lower_match_pattern(
         // `is <name>` (a binding) and `is _` (wildcard) match ANY value unconditionally —
         // they are named/anonymous catch-alls, not type checks. The generic arm below would
         // call pattern_type_check, which returns the binding's declared type (= the
-        // scrutinee's static type, often Json) and emit an `IsType` tag check that can fail
-        // for a concrete value inside a Json scrutinee (e.g. `match req["path"] is p when …`
+        // scrutinee's static type, often AnyVal) and emit an `IsType` tag check that can fail
+        // for a concrete value inside an AnyVal scrutinee (e.g. `match req["path"] is p when …`
         // never matched). Bindings always match; the value is bound in lower_match_bindings.
         TypedMatchPattern::Is(TypedPattern::Binding(..))
         | TypedMatchPattern::Is(TypedPattern::Wildcard(..)) => PatternTest::Always,
@@ -1429,7 +1429,7 @@ pub(crate) fn lower_object_pattern_test(
     // Heap-field SumNode Stage 3: `HasPattern` (→ `lin_value_has_field`) checks the tag byte at
     // offset 0 of the pointer, expecting a TaggedVal. A raw `*SumNode` has its RC field at offset 0
     // (not a tag byte), so `lin_value_has_field` misidentifies it and returns false for every field.
-    // When the scrutinee is a SumNode-eligible union, coerce it to Json (materialize to a boxed
+    // When the scrutinee is a SumNode-eligible union, coerce it to AnyVal (materialize to a boxed
     // `LinMap`, TAG_MAP) first, so `HasPattern` and the discriminant `Index` value-constraints see a
     // valid tagged object. The materialized pointer is registered as owned and released at scope end.
     let json_ty = Type::TypeVar(u32::MAX);
@@ -1610,13 +1610,13 @@ pub(crate) fn lower_typed_pattern_bindings(
 ) {
     match pattern {
         TypedPattern::Binding(slot, ty, _) => {
-            // The match scrutinee is boxed to Json/union (`box_to_json` at match entry).
+            // The match scrutinee is boxed to AnyVal/union (`box_to_json` at match entry).
             // If this binding has a CONCRETE type (e.g. `is n` where n: Int32), binding it
             // directly to the boxed pointer would later reinterpret the pointer as the
             // scalar (ptrtoint) — so a guard like `when n > 5` compares a heap address, not
             // the value, and is effectively always true. Unbox via Coerce when the
             // scrutinee is boxed but the binding is concrete; a plain Bind (alias) is
-            // correct when types already match (e.g. a Json scrutinee bound to Json).
+            // correct when types already match (e.g. an AnyVal scrutinee bound to AnyVal).
             // KEEP: if the scrutinee temp has no recorded type (internal invariant violation), treat it
             // as AnyVal so Coerce/Bind proceeds safely rather than panicking on a missing entry.
             let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(Type::TypeVar(u32::MAX));
@@ -1768,7 +1768,7 @@ pub(crate) fn lower_typed_pattern_bindings(
             }
         }
         TypedPattern::Array { elements, rest, rest_ty: pat_rest_ty, .. } => {
-            // The scrutinee's static type (often Json/union for match arms) drives whether
+            // The scrutinee's static type (often AnyVal/union for match arms) drives whether
             // codegen must unbox it before indexing.
             // KEEP: same defensive fallback — AnyVal causes tagged Index path which is safe.
             let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(Type::TypeVar(u32::MAX));
@@ -1833,7 +1833,7 @@ pub(crate) fn lower_typed_pattern_bindings(
                 // the result's type is the pattern's `rest_ty` (below).
                 let rest_ty = Type::Array(Box::new(Type::TypeVar(u32::MAX)));
                 let start = builder.const_temp(Const::Int(elements.len() as i64, Type::Int64));
-                // scrut is a boxed Json array; unbox to a raw array for length + slicing.
+                // scrut is a boxed AnyVal array; unbox to a raw array for length + slicing.
                 let arr_raw = builder.alloc_temp(rest_ty.clone());
                 builder.emit(Instruction::Coerce {
                     dst: arr_raw, src: scrut, from_ty: scrut_ty.clone(), to_ty: rest_ty.clone(),

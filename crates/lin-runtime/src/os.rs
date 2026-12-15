@@ -23,7 +23,7 @@ unsafe fn raw_string(s: &str) -> *mut u8 {
     make_string(s) as *mut u8
 }
 
-/// Box a Rust string as a fresh owned `TaggedVal*(Str)` — the ABI for a `() => Json` intrinsic
+/// Box a Rust string as a fresh owned `TaggedVal*(Str)` — the ABI for a `() => AnyVal` intrinsic
 /// whose `.lin` wrapper narrows to `String | Error` (the Error arm is also a boxed object, so the
 /// success arm must be boxed too for `is Error` discrimination to work).
 unsafe fn string_tagged(s: &str) -> *mut u8 {

@@ -27,6 +27,8 @@ pub mod repr;
 pub mod sink_pure_val;
 pub mod substr_map_fuse;
 pub mod dead_union_result;
+pub mod static_array;
+pub mod unroll_hint;
 pub mod union_roundtrip;
 pub mod unbox_closure_ret;
 pub mod getset_map_fuse;

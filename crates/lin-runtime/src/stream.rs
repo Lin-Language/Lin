@@ -133,7 +133,7 @@ struct StreamState {
 pub enum ReadOutcome {
     /// A chunk of bytes (becomes a flat UInt8[] tagged array).
     Chunk(Vec<u8>),
-    /// End of stream — becomes the Json `null` value (a null TaggedVal*).
+    /// End of stream — becomes the AnyVal `null` value (a null TaggedVal*).
     Eof,
     /// An I/O error — becomes a `{ type: "error", message }` tagged object (the canonical
     /// fallible-stdlib error shape).

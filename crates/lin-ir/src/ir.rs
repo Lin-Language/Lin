@@ -86,7 +86,7 @@ pub enum Intrinsic {
     Panic,
     // Object/array mutation + dynamic helpers exposed to stdlib as `lin_*` builtins.
     // These dispatch on argument runtime types (flat/tagged, boxed/concrete) and box
-    // value arguments to TaggedVal* where the runtime expects Json, mirroring the AST
+    // value arguments to TaggedVal* where the runtime expects AnyVal, mirroring the AST
     // path's special-case handlers. Used by std/array, std/object, std/hash.
     ObjectSetDyn,
     ArraySetDyn,
@@ -263,7 +263,7 @@ pub enum CaptureRelease {
     Object,
     /// Captured closure value (Function) → `lin_closure_release`.
     Closure,
-    /// Boxed `TaggedVal*` (union/Json) → `lin_tagged_release` (drops inner payload + frees box).
+    /// Boxed `TaggedVal*` (union/AnyVal) → `lin_tagged_release` (drops inner payload + frees box).
     Tagged,
     /// Captured SEALED scalar record (sealed-records Stage 1): a packed `[u32 rc | u32 size |
     /// scalars]` struct, NOT a `LinObject`. Retained on capture via `lin_rc_retain` (offset-0 rc),
@@ -582,7 +582,7 @@ pub enum Instruction {
     Retain { val: Temp, ty: Type },
     /// Decrement refcount; free if zero. Only emitted for owned values.
     Release { val: Temp, ty: Type },
-    /// Clone a boxed Json/union value (`TaggedVal*`): allocate a fresh, independently-owned
+    /// Clone a boxed AnyVal/union value (`TaggedVal*`): allocate a fresh, independently-owned
     /// box copying the tag+payload and retaining the inner heap payload. Used by the owning
     /// model for union var-cells/globals so the cell and each reader hold their OWN box rather
     /// than an alias of a borrowed box (whose free would be a double-free). Maps to

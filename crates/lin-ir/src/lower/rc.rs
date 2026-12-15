@@ -135,7 +135,7 @@ pub(crate) fn is_sealed_scalar_array(ty: &Type) -> bool {
 }
 
 /// True when `param_ty` is an array whose element is a BOXED runtime representation — a generic
-/// TypeVar/Json wildcard, a union, a typed map, or an UNSEALED object. These are the params a sealed
+/// TypeVar/AnyVal wildcard, a union, a typed map, or an UNSEALED object. These are the params a sealed
 /// packed array must be materialized for. A `Named`-element array (an unexpanded self-recursive alias,
 /// which the callee reads as the SAME packed sealed struct) and a sealed-Object-element array are NOT
 /// boxed and must pass through unchanged.
@@ -208,7 +208,7 @@ pub(crate) fn to_contains_sealed_array(ty: &Type) -> bool {
 
 /// True when a `Coerce { from, to }` is the NESTED sealed re-projection codegen's `compile_ir_coerce`
 /// rebuilds element-wise (`array_coerce_elementwise`): `to` is an array containing a sealed structure
-/// AND `from`'s inner element is a BOXED view (Json/union/TypeVar — the type-erased boxed-fallback
+/// AND `from`'s inner element is a BOXED view (AnyVal/union/TypeVar — the type-erased boxed-fallback
 /// result). MUST mirror the codegen gate exactly so the ownership registration matches what codegen
 /// actually emits (a same-representation array coerce is a pointer pass-through, NOT a fresh +1).
 pub(crate) fn nested_sealed_repr_change(from: &Type, to: &Type) -> bool {
@@ -247,7 +247,7 @@ pub(crate) fn needs_owning(ty: &Type) -> bool {
 ///
 /// Returns `Some(borrowed_temp)` when the borrow shortcut applies; `None` to fall back to the
 /// normal owning `lower_expr`. Conservative: only a bare `LocalGet` of a concrete-RC container
-/// (never a union/Json container, never a non-`LocalGet` expression whose own evaluation might
+/// (never a union/AnyVal container, never a non-`LocalGet` expression whose own evaluation might
 /// allocate or call) qualifies. Whenever this returns `Some`, `lower_container_base_borrowed_check`
 /// for the same `object`/`ctx` returns `true` (the eligibility predicate the caller uses to pick
 /// key/base lowering order).
@@ -258,7 +258,7 @@ pub(crate) fn lower_container_base_borrowed(
 ) -> Option<Temp> {
     let TypedExpr::LocalGet { slot, ty, .. } = object else { return None };
     // The borrowed-container shortcut applies only when the slot's owning strategy is `Retain`
-    // (a concrete refcounted heap value). A `Clone`-strategy union/Json slot owns its own box and
+    // (a concrete refcounted heap value). A `Clone`-strategy union/AnyVal slot owns its own box and
     // a `Trivial` scalar carries no reference — neither is a borrowable concrete container. This is
     // exactly `!is_union_ty(ty) && is_rc_type(ty)` (the sets are disjoint), now read off the
     // ownership authority instead of re-derived from the type shape.
@@ -295,7 +295,7 @@ pub(crate) fn lower_container_base_borrowed(
     // reference that outlives any element read. No retain needed; LLVM can hoist the global load
     // out of inner loops once the RC clobber is gone.
     if let Some(gty) = ctx.global_val_slots.get(slot).cloned() {
-        // Reject union/Json globals: those use CloneBox ownership, not in-place Retain, so the
+        // Reject union/AnyVal globals: those use CloneBox ownership, not in-place Retain, so the
         // borrowed-read model does not apply (the reader must own its own box).
         if is_union_ty(&gty) {
             return None;
@@ -345,7 +345,7 @@ pub(crate) fn lower_container_base_borrowed_check(object: &TypedExpr, ctx: &Lowe
     if let Some(gty) = ctx.global_val_slots.get(slot) {
         return !is_union_ty(gty);
     }
-    // Cell or plain-local container: eligible unless its stored representation is a union/Json.
+    // Cell or plain-local container: eligible unless its stored representation is a union/AnyVal.
     // (Both load paths in the emitter borrow without a retain; the emitter re-checks the type.)
     true
 }
