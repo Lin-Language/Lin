@@ -1151,8 +1151,6 @@ Destructuring a nullable record `R | Null` with an object pattern (`val { "name"
 
 **`[]` array indexing is positive-only.** An index may be any integer type, and it is read by its numeric value: an unsigned index is never reinterpreted as negative, so `arr[b]` with `b: UInt8 = 200` reads element 200. A negative index `arr[-1]` is a runtime out-of-bounds error, not a wrap-around. Use `std/array`'s `at(arr, -1)` for safe negative/wraparound access (e.g. `arr.at(-1)` returns the last element, `arr.at(-5, default)` returns the default when out of range). Index **assignment** is positive-only in the same way: `arr[-1] = x` (and `std/array`'s `set(arr, -1, x)`) is a runtime out-of-bounds error, not a write to the last element. This is about array positions only: a negative integer is an ordinary key of an integer-keyed map, so `m[-1] = x` stores under the key `-1`.
 
-> **Implementation status.** Writes follow this rule for every array. Reads currently fault on a negative index only for `Int32[]`, `Int64[]` and `Float64[]` arrays; a negative read of any other array (`String[]`, `UInt8[]`, `Boolean[]`, record arrays, …) still wraps and returns element `len + i` (issue #910). Do not rely on the wrap.
-
 An array index must be an integer: a `Float` or other non-integer index is a compile-time error (`array index must be an integer`).
 
 Because `Null` propagates, you may chain accesses through unknown structures without intermediate checks:

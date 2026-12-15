@@ -259,7 +259,7 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    pub(crate) fn compile_ir_index(&mut self, obj: BasicValueEnum<'ctx>, key: BasicValueEnum<'ctx>, obj_ty: &Type, key_ty: &Type, result_ty: &Type, obj_repr: &lin_ir::repr::Repr, nonneg: bool, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
+    pub(crate) fn compile_ir_index(&mut self, obj: BasicValueEnum<'ctx>, key: BasicValueEnum<'ctx>, obj_ty: &Type, key_ty: &Type, result_ty: &Type, obj_repr: &lin_ir::repr::Repr, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         if !obj.is_pointer_value() {
             return ptr_ty.const_null().into();
@@ -662,7 +662,7 @@ impl<'ctx> Codegen<'ctx> {
             // slot is a TaggedVal*, not raw bytes. Skip the flat shortcut and take the tagged
             // read + unbox path below; reading it as flat would return garbage.
             if Self::is_flat_scalar(result_ty) && !matches!(obj_ty, Type::FixedArray(_)) {
-                return self.flat_array_get(container, idx, result_ty, nonneg, proven_inbounds);
+                return self.flat_array_get(container, idx, result_ty, proven_inbounds);
             }
             // UNBOXED SUM TYPE: a `Shape[]` element was stored MATERIALIZED (a boxed LinObject). Read
             // it back and PROJECT into a fresh SumNode so the consumer sees the packed repr the type
@@ -924,7 +924,7 @@ impl<'ctx> Codegen<'ctx> {
                 other => other.clone(),
             };
             let packed = lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::PackedStruct { fields });
-            let got = self.compile_ir_index(obj, key, &rec_ty, key_ty, result_ty, &packed, nonneg, proven_inbounds);
+            let got = self.compile_ir_index(obj, key, &rec_ty, key_ty, result_ty, &packed, proven_inbounds);
             let rec_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(mrg_b);
             self.builder.position_at_end(mrg_b);
@@ -1063,7 +1063,7 @@ impl<'ctx> Codegen<'ctx> {
         if record_with_int_key {
             let k64 = self.builder.int_s_extend_or_bit_cast(key.into_int_value(), self.context.i64_type(), "ir_ikey64");
             let ks = self.builder.call(self.rt.int_to_string, &[k64.into()], "ir_ikey_str").try_as_basic_value().unwrap_basic();
-            let got = self.compile_ir_index(obj, ks, obj_ty, &Type::Str, result_ty, obj_repr, nonneg, proven_inbounds);
+            let got = self.compile_ir_index(obj, ks, obj_ty, &Type::Str, result_ty, obj_repr, proven_inbounds);
             self.builder.call(self.rt.string_release, &[ks.into()], "");
             return got;
         }
@@ -2487,10 +2487,7 @@ impl<'ctx> Codegen<'ctx> {
         // len = *(u64*)(arr + 8)
         let len_ptr = unsafe { self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(8, false)], "sarr_len_p") };
         let len = self.builder.load(i64_ty, len_ptr, "sarr_len").into_int_value();
-        let zero = i64_ty.const_zero();
-        let is_neg = self.builder.int_compare(IntPredicate::SLT, idx, zero, "sarr_idx_neg");
-        let wrapped = self.builder.int_add(len, idx, "sarr_idx_wrap");
-        let actual = self.builder.select(is_neg, wrapped, idx, "sarr_idx_actual").into_int_value();
+        let actual = idx;
         let oob = self.builder.int_compare(IntPredicate::UGE, actual, len, "sarr_oob");
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -2785,7 +2782,7 @@ impl<'ctx> Codegen<'ctx> {
             // those Index branches correctly skip.
             if Self::is_union_type(obj_ty) {
                 let key_str = self.compile_string_lit(field);
-                return self.compile_ir_index(obj, key_str, obj_ty, &Type::Str, result_ty, obj_repr, false, false);
+                return self.compile_ir_index(obj, key_str, obj_ty, &Type::Str, result_ty, obj_repr, false);
             }
             // A value statically typed as a SEALED record but reaching here with a BOXED repr is a
             // `TaggedVal*` box wrapping the record — e.g. a `Record | Null` binding assigned a UNION

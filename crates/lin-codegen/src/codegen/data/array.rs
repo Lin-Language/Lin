@@ -178,18 +178,10 @@ impl<'ctx> Codegen<'ctx> {
     /// dominated. Emitting the load inline lets LLVM keep the array pointer in a register, hoist
     /// the length, and fold the bounds check — matching what Rust/Go compile `a[i]` to.
     ///
-    /// Semantics mirror `lin_flat_array_get_<sfx>` exactly (lin-runtime/src/array.rs): Python-style
-    /// negative indexing (`idx < 0 → len + idx`) and an OOB runtime fault (spec §6.1). The cold OOB
-    /// path defers to the runtime accessor so the fault message/behaviour stays identical and there
-    /// is no new runtime symbol. LinArray layout (repr(C)): len @ byte 8 (u64), data ptr @ byte 24.
-    ///
-    /// `nonneg`: when true the caller guarantees `idx >= 0` (e.g. a fused range-for IV starting at
-    /// a non-negative value). The negative-wrap `select` is elided, emitting the canonical
-    /// `0 <= idx < len` unsigned compare that LLVM's Inductive Range Check Elimination (IRCE)
-    /// recognises as a dominated check. The OOB semantics are IDENTICAL — an out-of-range index
-    /// still faults via the cold runtime path with the same message. Only the negative-wrap branch
-    /// is removed; the OOB branch is untouched.
-    /// Load a scalar element from a flat unboxed array.
+    /// Positive-only (spec §7.1): a negative index is an out-of-bounds fault, as in
+    /// `lin_flat_array_get_<sfx>` (lin-runtime/src/array.rs). The cold OOB path calls
+    /// `lin_flat_array_oob_at`, so the fault message is identical. LinArray layout (repr(C)):
+    /// len @ byte 8 (u64), data ptr @ byte 24.
     ///
     /// `proven_inbounds`: when true the bounds-elide pass has proved `0 <= idx < len`
     /// for this specific site.  The OOB dispatch block is omitted entirely — only the
@@ -198,7 +190,7 @@ impl<'ctx> Codegen<'ctx> {
     /// proved both `idx >= 0` AND `idx < len`; a wrong `true` is silent OOB memory
     /// corruption.  The pass never sets it unless certain; callers that don't have IR
     /// proof must pass `false`.
-    pub(crate) fn flat_array_get(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, elem_ty: &Type, nonneg: bool, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
+    pub(crate) fn flat_array_get(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, elem_ty: &Type, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         let llvm_elem_ty = self.llvm_type(elem_ty);
@@ -237,37 +229,16 @@ impl<'ctx> Codegen<'ctx> {
         self.tbaa_tag_hdr(len_raw);
         let len = len_raw.into_int_value();
 
-        // CK.1a: when the caller guarantees idx >= 0 (e.g. a fused range-for IV with non-negative
-        // start), skip the negative-wrap select entirely. The resulting check is the canonical
-        // `0 <= idx < len` unsigned compare (`UGE(idx, len)` catches both idx >= len and, if the
-        // invariant were violated, a negative idx reinterpreted as a huge unsigned — sound and
-        // IRCE-eligible). On the general path the negative-wrap select is still emitted.
-        let actual = if nonneg {
-            idx
-        } else {
-            // actual = idx < 0 ? len + idx : idx   (matches the runtime's negative-index handling)
-            let zero = i64_ty.const_zero();
-            let is_neg = self.builder.int_compare(IntPredicate::SLT, idx, zero, "flat_idx_neg");
-            let wrapped = self.builder.int_add(len, idx, "flat_idx_wrap");
-            self.builder.select(is_neg, wrapped, idx, "flat_idx_actual").into_int_value()
-        };
-
-        // Bounds check: `(u64)actual >= (u64)len`.
-        // On the nonneg path this is the canonical IRCE shape: `0 <= idx < len` (unsigned UGE).
-        // On the general path it catches BOTH `actual < 0` (wrap reinterprets as huge u64) and
-        // `actual >= len` — equivalent to the runtime's two signed compares, one instruction.
-        let oob = self.builder.int_compare(IntPredicate::UGE, actual, len, "flat_oob");
+        // Positive-only (spec §7.1): one unsigned compare catches both `idx >= len` and a negative `idx`
+        // (a huge u64), and is the canonical `0 <= idx < len` shape LLVM's IRCE recognises.
+        let oob = self.builder.int_compare(IntPredicate::UGE, idx, len, "flat_oob");
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let ok_b = self.context.append_basic_block(llvm_fn, "flat_get_ok");
         let oob_b = self.context.append_basic_block(llvm_fn, "flat_get_oob");
         self.builder.conditional_branch(oob, oob_b, ok_b);
 
-        // Cold OOB path. On the nonneg path the runtime accessor still wraps negative indices,
-        // so calling it with a negative idx would return normally — violating the noreturn
-        // contract. Use `lin_flat_array_oob` (which is unconditionally a fault, never returns)
-        // on the nonneg path. On the general path use the type-specific accessor so it can also
-        // perform its own wrap+check (byte-identical fault message either way).
+        // Cold OOB path: `lin_flat_array_oob_at` is unconditionally a fault and never returns.
         self.builder.position_at_end(oob_b);
         let void_ty = self.context.void_type();
         let oob_fn = self.get_or_declare_fn("lin_flat_array_oob_at",
@@ -287,7 +258,7 @@ impl<'ctx> Codegen<'ctx> {
         self.tbaa_tag_hdr(data_raw);
         let data_ptr = data_raw.into_pointer_value();
         let elem_ptr = unsafe {
-            self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[actual], "flat_elem_p")
+            self.builder.in_bounds_gep(llvm_elem_ty, data_ptr, &[idx], "flat_elem_p")
         };
         let elem = self.builder.load(llvm_elem_ty, elem_ptr, "flat_get");
         self.tbaa_tag_elem(elem, elem_ty);
@@ -454,7 +425,7 @@ impl<'ctx> Codegen<'ctx> {
         let len = len_raw.into_int_value();
 
         let actual = idx;
-        let oob = self.builder.int_compare(IntPredicate::UGE, actual, len, "fset_oob");
+        let oob = self.builder.int_compare(IntPredicate::UGE, idx, len, "fset_oob");
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let ok_b = self.context.append_basic_block(llvm_fn, "fset_ok");
@@ -886,9 +857,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.position_at_end(fd_b);
             let fd_len_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(8, false)], "smat_fd_lenp") };
             let fd_len = self.builder.load(i64_ty, fd_len_p, "smat_fd_len").into_int_value();
-            let fd_neg = self.builder.int_compare(IntPredicate::SLT, idx, i64_ty.const_zero(), "smat_fd_neg");
-            let fd_wrap = self.builder.int_add(fd_len, idx, "smat_fd_wrap");
-            let fd_actual = self.builder.select(fd_neg, fd_wrap, idx, "smat_fd_act").into_int_value();
+            let fd_actual = idx;
             let fd_oob = self.builder.int_compare(IntPredicate::UGE, fd_actual, fd_len, "smat_fd_oob");
             let fd_ok_b = self.context.append_basic_block(llvm_fn, "smat_fd_ok");
             let fd_oob_b = self.context.append_basic_block(llvm_fn, "smat_fd_oob");
@@ -952,10 +921,7 @@ impl<'ctx> Codegen<'ctx> {
         // re-load here; LLVM CSE will hoist it).
         let fd_len_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(8, false)], "smat_fd_lenp") };
         let fd_len = self.builder.load(i64_ty, fd_len_p, "smat_fd_len").into_int_value();
-        let zero64 = i64_ty.const_zero();
-        let fd_neg = self.builder.int_compare(IntPredicate::SLT, idx, zero64, "smat_fd_neg");
-        let fd_wrap = self.builder.int_add(fd_len, idx, "smat_fd_wrap");
-        let fd_actual = self.builder.select(fd_neg, fd_wrap, idx, "smat_fd_act").into_int_value();
+        let fd_actual = idx;
         // OOB cold path: delegate to the runtime for the fault message (same as 0xFE path above).
         let fd_oob = self.builder.int_compare(IntPredicate::UGE, fd_actual, fd_len, "smat_fd_oob");
         let fd_ok_b  = self.context.append_basic_block(llvm_fn, "smat_fd_ok");
