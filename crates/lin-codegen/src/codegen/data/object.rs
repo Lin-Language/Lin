@@ -154,6 +154,29 @@ impl<'ctx> Codegen<'ctx> {
     /// making materialize recurse. Cached by the field (name, offset, kind) sequence so identical
     /// record types share one descriptor. Never NULL — a sealed array always carries a named desc.
     pub(crate) fn sealed_named_descriptor(&mut self, fields: &indexmap::IndexMap<String, Type>) -> inkwell::values::PointerValue<'ctx> {
+        self.sealed_named_descriptor_of(fields, None)
+    }
+
+    /// [`Self::sealed_named_descriptor`] restricted to the `present` fields: the rows keep the offsets of the
+    /// full layout but name only the fields the record actually carries. A record built into an anon-layout
+    /// specialisation's widened layout from a narrower literal prints, serialises and reads by name as just
+    /// those fields; the slots of the others stay zeroed and are never named.
+    pub(crate) fn sealed_named_descriptor_of(
+        &mut self,
+        all_fields: &indexmap::IndexMap<String, Type>,
+        present: Option<&std::collections::HashSet<String>>,
+    ) -> inkwell::values::PointerValue<'ctx> {
+        let layout = all_fields;
+        let rows_map: indexmap::IndexMap<String, Type> = all_fields
+            .iter()
+            .filter(|(k, _)| present.is_none_or(|p| p.contains(k.as_str())))
+            .map(|(k, t)| (k.clone(), t.clone()))
+            .collect();
+        let fields = &rows_map;
+        let partial_suffix = match present {
+            Some(_) => format!("__present_{}", fields.keys().cloned().collect::<Vec<_>>().join("_")),
+            None => String::new(),
+        };
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i8_ty = self.context.i8_type();
         let i16_ty = self.context.i16_type();
@@ -162,7 +185,7 @@ impl<'ctx> Codegen<'ctx> {
         // immutability analysis' layout key is also built from (`record_layout_key`).
         let key: String = format!(
             "__sealednameddesc_{}",
-            fields.iter().map(|(k, fty)| {
+            all_fields.iter().map(|(k, fty)| {
                 // A NESTED record (or an array of records) row points at a nested descriptor, so the
                 // nested layout (field ORDER included) is part of the key too: `{ "in": { "y", "x" } }`
                 // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
@@ -177,16 +200,16 @@ impl<'ctx> Codegen<'ctx> {
                 } else {
                     String::new()
                 };
-                format!("{}{}", Self::named_row_key(fields, k, fty), nested)
+                format!("{}{}", Self::named_row_key(all_fields, k, fty), nested)
             }).collect::<Vec<_>>().join("__")
-        );
+        ) + &partial_suffix;
         if let Some(g) = self.module.get_global(&key) {
             return g.as_pointer_value();
         }
         // `LIN_VERIFY_IMMUT`: the header pad word is 1 for a layout inferred immutable, and every
         // field write tests it. Descriptors that share this global share the layout key, so the
         // verdict is the same for all of them.
-        let immut_flag: u64 = self.verify_immut.as_ref().is_some_and(|set| set.contains(&lin_ir::immut::record_node_key(&Self::record_layout_key(fields)))) as u64;
+        let immut_flag: u64 = self.verify_immut.as_ref().is_some_and(|set| set.contains(&lin_ir::immut::record_node_key(&Self::record_layout_key(layout)))) as u64;
         // Resolve nested named-desc pointers BEFORE adding this global (recursion). `None` marks a
         // SELF-recursive nullable field (`next: T | Null` surviving as `Union([Named(T), Null])`): it
         // points back at THIS descriptor (patched in once the global exists). The array packing gate
@@ -240,7 +263,7 @@ impl<'ctx> Codegen<'ctx> {
         member_tys.push(i32_ty.into());
         for ((k, fty), nested) in fields.iter().zip(nested_ptrs.iter()) {
             let nested = nested.unwrap_or(self_ptr);
-            let (off, _) = Self::sealed_field_layout(fields, k);
+            let (off, _) = Self::sealed_field_layout(layout, k);
             let nkind = Self::sealed_named_field_kind(fty).unwrap_or(0);
             // u32 offset
             members.push(i32_ty.const_int(off, false).into());
@@ -1808,6 +1831,18 @@ impl<'ctx> Codegen<'ctx> {
         }
         let built = self.sealed_construct(target_fields, &vals);
         self.free_tagged_target_shells(&shells);
+        if let FieldSource::Offsets { src_fields, .. } = src {
+            let nullable = |t: &Type| matches!(t, Type::Null | Type::TypeVar(_)) || matches!(t, Type::Union(ts) if ts.iter().any(|m| matches!(m, Type::Null)));
+            let absent_required = target_fields.iter().any(|(k, t)| !src_fields.contains_key(k) && !nullable(t));
+            if absent_required && built.is_pointer_value() {
+                let present: std::collections::HashSet<String> =
+                    target_fields.keys().filter(|k| src_fields.contains_key(k.as_str())).cloned().collect();
+                let named = self.sealed_named_descriptor_of(target_fields, Some(&present));
+                let i64_ty = self.context.i64_type();
+                let p = unsafe { self.builder.gep(self.context.i8_type(), built.into_pointer_value(), &[i64_ty.const_int(16, false)], "sproj_partial_nd") };
+                self.builder.store(p, named);
+            }
+        }
         built
     }
 
