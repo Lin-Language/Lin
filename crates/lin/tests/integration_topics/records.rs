@@ -8568,3 +8568,46 @@ ys.for(x => print(if x is Null then "N" else x["s"]))
         assert_eq!(out, expected);
     }
 }
+
+const NULLABLE_OBJECT_PATTERN: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type Node = { "v": Int64, "label": String, "next": Node | Null }
+type Pt = { "x": Int64, "name": String | Null }
+val sum = (n: Node | Null, acc: Int64): Int64 =>
+  match n
+    is { "next": nx, "v": v } => sum(nx, acc + v)
+    else => acc
+val labels = (n: Node | Null, acc: String): String =>
+  match n
+    has { "label": l, "next": nx } => labels(nx, "${acc}${l},")
+    else => acc
+val describe = (p: Pt | Null): String =>
+  match p
+    is { "x": x, "name": _ } => "pt ${x}"
+    is Null => "none"
+    else => "other"
+var head: Node | Null = null
+range(0, 5).for(i =>
+  val v: Int64 = i
+  head = { "v": v, "label": "n${i}", "next": head }
+)
+print(toString(sum(head, 0)))
+print(labels(head, ""))
+print(describe(null))
+print(describe({ "x": 7, "name": null }))
+print(describe({ "x": 8, "name": "q" }))
+"#;
+
+#[test]
+fn test_object_pattern_over_nullable_record_reads_fields_directly() {
+    let expected = vec!["10", "n4,n3,n2,n1,n0,", "none", "pt 7", "pt 8"];
+    assert_eq!(run_rc_exact(NULLABLE_OBJECT_PATTERN), expected);
+}
+
+#[test]
+fn test_object_pattern_over_nullable_record_does_not_box_scrutinee() {
+    let ir = build_ir(NULLABLE_OBJECT_PATTERN);
+    assert!(!ir.contains("call ptr @lin_box_record"), "scrutinee was boxed:\n{ir}");
+}
