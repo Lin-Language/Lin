@@ -452,7 +452,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_set(arr: *mut LinArray, idx: i6
     if arr.is_null() || obj.is_null() { return; }
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
-    if actual >= len { return; }
+    if actual >= len { lin_flat_array_oob(arr, idx) }
     let stride = (*arr).elem_stride;
     let desc = (*arr).elem_desc;
     let slot = ((*arr).data as *mut u8).add((actual as u64 * stride) as usize);
@@ -694,9 +694,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_set(arr: *mut LinArray, idx
     if arr.is_null() || new_sptr.is_null() { return; }
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
-    if actual >= len {
-        crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
-    }
+    if actual >= len { lin_flat_array_oob(arr, idx) }
     #[cfg(feature = "shared-rc")]
     seal_shell_if_immortal(arr, new_sptr);
     let slot = ((*arr).data as *mut *mut u8).add(actual as usize);
@@ -1363,7 +1361,7 @@ unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const
     if arr.is_null() { return; }
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
-    if actual >= len { return; }
+    if actual >= len { lin_flat_array_oob(arr, idx) }
     let et = (*arr).elem_tag;
     if !matches!(et, TAG_INT32 | TAG_INT64 | TAG_UINT32 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64
         | TAG_UINT8 | TAG_INT8 | TAG_UINT16 | TAG_INT16 | TAG_BOOL) {
@@ -1388,7 +1386,7 @@ unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const
 /// Like `lin_array_set`, but CONSUMES the caller's owned box `tagged` (a fresh +1 `TaggedVal*`).
 /// Only a tagged (0xFF) in-range slot MOVES the box's 16 bytes (and so its inner reference) in; the
 /// source shell is then freed. Every other destination (flat scalar buffer, sealed 0xFE/0xFD array,
-/// out-of-range index, null array) copies/borrows or no-ops, so the box is FULLY released afterwards.
+/// null array) copies/borrows or no-ops, so the box is FULLY released afterwards.
 /// The runtime decides, so the caller never has to guess from the static type whether the set moved.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
@@ -1415,15 +1413,15 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
     }
 }
 
-/// Set the element at index (in-place mutation). Handles both flat and tagged arrays. A negative
-/// index is out of bounds (a fault); an index past the end is a no-op.
+/// Set the element at index (in-place mutation). Handles both flat and tagged arrays. An
+/// out-of-bounds index (negative or past the end) is a runtime fault (spec §6.1).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
     use crate::tagged::*;
     if arr.is_null() { return; }
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
-    if actual >= len { return; }
+    if actual >= len { lin_flat_array_oob(arr, idx) }
     #[cfg(feature = "shared-rc")]
     store_tagged_into_immortal(arr, tagged);
     let elem_tag = (*arr).elem_tag;
