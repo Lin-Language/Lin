@@ -81,7 +81,7 @@ pub unsafe extern "C-unwind" fn lin_shared_get(s: *const u8) -> *mut u8 {
 }
 
 /// `set(s, v)` — take the write lock and replace the inner value with a deep copy of `v`.
-/// The old inner value is released. Returns the Json null value.
+/// The old inner value is released. Returns the AnyVal null value.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_shared_set(s: *const u8, v: *const u8) -> *mut u8 {
     let b = unwrap_shared(s);

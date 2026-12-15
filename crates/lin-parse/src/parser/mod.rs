@@ -30,11 +30,11 @@ pub struct Parser {
     /// When true, the type expression currently being parsed sits in a function-literal RETURN
     /// position, where a trailing `=>` after the type is the function BODY arrow, not a type-level
     /// arrow. This disambiguates a parenthesised (grouped) function return type such as
-    /// `(h): ((Json) => Json) => body`: the outer parens group a complete function type, so the
+    /// `(h): ((AnyVal) => AnyVal) => body`: the outer parens group a complete function type, so the
     /// `=>` that follows them belongs to the body, not the type. Without this, the type parser
     /// greedily consumes the body arrow and then fails to parse the value lambda as a type.
     /// Read-and-cleared at the outermost type primary so nested types parse with normal rules
-    /// (a genuine higher-order type alias `((Json) => Json) => Json` is unaffected — it is never
+    /// (a genuine higher-order type alias `((AnyVal) => AnyVal) => AnyVal` is unaffected — it is never
     /// parsed in return position).
     in_return_type: bool,
     /// Set true whenever `parse_or_expr`/`parse_and_expr` consume an `||`/`&&` operator at their
@@ -567,8 +567,8 @@ mod grouped_type_tests {
     }
 
     /// A function-type return parses with FULL precedence so a `|` binds to the RETURN:
-    /// `(Json) => Int64 | Error` is `(Json) => (Int64 | Error)` (a callable returning a
-    /// union), NOT the non-callable `((Json) => Int64) | Error` that single-leaf return
+    /// `(AnyVal) => Int64 | Error` is `(AnyVal) => (Int64 | Error)` (a callable returning a
+    /// union), NOT the non-callable `((AnyVal) => Int64) | Error` that single-leaf return
     /// precedence produced. Counterpart to the grouped-type tests: the discriminator is
     /// whether `=>` follows the `)`.
     #[test]

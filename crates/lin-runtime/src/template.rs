@@ -48,7 +48,7 @@ unsafe fn ok_string(out: &str) -> *mut u8 {
 /// loads from a directory.
 ///
 /// Signature (C-ABI): `(template: *const LinString, data: *const u8) -> *mut u8`
-/// where the result is a Lin tagged value (`Json`): a `TAG_STR` wrapping the
+/// where the result is a Lin tagged value (`AnyVal`): a `TAG_STR` wrapping the
 /// rendered string on success, or an `Error` object `{type:error,message}` on a
 /// render/parse failure (faithful to Lin's `is Error` convention — see ADR-037).
 ///
@@ -91,7 +91,7 @@ pub unsafe extern "C-unwind" fn lin_template_render(
 /// templates actually referenced are read from disk.
 ///
 /// Signature (C-ABI): `(path: *const u8, data: *const u8) -> *mut u8`. `path` may be a
-/// bare `LinString*` or a `TaggedVal*(Str)`. Result is the same `Json` convention as
+/// bare `LinString*` or a `TaggedVal*(Str)`. Result is the same `AnyVal` convention as
 /// `lin_template_render`: `TAG_STR` on success, `{type:error,message}` on a missing
 /// file or a syntax/render error.
 #[no_mangle]

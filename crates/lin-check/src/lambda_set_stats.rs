@@ -23,7 +23,7 @@
 //!   - `Singleton` — `Known` set of exactly one lambda id. Directly specializable.
 //!   - `SmallSet`  — `Known` set of 2..=`SMALL_SET_MAX` ids. Switch-dispatchable.
 //!   - `Top`       — `LambdaSet::Top`, or a `Known` set wider than the threshold. Unknowable /
-//!     FFI / `Json`-stored / param-typed / recursion-knot — keeps today's boxed ABI.
+//!     FFI / `AnyVal`-stored / param-typed / recursion-knot — keeps today's boxed ABI.
 //!
 //! Gated entirely by the `LIN_LAMBDA_STATS` env var (zero cost when unset): the walk only runs when
 //! a caller asks for it, and the caller only asks when the var is set.
@@ -67,9 +67,9 @@ pub struct Dist {
     /// (Wave 2) recovers these: the set flows from the call site into the specialized copy, so the
     /// param's ⊤ becomes the caller's singleton. This is the headline "ceiling" figure.
     pub top_recoverable: u64,
-    /// Of `top`: genuinely dynamic — the callee is `Json`/union-typed, FFI, or an otherwise
-    /// unknowable source. These keep the boxed ABI permanently. (Note: a call THROUGH a `Json`
-    /// value has type `Json`, not `Function`, so it lands here only when the static type is a
+    /// Of `top`: genuinely dynamic — the callee is `AnyVal`/union-typed, FFI, or an otherwise
+    /// unknowable source. These keep the boxed ABI permanently. (Note: a call THROUGH an `AnyVal`
+    /// value has type `AnyVal`, not `Function`, so it lands here only when the static type is a
     /// concrete `Function` with no recoverable binding evidence.)
     pub top_dynamic: u64,
 }

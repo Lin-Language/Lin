@@ -124,6 +124,65 @@ impl<'ctx> Codegen<'ctx> {
             .collect()
     }
 
+    /// The storage of the static numeric array in `slot` (`lin_ir::static_array`): a constant immortal
+    /// `LinArray` header of the array's length and a private mutable element buffer, as
+    /// `(header, data)`. The header never changes, so LLVM folds the length and data pointer of every
+    /// access, and two static arrays are distinct objects.
+    pub(crate) fn static_array_storage(&self, slot: usize) -> (inkwell::values::PointerValue<'ctx>, inkwell::values::PointerValue<'ctx>) {
+        if let Some(&p) = self.static_array_headers.borrow().get(&slot) {
+            return p;
+        }
+        let info = &self.static_arrays.slots[&slot];
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let len = info.len as u64;
+        let elem_llvm = self.llvm_type(&info.elem_ty);
+        let data_ty = inkwell::types::BasicType::array_type(&elem_llvm, info.len as u32);
+        let data = self.module.add_global(data_ty, None, &format!("__static_arr_{slot}_data"));
+        data.set_initializer(&data_ty.const_zero());
+        data.set_linkage(inkwell::module::Linkage::Internal);
+        data.set_unnamed_addr(true);
+        data.set_alignment(16);
+        let data_ptr = data.as_pointer_value();
+        let init = self.context.const_struct(
+            &[
+                i32_ty.const_int(IMMORTAL_RC as u64, false).into(),
+                i8_ty.const_int(self.flat_elem_tag(&info.elem_ty) as u64, false).into(),
+                i8_ty.array_type(3).const_zero().into(),
+                i64_ty.const_int(len, false).into(),
+                i64_ty.const_int(len, false).into(),
+                data_ptr.into(),
+                i64_ty.const_zero().into(),
+                ptr_ty.const_null().into(),
+                ptr_ty.const_null().into(),
+                ptr_ty.const_null().into(),
+            ],
+            false,
+        );
+        let hdr = self.module.add_global(init.get_type(), None, &format!("__static_arr_{slot}"));
+        hdr.set_constant(true);
+        hdr.set_initializer(&init);
+        hdr.set_linkage(inkwell::module::Linkage::Internal);
+        hdr.set_unnamed_addr(true);
+        hdr.set_alignment(8);
+        let pair = (hdr.as_pointer_value(), data_ptr);
+        self.static_array_headers.borrow_mut().insert(slot, pair);
+        pair
+    }
+
+    /// Mark the loop closed by back edge `br` for full unrolling (`llvm.loop.unroll.full`).
+    pub(crate) fn mark_loop_unroll_full(&self, br: inkwell::values::InstructionValue<'ctx>) {
+        use inkwell::values::AsValueRef;
+        let full = self.context.metadata_node(&[self.context.metadata_string("llvm.loop.unroll.full").into()]);
+        let id = self.context.metadata_node(&[self.context.metadata_string("loop").into(), full.into()]);
+        unsafe {
+            llvm_sys::core::LLVMReplaceMDNodeOperandWith(id.as_value_ref(), 0, llvm_sys::core::LLVMValueAsMetadata(id.as_value_ref()));
+        }
+        let _ = br.set_metadata(id, self.context.get_kind_id("llvm.loop"));
+    }
+
     /// Byte width of one flat scalar element.
     pub(crate) fn flat_elem_bytes(ty: &Type) -> usize {
         match ty {

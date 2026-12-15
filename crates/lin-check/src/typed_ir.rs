@@ -256,7 +256,7 @@ pub enum TypedExpr {
     },
     /// `T.fromJson(value)` / `fromJson(T, value)` — type-directed decode (ADR-028).
     /// `target` is the resolved concrete `Type` T (drives the runtime schema descriptor);
-    /// `value` is the Json input; `result_type` is `T | Error` and flows to the surrounding
+    /// `value` is the AnyVal input; `result_type` is `T | Error` and flows to the surrounding
     /// assignment/return check.
     FromJson {
         target: Type,

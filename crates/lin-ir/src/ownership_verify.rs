@@ -477,7 +477,7 @@ pub fn index_result_convention(obj_ty: &Type, key_ty: &Type) -> Convention {
 /// global / scope-exit register owns ONE reference to its value; producing that reference depends
 /// only on the value's repr kind:
 ///
-/// - `Clone` — a boxed Json/union value (`is_union_ty`: `Union`/`TypeVar`/`Named`/`Shared`/`Stream`/
+/// - `Clone` — a boxed AnyVal/union value (`is_union_ty`: `Union`/`TypeVar`/`Named`/`Shared`/`Stream`/
 ///   `Promise`). The owner must own its OWN `TaggedVal*` box, not an alias of a borrowed caller box,
 ///   so codegen emits `CloneBox` (→ `lin_tagged_clone`); release-old can then free it safely.
 /// - `Retain` — a concrete refcounted heap value (`is_rc_type`: `Str`/`StrLit`/`Array`/`FixedArray`/
@@ -490,7 +490,7 @@ pub fn index_result_convention(obj_ty: &Type, key_ty: &Type) -> Convention {
 /// in the ownership authority instead of being re-derived at each site that needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwningStrategy {
-    /// Boxed union/Json value: own via `CloneBox`.
+    /// Boxed union/AnyVal value: own via `CloneBox`.
     Clone,
     /// Concrete refcounted heap value: own via `Retain` (rc + 1) in place.
     Retain,
@@ -510,7 +510,7 @@ pub fn owning_strategy(ty: &Type) -> OwningStrategy {
     }
 }
 
-/// Boxed Json/union value types (the `CloneBox` owning set). Kept in the authority alongside
+/// Boxed AnyVal/union value types (the `CloneBox` owning set). Kept in the authority alongside
 /// `owning_strategy`; mirrors `lower::is_union_ty`. Stage 3: NullableRecord unions are EXCLUDED
 /// (they use Retain, not Clone — a raw nullable ptr, not a TaggedVal shell).
 fn is_union_owning_ty(ty: &Type) -> bool {

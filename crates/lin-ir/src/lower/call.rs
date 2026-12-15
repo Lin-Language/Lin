@@ -14,7 +14,7 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &m
             Some(Type::Function { params: cb_params, ret: cb_ret, .. })) = (a, param_ty)
     {
         // Only force a concrete return when the callback's params are ALSO concrete. If any
-        // param is union/Json (TypeVar), the AST closure-call convention
+        // param is union/AnyVal (TypeVar), the AST closure-call convention
         // (build_closure_call_typed) calls with a boxed (ptr) return and unboxes — so the
         // closure must keep the uniform boxed ABI, not a forced concrete return.
         let concrete_params = cb_params.iter().all(|p| !is_union_ty(p));
@@ -99,7 +99,7 @@ fn widen_narrowed_sum_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &Func
 ///      the captured-cell safe-context (`safe_callback_depth`, a counter so nested combinator
 ///      callbacks stay safe) so a closure lowered there keeps its captured cells freeable.
 ///   2. Capture the RAW (pre-coercion) temp when the argument is a fresh-alloc heap literal
-///      boxed into a Json/union parameter — the fresh temp — so `lower_call`
+///      boxed into an AnyVal/union parameter — the fresh temp — so `lower_call`
 ///      can transfer its ownership on escape (see `escape_alias`). Returns `None` otherwise.
 /// The two are mutually exclusive in practice (the combinator-callback path lowers a closure,
 /// which is never a boxed fresh heap literal), but composing them keeps the call site uniform.
@@ -146,11 +146,11 @@ pub(crate) fn lower_call_arg_tracked(
     ctx: &mut LowerCtx,
 ) -> Temp {
     // Sealed record literal → `Named` param: construct the sealed struct directly (see helper).
-    // Checked BEFORE the boxed-shell branch below, which would otherwise box the literal as Json.
+    // Checked BEFORE the boxed-shell branch below, which would otherwise box the literal as AnyVal.
     if let Some(t) = try_lower_sealed_literal_into_named(a, param_ty, builder, ctx) {
         return t;
     }
-    // Fresh-alloc heap literal boxed into a Json/union param. (This path never coincides with a
+    // Fresh-alloc heap literal boxed into an AnyVal/union param. (This path never coincides with a
     // combinator callback.)
     if arg_box_is_caller_owned_shell(&a.ty(), param_ty) && expr_is_fresh_alloc(a) {
         let raw = lower_expr(a, builder, ctx);
@@ -246,7 +246,7 @@ pub(crate) fn lower_call(
         // not escape, so captured cells stay freeable. None for any other callee (conservative).
         let cb_idx = ctx.safe_combinator_slots.get(slot).copied();
         // Imported function: call the compiled symbol by its mangled name, boxing
-        // concrete args passed to Json/union-typed parameters.
+        // concrete args passed to AnyVal/union-typed parameters.
         if let Some((sym, param_tys)) = ctx.import_fn_slots.get(slot).cloned() {
             // STREAM COMBINATOR DISPATCH (std/iter unification Stage 3/4): when a genuine
             // `std/iter` combinator is called with a DEFINITELY-stream receiver (arg0), redirect to
@@ -260,15 +260,15 @@ pub(crate) fn lower_call(
             }
             // PATH-1 in-place packed-array op: a combinator over a PACKED sealed-scalar array
             // receiver is lowered via the matching intrinsic (`lin_for`/`lin_length`) at the
-            // receiver's CONCRETE type — skipping the `Json`-param whole-array `sealed_array_to_tagged`
+            // receiver's CONCRETE type — skipping the `AnyVal`-param whole-array `sealed_array_to_tagged`
             // materialize and the boxed `std_*` dispatch (cost #2). See
             // `packed_array_combinator_intrinsic_name`.
             if let Some(intr) = packed_array_combinator_intrinsic_name(&sym, args) {
                 return lower_intrinsic_call(intr, args, result_type, builder, ctx);
             }
             // SPIKE 6b: redirect a concrete-typed `std/array` length/push to its intrinsic so the
-            // receiver is NOT boxed into the `Json` dynamic ABI on entry to the `std_array_*`
-            // wrapper (see `array_op_intrinsic_name`). Fail-safe: a union/Json/TypeVar receiver
+            // receiver is NOT boxed into the `AnyVal` dynamic ABI on entry to the `std_array_*`
+            // wrapper (see `array_op_intrinsic_name`). Fail-safe: a union/AnyVal/TypeVar receiver
             // keeps the Named-call path below unchanged. (Disjoint from the packed redirect above:
             // that matches sealed-scalar arrays, this matches Array/FixedArray/Iterator/Str.)
             if let Some(arr_intr) = array_op_intrinsic_name(&sym, args) {
@@ -376,7 +376,7 @@ pub(crate) fn lower_call(
                     return lower_intrinsic_call(intr, args, result_type, builder, ctx);
                 }
             }
-            // Box concrete args to Json/union params, matching the callee's compiled signature
+            // Box concrete args to AnyVal/union params, matching the callee's compiled signature
             // (see imported-function path). A Function-typed argument is only borrowed.
             let mut param_tys: Vec<Type> = match func.ty() {
                 Type::Function { params, .. } => params,
@@ -484,9 +484,9 @@ pub(crate) fn lower_call(
         }
     }
     let fn_temp = lower_expr(func, builder, ctx);
-    // Box concrete args to Json/union params (a Function-typed argument is only borrowed), matching the
+    // Box concrete args to AnyVal/union params (a Function-typed argument is only borrowed), matching the
     // closure's declared parameter types — exactly as the named/imported call paths above.
-    // Without this, e.g. an Array passed to a `Json` closure param reaches the callee as a
+    // Without this, e.g. an Array passed to an `AnyVal` closure param reaches the callee as a
     // raw `LinArray*` instead of a boxed `TaggedVal*`, so the callee reads the tag/payload
     // from garbage and mutations through it are lost (silent data corruption).
     let param_tys: Vec<Type> = match func.ty() {
@@ -875,7 +875,7 @@ pub(crate) fn stream_combinator_intrinsic_name(sym: &str, args: &[TypedExpr]) ->
 /// PATH-1 in-place packed-array op dispatch (mechanism (a), representation-dispatched lowering).
 ///
 /// When a `std/iter` or `std/array` combinator is called with a PACKED sealed-scalar array receiver
-/// (`arg0` is `is_sealed_scalar_array`), the receiver would otherwise be coerced to the `Json`
+/// (`arg0` is `is_sealed_scalar_array`), the receiver would otherwise be coerced to the `AnyVal`
 /// parameter — materializing the WHOLE packed buffer into a boxed `Object[]` via
 /// `lin_sealed_array_to_tagged` (cost #2, the dominant cost) — and then dispatched through the
 /// compiled `std_*` symbol that reads each element through the dynamic ABI. Redirecting to the
@@ -886,8 +886,8 @@ pub(crate) fn stream_combinator_intrinsic_name(sym: &str, args: &[TypedExpr]) ->
 /// Keyed on the exact import symbol so a user function with the same name is never affected (mirrors
 /// `stream_combinator_intrinsic_name`). Only the ops whose intrinsic lowering ALREADY handles a
 /// packed/concrete `Array(elem)` receiver in place are redirected. `map`/`filter`/`reduce` already
-/// reach their inline `lower_*` path (they are generic `<T>`, not `Json`), so they are left alone —
-/// the redirect targets the `Json`-typed ops (`for`, `length`) that force the whole-array box.
+/// reach their inline `lower_*` path (they are generic `<T>`, not `AnyVal`), so they are left alone —
+/// the redirect targets the `AnyVal`-typed ops (`for`, `length`) that force the whole-array box.
 pub(crate) fn packed_array_combinator_intrinsic_name(sym: &str, args: &[TypedExpr]) -> Option<&'static str> {
     // The receiver must be a PACKED sealed-scalar array; only then is the redirect a win (and sound:
     // the intrinsic lowering reads the packed buffer directly via the same `is_sealed_scalar_array`
@@ -964,17 +964,17 @@ pub(crate) fn concrete_array_shortcircuit_intrinsic_name_for_spec(
 }
 
 /// SPIKE (6b monomorphic/specialized dispatch): redirect a concrete-typed `std/array` op
-/// (`length`, `push`) to its intrinsic lowering so the receiver is NOT boxed into the `Json`
+/// (`length`, `push`) to its intrinsic lowering so the receiver is NOT boxed into the `AnyVal`
 /// dynamic ABI on entry to the compiled `std_array_*` wrapper. The intrinsic codegen dispatches
 /// on the receiver's STATIC type (`Array`→`lin_array_length`/`tagged_array_push`,
 /// `Str`→`lin_string_length`, …) and falls back to the dynamic `lin_*_dyn` path only for a
-/// genuinely-`Json`/union/TypeVar receiver — which is ALREADY a boxed `TaggedVal` at runtime, so
+/// genuinely-`AnyVal`/union/TypeVar receiver — which is ALREADY a boxed `TaggedVal` at runtime, so
 /// passing it raw is correct. The win: a concrete `Trip[]`/`Token[]` receiver skips the per-call
 /// `lin_box_array` + `lin_tagged_free_box` shell churn AND the intrinsic takes the direct typed
 /// path instead of `lin_length_dyn`.
 ///
 /// Fail-safe: only fires for a receiver whose static type the intrinsic handles WITHOUT the
-/// dynamic fallback (concrete array / string / object / map). A `Json`/union/TypeVar receiver
+/// dynamic fallback (concrete array / string / object / map). An `AnyVal`/union/TypeVar receiver
 /// keeps the Named-call path (no behaviour change). `push` additionally requires a concrete
 /// `Array` receiver (the intrinsic's element-coercion is keyed on the array's element type).
 pub(crate) fn array_op_intrinsic_name(sym: &str, args: &[TypedExpr]) -> Option<&'static str> {
@@ -993,7 +993,7 @@ pub(crate) fn array_op_intrinsic_name(sym: &str, args: &[TypedExpr]) -> Option<&
             | Type::Str | Type::StrLit(_)
     );
     match export {
-        // `length(x)` — non-generic `(x: Json)` wrapper; the concrete receiver is otherwise boxed.
+        // `length(x)` — non-generic `(x: AnyVal)` wrapper; the concrete receiver is otherwise boxed.
         "length" if recv_is_concrete_lengthable => Some("lin_length"),
         // `push(arr, item)` — generic `<T>(arr: T[], item: T)`; redirect only for a concrete array
         // receiver (the Push intrinsic dispatches the element store on the array's element type).

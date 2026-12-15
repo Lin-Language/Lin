@@ -212,6 +212,14 @@ pub struct Codegen<'ctx> {
     str_literal_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
     /// Immortal constant array globals keyed by (element tag, element bytes); see `const_array_global`.
     const_array_globals: std::cell::RefCell<HashMap<(u8, Vec<u8>), inkwell::values::PointerValue<'ctx>>>,
+    /// The entry module's static numeric arrays (`lin_ir::static_array`); see `static_array_storage`.
+    static_arrays: lin_ir::static_array::StaticArrays,
+    static_array_headers: std::cell::RefCell<HashMap<usize, (inkwell::values::PointerValue<'ctx>, inkwell::values::PointerValue<'ctx>)>>,
+    /// Functions of the module being compiled that are inlined and fully unrolled
+    /// (`lin_ir::unroll_hint`).
+    unroll_hint: std::collections::HashSet<lir::FuncId>,
+    /// Whether any module compiled so far carried an unroll hint (decides the diagnostic handler).
+    unroll_hint_used: bool,
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
     /// compare against a constant operand.
     str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
@@ -240,6 +248,29 @@ pub struct Codegen<'ctx> {
     /// `LIN_VERIFY_IMMUT`: the keys (`lin_ir::immut`) of the layouts inferred immutable. `Some` only in
     /// that mode, where every record field write checks the written object's layout against it.
     pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+}
+
+/// Errors LLVM reported through the diagnostic handler while the optimisation pipeline ran.
+static PASS_ERRORS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Diagnostic handler installed around the optimisation pipeline of a program that carries an
+/// `llvm.loop.unroll.full` hint. A hinted function inlined where its start is a runtime value cannot be
+/// unrolled, which LLVM reports as a "loop not unrolled" warning; that one is dropped. A handler replaces
+/// LLVM's default (which exits on an error), so errors are recorded here and fail the compile.
+extern "C" fn pass_diagnostic_handler(info: llvm_sys::prelude::LLVMDiagnosticInfoRef, _: *mut std::ffi::c_void) {
+    unsafe {
+        let msg = llvm_sys::core::LLVMGetDiagInfoDescription(info);
+        if msg.is_null() {
+            return;
+        }
+        let text = std::ffi::CStr::from_ptr(msg).to_string_lossy().into_owned();
+        llvm_sys::core::LLVMDisposeMessage(msg);
+        match llvm_sys::core::LLVMGetDiagInfoSeverity(info) {
+            llvm_sys::LLVMDiagnosticSeverity::LLVMDSError => PASS_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).push(text),
+            llvm_sys::LLVMDiagnosticSeverity::LLVMDSWarning if !text.contains("loop not unrolled") => eprintln!("warning: {text}"),
+            _ => {}
+        }
+    }
 }
 
 /// The CPU the object code is tuned for: the host's, or `x86-64-v3` (AVX2) under `LIN_NO_AVX512=1`, so a
@@ -328,6 +359,10 @@ impl<'ctx> Codegen<'ctx> {
             nrrp_ctx: None,
             str_literal_globals: std::cell::RefCell::new(HashMap::new()),
             const_array_globals: std::cell::RefCell::new(HashMap::new()),
+            static_arrays: Default::default(),
+            static_array_headers: std::cell::RefCell::new(HashMap::new()),
+            unroll_hint: Default::default(),
+            unroll_hint_used: false,
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             eq_fns: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
@@ -515,6 +550,12 @@ impl<'ctx> Codegen<'ctx> {
         if n_instrs <= Self::ALWAYSINLINE_MAX_INSTRS {
             self.add_fn_attrs(f, &["alwaysinline"]);
         }
+    }
+
+    /// Set by the driver before the entry module is compiled: the static numeric arrays chosen by
+    /// `lin_ir::static_array::analyze`.
+    pub fn set_static_arrays(&mut self, s: lin_ir::static_array::StaticArrays) {
+        self.static_arrays = s;
     }
 
     /// Set by the driver before any module is compiled. See `seal_globals`.
@@ -786,9 +827,22 @@ impl<'ctx> Codegen<'ctx> {
         };
 
         let options = PassBuilderOptions::create();
-        self.module
-            .run_passes(&pipeline, &machine, options)
-            .map_err(|e| e.to_string())
+        use inkwell::context::AsContextRef;
+        let ctx = self.module.get_context().as_ctx_ref();
+        let previous = unsafe { (llvm_sys::core::LLVMContextGetDiagnosticHandler(ctx), llvm_sys::core::LLVMContextGetDiagnosticContext(ctx)) };
+        if self.unroll_hint_used {
+            PASS_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            unsafe { llvm_sys::core::LLVMContextSetDiagnosticHandler(ctx, Some(pass_diagnostic_handler), std::ptr::null_mut()) };
+        }
+        let result = self.module.run_passes(&pipeline, &machine, options).map_err(|e| e.to_string());
+        if self.unroll_hint_used {
+            unsafe { llvm_sys::core::LLVMContextSetDiagnosticHandler(ctx, previous.0, previous.1) };
+            let errors = std::mem::take(&mut *PASS_ERRORS.lock().unwrap_or_else(|e| e.into_inner()));
+            if !errors.is_empty() {
+                return Err(errors.join("\n"));
+            }
+        }
+        result
     }
 
     pub fn emit_object_file(&self, output_path: &Path) -> Result<(), String> {
@@ -1260,6 +1314,8 @@ impl<'ctx> Codegen<'ctx> {
         // can fault releases the references the frame still holds there.
         let unwind_sets = if self.uses_async && self.unwind_pads { Some(lin_ir::rc_exact::unwind_cleanup_sets(module)) } else { None };
         let trusted_sum_reads = lin_ir::array_form::trusted_sum_reads(module);
+        self.unroll_hint = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::constant_trip_tail_loops(module) } else { Default::default() };
+        self.unroll_hint_used |= !self.unroll_hint.is_empty();
 
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
@@ -1358,6 +1414,9 @@ impl<'ctx> Codegen<'ctx> {
             // PERF: mark small leaf user helpers `alwaysinline` so the O2 inliner cannot veto them
             // (sound only for leaves — see `maybe_mark_alwaysinline`).
             self.maybe_mark_alwaysinline(func, llvm_fn);
+            if self.unroll_hint.contains(&func.id) {
+                self.add_fn_attrs(llvm_fn, &["alwaysinline"]);
+            }
             self.named_fns.insert(name.clone(), llvm_fn);
             // Nothing calls the C entry point, so LLVM may localise a module global that only `main` touches.
             if name == "main" {
@@ -2352,7 +2411,7 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                     match temp_map.get(other) {
                                         // `other` is also a pointer: the call result may ALIAS this
-                                        // shell (a callee returning its borrowed Json param), so guard.
+                                        // shell (a callee returning its borrowed AnyVal param), so guard.
                                         Some(&o) if o.is_pointer_value() => {
                                             let free_fn = self.get_or_declare_fn(
                                                 "lin_tagged_free_box_if_distinct",
@@ -2363,7 +2422,7 @@ impl<'ctx> Codegen<'ctx> {
                                         // `other` (the call result) is a SCALAR/Null/non-pointer: it
                                         // can never alias the box shell, so free unconditionally.
                                         // (Previously this silently skipped the free → shell leak when
-                                        // a fresh heap literal was boxed into a Json param of a function
+                                        // a fresh heap literal was boxed into an AnyVal param of a function
                                         // returning a scalar — e.g. `f([1,2,3]): Int32`.)
                                         _ => {
                                             let free_fn = self.get_or_declare_fn(
@@ -2790,7 +2849,7 @@ impl<'ctx> Codegen<'ctx> {
                                 CallTarget::Indirect(fn_temp) => {
                                     if let Some(&cls_ptr) = temp_map.get(fn_temp) {
                                         if cls_ptr.is_pointer_value() {
-                                            // A callee retrieved as Json (e.g. from `arr[0]`) is a
+                                            // A callee retrieved as AnyVal (e.g. from `arr[0]`) is a
                                             // TaggedVal* wrapping the closure pointer — unbox it to
                                             // the closure struct first.
                                             let callee_ty = func.temp_types.get(fn_temp).cloned().unwrap_or(Type::Null);
@@ -2904,7 +2963,7 @@ impl<'ctx> Codegen<'ctx> {
                                                 let env_ptr = self.builder.load(ptr_ty, env_gep, "ir_envp");
                                                 // Adapter uses the uniform boxed ABI: (env, k boxed
                                                 // TaggedVal* args...) -> ptr. Box each supplied arg
-                                                // (already-boxed union/Json args pass through) so
+                                                // (already-boxed union/AnyVal args pass through) so
                                                 // the all-ptr adapter wrapper unboxes them correctly.
                                                 let mut fn_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
                                                 let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
@@ -3010,7 +3069,7 @@ impl<'ctx> Codegen<'ctx> {
                                             // box them so the all-ptr wrapper ABI agrees (otherwise
                                             // raw bits are reinterpreted as a ptr → garbage /
                                             // misaligned deref — the wrapper-ABI bug). Already-boxed
-                                            // union/Json args pass through (no double-box).
+                                            // union/AnyVal args pass through (no double-box).
                                             let mut fn_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
                                             let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
                                             let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
@@ -3395,7 +3454,7 @@ impl<'ctx> Codegen<'ctx> {
                                     lin_check::typed_ir::ObjEntry::Field(i) => i,
                                     lin_check::typed_ir::ObjEntry::Computed(_) => continue,
                                     lin_check::typed_ir::ObjEntry::Spread(i) => {
-                                        // A spread source typed Json/union arrives boxed (a
+                                        // A spread source typed AnyVal/union arrives boxed (a
                                         // TaggedVal*) — unbox to the raw LinMap* before merging.
                                         let s = &spreads[i];
                                         if let Some(&sv) = temp_map.get(s) {
@@ -3468,7 +3527,7 @@ impl<'ctx> Codegen<'ctx> {
                                         continue;
                                     }
                                     // All other fields: build a stack TaggedVal and call lin_map_set.
-                                    // A union/Json-typed value is already a boxed TaggedVal* — pass
+                                    // A union/AnyVal-typed value is already a boxed TaggedVal* — pass
                                     // it directly. A concrete value is wrapped in a stack TaggedVal.
                                     let tagged = if Self::is_union_type(&val_ty) && val.is_pointer_value() {
                                         val.into_pointer_value()
@@ -3482,6 +3541,19 @@ impl<'ctx> Codegen<'ctx> {
                             }
                             let _ = ty;
                             temp_map.insert(*dst, obj_ptr.into());
+                        }
+                        Instruction::MakeArray { dst, elements, elem_ty, .. } if self.static_arrays.inits.contains_key(&(func.id, *dst)) => {
+                            let slot = self.static_arrays.inits[&(func.id, *dst)];
+                            let (hdr, data) = self.static_array_storage(slot);
+                            let llvm_elem_ty = self.llvm_type(elem_ty);
+                            for (i, e_temp) in elements.iter().enumerate() {
+                                if let Some(&ev) = temp_map.get(e_temp) {
+                                    let p = unsafe { self.builder.in_bounds_gep(llvm_elem_ty, data, &[i64_ty.const_int(i as u64, false)], "sarr_elem_p") };
+                                    let st = self.builder.store(p, ev);
+                                    self.tbaa_tag_elem_instr(st, elem_ty);
+                                }
+                            }
+                            temp_map.insert(*dst, hdr.into());
                         }
                         Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
                             if let Some(data) = const_arrays.get(dst) {
@@ -3924,7 +3996,7 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::ObjectRest { dst, src, src_ty, exclude } => {
                             if let Some(&src_v) = temp_map.get(src) {
-                                // Unbox a boxed Json/union object to the raw LinMap*.
+                                // Unbox a boxed AnyVal/union object to the raw LinMap*.
                                 // A PACKED record source is a sealed struct, not a LinMap: materialize it to a
                                 // transient map first (released after the copy) — `lin_map_copy_except` would
                                 // otherwise read the struct as a map header.
@@ -4014,6 +4086,11 @@ impl<'ctx> Codegen<'ctx> {
                             let b = self.builder.build_int_truncate(ld.into_int_value(), self.context.bool_type(), "flag_b").unwrap();
                             temp_map.insert(*dst, b.into());
                         }
+                        Instruction::GlobalValSet { slot, .. } if self.static_arrays.slots.contains_key(slot) => {}
+                        Instruction::GlobalValGet { dst, slot, .. } if self.static_arrays.slots.contains_key(slot) => {
+                            let (hdr, _) = self.static_array_storage(*slot);
+                            temp_map.insert(*dst, hdr.into());
+                        }
                         Instruction::GlobalValSet { slot, value, ty, immutable } => {
                             if let Some(&v) = temp_map.get(value) {
                                 let llvm_ty = self.llvm_type(ty);
@@ -4026,7 +4103,7 @@ impl<'ctx> Codegen<'ctx> {
                                 // otherwise every reassignment leaks the old value. The lowerer
                                 // pairs this with a Retain of the new value so the global holds
                                 // an independent reference. Applies to concrete reference-counted
-                                // types AND boxed Json/union globals: the lowerer now uses the
+                                // types AND boxed AnyVal/union globals: the lowerer now uses the
                                 // SAME owning model (clone on store, clone+release on read,
                                 // release-old here) for unions, so `emit_release` dispatches the
                                 // tag-aware `lin_tagged_release` (null-safe: the global's zero
@@ -4131,7 +4208,7 @@ impl<'ctx> Codegen<'ctx> {
                                     // dropped, otherwise every reassignment leaks the old value.
                                     // The lowerer pairs this with a Retain of the new value so
                                     // the cell holds an independent reference. Applies to concrete
-                                    // reference-counted types AND boxed Json/union cells: the
+                                    // reference-counted types AND boxed AnyVal/union cells: the
                                     // lowerer uses the SAME owning model for unions (clone on
                                     // store, clone+release on read), so `emit_release` here
                                     // dispatches the tag-aware `lin_tagged_release`. The release
@@ -4705,7 +4782,10 @@ impl<'ctx> Codegen<'ctx> {
                             }
                         }
                         if let Some(first_ir_bb) = func.blocks.first().and_then(|b| ir_block_to_llvm.get(&b.id)) {
-                            self.builder.unconditional_branch(*first_ir_bb);
+                            let br = self.builder.unconditional_branch(*first_ir_bb);
+                            if self.unroll_hint.contains(&func.id) {
+                                self.mark_loop_unroll_full(br);
+                            }
                         } else {
                             self.builder.unreachable();
                         }
@@ -4789,8 +4869,8 @@ impl<'ctx> Codegen<'ctx> {
 /// `LinFunction.coverage_origin`).
 fn type_mentions_typevar(ty: &Type) -> bool {
     match ty {
-        // The Json wildcard `TypeVar(u32::MAX)` is a concrete dynamic type, NOT a quantified
-        // generic param — a function returning/taking Json is a real, callable function.
+        // The AnyVal wildcard `TypeVar(u32::MAX)` is a concrete dynamic type, NOT a quantified
+        // generic param — a function returning/taking AnyVal is a real, callable function.
         Type::TypeVar(id) => *id != u32::MAX,
         Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => {
             type_mentions_typevar(t)

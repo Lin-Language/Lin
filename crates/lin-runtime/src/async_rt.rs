@@ -325,7 +325,7 @@ unsafe fn make_error_tagged(msg: &str) -> *mut u8 {
 }
 
 /// Box a raw `*mut LinPromise` into a `TaggedVal*(TAG_PROMISE)` so it round-trips through
-/// TypeVar slots and arrays. Null promise → null Json.
+/// TypeVar slots and arrays. Null promise → null AnyVal.
 #[no_mangle]
 pub unsafe extern "C" fn lin_box_promise(p: *mut LinPromise) -> *mut u8 {
     if p.is_null() {
@@ -352,7 +352,7 @@ pub unsafe extern "C" fn lin_unbox_promise(p: *mut u8) -> *mut LinPromise {
 }
 
 /// Box an opaque runtime handle (`*LinThreadPool` / `*LinWorker`) as a TaggedVal*(TAG_HANDLE)
-/// so it round-trips through TypeVar slots / Json params. Null → null.
+/// so it round-trips through TypeVar slots / AnyVal params. Null → null.
 #[no_mangle]
 pub unsafe extern "C" fn lin_box_handle(h: *mut u8) -> *mut u8 {
     if h.is_null() {
@@ -506,7 +506,7 @@ pub unsafe extern "C-unwind" fn lin_stream_promise(s: *mut u8) -> *mut LinPromis
 /// Await a promise: block until the worker publishes a result, join the thread, and return
 /// the resolved `TaggedVal*` (or a freshly-built `Error` object on fault). The result is an
 /// independently-owned DEEP COPY: the promise keeps (and later frees) its own value, so awaiting
-/// the same promise again returns the same result (ADR-041). Null promise → null (Json null).
+/// the same promise again returns the same result (ADR-041). Null promise → null (AnyVal null).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_await_promise(promise: *mut LinPromise) -> *mut u8 {
     await_impl(promise, false)
@@ -616,7 +616,7 @@ pub unsafe extern "C-unwind" fn lin_race(promises: *mut u8) -> *mut LinPromise {
 }
 
 /// `timeout(promise, ms)` (spec §24.4): returns a settled promise carrying the original value if
-/// `promise` completes within `ms` milliseconds, else the Json null value (timed out — the slow
+/// `promise` completes within `ms` milliseconds, else the AnyVal null value (timed out — the slow
 /// thread is abandoned, not cancelled). An error result is passed through. The value is
 /// deep-copied so it is independent of the source promise.
 #[no_mangle]
@@ -733,7 +733,7 @@ unsafe fn is_error_value(v: *mut u8) -> bool {
 /// slot (fault isolation per task). Each thunk's env is deep-copied for transfer (Option C); a
 /// non-transferable task runs inline.
 ///
-/// Each element is dispatched on its runtime TAG (the `parallel` signature is `(tasks: Json)`,
+/// Each element is dispatched on its runtime TAG (the `parallel` signature is `(tasks: AnyVal)`,
 /// deliberately untyped, so the checker cannot distinguish thunks from promises — it MUST be
 /// resolved at runtime):
 ///   * `TAG_FUNCTION` — a thunk closure: spawn it via `lin_async_spawn` and await the promise we

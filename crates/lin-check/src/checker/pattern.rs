@@ -222,7 +222,7 @@ impl Checker {
     /// push). Used when a `match` is in a position with a known structured expected type (e.g. a
     /// declared object return type) so each arm refines/accepts against it directly, rather than
     /// inferring arms independently and unioning them. See `check_branch_against` for the
-    /// arm-body compatibility rule (including the `Json`-arm allowance).
+    /// arm-body compatibility rule (including the `AnyVal`-arm allowance).
     pub(crate) fn check_match_arm_against(
         &mut self,
         arm: &lin_parse::ast::MatchArm,
@@ -369,7 +369,7 @@ impl Checker {
                 let needs_deep = match &ty {
                     Type::Object { ref fields, .. } => !fields.is_empty(),
                     // `is <MapAlias>` over `{ String: T }` (#148): validate every value against
-                    // `T` like `is <Record>` validates its fields. A Json/AnyVal value type has
+                    // `T` like `is <Record>` validates its fields. An `AnyVal` value type has
                     // nothing to check, so it keeps the cheap structural test (O(1)).
                     Type::Map { ref key, ref value, .. } => {
                         // An integer-keyed map ALWAYS needs the deep check (#257): the key kind
@@ -736,7 +736,7 @@ impl Checker {
                 }
                 if let Some(rest_name) = rest {
                     self.check_shadowing(rest_name, *span);
-                    // rest collects remaining fields as a Json object
+                    // rest collects remaining fields as an AnyVal object
                     self.env.define(rest_name.clone(), crate::resolve::any_val_type(), mutable);
                 }
                 Ok(self.env.next_slot() - 1)
@@ -749,7 +749,7 @@ impl Checker {
                     } else if let Type::FixedArray(ref types) = ty {
                         types.get(i).cloned().unwrap_or(Type::Never)
                     } else if ty.is_any_val() {
-                        // Dynamic JSON value — treat element type as Json
+                        // Dynamic JSON value — treat element type as AnyVal
                         crate::resolve::any_val_type()
                     } else {
                         return Err(Diagnostic::error(

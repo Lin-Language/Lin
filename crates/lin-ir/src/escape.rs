@@ -27,7 +27,7 @@
 //!   - `Bind { dst, src }`            — dst carries src
 //!   - `Coerce { dst, src }` where `src`'s and `dst`'s types are the SAME sealed scalar record
 //!     (a no-op coerce) — dst carries src. A REPRESENTATION-CHANGING coerce (e.g. sealed → boxed
-//!     Json, or a projection that allocates a fresh struct) is NOT a carry edge: it produces a
+//!     AnyVal, or a projection that allocates a fresh struct) is NOT a carry edge: it produces a
 //!     distinct value, so the chain BREAKS there.
 //!   - `TailCall { args }` arg position `i` ↔ the function's parameter `i`. A self-tail-call
 //!     re-enters the SAME function, so an arg flows into the corresponding param's slot for the next
@@ -108,7 +108,7 @@ pub fn analyze(module: &mut LinModule) {
 /// non-entry block after an RC-release continuation) is safe: the alloca is reclaimed on return,
 /// and there is no owned RC value to leak.
 ///
-/// For cells whose type IS refcount-managed (String, Array, Object, Function, union/Json), we
+/// For cells whose type IS refcount-managed (String, Array, Object, Function, union/AnyVal), we
 /// require BOTH independent signals to AGREE before promoting:
 ///
 ///   1. **FreeCell signal (the lowerer's own proof).** `lower/func.rs` emits a scope-exit
@@ -241,7 +241,7 @@ fn cell_pointer_is_local(blocks: &[crate::ir::BasicBlock], c: Temp) -> bool {
 /// True iff `ty` is a sealed record whose fields are ALL unboxed scalars (Int*/UInt*/Float*/Bool).
 /// This is the Stage-4 scope: heap-field sealed records are NEVER stack-allocated here (their stack
 /// drop would have to release heap fields — deferred). Mirrors codegen's `sealed_fields` gate plus
-/// an all-scalar restriction. Anonymous/unsealed objects, unions, Json, etc. → false.
+/// an all-scalar restriction. Anonymous/unsealed objects, unions, AnyVal, etc. → false.
 ///
 /// Delegates to [`carry::is_stack_eligible_type`] so the all-scalar sealed-record gate has a single
 /// definition shared with the carry-edge classifier (Stage-1 extraction; behaviour unchanged).
@@ -491,15 +491,15 @@ fn classify_instr(
                 && !matches!(to_ty, Type::TypeVar(_))
             {
                 // A representation-changing coerce whose SOURCE is a sealed scalar record and
-                // whose TARGET is NOT a TypeVar (Json/AnyVal) ALWAYS goes through
+                // whose TARGET is NOT a TypeVar (`AnyVal`) ALWAYS goes through
                 // `sealed_materialize_to_object` in codegen (compile_ir_coerce's `from_sealed`
                 // arm), which COPIES each field value into a FRESH boxed `LinObject` — the source
                 // struct pointer is NEVER stored in the result. So the source is only READ.
                 //
                 // EXCEPTION (Stage 6a, TypeVar target only): when the target IS a TypeVar
-                // (Json = TypeVar(u32::MAX)), codegen emits `lin_box_record` which stores the
+                // (AnyVal = TypeVar(u32::MAX)), codegen emits `lin_box_record` which stores the
                 // sealed struct pointer directly in the TAG_RECORD payload. The source DOES escape
-                // through this coerce (the box may outlive the frame via the Json binding).
+                // through this coerce (the box may outlive the frame via the AnyVal binding).
                 // Mark the source as escaping ONLY for TypeVar targets to prevent stack-allocation
                 // of a sealed struct whose pointer will be stored in a persistent TAG_RECORD box.
                 //
@@ -510,7 +510,7 @@ fn classify_instr(
                 // still materialises (content copied, pointer not stored).
                 let _ = (dst, src);
             } else {
-                // The source is NOT a stack-eligible sealed record (e.g. a Json/union value coerced
+                // The source is NOT a stack-eligible sealed record (e.g. an AnyVal/union value coerced
                 // INTO a sealed record — the dst is the fresh struct, the src is some other value).
                 // Mark the src escaping fail-safe; it is not in our candidate classes anyway unless
                 // it carries a sealed record, in which case being conservative is correct.

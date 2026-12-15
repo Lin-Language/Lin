@@ -175,6 +175,14 @@ the tagged form happen only where a flat array meets a dynamic context (`lin_fla
 `concat`/`slice`/`append` preserve the flat form. In-place iteration over packed arrays without
 materialising them measured about 4.5x.
 
+**Static numeric arrays.** A module-level array literal of flat scalars (at most 4096) that nothing resizes,
+reassigns or lets escape (only element reads and writes, `length`, retain/release, and passes to parameters used
+only that way) becomes a constant immortal `LinArray` header over a private `[N x T]` buffer. It is still a
+`LinArray`, so runtime calls work, but LLVM folds its length and data pointer, drops the bounds checks and knows
+two such arrays are distinct objects. Entry module only; `lin-ir/src/static_array.rs`, `LIN_STATIC_ARRAY_REPORT=1`
+names the use that kept an array on the heap, `LIN_NO_STATIC_ARRAY=1` turns it off (#961). Alone it moves nbody
+1278 -> 1210 ms; the unroll hint below is what realises the gain (nbody 1418 -> 832 ms, Rust 821 ms).
+
 #### Packed records
 
 A record is a packed struct `[u32 rc | u32 size | heap_desc | named_desc | fields…]`: scalars inline at
@@ -395,6 +403,15 @@ header; `mem2reg` turns the slots into phis, giving a native loop in constant st
 §28.3). Mutual tail recursion is not optimised, and neither is a self tail call that relies on default arguments
 (it goes through the default-fill adapter as an ordinary call): pass every argument explicitly in a recursive tail
 call. The tail position is marked by the checker (`is_tail`).
+
+**Constant-trip loops.** A small (at most 160 IR instructions) self-tail-recursive function whose integer counter is
+compared with a constant and advanced by a constant, called from at most three sites that each pass a constant start
+within 16 of the bound, is marked `alwaysinline` with `llvm.loop.unroll.full` on its back edge, so a nest of fixed
+loops over a few elements is unrolled into registers as a constant-bound `for` would be. Thin drivers that only call
+such functions are inlined with them; a hinted function may call only leaves, imported functions and other hinted
+functions, with no cycle and an expanded size within 4096 IR instructions. `lin-ir/src/unroll_hint.rs`,
+`LIN_NO_UNROLL_HINT=1` (#961). Needs the static arrays above to pay on nbody: raising the global inliner and
+unroller thresholds instead reaches 1.23x on nbody and regresses dijkstra by 24%.
 
 **Rejected.** A trampoline: a heap allocation per call and more call-site machinery.
 
@@ -622,7 +639,7 @@ are plain integer or string compares, record fields are plain slots and arrays a
 - `Map` key types are not erased (a closed non-negative integer-literal key selects the dense layout).
 - A read through a union-typed receiver (a sum discriminant, a field present in every variant) keeps its
   union type and is converted by an explicit `Coerce`.
-- `LIN_NO_LIT_ERASE=1` restores the boxed form; `crates/lin/tests/literal_unions.rs` requires both builds
+- `LIN_NO_LIT_ERASE=1` restores the boxed form; `crates/lin/tests/integration_topics/literal_unions.rs` requires both builds
   to print the same output.
 
 **Effect.** It removes the cost of writing the idiomatic type rather than beating the carrier: RAPTOR's
@@ -717,7 +734,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Compile-time inline (0xFE) and columnar (0xFC) record arrays | Fired on no benchmark (§ Record arrays) | Arrays are built store-then-push; deleted for simplicity. |
 | Inline arrays of immutable records (#886) | interp −9.7% Ir / −5.5% wall at best; RAPTOR nothing (hot arrays already repacked by `frozen()`) | Below the 10% gate; parked. |
 | `!invariant.load` on record fields | No gain, unsound under inlining (§ Immutability inference) | |
-| Header-load hoists, TBAA, hand unrolling (nbody) | Neutral or slower | The remaining time is memory latency on heap arrays; closing the nbody gap needs by-value (register-resident) arrays. |
+| Header-load hoists, TBAA, hand unrolling (nbody) | Neutral or slower | The remaining time was memory latency on heap arrays; closed by static arrays plus the constant-trip loop hint (§ Flat scalar arrays, § Tail calls). |
 | Nulling a copy's `heap_desc` to skip its drop walk | Rejected on design | A live object's header descriptor must always describe its layout: drop, freeze and transfer trust it. |
 | Stack allocation of non-escaping heap-field records | Fired zero times on interp | The hot records are returned up the parse chain and escape. |
 | `std/arena` bump allocator | ~15–18% of peak memory at best | Saves only the allocator header; representation is the bigger lever, and `frozen()` already removes the RC churn. |

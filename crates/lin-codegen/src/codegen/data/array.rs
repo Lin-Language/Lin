@@ -324,13 +324,13 @@ impl<'ctx> Codegen<'ctx> {
     /// re-decodes the tag and stores the raw scalar. For a flat `Int32[]`/`Float64[]` whose value
     /// type already matches the element type, that round-trip is pure overhead. This emits the
     /// bounds-checked raw store directly. The index is positive-only, as on the read: the check is the
-    /// single unsigned `idx < len`. On the cold path a negative index faults as out of bounds and an
-    /// index past the end is a silent no-op.
+    /// single unsigned `idx < len`. On the cold path any out-of-bounds index (negative or past the end)
+    /// is a located runtime fault.
     ///
     /// Only valid when the value's static type equals the flat element type (no widening/narrowing
     /// conversion needed); the caller guarantees this. LinArray layout: len u64 @ byte 8, data ptr
     /// @ byte 24 (in sync with `flat_array_get`/`flat_array_push`).
-    pub(crate) fn flat_array_set(&mut self, arr_ptr: BasicValueEnum<'ctx>, idx_i64: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, elem_ty: &Type, nonneg: bool, proven_inbounds: bool) {
+    pub(crate) fn flat_array_set(&mut self, arr_ptr: BasicValueEnum<'ctx>, idx_i64: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, elem_ty: &Type, proven_inbounds: bool) {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         let llvm_elem_ty = self.llvm_type(elem_ty);
@@ -377,24 +377,16 @@ impl<'ctx> Codegen<'ctx> {
         let cont_b = self.context.append_basic_block(llvm_fn, "fset_cont");
         self.builder.conditional_branch(oob, oob_b, ok_b);
 
-        // Cold path. Past the end: fall through to `cont_b` with no memory write or call, so the
-        // loop body stays free of side effects LICM would have to assume clobber the header. A
-        // negative index faults in a block that leaves the function (and so the loop).
+        // Cold path: an out-of-bounds write (past the end, or negative as a huge unsigned index) is a
+        // located runtime fault. The call is noreturn and touches no array memory, so LICM can still
+        // hoist the length load past element stores.
         self.builder.position_at_end(oob_b);
-        if nonneg {
-            self.builder.unconditional_branch(cont_b);
-        } else {
-            let neg_b = self.context.append_basic_block(llvm_fn, "fset_neg");
-            let is_neg = self.builder.int_compare(IntPredicate::SLT, idx, i64_ty.const_zero(), "fset_idx_neg");
-            self.builder.conditional_branch(is_neg, neg_b, cont_b);
-            self.builder.position_at_end(neg_b);
-            let oob_fn = self.get_or_declare_fn("lin_flat_array_oob_at",
-                self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
-            self.add_fn_attrs(oob_fn, &["noreturn"]);
-            let loc = self.fault_loc_arg();
-            self.builder.call(oob_fn, &[arr_ptr.into(), idx.into(), loc.into()], "");
-            self.builder.unreachable();
-        }
+        let oob_fn = self.get_or_declare_fn("lin_flat_array_oob_at",
+            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+        self.add_fn_attrs(oob_fn, &["noreturn"]);
+        let loc = self.fault_loc_arg();
+        self.builder.call(oob_fn, &[arr_ptr.into(), idx.into(), loc.into()], "");
+        self.builder.unreachable();
 
         // Fast path: data = *(ptr*)(arr + 24); data[actual] = value
         // TBAA: data-ptr load is a header-field access; element store is an elem access.
@@ -415,7 +407,38 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(cont_b);
     }
 
+    /// Fault, located at the current instruction, when `idx` is outside `arr`'s length (a negative
+    /// index is a huge unsigned one). A null array is left to the runtime setter. Emitted ahead of the
+    /// runtime setters so the fault carries a `path:line:col` and nothing has been boxed yet.
+    pub(crate) fn emit_array_write_bounds_check(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>) {
+        if !arr.is_pointer_value() {
+            return;
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let idx = if idx.get_type().get_bit_width() == 64 { idx } else { self.builder.int_s_extend(idx, i64_ty, "wchk_idx64") };
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let chk_b = self.context.append_basic_block(llvm_fn, "wchk_len");
+        let oob_b = self.context.append_basic_block(llvm_fn, "wchk_oob");
+        let ok_b = self.context.append_basic_block(llvm_fn, "wchk_ok");
+        let is_null = self.builder.build_is_null(arr.into_pointer_value(), "wchk_null").unwrap();
+        self.builder.conditional_branch(is_null, ok_b, chk_b);
+        self.builder.position_at_end(chk_b);
+        let len = self.array_len_inline(arr);
+        let oob = self.builder.int_compare(IntPredicate::UGE, idx, len, "wchk_cmp");
+        self.builder.conditional_branch(oob, oob_b, ok_b);
+        self.builder.position_at_end(oob_b);
+        let oob_fn = self.get_or_declare_fn("lin_flat_array_oob_at",
+            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+        self.add_fn_attrs(oob_fn, &["noreturn"]);
+        let loc = self.fault_loc_arg();
+        self.builder.call(oob_fn, &[arr.into(), idx.into(), loc.into()], "");
+        self.builder.unreachable();
+        self.builder.position_at_end(ok_b);
+    }
+
     pub(crate) fn emit_array_set(&mut self, arr_ptr: BasicValueEnum<'ctx>, idx_i64: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type) {
+        self.emit_array_write_bounds_check(arr_ptr, idx_i64);
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         let i8_ty = self.context.i8_type();
@@ -463,7 +486,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(set_fn, &[arr_ptr.into(), idx_i64.into(), elem_tagged.into()], "");
     }
 
-    /// Project a Json/union/`Object[]` source into a sealed-record array, ALWAYS returning a FRESH
+    /// Project an AnyVal/union/`Object[]` source into a sealed-record array, ALWAYS returning a FRESH
     /// +1-OWNED packed buffer that the caller transfers ownership of (into a function return of
     /// `: T[]`, a sealed-record field it owns, a match-arm slot, etc.). Two paths, dispatched on the
     /// runtime `elem_tag` (byte 4): a KEEP-PACKED fast path when the unboxed source is ALREADY a
@@ -526,7 +549,7 @@ impl<'ctx> Codegen<'ctx> {
         self.emit_rc_retain_inline(src_raw.into_pointer_value());
         let kp_exit = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_b);
-        // Rebuild: a genuinely-boxed `Object[]` (e.g. a Json literal field) → element-wise rebuild into
+        // Rebuild: a genuinely-boxed `Object[]` (e.g. an AnyVal literal field) → element-wise rebuild into
         // a fresh +1 pointer-backed (0xFD) buffer.
         self.builder.position_at_end(rebuild_b);
         let mut rebuilt = self.sealed_array_rebuild_from_boxed(src_raw, arr_ty, strict);
@@ -648,7 +671,7 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
-    /// Materialize a whole SEALED-RECORD ARRAY into a tagged `Object[]` `LinArray*` (the Json view).
+    /// Materialize a whole SEALED-RECORD ARRAY into a tagged `Object[]` `LinArray*` (the AnyVal view).
     /// Dispatches at runtime on `elem_tag`: 0xFE (inline Phase-2) OR 0xFD (pointer-backed Stage-1).
     /// The returned tagged array is fresh +1 owned.
     pub(crate) fn sealed_array_to_tagged(&mut self, arr: BasicValueEnum<'ctx>, arr_ty: &Type) -> BasicValueEnum<'ctx> {

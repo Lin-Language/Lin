@@ -83,7 +83,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     builder.local_fn_exprs.insert(*slot, value.clone());
                 }
                 // Store the value in the slot's declared representation: a concrete value
-                // bound to a Json/union slot must be boxed so later reads (LocalGet, is/has)
+                // bound to an AnyVal/union slot must be boxed so later reads (LocalGet, is/has)
                 // see a TaggedVal*. A sealed scalar-record slot bound to an object literal is
                 // constructed directly as a packed struct (fast path inside lower_value_into_slot).
                 if matches!(value, TypedExpr::Function { .. }) {
@@ -92,6 +92,9 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 let t = lower_value_into_slot(value, ty, builder, ctx);
                 ctx.pending_self_slot = None;
                 builder.slots.insert(*slot, t);
+                if is_runtime_flat_call(value, ctx) {
+                    builder.flat_val_slots.insert(*slot);
+                }
                 // DEBUG (Phase 3): declare this `val` as a named DWARF local so it shows by name
                 // in the debugger under `--debug`. Metadata-only (see `Instruction::DebugDeclare`).
                 if let Some(n) = name {
@@ -118,7 +121,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                 // Cell type: a `var x = null` is typed `Null` by the checker even when later
                 // reassigned to other types (the checker doesn't widen it). A `Null` cell
                 // would store/read a null pointer and box every read back to null. Promote
-                // such cells to `Json` (TypeVar) so the cell holds boxed values across the
+                // such cells to `AnyVal` (TypeVar) so the cell holds boxed values across the
                 // closure boundary — matching the AST path's pointer-cell model. Boxing of
                 // the init and of each reassigned value is handled by coerce_to_slot_type.
                 let cell_ty = if matches!(ty, Type::Null) { Type::TypeVar(u32::MAX) } else { ty.clone() };
@@ -224,6 +227,9 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                         if path == "lin-runtime" {
                             let rec = super::runtime_ffi::record_return_target(ret);
                             super::runtime_ffi::check_runtime_decl(&b.name, params.len(), rec.is_some(), *span);
+                            if super::runtime_ffi::returns_flat_scalar_array(&b.name, ret) {
+                                ctx.runtime_flat_ret_slots.insert(b.slot);
+                            }
                             if let Some(rec) = rec {
                                 ctx.runtime_record_ret_slots.insert(b.slot, rec);
                             }

@@ -264,7 +264,7 @@ pub unsafe extern "C" fn lin_bignum_to_string(a: *const u8) -> *mut LinString {
 }
 
 /// `toInt64(a)` — `Int64 | Error` (Error if out of `Int64` range). Returns a boxed TaggedVal so the
-/// success arm is a boxed Int64 and the failure arm is the Error object (the union is `Json`).
+/// success arm is a boxed Int64 and the failure arm is the Error object (the union is `AnyVal`).
 #[no_mangle]
 pub unsafe extern "C" fn lin_bignum_to_int64(a: *const u8) -> *mut u8 {
     match borrow(a) {
