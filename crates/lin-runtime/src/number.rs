@@ -1,8 +1,37 @@
 use crate::string::LinString;
 
+/// Value of an all-ASCII-digit byte string of 1..=18 digits (no sign, no whitespace), which is the
+/// overwhelmingly common input and cannot overflow `u64`/`i64`. Anything else returns `None` and takes
+/// the general `trim().parse()` path, so results are identical.
+#[inline(always)]
+fn ascii_digits(b: &[u8]) -> Option<u64> {
+    if b.is_empty() || b.len() > 18 {
+        return None;
+    }
+    let mut v: u64 = 0;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        v = v * 10 + d as u64;
+    }
+    Some(v)
+}
+
+#[inline(always)]
+unsafe fn digits_of<'a>(s: *const LinString) -> Option<u64> {
+    ascii_digits(std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize))
+}
+
 #[no_mangle]
 pub extern "C-unwind" fn lin_parse_int32(s: *const LinString) -> i32 {
     unsafe {
+        if let Some(v) = digits_of(s) {
+            if v <= i32::MAX as u64 {
+                return v as i32;
+            }
+        }
         let st = (*s).as_str();
         st.trim().parse::<i32>().unwrap_or(0)
     }
@@ -157,6 +186,11 @@ pub extern "C" fn lin_f64_from_bits(u: u64) -> f64 {
 /// Replaces the `if lin_is_int32(s) then lin_parse_int32(s)` two-scan idiom in std/number.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_try_parse_int32(s: *const LinString) -> *mut u8 {
+    if let Some(v) = digits_of(s) {
+        if v <= i32::MAX as u64 {
+            return crate::tagged::lin_box_int32(v as i32);
+        }
+    }
     let st = (*s).as_str();
     match st.trim().parse::<i32>() {
         Ok(n) => crate::tagged::lin_box_int32(n),
@@ -205,17 +239,34 @@ pub extern "C-unwind" fn lin_parse_uint16(s: *const LinString) -> u16 {
 
 #[no_mangle]
 pub extern "C-unwind" fn lin_parse_uint32(s: *const LinString) -> u32 {
-    unsafe { (*s).as_str().trim().parse::<u32>().unwrap_or(0) }
+    unsafe {
+        if let Some(v) = digits_of(s) {
+            if v <= u32::MAX as u64 {
+                return v as u32;
+            }
+        }
+        (*s).as_str().trim().parse::<u32>().unwrap_or(0)
+    }
 }
 
 #[no_mangle]
 pub extern "C-unwind" fn lin_parse_uint64(s: *const LinString) -> u64 {
-    unsafe { (*s).as_str().trim().parse::<u64>().unwrap_or(0) }
+    unsafe {
+        if let Some(v) = digits_of(s) {
+            return v;
+        }
+        (*s).as_str().trim().parse::<u64>().unwrap_or(0)
+    }
 }
 
 #[no_mangle]
 pub extern "C-unwind" fn lin_parse_int64(s: *const LinString) -> i64 {
-    unsafe { (*s).as_str().trim().parse::<i64>().unwrap_or(0) }
+    unsafe {
+        if let Some(v) = digits_of(s) {
+            return v as i64;
+        }
+        (*s).as_str().trim().parse::<i64>().unwrap_or(0)
+    }
 }
 
 #[no_mangle]
@@ -262,6 +313,9 @@ pub unsafe extern "C-unwind" fn lin_try_parse_uint64(s: *const LinString) -> *mu
 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_try_parse_int64(s: *const LinString) -> *mut u8 {
+    if let Some(v) = digits_of(s) {
+        return crate::tagged::lin_box_int64(v as i64);
+    }
     let st = (*s).as_str();
     match st.trim().parse::<i64>() {
         Ok(n) => crate::tagged::lin_box_int64(n),
@@ -275,5 +329,24 @@ pub unsafe extern "C-unwind" fn lin_try_parse_float32(s: *const LinString) -> *m
     match st.trim().parse::<f32>() {
         Ok(f) => crate::tagged::lin_box_float64(f as f64),
         Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[cfg(test)]
+mod ascii_digits_tests {
+    use super::ascii_digits;
+
+    #[test]
+    fn matches_general_parse_for_digit_strings() {
+        for s in ["0", "7", "42", "007", "2147483647", "2147483648", "999999999999999999", "123456789012345678"] {
+            assert_eq!(ascii_digits(s.as_bytes()), Some(s.parse::<u64>().unwrap()), "{s}");
+        }
+    }
+
+    #[test]
+    fn declines_everything_else() {
+        for s in ["", "-1", "+1", " 1", "1 ", "1_0", "1.5", "a", "１２", "1234567890123456789"] {
+            assert_eq!(ascii_digits(s.as_bytes()), None, "{s:?}");
+        }
     }
 }

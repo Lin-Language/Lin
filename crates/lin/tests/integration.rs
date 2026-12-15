@@ -375,6 +375,8 @@ mod closures;
 mod records;
 #[path = "integration_topics/copy_records.rs"]
 mod copy_records;
+#[path = "integration_topics/static_records.rs"]
+mod static_records;
 #[path = "integration_topics/arrays.rs"]
 mod arrays;
 #[path = "integration_topics/static_arrays.rs"]

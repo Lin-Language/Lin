@@ -113,6 +113,62 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(cont_b);
     }
 
+    /// Inline `lin_sealed_ptr_array_push_owned` for a pointer-backed (0xFD) record array: when the
+    /// element is non-null, the array is not immortal (an immortal array seals the stored shell,
+    /// which only the runtime does) and `len < cap`, store the pointer and bump `len`. Every other
+    /// case, including growth, calls the runtime push unchanged.
+    ///
+    /// LinArray layout (repr(C)): refcount u32 @ 0, len u64 @ 8, cap u64 @ 16, data ptr @ 24.
+    pub(crate) fn sealed_ptr_array_push_owned_inline(&mut self, arr: BasicValueEnum<'ctx>, elem: BasicValueEnum<'ctx>) {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let i32_ty = self.context.i32_type();
+        let i8_ty = self.context.i8_type();
+        let push_fn = self.get_or_declare_fn(
+            "lin_sealed_ptr_array_push_owned",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+        );
+        let arr_ptr = arr.into_pointer_value();
+        let elem_ptr = elem.into_pointer_value();
+
+        let rc_raw = self.builder.load(i32_ty, arr_ptr, "spush_rc");
+        self.tbaa_tag_hdr(rc_raw);
+        let immortal = self.builder.int_compare(IntPredicate::SLT, rc_raw.into_int_value(), i32_ty.const_zero(), "spush_immortal");
+        let len_ptr = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(8, false)], "spush_len_p") };
+        let len_raw = self.builder.load(i64_ty, len_ptr, "spush_len");
+        self.tbaa_tag_hdr(len_raw);
+        let len = len_raw.into_int_value();
+        let cap_ptr = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(16, false)], "spush_cap_p") };
+        let cap_raw = self.builder.load(i64_ty, cap_ptr, "spush_cap");
+        self.tbaa_tag_hdr(cap_raw);
+        let full = self.builder.int_compare(IntPredicate::EQ, len, cap_raw.into_int_value(), "spush_full");
+        let null = self.builder.int_compare(IntPredicate::EQ, self.builder.ptr_to_int(elem_ptr, i64_ty, "spush_elem_i"), i64_ty.const_zero(), "spush_null");
+        let slow = self.builder.or(self.builder.or(immortal, full, "spush_slow0"), null, "spush_slow");
+
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let slow_b = self.context.append_basic_block(llvm_fn, "spush_slow");
+        let fast_b = self.context.append_basic_block(llvm_fn, "spush_fast");
+        let cont_b = self.context.append_basic_block(llvm_fn, "spush_cont");
+        self.builder.conditional_branch(slow, slow_b, fast_b);
+
+        self.builder.position_at_end(slow_b);
+        self.builder.call(push_fn, &[arr_ptr.into(), elem_ptr.into()], "");
+        self.builder.unconditional_branch(cont_b);
+
+        self.builder.position_at_end(fast_b);
+        let data_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(24, false)], "spush_data_pp") };
+        let data_raw = self.builder.load(ptr_ty, data_pp, "spush_data");
+        self.tbaa_tag_hdr(data_raw);
+        let slot = unsafe { self.builder.in_bounds_gep(ptr_ty, data_raw.into_pointer_value(), &[len], "spush_slot") };
+        self.builder.store(slot, elem_ptr);
+        let new_len = self.builder.int_add(len, i64_ty.const_int(1, false), "spush_newlen");
+        let len_store = self.builder.store(len_ptr, new_len);
+        self.tbaa_tag_hdr_instr(len_store);
+        self.builder.unconditional_branch(cont_b);
+
+        self.builder.position_at_end(cont_b);
+    }
+
     /// Load a scalar element from a flat unboxed array.
     ///
     /// This is INLINED rather than a `call lin_flat_array_get_<suffix>`: the runtime accessor

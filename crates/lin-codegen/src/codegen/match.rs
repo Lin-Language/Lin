@@ -24,6 +24,16 @@ pub(crate) fn verify_array_form() -> bool {
 
 impl<'ctx> Codegen<'ctx> {
     pub(crate) fn compile_ir_is_type(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> inkwell::values::IntValue<'ctx> {
+        self.compile_ir_is_type_with(val, ty, None)
+    }
+
+    /// `is` on a raw packed record (not a box): its header is a reference count, not a tag, so the
+    /// decision is made against the `TAG_RECORD` a box of it would carry, never by reading the value.
+    pub(crate) fn compile_ir_is_type_of_packed_record(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) -> inkwell::values::IntValue<'ctx> {
+        self.compile_ir_is_type_with(val, ty, Some(TAG_RECORD))
+    }
+
+    fn compile_ir_is_type_with(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, known_tag: Option<u8>) -> inkwell::values::IntValue<'ctx> {
         let bool_ty = self.context.bool_type();
         // `is <AnyVal wildcard or unresolved generic TypeVar>`: after monomorphization an `is T`
         // whose `T` resolved to the AnyVal wildcard (or stayed a generically-erased TypeVar) means
@@ -46,6 +56,9 @@ impl<'ctx> Codegen<'ctx> {
         // compare — a decoded map may be TAG_RECORD, and an Error object must not match. Values
         // are not validated against `T`.
         if let Type::Map { key, .. } = ty {
+            if known_tag.is_some() && !key.is_integer() {
+                return bool_ty.const_int(1, false);
+            }
             if !key.is_integer() {
                 let ptr_ty = self.context.ptr_type(AddressSpace::default());
                 let i8_ty = self.context.i8_type();
@@ -57,14 +70,20 @@ impl<'ctx> Codegen<'ctx> {
         }
         // `is <Opaque>` (ADR-040): a real runtime test on the handle's kind / tag.
         if let Type::Opaque(..) = ty {
+            if known_tag.is_some() {
+                return bool_ty.const_zero();
+            }
             return self.compile_ir_is_opaque(val, ty);
         }
-        let tag = self
-            .builder
-            .call(self.rt.get_tag, &[val.into()], "ir_tag")
-            .try_as_basic_value()
-            .unwrap_basic()
-            .into_int_value();
+        let tag = match known_tag {
+            Some(t) => self.context.i8_type().const_int(t as u64, false),
+            None => self
+                .builder
+                .call(self.rt.get_tag, &[val.into()], "ir_tag")
+                .try_as_basic_value()
+                .unwrap_basic()
+                .into_int_value(),
+        };
         // `is <Union>` (e.g. a generic `is T` specialized to `Int32 | String`): match if the
         // runtime tag equals ANY member's tag. Members that are not a recognised scalar tag
         // (nested unions / TypeVars) are skipped here — a nested union is flattened by the
@@ -76,7 +95,7 @@ impl<'ctx> Codegen<'ctx> {
                     continue;
                 }
                 let eq = if let Type::Opaque(..) = m {
-                    self.compile_ir_is_opaque(val, m)
+                    if known_tag.is_some() { bool_ty.const_zero() } else { self.compile_ir_is_opaque(val, m) }
                 } else {
                     self.compile_ir_is_type_single(tag, m)
                 };

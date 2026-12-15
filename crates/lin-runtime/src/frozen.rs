@@ -205,7 +205,10 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
             // promoted to a shared count (`SHARED_FLAG | n`) is above 1, so a pointer-backed record
             // array reachable from a module global is sealed in place and never repacked: other
             // threads may be reading its shells at that moment.
-            if *(sptr as *const u32) > 1 {
+            // An immortal shell (a constant record literal emitted as a static, or one already sealed)
+            // is never freed and shared by design: the repack copies it inline and leaves it alone.
+            let rc = *(sptr as *const u32);
+            if rc > 1 && rc < IMMORTAL_RC {
                 exclusive = false;
                 break;
             }
@@ -336,9 +339,11 @@ unsafe fn repack_ptr_array_to_inline(arr: *mut LinArray) {
         // Free the old struct shell. We MUST NOT call lin_sealed_release_self / release_heap_fields
         // because the heap-field pointers have moved into `dst` — releasing them here would be a
         // use-after-move. We dealloc only the struct allocation itself.
-        let shell_layout = Layout::from_size_align_unchecked(struct_size, 8);
-        dealloc(sptr, shell_layout);
-        freed_count += 1;
+        if *(sptr as *const u32) < IMMORTAL_RC {
+            let shell_layout = Layout::from_size_align_unchecked(struct_size, 8);
+            dealloc(sptr, shell_layout);
+            freed_count += 1;
+        }
     }
 
     // Free the old pointer spine.
