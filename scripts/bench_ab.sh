@@ -22,7 +22,9 @@
 #                    anything at ms resolution: reported but never flagged
 #   CONFIRM=1        re-time every program that looks slower with 2x RUNS and merge the mins before
 #                    flagging it (a single noisy sample otherwise gives false alarms)
-#   WORK=/tmp/bench_ab  scratch dir for the two worktrees and compiled binaries
+#   WORK=<dir>          scratch dir for the two worktrees and compiled binaries (default: a fresh
+#                       mktemp -d /tmp/bench_ab.XXXXXX, removed on exit unless KEEP=1; an explicit
+#                       WORK is never removed and may be reused with REUSE=1)
 #   KEEP=1           keep the worktrees afterwards (reuse them with REUSE=1 to skip the builds)
 #   NO_RAPTOR=1      skip the RAPTOR workload
 #   PIN_PATTERN      programs matching this glob alternation are timed pinned (default: worker, async or thread
@@ -51,7 +53,18 @@ PIN_CPUS="${PIN_CPUS:-2,3}"
 PIN_RUNS="${PIN_RUNS:-21}"
 CONFIRM="${CONFIRM:-1}"
 FILTER="${FILTER:-}"
-WORK="${WORK:-/tmp/bench_ab}"
+if [[ -z "${WORK:-}" ]]; then
+  WORK="$(mktemp -d /tmp/bench_ab.XXXXXX)"
+  if [[ "${KEEP:-}" != "1" ]]; then
+    cleanup_work() {
+      git -C "${REPO:-.}" worktree remove --force "$WORK/wtA" 2>/dev/null || true
+      git -C "${REPO:-.}" worktree remove --force "$WORK/wtB" 2>/dev/null || true
+      rm -rf "$WORK"
+      git -C "${REPO:-.}" worktree prune 2>/dev/null || true
+    }
+    trap cleanup_work EXIT
+  fi
+fi
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 
 is_pinned() { # name -> 0 when it should be timed pinned with p25

@@ -1493,7 +1493,9 @@ impl<'ctx> Codegen<'ctx> {
         {
             let ptr_ty = self.context.ptr_type(AddressSpace::default());
             let i32_ty = self.context.i32_type();
-            for (real_fid, desc) in &module.default_descriptors {
+            let mut descriptors: Vec<_> = module.default_descriptors.iter().collect();
+            descriptors.sort_by_key(|(fid, _)| fid.0);
+            for (real_fid, desc) in descriptors {
                 // The real function's declared Lin return type — used so each entry wrapper
                 // boxes a raw Str/Array/Object return (otherwise the indirect caller unboxes a
                 // raw pointer). All entries share the real function's return type.

@@ -1,12 +1,13 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { writeFile, mkdir } from "std/fs"
+import { pid } from "std/process"
 import { contains } from "std/string"
 import { renderWith, render } from "std/template"
 
-val tmpTpl = "/tmp/lin_test_template.tpl"
+val tmpTpl = "/tmp/lin_test_template.tpl.${pid()}"
 // Directory for the layout/inheritance test: base + child live side by side so the
 // path loader can resolve `{% extends %}` by basename.
-val tmpDir = "/tmp/lin_test_template_layout"
+val tmpDir = "/tmp/lin_test_template_layout.${pid()}"
 
 val s = suite("std/template", [
   test("renderWith substitutes variables", () =>
