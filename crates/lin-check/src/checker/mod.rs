@@ -168,6 +168,8 @@ pub struct Checker {
     /// `as` aliases). `(module_path, export_name)`. Used by `replace <name> = ...` (ADR-036) to
     /// resolve which imported export a mock targets, so lowering can override its canonical symbol.
     import_origins: std::collections::HashMap<String, (String, String)>,
+    /// Absolute directory of the file being checked; `std/process.sourceDir()` folds to it.
+    pub source_dir: Option<String>,
     /// Local slot -> export name, for bindings imported from `std/async` (a shadowing local has a different slot).
     std_async_slots: std::collections::HashMap<usize, String>,
     /// Env slots of the import bindings of std/object's read-only `keys`/`values`/`entries`
@@ -377,6 +379,7 @@ impl Checker {
             numeric_tvs: std::collections::HashSet::new(),
             array_alloc_elem_hint: None,
             import_origins: std::collections::HashMap::new(),
+            source_dir: None,
             std_async_slots: std::collections::HashMap::new(),
             object_map_reader_slots: std::collections::HashSet::new(),
             sort_key_slots: std::collections::HashSet::new(),

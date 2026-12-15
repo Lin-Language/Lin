@@ -3108,6 +3108,8 @@ import foreign "./libbar.a"
   val barVersion: () => String
 ```
 
+Every `import foreign` library in the program is linked, whichever module declares it. A relative path is resolved against the directory of the declaring file when it exists there, and otherwise against the working directory of `lin build`. Use `sourceDir()` and `executableDir()` from `std/process` to locate other files at run time.
+
 Foreign bindings are used exactly like any other function in scope:
 
 ```txt
@@ -3306,7 +3308,8 @@ type ExecResult = { "status": Int32, "stdout": String, "stderr": String }
 exec:        (command: String, args: String[]) => ExecResult | Error
 shell:       (command: String)                 => ExecResult | Error   // via /bin/sh -c
 cwd:         ()                                 => String
-chdir:       (path: String)                     => Null | Error
+sourceDir:   ()                                 => String   // compile-time: directory of the calling file; call it directly
+executableDir: ()                               => String   // runtime: directory of the running binary
 // streaming
 spawn:       (command: String, args: String[]) => ProcessHandle | Error
 readStdout:  (handle: ProcessHandle, buf: UInt8[]) => Int32 | Error     // bytes; 0 = EOF
