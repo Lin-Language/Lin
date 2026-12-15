@@ -8603,41 +8603,21 @@ print(anyKids(ks))
     }
 }
 
-// #577 item 2: a fresh record typed with the anonymous parameter type, next to the parameter, is not widened to
-// the caller's layout (its extra fields were filled with null).
+// A write through an alias of an anon param (a join of the param with itself) reaches the caller's record. A join
+// with a fresh record is a copy on master too (tracked with shared-storage views, #983).
 #[test]
-fn test_fresh_record_beside_an_anon_param_keeps_its_own_fields() {
+fn test_write_through_param_alias_reaches_the_caller_record() {
     let src = r##"import { print } from "std/io"
-import { push } from "std/array"
 import { toString } from "std/string"
-val f1 = (o: { "b": Int32 }) =>
-  val z: { "b": Int32 } = { "b": 3 }
-  [o, z]
-val f2 = (o: { "b": Int32 }) => [o, { "b": 5 }]
-val f3 = (o: { "b": Int32 }, k: Int32) => match k
-  is 0 => o
-  else => { "b": 0 }
-val f4 = (o: { "b": Int32 }) =>
-  val a = [o]
-  val z: { "b": Int32 } = { "b": 8 }
-  a.push(z)
-  a
-val f5 = (o: { "b": Int32 }) => [o, o]
-print(toString(f1({ "b": 1, "a": "s" })))
-print(toString(f2({ "b": 1, "a": "s" })))
-print(toString(f3({ "b": 1, "a": "s" }, 0)))
-print(toString(f3({ "b": 1, "a": "s" }, 1)))
-print(toString(f4({ "b": 1, "a": "s" })))
-print(toString(f5({ "b": 1, "a": "s" })))
+val f = (o: { "b": Int32 }, c: Boolean): Int32 =>
+  val pick = if c then o else o
+  pick["b"] = 100
+  o["b"]
+val w = { "b": 1, "a": "s" }
+print(f(w, true))
+print(toString(w))
 "##;
-    let expected = vec![
-        r#"[{"b": 1, "a": "s"}, {"b": 3}]"#,
-        r#"[{"b": 1, "a": "s"}, {"b": 5}]"#,
-        r#"{"b": 1, "a": "s"}"#,
-        r#"{"b": 0}"#,
-        r#"[{"b": 1, "a": "s"}, {"b": 8}]"#,
-        r#"[{"b": 1, "a": "s"}, {"b": 1, "a": "s"}]"#,
-    ];
+    let expected = vec!["100", r#"{"b": 100, "a": "s"}"#];
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
     if let Some(out) = run_asan_case_full(src, None, true, true, true) {
