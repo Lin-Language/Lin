@@ -4617,7 +4617,35 @@ impl<'ctx> Codegen<'ctx> {
                         };
                         let then_bb = ir_block_to_llvm[then_block];
                         let else_bb = ir_block_to_llvm[else_block];
-                        self.builder.conditional_branch(cond_i1, then_bb, else_bb);
+                        let tag_switch = block.instructions.last().and_then(|last| match last {
+                            Instruction::SumTagEq { dst, val, sum_ty, disc_value }
+                                if dst == cond && func.repr_of(*val).sumnode_sum_ty().is_some() && func.repr_of(*val).nullable_sumnode_sum_ty().is_none() =>
+                            {
+                                temp_map.get(val).copied().and_then(|v| {
+                                    Self::sum_tag_dispatch_chain(func, *val, sum_ty, disc_value, *then_block, *else_block)
+                                        .map(|cases| (v, cases))
+                                })
+                            }
+                            _ => None,
+                        });
+                        if let Some((node, cases)) = tag_switch {
+                            // An exhaustive match over a sum node is a chain of tag tests ending in an
+                            // unreachable fall-off. LLVM folds that chain into a switch whose last case becomes
+                            // its default, which keeps a range check in front of the jump table. Emit the switch
+                            // directly, with an unreachable default, so the table is indexed by the tag itself.
+                            let tag = self.sumnode_tag_load(node);
+                            let dead = self.context.append_basic_block(llvm_fn, "sumtag_unreachable");
+                            let i32_ty = self.context.i32_type();
+                            let llvm_cases: Vec<_> = cases
+                                .iter()
+                                .map(|(t, b)| (i32_ty.const_int(*t as u64, false), ir_block_to_llvm[b]))
+                                .collect();
+                            self.builder.switch(tag, dead, &llvm_cases);
+                            self.builder.position_at_end(dead);
+                            self.builder.unreachable();
+                        } else {
+                            self.builder.conditional_branch(cond_i1, then_bb, else_bb);
+                        }
                     }
                     Terminator::TailCall { args, fresh } => {
                         // TCO: store the new argument values into the param allocas and branch back to the loop
@@ -4922,4 +4950,56 @@ fn boxed_temps_of_static_type(func: &lir::LinFunction) -> std::collections::Hash
         }
     }
     out
+}
+
+impl<'ctx> Codegen<'ctx> {
+    /// The tag-test chain that starts with `SumTagEq(val, disc_value)` branching to `then_block`: each
+    /// else target holds exactly one more `SumTagEq` on the same node and ends in a `CondJump`, and the
+    /// chain ends at a block that is only `Unreachable` (the fall-off of an exhaustive match). Returns the
+    /// `(tag, target)` of every test, first occurrence of a tag winning, or `None` when the chain is
+    /// anything else (an `else` arm, a guard's fall-through, a target that starts with a phi).
+    fn sum_tag_dispatch_chain(
+        func: &lir::LinFunction,
+        val: lir::Temp,
+        sum_ty: &lin_check::types::Type,
+        disc_value: &str,
+        then_block: lir::BlockId,
+        else_block: lir::BlockId,
+    ) -> Option<Vec<(u32, lir::BlockId)>> {
+        use lir::{Instruction, Terminator};
+        let by_id = |id: lir::BlockId| func.blocks.iter().find(|b| b.id == id);
+        let starts_with_phi = |id: lir::BlockId| by_id(id).is_none_or(|b| matches!(b.instructions.first(), Some(Instruction::Phi { .. })));
+        let mut cases: Vec<(u32, lir::BlockId)> = Vec::new();
+        let mut push = |disc: &str, target: lir::BlockId, cases: &mut Vec<(u32, lir::BlockId)>| -> Option<()> {
+            if starts_with_phi(target) {
+                return None;
+            }
+            let tag = Self::sumnode_variant_tag(sum_ty, disc)?;
+            if !cases.iter().any(|(t, _)| *t == tag) {
+                cases.push((tag, target));
+            }
+            Some(())
+        };
+        push(disc_value, then_block, &mut cases)?;
+        let mut cur = else_block;
+        let mut hops = 0;
+        loop {
+            let b = by_id(cur)?;
+            match (b.instructions.as_slice(), &b.terminator) {
+                ([], Terminator::Unreachable) => break,
+                ([Instruction::SumTagEq { dst, val: v, sum_ty: st, disc_value: d }], Terminator::CondJump { cond, then_block: t, else_block: e })
+                    if dst == cond && *v == val && st == sum_ty =>
+                {
+                    push(d, *t, &mut cases)?;
+                    cur = *e;
+                }
+                _ => return None,
+            }
+            hops += 1;
+            if hops > 4096 {
+                return None;
+            }
+        }
+        (cases.len() >= 3).then_some(cases)
+    }
 }
