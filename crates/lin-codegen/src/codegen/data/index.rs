@@ -2367,9 +2367,9 @@ impl<'ctx> Codegen<'ctx> {
         // record type `Z` (a place narrowed by `if rec["i"] != null`, #141): the raw pointer IS the
         // non-null record — no projection (a union->record Coerce would read the raw struct's first
         // byte as a TaggedVal tag and null-deref).
-        let narrowed_inner = Self::nullable_sealed_record_type(&fld_ty)
+        let narrowed_inner = Type::nullable_record_fields(&fld_ty)
             .zip(Self::sealed_scalar_fields(result_ty))
-            .is_some_and(|(a, b)| a == b);
+            .is_some_and(|(a, b)| &a == b);
         if &fld_ty == result_ty || narrowed_inner || (nr_like(&fld_ty) && nr_like(result_ty)) { loaded } else { self.compile_ir_coerce(loaded, &fld_ty, result_ty) }
     }
 

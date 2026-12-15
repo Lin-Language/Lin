@@ -1981,6 +1981,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::Index { object, key, result_type, .. } => {
+            // A recursive sum's child read off a node narrowed to one variant is typed by the alias reference
+            // (`Named`); the value is the sum's node, so give the read the sum's own type.
+            let resolved_sum_result = match result_type {
+                Type::Named(n) => Type::unique_sum_alias_body(n),
+                _ => None,
+            };
+            let result_type = resolved_sum_result.as_ref().unwrap_or(result_type);
             let mut obj_ty = object.ty();
             // A bare `Named` recursive-record reference (an element narrowed off a `(N | Null)[]`
             // field, `x => x is Null || x["s"] != "k2"`) is the record's raw struct pointer, the same
