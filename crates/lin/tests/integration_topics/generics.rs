@@ -355,6 +355,91 @@ print(depth("s", 3))
     assert_eq!(ok, vec!["3"]);
 }
 
+#[test]
+fn test_number_arithmetic_literal_adopts_the_instantiated_width() {
+    let src = r#"import { print } from "std/io"
+val inc = (n: Number) => n + 1
+val rsub = (n: Number) => 1 - n
+val u8: UInt8 = 255
+val i8: Int8 = 127
+val u4: UInt8 = 4
+val i32v: Int32 = 5
+val f64: Float64 = 2.5
+print(inc(u8))
+print(inc(i8))
+print(rsub(u4))
+print(inc(i32v))
+print(inc(f64))
+print(rsub(f64))
+"#;
+    assert_eq!(run(src), vec!["0", "-128", "253", "6", "3.5", "-1.5"]);
+}
+
+#[test]
+fn test_number_array_literal_integer_element_takes_the_instantiated_float_type() {
+    let src = r#"import { print } from "std/io"
+val pair = (x: Number) => [x, 0]
+val a: Float64 = 2.5
+val b: Int64 = 9000000000
+print(pair(a))
+print(pair(b))
+"#;
+    assert_eq!(run(src), vec!["[2.5, 0.0]", "[9000000000, 0]"]);
+}
+
+const MUTUAL_POLYMORPHIC_RECURSION: &str = r#"import { print } from "std/io"
+val ping = <T>(x: T, n: Int32): Int32 => if n == 0 then 0 else 1 + pong([x], n - 1)
+val pong = <U>(y: U, n: Int32): Int32 => if n == 0 then 0 else 1 + ping({ "v": y }, n - 1)
+print(ping(1, 4))
+print(ping("s", 3))
+"#;
+
+#[test]
+fn test_mutual_polymorphic_recursion_keeps_the_boxed_originals() {
+    assert_eq!(run(MUTUAL_POLYMORPHIC_RECURSION), vec!["4", "3"]);
+}
+
+#[test]
+fn test_mutual_polymorphic_recursion_exact_rc() {
+    assert_eq!(run_rc_exact(MUTUAL_POLYMORPHIC_RECURSION), vec!["4", "3"]);
+}
+
+#[test]
+fn test_mutual_polymorphic_recursion_asan() {
+    if let Some(out) = run_asan_case_full(MUTUAL_POLYMORPHIC_RECURSION, None, true, true, true) {
+        assert_eq!(out, vec!["4", "3"]);
+    }
+}
+
+#[test]
+fn test_kept_generic_original_keeps_the_generic_it_calls() {
+    let src = r#"import { print } from "std/io"
+val h = <U>(y: U, n: Int32): Int32 => n
+val g = <T>(x: T, n: Int32): Int32 => if n == 0 then 0 else 1 + h([x], n) + g([x], n - 1)
+print(g(1, 4))
+"#;
+    assert_eq!(run(src), vec!["14"]);
+}
+
+const NESTED_GENERIC_CALLS_ENCLOSING: &str = r#"import { print } from "std/io"
+val outer = <T>(x: T, n: Int32): Int32 =>
+  val inner = <U>(y: U, m: Int32): Int32 => if m == 0 then 0 else 1 + outer([y], m - 1)
+  inner(x, n)
+print(outer("q", 4))
+"#;
+
+#[test]
+fn test_nested_generic_calling_its_enclosing_generic_infers() {
+    assert_eq!(run(NESTED_GENERIC_CALLS_ENCLOSING), vec!["4"]);
+}
+
+#[test]
+fn test_nested_generic_calling_its_enclosing_generic_asan() {
+    if let Some(out) = run_asan_case_full(NESTED_GENERIC_CALLS_ENCLOSING, None, true, true, true) {
+        assert_eq!(out, vec!["4"]);
+    }
+}
+
 // Condition-only `while(() => Boolean)` overload: pure-Lin tail-recursive loop over a captured
 // `var`. Verifies: (a) correct output, (b) no stack overflow from the TCO transform (the helper
 // `whileLoop` self-recurses in tail position → alloca/loop in LLVM IR). Also checks that the
