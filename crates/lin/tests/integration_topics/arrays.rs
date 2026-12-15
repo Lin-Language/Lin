@@ -1184,3 +1184,2944 @@ print(third["message"])
     assert!(lines[1].contains(".lin:12:") && lines[1].ends_with("array index 8 out of bounds (len 3)"), "{stdout}");
     assert!(lines[2].contains(".lin:16:") && lines[2].ends_with("division by zero"), "{stdout}");
 }
+
+#[test]
+fn test_for_and_range() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range } from "std/iter"
+import { for } from "std/iter"
+
+range(1, 4).for(i => print(toString(i)))
+"#);
+    assert_eq!(output, vec!["1", "2", "3"]);
+}
+
+// Regression for the fused `range(a, b).for(f)` lowering (perf/foreach-closure): the receiver is a
+// literal `range(...)` call, so `for` lowers to a counted i32 loop driving the callback directly —
+// no materialized range array. This MUST stay observably identical to iterating the array:
+//   1. captured-`var` mutation accumulates into the SAME heap cell (sum 0..1000 = 499500), with a
+//      bound large enough to exceed the small-int box cache (so the boxed-element path is exercised);
+//   2. an `arr.for(...)` over a NON-range array still iterates every element (fusion must not
+//      misfire on a non-range receiver);
+//   3. a `range(...)` bound to a `val` first (so the `.for` receiver is a LocalGet, not a literal
+//      range call) takes the generic array path and still produces the right sum.
+#[test]
+fn test_range_for_fusion_semantics() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+// 1. fused range-for with captured-var accumulation, past the small-int box cache.
+var total = 0i64
+range(0, 1000).for(i => total = total + i)
+print(toString(total))
+
+// 2. non-range array .for must still iterate every element.
+var seen = 0
+[10, 20, 30].for(x => seen = seen + x)
+print(toString(seen))
+
+// 3. range bound to a val first → generic path, same result.
+val r = range(0, 1000)
+var total2 = 0i64
+r.for(i => total2 = total2 + i)
+print(toString(total2))
+"#);
+    assert_eq!(output, vec!["499500", "60", "499500"]);
+}
+
+// Regression (var-cell loop leak, typed record array variant): same as above but uses a typed
+// array annotation and reads back a field to confirm no UAF corruption from the cell free.
+#[test]
+fn test_var_array_in_inline_loop_body_cell_freed_values_correct() {
+    let output = run(r#"import { push } from "std/array"
+import { range, for } from "std/iter"
+import { print } from "std/io"
+import { toString } from "std/string"
+type Q = { "v": Int32 }
+var sum = 0
+range(0, 20).for(outer =>
+  var arr: Q[] = []
+  range(0, 100).for(i => push(arr, { "v": i }))
+  var s = 0
+  arr.for(q => s = s + q["v"])
+  sum = sum + s
+)
+// Each outer iter: sum(0..99) = 4950; 20 outer * 4950 = 99000.
+print(toString(sum))
+"#);
+    assert_eq!(output, vec!["99000"]);
+}
+
+// Regression (call-arg-box leak): passing a CONCRETE array to an AnyVal-typed param (`for`'s
+// iterable) inside an outer loop boxes the array into a fresh TaggedVal* shell each outer
+// iteration. The shell was never freed → one-box-per-iteration leak. Caller now frees the
+// shell after the call. This runs the nested loop under churn; correctness here also guards
+// against an over-eager shell free corrupting the borrowed array (double-free / wrong result).
+#[test]
+fn test_nested_for_over_concrete_array_arg_box() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+var k = 0
+val xs = [1, 2, 3]
+range(0, 5000).for(j => xs.for(s => k = k + 1))
+print(toString(k))
+"#);
+    assert_eq!(output, vec!["15000"]);
+}
+
+#[test]
+fn test_array_oob_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val arr = [1, 2, 3]
+val x = arr[10]
+print(toString(x))
+"#);
+    assert!(err.contains("out of bounds") || err.contains("index"), "got: {}", err);
+}
+
+/// Assigning a value outside the declared integer-literal union is a compile-time type error.
+#[test]
+fn test_int_lit_type_out_of_range_is_type_error() {
+    let err = run_expect_err(r#"type DaysOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6
+val bad: DaysOfWeek = 9
+"#);
+    // The error should mention the expected union and the bad literal.
+    assert!(
+        err.contains("Expected type") && err.contains("9"),
+        "expected out-of-range type error, got: {err}"
+    );
+}
+
+#[test]
+fn test_compound_base_index_place_narrows_through_if_null_test() {
+    // Index-place null-narrowing through a COMPOUND base: `service["dates"]` is a record-field read
+    // reaching an inner `{String:T}` map, and `if service["dates"][date] != null then
+    // service["dates"][date]` must narrow the re-read to `T` (drop the safe-bracket `Null`). The
+    // narrowing place is the full path `service -> "dates" -> date`, not just a top-level
+    // identifier. Run end-to-end: an absent then a present key.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type Dates = { String: Int32 }
+type Service = { "name": String, "dates": Dates }
+
+val lookup = (service: Service, date: String): Int32 =>
+  if service["dates"][date] != null then service["dates"][date]
+  else 0 - 1
+
+var d: Dates = {}
+d["2026-06-13"] = 42
+val s: Service = { "name": "bus", "dates": d }
+print(toString(lookup(s, "2026-06-13")))
+print(toString(lookup(s, "missing")))
+"#);
+    assert_eq!(output, vec!["42", "-1"]);
+}
+
+// ---------------------------------------------------------------------------
+// ADR-015: ASSIGNMENT-based index-place narrowing. After a write of a non-null value to a stable
+// index place `m[k]`, a later read of that SAME place narrows to the assigned (non-null) type —
+// the `m[k] = m[k] ?? []; m[k].push(x)` idiom — until invalidated (reassign an identifier the path
+// mentions, a write through the same base prefix, a call that could mutate the map, or block exit).
+// Plus: stable nested place-path keys (`m[row["id"]]`) are admitted as narrowable places.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_assign_narrows_index_place_simple_key() {
+    // After `m[k] = m[k] ?? []`, the re-read `m[k]` is the assigned non-null `String[]`, so
+    // `m[k].push("x")` (which needs a non-null `String[]` receiver) type-checks and runs.
+    let output = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { toString } from "std/string"
+
+val f = (m: { String: String[] }, k: String): Int32 =>
+  m[k] = m[k] ?? []
+  m[k].push("x")
+  length(m[k])
+
+var m: { String: String[] } = {}
+print(toString(f(m, "a")))
+"#);
+    assert_eq!(output, vec!["1"]);
+}
+
+#[test]
+fn test_assign_narrows_index_place_nested_path_key() {
+    // The same idiom keyed on a stable NESTED place-path (`m2[row["id"]]`): the key `row["id"]` is
+    // itself a re-readable place, so the place canonicalizes and the narrowing applies. Runs the
+    // `addTransfer`/`addLink` shape end-to-end.
+    let output = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { toString } from "std/string"
+
+val f = (m2: { String: String[] }, row: AnyVal): Int32 =>
+  m2[row["id"]] = m2[row["id"]] ?? []
+  m2[row["id"]].push("x")
+  length(m2[row["id"]])
+
+var m2: { String: String[] } = {}
+val row = { "id": "k1" }
+print(toString(f(m2, row)))
+"#);
+    assert_eq!(output, vec!["1"]);
+}
+
+#[test]
+fn test_mixed_int_float_array_literal_widens_elements() {
+    // A `[int, ..., float, ...]` literal unifies its element type to Float64 (the checker
+    // widens via unify_types), so the array is stored in the FLAT f64 scalar repr. The
+    // integer literal elements must be converted to f64 BEFORE the flat push — otherwise
+    // codegen emitted `lin_flat_array_push_f64(ptr, i32 0)`, an i32 arg to an f64 push
+    // ("Call parameter type does not match function signature"). Order must not matter, so
+    // exercise int-first, float-first, and float-in-the-middle. Read elements back (sum and
+    // direct index) to prove the int operands became the CORRECT floats, not bit garbage.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { reduce } from "std/iter"
+
+val a = [0, -17, 3.14, 1000000]
+print(toString(length(a)))                 // 4
+print(toString(a[0]))                       // 0.0  (int element widened to float)
+print(toString(a[1]))                       // -17.0
+print(toString(a[3]))                       // 1000000.0
+print(toString(reduce(a, 0.0, (acc, x) => acc + x)))  // 999986.14
+
+val b = [3.0, 1, 2]                          // float first
+print(toString(reduce(b, 0.0, (acc, x) => acc + x)))  // 6.0
+
+val c = [1, 2, 3.0]                          // float last
+print(toString(reduce(c, 0.0, (acc, x) => acc + x)))  // 6.0
+"#);
+    assert_eq!(
+        output,
+        vec!["4", "0.0", "-17.0", "1000000.0", "999986.14", "6.0", "6.0"]
+    );
+}
+
+#[test]
+fn test_flat_array_push_grows_inline() {
+    // The flat-scalar PUSH is INLINED in codegen (fast bump-append when len < cap; cold grow
+    // path defers to the runtime `lin_flat_array_push_<sfx>` realloc). Exercise the grow boundary
+    // hard: a flat array starts at cap 4 (a 1-element literal), then push ~40-50 elements in place
+    // via a recursive accumulator-threading builder so EVERY element hits the inline path and the
+    // array reallocates several times. Cover BOTH Int32 and Float64 element reprs, plus a
+    // map/filter/reduce chain (whose intermediates are flat arrays grown the same way). Read the
+    // contents back (length + sum) so a mis-stored element or a stale post-realloc data pointer
+    // corrupts the assertion. ASan-clean (verified separately): flat scalars carry no refcount.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, push } from "std/array"
+import { range, reduce, map, filter } from "std/iter"
+
+val buildInts = (i: Int32, n: Int32, acc: Int32[]): Int32[] =>
+  if i >= n then acc
+  else
+    push(acc, i)
+    buildInts(i + 1, n, acc)
+val ints: Int32[] = buildInts(1, 50, [0])
+print(toString(length(ints)))                       // 50 (grew from cap 4)
+val intsB: Int32[] = buildInts(1, 50, [0])
+print(toString(reduce(intsB, 0, (a, x) => a + x)))  // 0+1+...+49 = 1225
+
+val buildFloats = (i: Int32, n: Int32, acc: Float64[]): Float64[] =>
+  if i >= n then acc
+  else
+    push(acc, i + 0.5)
+    buildFloats(i + 1, n, acc)
+val floats: Float64[] = buildFloats(1, 40, [0.5])
+print(toString(length(floats)))                     // 40
+val floatsB: Float64[] = buildFloats(1, 40, [0.5])
+print(toString(reduce(floatsB, 0.0, (a, x) => a + x)))  // 800.0
+
+// map/filter/reduce chain over flat int arrays (each combinator pushes into a fresh flat array)
+print(toString(range(0, 1000).map(x => x * 2).filter(x => x % 3 == 0).reduce(0, (a, x) => a + x)))
+"#);
+    assert_eq!(output, vec!["50", "1225", "40", "800.0", "333666"]);
+}
+
+#[test]
+fn test_flat_array_widening_bind() {
+    // Binding a flat scalar array to a slot/return of a WIDER scalar element type is a genuine
+    // representation change: a `UInt8[]` stores 1-byte elements, an `Int32[]` 4-byte elements.
+    // Reinterpreting the same buffer would read 4 source bytes as one i32 on every INDEXED access
+    // (the whole-array toString reads the runtime elem_tag and looked correct, but `arr[0]` used the
+    // static dest stride). The fix MATERIALIZES a fresh dest-strided buffer, widening each element
+    // (zext/sext/sitofp/fpext) at the coercion site — so indexed reads and the whole-array view AGREE.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+val bytes: UInt8[] = [10, 20, 30, 40]
+val asInt: Int32[] = bytes.map((b: UInt8): Int32 => b)
+print("whole: ${asInt.toString()}")   // [10, 20, 30, 40]
+print("idx0: ${asInt[0].toString()}") // 10 (was 673059850 — 4 bytes read as one i32)
+print("idx3: ${asInt[3].toString()}") // 40
+
+// Int32[] -> Float64[]: each element converted via sitofp at the bind, both views agree.
+val ints: Int32[] = [1, 2, 3]
+val flts: Float64[] = ints.map((i: Int32): Float64 => i)
+print("fidx: ${flts[1].toString()}")   // 2.0
+print("fwhole: ${flts.toString()}")    // [1.0, 2.0, 3.0]
+"#);
+    assert_eq!(
+        output,
+        vec!["whole: [10, 20, 30, 40]", "idx0: 10", "idx3: 40", "fidx: 2.0", "fwhole: [1.0, 2.0, 3.0]"]
+    );
+}
+
+#[test]
+fn test_subint32_flat_element_widened_into_branch_phi() {
+    // Regression: a sub-Int32 flat array element read inside an `if` branch must be WIDENED to the
+    // PHI's declared int width. `bytes[1]` (a `UInt8[]` element) loads at its native width (i8);
+    // the branch feeds an `if … then … else …` whose result is bound to `Int32`, so the merge PHI
+    // is typed i32. The PHI codegen does NOT coerce its incomings, so without a widening Coerce on
+    // the branch value LLVM saw `phi i32 [ %i8val, … ]` and a downstream `shl i32 %phi, 8` over an
+    // i8 operand — rejected by the verifier ("Both operands to a binary operator are not of the
+    // same type! %ir_shl = shl i8 %flat_get, i32 8"). Fix: `coerce_to_slot_type` now treats an
+    // int↔int width change (`int_width_repr_differs`) as a representation difference and emits the
+    // widening Coerce on the branch value, so both PHI incomings are i32. Unsigned source zext's
+    // (UInt8 0xFF → 255), signed source sext's (Int8 -1 → -1). Cover UInt8 (zext) and Int16 (zext
+    // of a value that does NOT fit in i8, proving the source width — not i8 — drives the extension).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val bytes: UInt8[] = [72, 105]
+val b1: Int32 = if true then bytes[1] else 0
+val r = b1 << 8
+print(toString(r))               // 105 << 8 == 26880
+
+val ws: Int16[] = [300, 1000]
+val w1: Int32 = if true then ws[1] else 0
+val rw = w1 << 4
+print(toString(rw))              // 1000 << 4 == 16000
+
+// Signed sub-Int32 element: the source's signedness drives sign-extension, NOT zext.
+val sb: Int8[] = [-1, -2]
+val sv: Int32 = if true then sb[0] else 0
+print(toString(sv))              // -1, sign-extended (not 255)
+"#);
+    assert_eq!(output, vec!["26880", "16000", "-1"]);
+}
+
+#[test]
+fn test_empty_array_literal_arg_flat_scalar_param() {
+    // Regression: an EMPTY array literal `[]` passed as an argument to a flat-scalar `T[]`
+    // parameter was mis-compiled. Pure bottom-up inference of `[]` yields `Array(Never)` (no
+    // elements to infer a width from), so the call site allocated a TAGGED (boxed) buffer while
+    // the callee's `Int32[]`/`Float64[]` param did flat stride-N push/get → reading back garbage
+    // (`s0=2 s1=0`). The fix routes array-literal args through expected-type-directed checking
+    // against a concrete (TypeVar-free) array param, so the literal adopts the flat element repr.
+    // A NON-empty literal arg (`[9]`) and a locally-annotated empty `val s: Int32[] = []` already
+    // worked, so this guards the empty-in-argument-position case specifically. Cover Int32 and
+    // Float64, push two elements into the passed-in empty array, and read them back.
+    let output = run(r#"import { push, length } from "std/array"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+val di = (s: Int32[]): Null =>
+  push(s, 3)
+  push(s, 4)
+  print("i s0=${toString(s[0])} s1=${toString(s[1])} len=${toString(length(s))}")
+di([])
+
+val df = (s: Float64[]): Null =>
+  push(s, 3.5)
+  push(s, 4.5)
+  print("f s0=${toString(s[0])} s1=${toString(s[1])} len=${toString(length(s))}")
+df([])
+"#);
+    assert_eq!(output, vec!["i s0=3 s1=4 len=2", "f s0=3.5 s1=4.5 len=2"]);
+}
+
+#[test]
+fn test_flat_array_index_set_inline() {
+    // The flat-scalar index-assign (`arr[i] = x`) is INLINED in codegen when the element type is a
+    // flat scalar AND the value type matches it: a bounds-checked raw store instead of boxing +
+    // the cross-staticlib `lin_array_set`. Cover Int32 and Float64 in-bounds stores and read every slot
+    // back (a store past the end faults: see `test_past_the_end_array_write_faults_for_every_array_kind`).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+val a: Int32[] = [10, 20, 30, 40]
+a[1] = 99            // in-bounds inline store
+print(toString(a[0]))      // 10
+print(toString(a[1]))      // 99
+print(toString(a[3]))      // 40
+print(toString(length(a))) // 4
+
+val f: Float64[] = [1.5, 2.5, 3.5]
+f[0] = 9.25
+print(toString(f[0]))      // 9.25
+print(toString(f[2]))      // 3.5
+"#);
+    assert_eq!(output, vec!["10", "99", "40", "4", "9.25", "3.5"]);
+}
+
+/// #881 (0c): an array write is positive-only, like a read. A negative index is the out-of-bounds
+/// error for every array representation, through `[]=` and through `std/array.set`; it used to
+/// address the element counted from the end.
+#[test]
+fn test_array_write_negative_index_is_out_of_bounds() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { set } from "std/array"
+type R = { "a": Int32 }
+type S = { "kind": "a", "v": Int32 } | { "kind": "b", "w": String }
+val neg = (n: Int32): Int32 => 0 - n
+"#;
+    let cases = [
+        ("flat Int32", "val a = [1, 2, 3]\na[neg(1)] = 9\nprint(toString(a))", "array index -1 out of bounds (len 3)"),
+        ("flat Float64", "val a = [1.5, 2.5]\na[neg(2)] = 9.5\nprint(toString(a))", "array index -2 out of bounds (len 2)"),
+        ("flat literal index", "val a = [1, 2, 3]\na[-1] = 9\nprint(toString(a))", "array index -1 out of bounds (len 3)"),
+        ("flat UInt8", "val a: UInt8[] = [1u8, 2u8]\na[neg(1)] = 9u8\nprint(toString(a))", "array index -1 out of bounds (len 2)"),
+        ("String[]", "val a = [\"x\", \"y\", \"z\"]\na[neg(1)] = \"q\"\nprint(toString(a))", "array index -1 out of bounds (len 3)"),
+        ("record[]", "val a: R[] = [{ \"a\": 1 }, { \"a\": 2 }]\na[neg(1)] = { \"a\": 9 }\nprint(toString(a))", "array index -1 out of bounds (len 2)"),
+        ("sum[]", "val a: S[] = [{ \"kind\": \"a\", \"v\": 1 }, { \"kind\": \"b\", \"w\": \"x\" }]\na[neg(1)] = { \"kind\": \"a\", \"v\": 9 }\nprint(toString(a))", "array index -1 out of bounds (len 2)"),
+        ("union[]", "val a: (Int32 | String)[] = [1, \"y\", 3]\na[neg(3)] = 9\nprint(toString(a))", "array index -3 out of bounds (len 3)"),
+        ("nested", "val a = [[1, 2], [3, 4]]\na[1][neg(1)] = 9\nprint(toString(a))", "array index -1 out of bounds (len 2)"),
+        ("AnyVal", "val a: AnyVal = [1, \"y\"]\na[neg(1)] = 9\nprint(toString(a))", "array index -1 out of bounds (len 2)"),
+        ("std/array.set", "val a = [1, 2, 3]\nset(a, neg(1), 9)\nprint(toString(a))", "array index -1 out of bounds (len 3)"),
+        ("std/array.set String[]", "val a = [\"x\", \"y\"]\na.set(neg(1), \"q\")\nprint(toString(a))", "array index -1 out of bounds (len 2)"),
+    ];
+    for (name, body, want) in cases {
+        let err = run_expecting_fault(&format!("{prelude}{body}\n"));
+        assert!(err.contains(want), "{name}: expected `{want}`, got: {err}");
+    }
+    // The packed sum-array read is positive-only too.
+    let err = run_expecting_fault(&format!(
+        "{prelude}val a: S[] = [{{ \"kind\": \"a\", \"v\": 1 }}, {{ \"kind\": \"b\", \"w\": \"x\" }}]\nprint(toString(a[neg(1)]))\n"
+    ));
+    assert!(err.contains("array index -1 out of bounds (len 2)"), "sum[] read: {err}");
+}
+
+#[test]
+fn test_array_pattern_matching_is() {
+    let output = run(r#"import { print } from "std/io"
+
+val describe = (items: AnyVal): String =>
+  match items
+    is [] => "empty"
+    is [one] => "one: ${one}"
+    is [a, b] => "two: ${a}, ${b}"
+    else => "many"
+
+print(describe([]))
+print(describe([42]))
+print(describe([1, 2]))
+print(describe([1, 2, 3]))
+"#);
+    assert_eq!(output, vec!["empty", "one: 42", "two: 1, 2", "many"]);
+}
+
+#[test]
+fn test_array_pattern_matching_has() {
+    let output = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+
+val describe = (items: AnyVal): String =>
+  match items
+    has [first, ...rest] => "first: ${first}, rest length: ${length(rest)}"
+    else => "empty"
+
+print(describe([10, 20, 30]))
+print(describe([42]))
+"#);
+    assert_eq!(output, vec!["first: 10, rest length: 2", "first: 42, rest length: 0"]);
+}
+
+#[test]
+fn test_string_interpolation_concat() {
+    let output = run(r#"import { print } from "std/io"
+
+val a = "Hello"
+val b = "World"
+val greeting = "${a} ${b}"
+print(greeting)
+"#);
+    assert_eq!(output, vec!["Hello World"]);
+}
+
+#[test]
+fn test_array_length_inline_reloads_after_mutation() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+
+type P = { "a": Int64, "b": Int64 }
+type Box = { "xs": Int64[] }
+
+val grow = (a: Int64[]): Null =>
+  push(a, 99)
+  null
+
+val empty: Int64[] = []
+print(toString(length(empty)))
+
+val xs: Int64[] = []
+range(0, 5).for(i => push(xs, i))
+print(toString(length(xs)))
+
+val before = length(xs)
+grow(xs)
+val after = length(xs)
+print("${before} ${after}")
+
+val ys: Int64[] = []
+var n: Int64 = 0
+range(0, 3).for(i =>
+  push(ys, i)
+  n = n + length(ys)
+)
+print(toString(n))
+
+val ps: P[] = []
+push(ps, { "a": 1, "b": 2 })
+push(ps, { "a": 3, "b": 4 })
+print(toString(length(ps)))
+
+val mixed: AnyVal[] = [1, "two", 3.0]
+print(toString(length(mixed)))
+
+val bx: Box = { "xs": [7, 8, 9] }
+print(toString(length(bx["xs"])))
+
+val sumRec = (a: Int64[], i: Int32, acc: Int64): Int64 =>
+  if i >= length(a) then
+    acc
+  else
+    sumRec(a, i + 1, acc + a[i])
+print(toString(sumRec(xs, 0, 0)))
+"#);
+    assert_eq!(output, vec!["0", "5", "5 6", "6", "2", "3", "3", "109"]);
+}
+
+#[test]
+fn test_combinator_optional_index_param() {
+    // The iterator combinators OPTIONALLY pass a 0-based Int32 SOURCE index as a trailing
+    // callback parameter (`(item, i) => …`); a 1-arg callback stays valid (backward compatible).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, for, reduce, find, takeWhile, dropWhile } from "std/iter"
+
+// map with index, and 1-arg map regression
+print(toString(["a", "b", "c"].map((x, i) => i)))
+print(toString([1, 2, 3].map(x => x * 2)))
+// for accumulates "${i}:${x}"
+["a", "b"].for((x, i) => print("${i}:${x}"))
+// filter index is SOURCE position (keeps 10, 30 at indices 0, 2)
+print(toString([10, 20, 30, 40].filter((x, i) => i % 2 == 0)))
+// reduce 3-arg: 0 + 0 + 1 + 2 = 3
+print(toString([1, 1, 1].reduce(0, (acc, x, i) => acc + i)))
+// reduce 2-arg regression: 1 + 2 + 3 = 6
+print(toString([1, 2, 3].reduce(0, (acc, x) => acc + x)))
+// derived combinator with a 2-arg callback
+print(toString([10, 20, 30].find((x, i) => i == 2)))
+// takeWhile / dropWhile index correctness
+print(toString([5, 6, 7, 8].takeWhile((x, i) => i < 2)))
+print(toString([5, 6, 7, 8].dropWhile((x, i) => i < 2)))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "[0, 1, 2]", "[2, 4, 6]", "0:a", "1:b", "[10, 30]", "3", "6", "30", "[5, 6]", "[7, 8]",
+        ]
+    );
+}
+
+#[test]
+fn test_combinator_index_param_non_int32_annotation_is_error() {
+    // An explicitly-annotated index parameter must be Int32; any other annotation is a compile
+    // error. Both the PREFIX form `map([..], (x, i: String) => x)` and the DOT form
+    // `[..].map((x, i: String) => x)` reject — the dot path now runs the same argument-
+    // compatibility loop as the prefix path, so the wrong `String` index annotation is no longer
+    // silently ignored.
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { map } from "std/iter"
+print(map([1, 2, 3], (x, i: String) => x))
+"#);
+    assert!(
+        err.contains("Int32"),
+        "expected an Int32-index diagnostic (prefix form), got: {}",
+        err
+    );
+
+    // DOT form: previously slipped past the type check; now rejected.
+    let err_dot = run_expect_err(r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { toString } from "std/string"
+print(toString([1, 2, 3].map((x, i: String) => x)))
+"#);
+    assert!(
+        err_dot.contains("Int32"),
+        "expected an Int32-index diagnostic (dot form), got: {}",
+        err_dot
+    );
+
+    // The dedicated diagnostic surfaces when the callback is checked against an explicit
+    // `(T, Int32) => …` expected type that is NOT swallowed by the combinator-arg fallback.
+    let err2 = run_expect_err(r#"
+val apply = (f: (Int32, Int32) => Int32) => f(1, 2)
+val r = apply((x, i: String) => x)
+"#);
+    assert!(
+        err2.contains("index parameter of an iterator callback must be Int32")
+            || err2.contains("Int32"),
+        "got: {}",
+        err2
+    );
+}
+
+// ADR-012 (deferred Phase 2): `push` stays `(AnyVal, AnyVal)`, so its element type is still NOT
+// checked — `push(intArr, "str")` type-checks today. Making `push` generic (`<T>(arr: T[],
+// item: T)`) to close that hole is blocked on a separate monomorphized-body/`lin_push`-intrinsic
+// representation bug (see the comment on `push` in stdlib/array.lin). This test PINS the current
+// (intentionally lax) behavior so the deferral is explicit and a future fix flips it deliberately.
+#[test]
+fn test_push_element_type_is_not_yet_checked() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+val xs: Int32[] = []
+push(xs, 1)
+print(toString(length(xs)))
+"#);
+    assert_eq!(output, vec!["1"]);
+}
+
+// ADR-012: the untyped-accumulator idiom WITH an annotation works end to end — build an array via
+// `push` in a loop and read it back, including a String[] accumulator (heap-element push).
+#[test]
+fn test_annotated_push_accumulator_end_to_end() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+
+val nums = (): Int32[] =>
+  val acc: Int32[] = []
+  range(0, 4).for(i => push(acc, i * 2))
+  acc
+val words = (): String[] =>
+  val acc: String[] = []
+  ["a", "b", "c"].for(w => push(acc, w))
+  acc
+val ns = nums()
+val ws = words()
+print(toString(length(ns)))
+print(toString(ns[3]))
+print(toString(length(ws)))
+print(ws[2])
+"#);
+    assert_eq!(output, vec!["4", "6", "3", "c"]);
+}
+
+#[test]
+fn test_tuple_dot_application() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val sub = (a: Int32, b: Int32): Int32 => a - b
+val result = (10, 3).sub
+print(toString(result))
+"#);
+    assert_eq!(output, vec!["7"]);
+}
+
+// Fixed-length array types (`[T1, T2, ...]`, spec §5.3). An array literal checked
+// against a fixed-length type is stored as a TAGGED array (heterogeneous positional
+// element types); indexing reads the tagged slot and unboxes to the positional type.
+// Regression: before, the literal inferred to the unbounded `T[]` and failed the type
+// check; after a partial fix it type-checked but indexing read flat bytes and returned
+// garbage. This covers heterogeneous + homogeneous + float positions + AnyVal[] widening.
+#[test]
+fn test_fixed_length_array_types() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+val pair: [String, Int32] = ["age", 42]
+val triple: [String, Int32, Int32] = ["coords", 10, 20]
+print(pair[0])
+print(toString(pair[1]))
+print(toString(triple[2]))
+
+val pt: [Float64, Float64] = [1.5, 2.0]
+print(toString(pt[0] + pt[1]))
+
+// A fixed-length array is assignable to the matching unbounded type.
+val widened: AnyVal[] = pair
+print(toString(length(widened)))
+print(widened[0])
+"#);
+    assert_eq!(output, vec!["age", "42", "20", "3.5", "2", "age"]);
+}
+
+// The declared tuple return type is pushed into `if`/`match` branches, so array literals there
+// form the tuple instead of inferring a homogeneous `Float64[]`.
+#[test]
+fn test_tuple_return_type_pushed_into_if_and_match_branches() {
+    let output = run(r#"import { print } from "std/io"
+val pick = (b: Boolean): [Float64, Float64] =>
+  if b then [1.0, 2.0] else [3.0, 4.0]
+print(pick(true)[0])
+val m = (k: Int32): [Float64, Float64] =>
+  match k
+    is 1 => [1.0, 0.5]
+    else => [0.0, 0.0]
+print(m(1)[1])
+"#);
+    assert_eq!(output, vec!["1.0", "0.5"]);
+}
+
+// A tuple (tagged elements) assigned to a packed numeric array (`Float64[]`, `Int32[]`) is
+// converted to a fresh flat buffer at every boundary.
+#[test]
+fn test_tuple_converts_to_flat_numeric_array() {
+    let output = run(r#"import { print } from "std/io"
+import { map, reduce } from "std/iter"
+import { length } from "std/array"
+type Box = { "xs": Float64[] }
+val mk = (): [Float64, Float64] => [1.5, 2.5]
+val mk3 = (): [Int32, Int32, Int32] => [7, 8, 9]
+val sum = (xs: Float64[]): Float64 => xs.reduce(0.0, (a, x) => a + x)
+val asArr = (): Float64[] => mk()
+val a: Float64[] = mk()
+print(a[1])
+print(a.length())
+val i: Int32[] = mk3()
+print(i[2])
+print(i.length())
+print(sum(mk()))
+print(asArr()[0])
+val b: Box = { "xs": mk() }
+print(b["xs"][1])
+print(b["xs"].length())
+print(a.map(x => x * 2.0)[0])
+"#);
+    assert_eq!(output, vec!["2.5", "2", "9", "3", "4.0", "1.5", "2.5", "2", "3.0"]);
+}
+
+// A tuple held in a variable converts (rather than aliases) at array-element, reassignment,
+// union-member and widening-argument boundaries, and stays usable afterwards.
+#[test]
+fn test_tuple_converts_to_flat_numeric_array_other_boundaries() {
+    let output = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+val t: [Float64, Float64] = [1.5, 2.5]
+val nested: Float64[][] = [t, t]
+print(nested[1][1])
+var v: Float64[] = [0.0]
+v = t
+print(v[1])
+val u: Float64[] | Null = t
+print(u[0])
+val f = (xs: Float64[]) => xs.length()
+print(f(t) + f(t))
+val k: [Int32, Int32] = [4, 5]
+val g = (xs: Int64[]): Int64 => xs[1]
+print(g(k))
+print(t[1])
+print(k[0])
+"#);
+    assert_eq!(output, vec!["2.5", "2.5", "1.5", "4", "5", "2.5", "4"]);
+}
+
+// Arity mismatch against a fixed-length array type is a compile-time error.
+#[test]
+fn test_fixed_length_array_arity_mismatch() {
+    let result = run_expect_err(r#"val p: [String, Int32] = ["only-one"]
+print("unreachable")
+"#);
+    assert!(
+        result.contains("2-element") || result.contains("element"),
+        "expected an arity error, got: {result}"
+    );
+}
+
+// Bidirectional checking of array literals against a declared tuple (FixedArray) return type.
+// Before this fix, `(): [Int32, String] => [1, "x"]` was rejected with "Function body has type
+// Int32 | String[], declared return type is [Int32, String]" because `expected_pushes_into_branches`
+// did not include `FixedArray`, so the body was inferred bottom-up as a homogeneous union array.
+#[test]
+fn test_tuple_return_type_checking() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type Pair = [Int32, String]
+
+// Bare tuple literal in return position — the core regression case.
+val f = (): Pair => [1, "hello"]
+val p = f()
+print(toString(p[0]))
+print(p[1])
+
+// Inline type annotation (no named alias).
+val g = (): [Int32, String] => [42, "world"]
+val q = g()
+print(toString(q[0]))
+print(q[1])
+
+// Block body with intermediate val — still works.
+val h = (): Pair =>
+  val x = 7
+  [x, "block"]
+val r = h()
+print(toString(r[0]))
+print(r[1])
+"#);
+    assert_eq!(output, vec!["1", "hello", "42", "world", "7", "block"]);
+}
+
+// Tuple return with arity mismatch in function body is a type error.
+#[test]
+fn test_tuple_return_arity_mismatch() {
+    let result = run_expect_err(r#"val f = (): [Int32, String] => [1]
+"#);
+    assert!(
+        result.contains("2-element") || result.contains("element"),
+        "expected arity error, got: {result}"
+    );
+}
+
+// Tuple return with element type mismatch in function body is a type error.
+#[test]
+fn test_tuple_return_type_mismatch() {
+    let result = run_expect_err(r#"val f = (): [Int32, String] => [1, 2]
+"#);
+    assert!(
+        result.contains("String") || result.contains("type"),
+        "expected type error, got: {result}"
+    );
+}
+
+#[test]
+fn test_push_and_concat() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, push } from "std/array"
+import { concat } from "std/iter"
+import { for } from "std/iter"
+
+val arr = [1, 2]
+push(arr, 3)
+print(toString(length(arr)))
+
+val combined = concat([1], [2, 3])
+combined.for(x => print(toString(x)))
+"#);
+    assert_eq!(output, vec!["3", "1", "2", "3"]);
+}
+
+#[test]
+fn test_array_allocate_filled() {
+    // Regression: arrayAllocateFilled used to ignore the fill value and return all-null
+    // (the generic fill path re-wrapped the already-boxed AnyVal arg in a NULL-tagged box).
+    // It must now fill every slot with the value — scalars, strings, and heap values alike,
+    // and a heap fill must not double-free when the array drops (each slot owns a reference).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { arrayAllocateFilled, arrayAllocate, set, length } from "std/array"
+
+print(arrayAllocateFilled(3, 0).toString())
+print(arrayAllocateFilled(2, "x").toString())
+print(arrayAllocateFilled(3, [1, 2]).toString())
+print(toString(length(arrayAllocateFilled(0, 9))))
+
+val buf = arrayAllocate(3)
+set(buf, 0, "a")
+print(buf.toString())
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "[0, 0, 0]",
+            "[\"x\", \"x\"]",
+            "[[1, 2], [1, 2], [1, 2]]",
+            "0",
+            "[\"a\", null, null]",
+        ]
+    );
+}
+
+#[test]
+fn test_array_allocate_filled_flat_scalar_annotated() {
+    // Regression: `val a: Int32[] = arrayAllocateFilled(n, v)` (a CONCRETE scalar element type
+    // via an annotation) must allocate a FLAT unboxed array, matching the flat read path. The
+    // wrapper used to be `(n, fill: AnyVal): AnyVal` — erasing the element type, so it always built
+    // a TAGGED array while the `Int32[]`-typed reader read it flat, reinterpreting 16-byte
+    // TaggedVal slots as packed scalars (garbage). Making the wrapper generic (`<T>(n, fill: T):
+    // T[]`) lets the concrete element type reach the allocator. Covers fill, in-place `set`, and
+    // a wider scalar (Int64) so a slot-size mismatch would corrupt neighbours.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { arrayAllocateFilled, set } from "std/array"
+
+val a: Int32[] = arrayAllocateFilled(4, 7)
+set(a, 1, 99)
+print("${toString(a[0])},${toString(a[1])},${toString(a[2])},${toString(a[3])}")
+
+val b: Float64[] = arrayAllocateFilled(2, 1.5)
+set(b, 0, 2.5)
+print("${toString(b[0])},${toString(b[1])}")
+
+val c: Int64[] = arrayAllocateFilled(2, 7i64)
+set(c, 0, 5000000000i64)
+print("${toString(c[0])},${toString(c[1])}")
+"#);
+    assert_eq!(output, vec!["7,99,7,7", "2.5,1.5", "5000000000,7"]);
+}
+
+#[test]
+fn test_stdlib_array_find_some_every() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+import { find, some, every } from "std/iter"
+val nums = [1, 2, 3, 4, 5]
+print(toString(nums.find(x => x > 3)))
+print(toString(nums.find(x => x > 10)))
+print(toString(nums.some(x => x == 3)))
+print(toString(nums.some(x => x == 99)))
+print(toString(nums.every(x => x > 0)))
+print(toString(nums.every(x => x > 2)))
+"#);
+    assert_eq!(output, vec!["4", "null", "true", "false", "true", "false"]);
+}
+
+#[test]
+fn test_stdlib_array_flatmap_indexof_reverse() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { indexOf, reverse } from "std/array"
+import { flatMap } from "std/iter"
+import { for } from "std/iter"
+
+val nums = [1, 2, 3]
+val pairs = nums.flatMap(x => [x, x * 10])
+pairs.for(x => print(toString(x)))
+print(toString(nums.indexOf(2)))
+print(toString(nums.indexOf(99)))
+val rev = nums.reverse()
+rev.for(x => print(toString(x)))
+"#);
+    assert_eq!(output, vec!["1", "10", "2", "20", "3", "30", "1", "-1", "3", "2", "1"]);
+}
+
+// WAVE D: a `flatMap(...).filter(...)` chain (a flatMap stage with a downstream FILTER terminal)
+// must fuse via the CPS loop-nest engine — `lower_filter` previously lacked the `chain_has_flatmap`
+// routing that for/map/reduce have, so the linear applier hit `unreachable!`. Locks in the fix.
+#[test]
+fn test_stdlib_flatmap_filter_chain() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { flatMap, filter, map } from "std/iter"
+
+print([1, 2, 3].flatMap(x => [x, x * 10]).filter(y => y > 5).toString())
+print([1, 2, 3].flatMap(x => [x, x * 10]).filter(y => y > 5).map(z => z + 1).toString())
+print([1, 2, 3].flatMap(x => []).filter(y => y > 5).toString())
+"#);
+    assert_eq!(output, vec!["[10, 20, 30]", "[11, 21, 31]", "[]"]);
+}
+
+// WAVE D: a flatMap whose INNER array is heap-element (String[]) — `s => [s, s, s]` — fused into a
+// downstream map/filter/reduce chain. The inner element is read as a BORROWED interior pointer, so
+// the consume-site reclaim is a no-op and a scalar-output terminal never moves it; RC-correct, no
+// per-inner-element leak. Also exercises the entry-block-alloca hoist (the inner literal is built in
+// the fused source loop's body). Verifies value equivalence with the eager lowering.
+#[test]
+fn test_stdlib_flatmap_string_inner_chain() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { flatMap, filter, map, reduce } from "std/iter"
+import { length } from "std/array"
+
+print(["x", "y"].flatMap(s => [s, s]).toString())
+print(toString(["aaa", "bb", "c"].flatMap(s => [s, s]).map(z => length(z)).filter(n => n > 1).reduce(0, (a, n) => a + n)))
+print(["a", "bb"].flatMap(s => [s, s]).map(z => "${z}!").toString())
+"#);
+    assert_eq!(output, vec![
+        "[\"x\", \"x\", \"y\", \"y\"]",
+        "10",
+        "[\"a!\", \"a!\", \"bb!\", \"bb!\"]",
+    ]);
+}
+
+// WAVE D — LONE flatMap: `xs.flatMap(f)` with no downstream combinator stage now fuses to a CPS
+// loop nest (the inner loop pushes straight into the result) instead of running the eager stdlib
+// body. Covers scalar inner, String (heap) inner, the index callback, the provably-empty `x => []`
+// inner, and a flatMap whose receiver is itself a map/filter chain. Byte-equivalent to the eager
+// lowering it replaces.
+#[test]
+fn test_stdlib_lone_flatmap_fuses() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { flatMap, map, filter } from "std/iter"
+
+print([1, 2, 3].flatMap(x => [x, x * 10]).toString())
+print(["x", "y"].flatMap(s => [s, s]).toString())
+print(["a", "b"].flatMap((x, i) => [x, "${i}"]).toString())
+print([1, 2, 3].flatMap(x => []).toString())
+print([1, 2, 3].map(x => x + 1).flatMap(x => [x, x]).toString())
+print([1, 2, 3, 4].filter(x => x > 1).flatMap(x => [x, x * 10]).toString())
+"#);
+    assert_eq!(output, vec![
+        "[1, 10, 2, 20, 3, 30]",
+        "[\"x\", \"x\", \"y\", \"y\"]",
+        "[\"a\", \"0\", \"b\", \"1\"]",
+        "[]",
+        "[2, 2, 3, 3, 4, 4]",
+        "[2, 20, 3, 30, 4, 40]",
+    ]);
+}
+
+#[test]
+fn test_index_assign() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val hasBeenSeen: { String: Boolean } = { "Linus": false }
+val name = "Linus"
+hasBeenSeen[name] = true
+print(toString(hasBeenSeen[name]))
+
+val arr = [1, 2, 3]
+arr[1] = 99
+print(toString(arr[1]))
+"#);
+    assert_eq!(output, vec!["true", "99"]);
+}
+
+// std/iter unification (Stage 3/4): concat two streams (3 lines each = 6), counted via reduce.
+#[test]
+fn test_stream_iter_concat() {
+    let inp = std::env::temp_dir().join(format!("lin_ctest_cat_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&inp);
+    fs::write(&inp, "a\nb\nc").unwrap();
+    let inp_s = inp.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ readStream, lines }} from "std/stream"
+import {{ concat, reduce }} from "std/iter"
+
+val a = readStream("{inp_s}")
+val b = readStream("{inp_s}")
+val out = match a
+  is Error => "ea"
+  else => match b
+    is Error => "eb"
+    else =>
+      val n = a.lines().concat(b.lines()).reduce(0, (acc, l) => acc + 1)
+      match n
+        is Error => "drive-error"
+        else => "n=${{n}}"
+print(out)
+"#));
+    let _ = fs::remove_file(&inp);
+    assert_eq!(output, vec!["n=6"]);
+}
+
+// NON-REGRESSION: the SAME net-new combinators over an ARRAY (not a stream) must stay eager and
+// unchanged — drop/take/flatMap/takeWhile/dropWhile/find/some/every/concat on a plain array.
+#[test]
+fn test_iter_array_combinators_unchanged() {
+    let output = run(r#"import { print } from "std/io"
+import { drop, take, flatMap, takeWhile, dropWhile, find, some, every, concat, reduce } from "std/iter"
+import { length } from "std/array"
+
+val xs = [1, 2, 3, 4, 5]
+print("drop=${length(xs.drop(2))}")        // [3,4,5] -> 3
+print("take=${length(xs.take(2))}")        // [1,2] -> 2
+print("flatMap=${length(xs.flatMap(x => [x, x]))}")  // 10
+print("takeWhile=${length(xs.takeWhile(x => x < 3))}") // [1,2] -> 2
+print("dropWhile=${length(xs.dropWhile(x => x < 3))}") // [3,4,5] -> 3
+print("find=${xs.find(x => x == 4)}")      // 4
+print("some=${xs.some(x => x == 5)}")      // true
+print("every=${xs.every(x => x > 0)}")     // true
+print("concat=${length(xs.concat([6, 7]))}") // 7
+print("reduce=${xs.reduce(0, (a, x) => a + x)}") // 15
+"#);
+    assert_eq!(output, vec![
+        "drop=3", "take=2", "flatMap=10", "takeWhile=2", "dropWhile=3",
+        "find=4", "some=true", "every=true", "concat=7", "reduce=15",
+    ]);
+}
+
+// Reading a PACKED sealed-record array through an `AnyVal` view, then unboxing a scalar field out of
+// the dynamic index read, used to leak ~104 B/call (a LINEAR per-call leak, exit 0, no UAF):
+//   (1) `val j: AnyVal = ps` materialized a fresh tagged `Object[]` view of the packed `P[]` but the
+//       binding-coercion ALSO dropped the source sealed array's ownership (assuming the box took
+//       its +1), orphaning the packed array's header + element buffer (~88 B/call).
+//   (2) the function-body return path KEPT the raw pre-coercion box (`raw_ret`) unconditionally,
+//       which is correct only for a concrete→union SHELL-box (the box wraps `raw_ret`); for the
+//       REVERSE unbox (`AnyVal` body returned as `Int32`: `j[0]["x"]`) the scalar result does NOT own
+//       the box, so keeping it orphaned the fresh +1 TaggedVal (~16 B/call) — a generic dynamic
+//       field/index-read leak, not sealed-specific.
+// The leak itself is gated by the ASan harness; this test guards the CORRECTNESS of both shapes (a
+// wrong RC release would corrupt the result or crash).
+#[test]
+fn test_json_view_packed_array_read_round_trip() {
+    // Sealed packed P[] read through an AnyVal view, scalar field unboxed out (fix #1 + #2).
+    let sealed_view = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "x": Int32, "y": Int32 }
+val once = (i: Int32): Int32 =>
+  val ps: P[] = [{ "x": i, "y": 2 }, { "x": 3, "y": 4 }]
+  val j: AnyVal = ps
+  j[0]["x"]
+val loop = (i: Int32, n: Int32, acc: Int32): Int32 =>
+  if i >= n then acc else loop(i + 1, n, acc + once(i))
+print(toString(loop(0, 10, 0)))
+"#);
+    assert_eq!(sealed_view, vec!["45"]);
+
+    // Pure-AnyVal object field unboxed to a scalar return (fix #2 in isolation, no sealed array).
+    let pure_json = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val once = (i: Int32): Int32 =>
+  val j: AnyVal = { "x": i, "y": 2 }
+  j["x"]
+val loop = (i: Int32, n: Int32, acc: Int32): Int32 =>
+  if i >= n then acc else loop(i + 1, n, acc + once(i))
+print(toString(loop(0, 10, 0)))
+"#);
+    assert_eq!(pure_json, vec!["45"]);
+}
+
+#[test]
+fn test_nested_array_type_postfix() {
+    // Regression: the postfix `[]` type suffix must repeat for nested arrays. `T[][]` is
+    // `Array(Array(T))`; a single `if` only matched one `[]`, so `Int32[][]` / `UInt8[][]`
+    // failed to parse ("expected Eq, got LBracket"). The `Array<Array<T>>` generic form
+    // already worked; the postfix form must too.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+val a: Int32[][] = [[1, 2], [3, 4]]
+val b: UInt8[][] = [[255], [0, 128]]
+val c: String[][][] = [[["x"]]]
+print(toString(a[1][0]))
+print(toString(length(b)))
+print(c[0][0][0])
+"#);
+    assert_eq!(out, vec!["3", "2", "x"]);
+}
+
+#[test]
+fn test_uint8_flat_array_roundtrip() {
+    // UInt8[] is an unboxed flat byte array: literals, length, index, push and print all
+    // round-trip values without wrapping (255 stays 255, not -1).
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+
+val buf: UInt8[] = [1, 2, 255]
+print(toString(length(buf)))
+print(toString(buf[2]))
+push(buf, 42)
+print(toString(buf[3]))
+print(toString(buf))
+"#);
+    assert_eq!(out, vec!["3", "255", "42", "[1, 2, 255, 42]"]);
+}
+
+#[test]
+fn test_uint8_flat_array_index_assign() {
+    // In-place index assignment on a flat UInt8 array writes through to the raw buffer.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val buf: UInt8[] = [1, 2, 255]
+buf[1] = 200
+print(toString(buf[1]))
+print(toString(buf))
+"#);
+    assert_eq!(out, vec!["200", "[1, 200, 255]"]);
+}
+
+#[test]
+fn test_int8_flat_array_negatives() {
+    // Int8[] stores signed bytes; negative literals round-trip. Regression: a `-` immediately
+    // after `[` (no space) must lex as a negative literal — `[-1, ...]` — not a `0 - 1`
+    // subtraction (which types as Int32 and fails to narrow to Int8). Both spacings now work.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val nospace: Int8[] = [-1, -128, 127]
+print(toString(nospace[0]))
+print(toString(nospace[1]))
+val space: Int8[] = [ -2, 100]
+print(toString(space[0]))
+"#);
+    assert_eq!(out, vec!["-1", "-128", "-2"]);
+
+    // The fix must NOT turn index-position subtraction into a literal: `a[i-1]` and `a[i - 1]`
+    // still subtract (the `-` follows `i`, not `[`).
+    let idx = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a = [10, 20, 30]
+val i = 2
+print(toString(a[i-1]))
+print(toString(a[i - 1]))
+"#);
+    assert_eq!(idx, vec!["20", "20"]);
+}
+
+#[test]
+fn test_uint16_flat_array() {
+    // UInt16[] is a 2-byte-per-element flat array; large values round-trip.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val w: UInt16[] = [1000, 65535]
+print(toString(w[0]))
+print(toString(w[1]))
+"#);
+    assert_eq!(out, vec!["1000", "65535"]);
+}
+
+#[test]
+fn test_uint32_flat_array_unsigned_display() {
+    // Regression: a flat UInt32[] whole-array toString must render elements UNSIGNED
+    // (4294967295), not as a signed -1. Single-element index must also be unsigned.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt32[] = [4294967295, 1]
+print(toString(a))       // whole-array JSON
+print(toString(a[0]))    // single element (scalar box path)
+"#);
+    assert_eq!(out, vec!["[4294967295, 1]", "4294967295"]);
+}
+
+#[test]
+fn test_uint64_flat_array_unsigned_display() {
+    // A flat UInt64[] renders its high-bit element unsigned, not negative.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val b: UInt64[] = [18446744073709551615, 0]
+print(toString(b))
+print(toString(b[0]))
+"#);
+    assert_eq!(out, vec!["[18446744073709551615, 0]", "18446744073709551615"]);
+}
+
+#[test]
+fn test_int32_flat_array_signed_display_unchanged() {
+    // Guard: signed Int32[] still renders signed (negative) — the UInt32/UInt64 unsigned
+    // fix must not regress the signed flat families. (Int64 negative-literal display via
+    // `0 - 1` has a separate, pre-existing literal-width bug unrelated to this change, so
+    // it is not asserted here.)
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val s: Int32[] = [0 - 1, 2]
+print(toString(s))
+print(toString(s[0]))
+"#);
+    assert_eq!(out, vec!["[-1, 2]", "-1"]);
+}
+
+#[test]
+fn test_uint32_flat_array_equality() {
+    // Structural equality over flat UInt32 arrays (exercises lin_flat_array_eq_u32).
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt32[] = [1, 4294967295]
+val b: UInt32[] = [1, 4294967295]
+val c: UInt32[] = [1, 3]
+print(toString(a == b))
+print(toString(a == c))
+"#);
+    assert_eq!(out, vec!["true", "false"]);
+}
+
+#[test]
+fn test_uint8_flat_array_equality() {
+    // Structural equality over flat UInt8 arrays (exercises lin_flat_array_eq_u8).
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt8[] = [1, 2]
+val b: UInt8[] = [1, 2]
+val c: UInt8[] = [1, 3]
+print(toString(a == b))
+print(toString(a == c))
+"#);
+    assert_eq!(out, vec!["true", "false"]);
+}
+
+#[test]
+fn test_uint8_literal_out_of_range_rejected() {
+    // A suffixless integer literal that does not fit the target small-integer type's range
+    // is a compile-time error (spec §21 context-typed literal + range check).
+    let err = run_expect_err(r#"import { print } from "std/io"
+val bad: UInt8[] = [256]
+print("unreachable")
+"#);
+    assert!(
+        err.contains("out of range for type UInt8"),
+        "expected an out-of-range literal error, got:\n{}",
+        err
+    );
+}
+
+#[test]
+fn test_int8_scalar_out_of_range_rejected() {
+    // Scalar literal range check for a signed small integer.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val bad: Int8 = -129
+print("unreachable")
+"#);
+    assert!(
+        err.contains("out of range for type Int8"),
+        "expected an out-of-range literal error, got:\n{}",
+        err
+    );
+}
+
+#[test]
+fn test_smallint_binop_literal_out_of_range_rejected() {
+    // A bare literal operand that doesn't fit the small-int operand's range in an arithmetic
+    // op is a compile-time error (the literal is context-typed to the operand width).
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt8 = 250
+print(toString(a + 300))
+"#);
+    assert!(
+        err.contains("out of range for type UInt8"),
+        "expected an out-of-range literal error in a small-int binop, got:\n{}",
+        err
+    );
+}
+
+#[test]
+fn test_for_element_box_flat_array_churn_correct() {
+    // Regression for the for-element-ARGUMENT box leak. Each `for` iteration boxes the flat
+    // Int32 element into a fresh `TaggedVal*` for the AnyVal callback param; that per-iteration box
+    // was leaked (~36 B/iter). The fix reclaims the box shell every iteration via
+    // `lin_tagged_free_box_if_distinct` (skipping when the callback returned that very box, e.g.
+    // an identity body). Over 50000 iterations correctness must be unaffected: a wrong (double)
+    // free would abort or corrupt the accumulator. sum(0..50000) = 50000*49999/2 = 1249975000.
+    let out = run(r#"import { range, for } from "std/iter"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+var s = 0
+range(0, 50000).for(i => s = s + i)
+print(toString(s))
+"#);
+    assert_eq!(out, vec!["1249975000"]);
+}
+
+#[test]
+fn test_slice_preserves_element_type() {
+    // slice dispatches on the array's runtime element type: a UInt8[] yields a UInt8[]
+    // (indexes without sign wrap), an Int32[] an Int32[], a tagged array a tagged array.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { slice, length } from "std/array"
+
+val bytes: UInt8[] = [10, 200, 30, 40, 50]
+val sub: UInt8[] = slice(bytes, 1, 4)
+print(toString(length(sub)))   // 3
+print(toString(sub[0]))        // 200 (no sign wrap → still flat u8)
+
+val ints: Int32[] = [100, 200, 300, 400]
+print(toString(slice(ints, 2, 4)[0]))   // 300
+
+val words = ["a", "b", "c", "d"]
+print(slice(words, 0, 2)[1])   // b
+"#);
+    assert_eq!(out, vec!["3", "200", "300", "b"]);
+}
+
+#[test]
+fn test_concat_preserves_flat_element_type() {
+    // concat dispatches on element type: two flat UInt8[] yield a flat UInt8[], so a
+    // byte-level consumer (u32FromBe reads `(*arr).data as *const u8`) sees packed bytes.
+    // Previously concat always built a TAGGED array (16-byte elements), so u32FromBe read
+    // TaggedVal bytes and decoded garbage (e.g. 33554432 instead of 2864434397).
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { concat } from "std/iter"
+import { u32FromBe } from "std/bytes"
+
+val a: UInt8[] = [170, 187]
+val b: UInt8[] = [204, 221]
+val c = concat(a, b)
+print(toString(length(c)))          // 4
+print(toString(c[0]))               // 170 (element access)
+print(toString(u32FromBe(c, 0)))    // 2864434397 = 0xAABBCCDD (byte-level read)
+
+val ia: Int32[] = [10, 20]
+print(toString(concat(ia, [30, 40])[2]))   // 30 (Int32[] stays flat)
+
+val sa = ["x", "y"]
+print(concat(sa, ["z"])[2])         // z (tagged stays tagged)
+
+val flat: UInt8[] = [1, 2]
+print(toString(concat(flat, ["a"])[0]))  // 1 (mixed → tagged, value preserved)
+"#);
+    assert_eq!(out, vec!["4", "170", "2864434397", "30", "z", "1"]);
+}
+
+// `sort` over a `[]`+push (tagged-read) array sorts correctly. The inline scalar-sort fast path
+// reads each source element via the representation-agnostic tagged path (`lin_array_get_tagged`),
+// which returns a fresh +1 box that the copy-in loop unboxes to the flat buffer; that box must be
+// reclaimed per element (it was leaked one box/element/sort — the ~16 B/elem `sort` result leak).
+// This asserts correctness of that path; the leak itself is gated by the ASan harness.
+#[test]
+fn test_sort_over_push_built_array_correct() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort, push, length } from "std/array"
+val xs: Int32[] = []
+push(xs, 5)
+push(xs, 2)
+push(xs, 8)
+push(xs, 1)
+push(xs, 9)
+push(xs, 3)
+val sorted = sort(xs, (a, b) => a - b)
+print(toString(sorted))
+print(toString(length(sorted)))
+"#);
+    assert_eq!(out, vec!["[1, 2, 3, 5, 8, 9]", "6"]);
+}
+
+#[test]
+fn test_index_assign_evaluates_to_assigned_value() {
+    // Spec §8 / §27 rule 8: an assignment expression evaluates to the assigned value. This held
+    // for `var x = v` (`LocalSet`) but `m[k] = v` (`IndexSet`) wrongly evaluated to `Null`. Now an
+    // index/field assignment can be the value of an `if` branch / block tail, so the memoizing
+    // cache idiom `if m[k] == null then m[k] = compute() else m[k]` type-checks and returns the
+    // stored value directly — no intermediate `val` needed.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { split } from "std/string"
+import { parseInt32 } from "std/number"
+
+val createTimeParser = () =>
+  val timeCache: { String: Int32 } = {}
+  (time: String): Int32 =>
+    if timeCache[time] == null then
+      val [hh, mm, ss] = time.split(":")
+      timeCache[time] = parseInt32(hh) * 60 * 60 + parseInt32(mm) * 60 + parseInt32(ss)
+    else
+      timeCache[time]
+
+val parse = createTimeParser()
+print(toString(parse("01:02:03")))
+print(toString(parse("01:02:03")))
+print(toString(parse("00:01:00")))
+"#);
+    assert_eq!(out, vec!["3723", "3723", "60"]);
+}
+
+#[test]
+fn test_index_read_on_var_array_borrows_and_inlines() {
+    // Two optimizations on the flat scalar-array read path, both visible in `scan`:
+    //  1. RC-elision (borrowed base): reading an element from a module-`var` (global) array must
+    //     NOT retain/release the array — the read borrows it; the global outlives the read.
+    //  2. Inline flat read: the element load is emitted INLINE (len-load + bounds check + data
+    //     load), not a `call lin_flat_array_get_i32` — the runtime accessor can't be inlined by
+    //     LLVM (separate staticlib, no LTO), so a call per element dominated tight loops.
+    // Together these were the linear-scan-PQ hot path: `pqDist[j] < pqDist[best]` was 2 retain +
+    // 2 release + 2 calls per element; it is now plain loads.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_borrow_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_borrow_{}", id));
+    let ll_path = bin_path.with_extension("ll");
+
+    fs::write(&src_path, r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { arrayAllocateFilled, set } from "std/array"
+var a = arrayAllocateFilled(8, 0)
+set(a, 3, 9)
+val scan = (j: Int32, best: Int32): Int32 =>
+  if j >= 8 then best
+  else if a[j] < a[best] then scan(j + 1, j)
+  else scan(j + 1, best)
+print(toString(scan(1, 0)))
+"#).unwrap();
+
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr));
+
+    let ll = fs::read_to_string(&ll_path).expect("LLVM IR not emitted");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(&ll_path);
+
+    // Isolate the scan function body and assert it borrows (no RC on the array) AND reads the
+    // element INLINE — the fast path is a direct load (`flat_get_ok` block + `flat_elem_p` GEP),
+    // not a `call lin_flat_array_get_i32`. The runtime accessor only appears on the cold OOB path
+    // (`flat_get_oob`), so a `call` to it inside the function is allowed but must NOT be on the
+    // straight-line read path.
+    let start = ll.find("define internal i32 @scan(").expect("missing scan fn");
+    let body = &ll[start..];
+    let end = body.find("\n}").map(|e| e + 2).unwrap_or(body.len());
+    let body = &body[..end];
+    assert!(body.contains("flat_get_ok") && body.contains("flat_elem_p"),
+        "scan must read the flat array INLINE (fast-path load), got:\n{}", body);
+    // The only `lin_flat_array_get_i32` reference may be the cold OOB fault path; the fast path
+    // must be inline loads, so every such call sits in a `flat_get_oob` block.
+    assert!(!body.contains("lin_rc_retain") && !body.contains("lin_array_release"),
+        "scan must NOT retain/release the borrowed var array, got:\n{}", body);
+}
+
+#[test]
+fn test_inline_flat_read_index_semantics() {
+    // The inlined flat read must preserve exact semantics: in-bounds reads and the boundary
+    // indices `0` / `len-1`. `[]` is positive-only — negative indices trap (tested separately).
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { arrayAllocateFilled, set } from "std/array"
+val a: Int32[] = arrayAllocateFilled(4, 0)
+set(a, 0, 10)
+set(a, 1, 20)
+set(a, 3, 40)
+print("${toString(a[0])} ${toString(a[3])} ${toString(a[1])}")
+"#);
+    // a[0]=10, a[3]=40, a[1]=20
+    assert_eq!(out, vec!["10 40 20"]);
+}
+
+#[test]
+fn test_inline_flat_read_oob_still_faults() {
+    // The inlined fast path's bounds check must still fault on out-of-bounds (spec §6.1), with the
+    // same message the runtime accessor produced (the cold path defers to it). A non-zero exit +
+    // the "out of bounds" diagnostic on stderr proves the inline bounds check fires.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_oob_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_oob_{}", id));
+    fs::write(&src_path, r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { arrayAllocateFilled } from "std/array"
+val a: Int32[] = arrayAllocateFilled(3, 7)
+print(toString(a[5]))
+"#).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(!run_out.status.success(), "out-of-bounds read must fault (non-zero exit)");
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(stderr.contains("out of bounds"),
+        "expected an out-of-bounds runtime fault, got stderr:\n{}", stderr);
+}
+
+#[test]
+fn test_flat_array_negative_index_traps() {
+    // `[]` is positive-only: a negative index on a flat-scalar array must TRAP (exit != 0 +
+    // "out of bounds" on stderr), not silently wrap to the last element. Use .at() for
+    // negative/safe access instead.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_negidx_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_negidx_{}", id));
+    fs::write(&src_path, r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { arrayAllocateFilled } from "std/array"
+val a: Int32[] = arrayAllocateFilled(3, 7)
+var idx = -1
+print(toString(a[idx]))
+"#).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(!run_out.status.success(), "negative [] index must trap (non-zero exit)");
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(stderr.contains("out of bounds"),
+        "expected a runtime OOB fault for negative [] index, got stderr:\n{}", stderr);
+}
+
+#[test]
+fn test_borrowed_index_read_write_loops_are_correct() {
+    // Behavioural guard for the borrowed Index / IndexSet container base: a global-`var` array
+    // read in a loop, and direct `arr[i] = v` writes through a global-var array, must produce
+    // correct results (the borrow must not drop/alias the container). Mirrors the dijkstra
+    // pq-array access pattern that motivated the optimization.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { arrayAllocateFilled } from "std/array"
+import { for } from "std/iter"
+
+var a = arrayAllocateFilled(5, 0)
+// direct index-set writes through the global-var array
+var i = 0
+[10, 20, 30, 40, 50].for(v =>
+  a[i] = v
+  i = i + 1
+)
+// repeated borrowed reads in a recursive scan
+val sumFrom = (j: Int32, acc: Int32): Int32 =>
+  if j >= 5 then acc else sumFrom(j + 1, acc + a[j])
+print(toString(a[0]))
+print(toString(a[4]))
+print(toString(sumFrom(0, 0)))
+"#);
+    assert_eq!(out, vec!["10", "50", "150"]);
+}
+
+#[test]
+fn test_reduce_over_push_built_flat_typed_array_reads_correctly() {
+    // PERFORMANCE.md § Combinator inlining and fusion: a `[]`+push builder typed `Int32[]` allocates a TAGGED array; `reduce` over it must
+    // read at the runtime representation (tagged), not flat — a flat read would misread garbage.
+    // `combinator_read_elem_ty` only flat-reads provably-flat producers; a `[]`+push source falls
+    // back to the tagged read.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { reduce } from "std/iter"
+val build = (): Int32[] =>
+  val result: Int32[] = []
+  push(result, 5)
+  push(result, 6)
+  push(result, 7)
+  result
+print(toString(reduce(build(), 0, (a, x) => a + x)))
+"#);
+    assert_eq!(out, vec!["18"]);
+}
+
+#[test]
+fn test_filter_then_reduce_flat_pipeline_correct() {
+    // PERFORMANCE.md § Combinator inlining and fusion: filter's keep/skip block split exercises the `emit_index_loop` phi back-edge patch
+    // (the back-edge predecessor is the skip block, not the nominal body block). A range→filter→
+    // reduce flat pipeline must produce the right sum and valid IR.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, filter, reduce } from "std/iter"
+val total = range(0, 10).filter(x => x % 2 == 0).reduce(0, (acc, x) => acc + x)
+print(toString(total))
+"#);
+    assert_eq!(out, vec!["20"]);
+}
+
+#[test]
+fn test_combinator_over_non_array_json_is_safe_noop() {
+    // Regression: a `for`/`filter`/`map`/`reduce` over a statically-`AnyVal` value whose RUNTIME value
+    // is NOT an array (here an Object) must NOT misread the non-array payload as a `LinArray`.
+    //
+    // The combinator loop used `lin_length_dyn` for its bound (which reports an Object's KEY COUNT)
+    // and then blindly unboxed the AnyVal pointer and read it through `lin_array_get_tagged` — so for
+    // a 2-key object it ran 2 iterations, dereferencing the `LinObject` as a `LinArray` (UB:
+    // "misaligned pointer dereference: address must be a multiple of 0x4 but is 0x41" — a string byte
+    // read as an i32 flat-array buffer). This was the docs-builder crash: an `ls()` error object
+    // (`{ "type": "error", ... }`) flowed into `allFiles.filter(...)` because the builder's guard
+    // checked for "failure" not "error". The fix bounds the combinator loop with `lin_iterable_length`
+    // (array length, else 0), so iterating a non-array AnyVal is a clean no-op and the result is empty.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { filter, map, reduce, for } from "std/iter"
+import { contains } from "std/string"
+val mkObj = (): AnyVal => { "type": "error", "message": "boom" }
+val v = mkObj()
+val kept = v.filter(x => contains(x, "a"))
+print(toString(length(kept)))
+val mapped = v.map(x => x)
+print(toString(length(mapped)))
+val total = v.reduce(0, (acc, x) => acc + 1)
+print(toString(total))
+var n = 0
+v.for(x => n = n + 1)
+print(toString(n))
+"#);
+    assert_eq!(out, vec!["0", "0", "0", "0"]);
+}
+
+#[test]
+fn test_index_sig_single_entry_still_valid() {
+    // A genuine single-entry index-signature `{ StopID: Value }` must NOT trigger the hint.
+    let (ok, output) = check_source(
+        r#"type StopID = String
+type M = { StopID: UInt32 }
+val m: M = {}
+"#,
+    );
+    assert!(
+        ok,
+        "expected a single-entry index-sig to parse cleanly, but got:\n{}",
+        output
+    );
+}
+
+#[test]
+fn test_index_sig_nested_value_still_valid() {
+    // A nested index-sig value `{ A: { B: C } }` must NOT trigger the hint — the inner brace is
+    // the value type, not a second bare-keyed field.
+    let (ok, output) = check_source(
+        r#"type A = String
+type B = String
+type M = { A: { B: UInt32 } }
+val m: M = {}
+"#,
+    );
+    assert!(
+        ok,
+        "expected a nested index-sig type to parse cleanly, but got:\n{}",
+        output
+    );
+}
+
+#[test]
+fn test_stream_affine_concat_then_reuse_of_either_arg_rejected() {
+    // `concat` takes TWO streams; BOTH are moved into the ConcatSource. Reusing EITHER arg
+    // afterwards is a use-after-move — the per-argument consume rule must mark both, not just arg0.
+    let reuse_second = r#"import { stdinStream } from "std/io"
+import { concat } from "std/iter"
+import { collect } from "std/stream"
+val a: Stream = stdinStream()
+val b: Stream = stdinStream()
+val c: Stream = a.concat(b)
+val reuse: AnyVal = b.collect()
+"#;
+    let (ok, out) = check_source(reuse_second);
+    assert!(!ok, "concat then reuse of the SECOND arg must be rejected:\n{}", out);
+    assert!(
+        out.contains("used after it was consumed"),
+        "rejection should be the affine use-after-move error:\n{}",
+        out
+    );
+
+    let reuse_first = r#"import { stdinStream } from "std/io"
+import { concat } from "std/iter"
+import { collect } from "std/stream"
+val a: Stream = stdinStream()
+val b: Stream = stdinStream()
+val c: Stream = a.concat(b)
+val reuse: AnyVal = a.collect()
+"#;
+    let (ok, out) = check_source(reuse_first);
+    assert!(!ok, "concat then reuse of the FIRST arg must be rejected:\n{}", out);
+    assert!(
+        out.contains("used after it was consumed"),
+        "rejection should be the affine use-after-move error:\n{}",
+        out
+    );
+}
+
+#[test]
+fn test_stream_affine_single_use_chain_and_arrays_unaffected() {
+    // POSITIVE: a single-use pipeline chain passes (each stage consumes the PREVIOUS stage's fresh
+    // value, which is not a reuse of an already-moved binding).
+    let chain = r#"import { stdinStream } from "std/io"
+import { lines, drain } from "std/stream"
+import { map } from "std/iter"
+val s: Stream = stdinStream()
+val r: Null | Error = s.lines().map(x => x).drain()
+"#;
+    let (ok, out) = check_source(chain);
+    assert!(ok, "single-use stream chain must pass:\n{}", out);
+
+    // POSITIVE: arrays/iterators are COMPLETELY unaffected — an array may be reused freely across
+    // any combinator, including concat, with no affine restriction.
+    let arrays = r#"import { print } from "std/io"
+import { map, filter, reduce, concat } from "std/iter"
+import { length } from "std/array"
+val a: Int32[] = [1, 2, 3]
+val b: Int32[] = a.map(x => x + 1)
+val c: Int32[] = a.filter(x => x > 1)
+val d: Int32 = a.reduce(0, (acc, x) => acc + x)
+val e: Int32[] = a.concat([4, 5])
+val f: Int32[] = a.map(x => x * 2)
+print(length(a))
+"#;
+    let (ok, out) = check_source(arrays);
+    assert!(ok, "array combinator chains must be unaffected (free reuse):\n{}", out);
+}
+
+#[test]
+fn test_empty_array_literal_adopts_dotcall_param_repr() {
+    // REGRESSION (PERFORMANCE.md § Representation is determined by the type representation drift): an inferred EMPTY array literal `[]` infers
+    // bottom-up to `Array(Never)` and lowers to a BOXED buffer; a concrete packed/flat-scalar `T[]`
+    // param's callee does packed stride-N push/get → a producer/consumer representation DRIFT (latent
+    // packed-array UAF). `infer_call` already routed an array-literal ARGUMENT through expected-type
+    // checking against a concrete array param; `infer_dot_call` did NOT (neither for the arg nor the
+    // RECEIVER), so `[].fill()` / `src.scan(.., [])` over a packed `Pt[]` stayed boxed → garbage
+    // stride. Both the dot-call ARG and the dot-call RECEIVER now adopt the param's resolved element
+    // representation. Exercises both: a `[]` argument AND a `[]` receiver into a packed `Pt[]` param.
+    let out = run(r#"
+import { print } from "std/io"
+import { push, length } from "std/array"
+import { toString } from "std/string"
+type Pt = { "x": Int32, "y": Int32 }
+val fillArg = (acc: Pt[]): Pt[] =>
+  push(acc, { "x": 1, "y": 2 })
+  acc
+val fillRecv = (acc: Pt[]): Pt[] =>
+  push(acc, { "x": 3, "y": 4 })
+  acc
+val main = (): Null =>
+  // `[]` as a dot-call ARGUMENT (`x.fillArg(...)` desugars `fillArg(x, [])`? no — receiver is the
+  // array): drive the ARG path via a prefix-style dot with the empty literal as the receiver, and
+  // the RECEIVER path via `[].fillRecv()`.
+  val a = [].fillArg()
+  val b = [].fillRecv()
+  print("${toString(length(a))} ${toString(a[0]["x"])} ${toString(b[0]["y"])}")
+val _ = main()
+"#);
+    assert_eq!(out, vec!["1 1 4"]);
+}
+
+// ============================================================================
+// D3b: anon-structural non-param slot project-copy.
+// A WIDER unsealed boxed object flowing into a NARROWER unsealed object slot (array element,
+// map value) must PROJECT-COPY — building a fresh LinObject with only the slot's fields,
+// severing sharing and dropping extra fields. Exact-shape pass-through (F_src == F_slot) must
+// NOT copy (no projection when fields are identical).
+// ============================================================================
+
+// D3b: boxed wide source pushed into a narrower-typed array slot → extras dropped, mutation severed.
+#[test]
+fn test_d3b_array_elem_boxed_projects() {
+    let out = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+val main = () =>
+  val jx: AnyVal = 0
+  val wide = { "type": "orig", "extra": 42, "blob": jx }
+  var arr: { "type": String }[] = []
+  push(arr, wide)
+  wide["type"] = "changed"
+  print("elem=${arr[0]["type"]} extras_dropped=${arr[0]["extra"] ?? "null"}")
+main()
+"#);
+    // D3b: projection severs sharing (elem stays "orig") and drops "extra" field.
+    assert_eq!(out, vec!["elem=orig extras_dropped=null"]);
+}
+
+/// `iterOf` with a typed array compiles and iterates correctly (stdlib/iter.lin signature fix).
+#[test]
+fn test_iter_of_typed_array_compiles_and_runs() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { iterOf, for } from "std/iter"
+import { push } from "std/array"
+
+val arr = [10, 20, 30]
+val it = iterOf(arr)
+val result: Int32[] = []
+it.for(x => push(result, x))
+print(toString(result))
+"#);
+    assert_eq!(output, vec!["[10, 20, 30]"]);
+}
+
+// A tuple literal pushed onto a tuple-array accumulator is directed against the determined tuple
+// element type instead of being inferred as a unioned array.
+#[test]
+fn test_push_tuple_literal_onto_tuple_array() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+val acc: [String, Int64][] = []
+acc.push(["x", 5])
+acc.push(["y", 5000000000])
+print(acc)
+print(acc[1][1] + 1)
+"#);
+    assert_eq!(output, vec![r#"[["x", 5], ["y", 5000000000]]"#, "5000000001"]);
+}
+
+// ADR-012 amendment: the empty literal only ADOPTS the type the call settled on — with a concrete
+// sibling (`u: UInt8`) present the result is the same as with no annotation on the callback.
+#[test]
+fn test_empty_array_arg_with_concrete_sibling() {
+    let output = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+val f = <T>(arr: T[], item: T, g: (T) => Boolean): T[] =>
+  if g(item) then arr.push(item)
+  arr
+val u: UInt8 = 200
+val r = f([], u, (x: Int64) => x > 1)
+print(r)
+print(length(r))
+val s = f([], u, (x: UInt8) => x > 1)
+print(s)
+"#);
+    assert_eq!(output, vec!["[200]", "1", "[200]"]);
+}
+
+// ── Regression guards for the three bugs std/csv used to work around (now FIXED) ──────────────────
+// These three patterns were the documented justification for std/csv keeping `AnyVal` types,
+// hand-rolled recursion, and single-shape returns. The underlying compiler bugs have since been
+// fixed; these tests lock the fixed behaviour so the csv workaround removals can't silently regress.
+
+/// Bug A: indexing a typed nested array (`String[][]`) and passing the element into a function's
+/// typed `String[]` parameter used to crash in native codegen. Must now run correctly.
+#[test]
+fn test_typed_reindex_into_typed_param_regression() {
+    let output = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { toString } from "std/string"
+val take = (row: String[]): String => row[0]
+val consume = (out: String[], parsed: String[][], i: Int32, n: Int32): Null =>
+  if i >= n then null
+  else
+    push(out, take(parsed[i]))
+    consume(out, parsed, i + 1, n)
+val parsed: String[][] = [["a", "b"], ["c", "d"], ["e", "f"]]
+val out: String[] = []
+consume(out, parsed, 0, 3)
+print(toString(out))
+"#);
+    assert_eq!(output, vec![r#"["a", "c", "e"]"#]);
+}
+
+#[test]
+fn test_utility_pick_omit_keyof_indexed() {
+    let output = run(r#"import { print } from "std/io"
+
+type User = { "id": Int32, "name": String, "email": String | Null }
+
+type Names = Pick<User, "id" | "name">
+type NoEmail = Omit<User, "email">
+type Keys = keyof User
+type NameType = User["name"]
+
+val n: Names = { "id": 7, "name": "cay" }
+val ne: NoEmail = { "id": 8, "name": "dee" }
+val k: Keys = "email"
+val nm: NameType = "elle"
+
+print(n["name"])
+print(ne["name"])
+print(k)
+print(nm)
+"#);
+    assert_eq!(output, vec!["cay", "dee", "email", "elle"]);
+}
+
+#[test]
+fn test_non_null_int_array_index_still_works() {
+    // Plain Int32 literal and a non-null Int32 binding must continue to work unaffected.
+    let output = run(
+        r#"import { print } from "std/io"
+val xs: Int32[] = [10, 20, 30]
+val i: Int32 = 1
+print(xs[0])
+print(xs[i])
+"#,
+    );
+    assert_eq!(output, vec!["10", "20"]);
+}
+
+#[test]
+fn test_run_array_of_suites_runs_every_suite_and_fails_on_any_failure() {
+    let (ok, stderr) = run_test_human(
+        r#"import { expect, toBe, test, suite, run } from "std/test"
+
+val a = suite("a", [test("good", () => [expect(1).toBe(1)])])
+val b = suite("b", [test("bad", () => [expect(1).toBe(2)])])
+
+run([a, b])
+"#,
+    );
+    assert!(!ok, "a failing test in the second suite must fail the file; got:\n{}", stderr);
+    assert!(stderr.contains("ok  good"), "first suite must run; got:\n{}", stderr);
+    assert!(stderr.contains("FAIL  bad"), "second suite must run; got:\n{}", stderr);
+}
+
+#[test]
+fn test_run_array_of_passing_suites_counts_every_test() {
+    let (ok, stderr) = run_test_human(
+        r#"import { expect, toBe, test, suite, run } from "std/test"
+
+val a = suite("a", [test("one", () => [expect(1).toBe(1)])])
+val b = suite("b", [test("two", () => [expect(2).toBe(2)]), test("three", () => [expect(3).toBe(3)])])
+
+run([a, b])
+"#,
+    );
+    assert!(ok, "all-passing suites must pass; got:\n{}", stderr);
+}
+
+#[test]
+fn test_unsigned_array_index_zero_extends() {
+    // Unsigned indexes >= the same-width signed max were SIGN-extended (`b: UInt8 = 200` indexed
+    // -56 → out of bounds). Covers get/set on flat-scalar, string and record arrays (incl. the
+    // fused `arr[i]["field"]` read) with UInt8/UInt16 indexes, and a UInt32 index >= 2^31 that
+    // must report its real (unsigned) value in the out-of-bounds error.
+    let output = run(r#"import { print } from "std/io"
+import { range, map } from "std/iter"
+val ints: Int32[] = range(0, 70000).map(i => i)
+val strs: String[] = range(0, 300).map(i => "s${i}")
+val recs: { "v": Int32 }[] = range(0, 300).map(i => { "v": i })
+val b: UInt8 = 200
+val h: UInt16 = 40000
+print(ints[b])
+print(ints[h])
+print(strs[b])
+print(recs[b]["v"])
+ints[b] = -1
+ints[h] = -2
+strs[b] = "x"
+print(ints[b])
+print(ints[h])
+print(strs[b])
+"#);
+    assert_eq!(output, vec!["200", "40000", "s200", "200", "-1", "-2", "x"]);
+    let err = run_expect_err(r#"import { print } from "std/io"
+val w: UInt32 = 3000000000
+val small: Int32[] = [1, 2, 3]
+print(small[w])
+"#);
+    assert!(err.contains("array index 3000000000 out of bounds"), "{err}");
+}
+
+// -----------------------------------------------------------------------------
+// Issue #32: an integer index on an `AnyVal` dispatches on the RUNTIME tag (spec §7.1), instead of
+// assuming an array; and an object pattern on an integer-keyed map is a type error.
+// -----------------------------------------------------------------------------
+
+#[test]
+fn test_anyval_int_index_dispatches_on_runtime_tag() {
+    let source = "\
+import { print } from \"std/io\"
+val at1 = (j: AnyVal): AnyVal => j[1]
+val m: { Int32: String } = { 1: \"one\" }
+val sm: { String: String } = { \"1\": \"smap\" }
+print(\"${ at1({ \"1\": \"x\" }) }\")
+print(\"${ at1({ \"a\": \"x\" }) }\")
+print(\"${ at1([5, 6]) }\")
+print(\"${ at1(m) }\")
+print(\"${ at1(sm) }\")
+print(\"${ at1(null) }\")
+print(\"${ at1(\"abc\") }\")
+print(\"${ at1(7) }\")
+";
+    assert_eq!(run(source), vec!["x", "null", "6", "one", "smap", "null", "null", "null"]);
+}
+
+#[test]
+fn test_anyval_int_index_out_of_bounds_array_errors() {
+    let source = "\
+import { print } from \"std/io\"
+val at1 = (j: AnyVal): AnyVal => j[1]
+print(\"${ at1([5]) }\")
+";
+    let err = run_expect_err(source);
+    assert!(err.contains("out of bounds"), "got: {err}");
+}
+
+#[test]
+fn test_anyval_float_and_bool_index_is_null() {
+    let source = "\
+import { print } from \"std/io\"
+val byFloat = (j: AnyVal): AnyVal => j[1.5]
+val byBool = (j: AnyVal): AnyVal => j[true]
+print(\"${ byFloat([1, 2]) }\")
+print(\"${ byBool([1, 2]) }\")
+";
+    assert_eq!(run(source), vec!["null", "null"]);
+}
+
+#[test]
+fn test_anyval_negative_int_index_on_array_errors() {
+    let source = "\
+import { print } from \"std/io\"
+val f = (j: AnyVal): AnyVal => j[-1]
+print(\"${ f([1, 2]) }\")
+";
+    let err = run_expect_err(source);
+    assert!(err.contains("out of bounds"), "got: {err}");
+}
+
+#[test]
+fn test_anyval_array_not_assignable_to_concrete_array() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val a: AnyVal[] = ["s"]
+val z: Int64[] = a
+print(z[0] + 1)
+"#);
+    assert!(err.contains("fromJson"), "expected the fromJson hint, got: {err}");
+}
+
+#[test]
+fn test_tuple_arity_arms_exhaustive_run() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (x: [Int32] | [Int32, Int32]): Int32 =>
+  match x
+    is [a] => a
+    is [a, b] => a + b
+val p: [Int32, Int32] = [1, 2]
+val q: [Int32] = [5]
+print(f(p).toString())
+print(f(q).toString())
+"#);
+    assert_eq!(out, vec!["3", "5"]);
+}
+
+#[test]
+fn nested_self_call_not_tail_index_args_and_operators() {
+    let out = run(r#"import { print } from "std/io"
+val k = (n: Int32): Int32 => if n == 0 then 0 else [k(n - 1)][0] + 1
+print(k(3))
+val ix = (n: Int32): Int32 => if n == 0 then 0 else [1, 2, 3, 4][ix(n - 1)]
+print(ix(3))
+val u = (n: Int32): Int32 => if n == 0 then 0 else -u(n - 1) - 1
+print(u(3))
+val id = (x: Int32): Int32 => x
+val a = (n: Int32): Int32 => if n == 0 then 0 else id(a(n - 1)) + 1
+print(a(3))
+val b = (n: Int32): Int32 => if n == 0 then 0 else id(b(n - 1))
+print(b(3))
+val c = (n: Int32): Int32 => if n == 0 then 7 else id(c(n - 1) + 1)
+print(c(3))
+val d = (n: Int32): Boolean => if n == 0 then true else (d(n - 1) is Boolean) && n > 0
+print(d(3))
+val nn = (n: Int32): Int32 | Null => if n == 0 then null else (nn(n - 1) ?? 10) + n
+print(nn(3))
+val d2 = (x: Int32): Int32 => x + 1
+val dc = (n: Int32): Int32 => if n == 0 then 0 else d2(dc(n - 1)).d2()
+print(dc(3))
+"#);
+    assert_eq!(out, vec!["3", "3", "-1", "3", "0", "10", "true", "16", "6"]);
+}
+
+// Issue #106 review: an if/match with an array-VALUE branch checked against a wider numeric
+// array keeps the infer-then-convert path (no union of array widths, no reinterpretation).
+#[test]
+fn test_array_branch_value_widens_to_expected_array() {
+    let out = run(r#"import { print } from "std/io"
+val xs: Int64[] = [1, 2, 3]
+val ys: Int64[] = [3]
+val c = true
+val f = (): Int64[] => if c then xs else ys
+val v: Int64[] = if c then xs else ys
+val w: Int64[] = if c then [1, 2] else [3]
+val m = (): Int64[] =>
+  match c
+    is true => xs
+    else => ys
+print(f()[2] * 4000000000)
+print(v[2] * 4000000000)
+print(w[1] * 4000000000)
+print(m()[2] * 4000000000)
+"#);
+    assert_eq!(out, vec!["12000000000", "12000000000", "8000000000", "12000000000"]);
+}
+
+#[test]
+fn test_array_rest_binding_interpolation_flat_scalars() {
+    // Issue #98: an array-destructure `...rest` of a flat-scalar array must itself be a flat
+    // array (it was built tagged while typed Int32[]), else string interpolation read it with
+    // the wrong element stride and printed garbage.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val [h, ...tail] = [1, 2, 3, 4]
+print(tail)
+print("${tail}")
+print(toString(tail))
+print("x${toString(tail)}y")
+val [hf, ...tf] = [1.5, 2.5, 3.5]
+print("${tf}")
+val f = (): Null =>
+  val [a, ...b] = [1, 2, 3, 4]
+  print("${b}")
+  print(toString(b))
+f()
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "[2, 3, 4]", "[2, 3, 4]", "[2, 3, 4]", "x[2, 3, 4]y",
+            "[2.5, 3.5]", "[2, 3, 4]", "[2, 3, 4]",
+        ]
+    );
+}
+
+#[test]
+fn test_match_arm_rest_binding_flat_scalars() {
+    // Issue #98 follow-up: a match-arm `...rest` must match its static type (Int32[]) so
+    // interpolation reads it correctly, and re-destructuring it must not mis-read the layout.
+    // `Id` is an alias element type; the AnyVal arm exercises a tagged rest.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type Id = Int32
+val ids: Id[] = [7, 8, 9]
+val [i0, ...irest] = ids
+print("${irest}")
+val m = (a: Int32[]): String =>
+  match a
+    has [h, ...t] => "${t}"
+    else => "none"
+print(m([1, 2, 3]))
+val m2 = (a: Int32[]): String =>
+  match a
+    has [h, ...t] =>
+      val [x, ...y] = t
+      "${y}"
+    else => "none"
+print(m2([1, 2, 3, 4]))
+val mj = (a: AnyVal): String =>
+  match a
+    has [h, ...t] => "${t}"
+    else => "none"
+print(mj([1.5, 2.5, 3.5]))
+"#);
+    assert_eq!(output, vec!["[8, 9]", "[2, 3]", "[3, 4]", "[2.5, 3.5]"]);
+}
+
+#[test]
+fn test_array_pattern_literals_and_nested_subpatterns() {
+    // Issue #107: literal elements and nested sub-patterns in array patterns are tested, not
+    // ignored; type-name elements are per-element `is T` tests; literals bind nothing.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val a = (x: AnyVal): String =>
+  match x
+    is [1, 2] => "12"
+    else => "x"
+print(a([1, 2]))
+print(a([1, 5]))
+print(a([1, 2, 3]))
+val s = (x: AnyVal): String =>
+  match x
+    is ["a", true, null] => "S"
+    is [-1, -2.5] => "N"
+    is [0, y] => "Z ${y}"
+    else => "x"
+print(s(["a", true, null]))
+print(s(["a", false, null]))
+print(s(["b", true, null]))
+print(s([-1, -2.5]))
+print(s([-1, 2.5]))
+print(s([0, 9]))
+print(s([1, 9]))
+val h = (x: AnyVal): String =>
+  match x
+    has { "a": { "b": 1 } } => "B1"
+    has { "a": [1, 2] } => "A12"
+    has { "a": [1, q] } => "A1 ${q}"
+    else => "x"
+print(h({ "a": { "b": 1 } }))
+print(h({ "a": { "b": 2 } }))
+print(h({ "a": [1, 2] }))
+print(h({ "a": [3, 4] }))
+print(h({ "a": [1, 7] }))
+val t = (x: AnyVal): String =>
+  match x
+    is [Int32, String] => "IS"
+    is [String, [1, z]] => "SN ${z}"
+    else => "x"
+print(t([1, "a"]))
+print(t(["a", 1]))
+print(t(["a", [1, 5]]))
+print(t(["a", [2, 5]]))
+val ty = (x: Int32[]): String =>
+  match x
+    is [1, 2] => "12"
+    is [3, ...r] => "3 ${r}"
+    else => "x"
+print(ty([1, 2]))
+print(ty([1, 5]))
+print(ty([3, 4, 5]))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "12", "x", "x",
+            "S", "x", "x", "N", "x", "Z 9", "x",
+            "B1", "x", "A12", "x", "A1 7",
+            "IS", "x", "SN 5", "x",
+            "12", "x", "3 [4, 5]",
+        ]
+    );
+}
+
+#[test]
+fn test_array_pattern_literal_arms_not_exhaustive() {
+    let err = run_expect_err("import { print } from \"std/io\"\nval f = (x: Int32[] | Null): String =>\n  match x\n    is [1, 2] => \"a\"\n    is Null => \"n\"\nprint(f([1, 2]))\n");
+    assert!(err.contains("exhaustive"), "{err}");
+}
+
+#[test]
+fn test_array_pattern_dangling_minus_is_error() {
+    let err = run_expect_err("import { print } from \"std/io\"\nval n = 1\nval f = (x: AnyVal): String =>\n  match x\n    is [-n, y] => \"a\"\n    else => \"b\"\nprint(f([1, 2]))\n");
+    assert!(err.contains("must be followed by a number literal"), "{err}");
+}
+
+#[test]
+fn test_array_pattern_dead_literal_warns() {
+    let err = run_expect_err("import { print } from \"std/io\"\nval f = (x: Int32[]): String =>\n  match x\n    is [\"a\", y] => \"a\"\n    else => \"b\"\nprint(f([1, 2]))\nval z: Int32 = \"force error\"\n");
+    assert!(err.contains("can never match"), "{err}");
+}
+
+// ── #146: AnyVal containers ──
+
+#[test]
+fn test_anyval_flat_array_nonmatching_set_faults_clearly() {
+    // A typed `Int32[]` viewed through `AnyVal` is a flat Int32 array. Storing a non-number (or a
+    // float) used to silently store 0 / truncate; the representation of a possibly-shared array
+    // cannot change, so it is a clear runtime fault. (A bare literal bound to AnyVal is tagged: #154.)
+    for (stmt, what) in [
+        (r#"j[0] = "s""#, "a String into a flat Int32 array"),
+        (r#"j[1] = { "a": 1 }"#, "a Object into a flat Int32 array"),
+        ("j[0] = null", "a Null into a flat Int32 array"),
+        ("j[0] = 2.5", "a Float64 into a flat Int32 array"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nval xs: Int32[] = [1, 2]\nvar j: AnyVal = xs\n{}\nprint(j)\n", stmt));
+        assert!(err.contains(what), "stmt {}: got {}", stmt, err);
+    }
+    let output = run_rc_strict(r#"import { print } from "std/io"
+var t: AnyVal = [1, "x"]
+t[0] = "s"
+t[1] = { "a": 1 }
+print(t)
+var j: AnyVal = [1, 2]
+j[0] = 7
+print(j)
+"#);
+    assert_eq!(output, vec![r#"["s", {"a": 1}]"#, "[7, 2]"]);
+}
+
+#[test]
+fn test_anyval_array_read_back_as_typed_flat_array() {
+    // #154 review: an AnyVal holding a TAGGED array (a literal bound to AnyVal, or parsed JSON) read
+    // back as `Int32[]` / `Float64[]` must convert to a flat array, not read 16-byte tagged slots at
+    // the flat stride. Covers val bindings, args, returns, var assignment, a same-kind alias (shared
+    // buffer), and parsed JSON.
+    let json_path = workspace_root().join("target/anyval_readback.json");
+    let src = r#"import { print } from "std/io"
+import { writeFile, readJson } from "std/fs"
+val k: AnyVal = [1, 2, 3]
+val xs: Int32[] = k
+print(xs[1] + 1)
+val g = (): AnyVal => [1, 2]
+val ys: Int32[] = g()
+print(ys[0] + ys[1])
+val f = (a: Int32[]): Int32 => a[0]
+print(f(k))
+val back = (v: AnyVal): Int32[] => v
+print(back(k)[2])
+var vv: Int32[] = [9]
+vv = k
+print(vv[0])
+val jf: AnyVal = [1.5, 2.5]
+val fs: Float64[] = jf
+print(fs[1])
+val e: AnyVal = [1, 2]
+val ew: Int64[] = e
+print(ew[0] + 10000000000)
+val flat: Int32[] = [5, 6]
+val fa: AnyVal = flat
+val fb: Int32[] = fa
+fb[0] = 50
+print(flat)
+writeFile("JSONPATH", "[10, 20, 30]")
+val parsed: AnyVal = readJson("JSONPATH")
+val pj: Int32[] = parsed
+print(pj[1] + pj[2])
+"#.replace("JSONPATH", &json_path.display().to_string());
+    let output = run_rc_strict(&src);
+    assert_eq!(output, vec!["3", "3", "1", "3", "1", "2.5", "10000000001", "[50, 6]", "50"]);
+}
+
+#[test]
+fn test_typed_array_stays_flat_and_alias_store_still_faults() {
+    // #154: typed `Int32[]` stays flat; viewing it through AnyVal and storing a non-number faults.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val xs: Int32[] = [1, 2]
+val v: AnyVal = xs
+v[0] = "bad"
+print(xs)
+"#);
+    assert!(err.contains("cannot store a String into a flat Int32 array"), "got: {}", err);
+}
+
+#[test]
+fn test_anyval_alias_of_typed_flat_array_stays_intact() {
+    // #146 review: a flat `Int32[]` aliased through an `AnyVal` must never change representation.
+    // Numeric stores go through the shared buffer; the typed alias keeps reading it inline.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val xs: Int32[] = [1, 2, 3]
+val j: AnyVal = xs
+j[0] = 9
+xs[2] = 7
+print(xs)
+print(j)
+"#);
+    assert_eq!(output, vec!["[9, 2, 7]", "[9, 2, 7]"]);
+}
+
+#[test]
+fn test_anyval_alias_of_typed_flat_array_nonmatching_store_faults() {
+    // Storing a String through the alias would need a representation change of a SHARED array: it is
+    // a clear runtime fault instead of corrupting `xs`.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val xs: Int32[] = [1, 2, 3]
+val j: AnyVal = xs
+j[1] = "s"
+print(xs)
+"#);
+    assert!(err.contains("cannot store a String into a flat Int32 array"), "got: {}", err);
+}
+
+#[test]
+fn test_reduce_boolean_array_accumulator_is_not_over_released() {
+    // Review of #199: a `Boolean[]` reduce result is a BORROWED unbox (not the +1 `lin_array_as_flat`
+    // result), so it must be retained, not registered owned as-is (use-after-free under ASan).
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { reduce, for, range } from "std/iter"
+import { push, length } from "std/array"
+
+val emptyB = (): Boolean[] => []
+var n = 0
+range(0, 50).for(i =>
+  val b = [1, 2, 3].reduce(emptyB(), (acc: Boolean[], k) =>
+    acc.push(k > 1)
+    acc
+  )
+  n = n + b.length()
+)
+print(n)
+"#);
+    assert_eq!(output, vec!["150"]);
+}
+
+#[test]
+fn test_suffixed_literal_keeps_range_error_in_wide_literal_arithmetic() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val sf: Int64 = 5000000000 + 1u8
+print(sf)
+"#);
+    assert!(err.contains("out of range for type UInt8"), "got: {}", err);
+}
+
+/// #196: an empty `[]` element beside a concrete array element must not stop `T` being inferred.
+#[test]
+fn test_flatten_with_empty_array_element() {
+    let output = run(r#"import { print } from "std/io"
+import { flatten } from "std/iter"
+print([[1], [2, 3]].flatten())
+print([[1], []].flatten())
+print([[], [1]].flatten())
+print([[1], [], [2]].flatten())
+"#);
+    assert_eq!(output, vec!["[1, 2, 3]", "[1]", "[1]", "[1, 2]"]);
+}
+
+/// `lin_sort_perm` is declared `=> Int32[]` and the runtime always builds that array flat, so the
+/// gather loop in `sortBy` reads the permutation with typed flat loads. A tagged read there boxes and
+/// frees every element (`lin_array_get_tagged` + `lin_tagged_release`).
+#[test]
+fn test_sort_by_reads_runtime_permutation_flat() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_sortperm_flat_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_sortperm_flat_{}", id));
+    let ll_path = bin_path.with_extension("ll");
+    fs::write(&src_path, r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sortBy } from "std/array"
+val keys: Int32[] = [5, 3, 9, 3, 1]
+print(toString(keys.sortBy(x => x)))
+print(toString([2.5, -1.0, 2.5, 0.0].sortBy(x => x)))
+print(toString(["pear", "fig", "apple"].sortBy(s => s)))
+"#).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(&ll_path).expect("LLVM IR not emitted");
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(&ll_path);
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "[1, 3, 3, 5, 9]\n[-1.0, 0.0, 2.5, 2.5]\n[\"apple\", \"fig\", \"pear\"]"
+    );
+    let mut checked = 0;
+    for line in ll.lines() {
+        if let Some((dst, _)) = line.trim().split_once(" = call ptr @lin_sort_perm(") {
+            checked += 1;
+            let tagged_read = format!("@lin_array_get_tagged(ptr {dst},");
+            assert!(
+                !ll.contains(&tagged_read),
+                "the permutation {dst} returned by lin_sort_perm was read through the tagged getter"
+            );
+        }
+    }
+    assert!(checked >= 3, "expected the sortBy specialisations to call lin_sort_perm, found {checked}");
+}
+
+/// `sortBy` hands its key array to `lin_sort_perm` as a boxed union; the exact ownership verifier and
+/// ASan's leak detector must see that box released (the symbol is an audited borrower in `rc_insert`).
+#[test]
+fn test_sort_by_key_array_box_is_released() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { sortBy } from "std/array"
+type P = { "id": Int32, "name": String }
+val ps: P[] = [{ "id": 1, "name": "b" }, { "id": 2, "name": "a" }, { "id": 3, "name": "b" }]
+print(toString(ps.sortBy(p => p["name"]).map(p => p["id"])))
+print(toString([3, 1, 2].sortBy(x => x)))
+print(toString(["pear", "fig"].sortBy(s => s)))
+"##;
+    let src = src.replace("import { sortBy }", "import { map } from \"std/iter\"\nimport { sortBy }");
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, vec!["[2, 1, 3]", "[1, 2, 3]", "[\"fig\", \"pear\"]"]);
+    }
+}
+
+#[test]
+fn test_range_for_mixed_width_bounds_join_one_scalar_repr() {
+    // #299: a fused `range(a, b).for(..)` whose start is `UInt32` and end `Int32` used to feed the
+    // loop-counter phi a raw `UInt32` next to the `Int32` increment, so the carry class mixed two
+    // scalar reprs. The bounds are now explicitly converted to the counter's `Int32`.
+    let output = run(r#"import { range, for } from "std/iter"
+import { print } from "std/io"
+val base: UInt32[] = [2u32, 3u32]
+val n: Int32 = 6
+var total = 0
+range(base[0], n).for(k => total = total + k)
+print(total)
+"#);
+    assert_eq!(output, vec!["14"]);
+}
+
+#[test]
+fn test_entry_imported_back_array_read_in_loop_is_linear_not_copied() {
+    // #298 review: reading a big entry array element-by-element from the dependency in a 100k loop
+    // must not copy the array per read (that is ~1e9 element copies and takes far longer).
+    let main_src = "import { print } from \"std/io\"\n\
+        import { sumAt } from \"./b\"\n\
+        import { range, map } from \"std/iter\"\n\
+        export val big: Int32[] = range(0, 10000).map(i => i)\n\
+        print(sumAt())\n";
+    let b_src = "import { range, for } from \"std/iter\"\n\
+        import { big } from \"./main\"\n\
+        export val sumAt = (): Int64 =>\n\
+        \x20 var t: Int64 = 0\n\
+        \x20 range(0, 100000).for(i =>\n\
+        \x20   t = t + big[i % 10000]\n\
+        \x20 )\n\
+        \x20 t\n";
+    let start = std::time::Instant::now();
+    let out = run_entry_cycle("lin", main_src, b_src);
+    assert_eq!(out.trim(), "499950000", "{out}");
+    assert!(start.elapsed().as_secs() < 20, "took {:?}", start.elapsed());
+}
+
+#[test]
+fn test_array_element_write_reaches_a_boxed_element_326() {
+    // #326: an array that stays boxed (mutually recursive records) still receives the write on the shared element map instead of a dropped copy.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { for, range } from "std/iter"
+
+type A = { "v": Int32, "name": String, "b": Bb | Null }
+type Bb = { "w": Int32, "a": A | Null }
+
+var xs: A[] = []
+range(0, 3).for(i => push(xs, { "v": i, "name": "a${i}", "b": null }))
+xs[1]["v"] = 10
+xs[1]["name"] = "renamed"
+print("${xs[1]["v"]} ${xs[1]["name"]} ${xs[0]["name"]}")
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"10 renamed a0"#,
+        ]
+    );
+}
+
+#[test]
+fn test_no_opt_build_some_over_empty_array_literal() {
+    // #350: the `__cls_wrapb_` wrapper passed a boxed `ptr` for a `Never`-typed (i8 placeholder)
+    // callback param, which the LLVM verifier rejects in unoptimised builds.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_noopt_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_noopt_{}", id));
+    fs::write(
+        &src_path,
+        "import { print } from \"std/io\"\nimport { some, every } from \"std/iter\"\n\
+         print(\"${some([], x => true)}\")\nprint(\"${every([], x => false)}\")\n",
+    )
+    .unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "LIN_NO_OPT build failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin_path).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), vec!["false", "true"]);
+}
+
+// A union key with an orderable member (`Int64 | Error` from std/time `parse`) is accepted.
+#[test]
+fn test_sortby_accepts_value_or_error_key() {
+    let out = run(r#"import { print } from "std/io"
+import { sortBy } from "std/array"
+import { parse } from "std/time"
+print(["2020", "2019", "2021"].sortBy(s => parse(s, "%Y")))
+"#);
+    assert_eq!(out, vec![r#"["2019", "2020", "2021"]"#]);
+}
+
+// Orderable keys (boolean, tuple) on monomorphised typed records sort for real.
+#[test]
+fn test_sortby_boolean_and_tuple_keys() {
+    let out = run(r#"import { print } from "std/io"
+import { sortBy } from "std/array"
+import { map } from "std/iter"
+type P = { "first": String, "last": String, "on": Boolean }
+val ps: P[] = [
+  { "first": "Zed", "last": "Smith", "on": true },
+  { "first": "Ann", "last": "Smith", "on": false },
+  { "first": "Bob", "last": "Jones", "on": true }
+]
+print(ps.sortBy(p => p["on"]).map(p => p["first"]))
+print(ps.sortBy(p => [p["last"], p["first"]]).map(p => p["first"]))
+"#);
+    assert_eq!(out, vec![r#"["Ann", "Zed", "Bob"]"#, r#"["Bob", "Ann", "Zed"]"#]);
+}
+
+// ADR-010: a `String` read at the literal union it was narrowed to is boxed with its own reference
+// to the string. Stored into arrays (borrowed param, split elements, flatMap) it must not alias the
+// caller's string: this double-freed ("refcount underflow") before the read took a reference.
+#[test]
+fn test_is_literal_narrowed_string_stored_in_arrays() {
+    let out = run(r#"
+import { print } from "std/io"
+import { split } from "std/string"
+import { map, flatMap } from "std/iter"
+import { compact } from "std/array"
+type StopId = "r" | "o" | "y" | "g" | "b" | "v"
+val one = (c: String): StopId[] =>
+  match c
+    is StopId => [c]
+    else => []
+val viaFlat = (s: String): StopId[] => s.split("").flatMap(one)
+val viaLambda = (s: String): StopId[] =>
+  s.split("").flatMap(c =>
+    match c
+      is StopId => [c]
+      else => []
+  )
+val viaCompact = (s: String): StopId[] =>
+  s.split("").map(c =>
+    match c
+      is StopId => c
+      else => null
+  ).compact()
+val target: StopId[] = "roygbx".split("").map(c =>
+  match c
+    is StopId => c
+    else => null
+).compact()
+print(viaFlat("rox"))
+print(viaLambda("goxv"))
+print(viaCompact("byx"))
+print(target)
+"#);
+    assert_eq!(out, vec!["[\"r\", \"o\"]", "[\"g\", \"o\", \"v\"]", "[\"b\", \"y\"]", "[\"r\", \"o\", \"y\", \"g\", \"b\"]"]);
+}
+
+// `T[].fromJson(v)` / `fromJson(T[], v)`: an array type expression as the fromJson target.
+#[test]
+fn test_from_json_array_type_receiver() {
+    let out = run(r#"
+import { print } from "std/io"
+import { split } from "std/string"
+type StopId = "r" | "o" | "y"
+type Pt = { "x": Int32 }
+print(StopId[].fromJson("roy".split("")))
+print(StopId[].fromJson(["r", "x"]) is Error)
+print(fromJson(StopId[], ["o"]))
+print((Int32 | Null)[].fromJson([1, null]))
+print(Int32[][].fromJson([[1], [2, 3]]))
+print(("a" | "b")[].fromJson(["b"]))
+print(Pt[].fromJson([{ "x": 1 }]))
+val xs = [10, 20]
+print(xs[1])
+val e: Int32[] = []
+print(e)
+"#);
+    assert_eq!(
+        out,
+        vec!["[\"r\", \"o\", \"y\"]", "true", "[\"o\"]", "[1, null]", "[[1], [2, 3]]", "[\"b\"]", "[{\"x\": 1}]", "20", "[]"]
+    );
+}
+
+#[test]
+fn test_from_json_array_type_receiver_errors_and_fmt() {
+    let err = run_expect_err("type S = \"a\"\nval t = S[]\n");
+    assert!(err.contains("is an array type, not a value"), "{err}");
+    let err = run_expect_err("val t = Nope[].fromJson([1])\n");
+    assert!(err.contains("Nope"), "{err}");
+    // The formatter round-trips the type-receiver form, incl. a parenthesised union element.
+    let src = "val a = StopId[].fromJson(x)\nval b = (Int32 | Null)[].fromJson(x)\nval c = fromJson(S[][], x)\n";
+    assert_eq!(fmt(src), src);
+}
+
+// An unknown name in an inline `fromJson` array type is reported at that name, not at the `|`.
+#[test]
+fn test_from_json_array_type_unknown_member_span() {
+    let err = run_expect_err("val v: AnyVal = [1]\nval t = (Nope | Int32)[].fromJson(v)\n");
+    assert!(err.contains("Unknown type 'Nope'"), "{err}");
+    assert!(err.contains(":2:10"), "error should point at `Nope` (col 10): {err}");
+}
+
+/// #529 round 5: `v[i]` on an `AnyVal` takes an inline array fast path (`lin_array_get_tagged`) and
+/// keeps `lin_union_get_int`'s semantics for every other case: a map/record key lookup, `Null` for a
+/// scalar, and a fault for a negative or out-of-range array index. An `AnyVal` key into a typed array
+/// is checked too.
+#[test]
+fn test_anyval_integer_index_fast_path_keeps_the_dynamic_semantics() {
+    let pre = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nimport { for } from \"std/iter\"\nval run = (x: AnyVal, i: Int32) => print(toString(x[i]))\n";
+    let ok = format!("{pre}run([10, 20, 30], 1)\nrun({{ \"1\": \"m\" }}, 1)\nrun(5, 0)\nrun(null, 0)\nval each = (adj: AnyVal) => adj[0].for(e => print(toString(e[\"to\"])))\neach([[{{ \"to\": 1 }}, {{ \"to\": 2 }}]])\n");
+    assert_eq!(run(&ok), vec!["20", "m", "null", "null", "1", "2"]);
+    let oob = run_expecting_fault(&format!("{pre}run([10, 20, 30], 7)\n"));
+    assert!(oob.contains("out of bounds"), "{oob}");
+    let neg = run_expecting_fault(&format!("{pre}run([10, 20, 30], -1)\n"));
+    assert!(neg.contains("out of bounds"), "{neg}");
+    let key = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nimport { set } from \"std/array\"\nval xs: Int32[] = [1, 2, 3]\nval run = (j: AnyVal) =>\n  val k = j[\"k\"]\n  set(xs, k, 9)\n  print(toString(xs))\n";
+    assert_eq!(run(&format!("{key}run({{ \"k\": 1 }})\n")), vec!["[1, 9, 3]"]);
+    let wrong = run_expecting_fault(&format!("{key}run({{ \"k\": \"s\" }})\n"));
+    assert!(wrong.contains("AnyVal value used as Int32 is String"), "{wrong}");
+    // A read with a wrong-kind key faults on the key, not on its payload read as a huge index.
+    let get = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\nval xs: Int32[] = [1, 2, 3]\nval run = (j: AnyVal) =>\n  val k = j[\"k\"]\n  print(toString(xs[k]))\n";
+    assert_eq!(run(&format!("{get}run({{ \"k\": 2 }})\n")), vec!["3"]);
+    let wrong_get = run_expecting_fault(&format!("{get}run({{ \"k\": \"s\" }})\n"));
+    assert!(wrong_get.contains("AnyVal value used as Int32 is String"), "{wrong_get}");
+}
+
+/// #546 review: `redundant_read` must not CSE a flat `Int32 | Null` map read and a boxed read of the same key into a
+/// `Copy` (the flat decision is made before the pass; a `Copy` joins two temps of one representation).
+#[test]
+fn test_redundant_read_keeps_a_flat_and_a_boxed_read_of_one_key_apart() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (m: { String: Int32 }): String =>
+  val a = m["x"]
+  val b = m["x"]
+  val s = if a == null then "n" else "y"
+  "${s}${b.toString()}"
+print(f({ "x": 5 }))
+"#;
+    assert_eq!(run(src), vec!["y5"]);
+    assert_eq!(run_rc_exact(src), vec!["y5"]);
+}
+
+// #502: an array-pattern element binding the arm never reads (`_`, or an unused `x`) was fetched,
+// released, and then read by a dead alias `Bind` (a read after release under the exact verifier).
+// The element binding now names the fetch directly, like an object-field binding.
+#[test]
+fn test_unused_array_pattern_element_binding_is_released_after_its_fetch() {
+    let output = run_rc_exact(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (c: AnyVal): String =>
+  match c
+    is [_] => "one"
+    is [x, _] => "two"
+    is [_, y, z] => toString(y)
+    else => "rest"
+print(f([1]))
+print(f([1, 2]))
+print(f([1, 2, 3]))
+print(f("s"))
+"#);
+    assert_eq!(output, vec!["one", "two", "2", "rest"]);
+}
+
+#[test]
+fn test_empty_array_literal_adopts_flat_declared_type() {
+    let output = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { range, for, map } from "std/iter"
+
+type R = { "xs": Int32[] }
+val lam = (): Int32[] => []
+val lamF = (): Float64[] => []
+val lam64 = (): Int64[] => []
+val lam8 = (): UInt8[] => []
+val named = (): Int32[] =>
+  []
+val viaIf = (b: Boolean): Int32[] => if b then [] else [1]
+val viaMatch = (n: Int32): Int32[] =>
+  match n
+    is 0 => []
+    else => [n]
+val fill = (a: Int32[]): Int32 =>
+  range(0, 20).for(i => a.push(i))
+  a[19]
+val r: R = { "xs": [] }
+val fillF = (a: Float64[]): Float64 =>
+  range(0, 20).for(i => a.push(i * 1.0))
+  a[19]
+val call = (f: () => Int32[]): Int32[] => f()
+val call2 = (f: (Boolean) => Int32[]): Int32[] => f(true)
+val callF = (f: () => Float64[]): Float64[] => f()
+val callF2 = (f: (Boolean) => Float64[]): Float64[] => f(true)
+val mk = (): Int32[] => []
+val mkF = (): Float64[] => []
+val blockTail = (): Int32[] =>
+  val x = 1
+  mk()
+val blockTailF = (): Float64[] =>
+  val x = 1
+  mkF()
+
+print(fill(lam()))
+val f = lamF()
+range(0, 20).for(i => f.push(i * 1.0))
+print(f[19])
+val l = lam64()
+range(0, 20).for(i => l.push(i))
+print(l[19])
+val b = lam8()
+range(0, 20).for(i => b.push(7))
+print(b[19])
+print(fill(named()))
+print(fill(viaIf(true)))
+print(fill(viaMatch(0)))
+print(fill([]))
+print(fill(r["xs"]))
+print(call(() => []).fill())
+print(call2(flag => if flag then [] else [1]).fill())
+val arrs: Int32[][] = range(0, 2).map(i => [])
+print(fill(arrs[0]))
+print(callF(() => []).fillF())
+print(callF2(flag => if flag then [] else [1.0]).fillF())
+val arrsF: Float64[][] = range(0, 2).map(i => [])
+print(fillF(arrsF[0]))
+print(fill(blockTail()))
+print(fillF(blockTailF()))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "19", "19.0", "19", "7", "19", "19", "19", "19", "19", "19", "19", "19", "19.0", "19.0", "19.0",
+            "19", "19.0"
+        ]
+    );
+}
+
+#[test]
+fn test_array_index_must_be_integer_891() {
+    for src in [
+        "val a = [[1, 2], [3, 4]]\nval i = [0, 1]\nval z = a[i]\n",
+        "import { every } from \"std/iter\"\nval cells = [[1, 2], [3, 4]]\nval pairs = [[0, 1], [1, 0]]\nval r = pairs.every((y, x) => cells[y][x] == 1)\n",
+        "val a = [1, 2, 3]\nval f: Float64 = 1.0\nval z = a[f]\n",
+        "val a: Int32[] | Null = [1, 2, 3]\nval z = a[\"x\"]\n",
+        "var a = [1, 2, 3]\nval i = [0, 1]\na[i] = 5\n",
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains("array index must be an integer"), "got: {err} for {src}");
+    }
+}
+
+#[test]
+fn test_array_index_accepts_integer_like_keys_891() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Day = 0 | 1 | 2
+val a = [10, 20, 30]
+val i32: Int32 = 1
+val i64: Int64 = 2
+val u8: UInt8 = 0
+val d: Day = 1
+val m: { String: Int32 } = { "k": 5 }
+val k = "k"
+val any: AnyVal = { "n": 2 }
+print(toString(a[i32] + a[i64] + a[u8] + a[d] + (m[k] ?? 0) + a[any["n"]]))
+"#);
+    assert_eq!(out, vec!["115"]);
+}
+
+#[test]
+fn test_range_step_zero_faults_in_reduce() {
+    let err = run_expecting_fault(&range_step_zero_src("print(range(0, 3, zero()).reduce(0, (a, i) => a + i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_step_zero_faults_in_materialised_array() {
+    let err = run_expecting_fault(&range_step_zero_src("val r = range(0, 3, zero())\nprint(length(r))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_step_zero_faults_in_fused_for() {
+    let err = run_expecting_fault(&range_step_zero_src("range(0, 3, zero()).for(i => print(i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_step_zero_faults_in_fused_for_even_when_empty() {
+    let err = run_expecting_fault(&range_step_zero_src("range(5, 0, zero()).for(i => print(i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_literal_step_zero_faults() {
+    let err = run_expecting_fault(&range_step_zero_src("range(0, 3, 0).for(i => print(i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+    let err = run_expecting_fault(&range_step_zero_src("print(range(0, 3, 0).map(i => i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+#[test]
+fn test_range_nonzero_steps_still_work() {
+    let src = range_step_zero_src(
+        r#"val neg = zero() - 1
+val pos = zero() + 2
+range(5, 0, neg).for(i => print(i))
+print(range(0, 7, pos).map(i => i))
+print(range(3, 0, -1).reduce(0, (a, i) => a + i))
+range(0, 5, 2).for(i => print(i))"#,
+    );
+    assert_eq!(
+        run(&src),
+        vec!["5", "4", "3", "2", "1", "[0, 2, 4, 6]", "6", "0", "2", "4"]
+    );
+}
