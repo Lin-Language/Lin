@@ -380,6 +380,7 @@ impl Checker {
                                     ty: ty.clone(),
                                     is_var: false,
                                     closure_var: captured,
+                                    imported_from: None,
                                 },
                             );
                         }
@@ -503,6 +504,7 @@ impl Checker {
                                 ty: b.ty.clone(),
                                 is_var: false,
                                 imported_from: Some(path.clone()),
+                                closure_var: None,
                             },
                         );
                     }
@@ -591,6 +593,7 @@ impl Checker {
                         ty: h.ty.clone(),
                         is_var: h.is_var,
                         imported_from: h.imported_from.clone(),
+                        closure_var: h.closure_var.clone(),
                     },
                 )
             })

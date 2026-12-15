@@ -4435,7 +4435,9 @@ fn test_thread_thunks_reject_stream_pipeline_stage_state_788() {
     }
     let out = run(&format!("{head}val p = readStream(\"/dev/null\").lines().map(l => offset + 1).promise()\nprint(await(p))\n"));
     assert_eq!(out, vec!["null"]);
+}
 
+#[test]
 fn test_thread_global_check_holes_788() {
     let pre = "import { print } from \"std/io\"\nimport { map, range } from \"std/iter\"\nimport { async as go, async, await, parallel } from \"std/async\"\n";
     let cases = [
