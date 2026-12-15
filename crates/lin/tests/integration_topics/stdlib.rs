@@ -259,18 +259,6 @@ print(toString(last_len))
 }
 
 #[test]
-fn test_stdlib_imports() {
-    let output = run(r#"
-import { trim, toUpper } from "std/string"
-import { print } from "std/io"
-
-val cleaned = "  hello  ".trim().toUpper()
-print(cleaned)
-"#);
-    assert_eq!(output, vec!["HELLO"]);
-}
-
-#[test]
 fn test_dynamic_json_arith_missing_key_faults_cleanly() {
     // RAPTOR #5: dynamic `AnyVal` arithmetic on a missing object key (which reads as Null)
     // must route through the null-safe tagged-arith runtime path and produce a CLEAN runtime
@@ -321,61 +309,6 @@ run()
 }
 
 #[test]
-fn test_negative_literals() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val x = -5
-print(toString(x))
-val f = (a: Int32, b: Int32): Int32 => a + b
-val y = f(-5, 10 - 3)
-print(toString(y))
-"#);
-    assert_eq!(output, vec!["-5", "2"]);
-}
-
-// Regression: arithmetic on two BOXED (AnyVal/union) operands — e.g. Float64 fields
-// destructured from an object by a `has` pattern — dispatched on a hardcoded Int32
-// unbox, so `3.0 * 4.0` reinterpreted the float bits as an integer and returned 0.
-// Codegen now routes boxed-operand Add/Sub/Mul/Div/Mod through lin_tagged_arith,
-// which dispatches on the runtime tag (float result if either operand is a float).
-#[test]
-fn test_boxed_json_float_arithmetic() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val o: AnyVal = { "a": 3.0, "b": 4.0 }
-val mul = match o
-  has { a, b } => a * b
-  else => -1.0
-val add = match o
-  has { a, b } => a + b
-  else => -1.0
-val div = match o
-  has { a, b } => a / b
-  else => -1.0
-print(toString(mul))
-print(toString(add))
-print(toString(div))
-
-// Integer operands still use the integer path.
-val oi: AnyVal = { "a": 3, "b": 4 }
-val imul = match oi
-  has { a, b } => a * b
-  else => -1
-print(toString(imul))
-
-// Mixed int/float widens to float.
-val om: AnyVal = { "a": 3, "b": 4.0 }
-val mmul = match om
-  has { a, b } => a * b
-  else => -1.0
-print(toString(mmul))
-"#);
-    assert_eq!(output, vec!["12.0", "7.0", "0.75", "12", "12.0"]);
-}
-
-#[test]
 fn test_dynamic_json_arith_missing_key_faults() {
     // #5: dynamic `AnyVal` arithmetic where an operand is a missing object key. The key reads
     // as `Null` at runtime; the static path already rejects `Int32 + Null`, but two boxed
@@ -414,53 +347,6 @@ run()
     let stdout = String::from_utf8_lossy(&run_out.stdout);
     assert!(stdout.trim().is_empty(),
         "must not silently produce a numeric result before faulting, got stdout:\n{}", stdout);
-}
-
-#[test]
-fn test_dynamic_json_arith_present_keys_still_works() {
-    // The fault must be narrow: arithmetic over two PRESENT numeric AnyVal keys is unaffected.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val run = (): Null =>
-  val obj: AnyVal = { "a": 5, "b": 3 }
-  print(toString(obj["a"] + obj["b"]))
-  print(toString(obj["a"] * obj["b"]))
-run()
-"#);
-    assert_eq!(output, vec!["8", "15"]);
-}
-
-#[test]
-fn test_float_literal_adopts_float32_context() {
-    // A suffixless float literal defaults to Float64, but when the expected/context type is
-    // precisely Float32 it must adopt Float32 — mirroring how a suffixless integer literal
-    // adapts to Int8/UInt8/etc. Previously the checker rejected `val x: Float32 = 0.5` with
-    // "Expected type Float32, got Float64", which then cascaded to "Undefined variable 'x'".
-    // Exercises val-binding, array-literal element, function arg, and function return contexts.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-// (1) val binding context.
-val x: Float32 = 0.5
-print(toString(x))                 // 0.5
-
-// (2) Array-literal element context (Float32[]).
-val xs: Float32[] = [0.5, 0.25]
-print(toString(xs))                // [0.5, 0.25]
-
-// (3) Function argument context: a bare float literal into a Float32 parameter.
-val takesF32 = (v: Float32): Float32 => v
-print(toString(takesF32(0.75)))    // 0.75
-
-// (4) Function return context: a bare float literal body declared Float32.
-val g = (): Float32 => 0.125
-print(toString(g()))               // 0.125
-
-// A bare literal with no Float32 context still defaults to Float64.
-val d = 0.5
-print(toString(d))                 // 0.5
-"#);
-    assert_eq!(output, vec!["0.5", "[0.5, 0.25]", "0.75", "0.125", "0.5"]);
 }
 
 #[test]
@@ -656,66 +542,6 @@ fn test_missing_stdlib_import_gives_module_not_found_with_suggestion() {
 }
 
 #[test]
-fn test_iter_builtin() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { iter } from "std/iter"
-import { for } from "std/iter"
-
-val myIter = iter(
-  () => 0,
-  i => i < 3,
-  i => i + 1,
-  i => i * 10
-)
-myIter.for(x => print(toString(x)))
-"#);
-    assert_eq!(output, vec!["0", "10", "20"]);
-}
-
-// ADR-012: an empty literal WITH contextual evidence still works — an annotation on the binding,
-// a typed function parameter (argument position), and a typed function return are all evidence.
-#[test]
-fn test_empty_literal_with_context_still_works() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { length } from "std/array"
-
-// annotation on the binding
-val a: Int32[] = []
-// annotation on a map binding
-val m: { String: Int32 } = {}
-// argument position: the typed param supplies the element type
-val sized = (xs: Int32[]): Int32 => length(xs)
-// return position: the declared return supplies the element type
-val mkEmpty = (): Int32[] => []
-print(toString(length(a)))
-print(toString(length(m)))
-print(toString(sized([])))
-print(toString(length(mkEmpty())))
-"#);
-    assert_eq!(output, vec!["0", "0", "0", "0"]);
-}
-
-// A multiline JSON object literal passed as an argument is delimited by `{`/`}`/`,`, NOT by the
-// offside column. The column guard must not fire inside a literal (literals have their own
-// parser). Sanity that the offside change didn't disturb ADR-001 multiline literals in parens.
-#[test]
-fn test_multiline_json_literal_in_parens_unaffected() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val show = (o): Null =>
-  print(toString(o["a"] + o["b"]))
-show({
-  "a": 1,
-  "b": 2
-})
-"#);
-    assert_eq!(output, vec!["3"]);
-}
-
-#[test]
 fn test_stdlib_unified_accessors_at_and_get() {
     // The unified defaulted accessors (`std/object.get`, `std/array.at`) over the cross-module
     // monomorphization path. Both take an INDEPENDENT default-type param `D` and return `T | D`;
@@ -740,37 +566,6 @@ print(toString([10, 20, 30].at(-1, -1)))
 print(toString([10, 20, 30].at(-9, 99)))
 "#);
     assert_eq!(output, vec!["8", "6", "20", "-1", "30", "99"]);
-}
-
-#[test]
-fn test_at_omitted_default_runtime_t_or_null() {
-    // The omitted-default runtime path: `at(arr, i)` => `T | Null`, with the value present
-    // in-bounds and `null` out-of-bounds, over both Int32[] and String[].
-    let output = run(r#"import { at } from "std/array"
-import { print } from "std/io"
-import { toString } from "std/string"
-
-val ints: Int32[] = [10, 20, 30]
-val hit = ints.at(1)
-match hit
-  is Null => print("int-null")
-  else => print(toString(hit))
-val miss = ints.at(9)
-match miss
-  is Null => print("int-null")
-  else => print("int-value")
-
-val strs: String[] = ["a", "b"]
-val shit = strs.at(0)
-match shit
-  is Null => print("str-null")
-  else => print(shit)
-val smiss = strs.at(9)
-match smiss
-  is Null => print("str-null")
-  else => print("str-value")
-"#);
-    assert_eq!(output, vec!["20", "int-null", "a", "str-null"]);
 }
 
 #[test]
@@ -1505,30 +1300,6 @@ print(show(fetchWith(url, {{ "headers": {{ "X-Spaced": "a b\tc" }} }})))
 }
 
 #[test]
-fn test_i64_suffix_preserves_large_literal() {
-    // An `i64` suffix pins the literal to Int64 (spec §2.6), so a value beyond Int32's range
-    // is preserved exactly rather than truncated. (The suffix used to be lexed then discarded.)
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-print(toString(1705314600000i64))
-val x = 1705314600000i64
-print(toString(x + 1i64))
-"#);
-    assert_eq!(out, vec!["1705314600000", "1705314600001"]);
-}
-
-#[test]
-fn test_int64_annotation_preserves_large_literal() {
-    // The annotation route to the same value: `: Int64` gives the literal Int64 context.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val ts: Int64 = 1705314600000
-print(toString(ts))
-"#);
-    assert_eq!(out, vec!["1705314600000"]);
-}
-
-#[test]
 fn test_nonliteral_int32_to_uint8_still_rejected() {
     // A NON-literal Int32 value assigned to UInt8 is still a narrowing error: literal
     // context-typing must not loosen the numeric-compatibility rules for computed values.
@@ -1542,47 +1313,6 @@ print("unreachable")
         "expected a narrowing type error, got:\n{}",
         err
     );
-}
-
-#[test]
-fn test_int32_bitwise_with_literal_unchanged() {
-    // Plain Int32 bitwise arithmetic against literals is unaffected by the small-int rule.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-print(toString(255 & 15))
-print(toString(0x3 << 5 | 0x07))
-"#);
-    assert_eq!(out, vec!["15", "103"]);
-}
-
-#[test]
-fn test_float_is_type_matches_runtime_tag() {
-    // A boxed float in a union must satisfy `is Float64` / `is Float32`. Codegen's tag table
-    // (type_tag_const, used by the `is` check) once mapped Float64 to TAG_FLOAT32 (4) while
-    // box_value tagged it TAG_FLOAT64 (5), so `x is Float64` compared 5 against a value tagged
-    // 4 → always-false dead arm. Both float widths box as TAG_FLOAT64, so both must match.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { toFloat32 } from "std/number"
-
-val mk64 = (b: Boolean): Float64 | String =>
-  match (b)
-    is true => 3.5
-    else => "hi"
-
-print(toString(mk64(true) is Float64))    // true
-print(toString(mk64(false) is Float64))   // false
-
-val mk32 = (b: Boolean): Float32 | String =>
-  match (b)
-    is true => toFloat32(2.5)
-    else => "hi"
-
-print(toString(mk32(true) is Float32))     // true
-print(toString(mk32(false) is Float32))    // false
-"#);
-    assert_eq!(out, vec!["true", "false", "true", "false"]);
 }
 
 // ===========================================================================
@@ -2032,36 +1762,6 @@ val r = greet(j)
         "expected a AnyVal-arg type error, got:\n{}",
         err
     );
-}
-
-#[test]
-fn test_concrete_to_json_still_ok() {
-    // Concrete value -> AnyVal (covariant sink) still compiles.
-    let out = run(r#"import { print } from "std/io"
-val f = (x: AnyVal): AnyVal => x
-val p = { "name": "Bob", "age": 30 }
-print("${f(p)["name"]}")
-"#);
-    assert_eq!(out, vec!["Bob"]);
-}
-
-// ── singleton string-literal types (ADR-010) ──────────────────────────────────
-
-#[test]
-fn test_literal_type_good_assignment() {
-    // A discriminated tagged-union value with the correct literal tag is accepted, and the
-    // match/has arms discriminate at runtime.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
-val r: Result<Int32, String> = { "type": "success", "value": 7 }
-val msg = match r
-  has { "type": "success", value } => "ok ${toString(value)}"
-  has { "type": "failure", error } => "err ${error}"
-  else => "?"
-print(msg)
-"#);
-    assert_eq!(out, vec!["ok 7"]);
 }
 
 #[test]
@@ -2567,36 +2267,6 @@ print("count=${toString(length(args()))}")
 }
 
 #[test]
-fn test_int64_return_width_literal() {
-    // Regression: a suffixless integer literal returned from an `Int64`-declared function — bare,
-    // or in an `if`/`match`/block tail — must adopt the declared width (Int64), not the Int32
-    // literal default. The checker accepted the widening but codegen emitted an `i32` value into
-    // an `i64`-returning function ("ret i32 … i64" / invalid IR). Covers the bare-literal, the
-    // nested-if (the std/time daysInMonth shape), and a block-tail form.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val bare = (): Int64 => 28
-
-val nestedIf = (y: Int64, m: Int64): Int64 =>
-  if m == 2 then
-    if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 then 29 else 28
-  else if m == 4 || m == 6 || m == 9 || m == 11 then 30 else 31
-
-val blockTail = (n: Int64): Int64 =>
-  val doubled = n * 2
-  doubled + 1
-
-print(toString(bare()))
-print(toString(nestedIf(2024, 2)))
-print(toString(nestedIf(2023, 2)))
-print(toString(nestedIf(2024, 1)))
-print(toString(blockTail(10)))
-"#);
-    assert_eq!(output, vec!["28", "29", "28", "31", "21"]);
-}
-
-#[test]
 fn test_coalesce_empty_literal_refines_to_stripped_type() {
     // `m[k] ?? {}` where m's value type is itself a map/record should refine `{}` to that value
     // type, not produce a `ValueType | {}` union. Regression for the case where `infer_coalesce`
@@ -2921,18 +2591,6 @@ print(v2)
     assert_eq!(out, vec![r#"{"k": 1}"#, r#"{"k": 1.0}"#]);
 }
 
-/// #246: a bare float literal default collapses into `Float32`.
-#[test]
-fn test_coalesce_float_literal_default_collapses_to_float32() {
-    let out = run(r#"import { print } from "std/io"
-val h: Float32 | Null = null
-print((h ?? 0.0) + 1)
-val m: { String: Float32 } = { "k": 3 }
-print((m["k"] ?? 0.0) / 2)
-"#);
-    assert_eq!(out, vec!["1.0", "1.5"]);
-}
-
 #[test]
 fn test_literal_compare_fallback_operand_shapes_balance() {
     // #677 review: a literal compared against sum-node / nullable-record / plain-string operands and
@@ -2980,22 +2638,6 @@ print(nullableKind(null))
 print(plain("error", null))
 "#);
     assert_eq!(output, vec!["14843393", "1", "3", "2", "none", "101"]);
-}
-
-/// #277: the decode error's `path` is readable (documented route: view the narrowed `Error` as `AnyVal`).
-#[test]
-fn test_from_json_error_path_readable() {
-    let output = run(r#"import { print } from "std/io"
-import { fromJson } from "std/json"
-type P = { "x": Int32 }
-val r = P.fromJson({ "x": "no" })
-match r
-  is Error =>
-    val raw: AnyVal = r
-    print(raw["path"])
-  else => print("ok")
-"#);
-    assert_eq!(output, vec!["$.x"]);
 }
 
 /// A scalar-accumulator `reduce` whose body returns the (boxed) element: the element box is released
@@ -3118,38 +2760,6 @@ val f = (c: String): StopId | Null =>
     else => null
 "#);
     assert!(err.contains("Expected type"), "{err}");
-}
-
-// ADR-010: `is <int literal type>` on an `Int64` / `UInt8` / `AnyVal` place tests by value but
-// does not narrow (the literal is an `Int32` at runtime); the matched arm keeps the place's own
-// type, as `if` does, instead of retyping a raw scalar slot as a boxed union.
-#[test]
-fn test_is_int_literal_type_on_non_int32_place_keeps_its_type() {
-    let out = run(r#"
-import { print } from "std/io"
-import { toString } from "std/string"
-type Port = 80 | 443
-type Mode = "a" | "b"
-val show64 = (a: Int64): String => match a
-  is Port => "port ${toString(a + 1)}"
-  else => "other ${a}"
-val show8 = (b: UInt8): String => match b
-  is Port => "port ${toString(b)}"
-  else => "other ${b}"
-val showAny = (v: AnyVal): String => match v
-  is Port => "port ${toString(v)}"
-  is Mode => "mode ${toString(v)}"
-  else => "other ${toString(v)}"
-print(show64(80))
-print(show64(81))
-print(show8(80))
-print(show8(7))
-print(showAny(443))
-print(showAny("b"))
-print(showAny(7))
-print(showAny("c"))
-"#);
-    assert_eq!(out, vec!["port 81", "other 81", "port 80", "other 7", "port 443", "mode b", "other 7", "other c"]);
 }
 
 // ADR-040: `is Worker` / `is ThreadPool` are real runtime tests that tell the handle kinds apart.
@@ -3308,4 +2918,326 @@ val parseP = (s: String): P | Error =>
     assert!(err.contains("must be the literal \"error\""), "{err}");
     let err = run_expect_err("val e: Error = { \"type\": \"parse\", \"message\": \"bad\" }\n");
     assert!(err.contains("Expected literal type \"error\", got \"parse\""), "{err}");
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_stdlib_1() {
+    run_cases(&[
+        ("test_stdlib_imports", r####"
+import { trim, toUpper } from "std/string"
+import { print } from "std/io"
+
+val cleaned = "  hello  ".trim().toUpper()
+print(cleaned)
+"####, &["HELLO"]),
+        ("test_negative_literals", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val x = -5
+print(toString(x))
+val f = (a: Int32, b: Int32): Int32 => a + b
+val y = f(-5, 10 - 3)
+print(toString(y))
+"####, &["-5", "2"]),
+        // Regression: arithmetic on two BOXED (AnyVal/union) operands — e.g. Float64 fields
+        // destructured from an object by a `has` pattern — dispatched on a hardcoded Int32
+        // unbox, so `3.0 * 4.0` reinterpreted the float bits as an integer and returned 0.
+        // Codegen now routes boxed-operand Add/Sub/Mul/Div/Mod through lin_tagged_arith,
+        // which dispatches on the runtime tag (float result if either operand is a float).
+        ("test_boxed_json_float_arithmetic", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val o: AnyVal = { "a": 3.0, "b": 4.0 }
+val mul = match o
+  has { a, b } => a * b
+  else => -1.0
+val add = match o
+  has { a, b } => a + b
+  else => -1.0
+val div = match o
+  has { a, b } => a / b
+  else => -1.0
+print(toString(mul))
+print(toString(add))
+print(toString(div))
+
+// Integer operands still use the integer path.
+val oi: AnyVal = { "a": 3, "b": 4 }
+val imul = match oi
+  has { a, b } => a * b
+  else => -1
+print(toString(imul))
+
+// Mixed int/float widens to float.
+val om: AnyVal = { "a": 3, "b": 4.0 }
+val mmul = match om
+  has { a, b } => a * b
+  else => -1.0
+print(toString(mmul))
+"####, &["12.0", "7.0", "0.75", "12", "12.0"]),
+        // The fault must be narrow: arithmetic over two PRESENT numeric AnyVal keys is unaffected.
+        ("test_dynamic_json_arith_present_keys_still_works", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val run = (): Null =>
+  val obj: AnyVal = { "a": 5, "b": 3 }
+  print(toString(obj["a"] + obj["b"]))
+  print(toString(obj["a"] * obj["b"]))
+run()
+"####, &["8", "15"]),
+        // The omitted-default runtime path: `at(arr, i)` => `T | Null`, with the value present
+        // in-bounds and `null` out-of-bounds, over both Int32[] and String[].
+        ("test_at_omitted_default_runtime_t_or_null", r####"import { at } from "std/array"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+val ints: Int32[] = [10, 20, 30]
+val hit = ints.at(1)
+match hit
+  is Null => print("int-null")
+  else => print(toString(hit))
+val miss = ints.at(9)
+match miss
+  is Null => print("int-null")
+  else => print("int-value")
+
+val strs: String[] = ["a", "b"]
+val shit = strs.at(0)
+match shit
+  is Null => print("str-null")
+  else => print(shit)
+val smiss = strs.at(9)
+match smiss
+  is Null => print("str-null")
+  else => print("str-value")
+"####, &["20", "int-null", "a", "str-null"]),
+        // The annotation route to the same value: `: Int64` gives the literal Int64 context.
+        ("test_int64_annotation_preserves_large_literal", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val ts: Int64 = 1705314600000
+print(toString(ts))
+"####, &["1705314600000"]),
+        // Plain Int32 bitwise arithmetic against literals is unaffected by the small-int rule.
+        ("test_int32_bitwise_with_literal_unchanged", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString(255 & 15))
+print(toString(0x3 << 5 | 0x07))
+"####, &["15", "103"]),
+        // A boxed float in a union must satisfy `is Float64` / `is Float32`. Codegen's tag table
+        // (type_tag_const, used by the `is` check) once mapped Float64 to TAG_FLOAT32 (4) while
+        // box_value tagged it TAG_FLOAT64 (5), so `x is Float64` compared 5 against a value tagged
+        // 4 → always-false dead arm. Both float widths box as TAG_FLOAT64, so both must match.
+        ("test_float_is_type_matches_runtime_tag", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { toFloat32 } from "std/number"
+
+val mk64 = (b: Boolean): Float64 | String =>
+  match (b)
+    is true => 3.5
+    else => "hi"
+
+print(toString(mk64(true) is Float64))    // true
+print(toString(mk64(false) is Float64))   // false
+
+val mk32 = (b: Boolean): Float32 | String =>
+  match (b)
+    is true => toFloat32(2.5)
+    else => "hi"
+
+print(toString(mk32(true) is Float32))     // true
+print(toString(mk32(false) is Float32))    // false
+"####, &["true", "false", "true", "false"]),
+        // ── singleton string-literal types (ADR-010) ──────────────────────────────────
+        // A discriminated tagged-union value with the correct literal tag is accepted, and the
+        // match/has arms discriminate at runtime.
+        ("test_literal_type_good_assignment", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+val r: Result<Int32, String> = { "type": "success", "value": 7 }
+val msg = match r
+  has { "type": "success", value } => "ok ${toString(value)}"
+  has { "type": "failure", error } => "err ${error}"
+  else => "?"
+print(msg)
+"####, &["ok 7"]),
+        // #246: a bare float literal default collapses into `Float32`.
+        ("test_coalesce_float_literal_default_collapses_to_float32", r####"import { print } from "std/io"
+val h: Float32 | Null = null
+print((h ?? 0.0) + 1)
+val m: { String: Float32 } = { "k": 3 }
+print((m["k"] ?? 0.0) / 2)
+"####, &["1.0", "1.5"]),
+        // ADR-010: `is <int literal type>` on an `Int64` / `UInt8` / `AnyVal` place tests by value but
+        // does not narrow (the literal is an `Int32` at runtime); the matched arm keeps the place's own
+        // type, as `if` does, instead of retyping a raw scalar slot as a boxed union.
+        ("test_is_int_literal_type_on_non_int32_place_keeps_its_type", r####"
+import { print } from "std/io"
+import { toString } from "std/string"
+type Port = 80 | 443
+type Mode = "a" | "b"
+val show64 = (a: Int64): String => match a
+  is Port => "port ${toString(a + 1)}"
+  else => "other ${a}"
+val show8 = (b: UInt8): String => match b
+  is Port => "port ${toString(b)}"
+  else => "other ${b}"
+val showAny = (v: AnyVal): String => match v
+  is Port => "port ${toString(v)}"
+  is Mode => "mode ${toString(v)}"
+  else => "other ${toString(v)}"
+print(show64(80))
+print(show64(81))
+print(show8(80))
+print(show8(7))
+print(showAny(443))
+print(showAny("b"))
+print(showAny(7))
+print(showAny("c"))
+"####, &["port 81", "other 81", "port 80", "other 7", "port 443", "mode b", "other 7", "other c"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_stdlib_2() {
+    run_cases(&[
+        // A suffixless float literal defaults to Float64, but when the expected/context type is
+        // precisely Float32 it must adopt Float32 — mirroring how a suffixless integer literal
+        // adapts to Int8/UInt8/etc. Previously the checker rejected `val x: Float32 = 0.5` with
+        // "Expected type Float32, got Float64", which then cascaded to "Undefined variable 'x'".
+        // Exercises val-binding, array-literal element, function arg, and function return contexts.
+        ("test_float_literal_adopts_float32_context", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+// (1) val binding context.
+val x: Float32 = 0.5
+print(toString(x))                 // 0.5
+
+// (2) Array-literal element context (Float32[]).
+val xs: Float32[] = [0.5, 0.25]
+print(toString(xs))                // [0.5, 0.25]
+
+// (3) Function argument context: a bare float literal into a Float32 parameter.
+val takesF32 = (v: Float32): Float32 => v
+print(toString(takesF32(0.75)))    // 0.75
+
+// (4) Function return context: a bare float literal body declared Float32.
+val g = (): Float32 => 0.125
+print(toString(g()))               // 0.125
+
+// A bare literal with no Float32 context still defaults to Float64.
+val d = 0.5
+print(toString(d))                 // 0.5
+"####, &["0.5", "[0.5, 0.25]", "0.75", "0.125", "0.5"]),
+        // A multiline JSON object literal passed as an argument is delimited by `{`/`}`/`,`, NOT by the
+        // offside column. The column guard must not fire inside a literal (literals have their own
+        // parser). Sanity that the offside change didn't disturb ADR-001 multiline literals in parens.
+        ("test_multiline_json_literal_in_parens_unaffected", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val show = (o): Null =>
+  print(toString(o["a"] + o["b"]))
+show({
+  "a": 1,
+  "b": 2
+})
+"####, &["3"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_stdlib_3() {
+    run_cases(&[
+        ("test_iter_builtin", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { iter } from "std/iter"
+import { for } from "std/iter"
+
+val myIter = iter(
+  () => 0,
+  i => i < 3,
+  i => i + 1,
+  i => i * 10
+)
+myIter.for(x => print(toString(x)))
+"####, &["0", "10", "20"]),
+        // ADR-012: an empty literal WITH contextual evidence still works — an annotation on the binding,
+        // a typed function parameter (argument position), and a typed function return are all evidence.
+        ("test_empty_literal_with_context_still_works", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+// annotation on the binding
+val a: Int32[] = []
+// annotation on a map binding
+val m: { String: Int32 } = {}
+// argument position: the typed param supplies the element type
+val sized = (xs: Int32[]): Int32 => length(xs)
+// return position: the declared return supplies the element type
+val mkEmpty = (): Int32[] => []
+print(toString(length(a)))
+print(toString(length(m)))
+print(toString(sized([])))
+print(toString(length(mkEmpty())))
+"####, &["0", "0", "0", "0"]),
+        // Concrete value -> AnyVal (covariant sink) still compiles.
+        ("test_concrete_to_json_still_ok", r####"import { print } from "std/io"
+val f = (x: AnyVal): AnyVal => x
+val p = { "name": "Bob", "age": 30 }
+print("${f(p)["name"]}")
+"####, &["Bob"]),
+        // #277: the decode error's `path` is readable (documented route: view the narrowed `Error` as `AnyVal`).
+        ("test_from_json_error_path_readable", r####"import { print } from "std/io"
+import { fromJson } from "std/json"
+type P = { "x": Int32 }
+val r = P.fromJson({ "x": "no" })
+match r
+  is Error =>
+    val raw: AnyVal = r
+    print(raw["path"])
+  else => print("ok")
+"####, &["$.x"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_stdlib_4() {
+    run_cases(&[
+        // An `i64` suffix pins the literal to Int64 (spec §2.6), so a value beyond Int32's range
+        // is preserved exactly rather than truncated. (The suffix used to be lexed then discarded.)
+        ("test_i64_suffix_preserves_large_literal", r####"import { print } from "std/io"
+import { toString } from "std/string"
+print(toString(1705314600000i64))
+val x = 1705314600000i64
+print(toString(x + 1i64))
+"####, &["1705314600000", "1705314600001"]),
+        // Regression: a suffixless integer literal returned from an `Int64`-declared function — bare,
+        // or in an `if`/`match`/block tail — must adopt the declared width (Int64), not the Int32
+        // literal default. The checker accepted the widening but codegen emitted an `i32` value into
+        // an `i64`-returning function ("ret i32 … i64" / invalid IR). Covers the bare-literal, the
+        // nested-if (the std/time daysInMonth shape), and a block-tail form.
+        ("test_int64_return_width_literal", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val bare = (): Int64 => 28
+
+val nestedIf = (y: Int64, m: Int64): Int64 =>
+  if m == 2 then
+    if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 then 29 else 28
+  else if m == 4 || m == 6 || m == 9 || m == 11 then 30 else 31
+
+val blockTail = (n: Int64): Int64 =>
+  val doubled = n * 2
+  doubled + 1
+
+print(toString(bare()))
+print(toString(nestedIf(2024, 2)))
+print(toString(nestedIf(2023, 2)))
+print(toString(nestedIf(2024, 1)))
+print(toString(blockTail(10)))
+"####, &["28", "29", "28", "31", "21"]),
+    ]);
 }

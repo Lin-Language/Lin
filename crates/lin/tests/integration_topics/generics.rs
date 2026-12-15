@@ -117,30 +117,6 @@ print(toString(inner([true])))
 }
 
 #[test]
-fn test_later_literal_argument_adopts_the_type_an_earlier_argument_bound() {
-    // `<T>(a: T, b: T)`: a fresh literal after `a` is checked against the `T` that `a` fixed, so it adopts that
-    // type instead of rebinding `T` to its own default (`String`, `Float64`, `Int32[]`).
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { length } from "std/array"
-
-val pick = <T>(a: T, b: T): T => b
-val wrapped = <T>(a: { "v": T }, b: T): T => b
-
-val bytes: UInt8[] = [1, 2]
-val tag: "error" | Null = null
-val half: Float32 = 0.5
-
-print(toString(length(pick(bytes, [7, 8, 9]))))
-print(toString(pick(tag, "error")))
-print(toString(wrapped({ "v": tag }, "error")))
-print(toString(wrapped({ "v": half }, 0.25)))
-print(toString(pick(bytes, [250, 251])[1]))
-"#);
-    assert_eq!(out, vec!["3", "error", "error", "0.25", "251"]);
-}
-
-#[test]
 fn test_incompatible_later_argument_is_still_an_error() {
     let err = run_expect_err(r#"val pick = <T>(a: T, b: T): T => b
 val xs: String[] = ["x"]
@@ -151,28 +127,6 @@ val bad = pick(xs, [1, 2])
 val bad = pick(1, "a")
 "#);
     assert!(err.contains("has type"), "unexpected error: {err}");
-}
-
-#[test]
-fn test_generic_union_param_binds_each_variant_from_a_tagged_union_argument() {
-    // `Result<T, E>` is a union of two records: `E` binds from the failure arm of the argument, so the call result
-    // is fully typed (`E` is `String`, not a free type variable).
-    let out = run(r#"import { print } from "std/io"
-
-type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
-
-val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
-  match r
-    has { "type": "success", value } => { "type": "success", "value": f(value) }
-    has { "type": "failure", error } => { "type": "failure", "error": error }
-
-val id = <T>(x: T): T => x
-val dbl = (n: Int32): Int32 => n * 2
-val r: Result<Int32, String> = { "type": "failure", "error": "boom" }
-val e: String | Null = id(mapOk(r, dbl)["error"])
-print("${e}")
-"#);
-    assert_eq!(out, vec!["boom"]);
 }
 
 // #840: `if n > 0 then n else 300` over a `Number` joined to the literal's Int32, truncating every wider
@@ -228,34 +182,6 @@ print(toString(hl(2.5) + 0.25))
     );
 }
 
-/// A generic function named where the context fixes the function type (an annotated array literal, the
-/// branches of an annotated `if`, an annotated `val`, a call argument that is an array of them) is
-/// instantiated at that type.
-#[test]
-fn test_generic_function_value_is_instantiated_at_the_annotated_context() {
-    let out = run(r##"import { print } from "std/io"
-import { toString } from "std/string"
-import { filter } from "std/iter"
-import { length } from "std/array"
-val isE = <T>(x: T): Boolean =>
-  match x
-    is Error => true
-    else => false
-val isBig = <T>(x: T): Boolean => true
-val q: ((Int32) => Boolean)[] = [isE, isBig]
-print(toString(q[0](1)))
-print(toString(q[1](1)))
-val c = true
-val p: (Int32) => Boolean = if c then isBig else isE
-print(toString(p(2)))
-val r: (String) => Boolean = isBig
-print(toString(r("a")))
-val callAll = (fs: ((Int32) => Boolean)[], n: Int32): Int32 => fs.filter(f => f(n)).length()
-print(toString(callAll([isE, isBig, isBig], 3)))
-"##);
-    assert_eq!(out, vec!["false", "true", "true", "true", "2"]);
-}
-
 #[test]
 fn test_generic_function_value_without_a_fixed_type_is_a_check_error() {
     let prelude = r#"val isE = <T>(x: T): Boolean =>
@@ -291,33 +217,6 @@ val pick = (b: Boolean): (Int32) => Boolean => if b then isBig else isBig
 print(toString(pick(true)(3)))
 "##);
     assert_eq!(out, vec!["true", "true", "true", "true"]);
-}
-
-/// A generic result whose type parameter is fixed only by a later use, by the enclosing return type, or not
-/// needed at all builds and runs (so `check` must not reject it).
-#[test]
-fn test_generic_call_result_fixed_by_context_is_not_rejected() {
-    let out = run(r##"import { print } from "std/io"
-import { toString } from "std/string"
-import { length } from "std/array"
-val alloc = <T>(n: Int32): T[] => []
-val g = (): Int32[] =>
-  val a = alloc(3)
-  a
-val h = (): Int32 =>
-  val a = alloc(3)
-  length(a)
-val b: Int32[] = alloc(2)
-val outer = <U>(n: Int32): U[] =>
-  val a = alloc(n)
-  a
-val o: Int32[] = outer(2)
-print(toString(g()))
-print(toString(h()))
-print(toString(b))
-print(toString(o))
-"##);
-    assert_eq!(out, vec!["[]", "0", "[]", "[]"]);
 }
 
 // A `Number` function whose branches join the parameter with a literal behaves, at each instantiation, exactly
@@ -540,16 +439,6 @@ fn test_nested_generic_calling_its_enclosing_generic_asan() {
         assert_eq!(out, vec!["4"]);
     }
 }
-fn test_unary_negation_in_generic_function() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val flip = (x: Number) => -x
-print(toString(flip(4)))
-print(toString(flip(1.5)))
-"#);
-    assert_eq!(output, vec!["-4", "-1.5"]);
-}
 
 // Condition-only `while(() => Boolean)` overload: pure-Lin tail-recursive loop over a captured
 // `var`. Verifies: (a) correct output, (b) no stack overflow from the TCO transform (the helper
@@ -604,23 +493,6 @@ run()
 "#);
     // The PRESENT value must be returned, not the default.
     assert_eq!(output, vec!["7", "hi", "true"]);
-}
-
-#[test]
-fn test_is_generic_typevar_if_form() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val genIfT = <T>(v: T | Null, d: T): T =>
-  if v is T then v else d
-
-val run = (): Null =>
-  print(toString(genIfT(42, -1)))
-  print(toString(genIfT("yo", "x")))
-
-run()
-"#);
-    assert_eq!(output, vec!["42", "yo"]);
 }
 
 // `is T` where `T` resolves to a UNION (Int32 | String): the substituted `is <union>`
@@ -761,21 +633,6 @@ s["a"] = 7
 print(toString(ov(s)[0] + values(s)))
 "#);
     assert_eq!(out, vec!["49"]);
-}
-
-#[test]
-fn test_same_named_generic_overloads_get_distinct_specializations() {
-    // ADR-026 review regression: two same-module overloads of one generic, instantiated at the
-    // SAME type args, must mint distinct specialization symbols (they used to collide and codegen
-    // bound one overload's call to the other's body).
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val pick = <T>(a: T[]): T => a[0]
-val pick = <T>(a: T[], i: Int32): T => a[i]
-val xs = [10, 20, 30]
-print(toString(pick(xs) + pick(xs, 2)))
-"#);
-    assert_eq!(out, vec!["40"]);
 }
 
 #[test]
@@ -1087,30 +944,6 @@ g()
 }
 
 #[test]
-fn test_narrowing_anyval_to_a_sum_with_many_fields_and_whole_number_floats() {
-    // #412 review: (1) a variant with more than 8 String fields must project every field correctly
-    // (`lin_map_get` results live in an 8-entry scratch ring, so fields must be consumed one by one);
-    // (2) a whole-number JSON value (`3`, boxed as an integer) is a valid Float field.
-    let output = run(r#"import { print } from "std/io"
-
-type Wide = { "k": "wide", "a": String, "b": String, "c": String, "d": String, "e": String, "f": String, "g": String, "h": String, "i": String, "j": String }
-type Price = { "k": "price", "p": Float64, "q": Float32 }
-type S = Wide | Price
-val w: AnyVal = { "k": "wide", "a": "A", "b": "B", "c": "C", "d": "D", "e": "E", "f": "F", "g": "G", "h": "H", "i": "I", "j": "J" }
-val s: S = w
-match s
-  is Wide => print("${s["a"]}${s["b"]}${s["c"]}${s["d"]}${s["e"]}${s["f"]}${s["g"]}${s["h"]}${s["i"]}${s["j"]}")
-  is Price => print("price")
-val p: AnyVal = { "k": "price", "p": 3, "q": 2 }
-val t: S = p
-match t
-  is Wide => print("wide")
-  is Price => print("${t["p"]} ${t["q"]}")
-"#);
-    assert_eq!(output, vec!["ABCDEFGHIJ", "3.0 2.0"]);
-}
-
-#[test]
 fn test_nested_generics_still_parse() {
     // Regression: `>>` shift detection (two ADJACENT `Gt` tokens in VALUE position) must
     // NOT break nested generic type close `>>` in TYPE position. Generic types are parsed
@@ -1130,59 +963,6 @@ val c: Array<Array<Int32>> = [[1, 2], [3, 4]]
         "nested generics regressed under `>>` shift parsing: {:?}",
         parser.diagnostics.iter().map(|d| d.message.clone()).collect::<Vec<_>>(),
     );
-}
-
-#[test]
-fn test_generic_alias_single_param() {
-    // A user generic type alias `Box<T>` type-checks AND runs end-to-end: the param `T` is
-    // bound while resolving the declaration body, so `Box<Int32>` substitutes correctly.
-    let out = run(r#"import { print } from "std/io"
-type Box<T> = { "value": T }
-val a: Box<Int32> = { "value": 5 }
-print("${a["value"]}")
-"#);
-    assert_eq!(out, vec!["5"]);
-}
-
-#[test]
-fn test_generic_alias_nested_application() {
-    // Nested application `Box<Box<Int32>>`: substitution recurses through the alias body.
-    let out = run(r#"import { print } from "std/io"
-type Box<T> = { "value": T }
-val b: Box<Box<Int32>> = { "value": { "value": 7 } }
-print("${b["value"]["value"]}")
-"#);
-    assert_eq!(out, vec!["7"]);
-}
-
-#[test]
-fn test_generic_alias_multi_param() {
-    // A multi-param alias `Pair<A, B>`: each param resolves independently at the use-site.
-    let out = run(r#"import { print } from "std/io"
-type Pair<A, B> = { "fst": A, "snd": B }
-val p: Pair<Int32, String> = { "fst": 3, "snd": "hi" }
-print("${p["fst"]} ${p["snd"]}")
-"#);
-    assert_eq!(out, vec!["3 hi"]);
-}
-
-#[test]
-fn test_generic_tagged_union_match_has() {
-    // A multi-param GENERIC TAGGED UNION `Result<T, E>` consumed with match/has: substitution
-    // applies inside every union variant, and field-presence narrowing discriminates them.
-    let out = run(r#"import { print } from "std/io"
-type Result<T, E> = { "value": T } | { "error": E }
-val describe = (r: Result<Int32, String>): String =>
-  match r
-    has { "value" } => "ok:${r["value"]}"
-    has { "error" } => "err:${r["error"]}"
-    else => "?"
-val ok: Result<Int32, String> = { "value": 42 }
-val bad: Result<Int32, String> = { "error": "boom" }
-print(describe(ok))
-print(describe(bad))
-"#);
-    assert_eq!(out, vec!["ok:42", "err:boom"]);
 }
 
 #[test]
@@ -1271,86 +1051,6 @@ push(sorted, "s")
     );
 }
 
-// `minBy`/`maxBy`/`sortBy` over an OBJECT array still work as before (the genericization keeps the
-// heterogeneous `[key, item]` pair path sound — pairs built via the raw `lin_map` builtin on the
-// `T` ABI, the sorted result unpacked back into a `T[]` in the generic body).
-#[test]
-fn test_generic_keyed_array_fns_over_objects() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { sortBy, minBy, maxBy } from "std/array"
-val people = [{ "name": "Bob", "age": 30 }, { "name": "Alice", "age": 25 }, { "name": "Cy", "age": 40 }]
-val byName = people.sortBy(p => p["name"])
-print(byName[0]["name"])
-print(byName[2]["name"])
-val youngest = people.minBy(p => p["age"])
-print(toString(youngest["age"]))
-val oldest = people.maxBy(p => p["age"])
-print(toString(oldest["age"]))
-"#);
-    assert_eq!(out, vec!["Alice", "Cy", "25", "40"]);
-}
-
-// A bare integer-LITERAL item adopts the array's element WIDTH (the literal-width inference fix):
-// `b.append(3)` on a `UInt8[]` stays `UInt8[]` (not `Int32[]`), preserving the flat representation.
-#[test]
-fn test_generic_append_literal_width_adopts_element_type() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { append, prepend } from "std/array"
-val b: UInt8[] = [10, 20]
-val r: UInt8[] = b.append(30)
-print(toString(r[2]))
-val p: UInt8[] = b.prepend(5)
-print(toString(p[0]))
-"#);
-    assert_eq!(out, vec!["30", "5"]);
-}
-
-// A generic `push` of a CONCRETE-OBJECT element into a record-typed array (`Field[]`) reads back
-// correctly. The element is materialized into a boxed LinObject for the tagged array (gap #2: a
-// sealed-projected struct must NOT be stored raw under TAG_OBJECT — it crashed at object.rs:195 /
-// a misaligned scalar deref). Covers both an exact-type item and a field-WIDENING item (UInt8 →
-// the Int32 field of Field).
-#[test]
-fn test_generic_push_concrete_object_element_reads_back() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { push } from "std/array"
-import { map } from "std/iter"
-type Field = { "tag": Int32, "bytes": Int32[] }
-val out: Field[] = []
-push(out, { "tag": 5, "bytes": [1, 2, 3] })
-val b: UInt8[] = [7, 8]
-push(out, { "tag": b[0], "bytes": b.map((x: UInt8): Int32 => x) })
-print(toString(out[0]["tag"]))
-print(toString(out[1]["tag"]))
-print(toString(out[1]["bytes"]))
-"#);
-    assert_eq!(out, vec!["5", "7", "[7, 8]"]);
-}
-
-// A generic `push`/`append` of a genuinely-`AnyVal` (dynamic) element into a CONCRETE flat-scalar
-// array monomorphizes DYNAMICALLY (`$AnyVal` → lin_push_dyn coerces the boxed element into the flat
-// slot at runtime), matching the non-generic `push` behaviour. Previously the concrete `push$UInt8`
-// monomorph received a raw boxed AnyVal pointer it box_value'd as a scalar (`zext ptr` codegen error).
-#[test]
-fn test_generic_push_json_element_into_flat_array() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { push, length } from "std/array"
-val appendBytes = (buf: UInt8[], src: AnyVal, i: Int32): Null =>
-  if i < length(src) then
-    push(buf, src[i])
-    appendBytes(buf, src, i + 1)
-val src: AnyVal = [10, 20, 30]
-val buf: UInt8[] = []
-appendBytes(buf, src, 0)
-print(toString(buf))
-"#);
-    assert_eq!(out, vec!["[10, 20, 30]"]);
-}
-
 // TYPE-SOUNDNESS (record field omission via a generic call). Lin records are STRUCTURALLY typed:
 // a value with MORE fields than the type (extras) is assignable (width subtyping), but a value
 // OMITTING a required field is NOT. The previously-open hole: omission slipped through the generic
@@ -1377,25 +1077,6 @@ push(toks, { "kind": "lparen" })
         "push of a record OMITTING the required `text` field must be a type error naming the \
          expected type Token, got: {err}"
     );
-}
-
-// The asymmetric counterpart of the omission rejection: a record with EXTRA fields (width
-// subtyping) MUST still flow through the generic call, and a COMPLETE record obviously must too.
-// This is the whole point of the fix — close omission WITHOUT breaking width-subtyping.
-#[test]
-fn test_generic_push_record_extras_and_complete_accepted() {
-    let out = run(r#"import { print } from "std/io"
-import { push } from "std/array"
-type Token = { "kind": String, "text": String }
-val toks: Token[] = []
-// COMPLETE record: every required field present.
-push(toks, { "kind": "lparen", "text": "(" })
-// EXTRAS (width subtyping): more fields than the type requires.
-push(toks, { "kind": "rparen", "text": ")", "line": 1 })
-print(toks[0]["text"])
-print(toks[1]["text"])
-"#);
-    assert_eq!(out, vec!["(", ")"]);
 }
 
 // REGRESSION GUARD for the omission fix: the legitimate last-wins-clobber case must still work.
@@ -1455,51 +1136,6 @@ print(toString(length(strs)))
     let output = run(&main);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(output, vec!["60", "2"]);
-}
-
-#[test]
-fn test_literal_type_survives_generic_substitution() {
-    // Literal tags survive generic substitution in BOTH orderings of the type params.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
-val a: Result<Int32, String> = { "type": "success", "value": 42 }
-val b: Result<String, Int32> = { "type": "failure", "error": 7 }
-val showA = (r: Result<Int32, String>): String =>
-  match r
-    has { "type": "success", value } => "A ok ${toString(value)}"
-    has { "type": "failure", error } => "A err ${error}"
-    else => "?"
-val showB = (r: Result<String, Int32>): String =>
-  match r
-    has { "type": "success", value } => "B ok ${value}"
-    has { "type": "failure", error } => "B err ${toString(error)}"
-    else => "?"
-print(showA(a))
-print(showB(b))
-"#);
-    assert_eq!(out, vec!["A ok 42", "B err 7"]);
-}
-
-// ---------------------------------------------------------------------------
-// Phase 0: monomorphized generic functions (single-module `identity<T>`).
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_generic_identity_int_string_and_reuse() {
-    // The canonical Phase-0 slice: one generic `val` instantiated at several types in the same
-    // module — Int32 (which must run native, see the IR-proof test below), String, and Bool — with
-    // Int32 used TWICE to exercise specialization de-duplication. (Merged from the former
-    // `int_and_string` + `three_types_and_reuse` tests; the second already subsumed the first.)
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val identity = <T>(x: T): T => x
-print(toString(identity(5)))
-print(toString(identity(42)))
-print(identity("hello"))
-print(toString(identity(true)))
-"#);
-    assert_eq!(out, vec!["5", "42", "hello", "true"]);
 }
 
 #[test]
@@ -1866,25 +1502,6 @@ print(toString(ys[1]))
     assert_eq!(out, vec!["3", "1", "two"]);
 }
 
-// ---------------------------------------------------------------------------
-// Phase 3.5: hardening single-module generics (nested calls, aliasing, budget,
-// type-param hygiene, uninferrable type parameters).
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_generic_nested_call_remonomorphized() {
-    // BUG 1: a generic function whose body calls ANOTHER generic must re-monomorphize the inner
-    // call under the composed substitution. `wrap$Int32` must call the native `id$Int32`, not a
-    // half-generic copy. Previously printed garbage.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val id = <T>(x: T): T => x
-val wrap = <U>(y: U): U => id(y)
-print(toString(wrap(42)))
-"#);
-    assert_eq!(out, vec!["42"]);
-}
-
 #[test]
 fn test_generic_nested_call_is_native_in_ir() {
     // IR proof for BUG 1: wrap$Int32 calls id$Int32 (both native i32), with no half-generic
@@ -1933,94 +1550,6 @@ print(toString(wrap(42)))
         "no half-generic id$T... copy should exist, IR:\n{}", ll);
     assert!(!ll.contains("lin_box_int32(ptr null)"),
         "no lin_box_int32(ptr null) should appear, IR:\n{}", ll);
-}
-
-#[test]
-fn test_generic_aliased_then_called() {
-    // BUG 2: a generic bound to another val (`val f = id`) then called indirectly must
-    // monomorphize, not crash codegen. Previously panicked in boxing.rs.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val id = <T>(x: T): T => x
-val f = id
-print(toString(f(5)))
-"#);
-    assert_eq!(out, vec!["5"]);
-}
-
-#[test]
-fn test_generic_aliased_multiple_types() {
-    // The alias resolves to the underlying generic at EACH call site independently.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val id = <T>(x: T): T => x
-val f = id
-print(toString(f(7)))
-print(f("hi"))
-"#);
-    assert_eq!(out, vec!["7", "hi"]);
-}
-
-#[test]
-fn test_generic_union_typed_arg_monomorphizes() {
-    // Regression: a generic fn whose only use of a type parameter is inside a generic UNION-typed
-    // argument type-checked fine but FAILED at monomorphization ("cannot infer a concrete type for
-    // the type parameter(s) ... 'isOk'"). The monomorphizer's `collect_subs` did not recurse into
-    // `Type::Union` members, so `T`/`E` (appearing only inside union arms) were left unbound. The
-    // generic-record control case worked because it recursed into object fields.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Res<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
-val isOk = <T, E>(r: Res<T, E>): Boolean =>
-  r["type"] == "success"
-val r: Res<Int32, String> = { "type": "success", "value": 5 }
-print(r.isOk().toString())
-"#);
-    assert_eq!(out, vec!["true"]);
-}
-
-#[test]
-fn test_generic_higher_order_passed_directly_still_works() {
-    // Regression guard: a (non-generic) function passed directly as a callback argument and
-    // applied inside the callee must keep working alongside the generic machinery.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val applyTwice = (g: (Int32) => Int32, x: Int32): Int32 => g(g(x))
-val inc = (n: Int32): Int32 => n + 1
-print(toString(applyTwice(inc, 5)))
-"#);
-    assert_eq!(out, vec!["7"]);
-}
-
-#[test]
-fn test_generic_type_param_hygiene_outer_alias_survives() {
-    // Type-param hygiene: a generic param `<T>` must not leak past the function body and clobber
-    // an outer `type T = Int32` alias. `use: T` must still resolve to Int32 after `id`.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type T = Int32
-val id = <T>(x: T): T => x
-val use: T = 7
-print(toString(id(3)))
-print(toString(use))
-"#);
-    assert_eq!(out, vec!["3", "7"]);
-}
-
-#[test]
-fn test_generic_alias_passed_to_a_concrete_function_param_is_instantiated() {
-    // A generic (or an alias of one) handed to a parameter with a CONCRETE function type is
-    // instantiated at that use site (ADR-017); it used to be the "first-class value" diagnostic.
-    // The diagnostic remains for an expected type that is not concrete (see
-    // `test_generic_function_value_with_no_concrete_expected_type_is_a_clear_error`).
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val id = <T>(x: T): T => x
-val f = id
-val apply = (g: (Int32) => Int32, x: Int32): Int32 => g(x)
-print(toString(apply(f, 5)))
-"#);
-    assert_eq!(out, vec!["5"]);
 }
 
 #[test]
@@ -2314,27 +1843,6 @@ print(toString(r.reduce(0, (acc, x) => acc + x)))
 }
 
 #[test]
-fn test_stdlib_generic_accessors_at_set_indexof() {
-    // PERFORMANCE.md § Combinator inlining and fusion: stdlib `at`/`set`/`indexOf` carry generic `<T>(T[], …)` signatures. They must stay
-    // representation-consistent and correct on both a flat concrete-scalar `Int32[]` and a tagged
-    // `String[]`, including negative-index wrap and the in-place `set` round-trip.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { at, set, indexOf } from "std/array"
-val a = [10, 20, 30]
-print(toString(a.at(1)))
-print(toString(a.at(-1)))
-set(a, 0, 99)
-print(toString(a.at(0)))
-print(toString(a.indexOf(30)))
-val s = ["x", "y", "z"]
-print(s.at(-1))
-print(toString(s.indexOf("y")))
-"#);
-    assert_eq!(out, vec!["20", "30", "99", "2", "z", "1"]);
-}
-
-#[test]
 fn test_iter_generic_iterable_mixed_call_sites() {
     // Verification #3: a USER-DEFINED generic over the Iterable union, called with both an array and
     // a stream. Its OWN return type is monomorphized ONCE to the eager array shape (a mixed
@@ -2386,25 +1894,6 @@ val b: Stream = s.map(x => x)
     );
 }
 
-// ── `Number` as a numerically-bounded generic parameter (ADR-008, reversed) ─────────────────────
-// `(x: Number)` is sugar for `<T: numeric>(x: T)`: the body type-checks (the bound permits
-// arithmetic), and monomorphization specializes per call-site family to native unboxed ops.
-
-#[test]
-fn test_number_param_specializes_int_and_float() {
-    // The canonical example: one `Number` parameter, called at Int32 AND Float64. Each call
-    // monomorphizes to a native specialization (`isEven$Int32` srem, `isEven$Float64` frem).
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val isEven = (x: Number) => x % 2 == 0
-print(toString(isEven(4)))
-print(toString(isEven(3.0)))
-print(toString(isEven(7)))
-print(toString(isEven(8.0)))
-"#);
-    assert_eq!(out, vec!["true", "false", "false", "true"]);
-}
-
 #[test]
 fn test_number_param_string_arg_is_compile_error() {
     // A `String` argument fails the numeric bound at the call site — a clear compile error.
@@ -2435,188 +1924,6 @@ print(toString(total))
         "Number in binding position should give the constraint-guidance error; got:\n{}",
         err
     );
-}
-
-#[test]
-fn test_number_multi_param_same_family_per_call() {
-    // Two `Number` params; each CALL uses a single family. Distinct calls specialize independently
-    // (`add$Int32_Int32`, `add$Float64_Float64`).
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val add = (a: Number, b: Number) => a + b
-print(toString(add(3, 4)))
-print(toString(add(1.5, 2.5)))
-"#);
-    assert_eq!(out, vec!["7", "4.0"]);
-}
-
-#[test]
-fn test_number_return_type_annotation() {
-    // `Number` is also usable as a return-type annotation (its own fresh bounded var).
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val twice = (x: Number): Number => x + x
-print(toString(twice(21)))
-print(toString(twice(1.25)))
-"#);
-    assert_eq!(out, vec!["42", "2.5"]);
-}
-
-#[test]
-fn test_number_mixed_family_in_one_call_widens() {
-    // Mixed numeric families in ONE call of a `Number`-returning function are SUPPORTED (ADR-008,
-    // reversed): `add$Int32_Float64` is monomorphized and the arithmetic re-widens to the same
-    // family the concrete `(a:Int32,b:Float64)` equivalent produces. `add(10, 2.5)` ⇒ Float64
-    // `12.5`; `add(10, 2)` stays Int (both Int32); `add(1.5, 2.5)` is Float64. Native widening
-    // (sitofp+fadd), no boxed `lin_tagged_arith` — see the monomorphize fix.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val add = (a: Number, b: Number) => a + b
-print(toString(add(10, 2.5)))
-print(toString(add(10, 2)))
-print(toString(add(1.5, 2.5)))
-print(toString(add(2.5, 10)))
-"#);
-    assert_eq!(out, vec!["12.5", "12", "4.0", "12.5"]);
-}
-
-#[test]
-fn test_number_nested_array_map_specializes() {
-    // Nested `Number` (ADR-008, reversed, bug #4): `Number[]` and a `Number` callback over it.
-    // `resolve_type_with_number_in` recurses into the Array element; the callback's `Number` param
-    // reuses the receiver element's bounded var (so its family is pinned by the argument) and its
-    // body type is surfaced as the lambda return, letting the outer call infer. `f([1,2,3])` ⇒
-    // element Int32 (native `mul i32` loop); `f([1.5,2.5])` ⇒ Float64.
-    let out = run(r#"import { print } from "std/io"
-import { map } from "std/iter"
-import { toString } from "std/string"
-val f = (xs: Number[]) => xs.map((v: Number) => v * 2)
-print(toString(f([1, 2, 3])))
-print(toString(f([1.5, 2.5])))
-"#);
-    assert_eq!(out, vec!["[2, 4, 6]", "[3.0, 5.0]"]);
-}
-
-#[test]
-fn test_number_nested_array_reduce_and_index() {
-    // `Number[]` direct numeric use also works: indexing and a reduce whose seed pins the family.
-    let out = run(r#"import { print } from "std/io"
-import { reduce } from "std/iter"
-import { toString } from "std/string"
-val sum = (xs: Number[]) => xs.reduce(0, (a, b) => a + b)
-val firstTwo = (xs: Number[]) => xs[0] + xs[1]
-print(toString(sum([10, 20, 30])))
-print(toString(firstTwo([5, 6])))
-"#);
-    assert_eq!(out, vec!["60", "11"]);
-}
-
-#[test]
-fn test_number_json_arg_accepted_direct_and_projected_consistent() {
-    // ADR-008 (reversed) §AnyVal: an `AnyVal` value is ACCEPTED at a `Number` parameter — consistent
-    // with the `AnyVal → Int32` scalar coercion gap (ADR-009), monomorphizing to the default `Int32`
-    // family with an unchecked unbox. This was previously INCONSISTENT: a DIRECT `AnyVal`
-    // (`val x: AnyVal = 42`, the bare `TypeVar(u32::MAX)` marker) was REJECTED while an `AnyVal`
-    // PROJECTION (`config["count"]`, a fresh inference var) slipped past the bound guard and ran.
-    // BOTH forms must now compile AND produce the SAME runtime answer (`isEven$AnyVal` unboxes the
-    // AnyVal as Int32 and `srem`s — byte-identical specializations). 42 is even ⇒ `true` for both.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val isEven = (x: Number) => x % 2 == 0
-val direct: AnyVal = 42
-val config: AnyVal = { "count": 42 }
-print(toString(isEven(direct)))
-print(toString(isEven(config["count"])))
-"#);
-    assert_eq!(out, vec!["true", "true"]);
-}
-
-#[test]
-fn test_number_json_arg_arithmetic_returns_right_number() {
-    // An AnyVal-int through a `Number` param USED IN ARITHMETIC (a Number-returning body, not just a
-    // Bool predicate) must monomorphize to `triple$AnyVal` (param unboxed Int32, native `mul i32`),
-    // box the scalar result back to the AnyVal the surrounding `toString` expects, and return the
-    // RIGHT number. Both the direct `AnyVal` binding and the `config[...]` projection of 14 ⇒ 42.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val triple = (x: Number) => x * 3
-val direct: AnyVal = 14
-val config: AnyVal = { "count": 14 }
-print(toString(triple(direct)))
-print(toString(triple(config["count"])))
-"#);
-    assert_eq!(out, vec!["42", "42"]);
-}
-
-// ---------------------------------------------------------------------------
-// Regression: generic inner-function LLVM symbol collision.
-// When a generic function's body contains a NAMED inner function (`val inner = () => …`), every
-// specialisation previously emitted the same LLVM symbol for `inner`. Codegen's
-// `get_function`/`add_function` name-dedup silently kept the first body for ALL
-// specialisations — so e.g. `pick$Int32` and `pick$String` both ran the first-minted closure
-// body, causing a misaligned-pointer deref (Int32 tag `0x7` dereferenced as a pointer).
-// Fix: `rename_inner_fns` in the worklist drain appends the spec's `$…` suffix to every inner
-// named function so each spec has distinct LLVM symbols.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_generic_inner_named_fn_collision_basic() {
-    // Repro from the original bug report: three specialisations of `pick` — two Int32 and one
-    // String — each must run ITS OWN `inner` closure and return the correct first argument.
-    let out = run(r#"import { print } from "std/io"
-val pick = <T>(x: T, y: T): T =>
-  val inner = () => x
-  inner()
-val main = () =>
-  print("int=${pick(7, 8)}")
-  print("str=${pick("a", "b")}")
-  print("int2=${pick(42, 43)}")
-main()
-"#);
-    assert_eq!(out, vec!["int=7", "str=a", "int2=42"]);
-}
-
-// ---- Function overloading (ADR-014 / spec §14.6) ----
-
-#[test]
-fn test_overload_resolves_by_param_types() {
-    // Overloads distinguished by parameter types; each call selects the right one.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Circle = { "radius": Float64 }
-type Rect = { "width": Float64, "height": Float64 }
-val area = (c: Circle): Float64 => 3.14159 * c["radius"] * c["radius"]
-val area = (r: Rect): Float64 => r["width"] * r["height"]
-val c: Circle = { "radius": 2.0 }
-val r: Rect = { "width": 3.0, "height": 4.0 }
-print(toString(area(c)))
-print(toString(area(r)))
-"#);
-    assert_eq!(out, vec!["12.56636", "12.0"]);
-}
-
-#[test]
-fn test_overload_dispatches_on_all_arguments() {
-    // Selection considers the whole argument tuple, not just the first.
-    let out = run(r#"import { print } from "std/io"
-val combine = (a: Int32, b: Int32): String => "ints:${a + b}"
-val combine = (a: Int32, b: String): String => "mix:${a}${b}"
-print(combine(1, 2))
-print(combine(7, "x"))
-"#);
-    assert_eq!(out, vec!["ints:3", "mix:7x"]);
-}
-
-#[test]
-fn test_overload_concrete_preferred_over_generic() {
-    // A concrete overload beats a generic one that matched only by instantiation.
-    let out = run(r#"import { print } from "std/io"
-val describe = <T>(x: T): String => "generic"
-val describe = (x: Int32): String => "int"
-print(describe(5))
-print(describe("hi"))
-"#);
-    assert_eq!(out, vec!["int", "generic"]);
 }
 
 #[test]
@@ -2733,34 +2040,6 @@ fn test_overload_anyval_narrowed_array_runs() {
 }
 
 #[test]
-fn test_overload_anyval_unambiguous_still_works() {
-    let out = run(r#"import { print } from "std/io"
-val g = (x: AnyVal): String => "dyn"
-val g = (x: Int32): String => "int"
-val h = (x: Int32): String => "h"
-val viaDyn = (v: AnyVal): String => g(v)
-val viaH = (v: AnyVal): String => h(v)
-print(viaDyn(3))
-print(g(3))
-print(viaH(3))
-"#);
-    assert_eq!(out, vec!["dyn", "int", "h"]);
-}
-
-#[test]
-fn test_overload_with_default_parameter() {
-    // An overload with a default parameter is a candidate at every arity its default permits.
-    let out = run(r#"import { print } from "std/io"
-val g = (a: Int32, b: Int32 = 10): String => "int:${a + b}"
-val g = (a: String): String => "str:${a}"
-print(g(5))
-print(g(5, 2))
-print(g("hi"))
-"#);
-    assert_eq!(out, vec!["int:15", "int:7", "str:hi"]);
-}
-
-#[test]
 fn test_overload_cross_module() {
     // ADR-014 cross-module: an imported overload set resolves at the importer's call sites.
     let dir = std::env::temp_dir().join(format!("lin_overload_xmod_{}", std::process::id()));
@@ -2844,25 +2123,6 @@ print(add(3, 4))
 }
 
 #[test]
-fn test_overload_numeric_signedness_tiebreak() {
-    // ADR-014: incomparable UInt64 vs Int64 overloads — an unsigned arg prefers the unsigned
-    // overload, a signed/computed one the signed overload, via the numeric-conversion tie-break.
-    let out = run(r#"import { print } from "std/io"
-val f = (v: UInt64): String => "u64"
-val f = (v: Int64): String => "i64"
-val a: UInt16 = 5
-val b: Int32 = 7
-val c: UInt64 = 9
-val d: Int64 = 11
-print(f(a))
-print(f(b))
-print(f(c))
-print(f(d))
-"#);
-    assert_eq!(out, vec!["u64", "i64", "u64", "i64"]);
-}
-
-#[test]
 fn test_overload_numeric_same_sign_picks_narrowest() {
     // Same-signedness numeric overloads are totally ordered by subtyping, so an exact-width
     // argument already resolves to its own width (no tie-break needed).
@@ -2940,31 +2200,6 @@ print(g({ "a": "s" }))
     assert_eq!(output, vec![r#"{"q": "s", "z": -1}"#, r#"{"a": "s", "b": 0.5}"#]);
 }
 
-#[test]
-fn test_sumunion_generic_and_then_direct_return() {
-    // Regression: a generic andThen that returns f(value) (a sum-eligible union) through a
-    // boxed-ABI Function call must NOT release the SumNode in the wrapper. The reverted fix
-    // db634a79 added a lin_sumnode_release in boxed_abi_wrapper_full after materializing,
-    // which freed the SumNode while the caller still owned it → UAF → garbage value (e.g.
-    // out["value"] printed as "49" instead of "5").
-    // Fix: the wrapper is unchanged (no release added there). Only the Push store-site was
-    // fixed in intrinsics.rs.
-    let output = run(r#"import { print } from "std/io"
-type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
-val ok = <T, E>(v: T): Result<T, E> => { "type": "success", "value": v }
-val err = <T, E>(e: E): Result<T, E> => { "type": "failure", "error": e }
-val andThen = <T, U, E>(r: Result<T, E>, f: (T) => Result<U, E>): Result<U, E> =>
-  match r
-    has { "type": "success", value } => f(value)
-    has { "type": "failure", error } => err(error)
-val checkPos = (n: Int32): Result<Int32, String> => if n > 0 then ok(n) else err("neg")
-val out: Result<Int32, String> = andThen(ok(5), checkPos)
-print(out["type"])
-print(out["value"])
-"#);
-    assert_eq!(output, vec!["success", "5"]);
-}
-
 /// #302: an `if` whose branches are raw boxed generic call results (`Result<Int32, ?E>` /
 /// `Result<?T, String>`) merging into an eligible sum (`Result<Int32, String>`) must re-project each
 /// branch into a `*SumNode`; forwarding the boxes made the merge phi `Boxed` while its consumers read
@@ -2994,17 +2229,6 @@ range(0, 10).for(i => total = total + once(i))
 print(total)
 "##);
     assert_eq!(out, vec!["20"]);
-}
-
-#[test]
-fn test_val_fn_annotation_function_alias_keeps_unannotated_literal_generic() {
-    // `val id: Function = (x) => x` must stay callable at several types (as before ADR-018).
-    let out = run(r#"import { print } from "std/io"
-val id: Function = (x) => x
-print(id(1))
-print(id("a"))
-"#);
-    assert_eq!(out, vec!["1", "a"]);
 }
 
 #[test]
@@ -3212,108 +2436,6 @@ val bad: Int32[] = mixed
 print(bad)
 "#);
     assert!(err.contains("cannot convert a String element to a flat Int32 array"), "got: {}", err);
-}
-
-#[test]
-fn test_fromjson_float_targets_convert_integral_json_numbers() {
-    // Issue #174: an integral JSON number decoded into a Float64/Float32 record field, array
-    // element or nullable must be stored as a float, not keep its integer representation.
-    let output = run(r#"import { print } from "std/io"
-import { fromJson } from "std/json"
-
-type Item = { "id": Int32, "price": Float64 }
-type Box = { "items": Item[] }
-type FA = Float64[]
-type F32 = Float32[]
-type NF = { "x": Float64 | Null, "y": Float32 | Null }
-type NA = (Float64 | Null)[]
-type Wide = { "w": Float32, "xs": Float64[] }
-type I = { "n": Int32 }
-
-val r = Item.fromJson({ "id": 1, "price": 3 })
-match r
-  is Error => print("ERR")
-  is Item =>
-    print(r["price"])
-    print(r["price"] + 0.5)
-    print(r)
-
-val rb = Box.fromJson({ "items": [{ "id": 1, "price": 3 }, { "id": 2, "price": 4 }] })
-match rb
-  is Error => print("ERR")
-  is Box => print(rb["items"][1]["price"] + 0.5)
-
-val ra = FA.fromJson([1, 2])
-match ra
-  is Error => print("ERR")
-  is FA =>
-    print(ra[0] + 0.5)
-    print(ra[1] + 0.5)
-
-val r32 = F32.fromJson([1, 2])
-match r32
-  is Error => print("ERR")
-  is F32 => print(r32[1] + 0.5)
-
-val rn = NF.fromJson({ "x": 4, "y": 5 })
-match rn
-  is Error => print("ERR")
-  is NF =>
-    val xv = rn["x"]
-    match xv
-      is Float64 => print(xv + 0.25)
-      is Null => print("null")
-    val yv = rn["y"]
-    match yv
-      is Float32 => print(yv + 0.5)
-      is Null => print("null")
-
-val rna = NA.fromJson([1, null, 3])
-match rna
-  is Error => print("ERR")
-  is NA =>
-    val e0 = rna[0]
-    match e0
-      is Float64 => print(e0 + 0.5)
-      is Null => print("null")
-    val e2 = rna[2]
-    match e2
-      is Float64 => print(e2 + 0.5)
-      is Null => print("null")
-
-val rw = Wide.fromJson({ "w": 2, "xs": [1, 2] })
-match rw
-  is Error => print("ERR")
-  is Wide =>
-    print(rw["w"] + 0.5)
-    print(rw["xs"][1] + 0.5)
-
-val ri = I.fromJson({ "n": 4.0 })
-match ri
-  is Error => print("ERR")
-  is I => print(ri["n"] + 1)
-"#);
-    assert_eq!(output, vec!["3.0", "3.5", "{\"id\": 1, \"price\": 3.0}", "4.5", "1.5", "2.5", "2.5", "4.25", "5.5", "1.5", "3.5", "2.5", "2.5", "5"]);
-}
-
-/// #195: `X | Null` passed to a `T | Null` parameter binds `T = X` (the shared `Null` cancels).
-#[test]
-fn test_generic_nullable_param_binds_inner_type() {
-    let output = run(r#"import { print } from "std/io"
-type P = { "x": Int32 }
-
-val mapOpt = <T, U>(x: T | Null, f: (T) => U): U | Null =>
-  match x
-    is Null => null
-    else => f(x)
-
-print(mapOpt(3, n => n + 1))
-val nn: Int32 | Null = null
-print(mapOpt(nn, n => n + 1))
-val pn: P | Null = { "x": 5 }
-print(mapOpt(pn, p => p["x"] * 2))
-"#);
-    assert_eq!(output, vec!["4", "null", "10"]);
 }
 
 /// #195 review: the checker and the monomorphizer must bind a variable seen at two types the
@@ -3586,21 +2708,6 @@ val takes = <T>(f: (T) => Boolean): Int32 => 1
 print(toString(takes(isBig)))
 "#);
     assert!(err.contains("used as a first-class value"), "got: {err}");
-}
-
-// #505 review (ADR-021): a record literal is exact for overload selection too, so `g({})` picks
-// the record overload (it was "no matching overload").
-#[test]
-fn test_overloaded_call_accepts_a_literal_omitting_an_optional_field() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val g = (o: { "a": Int32 | Null }): Int32 => o["a"] ?? 9
-val g = (o: Int32): Int32 => o
-print(toString(g({})))
-print(toString(g({ "a": 3 })))
-print(toString(g(4)))
-"#);
-    assert_eq!(out, vec!["9", "3", "4"]);
 }
 
 /// #508 (ADR-022): inside its own body an unbounded type parameter is rigid. Using a `T` as a
@@ -4245,4 +3352,722 @@ range(0, {k}).for(i =>
         )
     };
     assert_looped_program_sound(&prog, &["u0", "w0", "3", "5", "u1", "w1", "3", "5"], "generic_wider_union_736");
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_generics_1() {
+    run_cases(&[
+        // `<T>(a: T, b: T)`: a fresh literal after `a` is checked against the `T` that `a` fixed, so it adopts that
+        // type instead of rebinding `T` to its own default (`String`, `Float64`, `Int32[]`).
+        ("test_later_literal_argument_adopts_the_type_an_earlier_argument_bound", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+val pick = <T>(a: T, b: T): T => b
+val wrapped = <T>(a: { "v": T }, b: T): T => b
+
+val bytes: UInt8[] = [1, 2]
+val tag: "error" | Null = null
+val half: Float32 = 0.5
+
+print(toString(length(pick(bytes, [7, 8, 9]))))
+print(toString(pick(tag, "error")))
+print(toString(wrapped({ "v": tag }, "error")))
+print(toString(wrapped({ "v": half }, 0.25)))
+print(toString(pick(bytes, [250, 251])[1]))
+"####, &["3", "error", "error", "0.25", "251"]),
+        // `Result<T, E>` is a union of two records: `E` binds from the failure arm of the argument, so the call result
+        // is fully typed (`E` is `String`, not a free type variable).
+        ("test_generic_union_param_binds_each_variant_from_a_tagged_union_argument", r####"import { print } from "std/io"
+
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+
+val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
+  match r
+    has { "type": "success", value } => { "type": "success", "value": f(value) }
+    has { "type": "failure", error } => { "type": "failure", "error": error }
+
+val id = <T>(x: T): T => x
+val dbl = (n: Int32): Int32 => n * 2
+val r: Result<Int32, String> = { "type": "failure", "error": "boom" }
+val e: String | Null = id(mapOk(r, dbl)["error"])
+print("${e}")
+"####, &["boom"]),
+        ("test_unary_negation_in_generic_function", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val flip = (x: Number) => -x
+print(toString(flip(4)))
+print(toString(flip(1.5)))
+"####, &["-4", "-1.5"]),
+        ("test_is_generic_typevar_if_form", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val genIfT = <T>(v: T | Null, d: T): T =>
+  if v is T then v else d
+
+val run = (): Null =>
+  print(toString(genIfT(42, -1)))
+  print(toString(genIfT("yo", "x")))
+
+run()
+"####, &["42", "yo"]),
+        // A multi-param alias `Pair<A, B>`: each param resolves independently at the use-site.
+        ("test_generic_alias_multi_param", r####"import { print } from "std/io"
+type Pair<A, B> = { "fst": A, "snd": B }
+val p: Pair<Int32, String> = { "fst": 3, "snd": "hi" }
+print("${p["fst"]} ${p["snd"]}")
+"####, &["3 hi"]),
+        // A generic `push`/`append` of a genuinely-`AnyVal` (dynamic) element into a CONCRETE flat-scalar
+        // array monomorphizes DYNAMICALLY (`$AnyVal` → lin_push_dyn coerces the boxed element into the flat
+        // slot at runtime), matching the non-generic `push` behaviour. Previously the concrete `push$UInt8`
+        // monomorph received a raw boxed AnyVal pointer it box_value'd as a scalar (`zext ptr` codegen error).
+        ("test_generic_push_json_element_into_flat_array", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+val appendBytes = (buf: UInt8[], src: AnyVal, i: Int32): Null =>
+  if i < length(src) then
+    push(buf, src[i])
+    appendBytes(buf, src, i + 1)
+val src: AnyVal = [10, 20, 30]
+val buf: UInt8[] = []
+appendBytes(buf, src, 0)
+print(toString(buf))
+"####, &["[10, 20, 30]"]),
+        // The asymmetric counterpart of the omission rejection: a record with EXTRA fields (width
+        // subtyping) MUST still flow through the generic call, and a COMPLETE record obviously must too.
+        // This is the whole point of the fix — close omission WITHOUT breaking width-subtyping.
+        ("test_generic_push_record_extras_and_complete_accepted", r####"import { print } from "std/io"
+import { push } from "std/array"
+type Token = { "kind": String, "text": String }
+val toks: Token[] = []
+// COMPLETE record: every required field present.
+push(toks, { "kind": "lparen", "text": "(" })
+// EXTRAS (width subtyping): more fields than the type requires.
+push(toks, { "kind": "rparen", "text": ")", "line": 1 })
+print(toks[0]["text"])
+print(toks[1]["text"])
+"####, &["(", ")"]),
+        // ---------------------------------------------------------------------------
+        // Phase 0: monomorphized generic functions (single-module `identity<T>`).
+        // ---------------------------------------------------------------------------
+        // The canonical Phase-0 slice: one generic `val` instantiated at several types in the same
+        // module — Int32 (which must run native, see the IR-proof test below), String, and Bool — with
+        // Int32 used TWICE to exercise specialization de-duplication. (Merged from the former
+        // `int_and_string` + `three_types_and_reuse` tests; the second already subsumed the first.)
+        ("test_generic_identity_int_string_and_reuse", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val identity = <T>(x: T): T => x
+print(toString(identity(5)))
+print(toString(identity(42)))
+print(identity("hello"))
+print(toString(identity(true)))
+"####, &["5", "42", "hello", "true"]),
+        // Regression guard: a (non-generic) function passed directly as a callback argument and
+        // applied inside the callee must keep working alongside the generic machinery.
+        ("test_generic_higher_order_passed_directly_still_works", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val applyTwice = (g: (Int32) => Int32, x: Int32): Int32 => g(g(x))
+val inc = (n: Int32): Int32 => n + 1
+print(toString(applyTwice(inc, 5)))
+"####, &["7"]),
+        // ── `Number` as a numerically-bounded generic parameter (ADR-008, reversed) ─────────────────────
+        // `(x: Number)` is sugar for `<T: numeric>(x: T)`: the body type-checks (the bound permits
+        // arithmetic), and monomorphization specializes per call-site family to native unboxed ops.
+        // The canonical example: one `Number` parameter, called at Int32 AND Float64. Each call
+        // monomorphizes to a native specialization (`isEven$Int32` srem, `isEven$Float64` frem).
+        ("test_number_param_specializes_int_and_float", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val isEven = (x: Number) => x % 2 == 0
+print(toString(isEven(4)))
+print(toString(isEven(3.0)))
+print(toString(isEven(7)))
+print(toString(isEven(8.0)))
+"####, &["true", "false", "false", "true"]),
+        // Two `Number` params; each CALL uses a single family. Distinct calls specialize independently
+        // (`add$Int32_Int32`, `add$Float64_Float64`).
+        ("test_number_multi_param_same_family_per_call", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val add = (a: Number, b: Number) => a + b
+print(toString(add(3, 4)))
+print(toString(add(1.5, 2.5)))
+"####, &["7", "4.0"]),
+        // `Number` is also usable as a return-type annotation (its own fresh bounded var).
+        ("test_number_return_type_annotation", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val twice = (x: Number): Number => x + x
+print(toString(twice(21)))
+print(toString(twice(1.25)))
+"####, &["42", "2.5"]),
+        // `Number[]` direct numeric use also works: indexing and a reduce whose seed pins the family.
+        ("test_number_nested_array_reduce_and_index", r####"import { print } from "std/io"
+import { reduce } from "std/iter"
+import { toString } from "std/string"
+val sum = (xs: Number[]) => xs.reduce(0, (a, b) => a + b)
+val firstTwo = (xs: Number[]) => xs[0] + xs[1]
+print(toString(sum([10, 20, 30])))
+print(toString(firstTwo([5, 6])))
+"####, &["60", "11"]),
+        // An AnyVal-int through a `Number` param USED IN ARITHMETIC (a Number-returning body, not just a
+        // Bool predicate) must monomorphize to `triple$AnyVal` (param unboxed Int32, native `mul i32`),
+        // box the scalar result back to the AnyVal the surrounding `toString` expects, and return the
+        // RIGHT number. Both the direct `AnyVal` binding and the `config[...]` projection of 14 ⇒ 42.
+        ("test_number_json_arg_arithmetic_returns_right_number", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val triple = (x: Number) => x * 3
+val direct: AnyVal = 14
+val config: AnyVal = { "count": 14 }
+print(toString(triple(direct)))
+print(toString(triple(config["count"])))
+"####, &["42", "42"]),
+        // Selection considers the whole argument tuple, not just the first.
+        ("test_overload_dispatches_on_all_arguments", r####"import { print } from "std/io"
+val combine = (a: Int32, b: Int32): String => "ints:${a + b}"
+val combine = (a: Int32, b: String): String => "mix:${a}${b}"
+print(combine(1, 2))
+print(combine(7, "x"))
+"####, &["ints:3", "mix:7x"]),
+        // A concrete overload beats a generic one that matched only by instantiation.
+        ("test_overload_concrete_preferred_over_generic", r####"import { print } from "std/io"
+val describe = <T>(x: T): String => "generic"
+val describe = (x: Int32): String => "int"
+print(describe(5))
+print(describe("hi"))
+"####, &["int", "generic"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_generics_2() {
+    run_cases(&[
+        // A generic function named where the context fixes the function type (an annotated array literal, the
+        // branches of an annotated `if`, an annotated `val`, a call argument that is an array of them) is
+        // instantiated at that type.
+        ("test_generic_function_value_is_instantiated_at_the_annotated_context", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter } from "std/iter"
+import { length } from "std/array"
+val isE = <T>(x: T): Boolean =>
+  match x
+    is Error => true
+    else => false
+val isBig = <T>(x: T): Boolean => true
+val q: ((Int32) => Boolean)[] = [isE, isBig]
+print(toString(q[0](1)))
+print(toString(q[1](1)))
+val c = true
+val p: (Int32) => Boolean = if c then isBig else isE
+print(toString(p(2)))
+val r: (String) => Boolean = isBig
+print(toString(r("a")))
+val callAll = (fs: ((Int32) => Boolean)[], n: Int32): Int32 => fs.filter(f => f(n)).length()
+print(toString(callAll([isE, isBig, isBig], 3)))
+"####, &["false", "true", "true", "true", "2"]),
+        // A generic result whose type parameter is fixed only by a later use, by the enclosing return type, or not
+        // needed at all builds and runs (so `check` must not reject it).
+        ("test_generic_call_result_fixed_by_context_is_not_rejected", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+val alloc = <T>(n: Int32): T[] => []
+val g = (): Int32[] =>
+  val a = alloc(3)
+  a
+val h = (): Int32 =>
+  val a = alloc(3)
+  length(a)
+val b: Int32[] = alloc(2)
+val outer = <U>(n: Int32): U[] =>
+  val a = alloc(n)
+  a
+val o: Int32[] = outer(2)
+print(toString(g()))
+print(toString(h()))
+print(toString(b))
+print(toString(o))
+"####, &["[]", "0", "[]", "[]"]),
+        // ADR-026 review regression: two same-module overloads of one generic, instantiated at the
+        // SAME type args, must mint distinct specialization symbols (they used to collide and codegen
+        // bound one overload's call to the other's body).
+        ("test_same_named_generic_overloads_get_distinct_specializations", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val pick = <T>(a: T[]): T => a[0]
+val pick = <T>(a: T[], i: Int32): T => a[i]
+val xs = [10, 20, 30]
+print(toString(pick(xs) + pick(xs, 2)))
+"####, &["40"]),
+        // ---------------------------------------------------------------------------
+        // Phase 3.5: hardening single-module generics (nested calls, aliasing, budget,
+        // type-param hygiene, uninferrable type parameters).
+        // ---------------------------------------------------------------------------
+        // BUG 1: a generic function whose body calls ANOTHER generic must re-monomorphize the inner
+        // call under the composed substitution. `wrap$Int32` must call the native `id$Int32`, not a
+        // half-generic copy. Previously printed garbage.
+        ("test_generic_nested_call_remonomorphized", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val id = <T>(x: T): T => x
+val wrap = <U>(y: U): U => id(y)
+print(toString(wrap(42)))
+"####, &["42"]),
+        // ADR-008 (reversed) §AnyVal: an `AnyVal` value is ACCEPTED at a `Number` parameter — consistent
+        // with the `AnyVal → Int32` scalar coercion gap (ADR-009), monomorphizing to the default `Int32`
+        // family with an unchecked unbox. This was previously INCONSISTENT: a DIRECT `AnyVal`
+        // (`val x: AnyVal = 42`, the bare `TypeVar(u32::MAX)` marker) was REJECTED while an `AnyVal`
+        // PROJECTION (`config["count"]`, a fresh inference var) slipped past the bound guard and ran.
+        // BOTH forms must now compile AND produce the SAME runtime answer (`isEven$AnyVal` unboxes the
+        // AnyVal as Int32 and `srem`s — byte-identical specializations). 42 is even ⇒ `true` for both.
+        ("test_number_json_arg_accepted_direct_and_projected_consistent", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val isEven = (x: Number) => x % 2 == 0
+val direct: AnyVal = 42
+val config: AnyVal = { "count": 42 }
+print(toString(isEven(direct)))
+print(toString(isEven(config["count"])))
+"####, &["true", "true"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_generics_3() {
+    run_cases(&[
+        // #412 review: (1) a variant with more than 8 String fields must project every field correctly
+        // (`lin_map_get` results live in an 8-entry scratch ring, so fields must be consumed one by one);
+        // (2) a whole-number JSON value (`3`, boxed as an integer) is a valid Float field.
+        ("test_narrowing_anyval_to_a_sum_with_many_fields_and_whole_number_floats", r####"import { print } from "std/io"
+
+type Wide = { "k": "wide", "a": String, "b": String, "c": String, "d": String, "e": String, "f": String, "g": String, "h": String, "i": String, "j": String }
+type Price = { "k": "price", "p": Float64, "q": Float32 }
+type S = Wide | Price
+val w: AnyVal = { "k": "wide", "a": "A", "b": "B", "c": "C", "d": "D", "e": "E", "f": "F", "g": "G", "h": "H", "i": "I", "j": "J" }
+val s: S = w
+match s
+  is Wide => print("${s["a"]}${s["b"]}${s["c"]}${s["d"]}${s["e"]}${s["f"]}${s["g"]}${s["h"]}${s["i"]}${s["j"]}")
+  is Price => print("price")
+val p: AnyVal = { "k": "price", "p": 3, "q": 2 }
+val t: S = p
+match t
+  is Wide => print("wide")
+  is Price => print("${t["p"]} ${t["q"]}")
+"####, &["ABCDEFGHIJ", "3.0 2.0"]),
+        // A multi-param GENERIC TAGGED UNION `Result<T, E>` consumed with match/has: substitution
+        // applies inside every union variant, and field-presence narrowing discriminates them.
+        ("test_generic_tagged_union_match_has", r####"import { print } from "std/io"
+type Result<T, E> = { "value": T } | { "error": E }
+val describe = (r: Result<Int32, String>): String =>
+  match r
+    has { "value" } => "ok:${r["value"]}"
+    has { "error" } => "err:${r["error"]}"
+    else => "?"
+val ok: Result<Int32, String> = { "value": 42 }
+val bad: Result<Int32, String> = { "error": "boom" }
+print(describe(ok))
+print(describe(bad))
+"####, &["ok:42", "err:boom"]),
+        // Mixed numeric families in ONE call of a `Number`-returning function are SUPPORTED (ADR-008,
+        // reversed): `add$Int32_Float64` is monomorphized and the arithmetic re-widens to the same
+        // family the concrete `(a:Int32,b:Float64)` equivalent produces. `add(10, 2.5)` ⇒ Float64
+        // `12.5`; `add(10, 2)` stays Int (both Int32); `add(1.5, 2.5)` is Float64. Native widening
+        // (sitofp+fadd), no boxed `lin_tagged_arith` — see the monomorphize fix.
+        ("test_number_mixed_family_in_one_call_widens", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val add = (a: Number, b: Number) => a + b
+print(toString(add(10, 2.5)))
+print(toString(add(10, 2)))
+print(toString(add(1.5, 2.5)))
+print(toString(add(2.5, 10)))
+"####, &["12.5", "12", "4.0", "12.5"]),
+        // ---------------------------------------------------------------------------
+        // Regression: generic inner-function LLVM symbol collision.
+        // When a generic function's body contains a NAMED inner function (`val inner = () => …`), every
+        // specialisation previously emitted the same LLVM symbol for `inner`. Codegen's
+        // `get_function`/`add_function` name-dedup silently kept the first body for ALL
+        // specialisations — so e.g. `pick$Int32` and `pick$String` both ran the first-minted closure
+        // body, causing a misaligned-pointer deref (Int32 tag `0x7` dereferenced as a pointer).
+        // Fix: `rename_inner_fns` in the worklist drain appends the spec's `$…` suffix to every inner
+        // named function so each spec has distinct LLVM symbols.
+        // ---------------------------------------------------------------------------
+        // Repro from the original bug report: three specialisations of `pick` — two Int32 and one
+        // String — each must run ITS OWN `inner` closure and return the correct first argument.
+        ("test_generic_inner_named_fn_collision_basic", r####"import { print } from "std/io"
+val pick = <T>(x: T, y: T): T =>
+  val inner = () => x
+  inner()
+val main = () =>
+  print("int=${pick(7, 8)}")
+  print("str=${pick("a", "b")}")
+  print("int2=${pick(42, 43)}")
+main()
+"####, &["int=7", "str=a", "int2=42"]),
+        // `val id: Function = (x) => x` must stay callable at several types (as before ADR-018).
+        ("test_val_fn_annotation_function_alias_keeps_unannotated_literal_generic", r####"import { print } from "std/io"
+val id: Function = (x) => x
+print(id(1))
+print(id("a"))
+"####, &["1", "a"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_generics_4() {
+    run_cases(&[
+        // A user generic type alias `Box<T>` type-checks AND runs end-to-end: the param `T` is
+        // bound while resolving the declaration body, so `Box<Int32>` substitutes correctly.
+        ("test_generic_alias_single_param", r####"import { print } from "std/io"
+type Box<T> = { "value": T }
+val a: Box<Int32> = { "value": 5 }
+print("${a["value"]}")
+"####, &["5"]),
+        // `minBy`/`maxBy`/`sortBy` over an OBJECT array still work as before (the genericization keeps the
+        // heterogeneous `[key, item]` pair path sound — pairs built via the raw `lin_map` builtin on the
+        // `T` ABI, the sorted result unpacked back into a `T[]` in the generic body).
+        ("test_generic_keyed_array_fns_over_objects", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { sortBy, minBy, maxBy } from "std/array"
+val people = [{ "name": "Bob", "age": 30 }, { "name": "Alice", "age": 25 }, { "name": "Cy", "age": 40 }]
+val byName = people.sortBy(p => p["name"])
+print(byName[0]["name"])
+print(byName[2]["name"])
+val youngest = people.minBy(p => p["age"])
+print(toString(youngest["age"]))
+val oldest = people.maxBy(p => p["age"])
+print(toString(oldest["age"]))
+"####, &["Alice", "Cy", "25", "40"]),
+        // A generic `push` of a CONCRETE-OBJECT element into a record-typed array (`Field[]`) reads back
+        // correctly. The element is materialized into a boxed LinObject for the tagged array (gap #2: a
+        // sealed-projected struct must NOT be stored raw under TAG_OBJECT — it crashed at object.rs:195 /
+        // a misaligned scalar deref). Covers both an exact-type item and a field-WIDENING item (UInt8 →
+        // the Int32 field of Field).
+        ("test_generic_push_concrete_object_element_reads_back", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+import { map } from "std/iter"
+type Field = { "tag": Int32, "bytes": Int32[] }
+val out: Field[] = []
+push(out, { "tag": 5, "bytes": [1, 2, 3] })
+val b: UInt8[] = [7, 8]
+push(out, { "tag": b[0], "bytes": b.map((x: UInt8): Int32 => x) })
+print(toString(out[0]["tag"]))
+print(toString(out[1]["tag"]))
+print(toString(out[1]["bytes"]))
+"####, &["5", "7", "[7, 8]"]),
+        // BUG 2: a generic bound to another val (`val f = id`) then called indirectly must
+        // monomorphize, not crash codegen. Previously panicked in boxing.rs.
+        ("test_generic_aliased_then_called", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val id = <T>(x: T): T => x
+val f = id
+print(toString(f(5)))
+"####, &["5"]),
+        // Regression: a generic fn whose only use of a type parameter is inside a generic UNION-typed
+        // argument type-checked fine but FAILED at monomorphization ("cannot infer a concrete type for
+        // the type parameter(s) ... 'isOk'"). The monomorphizer's `collect_subs` did not recurse into
+        // `Type::Union` members, so `T`/`E` (appearing only inside union arms) were left unbound. The
+        // generic-record control case worked because it recursed into object fields.
+        ("test_generic_union_typed_arg_monomorphizes", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Res<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+val isOk = <T, E>(r: Res<T, E>): Boolean =>
+  r["type"] == "success"
+val r: Res<Int32, String> = { "type": "success", "value": 5 }
+print(r.isOk().toString())
+"####, &["true"]),
+        ("test_overload_anyval_unambiguous_still_works", r####"import { print } from "std/io"
+val g = (x: AnyVal): String => "dyn"
+val g = (x: Int32): String => "int"
+val h = (x: Int32): String => "h"
+val viaDyn = (v: AnyVal): String => g(v)
+val viaH = (v: AnyVal): String => h(v)
+print(viaDyn(3))
+print(g(3))
+print(viaH(3))
+"####, &["dyn", "int", "h"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_generics_5() {
+    run_cases(&[
+        // Nested application `Box<Box<Int32>>`: substitution recurses through the alias body.
+        ("test_generic_alias_nested_application", r####"import { print } from "std/io"
+type Box<T> = { "value": T }
+val b: Box<Box<Int32>> = { "value": { "value": 7 } }
+print("${b["value"]["value"]}")
+"####, &["7"]),
+        // The alias resolves to the underlying generic at EACH call site independently.
+        ("test_generic_aliased_multiple_types", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val id = <T>(x: T): T => x
+val f = id
+print(toString(f(7)))
+print(f("hi"))
+"####, &["7", "hi"]),
+        // PERFORMANCE.md § Combinator inlining and fusion: stdlib `at`/`set`/`indexOf` carry generic `<T>(T[], …)` signatures. They must stay
+        // representation-consistent and correct on both a flat concrete-scalar `Int32[]` and a tagged
+        // `String[]`, including negative-index wrap and the in-place `set` round-trip.
+        ("test_stdlib_generic_accessors_at_set_indexof", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { at, set, indexOf } from "std/array"
+val a = [10, 20, 30]
+print(toString(a.at(1)))
+print(toString(a.at(-1)))
+set(a, 0, 99)
+print(toString(a.at(0)))
+print(toString(a.indexOf(30)))
+val s = ["x", "y", "z"]
+print(s.at(-1))
+print(toString(s.indexOf("y")))
+"####, &["20", "30", "99", "2", "z", "1"]),
+        // ---- Function overloading (ADR-014 / spec §14.6) ----
+        // Overloads distinguished by parameter types; each call selects the right one.
+        ("test_overload_resolves_by_param_types", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Circle = { "radius": Float64 }
+type Rect = { "width": Float64, "height": Float64 }
+val area = (c: Circle): Float64 => 3.14159 * c["radius"] * c["radius"]
+val area = (r: Rect): Float64 => r["width"] * r["height"]
+val c: Circle = { "radius": 2.0 }
+val r: Rect = { "width": 3.0, "height": 4.0 }
+print(toString(area(c)))
+print(toString(area(r)))
+"####, &["12.56636", "12.0"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_generics_6() {
+    run_cases(&[
+        // A bare integer-LITERAL item adopts the array's element WIDTH (the literal-width inference fix):
+        // `b.append(3)` on a `UInt8[]` stays `UInt8[]` (not `Int32[]`), preserving the flat representation.
+        ("test_generic_append_literal_width_adopts_element_type", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { append, prepend } from "std/array"
+val b: UInt8[] = [10, 20]
+val r: UInt8[] = b.append(30)
+print(toString(r[2]))
+val p: UInt8[] = b.prepend(5)
+print(toString(p[0]))
+"####, &["30", "5"]),
+        // Type-param hygiene: a generic param `<T>` must not leak past the function body and clobber
+        // an outer `type T = Int32` alias. `use: T` must still resolve to Int32 after `id`.
+        ("test_generic_type_param_hygiene_outer_alias_survives", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type T = Int32
+val id = <T>(x: T): T => x
+val use: T = 7
+print(toString(id(3)))
+print(toString(use))
+"####, &["3", "7"]),
+        // Nested `Number` (ADR-008, reversed, bug #4): `Number[]` and a `Number` callback over it.
+        // `resolve_type_with_number_in` recurses into the Array element; the callback's `Number` param
+        // reuses the receiver element's bounded var (so its family is pinned by the argument) and its
+        // body type is surfaced as the lambda return, letting the outer call infer. `f([1,2,3])` ⇒
+        // element Int32 (native `mul i32` loop); `f([1.5,2.5])` ⇒ Float64.
+        ("test_number_nested_array_map_specializes", r####"import { print } from "std/io"
+import { map } from "std/iter"
+import { toString } from "std/string"
+val f = (xs: Number[]) => xs.map((v: Number) => v * 2)
+print(toString(f([1, 2, 3])))
+print(toString(f([1.5, 2.5])))
+"####, &["[2, 4, 6]", "[3.0, 5.0]"]),
+        // #505 review (ADR-021): a record literal is exact for overload selection too, so `g({})` picks
+        // the record overload (it was "no matching overload").
+        ("test_overloaded_call_accepts_a_literal_omitting_an_optional_field", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val g = (o: { "a": Int32 | Null }): Int32 => o["a"] ?? 9
+val g = (o: Int32): Int32 => o
+print(toString(g({})))
+print(toString(g({ "a": 3 })))
+print(toString(g(4)))
+"####, &["9", "3", "4"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_generics_7() {
+    run_cases(&[
+        // Literal tags survive generic substitution in BOTH orderings of the type params.
+        ("test_literal_type_survives_generic_substitution", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+val a: Result<Int32, String> = { "type": "success", "value": 42 }
+val b: Result<String, Int32> = { "type": "failure", "error": 7 }
+val showA = (r: Result<Int32, String>): String =>
+  match r
+    has { "type": "success", value } => "A ok ${toString(value)}"
+    has { "type": "failure", error } => "A err ${error}"
+    else => "?"
+val showB = (r: Result<String, Int32>): String =>
+  match r
+    has { "type": "success", value } => "B ok ${value}"
+    has { "type": "failure", error } => "B err ${toString(error)}"
+    else => "?"
+print(showA(a))
+print(showB(b))
+"####, &["A ok 42", "B err 7"]),
+        // A generic (or an alias of one) handed to a parameter with a CONCRETE function type is
+        // instantiated at that use site (ADR-017); it used to be the "first-class value" diagnostic.
+        // The diagnostic remains for an expected type that is not concrete (see
+        // `test_generic_function_value_with_no_concrete_expected_type_is_a_clear_error`).
+        ("test_generic_alias_passed_to_a_concrete_function_param_is_instantiated", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val id = <T>(x: T): T => x
+val f = id
+val apply = (g: (Int32) => Int32, x: Int32): Int32 => g(x)
+print(toString(apply(f, 5)))
+"####, &["5"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_generics_8() {
+    run_cases(&[
+        // An overload with a default parameter is a candidate at every arity its default permits.
+        ("test_overload_with_default_parameter", r####"import { print } from "std/io"
+val g = (a: Int32, b: Int32 = 10): String => "int:${a + b}"
+val g = (a: String): String => "str:${a}"
+print(g(5))
+print(g(5, 2))
+print(g("hi"))
+"####, &["int:15", "int:7", "str:hi"]),
+        // Regression: a generic andThen that returns f(value) (a sum-eligible union) through a
+        // boxed-ABI Function call must NOT release the SumNode in the wrapper. The reverted fix
+        // db634a79 added a lin_sumnode_release in boxed_abi_wrapper_full after materializing,
+        // which freed the SumNode while the caller still owned it → UAF → garbage value (e.g.
+        // out["value"] printed as "49" instead of "5").
+        // Fix: the wrapper is unchanged (no release added there). Only the Push store-site was
+        // fixed in intrinsics.rs.
+        ("test_sumunion_generic_and_then_direct_return", r####"import { print } from "std/io"
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+val ok = <T, E>(v: T): Result<T, E> => { "type": "success", "value": v }
+val err = <T, E>(e: E): Result<T, E> => { "type": "failure", "error": e }
+val andThen = <T, U, E>(r: Result<T, E>, f: (T) => Result<U, E>): Result<U, E> =>
+  match r
+    has { "type": "success", value } => f(value)
+    has { "type": "failure", error } => err(error)
+val checkPos = (n: Int32): Result<Int32, String> => if n > 0 then ok(n) else err("neg")
+val out: Result<Int32, String> = andThen(ok(5), checkPos)
+print(out["type"])
+print(out["value"])
+"####, &["success", "5"]),
+        // #195: `X | Null` passed to a `T | Null` parameter binds `T = X` (the shared `Null` cancels).
+        ("test_generic_nullable_param_binds_inner_type", r####"import { print } from "std/io"
+type P = { "x": Int32 }
+
+val mapOpt = <T, U>(x: T | Null, f: (T) => U): U | Null =>
+  match x
+    is Null => null
+    else => f(x)
+
+print(mapOpt(3, n => n + 1))
+val nn: Int32 | Null = null
+print(mapOpt(nn, n => n + 1))
+val pn: P | Null = { "x": 5 }
+print(mapOpt(pn, p => p["x"] * 2))
+"####, &["4", "null", "10"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_generics_9() {
+    run_cases(&[
+        // ADR-014: incomparable UInt64 vs Int64 overloads — an unsigned arg prefers the unsigned
+        // overload, a signed/computed one the signed overload, via the numeric-conversion tie-break.
+        ("test_overload_numeric_signedness_tiebreak", r####"import { print } from "std/io"
+val f = (v: UInt64): String => "u64"
+val f = (v: Int64): String => "i64"
+val a: UInt16 = 5
+val b: Int32 = 7
+val c: UInt64 = 9
+val d: Int64 = 11
+print(f(a))
+print(f(b))
+print(f(c))
+print(f(d))
+"####, &["u64", "i64", "u64", "i64"]),
+        // Issue #174: an integral JSON number decoded into a Float64/Float32 record field, array
+        // element or nullable must be stored as a float, not keep its integer representation.
+        ("test_fromjson_float_targets_convert_integral_json_numbers", r####"import { print } from "std/io"
+import { fromJson } from "std/json"
+
+type Item = { "id": Int32, "price": Float64 }
+type Box = { "items": Item[] }
+type FA = Float64[]
+type F32 = Float32[]
+type NF = { "x": Float64 | Null, "y": Float32 | Null }
+type NA = (Float64 | Null)[]
+type Wide = { "w": Float32, "xs": Float64[] }
+type I = { "n": Int32 }
+
+val r = Item.fromJson({ "id": 1, "price": 3 })
+match r
+  is Error => print("ERR")
+  is Item =>
+    print(r["price"])
+    print(r["price"] + 0.5)
+    print(r)
+
+val rb = Box.fromJson({ "items": [{ "id": 1, "price": 3 }, { "id": 2, "price": 4 }] })
+match rb
+  is Error => print("ERR")
+  is Box => print(rb["items"][1]["price"] + 0.5)
+
+val ra = FA.fromJson([1, 2])
+match ra
+  is Error => print("ERR")
+  is FA =>
+    print(ra[0] + 0.5)
+    print(ra[1] + 0.5)
+
+val r32 = F32.fromJson([1, 2])
+match r32
+  is Error => print("ERR")
+  is F32 => print(r32[1] + 0.5)
+
+val rn = NF.fromJson({ "x": 4, "y": 5 })
+match rn
+  is Error => print("ERR")
+  is NF =>
+    val xv = rn["x"]
+    match xv
+      is Float64 => print(xv + 0.25)
+      is Null => print("null")
+    val yv = rn["y"]
+    match yv
+      is Float32 => print(yv + 0.5)
+      is Null => print("null")
+
+val rna = NA.fromJson([1, null, 3])
+match rna
+  is Error => print("ERR")
+  is NA =>
+    val e0 = rna[0]
+    match e0
+      is Float64 => print(e0 + 0.5)
+      is Null => print("null")
+    val e2 = rna[2]
+    match e2
+      is Float64 => print(e2 + 0.5)
+      is Null => print("null")
+
+val rw = Wide.fromJson({ "w": 2, "xs": [1, 2] })
+match rw
+  is Error => print("ERR")
+  is Wide =>
+    print(rw["w"] + 0.5)
+    print(rw["xs"][1] + 0.5)
+
+val ri = I.fromJson({ "n": 4.0 })
+match ri
+  is Error => print("ERR")
+  is I => print(ri["n"] + 1)
+"####, &["3.0", "3.5", "{\"id\": 1, \"price\": 3.0}", "4.5", "1.5", "2.5", "2.5", "4.25", "5.5", "1.5", "3.5", "2.5", "2.5", "5"]),
+    ]);
 }
