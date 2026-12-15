@@ -2185,7 +2185,7 @@ unsafe fn push_json_map(out: &mut String, map: *const crate::map::LinMap) {
 /// `String`, validating that the bytes are well-formed UTF-8. Returns a boxed `TaggedVal*`:
 ///   * success → `TAG_STR` box wrapping a fresh +1 `LinString`
 ///   * invalid UTF-8 → `TAG_MAP` box wrapping the standard `{type:"error",message}` shape
-/// This is why the foreign declaration is `=> Json` (a boxed tagged value, re-annotated to
+/// This is why the foreign declaration is `=> AnyVal` (a boxed tagged value, re-annotated to
 /// `String | Error` in the `std/string.fromUtf8` wrapper): a bare `=> UInt8[]`/`=> String`
 /// foreign return cannot carry the Error arm. `arr` may be a raw `LinArray*` or a
 /// `TaggedVal*(Array)`; flat `UInt8`/`Int8` buffers are read straight from the data buffer,

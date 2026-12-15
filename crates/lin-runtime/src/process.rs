@@ -75,7 +75,7 @@ unsafe fn buf_parts(buf: *const u8) -> Option<(*mut u8, usize)> {
     Some((data, len))
 }
 
-/// Read the elements of a `String[]` (Json) into a Vec<String>.
+/// Read the elements of a `String[]` (AnyVal) into a Vec<String>.
 /// `arr` may be a TaggedVal*(Array) or a raw LinArray* of TAG_STR elements; each
 /// element's `payload` field is a `LinString*`.
 unsafe fn read_string_array(arr: *const u8) -> Option<Vec<String>> {

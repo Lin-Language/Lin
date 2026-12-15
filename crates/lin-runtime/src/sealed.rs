@@ -502,7 +502,7 @@ pub unsafe extern "C" fn lin_sealed_release_self(ptr: *mut u8) {
 //
 // The heap-only `SealedDesc` above lists only HEAP fields by (offset, kind) — enough for the RC
 // drop/retain walks, but NAMELESS and missing scalars. To present a packed HEADER-LESS sealed-record
-// element as a keyed `Json` `LinObject` (the boxed reader path — `lin_array_get_tagged` over a 0xFE
+// element as a keyed `AnyVal` `LinObject` (the boxed reader path — `lin_array_get_tagged` over a 0xFE
 // array, or any generic boxed `for`), we need EVERY field's NAME, byte offset and kind. That is the
 // NAMED full-field descriptor: a SEPARATE static blob emitted once per sealed type by codegen
 // (`Codegen::sealed_named_descriptor`), reached at runtime via `LinArray::elem_named_desc`. The
@@ -632,7 +632,7 @@ pub unsafe fn sealed_elem_payload_to_record_box(
 ///
 /// Field semantics mirror `materialize_named_payload` exactly, inverted:
 /// - scalar kinds are numerically coerced from the boxed field's runtime tag (the object may carry
-///   `TAG_INT64`-boxed values after a Json round-trip), matching `lin_push_dyn`'s flat coercions;
+///   `TAG_INT64`-boxed values after an AnyVal round-trip), matching `lin_push_dyn`'s flat coercions;
 /// - a missing field / `TAG_NULL` writes a zero scalar / NULL heap pointer (defensive, mirroring
 ///   the read direction's null handling);
 /// - heap kinds (String/Array/Map) RETAIN the field pointer into the slot — `obj` keeps its own

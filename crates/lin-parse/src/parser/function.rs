@@ -435,7 +435,7 @@ impl Parser {
         let return_type = if self.check(TokenKind::Colon) {
             self.advance();
             // Parse the return type in return-type context so a parenthesised (grouped) function
-            // type such as `((Json) => Json)` does not greedily consume the function-BODY `=>`
+            // type such as `((AnyVal) => AnyVal)` does not greedily consume the function-BODY `=>`
             // that follows it. See `Parser::in_return_type`.
             let prev = self.in_return_type;
             self.in_return_type = true;

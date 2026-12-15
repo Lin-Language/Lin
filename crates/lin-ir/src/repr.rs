@@ -392,7 +392,7 @@ fn type_seed(ty: &Type) -> Repr {
     // UNBOXED SUM TYPE (unboxed-sumtype Stage 1 — LIVE): a Stage-1-eligible sum type's values are
     // physically a `SumNode*`. A param/temp whose static type is the sum type is read as a SumNode
     // (the call ABI: a sum-typed param receives a SumNode pointer; the caller materializes at every
-    // Json/union/generic boundary — see `lower_coerce_arg` + `compile_ir_coerce`). Seeded BEFORE the
+    // AnyVal/union/generic boundary — see `lower_coerce_arg` + `compile_ir_coerce`). Seeded BEFORE the
     // sealed-record arms because a sum type is a `Type::Union`, which those arms do not match anyway,
     // but kept first for clarity (the gate is mutually exclusive with sealed_fields/sealed_array_elem).
     if sum_type_eligible(ty) {
@@ -667,7 +667,7 @@ pub fn analyze_detailed(func: &LinFunction) -> Analysis {
     let mut seeds: Vec<Repr> = vec![Repr::Unknown; n];
 
     // Params: seeded by their declared type (the assume sites dispatch on type, so this is the repr
-    // codegen reads a param as). A boxed-ABI param (generic-T / union / Json) seeds Boxed(Opaque).
+    // codegen reads a param as). A boxed-ABI param (generic-T / union / AnyVal) seeds Boxed(Opaque).
     for (p, ty) in &func.params {
         if (p.0 as usize) < n {
             seeds[p.0 as usize] = type_seed(ty);
@@ -827,7 +827,7 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
             if sum_type_eligible(result_ty) {
                 // UNBOXED SUM TYPE (Stage 3): an `obj[k]` / `arr[i]` whose RESULT is a sum type is
                 // PROJECTED back into a fresh `*SumNode` by codegen — both the array arm
-                // (`sumnode_project_from_boxed`, data.rs:422) and the object/Json arm
+                // (`sumnode_project_from_boxed`, data.rs:422) and the object/AnyVal arm
                 // (`unbox_tagged_val_to_type`'s sum arm, boxing.rs:474) materialize a packed node.
                 // So the dst's repr is `Packed(SumNode)`, NOT the Boxed default the missing arm left
                 // it at. Without this seed the dst folds to Boxed, and the IR lowering's union-result
@@ -1248,12 +1248,12 @@ pub fn oracle_check(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
                 }
                 // NOTE: IndexSet is NOT oracled here. emit_map_set / emit_sealed_array_set decide the
                 // SLOT storage purely from the container's element TYPE and COERCE the value operand
-                // into it at the store (a flat-scalar slot coerces a boxed Json value in; a sealed
+                // into it at the store (a flat-scalar slot coerces a boxed AnyVal value in; a sealed
                 // array slot projects a representation-mismatched RHS via sealed_project_from). The
                 // value operand therefore carries its own declared `val_ty` repr (no fixed packed/flat
                 // operand requirement to assert), so there is no decide-site disagreement to check —
                 // confirmed by the dijkstra `Map(Int64)` += and `Map(Neighbor[])` store sites where the
-                // RHS arrives as a Json/boxed temp and is coerced at the slot. (Stage 3 makes those
+                // RHS arrives as an AnyVal/boxed temp and is coerced at the slot. (Stage 3 makes those
                 // coercions explicit IR; today they are emitted inside emit_map_set.)
                 _ => {}
             }
@@ -1417,7 +1417,7 @@ pub fn verify(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
                 // one — the assertion that the destination buffer codegen writes packed bytes into is
                 // physically packed. The RHS VALUE is NOT asserted: like the map/object store,
                 // `emit_sealed_array_set` COERCES the value into the slot (`sealed_project_from`
-                // projects a boxed/Json RHS into the packed element), so the value operand legitimately
+                // projects a boxed/AnyVal RHS into the packed element), so the value operand legitimately
                 // carries its own (often Boxed) repr — `arr[i] = { … }` builds the literal via the
                 // boxed object path and projects it at the store (confirmed by the
                 // `sealed_array_index_set_in_callee` corpus test, whose RHS repr is Boxed).

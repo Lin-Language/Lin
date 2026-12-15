@@ -1633,16 +1633,16 @@ fn ast_exported_names(module: &lin_parse::ast::Module) -> HashSet<String> {
 // ── type-string display cleaning ──────────────────────────────────────────────
 
 /// Decimal text of `u32::MAX`, the `TypeVar` id the checker uses as the `AnyVal` marker
-/// (`Type::is_any_val`). It Displays as `?T4294967295`, which we surface as `Json`.
+/// (`Type::is_any_val`). It Displays as `?T4294967295`, which we surface as `AnyVal`.
 const JSON_TYPEVAR_DECIMAL: &str = "4294967295";
 
 /// Turn a rendered type string into a clean, user-facing one for display surfaces (completion
 /// `detail`, hover, signature help). The checker's `Type::Display` renders an unsolved/generic
-/// `TypeVar(id)` as the raw solver token `?T<id>` (and the `Json` marker — `TypeVar(u32::MAX)` —
+/// `TypeVar(id)` as the raw solver token `?T<id>` (and the `AnyVal` marker — `TypeVar(u32::MAX)` —
 /// as `?T4294967295`). Those leak ugly internal ids like `?T9004` into the UI.
 ///
 /// This rewrites every `?T<id>` token in the string:
-///   - the `Json` marker (`?T4294967295`) → `Json`;
+///   - the `AnyVal` marker (`?T4294967295`) → `AnyVal`;
 ///   - any other id → a stable generic NAME `T`, `U`, `V`, … assigned in order of FIRST appearance,
 ///     so the SAME id always maps to the SAME letter within one string and DISTINCT ids get distinct
 ///     letters. After `Z` it falls back to `T1`, `T2`, … so it never collides or panics.
@@ -1712,7 +1712,7 @@ fn generic_name(n: usize) -> String {
 /// `in_dot_context` is true when the cursor is immediately after a `.`.
 /// `category` is Some("array"|"string"|"number"|"object") when the receiver type is known,
 /// or None when in dot context but the type couldn't be resolved (show all stdlib items).
-/// `precise_type` is the receiver's CLEANED type-string (e.g. `String`, `Point[]`, `Json`) when
+/// `precise_type` is the receiver's CLEANED type-string (e.g. `String`, `Point[]`, `AnyVal`) when
 /// the receiver type-checked — used for the precise `first_param_accepts` gate. It is `None` when
 /// the receiver didn't type-check (the caller then falls back to the coarse `category` gate so we
 /// don't regress — better coarse than nothing).
@@ -1752,7 +1752,7 @@ fn dot_receiver_category(
         return (true, None, None);
     };
 
-    // Clean the raw type-string (resolve `?T<id>` solver ids → `Json`/generic letters) so the
+    // Clean the raw type-string (resolve `?T<id>` solver ids → `AnyVal`/generic letters) so the
     // precise gate matches on the same rendered form `detail` uses.
     let precise = clean_type_string(&ty_str);
     (true, Some(type_to_category(&ty_str).to_string()), Some(precise))
@@ -2133,7 +2133,7 @@ fn tuple_element_type(
 ///
 /// An item APPLIES when any of the following hold:
 ///   - the receiver category is unknown (`"any"`) — we can't filter, so offer everything;
-///   - the first-param category is `"any"` — a RECEIVER-POLYMORPHIC combinator (generic/`Json`/
+///   - the first-param category is `"any"` — a RECEIVER-POLYMORPHIC combinator (generic/`AnyVal`/
 ///     union first param, e.g. `map`/`filter`/`reduce`). These are the core dot-applied idiom and
 ///     must be offered on every receiver; the previous exact-match filter wrongly dropped them;
 ///   - the item has no signature at all (`None`) — we can't prove it inapplicable, so keep it;
@@ -2241,7 +2241,7 @@ fn first_param_type(sig: &str) -> Option<String> {
 ///
 /// This is a pragmatic STRUCTURAL check over the rendered type-strings (the LSP has no direct line
 /// to the checker's `assignable`), and it ACCEPTS when any of:
-///   - the first param is `Json` — the dynamic escape hatch accepts anything;
+///   - the first param is `AnyVal` — the dynamic escape hatch accepts anything;
 ///   - the first param is a bare generic type var (`T`..`Z`, `T1`…) or `Iterable` — a
 ///     receiver-polymorphic combinator (`map`/`filter`/`reduce`/`for`), which must stay offered on
 ///     every receiver;
@@ -2249,7 +2249,7 @@ fn first_param_type(sig: &str) -> Option<String> {
 ///     array receiver against `T[] | Iterator | Stream` (the real `map`/`for` first param);
 ///   - the receiver and first param are category-compatible: numeric↔numeric, String↔String,
 ///     array↔array (incl. a generic-element array `T[]`), object↔object/record. A receiver whose
-///     own type is `Json`/generic (category "any") matches anything (we can't prove a mismatch).
+///     own type is `AnyVal`/generic (category "any") matches anything (we can't prove a mismatch).
 ///
 /// It REJECTS only a provably-incompatible concrete pairing (e.g. a `String` receiver against an
 /// `Int8` first param). The caller falls back to coarse category matching when the precise receiver
@@ -2258,7 +2258,7 @@ fn first_param_accepts(receiver_ty: &str, first_param_ty: &str) -> bool {
     let recv = receiver_ty.trim();
     let param = first_param_ty.trim();
 
-    // `Json` first param accepts anything.
+    // `AnyVal` first param accepts anything.
     if param == "Json" {
         return true;
     }
@@ -2272,7 +2272,7 @@ fn first_param_accepts(receiver_ty: &str, first_param_ty: &str) -> bool {
     if let Some(members) = split_top_level_union(param) {
         return members.iter().any(|m| first_param_accepts(recv, m));
     }
-    // A receiver whose own type is polymorphic (`Json`/generic) can't be proven a mismatch → accept.
+    // A receiver whose own type is polymorphic (`AnyVal`/generic) can't be proven a mismatch → accept.
     if recv == "Json" || is_generic_type_var(recv) {
         return true;
     }
@@ -2475,7 +2475,7 @@ fn dot_strict_gate(
 }
 
 /// Specific (non-wildcard) receiver/first-param fit for `dot_strict_gate`. A union param accepts
-/// when any member does. `AnyVal`/`Json` match only each other. Otherwise both must be the SAME
+/// when any member does. `AnyVal` match only each other. Otherwise both must be the SAME
 /// user-named type (`Suite`), with equal array depth — primitive params (`String`, numbers, …) and
 /// function params never match, since nothing in a strict module is dot-applied to those.
 ///
@@ -3125,7 +3125,7 @@ fn stdlib_dot_completion_items_with<'a>(
             continue;
         }
         // Clean the raw signature so the matched param types render the same way the receiver type
-        // does (`?T<id>` → generic letters / `Json`), keeping the precise gate apples-to-apples. The
+        // does (`?T<id>` → generic letters / `AnyVal`), keeping the precise gate apples-to-apples. The
         // SHARED `dot_candidate_gate` matches a tuple receiver's N elements against the leading N
         // params, or falls back to the single first-param check for an ordinary receiver.
         let cleaned = clean_type_string(&cand.ty);
@@ -3464,7 +3464,7 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     checker.set_module_tag_avoiding(Type::module_tag_for(module_id), cache.values().map(|m| m.generic_tv_base));
     checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
     checker.import_types = import_type_map;
-    // Trusted stdlib: it legitimately references `lin_*` intrinsics and forwards Json (ADR-032).
+    // Trusted stdlib: it legitimately references `lin_*` intrinsics and forwards AnyVal (ADR-032).
     checker.lenient_json = true;
     checker.allow_intrinsics = true;
     match checker.check_module(&ast) {
@@ -7066,8 +7066,8 @@ fn inlay_hints_in_range(
         if range.is_some_and(|r| !position_in_range(position, r)) {
             continue;
         }
-        // Render raw solver type-var ids into readable generic names (`?T9004` → `T`, the `Json`
-        // marker → `Json`) so an inferred generic/Json binding shows a clean hint instead of being
+        // Render raw solver type-var ids into readable generic names (`?T9004` → `T`, the `AnyVal`
+        // marker → `AnyVal`) so an inferred generic/AnyVal binding shows a clean hint instead of being
         // suppressed. `clean_type_string` is a no-op on already-concrete types.
         let ty_str = clean_type_string(&ty_str);
         hints.push(InlayHint {
@@ -8399,7 +8399,7 @@ mod tests {
         assert_eq!(first_param_category("(Int32) => Float64").as_deref(), Some("number"));
         assert_eq!(first_param_category("() => String"), None);
         assert_eq!(first_param_category("String"), None);
-        // Polymorphic first params render as "any" (generic/Json/union).
+        // Polymorphic first params render as "any" (generic/AnyVal/union).
         assert_eq!(first_param_category("(T, (T) => U) => U[]").as_deref(), Some("any"));
         assert_eq!(first_param_category("(Json) => String").as_deref(), Some("any"));
         assert_eq!(first_param_category("(Int32 | String) => Boolean").as_deref(), Some("any"));
@@ -8651,7 +8651,7 @@ mod tests {
 
     /// FIX A: raw solver type-var ids (`?T9004`) render as clean, stable generic names. The same
     /// id repeated maps to the same letter; distinct ids get distinct letters in first-appearance
-    /// order; the `Json` marker (`?T4294967295`) renders as `Json`; and the transform is idempotent.
+    /// order; the `AnyVal` marker (`?T4294967295`) renders as `AnyVal`; and the transform is idempotent.
     #[test]
     fn clean_type_string_renders_generic_names() {
         // Distinct vars → distinct letters in first-appearance order; same var → same letter.
@@ -8666,7 +8666,7 @@ mod tests {
         assert_eq!(clean_type_string("(?T42, ?T7) => ?T7"), "(T, U) => U");
         // Idempotent: re-cleaning the output is a no-op.
         assert_eq!(clean_type_string(&cleaned), cleaned);
-        // The Json marker (`TypeVar(u32::MAX)`) renders as `Json`, not a giant letter index.
+        // The AnyVal marker (`TypeVar(u32::MAX)`) renders as `AnyVal`, not a giant letter index.
         assert_eq!(clean_type_string("(?T4294967295) => String"), "(Json) => String");
         // A concrete type is passed through untouched (fast path, no `?T`).
         assert_eq!(clean_type_string("(String, Int32) => Boolean"), "(String, Int32) => Boolean");
@@ -8782,7 +8782,7 @@ mod tests {
     }
 
     /// The user's reported failure: `for` IS offered on an array receiver. `for`'s first param renders
-    /// as the `Json` marker → category "any" → applies to every receiver (the `xs.for(...)` idiom).
+    /// as the `AnyVal` marker → category "any" → applies to every receiver (the `xs.for(...)` idiom).
     #[test]
     fn stdlib_dot_offers_for_on_array_receiver() {
         let cands = vec![cand(
@@ -8929,9 +8929,9 @@ val _helper = 3
     }
 
     /// The crux of the user's rule. A `String` receiver:
-    ///   - ACCEPTS a `String` / `Json` / generic first param;
+    ///   - ACCEPTS a `String` / `AnyVal` / generic first param;
     ///   - REJECTS an `Int8` (numeric) first param.
-    /// A number receiver accepts numeric / `Json`. An array receiver accepts `T[]`,
+    /// A number receiver accepts numeric / `AnyVal`. An array receiver accepts `T[]`,
     /// `T[] | Iterator | Stream` (the `map`/`for` first param), and a bare generic.
     #[test]
     fn first_param_accepts_matches_receiver_to_first_param() {
@@ -8954,14 +8954,14 @@ val _helper = 3
         assert!(first_param_accepts("Int32[]", "Iterator<Int32>"));
         assert!(!first_param_accepts("Int32[]", "String"));
 
-        // A Json / generic RECEIVER can't be proven a mismatch → accepts anything.
+        // An AnyVal / generic RECEIVER can't be proven a mismatch → accepts anything.
         assert!(first_param_accepts("Json", "Int8"));
         assert!(first_param_accepts("T", "String"));
     }
 
     /// `dot_first_param_gate`: with a PRECISE receiver type it uses `first_param_accepts`; with NONE
     /// it falls back to coarse category matching (so a non-type-checking receiver still gets looser
-    /// suggestions). The fallback keeps the `map`/`for` polymorphic case (generic/Json/array-union).
+    /// suggestions). The fallback keeps the `map`/`for` polymorphic case (generic/AnyVal/array-union).
     #[test]
     fn dot_first_param_gate_precise_then_category_fallback() {
         // Precise: a numeric first param is gated OUT on a String receiver.
@@ -8972,7 +8972,7 @@ val _helper = 3
         // Fallback (no precise type): array receiver keeps an array first param, drops a numeric one.
         assert!(dot_first_param_gate("array", None, Some("T[]")));
         assert!(!dot_first_param_gate("array", None, Some("Int32")));
-        // Fallback: a generic/Json first param ("any" category) applies to any receiver.
+        // Fallback: a generic/AnyVal first param ("any" category) applies to any receiver.
         assert!(dot_first_param_gate("string", None, Some("Json")));
         assert!(dot_first_param_gate("array", None, Some("T")));
     }
@@ -9108,7 +9108,7 @@ val _helper = 3
     }
 
     /// Regression guard: a precise `String` receiver does NOT offer a numeric-first-param method but
-    /// DOES offer a String-first-param one and a `Json`-first-param one — exercised through the real
+    /// DOES offer a String-first-param one and an `AnyVal`-first-param one — exercised through the real
     /// `stdlib_dot_completion_items` gate. And on an array receiver, the receiver-polymorphic `map`/
     /// `for` combinators STAY offered (the over-tightening risk the task calls out).
     #[test]

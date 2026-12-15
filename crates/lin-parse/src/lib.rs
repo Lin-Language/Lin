@@ -130,10 +130,10 @@ mod format_source_tests {
 
     #[test]
     fn parenthesized_function_return_type_parses() {
-        // BUG: a parenthesised (grouped) function type in RETURN position — `((Json) => Json)` —
+        // BUG: a parenthesised (grouped) function type in RETURN position — `((AnyVal) => AnyVal)` —
         // failed to parse ("expected Arrow, got ..."): the type parser greedily consumed the
         // function-BODY `=>` as the function-type arrow. The grouped form must parse to a
-        // function return type, identically to the unparenthesised `(Json) => Json` form.
+        // function return type, identically to the unparenthesised `(AnyVal) => AnyVal` form.
         let src = "val mk = (h: Json): ((Json) => Json) => (x: Json): Json => x\n";
         let mut lexer = lin_lex::Lexer::new(src, 0);
         let tokens = lexer.tokenize();
@@ -158,7 +158,7 @@ mod format_source_tests {
     #[test]
     fn higher_order_function_type_alias_still_parses() {
         // Guard the inverse: a genuine higher-order function TYPE (not in return position)
-        // `((Json) => Json) => Json` must still parse as a function whose single PARAM is itself
+        // `((AnyVal) => AnyVal) => AnyVal` must still parse as a function whose single PARAM is itself
         // a function type — the return-type carve-out must not affect type-alias position.
         let src = "type HO = ((Json) => Json) => Json\n";
         let mut lexer = lin_lex::Lexer::new(src, 0);

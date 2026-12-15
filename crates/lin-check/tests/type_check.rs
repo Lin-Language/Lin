@@ -166,7 +166,7 @@ fn test_widening_signed_unsigned() {
 
 #[test]
 fn test_person_array_assignable_to_json_array() {
-    // Person[] should be assignable to Json[] (covariance)
+    // Person[] should be assignable to AnyVal[] (covariance)
     let src = r#"
 type Person = { "name": String }
 val people: Person[] = [{ "name": "Alice" }]

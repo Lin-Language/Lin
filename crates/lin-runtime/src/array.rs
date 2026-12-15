@@ -452,7 +452,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_set(arr: *mut LinArray, idx: i6
     if arr.is_null() || obj.is_null() { return; }
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
-    if actual >= len { return; }
+    if actual >= len { lin_flat_array_oob(arr, idx) }
     let stride = (*arr).elem_stride;
     let desc = (*arr).elem_desc;
     let slot = ((*arr).data as *mut u8).add((actual as u64 * stride) as usize);
@@ -694,9 +694,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_set(arr: *mut LinArray, idx
     if arr.is_null() || new_sptr.is_null() { return; }
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
-    if actual >= len {
-        crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
-    }
+    if actual >= len { lin_flat_array_oob(arr, idx) }
     #[cfg(feature = "shared-rc")]
     seal_shell_if_immortal(arr, new_sptr);
     let slot = ((*arr).data as *mut *mut u8).add(actual as usize);
@@ -743,7 +741,7 @@ pub unsafe extern "C" fn lin_sealed_ptr_array_to_tagged(arr: *const LinArray) ->
     out
 }
 
-/// Materialize a sealed-record array into a TAGGED `LinArray` (Json `Object[]`): each inline element
+/// Materialize a sealed-record array into a TAGGED `LinArray` (AnyVal `Object[]`): each inline element
 /// becomes a boxed `LinMap` via the per-type codegen materializer. The `mat` thunk returns a fresh
 /// +1 `*mut LinMap`, tagged TAG_MAP.
 #[no_mangle]
@@ -1045,7 +1043,7 @@ pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged
     }
     let slot = (*arr).data.add(len as usize);
     if tagged.is_null() {
-        // A null TaggedVal* IS the Json null value — store a TAG_NULL entry rather than
+        // A null TaggedVal* IS the AnyVal null value — store a TAG_NULL entry rather than
         // dereferencing the null pointer.
         (*slot).tag = crate::tagged::TAG_NULL;
         (*slot).payload = 0;
@@ -1280,7 +1278,7 @@ pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const 
 }
 
 /// Convert a flat i32 array to a tagged LinArray (each element tagged as TAG_INT32).
-/// Used when passing a flat array into a Json-typed context.
+/// Used when passing a flat array into an AnyVal-typed context.
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_to_tagged_i32(flat: *const LinArray) -> *mut LinArray {
     let len = (*flat).len;
@@ -1386,7 +1384,7 @@ unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const
     if arr.is_null() { return; }
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
-    if actual >= len { return; }
+    if actual >= len { lin_flat_array_oob(arr, idx) }
     let et = (*arr).elem_tag;
     if !matches!(et, TAG_INT32 | TAG_INT64 | TAG_UINT32 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64
         | TAG_UINT8 | TAG_INT8 | TAG_UINT16 | TAG_INT16 | TAG_BOOL) {
@@ -1411,7 +1409,7 @@ unsafe fn check_flat_set_compatible(arr: *mut LinArray, idx: i64, tagged: *const
 /// Like `lin_array_set`, but CONSUMES the caller's owned box `tagged` (a fresh +1 `TaggedVal*`).
 /// Only a tagged (0xFF) in-range slot MOVES the box's 16 bytes (and so its inner reference) in; the
 /// source shell is then freed. Every other destination (flat scalar buffer, sealed 0xFE/0xFD array,
-/// out-of-range index, null array) copies/borrows or no-ops, so the box is FULLY released afterwards.
+/// null array) copies/borrows or no-ops, so the box is FULLY released afterwards.
 /// The runtime decides, so the caller never has to guess from the static type whether the set moved.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64, tagged: *mut u8) {
@@ -1438,15 +1436,15 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
     }
 }
 
-/// Set the element at index (in-place mutation). Handles both flat and tagged arrays. A negative
-/// index is out of bounds (a fault); an index past the end is a no-op.
+/// Set the element at index (in-place mutation). Handles both flat and tagged arrays. An
+/// out-of-bounds index (negative or past the end) is a runtime fault (spec §6.1).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
     use crate::tagged::*;
     if arr.is_null() { return; }
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
-    if actual >= len { return; }
+    if actual >= len { lin_flat_array_oob(arr, idx) }
     #[cfg(feature = "shared-rc")]
     store_tagged_into_immortal(arr, tagged);
     let elem_tag = (*arr).elem_tag;
@@ -1633,13 +1631,13 @@ pub unsafe extern "C" fn lin_array_length(arr: *const LinArray) -> i64 {
 }
 
 /// Iterable length for the `for`/`while`/`map`/`filter`/`reduce` combinator loop bound when the
-/// iterable is a UNION/Json-typed value (a boxed `TaggedVal*`). Returns the backing array's length
+/// iterable is a UNION/AnyVal-typed value (a boxed `TaggedVal*`). Returns the backing array's length
 /// only when the box actually holds an Array (TAG_ARRAY); for any other runtime kind (Object,
 /// String, Null, scalar, …) it returns 0, so the combinator iterates ZERO times rather than
 /// misreading the non-array payload as a `LinArray` (a `LinObject`/`LinString` read through the
 /// flat/tagged array element path is undefined behaviour — the docs-builder crash, PERFORMANCE.md § Combinator inlining and fusion).
 ///
-/// This keeps `for`/`filter` over a statically-`Json` value SOUND when its runtime value isn't an
+/// This keeps `for`/`filter` over a statically-`AnyVal` value SOUND when its runtime value isn't an
 /// array (e.g. an `ls()` error object that slipped past a misspelled `isFailure` guard): a no-op
 /// loop and an empty result, matching Lin's "bracket access is safe by default" stance — never UB.
 /// User-facing `length()` is unaffected (it still routes through `lin_length_dyn`, which reports
@@ -1910,7 +1908,7 @@ pub unsafe extern "C-unwind" fn lin_array_slice_as(arr: *const LinArray, start: 
 
 /// Polymorphic slice: dispatch on the array's runtime `elem_tag` and call the
 /// matching typed slice fn. Preserves element type (a UInt8[] yields a UInt8[],
-/// an Int32[] yields an Int32[], a tagged Json[] yields a Json[]). Backs the
+/// an Int32[] yields an Int32[], a tagged AnyVal[] yields an AnyVal[]). Backs the
 /// std/array `slice` export and (re-exported) std/bytes `slice`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_slice_dyn(arr: *const u8, start: i64, end: i64) -> *mut u8 {
@@ -1918,7 +1916,7 @@ pub unsafe extern "C-unwind" fn lin_array_slice_dyn(arr: *const u8, start: i64, 
     if arr.is_null() {
         return alloc_tagged(TAG_ARRAY, lin_array_alloc(4) as u64);
     }
-    // `Json` arrays cross the FFI boundary as a TaggedVal*(Array); a raw LinArray*
+    // `AnyVal` arrays cross the FFI boundary as a TaggedVal*(Array); a raw LinArray*
     // can also arrive from typed array params. Unwrap to the inner LinArray*.
     let tag = *arr;
     let lin_arr = if tag == TAG_ARRAY {
@@ -1951,7 +1949,7 @@ pub unsafe extern "C-unwind" fn lin_array_slice_dyn(arr: *const u8, start: i64, 
         // Unknown tag: fall back to a tagged slice (treats elements as 16-byte TaggedVals).
         _ => lin_array_slice_tagged(lin_arr, start, end),
     };
-    // Return a Json value: TaggedVal*(Array) wrapping the result.
+    // Return an AnyVal value: TaggedVal*(Array) wrapping the result.
     alloc_tagged(TAG_ARRAY, out as u64)
 }
 
@@ -1999,7 +1997,7 @@ pub unsafe extern "C-unwind" fn lin_array_concat_into_retaining(dst: *mut LinArr
 /// but byte-level consumers (`u32FromBe`, fs write, FFI) that read `(*arr).data as *const
 /// u8` saw 16-byte TaggedVal elements instead of packed bytes. When the two arrays share a
 /// flat `elem_tag`, build a flat result of that type; otherwise fall back to a tagged
-/// concat. Inputs cross the boundary as `Json` (TaggedVal*(Array)) or raw `LinArray*`.
+/// concat. Inputs cross the boundary as `AnyVal` (TaggedVal*(Array)) or raw `LinArray*`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_concat_dyn(a: *const u8, b: *const u8) -> *mut u8 {
     use crate::tagged::*;
@@ -2137,7 +2135,7 @@ pub unsafe extern "C-unwind" fn lin_array_spread_into(dst: *mut LinArray, src: *
 
 /// Append `item` to the end of `arr`, returning a NEW array. Prepend puts it first.
 /// Both PRESERVE the input's representation: a flat array of element tag T stays flat
-/// (the item is coerced into T via `lin_push_dyn`); a tagged/`Json` array stays tagged
+/// (the item is coerced into T via `lin_push_dyn`); a tagged/`AnyVal` array stays tagged
 /// (each copied element AND the item are RETAINED into the result, so the result owns its
 /// own +1 reference to every heap payload). Inputs are BORROWED: `arr` is not consumed and
 /// `item` is not consumed.
@@ -3058,7 +3056,7 @@ flat_small_int!(u64, crate::tagged::TAG_UINT64,
     lin_flat_array_concat_into_u64, lin_flat_array_eq_u64, lin_flat_array_slice_u64);
 
 /// Convert a flat u8 array to a tagged LinArray (each element tagged as TAG_INT32).
-/// Small integers widen to Int32 in the tagged (Json) representation.
+/// Small integers widen to Int32 in the tagged (AnyVal) representation.
 #[no_mangle]
 pub unsafe extern "C" fn lin_flat_to_tagged_u8(flat: *const LinArray) -> *mut LinArray {
     let len = (*flat).len;
@@ -3475,7 +3473,7 @@ mod slice_as_tests {
     }
 }
 
-/// (#154) View an array reached through `AnyVal`/`Json` as a FLAT scalar array of element kind
+/// (#154) View an array reached through `AnyVal` as a FLAT scalar array of element kind
 /// `elem_tag` (the target `Int32[]`/`Float64[]`/`UInt8[]`/... of a `val xs: Int32[] = anyVal`
 /// coercion). Always returns a +1-owned array:
 /// - same flat kind: the SAME buffer, retained (an alias, exactly as a typed view always was);
