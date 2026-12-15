@@ -8625,6 +8625,70 @@ print(toString(w))
     }
 }
 
+// #577 item 2: a fresh record typed with the anonymous parameter type, next to the parameter, is not widened to
+// the caller's layout (its extra fields were filled with null).
+#[test]
+fn test_fresh_record_beside_an_anon_param_keeps_its_own_fields() {
+    let src = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { toString } from "std/string"
+val f1 = (o: { "b": Int32 }) =>
+  val z: { "b": Int32 } = { "b": 3 }
+  [o, z]
+val f2 = (o: { "b": Int32 }) => [o, { "b": 5 }]
+val f3 = (o: { "b": Int32 }, k: Int32) => match k
+  is 0 => o
+  else => { "b": 0 }
+val f4 = (o: { "b": Int32 }) =>
+  val a = [o]
+  val z: { "b": Int32 } = { "b": 8 }
+  a.push(z)
+  a
+val f5 = (o: { "b": Int32 }) => [o, o]
+print(toString(f1({ "b": 1, "a": "s" })))
+print(toString(f2({ "b": 1, "a": "s" })))
+print(toString(f3({ "b": 1, "a": "s" }, 0)))
+print(toString(f3({ "b": 1, "a": "s" }, 1)))
+print(toString(f4({ "b": 1, "a": "s" })))
+print(toString(f5({ "b": 1, "a": "s" })))
+"##;
+    let expected = vec![
+        r#"[{"b": 1, "a": "s"}, {"b": 3}]"#,
+        r#"[{"b": 1, "a": "s"}, {"b": 5}]"#,
+        r#"{"b": 1, "a": "s"}"#,
+        r#"{"b": 0}"#,
+        r#"[{"b": 1, "a": "s"}, {"b": 8}]"#,
+        r#"[{"b": 1, "a": "s"}, {"b": 1, "a": "s"}]"#,
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// A join of an anon param and a fresh record is a copy, as on master: a write through it does not reach the caller's
+// record. #983 (shared-storage views) is expected to flip this to aliasing.
+#[test]
+fn test_write_through_param_or_fresh_join_is_a_copy_until_shared_views() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (o: { "b": Int32 }, c: Boolean): Int32 =>
+  val pick = if c then o else { "b": 99 }
+  pick["b"] = 100
+  o["b"]
+val w = { "b": 1, "a": "s" }
+print(f(w, true))
+print(toString(w))
+"##;
+    let expected = vec!["1", r#"{"b": 1, "a": "s"}"#];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
 // #724 item 5: both slots of `[o, o]` returned from an anon-layout specialisation are the same record.
 #[test]
 fn test_anon_spec_array_of_the_same_record_shares_it() {
