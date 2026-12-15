@@ -4053,10 +4053,11 @@ impl<'ctx> Codegen<'ctx> {
                                 // release-old here) for unions, so `emit_release` dispatches the
                                 // tag-aware `lin_tagged_release` (null-safe: the global's zero
                                 // initial value is a no-op release).
-                                // An immutable `val` is stored once, so its slot is still zero here: there is no
+                                // The store that initialises an immutable `val` finds its slot still zero: there is no
                                 // previous reference to drop. Emitting the load anyway keeps the global opaque to
                                 // LLVM, hiding the allocator's non-null / dereferenceable result from its readers.
-                                if !*immutable && (Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty)) {
+                                let first_store = *immutable && !(v.is_pointer_value() && v.into_pointer_value().is_null());
+                                if !first_store && (Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty)) {
                                     let old = self.builder
                                         .load(llvm_ty, glob.as_pointer_value(), "ir_gv_old");
                                     self.emit_release(old, ty);
@@ -4066,6 +4067,12 @@ impl<'ctx> Codegen<'ctx> {
                                 debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a global");
                                 let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);
                                 self.builder.store(glob.as_pointer_value(), v);
+                                // With no old-value load the global may be folded away entirely; record the value in
+                                // the runtime so it stays reachable for the program's lifetime.
+                                if first_store && v.is_pointer_value() && (Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty)) {
+                                    let root_fn = self.get_or_declare_fn("lin_global_root", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                                    self.builder.call(root_fn, &[v.into()], "");
+                                }
                                 // In a program that can spawn threads, a top-level `val` is a program-lifetime
                                 // global every thread can read: seal its graph so concurrent reads never touch
                                 // a mortal, non-atomic count. A once-guarded module's initialiser seals the

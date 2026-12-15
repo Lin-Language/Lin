@@ -343,3 +343,18 @@ mod closure_layout_tests {
         assert_eq!(std::mem::size_of::<Closure>(), 56);
     }
 }
+
+/// Roots of the values module-level `val`s hold for the whole program. The compiler may fold a `val`
+/// that is only read through the value it was initialised with out of existence; recording the value
+/// here keeps it reachable until exit, so a leak checker does not report a program-lifetime value.
+static GLOBAL_ROOTS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+#[no_mangle]
+pub extern "C" fn lin_global_root(ptr: *const u8) {
+    if ptr.is_null() {
+        return;
+    }
+    if let Ok(mut roots) = GLOBAL_ROOTS.lock() {
+        roots.push(ptr as usize);
+    }
+}
