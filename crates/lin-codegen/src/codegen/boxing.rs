@@ -440,6 +440,54 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// The runtime kinds (`ANYVAL_KIND_*` in lin-runtime) a union target's members accept (kind only: an integer
+    /// member does not check width or literal value, unlike the single-target check), or `None` when a member's
+    /// kind cannot be told from a box (a dynamic, named, opaque or otherwise unresolved member), in which case the
+    /// union is not checked.
+    /// The box tags (as a bit set over tag values, bit 0 = a null box) accepted by a union whose members' kinds are
+    /// `kinds` (`union_kind_mask`). A tag with no kind of its own (handle, promise, stream, ...) is accepted, as the
+    /// runtime check does.
+    fn accepted_tag_set(kinds: i64) -> u32 {
+        use lin_common::tags::*;
+        let mut set = 0u32;
+        let mut add = |tags: &[u8]| tags.iter().for_each(|t| set |= 1 << t);
+        let ints = [TAG_INT8, TAG_INT16, TAG_INT32, TAG_INT64, TAG_UINT8, TAG_UINT16, TAG_UINT32, TAG_UINT64];
+        if kinds & 1 != 0 { add(&[TAG_NULL]); }
+        if kinds & 2 != 0 { add(&[TAG_BOOL]); }
+        if kinds & 4 != 0 { add(&ints); }
+        if kinds & 8 != 0 { add(&[TAG_FLOAT32, TAG_FLOAT64]); add(&ints); }
+        if kinds & 16 != 0 { add(&[TAG_STR]); }
+        if kinds & 32 != 0 { add(&[TAG_ARRAY]); }
+        if kinds & 64 != 0 { add(&[TAG_OBJECT, TAG_MAP, TAG_RECORD, TAG_SUMNODE]); }
+        if kinds & 128 != 0 { add(&[TAG_FUNCTION]); }
+        let classified = [TAG_NULL, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_STR, TAG_ARRAY, TAG_OBJECT, TAG_MAP, TAG_RECORD, TAG_SUMNODE, TAG_FUNCTION];
+        for t in 0u8..32 {
+            if !classified.contains(&t) && !ints.contains(&t) {
+                set |= 1 << t;
+            }
+        }
+        set
+    }
+
+    fn union_kind_mask(members: &[Type]) -> Option<i64> {
+        let mut mask = 0i64;
+        for m in members {
+            mask |= match m {
+                Type::Null => 1,
+                Type::Bool => 2,
+                Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::IntLit(_) => 4,
+                Type::Float32 | Type::Float64 => 8 | 4,
+                Type::Str | Type::StrLit(_) => 16,
+                Type::Array(_) | Type::FixedArray(_) => 32,
+                Type::Map { key, .. } if matches!(**key, Type::TypeVar(_)) => return None,
+                Type::Object { .. } | Type::Map { .. } => 64,
+                Type::Function { .. } => 128,
+                _ => return None,
+            };
+        }
+        Some(mask)
+    }
+
     /// The checked `AnyVal` -> concrete boundary (ADR-009, #536): before a boxed `AnyVal` value is
     /// unboxed / projected into a slot of the concrete type `to_ty`, test that its runtime kind
     /// matches. The target's primary tag is tested inline; any other tag calls the cold
@@ -473,9 +521,23 @@ impl<'ctx> Codegen<'ctx> {
             Type::Map { key, .. } if matches!(**key, Type::TypeVar(_)) => return,
             Type::Object { .. } | Type::Map { .. } => (13, Some(TAG_MAP)),
             Type::Function { .. } => (14, Some(TAG_FUNCTION)),
+            // A union of records only tells "is an object" from the box, and the conversion into a record or sum
+            // representation reads the discriminant itself, so only unions with other kinds are checked.
+            Type::Union(members) => match Self::union_kind_mask(members) {
+                Some(mask) if mask != 64 => (15, None),
+                _ => return,
+            },
             _ => return,
         };
-        let lit = if let Type::IntLit(n) = to_ty { *n } else { 0 };
+        let union_tags = match to_ty {
+            Type::Union(members) => Self::union_kind_mask(members).map(Self::accepted_tag_set),
+            _ => None,
+        };
+        let lit = match to_ty {
+            Type::IntLit(n) => *n,
+            Type::Union(members) => Self::union_kind_mask(members).unwrap_or(0),
+            _ => 0,
+        };
         let i8_ty = self.context.i8_type();
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
@@ -499,9 +561,29 @@ impl<'ctx> Codegen<'ctx> {
                 let br = self.builder.conditional_branch(hit, ok_bb, slow_bb);
                 self.set_branch_weights(br, 2000, 1);
             }
-            None => {
-                self.builder.unconditional_branch(slow_bb);
-            }
+            None => match union_tags {
+                // A union target: the box's tag is tested inline against the set of tags its members accept
+                // (a null box is `Null`); only a miss takes the cold check, which raises the fault.
+                Some(accepted) => {
+                    let p = val.into_pointer_value();
+                    let load_bb = self.context.append_basic_block(llvm_fn, "av_expect_tag");
+                    let is_null = self.builder.build_is_null(p, "av_isnull").unwrap();
+                    let null_target = if accepted & 1 != 0 { ok_bb } else { slow_bb };
+                    let br = self.builder.conditional_branch(is_null, null_target, load_bb);
+                    self.set_branch_weights(br, 1, 2000);
+                    self.builder.position_at_end(load_bb);
+                    let t = self.builder.build_load(i8_ty, p, "av_tag").unwrap().into_int_value();
+                    let t32 = self.builder.build_int_z_extend(t, i32_ty, "av_tag32").unwrap();
+                    let bit = self.builder.build_left_shift(i32_ty.const_int(1, false), t32, "av_bit").unwrap();
+                    let hit = self.builder.build_and(bit, i32_ty.const_int(accepted as u64, false), "av_tagok").unwrap();
+                    let hit = self.builder.int_compare(inkwell::IntPredicate::NE, hit, i32_ty.const_zero(), "av_hit");
+                    let br = self.builder.conditional_branch(hit, ok_bb, slow_bb);
+                    self.set_branch_weights(br, 2000, 1);
+                }
+                None => {
+                    self.builder.unconditional_branch(slow_bb);
+                }
+            },
         }
         self.builder.position_at_end(slow_bb);
         let f = match self.module.get_function("lin_anyval_expect") {

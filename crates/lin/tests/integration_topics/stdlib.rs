@@ -1101,9 +1101,9 @@ fn test_serve_real_http() {
     let port: u16 = 41_900 + (id as u16 % 50);
 
     fs::write(dir.join("router.lin"),
-        r#"import { json, text, matchPath } from "std/http"
+        r#"import { json, text, matchPath, HttpRequest, HttpResponse } from "std/http"
 
-export val router = (req: AnyVal): AnyVal =>
+export val router = (req: HttpRequest): HttpResponse =>
   match req["path"]
     is "/" => text(200, "hello from lin")
     is path when matchPath(path, "/users/:id") != null =>
@@ -2570,7 +2570,7 @@ import { reduce, for, range } from "std/iter"
 
 var n = 0
 range(0, 50).for(i =>
-  val m = [1, 2, 3].reduce({}, (acc: AnyVal, k) => acc)
+  val m = [1, 2, 3].reduce({}, (acc, k) => acc)
   n = n + 1
 )
 print(n)
@@ -2648,9 +2648,13 @@ fn test_scalar_reduce_returning_the_element_box() {
 import { reduce } from "std/iter"
 
 val xs: AnyVal[] = [1000000, 2000000]
-val r: Int32 = xs.reduce(0, (acc: Int32, x) => x)
+val r: Int32 = xs.reduce(0, (acc: Int32, x) => match x
+  is Int32 => x
+  else => acc)
 print(r)
-val r2: Int32 = xs.reduce(0, (acc: Int32, x) => x)
+val r2: Int32 = xs.reduce(0, (acc: Int32, x) => match x
+  is Int32 => x
+  else => acc)
 print(r2)
 "##);
     assert_eq!(out, vec!["2000000", "2000000"]);
