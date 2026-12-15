@@ -224,3 +224,54 @@ fn test_record_array_push_inline_path_grows_and_keeps_every_element() {
     assert!(build_ir(RECORD_PUSH_GROWTH).contains("spush_fast"), "a pointer-backed record push should have an inline fast path");
 }
 
+
+const STATIC_RECORD_IN_UNION_SLOTS: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { parseInt32 } from "std/number"
+
+type Addr = { "street": String, "n": Int32 }
+type Person = { "name": String, "addr": Addr | Null }
+
+val viaIndex = (a: Addr | Null): String | Null => a["street"]
+val viaAny = (a: AnyVal): String => toString(a)
+val build = (n: Int32): Addr => { "street": "h", "n": n }
+
+val s: Addr | Null = { "street": "s", "n": 1 }
+val h: Addr | Null = build(parseInt32("2"))
+print(toString(viaIndex(s)))
+print(toString(viaIndex(h)))
+print(toString(s["street"]))
+print(toString(h["street"]))
+val sa: AnyVal = s
+val ha: AnyVal = h
+print(viaAny(sa))
+print(viaAny(ha))
+print(viaAny(s))
+print(toString(s == h))
+val p1: Person = { "name": "p", "addr": { "street": "x", "n": 3 } }
+val p2: Person | Null = { "name": "q", "addr": { "street": "y", "n": 4 } }
+print(toString(p1["addr"]["street"]))
+print(toString(p2["addr"]["street"]))
+print(toString(p2["name"]))
+val arr: (Addr | Null)[] = [{ "street": "z", "n": 5 }, null]
+print(toString(arr))
+val j: AnyVal = { "street": "m", "n": 6 }
+print(toString(j["street"]))
+val sum = if parseInt32("1") == 1 then s else h
+print(toString(sum["street"]))
+"#;
+
+#[test]
+fn test_static_record_through_union_typed_slots_reads_like_a_heap_record() {
+    let want: Vec<&str> = vec![
+        "s", "h", "s", "h",
+        r#"{"street": "s", "n": 1}"#, r#"{"street": "h", "n": 2}"#, r#"{"street": "s", "n": 1}"#,
+        "false", "x", "y", "q", r#"[{"street": "z", "n": 5}, null]"#, "m", "s",
+    ];
+    for (asan, leaks) in [(false, false), (true, true)] {
+        if let Some(out) = run_asan_case(STATIC_RECORD_IN_UNION_SLOTS, asan, leaks) {
+            assert_eq!(out, want, "asan={asan}");
+        }
+    }
+    assert_eq!(run_env(STATIC_RECORD_IN_UNION_SLOTS, &[("LIN_NO_IMMUT", "1")]), want);
+}
