@@ -3704,3 +3704,47 @@ print(toString(s["shape"]))
         assert_eq!(asan, vec!["square"]);
     }
 }
+
+// #992: function values nested in array / record literals are checked against the slot's function type.
+#[test]
+fn test_nested_function_anyval_crossing_is_rejected_992() {
+    let cases = [
+        "val hs: ((Int32) => Int32)[] | Null = [g]",
+        "val hs: ((Int32) => Int32)[] | Null = if c then [g] else null",
+        "val hs: { \"f\": (Int32) => Int32 } | Null = { \"f\": g }",
+        "val hs = apply(if c then [g] else [h])",
+        "val hs: ((Int32) => Int32)[] = if c then [g] else [h]",
+        "val hs: ((Int32) => Int32)[][] = [[g]]",
+        "val hs = take({ \"f\": g })",
+    ];
+    for case in cases {
+        let err = run_expect_err(&format!(
+            r#"{ANYVAL_CROSSING_HEAD}val g = (x: Int32): AnyVal => x
+val h = (x: Int32): Int32 => x
+val c = true
+type R = {{ "f": (Int32) => Int32 }}
+val apply = (hs: ((Int32) => Int32)[]) => 1
+val take = (r: R) => 1
+{case}
+"#
+        ));
+        assert!(
+            err.contains("Expected type") || err.contains("Argument 1") || err.contains("AnyVal` crossing"),
+            "{case}: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_nested_function_matching_signatures_accepted_992() {
+    let ok = run(&format!(
+        r#"{ANYVAL_CROSSING_HEAD}val h = (x: Int32): Int32 => x + 1
+val hs: ((Int32) => Int32)[] | Null = [h]
+val fs: Function[] = [(x: Int32): AnyVal => x]
+val r: {{ "f": (Int32) => Int32 }} = {{ "f": h }}
+val pick = if true then [h] else [h]
+print(toString(r["f"](1) + pick[0](2)))
+"#
+    ));
+    assert_eq!(ok, vec!["5"]);
+}

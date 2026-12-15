@@ -128,12 +128,11 @@ function type: a `(Int32) => AnyVal` (or a lambda whose body is `AnyVal`) is not
 receiving API with the `AnyVal` signature it accepts. A lambda written directly against a concrete return type is
 checked by the runtime unbox of its body instead.
 
-**Also checked (#552).** A string-literal field type (`"kind": "circle"`) accepts only that string from an `AnyVal`, not any `String`. Writing an `AnyVal` into a record field, map value or array element is a checked unbox into the slot's type. A record literal written against a union of records converts its `AnyVal` fields against the member its constant fields select. A closure declared to return an array checks the body's kind (a record or map return over an `AnyVal` body is a compile error, as for a binding). `&`, `|`, `^`, `<<`, `>>` and `~` on an `AnyVal` operand compute on a checked integer. Function-valued `if`/`match` branches that differ by an `AnyVal` crossing are a compile error. A string-literal union (`"circle" | "square"`) is checked for membership.
+**Also checked (#552).** A string-literal field type (`"kind": "circle"`) accepts only that string from an `AnyVal`, not any `String`. Writing an `AnyVal` into a record field, map value or array element is a checked unbox into the slot's type. A record literal written against a union of records converts its `AnyVal` fields against the member its constant fields select. A closure declared to return an array checks the body's kind (a record or map return over an `AnyVal` body is a compile error, as for a binding). `&`, `|`, `^`, `<<`, `>>` and `~` on an `AnyVal` operand compute on a checked integer. Function-valued `if`/`match` branches that differ by an `AnyVal` crossing are a compile error, and so is a function value nested in an array or record literal (through unions, `if`/`match` and nested literals) whose signature crosses `AnyVal` against the element or field function type; a bare `Function` target accepts any function. A string-literal union (`"circle" | "square"`) is checked for membership.
 
 **Still unchecked (#552).** A boxed-element container (`String[]`, `{ String: V }`, a record field) is checked for its
 own kind, not its elements' kinds (flat scalar arrays are converted element by element); this is the deep check
-rejected below, and `T.fromJson(v)` is the decode for a value of unknown shape. A function value nested in a literal
-(an array or record of functions) is not checked against its element signature. An `AnyVal` branch of an `if`/`match`
+rejected below, and `T.fromJson(v)` is the decode for a value of unknown shape. An `AnyVal` branch of an `if`/`match`
 is accepted where a record is expected (an `is R` test leaves the value statically `AnyVal`); its kind is checked at run
 time, its fields are not.
 
