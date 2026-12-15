@@ -10773,10 +10773,8 @@ print(two(c))
     }
 }
 
-// #956: a `var` captured by a `.for` callback, created in a branch after an earlier `val x = if ..`
-// (whose merge block is where the cell is made), was never freed: the block-end cleanup only
-// handled cells made in the branch's first block. The docs-site builder leaked one cell and its
-// string per rendered list/table.
+// A `var` cell captured by a `.for` callback and created after an `if`-valued `val` in a branch is
+// freed at the end of that branch (no leak under ASan or the exact RC verifier).
 #[test]
 fn test_var_cell_after_if_valued_val_in_a_branch_is_freed_956() {
     let src = r##"import { print } from "std/io"

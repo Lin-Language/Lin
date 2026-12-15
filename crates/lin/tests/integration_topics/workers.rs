@@ -4403,6 +4403,11 @@ fn test_thread_global_check_holes_788() {
             "val xs = [1, 2, 3]\nval tasks = [() => xs[0], () => 2]\nval r = parallel(tasks)\n",
             "module-level `val xs`",
         ),
+        // a factory that returns a named module function
+        (
+            "val xs = [1, 2, 3]\nval job = () => xs[0]\nval mk = () => job\nval r = async(mk())\n",
+            "module-level `val xs`",
+        ),
         // a module `val` closure over a `var` cell
         (
             "val make = () =>\n  var c = 0\n  () =>\n    c = c + 1\n    c\nval bump = make()\nval r = async(() => bump())\n",
@@ -4421,9 +4426,23 @@ fn test_thread_global_check_holes_788() {
         "{pre}val n = 4\nval tasks = [() => n, () => n + 1]\nval cfg = {{ \"job\": () => n * 2 }}\nval mk = () => () => n + 10\nprint(parallel(tasks))\nprint(await(go(cfg[\"job\"])))\nprint(await(async(mk())))\n"
     );
     assert_eq!(run(&ok), vec!["[4, 5]", "8", "14"]);
+
+    // A factory's internal closures do not make the function it returns shared state.
+    let internal_var = format!(
+        "{pre}val make = () =>\n  var acc = 0\n  [1, 2].for(x => acc = acc + x)\n  () => 42\nval f = make()\nval r = async(f)\nprint(await(r))\n"
+    );
+    let internal_var = internal_var.replace("import { map, range }", "import { for, map, range }");
+    assert_eq!(run(&internal_var), vec!["42"]);
+
+    // A local that shadows a renamed spawn import is an ordinary call.
+    let shadow = format!(
+        "{pre}val spawn = (f: () => Int32): Int32 => f()\nvar counter = 1\nprint(spawn(() => counter))\n"
+    );
+    assert_eq!(run(&shadow), vec!["1"]);
 }
 
-// #737 items 2 and 3 no longer reproduce; pinned under ASan so a regression shows as a use-after-free.
+// `iterOf` over a recursive record field and a top-level `for` over a narrowed `fromJson` field read
+// valid memory and the right values (checked under ASan).
 #[test]
 fn test_iterof_recursive_field_and_toplevel_for_over_narrowed_field_737() {
     let src = r##"import { print } from "std/io"

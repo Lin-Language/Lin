@@ -10724,8 +10724,9 @@ val c: S = { "k": "c", "w": 5 }
     assert!(err.contains("non-exhaustive match"), "got {err}");
 }
 
-// #788: a user-declared sum variant shaped like the built-in `Error` is an ordinary packed sum variant;
-// only the built-in (unsealed) `Error` alias keeps a `T | Error` union boxed.
+// A user-declared sum variant shaped like the built-in `Error` is an ordinary packed sum variant; only
+// the built-in (unsealed) `Error` alias keeps a `T | Error` union boxed. `is Error`, `isError` and an
+// `Okay | Error` parameter behave the same on such a variant.
 #[test]
 fn test_user_error_shaped_sum_variant_is_packed_788() {
     let src = r##"import { print } from "std/io"
@@ -10744,4 +10745,36 @@ print(show(xs[1]))
     assert_eq!(run_rc_exact(src), vec!["err x", "ok 3"]);
     let ir = build_ir(src);
     assert!(ir.contains("lin_sumproj_"), "a user Error-shaped variant must stay a packed sum:\n{ir}");
+}
+
+#[test]
+fn test_user_error_shaped_sum_variant_error_checks_788() {
+    let src = r##"import { print } from "std/io"
+import { map } from "std/iter"
+import { isError } from "std/object"
+type Fail = { "type": "error", "message": String }
+type Okay = { "type": "ok", "n": Int32 }
+type Ev = Fail | Okay
+val classify = (ev: Ev): String =>
+  if ev is Error then "isErr ${ev["message"]}" else "notErr"
+val viaFn = (ev: Ev): Boolean => isError(ev)
+val expectOkOrError = (x: Okay | Error): String =>
+  if x is Error then "E:${x["message"]}" else "O"
+val mkFail = (): Ev => { "type": "error", "message": "boom" }
+val mkOk = (): Ev => { "type": "ok", "n": 1 }
+print(classify(mkFail()))
+print(classify(mkOk()))
+print(viaFn(mkFail()))
+print(viaFn(mkOk()))
+val f = mkFail()
+if f is Fail then print(expectOkOrError(f))
+val evs: Ev[] = [mkFail(), mkOk()]
+print(evs.map(e => classify(e)))
+"##;
+    let want = vec!["isErr boom", "notErr", "true", "false", "E:boom", r#"["isErr boom", "notErr"]"#];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
 }

@@ -475,12 +475,13 @@ impl Checker {
                 | ("std/object", "isEmpty" | "isError" | "isOk" | "isNull")))
     }
 
-    /// The export name a local identifier was imported from `std/async` under (`go` for
-    /// `import { async as go }` resolves to `async`), or the identifier itself otherwise.
+    /// The export name the identifier `local` was imported from `std/async` under (`go` for
+    /// `import { async as go }` resolves to `async`), or `local` itself when it is not that import
+    /// (including a local that shadows one).
     fn std_async_export<'a>(&'a self, local: &'a str) -> &'a str {
-        match self.import_origins.get(local) {
-            Some((path, export)) if path == "std/async" => export,
-            _ => local,
+        match self.env.lookup(local).and_then(|i| self.std_async_slots.get(&i.slot)) {
+            Some(export) => export,
+            None => local,
         }
     }
 

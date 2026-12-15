@@ -196,44 +196,48 @@ fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
     }
 }
 
-/// The first mutable variable captured by a closure that `e` creates, looking through calls to this
-/// module's functions: a `val` of function type built by `make()` shares the `var` cell its closure
-/// captured with every thread that calls it.
+/// The first mutable variable captured by a closure that the function value `e` evaluates to: `e`
+/// itself, or what a call to one of this module's functions returns. A `val` of function type built
+/// by `make()` shares the `var` cell its returned closure captured with every thread that calls it;
+/// closures `make` merely uses internally are not part of the value.
 fn closure_mutable_capture(
     e: &TypedExpr,
     fns: &HashMap<usize, (String, &TypedExpr)>,
     seen: &mut HashSet<usize>,
 ) -> Option<String> {
-    if let TypedExpr::Function { captures, .. } = e {
-        if let Some(c) = captures.iter().find(|c| c.is_mutable) {
-            return Some(c.name.clone());
-        }
-    }
-    if let TypedExpr::Call { func, .. } = e {
-        if let TypedExpr::LocalGet { slot, .. } = strip_coerce(func) {
-            if let Some((_, f)) = fns.get(slot) {
-                if seen.insert(*slot) {
-                    if let Some(n) = closure_mutable_capture(f, fns, seen) {
-                        return Some(n);
+    let mut returned = Vec::new();
+    returned_functions(e, &mut returned);
+    for f in returned {
+        match f {
+            TypedExpr::Function { captures, .. } => {
+                if let Some(c) = captures.iter().find(|c| c.is_mutable) {
+                    return Some(c.name.clone());
+                }
+            }
+            TypedExpr::Call { func, .. } => {
+                if let TypedExpr::LocalGet { slot, .. } = strip_coerce(func) {
+                    if let Some((_, TypedExpr::Function { body, .. })) = fns.get(slot) {
+                        if seen.insert(*slot) {
+                            if let Some(n) = closure_mutable_capture(body, fns, seen) {
+                                return Some(n);
+                            }
+                        }
                     }
                 }
             }
+            _ => {}
         }
     }
-    let mut hit = None;
-    for_each_child(e, &mut |c| {
-        if hit.is_none() {
-            hit = closure_mutable_capture(c, fns, seen);
-        }
-    });
-    hit
+    None
 }
 
-/// The function literals a function body can return: its tail expression, through blocks and
-/// branches.
+/// The tail expressions of a function body that can yield a function value (a literal, a call or a
+/// named function), through blocks and branches.
 fn returned_functions<'e>(e: &'e TypedExpr, out: &mut Vec<&'e TypedExpr>) {
     match strip_coerce(e) {
-        f @ TypedExpr::Function { .. } => out.push(f),
+        f @ (TypedExpr::Function { .. } | TypedExpr::Call { .. } | TypedExpr::LocalGet { .. }) => {
+            out.push(f)
+        }
         TypedExpr::Block { expr, .. } => returned_functions(expr, out),
         TypedExpr::If {
             then_br, else_br, ..
@@ -355,21 +359,23 @@ impl Checker {
                     ..
                 } => {
                     let name = name.clone().unwrap_or_else(|| "_".to_string());
+                    let captured = if matches!(ty, Type::Function { .. }) {
+                        closure_mutable_capture(strip_coerce(value), &fns, &mut HashSet::new())
+                    } else {
+                        None
+                    };
                     match strip_coerce(value) {
                         f @ TypedExpr::Function { .. } => {
                             fns.insert(*slot, (name, f));
                         }
-                        v if matches!(ty, Type::Function { .. })
-                            && closure_mutable_capture(v, &fns, &mut HashSet::new()).is_some() =>
-                        {
-                            let var = closure_mutable_capture(v, &fns, &mut HashSet::new());
+                        _ if captured.is_some() => {
                             hazards.insert(
                                 *slot,
                                 Hazard {
                                     name,
                                     ty: ty.clone(),
                                     is_var: false,
-                                    closure_var: var,
+                                    closure_var: captured,
                                 },
                             );
                         }
@@ -547,7 +553,14 @@ impl Checker {
                         if let TypedExpr::LocalGet { slot, .. } = strip_coerce(func) {
                             if let Some((_, f)) = fns.get(slot) {
                                 if let TypedExpr::Function { body, .. } = f {
-                                    returned_functions(body, thunks);
+                                    let mut ret = Vec::new();
+                                    returned_functions(body, &mut ret);
+                                    thunks.extend(ret.into_iter().filter(|r| {
+                                        matches!(
+                                            r,
+                                            TypedExpr::Function { .. } | TypedExpr::LocalGet { .. }
+                                        )
+                                    }));
                                 }
                             }
                         }

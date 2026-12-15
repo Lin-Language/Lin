@@ -1544,13 +1544,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let block_start = builder.current_block;
             let view_slots = lower_block_stmts(stmts, Some(expr), builder, ctx);
             let result = lower_expr(expr, builder, ctx);
-            // A `var` cell created in this block's START block, or in a later block that dominates the
-            // block's end and runs once (the merge block of an earlier `val x = if ..`), (a branch of an
-            // `if`/`match`, not the function entry) is dead at the block's end, but the function-exit `FreeCell` cannot
-            // reach it: the branch block does not dominate the merge/exit block, so it was left
-            // leaking (#356: `sort`'s `var i` captured by the `.for` callback, in the `else` arm).
-            // The start block dominates the block end, so free it here. Cells are refcounted: this
-            // only drops the CREATOR's reference. A closure that outlives the block took its own
+            // A `var` cell made inside this block is dead at the block's end, but the function-exit
+            // `FreeCell` cannot reach it unless the block runs on the entry path. Free it here when it
+            // was created in the block's start block (a branch of an `if`/`match`), or in a later block
+            // that dominates the block's end and runs once (the merge block of an earlier
+            // `val x = if ..`; #356 is the start-block case). Cells are refcounted: this only drops
+            // the CREATOR's reference. A closure that outlives the block took its own
             // (`lower_function_expr` records `CaptureRelease::Cell` unless the closure is a
             // synchronous combinator callback), so `if b then (var n = 0; () => n) else ...` is
             // sound. Entry-block cells stay with the function-exit pass. A block that ends in a self
