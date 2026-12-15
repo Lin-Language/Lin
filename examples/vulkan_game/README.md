@@ -24,7 +24,7 @@ loading).
 
 ## Run it
 
-Run from the repository root (the libraries and shaders are found relative to it).
+Run from any directory (the libraries and shaders are found relative to the source files).
 
 ```bash
 cargo build --workspace

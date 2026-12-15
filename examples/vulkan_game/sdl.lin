@@ -1,12 +1,11 @@
 // sdl — the slice of SDL3 the game uses: a window to present into and the keyboard. The vendored
 // libSDL3 (libs/) is the one the shim also calls for its Vulkan surface support, so both share
-// the same SDL instance. As with renderer.lin, importers must declare their own
-// `import foreign "examples/vulkan_game/libs/libSDL3.so"` block to get it linked.
+// the same SDL instance.
 import { while } from "std/iter"
 import { withCstr, alloc, peekU8, peekU32 } from "std/ffi"
 import { Input } from "./game"
 
-import foreign "examples/vulkan_game/libs/libSDL3.so"
+import foreign "libs/libSDL3.so"
   val SDL_SetHint: (Ptr, Ptr) => Int32
   val SDL_Init: (UInt64) => Int32
   val SDL_CreateWindow: (Ptr, Int32, Int32, UInt64) => Ptr

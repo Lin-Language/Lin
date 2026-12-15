@@ -368,6 +368,8 @@ Generic over the event payload type `T`. Exported types: `Listener<T> = (T) -> N
 | [`shell`](#shell) | `(String) -> ExecResult \| Error` | Run a shell command string via `/bin/sh -c` |
 | [`cwd`](#cwd) | `() -> String` | Current working directory |
 | [`chdir`](#chdir) | `(String) -> Null \| Error` | Change working directory |
+| [`sourceDir`](#sourceDir) | `() -> String` | Directory of the calling source file (compile-time constant) |
+| [`executableDir`](#executableDir) | `() -> String` | Directory of the running binary |
 | [`spawn`](#spawn) | `(String, String[]) -> ProcessHandle \| Error` | Start a process without waiting |
 | [`readStdout`](#readStdout) | `(ProcessHandle, UInt8[]) -> Int32 \| Error` | Read piped stdout into a buffer (0 = EOF) |
 | [`kill`](#kill) | `(ProcessHandle) -> Null \| Error` | Send SIGTERM to a spawned process |
@@ -4241,6 +4243,8 @@ exec:        (command: String, args: String[]) => ExecResult | Error
 shell:       (command: String)                 => ExecResult | Error
 cwd:         ()                                 => String
 chdir:       (path: String)                     => Null | Error
+sourceDir:   ()                                 => String   // compile-time: directory of the calling file; call it directly
+executableDir: ()                               => String   // runtime: directory of the running binary
 spawn:       (command: String, args: String[]) => ProcessHandle | Error
 readStdout:  (handle: ProcessHandle, buf: UInt8[]) => Int32 | Error   // bytes read; 0 = EOF
 kill:        (handle: ProcessHandle)            => Null | Error

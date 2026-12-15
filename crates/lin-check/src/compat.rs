@@ -536,6 +536,60 @@ pub fn function_signature_anyval_crossing(value: &Type, target: &Type, env: Opti
     }
 }
 
+/// `function_signature_anyval_crossing` for function values nested in an array / record literal of type
+/// `value` offered where `target` is expected: recurses through arrays, records, maps and unions, checking
+/// each nested function type against the function type in the same slot. A union target accepts the value
+/// when some member does.
+pub fn nested_function_anyval_crossing(value: &Type, target: &Type, env: Option<&TypeEnv>, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let resolve = |t: &Type| -> Type {
+        match t {
+            Type::Named(n) => match env.and_then(|e| e.lookup_type(n)) {
+                Some(decl) if decl.params.is_empty() => decl.body.clone(),
+                _ => t.clone(),
+            },
+            _ => t.clone(),
+        }
+    };
+    let (value, target) = (resolve(value), resolve(target));
+    match (&value, &target) {
+        (Type::Union(vs), _) => vs.iter().any(|v| nested_function_anyval_crossing(v, &target, env, depth + 1)),
+        (_, Type::Union(ts)) => {
+            ts.iter().any(|t| nested_function_anyval_crossing(&value, t, env, depth + 1))
+                && !ts.iter().any(|t| {
+                    !nested_function_anyval_crossing(&value, t, env, depth + 1)
+                        && same_container_kind(&value, t)
+                })
+        }
+        (Type::Function { .. }, Type::Function { .. }) => function_signature_anyval_crossing(&value, &target, env),
+        (Type::Array(v), Type::Array(t)) => nested_function_anyval_crossing(v, t, env, depth + 1),
+        (Type::FixedArray(vs), Type::FixedArray(ts)) => vs
+            .iter()
+            .zip(ts.iter())
+            .any(|(v, t)| nested_function_anyval_crossing(v, t, env, depth + 1)),
+        (Type::FixedArray(vs), Type::Array(t)) => vs.iter().any(|v| nested_function_anyval_crossing(v, t, env, depth + 1)),
+        (Type::Object { fields: vf, .. }, Type::Object { fields: tf, .. }) => vf
+            .iter()
+            .any(|(k, v)| tf.get(k).is_some_and(|t| nested_function_anyval_crossing(v, t, env, depth + 1))),
+        (Type::Object { fields: vf, .. }, Type::Map { value: t, .. }) => {
+            vf.values().any(|v| nested_function_anyval_crossing(v, t, env, depth + 1))
+        }
+        (Type::Map { value: v, .. }, Type::Map { value: t, .. }) => nested_function_anyval_crossing(v, t, env, depth + 1),
+        _ => false,
+    }
+}
+
+fn same_container_kind(a: &Type, b: &Type) -> bool {
+    matches!(
+        (a, b),
+        (Type::Array(_) | Type::FixedArray(_), Type::Array(_) | Type::FixedArray(_))
+            | (Type::Object { .. } | Type::Map { .. }, Type::Object { .. } | Type::Map { .. })
+            | (Type::Function { .. }, Type::Function { .. })
+    )
+}
+
 fn anyval_into_concrete(from: &Type, to: &Type, env: Option<&TypeEnv>) -> bool {
     mentions_anyval(from, env, false, 0) && !mentions_anyval(to, env, true, 0)
 }
