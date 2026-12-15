@@ -87,3 +87,117 @@ fn test_static_record_literals_are_not_shared_when_the_layout_is_written() {
         "a layout the program writes must not be emitted as a global"
     );
 }
+
+const IS_ON_RAW_RECORDS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { parseInt32 } from "std/number"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+
+type Rec = { "kind": String, "n": Int32 }
+type Other = { "kind": String, "n": Int32, "extra": Boolean }
+
+val label = <T>(v: T): String =>
+  if v is Null then "null" else if v is String then "str" else if v is Int32 then "int" else if v is Rec then "rec" else "other"
+
+val probeNullable = (v: Rec | Null): String =>
+  match v
+    is Null => "null"
+    else => "rec"
+
+val probeString = (v: Rec | String): String =>
+  match v
+    is String => "str"
+    else => "rec"
+
+// A constant literal (a static, refcount IMMORTAL_RC), one built at run time (refcount 1) and one
+// retained until its refcount is exactly 256 (low byte 0) must classify identically.
+val build = (n: Int32): Rec => { "kind": "k", "n": n }
+val held: Rec[] = []
+
+val staticRec: Rec | Null = { "kind": "k", "n": 424242 }
+val fresh: Rec | Null = build(parseInt32("5"))
+val shared: Rec = build(parseInt32("6"))
+range(0, 255).for(i => push(held, shared))
+val sharedNullable: Rec | Null = shared
+
+print(probeNullable(staticRec))
+print(probeNullable(fresh))
+print(probeNullable(sharedNullable))
+print(probeNullable(null))
+val sStr: Rec | String = { "kind": "k", "n": 1 }
+print(probeString(sStr))
+print(probeString("s"))
+print(label(staticRec))
+print(label(fresh))
+print(label(sharedNullable))
+print(label(5))
+print(label("x"))
+print(label(null))
+print(toString(length(held)))
+"#;
+
+#[test]
+fn test_is_on_static_and_heap_records_never_reads_the_header_as_a_tag() {
+    let want: Vec<&str> = vec!["rec", "rec", "rec", "null", "rec", "str", "rec", "rec", "rec", "int", "str", "null", "255"];
+    for (asan, leaks) in [(false, false), (true, true)] {
+        if let Some(out) = run_asan_case(IS_ON_RAW_RECORDS, asan, leaks) {
+            assert_eq!(out, want, "asan={asan}");
+        }
+    }
+    assert_eq!(run_env(IS_ON_RAW_RECORDS, &[("LIN_NO_IMMUT", "1")]), want);
+}
+
+const FROZEN_STATICS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { frozen } from "std/async"
+
+type Pt = { "label": String, "x": Int32 }
+
+val build = (): Pt[] =>
+  val points: Pt[] = []
+  push(points, { "label": "a", "x": 1 })
+  push(points, { "label": "b", "x": 2 })
+  push(points, { "label": "c", "x": 3 })
+  frozen(points)
+
+val pts = build()
+print(toString(length(pts)))
+print(toString(pts[1]["x"]))
+print(pts[2]["label"])
+"#;
+
+#[test]
+fn test_frozen_array_of_constant_records_is_repacked_inline() {
+    let (out, stats) = run_with_stderr(FROZEN_STATICS, &[("LIN_FREEZE_STATS", "1")]);
+    assert_eq!(out, vec!["3", "2", "c"]);
+    assert!(stats.contains("repacked_0xfd_arrays=1"), "an array of immortal constant records should repack to inline: {stats}");
+    assert!(static_record_lines(&build_ir(FROZEN_STATICS)).iter().any(|l| l.contains("i32 3")), "the literals should be static records");
+    for (asan, leaks) in [(false, false), (true, true)] {
+        if let Some(o) = run_asan_case(FROZEN_STATICS, asan, leaks) {
+            assert_eq!(o, vec!["3", "2", "c"], "asan={asan}");
+        }
+    }
+}
+
+fn run_with_stderr(source: &str, runtime_env: &[(&str, &str)]) -> (Vec<String>, String) {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_stderr_{id}.lin"));
+    let bin_path = ws.join(format!("target/lin_test_stderr_{id}"));
+    fs::write(&src_path, source).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "build failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let out = std::process::Command::new(&bin_path).envs(runtime_env.iter().copied()).output().expect("failed to run binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    (String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect(), String::from_utf8_lossy(&out.stderr).to_string())
+}

@@ -1206,6 +1206,7 @@ print(toString(parts[1][665]["tag"]))
 fn test_record_array_push_inline_path_grows_and_keeps_every_element() {
     assert_eq!(run(RECORD_PUSH_GROWTH), vec!["334", "666", "999", "t4"]);
     assert!(build_ir(RECORD_PUSH_GROWTH).contains("spush_fast"), "a pointer-backed record push should have an inline fast path");
+}
 
 #[test]
 fn test_for_and_range() {

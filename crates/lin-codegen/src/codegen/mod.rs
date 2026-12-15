@@ -4313,13 +4313,8 @@ impl<'ctx> Codegen<'ctx> {
                                         // is <sealed T>: non-null ⟺ the ptr is the T branch
                                         self.builder.not(is_null, "nr_is_nonnull")
                                     }
-                                } else if matches!(ty, lin_check::types::Type::Null)
-                                    && v.is_pointer_value()
-                                    && func.repr_of(*val).packed_struct_fields().is_some()
-                                {
-                                    // A raw packed record is never null; reading its first word as a box tag
-                                    // would take a reference count of 256 or more for the Null tag.
-                                    self.context.bool_type().const_zero()
+                                } else if v.is_pointer_value() && func.repr_of(*val).packed_struct_fields().is_some() {
+                                    self.compile_ir_is_type_of_packed_record(v, ty)
                                 } else {
                                     self.compile_ir_is_type(v, ty)
                                 };
@@ -4394,11 +4389,20 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::HasPattern { dst, val, pattern } => {
                             if let Some(&v) = temp_map.get(val) {
                                 let pair = (func.repr_of(*val).is_flat_box() && v.is_struct_value()).then(|| v.into_struct_value());
-                                let result = if pattern.by_type && !r#match::verify_static_is() {
+                                let packed_record = v.is_pointer_value() && func.repr_of(*val).packed_struct_fields().is_some();
+                                let result = if packed_record && pattern.by_type {
+                                    self.context.bool_type().const_int(1, false)
+                                } else if pattern.by_type && !r#match::verify_static_is() {
                                     match pair {
                                         Some(p) => { let tag = self.fb_tag(p); self.is_object_tag(tag) }
                                         None => self.compile_ir_object_tag_test(v),
                                     }
+                                } else if packed_record {
+                                    // A raw packed record has no tag word: probe a box of it, which owns its own reference.
+                                    let boxed = self.builder.call(self.rt.box_record, &[v.into()], "has_boxrec").try_as_basic_value().unwrap_basic();
+                                    let probed = self.compile_ir_has_pattern(boxed, pattern);
+                                    self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                                    probed
                                 } else {
                                     let v = match pair { Some(p) => self.fb_view(p).into(), None => v };
                                     let probed = self.compile_ir_has_pattern(v, pattern);
