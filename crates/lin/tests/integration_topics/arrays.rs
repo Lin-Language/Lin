@@ -1093,3 +1093,25 @@ print(third["message"])
     assert!(lines[1].contains(".lin:12:") && lines[1].ends_with("array index 8 out of bounds (len 3)"), "{stdout}");
     assert!(lines[2].contains(".lin:16:") && lines[2].ends_with("division by zero"), "{stdout}");
 }
+
+/// A read with a negative `Int32` index reports the signed index in the fault, for flat scalar arrays
+/// and for packed sum arrays, with an index just past the end for contrast.
+#[test]
+fn test_array_read_negative_index_reports_signed_index() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type S = { "kind": "a", "v": Int32 } | { "kind": "b", "w": String }
+val neg = (n: Int32): Int32 => 0 - n
+"#;
+    let cases = [
+        ("flat Int32", "val a = [1, 2, 3]\nprint(toString(a[neg(1)]))", "array index -1 out of bounds (len 3)"),
+        ("flat Int32 large negative", "val a = [1, 2, 3]\nprint(toString(a[neg(2147483647)]))", "array index -2147483647 out of bounds (len 3)"),
+        ("flat Float64", "val a = [1.5, 2.5]\nprint(toString(a[neg(2)]))", "array index -2 out of bounds (len 2)"),
+        ("flat Int32 past end", "val a = [1, 2, 3]\nprint(toString(a[neg(0 - 3)]))", "array index 3 out of bounds (len 3)"),
+        ("sum[]", "val a: S[] = [{ \"kind\": \"a\", \"v\": 1 }, { \"kind\": \"b\", \"w\": \"x\" }]\nprint(toString(a[neg(2)]))", "array index -2 out of bounds (len 2)"),
+    ];
+    for (name, body, want) in cases {
+        let err = run_expecting_fault(&format!("{prelude}{body}\n"));
+        assert!(err.contains(want), "{name}: expected `{want}`, got: {err}");
+    }
+}
