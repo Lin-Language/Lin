@@ -597,6 +597,9 @@ impl Checker {
                     if path == "std/array" && binding.name == "push" {
                         self.std_push_slots.insert(slot);
                     }
+                    if path == "std/async" {
+                        self.std_async_slots.insert(slot, binding.name.clone());
+                    }
                     // Record this binding's origin so a later `replace <local_name> = ...`
                     // (ADR-036) can resolve the imported export it targets.
                     self.import_origins.insert(

@@ -1157,7 +1157,7 @@ fn capture_value_ty(cap: &Capture, builder: &FuncBuilder) -> Type {
 /// `val x = if … else …`, which opens a merge block) is initialised before the function-exit
 /// `FreeCell`, so freeing it there is sound (#273: `drop`'s `var i` cell leaked 4 B/call). A function
 /// with a tail-call back-edge is excluded (its body re-runs).
-fn block_dominates_exit_acyclic(blocks: &[BasicBlock], cand: BlockId, exit: BlockId) -> bool {
+pub(super) fn block_dominates_exit_acyclic(blocks: &[BasicBlock], cand: BlockId, exit: BlockId) -> bool {
     if blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
         return false;
     }
