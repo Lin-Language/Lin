@@ -14,4 +14,4 @@
 //   solve("abcdef")     // 6
 
 export val solve = (s: String): Int32 =>
-  0
+  return 0

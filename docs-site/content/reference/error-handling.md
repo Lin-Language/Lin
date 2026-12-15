@@ -15,7 +15,7 @@ The convention for an unrecoverable-but-recoverable-by-the-caller failure is
 import { readFile } from "std/fs"
 
 val readConfig = (path: String): String =>
-  match readFile(path)        // readFile : (String) => String | Error
+  return match readFile(path)        // readFile : (String) => String | Error
     is Error => "read failed"
     else => "ok"
 ```
@@ -43,7 +43,7 @@ type Config = { "port": Int32 }
 
 val load = (raw: String): String =>
   val decoded = Config.fromJson(raw)    // Config | Error
-  match decoded
+  return match decoded
     is Error => "decode failed: ${decoded["message"]}"
     else => "port is ${decoded["port"]}"
 ```
@@ -55,7 +55,7 @@ constructing one by hand is just an object literal:
 
 ```lin
 val makeError = (msg: String): Error =>
-  { "type": "error", "message": msg }
+  return { "type": "error", "message": msg }
 ```
 
 ## Tagged-union result pattern
@@ -73,7 +73,7 @@ type Parsed =
   | { "type": "failure", "error": String }
 
 val parseAge = (s: String): Parsed =>
-  if isInt32(s) then
+  return if isInt32(s) then
     { "type": "success", "value": parseInt32(s) }
   else
     { "type": "failure", "error": "not a number: ${s}" }
@@ -83,7 +83,7 @@ Handle it with `match` and `has` arms, which destructure the matched object:
 
 ```lin
 val show = (s: String): String =>
-  match parseAge(s)
+  return match parseAge(s)
     has { "type": "success", value } => "age is ${value}"
     has { "type": "failure", error } => "error: ${error}"
     else => "?"

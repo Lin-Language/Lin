@@ -1071,6 +1071,7 @@ impl Checker {
             Expr::StringLit(s, span) => Ok(TypedExpr::StringLit(s.clone(), Type::Str, *span)),
             Expr::BoolLit(b, span)   => Ok(TypedExpr::BoolLit(*b, *span)),
             Expr::NullLit(span)      => Ok(TypedExpr::NullLit(*span)),
+            Expr::Return(_, span) => Err(Diagnostic::error(*span, "`return` is not valid here")),
             Expr::Ident(name, span)  => self.infer_ident(name, *span),
             Expr::BinaryOp { left, op, right, span } => self.infer_binary_op(left, *op, right, *span),
             Expr::Coalesce { left, right, span } => self.infer_coalesce(left, right, *span),

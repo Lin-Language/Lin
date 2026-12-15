@@ -11,14 +11,14 @@ import { range, map } from "std/iter"
 // PAYLOAD_TYPE = 96; with marker, byte 1 = 0x80 | 96 = 224.
 // A NAL of exactly `n` bytes made by cycling `seed`.
 val repeated = (seed: UInt8[], n: Int32): UInt8[] =>
-  range(0, n).map(i => seed[i % seed.length()])
+  return range(0, n).map(i => seed[i % seed.length()])
 
 val s = suite("raspberry-rtp", [
   // single_nal_small_packet: header bytes, SSRC at [8..12], payload verbatim.
   test("single_nal_small_packet: header, SSRC, and payload", () =>
     val nal: UInt8[] = [0x67, 0x01, 0x02, 0x03]
     val packets = packetize(0, 0, 0x12345678, nal, true)
-    [
+    return [
       expect(packets).toBe([[0x80, 0xE0, 0, 0, 0, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 0x67, 0x01, 0x02, 0x03]])
     ]
   ),
@@ -27,7 +27,7 @@ val s = suite("raspberry-rtp", [
   test("single_nal_no_marker: marker bit clear", () =>
     val nal: UInt8[] = [0x67, 0xAA]
     val packets = packetize(0, 0, 1, nal, false)
-    [
+    return [
       expect(packets.length()).toBe(1),
       expect(packets[0][1]).toBe(PAYLOAD_TYPE) // no marker bit
     ]
@@ -39,7 +39,7 @@ val s = suite("raspberry-rtp", [
     val p1: UInt8[] = packetize(0, 0, 1, nal, false)[0]
     val seq1 = nextSequence(0, nal) // -> 1
     val p2: UInt8[] = packetize(seq1, 0, 1, nal, false)[0]
-    [
+    return [
       expect(p1.slice(2, 4)).toBe([0, 0]), // seq = 0
       expect(p2.slice(2, 4)).toBe([0, 1]), // seq = 1
       expect(seq1).toBe(1)
@@ -57,7 +57,7 @@ val s = suite("raspberry-rtp", [
     val p1: UInt8[] = packetize(0, 0, 1, nal, false)[0]
     val ts2 = advanceTimestamp(0)
     val p2: UInt8[] = packetize(0, ts2, 1, nal, false)[0]
-    [
+    return [
       expect(p1.slice(4, 8)).toBe([0, 0, 0, 0]), // ts1 = 0
       expect(p2.slice(4, 8)).toBe([0, 0, 0x0B, 0xB8]), // ts2 = 3000
       expect(ts2).toBe(TIMESTAMP_INCREMENT)
@@ -82,7 +82,7 @@ val s = suite("raspberry-rtp", [
     val packets = packetize(0, 0, 1, nal, true)
     val first: UInt8[] = packets[0]
     val last: UInt8[] = packets[packets.length() - 1]
-    [
+    return [
       expect(packets.length() >= 2).toBe(true),
       expect(first[0]).toBe(0x80), // V=2
       expect(first[1]).toBe(96), // no marker on first fragment
@@ -102,7 +102,7 @@ val s = suite("raspberry-rtp", [
     val atMax = repeated(seed, MAX_RTP_PAYLOAD)
     val overMax = repeated(seed, MAX_RTP_PAYLOAD + 1)
     val empty: UInt8[] = []
-    [
+    return [
       expect(packetCount(atMax)).toBe(1), // fits in one packet
       expect(packetCount(overMax)).toBe(2), // fragments into two
       expect(packetCount(empty)).toBe(0) // empty NAL -> no packets
@@ -112,7 +112,7 @@ val s = suite("raspberry-rtp", [
   // empty_nal: produces no packets.
   test("empty_nal produces no packets", () =>
     val empty: UInt8[] = []
-    [expect(packetize(0, 0, 1, empty, false)).toBe([])]
+    return [expect(packetize(0, 0, 1, empty, false)).toBe([])]
   )
 ])
 

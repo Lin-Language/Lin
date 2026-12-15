@@ -4,7 +4,7 @@ import { getDateNumber } from "./date-util"
 
 // `getDateNumber` collapses a Date into the GTFS numeric form YYYYMMDD, e.g. 2019-04-17 -> 20190417.
 val d = (year: Int64, month: Int64, day: Int64): Date =>
-  {
+  return {
     "year": year,
     "month": month,
     "day": day

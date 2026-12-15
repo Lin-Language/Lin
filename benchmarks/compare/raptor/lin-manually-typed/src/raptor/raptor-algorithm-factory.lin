@@ -35,7 +35,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
 
   val internStop = (stop: StopId): StopIntId =>
     val existing = stopIndexOf[stop]
-    if existing != null then
+    return if existing != null then
       existing
     else
       val idx = stopNames.length().toUInt32()
@@ -69,13 +69,13 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
   val sortedTrips = activeTrips.sort((a, b) =>
     val da = a["stopTimes"][0]["departureTime"]
     val db = b["stopTimes"][0]["departureTime"]
-    if da < db then -1 else if da > db then 1 else 0
+    return if da < db then -1 else if da > db then 1 else 0
   )
 
   // ── PASS 1 helpers ───────────────────────────────────────────────────────
   // A route's string signature: its stop sequence plus each stop's pickUp/dropOff flags.
   val routeSignature = (stopTimes: StopTime[]): String =>
-    stopTimes
+    return stopTimes
       .map(
         s => "${s["stop"]}${if s["pickUp"] then 1 else 0}${if s["dropOff"] then 1 else 0}"
       )
@@ -86,8 +86,8 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
   // trips are ordered at every call rather than just the last, so an overtaking trip goes on a route of
   // its own. Trips are added in departure order, so the trip added last is the latest at every call.
   val overtakes = (latest: StopTime[], calls: StopTime[]): Boolean =>
-    range(0, calls.length()).some(p =>
-      calls[p]["arrivalTime"] < latest[p]["arrivalTime"] || calls[p]["departureTime"] < latest[p]["departureTime"]
+    return range(0, calls.length()).some(p =>
+      return calls[p]["arrivalTime"] < latest[p]["arrivalTime"] || calls[p]["departureTime"] < latest[p]["departureTime"]
     )
 
   // The route key a trip belongs to: the first route of its signature that it does not overtake. A
@@ -98,7 +98,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
 
     while(() =>
       val existingId = routeIndexOf[routeKey]
-      if existingId == null then
+      return if existingId == null then
         false
       else
         val existingTrips = tripsByRoute[existingId] ?? []
@@ -109,7 +109,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
         overtaken
     )
 
-    routeKey
+    return routeKey
 
   // Build a fresh route's auxiliary indexes: stop→position (first position wins if a stop repeats),
   // each stop's transfers/interchange, and the stop→routes inverse index.
@@ -263,7 +263,7 @@ export val create = (trips: Trip[], transfers: GtfsTransfersByOrigin, interchang
     }
   }
 
-  createRaptorAlgorithm(
+  return createRaptorAlgorithm(
     timetable,
     createQueueFactory(
       frozen(stopRoutes),

@@ -14,4 +14,4 @@
 //   solve("aaaa")     // "a4"
 
 export val solve = (s: String): String =>
-  ""
+  return ""

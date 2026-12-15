@@ -105,7 +105,7 @@ val build = (): Int32 =>
   val r = range(0, 100)
   var s = 0
   r.for(i => s = s + i)
-  s + length(r)
+  return s + length(r)
 
 var total = 0
 range(0, 50).for(i => total = total + build())
@@ -141,14 +141,14 @@ val churn = (): Int32 =>
   val m: AnyVal = {}
   var a: AnyVal = [1, 2, 3]
   val s: AnyVal = "hi"
-  0
+  return 0
 
 // A returned fresh AnyVal binding MOVES its +1 box out — must NOT be freed at scope exit.
 val makeStored = (): Int32 =>
   val o: AnyVal = {}
   o["k"] = 7
   o["j"] = 11
-  length(keys(o))
+  return length(keys(o))
 
 var total = 0
 range(0, 50).for(i =>
@@ -186,11 +186,11 @@ val firstOr = (arr: AnyVal, d: AnyVal): AnyVal => if arr == null then d else arr
 val build = (): Int32 =>
   val a = takesJson([1, 2, 3])
   val r = firstOr([4, 5, 6], 0)
-  a + length(r)
+  return a + length(r)
 
 var total = 0
 val loop = (i: Int32, n: Int32): Int32 =>
-  if i >= n then 0
+  return if i >= n then 0
   else
     total = total + build()
     loop(i + 1, n)
@@ -223,11 +223,11 @@ val build = (): Int32 =>
   val b = takesJson(3.14159)   // float box shell must be reclaimed
   val c = takesJson(5)         // cached small-int box is immortal — must NOT be double-freed
   val r = identJson(2000000)   // scalar RETURNED as AnyVal — box survives as the result
-  a + b + c + (if r is Int32 then r else 0)
+  return a + b + c + (if r is Int32 then r else 0)
 
 var total = 0
 val loop = (i: Int32, n: Int32): Int32 =>
-  if i >= n then 0
+  return if i >= n then 0
   else
     total = total + build()
     loop(i + 1, n)
@@ -587,7 +587,7 @@ val run = (): Null =>
   var seen = 0
   val note = (x: Int32): Int32 =>
     seen = seen + x
-    seen
+    return seen
   val e = emitter((x: Int32, s: Int32): Int32 => s + note(x), 0, 0)
   stop(e)
   null
@@ -607,7 +607,7 @@ import { sleep } from "std/time"
 
 val slow = async(() =>
   sleep(300)
-  "done"
+  return "done"
 )
 val r = await(timeout(slow, 30))
 print(toString(r))
@@ -680,7 +680,7 @@ import {{ writeFile, openRead, readChunk }} from "std/fs"
 
 val countBytes = (s, acc: Int32): Int32 =>
   val chunk = readChunk(s)
-  match chunk
+  return match chunk
     is Null => acc
     is Error => acc
     else => countBytes(s, acc + length(chunk))
@@ -717,7 +717,7 @@ import {{ map as amap, map, filter }} from "std/iter"
 
 val notEmpty = (line: String): Boolean => length(line) > 0
 val quoteFields = (line: String): String =>
-  amap(split(line, ","), f => "\"${{f}}\"").join("|")
+  return amap(split(line, ","), f => "\"${{f}}\"").join("|")
 
 readStream("{inp_s}").lines().filter(notEmpty).map(quoteFields).writeLines("{outp_s}").drain()
 print("ok")
@@ -753,11 +753,11 @@ val e = match readStream("{inp_s}")
 print("find=${{f}} some=${{s}} every=${{e}}")
 
 val unwrapS = (r: AnyVal): String =>
-  match r
+  return match r
     is Error => "err"
     else => r
 val unwrapB = (r: Boolean | Error): Boolean =>
-  match r
+  return match r
     is Error => false
     else => r
 "#));
@@ -1113,7 +1113,7 @@ fn test_serve_real_http() {
         r#"import { json, text, matchPath, HttpRequest, HttpResponse } from "std/http"
 
 export val router = (req: HttpRequest): HttpResponse =>
-  match req["path"]
+  return match req["path"]
     is "/" => text(200, "hello from lin")
     is path when matchPath(path, "/users/:id") != null =>
       val m = matchPath(path, "/users/:id")
@@ -2199,7 +2199,7 @@ import { print } from "std/io"
 val mkErr = (msg: String): AnyVal => { "type": "error", "message": msg }
 
 val pick = (rows: String[][], state: Int64): AnyVal =>
-  if state == 1 then mkErr("x") else rows
+  return if state == 1 then mkErr("x") else rows
 
 print("${pick([["a"]], 1)}")
 print("${pick([["a"]], 0)}")
@@ -2319,7 +2319,7 @@ readStream("{tar_path}")
   .entries()
   .for(e =>
     names.push(e.header()["name"])
-    e.body().drain()
+    return e.body().drain()
   )
 print(toString(length(names)))
 print(names[0])
@@ -2368,7 +2368,7 @@ readStream("{tar_path}")
   .entries()
   .for(e =>
     val h = e.header()
-    if h["name"] == "alpha.txt" then
+    return if h["name"] == "alpha.txt" then
       val raw = e.body().readText()
       val text = match raw
         is Error => "err"
@@ -2424,7 +2424,7 @@ readStream("{tar_path}")
   .entries()
   .for(e =>
     headers.push(e.header()["name"])
-    e.body().drain()
+    return e.body().drain()
   )
 print(toString(length(headers)))
 print(headers[0])
@@ -2611,15 +2611,15 @@ type B = { "kind": "b", "s": String }
 type Sum = A | B
 type Rec = { "type": "x", "v": Int32 }
 val sumKind = (v: Sum): String =>
-  match v
+  return match v
     is { "kind": "a" } => "a"
     is { "kind": "b" } => "b"
 val nullableKind = (r: Rec | Null): String =>
-  match r
+  return match r
     is { "type": "x" } => "x"
     else => "none"
 val branchy = (c: Boolean, v: AnyVal): Int32 =>
-  if c then
+  return if c then
     match v
       is { "type": "error" } => 1
       else => 2
@@ -2628,7 +2628,7 @@ val branchy = (c: Boolean, v: AnyVal): Int32 =>
       is { "type": "error" } => 3
       else => 4
 val plain = (s: String, t: String | Null): Int32 =>
-  (if s == "error" then 1 else 0) + (if t == "error" then 10 else 0) + (if t != "error" then 100 else 0)
+  return (if s == "error" then 1 else 0) + (if t == "error" then 10 else 0) + (if t != "error" then 100 else 0)
 var t = 0
 range(0, 200000).for(i =>
   val sv: Sum = if i % 2 == 0 then { "kind": "a", "n": i } else { "kind": "b", "s": "q" }
@@ -2688,7 +2688,7 @@ fn test_debug_build_calls_to_inlinable_helpers_have_dbg_location() {
         (
             r#"import { print } from "std/io"
 val mk = (n: Int32 | Null) =>
-  () => if n == null then 0 else n + 1
+  return () => if n == null then 0 else n + 1
 print(mk(4)())
 print(mk(null)())
 "#,
@@ -2698,7 +2698,7 @@ print(mk(null)())
             r#"import { print } from "std/io"
 val f = (a: Int32 | String, b: Float64 | Null): Int32 =>
   val x = if a is Int32 then a else 1
-  if b == null then x else x + 1
+  return if b == null then x else x + 1
 print(f(3, null))
 print(f("s", 2.5))
 "#,
@@ -2740,18 +2740,18 @@ fn test_is_literal_narrowing_still_rejects() {
     let err = run_expect_err(r#"
 type StopId = "r" | "o"
 val f = (c: String): StopId =>
-  if c is StopId then c else "x"
+  return if c is StopId then c else "x"
 "#);
     assert!(err.contains("Expected type"), "{err}");
     let err = run_expect_err(r#"
 type StopId = "r" | "o"
 val f = (c: String): StopId | Null =>
-  if c is StopId then null else c
+  return if c is StopId then null else c
 "#);
     assert!(err.contains("String"), "{err}");
     let err = run_expect_err(r#"
 val f = (c: String): "r" =>
-  match c
+  return match c
     is "o" => c
     else => "r"
 "#);
@@ -2768,7 +2768,7 @@ val f = (c: String): StopId | Null => if c == "r" then "x" else null
     let err = run_expect_err(r#"
 type StopId = "r" | "o"
 val f = (c: String): StopId | Null =>
-  match c
+  return match c
     is "r" => "q"
     else => null
 "#);
@@ -2785,7 +2785,7 @@ val isW = (x: Worker<String, String> | ThreadPool): Boolean => x is Worker
 val isP = (x: Worker<String, String> | ThreadPool): Boolean => x is ThreadPool
 val isWorkerOrStr = (x: Worker<String, String> | String): Boolean => x is Worker
 val kind = (x: Worker<String, String> | String): String =>
-  match x
+  return match x
     is Worker => "worker"
     is String => "string"
 
@@ -2822,7 +2822,7 @@ print("unreachable")
     let in_fn = run_expect_err(r#"import { print } from "std/io"
 val main = (): Null =>
   val h: AnyVal = (y: Int32): Int32 => y + 1
-  print("unreachable")
+  return print("unreachable")
 "#);
     assert!(in_fn.contains("Expected type AnyVal"), "unexpected error: {in_fn}");
 }
@@ -2857,7 +2857,7 @@ val id = <T>(x: T): T => x
 val o: AnyVal = { "x": id({ "cb": g })["cb"](1), "ys": [(() => 3)()] }
 val p: AnyVal = [((): Int32 =>
   val z = { "k": g }
-  z["k"](5)
+  return z["k"](5)
 )()]
 print(toString(o["x"]))
 print(toString(p))
@@ -2908,7 +2908,7 @@ fn test_p_or_error_literal_error_branch_matches_and_narrows_736() {
     is Error => print(\"E:${{r[\"message\"]}}\")
     else => print(r[\"name\"])
   val q = step2(parseP(s))
-  match q
+  return match q
     is Error => print(\"F:${{q[\"message\"]}}\")
     is String => print(q)
 )
@@ -2925,7 +2925,7 @@ fn test_error_literal_needs_the_error_tag_736() {
     let err = run_expect_err(
         r#"type P = { "x": Int32, "name": String }
 val parseP = (s: String): P | Error =>
-  if s == "bad" then { "type": "parse", "message": "bad" } else { "x": 1, "name": s }
+  return if s == "bad" then { "type": "parse", "message": "bad" } else { "x": 1, "name": s }
 "#,
     );
     assert!(err.contains("must be the literal \"error\""), "{err}");
@@ -3046,7 +3046,7 @@ import { toString } from "std/string"
 import { toFloat32 } from "std/number"
 
 val mk64 = (b: Boolean): Float64 | String =>
-  match (b)
+  return match (b)
     is true => 3.5
     else => "hi"
 
@@ -3054,7 +3054,7 @@ print(toString(mk64(true) is Float64))    // true
 print(toString(mk64(false) is Float64))   // false
 
 val mk32 = (b: Boolean): Float32 | String =>
-  match (b)
+  return match (b)
     is true => toFloat32(2.5)
     else => "hi"
 
@@ -3238,13 +3238,13 @@ import { toString } from "std/string"
 val bare = (): Int64 => 28
 
 val nestedIf = (y: Int64, m: Int64): Int64 =>
-  if m == 2 then
+  return if m == 2 then
     if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 then 29 else 28
   else if m == 4 || m == 6 || m == 9 || m == 11 then 30 else 31
 
 val blockTail = (n: Int64): Int64 =>
   val doubled = n * 2
-  doubled + 1
+  return doubled + 1
 
 print(toString(bare()))
 print(toString(nestedIf(2024, 2)))

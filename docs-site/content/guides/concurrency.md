@@ -74,7 +74,7 @@ import { print } from "std/io"
 
 val p = async(() =>
   val xs = [1, 2, 3]
-  xs[99]   // array index out of bounds — becomes an Error
+  return xs[99]   // array index out of bounds — becomes an Error
 )
 
 val result = await(p)   // Int32 | Error
@@ -94,10 +94,10 @@ import { worker, request, close, Worker } from "std/async"
 
 val makeCounter = (): Worker<String, Int32> =>
   var count = 0
-  worker(
+  return worker(
     (msg: String) =>
       count = count + 1
-      count,
+      return count,
     () => null
   )
 

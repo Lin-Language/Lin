@@ -9,22 +9,22 @@ import { length } from "std/array"
 // Return-shape helpers: read each wrapper's success value at its DECLARED type, so a wrong FFI return
 // annotation (e.g. a tagged array returned where a flat `Float64[]` is promised) fails here.
 val strLen = (r: String | Error): Int32 =>
-  match r
+  return match r
     is Error => -1
     else => lengthBytes(r)
 
 val secs = (r: Int64 | Error): Int64 =>
-  match r
+  return match r
     is Error => -1
     else => r + 0
 
 // Is a load-average element a sane reading? The kernel reports multiples of 1/2048, so a real reading is
 // 0 or at least 0.0004; reading a tagged array as a flat Float64[] yields a denormal instead.
 val sane = (x: Float64): Boolean =>
-  x == 0.0 || (x >= 0.0004 && x < 100000.0)
+  return x == 0.0 || (x >= 0.0004 && x < 100000.0)
 
 val loadSane = (r: Float64[] | Error): Boolean =>
-  match r
+  return match r
     is Error => true
     else => sane(r[0]) && sane(r[1]) && sane(r[2])
 
@@ -44,7 +44,7 @@ val s = suite("std/process", [
       0,
       0
     ]
-    if h is Error then
+    return if h is Error then
       [expect(false).toBe(true)]
     else
       val n = readStdout(h, buf)
@@ -62,7 +62,7 @@ val s = suite("std/process", [
 
   test("wait returns the child's exit code", () =>
     val h = spawn("sh", ["-c", "exit 3"])
-    if h is Error then
+    return if h is Error then
       [expect(false).toBe(true)]
     else
       val code = wait(h)
@@ -74,7 +74,7 @@ val s = suite("std/process", [
   // --- batch: exec / shell / cwd ---
   test("exec collects status and stdout", () =>
     val r = exec("printf", ["batch-out"])
-    [
+    return [
       expect(r["status"]).toBe(0),
       expect(r["stdout"]).toBe("batch-out")
     ]
@@ -82,14 +82,14 @@ val s = suite("std/process", [
 
   test("exec reports a non-zero exit status", () =>
     val r = exec("sh", ["-c", "exit 7"])
-    [
+    return [
       expect(r["status"]).toBe(7)
     ]
   ),
 
   test("shell runs a command through /bin/sh", () =>
     val r = shell("printf one; printf two")
-    [
+    return [
       expect(r["status"]).toBe(0),
       expect(r["stdout"]).toBe("onetwo")
     ]
@@ -97,7 +97,7 @@ val s = suite("std/process", [
 
   test("cwd returns a non-empty absolute path", () =>
     val here = cwd()
-    [
+    return [
       expect(contains(here, "/")).toBe(true)
     ]
   ),
@@ -105,7 +105,7 @@ val s = suite("std/process", [
   test("exec captures the child's stderr", () =>
     // Write to fd 2 only; stdout stays empty, stderr carries the text.
     val r = exec("sh", ["-c", "printf oops 1>&2"])
-    [
+    return [
       expect(r["status"]).toBe(0),
       expect(r["stdout"]).toBe(""),
       expect(r["stderr"]).toBe("oops")
@@ -120,7 +120,7 @@ val s = suite("std/process", [
     val moved = cwd()
     val bad = chdir("/no/such/dir/lin-test-xyz")
     chdir(original)
-    [
+    return [
       expect(ok == null).toBe(true),
       expect(moved).toBe("/"),
       expect(bad is Error).toBe(true),
@@ -132,7 +132,7 @@ val s = suite("std/process", [
     // Spawn a long sleeper, kill it (SIGTERM), then reap it. A child killed by a
     // signal reports a -1 exit code via wait().
     val h = spawn("sh", ["-c", "sleep 30"])
-    if h is Error then
+    return if h is Error then
       [expect(false).toBe(true)]
     else
       val k = kill(h)
@@ -149,11 +149,11 @@ val s = suite("std/process", [
 // exact machine values, so the suite passes on any host/CI runner regardless of platform.
 // platform() must be one of the documented closed set.
 val knownPlatform = (p: String): Boolean =>
-  p == "linux" || p == "macos" || p == "windows" || p == "freebsd" || p == "openbsd" || p == "netbsd" || p == "unknown"
+  return p == "linux" || p == "macos" || p == "windows" || p == "freebsd" || p == "openbsd" || p == "netbsd" || p == "unknown"
 
 // arch() must be one of the documented closed set.
 val knownArch = (a: String): Boolean =>
-  a == "x86_64" || a == "aarch64" || a == "arm" || a == "x86" || a == "riscv64" || a == "wasm32" || a == "unknown"
+  return a == "x86_64" || a == "aarch64" || a == "arm" || a == "x86" || a == "riscv64" || a == "wasm32" || a == "unknown"
 
 val osSuite = suite("std/process", [
   test("platform returns a value from the known set", () => [
@@ -194,7 +194,7 @@ val osSuite = suite("std/process", [
 
   test("hostname is a non-empty string (or Error)", () => [
     expect(hostname()).toSatisfy((h: String | Error) =>
-      match h
+      return match h
         is Error => true
         else => length(h) > 0
     )
@@ -202,7 +202,7 @@ val osSuite = suite("std/process", [
 
   test("username resolves to a non-empty string (or Error)", () => [
     expect(username()).toSatisfy((u: String | Error) =>
-      match u
+      return match u
         is Error => true
         else => length(u) > 0
     )
@@ -210,7 +210,7 @@ val osSuite = suite("std/process", [
 
   test("homeDir resolves to a non-empty path (or Error)", () => [
     expect(homeDir()).toSatisfy((h: String | Error) =>
-      match h
+      return match h
         is Error => true
         else => length(h) > 0
     )
@@ -226,7 +226,7 @@ val osSuite = suite("std/process", [
 
   test("uptime is a positive whole number of seconds (or Error)", () => [
     expect(uptime()).toSatisfy((u: Int64 | Error) =>
-      match u
+      return match u
         is Error => true
         else => u >= 0
     )
@@ -234,7 +234,7 @@ val osSuite = suite("std/process", [
 
   test("loadAverage is a 3-element array on Unix, Error elsewhere", () => [
     expect(loadAverage()).toSatisfy((la: Float64[] | Error) =>
-      match la
+      return match la
         is Error => true
         else => la.length() == 3 && la[0] >= 0.0
     )
@@ -259,7 +259,7 @@ val osSuite = suite("std/process", [
 
   test("memInfo reports total > free >= 0 (or Error)", () => [
     expect(memInfo()).toSatisfy((m: MemInfo | Error) =>
-      match m
+      return match m
         is Error => true
         else => m["total"] > 0 && m["free"] >= 0
     )

@@ -17,7 +17,7 @@ val daysIn = (m: Int32): Int32 =>
     30,
     31
   ]
-  table[m]
+  return table[m]
 
 val MONTHS = [
   31,

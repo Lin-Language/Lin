@@ -66,7 +66,7 @@ val FRAMES = 60
 // §24.2.2); on Error we hold position. Here the computation can't fault, but we handle it to honour
 // the union contract (a bare assignment of a `T | Error` is a compile-time error).
 val recoverStep = (r: Vec2 | Error, fallback: Vec2): Vec2 =>
-  match r
+  return match r
     is Error => fallback
     else => r
 
@@ -78,7 +78,7 @@ val recoverStep = (r: Vec2 | Error, fallback: Vec2): Vec2 =>
 // persistent Worker (std/async `worker`/`request`) or a ThreadPool and only marshal the snapshot.
 // We keep per-frame spawning here for clarity; the frame count is small so the cost is negligible.
 val planAsync = (world: World): Vec2 =>
-  recoverStep(await(async(() => planStep(world))), world["agent"])
+  return recoverStep(await(async(() => planStep(world))), world["agent"])
 
 // Drain and discard the per-frame event queue. We DO NOT use it to terminate (real headless SDL3
 // emits no QUIT); the loop runs a fixed frame count.
@@ -105,7 +105,7 @@ val frame = (ren: Ptr, rectBuf: Ptr, eventBuf: Ptr, agent: Vec2): Vec2 =>
   drainEvents(eventBuf)
   val next = planAsync({ "agent": agent, "goal": GOAL })
   drawAgent(ren, rectBuf, next)
-  next
+  return next
 
 SDL_Init(SDL_INIT_VIDEO)
 val win = withCstr("lin-sdl-ai-worker", title => SDL_CreateWindow(title, WIDTH, HEIGHT, 0))

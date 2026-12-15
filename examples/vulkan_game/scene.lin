@@ -61,12 +61,12 @@ export val HUD_PIP_Y = HUD_MARGIN + HUD_PIP / 2.0
 
 // The horizontal pixel centre of the `i`th life pip, counting from the left edge.
 export val lifePipX = (i: Int64): Float64 =>
-  HUD_MARGIN + i * HUD_LIFE_SPACING + HUD_PIP / 2.0
+  return HUD_MARGIN + i * HUD_LIFE_SPACING + HUD_PIP / 2.0
 
 // The horizontal pixel centre of the `i`th point pip, counting from the right edge of a screen
 // `width` pixels wide.
 export val pointPipX = (width: Float64, i: Int64): Float64 =>
-  width - HUD_MARGIN - i * HUD_POINT_SPACING - HUD_PIP / 2.0
+  return width - HUD_MARGIN - i * HUD_POINT_SPACING - HUD_PIP / 2.0
 
 export type Meshes = { "ground": Int32, "wall": Int32, "orb": Int32, "drifter": Int32, "craft": Int32, "craftHurt": Int32, "life": Int32, "point": Int32 }
 
@@ -81,7 +81,7 @@ export val buildMeshes = (r: Renderer): Meshes | Null =>
   val hurtId = uploadMesh(r, craft(CRAFT_HURT, CRAFT_HURT))
   val lifeId = uploadMesh(r, cube(LIFE_PIP_COLOR, GLOWING))
   val pointId = uploadMesh(r, cube(POINT_PIP_COLOR, GLOWING))
-  if groundId == null || wallId == null || orbId == null || drifterId == null || craftId == null || hurtId == null || lifeId == null || pointId == null then
+  return if groundId == null || wallId == null || orbId == null || drifterId == null || craftId == null || hurtId == null || lifeId == null || pointId == null then
     null
   else
     {
@@ -101,14 +101,14 @@ export val viewProjection = (g: Game, aspect: Float64): Mat4 =>
   val ahead = forward(ship["heading"])
   val eye = add(add(ship["pos"], scale(ahead, -CAMERA_BACK)), vec3(0.0, CAMERA_HEIGHT, 0.0))
   val target = add(ship["pos"], scale(ahead, CAMERA_LOOK_AHEAD))
-  mul(
+  return mul(
     perspective(FIELD_OF_VIEW, aspect, NEAR_PLANE, FAR_PLANE),
     lookAt(eye, target, vec3(0.0, 1.0, 0.0))
   )
 
 // Where the craft's body is drawn.
 export val craftCentre = (g: Game): Vec3 =>
-  add(g["ship"]["pos"], vec3(0.0, CRAFT_HEIGHT, 0.0))
+  return add(g["ship"]["pos"], vec3(0.0, CRAFT_HEIGHT, 0.0))
 
 val drawModel = (r: Renderer, viewProj: Mat4, mesh: Int32, model: Mat4): Null =>
   draw(r, mesh, mul(viewProj, model), model)
@@ -178,7 +178,7 @@ val drawHud = (r: Renderer, m: Meshes, g: Game): Null =>
 export val drawGame = (r: Renderer, m: Meshes, g: Game): Boolean =>
   val aspect = toFloat64(r["width"]) / toFloat64(r["height"])
   val viewProj = viewProjection(g, aspect)
-  if beginFrame(r, if gameOver(g) then GAME_OVER_SKY else SKY) then
+  return if beginFrame(r, if gameOver(g) then GAME_OVER_SKY else SKY) then
     drawModel(r, viewProj, m["ground"], IDENTITY)
     drawWalls(r, m, viewProj)
     drawOrbs(r, m, g, viewProj)

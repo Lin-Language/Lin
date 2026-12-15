@@ -4,7 +4,7 @@ import { at } from "std/string"
 import { range, reduce } from "std/iter"
 
 val romanValue = (c: String): Int32 =>
-  if c == "I" then
+  return if c == "I" then
     1
   else if c == "V" then
     5
@@ -23,8 +23,8 @@ val romanValue = (c: String): Int32 =>
 
 export val solve = (s: String): Int32 =>
   val n = length(s)
-  range(0, n).reduce(0, (acc, i) =>
+  return range(0, n).reduce(0, (acc, i) =>
     val v = romanValue(at(s, i))
     val next = if i + 1 < n then romanValue(at(s, i + 1)) else 0
-    if v < next then acc - v else acc + v
+    return if v < next then acc - v else acc + v
   )

@@ -2,10 +2,10 @@ import { print } from "std/io"
 import { for, range } from "std/iter"
 
 val mk = (x: Int64): Int64 | Error =>
-  if x % 7 == 0 then { "type": "error", "message": "bad" } else x
+  return if x % 7 == 0 then { "type": "error", "message": "bad" } else x
 
 val addOne = (v: Int64 | Error): Int64 | Error =>
-  match v
+  return match v
     is Error => v
     else => v + 1
 

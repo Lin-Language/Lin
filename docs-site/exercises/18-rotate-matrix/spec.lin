@@ -3,33 +3,33 @@ import { range, map, for } from "std/iter"
 import { push, length } from "std/array"
 
 export val tests = (solve: (Int32[][]) => Int32[][]): Suite =>
-  suite("18-rotate-matrix", [
+  return suite("18-rotate-matrix", [
     test("2x2 matrix", () =>
-      [expect(solve([[1, 2], [3, 4]])).toBe([[3, 1], [4, 2]])]
+      return [expect(solve([[1, 2], [3, 4]])).toBe([[3, 1], [4, 2]])]
     ),
 
     test("3x3 matrix", () =>
-      [
+      return [
         expect(solve([[1, 2, 3], [4, 5, 6], [7, 8, 9]])).toBe([[7, 4, 1], [8, 5, 2], [9, 6, 3]])
       ]
     ),
 
     test("1x1 matrix", () =>
-      [expect(solve([[5]])).toBe([[5]])]
+      return [expect(solve([[5]])).toBe([[5]])]
     ),
 
     test("empty matrix", () =>
-      [expect(solve([])).toBe([])]
+      return [expect(solve([])).toBe([])]
     ),
 
     test("rotating 4 times returns original", () =>
-      [
+      return [
         expect(solve(solve(solve(solve([[1, 2], [3, 4]]))))).toBe([[1, 2], [3, 4]])
       ]
     ),
 
     test("4x4 corner values after rotation", () =>
-      [
+      return [
         expect(solve([[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16]])[0][0]).toBe(13)
       ]
     )

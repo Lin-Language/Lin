@@ -167,6 +167,12 @@ impl Parser {
         kind
     }
 
+    /// True when a source newline separates the cursor token from the previous one, including
+    /// newlines suppressed inside `()`/`[]`/`{}` (ADR-001).
+    pub(crate) fn newline_before_current(&self) -> bool {
+        self.tokens.get(self.pos).is_some_and(|t| t.newline_before)
+    }
+
     pub(crate) fn current_span(&self) -> Span {
         if self.pos < self.tokens.len() {
             self.tokens[self.pos].span

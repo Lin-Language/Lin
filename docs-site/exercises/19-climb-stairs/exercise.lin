@@ -16,4 +16,4 @@
 //   solve(10)   // 89
 
 export val solve = (n: Int32): Int32 =>
-  1
+  return 1

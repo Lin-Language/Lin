@@ -8,11 +8,11 @@ registry["k"] = ["a", "b"]
 lists.push(["x", "y"])
 
 val work = (): Int64 =>
-  range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 =>
+  return range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 =>
     val a = registry["k"]
     val keep = [a, a]
     val keep2 = [lists[0], lists[0]]
-    acc + keep.length() + keep2.length()
+    return acc + keep.length() + keep2.length()
   )
 
 val ps = [async(work), async(work), async(work), async(work)]
@@ -90,7 +90,7 @@ import { toString } from "std/string"
 val data: Int32[] = [1, 2, 3]
 val w = worker((n: Int32[]): Int32 =>
   n.push(9)
-  length(n), () => null)
+  return length(n), () => null)
 print(toString(request(w, data)))
 print(toString(length(data)))
 close(w)
@@ -201,11 +201,11 @@ val k: K = "b"
 p["a"] = ["s", "t"]
 p[k] = ["u", "v"]
 val work = (): Int64 =>
-  range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 =>
+  return range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 =>
     val a = p["a"]
     val b = p["b"]
     val keep = [a, b, a, b]
-    acc + keep.length()
+    return acc + keep.length()
   )
 val ps = [async(work), async(work), async(work), async(work)]
 print(toString(ps.map(q => await(q))))
@@ -230,10 +230,10 @@ fn test_record_pushed_into_a_global_record_array_survives_concurrent_reads() {
 rs.push({{ "name": "a", "tags": ["x", "y"] }})
 rs.push({{ "name": "b", "tags": ["z"] }})
 val work = (): Int64 =>
-  range(0, 100000).reduce(0, (acc: Int64, i: Int32): Int64 =>
+  return range(0, 100000).reduce(0, (acc: Int64, i: Int32): Int64 =>
     val r = rs[i % 2]
     val keep = [r["tags"], r["tags"]]
-    acc + keep.length()
+    return acc + keep.length()
   )
 val ps = [async(work), async(work), async(work), async(work)]
 print(toString(ps.map(q => await(q))))
@@ -296,10 +296,10 @@ import { toString } from "std/string"
 
 val makeCounter = () =>
   var count = 0
-  worker(
+  return worker(
     (msg: AnyVal) =>
       count = count + 1
-      count,
+      return count,
     () => null
   )
 
@@ -326,7 +326,7 @@ val run = (): Null =>
   val obj: AnyVal = { "a": 5 }
   val p = async((): AnyVal =>
     val x: AnyVal = obj["b"]
-    obj["a"] + x
+    return obj["a"] + x
   )
   val r = await(p)
   if r is Error then print("caught") else print(toString(r))
@@ -404,7 +404,7 @@ import {{ table, cfg, readA }} from "{}"
 cfg["a"] = 9
 table.push(5)
 val work = (): Int64 =>
-  range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 => acc + [table, table].length() + [cfg, cfg].length())
+  return range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 => acc + [table, table].length() + [cfg, cfg].length())
 val ps = [async(work), async(work), async(work), async(work)]
 print(toString(ps.map(p => await(p))))
 print(toString(readA()))
@@ -431,9 +431,9 @@ fn test_imported_generic_object_message_across_worker() {
          type Msg<T> = { \"kind\": String, \"value\": T }\n\
          export val mkSink = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Worker<Msg<T>, S> =>\n\
         \x20 var state = initial\n\
-        \x20 worker(\n\
+        \x20 return worker(\n\
         \x20   (m: Msg<T>): S =>\n\
-        \x20     match m[\"kind\"]\n\
+        \x20     return match m[\"kind\"]\n\
         \x20       is \"drain\" => state\n\
         \x20       else =>\n\
         \x20         state = reduce(m[\"value\"], state)\n\
@@ -443,7 +443,7 @@ fn test_imported_generic_object_message_across_worker() {
          export val send = <T, S>(e: Worker<Msg<T>, S>, value: T): Null =>\n\
         \x20 message(e, { \"kind\": \"event\", \"value\": value })\n\
          export val drainSink = <T, S>(e: Worker<Msg<T>, S>, sample: T): S | Error =>\n\
-        \x20 request(e, { \"kind\": \"drain\", \"value\": sample })\n").unwrap();
+        \x20 return request(e, { \"kind\": \"drain\", \"value\": sample })\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
 import {{ close }} from "std/async"
@@ -454,7 +454,7 @@ val main = (): Null =>
   send(w, 5)
   val total: Int32 | Error = drainSink(w, 0)
   close(w)
-  match total
+  return match total
     is Error => print("err")
     else => print("total=${{toString(total)}}")
 main()
@@ -612,7 +612,7 @@ import { toString } from "std/string"
 import { async, await, threadPool } from "std/async"
 
 val unwrap = (r: Int32 | Error): Int32 =>
-  match r
+  return match r
     is Error => 0
     else => r
 val pool = threadPool(2)
@@ -651,9 +651,9 @@ import { for, range } from "std/iter"
 
 val mkAcc = (): Worker<Int32, Int32> =>
   var total = 0
-  worker((n: Int32): Int32 =>
+  return worker((n: Int32): Int32 =>
     total = total + n
-    total, () => null)
+    return total, () => null)
 val acc = mkAcc()
 val echo = worker((m: AnyVal): AnyVal => m, () => null)
 val flag = worker((n: Int32): Boolean => n > 100, () => null)
@@ -701,15 +701,15 @@ val run = (): Int32 =>
   range(0, 2).for(i =>
     val w = worker((n: Int32): Int32 =>
       total = total + n
-      total, () => null)
+      return total, () => null)
     print(toString(request(w, 5)))
     print(toString(request(w, 5)))
     close(w)
   )
   range(0, 1).for(mk(worker((n: Int32): Int32 =>
     total = total + n
-    total, () => null)))
-  total
+    return total, () => null)))
+  return total
 print(toString(run()))
 "#;
     for asan in [false, true] {
@@ -730,10 +730,10 @@ import { worker, request, close, Worker } from "std/async"
 
 val mkAcc = (): Worker<Int32, Int32> =>
   var total = 0
-  worker(
+  return worker(
     (n: Int32): Int32 =>
       total = total + n
-      total,
+      return total,
     () => print("final ${toString(total)}")
   )
 val acc = mkAcc()
@@ -761,8 +761,8 @@ val makeCounter = (): Worker<String, Int32> =>
   var count = 0
   val onMsg = (msg: String): Int32 =>
     count = count + 1
-    count
-  worker(onMsg, (): Null => null)
+    return count
+  return worker(onMsg, (): Null => null)
 
 val c = makeCounter()
 print(toString(request(c, "tick")))
@@ -812,7 +812,7 @@ val records = (): Int32 =>
   val f = frozen(mkShape())
   val g = frozen(mkMaybe())
   val h = frozen({ "name": "q", "n": 2 })
-  1
+  return 1
 print("${records()}")
 "#;
     let require = std::env::var_os("LIN_REQUIRE_ASAN_RUNTIME").is_some();
@@ -836,7 +836,7 @@ val run = (): Null =>
   val w = worker(
     (n: Int32): Int32 =>
       total = total + n
-      total,
+      return total,
     (): Null => print("final ${toString(total)}")
   )
   total = 1000
@@ -865,7 +865,7 @@ val run = (): Null =>
   var n = 0
   val bump = (): Int32 =>
     n = n + 1
-    n
+    return n
   val w = worker((m: String): Int32 => bump(), () => null)
   close(w)
   null
@@ -900,10 +900,10 @@ fn test_worker_private_state_does_not_leak_at_close() {
         let (decls, body) = if captures {
             (
                 "  var s = \"abc\"\n  var xs = [1, 2, 3]\n  var u: Int32 | String = \"u\"\n  val m = { \"k\": [1] }\n  val t = [\"p\", \"q\"]\n",
-                "s = \"${s}${m[\"k\"][0]}\"\n    push(xs, 4)\n    u = s\n    length(t) + length(xs) + length(s)",
+                "s = \"${s}${m[\"k\"][0]}\"\n    push(xs, 4)\n    u = s\n    return length(t) + length(xs) + length(s)",
             )
         } else {
-            ("", "0")
+            ("", "return 0")
         };
         format!(r#"import {{ worker, request, close }} from "std/async"
 import {{ range, for }} from "std/iter"
@@ -981,7 +981,7 @@ val run = (): Null =>
   val s = readStream("{}")
   val onMsg = (m: Int32): Int32 =>
     val t = s
-    m + 1
+    return m + 1
   val w1 = worker(onMsg, () => null)
   val w2 = worker(onMsg, () => null)
   print(toString(request(w1, 1)))
@@ -1017,7 +1017,7 @@ val run = (): Null =>
   val s = readStream("{}")
   val f = (): Int32 =>
     val t = s
-    1
+    return 1
   val w = worker((m: Int32): Int32 => f() + m, () => null)
   print(toString(request(w, 1)))
   close(w)
@@ -1053,7 +1053,7 @@ val run = (): Null =>
       r = { "id": m, "name": "b" }
       e = { "id": 9, "name": "e" }
       j = [m]
-      "${toString(u)} ${toString(n)} ${toString(r)} ${toString(e)} ${toString(j)}",
+      return "${toString(u)} ${toString(n)} ${toString(r)} ${toString(e)} ${toString(j)}",
     () => null
   )
   u = 1
@@ -1093,7 +1093,7 @@ val run = (): Null =>
   var n = 0
   val w = worker((m: Int32): Int32 =>
     n = n + m
-    n, () => null)
+    return n, () => null)
   print(toString(request(w, 2)))
   null
 
@@ -1168,7 +1168,7 @@ val run = (): Null =>
   var n = 0
   val w = worker((m: Int32): Int32 =>
     n = n + m
-    n, () => null)
+    return n, () => null)
   print(toString(request(w, 2)))
   null
 
@@ -1186,10 +1186,10 @@ import { push, length } from "std/array"
 
 val mk = (): Worker<Int32, Int32> =>
   var log: Int32[] = []
-  worker(
+  return worker(
     (n: Int32): Int32 =>
       push(log, n)
-      length(log),
+      return length(log),
     () => null
   )
 val w = mk()
@@ -1215,10 +1215,10 @@ import { range, for } from "std/iter"
 
 val mk = (): Worker<Int32, Int32[]> =>
   var cache: Int32[] = []
-  worker(
+  return worker(
     (n: Int32): Int32[] =>
       push(cache, n)
-      cache,
+      return cache,
     () => null
   )
 val w = mk()
@@ -1273,9 +1273,9 @@ import { worker, request, close } from "std/async"
 
 val w = worker(p =>
   var c = 0
-  () =>
+  return () =>
     c = c + 1
-    c, () => null)
+    return c, () => null)
 val r = request(w, 1)
 close(w)
 print(r["type"])
@@ -1434,7 +1434,7 @@ val one = (i: Int32): Int32 =>
   val k = i + 1
   val g: F = (x: Int32): Int32 => x + k
   val h = frozen(g)
-  h(1)
+  return h(1)
 var t = 0
 range(0, 300).for(i => t = t + one(i))
 print(toString(t))
@@ -1537,7 +1537,7 @@ range(0, {n}).for(i =>
   set(si, 100000 + i)
   set(sf, 1.5)
   message(w, "x")
-  request(w, [i, i])
+  return request(w, [i, i])
 )
 close(w)
 "#);
@@ -1560,7 +1560,7 @@ val sn = shared({{ "x": 1, "name": "a" }})
 range(0, {n}).for(i =>
   set(sp, {{ "x": i, "y": 8 }})
   set(sn, {{ "x": i, "name": "b" }})
-  get(sp)
+  return get(sp)
 )
 "#), "shared_sealed");
 }
@@ -1573,7 +1573,7 @@ import {{ range, for }} from "std/iter"
 val w = worker((m: AnyVal): AnyVal => m, () => null)
 range(0, {n}).for(i =>
   message(w, {{ "x": i, "name": "a" }})
-  request(w, {{ "x": i, "name": "b" }})
+  return request(w, {{ "x": i, "name": "b" }})
 )
 close(w)
 "#), "worker_sealed");
@@ -1637,7 +1637,7 @@ val w = worker((m: P | Null): P | Null => m, () => null)
 range(0, {n}).for(i =>
   message(w, pick(true, i))
   val r: P | Null | Error = request(w, pick(true, i))
-  r
+  return r
 )
 close(w)
 "#);
@@ -1682,7 +1682,7 @@ range(0, {n}).for(i =>
   val r: Ex = match r0
     is Error => t
     else => r0
-  ev(get(s)) + ev(withLock(s, x => x)) + evN(get(sn)) + evN(withLock(sn, x => x)) + ev(r)
+  return ev(get(s)) + ev(withLock(s, x => x)) + evN(get(sn)) + evN(withLock(sn, x => x)) + ev(r)
 )
 close(w)
 "#);
@@ -1704,7 +1704,7 @@ val f = (i: Int32): Int32 =>
   val q = shared([i, i])
   set(q, [i, i, i])
   val unused = shared(i)
-  get(unused)
+  return get(unused)
 range(0, {n}).for(i => f(i))
 "#);
     let (Some(a), Some(b)) = (
@@ -1730,7 +1730,7 @@ val f = (i: Int32): Int32 =>
   val b = q.poolAsync(() => 1)
   val ra = await(a)
   val rb = await(b)
-  i
+  return i
 range(0, 50).for(i => f(i))
 print("ok")
 "#, "pool_basic", 30);
@@ -1750,9 +1750,9 @@ import { sleep } from "std/time"
 //    returned promise must still resolve (the queued task drains).
 val slow = (): Promise<Int32> =>
   val q = threadPool(1)
-  q.poolAsync(() =>
+  return q.poolAsync(() =>
     sleep(150)
-    7
+    return 7
   )
 val p = slow()
 print(toString(await(p)))
@@ -1763,17 +1763,17 @@ val selfRef = (): Int32 =>
   val q = threadPool(2)
   val outer = q.poolAsync(() => q.poolAsync(() => 5))
   val inner = await(outer)
-  1
+  return 1
 print(toString(selfRef()))
 
 // 3. The last release runs inside withLock while a pool task needs the same lock: blocking on that
 //    task from under the lock would deadlock.
 val s = shared(1)
 val under = (): Int32 =>
-  withLock(s, a =>
+  return withLock(s, a =>
     val q = threadPool(1)
     val t = q.poolAsync(() => get(s))
-    0
+    return 0
   )
 print(toString(under()))
 sleep(300)
@@ -1792,7 +1792,7 @@ import {{ range, for }} from "std/iter"
 
 val f = (i: Int32): Int32 =>
   val pools: ThreadPool[] = [threadPool(1), threadPool(2)]
-  i
+  return i
 range(0, {n}).for(i => f(i))
 sleep(400)
 "#);
@@ -1848,7 +1848,7 @@ val results = parallel([
   () => 7, () => 8, () => 9, () => 10, () => 11, () => 12
 ])
 val add = (acc: Int32, r: Int32 | Error): Int32 =>
-  match r
+  return match r
     is Error => acc
     else => acc + r
 print(toString(reduce(results, 0, add)))
@@ -2152,7 +2152,7 @@ import { async, await } from "std/async"
 
 val p = async(() =>
   val arr = [1, 2, 3]
-  arr[99]
+  return arr[99]
 )
 val r = await(p)
 print(r["type"])
@@ -2171,7 +2171,7 @@ import { async, await } from "std/async"
 val p = async((): Int32 =>
   val src: AnyVal = [1, null, 3]
   val xs: Int32[] = src
-  xs[0]
+  return xs[0]
 )
 val r = await(p)
 print(if r is Error then "caught" else "no")
@@ -2188,7 +2188,7 @@ import { async, await } from "std/async"
 val p = async((): UInt8 =>
   val src: AnyVal = ["a", "b"]
   val xs: UInt8[] = src
-  xs[0]
+  return xs[0]
 )
 val r = await(p)
 print(r["type"])
@@ -2205,7 +2205,7 @@ import { async, await } from "std/async"
 val p = async((): Int64 =>
   val src: AnyVal = [1.5, 2.5]
   val xs: Int64[] = src
-  xs[0]
+  return xs[0]
 )
 val r = await(p)
 print(if r is Error then "caught" else "no")
@@ -2225,7 +2225,7 @@ val p = async((): Int32 =>
   val xs: Int32[] = [1, 2, 3]
   val a: AnyVal = xs
   a[0] = bad
-  xs[0]
+  return xs[0]
 )
 val r = await(p)
 print(if r is Error then "caught" else "no")
@@ -2243,7 +2243,7 @@ import { async, await } from "std/async"
 val p = async((): UInt8 =>
   val xs: UInt8[] = [1, 2]
   val i: Int32 = -5
-  xs[i]
+  return xs[i]
 )
 val r = await(p)
 print(if r is Error then "caught" else "no")
@@ -2274,26 +2274,26 @@ import { await, threadPool, poolAsync } from "std/async"
 import { sleep, now } from "std/time"
 
 val unwrap = (r: Int32 | Error): Int32 =>
-  match r
+  return match r
     is Error => 0
     else => r
 val pool = threadPool(4)
 val start = now()
 val p1 = pool.poolAsync(() =>
   sleep(100)
-  1
+  return 1
 )
 val p2 = pool.poolAsync(() =>
   sleep(100)
-  2
+  return 2
 )
 val p3 = pool.poolAsync(() =>
   sleep(100)
-  3
+  return 3
 )
 val p4 = pool.poolAsync(() =>
   sleep(100)
-  4
+  return 4
 )
 val sum = unwrap(await(p1)) + unwrap(await(p2)) + unwrap(await(p3)) + unwrap(await(p4))
 val elapsed = now() - start
@@ -2331,7 +2331,7 @@ val makeAdder = (n: Int32): () => Int32 => () => n + 100
 
 val viaParam = (runner: () => Int32): AnyVal =>
   val p = async(() => runner())
-  await(p)
+  return await(p)
 
 print(toString(viaParam(makeAdder(5))))
 print(toString(viaParam(makeAdder(42))))
@@ -2350,13 +2350,13 @@ import { sleep } from "std/time"
 val rs = parallel([
   () =>
     sleep(120)
-    1,
+    return 1,
   () =>
     sleep(60)
-    2,
+    return 2,
   () =>
     sleep(10)
-    3
+    return 3
 ])
 print(toString(rs))
 "#);
@@ -2426,7 +2426,7 @@ import {{ await }} from "std/async"
 
 val boom = (line: AnyVal): AnyVal =>
   val arr = [1, 2]
-  arr[100]
+  return arr[100]
 
 val p = readStream("{inp}").lines().map(boom).writeLines("{outp}").promise()
 val r = await(p)
@@ -2695,7 +2695,7 @@ fn test_tco_loop_union_param_thread_no_leak_or_uaf() {
 import { push } from "std/array"
 type T = { "a": Int32, "b": Int32 }
 val scan = (arr: AnyVal, j: Int32, n: Int32, cur: T | Null): Int32 =>
-  if j >= n then
+  return if j >= n then
     match cur
       is T => cur["a"]
       else => -1
@@ -2710,9 +2710,9 @@ val scan = (arr: AnyVal, j: Int32, n: Int32, cur: T | Null): Int32 =>
 val once = (i: Int32): Int32 =>
   var arr: AnyVal = []
   push(arr, { "a": i, "b": 0 })
-  scan(arr, 0, 1, null)
+  return scan(arr, 0, 1, null)
 val loop = (i: Int32, n: Int32, acc: Int32): Int32 =>
-  if i >= n then acc
+  return if i >= n then acc
   else loop(i + 1, n, acc + once(i))
 print(loop(0, 100, 0))
 "#);
@@ -2730,9 +2730,9 @@ val once = (i: Int32): Int32 =>
   push(rs, { "k": i })
   push(rs, { "k": 0 })
   val s: R[] = sort(rs, (x, y) => x["k"] - y["k"])
-  s[length(s) - 1]["k"]
+  return s[length(s) - 1]["k"]
 val loop = (i: Int32, n: Int32, acc: Int32): Int32 =>
-  if i >= n then acc
+  return if i >= n then acc
   else loop(i + 1, n, acc + once(i))
 print(loop(0, 100, 0))
 "#);
@@ -2769,11 +2769,11 @@ import { shell } from "std/process"
 
 val s = suite("crash", [
   test("fine", () =>
-    [expect(1).toBe(1)]
+    return [expect(1).toBe(1)]
   ),
   test("killed", () =>
     val r = shell("kill -KILL $PPID; sleep 5")
-    [expect(1).toBe(1)]
+    return [expect(1).toBe(1)]
   )
 ])
 
@@ -2808,7 +2808,7 @@ type Point = { "x": Int32, "y": Int32 }
 val go = (): String =>
   val p: Point = { "x": 5, "y": 6 }
   val job = async(() => p["x"] + p["y"])
-  "${await(job)}"
+  return "${await(job)}"
 print(go())
 "#);
     assert_eq!(out, vec!["11"]);
@@ -2825,7 +2825,7 @@ type Msg = { "n": Int32, "text": String }
 val go = (): String | Error =>
   val m: Msg = { "n": 3, "text": "hello" }
   val t = async((): String => "${m["n"]}:${m["text"]}")
-  await(t)
+  return await(t)
 print(go())
 "#);
     assert_eq!(out, vec!["3:hello"]);
@@ -2893,7 +2893,7 @@ import { length } from "std/array"
 
 // runsOn-style conditional choosing a borrowed projection (`trip`) or the passed-through param.
 val scanBack = (scanner: AnyVal, routeId: String, stopIndex: Int32, time: AnyVal, i: Int32, found: AnyVal): AnyVal =>
-  if i < 0 then
+  return if i < 0 then
     found
   else
     val routeTrips = scanner["tripsByRoute"][routeId]
@@ -2909,7 +2909,7 @@ val scanBack = (scanner: AnyVal, routeId: String, stopIndex: Int32, time: AnyVal
       scanBack(scanner, routeId, stopIndex, time, i - 1, newFound)
 
 val makeScanner = (): AnyVal =>
-  {
+  return {
     "tripsByRoute": {
       "R1": [
         { "id": 10, "ok": 1, "stopTimes": [ { "departureTime": 100 } ] },
@@ -2923,7 +2923,7 @@ val makeScanner = (): AnyVal =>
 // Drive the scan many times (the leak was per-iteration; the loop is itself tail recursive so it
 // exercises the same body-scope-release path for its own discarded result).
 val loop = (scanner: AnyVal, n: Int32, acc: Int32): Int32 =>
-  if n <= 0 then acc
+  return if n <= 0 then acc
   else
     val r = scanBack(scanner, "R1", 0, 50, 2, null)
     loop(scanner, n - 1, acc + r["id"])
@@ -3182,7 +3182,7 @@ val p = async(() =>
   set(buf, 0, { "a": 1 })
   set(buf, 1, { "a": 2 })
   val xs: P[] = buf
-  xs[0]["a"]
+  return xs[0]["a"]
 )
 val r = await(p)
 print(r is Error)
@@ -3285,19 +3285,19 @@ import { async, await } from "std/async"
 val big = (i: Int32): Int32[] => range(0, 2000).map(x => x + i)
 val awaited = (i: Int32): Int32 =>
   val p = async(() => big(i))
-  match await(p)
+  return match await(p)
     is Error => 0
     else => 1
 val twice = (i: Int32): Int32 =>
   val p = async(() => big(i))
   val a = await(p)
   val b = await(p)
-  match a
+  return match a
     is Error => 0
     else => 1
 val never = (i: Int32): Int32 =>
   val p = async(() => big(i))
-  1
+  return 1
 var total = 0
 range(0, 4000).for(i =>
   total = total + awaited(i) + twice(i) + never(i)
@@ -3317,16 +3317,16 @@ val inArray = (i: Int32): Int32 =>
   val ps = [async(() => big(i)), async(() => big(i + 1))]
   val rs = parallel(ps)
   val ts = parallel([() => big(i), () => big(i + 2)])
-  match ts[0]
+  return match ts[0]
     is Error => 0
     else => 1
 val inClosure = (i: Int32): Int32 =>
   val p = async(() => big(i))
   val f = (): Int32 =>
-    match await(p)
+    return match await(p)
       is Error => 0
       else => 1
-  f() + f()
+  return f() + f()
 var total = 0
 range(0, 3000).for(i =>
   total = total + inArray(i) + inClosure(i)
@@ -3399,7 +3399,7 @@ import { async, await } from "std/async"
 val f = (i: Int32): Int32 =>
   val arr: Promise<Int32>[] = [async(() => i), async(() => i + 1)]
   val r = arr.map(p => 1)
-  r[0] + (match await(arr[0])
+  return r[0] + (match await(arr[0])
     is Error => 0
     else => 1) + (match await(arr[1])
     is Error => 0
@@ -3478,7 +3478,7 @@ import { range, for } from "std/iter"
 import { readStream, drain } from "std/stream"
 val run = (s: Stream<UInt8[]>): Int32 =>
   val r = async(() => s.drain()).await()
-  match r
+  return match r
     is Error => 1
     else => 0
 var t = 0
@@ -3509,7 +3509,7 @@ val run = (s: Stream<UInt8[]>): Int32 =>
   match b
     is Error => print("bad")
     else => print(toString(b.length()))
-  0
+  return 0
 print(toString(run(readStream("Cargo.toml"))))
 "#;
     for asan in [false, true] {
@@ -3531,7 +3531,7 @@ import { length } from "std/array"
 import { toString } from "std/string"
 val run = (s: Stream<Int32>): Int32 =>
   val r = async(() => s.collect()).await()
-  match r
+  return match r
     is Error => 0
     else => r.length()
 print(toString(run(readStream("Cargo.toml").lines().map(l => l.length())) > 0))
@@ -3553,7 +3553,7 @@ import { range, for } from "std/iter"
 import { readStream, promise } from "std/stream"
 val f = (): Int32 =>
   val r = readStream("missing.txt").promise().await()
-  match r
+  return match r
     is Error => 1
     else => 0
 var t = 0
@@ -3576,7 +3576,7 @@ val mk = (): P[] =>
   var a: P[] = []
   a.push({ "x": 1, "name": "a" })
   a.push({ "x": 2, "name": "b" })
-  a
+  return a
 val b = frozen(mk()).append({ "x": 3, "name": "c" })
 b.push({ "x": 4, "name": "d" })
 b[0] = { "x": 9, "name": "z" }
@@ -3619,7 +3619,7 @@ import { range, for } from "std/iter"
 type W = { "n": Int32, "f": (Int32) => Int32 }
 val mk = (k: Int32): W =>
   val add = (v: Int32): Int32 => v + k
-  { "n": k, "f": add }
+  return { "n": k, "f": add }
 var total = 0
 range(0, 2000).for(i =>
   val w = mk(i)
@@ -3671,11 +3671,11 @@ val run = (): Int32 =>
   var cnt = 0
   val bump = (): Int32 =>
     cnt = cnt + 1
-    cnt
+    return cnt
   val w: W = { "n": 1, "f": bump }
   val p = async(() => w)
   val r = await(p)
-  match r
+  return match r
     is W => r["f"]()
     else => -1
 print(run())
@@ -3709,7 +3709,7 @@ val run = (): Int32 =>
   val w: W = { "n": 1, "f": g }
   val p = async(() => w)
   val r = await(p)
-  match r
+  return match r
     is W => r["n"]
     else => -1
 print(run())
@@ -3739,11 +3739,11 @@ fn test_entry_imported_back_is_one_module_init_once_globals_shared() {
          export val fromA = (): Int32 => 1\n\
          export val inc = (): Int32 =>\n\
          \x20 counter = counter + 1\n\
-         \x20 counter\n\
+         \x20 return counter\n\
          export val peek = (): Int32 => counter\n\
          val mk = (): Int32 =>\n\
          \x20 print(\"init val\")\n\
-         \x20 5\n\
+         \x20 return 5\n\
          export val loud = mk()\n\
          export val ident = <T>(x: T): T => x\n\
          export val dflt = (a: Int32, b: Int32 = 7): Int32 => a + b\n\
@@ -3788,7 +3788,7 @@ fn test_entry_imported_back_async_first_read_before_definition_inits_once() {
         print(runAll())\n\
         val mk = (): String[] =>\n\
         \x20 print(\"defining\")\n\
-        \x20 [\"a\", \"bb\", \"ccc\"]\n\
+        \x20 return [\"a\", \"bb\", \"ccc\"]\n\
         export val words: String[] = mk()\n";
     let b_src = "import { async, await } from \"std/async\"\n\
         import { map, range, for } from \"std/iter\"\n\
@@ -3800,9 +3800,9 @@ fn test_entry_imported_back_async_first_read_before_definition_inits_once() {
         \x20   range(0, 20000).for(i =>\n\
         \x20     t = t + length(words[i % 3])\n\
         \x20   )\n\
-        \x20   t\n\
+        \x20   return t\n\
         \x20 ))\n\
-        \x20 ps.map(p => await(p))\n";
+        \x20 return ps.map(p => await(p))\n";
     for n in 0..5 {
         let out = run_entry_cycle(&format!("once{n}"), main_src, b_src);
         assert_eq!(out.lines().collect::<Vec<_>>(), vec!["defining", "[39999, 39999, 39999, 39999]"], "{out}");
@@ -3828,9 +3828,9 @@ fn test_entry_imported_back_record_read_from_async_thunks() {
         \x20   range(0, 20000).for(i =>\n\
         \x20     t = t + p[\"a\"] + length(p[\"s\"])\n\
         \x20   )\n\
-        \x20   t\n\
+        \x20   return t\n\
         \x20 ))\n\
-        \x20 ps.map(f => await(f))\n";
+        \x20 return ps.map(f => await(f))\n";
     for n in 0..5 {
         let out = run_entry_cycle(&format!("rec{n}"), main_src, b_src);
         assert_eq!(out.trim(), "[120000, 120000, 120000, 120000]", "{out}");
@@ -3848,7 +3848,7 @@ import { collect } from "std/stream"
 val f = (): Int32 =>
   val s = repeat(1, 3)
   val th = () => collect(s)
-  0
+  return 0
 print(f())
 "#;
     // The closure owns its moved stream (`release_captures` releases a Move slot), so the verifier's
@@ -3908,7 +3908,7 @@ import { print } from "std/io"
 import { compact } from "std/array"
 val pick = <T>(x: T | String): T[] => []
 val orElse = <T>(x: T | String, d: T): T =>
-  match x
+  return match x
     is String => d
     else => x
 val v: Int32 | String = 1
@@ -3991,7 +3991,7 @@ val render = (): String =>
   val r: L = { "v": 1, "next": null }
   var ls: L[] = []
   push(ls, r)
-  toString(ls)
+  return toString(ls)
 
 val main = (): Null =>
   val a = async(() => render())
@@ -4029,13 +4029,13 @@ val render = (i: Int32): String =>
   val r: L = {{ "v": i, "next": null }}
   var ls: L[] = []
   push(ls, r)
-  toString(ls)
+  return toString(ls)
 
 range(0, {n}).for(i =>
   val a = async(() => render(i))
   val b = async(() => render(i))
   await(a)
-  await(b)
+  return await(b)
 )
 print(await(async(() => render(7))))
 "#);
@@ -4146,7 +4146,7 @@ fn test_bare_is_worker_on_a_type_parameter_is_rejected() {
 import { print } from "std/io"
 import { toString } from "std/string"
 val f = <T>(x: T | Worker<Int32, Int32>): Int32 =>
-  match x
+  return match x
     is Worker =>
       match request(x, 1)
         is Int32 => 1
@@ -4161,7 +4161,7 @@ close(ws)
 import { print } from "std/io"
 import { toString } from "std/string"
 val f = <T>(x: T | Worker<Int32, Int32>): Null =>
-  if x is Worker then print(toString(request(x, 41))) else null
+  return if x is Worker then print(toString(request(x, 41))) else null
 val ws = worker((s: String): String => "${s}!", () => null)
 f(ws)
 close(ws)
@@ -4171,7 +4171,7 @@ close(ws)
 import { print } from "std/io"
 import { toString } from "std/string"
 val f = <T>(x: T): Null =>
-  if x is Worker then print(toString(request(x, "str"))) else null
+  return if x is Worker then print(toString(request(x, "str"))) else null
 val wi = worker((n: Int32): Int32 => n + 1, () => null)
 f(wi)
 close(wi)
@@ -4194,7 +4194,7 @@ val wi = worker((n: Int32): Int32 => n + 1, () => null)
 val pick = (b: Boolean): Worker<Int32, Int32> | String => if b then wi else "s"
 val needS = (s: String): String => "${s}!"
 val show = (x: Worker<Int32, Int32> | String): String =>
-  match x
+  return match x
     is Worker => toString(request(x, 1))
     else => needS(x)
 print(show(pick(true)))
@@ -4338,7 +4338,7 @@ fn test_thread_thunks_reject_shared_module_globals_737() {
             "module-level `val g`",
         ),
         (
-            "var hits = 0\nval bump = (): Int32 =>\n  hits = hits + 1\n  hits\nval p = async(() => bump())\nprint(await(p))\n",
+            "var hits = 0\nval bump = (): Int32 =>\n  hits = hits + 1\n  return hits\nval p = async(() => bump())\nprint(await(p))\n",
             "module-level `var hits`",
         ),
     ];
@@ -4357,7 +4357,7 @@ val work = (k: Int32): Int32 => range(0, k).reduce(0, (acc, i) => acc + sumT(g) 
 val local = (): Int32 =>
   val t: Tree[] = [mk(1)]
   val v = await(async(() => sumT(t)))
-  if v is Error then 0 else v
+  return if v is Error then 0 else v
 val ps = range(0, 4).map(i => async(() => work(20)))
 val mine = work(20)
 val got = ps.map(p => await(p))
@@ -4383,7 +4383,7 @@ fn test_thread_thunks_reject_local_val_thunk_and_cross_module_state_788() {
             (
                 "state.lin",
                 "export var hits = 0\n\
-                       export val bump = (): Int32 =>\n  hits = hits + 1\n  hits\n\
+                       export val bump = (): Int32 =>\n  hits = hits + 1\n  return hits\n\
                        export val table: Int32[] = [1, 2, 3]\n\
                        export val pure = (n: Int32): Int32 => n + 1\n",
             ),
@@ -4472,11 +4472,11 @@ fn test_thread_global_check_holes_788() {
         ),
         // a module `val` closure over a `var` cell
         (
-            "val make = () =>\n  var c = 0\n  () =>\n    c = c + 1\n    c\nval bump = make()\nval r = async(() => bump())\n",
+            "val make = () =>\n  var c = 0\n  return () =>\n    c = c + 1\n    return c\nval bump = make()\nval r = async(() => bump())\n",
             "closure over the mutable variable `c`",
         ),
         (
-            "val make = () =>\n  var c = 0\n  () =>\n    c = c + 1\n    c\nval bump = make()\nval r = async(bump)\n",
+            "val make = () =>\n  var c = 0\n  return () =>\n    c = c + 1\n    return c\nval bump = make()\nval r = async(bump)\n",
             "closure over the mutable variable `c`",
         ),
     ];
@@ -4491,7 +4491,7 @@ fn test_thread_global_check_holes_788() {
 
     // A factory's internal closures do not make the function it returns shared state.
     let internal_var = format!(
-        "{pre}val make = () =>\n  var acc = 0\n  [1, 2].for(x => acc = acc + x)\n  () => 42\nval f = make()\nval r = async(f)\nprint(await(r))\n"
+        "{pre}val make = () =>\n  var acc = 0\n  [1, 2].for(x => acc = acc + x)\n  return () => 42\nval f = make()\nval r = async(f)\nprint(await(r))\n"
     );
     let internal_var = internal_var.replace("import { map, range }", "import { for, map, range }");
     assert_eq!(run(&internal_var), vec!["42"]);
@@ -4556,7 +4556,7 @@ fn test_thread_check_follows_an_imported_module_edited_between_builds_788() {
     assert!(ok, "{msg}");
     fs::write(
         proj.path("state.lin"),
-        "var hits = 0\nexport val bump = (): Int32 =>\n  hits = hits + 1\n  hits\n",
+        "var hits = 0\nexport val bump = (): Int32 =>\n  hits = hits + 1\n  return hits\n",
     )
     .unwrap();
     let (ok, msg) = build_main_in(&proj, &main);
@@ -4572,7 +4572,7 @@ import { map } from "std/iter"
 var reads = 0
 val logPath = (): String =>
   reads = reads + 1
-  "/dev/null"
+  return "/dev/null"
 val p = readStream(logPath()).lines().map(l => 1).promise()
 print(await(p))
 print(reads)
@@ -4588,7 +4588,7 @@ print(reads)
 fn test_exported_closure_over_var_is_shared_state_across_modules_788() {
     let proj = TempProject::new("thread_closure_788", &[(
         "counter.lin",
-        "val makeCounter = (): (() => Int32) =>\n  var c = 0\n  () =>\n    c = c + 1\n    c\nexport val next = makeCounter()\nexport val twice = (): Int32 => next() + next()\n",
+        "val makeCounter = (): (() => Int32) =>\n  var c = 0\n  return () =>\n    c = c + 1\n    return c\nexport val next = makeCounter()\nexport val twice = (): Int32 => next() + next()\n",
     )]);
     for call in ["next()", "twice()"] {
         let main = format!(
@@ -4605,7 +4605,7 @@ fn test_shared_state_crosses_an_import_cycle_788() {
     let proj = TempProject::new("thread_cycle_788", &[
         (
             "a.lin",
-            "import { fromB } from \"./b\"\nvar hits = 0\nexport val bumpA = (): Int32 =>\n  hits = hits + 1\n  hits\nexport val useB = (): Int32 => fromB()\n",
+            "import { fromB } from \"./b\"\nvar hits = 0\nexport val bumpA = (): Int32 =>\n  hits = hits + 1\n  return hits\nexport val useB = (): Int32 => fromB()\n",
         ),
         (
             "b.lin",

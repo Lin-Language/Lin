@@ -15,7 +15,7 @@ var execCount = 0
 
 replace exec = (command: String, args: String[]): ExecResult | Error =>
   execCount = execCount + 1
-  if command == "ok" then
+  return if command == "ok" then
     {
       "status": 0,
       "stdout": "hello\n",
@@ -43,7 +43,7 @@ val s = suite("task", [
       "command": "ok",
       "args": ["hi"]
     })
-    [
+    return [
       expect(r["outcome"]).toBe("pass"),
       expect(r["status"]).toBe(0),
       expect(r["output"]).toBe("hello")
@@ -56,7 +56,7 @@ val s = suite("task", [
       "command": "boom",
       "args": []
     })
-    [
+    return [
       expect(r["outcome"]).toBe("fail"),
       expect(r["status"]).toBe(1)
     ]
@@ -68,7 +68,7 @@ val s = suite("task", [
       "command": "missing",
       "args": []
     })
-    [
+    return [
       expect(r["outcome"]).toBe("error"),
       expect(r["status"]).toBe(-1),
       expect(r["output"]).toBe("command not found")
@@ -89,7 +89,7 @@ val s = suite("task", [
         "args": []
       }
     ])
-    [
+    return [
       expect(results.length()).toBe(2),
       expect(results[0]["outcome"]).toBe("pass"),
       expect(results[1]["outcome"]).toBe("fail"),

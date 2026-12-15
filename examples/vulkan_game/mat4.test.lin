@@ -5,12 +5,12 @@ import { PI } from "std/math"
 
 val near = (a: Float64, b: Float64): Boolean =>
   val d = a - b
-  d < 0.0001 && d > -0.0001
+  return d < 0.0001 && d > -0.0001
 
 val s = suite("mat4", [
   test("identity is a multiplicative unit", () =>
     val t = translation(vec3(1.0, 2.0, 3.0))
-    [
+    return [
       expect(mul(IDENTITY, t)).toBe(t),
       expect(mul(t, IDENTITY)).toBe(t)
     ]
@@ -18,7 +18,7 @@ val s = suite("mat4", [
 
   test("columnMajor lists each column in turn, so a translation ends up in the last four floats", () =>
     val t = columnMajor(translation(vec3(1.0, 2.0, 3.0)))
-    [
+    return [
       expect(t[12]).toBe(1.0),
       expect(t[13]).toBe(2.0),
       expect(t[14]).toBe(3.0),
@@ -28,7 +28,7 @@ val s = suite("mat4", [
 
   test("uniformScaling scales every axis by the same factor", () =>
     val m = uniformScaling(2.0)
-    [
+    return [
       expect(m[0]).toBe(2.0),
       expect(m[5]).toBe(2.0),
       expect(m[10]).toBe(2.0),
@@ -38,7 +38,7 @@ val s = suite("mat4", [
 
   test("mul applies the right operand first", () =>
     val m = mul(translation(vec3(10.0, 0.0, 0.0)), rotationY(PI / 2.0))
-    [
+    return [
       expect(near(m[3], 10.0)).toBe(true),
       expect(near(m[2], 1.0)).toBe(true),
       expect(near(m[8], -1.0)).toBe(true)
@@ -47,7 +47,7 @@ val s = suite("mat4", [
 
   test("lookAt puts the target on the -Z axis in view space", () =>
     val view = lookAt(vec3(0.0, 0.0, 5.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0))
-    [
+    return [
       expect(near(view[11], -5.0)).toBe(true),
       expect(near(view[3], 0.0)).toBe(true)
     ]
@@ -57,7 +57,7 @@ val s = suite("mat4", [
     val view = lookAt(vec3(0.0, 2.0, 8.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0))
     val vp = mul(perspective(1.0, 1.5, 0.1, 100.0), view)
     val p = project(vp, vec3(0.0, 0.0, 0.0), 300.0, 200.0)
-    [
+    return [
       expect(p != null).toBe(true),
       expect(near(p["x"] ?? 0.0, 150.0)).toBe(true),
       expect(near(p["y"] ?? 0.0, 100.0)).toBe(true)
@@ -67,7 +67,7 @@ val s = suite("mat4", [
   test("a point behind the camera does not project", () =>
     val view = lookAt(vec3(0.0, 0.0, 5.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0))
     val vp = mul(perspective(1.0, 1.0, 0.1, 100.0), view)
-    [expect(project(vp, vec3(0.0, 0.0, 9.0), 100.0, 100.0)).toBe(null)]
+    return [expect(project(vp, vec3(0.0, 0.0, 9.0), 100.0, 100.0)).toBe(null)]
   ),
 
   test("higher world points land higher on screen (smaller y)", () =>
@@ -75,13 +75,13 @@ val s = suite("mat4", [
     val vp = mul(perspective(1.0, 1.0, 0.1, 100.0), view)
     val low = project(vp, vec3(0.0, 0.0, 0.0), 100.0, 100.0)
     val high = project(vp, vec3(0.0, 1.0, 0.0), 100.0, 100.0)
-    [expect((high["y"] ?? 0.0) < (low["y"] ?? 0.0)).toBe(true)]
+    return [expect((high["y"] ?? 0.0) < (low["y"] ?? 0.0)).toBe(true)]
   ),
 
   test("orthographic maps pixel corners to clip corners", () =>
     val o = orthographic(200.0, 100.0)
     val p = project(o, vec3(200.0, 100.0, 0.0), 2.0, 2.0)
-    [expect(near(p["x"] ?? 0.0, 2.0)).toBe(true)]
+    return [expect(near(p["x"] ?? 0.0, 2.0)).toBe(true)]
   )
 ])
 

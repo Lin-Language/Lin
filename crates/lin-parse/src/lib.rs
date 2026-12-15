@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod formatter;
 pub mod parser;
+pub mod return_lower;
 
 pub use ast::*;
 pub use formatter::{fmt_type, Formatter};

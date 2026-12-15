@@ -78,22 +78,22 @@ val MS_PER_DAY: Int64 = 86400000
 // Lin's `/` and `%` truncate toward zero; the calendar math needs floored division.
 val floorDiv = (a: Int64, b: Int64): Int64 =>
   val q = a / b
-  if a % b != 0 && (a < 0) != (b < 0) then q - 1 else q
+  return if a % b != 0 && (a < 0) != (b < 0) then q - 1 else q
 
 val floorMod = (a: Int64, b: Int64): Int64 =>
   val r = a % b
-  if r != 0 && (r < 0) != (b < 0) then r + b else r
+  return if r != 0 && (r < 0) != (b < 0) then r + b else r
 
 // ── Leap years and month lengths ──────────────────────────────────────────────────
 // Whether `year` is a Gregorian leap year (divisible by 4, except centuries not divisible by 400).
 // @example isLeapYear(2000)  // true     isLeapYear(1900)  // false
 export val isLeapYear = (year: Int64): Boolean =>
-  (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+  return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 
 // The number of days in a given (year, month). `month` is 1-12; Feb is leap-aware.
 // @example daysInMonth(2024, 2)  // 29
 export val daysInMonth = (year: Int64, month: Int64): Int64 =>
-  if month == 2 then
+  return if month == 2 then
     if isLeapYear(year) then 29 else 28
   else if month == 4 || month == 6 || month == 9 || month == 11 then
     30
@@ -129,7 +129,7 @@ export val toEpochDay = (d: Date): Int64 =>
   val mp = if d["month"] > 2 then d["month"] - 3 else d["month"] + 9
   val doy = (153 * mp + 2) / 5 + d["day"] - 1
   val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-  era * 146097 + doe - 719468
+  return era * 146097 + doe - 719468
 
 // The civil `Date` for a count of days since 1970-01-01 (the inverse of `toEpochDay`).
 export val fromEpochDay = (epochDay: Int64): Date =>
@@ -142,7 +142,7 @@ export val fromEpochDay = (epochDay: Int64): Date =>
   val mp = (5 * doy + 2) / 153
   val day = doy - (153 * mp + 2) / 5 + 1
   val month = if mp < 10 then mp + 3 else mp - 9
-  {
+  return {
     "year": if month <= 2 then y + 1 else y,
     "month": month,
     "day": day
@@ -154,7 +154,7 @@ export val fromEpochDay = (epochDay: Int64): Date =>
 // @returns the `Date`, or an `Error` if `month` is not 1-12 or `day` not in range for the month.
 // @example date(2024, 2, 29)  // ok (leap day)     date(2023, 2, 29)  // Error
 export val date = (year: Int64, month: Int64, day: Int64): Date | Error =>
-  if month < 1 || month > 12 then
+  return if month < 1 || month > 12 then
     error("month out of range (1-12): ${toString(month)}")
   else if day < 1 || day > daysInMonth(year, month) then
     error(
@@ -170,7 +170,7 @@ export val date = (year: Int64, month: Int64, day: Int64): Date | Error =>
 // Build a validated `Time`. Trailing fields default to zero, so `time(10, 30)` is 10:30:00.000.
 // @returns the `Time`, or an `Error` if any field is out of range.
 export val time = (hour: Int64, minute: Int64 = 0, second: Int64 = 0, millis: Int64 = 0): Time | Error =>
-  if hour < 0 || hour > 23 then
+  return if hour < 0 || hour > 23 then
     error("hour out of range (0-23): ${toString(hour)}")
   else if minute < 0 || minute > 59 then
     error("minute out of range (0-59): ${toString(minute)}")
@@ -190,27 +190,23 @@ export val time = (hour: Int64, minute: Int64 = 0, second: Int64 = 0, millis: In
 // @returns the `DateTime`, or the first `Error` from validating the date or the time.
 export val dateTime = (year: Int64, month: Int64, day: Int64, hour: Int64 = 0, minute: Int64 = 0, second: Int64 = 0, millis: Int64 = 0): DateTime | Error =>
   val d = date(year, month, day)
-  match d
-    is Error => error("${d["message"]}")
-    else =>
-      val t = time(hour, minute, second, millis)
-      match t
-        is Error => error("${t["message"]}")
-        else =>
-          {
-            "year": year,
-            "month": month,
-            "day": day,
-            "hour": hour,
-            "minute": minute,
-            "second": second,
-            "millis": millis
-          }
+  if d is Error then return error("${d["message"]}")
+  val t = time(hour, minute, second, millis)
+  if t is Error then return error("${t["message"]}")
+  return {
+    "year": year,
+    "month": month,
+    "day": day,
+    "hour": hour,
+    "minute": minute,
+    "second": second,
+    "millis": millis
+  }
 
 // ── Moving between Date / Time / DateTime ────────────────────────────────────────────
 // The date portion of a `DateTime` (drops the time-of-day).
 export val dateOf = (dt: DateTime): Date =>
-  {
+  return {
     "year": dt["year"],
     "month": dt["month"],
     "day": dt["day"]
@@ -218,7 +214,7 @@ export val dateOf = (dt: DateTime): Date =>
 
 // The time portion of a `DateTime` (drops the calendar date).
 export val timeOf = (dt: DateTime): Time =>
-  {
+  return {
     "hour": dt["hour"],
     "minute": dt["minute"],
     "second": dt["second"],
@@ -227,7 +223,7 @@ export val timeOf = (dt: DateTime): Time =>
 
 // Combine a `Date` and a `Time` into a `DateTime`.
 export val atTime = (d: Date, t: Time): DateTime =>
-  {
+  return {
     "year": d["year"],
     "month": d["month"],
     "day": d["day"],
@@ -239,7 +235,7 @@ export val atTime = (d: Date, t: Time): DateTime =>
 
 // The `DateTime` at midnight (00:00:00.000) on the given `Date`.
 export val atStartOfDay = (d: Date): DateTime =>
-  {
+  return {
     "year": d["year"],
     "month": d["month"],
     "day": d["day"],
@@ -253,14 +249,14 @@ export val atStartOfDay = (d: Date): DateTime =>
 // The Unix-millisecond timestamp (UTC) for a `DateTime` — the same canonical value std/time uses,
 // so the two libraries interoperate freely.
 export val toTimestamp = (dt: DateTime): Int64 =>
-  toEpochDay(dateOf(dt)) * MS_PER_DAY + dt["hour"] * 3600000 + dt["minute"] * 60000 + dt["second"] * 1000 + dt["millis"]
+  return toEpochDay(dateOf(dt)) * MS_PER_DAY + dt["hour"] * 3600000 + dt["minute"] * 60000 + dt["second"] * 1000 + dt["millis"]
 
 // The `DateTime` (UTC) for a Unix-millisecond timestamp — the inverse of `toTimestamp`. Never fails:
 // every Int64 is a valid instant (negative is pre-1970).
 export val fromTimestamp = (ts: Int64): DateTime =>
   val epochDay = floorDiv(ts, MS_PER_DAY)
   val rem = ts - epochDay * MS_PER_DAY
-  atTime(fromEpochDay(epochDay), {
+  return atTime(fromEpochDay(epochDay), {
     "hour": rem / 3600000,
     "minute": (rem / 60000) % 60,
     "second": (rem / 1000) % 60,
@@ -286,7 +282,7 @@ val MS_PER_MIN: Int64 = 60000
 // @param offsetMinutes  the offset east of UTC in minutes (e.g. 330 for +05:30, -300 for -05:00).
 // @example dt.withOffset(330)  // tag a DateTime as +05:30 local
 export val withOffset = (dt: DateTime, offsetMinutes: Int64): OffsetDateTime =>
-  { ...dt, "offsetMinutes": offsetMinutes }
+  return { ...dt, "offsetMinutes": offsetMinutes }
 
 // The fixed offset (minutes east of UTC) of an `OffsetDateTime`.
 export val offsetOf = (odt: OffsetDateTime): Int64 => odt["offsetMinutes"]
@@ -294,7 +290,7 @@ export val offsetOf = (odt: OffsetDateTime): Int64 => odt["offsetMinutes"]
 // The UTC Unix-millisecond instant an `OffsetDateTime` denotes. Subtracts the offset from the local
 // wall-clock: 10:30 at +05:30 is the same instant as 05:00 UTC.
 export val toInstant = (odt: OffsetDateTime): Int64 =>
-  toTimestamp(odt) - odt["offsetMinutes"] * MS_PER_MIN
+  return toTimestamp(odt) - odt["offsetMinutes"] * MS_PER_MIN
 
 // The `OffsetDateTime` a fixed-offset observer reads for a UTC instant. The local wall-clock is
 // `instant + offset`, tagged with the offset — the inverse of `toInstant`. Never fails.
@@ -302,14 +298,14 @@ export val toInstant = (odt: OffsetDateTime): Int64 =>
 // @param offsetMinutes  the observer's offset east of UTC, in minutes.
 // @example atOffset(0, -300)  // 1969-12-31T19:00 -05:00 (the epoch seen from UTC-5)
 export val atOffset = (ts: Int64, offsetMinutes: Int64): OffsetDateTime =>
-  withOffset(fromTimestamp(ts + offsetMinutes * MS_PER_MIN), offsetMinutes)
+  return withOffset(fromTimestamp(ts + offsetMinutes * MS_PER_MIN), offsetMinutes)
 
 // Re-express an `OffsetDateTime` at a different fixed offset, preserving the instant (the local
 // wall-clock shifts so it denotes the same moment). `withOffset` REPLACES the offset keeping the
 // wall-clock; this keeps the instant and recomputes the wall-clock.
 // @example toOffset(atOffset(0, 0), -300)  // same instant, now read as -05:00
 export val toOffset = (odt: OffsetDateTime, offsetMinutes: Int64): OffsetDateTime =>
-  atOffset(toInstant(odt), offsetMinutes)
+  return atOffset(toInstant(odt), offsetMinutes)
 
 // The local wall-clock `DateTime` at UTC for an `OffsetDateTime` (drops the offset, shifting to the
 // UTC instant). Equivalent to `fromTimestamp(toInstant(odt))`.
@@ -326,7 +322,7 @@ export val nowAt = (offsetMinutes: Int64): OffsetDateTime => atOffset(wallClockN
 // totality.
 // @example weekday({ "year": 1970, "month": 1, "day": 1 })  // 4 (Thu)
 export val weekday = (d: Date): Weekday =>
-  match floorMod(toEpochDay(d) + 4, 7)
+  return match floorMod(toEpochDay(d) + 4, 7)
     is 0 => Sun
     is 1 => Mon
     is 2 => Tue
@@ -340,7 +336,7 @@ export val weekday = (d: Date): Weekday =>
 // `month` is assumed in range 1-12 (the `Date` contract).
 export val dayOfYear = (d: Date): Int64 =>
   val leapDay = if d["month"] > 2 && isLeapYear(d["year"]) then 1 else 0
-  DAYS_BEFORE_MONTH[d["month"] - 1] + d["day"] + leapDay
+  return DAYS_BEFORE_MONTH[d["month"] - 1] + d["day"] + leapDay
 
 // ── Calendar arithmetic (never fails; clamps month-end) ──────────────────────────────
 // Shift a `Date` by `n` whole days (`n` may be negative). Exact day arithmetic, no clamping needed.
@@ -353,7 +349,7 @@ export val addMonths = (d: Date, n: Int64): Date =>
   val ny = floorDiv(total, 12)
   val nm = floorMod(total, 12) + 1
   val dim = daysInMonth(ny, nm)
-  {
+  return {
     "year": ny,
     "month": nm,
     "day": if d["day"] > dim then dim else d["day"]
@@ -365,7 +361,7 @@ export val addYears = (d: Date, n: Int64): Date => addMonths(d, n * 12)
 
 // Shift a `Date` by a `Period`: years and months first (with month-end clamping), then exact days.
 export val addPeriod = (d: Date, p: Period): Date =>
-  addDays(addMonths(d, p["years"] * 12 + p["months"]), p["days"])
+  return addDays(addMonths(d, p["years"] * 12 + p["months"]), p["days"])
 
 // ── Duration ───────────────────────────────────────────────────────────────────────
 // Construct a `Duration` from a unit count (`n` may be negative). They scale a single unit, so
@@ -409,7 +405,7 @@ export val minusDuration = (dt: DateTime, d: Duration): DateTime => fromTimestam
 // ── Period ───────────────────────────────────────────────────────────────────────
 // Construct a calendar `Period`. Trailing fields default to zero, so `period(1)` is one year.
 export val period = (years: Int64, months: Int64 = 0, numDays: Int64 = 0): Period =>
-  {
+  return {
     "years": years,
     "months": months,
     "days": numDays
@@ -420,13 +416,13 @@ export val period = (years: Int64, months: Int64 = 0, numDays: Int64 = 0): Perio
 export val compareDate = (a: Date, b: Date): Int64 =>
   val da = toEpochDay(a)
   val db = toEpochDay(b)
-  if da < db then -1 else if da > db then 1 else 0
+  return if da < db then -1 else if da > db then 1 else 0
 
 // Three-way compare of two `DateTime`s by instant: -1 if `a < b`, 0 if equal, 1 if `a > b`.
 export val compare = (a: DateTime, b: DateTime): Int64 =>
   val ta = toTimestamp(a)
   val tb = toTimestamp(b)
-  if ta < tb then -1 else if ta > tb then 1 else 0
+  return if ta < tb then -1 else if ta > tb then 1 else 0
 
 // Whether `a` is strictly before `b` (by instant).
 export val isBefore = (a: DateTime, b: DateTime): Boolean => toTimestamp(a) < toTimestamp(b)
@@ -436,18 +432,18 @@ export val isAfter = (a: DateTime, b: DateTime): Boolean => toTimestamp(a) > toT
 // ── ISO 8601 formatting ─────────────────────────────────────────────────────────────
 // Zero-pad a non-negative number to `width`; render a negative number as "-" + padded magnitude.
 val pad = (n: Int64, width: Int32): String =>
-  if n < 0 then
+  return if n < 0 then
     "-${padStart(toString(-n), width, "0")}"
   else
     padStart(toString(n), width, "0")
 
 // The ISO 8601 calendar-date string for a `Date`, e.g. "2024-01-15".
 export val toIsoDate = (d: Date): String =>
-  "${pad(d["year"], 4)}-${pad(d["month"], 2)}-${pad(d["day"], 2)}"
+  return "${pad(d["year"], 4)}-${pad(d["month"], 2)}-${pad(d["day"], 2)}"
 
 // The ISO 8601 time string for a `Time`, e.g. "10:30:00.500" (always with milliseconds).
 export val toIsoTime = (t: Time): String =>
-  "${pad(t["hour"], 2)}:${pad(t["minute"], 2)}:${pad(t["second"], 2)}.${pad(t["millis"], 3)}"
+  return "${pad(t["hour"], 2)}:${pad(t["minute"], 2)}:${pad(t["second"], 2)}.${pad(t["millis"], 3)}"
 
 // The ISO 8601 date-time string for a `DateTime`, e.g. "2024-01-15T10:30:00.500".
 export val toIso = (dt: DateTime): String => "${toIsoDate(dateOf(dt))}T${toIsoTime(timeOf(dt))}"
@@ -455,7 +451,7 @@ export val toIso = (dt: DateTime): String => "${toIsoDate(dateOf(dt))}T${toIsoTi
 // The ISO 8601 offset suffix for `offsetMinutes`: "Z" for zero, otherwise "+HH:MM" / "-HH:MM".
 // @example toIsoOffset(330)  // "+05:30"     toIsoOffset(0)  // "Z"     toIsoOffset(-300)  // "-05:00"
 export val toIsoOffset = (offsetMinutes: Int64): String =>
-  if offsetMinutes == 0 then
+  return if offsetMinutes == 0 then
     "Z"
   else
     val sign = if offsetMinutes < 0 then "-" else "+"
@@ -465,7 +461,7 @@ export val toIsoOffset = (offsetMinutes: Int64): String =>
 // The ISO 8601 date-time string for an `OffsetDateTime`, e.g. "2024-01-15T10:30:00.500+05:30" (the
 // local wall-clock followed by the offset suffix). Use `toIso` for the bare wall-clock without offset.
 export val toIsoOffsetDateTime = (odt: OffsetDateTime): String =>
-  "${toIso(odt)}${toIsoOffset(odt["offsetMinutes"])}"
+  return "${toIso(odt)}${toIsoOffset(odt["offsetMinutes"])}"
 
 // ── ISO 8601 parsing ────────────────────────────────────────────────────────────────
 // Parse one decimal field, narrowing a bad component to a `null` the caller turns into an Error.
@@ -473,7 +469,7 @@ export val toIsoOffsetDateTime = (odt: OffsetDateTime): String =>
 // preserves the runtime union tag so the caller's `is Int32` discriminant matches.
 val field = (s: String): Int32 | Null =>
   val n = tryParseInt32(s)
-  match n
+  return match n
     is Int32 => n
     else => null
 
@@ -481,7 +477,7 @@ val field = (s: String): Int32 | Null =>
 // @returns the `Date`, or an `Error` if the string is malformed or the date is invalid.
 export val parseIsoDate = (s: String): Date | Error =>
   val parts = split(s, "-")
-  if parts.length() != 3 then
+  return if parts.length() != 3 then
     error("expected ISO date YYYY-MM-DD, got: ${s}")
   else
     val y = field(parts[0])
@@ -504,7 +500,7 @@ export val parseIsoTime = (s: String): Time | Error =>
   val msPart = if dot < 0 then "0" else substring(s, dot + 1)
   val hms = if dot < 0 then s else substring(s, 0, dot)
   val parts = split(hms, ":")
-  if parts.length() != 3 then
+  return if parts.length() != 3 then
     error("expected ISO time HH:MM:SS, got: ${s}")
   else
     val h = field(parts[0])
@@ -530,25 +526,21 @@ export val parseIsoTime = (s: String): Time | Error =>
 export val parseIso = (s: String): DateTime | Error =>
   val t = indexOf(s, "T")
   if t < 0 then
-    error("expected ISO date-time with 'T' separator, got: ${s}")
-  else
-    val datePart = substring(s, 0, t)
-    val rest = substring(s, t + 1)
-    val z = indexOf(rest, "Z")
-    val timePart = if z < 0 then rest else substring(rest, 0, z)
-    val d = parseIsoDate(datePart)
-    match d
-      is Error => error("${d["message"]}")
-      else =>
-        val tm = parseIsoTime(timePart)
-        match tm
-          is Error => error("${tm["message"]}")
-          else => atTime(d, tm)
+    return error("expected ISO date-time with 'T' separator, got: ${s}")
+  val datePart = substring(s, 0, t)
+  val rest = substring(s, t + 1)
+  val z = indexOf(rest, "Z")
+  val timePart = if z < 0 then rest else substring(rest, 0, z)
+  val d = parseIsoDate(datePart)
+  if d is Error then return error("${d["message"]}")
+  val tm = parseIsoTime(timePart)
+  if tm is Error then return error("${tm["message"]}")
+  return atTime(d, tm)
 
 // Parse an ISO 8601 offset suffix ("Z", "+HH:MM", or "-HH:MM") to minutes east of UTC. "Z" is 0.
 // @returns the offset in minutes, or an `Error` if malformed or out of the ±18:00 range.
 export val parseIsoOffset = (s: String): Int64 | Error =>
-  if s == "Z" then
+  return if s == "Z" then
     0
   else
     val sign = substring(s, 0, 1)
@@ -583,31 +575,26 @@ export val parseIsoOffset = (s: String): Int64 | Error =>
 export val parseIsoOffsetDateTime = (s: String): OffsetDateTime | Error =>
   val t = indexOf(s, "T")
   if t < 0 then
-    error("expected ISO date-time with 'T' separator, got: ${s}")
+    return error("expected ISO date-time with 'T' separator, got: ${s}")
+  // The offset starts at the trailing 'Z', or the first '+'/'-' AFTER the time (skip the date's
+  // '-' separators by searching only the post-'T' region).
+  val rest = substring(s, t + 1)
+  val zPos = indexOf(rest, "Z")
+  val plusPos = indexOf(rest, "+")
+  // A '-' in the time region marks a negative offset; it cannot appear inside HH:MM:SS.sss.
+  val minusPos = indexOf(rest, "-")
+  val cut = if zPos >= 0 then
+    zPos
+  else if plusPos >= 0 then
+    plusPos
   else
-    // The offset starts at the trailing 'Z', or the first '+'/'-' AFTER the time (skip the date's
-    // '-' separators by searching only the post-'T' region).
-    val rest = substring(s, t + 1)
-    val zPos = indexOf(rest, "Z")
-    val plusPos = indexOf(rest, "+")
-    // A '-' in the time region marks a negative offset; it cannot appear inside HH:MM:SS.sss.
-    val minusPos = indexOf(rest, "-")
-    val cut = if zPos >= 0 then
-      zPos
-    else if plusPos >= 0 then
-      plusPos
-    else
-      minusPos
-    if cut < 0 then
-      error("expected a trailing offset (Z or ±HH:MM) in: ${s}")
-    else
-      val dtPart = substring(s, 0, t + 1 + cut)
-      val offPart = substring(rest, cut)
-      val dt = parseIso(dtPart)
-      match dt
-        is Error => error("${dt["message"]}")
-        else =>
-          val off = parseIsoOffset(offPart)
-          match off
-            is Error => error("${off["message"]}")
-            else => withOffset(dt, off)
+    minusPos
+  if cut < 0 then
+    return error("expected a trailing offset (Z or ±HH:MM) in: ${s}")
+  val dtPart = substring(s, 0, t + 1 + cut)
+  val offPart = substring(rest, cut)
+  val dt = parseIso(dtPart)
+  if dt is Error then return error("${dt["message"]}")
+  val off = parseIsoOffset(offPart)
+  if off is Error then return error("${off["message"]}")
+  return withOffset(dt, off)

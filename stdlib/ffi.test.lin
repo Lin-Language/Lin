@@ -10,7 +10,7 @@ val s = suite("std/ffi", [
     val p = alloc(8)
     val ok = p != 0
     free(p)
-    [
+    return [
       expect(ok).toBe(true)
     ]
   ),
@@ -20,7 +20,7 @@ val s = suite("std/ffi", [
     pokeU32(p, 0, 305419896)
     val v = peekU32(p, 0)
     free(p)
-    [
+    return [
       expect(v).toBe(305419896)
     ]
   ),
@@ -32,7 +32,7 @@ val s = suite("std/ffi", [
     val a = peekU32(p, 0)
     val b = peekU32(p, 4)
     free(p)
-    [
+    return [
       expect(a).toBe(1),
       expect(b).toBe(41)
     ]
@@ -43,14 +43,14 @@ val s = suite("std/ffi", [
     pokeU8(p, 2, 200)
     val v = peekU8(p, 2)
     free(p)
-    [
+    return [
       expect(v).toBe(200)
     ]
   ),
 
   test("withCstr returns the callback's value", () =>
     val n = withCstr("hello", p => 42)
-    [
+    return [
       expect(n).toBe(42)
     ]
   ),
@@ -59,13 +59,13 @@ val s = suite("std/ffi", [
     // "Ab" is bytes 0x41, 0x62, then a NUL terminator at offset 2. Read them back via peekU8
     // inside the scope; withCstr frees the buffer after the callback returns.
     val bytes = withCstr("Ab", p =>
-      [
+      return [
         peekU8(p, 0),
         peekU8(p, 1),
         peekU8(p, 2)
       ]
     )
-    [
+    return [
       expect(bytes[0]).toBe(65),
       expect(bytes[1]).toBe(98),
       expect(bytes[2]).toBe(0)
@@ -79,7 +79,7 @@ val s = suite("std/ffi", [
     pokeF32(p, 0, toFloat32(3.5))
     val v = peekF32(p, 0)
     free(p)
-    [
+    return [
       expect(v).toBe(toFloat32(3.5))
     ]
   ),
@@ -97,7 +97,7 @@ val s = suite("std/ffi", [
     val w = peekF32(p, 8)
     val h = peekF32(p, 12)
     free(p)
-    [
+    return [
       expect(x).toBe(toFloat32(1.5)),
       expect(y).toBe(toFloat32(2.25)),
       expect(w).toBe(toFloat32(100.0)),
@@ -110,7 +110,7 @@ val s = suite("std/ffi", [
     pokeI32(p, 0, -12345)
     val v = peekI32(p, 0)
     free(p)
-    [
+    return [
       expect(v).toBe(-12345)
     ]
   ),
@@ -120,7 +120,7 @@ val s = suite("std/ffi", [
     pokeU16(p, 2, 65000)
     val v = peekU16(p, 2)
     free(p)
-    [
+    return [
       expect(v).toBe(65000)
     ]
   )

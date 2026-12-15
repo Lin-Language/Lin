@@ -39,12 +39,12 @@ export val setVideoDriver = (name: String): Null =>
   null
 
 export val initVideo = (): Boolean =>
-  SDL_Init(INIT_VIDEO) != 0
+  return SDL_Init(INIT_VIDEO) != 0
 
 // A window the Vulkan renderer can present to; Null if SDL could not create one.
 export val createWindow = (title: String, width: Int32, height: Int32): Ptr | Null =>
   val window = withCstr(title, t => SDL_CreateWindow(t, width, height, WINDOW_VULKAN))
-  if window == 0 then null else window
+  return if window == 0 then null else window
 
 export val setTitle = (window: Ptr, title: String): Null =>
   withCstr(title, t => SDL_SetWindowTitle(window, t))
@@ -61,7 +61,7 @@ export val delay = (ms: UInt32): Null =>
 
 // Raw memory for SDL_PollEvent to fill in.
 export val newEventBuffer = (): Ptr =>
-  alloc(EVENT_BYTES)
+  return alloc(EVENT_BYTES)
 
 // Drain the event queue; true if the window was asked to close.
 export val pollQuit = (events: Ptr): Boolean =>
@@ -69,22 +69,22 @@ export val pollQuit = (events: Ptr): Boolean =>
   while(() =>
     val got = SDL_PollEvent(events) != 0
     if got && peekU32(events, 0) == EVENT_QUIT then quit = true
-    got
+    return got
   )
-  quit
+  return quit
 
 // The keyboard's current state: an array of bools indexed by scancode. Owned by SDL.
 export val keyboard = (): Ptr =>
-  SDL_GetKeyboardState(0)
+  return SDL_GetKeyboardState(0)
 
 export val isDown = (keys: Ptr, scancode: Int64): Boolean =>
-  peekU8(keys, scancode) != 0
+  return peekU8(keys, scancode) != 0
 
 val eitherDown = (keys: Ptr, a: Int64, b: Int64): Boolean =>
-  isDown(keys, a) || isDown(keys, b)
+  return isDown(keys, a) || isDown(keys, b)
 
 val amount = (held: Boolean, size: Float64): Float64 =>
-  if held then size else 0.0
+  return if held then size else 0.0
 
 // Arrow keys or WASD: left/right turn the craft (positive turn is anticlockwise seen from above,
 // which is to the left of the chase camera), up/down thrust; reversing is half power.
@@ -93,7 +93,7 @@ export val readInput = (keys: Ptr): Input =>
   val right = eitherDown(keys, SCANCODE_RIGHT, SCANCODE_D)
   val up = eitherDown(keys, SCANCODE_UP, SCANCODE_W)
   val down = eitherDown(keys, SCANCODE_DOWN, SCANCODE_S)
-  {
+  return {
     "turn": amount(left, 1.0) - amount(right, 1.0),
     "thrust": amount(up, 1.0) - amount(down, REVERSE_THRUST)
   }

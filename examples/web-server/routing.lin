@@ -42,20 +42,20 @@ val UNREACHABLE = 999999999
 // --- graph construction + path reconstruction -----------------------------
 // Group the edge list into an adjacency map keyed by source node.
 export val buildAdj = (edges: Edge[]): { String: Neighbor[] } =>
-  edges
+  return edges
     .groupBy(edge => edge["from"])
     .mapValues(group => group.map(edge => { "to": edge["to"], "weight": edge["weight"] }))
 
 // Walk the predecessor map backwards from `target` to `source` into a node list.
 export val reconstructPath = (prev: { String: String }, source: String, target: String): String[] =>
-  if target == source then
+  return if target == source then
     [source]
   else
     val path = [target]
     var current = target
     while(() =>
       val p = prev[current]
-      match p
+      return match p
         is String when current != source =>
           path.push(p)
           current = p
@@ -66,15 +66,15 @@ export val reconstructPath = (prev: { String: String }, source: String, target: 
 
 // --- Dijkstra -------------------------------------------------------------
 val findMinIdx = (pq: PqEntry[]): Int32 =>
-  range(0, pq.length()).reduce(0, (best, i) => if pq[i]["dist"] < pq[best]["dist"] then i else best)
+  return range(0, pq.length()).reduce(0, (best, i) => if pq[i]["dist"] < pq[best]["dist"] then i else best)
 
 val removeAt = (pq: PqEntry[], idx: Int32): PqEntry[] =>
-  range(0, pq.length()).filter(i => i != idx).map(i => pq[i])
+  return range(0, pq.length()).filter(i => i != idx).map(i => pq[i])
 
 val processQueue = (pq: PqEntry[], adj: { String: Neighbor[] }, dist: { String: Int32 }, prev: { String: String }, visited: { String: Boolean }): Null =>
   var queue = pq
   while(() =>
-    if queue.length() > 0 then
+    return if queue.length() > 0 then
       val midx = findMinIdx(queue)
       val u = queue[midx]["node"]
       val remaining = removeAt(queue, midx)
@@ -106,7 +106,7 @@ export val dijkstra = (adj: { String: Neighbor[] }, source: String, allNodes: St
   dist[source] = 0
   val pq = [{ "node": source, "dist": 0 }]
   processQueue(pq, adj, dist, prev, visited)
-  { "dist": dist, "prev": prev }
+  return { "dist": dist, "prev": prev }
 
 // --- the public solve entry point -----------------------------------------
 // Read `graphPath`, run Dijkstra from `from`, and resolve the route to `to`.
@@ -114,7 +114,7 @@ export val dijkstra = (adj: { String: Neighbor[] }, source: String, allNodes: St
 // before it feeds the `buildAdj`/`dijkstra` pipeline.
 export val solve = (graphPath: String, from: String, to: String): SolveResult =>
   val graphData = readJson(graphPath)
-  match graphData
+  return match graphData
     is Error =>
       { "type": "error", "message": graphData["message"] }
     else =>

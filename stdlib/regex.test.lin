@@ -8,7 +8,7 @@ import { compile, isMatch, find, findAll, replace, replaceAll, split, matches, M
 // Unwrap a known-valid compile result. The fallback compile(".") always succeeds, so this
 // terminates. Used only for test patterns that are statically known to be valid.
 val unwrapRe = (r: Regex | Error): Regex =>
-  match r
+  return match r
     is Error => unwrapRe(compile("."))
     else => r
 
@@ -54,7 +54,7 @@ val s = suite("std/regex", [
 
   test("loose email-ish anchored validator", () =>
     val email = unwrapRe(compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"))
-    [
+    return [
       expect(email.isMatch("ada@example.com")).toBe(true),
       expect(email.isMatch("not-an-email")).toBe(false),
       expect(email.isMatch("a@b.c d")).toBe(false)
@@ -64,7 +64,7 @@ val s = suite("std/regex", [
   // ── find ──────────────────────────────────────────────────────────────────
   test("find returns the leftmost match with text and offsets", () =>
     val m = word.find("  hello world  ")
-    [
+    return [
       expect(m != null).toBe(true),
       expect(m["text"]).toBe("hello"),
       expect(m["start"]).toBe(2),
@@ -79,7 +79,7 @@ val s = suite("std/regex", [
   test("find groups[0] equals the whole match", () =>
     val pair = unwrapRe(compile("([a-z]+)=([0-9]+)"))
     val m = pair.find("x=10")
-    [
+    return [
       expect(m["groups"][0]).toBe("x=10"),
       expect(m["groups"][1]).toBe("x"),
       expect(m["groups"][2]).toBe("10")
@@ -90,7 +90,7 @@ val s = suite("std/regex", [
     // (a)|(b): exactly one of the two groups participates per match.
     val alt = unwrapRe(compile("(a)|(b)"))
     val m = alt.find("b")
-    [
+    return [
       expect(m["groups"][1] == null).toBe(true),
       expect(m["groups"][2]).toBe("b")
     ]
@@ -99,7 +99,7 @@ val s = suite("std/regex", [
   test("find named captures via [\"named\"]", () =>
     val logLine = unwrapRe(compile("(?P<ip>\\d+\\.\\d+\\.\\d+\\.\\d+) (?P<method>\\w+)"))
     val m = logLine.find("127.0.0.1 GET")
-    [
+    return [
       expect(m["named"]["ip"]).toBe("127.0.0.1"),
       expect(m["named"]["method"]).toBe("GET"),
       expect(m["groups"][1]).toBe("127.0.0.1")
@@ -120,7 +120,7 @@ val s = suite("std/regex", [
     val named: { String: String } = m["named"]
     val seen: String[] = []
     named.keys().for(k => seen.push("${k}=${named[k]}"))
-    [
+    return [
       expect(length(named.keys())).toBe(2),
       expect(length(named.values())).toBe(2),
       expect(named.keys().map(k => named[k])).toBe(["127.0.0.1", "GET"]),
@@ -131,7 +131,7 @@ val s = suite("std/regex", [
   test("find: an absent named group reads back as Null", () =>
     val re = unwrapRe(compile("(?P<a>x)?y"))
     val m = re.find("y")
-    [
+    return [
       expect(m["named"]["a"] == null).toBe(true)
     ]
   ),
@@ -140,7 +140,7 @@ val s = suite("std/regex", [
   test("offsets are codepoints, not bytes (accented)", () =>
     val cafe = unwrapRe(compile("café"))
     val m = cafe.find("a café here")
-    [
+    return [
       expect(m["start"]).toBe(2),
       expect(m["end"]).toBe(6),
       expect(m["text"]).toBe("café")
@@ -150,7 +150,7 @@ val s = suite("std/regex", [
   test("offsets are codepoints across a multi-byte emoji prefix", () =>
     val endRe = unwrapRe(compile("end"))
     val m = endRe.find("🎉 the end")
-    [
+    return [
       // codepoints: 🎉(0) space(1) t(2)h(3)e(4) space(5) e(6)n(7)d(8) -> start 6, end 9
       expect(m["start"]).toBe(6),
       expect(m["end"]).toBe(9)
@@ -161,7 +161,7 @@ val s = suite("std/regex", [
   test("findAll returns all non-overlapping matches left to right", () =>
     val num = unwrapRe(compile("-?\\d+"))
     val ms = num.findAll("a=1, b=-20, c=300")
-    [
+    return [
       expect(ms.length()).toBe(3),
       expect(ms.map((m: Match): String => m["text"])).toBe(["1", "-20", "300"])
     ]
@@ -174,7 +174,7 @@ val s = suite("std/regex", [
   test("findAll with named captures", () =>
     val pair = unwrapRe(compile("(?P<k>\\w+)=(?P<v>[^&]+)"))
     val ms = pair.findAll("a=1&b=two")
-    [
+    return [
       expect(ms.length()).toBe(2),
       expect(ms.map((m: Match): String | Null => m["named"]["k"])).toBe(["a", "b"]),
       expect(ms.map((m: Match): String | Null => m["named"]["v"])).toBe(["1", "two"])
@@ -196,7 +196,7 @@ val s = suite("std/regex", [
 
   test("replaceAll with named-group substitution", () =>
     val date = unwrapRe(compile("(?P<y>\\d{4})-(?P<m>\\d{2})-(?P<d>\\d{2})"))
-    [
+    return [
       // `\${` escapes Lin's string interpolation so the literal `${name}` reaches the regex
       // replacer (which interprets `${name}` as a named-group reference).
       expect(date.replaceAll("2026-06-07", "\${d}/\${m}/\${y}")).toBe("07/06/2026")
@@ -205,14 +205,14 @@ val s = suite("std/regex", [
 
   test("replaceAll with positional-group substitution", () =>
     val date = unwrapRe(compile("(\\d{4})-(\\d{2})-(\\d{2})"))
-    [
+    return [
       expect(date.replaceAll("2026-06-07", "$3/$2/$1")).toBe("07/06/2026")
     ]
   ),
 
   test("replaceAll swapping two captures", () =>
     val at = unwrapRe(compile("(\\w+)@(\\w+)"))
-    [
+    return [
       expect(at.replaceAll("a@b and c@d", "$2.$1")).toBe("b.a and d.c")
     ]
   ),

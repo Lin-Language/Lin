@@ -18,12 +18,12 @@ export type Failure = { "type": "failure", "error": String }
 export type Parsed = Success | Failure
 
 val fail = (msg: String): Failure =>
-  { "type": "failure", "error": msg }
+  return { "type": "failure", "error": msg }
 
 // Parse one CSV line into a validated record result.
 export val parseRow = (line: String): Parsed =>
   val parts = line.split(",")
-  if parts.length() != 2 then
+  return if parts.length() != 2 then
     fail("expected 2 fields: ${line}")
   else
     val name = parts[0].trim()

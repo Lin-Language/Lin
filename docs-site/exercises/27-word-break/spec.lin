@@ -2,7 +2,7 @@ import { expect, toBe, test, suite, Suite } from "std/test"
 import { range, map, reduce } from "std/iter"
 
 export val tests = (solve: (String, String[]) => Boolean): Suite =>
-  suite("27-word-break", [
+  return suite("27-word-break", [
     test("leetcode with leet+code", () => [
       expect(solve("leetcode", ["leet", "code"])).toBe(true)
     ]),
@@ -28,13 +28,13 @@ export val tests = (solve: (String, String[]) => Boolean): Suite =>
     test("reuse words", () => [expect(solve("aaa", ["a", "aa"])).toBe(true)]),
 
     test("large: 50-char string of repeated 'ab' segmented by 'ab'", () =>
-      [
+      return [
         expect(solve(range(0, 25).reduce("", (acc, _) => "${acc}ab"), ["ab"])).toBe(true)
       ]
     ),
 
     test("large: unsegmentable 50-char string", () =>
-      [
+      return [
         expect(solve(range(0, 50).reduce("", (acc, _) => "${acc}a"), ["b"])).toBe(false)
       ]
     )

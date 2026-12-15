@@ -8,12 +8,12 @@ val idle: Input = { "turn": 0.0, "thrust": 0.0 }
 val ahead: Input = { "turn": 0.0, "thrust": 1.0 }
 
 val run1 = (g: Game, n: Int64, input: Input): Game =>
-  range(0, n).reduce(g, (acc, i) => step(acc, input))
+  return range(0, n).reduce(g, (acc, i) => step(acc, input))
 
 val s = suite("game", [
   test("unit() is deterministic and in [0, 1)", () =>
     val xs = range(0, 200).map(i => unit(i))
-    [
+    return [
       expect(unit(7)).toBe(unit(7)),
       expect(xs.every(x => x >= 0.0 && x < 1.0)).toBe(true)
     ]
@@ -21,7 +21,7 @@ val s = suite("game", [
 
   test("a new game starts with full lives, no score and orbs inside the arena", () =>
     val g = newGame()
-    [
+    return [
       expect(g["lives"]).toBe(START_LIVES),
       expect(g["score"]).toBe(0),
       expect(g["orbs"].every(o => o["x"] > -ARENA && o["x"] < ARENA && o["z"] > -ARENA && o["z"] < ARENA)).toBe(true)
@@ -30,7 +30,7 @@ val s = suite("game", [
 
   test("thrust accelerates the craft along its heading", () =>
     val g = run1(newGame(), 30, ahead)
-    [
+    return [
       expect(g["ship"]["pos"]["z"] > 0.5).toBe(true),
       expect(g["ship"]["pos"]["x"]).toBe(0.0)
     ]
@@ -39,7 +39,7 @@ val s = suite("game", [
   test("turning changes the heading and the direction of travel", () =>
     val turned = run1(newGame(), 30, { "turn": 1.0, "thrust": 0.0 })
     val g = run1(turned, 30, ahead)
-    [
+    return [
       expect(turned["ship"]["heading"] > 1.0).toBe(true),
       expect(g["ship"]["pos"]["x"] > 0.5).toBe(true)
     ]
@@ -47,7 +47,7 @@ val s = suite("game", [
 
   test("the walls hold the craft inside the arena", () =>
     val g = run1(newGame(), 1200, ahead)
-    [
+    return [
       expect(g["ship"]["pos"]["z"] <= ARENA).toBe(true),
       expect(g["ship"]["pos"]["x"] >= -ARENA).toBe(true)
     ]
@@ -65,7 +65,7 @@ val s = suite("game", [
       }
     }
     val g = step(atOrb, idle)
-    [
+    return [
       expect(g["score"]).toBe(1),
       expect(groundDistance(g["orbs"][0], orb) > 1.0).toBe(true),
       expect(g["orbs"].length()).toBe(start["orbs"].length())
@@ -85,7 +85,7 @@ val s = suite("game", [
     }
     val hit = step(atDrifter, idle)
     val next = step(hit, idle)
-    [
+    return [
       expect(hit["lives"]).toBe(START_LIVES - 1),
       expect(next["lives"]).toBe(START_LIVES - 1),
       expect(hit["invulnerable"] > 0).toBe(true)
@@ -95,7 +95,7 @@ val s = suite("game", [
   test("the game freezes once the lives run out", () =>
     val over: Game = { ...newGame(), "lives": 0 }
     val g = step(over, ahead)
-    [
+    return [
       expect(gameOver(g)).toBe(true),
       expect(g["ship"]["pos"]["z"]).toBe(0.0)
     ]
@@ -103,7 +103,7 @@ val s = suite("game", [
 
   test("forward() is a unit vector facing +Z at heading 0", () =>
     val f = forward(0.0)
-    [
+    return [
       expect(f["z"]).toBe(1.0),
       expect(f["x"]).toBe(0.0)
     ]
@@ -111,13 +111,13 @@ val s = suite("game", [
 
   test("the autopilot scores within a few seconds", () =>
     val g = range(0, 900).reduce(newGame(), (acc, i) => step(acc, autopilot(acc)))
-    [expect(g["score"] > 0).toBe(true)]
+    return [expect(g["score"] > 0).toBe(true)]
   ),
 
   test("nearestOrb picks the closest orb", () =>
     val g = newGame()
     val near = nearestOrb(g)
-    [expect(near != null).toBe(true)]
+    return [expect(near != null).toBe(true)]
   )
 ])
 

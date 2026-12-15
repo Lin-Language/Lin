@@ -17,39 +17,39 @@ val csvOut = "/tmp/lin_stream_test_out.csv.${pid()}"
 
 val notEmpty = (line: String): Boolean => length(line) > 0
 val quoteFields = (line: String): String =>
-  amap(split(line, ","), f => "\"${f}\"").join("|")
+  return amap(split(line, ","), f => "\"${f}\"").join("|")
 
 // Module-level unwrap helpers: a multi-line `match` does not parse inside a parenthesised test
 // lambda (indentation is suppressed in parens), so the stream-terminal results (`X | Error`) are
 // unwrapped here. -1 / false / "err" stand in for the (not-expected) Error arm.
 val unwrapInt = (r: Int32 | Error): Int32 =>
-  match r
+  return match r
     is Error => -1
     else => r
 val unwrapBool = (r: Boolean | Error): Boolean =>
-  match r
+  return match r
     is Error => false
     else => r
 val isErr = <T>(r: T): Boolean =>
-  match r
+  return match r
     is Error => true
     else => false
 val unwrapInts = (r: Int32[] | Error): Int32[] =>
-  match r
+  return match r
     is Error => []
     else => r
 // `is Error` on a source stream is a runtime tag test that narrows the binding to the Error shape.
 val openMessage = (s: Stream<UInt8[]>): String =>
-  match s
+  return match s
     is Error => s["message"]
     else => "stream"
 val opaqueCollect = (s: Stream) => s.collect()
 val unwrapArr = <T>(r: T[] | Error): T[] =>
-  match r
+  return match r
     is Error => []
     else => r
 val unwrapStr = (r: String | Null | Error): String =>
-  match r
+  return match r
     is Error => "err"
     is Null => "null"
     else => r
@@ -58,7 +58,7 @@ val s = suite("std/stream", [
   test("readText reads the whole file as one String", () =>
     writeFile(fixture, "hello stream world")
     val text = readStream(fixture).readText()
-    [
+    return [
       expect(text).toBe("hello stream world")
     ]
   ),
@@ -66,7 +66,7 @@ val s = suite("std/stream", [
   test("collect returns all bytes as a UInt8[] of the right length", () =>
     writeFile(fixture, "abcde")
     val bytes = readStream(fixture).collect()
-    [
+    return [
       expect(length(bytes)).toBe(5)
     ]
   ),
@@ -75,7 +75,7 @@ val s = suite("std/stream", [
     writeFile(fixture, "one\ntwo\nthree")
     val out = readStream(fixture).lines().collect()
     // collect on a non-byte stream gathers the items: 3 lines = 3 elements.
-    [
+    return [
       expect(length(out)).toBe(3),
       expect(out[0]).toBe("one"),
       expect(out[2]).toBe("three")
@@ -85,7 +85,7 @@ val s = suite("std/stream", [
   test("lines splits on LF, CRLF and a lone CR", () =>
     writeFile(fixture, "a\r\nb\rc\nd\r")
     val out = readStream(fixture).lines().collect()
-    [
+    return [
       expect(length(out)).toBe(4),
       expect(out[0]).toBe("a"),
       expect(out[1]).toBe("b"),
@@ -101,7 +101,7 @@ val s = suite("std/stream", [
       .take(2)
       .collect()
     // first two lines "a","b" = 2 elements
-    [
+    return [
       expect(length(out)).toBe(2)
     ]
   ),
@@ -110,7 +110,7 @@ val s = suite("std/stream", [
     // A 20-char single line with a 5-byte cap: lines() must fail in-band rather than buffer it.
     writeFile(fixture, "aaaaaaaaaaaaaaaaaaaa")
     val out = readStream(fixture).linesMax(5).readText()
-    [
+    return [
       expect(out["type"]).toBe("error")
     ]
   ),
@@ -118,7 +118,7 @@ val s = suite("std/stream", [
   test("linesMax with a generous cap reads normally", () =>
     writeFile(fixture, "one\ntwo\nthree")
     val out = readStream(fixture).linesMax(1024).collect()
-    [
+    return [
       expect(length(out)).toBe(3)
     ]
   ),
@@ -130,7 +130,7 @@ val s = suite("std/stream", [
       .filter(notEmpty)
       .collect()
     // non-empty lines x,y,z = 3 elements
-    [
+    return [
       expect(length(out)).toBe(3)
     ]
   ),
@@ -142,7 +142,7 @@ val s = suite("std/stream", [
       .filter(isEmpty)
       .collect()
     // empty lines: two
-    [
+    return [
       expect(length(out)).toBe(2)
     ]
   ),
@@ -154,7 +154,7 @@ val s = suite("std/stream", [
       .map(line => "<${line}>")
       .readText()
     // "<ab>" + "<cd>" = 8 chars
-    [
+    return [
       expect(length(out)).toBe(8)
     ]
   ),
@@ -162,7 +162,7 @@ val s = suite("std/stream", [
   test("chunks re-frames a byte stream into fixed-size pieces", () =>
     writeFile(fixture, "abcdefg")
     val out = readStream(fixture).chunks(3).collect()
-    [
+    return [
       expect(length(out)).toBe(7)
     ]
   ),
@@ -176,7 +176,7 @@ val s = suite("std/stream", [
       .writeLines(csvOut)
       .drain()
     val written = readFile(csvOut)
-    [
+    return [
       expect(written).toBe("\"a\"|\"b\"|\"c\"\n\"x\"|\"y\"|\"z\"\n\"foo\"|\"bar\"|\"baz\"\n")
     ]
   ),
@@ -187,7 +187,7 @@ val s = suite("std/stream", [
       .lines()
       .writeLines(csvOut)
       .drain()
-    [
+    return [
       expect(r is Error).toBe(false)
     ]
   ),
@@ -198,7 +198,7 @@ val s = suite("std/stream", [
     writeFile(fixture, "no-trailing-newline-here")
     readStream(fixture).writeStream(csvOut).drain()
     val written = readFile(csvOut)
-    [
+    return [
       expect(written).toBe("no-trailing-newline-here")
     ]
   ),
@@ -206,7 +206,7 @@ val s = suite("std/stream", [
   test("explicit close on a stream is harmless", () =>
     writeFile(fixture, "data")
     readStream(fixture).close()
-    [
+    return [
       expect(true).toBe(true)
     ]
   ),
@@ -219,7 +219,7 @@ val s = suite("std/stream", [
       .drop(2)
       .collect()
     // lines c,d,e = 3 elements
-    [
+    return [
       expect(length(out)).toBe(3)
     ]
   ),
@@ -227,7 +227,7 @@ val s = suite("std/stream", [
   test("reduce folds a stream to a value (Int | Error)", () =>
     writeFile(fixture, "a\nb\nc\nd")
     val total = readStream(fixture).lines().reduce(0, (acc, line) => acc + 1)
-    [
+    return [
       expect(unwrapInt(total)).toBe(4)
     ]
   ),
@@ -239,7 +239,7 @@ val s = suite("std/stream", [
       .lines()
       .takeWhile(l => length(l) == 2)
       .reduce(0, (a, l) => a + 1)
-    [
+    return [
       expect(unwrapInt(n)).toBe(2)
     ]
   ),
@@ -250,7 +250,7 @@ val s = suite("std/stream", [
       .lines()
       .dropWhile(l => length(l) == 2)
       .reduce(0, (a, l) => a + 1)
-    [
+    return [
       expect(unwrapInt(n)).toBe(2)
     ]
   ),
@@ -261,7 +261,7 @@ val s = suite("std/stream", [
       .lines()
       .flatMap(l => split(l, ","))
       .reduce(0, (a, f) => a + 1)
-    [
+    return [
       expect(unwrapInt(n)).toBe(6)
     ]
   ),
@@ -269,7 +269,7 @@ val s = suite("std/stream", [
   test("find returns the first matching line (or Null)", () =>
     writeFile(fixture, "x\ny\nz")
     val r = readStream(fixture).lines().find(l => l == "y")
-    [
+    return [
       expect(unwrapStr(r)).toBe("y")
     ]
   ),
@@ -277,7 +277,7 @@ val s = suite("std/stream", [
   test("some short-circuits on the first truthy predicate", () =>
     writeFile(fixture, "x\ny\nz")
     val r = readStream(fixture).lines().some(l => l == "z")
-    [
+    return [
       expect(unwrapBool(r)).toBe(true)
     ]
   ),
@@ -285,7 +285,7 @@ val s = suite("std/stream", [
   test("every is true only if all items pass", () =>
     writeFile(fixture, "aa\nbb\ncc")
     val r = readStream(fixture).lines().every(l => length(l) == 2)
-    [
+    return [
       expect(unwrapBool(r)).toBe(true)
     ]
   ),
@@ -296,7 +296,7 @@ val s = suite("std/stream", [
       .lines()
       .concat(readStream(fixture).lines())
       .reduce(0, (a, l) => a + 1)
-    [
+    return [
       expect(unwrapInt(n)).toBe(6)
     ]
   ),
@@ -312,7 +312,7 @@ val s = suite("std/stream", [
     val viaText = readStream(missing).readText()
     val viaReduce = readStream(missing).lines().reduce(0, (a, l) => a + 1)
     val viaDrain = readStream(missing).lines().drain()
-    [
+    return [
       expect(isErr(viaCollect)).toBe(true),
       expect(isErr(viaBytes)).toBe(true),
       expect(isErr(viaText)).toBe(true),
@@ -327,7 +327,7 @@ val s = suite("std/stream", [
       .lines()
       .map(l => length(l) + 10)
       .collect())
-    [
+    return [
       expect(length(nums)).toBe(3),
       expect(nums[0]).toBe(11),
       expect(nums[2]).toBe(11)
@@ -337,14 +337,14 @@ val s = suite("std/stream", [
   test("byte collect still concatenates a Stream<UInt8[]> into one UInt8[]", () =>
     writeFile(fixture, "abc")
     val bytes = readStream(fixture).chunks(2).collect()
-    [
+    return [
       expect(length(bytes)).toBe(3)
     ]
   ),
 
   test("is Error on a stream whose open failed narrows to the Error", () =>
     writeFile(fixture, "ok")
-    [
+    return [
       expect(length(openMessage(readStream("/tmp/lin_stream_test_does_not_exist.txt"))) > 5).toBe(true),
       expect(openMessage(readStream(fixture))).toBe("stream")
     ]
@@ -365,7 +365,7 @@ val s = suite("std/stream", [
       .intersperse("-")
       .collect())
     val opaque = unwrapArr(opaqueCollect(readStream(fixture).lines()))
-    [
+    return [
       expect(length(pairs)).toBe(2),
       expect(length(wins)).toBe(2),
       expect(length(sep)).toBe(5),
@@ -377,7 +377,7 @@ val s = suite("std/stream", [
     writeFile(fixture, "a\nb\nc")
     var seen = 0
     readStream(fixture).lines().for(l => seen = seen + 1)
-    [
+    return [
       expect(seen).toBe(3)
     ]
   )

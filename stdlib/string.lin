@@ -40,33 +40,33 @@ import foreign "lin-runtime"
 // @returns `s` with leading and trailing whitespace removed.
 // @example trim("  hello  ")   // "hello"
 export val trim = (s: String): String =>
-  lin_string_trim(s)
+  return lin_string_trim(s)
 
 // Remove leading whitespace from `s`.
 // @param s  the string to trim.
 // @returns `s` with leading whitespace removed.
 export val trimStart = (s: String): String =>
-  lin_string_trim_start(s)
+  return lin_string_trim_start(s)
 
 // Remove trailing whitespace from `s`.
 // @param s  the string to trim.
 // @returns `s` with trailing whitespace removed.
 export val trimEnd = (s: String): String =>
-  lin_string_trim_end(s)
+  return lin_string_trim_end(s)
 
 // Convert `s` to upper case.
 // @param s  the string to convert.
 // @returns the upper-cased string.
 // @example toUpper("hello")   // "HELLO"
 export val toUpper = (s: String): String =>
-  lin_string_to_upper(s)
+  return lin_string_to_upper(s)
 
 // Convert `s` to lower case.
 // @param s  the string to convert.
 // @returns the lower-cased string.
 // @example toLower("HELLO")   // "hello"
 export val toLower = (s: String): String =>
-  lin_string_to_lower(s)
+  return lin_string_to_lower(s)
 
 // Extract the substring of `s` from `start` (inclusive) to `end` (exclusive).
 // @param s      the source string.
@@ -77,13 +77,13 @@ export val toLower = (s: String): String =>
 // @example substring("hello", 2)       // "llo"   (omitted end defaults to length)
 // @example substring("hello", 0, -1)   // "hell"  (strip last char)
 export val substring = (s: String, start: Int32, end: Int32 = _length(s)): String =>
-  lin_string_slice(s, start, end)
+  return lin_string_slice(s, start, end)
 
 val _length = (s: String): Int32 =>
-  lin_string_length(s)
+  return lin_string_length(s)
 
 val _substring = (s: String, start: Int32, end: Int32): String =>
-  lin_string_slice(s, start, end)
+  return lin_string_slice(s, start, end)
 
 // Substring by UTF-8 BYTE offsets: the byte-view companion to `byteAt` and `lengthBytes`. Offsets
 // must fall on codepoint boundaries (they do when taken from a `byteAt` scan of ASCII delimiters).
@@ -94,7 +94,7 @@ val _substring = (s: String, start: Int32, end: Int32): String =>
 // @returns the bytes of `s` in `[start, end)` as a string.
 // @example substringBytes("café!", 0, 5)   // "café"  (é is two bytes)
 export val substringBytes = (s: String, start: Int32, end: Int32): String =>
-  lin_string_byte_slice(s, start, end)
+  return lin_string_byte_slice(s, start, end)
 
 // Find the first occurrence of `needle` in `s`, searching from `fromIndex`.
 // @param s          the string to search.
@@ -104,7 +104,7 @@ export val substringBytes = (s: String, start: Int32, end: Int32): String =>
 // @example indexOf("hello world", "o")   // 4
 // @example indexOf("abcabc", "bc", 2)    // 4   (search at or after fromIndex)
 export val indexOf = (s: String, needle: String, fromIndex: Int32 = 0): Int32 =>
-  lin_string_index_of_from(s, needle, fromIndex)
+  return lin_string_index_of_from(s, needle, fromIndex)
 
 // Find the last occurrence of `needle` in `s`, searching backwards from `fromIndex`.
 // @param s          the string to search.
@@ -114,13 +114,13 @@ export val indexOf = (s: String, needle: String, fromIndex: Int32 = 0): Int32 =>
 // @example lastIndexOf("hello world", "o")  // 7
 // @example lastIndexOf("abcabc", "bc", 2)   // 1   (search at or before fromIndex)
 export val lastIndexOf = (s: String, needle: String, fromIndex: Int32 = _length(s)): Int32 =>
-  lin_string_last_index_of_from(s, needle, fromIndex)
+  return lin_string_last_index_of_from(s, needle, fromIndex)
 
 // Test whether `s` is empty or contains only whitespace.
 // @param s  the string to test.
 // @returns `true` if `s` is blank, otherwise `false`.
 export val isBlank = (s: String): Boolean =>
-  lin_string_is_blank(s)
+  return lin_string_is_blank(s)
 
 // Test whether `s` contains `needle` anywhere.
 // @param s       the string to search.
@@ -128,7 +128,7 @@ export val isBlank = (s: String): Boolean =>
 // @returns `true` if `needle` occurs in `s`, otherwise `false`.
 // @example contains("hello world", "world")   // true
 export val contains = (s: String, needle: String): Boolean =>
-  lin_string_find_byte(s, needle) != -1
+  return lin_string_find_byte(s, needle) != -1
 
 // Test whether `s` begins with `prefix`.
 // @param s       the string to test.
@@ -136,7 +136,7 @@ export val contains = (s: String, needle: String): Boolean =>
 // @returns `true` if `s` starts with `prefix`, otherwise `false`.
 // @example startsWith("hello", "hel")   // true
 export val startsWith = (s: String, prefix: String): Boolean =>
-  lin_string_starts_with(s, prefix)
+  return lin_string_starts_with(s, prefix)
 
 // Test whether `s` ends with `suffix`.
 // @param s       the string to test.
@@ -144,7 +144,7 @@ export val startsWith = (s: String, prefix: String): Boolean =>
 // @returns `true` if `s` ends with `suffix`, otherwise `false`.
 // @example endsWith("hello", "llo")   // true
 export val endsWith = (s: String, suffix: String): Boolean =>
-  lin_string_ends_with(s, suffix)
+  return lin_string_ends_with(s, suffix)
 
 // Split `s` into parts on each occurrence of `delimiter`. An empty `delimiter` splits `s` into
 // its individual Unicode code points, with no leading or trailing empty strings (so
@@ -155,7 +155,7 @@ export val endsWith = (s: String, suffix: String): Boolean =>
 // @example split("a,b,c", ",")   // ["a", "b", "c"]
 // @example split("abc", "")   // ["a", "b", "c"]
 export val split = (s: String, delimiter: String): String[] =>
-  lin_string_split(s, delimiter)
+  return lin_string_split(s, delimiter)
 
 // Concatenate the strings in `arr`, inserting `separator` between adjacent elements.
 // @param arr        the strings to join.
@@ -163,7 +163,7 @@ export val split = (s: String, delimiter: String): String[] =>
 // @returns the joined string.
 // @example join(["a", "b", "c"], ",")   // "a,b,c"
 export val join = (arr: String[], separator: String): String =>
-  lin_string_join_arr(arr, separator)
+  return lin_string_join_arr(arr, separator)
 
 // Replace the first occurrence of `pattern` in `s` with `replacement`.
 // @param s            the source string.
@@ -173,12 +173,10 @@ export val join = (arr: String[], separator: String): String =>
 // @example replace("hello world", "world", "Lin")   // "hello Lin"
 export val replace = (s: String, pattern: String, replacement: String): String =>
   val idx = lin_string_index_of(s, pattern)
-  if idx == -1 then
-    s
-  else
-    val before = _substring(s, 0, idx)
-    val after = _substring(s, idx + _length(pattern), _length(s))
-    "${before}${replacement}${after}"
+  if idx == -1 then return s
+  val before = _substring(s, 0, idx)
+  val after = _substring(s, idx + _length(pattern), _length(s))
+  return "${before}${replacement}${after}"
 
 // Replace every occurrence of `pattern` in `s` with `replacement`.
 // @param s            the source string.
@@ -187,7 +185,7 @@ export val replace = (s: String, pattern: String, replacement: String): String =
 // @returns `s` with all matches of `pattern` replaced.
 // @example replaceAll("aabbcc", "b", "x")   // "aaxxcc"
 export val replaceAll = (s: String, pattern: String, replacement: String): String =>
-  lin_string_replace_all(s, pattern, replacement)
+  return lin_string_replace_all(s, pattern, replacement)
 
 // Repeat `s` `count` times.
 // @param s      the string to repeat.
@@ -195,7 +193,7 @@ export val replaceAll = (s: String, pattern: String, replacement: String): Strin
 // @returns the concatenation of `count` copies of `s`.
 // @example repeat("-", 5)   // "-----"
 export val repeat = (s: String, count: Int32): String =>
-  lin_string_repeat(s, count)
+  return lin_string_repeat(s, count)
 
 // Get the character at codepoint `index`. A negative `index` counts back from the end
 // (codepoint-wise, consistent with `charCode`/`codePointAt`).
@@ -206,7 +204,7 @@ export val repeat = (s: String, count: Int32): String =>
 // @example at("hello", -1)   // "o"
 // @example at("café", -1)    // "é"   (last codepoint, not last byte)
 export val at = (s: String, index: Int32): String =>
-  lin_string_char_at(s, index)
+  return lin_string_char_at(s, index)
 
 // Get the numeric Unicode code point at character index `index` (alias of `codePointAt`). A negative
 // index counts from the end codepoint-wise (`-1` is the last codepoint); an out-of-range index returns
@@ -217,7 +215,7 @@ export val at = (s: String, index: Int32): String =>
 // @example charCode("café", 3)   // 233   (é)
 // @example charCode("hi", -1)    // 105   (i, counting from the end)
 export val charCode = (s: String, index: Int32): Int32 =>
-  lin_string_char_code(s, index)
+  return lin_string_char_code(s, index)
 
 // Get the UTF-8 byte at byte-index `index` in O(1). Use this for fast byte/ASCII
 // scanning: a loop over `0..length(s)` with `byteAt` is O(n) for any text, whereas the same loop
@@ -228,7 +226,7 @@ export val charCode = (s: String, index: Int32): Int32 =>
 // @example byteAt("ABC", 0)   // 65
 // @example byteAt("AB", 5)    // -1
 export val byteAt = (s: String, index: Int32): Int32 =>
-  lin_string_byte_at(s, index)
+  return lin_string_byte_at(s, index)
 
 // The number of UTF-8 bytes in `s`, in O(1) (the runtime stores it). This is the byte-view
 // companion to `byteAt`: a `0..lengthBytes(s)` loop with `byteAt` is the canonical O(n) byte scan.
@@ -239,21 +237,21 @@ export val byteAt = (s: String, index: Int32): Int32 =>
 // @example lengthBytes("AB")    // 2
 // @example lengthBytes("café")  // 5  (é is two UTF-8 bytes; `length` is 4)
 export val lengthBytes = (s: String): Int32 =>
-  lin_string_byte_length(s)
+  return lin_string_byte_length(s)
 
 // Build a single-character string from a Unicode code point.
 // @param code  the code point value.
 // @returns the one-character string for `code`.
 // @example fromCharCode(65)   // "A"
 export val fromCharCode = (code: Int32): String =>
-  lin_string_from_char_code(code)
+  return lin_string_from_char_code(code)
 
 // Split `s` into its lines on `\n`, `\r\n`, or `\r`; terminators are not included.
 // @param s  the source string.
 // @returns the array of lines.
 // @example lines("a\r\nb\rc\nd")   // ["a", "b", "c", "d"]
 export val lines = (s: String): String[] =>
-  lin_string_split(
+  return lin_string_split(
     lin_string_replace_all(lin_string_replace_all(s, "\r\n", "\n"), "\r", "\n"),
     "\n"
   )
@@ -264,13 +262,13 @@ export val lines = (s: String): String[] =>
 // @returns the code point value at `index`.
 // @example codePointAt("A", 0)   // 65
 export val codePointAt = (s: String, index: Int32): Int32 =>
-  lin_string_char_code(s, index)
+  return lin_string_char_code(s, index)
 
 // Build a string from an array of Unicode code points.
 // @param codes  the code point values, in order.
 // @returns the concatenation of the corresponding characters.
 export val fromCodePoints = (codes: Int32[]): String =>
-  lin_string_from_code_points(codes)
+  return lin_string_from_code_points(codes)
 
 // Left-pad `s` with `pad` until it is at least `width` characters wide.
 // @param s      the string to pad.
@@ -281,13 +279,11 @@ export val fromCodePoints = (codes: Int32[]): String =>
 // @example padStart("5", 3)         // "  5"    (pad defaults to a space)
 export val padStart = (s: String, width: Int32, pad: String = " "): String =>
   val len = _length(s)
-  if len >= width || _length(pad) == 0 then
-    s
-  else
-    val needed = width - len
-    val padLen = _length(pad)
-    val padded = lin_string_repeat(pad, (needed / padLen) + 1)
-    "${_substring(padded, 0, needed)}${s}"
+  if len >= width || _length(pad) == 0 then return s
+  val needed = width - len
+  val padLen = _length(pad)
+  val padded = lin_string_repeat(pad, (needed / padLen) + 1)
+  return "${_substring(padded, 0, needed)}${s}"
 
 // Right-pad `s` with `pad` until it is at least `width` characters wide.
 // @param s      the string to pad.
@@ -297,17 +293,15 @@ export val padStart = (s: String, width: Int32, pad: String = " "): String =>
 // @example padEnd("hi", 5, ".")   // "hi..."
 export val padEnd = (s: String, width: Int32, pad: String = " "): String =>
   val len = _length(s)
-  if len >= width || _length(pad) == 0 then
-    s
-  else
-    val needed = width - len
-    val padLen = _length(pad)
-    val padded = lin_string_repeat(pad, (needed / padLen) + 1)
-    "${s}${_substring(padded, 0, needed)}"
+  if len >= width || _length(pad) == 0 then return s
+  val needed = width - len
+  val padLen = _length(pad)
+  val padded = lin_string_repeat(pad, (needed / padLen) + 1)
+  return "${s}${_substring(padded, 0, needed)}"
 
 val _dropEdgeBlankLines = (body: String[]): String =>
   val n = lin_length(body)
-  lin_string_join_arr(
+  return lin_string_join_arr(
     body.filter((l, i) => n < 2 || !((i == 0 || i == n - 1) && lin_string_is_blank(l))),
     "\n"
   )
@@ -326,15 +320,15 @@ val _dropEdgeBlankLines = (body: String[]): String =>
 export val stripIndent = (s: String): String =>
   val parts = lin_string_split(s, "\n")
   val indent = parts.reduce(-1, (acc, l, i) =>
-    if i == 0 || lin_string_is_blank(l) then
+    return if i == 0 || lin_string_is_blank(l) then
       acc
     else
       val w = _length(l) - _length(lin_string_trim_start(l))
       if acc < 0 || w < acc then w else acc
   )
   val cut = if indent < 0 then 0 else indent
-  _dropEdgeBlankLines(parts.map((l, i) =>
-    if i == 0 then
+  return _dropEdgeBlankLines(parts.map((l, i) =>
+    return if i == 0 then
       lin_string_trim_start(l)
     else if lin_string_is_blank(l) then
       ""
@@ -352,9 +346,9 @@ export val stripIndent = (s: String): String =>
 // @example "a\n |b\n |  c".stripMargin()   // "a\nb\n  c"
 export val stripMargin = (s: String, marker: String = "|"): String =>
   val mlen = _length(marker)
-  _dropEdgeBlankLines(lin_string_split(s, "\n").map(l =>
+  return _dropEdgeBlankLines(lin_string_split(s, "\n").map(l =>
     val t = lin_string_trim_start(l)
-    if lin_string_starts_with(t, marker) then
+    return if lin_string_starts_with(t, marker) then
       _substring(t, mlen, _length(t))
     else
       l
@@ -368,7 +362,7 @@ export val stripMargin = (s: String, marker: String = "|"): String =>
 // @param bytes  the UTF-8 byte buffer to decode.
 // @returns the decoded string, or an `Error` if `bytes` are not well-formed UTF-8.
 export val fromUtf8 = (bytes: UInt8[]): String | Error =>
-  lin_string_from_utf8(bytes)
+  return lin_string_from_utf8(bytes)
 
 // Render any JSON value as its string representation.
 // @param x  the value to stringify.
@@ -379,4 +373,4 @@ export val fromUtf8 = (bytes: UInt8[]): String | Error =>
 // @example toString(true)      // "true"
 // @example toString([1, 2])    // "[1, 2]"
 export val toString = (x: AnyVal): String =>
-  lin_to_string(x)
+  return lin_to_string(x)

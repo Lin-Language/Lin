@@ -2,7 +2,7 @@ import { expect, toBe, toBeNull, test, suite, Suite } from "std/test"
 import { range, map } from "std/iter"
 
 export val tests = (solve: (Int32[]) => Int32 | Null): Suite =>
-  suite("05-max-of", [
+  return suite("05-max-of", [
     test("finds max in mixed list", () => [expect(solve([3, 1, 4, 1, 5])).toBe(5)]),
 
     test("finds max in all-negative list", () => [
@@ -22,6 +22,6 @@ export val tests = (solve: (Int32[]) => Int32 | Null): Suite =>
     test("single zero", () => [expect(solve([0])).toBe(0)]),
 
     test("large input: max of 0..999 is 999", () =>
-      [expect(solve(range(0, 1000).map(i => i))).toBe(999)]
+      return [expect(solve(range(0, 1000).map(i => i))).toBe(999)]
     )
   ])

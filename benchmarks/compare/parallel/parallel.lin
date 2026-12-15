@@ -15,7 +15,7 @@ import { for } from "std/iter"
 // start/2 never overflow Int32); only `steps` accumulates into Int64. The
 // `steps + s2` site widens the Int32 `start` into the Int64 accumulator.
 val walk = (start: Int32, n: Int32, steps: Int64): Int64 =>
-  if n == 0 then
+  return if n == 0 then
     steps
   else
     val next = if start == 1 then

@@ -2,7 +2,7 @@ import { print } from "std/io"
 
 // Literal elements are value constraints; type names are per-element `is T` tests.
 val describe = (x: AnyVal): String =>
-  match x
+  return match x
     is [1, y] => "starts with one, then ${y}"
     is [Int32, String] => "an Int32 then a String"
     is [-1, ...rest] => "minus one then ${rest}"

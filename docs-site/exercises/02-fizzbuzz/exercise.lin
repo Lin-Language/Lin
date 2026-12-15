@@ -21,4 +21,4 @@ import { toString } from "std/string"
 
 export val solve = (n: Int32): String[] =>
   val r: String[] = []
-  r
+  return r

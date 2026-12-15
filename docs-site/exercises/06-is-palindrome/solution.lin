@@ -7,4 +7,4 @@ export val solve = (s: String): Boolean =>
     .split("")
     .reverse()
     .join("")
-  s == rev
+  return s == rev

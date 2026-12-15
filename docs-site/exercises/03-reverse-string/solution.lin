@@ -3,7 +3,7 @@ import { split, join } from "std/string"
 import { reverse } from "std/array"
 
 export val solve = (s: String): String =>
-  s
+  return s
     .split("")
     .reverse()
     .join("")

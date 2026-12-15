@@ -2,4 +2,4 @@
 import { filter } from "std/iter"
 
 export val solve = (xs: Int32[]): Int32[] =>
-  xs.filter(x => x % 2 == 0)
+  return xs.filter(x => x % 2 == 0)

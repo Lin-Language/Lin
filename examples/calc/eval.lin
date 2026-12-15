@@ -12,7 +12,7 @@ export type Evaluated = Success<Int32> | Failure
 // The recursive `Ast` union is matched by variant; in the `BinOp` arm
 // `node["left"]`/`node["right"]` are typed `Ast` reads.
 val evalNode = (node: Ast): Evaluated =>
-  match node
+  return match node
     is Num => { "type": "success", "value": node["value"] }
     is BinOp =>
       val left = evalNode(node["left"])
@@ -39,6 +39,6 @@ val evalNode = (node: Ast): Evaluated =>
 
 // Public entry: an AST result (success/failure from the parser) -> evaluated result.
 export val evalAst = (parsed: Parsed): Evaluated =>
-  match parsed
+  return match parsed
     is Failure => parsed
     else => evalNode(parsed["value"])

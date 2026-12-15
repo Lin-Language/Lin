@@ -31,7 +31,7 @@ export type Worker<Msg, Reply> = opaque
 //   val p = async(() => expensiveComputation())   // ... do other work ...
 //   match await(p) is Error => print("failed") else => print("${await(p)}")
 export val async = <T>(f: () => T): Promise<T> =>
-  lin_async(f)
+  return lin_async(f)
 
 // Resolve a promise to its value.
 // @param p  the `Promise<T>` handle to await.
@@ -39,7 +39,7 @@ export val async = <T>(f: () => T): Promise<T> =>
 //   handled (e.g. `match … is Error => … else => …`); assigning it to a bare binding that ignores
 //   the Error arm is a compile-time error.
 export val await = <T>(p: Promise<T>): T | Error =>
-  lin_await(p)
+  return lin_await(p)
 
 // Run a list of thunks (or already-spawned promises) concurrently and collect their results in order.
 // @param tasks  an array of zero-argument thunks (`(() => T)[]`) and/or already-spawned `Promise<T>`
@@ -48,14 +48,14 @@ export val await = <T>(p: Promise<T>): T | Error =>
 //   yields an `Error` in its slot, so handle it (`match … is Error => … else => …`) before using the value.
 // @example val [a, b, c] = parallel([() => fetchUsers(), () => fetchPosts(), () => fetchComments()])
 export val parallel = <T>(tasks: (Promise<T> | () => T)[]): (T | Error)[] =>
-  lin_parallel(tasks)
+  return lin_parallel(tasks)
 
 // Return a promise that resolves to the first of `promises` to settle.
 // @param promises  an array of `Promise` handles.
 // @returns an opaque `Promise` handle for the first settled result; resolve with `await`.
 // @example val fastest = await(race([async(() => fetchFrom("a")), async(() => fetchFrom("b"))]))
 export val race = <T>(promises: Promise<T>[]): Promise<T> =>
-  lin_race(promises)
+  return lin_race(promises)
 
 // Return a promise that resolves with `Null` if `p` does not settle within `ms`.
 // @param p   the promise handle to bound.
@@ -63,7 +63,7 @@ export val race = <T>(promises: Promise<T>[]): Promise<T> =>
 // @returns an opaque `Promise` handle; awaiting it yields `p`'s value, `Null` on timeout, or `p`'s `Error`.
 // @example match await(timeout(longOp, 5000)) is Null => print("timed out") is Error => print("failed") else => print("ok")
 export val timeout = <T>(p: Promise<T>, ms: Int32): Promise<T | Null> =>
-  lin_timeout(p, ms)
+  return lin_timeout(p, ms)
 
 // Retry a faulting thunk up to `times` attempts.
 // @param f      a zero-argument thunk `() => T`.
@@ -71,13 +71,13 @@ export val timeout = <T>(p: Promise<T>, ms: Int32): Promise<T | Null> =>
 // @returns an opaque `Promise` handle; awaiting it yields the first success, or the last `Error`.
 // @example val data = await(retry(() => unstableFetch(), 3))
 export val retry = <T>(f: () => T, times: Int32): Promise<T> =>
-  lin_retry(f, times)
+  return lin_retry(f, times)
 
 // Create a fixed-size pool of worker threads.
 // @param size  the number of worker threads in the pool.
 // @returns an opaque pool handle for `poolAsync`.
 export val threadPool = (size: Int32): ThreadPool =>
-  lin_thread_pool(size)
+  return lin_thread_pool(size)
 
 // Submit thunk `f` to a thread pool for execution. A pool bounds concurrency: at most `n` thunks
 // run at once, and excess work queues until a worker frees up. Designed for the dot-call form
@@ -88,7 +88,7 @@ export val threadPool = (size: Int32): ThreadPool =>
 // @example val pool = threadPool(8)
 // @example val result = await(pool.poolAsync(() => heavyWork()))
 export val poolAsync = <T>(pool: ThreadPool, f: () => T): Promise<T> =>
-  lin_pool_async(pool, f)
+  return lin_pool_async(pool, f)
 
 // Spawn a long-lived worker thread that owns thread-confined state.
 // @param handler  the per-message handler run on the worker thread; receives a message and returns a reply.
@@ -100,25 +100,25 @@ export val poolAsync = <T>(pool: ThreadPool, f: () => T): Promise<T> =>
 // @example message(w, "fire-and-forget")
 // @example close(w)
 export val worker = <Msg, Reply>(handler: (Msg) => Reply, onClose: () => Null): Worker<Msg, Reply> =>
-  lin_worker(handler, onClose)
+  return lin_worker(handler, onClose)
 
 // Send `msg` to a worker and block until it replies. This is synchronous and gives backpressure.
 // @param w    a worker handle from `worker`.
 // @param msg  the message payload.
 // @returns the worker's reply (or an `Error` injected at the worker boundary on a handler fault).
 export val request = <Msg, Reply>(w: Worker<Msg, Reply>, msg: Msg): Reply | Error =>
-  lin_request(w, msg)
+  return lin_request(w, msg)
 
 // Send `msg` to a worker, fire-and-forget: enqueue it and return immediately, with no reply.
 // @param w    a worker handle from `worker`.
 // @param msg  the message payload.
 export val message = <Msg, Reply>(w: Worker<Msg, Reply>, msg: Msg): Null =>
-  lin_message(w, msg)
+  return lin_message(w, msg)
 
 // Shut a worker down (drain in-flight work, run its `onClose`, join the thread).
 // @param w  the worker handle to close.
 export val close = <Msg, Reply>(w: Worker<Msg, Reply>): Null =>
-  lin_close(w)
+  return lin_close(w)
 
 // Box a value into opt-in shared mutable state.
 // @param v  the value to share; a private copy is boxed.
@@ -127,19 +127,19 @@ export val close = <Msg, Reply>(w: Worker<Msg, Reply>): Null =>
 //   compile-time type error. A `Shared` box does not auto-unwrap to its inner value — read it
 //   with `get` or `withLock`.
 export val shared = <T>(v: T): Shared<T> =>
-  lin_shared(v)
+  return lin_shared(v)
 
 // Snapshot the current value out of a `Shared` cell under the lock.
 // @param s  the `Shared<T>` handle.
 // @returns a copy of the shared value, typed as `T`.
 export val get = <T>(s: Shared<T>): T =>
-  lin_shared_get(s)
+  return lin_shared_get(s)
 
 // Copy a new value into a `Shared` cell under the write lock.
 // @param s  the `Shared<T>` handle.
 // @param v  the new value to store; must match the payload type `T`.
 export val set = <T>(s: Shared<T>, v: T): Null =>
-  lin_shared_set(s, v)
+  return lin_shared_set(s, v)
 
 // Mutate a `Shared` cell in place under the write lock.
 // @param s  the `Shared<T>` handle.
@@ -149,7 +149,7 @@ export val set = <T>(s: Shared<T>, v: T): Null =>
 // @example counter.withLock(n => n + 1)   // atomic increment
 // @example val current = get(counter)     // snapshot copy; set(counter, 100) replaces it
 export val withLock = <T, R>(s: Shared<T>, f: (T) => R): R =>
-  lin_shared_with_lock(s, f)
+  return lin_shared_with_lock(s, f)
 
 // Deep-freeze a transferable graph into opt-in shared read-only state.
 // @param v  the value graph to freeze.
@@ -157,4 +157,4 @@ export val withLock = <T, R>(s: Shared<T>, f: (T) => R): R =>
 //   A frozen value is read-only; readers use the plain type.
 // @example val config = frozen({ "retries": 3, "timeout": 5000 })
 export val frozen = <T>(v: T): T =>
-  lin_freeze(v)
+  return lin_freeze(v)

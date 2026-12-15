@@ -72,7 +72,7 @@ expression:
 ```lin
 test("sorts ascending", () =>
   val sorted = [3, 1, 2].sort((a, b) => a - b)
-  [ expect(sorted.toString()).toBe("[1, 2, 3]") ]
+  return [ expect(sorted.toString()).toBe("[1, 2, 3]") ]
 )
 ```
 
@@ -223,12 +223,12 @@ var lastLine = ""
 replace appendFile = (path: String, content: String): AnyVal =>
   writes = writes + 1
   lastLine = content
-  { "type": "success" }
+  return { "type": "success" }
 
 val tests = [
   test("logging appends one line", () =>
     val _ = logEvent("started")
-    [ expect(writes).toBe(1), expect(lastLine).toBe("started\n") ]
+    return [ expect(writes).toBe(1), expect(lastLine).toBe("started\n") ]
   )
 ]
 ```

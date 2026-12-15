@@ -121,9 +121,9 @@ const SHAPES: &[(&str, &str, bool)] = &[
     ("lit_minus", "val f = (n: P) => 1 - n", false),
     ("mul_lit_chain", "val f = (n: P) => (n + 1) * 2", false),
     ("lit_lit_n", "val f = (n: P) => 1 + 5 + n", false),
-    ("compound_n", "val f = (n: P) =>\n  var acc = n\n  acc = acc + 1\n  acc", false),
-    ("compound_0", "val f = (n: P) =>\n  var acc = 0\n  acc = acc + n\n  acc", false),
-    ("assign_if", "val f = (n: P) =>\n  var acc = n\n  acc = if acc > 10 then acc else 0\n  acc", false),
+    ("compound_n", "val f = (n: P) =>\n  var acc = n\n  acc = acc + 1\n  return acc", false),
+    ("compound_0", "val f = (n: P) =>\n  var acc = 0\n  acc = acc + n\n  return acc", false),
+    ("assign_if", "val f = (n: P) =>\n  var acc = n\n  acc = if acc > 10 then acc else 0\n  return acc", false),
     ("cmp_lit", "val f = (n: P) => n > 3", false),
     ("cmp_eq_big", "val f = (n: P) => n == 300", false),
     ("cmp_lt_big", "val f = (n: P) => n < 1000000", false),
@@ -153,9 +153,9 @@ const SHAPES: &[(&str, &str, bool)] = &[
     // `apply`'s `Number`s are independent variables, so it is written with `Number` in both
     // programs: the callback's parameter is bound by the call (#525 round 8).
     ("callback_top", "val apply = (x: Number, g: (Number) => Number) => g(x)\nprint(apply(3, y => y * 2))\nval f = (n: P) => n", false),
-    ("rec_partition", "type R = { \"v\": Int32, \"k\": String }\nval xs: R[] = [{ \"v\": 1, \"k\": \"a\" }, { \"v\": 5, \"k\": \"b\" }, { \"v\": 9, \"k\": \"a\" }]\nval f = (n: P) =>\n  val parts = xs.partition(r => r[\"v\"] >= n)\n  length(parts[0]) * 10 + length(parts[1])", false),
+    ("rec_partition", "type R = { \"v\": Int32, \"k\": String }\nval xs: R[] = [{ \"v\": 1, \"k\": \"a\" }, { \"v\": 5, \"k\": \"b\" }, { \"v\": 9, \"k\": \"a\" }]\nval f = (n: P) =>\n  val parts = xs.partition(r => r[\"v\"] >= n)\n  return length(parts[0]) * 10 + length(parts[1])", false),
     ("rec_closure", "type R = { \"v\": Int32, \"k\": String }\nval mk = (n: P): (R) => Boolean => (r: R): Boolean => r[\"v\"] >= n\nval f = (n: P) => mk(n)({ \"v\": 5, \"k\": \"b\" })", false),
-    ("rec_groupby", "type R = { \"v\": Int32, \"k\": String }\nval xs: R[] = [{ \"v\": 1, \"k\": \"a\" }, { \"v\": 5, \"k\": \"b\" }, { \"v\": 9, \"k\": \"a\" }]\nval f = (n: P) =>\n  val g = xs.groupBy(r => if r[\"v\"] >= n then \"hi\" else \"lo\")\n  length(g[\"hi\"]) * 10 + length(g[\"lo\"])", false),
+    ("rec_groupby", "type R = { \"v\": Int32, \"k\": String }\nval xs: R[] = [{ \"v\": 1, \"k\": \"a\" }, { \"v\": 5, \"k\": \"b\" }, { \"v\": 9, \"k\": \"a\" }]\nval f = (n: P) =>\n  val g = xs.groupBy(r => if r[\"v\"] >= n then \"hi\" else \"lo\")\n  return length(g[\"hi\"]) * 10 + length(g[\"lo\"])", false),
     ("callback", "val apply = (x: Number, g: (Number) => Number) => g(x)\nval f = (n: P) => apply(n, y => y * 2)", false),
 ];
 
@@ -171,7 +171,7 @@ val mk = (n: @P@, m: @P@) => { "a": n, "b": m + 1 }
 val pick = (n: @P@)@RET@ =>
   val r = mk(n, n)
   val s = mk(r["b"], n)
-  if n > 0 then r["a"] + s["b"] else r["b"] + s["a"]
+  return if n > 0 then r["a"] + s["b"] else r["b"] + s["a"]
 val v0: @T@ = @V0@
 val v1: @T@ = @V1@
 val v2: @T@ = @V2@
@@ -230,7 +230,7 @@ print(f(v2)())
     ("clo_plus", r#"import { print } from "std/io"
 val f = (n: @P@) =>
   val c = () => if n > 0 then n else 300
-  c() + 1
+  return c() + 1
 val v0: @T@ = @V0@
 val v1: @T@ = @V1@
 val v2: @T@ = @V2@
@@ -273,9 +273,9 @@ val f = (n: @P@) =>
   while(() =>
     acc = if acc > 100 then acc else acc + n
     i = i + 1
-    i < 3
+    return i < 3
   )
-  acc
+  return acc
 val v0: @T@ = @V0@
 val v1: @T@ = @V1@
 val v2: @T@ = @V2@
@@ -291,9 +291,9 @@ val f = (n: @P@) =>
   while(() =>
     acc = acc + 100
     i = i + 1
-    i < 3
+    return i < 3
   )
-  acc
+  return acc
 val v0: @T@ = @V0@
 val v1: @T@ = @V1@
 val v2: @T@ = @V2@
@@ -421,7 +421,7 @@ val h = (n: @P@) => if n > 0 then n else 300
 val g = (m: Number) => m * 2
 val f = (n: @P@) =>
   val x = h(n)
-  g(x)
+  return g(x)
 val v0: @T@ = @V0@
 val v1: @T@ = @V1@
 val v2: @T@ = @V2@
@@ -516,7 +516,7 @@ print(f(v2))
 export val g = (m: Number) => m * 2
 export val k = (n: @P@) =>
   val x = h(n)
-  g(x)
+  return g(x)
 "#)]),
 ];
 
@@ -534,7 +534,7 @@ val h = (n: Number) => if n > 0 then n else 300
 val f = (n: Number) =>
   var acc = h(n)
   acc = acc + 1
-  acc
+  return acc
 val a: UInt8 = 0
 print(f(a))
 "#, &[]),

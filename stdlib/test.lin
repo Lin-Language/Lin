@@ -78,10 +78,10 @@ export type TestSkip = { "type": "skip", "name": String }
 export type TestResult = TestPass | TestFail | TestSkip
 
 val _pass = (): Assertion =>
-  { "type": "pass" }
+  return { "type": "pass" }
 
 val _fail = (message: String): Assertion =>
-  {
+  return {
     "type": "fail",
     "message": message,
     "expected": null,
@@ -91,7 +91,7 @@ val _fail = (message: String): Assertion =>
 // A failing assertion that ALSO carries the raw expected/actual pair, so consumers (the VSCode
 // Test Explorer) can render a structured diff without re-parsing the human message.
 val _failCompare = (message: String, expected: AnyVal, actual: AnyVal): Assertion =>
-  {
+  return {
     "type": "fail",
     "message": message,
     "expected": expected,
@@ -100,7 +100,7 @@ val _failCompare = (message: String, expected: AnyVal, actual: AnyVal): Assertio
 
 val _evalResult = (name: String, results: Assertion[], ms: Int64): TestResult =>
   val failures = results.filter(a => a is Fail)
-  if length(failures) == 0 then
+  return if length(failures) == 0 then
     {
       "type": "pass",
       "name": name,
@@ -133,7 +133,7 @@ val _printSuiteResults = (name: String, results: TestResult[]): Null =>
 // @returns an asserter `{ "value": value }`; chain a matcher via dot-syntax, e.g.
 //   `expect(x).toBe(42)`.
 export val expect = <T>(value: T): Asserter<T> =>
-  { "value": value }
+  return { "value": value }
 
 // Assert the asserter's value equals `expected` (structural `==`).
 // @param asserter  the asserter from `expect`.
@@ -143,7 +143,7 @@ export val expect = <T>(value: T): Asserter<T> =>
 // @example expect("hi".toUpper()).toBe("HI")
 export val toBe = <T>(asserter: Asserter<T>, expected: T): Assertion =>
   val value = asserter["value"]
-  if value == expected then
+  return if value == expected then
     _pass()
   else
     _failCompare(
@@ -157,7 +157,7 @@ export val toBe = <T>(asserter: Asserter<T>, expected: T): Assertion =>
 // @returns a passing assertion, or a failing one carrying the actual value.
 export val toBeNull = <T>(asserter: Asserter<T>): Assertion =>
   val value = asserter["value"]
-  if value == null then
+  return if value == null then
     _pass()
   else
     _failCompare("expected null, got: ${toString(value)}", null, value)
@@ -168,7 +168,7 @@ export val toBeNull = <T>(asserter: Asserter<T>): Assertion =>
 // @returns a passing assertion if `pred(value)` is true, otherwise a failing one.
 export val toSatisfy = <T>(asserter: Asserter<T>, pred: (T) => Boolean): Assertion =>
   val value = asserter["value"]
-  if pred(value) then
+  return if pred(value) then
     _pass()
   else
     _fail("value did not satisfy predicate: ${toString(value)}")
@@ -178,7 +178,7 @@ export val toSatisfy = <T>(asserter: Asserter<T>, pred: (T) => Boolean): Asserti
 // @returns a passing assertion if it is a success, otherwise a failing one.
 export val toSucceed = <T>(asserter: Asserter<T>): Assertion =>
   val value = asserter["value"]
-  if value["type"] == "success" then
+  return if value["type"] == "success" then
     _pass()
   else
     _fail("expected success, got: ${toString(value)}")
@@ -188,7 +188,7 @@ export val toSucceed = <T>(asserter: Asserter<T>): Assertion =>
 // @returns a passing assertion if it is a failure, otherwise a failing one.
 export val toFail = <T>(asserter: Asserter<T>): Assertion =>
   val value = asserter["value"]
-  if value["type"] == "failure" then
+  return if value["type"] == "failure" then
     _pass()
   else
     _fail("expected failure, got: ${toString(value)}")
@@ -200,7 +200,7 @@ export val toFail = <T>(asserter: Asserter<T>): Assertion =>
 //   carrying the expected/actual pair.
 export val toFailWith = <T>(asserter: Asserter<T>, message: String): Assertion =>
   val value = asserter["value"]
-  if value["type"] == "failure" && value["error"] == message then
+  return if value["type"] == "failure" && value["error"] == message then
     _pass()
   else
     _failCompare(
@@ -214,7 +214,7 @@ export val toFailWith = <T>(asserter: Asserter<T>, message: String): Assertion =
 // isn't in that set is skipped. When the var is unset, every test is selected (the default).
 val _isSelected = (name: String): Boolean =>
   val only = getEnv("LIN_TEST_ONLY")
-  if only == null then
+  return if only == null then
     true
   else
     val wanted = split(only, "\n").filter(n => n == name)
@@ -239,7 +239,7 @@ val _traceStart = (name: String): Null =>
 //   body is not evaluated (no side effects, no fixture setup/teardown) and a `{ "type": "skip" }`
 //   sentinel is produced, which `report` counts as neither pass nor fail.
 export val test = (name: String, body: () => Assertion[]): TestResult =>
-  if _isSelected(name) then
+  return if _isSelected(name) then
     _traceStart(name)
     val timer = startTimer()
     val guarded = lin_test_guard(() => body())
@@ -261,11 +261,11 @@ export val test = (name: String, body: () => Assertion[]): TestResult =>
 // @param body      receives the fixture and returns an `Assertion[]`.
 // @returns the test result record (same as `test`).
 export val withFixture = <F>(setup: () => F, teardown: (F) => Null, name: String, body: (F) => Assertion[]): TestResult =>
-  test(name, () =>
+  return test(name, () =>
     val fixture = setup()
     val results = body(fixture)
     teardown(fixture)
-    results
+    return results
   )
 
 // A named group of test result records, as built by `suite`.
@@ -276,7 +276,7 @@ export type Suite = { "name": String, "tests": TestResult[] }
 // @param tests  the array of test result records (from `test`/`withFixture`).
 // @returns a suite record `{ "name", "tests" }`.
 export val suite = (name: String, tests: TestResult[]): Suite =>
-  { "name": name, "tests": tests }
+  return { "name": name, "tests": tests }
 
 // Machine-readable NDJSON emission, gated on the LIN_TEST_JSON env var (see `report`).
 // Each test result becomes ONE marker-prefixed line. The `##LINTEST## ` prefix lets the CLI
@@ -337,13 +337,13 @@ export val report = (s: Suite): Int32 =>
       print("${toString(passCount)} passed")
     else
       print("${toString(failCount)} failed, ${toString(passCount)} passed")
-  failCount
+  return failCount
 
 // Print every suite's results and return the total failure count across all of them.
 // @param suites  the suites from `suite`.
 // @returns the total number of failed tests.
 export val report = (suites: Suite[]): Int32 =>
-  suites.reduce(0, (total, s) => total + report(s))
+  return suites.reduce(0, (total, s) => total + report(s))
 
 // Run a suite: print results and `exit(1)` if any test failed (the common case — a non-zero status
 // fails CI). For guaranteed post-run teardown even on failure, use `report` instead.

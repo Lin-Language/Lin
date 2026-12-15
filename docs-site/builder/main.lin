@@ -28,12 +28,12 @@ val basePath =
 
 // Extract the text from a heading line "# Foo" -> "Foo"
 val headingText = (line: String): String =>
-  line.substring(2).trim()
+  return line.substring(2).trim()
 
 // Extract the first H1 heading from markdown source, or fall back to the default
 val extractTitle = (source: String): String =>
   val heading = split(source, "\n").find(line => startsWith(line, "# "))
-  if heading == null then "Lin Documentation" else headingText(heading)
+  return if heading == null then "Lin Documentation" else headingText(heading)
 
 // Convert a content file path to its output HTML path
 // e.g. "docs-site/content/tutorials/01-hello.md" -> "docs-site/output/tutorials/01-hello.html"
@@ -48,7 +48,7 @@ val contentPathToOutput = (path: String): String =>
     relative.substring(0, relative.length() - 3)
   else
     relative
-  "${outputDir}/${noExt}.html"
+  return "${outputDir}/${noExt}.html"
 
 // Convert a content file path to its URL path
 val contentPathToUrl = (path: String): String =>
@@ -62,7 +62,7 @@ val contentPathToUrl = (path: String): String =>
     relative.substring(0, relative.length() - 3)
   else
     relative
-  if noExt == "index" then "/" else "/${noExt}"
+  return if noExt == "index" then "/" else "/${noExt}"
 
 // Process a single markdown file, returning Null
 val processFile = (filePath: String, navEntries: AnyVal): Null =>

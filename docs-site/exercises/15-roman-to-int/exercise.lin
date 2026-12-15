@@ -16,4 +16,4 @@
 //   solve("MCMXCIV")  // 1994
 
 export val solve = (s: String): Int32 =>
-  0
+  return 0

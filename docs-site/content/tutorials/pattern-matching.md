@@ -8,7 +8,7 @@ Pattern matching is the primary way to inspect union types, destructure JSON-sha
 import { print } from "std/io"
 
 val describe = (x: String | Int32 | Null): String =>
-  match x
+  return match x
     is Null   => "nothing"
     is Int32  => "a number: ${x}"
     is String => "a string: ${x}"
@@ -60,7 +60,7 @@ Arms are checked top-to-bottom. For literal values (`is "Dave"`), only that exac
 
 ```lin
 val greet = (person: AnyVal): String =>
-  match person
+  return match person
     has { "name": "Alice" }  => "Hello, Alice!"
     has { name, age }        =>
       "${name} is ${age} years old"
@@ -75,7 +75,7 @@ Add a condition to a match arm with `when`:
 
 ```lin
 val classify = (n: Int32): String =>
-  match n
+  return match n
     is Int32 when n < 0  => "negative"
     is Int32 when n == 0 => "zero"
     is Int32             => "positive"
@@ -100,7 +100,7 @@ Represent errors and results as tagged objects — then match on the tag:
 
 ```lin
 val divide = (a: Float64, b: Float64): AnyVal =>
-  if b == 0.0 then { "type": "failure", "error": "division by zero" }
+  return if b == 0.0 then { "type": "failure", "error": "division by zero" }
   else { "type": "success", "value": a / b }
 
 val msg = match divide(10.0, 2.0)
@@ -116,7 +116,7 @@ After an `is` check, the type is narrowed in the matched branch:
 
 ```lin
 val process = (input: String | Int32 | Null): String =>
-  match input
+  return match input
     is Null   => "nothing"
     is Int32  => "number times two: ${input * 2}"   // input is Int32 here
     is String => "length: ${input.length()}"         // input is String here
@@ -132,7 +132,7 @@ import { compact } from "std/array"
 type StopId = "r" | "o" | "y" | "g" | "b" | "v"
 
 val path: StopId[] = "roygbx".split("").map(c =>
-  match c
+  return match c
     is StopId => c
     else => null
 ).compact()
@@ -145,7 +145,7 @@ Match arms can contain blocks with local bindings:
 
 ```lin
 val summarise = (result: AnyVal): String =>
-  match result
+  return match result
     has { "type": "success", value } =>
       val rounded = value
       "ok: ${rounded}"

@@ -15,21 +15,21 @@ val maybeRec = (i: Int32): Rec | Null => if i % 2 == 0 then null else { "a": i, 
 val maybeArr = (i: Int32): Int32[] | Null => if i % 2 == 0 then null else [i, i]
 val maybeStrArr = (i: Int32): String[] | Null => if i % 2 == 0 then null else ["x", "y"]
 val maybeShape = (i: Int32): Shape | Null =>
-  if i % 3 == 0 then
+  return if i % 3 == 0 then
     null
   else if i % 3 == 1 then
     { "r": 1.5 }
   else
     { "side": 2.0 }
 val mixed = (i: Int32): Int32 | String | Null =>
-  if i % 3 == 0 then
+  return if i % 3 == 0 then
     null
   else if i % 3 == 1 then
     i
   else
     "str"
 val mixedRec = (i: Int32): Rec | Int32 | Null =>
-  if i % 3 == 0 then
+  return if i % 3 == 0 then
     null
   else if i % 3 == 1 then
     { "a": i, "b": "m" }
@@ -120,7 +120,7 @@ val s = suite("null tests on boxed unions", [
     xs.push("a")
     xs.push(null)
     xs.push("c")
-    [
+    return [
       expect(xs[0] == null).toBe(false),
       expect(xs[1] == null).toBe(true),
       expect(xs[1] != null).toBe(false),
@@ -132,7 +132,7 @@ val s = suite("null tests on boxed unions", [
 
   test("an absent object key reads as null", () =>
     val o: AnyVal = { "a": 1 }
-    [
+    return [
       expect(o["a"] == null).toBe(false),
       expect(o["missing"] == null).toBe(true),
       expect(o["missing"] != null).toBe(false)

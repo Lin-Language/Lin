@@ -16,7 +16,7 @@
 // @returns the decoded `T`, or an `Error` `{ type, message, path }` at the first structural
 //   mismatch.
 export val fromJson = (_: AnyVal, value: AnyVal): AnyVal =>
-  value
+  return value
 
 import foreign "lin-runtime"
   val lin_json_escape: (String) => String
@@ -25,7 +25,7 @@ import foreign "lin-runtime"
 // @param s  the string to escape.
 // @returns the quoted, escaped JSON string literal. Used by std/test to emit NDJSON records.
 export val toJsonString = (s: String): String =>
-  lin_json_escape(s)
+  return lin_json_escape(s)
 
 // Recursively serialize ANY Lin value to a strict, valid JSON string.
 // @param value  the value to serialize; arrays and objects recurse arbitrarily deep.
@@ -35,4 +35,4 @@ export val toJsonString = (s: String): String =>
 //   become `null`, matching JSON.stringify.
 // @example toJson({ "a": 1, "b": [true, null] })  // {"a":1,"b":[true,null]}
 export val toJson = (value: AnyVal): String =>
-  lin_to_json(value)
+  return lin_to_json(value)

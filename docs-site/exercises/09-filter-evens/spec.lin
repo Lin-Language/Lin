@@ -3,36 +3,36 @@ import { range, map } from "std/iter"
 import { length } from "std/array"
 
 export val tests = (solve: (Int32[]) => Int32[]): Suite =>
-  suite("09-filter-evens", [
+  return suite("09-filter-evens", [
     test("keeps only evens in order", () =>
-      [expect(solve([1, 2, 3, 4, 5, 6])).toBe([2, 4, 6])]
+      return [expect(solve([1, 2, 3, 4, 5, 6])).toBe([2, 4, 6])]
     ),
 
     test("all odd returns empty", () =>
-      [expect(solve([1, 3, 5])).toBe([])]
+      return [expect(solve([1, 3, 5])).toBe([])]
     ),
 
     test("empty list returns empty", () =>
-      [expect(solve([])).toBe([])]
+      return [expect(solve([])).toBe([])]
     ),
 
     test("single even element", () =>
-      [expect(solve([2])).toBe([2])]
+      return [expect(solve([2])).toBe([2])]
     ),
 
     test("negatives included", () =>
-      [expect(solve([-4, -3, 0, 1])).toBe([-4, 0])]
+      return [expect(solve([-4, -3, 0, 1])).toBe([-4, 0])]
     ),
 
     test("all evens preserved in order", () =>
-      [expect(solve([2, 4, 6, 8])).toBe([2, 4, 6, 8])]
+      return [expect(solve([2, 4, 6, 8])).toBe([2, 4, 6, 8])]
     ),
 
     test("zero is even", () =>
-      [expect(solve([0])).toBe([0])]
+      return [expect(solve([0])).toBe([0])]
     ),
 
     test("large input: 0..999, half are even", () =>
-      [expect(length(solve(range(0, 1000).map(i => i)))).toBe(500)]
+      return [expect(length(solve(range(0, 1000).map(i => i)))).toBe(500)]
     )
   ])

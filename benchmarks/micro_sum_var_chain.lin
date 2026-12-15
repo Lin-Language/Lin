@@ -11,21 +11,21 @@ val sumList = (l: L): Int64 =>
   var cur: L = l
   var total: Int64 = 0
   while(() =>
-    match cur
+    return match cur
       is Cons =>
         total = total + cur["v"]
         cur = cur["rest"]
         true
       is Nil => false
   )
-  total
+  return total
 val viaVar = (n: Int32): Int64 =>
   var acc: L = { "k": "nil" }
   range(0, n).for(i => acc = { "k": "cons", "v": i, "rest": acc })
-  sumList(acc)
+  return sumList(acc)
 val viaReduce = (n: Int32): Int64 =>
   val nil: L = { "k": "nil" }
-  sumList(
+  return sumList(
     range(0, n).reduce(nil, (a: L, i: Int32) => { "k": "cons", "v": i, "rest": a })
   )
 var total: Int64 = 0

@@ -287,7 +287,7 @@ Multi-statement bodies use indentation:
 
 ```lin
 val gradeFor = (avg: Int32): String =>
-  match avg
+  return match avg
     has Int32 when avg >= 90 => "A"
     has Int32 when avg >= 80 => "B"
     has Int32 when avg >= 70 => "C"
@@ -326,7 +326,7 @@ print(result)   // HELLO
 
 ```lin
 val describe = (input: String | Int32 | Null): String =>
-  match input
+  return match input
     is Null    => "nothing"
     is Int32   => "an integer"
     is String  => "a string"
@@ -336,7 +336,7 @@ Destructure objects with `has`:
 
 ```lin
 val describePerson = (p: Json): String =>
-  match p
+  return match p
     has { name, age } when age > 30 => "Old: ${name}"
     has { name }                     => "Young: ${name}"
     else                             => "unknown"
@@ -375,7 +375,7 @@ import { square }        from "lib/math"   // relative path
 
 ```lin
 val divide = (a: Float64, b: Float64): Json =>
-  if b == 0.0
+  return if b == 0.0
     then { "type": "failure", "error": "division by zero" }
     else { "type": "success", "value": a / b }
 
@@ -407,7 +407,7 @@ print(message)
 // Spawn a background task
 val p = async(() =>
   val result = fetchJson("https://api.example.com/data")
-  result["value"]
+  return result["value"]
 )
 
 // Block until done
@@ -428,7 +428,7 @@ val results = parallel(
 import { serve, json, text, matchPath } from "std/http"
 
 val router = (req: Json): Json =>
-  match req["path"]
+  return match req["path"]
     is path when matchPath(path, "/users/:id") != null =>
       val m = matchPath(path, "/users/:id")
       json(200, { "userId": m["id"] })

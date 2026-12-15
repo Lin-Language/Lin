@@ -12,7 +12,7 @@ import { roadGraph } from "./fixtures"
 // readJson dispatches on the path: a known file yields the graph, anything else an
 // error object (the "file missing / bad JSON" case solve must surface).
 replace readJson = (path: String): AnyVal =>
-  if path == "graph.json" then
+  return if path == "graph.json" then
     roadGraph
   else
     { "type": "error", "message": "no such file: ${path}" }
@@ -32,7 +32,7 @@ val s = suite("routing", [
         "weight": 2
       }
     ])
-    [
+    return [
       expect(adj["A"].length()).toBe(2)
     ]
   ),
@@ -50,7 +50,7 @@ val s = suite("routing", [
         "weight": 2
       }
     ])
-    [
+    return [
       expect(adj["A"].length()).toBe(1),
       expect(adj["B"].length()).toBe(1)
     ]
@@ -63,7 +63,7 @@ val s = suite("routing", [
 
   test("reconstructPath follows prev pointers", () =>
     val prev: { String: String } = { "C": "B", "B": "A" }
-    [
+    return [
       expect(reconstructPath(prev, "A", "C")).toBe(["A", "B", "C"])
     ]
   ),
@@ -72,7 +72,7 @@ val s = suite("routing", [
   test("distance from source to itself is 0", () =>
     val adj = buildAdj([{ "from": "A", "to": "B", "weight": 5 }])
     val result = dijkstra(adj, "A", ["A", "B"])
-    [
+    return [
       expect(result["dist"]["A"]).toBe(0)
     ]
   ),
@@ -80,7 +80,7 @@ val s = suite("routing", [
   test("finds the direct edge weight", () =>
     val adj = buildAdj([{ "from": "A", "to": "B", "weight": 7 }])
     val result = dijkstra(adj, "A", ["A", "B"])
-    [
+    return [
       expect(result["dist"]["B"]).toBe(7)
     ]
   ),
@@ -104,7 +104,7 @@ val s = suite("routing", [
       }
     ])
     val result = dijkstra(adj, "A", ["A", "B", "C"])
-    [
+    return [
       expect(result["dist"]["B"]).toBe(3),
       expect(result["prev"]["B"]).toBe("C")
     ]
@@ -113,7 +113,7 @@ val s = suite("routing", [
   test("an unreachable node stays at the initial sentinel distance", () =>
     val adj = buildAdj([{ "from": "A", "to": "B", "weight": 1 }])
     val result = dijkstra(adj, "A", ["A", "B", "C"])
-    [
+    return [
       expect(result["dist"]["C"]).toBe(999999999)
     ]
   ),
@@ -121,7 +121,7 @@ val s = suite("routing", [
   test("a node absent from allNodes is still relaxed", () =>
     val adj = buildAdj([{ "from": "A", "to": "B", "weight": 4 }])
     val result = dijkstra(adj, "A", ["A"])
-    [
+    return [
       expect(result["dist"]["B"]).toBe(4),
       expect(result["prev"]["B"]).toBe("A")
     ]
@@ -129,20 +129,20 @@ val s = suite("routing", [
 
   // --- solve (fs-driven) ---
   test("reads the graph and solves the shortest A->E route", () =>
-    [
+    return [
       expect(solve("graph.json", "A", "E")).toBe({ "type": "ok", "path": ["A", "C", "B", "D", "E"], "distance": 14 })
     ]
   ),
 
   test("surfaces a read error as a tagged error result", () =>
-    [
+    return [
       expect(solve("missing.json", "A", "E")).toBe({ "type": "error", "message": "no such file: missing.json" })
     ]
   ),
 
   // "F" is in the graph but has no incoming edges, so it stays at the sentinel.
   test("reports no-path when the target is unreachable", () =>
-    [
+    return [
       expect(solve("graph.json", "A", "F")).toBe({ "type": "no-path" })
     ]
   )

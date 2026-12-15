@@ -67,6 +67,44 @@ left-associative.
 variable). Anything else is a compile error suggesting the explicit test (`s != ""`, `n != 0`). Lin has no
 truthiness.
 
+## ADR-050: `return`; only single-expression bodies return implicitly
+
+**Decision.** Lin has a `return` statement, modelled on JavaScript arrow functions.
+- A function body that starts on the `=>` line is an *expression body*: its one expression is the result, as before
+  (`x => x * 2`, `val sq = (n: Int32) => n * n`).
+- A body that starts on its own line, or is a multi-statement inline body, is a *block body*. It produces a value
+  only through `return expr`; a bare `return` returns `Null`. A block body that reaches its end returns `Null`, so
+  its last expression is just a statement. If the declared return type excludes `Null`, a reachable end is a
+  compile error ("missing `return`") at the end of the body.
+- `return` may appear anywhere in a block body, as a statement or as the body of an `if` branch / `match` arm that is
+  itself a statement, and in a `val`/`var` initialiser's branch. It returns from the innermost function, so inside a
+  lambda it leaves the lambda. After `if c then return …` the rest of the block is checked under `not c`, so
+  `if r is Error then return r` narrows `r`.
+- `return` is not an operand, may not appear at module level, and may not appear in an expression body. Statements
+  after a `return` on the same path are an unreachable-code warning.
+- `if`, `match` and blocks remain expressions: `val x = if c then 1 else 2` is unchanged, as are the arms of a
+  `match` used as a value. Only a function body's final value needs `return`.
+- The result type of a function is the union of its `return` types and, when the end is reachable, `Null`.
+- `lin migrate-return` rewrites code written before `return` existed.
+
+**Why.** The owner asked for the Node.js shape: implicit return for one-line closures, explicit `return` for
+everything else. Early return flattens the error-propagation idiom (`if r is Error then return r`) that otherwise
+needs a nested `match`, and it makes the value of a long block visible at the point it is produced.
+
+**Consistency choices.** (1) A body on its own line is a block body even when it is a single expression, as a JS
+`=> { x }` is; layout, not expression shape, decides. (2) A block body falling off its end is `Null` (JS
+`undefined`), not an error, unless the declared type forbids it. (3) `return` in an expression body is an error
+rather than a silently different meaning.
+
+**Implementation.** `return` is eliminated before type checking (COMPILER.md § `return` elimination): the statements
+after a branch that can fall through are moved into that branch, so every `return e` becomes the tail value of an
+`if`/`match` chain. Narrowing, tail-call detection, RC insertion, destination passing, Copy records and flat pairs
+see only the shapes they already handled.
+
+**Rejected.** Keeping implicit tail values for block bodies (two ways to return, and the missing-`return` error
+that motivates the rule would be impossible); non-local return out of a callback (would need unwinding through
+combinators); `return` as an operand (no JS precedent).
+
 ---
 
 # 2. Type system

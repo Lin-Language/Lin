@@ -44,7 +44,7 @@ val total = [1, 2, 3, 4].reduce(0, (sum, x) => sum + x)
 // 10
 
 val longest = ["cat", "elephant", "dog"].reduce("", (acc, word) =>
-  if word.length() > acc.length() then word else acc
+  return if word.length() > acc.length() then word else acc
 )
 // "elephant"
 ```
@@ -134,12 +134,12 @@ import { while } from "std/iter"
 
 [1, 2, -3, 4].while(x =>
   print(x)
-  x >= 0
+  return x >= 0
 )
 // prints 1, 2, -3 — the body runs on -3, then the predicate (x >= 0) is false, so it stops before 4
 ```
 
-The predicate *is* the loop body: each statement runs and the **final expression** is the boolean that decides whether to continue. Like the other combinators, it also receives the 0-based index as an optional second argument (`(x, i) => …`).
+The predicate *is* the loop body: each statement runs and the value you `return` is the boolean that decides whether to continue. Like the other combinators, it also receives the 0-based index as an optional second argument (`(x, i) => …`).
 
 **Condition-only** — `while(() => Boolean)` takes a zero-argument closure and loops **while it returns `true`**, with no underlying collection. This is the classic imperative `while (cond) { … }`, typically advancing a `var` until a data-dependent stop:
 
@@ -151,7 +151,7 @@ var n = 1
 while(() =>
   print(n)
   n = n * 2
-  n < 100
+  return n < 100
 )
 // prints 1 2 4 8 16 32 64
 ```

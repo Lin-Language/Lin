@@ -4,7 +4,7 @@ import { while } from "std/iter"
 
 export val solve = (grid: Int32[][]): Int32 =>
   val rows = grid.length()
-  if rows == 0 then
+  return if rows == 0 then
     -1
   else
     val cols = grid[0].length()
@@ -19,7 +19,7 @@ export val solve = (grid: Int32[][]): Int32 =>
       visited[0] = true
       var result = -1
       while(() =>
-        if head >= queue.length() then
+        return if head >= queue.length() then
           false
         else
           val item = queue[head]
@@ -35,7 +35,7 @@ export val solve = (grid: Int32[][]): Int32 =>
             val dcs = [0, 0, -1, 1]
             var di = 0
             while(() =>
-              if di >= 4 then
+              return if di >= 4 then
                 false
               else
                 val nr = r + drs[di]

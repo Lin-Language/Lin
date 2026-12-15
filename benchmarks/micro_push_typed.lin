@@ -9,6 +9,6 @@ val build = (n: Int32): Int64[] =>
     val v: Int64 = i
     push(xs, v)
   )
-  xs
+  return xs
 val xs = build(20000000)
 print(toString(length(xs)))

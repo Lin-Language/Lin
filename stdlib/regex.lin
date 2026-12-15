@@ -29,7 +29,7 @@ import foreign "lin-runtime"
 //          RE2 syntax — an unbalanced group, an unterminated class, or an unsupported
 //          backreference or lookaround construct.
 export val compile = (pattern: String): Regex | Error =>
-  lin_regex_compile(pattern)
+  return lin_regex_compile(pattern)
 
 // Test whether `re` matches anywhere within `s`. Cheapest operation; allocates no Match.
 // @param re  the compiled pattern.
@@ -37,21 +37,21 @@ export val compile = (pattern: String): Regex | Error =>
 // @returns true if there is a match anywhere in `s`.
 // @example matches("\\d+", "abc123")  // true
 export val isMatch = (re: Regex, s: String): Boolean =>
-  lin_regex_is_match(re, s)
+  return lin_regex_is_match(re, s)
 
 // Find the leftmost match of `re` in `s`.
 // @param re  the compiled pattern.
 // @param s   the subject string.
 // @returns the leftmost Match, or Null if there is no match.
 export val find = (re: Regex, s: String): Match | Null =>
-  lin_regex_find(re, s)
+  return lin_regex_find(re, s)
 
 // Find every non-overlapping match of `re` in `s`, left to right.
 // @param re  the compiled pattern.
 // @param s   the subject string.
 // @returns the matches in order, or an empty array if none.
 export val findAll = (re: Regex, s: String): Match[] =>
-  lin_regex_find_all(re, s)
+  return lin_regex_find_all(re, s)
 
 // Replace the first match of `re` in `s`.
 // @param re           the compiled pattern.
@@ -59,7 +59,7 @@ export val findAll = (re: Regex, s: String): Match[] =>
 // @param replacement  the replacement template ($1 / ${name} / $$ substitution).
 // @returns `s` with the first match replaced, or `s` unchanged if there is no match.
 export val replace = (re: Regex, s: String, replacement: String): String =>
-  lin_regex_replace(re, s, replacement, false)
+  return lin_regex_replace(re, s, replacement, false)
 
 // Replace every non-overlapping match of `re` in `s`.
 // @param re           the compiled pattern.
@@ -67,14 +67,14 @@ export val replace = (re: Regex, s: String, replacement: String): String =>
 // @param replacement  the replacement template ($1 / ${name} / $$ substitution).
 // @returns `s` with all matches replaced.
 export val replaceAll = (re: Regex, s: String, replacement: String): String =>
-  lin_regex_replace(re, s, replacement, true)
+  return lin_regex_replace(re, s, replacement, true)
 
 // Split `s` around each non-overlapping match of `re`.
 // @param re  the compiled pattern.
 // @param s   the subject string.
 // @returns the pieces between matches; the single-element array `[s]` if the pattern never matches.
 export val split = (re: Regex, s: String): String[] =>
-  lin_regex_split(re, s)
+  return lin_regex_split(re, s)
 
 // Compile `pattern` then test it against `s` in one call. Prefer `compile` + `isMatch` when
 // matching the same pattern many times.
@@ -83,7 +83,7 @@ export val split = (re: Regex, s: String): String[] =>
 // @returns true if `pattern` matches `s`, or the compile Error if `pattern` is invalid.
 export val matches = (pattern: String, s: String): Boolean | Error =>
   val re = compile(pattern)
-  if re is Error then
+  return if re is Error then
     re
   else
     isMatch(re, s)

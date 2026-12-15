@@ -13,13 +13,13 @@ val counts: { String: Int32 } = { "a": 1 }
 
 val s = suite("replace generic across modules", [
   test("test file call sees the mock", () =>
-    [
+    return [
       expect(counts.keys().length()).toBe(0)
     ]
   ),
 
   test("another module's call to the replaced generic sees the mock", () =>
-    [
+    return [
       expect(buildQuery(params)).toBe("")
     ]
   )

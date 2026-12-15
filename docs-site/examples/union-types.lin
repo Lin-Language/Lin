@@ -8,7 +8,7 @@ type Result<T, E> = { "type": "ok", "value": T } | { "type": "error", "error": E
 type User = { "name": String, "age": Int32 }
 
 val parseAge = (raw: String): Result<Int32, String> =>
-  if raw == "" then
+  return if raw == "" then
     { "type": "error", "error": "empty" }
   else
     { "type": "ok", "value": 42 }

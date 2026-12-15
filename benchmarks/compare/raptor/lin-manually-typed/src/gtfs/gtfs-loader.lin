@@ -34,7 +34,7 @@ type Row = { String: String }
 
 // A required column of a CSV row. A missing column reads as "" (it never happens in a consistent feed).
 val col = (row: Row, key: String): String =>
-  row[key] ?? ""
+  return row[key] ?? ""
 
 //
 // Returns trips, transfers, interchange time and calendars from a GTFS zip.
@@ -50,13 +50,13 @@ export val loadGtfs = (path: String): GtfsData =>
   val stops: StopIndex = {}
 
   val processZip = () =>
-    readStream(path)
+    return readStream(path)
       .gunzip()
       .entries()
       .for(e =>
         val file = e.header()["name"]
 
-        if file == "links.txt" then
+        return if file == "links.txt" then
           e
             .body()
             .recordRows({
@@ -202,7 +202,7 @@ export val loadGtfs = (path: String): GtfsData =>
 
   val timeOr = (row: Row, key: String, fallback: Time): Time =>
     val text = col(row, key)
-    if text == "" then fallback else text.parseTime()
+    return if text == "" then fallback else text.parseTime()
 
   // transfer_type 3 forbids a change and 5 requires re-boarding, which is what happens with no row at
   // all. 4 couples two trips, which is not a footpath and which this port does not model.
@@ -249,20 +249,22 @@ export val loadGtfs = (path: String): GtfsData =>
         }
       )
 
-    trips
+    return trips
       .map(t =>
-        {
+        return {
           ...t,
           "service": services[t["serviceId"]] ?? emptyService,
           "stopTimes": stopTimes[t["tripId"]] ?? []
         }
       )
-      .filter(t => t["stopTimes"].length() >= 2) // a trip that cannot be both boarded and alighted is of no use
+      .filter(
+        t => t["stopTimes"].length() >= 2 // a trip that cannot be both boarded and alighted is of no use
+      )
 
   processZip()
   val completeTrips: Trip[] = addCalendarsAndStopTimesToTrips()
 
-  [completeTrips, transfers, interchange, stops]
+  return [completeTrips, transfers, interchange, stops]
 
 type IncompleteTrip = Omit<Trip, "service">
 

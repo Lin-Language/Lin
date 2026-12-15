@@ -18,7 +18,7 @@ val s = suite("parser", [
   // --- Happy paths: AST shape ---
   test("parses a single number into a num node", () =>
     val ast = parse([num("42")])["value"]
-    [
+    return [
       expect(ast["kind"]).toBe("num"),
       expect(ast["value"]).toBe(42)
     ]
@@ -30,7 +30,7 @@ val s = suite("parser", [
       op("+"),
       num("2")
     ])["value"]
-    [
+    return [
       expect(ast["kind"]).toBe("binop"),
       expect(ast["op"]).toBe("+"),
       expect(ast["left"]["value"]).toBe(1),
@@ -48,7 +48,7 @@ val s = suite("parser", [
       op("*"),
       num("4")
     ])["value"]
-    [
+    return [
       expect(ast["op"]).toBe("+"),
       expect(ast["left"]["value"]).toBe(2),
       expect(ast["right"]["op"]).toBe("*")
@@ -64,7 +64,7 @@ val s = suite("parser", [
       op("-"),
       num("2")
     ])["value"]
-    [
+    return [
       expect(ast["op"]).toBe("-"),
       expect(ast["left"]["op"]).toBe("-"),
       expect(ast["right"]["value"]).toBe(2)
@@ -82,7 +82,7 @@ val s = suite("parser", [
       op("*"),
       num("4")
     ])["value"]
-    [
+    return [
       expect(ast["op"]).toBe("*"),
       expect(ast["left"]["op"]).toBe("+"),
       expect(ast["right"]["value"]).toBe(4)

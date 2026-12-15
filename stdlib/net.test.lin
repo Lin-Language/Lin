@@ -27,7 +27,7 @@ import { pid } from "std/process"
 // type-checks (a function-valued `val` is pre-scanned; ADR-024).
 val acceptWithRetry = (lis: Int32, tries: Int32): TcpPeer | Null | Error =>
   val acc = tcpAccept(lis)
-  if acc == null && tries > 0 then
+  return if acc == null && tries > 0 then
     sleep(2)
     acceptWithRetry(lis, tries - 1)
   else
@@ -37,7 +37,7 @@ val acceptWithRetry = (lis: Int32, tries: Int32): TcpPeer | Null | Error =>
 // concrete `Int32` the socket calls expect. The loopback binds below never fail, so the Error arm
 // is just a type-safe fallthrough that would fail the test's assertions rather than mask a bug.
 val unwrapFd = (r: Int32 | Error): Int32 =>
-  match r
+  return match r
     is Error => -1
     else => r
 // A socket bound by the test itself, with the port it holds.
@@ -48,7 +48,7 @@ val portBase = (): Int32 => 20000 + pid() % 30000
 // Bind a TCP listener on the first free port at or above `port` (bounded probe).
 val listenFree = (port: Int32, tries: Int32): Bound =>
   val r = tcpListen(port)
-  match r
+  return match r
     is Error =>
       if tries > 0 then
         listenFree(port + 1, tries - 1)
@@ -59,7 +59,7 @@ val listenFree = (port: Int32, tries: Int32): Bound =>
 // Bind a UDP socket on the first free port at or above `port` (bounded probe).
 val udpBindFree = (port: Int32, tries: Int32): Bound =>
   val r = udpBind(port)
-  match r
+  return match r
     is Error =>
       if tries > 0 then
         udpBindFree(port + 1, tries - 1)
@@ -75,7 +75,7 @@ val s = suite("std/net", [
   test("tcpConnect to a closed port returns an Error carrying a message", () =>
     // Port 1 on loopback is never listening, so the connect is refused.
     val r = tcpConnect("127.0.0.1", 1)
-    match r
+    return match r
       is Error => [expect(r["message"] != "").toBe(true)]
       else => [expect(false).toBe(true)]
   ),
@@ -89,7 +89,7 @@ val s = suite("std/net", [
     val lisAgain = tcpListen(l["port"])
     udpClose(first)
     tcpClose(lis)
-    [
+    return [
       expect(first >= 0).toBe(true),
       expect(lis >= 0).toBe(true),
       expect(again is Error).toBe(true),
@@ -112,7 +112,7 @@ val s = suite("std/net", [
     val negTcp = tcpSetNonblocking(-1, true)
     udpClose(sock)
     tcpClose(lis)
-    [
+    return [
       expect(sock >= 0).toBe(true),
       expect(lis >= 0).toBe(true),
       expect(okUdp == null).toBe(true),
@@ -126,7 +126,7 @@ val s = suite("std/net", [
 
   test("send / recv on a bad fd return an Error, not an Int32", () =>
     val buf: UInt8[] = [0, 0, 0, 0]
-    [
+    return [
       expect(tcpSend(-1, buf) is Error).toBe(true),
       expect(tcpRecv(-1, buf) is Error).toBe(true),
       expect(udpRecv(-1, buf) is Error).toBe(true),
@@ -140,7 +140,7 @@ val s = suite("std/net", [
       is Error => false
       else => true
     udpClose(unwrapFd(sock))
-    [
+    return [
       expect(ok).toBe(true)
     ]
   ),
@@ -151,7 +151,7 @@ val s = suite("std/net", [
     val empty: UInt8[] = [0, 0, 0, 0]
     val r = udpRecv(sock, empty)
     udpClose(sock)
-    [
+    return [
       expect(r == null).toBe(true)
     ]
   ),
@@ -173,7 +173,7 @@ val s = suite("std/net", [
     ]
     val res = udpRecvFrom(sock, buf)
     udpClose(sock)
-    match res
+    return match res
       is Datagram =>
         [
           expect(sent).toBe(3),
@@ -192,7 +192,7 @@ val s = suite("std/net", [
       is Error => false
       else => true
     tcpClose(unwrapFd(lis))
-    [
+    return [
       expect(ok).toBe(true)
     ]
   ),
@@ -202,7 +202,7 @@ val s = suite("std/net", [
     tcpSetNonblocking(lis, true)
     val acc = tcpAccept(lis)
     tcpClose(lis)
-    [
+    return [
       expect(acc == null).toBe(true)
     ]
   ),
@@ -213,7 +213,7 @@ val s = suite("std/net", [
     tcpSetNonblocking(lis, true)
     val cli = unwrapFd(tcpConnect("127.0.0.1", bound["port"]))
     val acc = acceptWithRetry(lis, 50)
-    match acc
+    return match acc
       is TcpPeer =>
         val srvFd = acc["fd"]
         val msg: UInt8[] = [65, 66, 67]

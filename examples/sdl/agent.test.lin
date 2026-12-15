@@ -12,25 +12,25 @@ val goal = vec2(3.0, 0.0)
 
 val s = suite("agent", [
   test("steps east toward a goal on the +x axis", () =>
-    [
+    return [
       expect(planStep({ "agent": vec2(0.0, 0.0), "goal": goal })).toBe(vec2(1.0, 0.0))
     ]
   ),
 
   test("steps diagonally toward a goal up and to the right", () =>
-    [
+    return [
       expect(planStep({ "agent": vec2(0.0, 0.0), "goal": vec2(5.0, 5.0) })).toBe(vec2(1.0, 1.0))
     ]
   ),
 
   test("steps down-left toward a goal behind and below", () =>
-    [
+    return [
       expect(planStep({ "agent": vec2(5.0, 5.0), "goal": vec2(0.0, 0.0) })).toBe(vec2(4.0, 4.0))
     ]
   ),
 
   test("holds position once it has arrived at the goal", () =>
-    [
+    return [
       expect(planStep({ "agent": vec2(3.0, 0.0), "goal": goal })).toBe(vec2(3.0, 0.0))
     ]
   ),
@@ -45,7 +45,7 @@ val s = suite("agent", [
     val a2 = planStep({ "agent": a1, "goal": goal })
     val a3 = planStep({ "agent": a2, "goal": goal })
     val a4 = planStep({ "agent": a3, "goal": goal })
-    [
+    return [
       expect(a3).toBe(vec2(3.0, 0.0)),
       expect(a4).toBe(vec2(3.0, 0.0))
     ]

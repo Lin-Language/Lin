@@ -8,31 +8,31 @@ type N = { "x": Int32, "tag": String | Null }
 
 val mkCounter = (): () => P =>
   var c: P = { "x": 0, "name": "ctr" }
-  () =>
+  return () =>
     c = { "x": c["x"] + 1, "name": c["name"] }
-    c
+    return c
 
 val mkAcc = (init: N | Null): (N) => N | Null =>
   var cur: N | Null = init
-  (n: N) =>
+  return (n: N) =>
     val prev = cur
     cur = n
-    prev
+    return prev
 
 val compose = <A, B, C>(f: (A) => B, g: (B) => C): (A) => C =>
-  (a: A) => g(f(a))
+  return (a: A) => g(f(a))
 
 val twice = <T>(f: (T) => T): (T) => T =>
-  (t: T) => f(f(t))
+  return (t: T) => f(f(t))
 
 val mkAdders = (): ((P) => P)[] =>
-  [1, 2, 3].map(k => (p: P) => { "x": p["x"] + k, "name": p["name"] })
+  return [1, 2, 3].map(k => (p: P) => { "x": p["x"] + k, "name": p["name"] })
 
 val capArr = (): () => P[] =>
   val xs: P[] = [{ "x": 1, "name": "a" }]
-  () =>
+  return () =>
     xs.push({ "x": length(xs) + 1, "name": "z" })
-    xs
+    return xs
 
 val body = (i: Int32): Null =>
   val c = mkCounter()
@@ -66,12 +66,12 @@ val body = (i: Int32): Null =>
   while(() =>
     parts.push({ "x": i2, "tag": if i2 % 2 == 0 then "e" else null })
     i2 = i2 + 1
-    i2 < 4
+    return i2 < 4
   )
   print("while ${toString(parts)}")
   val nested = (n: Int32): () => () => N =>
     val base: N = { "x": n, "tag": "n${n}" }
-    () => () => base
+    return () => () => base
   val nn = nested(5)()()
   nn["x"] = 6
   print("nested ${toString(nn)}")

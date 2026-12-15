@@ -10,7 +10,7 @@ export val testConfig: Config = {
 }
 
 export val makeReq = (path: String): Request =>
-  {
+  return {
     "method": "GET",
     "path": path,
     "query": "",

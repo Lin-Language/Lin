@@ -25,7 +25,7 @@ export type CsvOptions = { "delimiter": String | Null, "trim": Boolean | Null, "
 // We read the delimiter's first byte once (validated to be a single ASCII byte that is not `"`/CR/LF).
 val optDelimByte = (opts: CsvOptions): Int32 =>
   val d = opts["delimiter"]
-  if d == null then
+  return if d == null then
     44 // ','
   else
     byteAt(d, 0)
@@ -34,46 +34,36 @@ val optDelimByte = (opts: CsvOptions): Int32 =>
 // ASCII codepoint is exactly one UTF-8 byte, so a 1-byte length is the single-ASCII-codepoint test.
 val optDelimInvalid = (opts: CsvOptions): Boolean =>
   val d = opts["delimiter"]
-  if d == null then
-    false
-  else
-    val n = lengthBytes(d)
-    val b0 = byteAt(d, 0)
-    n != 1 || b0 == QUOTE || b0 == CR || b0 == LF
+  if d == null then return false
+  val n = lengthBytes(d)
+  val b0 = byteAt(d, 0)
+  return n != 1 || b0 == QUOTE || b0 == CR || b0 == LF
 
 val optTrim = (opts: CsvOptions): Boolean =>
-  opts["trim"] == true
+  return opts["trim"] == true
 
 // Advance `start` past leading ASCII space (32) / tab (9), stopping at `end`. Tail-recursive
 // (TCO'd to a byte loop) — no throwaway range array (the old `range(0,n).while` allocated a
 // length-n Int32 array per trimmed field).
 val trimStart = (s: String, start: Int32, end: Int32): Int32 =>
-  if start < end then
-    val b = byteAt(s, start)
-    if b == 32 || b == 9 then
-      trimStart(s, start + 1, end)
-    else
-      start
-  else
-    start
+  if start >= end then return start
+  val b = byteAt(s, start)
+  if b == 32 || b == 9 then return trimStart(s, start + 1, end)
+  return start
 
 // Retract `end` past trailing ASCII space / tab, stopping at `start`. Tail-recursive (TCO'd).
 val trimEnd = (s: String, start: Int32, end: Int32): Int32 =>
-  if end > start then
-    val b = byteAt(s, end - 1)
-    if b == 32 || b == 9 then
-      trimEnd(s, start, end - 1)
-    else
-      end
-  else
-    end
+  if end <= start then return end
+  val b = byteAt(s, end - 1)
+  if b == 32 || b == 9 then return trimEnd(s, start, end - 1)
+  return end
 
 // Trim leading/trailing ASCII space (32) and tab (9) from an unquoted field. Byte-scanned.
 val trimAsciiWs = (s: String): String =>
   val n = lengthBytes(s)
   val start = trimStart(s, 0, n)
   val end = trimEnd(s, start, n)
-  substringBytes(s, start, end)
+  return substringBytes(s, start, end)
 
 // ── the field scanner ────────────────────────────────────────────────────────
 // Parse one field starting at byte `pos`. Returns a cursor object (always this one shape):
@@ -88,7 +78,7 @@ val trimAsciiWs = (s: String): String =>
 // materialised a length-n Int32 array on EVERY field, making `parse` O(N²) in allocation.
 val scanQuotedSpans = (s: String, n: Int32, i: Int32, segStart: Int32, parts: String[]): { "pos": Int32, "ok": Boolean } =>
   val b = byteAt(s, i)
-  if b == -1 then
+  return if b == -1 then
     // EOF inside a quoted field -> unterminated quote.
     {
       "pos": n,
@@ -116,7 +106,7 @@ val scanQuotedSpans = (s: String, n: Int32, i: Int32, segStart: Int32, parts: St
 // field).
 val scanUnquoted = (s: String, n: Int32, i: Int32, delim: Int32): { "pos": Int32, "ok": Boolean } =>
   val b = byteAt(s, i)
-  if b == -1 || b == delim || b == CR || b == LF then
+  return if b == -1 || b == delim || b == CR || b == LF then
     {
       "pos": i,
       "ok": true
@@ -131,7 +121,7 @@ val scanUnquoted = (s: String, n: Int32, i: Int32, delim: Int32): { "pos": Int32
 
 val scanField = (s: String, n: Int32, start: Int32, delim: Int32, trim: Boolean): { "value": String, "pos": Int32, "ok": Boolean } =>
   val first = byteAt(s, start)
-  if first == QUOTE then
+  return if first == QUOTE then
     // Quoted field: accumulate spans between escaped quotes and join them, so the common
     // (no-escape) case is a single slice.
     val parts: String[] = []
@@ -163,7 +153,7 @@ val scanField = (s: String, n: Int32, start: Int32, delim: Int32, trim: Boolean)
 // `range(0,n+1).while` allocated a length-n Int32 array per record).
 val scanRecordFields = (s: String, n: Int32, pos: Int32, delim: Int32, trim: Boolean, fields: String[]): { "pos": Int32, "ok": Boolean } =>
   val cur = scanField(s, n, pos, delim, trim)
-  if cur["ok"] != true then
+  return if cur["ok"] != true then
     {
       "pos": pos,
       "ok": false
@@ -196,7 +186,7 @@ val scanRecordFields = (s: String, n: Int32, pos: Int32, delim: Int32, trim: Boo
 val scanRecord = (s: String, n: Int32, start: Int32, delim: Int32, trim: Boolean): { "fields": String[], "pos": Int32, "ok": Boolean } =>
   val fields: String[] = []
   val res = scanRecordFields(s, n, start, delim, trim, fields)
-  {
+  return {
     "fields": fields,
     "pos": res["pos"],
     "ok": res["ok"]
@@ -213,7 +203,7 @@ val scanRecord = (s: String, n: Int32, start: Int32, delim: Int32, trim: Boolean
 // the captured-`.for` form is used in `mapRecords` below. Regression guards live in
 // crates/lin/tests/integration.rs.)
 val scanRows = (rows: String[][], s: String, n: Int32, pos: Int32, delim: Int32, trim: Boolean): { "rows": String[][], "pos": Int32, "ok": Boolean } =>
-  if pos >= n then
+  return if pos >= n then
     {
       "rows": rows,
       "pos": pos,
@@ -242,7 +232,7 @@ val scanRows = (rows: String[][], s: String, n: Int32, pos: Int32, delim: Int32,
 //          unterminated quoted field or a stray quote).
 // @example parse("a,b\n1,2")  // [["a", "b"], ["1", "2"]]
 export val parse = (s: String, opts: CsvOptions = {}): String[][] | Error =>
-  if optDelimInvalid(opts) then
+  return if optDelimInvalid(opts) then
     {
       "type": "error",
       "message": "csv: delimiter must be a single character that is not '\"', CR, or LF"
@@ -273,7 +263,7 @@ val rowToRecord = (header: String[], row: String[]): { String: String } =>
   range(0, hlen).for(i =>
     if i < rlen then rec[header[i]] = row[i]
   )
-  rec
+  return rec
 
 // Map data rows `parsed[i..]` to records, pushing each onto the `records` accumulator. `parsed`/
 // `header` are typed (`String[][]`/`String[]`); `parsed[k]` is a `String[]` fed straight to
@@ -291,7 +281,7 @@ val mapRecords = (records: { String: String }[], parsed: String[][], header: Str
 //          if the underlying parse fails.
 export val parseWithHeader = (s: String, opts: CsvOptions = {}): { String: String }[] | Error =>
   val parsed = parse(s, opts)
-  match parsed
+  return match parsed
     is Error =>
       { "type": "error", "message": "${parsed["message"]}" }
     else =>
@@ -314,11 +304,11 @@ val needsQuote = (field: String, delim: Int32): Boolean =>
     val b = byteAt(field, i)
     if b == delim || b == QUOTE || b == CR || b == LF then special = true
   )
-  special
+  return special
 
 // Render one field: quote-iff-special, doubling any embedded `"`.
 val renderField = (field: String, delim: Int32): String =>
-  if needsQuote(field, delim) then
+  return if needsQuote(field, delim) then
     val n = lengthBytes(field)
     val parts: String[] = []
     push(parts, "\"")
@@ -337,12 +327,12 @@ val renderField = (field: String, delim: Int32): String =>
 
 val delimString = (opts: CsvOptions): String =>
   val d = opts["delimiter"]
-  if d == null then "," else d
+  return if d == null then "," else d
 
 // Render one positional row (a `String[]`) as a delimited CSV line, via `map`+`join`.
 val renderRow = (row: String[], delim: Int32, sep: String): String =>
   val cells: String[] = row.map(field => renderField(field, delim))
-  join(cells, sep)
+  return join(cells, sep)
 
 // Serialize positional rows to a CSV document. A field is quoted only when it contains the
 // delimiter, a `"`, a CR, or an LF (embedded `"` is doubled); rows are LF-terminated.
@@ -352,7 +342,7 @@ val renderRow = (row: String[], delim: Int32, sep: String): String =>
 export val stringify = (csvRows: String[][], opts: CsvOptions = {}): String =>
   val delim = optDelimByte(opts)
   val sep = delimString(opts)
-  if length(csvRows) == 0 then
+  return if length(csvRows) == 0 then
     ""
   else
     val lines: String[] = csvRows.map(row => renderRow(row, delim, sep))
@@ -366,7 +356,7 @@ export val stringify = (csvRows: String[][], opts: CsvOptions = {}): String =>
 // order is deterministic but follows the map's key-iteration order. The union-of-keys property,
 // missing-column-as-empty-field, and parse∘stringify round-trip all still hold.
 val collectKeys = (records: { String: String }[], header: String[], seen: { String: Boolean }, i: Int32, total: Int32): Null =>
-  if i >= total then
+  return if i >= total then
     null
   else
     val ks = keys(records[i])
@@ -374,7 +364,7 @@ val collectKeys = (records: { String: String }[], header: String[], seen: { Stri
     collectKeys(records, header, seen, i + 1, total)
 
 val addNewKeys = (ks: String[], header: String[], seen: { String: Boolean }, j: Int32, kn: Int32): Null =>
-  if j >= kn then
+  return if j >= kn then
     null
   else
     val k = ks[j]
@@ -386,14 +376,14 @@ val addNewKeys = (ks: String[], header: String[], seen: { String: Boolean }, j: 
 // Build the positional row for one record over the resolved `header` (missing key -> ""). Returns a
 // fresh `String[]` via `map` (no captured push).
 val recordRow = (rec: { String: String }, header: String[]): String[] =>
-  header.map(k =>
+  return header.map(k =>
     val v = rec[k]
-    if v == null then "" else "${v}"
+    return if v == null then "" else "${v}"
   )
 
 // Append each record's positional row to `csvRows` (threaded as a parameter).
 val appendRecordRows = (records: { String: String }[], header: String[], csvRows: String[][], i: Int32, total: Int32): Null =>
-  if i >= total then
+  return if i >= total then
     null
   else
     push(csvRows, recordRow(records[i], header))
@@ -407,7 +397,7 @@ val appendRecordRows = (records: { String: String }[], header: String[], csvRows
 //          record map's key-iteration order — deterministic, but not necessarily first-seen.
 export val stringifyRecords = (records: { String: String }[], opts: CsvOptions = {}): String =>
   val total = length(records)
-  if total == 0 then
+  return if total == 0 then
     ""
   else
     // Header = union of all keys across all records, in first-seen order.
@@ -435,7 +425,7 @@ import foreign "lin-runtime"
 // @param opts  accepts `{ delimiter, trim }`; the delimiter defaults to ",".
 // @returns a `Stream<String[]>` of rows.
 export val rows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<String[]> =>
-  lin_stream_csv_rows(src, optDelimByte(opts))
+  return lin_stream_csv_rows(src, optDelimByte(opts))
 
 import foreign "lin-runtime"
   val lin_stream_csv_records: (Stream, Int32) => Stream<{ String: String }>
@@ -453,7 +443,7 @@ import foreign "lin-runtime"
 // @returns a `Stream` yielding `{ String: String }` records.
 export val recordRows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<{ String: String }> =>
   val cols = opts["columns"]
-  if cols != null && length(cols) > 0 then
+  return if cols != null && length(cols) > 0 then
     lin_stream_csv_records_projected(src, optDelimByte(opts), cols)
   else
     lin_stream_csv_records(src, optDelimByte(opts))

@@ -6,9 +6,9 @@ import { for, range } from "std/iter"
 val build = (n: Int32): Int64[] =>
   val xs: Int64[] = []
   range(0, n).for(i => push(xs, i))
-  xs
+  return xs
 val sumRec = (a: Int64[], i: Int32, acc: Int64): Int64 =>
-  if i >= length(a) then
+  return if i >= length(a) then
     acc
   else
     sumRec(a, i + 1, acc + a[i])

@@ -26,23 +26,23 @@ val DIGIT_0 = 48
 val DIGIT_9 = 57
 
 val isDigit = (c: Int32): Boolean =>
-  c >= DIGIT_0 && c <= DIGIT_9
+  return c >= DIGIT_0 && c <= DIGIT_9
 
 val isSpace = (c: Int32): Boolean =>
-  c == SPACE || c == TAB || c == NEWLINE || c == CARRIAGE_RETURN
+  return c == SPACE || c == TAB || c == NEWLINE || c == CARRIAGE_RETURN
 
 val isOperator = (c: Int32): Boolean =>
-  c == PLUS || c == MINUS || c == STAR || c == SLASH
+  return c == PLUS || c == MINUS || c == STAR || c == SLASH
 
 // End index (one past the last digit) of the number run starting at `start`.
 val numberEnd = (src: String, start: Int32): Int32 =>
-  range(start, src.length()).find(j => !isDigit(src.charCode(j))) ?? src.length()
+  return range(start, src.length()).find(j => !isDigit(src.charCode(j))) ?? src.length()
 
 // Lexes the character (or number run) at `i`, appending any token to `tokens`,
 // and returns the index of the next unread character.
 val lexAt = (src: String, i: Int32, tokens: Token[]): Int32 =>
   val c = src.charCode(i)
-  if isSpace(c) then
+  return if isSpace(c) then
     i + 1
   else if isDigit(c) then
     val end = numberEnd(src, i)
@@ -64,10 +64,10 @@ export val tokenize = (src: String): Token[] =>
   val tokens: Token[] = []
   var i = 0
   while(() =>
-    if i < src.length() then
+    return if i < src.length() then
       i = lexAt(src, i, tokens)
       true
     else
       false
   )
-  tokens
+  return tokens

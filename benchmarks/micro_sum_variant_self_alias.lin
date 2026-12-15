@@ -9,7 +9,7 @@ type B = { "k": "b", "x": Int64, "c": B | Null }
 type E = A | B
 val chain = (n: Int64, acc: B | Null): B | Null => if n == 0 then acc else chain(n - 1, { "k": "b", "x": n, "c": acc })
 val mk = (i: Int64): E =>
-  if i % 7 == 0 then
+  return if i % 7 == 0 then
     { "k": "a", "v": i }
   else
     {
@@ -18,11 +18,11 @@ val mk = (i: Int64): E =>
       "c": chain(3, null)
     }
 val walk = (b: B | Null, acc: Int64): Int64 =>
-  match b
+  return match b
     is B => walk(b["c"], acc + b["x"])
     else => acc
 val tot = (e: E): Int64 =>
-  match e
+  return match e
     is A => e["v"]
     is B => walk(e["c"], e["x"])
 var total: Int64 = 0

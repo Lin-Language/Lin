@@ -56,14 +56,14 @@ export val toIso = (ms: Int64): String => lin_time_to_iso(ms)
 // @returns the formatted string.
 // @example format(now(), "%Y-%m-%d")   // "2025-05-27"
 export val format = (ms: Int64, pattern: String): String =>
-  lin_time_format(ms, pattern)
+  return lin_time_format(ms, pattern)
 
 // Parse an ISO 8601 date/datetime string to a Unix-millisecond timestamp.
 // @param s  the ISO 8601 string to parse.
 // @returns the timestamp in Unix milliseconds, or an Error if `s` is not valid ISO 8601.
 // @example fromIso("2024-01-15T10:30:00Z")   // 1705313400000
 export val fromIso = (s: String): Int64 | Error =>
-  lin_time_from_iso(s)
+  return lin_time_from_iso(s)
 
 // Parse a date string against a strftime-style pattern to a Unix-millisecond timestamp (UTC).
 // @param s  the string to parse.
@@ -71,4 +71,4 @@ export val fromIso = (s: String): Int64 | Error =>
 // @returns the timestamp in Unix milliseconds, or an Error if `s` does not match `pattern`.
 // @example parse("2024-01-15", "%Y-%m-%d")   // 1705276800000
 export val parse = (s: String, pattern: String): Int64 | Error =>
-  lin_time_parse(s, pattern)
+  return lin_time_parse(s, pattern)

@@ -25,7 +25,7 @@ import foreign "lin-runtime"
 // @example jq({ "users": [{ "name": "Ada" }] }, ".users[] | .name")  // ["Ada"]
 // @example jq({ "xs": [1, 2, 3] }, ".xs | add")                      // [6]
 export val jq = (input: AnyVal, filter: String): AnyVal | Error =>
-  lin_jq_query(input, filter)
+  return lin_jq_query(input, filter)
 
 // Run a jq filter and return only its first result.
 // @param input   the AnyVal value to query.
@@ -35,7 +35,7 @@ export val jq = (input: AnyVal, filter: String): AnyVal | Error =>
 // @example jqFirst({ "users": [{ "name": "Ada" }] }, ".users[0].name")  // "Ada"
 export val jqFirst = (input: AnyVal, filter: String): AnyVal | Error =>
   val result = lin_jq_query(input, filter)
-  if result["type"] == "error" then
+  return if result["type"] == "error" then
     result
   else if length(result) == 0 then
     null

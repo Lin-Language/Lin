@@ -68,7 +68,7 @@ export val pow = (a: BigInt, e: Int64): BigInt | Error => lin_bignum_pow(a, e)
 // Modular exponentiation `base ** exp mod modulus` (single fused op for crypto-sized values).
 // @returns the result, or an `Error` if `modulus` is zero or `exp` is negative.
 export val modPow = (base: BigInt, exp: BigInt, modulus: BigInt): BigInt | Error =>
-  lin_bignum_modpow(base, exp, modulus)
+  return lin_bignum_modpow(base, exp, modulus)
 // Negation. @returns `-a`.
 export val neg = (a: BigInt): BigInt => lin_bignum_neg(a)
 // Absolute value. @returns `|a|`.

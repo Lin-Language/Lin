@@ -22,26 +22,26 @@ fn test_fmt_preserves_blank_line_between_leading_comments() {
     // runs collapse to one) — so a module-header comment block stays visually separated from the
     // doc comment of the first declaration, instead of being glued into one block. This is what
     // lets the docs generator tell the page intro apart from the first function's doc.
-    let src = "// module header line 1\n// module header line 2\n\n// doc for foo\nval foo = (n: Int32): Int32 =>\n  n + 1\n";
+    let src = "// module header line 1\n// module header line 2\n\n// doc for foo\nval foo = (n: Int32): Int32 =>\n  return n + 1\n";
     let out = fmt(src);
     assert_eq!(out, src, "blank line between leading comments must be preserved");
     // Idempotent.
     assert_eq!(fmt(&out), out, "formatter not idempotent");
 
     // A run of 2+ blank lines between comments collapses to exactly one.
-    let runs = "// a\n\n\n\n// b\nval x = (): Int32 =>\n  1\n";
-    let collapsed = "// a\n\n// b\nval x = (): Int32 =>\n  1\n";
+    let runs = "// a\n\n\n\n// b\nval x = (): Int32 =>\n  return 1\n";
+    let collapsed = "// a\n\n// b\nval x = (): Int32 =>\n  return 1\n";
     assert_eq!(fmt(runs), collapsed, "blank-line run must collapse to one");
 
     // No blank between comments stays no blank (the common doc-comment-on-its-decl case).
-    let glued = "// header\n// doc\nval y = (): Int32 =>\n  2\n";
+    let glued = "// header\n// doc\nval y = (): Int32 =>\n  return 2\n";
     assert_eq!(fmt(glued), glued, "adjacent comments must stay adjacent");
 
     // A blank between the LAST leading comment and the declaration itself is also preserved — this
     // is the module-header-runs-straight-into-the-first-`export` case (no comment between). It lets
     // the docs generator separate the page intro from the first declaration cleanly.
-    let hdr = "// module header\nval z = (): Int32 =>\n  3\n";
-    let hdr_sep = "// module header\n\nval z = (): Int32 =>\n  3\n";
+    let hdr = "// module header\nval z = (): Int32 =>\n  return 3\n";
+    let hdr_sep = "// module header\n\nval z = (): Int32 =>\n  return 3\n";
     assert_eq!(fmt(hdr_sep), hdr_sep, "blank between header and decl must be preserved");
     assert_eq!(fmt(&fmt(hdr_sep)), hdr_sep, "header/decl blank must be idempotent");
     // ...but a doc comment with NO blank still hugs its declaration (the overwhelmingly common case).
@@ -124,8 +124,8 @@ fn test_fmt_implicit_else_null_omitted() {
         "val f = (d: Int32): Null =>\n  if d < INF then total = total + d"
     );
     assert_eq!(
-        fmt("val g = (d: Int32): Null =>\n  if d < INF then total = total + d else null\n").trim(),
-        "val g = (d: Int32): Null =>\n  if d < INF then total = total + d else null"
+        fmt("val g = (d: Int32): Null =>\n  return if d < INF then total = total + d else null\n").trim(),
+        "val g = (d: Int32): Null =>\n  return if d < INF then total = total + d else null"
     );
     // The `if` as the TAIL of a multi-statement lambda body is also statement position — an
     // implicit null else there is dropped too (regression: it came back when the body is a block).
@@ -168,7 +168,7 @@ fn test_fmt_else_if_block_branch_comment_preserved_once() {
     // emitted it), compounding each pass. It must appear exactly once and be idempotent.
     let src = "\
 val f = (n: Int32): Int32 =>
-  if n == 0 then
+  return if n == 0 then
     1
   else if n == 1 then
     // first branch comment
@@ -205,9 +205,9 @@ fn test_fmt_array_element_trailing_comment() {
 fn test_fmt_comments_inside_type_and_object_literals_stay_with_fields() {
     // #288: comments inside a multi-line type body / object literal used to be moved after the
     // closing brace (and the type collapsed to one line). They now stay next to their field.
-    let src = "export type Route = {\n  // where it starts\n  \"base\": Int32,   // offset into the global array\n  \"count\": Int32   // number of items\n}\n\nexport val mk = (id: Int32) =>\n  {\n    \"id\": id, // the id\n    // explain why the name is derived\n    \"name\": \"n${id}\"\n  }\n";
+    let src = "export type Route = {\n  // where it starts\n  \"base\": Int32,   // offset into the global array\n  \"count\": Int32   // number of items\n}\n\nexport val mk = (id: Int32) =>\n  return {\n    \"id\": id, // the id\n    // explain why the name is derived\n    \"name\": \"n${id}\"\n  }\n";
     let out = fmt(src);
-    let want = "export type Route = {\n  // where it starts\n  \"base\": Int32, // offset into the global array\n  \"count\": Int32 // number of items\n}\n\nexport val mk = (id: Int32) =>\n  {\n    \"id\": id, // the id\n    // explain why the name is derived\n    \"name\": \"n${id}\"\n  }\n";
+    let want = "export type Route = {\n  // where it starts\n  \"base\": Int32, // offset into the global array\n  \"count\": Int32 // number of items\n}\n\nexport val mk = (id: Int32) =>\n  return {\n    \"id\": id, // the id\n    // explain why the name is derived\n    \"name\": \"n${id}\"\n  }\n";
     assert_eq!(out, want, "comments detached or moved:\n{}", out);
     assert_eq!(out, fmt(&out), "not idempotent:\n{}", out);
 }
@@ -318,8 +318,8 @@ fn test_fmt_preserves_radix_literals() {
     assert_eq!(fmt("val n = -0x10\n").trim(), "val n = -0x10");
     // The motivating case: hex preserved AND the author's grouping parens preserved.
     assert_eq!(
-        fmt("val packNibbles = (high: Int32, low: Int32): Int32 =>\n  (high << 4) | (low & 0x0F)\n").trim(),
-        "val packNibbles = (high: Int32, low: Int32): Int32 =>\n  (high << 4) | (low & 0x0F)"
+        fmt("val packNibbles = (high: Int32, low: Int32): Int32 =>\n  return (high << 4) | (low & 0x0F)\n").trim(),
+        "val packNibbles = (high: Int32, low: Int32): Int32 =>\n  return (high << 4) | (low & 0x0F)"
     );
     // Idempotent.
     assert_eq!(fmt("val m = 0x0F\n"), fmt(&fmt("val m = 0x0F\n")));
@@ -397,7 +397,7 @@ type Point = { "x": Int32, "y": Int32 }
 val add = (a: Int32, b: Int32): Int32 => a + b
 
 val describe = (n: Int32): String =>
-  match n
+  return match n
     has Int32 when n > 0 => "positive"
     has Int32 when n < 0 => "negative"
     else => "zero"
@@ -438,7 +438,7 @@ val x = 1
 val f = (n: Int32): Int32 =>
   // in-block leading comment
   val y = n + 1
-  y
+  return y
 "#;
     let out = fmt(source);
     assert!(out.contains("// top-level leading comment\nval x = 1"), "top-level leading comment lost or misplaced:\n{}", out);
@@ -464,7 +464,7 @@ fn test_fmt_else_if_chain_stays_flat() {
     // A flat `else if` chain must NOT nest one indent level deeper per arm (no
     // `else { if … else { if … } }` staircase). Each `else if` sits at the `if` indent.
     // The branch values are long enough that the chain cannot collapse to one inline line.
-    let source = "val f = (kind: Int32): Int32 =>\n  if kind == 1 then 1000000 + 1000000\n  else if kind == 2 then 2000000 + 2000000\n  else if kind == 3 then 3000000 + 3000000\n  else 9000000 + 9000000\n";
+    let source = "val f = (kind: Int32): Int32 =>\n  return if kind == 1 then 1000000 + 1000000\n  else if kind == 2 then 2000000 + 2000000\n  else if kind == 3 then 3000000 + 3000000\n  else 9000000 + 9000000\n";
     let out = fmt(source);
     assert!(out.contains("\n  else if kind == 2 then"), "else-if not flat:\n{}", out);
     assert!(out.contains("\n  else if kind == 3 then"), "else-if not flat:\n{}", out);
@@ -477,7 +477,7 @@ fn test_fmt_else_if_chain_stays_flat() {
 fn test_fmt_preserves_inline_branch_comments() {
     // Trailing comments on each arm of a one-line `if/else if` chain must stay attached
     // to their branch body when the chain is re-rendered in block form.
-    let source = "val f = (k: Int32): Int32 =>\n  if k == 1 then 10 // one\n  else if k == 2 then 20 // two\n  else 0 // other\n";
+    let source = "val f = (k: Int32): Int32 =>\n  return if k == 1 then 10 // one\n  else if k == 2 then 20 // two\n  else 0 // other\n";
     let out = fmt(source);
     assert!(out.contains("10 // one"), "then-branch comment lost:\n{}", out);
     assert!(out.contains("20 // two"), "else-if-branch comment lost:\n{}", out);
@@ -498,7 +498,7 @@ val total = 10 // trailing on a val
 val classify = (n: Int32): String =>
   // explain the branch below
   val label = if n > 0 then "pos" else "nonpos"
-  label // trailing inside a block
+  return label // trailing inside a block
 "#;
     let pass1 = fmt(source);
     let pass2 = fmt(&pass1);
@@ -594,21 +594,20 @@ fn test_fmt_rule5b_fully_split_args() {
     // Rule 5b: when a NON-last arg is a multiline lambda, fully split the arg list —
     // open paren, each arg on its own line at child indent, multiline lambda renders
     // `param =>` then body indented, close paren on its own line.
-    let source = "var total = 0\nval acc = worker(n =>\n  total = total + n\n  total, () => null)\n";
+    let source = "var total = 0\nval acc = worker(n =>\n  total = total + n\n  return total, () => null)\n";
     let out = fmt(source);
-    let expected = "val acc = worker(\n  n =>\n    total = total + n\n    total,\n  () => null\n)";
+    let expected = "val acc = worker(\n  n =>\n    total = total + n\n    return total,\n  () => null\n)";
     assert!(out.contains(expected), "Rule 5b fully-split layout wrong:\n{}", out);
     assert_eq!(out, fmt(&out), "Rule 5b not idempotent:\n{}", out);
 }
 
 #[test]
 fn test_fmt_rule6_comment_hoist() {
-    // Rule 6: a comment between a lambda's `=>` and its array/object body is hoisted to be
-    // a leading comment of the enclosing statement, and `() => [` collapses to one line.
-    let source = "import { test, expect, toBe, tokenize } from \"std/test\"\ntest(\"tokenizes each arithmetic operator\", () =>\n  // --- Operators ---\n  [\n    expect(tokenize(\"+\")[0][\"kind\"]).toBe(\"op\"),\n    expect(tokenize(\"-\")[0][\"kind\"]).toBe(\"op\")\n  ])\n";
+    // A comment between a lambda's `=>` and its `return [` body stays with that statement of the
+    // block body (a body on its own line is a block, so nothing collapses onto the `=>` line).
+    let source = "import { test, expect, toBe, tokenize } from \"std/test\"\ntest(\"tokenizes each arithmetic operator\", () =>\n  // --- Operators ---\n  return [\n    expect(tokenize(\"+\")[0][\"kind\"]).toBe(\"op\"),\n    expect(tokenize(\"-\")[0][\"kind\"]).toBe(\"op\")\n  ])\n";
     let out = fmt(source);
-    assert!(out.contains("// --- Operators ---\ntest("), "Rule 6 comment not hoisted above statement:\n{}", out);
-    assert!(out.contains("() => [\n"), "Rule 6 `() => [` not collapsed:\n{}", out);
+    assert!(out.contains("// --- Operators ---\n  return ["), "Rule 6 comment lost its statement:\n{}", out);
     assert_eq!(out.matches("//").count(), 1, "Rule 6 comment count changed:\n{}", out);
     assert_eq!(out, fmt(&out), "Rule 6 not idempotent:\n{}", out);
 }
@@ -618,9 +617,9 @@ fn test_fmt_rulei_iii_test_array_full_target() {
     // Full target for the three test-suite-array rules combined: comment hoisted above the
     // first test (Rule ii), closing `)` on its own line (Rule i), and a blank line between the
     // two consecutive `test(...)` elements (Rule iii). The short second test stays inline.
-    let source = "import { test, expect, toBe, suite } from \"std/test\"\nval s = suite(\"bits\", [\n  test(\"plain bitwise operators\", () =>\n    // --- Plain bitwise operators ---\n    [\n      expect(12 & 10).toBe(8),\n      expect(12 | 10).toBe(14),\n      expect(255 >> 4).toBe(15)\n    ]),\n  test(\"UInt8 flat array holds 0..255 unboxed\", () => [expect(1).toBe(1)])\n])\n";
+    let source = "import { test, expect, toBe, suite } from \"std/test\"\nval s = suite(\"bits\", [\n  test(\"plain bitwise operators\", () =>\n    // --- Plain bitwise operators ---\n    return [\n      expect(12 & 10).toBe(8),\n      expect(12 | 10).toBe(14),\n      expect(255 >> 4).toBe(15)\n    ]),\n  test(\"UInt8 flat array holds 0..255 unboxed\", () => [expect(1).toBe(1)])\n])\n";
     let out = fmt(source);
-    let expected = "import { test, expect, toBe, suite } from \"std/test\"\nval s = suite(\"bits\", [\n  // --- Plain bitwise operators ---\n  test(\"plain bitwise operators\", () =>\n    [\n      expect(12 & 10).toBe(8),\n      expect(12 | 10).toBe(14),\n      expect(255 >> 4).toBe(15)\n    ]\n  ),\n\n  test(\"UInt8 flat array holds 0..255 unboxed\", () => [expect(1).toBe(1)])\n])\n";
+    let expected = "import { test, expect, toBe, suite } from \"std/test\"\nval s = suite(\"bits\", [\n  test(\"plain bitwise operators\", () =>\n    // --- Plain bitwise operators ---\n    return [\n      expect(12 & 10).toBe(8),\n      expect(12 | 10).toBe(14),\n      expect(255 >> 4).toBe(15)\n    ]\n  ),\n\n  test(\"UInt8 flat array holds 0..255 unboxed\", () => [expect(1).toBe(1)])\n])\n";
     assert_eq!(out, expected, "full target mismatch:\n{}", out);
     assert_eq!(out.matches("//").count(), 1, "comment count changed:\n{}", out);
     assert_eq!(out, fmt(&out), "not idempotent:\n{}", out);
@@ -631,9 +630,9 @@ fn test_fmt_rulei_close_paren_own_line() {
     // A call whose last arg is a lambda with an array body: `() => [` collapses (Rule 6, body
     // attached), the body breaks, and since the `]` lands at the call indent the closing `)`
     // glues → `])`.
-    let source = "val t = test(\"plain bitwise operators\", () =>\n  [\n    expect(valueOf(\"forty-two-ish\")).toBe(42),\n    expect(valueOf(\"seventy-seven\")).toBe(77)\n  ])\n";
+    let source = "val t = test(\"plain bitwise operators\", () =>\n  return [\n    expect(valueOf(\"forty-two-ish\")).toBe(42),\n    expect(valueOf(\"seventy-seven\")).toBe(77)\n  ])\n";
     let out = fmt(source);
-    let expected = "val t = test(\"plain bitwise operators\", () => [\n  expect(valueOf(\"forty-two-ish\")).toBe(42),\n  expect(valueOf(\"seventy-seven\")).toBe(77)\n])\n";
+    let expected = "val t = test(\"plain bitwise operators\", () =>\n  return [\n    expect(valueOf(\"forty-two-ish\")).toBe(42),\n    expect(valueOf(\"seventy-seven\")).toBe(77)\n  ]\n)\n";
     assert_eq!(out, expected, "Rule i close-paren layout wrong:\n{}", out);
     assert_eq!(out, fmt(&out), "Rule i not idempotent:\n{}", out);
 }
@@ -652,9 +651,9 @@ fn test_fmt_rulei_single_line_lambda_keeps_paren_glued() {
 fn test_fmt_rulei_comment_in_array_hoist() {
     // Rule ii: a comment between a lambda's `=>` and its array body, where the lambda is the
     // last arg of a `test(...)` array element, hoists to a leading comment of that element.
-    let source = "val s = suite(\"bitwise behaviour\", [\n  test(\"plain bitwise operators\", () =>\n    // note A\n    [\n      expect(120000 & 100000).toBe(34464),\n      expect(255000 >> 4).toBe(15937)\n    ])\n])\n";
+    let source = "val s = suite(\"bitwise behaviour\", [\n  test(\"plain bitwise operators\", () =>\n    // note A\n    return [\n      expect(120000 & 100000).toBe(34464),\n      expect(255000 >> 4).toBe(15937)\n    ])\n])\n";
     let out = fmt(source);
-    assert!(out.contains("  // note A\n  test(\"plain bitwise operators\", () =>\n"), "Rule ii comment not hoisted above element:\n{}", out);
+    assert!(out.contains("() =>\n    // note A\n    return ["), "Rule ii comment lost its statement:\n{}", out);
     assert_eq!(out.matches("//").count(), 1, "Rule ii comment count changed:\n{}", out);
     assert_eq!(out, fmt(&out), "Rule ii not idempotent:\n{}", out);
 }
@@ -663,7 +662,7 @@ fn test_fmt_rulei_comment_in_array_hoist() {
 fn test_fmt_ruleiii_blank_between_test_elements() {
     // Rule iii: exactly one blank line between two consecutive `test(...)` array elements,
     // even when the source had none. Idempotent (a second pass adds no further blank).
-    let source = "val s = suite(\"x\", [\n  test(\"alpha case\", () =>\n    [\n      expect(120000 & 100000).toBe(34464),\n      expect(255000 >> 4).toBe(15937)\n    ]),\n  test(\"beta case\", () =>\n    [\n      expect(120000 | 100000).toBe(185536),\n      expect(4 << 8).toBe(1024)\n    ])\n])\n";
+    let source = "val s = suite(\"x\", [\n  test(\"alpha case\", () =>\n    return [\n      expect(120000 & 100000).toBe(34464),\n      expect(255000 >> 4).toBe(15937)\n    ]),\n  test(\"beta case\", () =>\n    return [\n      expect(120000 | 100000).toBe(185536),\n      expect(4 << 8).toBe(1024)\n    ])\n])\n";
     let out = fmt(source);
     assert!(out.contains("  ),\n\n  test(\"beta case\""), "Rule iii blank not injected between tests:\n{}", out);
     assert_eq!(out, fmt(&out), "Rule iii not idempotent:\n{}", out);
@@ -674,7 +673,7 @@ fn test_fmt_ruleiii_blank_between_test_elements() {
 #[test]
 fn test_fmt_ruleiii_non_test_array_gets_no_blank() {
     // Rule iii scope: a non-`test` call array gets NO blank line injected between elements.
-    let source = "val xs = [\n  foo(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", () =>\n    [\n      aaaaaaaaaaaaaaa(1),\n      bbbbbbbbbbbbbbb(2)\n    ]),\n  foo(\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", () =>\n    [\n      ccccccccccccccc(3),\n      ddddddddddddddd(4)\n    ])\n]\n";
+    let source = "val xs = [\n  foo(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", () =>\n    return [\n      aaaaaaaaaaaaaaa(1),\n      bbbbbbbbbbbbbbb(2)\n    ]),\n  foo(\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", () =>\n    return [\n      ccccccccccccccc(3),\n      ddddddddddddddd(4)\n    ])\n]\n";
     let out = fmt(source);
     assert!(!out.contains("\n\n"), "non-test array got a blank line injected:\n{}", out);
     assert_eq!(out, fmt(&out), "non-test array not idempotent:\n{}", out);
@@ -684,9 +683,9 @@ fn test_fmt_ruleiii_non_test_array_gets_no_blank() {
 fn test_fmt_ruleA_author_multiline_if_stays_multiline() {
     // Rule A: an `if` the author wrote multiline (then/else on their own lines) stays
     // multiline (block form) even though it would fit on one line.
-    let source = "val sumTo = (n: Int32, acc: Int32): Int32 =>\n  if n == 0 then acc\n  else sumTo(n - 1, acc + n)\n";
+    let source = "val sumTo = (n: Int32, acc: Int32): Int32 =>\n  return if n == 0 then acc\n  else sumTo(n - 1, acc + n)\n";
     let out = fmt(source);
-    let expected = "val sumTo = (n: Int32, acc: Int32): Int32 =>\n  if n == 0 then\n    acc\n  else\n    sumTo(n - 1, acc + n)\n";
+    let expected = "val sumTo = (n: Int32, acc: Int32): Int32 =>\n  return if n == 0 then\n    acc\n  else\n    sumTo(n - 1, acc + n)\n";
     assert_eq!(out, expected, "Rule A author-multiline if collapsed:\n{}", out);
     assert_eq!(out, fmt(&out), "Rule A not idempotent:\n{}", out);
 }
@@ -704,9 +703,9 @@ fn test_fmt_ruleA_author_inline_if_stays_inline() {
 fn test_fmt_ruleB_author_newline_body_stays_on_own_line() {
     // Rule B: a function whose body the author put on a NEW line keeps it on its own
     // indented line, not collapsed onto the `=> body` single line.
-    let source = "val fail = (msg: String): Failure =>\n  { \"type\": \"failure\", \"error\": msg }\n";
+    let source = "val fail = (msg: String): Failure =>\n  return { \"type\": \"failure\", \"error\": msg }\n";
     let out = fmt(source);
-    let expected = "val fail = (msg: String): Failure =>\n  { \"type\": \"failure\", \"error\": msg }\n";
+    let expected = "val fail = (msg: String): Failure =>\n  return { \"type\": \"failure\", \"error\": msg }\n";
     assert_eq!(out, expected, "Rule B author-newline body collapsed:\n{}", out);
     assert_eq!(out, fmt(&out), "Rule B not idempotent:\n{}", out);
 }
@@ -780,7 +779,7 @@ fn test_fmt_overbudget_test_lambda_keeps_name_on_call_line() {
 fn test_fmt_opt_in_match_alignment() {
     // Opt-in: a match whose `=>` the author column-aligned stays aligned, with padding
     // recomputed from the FORMATTED head widths (so string-key shorthand reflow is fine).
-    let source = "val f = (s: AnyVal): String =>\n  match s\n    has { \"circle\" } when big => \"a\"\n    has { \"rect\" }            => \"bb\"\n    else                      => \"c\"\n";
+    let source = "val f = (s: AnyVal): String =>\n  return match s\n    has { \"circle\" } when big => \"a\"\n    has { \"rect\" }            => \"bb\"\n    else                      => \"c\"\n";
     let out = fmt(source);
     // Pull the three arm lines (indented, no `val`) and check the `=>` byte offset matches.
     let arrow_cols: Vec<usize> = out
@@ -800,7 +799,7 @@ fn test_fmt_opt_in_match_alignment() {
     assert_eq!(out, fmt(&out), "aligned match not idempotent:\n{}", out);
 
     // A single-spaced match stays single-spaced (no opt-in signal).
-    let single = "val g = (s: AnyVal): String =>\n  match s\n    has { \"circle\" } => \"a\"\n    has { \"rect\" } => \"bb\"\n    else => \"c\"\n";
+    let single = "val g = (s: AnyVal): String =>\n  return match s\n    has { \"circle\" } => \"a\"\n    has { \"rect\" } => \"bb\"\n    else => \"c\"\n";
     let so = fmt(single);
     assert!(so.contains("has { rect } => \"bb\""), "single-spaced match changed:\n{}", so);
     assert!(!so.contains("  => "), "single-spaced match got padded:\n{}", so);
@@ -811,7 +810,7 @@ fn test_fmt_opt_in_match_alignment() {
 fn test_fmt_opt_in_trailing_comment_alignment() {
     // Opt-in: a val-run inside a function body with author-aligned trailing comments keeps
     // them aligned — the widest code part has one space, narrower ones are padded.
-    let source = "val setup = (): Int32 =>\n  val a = 1       // first\n  val bb = 2      // second\n  val ccc = 3     // third\n  a + bb + ccc\n";
+    let source = "val setup = (): Int32 =>\n  val a = 1       // first\n  val bb = 2      // second\n  val ccc = 3     // third\n  return a + bb + ccc\n";
     let out = fmt(source);
     let comment_cols: Vec<usize> = out
         .lines()
@@ -830,7 +829,7 @@ fn test_fmt_opt_in_trailing_comment_alignment() {
     assert_eq!(out, fmt(&out), "aligned trailing comments not idempotent:\n{}", out);
 
     // Single-spaced trailing comments stay single-spaced.
-    let single = "val setup = (): Int32 =>\n  val a = 1 // first\n  val bb = 2 // second\n  val ccc = 3 // third\n  a + bb + ccc\n";
+    let single = "val setup = (): Int32 =>\n  val a = 1 // first\n  val bb = 2 // second\n  val ccc = 3 // third\n  return a + bb + ccc\n";
     let so = fmt(single);
     assert!(so.contains("val a = 1 // first"), "single-spaced trailing changed:\n{}", so);
     assert!(!so.contains("val a = 1  //"), "single-spaced trailing got padded:\n{}", so);
@@ -981,7 +980,7 @@ fn test_fmt_blank_in_function_body_after_collapsed_type_is_idempotent() {
     // Pattern: multi-line record type that pass 1 collapses onto one line, followed by a
     // function whose block body has a blank line before the tail expression.  The blank must
     // survive a second format pass unchanged.
-    let src = "export type ScanResults = {\n  \"bestArrivals\": Int32[],\n  \"kArrivals\": Int32[],\n  \"numStops\": Int32\n}\n\n//\n// Builds the initial ScanResults.\n//\nexport val createScanResults = (numStops: Int32): ScanResults =>\n  val bestArrivals: Int32[] = []\n  val round0: Int32[] = []\n\n  bestArrivals\n";
+    let src = "export type ScanResults = {\n  \"bestArrivals\": Int32[],\n  \"kArrivals\": Int32[],\n  \"numStops\": Int32\n}\n\n//\n// Builds the initial ScanResults.\n//\nexport val createScanResults = (numStops: Int32): ScanResults =>\n  val bestArrivals: Int32[] = []\n  val round0: Int32[] = []\n\n  return bestArrivals\n";
     let pass1 = fmt(src);
     let pass2 = fmt(&pass1);
     assert_eq!(
@@ -990,7 +989,7 @@ fn test_fmt_blank_in_function_body_after_collapsed_type_is_idempotent() {
     );
     // The blank between round0 and the tail must appear in pass1.
     assert!(
-        pass1.contains("val round0: Int32[] = []\n\n  bestArrivals"),
+        pass1.contains("val round0: Int32[] = []\n\n  return bestArrivals"),
         "blank line between round0 and tail expression missing from pass1:\n{pass1}"
     );
 }

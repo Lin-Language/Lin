@@ -57,20 +57,20 @@ export type TarFile = { "name": String, "data": UInt8[], "size": Int64, "typefla
 //   `data` is a byte stream over the entry's body (valid only inside the callback). Its return is ignored.
 // @returns `Null` on success, or an `Error` if an entry body faulted or a read failed.
 export val untar = <R>(s: Stream<UInt8[]>, body: (TarHeader, Stream<UInt8[]>) => R): Null | Error =>
-  lin_stream_untar(s, body)
+  return lin_stream_untar(s, body)
 
 // Stream each entry's metadata, skipping bodies — a fast, body-free listing.
 // @param s  the upstream byte stream (moved in).
 // @returns a `Stream<TarHeader>`; composes with std/iter.
 export val manifest = (s: Stream<UInt8[]>): Stream<TarHeader> =>
-  lin_stream_manifest(s)
+  return lin_stream_manifest(s)
 
 // Stream each entry with its full body buffered into memory. Handy for normal-sized files; prefer
 // `untar` when entries may be arbitrarily large.
 // @param s  the upstream byte stream (moved in).
 // @returns a `Stream<TarFile>`, where each entry's `data` is the body as a `UInt8[]`; composes with std/iter.
 export val files = (s: Stream<UInt8[]>): Stream<TarFile> =>
-  lin_stream_files(s)
+  return lin_stream_files(s)
 
 // Split a byte stream into a composable stream of `TarEntry` handles — the idiomatic streaming form.
 //
@@ -86,14 +86,14 @@ export val files = (s: Stream<UInt8[]>): Stream<TarFile> =>
 // @param s  the upstream byte stream (moved in).
 // @returns a `Stream<TarEntry>` — compose with std/iter.
 export val entries = (s: Stream<UInt8[]>): Stream<TarEntry> =>
-  lin_stream_tar_entries(s)
+  return lin_stream_tar_entries(s)
 
 // Extract the header metadata of a `TarEntry`. Safe to call at any time, including after the body
 // has been consumed or the entry has been expired by archive advancement.
 // @param e  the entry handle.
 // @returns `TarHeader` with `name`, `size`, `typeflag`, and `isDir`.
 export val header = (e: TarEntry): TarHeader =>
-  lin_tar_header(e)
+  return lin_tar_header(e)
 
 // Open the body of a `TarEntry` as a byte stream. One-shot: calling `body` a second time, or calling
 // it after the archive has advanced to a later entry, returns a stream that immediately yields an
@@ -105,4 +105,4 @@ export val header = (e: TarEntry): TarHeader =>
 // mutex-serialized against the cursor and will typically read as expired (in-band Error on the
 // first read). Drain the body on the calling thread instead.
 export val body = (e: TarEntry): Stream<UInt8[]> =>
-  lin_tar_body(e)
+  return lin_tar_body(e)

@@ -29,7 +29,7 @@ val codeOf = [65, 67, 71, 84]
 // Build the N-base sequence as a String (codes -> fromCodePoints). Tail-recursive
 // fill (TCO -> loop), so the only per-base cost is the generator step + array store.
 val gen = (i: Int32, state: Int64, arr: Int32[]): Null =>
-  if i >= N then
+  return if i >= N then
     null
   else
     val ns = (state * 16807i64) % 2147483647i64
@@ -45,7 +45,7 @@ var counts: { String: Int64 } = {}
 val end = N - K + 1
 var i = 0
 while(() =>
-  if i >= end then
+  return if i >= end then
     false
   else
     val key = substringBytes(seq, i, i + K)

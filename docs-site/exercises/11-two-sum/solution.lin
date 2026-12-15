@@ -7,7 +7,7 @@ export val solve = (xs: Int32[], target: Int32): Int32[] =>
   var result: Int32[] = []
   var i = 0
   while(() =>
-    if i >= length(xs) then
+    return if i >= length(xs) then
       false
     else
       val x = xs[i]
@@ -21,4 +21,4 @@ export val solve = (xs: Int32[], target: Int32): Int32[] =>
         i = i + 1
         true
   )
-  result
+  return result

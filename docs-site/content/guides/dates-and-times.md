@@ -65,7 +65,7 @@ control), a tiny helper that substitutes a sentinel keeps the rest of the exampl
 import { Date } from "std/datetime"
 
 val unwrapDate = (r: Date | Error): Date =>
-  match r
+  return match r
     is Error => { "year": 1970, "month": 1, "day": 1 }
     else => r
 ```
@@ -85,7 +85,7 @@ import { Date, date, addDays, addMonths, addYears, addPeriod, period } from "std
 import { toIsoDate } from "std/datetime"
 
 val unwrapDate = (r: Date | Error): Date =>
-  match r
+  return match r
     is Error => { "year": 1970, "month": 1, "day": 1 }
     else => r
 
@@ -120,7 +120,7 @@ import { toIso } from "std/datetime"
 import { toString } from "std/string"
 
 val unwrapDt = (r: DateTime | Error): DateTime =>
-  match r
+  return match r
     is Error => { "year": 1970, "month": 1, "day": 1, "hour": 0, "minute": 0, "second": 0, "millis": 0 }
     else => r
 
@@ -155,7 +155,7 @@ import { Sat } from "std/datetime"
 import { toString } from "std/string"
 
 val unwrapDate = (r: Date | Error): Date =>
-  match r
+  return match r
     is Error => { "year": 1970, "month": 1, "day": 1 }
     else => r
 
@@ -165,7 +165,7 @@ print(toString(weekday(d)))              // 6
 print(toString(dayOfYear(d)))            // 20
 
 val isWeekend = (day: Date): Boolean =>
-  match weekday(day)
+  return match weekday(day)
     is 0 => true     // Sunday
     is 6 => true     // Saturday
     else => false
@@ -197,7 +197,7 @@ import { toIso, toIsoOffsetDateTime } from "std/datetime"
 import { toString } from "std/string"
 
 val unwrapDt = (r: DateTime | Error): DateTime =>
-  match r
+  return match r
     is Error => { "year": 1970, "month": 1, "day": 1, "hour": 0, "minute": 0, "second": 0, "millis": 0 }
     else => r
 
@@ -235,7 +235,7 @@ import { print } from "std/io"
 import { DateTime, dateTime, toIso, parseIso } from "std/datetime"
 
 val unwrapDt = (r: DateTime | Error): DateTime =>
-  match r
+  return match r
     is Error => { "year": 1970, "month": 1, "day": 1, "hour": 0, "minute": 0, "second": 0, "millis": 0 }
     else => r
 

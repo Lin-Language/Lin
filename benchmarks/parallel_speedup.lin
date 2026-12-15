@@ -11,7 +11,7 @@ import { parallel } from "std/async"
 import { for } from "std/iter"
 // Data-dependent integer walk; `n` iterations accumulating a running sum.
 val walk = (start: Int32, n: Int32, steps: Int32): Int32 =>
-  if n == 0 then
+  return if n == 0 then
     steps
   else
     val next = if start == 1 then

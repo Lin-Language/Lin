@@ -27,7 +27,7 @@ val main = () =>
   val nTrips = length(ftrips)
   val totalStopTimes = ftrips.reduce(0, (acc: Int32, t) => acc + length(t["stopTimes"]))
   val arrSum = ftrips.reduce(0, (acc: Int64, t) =>
-    acc + t["stopTimes"].reduce(0, (a: Int64, st) => a + st["arrivalTime"])
+    return acc + t["stopTimes"].reduce(0, (a: Int64, st) => a + st["arrivalTime"])
   )
   val nTransferOrigins = length(keys(ftransfers))
   val nStops = length(keys(stops))

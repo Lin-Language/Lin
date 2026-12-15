@@ -38,25 +38,25 @@ val TAG_STATUS = 4
 // --- Bit helpers (used by the status byte, the duty fields, and the checksum) ---
 // Pack two 4-bit nibbles into one byte: high in bits 7..4, low in bits 3..0.
 export val packNibbles = (high: Int32, low: Int32): Int32 =>
-  (high << 4) | (low & 0x0F)
+  return (high << 4) | (low & 0x0F)
 
 // The high nibble of a byte (bits 7..4).
 export val highNibble = (b: Int32): Int32 =>
-  b >> 4
+  return b >> 4
 
 // The low nibble of a byte (bits 3..0).
 export val lowNibble = (b: Int32): Int32 =>
-  b & 0x0F
+  return b & 0x0F
 
 // A one-byte XOR checksum over a byte list — the frame trailer.
 export val checksum = (bytes: UInt8[]): UInt8 =>
-  bytes.reduce(0, (acc, b) => acc ^ b)
+  return bytes.reduce(0, (acc, b) => acc ^ b)
 
 // --- Frame construction ---
 // The two motor duties packed as a big-endian UInt16 pair (4 bytes total),
 // matching the byte order the wire helpers use elsewhere.
 val motorBytes = (leftDuty: Int32, rightDuty: Int32): Int32[] =>
-  [
+  return [
     (leftDuty >> 8) & 0xFF,
     leftDuty & 0xFF,
     (rightDuty >> 8) & 0xFF,
@@ -73,18 +73,18 @@ export val encodeTelemetry = (t: Telemetry): UInt8[] =>
     { "tag": TAG_STATUS, "bytes": [status] }
   ]
   val body = encode(fields)
-  body.concat([checksum(body)])
+  return body.concat([checksum(body)])
 
 // --- Frame parsing ---
 // Look up a decoded field's value bytes by tag (Null if the field is absent).
 val fieldFor = (fields: Field[], tag: Int32): Int32[] | Null =>
   val f = fields.find(f => f["tag"] == tag)
-  if f == null then null else f["bytes"]
+  return if f == null then null else f["bytes"]
 
 // Read a single-byte field's value (0 if the field is missing).
 val byteField = (fields: Field[], tag: Int32): Int32 =>
   val bytes = fieldFor(fields, tag)
-  match bytes
+  return match bytes
     is Null => 0
     else => bytes[0]
 
@@ -92,16 +92,16 @@ val byteField = (fields: Field[], tag: Int32): Int32 =>
 // -128..-1), so a sub-zero temperature round-trips through the unsigned wire byte.
 val signedByteField = (fields: Field[], tag: Int32): Int32 =>
   val raw = byteField(fields, tag)
-  if raw >= 128 then raw - 256 else raw
+  return if raw >= 128 then raw - 256 else raw
 
 // Reassemble a big-endian UInt16 from two value bytes at [off, off+1].
 val u16At = (bytes: Int32[], off: Int32): Int32 =>
-  (bytes[off] << 8) | bytes[off + 1]
+  return (bytes[off] << 8) | bytes[off + 1]
 
 // Decode the [leftDuty, rightDuty] pair from tag-2's 4 value bytes.
 val motorsField = (fields: Field[]): [Int32, Int32] =>
   val bytes = fieldFor(fields, TAG_MOTORS)
-  match bytes
+  return match bytes
     is Null => [0, 0]
     else =>
       [
@@ -113,7 +113,7 @@ val motorsField = (fields: Field[]): [Int32, Int32] =>
 // A frame whose trailing byte does not match the body's XOR checksum is rejected
 // as an Error rather than silently misread.
 export val decodeTelemetry = (frame: UInt8[]): Telemetry | Error =>
-  if frame.length() == 0 then
+  return if frame.length() == 0 then
     { "type": "error", "message": "empty telemetry frame" }
   else
     val body: UInt8[] = frame.slice(0, frame.length() - 1)

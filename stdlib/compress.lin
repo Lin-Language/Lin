@@ -21,22 +21,22 @@
 // @param s  the upstream gzip-framed byte stream.
 // @returns a `Stream<UInt8[]>` of decompressed chunks; a decode fault surfaces in-band as `Error`.
 export val gunzip = (s: Stream<UInt8[]>): Stream<UInt8[]> =>
-  lin_stream_gunzip(s)
+  return lin_stream_gunzip(s)
 
 // Adapter: compress a byte stream into the gzip container format (header + CRC32 + ISIZE). Lazy.
 // @param s  the upstream byte stream.
 // @returns a `Stream<UInt8[]>` of gzip-framed chunks.
 export val gzip = (s: Stream<UInt8[]>): Stream<UInt8[]> =>
-  lin_stream_gzip(s)
+  return lin_stream_gzip(s)
 
 // Adapter: decompress a raw DEFLATE byte stream (no gzip header/CRC). Lazy.
 // @param s  the upstream raw-DEFLATE byte stream.
 // @returns a `Stream<UInt8[]>` of decompressed chunks; a decode fault surfaces in-band as `Error`.
 export val inflate = (s: Stream<UInt8[]>): Stream<UInt8[]> =>
-  lin_stream_inflate(s)
+  return lin_stream_inflate(s)
 
 // Adapter: compress a byte stream as a raw DEFLATE bitstream (no gzip header/CRC). Lazy.
 // @param s  the upstream byte stream.
 // @returns a `Stream<UInt8[]>` of raw-DEFLATE chunks.
 export val deflate = (s: Stream<UInt8[]>): Stream<UInt8[]> =>
-  lin_stream_deflate(s)
+  return lin_stream_deflate(s)

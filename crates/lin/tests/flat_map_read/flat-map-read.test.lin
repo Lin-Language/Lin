@@ -9,33 +9,33 @@ val intMap = (): { String: Int32 } =>
   m["a"] = 100000
   m["zero"] = 0
   m["neg"] = -7
-  m
+  return m
 
 val bigMap = (): { Int32: Int64 } =>
   var m: { Int32: Int64 } = {}
   m[1] = 5000000000i64
   m[2] = -5000000000i64
-  m
+  return m
 
 val floatMap = (): { String: Float64 } =>
   var m: { String: Float64 } = {}
   m["pi"] = 3.25
-  m
+  return m
 
 val boolMap = (): { String: Boolean } =>
   var m: { String: Boolean } = {}
   m["no"] = false
   m["yes"] = true
-  m
+  return m
 
 val nullableMap = (): { String: Int32 | Null } =>
   var m: { String: Int32 | Null } = {}
   m["set"] = 5
   m["nul"] = null
-  m
+  return m
 
 val describe = (x: Int32 | Null): String =>
-  if x is Int32 then "int ${x}" else "null"
+  return if x is Int32 then "int ${x}" else "null"
 
 val takesNullable = (x: Int32 | Null): Int32 => x ?? -1
 
@@ -44,7 +44,7 @@ val wide = (x: Int32 | Null): Int32 | String | Null => x
 val s = suite("flat map reads", [
   test("hit, miss and zero compare against null", () =>
     val m = intMap()
-    [
+    return [
       expect(m["a"] == null).toBe(false),
       expect(m["a"] != null).toBe(true),
       expect(m["missing"] == null).toBe(true),
@@ -56,7 +56,7 @@ val s = suite("flat map reads", [
 
   test("?? supplies the default only for a missing key", () =>
     val m = intMap()
-    [
+    return [
       expect(m["a"] ?? -1).toBe(100000),
       expect(m["missing"] ?? -1).toBe(-1),
       expect(m["zero"] ?? -1).toBe(0),
@@ -68,7 +68,7 @@ val s = suite("flat map reads", [
     val m = intMap()
     val hit = m["a"]
     val miss = m["missing"]
-    [
+    return [
       expect(if hit is Int32 then hit + 1 else 0).toBe(100001),
       expect(if miss is Int32 then miss + 1 else 0).toBe(0),
       expect(if miss is Null then true else false).toBe(true),
@@ -80,7 +80,7 @@ val s = suite("flat map reads", [
     val b = bigMap()
     val f = floatMap()
     val t = boolMap()
-    [
+    return [
       expect(b[1] ?? 0i64).toBe(5000000000i64),
       expect(b[2] ?? 0i64).toBe(-5000000000i64),
       expect(b[3] == null).toBe(true),
@@ -94,7 +94,7 @@ val s = suite("flat map reads", [
 
   test("a null stored in an Int32 | Null map reads as null, same as an absent key", () =>
     val m = nullableMap()
-    [
+    return [
       expect(m["set"] ?? -1).toBe(5),
       expect(m["nul"] == null).toBe(true),
       expect(m["nul"] ?? -1).toBe(-1),
@@ -114,7 +114,7 @@ val s = suite("flat map reads", [
     var arr: (Int32 | Null)[] = []
     arr.push(hit)
     arr.push(miss)
-    [
+    return [
       expect(rec["h"] ?? -1).toBe(100000),
       expect(rec["m"] == null).toBe(true),
       expect(captured() ?? -1).toBe(100000),
@@ -137,7 +137,7 @@ val s = suite("flat map reads", [
     var dst: { String: Int32 | Null } = {}
     dst["copy"] = m["a"]
     dst["gone"] = m["missing"]
-    [
+    return [
       expect(dst["copy"] ?? -1).toBe(100000),
       expect(dst["gone"] == null).toBe(true)
     ]
@@ -154,7 +154,7 @@ val s = suite("flat map reads", [
       "b"
     ]
     words.for(w => counts[w] = (counts[w] ?? 0) + 1)
-    [
+    return [
       expect(counts["a"] ?? 0).toBe(3),
       expect(counts["b"] ?? 0).toBe(2),
       expect(counts["c"] ?? 0).toBe(1),

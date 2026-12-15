@@ -2,41 +2,41 @@ import { expect, toBe, test, suite, Suite } from "std/test"
 import { length } from "std/array"
 
 export val tests = (solve: (String[]) => String[][]): Suite =>
-  suite("14-group-anagrams", [
+  return suite("14-group-anagrams", [
     test("classic example", () =>
-      [
+      return [
         expect(solve(["eat", "tea", "tan", "ate", "nat", "bat"])).toBe([["eat", "tea", "ate"], ["tan", "nat"], ["bat"]])
       ]
     ),
 
     test("empty input", () =>
-      [expect(solve([])).toBe([])]
+      return [expect(solve([])).toBe([])]
     ),
 
     test("single word", () =>
-      [expect(solve(["x"])).toBe([["x"]])]
+      return [expect(solve(["x"])).toBe([["x"]])]
     ),
 
     test("no anagrams among words", () =>
-      [expect(solve(["abc", "def"])).toBe([["abc"], ["def"]])]
+      return [expect(solve(["abc", "def"])).toBe([["abc"], ["def"]])]
     ),
 
     test("all same group", () =>
-      [expect(solve(["ab", "ba", "ab"])).toBe([["ab", "ba", "ab"]])]
+      return [expect(solve(["ab", "ba", "ab"])).toBe([["ab", "ba", "ab"]])]
     ),
 
     test("two groups, each two words", () =>
-      [
+      return [
         expect(solve(["ab", "cd", "ba", "dc"])).toBe([["ab", "ba"], ["cd", "dc"]])
       ]
     ),
 
     test("single-char words all distinct", () =>
-      [expect(solve(["a", "b", "c"])).toBe([["a"], ["b"], ["c"]])]
+      return [expect(solve(["a", "b", "c"])).toBe([["a"], ["b"], ["c"]])]
     ),
 
     test("larger: 10 words in two groups of 5", () =>
-      [
+      return [
         expect(length(solve(["abc", "bca", "cab", "cba", "bac", "abc", "bca", "cab", "cba", "bac"]))).toBe(1)
       ]
     )

@@ -8,7 +8,7 @@ type Num = { "k": "num", "v": Int64 }
 type Add = { "k": "add", "l": Expr, "r": Expr }
 type Expr = Num | Add
 val build = (i: Int64, n: Int64, acc: Expr): Expr =>
-  if i >= n then
+  return if i >= n then
     acc
   else
     build(i + 1, n, {
@@ -17,11 +17,11 @@ val build = (i: Int64, n: Int64, acc: Expr): Expr =>
       "r": { "k": "num", "v": i }
     })
 val sumE = (e: Expr): Int64 =>
-  match e
+  return match e
     is Num => e["v"]
     is Add => sumE(e["l"]) + sumE(e["r"])
 val viaReduce = (n: Int64): Expr =>
-  range(0, n).reduce({ "k": "num", "v": 0 }, (acc: Expr, i: Int64): Expr => {
+  return range(0, n).reduce({ "k": "num", "v": 0 }, (acc: Expr, i: Int64): Expr => {
     "k": "add",
     "l": acc,
     "r": { "k": "num", "v": i }

@@ -28,12 +28,12 @@ export val KEY_QUIT = 27 // ESC
 // Quantise a motor speed to one decimal place and clamp to [-1.0, 1.0],
 // matching the Rust `clamp(v) = (v*10).round()/10` then `.clamp(-1,1)`.
 export val clampSpeed = (v: Float64): Float64 =>
-  ((v * 10.0).round() / 10.0).clamp(-1.0, 1.0)
+  return ((v * 10.0).round() / 10.0).clamp(-1.0, 1.0)
 
 // Apply one keypress to the [left, right] speed pair, returning the new pair.
 // Any other key leaves the speeds unchanged.
 export val applyKey = (key: Int32, left: Float64, right: Float64): [Float64, Float64] =>
-  match key
+  return match key
     is Int32 when key == KEY_LEFT_UP => [clampSpeed(left + STEP), right]
     is Int32 when key == KEY_LEFT_DOWN => [clampSpeed(left - STEP), right]
     is Int32 when key == KEY_RIGHT_UP => [left, clampSpeed(right + STEP)]

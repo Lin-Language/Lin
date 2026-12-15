@@ -45,7 +45,7 @@ export type Rgb = { "r": UInt8, "g": UInt8, "b": UInt8 }
 // for it, and without one frames stay offscreen. Null when Vulkan cannot be set up at all.
 export val createRenderer = (window: Ptr | Null, width: Int32, height: Int32, shaderDir: String): Renderer | Null =>
   val handle = withCstr(shaderDir, dir => vks_create(window ?? 0, width, height, dir))
-  if handle == 0 then
+  return if handle == 0 then
     null
   else
     {
@@ -59,14 +59,14 @@ export val createRenderer = (window: Ptr | Null, width: Int32, height: Int32, sh
 
 val readCString = (p: Ptr): String =>
   val size = range(0, NAME_LIMIT).find(i => peekU8(p, i) == 0) ?? NAME_LIMIT
-  fromCodePoints(range(0, size).map(i => toInt32(peekU8(p, i))))
+  return fromCodePoints(range(0, size).map(i => toInt32(peekU8(p, i))))
 
 export val deviceName = (r: Renderer): String =>
-  readCString(vks_device_name(r["handle"]))
+  return readCString(vks_device_name(r["handle"]))
 
 // True when frames are also presented to a window's swapchain, not just rendered offscreen.
 export val presenting = (r: Renderer): Boolean =>
-  vks_swapchain_active(r["handle"]) != 0
+  return vks_swapchain_active(r["handle"]) != 0
 
 // Write `values` into `buf` at byte `offset` as consecutive float32s.
 val pokeFloats = (buf: Ptr, offset: Int64, values: Float64[]): Null =>
@@ -78,7 +78,7 @@ export val uploadMesh = (r: Renderer, mesh: Mesh): Int32 | Null =>
   pokeFloats(buf, 0, mesh)
   val id = vks_upload_mesh(r["handle"], buf, mesh.length() / VERTEX_FLOATS)
   free(buf)
-  if id < 0 then null else id
+  return if id < 0 then null else id
 
 val pokePaddedVec3 = (buf: Ptr, slot: Int64, v: Vec3): Null =>
   pokeFloats(buf, slot * PADDED_VEC3_FLOATS * FLOAT_BYTES, [...components(v), 0.0])
@@ -91,7 +91,7 @@ export val setScene = (r: Renderer, lightDir: Vec3, lightColor: Vec3, ambient: V
   vks_set_scene(r["handle"], r["scene"])
 
 export val beginFrame = (r: Renderer, sky: Vec3): Boolean =>
-  vks_begin_frame(r["handle"], toFloat32(sky["x"]), toFloat32(sky["y"]), toFloat32(sky["z"])) != 0
+  return vks_begin_frame(r["handle"], toFloat32(sky["x"]), toFloat32(sky["y"]), toFloat32(sky["z"])) != 0
 
 export val draw = (r: Renderer, mesh: Int32, mvp: Mat4, model: Mat4): Null =>
   pokeFloats(r["mvp"], 0, columnMajor(mvp))
@@ -99,20 +99,20 @@ export val draw = (r: Renderer, mesh: Int32, mvp: Mat4, model: Mat4): Null =>
   vks_draw(r["handle"], mesh, r["mvp"], r["model"])
 
 export val endFrame = (r: Renderer): Boolean =>
-  vks_end_frame(r["handle"]) != 0
+  return vks_end_frame(r["handle"]) != 0
 
 // The colour of pixel (x, y) in the last finished frame.
 export val pixel = (r: Renderer, x: Int32, y: Int32): Rgb =>
   val base = (y * r["width"] + x) * RGBA_BYTES
   val rgba = vks_pixels(r["handle"])
-  {
+  return {
     "r": peekU8(rgba, base),
     "g": peekU8(rgba, base + 1),
     "b": peekU8(rgba, base + 2)
   }
 
 export val savePng = (r: Renderer, path: String): Boolean =>
-  withCstr(path, p => vks_save_png(r["handle"], p)) != 0
+  return withCstr(path, p => vks_save_png(r["handle"], p)) != 0
 
 export val destroyRenderer = (r: Renderer): Null =>
   vks_destroy(r["handle"])

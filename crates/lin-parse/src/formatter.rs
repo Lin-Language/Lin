@@ -637,9 +637,20 @@ fn collect_anchors(module: &Module) -> Vec<Anchor> {
     anchors
 }
 
+/// A statement or tail that is (or returns) a multi-line `if`/`match` cannot carry a trailing
+/// comment: the comment belongs to a branch, whose own anchors take it.
+fn trailing_comment_ok(e: &Expr) -> bool {
+    match e {
+        Expr::Return(Some(v), _) => trailing_comment_ok(v),
+        Expr::If { .. } | Expr::Match { .. } => false,
+        _ => true,
+    }
+}
+
 fn collect_anchors_stmt(stmt: &Stmt, out: &mut Vec<Anchor>) {
     let sp = stmt.span();
-    out.push(Anchor { start: sp.start, end: sp.end, trailing_ok: true });
+    let trailing_ok = !matches!(stmt, Stmt::Expr(e) if !trailing_comment_ok(e));
+    out.push(Anchor { start: sp.start, end: sp.end, trailing_ok });
     match stmt {
         Stmt::Val { value, .. } | Stmt::Var { value, .. } | Stmt::Replace { value, .. } => {
             collect_anchors_expr(value, out)
@@ -664,7 +675,7 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
                 collect_anchors_stmt(s, out);
             }
             let t = tail.span();
-            out.push(Anchor { start: t.start, end: t.end, trailing_ok: true });
+            out.push(Anchor { start: t.start, end: t.end, trailing_ok: trailing_comment_ok(tail) });
             collect_anchors_expr(tail, out);
         }
         Expr::Function { body, .. } => {
@@ -740,6 +751,7 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
             collect_anchors_expr(value, out);
         }
         Expr::Assign { value, .. } => collect_anchors_expr(value, out),
+        Expr::Return(Some(value), _) => collect_anchors_expr(value, out),
         Expr::Array(items, _, _) => {
             // Rule ii: each array element is a comment anchor, so an own-line comment before
             // an element renders above it at the element's indent. A trailing comment on a
@@ -1196,6 +1208,7 @@ fn needs_postfix_parens(base: &Expr) -> bool {
             | Expr::Has { .. }
             | Expr::Assign { .. }
             | Expr::IndexAssign { .. }
+            | Expr::Return(..)
             | Expr::Block(..)
     )
 }
@@ -1824,6 +1837,7 @@ fn is_atomic(expr: &Expr) -> bool {
             is_atomic(receiver) && args.as_ref().is_none_or(|a| a.iter().all(is_atomic))
         }
         Expr::Assign { value, .. } => is_atomic(value),
+        Expr::Return(value, _) => value.as_deref().is_none_or(is_atomic),
         Expr::IndexAssign { object, key, value, .. } => {
             is_atomic(object) && is_atomic(key) && is_atomic(value)
         }
@@ -1921,6 +1935,8 @@ fn fmt_inline(expr: &Expr) -> String {
             format!("{} has {}", fmt_is_has_operand(expr, fmt_inline), fmt_pattern(pattern))
         }
         Expr::Assign { target, value, .. } => format!("{} = {}", target, fmt_inline(value)),
+        Expr::Return(None, _) => "return".to_string(),
+        Expr::Return(Some(value), _) => format!("return {}", fmt_inline(value)),
         Expr::IndexAssign { object, key, value, .. } => {
             format!("{}[{}] = {}", fmt_inline(object), fmt_inline(key), fmt_inline(value))
         }
@@ -2197,6 +2213,8 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
         Expr::Assign { target, value, .. } => {
             format!("{} = {}", target, fmt_expr(value, false, ind))
         }
+        Expr::Return(None, _) => "return".to_string(),
+        Expr::Return(Some(value), _) => format!("return {}", fmt_expr(value, false, ind)),
         Expr::IndexAssign { object, key, value, .. } => {
             format!(
                 "{}[{}] = {}",
@@ -3246,7 +3264,7 @@ mod tests {
     fn object_pattern_type_name_subpattern_round_trips() {
         // Keys equal to the sub-pattern text must not collapse to the shorthand when that would
         // change meaning; the output must be a fixed point.
-        let src = "val f = (r: AnyVal) =>\n  match r\n    is { \"c\": Int32, \"Key\": Key, \"S\": String } => 1\n    else => 2\n";
+        let src = "val f = (r: AnyVal) =>\n  return match r\n    is { \"c\": Int32, \"Key\": Key, \"S\": String } => 1\n    else => 2\n";
         let once = format(src);
         assert!(once.contains("\"c\": Int32"), "{once}");
         assert!(once.contains("\"S\": String"), "{once}");

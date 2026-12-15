@@ -24,11 +24,11 @@ export type Expr = Num | BinOp
 // Constructor helpers. These build a node inside a function and return it — the canonical
 // "parser" shape. A leaf number.
 export val num = (v: Int32): Expr =>
-  { "kind": "num", "value": v }
+  return { "kind": "num", "value": v }
 
 // A binary node built from two already-constructed children.
 export val binOp = (code: OpCode, l: Expr, r: Expr): Expr =>
-  {
+  return {
     "kind": "op",
     "op": code,
     "left": l,
@@ -38,11 +38,11 @@ export val binOp = (code: OpCode, l: Expr, r: Expr): Expr =>
 // Build a left-leaning sum spine of `n` leaf 1's by folding a fresh node around the accumulated
 // tree for each step.
 export val chain = (n: Int32): Expr =>
-  range(1, n).reduce(num(1), (acc, _) => binOp(ADD, acc, num(1)))
+  return range(1, n).reduce(num(1), (acc, _) => binOp(ADD, acc, num(1)))
 
 // Evaluate an expression tree to an Int32.
 export val eval = (e: Expr): Int32 =>
-  match e
+  return match e
     is Num => e["value"]
     is BinOp =>
       val l = eval(e["left"])

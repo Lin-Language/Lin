@@ -10,7 +10,7 @@ type Add = { "kind": "add", "left": Expr, "right": Expr }
 type Expr = Num | Add
 
 val maybeShape = (i: Int32): Shape | Null =>
-  if i % 3 == 0 then
+  return if i % 3 == 0 then
     null
   else if i % 3 == 1 then
     { "kind": "circle", "r": 1.5 }
@@ -18,23 +18,23 @@ val maybeShape = (i: Int32): Shape | Null =>
     { "kind": "square", "side": 2.0 }
 
 val area = (s: Shape): Float64 =>
-  match s
+  return match s
     is Circle => s["r"] * 2.0
     is Square => s["side"] * s["side"]
 
 val describe = (s: Shape | Null): String =>
-  match s
+  return match s
     is Null => "none"
     is Circle => "circle ${toString(s["r"])}"
     is Square => "square ${toString(s["side"])}"
 
 val areaOrZero = (s: Shape | Null): Float64 =>
-  match s
+  return match s
     is Null => 0.0
     else => area(s)
 
 val maybeExpr = (i: Int32): Expr | Null =>
-  if i % 3 == 0 then
+  return if i % 3 == 0 then
     null
   else if i % 3 == 1 then
     { "kind": "num", "value": i }
@@ -46,12 +46,12 @@ val maybeExpr = (i: Int32): Expr | Null =>
     }
 
 val eval = (e: Expr): Int32 =>
-  match e
+  return match e
     is Num => e["value"]
     is Add => eval(e["left"]) + eval(e["right"])
 
 val evalOrNeg = (e: Expr | Null): Int32 =>
-  match e
+  return match e
     is Null => -1
     else => eval(e)
 
@@ -76,7 +76,7 @@ val s = suite("sum type with null", [
     var v = maybeShape(2)
     val first = describe(v)
     v = maybeShape(0)
-    [
+    return [
       expect(first).toBe("square 2.0"),
       expect(describe(v)).toBe("none")
     ]
@@ -88,7 +88,7 @@ val s = suite("sum type with null", [
       maybeShape(1),
       maybeShape(2)
     ]
-    [
+    return [
       expect(describe(arr[0])).toBe("none"),
       expect(describe(arr[1])).toBe("circle 1.5"),
       expect(describe(arr[2])).toBe("square 2.0")

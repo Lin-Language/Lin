@@ -14,4 +14,4 @@
 //   solve("abc", "abc")             // 0
 
 export val solve = (a: String, b: String): Int32 =>
-  0
+  return 0

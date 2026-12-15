@@ -13,7 +13,7 @@ import { GroupStationDepartAfterQuery, createGroupStationDepartAfterQuery, plan 
 export type DepartAfterQuery = { "raptor": RaptorAlgorithm, "resultsFactory": ResultsFactory, "maxSearchDays": UInt8, "groupQuery": GroupStationDepartAfterQuery }
 
 export val createDepartAfterQuery = (raptor: RaptorAlgorithm, resultsFactory: ResultsFactory, maxSearchDays: UInt8 = 3) =>
-  {
+  return {
     "raptor": raptor,
     "resultsFactory": resultsFactory,
     "maxSearchDays": maxSearchDays,
@@ -29,4 +29,4 @@ export val createDepartAfterQuery = (raptor: RaptorAlgorithm, resultsFactory: Re
 // No filters are applied.
 //
 export val plan = (query: DepartAfterQuery, origin: StopId, destination: StopId, date: Date, time: Time): Journey[] =>
-  groupPlan(query["groupQuery"], [origin], [destination], date, time)
+  return groupPlan(query["groupQuery"], [origin], [destination], date, time)

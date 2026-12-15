@@ -15,4 +15,4 @@
 //   solve([[0]])                       // 1
 
 export val solve = (grid: Int32[][]): Int32 =>
-  -1
+  return -1

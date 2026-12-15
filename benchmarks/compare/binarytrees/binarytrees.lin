@@ -20,7 +20,7 @@ type Tree = { "l": Tree | Null, "r": Tree | Null }
 
 // Bottom-up allocate a perfect tree of the given depth (depth 0 == leaf).
 val make = (d: Int32): Tree =>
-  if d == 0 then
+  return if d == 0 then
     { "l": null, "r": null }
   else
     { "l": make(d - 1), "r": make(d - 1) }
@@ -29,7 +29,7 @@ val make = (d: Int32): Tree =>
 val check = (t: Tree): Int64 =>
   val l = t["l"]
   val r = t["r"]
-  if l == null then
+  return if l == null then
     1i64
   else if r == null then
     1i64
@@ -37,7 +37,7 @@ val check = (t: Tree): Int64 =>
     1i64 + check(l) + check(r)
 
 val pow2 = (k: Int32): Int32 =>
-  if k == 0 then 1 else 2 * pow2(k - 1)
+  return if k == 0 then 1 else 2 * pow2(k - 1)
 
 val maxDepth = if MAX_DEPTH > MIN_DEPTH + 2 then MAX_DEPTH else MIN_DEPTH + 2
 

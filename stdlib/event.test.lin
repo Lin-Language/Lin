@@ -11,7 +11,7 @@ val reset = (): Null =>
 val record = (s: String): Null =>
   push(log, s)
 val logStr = (): String =>
-  join(log, ",")
+  return join(log, ",")
 
 // A small record payload, to show the bus is generic over any `T` (not just scalars).
 type Leg = { "from": String, "to": String }
@@ -23,7 +23,7 @@ val s = suite("std/event", [
     val b: Bus<Int32> = bus((x: Int32): Null => record("A${toString(x)}"))
     on(b, (x: Int32): Null => record("B${toString(x)}"))
     val fired = emit(b, 1)
-    [
+    return [
       expect(fired).toBe(2),
       expect(logStr()).toBe("A1,B1")
     ]
@@ -31,7 +31,7 @@ val s = suite("std/event", [
 
   test("emit with no listeners fires zero (empty-bus literal, no crash)", () =>
     val b: Bus<Int32> = { "entries": [], "nextId": 0 }
-    [
+    return [
       expect(emit(b, 7)).toBe(0)
     ]
   ),
@@ -40,7 +40,7 @@ val s = suite("std/event", [
     val b: Bus<Int32> = { "entries": [], "nextId": 0 }
     on(b, (x: Int32): Null => null)
     on(b, (x: Int32): Null => null)
-    [
+    return [
       expect(listenerCount(b)).toBe(2)
     ]
   ),
@@ -51,7 +51,7 @@ val s = suite("std/event", [
     val subB = on(b, (x: Int32): Null => record("B"))
     val removed = off(b, subB)
     val fired = emit(b, 0)
-    [
+    return [
       expect(removed).toBe(true),
       expect(fired).toBe(1),
       expect(logStr()).toBe("A"),
@@ -63,7 +63,7 @@ val s = suite("std/event", [
     val b: Bus<Int32> = bus((x: Int32): Null => null)
     val sub = on(b, (x: Int32): Null => null)
     off(b, sub)
-    [
+    return [
       expect(off(b, sub)).toBe(false)
     ]
   ),
@@ -74,7 +74,7 @@ val s = suite("std/event", [
     once(b, (x: Int32): Null => record("once${toString(x)}"))
     val first = emit(b, 1)
     val second = emit(b, 2)
-    [
+    return [
       expect(first).toBe(2),
       expect(second).toBe(1),
       expect(logStr()).toBe("on1,once1,on2"),
@@ -86,7 +86,7 @@ val s = suite("std/event", [
     reset()
     val b: Bus<Leg> = bus((leg: Leg): Null => record("${leg["from"]}->${leg["to"]}"))
     val fired = emit(b, { "from": "A", "to": "B" })
-    [
+    return [
       expect(fired).toBe(1),
       expect(logStr()).toBe("A->B")
     ]
@@ -103,14 +103,14 @@ val s = suite("std/event", [
     val n = match total
       is Error => 0 - 1
       else => total
-    [
+    return [
       expect(n).toBe(115)
     ]
   ),
 
   test("emitter built by a factory that RETURNS it keeps its var state (spec §24.6.4)", () =>
     val mkSink = (): Emitter<Int32, Int32> =>
-      emitter((x: Int32, n: Int32): Int32 => n + 1, 0, 0)
+      return emitter((x: Int32, n: Int32): Int32 => n + 1, 0, 0)
     val sink = mkSink()
     send(sink, 0)
     send(sink, 0)
@@ -119,7 +119,7 @@ val s = suite("std/event", [
     val n = match count
       is Error => 0 - 1
       else => count
-    [
+    return [
       expect(n).toBe(2)
     ]
   ),
@@ -135,7 +135,7 @@ val s = suite("std/event", [
     val b = match afterSecond
       is Error => 0 - 1
       else => afterSecond
-    [
+    return [
       expect(a).toBe(7),
       expect(b).toBe(10)
     ]
@@ -145,7 +145,7 @@ val s = suite("std/event", [
     val sink = emitter(
       (leg: Leg, acc: String[]): String[] =>
         push(acc, leg["from"])
-        acc,
+        return acc,
       [],
       { "from": "", "to": "" }
     )
@@ -156,7 +156,7 @@ val s = suite("std/event", [
     val n = match origins
       is Error => 0 - 1
       else => length(origins)
-    [
+    return [
       expect(n).toBe(2)
     ]
   )

@@ -4,7 +4,7 @@ import { toString } from "std/string"
 type S = { "a": Int64, "b": Int64, "c": Int64, "d": Int64, "e": Int64, "f": Int64, "g": Int64, "h": Int64, "i": Int64, "j": Int64 }
 
 val step = (n: Int64, s: S): Int64 =>
-  if n == 0i64 then
+  return if n == 0i64 then
     s["a"] + s["j"]
   else
     step(n - 1i64, {

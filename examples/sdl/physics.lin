@@ -8,7 +8,7 @@ import { Vec2, vec2 } from "./vector"
 export type Ball = { "pos": Vec2, "vel": Vec2 }
 
 export val ball = (pos: Vec2, vel: Vec2): Ball =>
-  { "pos": pos, "vel": vel }
+  return { "pos": pos, "vel": vel }
 
 // One axis of motion: a position and its velocity.
 export type Axis = { "pos": Float64, "vel": Float64 }
@@ -17,7 +17,7 @@ export type Axis = { "pos": Float64, "vel": Float64 }
 // wall, fold it back and flip the velocity. Returns the new position and velocity for that axis.
 export val reflect1d = (p: Float64, v: Float64, hi: Float64): Axis =>
   val np = p + v
-  if np < 0.0 then
+  return if np < 0.0 then
     { "pos": -np, "vel": -v }
   else if np > hi then
     { "pos": hi - (np - hi), "vel": -v }
@@ -29,4 +29,4 @@ export val reflect1d = (p: Float64, v: Float64, hi: Float64): Axis =>
 export val stepBall = (b: Ball, maxX: Float64, maxY: Float64): Ball =>
   val xs = reflect1d(b["pos"]["x"], b["vel"]["x"], maxX)
   val ys = reflect1d(b["pos"]["y"], b["vel"]["y"], maxY)
-  ball(vec2(xs["pos"], ys["pos"]), vec2(xs["vel"], ys["vel"]))
+  return ball(vec2(xs["pos"], ys["pos"]), vec2(xs["vel"], ys["vel"]))

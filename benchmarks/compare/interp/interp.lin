@@ -45,13 +45,13 @@ val isDigit = (c: Int32): Boolean => c >= 48 && c <= 57
 val isSpace = (c: Int32): Boolean => c == 32 || c == 9 || c == 10 || c == 13
 
 val scanNumberEnd = (src: String, i: Int32, n: Int32): Int32 =>
-  if i < n && isDigit(charCode(src, i)) then
+  return if i < n && isDigit(charCode(src, i)) then
     scanNumberEnd(src, i + 1, n)
   else
     i
 
 val scan = (src: String, i: Int32, n: Int32, tokens: Token[]): Token[] =>
-  if i >= n then
+  return if i >= n then
     tokens
   else
     val c = charCode(src, i)
@@ -72,12 +72,12 @@ val scan = (src: String, i: Int32, n: Int32, tokens: Token[]): Token[] =>
       scan(src, i + 1, n, tokens)
 
 val tokenize = (src: String): Token[] =>
-  src.scan(0, length(src), [])
+  return src.scan(0, length(src), [])
 
 // ---- Parser (returns a typed cursor { node, pos }) -------------------------
 // Operator chars are mapped to small scalar Int32 codes: 0=+ 1=- 2=* 3=/.
 val opCode = (op: String): Int32 =>
-  if op == "+" then
+  return if op == "+" then
     0
   else if op == "-" then
     1
@@ -87,14 +87,14 @@ val opCode = (op: String): Int32 =>
     3
 
 val kindAt = (tokens: Token[], pos: Int32): String =>
-  if pos >= length(tokens) then
+  return if pos >= length(tokens) then
     "eof"
   else
     tokens[pos]["kind"]
 
 val parseFactor = (tokens: Token[], pos: Int32): Cursor =>
   val k = kindAt(tokens, pos)
-  if k == "num" then
+  return if k == "num" then
     val node: Ast = { "kind": "num", "value": tokens[pos]["text"].parseInt32() }
     { "node": node, "pos": pos + 1 }
   else
@@ -103,7 +103,7 @@ val parseFactor = (tokens: Token[], pos: Int32): Cursor =>
 
 val parseTermLoop = (tokens: Token[], left: Ast, pos: Int32): Cursor =>
   val k = kindAt(tokens, pos)
-  if k != "op" then
+  return if k != "op" then
     { "node": left, "pos": pos }
   else
     val op = tokens[pos]["text"]
@@ -121,11 +121,11 @@ val parseTermLoop = (tokens: Token[], left: Ast, pos: Int32): Cursor =>
 
 val parseTerm = (tokens: Token[], pos: Int32): Cursor =>
   val first = parseFactor(tokens, pos)
-  parseTermLoop(tokens, first["node"], first["pos"])
+  return parseTermLoop(tokens, first["node"], first["pos"])
 
 val parseExprLoop = (tokens: Token[], left: Ast, pos: Int32): Cursor =>
   val k = kindAt(tokens, pos)
-  if k != "op" then
+  return if k != "op" then
     { "node": left, "pos": pos }
   else
     val op = tokens[pos]["text"]
@@ -143,11 +143,11 @@ val parseExprLoop = (tokens: Token[], left: Ast, pos: Int32): Cursor =>
 
 val parseExpr = (tokens: Token[], pos: Int32): Cursor =>
   val first = parseTerm(tokens, pos)
-  parseExprLoop(tokens, first["node"], first["pos"])
+  return parseExprLoop(tokens, first["node"], first["pos"])
 
 // ---- Evaluator -------------------------------------------------------------
 val evalNode = (node: Ast): Int32 =>
-  match node
+  return match node
     is Num => node["value"]
     is BinOp =>
       val a = evalNode(node["left"])
@@ -163,7 +163,7 @@ val evalNode = (node: Ast): Int32 =>
 
 val eval1 = (src: String): Int32 =>
   val parsed = parseExpr(tokenize(src), 0)
-  evalNode(parsed["node"])
+  return evalNode(parsed["node"])
 
 // ---- Driver ----------------------------------------------------------------
 // 8 fixed expressions exercising precedence, parens, and all four operators.

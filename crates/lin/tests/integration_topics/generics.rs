@@ -185,7 +185,7 @@ print(toString(hl(2.5) + 0.25))
 #[test]
 fn test_generic_function_value_without_a_fixed_type_is_a_check_error() {
     let prelude = r#"val isE = <T>(x: T): Boolean =>
-  match x
+  return match x
     is Error => true
     else => false
 "#;
@@ -310,7 +310,7 @@ print(toString(shown([3, 4])))
 fn test_is_numeric_arm_is_pruned_for_other_numeric_instantiations() {
     let src = r##"import { print } from "std/io"
 val g = <T>(x: T): Int32 =>
-  match x
+  return match x
     is Int32 => x + 1
     else => 0
 val a: Int64 = 3
@@ -424,7 +424,7 @@ print(g(1, 4))
 const NESTED_GENERIC_CALLS_ENCLOSING: &str = r#"import { print } from "std/io"
 val outer = <T>(x: T, n: Int32): Int32 =>
   val inner = <U>(y: U, m: Int32): Int32 => if m == 0 then 0 else 1 + outer([y], m - 1)
-  inner(x, n)
+  return inner(x, n)
 print(outer("q", 4))
 "#;
 
@@ -454,7 +454,7 @@ import { while } from "std/iter"
 var i = 0
 while(() =>
   i = i + 1
-  i < 5
+  return i < 5
 )
 print(toString(i))
 
@@ -462,7 +462,7 @@ print(toString(i))
 var last = 0
 [1, 2, -3, 4].while(x =>
   last = x
-  x >= 0
+  return x >= 0
 )
 print(toString(last))
 "#);
@@ -480,7 +480,7 @@ fn test_is_generic_typevar_match_form() {
 import { toString } from "std/string"
 
 val genIsT = <T>(v: T | Null, d: T): T =>
-  match v
+  return match v
     is T => v
     else => d
 
@@ -503,12 +503,12 @@ fn test_is_generic_typevar_resolves_to_union() {
 import { toString } from "std/string"
 
 val genIsT = <T>(v: T | Null, d: T): T =>
-  match v
+  return match v
     is T => v
     else => d
 
 val pick = (x: Int32 | String, dflt: Int32 | String): Int32 | String =>
-  genIsT(x, dflt)
+  return genIsT(x, dflt)
 
 val run = (): Null =>
   print(toString(pick(99, "def")))
@@ -591,7 +591,7 @@ print(g({}, 5) + 1)
 val put = <K, V>(m: { K: V }, k: K, v: V): Int32 =>
   m[k] = v
   keys(m).for(x => print(x))
-  keys(m).length()
+  return keys(m).length()
 print(put({}, 7, "seven"))
 val size = <K, V>(m: { K: V }): Int32 => keys(m).length()
 print(size({}))
@@ -647,7 +647,7 @@ fn test_generic_recursing_at_nullable_binding_still_specialises_natively() {
     fs::write(&src_path, r#"import { print } from "std/io"
 import { toString } from "std/string"
 val depth = <T>(x: T, n: Int32): Int32 =>
-  if n <= 0 then 0 else 1 + depth(if n > 2 then x else null, n - 1)
+  return if n <= 0 then 0 else 1 + depth(if n > 2 then x else null, n - 1)
 print(toString(depth(1, 4)))
 "#).unwrap();
     let compile = lin_cmd()
@@ -720,20 +720,20 @@ import { toInt64 } from "std/number"
 
 val gen = (x: Number, y: Number) =>
   val d: Int64 = x - y
-  d
+  return d
 val genVar = (x: Number, y: Number) =>
   var e: Int64 = x - y
-  e
+  return e
 val genSet = (x: Number, y: Number) =>
   var e: Int64 = 0
   e = x - y
-  e
+  return e
 val genPlain = (x: Number, y: Number) =>
   val d = x - y
-  d
+  return d
 val genCast = (x: Number, y: Number) =>
   val d: Int64 = toInt64(x - y)
-  d
+  return d
 val a: UInt8 = 1
 val b: UInt8 = 4
 print(toString(gen(a, b)))
@@ -754,17 +754,17 @@ import { toString } from "std/string"
 
 val rec = (x: Number, y: Number) =>
   val r: { "d": Int64 } = { "d": x - y }
-  r["d"]
+  return r["d"]
 val arrSet = (x: Number, y: Number) =>
   var a: Int64[] = [0, 0]
   a[1] = x - y
-  a[1]
+  return a[1]
 val arrLit = (x: Number, y: Number) =>
   val a: Int64[] = [x - y, 0]
-  a[0]
+  return a[0]
 val recPlain = (x: Number, y: Number) =>
   val r = { "d": x - y }
-  r["d"]
+  return r["d"]
 val a: UInt8 = 1
 val b: UInt8 = 4
 print(toString(rec(a, b)))
@@ -837,13 +837,13 @@ import { toString } from "std/string"
 type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
 type MaybeInt = Int32 | Null
 val ok = <T, E>(v: T): Result<T, E> =>
-  { "type": "success", "value": v }
+  return { "type": "success", "value": v }
 val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
-  match r
+  return match r
     has { "type": "success", value } => ok(f(value))
     has { "type": "failure", error } => { "type": "failure", "error": error }
 val dbl = (x: Int32): Int32 =>
-  x * 2
+  return x * 2
 val v: MaybeInt = mapOk(ok(21), dbl)["value"]
 val arr: MaybeInt[] = [mapOk(ok(21), dbl)["value"]]
 print("ok")
@@ -858,15 +858,15 @@ import { length } from "std/array"
 import { toString } from "std/string"
 type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
 val ok = <T, E>(v: T): Result<T, E> =>
-  { "type": "success", "value": v }
+  return { "type": "success", "value": v }
 val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
-  match r
+  return match r
     has { "type": "success", value } => ok(f(value))
     has { "type": "failure", error } => { "type": "failure", "error": error }
 val dbl = (x: Int32): Int32 =>
-  x * 2
+  return x * 2
 val runBody = (body: () => Int32[]): Int32[] =>
-  body()
+  return body()
 val out = runBody(() => [mapOk(ok(21), dbl)["value"]])
 print(toString(length(out)))
 "#);
@@ -890,7 +890,7 @@ import { toString } from "std/string"
 
 val getOr = <T>(m: { String: T }, key: String, default: T): T =>
   val v = m[key]
-  if v == null then default else v
+  return if v == null then default else v
 
 var m: { String: Int32 } = {}
 m["a"] = 7
@@ -1087,7 +1087,7 @@ push(toks, { "kind": "lparen" })
 fn test_generic_push_int32_into_uint8_array_needs_explicit_narrowing() {
     let err = run_expect_err(r#"import { push } from "std/array"
 val encodeField = (buf: UInt8[], tag: Int32): Null =>
-  push(buf, tag)
+  return push(buf, tag)
 val buf: UInt8[] = []
 encodeField(buf, 5)
 "#);
@@ -1122,7 +1122,7 @@ fn test_generic_push_nested_in_cross_module_generic() {
          export val mymap = <T, U>(arr: T[], f: (T) => U): U[] =>\n  \
            val result: U[] = []\n  \
            arr.for(item => push(result, f(item)))\n  \
-           result\n").unwrap();
+           return result\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
 import {{ length }} from "std/array"
@@ -1358,7 +1358,7 @@ val mymap = <T, U>(arr: T[], f: (T) => U): U[] =>
     result[i] = f(x)
     i = i + 1
   )
-  result
+  return result
 val doubled: Int32[] = mymap([10, 20, 30], x => x * 2)
 print(toString(doubled[0]))
 print(toString(doubled[1]))
@@ -1390,7 +1390,7 @@ val mymap = <T, U>(arr: T[], f: (T) => U): U[] =>
     result[i] = f(x)
     i = i + 1
   )
-  result
+  return result
 val doubled: Int32[] = mymap([10, 20, 30], x => x * 2)
 print(toString(doubled[0]))
 "#).unwrap();
@@ -1441,7 +1441,7 @@ val mymap = <T, U>(arr: T[], f: (T) => U): U[] =>
     result[i] = f(x)
     i = i + 1
   )
-  result
+  return result
 val tagged: String[] = mymap(["a", "b"], s => "${s}!")
 print(tagged[0])
 print(tagged[1])
@@ -1465,7 +1465,7 @@ val mymap = <T, U>(arr: T[], f: (T) => U): U[] =>
     result[i] = f(x)
     i = i + 1
   )
-  result
+  return result
 val ints: Int32[] = mymap([1, 2, 3], x => x * 10)
 val strs: String[] = mymap(["a", "b"], s => "${s}!")
 print(toString(ints[0]))
@@ -1492,7 +1492,7 @@ val mymap = <T, U>(arr: T[], f: (T) => U): U[] =>
     result[i] = f(x)
     i = i + 1
   )
-  result
+  return result
 val xs: AnyVal[] = [1, "two", true]
 val ys: AnyVal[] = mymap(xs, (x: AnyVal): AnyVal => x)
 print(toString(length(ys)))
@@ -1657,7 +1657,7 @@ fn test_generic_cross_module_higher_order_map() {
          export val mymap = <T, U>(arr: T[], f: (T) => U): U[] =>\n  \
            val result: U[] = []\n  \
            arr.for(item => push(result, f(item)))\n  \
-           result\n").unwrap();
+           return result\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
 import {{ reduce }} from "std/iter"
@@ -1682,7 +1682,7 @@ fn test_generic_cross_module_two_instantiations() {
          export val mymap = <T, U>(arr: T[], f: (T) => U): U[] =>\n  \
            val result: U[] = []\n  \
            arr.for(item => push(result, f(item)))\n  \
-           result\n").unwrap();
+           return result\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
 import {{ length }} from "std/array"
@@ -1780,9 +1780,9 @@ fn test_generic_import_path_unbound_typevar_is_safe() {
          export val mymap = <T, U>(arr: T[], f: (T) => U): U[] =>\n  \
            val result: U[] = []\n  \
            arr.for(item => push(result, f(item)))\n  \
-           result\n\
+           return result\n\
          export val doubleAll = (arr: AnyVal): AnyVal =>\n  \
-           mymap(arr, x => x * 2)\n").unwrap();
+           return mymap(arr, x => x * 2)\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
 import {{ reduce }} from "std/iter"
@@ -1810,9 +1810,9 @@ fn test_generic_import_path_unbound_typevar_no_garbage_monomorph_in_ir() {
          export val mymap = <T, U>(arr: T[], f: (T) => U): U[] =>\n  \
            val result: U[] = []\n  \
            arr.for(item => push(result, f(item)))\n  \
-           result\n\
+           return result\n\
          export val doubleAll = (arr: AnyVal): AnyVal =>\n  \
-           mymap(arr, x => x * 2)\n").unwrap();
+           return mymap(arr, x => x * 2)\n").unwrap();
     let src_path = dir.join("main.lin");
     let bin_path = dir.join("main");
     let ll_path = bin_path.with_extension("ll");
@@ -1853,7 +1853,7 @@ fn test_iter_generic_iterable_mixed_call_sites() {
     // limitation — per-call-site stream return needs a direct combinator call, not a user generic).
     let array_site = r#"import { map } from "std/iter"
 val passthru = <T>(xs: T[] | Iterator | Stream, f: (T) => T) =>
-  xs.map(f)
+  return xs.map(f)
 val a: Int32[] = passthru([1, 2, 3], x => x)
 "#;
     let (ok, out) = check_source(array_site);
@@ -1868,7 +1868,7 @@ val a: Int32[] = passthru([1, 2, 3], x => x)
     let stream_site = r#"import { stdinStream } from "std/io"
 import { map } from "std/iter"
 val passthru = <T>(xs: T[] | Iterator | Stream, f: (T) => T) =>
-  xs.map(f)
+  return xs.map(f)
 val s: Stream = stdinStream()
 val b: Stream = passthru(s, x => x)
 "#;
@@ -2179,22 +2179,22 @@ fn test_map_spread_open_record_and_generic_sources() {
     // under a concrete V (was read back as a string pointer), accepted into `{ String: AnyVal }`.
     let err = run_expect_err(r#"val f = (o: {}) =>
   val r: { String: Int64 } = { ...o, "z": 1 }
-  r
+  return r
 "#);
     assert!(err.contains("open record type"), "got: {err}");
     let err = run_expect_err(r#"val g = <T>(x: T) =>
   val r: { String: Int64 } = { ...x, "b": 1 }
-  r
+  return r
 "#);
     assert!(err.contains("generic or not-yet-inferred"), "got: {err}");
     let output = run(r#"import { print } from "std/io"
 val f = (o: {}) =>
   val r: { String: AnyVal } = { ...o, "z": -1 }
-  r
+  return r
 print(f({ "q": "s" }))
 val g = <T>(x: T) =>
   val r: { String: AnyVal } = { ...x, "b": 0.5 }
-  r
+  return r
 print(g({ "a": "s" }))
 "#);
     assert_eq!(output, vec![r#"{"q": "s", "z": -1}"#, r#"{"a": "s", "b": 0.5}"#]);
@@ -2212,15 +2212,15 @@ import { range, for } from "std/iter"
 type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
 
 val ok = <T, E>(v: T): Result<T, E> =>
-  { "type": "success", "value": v }
+  return { "type": "success", "value": v }
 
 val err = <T, E>(e: E): Result<T, E> =>
-  { "type": "failure", "error": e }
+  return { "type": "failure", "error": e }
 
 val once = (i: Int32): Int32 =>
   val r: Result<Int32, String> = if i % 2 == 0 then ok(i) else err("bad")
   val s: Result<Int32, String> = r
-  match s
+  return match s
     has { "type": "success", value } => value
     else => 0
 
@@ -2284,7 +2284,7 @@ val back: Tree = fromEntries(entries(t))
 print(back)
 val firstVal = <K, V>(m: { K: V }): V | Null =>
   val vs = values(m)
-  if vs.length() == 0 then null else vs[0]
+  return if vs.length() == 0 then null else vs[0]
 print(firstVal(t))
 type ITree = { Int32: ITree }
 val il: ITree = {}
@@ -2325,7 +2325,7 @@ type Tree = { String: Tree }
 val t: Tree = { "a": { "b": {} }, "d": {} }
 val firstVal = <K, V>(m: { K: V }): V | Null =>
   val vs = values(m)
-  if vs.length() == 0 then null else vs[0]
+  return if vs.length() == 0 then null else vs[0]
 val f = firstVal(t)
 if f != null then print(f["b"])
 print(f == null)
@@ -2367,7 +2367,7 @@ import { toString } from "std/string"
 import { length } from "std/array"
 type Opt<T> = { "v": T } | Null
 val get = <T>(o: Opt<T>, d: T): T =>
-  match o
+  return match o
     has { v } => v
     else => d
 val c: Opt<Int8[]> = null
@@ -2394,7 +2394,7 @@ val f = <T>(a: T, b: T): Int32 => 1
 print(toString(f({}, { "x": 1 })))
 type Either<L, R> = { "left": L } | { "right": R }
 val fromLeft = <L, R>(e: Either<L, R>, d: L): L =>
-  match e
+  return match e
     has { left } => left
     else => d
 val e: Either<Int32, String> = { "left": 3 }
@@ -2415,12 +2415,12 @@ print(p is [1, 2, 3])
 print(p has [1, ...r])
 print(p has [3, ...r])
 val g = <K>(x: AnyVal): AnyVal =>
-  match x
+  return match x
     is [K, v] => K
     else => null
 print(g([7, 8]))
 val g2 = <K>(x: AnyVal): AnyVal =>
-  match x
+  return match x
     is { "a": K } => K
     else => null
 print(g2({ "a": 5 }))
@@ -2720,7 +2720,7 @@ fn test_generic_body_rejects_type_param_as_concrete_type() {
     let cases: &[(&str, &str, &str)] = &[
         ("val g = <T>(x: T): Int32 => f(x)\nval v: { \"a\": String } = { \"a\": \"hi\" }\nprint(g(v))\n", "Argument 1 has type", "`T` is a type parameter of this generic function"),
         ("val g = <T>(x: T): Int32 => x\nprint(g(\"s\"))\n", "declared return type is Int32", "`T` is a type parameter"),
-        ("val g = <T>(x: T): Int32 =>\n  val y: Int32 = x\n  y\nprint(g(\"s\"))\n", "Expected type Int32", "`T` is a type parameter"),
+        ("val g = <T>(x: T): Int32 =>\n  val y: Int32 = x\n  return y\nprint(g(\"s\"))\n", "Expected type Int32", "`T` is a type parameter"),
         ("val g = <T>(x: T): Int32 => fa([x])\nprint(g(\"s\"))\n", "Expected type Int32", "`T` is a type parameter"),
         ("val g = <T>(x: T): Int32 => x + 1\nprint(g(\"s\"))\n", "Cannot apply operator + to `T`", "bound it"),
         ("val g = <K>(x: K): Boolean => !x\nprint(g(1))\n", "Cannot apply operator ! to `K`", "bound it"),
@@ -2770,7 +2770,7 @@ fn test_generic_rigid_ids_do_not_collide_across_modules() {
 import {{ ok, Result }} from "{}/res"
 val g = <P, Q>(x: P, y: Q): Int32 =>
   val r: Result<Int32, String> = ok(1)
-  1
+  return 1
 print(g("s", 2))
 "#, dir.to_str().unwrap());
     let output = run(&main);
@@ -2819,7 +2819,7 @@ print(nest(1, 3))
     let err = run_expect_err(
         r#"val g = <T>(x: T): Int32 =>
   val g = (y: T[]): Int32 => 0
-  g(x)
+  return g(x)
 "#,
     );
     assert!(err.contains("Argument 1 has type T, expected T[]"), "got: {err}");
@@ -2834,7 +2834,7 @@ print(nest(1, 3))
     let err = run_expect_err(
         r#"val outer = <T>(x: T, n: Int32): Int32 =>
   val inner = (y: T, m: Int32): Int32 => if m == 0 then 0 else inner(1, m - 1)
-  inner(x, n)
+  return inner(x, n)
 "#,
     );
     assert!(err.contains("Argument 1 has type Int32, expected T"), "got: {err}");
@@ -3102,16 +3102,16 @@ print(r(a))
 fn test_generic_polymorphic_recursion_is_accepted() {
     let src = r#"import { print } from "std/io"
 val g = <T>(x: T, n: Int32): Int32 =>
-  if n <= 0 then 0 else 1 + g([x], n - 1)
+  return if n <= 0 then 0 else 1 + g([x], n - 1)
 val d = <T>(x: T, n: Int32): Int32 =>
-  if n <= 0 then 0 else 1 + d(if n > 2 then x else null, n - 1)
+  return if n <= 0 then 0 else 1 + d(if n > 2 then x else null, n - 1)
 print(g(1, 3))
 print(d(1, 4))
 "#;
     assert_eq!(run(src), vec!["3", "4"]);
 
     let err = run_expect_err(
-        "import { print } from \"std/io\"\nval takesInt = (v: Int32): Int32 => v + 1\nval f = <T>(x: T, n: Int32): Int32 =>\n  if n <= 0 then 0 else f(takesInt(x), n - 1)\nprint(f(1, 2))\n",
+        "import { print } from \"std/io\"\nval takesInt = (v: Int32): Int32 => v + 1\nval f = <T>(x: T, n: Int32): Int32 =>\n  return if n <= 0 then 0 else f(takesInt(x), n - 1)\nprint(f(1, 2))\n",
     );
     assert!(err.contains("Argument 1 has type T, expected Int32"), "got:\n{err}");
 }
@@ -3165,7 +3165,7 @@ import { toString } from "std/string"
 import { filter } from "std/iter"
 import { length } from "std/array"
 val isErr = <T>(x: T): Boolean =>
-  match x
+  return match x
     is Error => true
     else => false
 val countErrors = <T>(xs: T[]): Int32 => xs.filter(isErr).length()
@@ -3346,7 +3346,7 @@ range(0, {k}).for(i =>
   val x: String | Int32 | Null = pick(false, "x", 3)
   print(toString(x))
   val z: Int32 | Null = pick(true, 5, null)
-  print(toString(z))
+  return print(toString(z))
 )
 "#
         )
@@ -3384,7 +3384,7 @@ print(toString(pick(bytes, [250, 251])[1]))
 type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
 
 val mapOk = <T, U, E>(r: Result<T, E>, f: (T) => U): Result<U, E> =>
-  match r
+  return match r
     has { "type": "success", value } => { "type": "success", "value": f(value) }
     has { "type": "failure", error } => { "type": "failure", "error": error }
 
@@ -3405,7 +3405,7 @@ print(toString(flip(1.5)))
 import { toString } from "std/string"
 
 val genIfT = <T>(v: T | Null, d: T): T =>
-  if v is T then v else d
+  return if v is T then v else d
 
 val run = (): Null =>
   print(toString(genIfT(42, -1)))
@@ -3427,7 +3427,7 @@ print("${p["fst"]} ${p["snd"]}")
 import { toString } from "std/string"
 import { push, length } from "std/array"
 val appendBytes = (buf: UInt8[], src: AnyVal, i: Int32): Null =>
-  if i < length(src) then
+  return if i < length(src) then
     push(buf, src[i])
     appendBytes(buf, src, i + 1)
 val src: AnyVal = [10, 20, 30]
@@ -3550,7 +3550,7 @@ import { toString } from "std/string"
 import { filter } from "std/iter"
 import { length } from "std/array"
 val isE = <T>(x: T): Boolean =>
-  match x
+  return match x
     is Error => true
     else => false
 val isBig = <T>(x: T): Boolean => true
@@ -3573,14 +3573,14 @@ import { length } from "std/array"
 val alloc = <T>(n: Int32): T[] => []
 val g = (): Int32[] =>
   val a = alloc(3)
-  a
+  return a
 val h = (): Int32 =>
   val a = alloc(3)
-  length(a)
+  return length(a)
 val b: Int32[] = alloc(2)
 val outer = <U>(n: Int32): U[] =>
   val a = alloc(n)
-  a
+  return a
 val o: Int32[] = outer(2)
 print(toString(g()))
 print(toString(h()))
@@ -3656,7 +3656,7 @@ match t
         ("test_generic_tagged_union_match_has", r####"import { print } from "std/io"
 type Result<T, E> = { "value": T } | { "error": E }
 val describe = (r: Result<Int32, String>): String =>
-  match r
+  return match r
     has { "value" } => "ok:${r["value"]}"
     has { "error" } => "err:${r["error"]}"
     else => "?"
@@ -3693,7 +3693,7 @@ print(toString(add(2.5, 10)))
         ("test_generic_inner_named_fn_collision_basic", r####"import { print } from "std/io"
 val pick = <T>(x: T, y: T): T =>
   val inner = () => x
-  inner()
+  return inner()
 val main = () =>
   print("int=${pick(7, 8)}")
   print("str=${pick("a", "b")}")
@@ -3770,7 +3770,7 @@ print(toString(f(5)))
 import { toString } from "std/string"
 type Res<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
 val isOk = <T, E>(r: Res<T, E>): Boolean =>
-  r["type"] == "success"
+  return r["type"] == "success"
 val r: Res<Int32, String> = { "type": "success", "value": 5 }
 print(r.isOk().toString())
 "####, &["true"]),
@@ -3898,12 +3898,12 @@ type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "er
 val a: Result<Int32, String> = { "type": "success", "value": 42 }
 val b: Result<String, Int32> = { "type": "failure", "error": 7 }
 val showA = (r: Result<Int32, String>): String =>
-  match r
+  return match r
     has { "type": "success", value } => "A ok ${toString(value)}"
     has { "type": "failure", error } => "A err ${error}"
     else => "?"
 val showB = (r: Result<String, Int32>): String =>
-  match r
+  return match r
     has { "type": "success", value } => "B ok ${value}"
     has { "type": "failure", error } => "B err ${toString(error)}"
     else => "?"
@@ -3948,7 +3948,7 @@ type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "er
 val ok = <T, E>(v: T): Result<T, E> => { "type": "success", "value": v }
 val err = <T, E>(e: E): Result<T, E> => { "type": "failure", "error": e }
 val andThen = <T, U, E>(r: Result<T, E>, f: (T) => Result<U, E>): Result<U, E> =>
-  match r
+  return match r
     has { "type": "success", value } => f(value)
     has { "type": "failure", error } => err(error)
 val checkPos = (n: Int32): Result<Int32, String> => if n > 0 then ok(n) else err("neg")
@@ -3961,7 +3961,7 @@ print(out["value"])
 type P = { "x": Int32 }
 
 val mapOpt = <T, U>(x: T | Null, f: (T) => U): U | Null =>
-  match x
+  return match x
     is Null => null
     else => f(x)
 
@@ -4080,17 +4080,17 @@ fn test_annotated_generic_function_value_binding_inside_function_bodies() {
 import { isError, isNull } from "std/object"
 val viaVal = (f: (Int32) => Boolean): Boolean =>
   val p: (Int32) => Boolean = isError
-  p(1)
+  return p(1)
 val viaArray = (n: Int32): Boolean =>
   val ps: ((Int32 | Null) => Boolean)[] = [isNull, isError]
-  ps[0](n)
+  return ps[0](n)
 val viaIf = (c: Boolean): Boolean =>
   val p: (Int32 | Null) => Boolean = if c then isNull else isError
-  p(null)
+  return p(null)
 val viaVar = (n: Int32): Boolean =>
   var p: (Int32) => Boolean = isError
   p = isNull
-  p(n)
+  return p(n)
 print(viaVal(isNull))
 print(viaArray(3))
 print(viaIf(true))

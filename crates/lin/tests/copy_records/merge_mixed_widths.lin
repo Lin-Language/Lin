@@ -24,7 +24,7 @@ val table: V[] = [
 ]
 
 val pick = (i: Int32, k: Int32): V =>
-  if k % 3 == 0 then
+  return if k % 3 == 0 then
     {
       "a": 7i8,
       "b": k % 2 == 0,
@@ -38,7 +38,7 @@ val pick = (i: Int32, k: Int32): V =>
 
 val weigh = (v: V): Float64 =>
   val base: Float64 = if v["b"] then 1.0 else 2.0
-  base + v["f"] + v["d"] + v["a"] + v["e"] + v["c"]
+  return base + v["f"] + v["d"] + v["a"] + v["e"] + v["c"]
 
 var total = 0.0
 range(0, 12).for(i =>

@@ -11,7 +11,7 @@ import { for } from "std/iter"
 
 // Same escaping the Markdown renderer uses for code (& first, then < and >).
 val escapeHtml = (text: String): String =>
-  text
+  return text
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
@@ -28,12 +28,12 @@ val featureList = (): String =>
   ]
   var lis = ""
   items.for(it => lis = "${lis}${it}\n")
-  "<ul class=\"hero-features\">\n${lis}</ul>\n"
+  return "<ul class=\"hero-features\">\n${lis}</ul>\n"
 
 // One tab button. `active` marks the initially-selected tab.
 val tabButton = (id: String, label: String, active: Boolean): String =>
   val cls = if active then "hero-tab active" else "hero-tab"
-  "<button class=\"${cls}\" data-tab=\"${id}\">${label}</button>\n"
+  return "<button class=\"${cls}\" data-tab=\"${id}\">${label}</button>\n"
 
 // One tab panel wrapping an example file's (escaped) source.
 val tabPanel = (id: String, exampleFile: String, active: Boolean): String =>
@@ -41,7 +41,7 @@ val tabPanel = (id: String, exampleFile: String, active: Boolean): String =>
   val raw: String = if readResult is Error then "" else readResult
   val code = escapeHtml(raw)
   val cls = if active then "hero-panel active" else "hero-panel"
-  "<div class=\"${cls}\" data-panel=\"${id}\"><pre><code class=\"language-lin\">${code}</code></pre></div>\n"
+  return "<div class=\"${cls}\" data-panel=\"${id}\"><pre><code class=\"language-lin\">${code}</code></pre></div>\n"
 
 // Build the full hero. `base` is the deployment path prefix for the CTA links.
 export val buildHero = (base: String): String =>
@@ -99,4 +99,4 @@ export val buildHero = (base: String): String =>
   val tagline = "<p class=\"hero-tagline\">A compiled, functional programming language with modern ergonomics.</p>\n"
   val left = "<div class=\"hero-left\">\n<h1>Lin</h1>\n${tagline}${features}${cta}</div>\n"
   val right = "<div class=\"hero-right\">\n<div class=\"hero-tabs\">\n${buttons}</div>\n<div class=\"hero-panels\">\n${panels}</div>\n</div>\n"
-  "<section class=\"hero\">\n${left}${right}</section>\n"
+  return "<section class=\"hero\">\n${left}${right}</section>\n"

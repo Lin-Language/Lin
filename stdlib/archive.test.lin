@@ -18,7 +18,7 @@ val gzPath = "stdlib/fixtures/sample.tar.gz"
 
 // `readText` returns `String | Error`; unwrap the success arm for the assertion.
 val unwrapStr = (r: String | Error): String =>
-  match r
+  return match r
     is Error => "err"
     else => r
 
@@ -31,7 +31,7 @@ val s = suite("std/archive", [
       .for(m =>
         names.push(m["name"])
       )
-    [
+    return [
       expect(length(names)).toBe(3),
       expect(names[0]).toBe("alpha.txt"),
       expect(names[1]).toBe("bravo.txt"),
@@ -48,7 +48,7 @@ val s = suite("std/archive", [
       .for(m =>
         sizes.push(m["size"])
       )
-    [
+    return [
       expect(length(sizes)).toBe(3),
       expect(sizes[0]).toBe(17),
       expect(sizes[1]).toBe(31),
@@ -64,7 +64,7 @@ val s = suite("std/archive", [
       .for(f =>
         dataLens.push(length(f["data"]))
       )
-    [
+    return [
       expect(dataLens[0]).toBe(17),
       expect(dataLens[1]).toBe(31),
       expect(dataLens[2]).toBe(4390)
@@ -78,7 +78,7 @@ val s = suite("std/archive", [
     readStream(tarPath).untar((meta, data) =>
       texts.push(unwrapStr(data.readText()))
     )
-    [
+    return [
       expect(texts[0]).toBe("hello from alpha\n"),
       expect(texts[1]).toBe("bravo file content\nsecond line\n")
     ]
@@ -90,7 +90,7 @@ val s = suite("std/archive", [
     val r = readStream(tarPath).untar((meta, data) =>
       null
     )
-    [
+    return [
       expect(r).toBe(null)
     ]
   ),
@@ -100,10 +100,10 @@ val s = suite("std/archive", [
     var seen = 0
     val a = readStream(tarPath).untar((meta, data) =>
       seen = seen + 1
-      seen
+      return seen
     )
     val b = readStream(tarPath).untar((meta, data) => "entry ${meta["name"]}")
-    [
+    return [
       expect(a).toBe(null),
       expect(b).toBe(null),
       expect(seen).toBe(3)
@@ -122,9 +122,9 @@ val s = suite("std/archive", [
         val h = e.header()
         names.push(h["name"])
         sizes.push(h["size"])
-        e.body().drain()
+        return e.body().drain()
       )
-    [
+    return [
       expect(length(names)).toBe(3),
       expect(names[0]).toBe("alpha.txt"),
       expect(names[1]).toBe("bravo.txt"),
@@ -141,12 +141,12 @@ val s = suite("std/archive", [
     readStream(tarPath)
       .entries()
       .for(e =>
-        if e.header()["name"] == "alpha.txt" then
+        return if e.header()["name"] == "alpha.txt" then
           text = unwrapStr(e.body().readText())
         else
           e.body().drain()
       )
-    [
+    return [
       expect(text).toBe("hello from alpha\n")
     ]
   ),
@@ -160,7 +160,7 @@ val s = suite("std/archive", [
       .for(e =>
         collected.push(unwrapStr(e.body().readText()))
       )
-    [
+    return [
       expect(length(collected)).toBe(1),
       expect(collected[0]).toBe("bravo file content\nsecond line\n")
     ]
@@ -175,7 +175,7 @@ val s = suite("std/archive", [
         // Do NOT call body() — the driver must auto-skip.
         names.push(e.header()["name"])
       )
-    [
+    return [
       expect(length(names)).toBe(3),
       expect(names[0]).toBe("alpha.txt"),
       expect(names[1]).toBe("bravo.txt"),
@@ -191,9 +191,9 @@ val s = suite("std/archive", [
       .entries()
       .for(e =>
         names.push(e.header()["name"])
-        e.body().drain()
+        return e.body().drain()
       )
-    [
+    return [
       expect(length(names)).toBe(3),
       expect(names[0]).toBe("alpha.txt"),
       expect(names[1]).toBe("bravo.txt"),
@@ -211,10 +211,10 @@ val s = suite("std/archive", [
         // Snapshot headers for all entries; drain each body to advance.
         expiredName = e.header()["name"]
         expiredSize = e.header()["size"]
-        e.body().drain()
+        return e.body().drain()
       )
     // After the loop, the last entry's header values are still the ones we read.
-    [
+    return [
       expect(expiredName).toBe("large.txt"),
       expect(expiredSize).toBe(4390)
     ]

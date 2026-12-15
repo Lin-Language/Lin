@@ -681,6 +681,27 @@ is a capture. Captures are sorted by slot so environment layouts are determinist
 null-test narrowing, ownership and RC paths unchanged; codegen has no `??` case. `Expr::Coalesce` exists only so the
 formatter can write `??` back out as written. New syntactic sugar should follow this pattern.
 
+### `return` elimination
+
+`return` (ADR-050) is parsed as `Expr::Return` and removed by `lin-parse/src/return_lower.rs` at the top of
+`Checker::check_module`, before any type checking; the formatter and LSP see the un-lowered AST. A function body
+that is a `Block` (the parser wraps any body that starts on its own line, even a single expression) is treated as a
+statement sequence. The pass walks it and, at each statement that holds a `return` in statement position (an `if`
+branch, a `match` arm, a block, or a `val`/`var` initialiser's branch), moves the *statements after it* into every
+branch that can fall through, so `if c then return a` / `rest` becomes `if c then a else (rest)`. A `return e` becomes
+the tail value `e`; a path that reaches the end becomes `null`. Consequences:
+
+- The output has no `return`, so narrowing, `is_tail` marking, the typed IR and every IR pass are unchanged: an early
+  return in tail position is exactly an `if`/`else` chain, and a tail call stays a tail call.
+- Statements are duplicated only when two branches both fall through (an `if … then return` guard has one).
+- The end-of-body `null` is a `NullLit` with a zero-width span recorded in `FallOff`; `report_missing_returns` turns a
+  type error located there, or the function-level "body has type … | Null, declared return type is …" error, into
+  "missing `return`".
+- A `return` left after lowering (an operand, module level, an expression body) is an error from the same pass;
+  unreachable statements after a `return` are a warning.
+- `lin migrate-return` re-uses the pass in a legacy mode (`set_legacy_block_tail`) where a block body without `return`
+  keeps its old meaning, so it can type-check pre-`return` code and see which final expressions are `Null`.
+
 ### `fromJson` and `is <Record>` share one schema interpreter
 
 Codegen emits a compact static schema descriptor per call site (`DescEncoder`), and one runtime interpreter walks

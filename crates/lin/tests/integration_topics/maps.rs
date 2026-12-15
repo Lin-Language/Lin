@@ -202,7 +202,7 @@ val counts: { String: Int64 } = {}
 val bump = (k: String): Int64 | Null =>
   val cur = counts[k]
   counts[k] = (cur ?? 0) + 1
-  cur
+  return cur
 print(toString(bump("a") ?? -1))
 print(toString(bump("a") ?? -1))
 print(toString(bump("a") ?? -1))
@@ -219,7 +219,7 @@ import { toString } from "std/string"
 var counts: { String: Int64 } = { "a": 1 }
 val reset = (): Int64 =>
   counts = { "a": 100 }
-  0
+  return 0
 val k = "a"
 counts[k] = reset() + (counts[k] ?? 0) + 1
 print(toString(counts["a"] ?? -1))
@@ -314,7 +314,7 @@ val counts: { Int32: Int64 } = {}
 val bump = (k: Int32): Int64 | Null =>
   val cur = counts[k]
   counts[k] = (cur ?? 0) + 1
-  cur
+  return cur
 print(toString(bump(3) ?? -1))
 print(toString(bump(3) ?? -1))
 print(toString(bump(3) ?? -1))
@@ -585,7 +585,7 @@ type Index = { String: Inner }
 
 val f = (idx: Index, dest: String): String =>
   val c = idx[dest][3]
-  if c is Transfer then c["origin"] else "none"
+  return if c is Transfer then c["origin"] else "none"
 
 val t: Transfer = { "origin": "PADTON", "destination": "READING", "duration": 25 }
 var inner: Inner = {}
@@ -602,7 +602,7 @@ print(f(idx, "B"))
     let (ok, msg) = check_source(r#"type V = { "x": Int32 }
 type Index = { String: { UInt8: V } }
 val f = (idx: Index, dest: String): V | Null =>
-  idx[dest][3]
+  return idx[dest][3]
 "#);
     assert!(ok, "chained nested-map index should type-check to `V | Null`, got: {msg}");
 }
@@ -674,11 +674,11 @@ fn test_cyclic_imports_exported_map_alias_indexed_across_cycle() {
          export type ST = { String: UInt32 }\n\
          export val go = (): UInt32 =>\n  \
            val m: ST = { \"x\": 1 }\n  \
-           helper(m, \"x\")\n").unwrap();
+           return helper(m, \"x\")\n").unwrap();
     std::fs::write(dir.join("b.lin"),
         "import { ST } from \"a\"\n\
          export val helper = (src: ST, k: String): UInt32 =>\n  \
-           src[k] ?? 99\n").unwrap();
+           return src[k] ?? 99\n").unwrap();
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ toString }} from "std/string"
 import {{ go }} from "{d}/a"
@@ -877,7 +877,7 @@ print(toString(sumf))
 // an unboxed scalar would crash or corrupt before the loop ends. sum_{i=1..30000}(i+2) =
 // 450015000 + 60000 = 450075000.
 val rcloop = (i: Int64, acc: Int64): Int64 =>
-  if i == 0i64 then acc
+  return if i == 0i64 then acc
   else
     var ms: { String: Int64 } = {}
     ms["x"] = i
@@ -924,7 +924,7 @@ fn test_typed_map_nested() {
 import { toString } from "std/string"
 
 val intOr = (v: Int32 | Null, d: Int32): Int32 =>
-  match v
+  return match v
     is Int32 => v
     else => d
 
@@ -1013,7 +1013,7 @@ import { toString } from "std/string"
 
 val doubled = (xs: AnyVal): AnyVal =>
   val m = xs.map(x => x * 2)
-  m
+  return m
 var c = 0
 range(0, 10000).for(i =>
   c = c + length(doubled([1, 2, 3, 4]))
@@ -1282,16 +1282,16 @@ import { length } from "std/array"
 val buildFlat = (): { String: Int32 } =>
   var m: { String: Int32 } = {}
   m["x"] = 7
-  m
+  return m
 
 val readX = (m: { String: Int32 }): Int32 =>
   val v = m["x"]
-  match v
+  return match v
     is Null => -1
     else => v
 
 val applyFlat = (fn: Function, m: { String: Int32 }): Int32 =>
-  fn(m)
+  return fn(m)
 
 val buildNested = (): { String: { String: Int32 } } =>
   var m: { String: { String: Int32 } } = {}
@@ -1299,16 +1299,16 @@ val buildNested = (): { String: { String: Int32 } } =>
   inner["a"] = 1
   inner["b"] = 2
   m["k"] = inner
-  m
+  return m
 
 val countInner = (m: { String: { String: Int32 } }): Int32 =>
   val inner = m["k"]
-  match inner
+  return match inner
     is Null => -1
     else => length(keys(inner))
 
 val applyNested = (fn: Function, m: { String: { String: Int32 } }): Int32 =>
-  fn(m)
+  return fn(m)
 
 val main = (): Null =>
   val f = buildFlat()
@@ -1333,7 +1333,7 @@ fn test_check_map_alias_renders_by_name() {
 type Arrivals = { String: UInt32 }
 type ArrivalsByNumChanges = { UInt8: Arrivals }
 val f = (m: ArrivalsByNumChanges, k: UInt8): String[] =>
-  m[k].keys()
+  return m[k].keys()
 "#,
     );
     assert!(!ok, "expected type error, got:\n{}", output);
@@ -1382,7 +1382,7 @@ import { print } from "std/io"
 import { toString } from "std/string"
 type M = { String: UInt32 }
 val build = (stops: String[]): M =>
-  stops.map(stop => [stop, 100]).fromEntries()
+  return stops.map(stop => [stop, 100]).fromEntries()
 val m = build(["a", "b"])
 print(toString(m["a"]))
 print(toString(m["b"]))
@@ -1419,7 +1419,7 @@ import { print } from "std/io"
 import { toString } from "std/string"
 type Q = { String: Int32 }
 val build = (xs: String[]): Q =>
-  xs.reduce({}, (acc, x) => acc)
+  return xs.reduce({}, (acc, x) => acc)
 val m = build(["a", "b"])
 if m["a"] == null then print("null") else print("non-null")
 "#);
@@ -1544,7 +1544,7 @@ val seq = "ACGTACGTACGT"
 var counts: { String: Int64 } = {}
 var i = 0
 while(() =>
-  if i >= 8 then
+  return if i >= 8 then
     false
   else
     val key = substring(seq, i, i + 4)
@@ -1632,10 +1632,10 @@ fn test_map_expected_type_reaches_if_block_and_pinned_init() {
     let head = "import { print } from \"std/io\"\nimport { reduce } from \"std/iter\"\nval nums: Int32[] = [5, 3, 5]\n";
     for lambda_and_body in [
         // `if` body, with and without a return annotation
-        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
-        "(acc: { Int32: UInt8 }, id) =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  return if id > 3 then { ...acc, [id]: 1 } else acc",
+        "(acc: { Int32: UInt8 }, id) =>\n  return if id > 3 then { ...acc, [id]: 1 } else acc",
         // multi-statement block body
-        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  val one: UInt8 = 1\n  { ...acc, [id]: one }",
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  val one: UInt8 = 1\n  return { ...acc, [id]: one }",
     ] {
         let out = run(&format!("{head}val f = nums.reduce({{}}, {lambda_and_body})\nprint(f[5])\n"));
         assert_eq!(out, vec!["1"], "for {lambda_and_body}");
@@ -1666,12 +1666,12 @@ val b: UInt8[] = if c then [1, 2] else [3]
 val o: { "xs": UInt8[] } = { "xs": [1, 2] }
 val k: { "k": Int8 }[] = [{ "k": -1 }]
 val m = (): Int8[] =>
-  match c
+  return match c
     is true => [1]
     else => [2]
 val bl = (): Int8[] =>
   val z = 1
-  [-3, 4]
+  return [-3, 4]
 val lam: () => Int8[] = () => [-7]
 val nested = (): Int8[][] => [[1, -2], [3]]
 print(f())
@@ -1729,7 +1729,7 @@ val seq = "ACGTACGTACGT"
 var counts: { String: Float32 } = {}
 var i = 0
 while(() =>
-  if i >= 8 then
+  return if i >= 8 then
     false
   else
     val key = substring(seq, i, i + 4)
@@ -2063,21 +2063,21 @@ val mk8 = (): AnyVal =>
   var m: { UInt8: String } = {}
   m[1] = "a"
   m[2] = "b"
-  m
+  return m
 val mk16 = (): AnyVal =>
   var m: { UInt16: Int32 } = {}
   m[300] = 1
-  m
+  return m
 val mk32 = (): AnyVal =>
   var m: { UInt32: Int32 } = {}
   m[3] = 1
-  m
+  return m
 val show = (r: AnyVal): String =>
-  match r
+  return match r
     is Error => "err"
     else => "ok"
 val show2 = (r: AnyVal): AnyVal =>
-  match r
+  return match r
     is Error => r["message"]
     else => r
 print(show(mk8()))
@@ -2126,7 +2126,7 @@ type Holder = { "items": Tr[], "name": String }
 val total = (h: Holder, u: { String: Tr[] } | Null, n: Int32): Int32 =>
   val items = h["items"]
   val viaMap = (u ?? {})["a"] ?? []
-  if n == 0 then length(items) + length(viaMap)
+  return if n == 0 then length(items) + length(viaMap)
   else
     items.push({ "origin": "o${n}", "duration": 1 })
     total(h, u, n - 1)
@@ -2134,7 +2134,7 @@ val run = (k: Int32): Int32 =>
   val h: Holder = { "items": [{ "origin": "x${k}", "duration": 2 }], "name": "h" }
   val m: { String: Tr[] } = {}
   m["a"] = [{ "origin": "y${k}", "duration": 3 }]
-  total(h, m, 3)
+  return total(h, m, 3)
 range(0, 200).for(i => run(i))
 print("done")
 "#;
@@ -2146,7 +2146,7 @@ val pick = (m: { Int32: Int32 } | Null, n: Int32): { Int32: Int32 } | Null => if
 val go = (m: { Int32: Int32 } | Null, acc: { Int32: Int32 }, n: Int32): Int32 =>
   val merged = m ?? {}
   val again = m ?? acc
-  if n == 0 then length(merged.keys()) + length(again.keys()) + length(acc.keys())
+  return if n == 0 then length(merged.keys()) + length(again.keys()) + length(acc.keys())
   else
     match m
       is Null => go(pick(acc, n), merged, n - 1)
@@ -2157,7 +2157,7 @@ val go = (m: { Int32: Int32 } | Null, acc: { Int32: Int32 }, n: Int32): Int32 =>
 val run = (k: Int32): Int32 =>
   val a: { Int32: Int32 } = {}
   a[k] = 1
-  go(a, {}, 6)
+  return go(a, {}, 6)
 range(0, 200).for(i => run(i))
 print("done")
 "#;
@@ -2252,13 +2252,13 @@ import { toString } from "std/string"
 val m: { String: Int32 } = { "a": 5 }
 val viaEq = (k: String): Int32 =>
   val v = m[k]
-  if v == null then 0 else v
+  return if v == null then 0 else v
 val viaNeq = (k: String): Int32 =>
   val v = m[k]
-  if v != null then v else -1
+  return if v != null then v else -1
 val viaMatch = (k: String): Int32 =>
   val v = m[k]
-  match v
+  return match v
     is Null => 0
     else => v
 print(viaEq("a").toString())
@@ -2296,7 +2296,7 @@ val rows: Parsed[] = [
   { "type": "success", "value": { "name": "b", "score": 2 } }
 ]
 val ok = rows.filter(r => r["type"] == "success").map(r =>
-  match r
+  return match r
     has { "type": "success", value } => value
     else => { "name": "?", "score": 0 }
 )

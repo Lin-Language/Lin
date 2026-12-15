@@ -2,7 +2,7 @@ import { expect, toBe, test, suite, Suite } from "std/test"
 import { range, reduce } from "std/iter"
 
 export val tests = (solve: (String) => Int32): Suite =>
-  suite("21-longest-unique-substring", [
+  return suite("21-longest-unique-substring", [
     test("abcabcbb gives 3", () => [expect(solve("abcabcbb")).toBe(3)]),
 
     test("bbbbb gives 1", () => [expect(solve("bbbbb")).toBe(1)]),
@@ -22,11 +22,11 @@ export val tests = (solve: (String) => Int32): Suite =>
     test("repeat at end", () => [expect(solve("abca")).toBe(3)]),
 
     test("large: 26 distinct chars gives 26", () =>
-      [expect(solve("abcdefghijklmnopqrstuvwxyz")).toBe(26)]
+      return [expect(solve("abcdefghijklmnopqrstuvwxyz")).toBe(26)]
     ),
 
     test("large: repeated 26-char block gives 26", () =>
-      [
+      return [
         expect(solve(range(0, 10).reduce("", (acc, _) => "${acc}abcdefghijklmnopqrstuvwxyz"))).toBe(26)
       ]
     )

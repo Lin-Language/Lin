@@ -20,7 +20,7 @@ export type TaskResult = { "name": String, "outcome": Outcome, "status": Int32, 
 // Classify a successfully-launched command by its exit status.
 val classify = (name: String, r: ExecResult): TaskResult =>
   val status = r["status"]
-  {
+  return {
     "name": name,
     "outcome": if status == 0 then "pass" else "fail",
     "status": status,
@@ -29,7 +29,7 @@ val classify = (name: String, r: ExecResult): TaskResult =>
 
 // Build the "could not launch" result, carrying the launch error's message.
 val launchError = (name: String, message: String): TaskResult =>
-  {
+  return {
     "name": name,
     "outcome": "error",
     "status": -1,
@@ -40,9 +40,9 @@ val launchError = (name: String, message: String): TaskResult =>
 // `ExecResult | Error` union narrowed in place.
 export val runTask = (t: Task): TaskResult =>
   val r = exec(t["command"], t["args"])
-  match r
+  return match r
     is Error => launchError(t["name"], r["message"])
     else => classify(t["name"], r)
 
 export val runAll = (tasks: Task[]): TaskResult[] =>
-  tasks.map(runTask)
+  return tasks.map(runTask)

@@ -12,25 +12,25 @@ import { reduce } from "std/iter"
 // suppressed in parens), so unwrap to a stable comparable shape at module scope. `parse`/`stringify`
 // are the surface; these turn the result into a `.toString()`-comparable form or an "ERR" marker.
 val rowsStr = <T>(r: T | Error): String =>
-  match r
+  return match r
     is Error => "ERR"
     else => r.toString()
 
 val errMsg = <T>(r: T | Error): String =>
-  match r
+  return match r
     is Error => "${r["message"]}"
     else => "NO-ERR"
 
 // A header record's field, or "MISSING" if the row is an Error / the key is absent.
 val recField = (r: { String: String }[] | Error, i: Int32, key: String): String =>
-  match r
+  return match r
     is Error => "ERR"
     else =>
       val v = r[i][key]
       if v == null then "MISSING" else "${v}"
 
 val recCount = <T>(r: T): Int32 =>
-  match r
+  return match r
     is Error => 0 - 1
     else => length(r)
 
@@ -42,7 +42,7 @@ val streamRowsStr = (path: String): String =>
       "",
       (acc, row) => if acc == "" then row.toString() else "${acc} :: ${row.toString()}"
     )
-  match outcome
+  return match outcome
     is Error => "ERR: ${outcome["message"]}"
     else => outcome
 
@@ -53,7 +53,7 @@ val streamRecordsStr = (path: String): String =>
       "",
       (acc, rec) => if acc == "" then "${rec["note"]}" else "${acc} :: ${rec["note"]}"
     )
-  match outcome
+  return match outcome
     is Error => "ERR: ${outcome["message"]}"
     else => outcome
 
@@ -64,9 +64,9 @@ val streamRecordsPairs = (path: String): String =>
     .recordRows()
     .reduce("", (acc, rec) =>
       val pair = "${rec["name"]}=${rec["age"]}"
-      if acc == "" then pair else "${acc} :: ${pair}"
+      return if acc == "" then pair else "${acc} :: ${pair}"
     )
-  match outcome
+  return match outcome
     is Error => "ERR: ${outcome["message"]}"
     else => outcome
 
@@ -80,9 +80,9 @@ val streamProjected = (path: String): String =>
     .reduce("", (acc, rec) =>
       val b = rec["b"]
       val pair = "a=${rec["a"]} b=${if b == null then "ABSENT" else b} c=${rec["c"]}"
-      if acc == "" then pair else "${acc} :: ${pair}"
+      return if acc == "" then pair else "${acc} :: ${pair}"
     )
-  match outcome
+  return match outcome
     is Error => "ERR: ${outcome["message"]}"
     else => outcome
 
@@ -90,7 +90,7 @@ val streamErr = (path: String): String =>
   val outcome = readStream(path)
     .csvRows()
     .reduce(0, (acc, row) => acc + 1)
-  match outcome
+  return match outcome
     is Error => "ERR"
     else => "NO-ERR (${outcome})"
 
@@ -226,7 +226,7 @@ val s = suite("std/csv", [
   test("stringifyRecords emits a header and one row per record", () =>
     val recs: { String: String }[] = [{ "name": "Ada", "age": "36" }, { "name": "Bob", "age": "30" }]
     val out = stringifyRecords(recs)
-    [
+    return [
       expect(recField(parseWithHeader(out), 0, "name")).toBe("Ada"),
       expect(recField(parseWithHeader(out), 0, "age")).toBe("36"),
       expect(recField(parseWithHeader(out), 1, "name")).toBe("Bob"),
@@ -237,7 +237,7 @@ val s = suite("std/csv", [
   test("stringifyRecords union of keys, missing column -> empty field", () =>
     val recs: { String: String }[] = [{ "a": "1" }, { "a": "2", "b": "y" }]
     val out = stringifyRecords(recs)
-    [
+    return [
       // Record 0 has no "b": stringifyRecords emits an EMPTY field for it, which round-trips back
       // to "" (present-but-empty), not absence. Record 1 has both.
       expect(recField(parseWithHeader(out), 0, "a")).toBe("1"),
@@ -249,7 +249,7 @@ val s = suite("std/csv", [
 
   test("stringifyRecords empty array is empty string", () =>
     val recs: { String: String }[] = []
-    [
+    return [
       expect(stringifyRecords(recs)).toBe("")
     ]
   ),
@@ -257,14 +257,14 @@ val s = suite("std/csv", [
   // ── round-trip ────────────────────────────────────────────────────────────
   test("parse . stringify round-trips arbitrary fields", () =>
     val orig = [["a", "b"], ["x,y", "z\"q"], ["m\nn", "p"]]
-    [
+    return [
       expect(rowsStr(parse(stringify(orig)))).toBe(orig.toString())
     ]
   ),
 
   test("parseWithHeader . stringifyRecords round-trips", () =>
     val recs: { String: String }[] = [{ "name": "Ada", "age": "36" }, { "name": "Bob", "age": "30" }]
-    [
+    return [
       expect(recField(parseWithHeader(stringifyRecords(recs)), 0, "name")).toBe("Ada"),
       expect(recField(parseWithHeader(stringifyRecords(recs)), 1, "age")).toBe("30")
     ]
@@ -276,7 +276,7 @@ val s = suite("std/csv", [
       "/tmp/lin_csv_test_multiline.${pid()}.csv",
       "id,note\n1,\"line one\nline two\"\n2,plain\n"
     )
-    [
+    return [
       expect(streamRowsStr("/tmp/lin_csv_test_multiline.${pid()}.csv")).toBe(
         "[\"id\", \"note\"] :: [\"1\", \"line one\nline two\"] :: [\"2\", \"plain\"]"
       )
@@ -288,28 +288,28 @@ val s = suite("std/csv", [
       "/tmp/lin_csv_test_rec.${pid()}.csv",
       "id,note\n1,\"line one\nline two\"\n2,plain\n"
     )
-    [
+    return [
       expect(streamRecordsStr("/tmp/lin_csv_test_rec.${pid()}.csv")).toBe("line one\nline two :: plain")
     ]
   ),
 
   test("recordRows applies the header to every row across a 3-row stream", () =>
     writeFile("/tmp/lin_csv_test_rec3.${pid()}.csv", "name,age\nAda,36\nBob,42\nCleo,7\n")
-    [
+    return [
       expect(streamRecordsPairs("/tmp/lin_csv_test_rec3.${pid()}.csv")).toBe("Ada=36 :: Bob=42 :: Cleo=7")
     ]
   ),
 
   test("rows surfaces an unterminated quote as a terminal Error", () =>
     writeFile("/tmp/lin_csv_test_bad.${pid()}.csv", "a,\"oops\n")
-    [
+    return [
       expect(streamErr("/tmp/lin_csv_test_bad.${pid()}.csv")).toBe("ERR")
     ]
   ),
 
   test("recordRows columns projection materializes ONLY the named columns", () =>
     writeFile("/tmp/lin_csv_test_proj.${pid()}.csv", "a,b,c,d\n1,2,3,4\n5,6,7,8\n")
-    [
+    return [
       expect(streamProjected("/tmp/lin_csv_test_proj.${pid()}.csv")).toBe("a=1 b=ABSENT c=3 :: a=5 b=ABSENT c=7")
     ]
   ),

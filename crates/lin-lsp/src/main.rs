@@ -1986,7 +1986,7 @@ fn paren_opens_call_args(source: &str, open: usize) -> bool {
             !matches!(
                 &head[word_start..],
                 "val" | "var" | "type" | "export" | "if" | "then" | "else" | "match" | "is"
-                    | "has" | "when" | "import" | "as" | "foreign" | "true" | "false" | "null"
+                    | "has" | "when" | "import" | "as" | "foreign" | "return" | "true" | "false" | "null"
             )
         }
         _ => false,
@@ -2559,7 +2559,7 @@ enum CompletionContext {
 /// unit-testable. The split enforces the report's requirements:
 ///   - declaration keywords (`val`/`var`/`type`/`export`/`import`) only at a `StatementStart`;
 ///   - `from`/`as` only inside an `ImportStmt` (never in expression position — the user's complaint);
-///   - expression-level keywords (`if`/`then`/`else`/`match`/`is`/`has`/`when`) + value literals
+///   - expression-level keywords (`if`/`then`/`else`/`match`/`is`/`has`/`when`/`return`) + value literals
 ///     (`true`/`false`/`null`) in `Expression` (and at a `StatementStart`, which can begin with an
 ///     expression statement);
 ///   - nothing in a `TypeAnnotation` (types are offered there instead, see the handler).
@@ -2567,11 +2567,11 @@ fn keywords_for_context(ctx: CompletionContext) -> &'static [&'static str] {
     match ctx {
         CompletionContext::StatementStart => &[
             "val", "var", "type", "export", "import",
-            "if", "then", "else", "match", "is", "has", "when",
+            "if", "then", "else", "match", "is", "has", "when", "return",
             "true", "false", "null",
         ],
         CompletionContext::Expression => &[
-            "if", "then", "else", "match", "is", "has", "when",
+            "if", "then", "else", "match", "is", "has", "when", "return",
             "true", "false", "null",
         ],
         CompletionContext::ImportStmt => &["from", "as"],
@@ -4415,6 +4415,7 @@ fn collect_param_spans_in_expr(expr: &lin_parse::ast::Expr, out: &mut HashSet<(u
         }
         E::UnaryOp { operand, .. } => collect_param_spans_in_expr(operand, out),
         E::Assign { value, .. } => collect_param_spans_in_expr(value, out),
+        E::Return(Some(value), _) => collect_param_spans_in_expr(value, out),
         _ => {}
     }
 }
@@ -4492,6 +4493,7 @@ fn collect_type_spans_in_expr(expr: &lin_parse::ast::Expr, out: &mut Vec<lin_com
         }
         E::UnaryOp { operand, .. } => collect_type_spans_in_expr(operand, out),
         E::Assign { value, .. } => collect_type_spans_in_expr(value, out),
+        E::Return(Some(value), _) => collect_type_spans_in_expr(value, out),
         _ => {}
     }
 }
@@ -5108,6 +5110,7 @@ fn walk_child_exprs(expr: &lin_parse::ast::Expr, f: &mut dyn FnMut(&lin_parse::a
         }
         E::Array(items, _, _) => { for it in items { f(it.inner_expr()); } }
         E::Assign { value, .. } => f(value),
+        E::Return(Some(value), _) => f(value),
         E::IndexAssign { object, key, value, .. } => { f(object); f(key); f(value); }
         E::Is { expr, .. } | E::Has { expr, .. } => f(expr),
         E::StringInterp(parts, _) => {
@@ -6537,6 +6540,7 @@ fn expr_children(expr: &lin_parse::ast::Expr) -> Vec<&lin_parse::ast::Expr> {
             })
             .collect(),
         E::Assign { value, .. } => vec![value.as_ref()],
+        E::Return(Some(value), _) => vec![value.as_ref()],
         E::IndexAssign { object, key, value, .. } => vec![object.as_ref(), key.as_ref(), value.as_ref()],
         E::Is { expr, .. } | E::Has { expr, .. } => vec![expr.as_ref()],
         E::TupleArgs(elems, _) => elems.iter().collect(),
@@ -7196,6 +7200,7 @@ fn collect_unannotated_params_in_expr(
         }
         E::UnaryOp { operand, .. } => collect_unannotated_params_in_expr(operand, span_type_map, out),
         E::Assign { value, .. } => collect_unannotated_params_in_expr(value, span_type_map, out),
+        E::Return(Some(value), _) => collect_unannotated_params_in_expr(value, span_type_map, out),
         // Lambdas can appear inside array/object literals (e.g. `[x => x]`, `{ f: x => x }`), so
         // descend into them too — unlike the val/var binding walk, which only needs statements.
         E::Array(elements, _, _) => {
@@ -7361,6 +7366,7 @@ fn collect_unannotated_bindings_in_expr(
         }
         E::UnaryOp { operand, .. } => collect_unannotated_bindings_in_expr(operand, ty_by_stmt, out),
         E::Assign { value, .. } => collect_unannotated_bindings_in_expr(value, ty_by_stmt, out),
+        E::Return(Some(value), _) => collect_unannotated_bindings_in_expr(value, ty_by_stmt, out),
         _ => {}
     }
 }
@@ -8232,6 +8238,7 @@ fn expr_binds_name(expr: &lin_parse::ast::Expr, name: &str) -> bool {
         }
         E::UnaryOp { operand, .. } => expr_binds_name(operand, name),
         E::Assign { value, .. } => expr_binds_name(value, name),
+        E::Return(Some(value), _) => expr_binds_name(value, name),
         E::IndexAssign { value, .. } => expr_binds_name(value, name),
         E::Index { object, key, .. } => {
             expr_binds_name(object, name) || expr_binds_name(key, name)
@@ -8594,7 +8601,7 @@ mod tests {
             assert!(!expr.contains(&banned), "`{banned}` must NOT be offered in expression position");
         }
         // Expression-level keywords + literals ARE offered.
-        for kw in ["if", "match", "is", "true", "null"] {
+        for kw in ["if", "match", "is", "return", "true", "null"] {
             assert!(expr.contains(&kw), "`{kw}` expected in expression position");
         }
 
@@ -9315,10 +9322,10 @@ export val thingCount = 7
         .unwrap();
         let both = "import { Node as LNode } from \"./lib\"\n\
                     type Node = { \"name\": String, \"kids\": Node[] }\n\
-                    val d1 = (x: LNode | Node): String =>\n  match x\n    is LNode => \"ln\"\n    is Node => \"n\"\n";
+                    val d1 = (x: LNode | Node): String =>\n  return match x\n    is LNode => \"ln\"\n    is Node => \"n\"\n";
         let one = "import { Node as LNode } from \"./lib\"\n\
                    type Node = { \"name\": String, \"kids\": Node[] }\n\
-                   val d1 = (x: LNode | Node): String =>\n  match x\n    is LNode => \"ln\"\n";
+                   val d1 = (x: LNode | Node): String =>\n  return match x\n    is LNode => \"ln\"\n";
         let a_both = analyse(both, Some(&dir));
         let a_one = analyse(one, Some(&dir));
         let _ = std::fs::remove_dir_all(&dir);
@@ -9668,7 +9675,7 @@ export val thingCount = 7
     /// Nested `val` bindings inside a function body also get inferred-type hints.
     #[test]
     fn inlay_hints_descend_into_function_bodies() {
-        let src = "val f = () =>\n  val inner = \"hi\"\n  inner\n";
+        let src = "val f = () =>\n  val inner = \"hi\"\n  return inner\n";
         let analysis = analyse(src, None);
         let hints = inlay_hints(src, &analysis, true, true);
         let labels: Vec<String> = hints
@@ -9779,7 +9786,7 @@ export val thingCount = 7
     /// `variableTypes=false` suppresses variable hints but keeps param hints; both false -> empty.
     #[test]
     fn inlay_hints_gating_flags() {
-        let src = "val f = (n) =>\n  val y = n\n  y\n";
+        let src = "val f = (n) =>\n  val y = n\n  return y\n";
         let analysis = analyse(src, None);
 
         let param_off = src.find("(n)").unwrap() + 2;
@@ -9821,7 +9828,7 @@ export val thingCount = 7
     /// (and so never any `command:` URI), and the label stays the bare `: <Type>`.
     #[test]
     fn inlay_hints_tag_kind_in_data() {
-        let src = "val f = (n) =>\n  val y = n\n  y\n";
+        let src = "val f = (n) =>\n  val y = n\n  return y\n";
         let analysis = analyse(src, None);
         let param_pos = offset_to_position(src, src.find("(n)").unwrap() + 2);
         let var_pos = offset_to_position(src, src.find("val y").unwrap() + "val y".len());
@@ -12292,13 +12299,13 @@ export val thingCount = 7
     /// completion request sees it. The repaired-source retry restores it.
     #[test]
     fn receiver_type_survives_a_half_typed_member_name() {
-        let src = "import { length } from \"std/array\"\nval f = (xs: Int32[]) =>\n  xs.len\n";
+        let src = "import { length } from \"std/array\"\nval f = (xs: Int32[]) =>\n  return xs.len\n";
         assert_eq!(receiver_type_for_completion(src, "xs.len").as_deref(), Some("Int32[]"));
     }
 
     #[test]
     fn receiver_type_resolves_with_nothing_typed_after_the_dot() {
-        let src = "val f = (s: String) =>\n  s.\n";
+        let src = "val f = (s: String) =>\n  return s.\n";
         assert_eq!(receiver_type_for_completion(src, "s.").as_deref(), Some("String"));
     }
 
@@ -12307,7 +12314,7 @@ export val thingCount = 7
     /// the `)` — the binary expression's, which `infer_binary_op` records.
     #[test]
     fn receiver_type_resolves_through_a_parenthesised_expression() {
-        let src = "import { length } from \"std/array\"\nval f = (xs: Int32[]) =>\n  (xs.length() / 2).to\n";
+        let src = "import { length } from \"std/array\"\nval f = (xs: Int32[]) =>\n  return (xs.length() / 2).to\n";
         assert_eq!(receiver_type_for_completion(src, "(xs.length() / 2).to").as_deref(), Some("Int32"));
     }
 
@@ -12316,7 +12323,7 @@ export val thingCount = 7
     /// function type and hide every relevant numeric method.
     #[test]
     fn parenthesised_receiver_never_reports_a_sub_expression_type() {
-        let src = "import { length } from \"std/array\"\nval f = (xs: Int32[]) =>\n  (xs.length()).to\n";
+        let src = "import { length } from \"std/array\"\nval f = (xs: Int32[]) =>\n  return (xs.length()).to\n";
         let ty = receiver_type_for_completion(src, "(xs.length()).to");
         assert!(
             ty.as_deref() != Some("(AnyVal) => Int32"),
@@ -12328,7 +12335,7 @@ export val thingCount = 7
     /// An unrelated type error elsewhere in the file must not cost the receiver its type.
     #[test]
     fn receiver_type_survives_an_unrelated_type_error() {
-        let src = "import { length } from \"std/array\"\nval bad: String = 42\nval f = (xs: Int32[]) =>\n  xs.len\n";
+        let src = "import { length } from \"std/array\"\nval bad: String = 42\nval f = (xs: Int32[]) =>\n  return xs.len\n";
         assert_eq!(receiver_type_for_completion(src, "xs.len").as_deref(), Some("Int32[]"));
     }
 
@@ -12406,7 +12413,7 @@ export val thingCount = 7
     /// The generic expression-type record types receivers no identifier span covers.
     #[test]
     fn index_receiver_is_typed_by_the_index_expression() {
-        let src = "val f = (xs: Int32[]) =>\n  xs[0].to\n";
+        let src = "val f = (xs: Int32[]) =>\n  return xs[0].to\n";
         assert_eq!(receiver_type_for_completion(src, "xs[0].to").as_deref(), Some("Int32"));
     }
 

@@ -14,4 +14,4 @@
 //   solve("", ["a"])                                              // true
 
 export val solve = (s: String, dict: String[]): Boolean =>
-  false
+  return false

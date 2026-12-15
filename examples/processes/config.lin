@@ -14,7 +14,7 @@ export type Config = { "maxParallel": Int32, "retries": Int32, "ci": Boolean }
 // var is unset or not a valid integer.
 val intEnv = (name: String, dflt: Int32, min: Int32): Int32 =>
   val raw = getEnv(name)
-  match raw
+  return match raw
     is String =>
       if isInt32(raw) then
         val n = parseInt32(raw)
@@ -26,14 +26,14 @@ val intEnv = (name: String, dflt: Int32, min: Int32): Int32 =>
 // An env var is "truthy" when set to "1" or "true" (case-sensitive, the usual CI shape).
 val boolEnv = (name: String): Boolean =>
   val raw = getEnv(name)
-  match raw
+  return match raw
     is String => raw == "1" || raw == "true"
     else => false
 
 // Build the runner config from the environment. Defaults suit a developer machine:
 // 4-way parallelism, 2 retries, not CI.
 export val loadConfig = (): Config =>
-  {
+  return {
     "maxParallel": intEnv("PROCESSES_MAX_PARALLEL", 4, 1),
     "retries": intEnv("PROCESSES_RETRIES", 2, 0),
     "ci": boolEnv("CI")

@@ -2,7 +2,7 @@ import { expect, toBe, test, suite, Suite } from "std/test"
 import { range, reduce } from "std/iter"
 
 export val tests = (solve: (String) => Boolean): Suite =>
-  suite("06-is-palindrome", [
+  return suite("06-is-palindrome", [
     test("racecar is a palindrome", () => [expect(solve("racecar")).toBe(true)]),
 
     test("hello is not a palindrome", () => [expect(solve("hello")).toBe(false)]),
@@ -22,11 +22,11 @@ export val tests = (solve: (String) => Boolean): Suite =>
     test("level is a palindrome", () => [expect(solve("level")).toBe(true)]),
 
     test("large even palindrome", () =>
-      [expect(solve("abcddcba")).toBe(true)]
+      return [expect(solve("abcddcba")).toBe(true)]
     ),
 
     test("large input: 500 a's + 500 a's is a palindrome", () =>
-      [
+      return [
         expect(solve(range(0, 1000).reduce("", (acc, _) => "${acc}a"))).toBe(true)
       ]
     )

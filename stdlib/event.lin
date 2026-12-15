@@ -73,9 +73,9 @@ export type Listener<T> = (T) => Null
 // @example stop(sink)
 export val emitter = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Emitter<T, S> =>
   var state = initial
-  worker(
+  return worker(
     (m: Msg<T>): S =>
-      match m["kind"]
+      return match m["kind"]
         is "drain" =>
           state
         else =>
@@ -89,7 +89,7 @@ export val emitter = <T, S>(reduce: (T, S) => S, initial: S, sample: T): Emitter
 // @param e      an emitter handle from `emitter`.
 // @param value  the payload `T` to deliver (pins `T`).
 export val send = <T, S>(e: Emitter<T, S>, value: T): Null =>
-  message(e, { "kind": "event", "value": value })
+  return message(e, { "kind": "event", "value": value })
 
 // Synchronous: enqueue `value` and block until the reducer has folded it. Gives natural backpressure.
 // @param e      an emitter handle from `emitter`.
@@ -97,7 +97,7 @@ export val send = <T, S>(e: Emitter<T, S>, value: T): Null =>
 // @returns the resulting state `S`, or an `Error` injected at the worker boundary on a reducer
 //   fault. Annotate and handle the union accordingly.
 export val request = <T, S>(e: Emitter<T, S>, value: T): S | Error =>
-  workerRequest(e, { "kind": "event", "value": value })
+  return workerRequest(e, { "kind": "event", "value": value })
 
 // Flush: block until the queue is fully processed and return the accumulated state. Because the
 // worker processes messages sequentially, the drain is served only after every prior `send`, so the
@@ -107,12 +107,12 @@ export val request = <T, S>(e: Emitter<T, S>, value: T): S | Error =>
 // @returns the accumulated state `S`, or an `Error`. Annotate the result, e.g.
 //   `val s: Sum | Error = drain(e, 0)`.
 export val drain = <T, S>(e: Emitter<T, S>, sample: T): S | Error =>
-  workerRequest(e, { "kind": "drain", "value": sample })
+  return workerRequest(e, { "kind": "drain", "value": sample })
 
 // Shut the emitter's worker down (drain in-flight, run the no-op onClose, join).
 // @param e  the emitter handle to stop. After `stop`, sending to the emitter is an error.
 export val stop = <T, S>(e: Emitter<T, S>): Null =>
-  close(e)
+  return close(e)
 
 // ══ Layer 2 — synchronous in-process bus ══════════════════════════════════════════════════════
 // A registered listener: its id (for `off`), the `(T) => Null` handler, and whether it is one-shot.
@@ -130,7 +130,7 @@ export type Sub = { "id": Int32 }
 //   calls (`emit`/`off`/`listenerCount`) resolve `T`. To start empty, write the literal directly:
 //   `val b: Bus<Int32> = { "entries": [], "nextId": 0 }`.
 export val bus = <T>(first: Listener<T>): Bus<T> =>
-  {
+  return {
     "entries": [{ "id": 0, "handler": first, "once": false }],
     "nextId": 1
   }
@@ -148,7 +148,7 @@ export val on = <T>(b: Bus<T>, handler: Listener<T>): Sub =>
     "handler": handler,
     "once": false
   })
-  { "id": id }
+  return { "id": id }
 
 // Register `handler` like `on`, but auto-remove it after its first firing.
 // @param b        the bus.
@@ -162,7 +162,7 @@ export val once = <T>(b: Bus<T>, handler: Listener<T>): Sub =>
     "handler": handler,
     "once": true
   })
-  { "id": id }
+  return { "id": id }
 
 // Remove the listener identified by `sub`.
 // @param b    the bus.
@@ -171,7 +171,7 @@ export val once = <T>(b: Bus<T>, handler: Listener<T>): Sub =>
 export val off = <T>(b: Bus<T>, sub: Sub): Boolean =>
   val before = lin_length(b["entries"])
   b["entries"] = keepOthers(b["entries"], sub["id"])
-  lin_length(b["entries"]) < before
+  return lin_length(b["entries"]) < before
 
 // Synchronously invoke every listener with `value`, in registration order; `once` listeners are
 // removed after firing.
@@ -193,34 +193,34 @@ export val emit = <T>(b: Bus<T>, value: T): Int32 =>
     fired = fired + 1
   )
   b["entries"] = dropOnce(b["entries"])
-  fired
+  return fired
 
 // Count the listeners currently registered on the bus.
 // @param b  the bus.
 // @returns the number of registered listeners.
 export val listenerCount = <T>(b: Bus<T>): Int32 =>
-  lin_length(b["entries"])
+  return lin_length(b["entries"])
 
 // ── Layer-2 internals ─────────────────────────────────────────────────────────────────────────
 // Every entry whose id differs from `id` (i.e. remove the matching one).
 val keepOthers = <T>(entries: Entry<T>[], id: Int32): Entry<T>[] =>
   var out: Entry<T>[] = []
   entries.for(e =>
-    if e["id"] != id then push(out, e)
+    return if e["id"] != id then push(out, e) else null
   )
-  out
+  return out
 
 // A shallow copy of the entry list (for the stable-during-dispatch snapshot).
 val snapshotEntries = <T>(entries: Entry<T>[]): Entry<T>[] =>
   var out: Entry<T>[] = []
   entries.for(e => push(out, e))
-  out
+  return out
 
 // Every entry that is not a `once` (used after an emit to drop the one-shot listeners that fired;
 // a `once` present at emit time has necessarily fired, since emit fires every current listener).
 val dropOnce = <T>(entries: Entry<T>[]): Entry<T>[] =>
   var out: Entry<T>[] = []
   entries.for(e =>
-    if e["once"] == false then push(out, e)
+    return if e["once"] == false then push(out, e) else null
   )
-  out
+  return out

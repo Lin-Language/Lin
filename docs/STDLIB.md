@@ -1170,7 +1170,7 @@ tail-recursive Lin function, so the stack is constant regardless of iteration co
 var i = 0
 while(() =>
   i = i + 1
-  i < 10
+  return i < 10
 )
 // i == 10
 ```
@@ -1835,7 +1835,7 @@ val people = [
 
 // last name A→Z, then oldest first
 people.sort((a, b) =>
-  if a["last"] < b["last"] then -1
+  return if a["last"] < b["last"] then -1
   else if a["last"] > b["last"] then 1
   else b["age"] - a["age"]
 )
@@ -1843,7 +1843,7 @@ people.sort((a, b) =>
 
 // last name Z→A (descending strings)
 people.sort((a, b) =>
-  if a["last"] > b["last"] then -1 else if a["last"] < b["last"] then 1 else 0
+  return if a["last"] > b["last"] then -1 else if a["last"] < b["last"] then 1 else 0
 )
 // Cara, Bob (Smith), Ann, Dan (Jones): ties keep input order
 ```
@@ -2973,7 +2973,7 @@ tag), so it distinguishes a decode failure from a successfully-decoded value.
 // type like `Person` is matched by a bare object tag check, so a later `is Person` arm would
 // also catch the Error object (union first-match-wins).
 val describe = (r: Person | Error): Null =>
-  match r
+  return match r
     is Error =>
       val raw: AnyVal = r
       print("decode failed at ${raw["path"]}: ${r["message"]}")
@@ -3973,7 +3973,7 @@ The handler is the **first** argument so the dot-call form reads naturally: `rou
 
 ```txt
 val router = (req: HttpRequest): HttpResponse =>
-  match req["path"]
+  return match req["path"]
     is "/ping" => text(200, "pong")
     else => notFound
 
@@ -5412,13 +5412,13 @@ statements is a compile error, which is what guarantees no assertion is silently
 skipped. Even a single assertion is wrapped in `[ ... ]`.
 
 When a test needs setup before its assertions, write the setup statements
-followed by the array literal as the body's final expression:
+followed by `return` of the array literal (a body on the `=>` line, like `() => [ … ]`, returns it implicitly):
 
 ```txt
 test("sorts ascending", () =>
   val input = [3, 1, 2]
   val sorted = input.sort((a, b) => a - b)
-  [
+  return [
     expect(input.toString()).toBe("[3, 1, 2]"),
     expect(sorted.toString()).toBe("[1, 2, 3]")
   ]

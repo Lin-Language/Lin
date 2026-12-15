@@ -36,7 +36,7 @@ export val createScanResults = (numStops: Int32, origins: StopTimes): ScanResult
       round0[stop] = t
     )
 
-  {
+  return {
     "bestArrivals": bestArrivals,
     "kArrivals": [round0],
     "kConnections": {},
@@ -52,7 +52,7 @@ export val addRound = (results: ScanResults): Null =>
   results["marked"] = []
 
 export val previousArrival = (results: ScanResults, stopPi: StopIndex): Time =>
-  results["kArrivals"][results["k"] - 1][stopPi]
+  return results["kArrivals"][results["k"] - 1][stopPi]
 
 // Record a stop as improved this round, exactly once. The round's dense array is 0 until a stop
 // is first written, so a 0 there means "not yet marked this round" (arrival times are always > 0).
@@ -83,10 +83,10 @@ export val setTransfer = (results: ScanResults, stopPi: StopIndex, transfer: Tra
   results["kConnections"][stopPi][k] = transfer
 
 export val bestArrival = (results: ScanResults, stopPi: StopIndex): Time =>
-  results["bestArrivals"][stopPi]
+  return results["bestArrivals"][stopPi]
 
 export val getMarkedStops = (results: ScanResults): StopIndex[] =>
-  results["marked"]
+  return results["marked"]
 
 export val finalize = (results: ScanResults): [ConnectionIndex, Arrivals] =>
-  [results["kConnections"], results["bestArrivals"]]
+  return [results["kConnections"], results["bestArrivals"]]

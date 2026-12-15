@@ -23,7 +23,7 @@ val M = 1000003i64
 type Handler = { "kind": Int32, "run": (Int64) => Int64 }
 
 val makeHandler = (kind: Int32, k: Int64): Handler =>
-  if kind == 0 then
+  return if kind == 0 then
     { "kind": kind, "run": (x: Int64): Int64 => (x + k) % M }
   else if kind == 1 then
     { "kind": kind, "run": (x: Int64): Int64 => x * (k + 1i64) % M }
@@ -36,10 +36,10 @@ val makeHandler = (kind: Int32, k: Int64): Handler =>
     { "kind": kind, "run": (x: Int64): Int64 => (x * x + k) % M }
 
 val applyAll = (handlers: Handler[], x: Int64): Int64 =>
-  handlers.reduce(x, (acc, h) => h["run"](acc))
+  return handlers.reduce(x, (acc, h) => h["run"](acc))
 
 val compose = (f: (Int64) => Int64, g: (Int64) => Int64): (Int64) => Int64 =>
-  (x: Int64): Int64 => f(g(x))
+  return (x: Int64): Int64 => f(g(x))
 
 val handlers: Handler[] = []
 range(0, HANDLERS).for(i => push(handlers, makeHandler(i % 4, i + 1)))

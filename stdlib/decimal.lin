@@ -88,7 +88,7 @@ export val mul = (a: Decimal, b: Decimal): Decimal => lin_decimal_mul(a, b)
 // @param mode  one of the `Round*` constants.
 // @returns `a / b` rounded, or an `Error` if `b` is zero.
 export val div = (a: Decimal, b: Decimal, scale: Int32, mode: RoundingMode): Decimal | Error =>
-  lin_decimal_div(a, b, scale, mode)
+  return lin_decimal_div(a, b, scale, mode)
 // Raise `a` to a non-negative integer power (exact). @returns `a ** e`.
 export val pow = (a: Decimal, e: Int32): Decimal => lin_decimal_pow(a, e)
 // Negation. @returns `-a`.
@@ -117,11 +117,11 @@ export val gte = (a: Decimal, b: Decimal): Boolean => lin_decimal_cmp(a, b) >= 0
 // @param mode  one of the `Round*` constants.
 // @returns the rounded `Decimal`.
 export val round = (d: Decimal, scale: Int32, mode: RoundingMode): Decimal =>
-  lin_decimal_round(d, scale, mode)
+  return lin_decimal_round(d, scale, mode)
 // Set `d`'s scale to exactly `scale` places (rounding with `mode` if reducing, padding if growing).
 // @returns the rescaled `Decimal`.
 export val setScale = (d: Decimal, scale: Int32, mode: RoundingMode): Decimal =>
-  lin_decimal_set_scale(d, scale, mode)
+  return lin_decimal_set_scale(d, scale, mode)
 // @returns the number of decimal places currently stored in `d`.
 export val scale = (d: Decimal): Int32 => lin_decimal_scale(d)
 

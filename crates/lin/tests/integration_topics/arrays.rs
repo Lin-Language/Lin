@@ -64,20 +64,20 @@ val mk = (i: Int32): Tok => { "kind": i % 5, "text": "t${toString(i)}" }
 val build = (n: Int32): Tok[] =>
   val toks: Tok[] = []
   range(0, n).for(i => push(toks, mk(i)))
-  toks
+  return toks
 val usedAfter = (n: Int32): Int32 =>
   val toks: Tok[] = []
   val t = mk(n)
   push(toks, t)
   push(toks, t)
-  toks.length() + t["text"].length() + toks[1]["kind"]
+  return toks.length() + t["text"].length() + toks[1]["kind"]
 val viaLocal = (n: Int32): Int32 =>
   val toks: Tok[] = []
   range(0, n).for(i =>
     val t = mk(i)
     if i % 2 == 0 then push(toks, t) else push(toks, mk(i + 1))
   )
-  toks.length() + toks[0]["text"].length()
+  return toks.length() + toks[0]["text"].length()
 var total: Int64 = 0
 range(0, 600).for(i =>
   val a = build(5)
@@ -162,7 +162,7 @@ val grow = (xs: String[] | Null): Int32 =>
   val t: String[] = xs ?? []
   push(t, "x")
   push(t, "y")
-  t.length()
+  return t.length()
 
 val a = grow(null)
 val b = grow(null)
@@ -200,7 +200,7 @@ import { length } from "std/array"
 val sizer = worker((xs: String[]): Int32 => xs.length(), () => null)
 val pick = (tags: String[] | Null): Int32 | Error =>
   val t: String[] = tags ?? []
-  request(sizer, t)
+  return request(sizer, t)
 print(toString(pick(null)))
 print(toString(pick(["a", "b"])))
 print(toString(pick(null)))
@@ -215,15 +215,15 @@ import { range, for } from "std/iter"
 
 val daysIn = (m: Int32): Int32 =>
   val table = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-  table[m]
+  return table[m]
 
 val scale = (i: Int32): Float64 =>
   val t: Float64[] = [0.5, 1.5, 2.25]
-  t[i % 3]
+  return t[i % 3]
 
 val small = (i: Int32): UInt8 =>
   val t: UInt8[] = [7, 200, 255]
-  t[i % 3]
+  return t[i % 3]
 
 var sum: Int64 = 0
 var fsum: Float64 = 0.0
@@ -284,26 +284,26 @@ import { push, length } from "std/array"
 val grown = (): Int32 =>
   val t = [1, 2, 3]
   push(t, 4)
-  t.length()
+  return t.length()
 
 val setFirst = (): Int32 =>
   val t = [10, 20, 30]
   t[0] = t[0] + 5
-  t[0]
+  return t[0]
 
 val aliased = (): Int32 =>
   val t = [1, 2, 3]
   val u = t
   u[2] = 99
-  t[2]
+  return t[2]
 
 val bump = (xs: Int32[]): Int32 =>
   xs[1] = xs[1] + 1
-  xs[1]
+  return xs[1]
 
 val viaCall = (): Int32 =>
   val t = [5, 6, 7]
-  bump(t)
+  return bump(t)
 
 print(toString(grown()))
 print(toString(grown()))
@@ -324,7 +324,7 @@ import { toString } from "std/string"
 
 val pick = (i: Int32): Int32 =>
   val t = [1, 2, 3]
-  t[i]
+  return t[i]
 
 print(toString(pick(1)))
 print(toString(pick(3)))
@@ -342,7 +342,7 @@ import { worker, request, close } from "std/async"
 val total = worker((xs: Int32[]): Int32 => xs[0] + xs[1] + xs[2], () => null)
 val go = (): Int32 | Error =>
   val t = [1, 2, 3]
-  request(total, t)
+  return request(total, t)
 print(toString(go()))
 print(toString(go()))
 close(total)
@@ -547,11 +547,11 @@ range(0, 9).for(i =>
 val fmtP = (a: Pt[]): String =>
   var s = ""
   a.for(p => s = "${s}${p["x"]}:${p["y"]} ")
-  s
+  return s
 val fmtR = (a: Row[]): String =>
   var s = ""
   a.for(r => s = "${s}${r["id"]}${r["name"]}${r["inner"]["label"]}${r["opt"] ?? "-"} ")
-  s
+  return s
 
 // scalar records
 val sp = pts.sortBy(p => p["x"] * 100 + p["y"])
@@ -577,12 +577,12 @@ val mut: Pt[] = []
 range(0, 5).for(i => push(mut, { "x": i, "y": 0 }))
 val sm = mut.sortBy(p =>
   p["y"] = p["y"] + 1
-  0 - p["x"]
+  return 0 - p["x"]
 )
 print("${fmtP(sm)}| ${fmtP(mut)}")
 val pm = mut.partition(p =>
   p["y"] = p["y"] + 10
-  p["x"] % 2 == 0
+  return p["x"] % 2 == 0
 )
 print("${fmtP(pm[0])}| ${fmtP(pm[1])}")
 
@@ -656,7 +656,7 @@ range(0, 7).for(i => push(trs, { "a": (i * 5) % 7, "tags": ["t${i}", "u${i}"], "
 val fmt = (a: Tr[]): String =>
   var s = ""
   a.for(t => s = "${s}${t["a"]}${t["tags"][1]}${t["ok"]}${t["f"]} ")
-  s
+  return s
 
 print(fmt(trs.sortBy(t => t["f"])))
 print(fmt(trs.sortBy(t => t["tags"][0])))
@@ -1061,7 +1061,7 @@ import { async, await } from "std/async"
 val r = await(async(() =>
   var a: Int32[] = [1, 2, 3]
   a[9] = 1
-  a
+  return a
 ))
 print(r["message"])
 "#);
@@ -1071,10 +1071,10 @@ print(r["message"])
 
 #[test]
 fn test_runtime_fault_division_and_modulo_by_zero_report_location() {
-    let div = "import { print } from \"std/io\"\nval z: Int32 = 0\nval f = (x: Int32): Int32 =>\n  x / z\nprint(f(1))\n";
-    assert_fault_at(&run_failing_binary(div), 4, 5, "division by zero");
-    let rem = "import { print } from \"std/io\"\nval z: Int32 = 0\nval f = (x: Int32): Int32 =>\n  x % z\nprint(f(1))\n";
-    assert_fault_at(&run_failing_binary(rem), 4, 5, "modulo by zero");
+    let div = "import { print } from \"std/io\"\nval z: Int32 = 0\nval f = (x: Int32): Int32 =>\n  return x / z\nprint(f(1))\n";
+    assert_fault_at(&run_failing_binary(div), 4, 12, "division by zero");
+    let rem = "import { print } from \"std/io\"\nval z: Int32 = 0\nval f = (x: Int32): Int32 =>\n  return x % z\nprint(f(1))\n";
+    assert_fault_at(&run_failing_binary(rem), 4, 12, "modulo by zero");
 }
 
 #[test]
@@ -1087,7 +1087,7 @@ fn test_runtime_fault_lin_panic_reports_location() {
 
 #[test]
 fn test_runtime_fault_in_async_keeps_location_in_error() {
-    let src = "import { print } from \"std/io\"\nimport { async, await } from \"std/async\"\nval r = await(async(() =>\n  val a: Int32[] = [1, 2, 3]\n  val i: Int32 = 9\n  a[i]\n))\nprint(r[\"message\"])\n";
+    let src = "import { print } from \"std/io\"\nimport { async, await } from \"std/async\"\nval r = await(async(() =>\n  val a: Int32[] = [1, 2, 3]\n  val i: Int32 = 9\n  return a[i]\n))\nprint(r[\"message\"])\n";
     let ws = workspace_root();
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let path = ws.join(format!("target/lin_test_{}.lin", id));
@@ -1111,16 +1111,16 @@ import { map } from "std/iter"
 val first = await(async(() =>
   val a: Int32[] = [1, 2, 3]
   val i: Int32 = 7
-  [1].map(x => a[i] + x)
+  return [1].map(x => a[i] + x)
 ))
 val second = await(async(() =>
   val a: Int32[] = [1, 2, 3]
   val i: Int32 = 8
-  [1].map(x => a[i] + x)
+  return [1].map(x => a[i] + x)
 ))
 val third = await(async(() =>
   val z: Int32 = 0
-  [1].map(x => x / z)
+  return [1].map(x => x / z)
 ))
 print(first["message"])
 print(second["message"])
@@ -1259,7 +1259,7 @@ type Dates = { String: Int32 }
 type Service = { "name": String, "dates": Dates }
 
 val lookup = (service: Service, date: String): Int32 =>
-  if service["dates"][date] != null then service["dates"][date]
+  return if service["dates"][date] != null then service["dates"][date]
   else 0 - 1
 
 var d: Dates = {}
@@ -1290,7 +1290,7 @@ import { toString } from "std/string"
 val f = (m: { String: String[] }, k: String): Int32 =>
   m[k] = m[k] ?? []
   m[k].push("x")
-  length(m[k])
+  return length(m[k])
 
 var m: { String: String[] } = {}
 print(toString(f(m, "a")))
@@ -1310,7 +1310,7 @@ import { toString } from "std/string"
 val f = (m2: { String: String[] }, row: AnyVal): Int32 =>
   m2[row["id"]] = m2[row["id"]] ?? []
   m2[row["id"]].push("x")
-  length(m2[row["id"]])
+  return length(m2[row["id"]])
 
 var m2: { String: String[] } = {}
 val row = { "id": "k1" }
@@ -1489,7 +1489,7 @@ val bx: Box = { "xs": [7, 8, 9] }
 print(toString(length(bx["xs"])))
 
 val sumRec = (a: Int64[], i: Int32, acc: Int64): Int64 =>
-  if i >= length(a) then
+  return if i >= length(a) then
     acc
   else
     sumRec(a, i + 1, acc + a[i])
@@ -1786,9 +1786,9 @@ type P = { "x": Int32, "y": Int32 }
 val once = (i: Int32): Int32 =>
   val ps: P[] = [{ "x": i, "y": 2 }, { "x": 3, "y": 4 }]
   val j: AnyVal = ps
-  j[0]["x"]
+  return j[0]["x"]
 val loop = (i: Int32, n: Int32, acc: Int32): Int32 =>
-  if i >= n then acc else loop(i + 1, n, acc + once(i))
+  return if i >= n then acc else loop(i + 1, n, acc + once(i))
 print(toString(loop(0, 10, 0)))
 "#);
     assert_eq!(sealed_view, vec!["45"]);
@@ -1798,9 +1798,9 @@ print(toString(loop(0, 10, 0)))
 import { toString } from "std/string"
 val once = (i: Int32): Int32 =>
   val j: AnyVal = { "x": i, "y": 2 }
-  j["x"]
+  return j["x"]
 val loop = (i: Int32, n: Int32, acc: Int32): Int32 =>
-  if i >= n then acc else loop(i + 1, n, acc + once(i))
+  return if i >= n then acc else loop(i + 1, n, acc + once(i))
 print(toString(loop(0, 10, 0)))
 "#);
     assert_eq!(pure_json, vec!["45"]);
@@ -2009,8 +2009,8 @@ import { parseInt32 } from "std/number"
 
 val createTimeParser = () =>
   val timeCache: { String: Int32 } = {}
-  (time: String): Int32 =>
-    if timeCache[time] == null then
+  return (time: String): Int32 =>
+    return if timeCache[time] == null then
       val [hh, mm, ss] = time.split(":")
       timeCache[time] = parseInt32(hh) * 60 * 60 + parseInt32(mm) * 60 + parseInt32(ss)
     else
@@ -2046,7 +2046,7 @@ import { arrayAllocateFilled, set } from "std/array"
 var a = arrayAllocateFilled(8, 0)
 set(a, 3, 9)
 val scan = (j: Int32, best: Int32): Int32 =>
-  if j >= 8 then best
+  return if j >= 8 then best
   else if a[j] < a[best] then scan(j + 1, j)
   else scan(j + 1, best)
 print(toString(scan(1, 0)))
@@ -2184,7 +2184,7 @@ var i = 0
 )
 // repeated borrowed reads in a recursive scan
 val sumFrom = (j: Int32, acc: Int32): Int32 =>
-  if j >= 5 then acc else sumFrom(j + 1, acc + a[j])
+  return if j >= 5 then acc else sumFrom(j + 1, acc + a[j])
 print(toString(a[0]))
 print(toString(a[4]))
 print(toString(sumFrom(0, 0)))
@@ -2381,7 +2381,7 @@ import { push, length } from "std/array"
 import { toString } from "std/string"
 val take = (row: String[]): String => row[0]
 val consume = (out: String[], parsed: String[][], i: Int32, n: Int32): Null =>
-  if i >= n then null
+  return if i >= n then null
   else
     push(out, take(parsed[i]))
     consume(out, parsed, i + 1, n)
@@ -2605,19 +2605,19 @@ val ids: Id[] = [7, 8, 9]
 val [i0, ...irest] = ids
 print("${irest}")
 val m = (a: Int32[]): String =>
-  match a
+  return match a
     has [h, ...t] => "${t}"
     else => "none"
 print(m([1, 2, 3]))
 val m2 = (a: Int32[]): String =>
-  match a
+  return match a
     has [h, ...t] =>
       val [x, ...y] = t
       "${y}"
     else => "none"
 print(m2([1, 2, 3, 4]))
 val mj = (a: AnyVal): String =>
-  match a
+  return match a
     has [h, ...t] => "${t}"
     else => "none"
 print(mj([1.5, 2.5, 3.5]))
@@ -2631,14 +2631,14 @@ fn test_array_pattern_literals_and_nested_subpatterns() {
     // ignored; type-name elements are per-element `is T` tests; literals bind nothing.
     let output = run_rc_strict(r#"import { print } from "std/io"
 val a = (x: AnyVal): String =>
-  match x
+  return match x
     is [1, 2] => "12"
     else => "x"
 print(a([1, 2]))
 print(a([1, 5]))
 print(a([1, 2, 3]))
 val s = (x: AnyVal): String =>
-  match x
+  return match x
     is ["a", true, null] => "S"
     is [-1, -2.5] => "N"
     is [0, y] => "Z ${y}"
@@ -2651,7 +2651,7 @@ print(s([-1, 2.5]))
 print(s([0, 9]))
 print(s([1, 9]))
 val h = (x: AnyVal): String =>
-  match x
+  return match x
     has { "a": { "b": 1 } } => "B1"
     has { "a": [1, 2] } => "A12"
     has { "a": [1, q] } => "A1 ${q}"
@@ -2662,7 +2662,7 @@ print(h({ "a": [1, 2] }))
 print(h({ "a": [3, 4] }))
 print(h({ "a": [1, 7] }))
 val t = (x: AnyVal): String =>
-  match x
+  return match x
     is [Int32, String] => "IS"
     is [String, [1, z]] => "SN ${z}"
     else => "x"
@@ -2671,7 +2671,7 @@ print(t(["a", 1]))
 print(t(["a", [1, 5]]))
 print(t(["a", [2, 5]]))
 val ty = (x: Int32[]): String =>
-  match x
+  return match x
     is [1, 2] => "12"
     is [3, ...r] => "3 ${r}"
     else => "x"
@@ -2693,7 +2693,7 @@ print(ty([3, 4, 5]))
 
 #[test]
 fn test_array_pattern_literal_arms_not_exhaustive() {
-    let err = run_expect_err("import { print } from \"std/io\"\nval f = (x: Int32[] | Null): String =>\n  match x\n    is [1, 2] => \"a\"\n    is Null => \"n\"\nprint(f([1, 2]))\n");
+    let err = run_expect_err("import { print } from \"std/io\"\nval f = (x: Int32[] | Null): String =>\n  return match x\n    is [1, 2] => \"a\"\n    is Null => \"n\"\nprint(f([1, 2]))\n");
     assert!(err.contains("exhaustive"), "{err}");
 }
 
@@ -2705,7 +2705,7 @@ fn test_array_pattern_dangling_minus_is_error() {
 
 #[test]
 fn test_array_pattern_dead_literal_warns() {
-    let err = run_expect_err("import { print } from \"std/io\"\nval f = (x: Int32[]): String =>\n  match x\n    is [\"a\", y] => \"a\"\n    else => \"b\"\nprint(f([1, 2]))\nval z: Int32 = \"force error\"\n");
+    let err = run_expect_err("import { print } from \"std/io\"\nval f = (x: Int32[]): String =>\n  return match x\n    is [\"a\", y] => \"a\"\n    else => \"b\"\nprint(f([1, 2]))\nval z: Int32 = \"force error\"\n");
     assert!(err.contains("can never match"), "{err}");
 }
 
@@ -2832,7 +2832,7 @@ var n = 0
 range(0, 50).for(i =>
   val b = [1, 2, 3].reduce(emptyB(), (acc: Boolean[], k) =>
     acc.push(k > 1)
-    acc
+    return acc
   )
   n = n + b.length()
 )
@@ -2950,7 +2950,7 @@ fn test_entry_imported_back_array_read_in_loop_is_linear_not_copied() {
         \x20 range(0, 100000).for(i =>\n\
         \x20   t = t + big[i % 10000]\n\
         \x20 )\n\
-        \x20 t\n";
+        \x20 return t\n";
     let start = std::time::Instant::now();
     let out = run_entry_cycle("lin", main_src, b_src);
     assert_eq!(out.trim(), "499950000", "{out}");
@@ -3117,7 +3117,7 @@ val f = (m: { String: Int32 }): String =>
   val a = m["x"]
   val b = m["x"]
   val s = if a == null then "n" else "y"
-  "${s}${b.toString()}"
+  return "${s}${b.toString()}"
 print(f({ "x": 5 }))
 "#;
     assert_eq!(run(src), vec!["y5"]);
@@ -3132,7 +3132,7 @@ fn test_unused_array_pattern_element_binding_is_released_after_its_fetch() {
     let output = run_rc_exact(r#"import { print } from "std/io"
 import { toString } from "std/string"
 val f = (c: AnyVal): String =>
-  match c
+  return match c
     is [_] => "one"
     is [x, _] => "two"
     is [_, y, z] => toString(y)
@@ -3157,19 +3157,19 @@ val lamF = (): Float64[] => []
 val lam64 = (): Int64[] => []
 val lam8 = (): UInt8[] => []
 val named = (): Int32[] =>
-  []
+  return []
 val viaIf = (b: Boolean): Int32[] => if b then [] else [1]
 val viaMatch = (n: Int32): Int32[] =>
-  match n
+  return match n
     is 0 => []
     else => [n]
 val fill = (a: Int32[]): Int32 =>
   range(0, 20).for(i => a.push(i))
-  a[19]
+  return a[19]
 val r: R = { "xs": [] }
 val fillF = (a: Float64[]): Float64 =>
   range(0, 20).for(i => a.push(i * 1.0))
-  a[19]
+  return a[19]
 val call = (f: () => Int32[]): Int32[] => f()
 val call2 = (f: (Boolean) => Int32[]): Int32[] => f(true)
 val callF = (f: () => Float64[]): Float64[] => f()
@@ -3178,10 +3178,10 @@ val mk = (): Int32[] => []
 val mkF = (): Float64[] => []
 val blockTail = (): Int32[] =>
   val x = 1
-  mk()
+  return mk()
 val blockTailF = (): Float64[] =>
   val x = 1
-  mkF()
+  return mkF()
 
 print(fill(lam()))
 val f = lamF()
@@ -3378,7 +3378,7 @@ df([])
         ("test_array_pattern_matching_is", r####"import { print } from "std/io"
 
 val describe = (items: AnyVal): String =>
-  match items
+  return match items
     is [] => "empty"
     is [one] => "one: ${one}"
     is [a, b] => "two: ${a}, ${b}"
@@ -3405,10 +3405,10 @@ print(toString(length(xs)))
         // form the tuple instead of inferring a homogeneous `Float64[]`.
         ("test_tuple_return_type_pushed_into_if_and_match_branches", r####"import { print } from "std/io"
 val pick = (b: Boolean): [Float64, Float64] =>
-  if b then [1.0, 2.0] else [3.0, 4.0]
+  return if b then [1.0, 2.0] else [3.0, 4.0]
 print(pick(true)[0])
 val m = (k: Int32): [Float64, Float64] =>
-  match k
+  return match k
     is 1 => [1.0, 0.5]
     else => [0.0, 0.0]
 print(m(1)[1])
@@ -3472,7 +3472,7 @@ val build = (): Int32[] =>
   push(result, 5)
   push(result, 6)
   push(result, 7)
-  result
+  return result
 print(toString(reduce(build(), 0, (a, x) => a + x)))
 "####, &["18"]),
         // PERFORMANCE.md § Combinator inlining and fusion: filter's keep/skip block split exercises the `emit_index_loop` phi back-edge patch
@@ -3519,7 +3519,7 @@ print(toString(nan == nan))
 import { length } from "std/array"
 
 val describe = (items: AnyVal): String =>
-  match items
+  return match items
     has [first, ...rest] => "first: ${first}, rest length: ${length(rest)}"
     else => "empty"
 
@@ -3638,7 +3638,7 @@ import { length, push } from "std/array"
 import { range, reduce, map, filter } from "std/iter"
 
 val buildInts = (i: Int32, n: Int32, acc: Int32[]): Int32[] =>
-  if i >= n then acc
+  return if i >= n then acc
   else
     push(acc, i)
     buildInts(i + 1, n, acc)
@@ -3648,7 +3648,7 @@ val intsB: Int32[] = buildInts(1, 50, [0])
 print(toString(reduce(intsB, 0, (a, x) => a + x)))  // 0+1+...+49 = 1225
 
 val buildFloats = (i: Int32, n: Int32, acc: Float64[]): Float64[] =>
-  if i >= n then acc
+  return if i >= n then acc
   else
     push(acc, i + 0.5)
     buildFloats(i + 1, n, acc)
@@ -3670,11 +3670,11 @@ import { for, range } from "std/iter"
 val nums = (): Int32[] =>
   val acc: Int32[] = []
   range(0, 4).for(i => push(acc, i * 2))
-  acc
+  return acc
 val words = (): String[] =>
   val acc: String[] = []
   ["a", "b", "c"].for(w => push(acc, w))
-  acc
+  return acc
 val ns = nums()
 val ws = words()
 print(toString(length(ns)))
@@ -3713,7 +3713,7 @@ print(q[1])
 // Block body with intermediate val — still works.
 val h = (): Pair =>
   val x = 7
-  [x, "block"]
+  return [x, "block"]
 val r = h()
 print(toString(r[0]))
 print(r[1])
@@ -3781,10 +3781,10 @@ import { toString } from "std/string"
 type Pt = { "x": Int32, "y": Int32 }
 val fillArg = (acc: Pt[]): Pt[] =>
   push(acc, { "x": 1, "y": 2 })
-  acc
+  return acc
 val fillRecv = (acc: Pt[]): Pt[] =>
   push(acc, { "x": 3, "y": 4 })
-  acc
+  return acc
 val main = (): Null =>
   // `[]` as a dot-call ARGUMENT (`x.fillArg(...)` desugars `fillArg(x, [])`? no — receiver is the
   // array): drive the ARG path via a prefix-style dot with the empty literal as the receiver, and
@@ -3814,7 +3814,7 @@ print(greeting)
 import { push, length } from "std/array"
 val f = <T>(arr: T[], item: T, g: (T) => Boolean): T[] =>
   if g(item) then arr.push(item)
-  arr
+  return arr
 val u: UInt8 = 200
 val r = f([], u, (x: Int64) => x > 1)
 print(r)
@@ -3856,7 +3856,7 @@ val f = (): Int64[] => if c then xs else ys
 val v: Int64[] = if c then xs else ys
 val w: Int64[] = if c then [1, 2] else [3]
 val m = (): Int64[] =>
-  match c
+  return match c
     is true => xs
     else => ys
 print(f()[2] * 4000000000)
@@ -3910,7 +3910,7 @@ print(toString(length(sorted)))
         ("test_tuple_arity_arms_exhaustive_run", r####"import { print } from "std/io"
 import { toString } from "std/string"
 val f = (x: [Int32] | [Int32, Int32]): Int32 =>
-  match x
+  return match x
     is [a] => a
     is [a, b] => a + b
 val p: [Int32, Int32] = [1, 2]
@@ -3928,24 +3928,24 @@ import { map, flatMap } from "std/iter"
 import { compact } from "std/array"
 type StopId = "r" | "o" | "y" | "g" | "b" | "v"
 val one = (c: String): StopId[] =>
-  match c
+  return match c
     is StopId => [c]
     else => []
 val viaFlat = (s: String): StopId[] => s.split("").flatMap(one)
 val viaLambda = (s: String): StopId[] =>
-  s.split("").flatMap(c =>
-    match c
+  return s.split("").flatMap(c =>
+    return match c
       is StopId => [c]
       else => []
   )
 val viaCompact = (s: String): StopId[] =>
-  s.split("").map(c =>
-    match c
+  return s.split("").map(c =>
+    return match c
       is StopId => c
       else => null
   ).compact()
 val target: StopId[] = "roygbx".split("").map(c =>
-  match c
+  return match c
     is StopId => c
     else => null
 ).compact()
@@ -4032,7 +4032,7 @@ val xs: Int32[] = [1, 2, 3, 4]
 var i = 0
 var total = 0
 while(() =>
-  if i < 64 then
+  return if i < 64 then
     push(xs, i)
     total = total + xs[length(xs) - 1] + xs[0]
     i = i + 1

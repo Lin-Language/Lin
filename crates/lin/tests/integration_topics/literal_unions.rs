@@ -55,7 +55,7 @@ type Days = { Dow: Boolean }
 type Bag = { Dow: Int32 }
 
 val describe = (d: Dow): String =>
-  match d
+  return match d
     is 0 => "sun"
     is 6 => "sat"
     else => "week"
@@ -143,7 +143,7 @@ while(() =>
   print(cur)
   cur = next(cur)
   i = i + 1
-  i < 4
+  return i < 4
 )
 val tup: [Dow, Dow] = [1, 2]
 print(tup)
@@ -213,7 +213,7 @@ type Kind = "num" | "op" | "lparen" | "rparen" | "bad"
 type Tok = { "kind": Kind, "text": String }
 val mk = (k: Kind, t: String): Tok => { "kind": k, "text": t }
 val classify = (t: Tok): Int32 =>
-  match t["kind"]
+  return match t["kind"]
     is "num" => 1
     is "op" => 2
     else => 0
@@ -279,7 +279,7 @@ val pairUp = <T>(a: T, b: T): T[] => [a, b]
 val firstOf = <T>(xs: T[]): T => xs[0]
 val tag = (s: Shape): Kind => s["tag"]
 val area = (s: Shape): Int32 =>
-  match s
+  return match s
     is Circle => s["r"] * 3
     is Square => s["s"] * s["s"]
 val kinds: Kind[] = ["num", "op", "num", "lparen"]
@@ -400,13 +400,13 @@ type Cursor = {{ "type": "cursor", "node": Ast, "pos": Int32 }}
 type Step = Cursor | Failure
 type Parsed = Success<Ast> | Failure
 val step = (n: Int32): Step =>
-  if n > 0 then
+  return if n > 0 then
     {{ "type": "cursor", "node": {{ "kind": "num", "value": n }}, "pos": n }}
   else
     {{ "type": "failure", "error": "x" }}
 val parse = (n: Int32): Parsed =>
   val result = step(n)
-  match result
+  return match result
     is Failure => result
     else => {{ "type": "success", "value": result["node"] }}
 print(parse(1)["type"])

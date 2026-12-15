@@ -80,7 +80,7 @@ val mass: Float64[] = [
 
 // --- one-time: pin the Sun's velocity so total momentum is zero ---
 val sumMomentum = (i: Int32, px: Float64, py: Float64, pz: Float64): { "x": Float64, "y": Float64, "z": Float64 } =>
-  if i >= 5 then
+  return if i >= 5 then
     {
       "x": px,
       "y": py,
@@ -94,7 +94,7 @@ val sumMomentum = (i: Int32, px: Float64, py: Float64, pz: Float64): { "x": Floa
 
 // --- advance: pairwise velocity kicks (i<j order), then position drift ---
 val advancePairs = (i: Int32, j: Int32, dt: Float64): Null =>
-  if i >= 4 then
+  return if i >= 4 then
     null
   else if j >= 5 then
     advancePairs(i + 1, i + 2, dt)
@@ -126,7 +126,7 @@ val advancePairs = (i: Int32, j: Int32, dt: Float64): Null =>
     advancePairs(i, j + 1, dt)
 
 val advancePos = (k: Int32, dt: Float64): Null =>
-  if k >= 5 then
+  return if k >= 5 then
     null
   else
     val px = dt * vx[k]
@@ -144,7 +144,7 @@ val advance = (dt: Float64): Null =>
 // --- energy: kinetic per body interleaved with potential per pair (i<j order),
 //     threaded through one accumulator so the float-sum order matches exactly ---
 val energyInner = (i: Int32, j: Int32, acc: Float64): Float64 =>
-  if j >= 5 then
+  return if j >= 5 then
     acc
   else
     val dx = x[i] - x[j]
@@ -160,7 +160,7 @@ val energyInner = (i: Int32, j: Int32, acc: Float64): Float64 =>
     energyInner(i, j + 1, acc - pe)
 
 val energyOuter = (i: Int32, acc: Float64): Float64 =>
-  if i >= 5 then
+  return if i >= 5 then
     acc
   else
     val sx = vx[i] * vx[i]
@@ -175,7 +175,7 @@ val energyOuter = (i: Int32, acc: Float64): Float64 =>
 
 // --- N-step driver (tail-recursive -> TCO loop) ---
 val run = (step: Int32): Null =>
-  if step >= N then
+  return if step >= N then
     null
   else
     val ig = advance(0.01)

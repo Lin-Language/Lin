@@ -17,7 +17,7 @@ val pickP = (xs: P[], i: Int32): P => xs[i]
 val twiceP = (x: P, f: (P) => P): P => f(f(x))
 
 val area = (s: Shape): Float64 =>
-  match s
+  return match s
     is Circle => s["r"] * s["r"] * 3.0
     is Rect => s["w"] * s["h"]
 

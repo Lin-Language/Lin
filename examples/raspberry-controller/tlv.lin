@@ -40,7 +40,7 @@ val encodeField = (buf: UInt8[], field: Field): Null =>
 export val encode = (fields: Field[]): UInt8[] =>
   val buf: UInt8[] = []
   fields.for(field => encodeField(buf, field))
-  buf
+  return buf
 
 // Public: packed UInt8[] -> list of { tag, bytes }. Each value is copied out as
 // a genuine Int32[] (one byte -> one Int32 element), not a UInt8 buffer aliased
@@ -49,7 +49,7 @@ export val decode = (buf: UInt8[]): Field[] =>
   val out: Field[] = []
   var pos = 0
   while(() =>
-    if pos < buf.length() then
+    return if pos < buf.length() then
       val len = u16FromBe(buf, pos + 1).toFloat64().toInt32()
       val valueStart = pos + 3
       val value: Int32[] = buf.slice(valueStart, valueStart + len).map(b => toInt32(b))
@@ -59,4 +59,4 @@ export val decode = (buf: UInt8[]): Field[] =>
     else
       false
   )
-  out
+  return out

@@ -19,4 +19,4 @@ import { filter } from "std/iter"
 import { length } from "std/array"
 
 export val solve = (s: String): Int32 =>
-  0
+  return 0

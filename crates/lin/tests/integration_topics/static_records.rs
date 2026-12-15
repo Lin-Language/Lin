@@ -22,7 +22,7 @@ val mk = (i: Int32): Tok[] =>
     push(out, { "kind": "even", "text": "e", "n": 424242, "w": 1.5, "b": true, "small": 200 })
   else
     push(out, { "kind": "odd", "text": "o", "n": -3, "w": 2.5, "b": false, "small": 7 })
-  out
+  return out
 
 val toks: Tok[] = []
 range(0, 6).for(i => push(toks, mk(i)[0]))
@@ -99,15 +99,15 @@ type Rec = { "kind": String, "n": Int32 }
 type Other = { "kind": String, "n": Int32, "extra": Boolean }
 
 val label = <T>(v: T): String =>
-  if v is Null then "null" else if v is String then "str" else if v is Int32 then "int" else if v is Rec then "rec" else "other"
+  return if v is Null then "null" else if v is String then "str" else if v is Int32 then "int" else if v is Rec then "rec" else "other"
 
 val probeNullable = (v: Rec | Null): String =>
-  match v
+  return match v
     is Null => "null"
     else => "rec"
 
 val probeString = (v: Rec | String): String =>
-  match v
+  return match v
     is String => "str"
     else => "rec"
 
@@ -162,7 +162,7 @@ val build = (): Pt[] =>
   push(points, { "label": "a", "x": 1 })
   push(points, { "label": "b", "x": 2 })
   push(points, { "label": "c", "x": 3 })
-  frozen(points)
+  return frozen(points)
 
 val pts = build()
 print(toString(length(pts)))

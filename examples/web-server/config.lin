@@ -23,7 +23,7 @@ export type FieldSpec = { "type": String, "default": String | Int32 | Boolean | 
 // The config schema, by field name. `name` is required so it has no default and must be
 // supplied by the caller.
 export val schema = (): { String: FieldSpec } =>
-  {
+  return {
     "host": { "type": "string", "default": "0.0.0.0" },
     "port": { "type": "int", "default": 3000 },
     "debug": { "type": "bool", "default": false },
@@ -32,7 +32,7 @@ export val schema = (): { String: FieldSpec } =>
 
 // The runtime type tag of an AnyVal value, as one of our schema type names.
 val typeName = (v: AnyVal): String =>
-  match v
+  return match v
     is String => "string"
     is Int32 => "int"
     is Boolean => "bool"
@@ -52,18 +52,18 @@ export val applyDefaults = (cfg: AnyVal): AnyVal =>
       else if sch[k]["default"] != null then
         out[k] = sch[k]["default"]
     )
-  out
+  return out
 
 // Validate a (defaults-applied) config against the schema. Returns an array of
 // error message strings (empty array == valid).
 export val validate = (cfg: AnyVal): String[] =>
   val sch = schema()
-  sch
+  return sch
     .keys()
     .flatMap(k =>
       val expected = sch[k]["type"]
       val actual = cfg[k]
-      if actual == null then
+      return if actual == null then
         ["missing required field: ${k}"]
       else if typeName(actual) != expected then
         ["field ${k}: expected ${expected}, got ${typeName(actual)}"]
@@ -77,7 +77,7 @@ export val validate = (cfg: AnyVal): String[] =>
 export val load = (raw: AnyVal): LoadResult =>
   val cfg = applyDefaults(raw)
   val errors = validate(cfg)
-  if errors.length() == 0 then
+  return if errors.length() == 0 then
     { "type": "success", "value": cfg }
   else
     { "type": "failure", "error": errors.join("; ") }

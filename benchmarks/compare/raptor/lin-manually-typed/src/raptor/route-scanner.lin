@@ -27,8 +27,8 @@ export type RouteScannerFactory = (DateNumber, DayOfWeek) => RouteScanner
 // dense Int32[] sentinel array (-1 = unvisited) for each new query round.
 //
 export val makeRouteScannerFactory = (numRoutes: Int32): RouteScannerFactory =>
-  (date: DateNumber, dow: DayOfWeek): RouteScanner =>
-    {
+  return (date: DateNumber, dow: DayOfWeek): RouteScanner =>
+    return {
       "date": date,
       "dow": dow,
       "routeScanPosition": arrayAllocateFilled(numRoutes, -1)
@@ -37,7 +37,7 @@ export val makeRouteScannerFactory = (numRoutes: Int32): RouteScannerFactory =>
 // Kept for tests that directly call createRouteScanner — they pass their own empty timetable so
 // numRoutes is effectively 0; sentinel read falls back to route["numTrips"]-1 which is still correct.
 export val createRouteScanner = (date: DateNumber, dow: DayOfWeek): RouteScanner =>
-  {
+  return {
     "date": date,
     "dow": dow,
     "routeScanPosition": arrayAllocateFilled(0, -1)
@@ -79,7 +79,7 @@ export val getTrip = (scanner: RouteScanner, timetable: Timetable, routeId: Rout
   // test reads the FLAT global departure matrix; the trip record itself is only touched once a
   // trip is reachable (for the calendar check and the return value).
   while(() =>
-    if i < 0 then
+    return if i < 0 then
       false
     else
       val dep = stopTimes.departureTime(stopTimesBase + i.toUInt32() * numStops + stopIndex.toUInt32())
@@ -100,4 +100,4 @@ export val getTrip = (scanner: RouteScanner, timetable: Timetable, routeId: Rout
   )
 
   scanner["routeScanPosition"][routeIdInt] = lastFoundPosition
-  lastFound
+  return lastFound

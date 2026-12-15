@@ -3,7 +3,7 @@ import { range, map, for } from "std/iter"
 import { push, length } from "std/array"
 
 export val tests = (solve: (Int32[][]) => Int32): Suite =>
-  suite("28-shortest-path-grid", [
+  return suite("28-shortest-path-grid", [
     test("3x3 with center wall gives 5", () => [
       expect(solve([[0, 0, 0], [0, 1, 0], [0, 0, 0]])).toBe(5)
     ]),
@@ -31,6 +31,6 @@ export val tests = (solve: (Int32[][]) => Int32): Suite =>
     ]),
 
     test("large open 10x10 grid: shortest path = 19", () =>
-      [expect(solve(range(0, 10).map(_ => range(0, 10).map(_ => 0)))).toBe(19)]
+      return [expect(solve(range(0, 10).map(_ => range(0, 10).map(_ => 0)))).toBe(19)]
     )
   ])

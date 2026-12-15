@@ -35,7 +35,7 @@ val optSummary = (o: HttpOptions): String => "${o["method"] ?? "GET"} ${o["body"
 val s = suite("std/http", [
   test("json helper sets status and content-type", () =>
     val resp = json(200, { "ok": true })
-    [
+    return [
       expect(resp["status"]).toBe(200),
       expect(resp["headers"]["Content-Type"]).toBe("application/json")
     ]
@@ -43,7 +43,7 @@ val s = suite("std/http", [
 
   test("text helper sets status and body", () =>
     val resp = text(200, "hello world")
-    [
+    return [
       expect(resp["status"]).toBe(200),
       expect(resp["body"]).toBe("hello world")
     ]
@@ -51,7 +51,7 @@ val s = suite("std/http", [
 
   test("redirect sets 302 and Location header", () =>
     val resp = redirect("/home")
-    [
+    return [
       expect(resp["status"]).toBe(302),
       expect(resp["headers"]["Location"]).toBe("/home")
     ]
@@ -63,7 +63,7 @@ val s = suite("std/http", [
 
   test("badRequest has status 400", () =>
     val resp = badRequest("missing field")
-    [expect(resp["status"]).toBe(400)]
+    return [expect(resp["status"]).toBe(400)]
   ),
 
   test("parseBody parses JSON body", () =>
@@ -75,12 +75,12 @@ val s = suite("std/http", [
       "body": "{\"x\": 99}"
     }
     val body = req.parseBody()
-    [expect(body["x"]).toBe(99)]
+    return [expect(body["x"]).toBe(99)]
   ),
 
   test("matchPath extracts named segments", () =>
     val m = matchPath("/users/42/posts/7", "/users/:id/posts/:postId")
-    [
+    return [
       expect(m["id"]).toBe("42"),
       expect(m["postId"]).toBe("7")
     ]
@@ -88,14 +88,14 @@ val s = suite("std/http", [
 
   test("matchPath returns null on mismatch", () =>
     val m = matchPath("/products/5", "/users/:id")
-    [expect(m).toBe(null)]
+    return [expect(m).toBe(null)]
   ),
 
   test("matchPath returns an empty object for an exact paramless match", () =>
     // A literal route that matches with no captures yields {} (a successful
     // match), distinct from null (no match).
     val m = matchPath("/health", "/health")
-    [
+    return [
       expect(m != null).toBe(true),
       expect(m.length()).toBe(0)
     ]
@@ -103,12 +103,12 @@ val s = suite("std/http", [
 
   test("matchPath returns null when the path has an extra segment", () =>
     val m = matchPath("/a/b/c", "/a/b")
-    [expect(m).toBe(null)]
+    return [expect(m).toBe(null)]
   ),
 
   test("json helper serialises the data into the body", () =>
     val resp = json(201, { "name": "x" })
-    [
+    return [
       expect(resp["status"]).toBe(201),
       expect(resp["body"]).toBe("{\"name\": \"x\"}")
     ]
@@ -116,19 +116,19 @@ val s = suite("std/http", [
 
   test("text helper sets a text/plain content-type", () =>
     val resp = text(200, "hi")
-    [
+    return [
       expect(resp["headers"]["Content-Type"]).toBe("text/plain; charset=utf-8")
     ]
   ),
 
   test("redirect has an empty body", () =>
     val resp = redirect("/elsewhere")
-    [expect(resp["body"]).toBe("")]
+    return [expect(resp["body"]).toBe("")]
   ),
 
   test("badRequest carries the message as its body", () =>
     val resp = badRequest("missing field")
-    [
+    return [
       expect(resp["status"]).toBe(400),
       expect(resp["body"]).toBe("missing field")
     ]
@@ -166,7 +166,7 @@ val s = suite("std/http", [
       "body": "{\"x\": 1}"
     }
     val body = parseBody(req)
-    [
+    return [
       expect(toString(body["x"])).toBe("1")
     ]
   )
@@ -176,7 +176,7 @@ val s = suite("std/http", [
 // we return a sentinel so a failed round-trip is visibly wrong rather than silently skipped.
 val roundTrip = (url: String): String =>
   val u = parse(url)
-  match u
+  return match u
     is Error => "<<error: ${u["message"]}>>"
     else => build(u)
 
@@ -184,7 +184,7 @@ val urlSuite = suite("std/http", [
   // ── parse: full URL with every component ──────────────────────────────────
   test("parse splits a full URL into all components (raw, undecoded)", () =>
     val u = parse("https://user@example.com:8443/api/v1?tag=a%20b#top")
-    match u
+    return match u
       is Error => [expect(false).toBe(true)]
       else =>
         [
@@ -201,7 +201,7 @@ val urlSuite = suite("std/http", [
   // ── parse: scheme is lowercased ───────────────────────────────────────────
   test("parse lowercases the scheme (RFC 3986 §3.1) but nothing else", () =>
     val u = parse("HTTPS://Example.COM/Path")
-    match u
+    return match u
       is Error => [expect(false).toBe(true)]
       else =>
         [
@@ -214,7 +214,7 @@ val urlSuite = suite("std/http", [
   // ── parse: missing parts → Null, distinct from empty ──────────────────────
   test("absent components are Null; present-but-empty are \"\"", () =>
     val u = parse("http://h/?")
-    match u
+    return match u
       is Error => [expect(false).toBe(true)]
       else =>
         [
@@ -227,7 +227,7 @@ val urlSuite = suite("std/http", [
 
   test("no query at all is Null, not empty string", () =>
     val u = parse("http://h/")
-    match u
+    return match u
       is Error => [expect(false).toBe(true)]
       else =>
         [
@@ -240,7 +240,7 @@ val urlSuite = suite("std/http", [
   // ── parse: relative reference (no scheme, no authority) ───────────────────
   test("relative reference has empty scheme and host", () =>
     val u = parse("/just/a/path?x=1")
-    match u
+    return match u
       is Error => [expect(false).toBe(true)]
       else =>
         [
@@ -254,7 +254,7 @@ val urlSuite = suite("std/http", [
   // ── parse: scheme without authority (mailto) ──────────────────────────────
   test("scheme without // has empty host and a rootless path", () =>
     val u = parse("mailto:nin@example.com")
-    match u
+    return match u
       is Error => [expect(false).toBe(true)]
       else =>
         [
@@ -268,7 +268,7 @@ val urlSuite = suite("std/http", [
   // ── parse: IPv6 host with port ────────────────────────────────────────────
   test("IPv6 literal host keeps its brackets and parses the trailing port", () =>
     val u = parse("http://[::1]:8080/x")
-    match u
+    return match u
       is Error => [expect(false).toBe(true)]
       else =>
         [
@@ -281,27 +281,27 @@ val urlSuite = suite("std/http", [
   // ── parse: Error arm ──────────────────────────────────────────────────────
   test("non-numeric port is an Error", () =>
     val u = parse("http://h:notaport/")
-    [
+    return [
       expect(u is Error).toBe(true),
       expect(u["type"]).toBe("error")
     ]
   ),
 
   test("a raw space in the path is an Error", () =>
-    [expect(parse("http://h/a b") is Error).toBe(true)]
+    return [expect(parse("http://h/a b") is Error).toBe(true)]
   ),
 
   test("an unterminated IPv6 host is an Error", () =>
-    [expect(parse("http://[::1/x") is Error).toBe(true)]
+    return [expect(parse("http://[::1/x") is Error).toBe(true)]
   ),
 
   test("a malformed percent-escape is an Error", () =>
-    [expect(parse("http://h/a%2") is Error).toBe(true)]
+    return [expect(parse("http://h/a%2") is Error).toBe(true)]
   ),
 
   // ── build: round-trips parse for well-formed inputs ───────────────────────
   test("build is the inverse of parse (round-trip fidelity)", () =>
-    [
+    return [
       expect(roundTrip("https://user@example.com:8443/api/v1?tag=a%20b#top")).toBe("https://user@example.com:8443/api/v1?tag=a%20b#top"),
       expect(roundTrip("http://h/?")).toBe("http://h/?"),
       expect(roundTrip("http://h/")).toBe("http://h/"),
@@ -314,7 +314,7 @@ val urlSuite = suite("std/http", [
 
   // ── build: from a hand-built record (dot-call form not applicable) ────────
   test("build assembles a record literal with separators only for present parts", () =>
-    [
+    return [
       expect(build({
         "scheme": "https",
         "userinfo": null,
@@ -329,53 +329,53 @@ val urlSuite = suite("std/http", [
 
   // ── join: RFC 3986 §5 reference resolution ────────────────────────────────
   test("join resolves a relative ../ reference (RFC 3986 example)", () =>
-    [expect(join("http://a/b/c/d", "../g")).toBe("http://a/b/g")]
+    return [expect(join("http://a/b/c/d", "../g")).toBe("http://a/b/g")]
   ),
 
   test("join: absolute-path reference replaces the whole path", () =>
-    [
+    return [
       expect(join("https://example.com/a/b", "/x")).toBe("https://example.com/x")
     ]
   ),
 
   test("join: scheme-relative reference swaps the authority", () =>
-    [
+    return [
       expect(join("https://example.com/a/b", "//cdn.example.com/x")).toBe("https://cdn.example.com/x")
     ]
   ),
 
   test("join: query-only reference replaces the query", () =>
-    [
+    return [
       expect(join("https://example.com/a/b?q=1", "?q=2")).toBe("https://example.com/a/b?q=2")
     ]
   ),
 
   test("join: fragment-only reference appends a fragment", () =>
-    [
+    return [
       expect(join("https://example.com/a/b", "#frag")).toBe("https://example.com/a/b#frag")
     ]
   ),
 
   test("join: an absolute reference is returned as-is", () =>
-    [
+    return [
       expect(join("https://example.com/a/b", "https://other/")).toBe("https://other/")
     ]
   ),
 
   test("join: dot-call form reads as resolve-against-base", () =>
-    [
+    return [
       expect("https://example.com/a/b/c".join("../d")).toBe("https://example.com/a/d")
     ]
   ),
 
   test("join: a non-absolute base is an Error", () =>
-    [expect(join("/relative/base", "x") is Error).toBe(true)]
+    return [expect(join("/relative/base", "x") is Error).toBe(true)]
   ),
 
   // ── withQuery / withPath ──────────────────────────────────────────────────
   test("withQuery replaces the query (function form)", () =>
     val u = parse("https://api/items?page=1")
-    match u
+    return match u
       is Error => [expect(false).toBe(true)]
       else =>
         [
@@ -386,7 +386,7 @@ val urlSuite = suite("std/http", [
 
   test("withPath replaces the path, preserving the query (dot-call form)", () =>
     val u = parse("https://api/v1/users?x=1")
-    match u
+    return match u
       is Error => [expect(false).toBe(true)]
       else =>
         [
@@ -397,7 +397,7 @@ val urlSuite = suite("std/http", [
   // ── Unicode / percent-escapes preserved verbatim ──────────────────────────
   test("percent-escapes are preserved verbatim (no decoding)", () =>
     val u = parse("https://h/p%C3%A9?q=%E2%9C%93")
-    match u
+    return match u
       is Error => [expect(false).toBe(true)]
       else =>
         [

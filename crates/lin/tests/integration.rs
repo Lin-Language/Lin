@@ -399,6 +399,8 @@ mod literal_unions;
 mod modules;
 #[path = "integration_topics/fmt.rs"]
 mod fmt;
+#[path = "integration_topics/returns.rs"]
+mod returns;
 
 struct TempProject(PathBuf);
 
@@ -427,19 +429,19 @@ impl Drop for TempProject {
 const STATEFUL_LIB: &str = "import { print } from \"std/io\"\n\
     export val makeCounter = (): (() => Int64) =>\n\
     \x20 var c = 0\n\
-    \x20 () =>\n\
+    \x20 return () =>\n\
     \x20   c = c + 1\n\
-    \x20   c\n\
+    \x20   return c\n\
     export val next = makeCounter()\n\
     export val noisy = (tag: String, v: Int64): Int64 =>\n\
     \x20 print(tag)\n\
-    \x20 v\n\
+    \x20 return v\n\
     val traced = noisy(\"init\", 1)\n\
     export val table: Int64[] = [1, 2, 3, 4]\n\
     export val readTable = (): Int64 => table[0] + traced\n\
     export val seed = (): Int64 =>\n\
     \x20 print(\"seed\")\n\
-    \x20 7\n\
+    \x20 return 7\n\
     export val once = seed()\n";
 
 struct TempDirGuard(std::path::PathBuf);
@@ -519,7 +521,7 @@ val run = (): Null =>
       push(log, count)
       name = "${name}${msg}"
       maybe = name
-      "${label}${toString(count)}:${toString(length(log))}:${name}:${toString(nums)}:${toString(cfg)}:${toString(rec)}:${toString(u)}:${toString(j)}",
+      return "${label}${toString(count)}:${toString(length(log))}:${name}:${toString(nums)}:${toString(cfg)}:${toString(rec)}:${toString(u)}:${toString(j)}",
     () => null
   )
   // The parent mutates its own copies after creation: invisible to the worker.
@@ -627,7 +629,7 @@ import {{ toString }} from "std/string"
 type F = (Int32) => Int32
 val apply = (f: F, x: Int32): Int32 => f(x)
 val call = (u: Int32 | F, x: Int32): Int32 =>
-  match u
+  return match u
     is Int32 => u
     else => u(x)
 {body}
@@ -646,7 +648,7 @@ const BOXED_FN_UNION_BODY: &str = r#"val store = (i: Int32): Int32 =>
   us.push(u)
   val rec = { "f": u, "n": 1 }
   val h = (x: Int32): Int32 => call(u, x)
-  h(1)"#;
+  return h(1)"#;
 
 // #437: the closure is bound to a union AND partially applied; boxing a read of a named binding used to
 // drop the binding's own scope release.
@@ -655,13 +657,13 @@ const BOXED_FN_UNION_PARTIAL_BODY: &str = r#"val store = (i: Int32): Int32 =>
   val g: F = (x: Int32): Int32 => x + k
   val u: Int32 | F = g
   val part = apply(g,)
-  part(1) + 1"#;
+  return part(1) + 1"#;
 
 const BOXED_FN_PARTIAL_BODY: &str = r#"val store = (i: Int32): Int32 =>
   val k = i + 1
   val g: F = (x: Int32): Int32 => x + k
   val part = apply(g,)
-  part(1) + 1"#;
+  return part(1) + 1"#;
 
 /// Live allocations for `prog(30)` vs `prog(240)` must match (no per-call leak). A missing leak-count
 /// runtime skips, except under `LIN_REQUIRE_LEAKCOUNT_RUNTIME` where it fails.
@@ -718,7 +720,7 @@ import { async, await } from "std/async"
 import { sleep, now } from "std/time"
 
 val unwrap = (r: Int32 | Error): Int32 =>
-  match r
+  return match r
     is Error => 0
     else => r
 
@@ -732,11 +734,11 @@ val seqElapsed = now() - seqStart
 val parStart = now()
 val p1 = async(() =>
   sleep(150)
-  1
+  return 1
 )
 val p2 = async(() =>
   sleep(150)
-  2
+  return 2
 )
 val r1 = unwrap(await(p1))
 val r2 = unwrap(await(p2))
@@ -1086,10 +1088,10 @@ const TWO_TEST_FIXTURE: &str = r#"import { expect, toBe, test, suite, run } from
 
 val s = suite("contract", [
   test("passing test", () =>
-    [expect(1).toBe(1)]
+    return [expect(1).toBe(1)]
   ),
   test("failing test", () =>
-    [expect(1).toBe(2)]
+    return [expect(1).toBe(2)]
   )
 ])
 
@@ -1105,7 +1107,7 @@ import { print } from "std/io"
 val s = suite("with output", [
   test("prints then passes", () =>
     val _: Null = print("hello from test")
-    [
+    return [
       expect(1).toBe(1)
     ]
   )
@@ -1121,13 +1123,13 @@ const STRUCTURED_FIXTURE: &str = r#"import { expect, toBe, toSatisfy, test, suit
 
 val s = suite("structured", [
   test("equality fail", () =>
-    [expect(2).toBe(3)]
+    return [expect(2).toBe(3)]
   ),
   test("string with quotes", () =>
-    [expect("he said \"hi\"").toBe("bye")]
+    return [expect("he said \"hi\"").toBe("bye")]
   ),
   test("satisfy fail", () =>
-    [expect(5).toSatisfy(x => x > 10)]
+    return [expect(5).toSatisfy(x => x > 10)]
   )
 ])
 
@@ -1146,17 +1148,17 @@ run(s)
 const HANGING_FIXTURE: &str = r#"import { expect, toBe, test, suite, run } from "std/test"
 
 val spin = (n: Int32): Int32 =>
-  if n == 0 then
+  return if n == 0 then
     0
   else
     spin(n)
 
 val s = suite("hang", [
   test("finishes quickly", () =>
-    [expect(1).toBe(1)]
+    return [expect(1).toBe(1)]
   ),
   test("hangs forever", () =>
-    [expect(spin(1)).toBe(0)]
+    return [expect(spin(1)).toBe(0)]
   )
 ])
 
@@ -1171,13 +1173,13 @@ val idx = xs.length() + 4
 
 val s = suite("fault", [
   test("before fault", () =>
-    [expect(1).toBe(1)]
+    return [expect(1).toBe(1)]
   ),
   test("faulting test", () =>
-    [expect(xs[idx]).toBe(1)]
+    return [expect(xs[idx]).toBe(1)]
   ),
   test("after fault", () =>
-    [expect(2).toBe(2)]
+    return [expect(2).toBe(2)]
   )
 ])
 
@@ -1203,7 +1205,7 @@ import { spawn } from "std/process"
 val s = suite("orphan pipe holder", [
   test("spawns a process that outlives the binary", () =>
     val h = spawn("sh", ["-c", "exec sleep 5"])
-    [expect(h is Error).toBe(false)]
+    return [expect(h is Error).toBe(false)]
   )
 ])
 
@@ -1274,7 +1276,7 @@ val run = (n: Int32): Int32 =>
   range(0, n).for(i =>
     if "${i} and ${i}" == "x" then total = total + 1
   )
-  total
+  return total
 
 print(toString(run(10000000)))
 "#;
@@ -1318,7 +1320,7 @@ type Num   = { "kind": "num", "value": Int32 }
 type BinOp = { "kind": "op", "op": Int32, "left": Expr, "right": Expr }
 type Expr  = Num | BinOp
 val eval = (e: Expr): Int32 =>
-  match e
+  return match e
     is Num => e["value"]
     is BinOp =>
       val l = eval(e["left"])
@@ -1414,7 +1416,7 @@ type Rec = {
   "x": String | Null
 }
 val mk = (n: Int32): Rec =>
-  {
+  return {
     "i": n,
     "f": 1.5,
     "b": true,
@@ -1428,15 +1430,15 @@ val mk = (n: Int32): Rec =>
   }
 val once = (n: Int32): Int32 =>
   val r = mk(n)
-  r["a"].length()
+  return r["a"].length()
 val twice = (n: Int32): Int32 =>
   val r = mk(n)
   val xs = [r, r]
   val ys = [r, r]
-  xs.length() + ys.length()
+  return xs.length() + ys.length()
 range(0, COUNT).for(i =>
   once(i)
-  twice(i)
+  return twice(i)
 )
 print("done")
 "#;
@@ -1977,15 +1979,15 @@ val showStr = (s: String, n: Int32): String => "${s}${n}"
 val showArr = (xs: Int32[], n: Int32): String => "${toString(xs)}${n}"
 val showP = (p: P, n: Int32): String => "${p["name"]}${p["x"] + n}"
 val showNP = (p: P | Null, n: Int32): String =>
-  match p
+  return match p
     is Null => "null${n}"
     else => "${p["name"]}${n}"
 val showS = (s: S, n: Int32): String =>
-  match s
+  return match s
     is A => "a${s["n"] + n}"
     is B => "${s["s"]}${n}"
 val showNS = (s: S | Null, n: Int32): String =>
-  match s
+  return match s
     is Null => "null${n}"
     is A => "a${s["n"] + n}"
     is B => "${s["s"]}${n}"
@@ -2069,7 +2071,7 @@ type TestResult = TestPass | TestFail | TestSkip
 type SM = { String: String }
 val f: Fail = { "type": "fail", "message": "m", "expected": 1, "actual": null }
 val mk = (n: String, fs: Assertion[]): TestResult =>
-  if n == "s" then { "type": "skip", "name": n } else { "type": "fail", "name": n, "failures": fs, "ms": 1 }
+  return if n == "s" then { "type": "skip", "name": n } else { "type": "fail", "name": n, "failures": fs, "ms": 1 }
 "#;
 
 /// Build `src`, run it expecting a runtime fault, and return its STDOUT (what it printed before the fault).
@@ -2106,14 +2108,14 @@ print(toString(g["b"]))
 val f = (): Int32 =>
   var l: P = { "b": 0 }
   l = id({ "b": 3, "a": "s" })
-  l["b"]
+  return l["b"]
 print(toString(f()))
 val cap = (): Int32 =>
   var c: P = { "b": 0 }
   val set = () =>
     c = id({ "b": 4, "a": "s" })
   set()
-  c["b"]
+  return c["b"]
 print(toString(cap()))
 val t = true
 val j: P = if t then id({ "b": 5, "a": "s" }) else { "b": 0 }
@@ -2159,10 +2161,10 @@ val step = (i: Int32): Int32 =>
   val r = { "b": i, "a": "s" }
   val x = id(r)
   val y = id(x)
-  x["b"] + y["b"] + bump(x) + bump(id(r)) + id(r)["b"]
+  return x["b"] + y["b"] + bump(x) + bump(id(r)) + id(r)["b"]
 val shown = (i: Int32): String =>
   val x = id({ "b": i, "a": "s" })
-  "${toString(x)} ${toString(x["b"])}"
+  return "${toString(x)} ${toString(x["b"])}"
 print(toString(outer({ "b": 1, "a": "s" })["b"]))
 print(toString(viaGen({ "b": 2, "a": "s" })["b"]))
 print(toString(wrapA({ "b": 3, "a": "s" })[0]["b"]))
@@ -2184,7 +2186,7 @@ import { toString } from "std/string"
 val mod2 = (o: { "b": Int32 }) => { ...o, "b": o["b"] + 1 }
 val inner = (o: { "b": Int32 }) =>
   val x = { ...o, "b": 7 }
-  x["b"]
+  return x["b"]
 val phi = (o: { "b": Int32 }, c: Boolean) => if c then o else { ...o, "b": 9 }
 val ext = (o: { "b": Int32 }) => { ...o, "c": 5 }
 print(toString(mod2({ "b": 1 })))
@@ -2267,15 +2269,15 @@ type N = { "x": Int64 }
 
 val fa = (m: P, k: Int64): Int64 =>
   m["x"] = 99
-  k
+  return k
 val fn = (m: N, k: Int64): Int64 =>
   m["x"] = 99
-  k
+  return k
 val fv = (m: AnyVal, k: Int64): Int64 =>
   m["x"] = 99
-  k
+  return k
 val fu = (m: P | Null, k: Int64): Int64 =>
-  if m is Null then k else
+  return if m is Null then k else
     m["x"] = 99
     k
 
@@ -2395,10 +2397,10 @@ val mk = (): P => { "x": 1, "y": 2 }
 val apply = <T>(v: T, f: (T) => Int64): Int64 => f(v)
 val bump = (m: P): Int64 =>
   m["x"] = 99
-  0
+  return 0
 val bumpv = (m: AnyVal): Int64 =>
   m["x"] = 99
-  0
+  return 0
 val e1 = mk()
 bump(e1)
 val e2 = mk()
@@ -2406,7 +2408,7 @@ apply(e2, bump)
 val e3 = mk()
 apply(e3, m =>
   m["x"] = 99
-  0
+  return 0
 )
 val e4 = mk()
 val arr: P[] = [e4]
@@ -2438,7 +2440,7 @@ type Failure = { "type": "failure", "error": String }
 type Cursor = { "type": "cursor", "node": Ast, "pos": Int32 }
 type Step = Cursor | Failure
 val pos = (s: Step): Int32 =>
-  match s
+  return match s
     is Cursor => s["pos"]
     is Failure => -1
 "#;
@@ -2598,21 +2600,21 @@ val sumList = (l: L): Int64 =>
   var cur: L = l
   var total: Int64 = 0
   while(() =>
-    match cur
+    return match cur
       is Cons =>
         total = total + cur["v"]
         cur = cur["rest"]
         true
       is Nil => false
   )
-  total
+  return total
 val viaVar = (n: Int32): Int64 =>
   var acc: L = { "k": "nil" }
   range(0, n).for(i => acc = { "k": "cons", "v": i, "rest": acc })
-  sumList(acc)
+  return sumList(acc)
 val viaReduce = (n: Int32): Int64 =>
   val nil: L = { "k": "nil" }
-  sumList(range(0, n).reduce(nil, (a: L, i: Int32) => { "k": "cons", "v": i, "rest": a }))
+  return sumList(range(0, n).reduce(nil, (a: L, i: Int32) => { "k": "cons", "v": i, "rest": a }))
 "##;
     format!("{head}{}\n", tail.replace('N', &n.to_string()))
 }
@@ -2679,12 +2681,12 @@ val rebuild = (xs: Ex[]): Ex[] =>
   var out: Ex[] = []
   push(out, add(xs[0], null))
   push(out, num(7))
-  out
+  return out
 val anyv = (e: Ex): AnyVal[] =>
   var out: AnyVal[] = []
   push(out, e)
   push(out, add(e, null))
-  out
+  return out
 val xs: Ex[] = [num(1), add(num(2), null)]
 print(rebuild(xs).map(y => ev(y)))
 print(anyv(num(5)))
@@ -2701,21 +2703,21 @@ val app = (o: { "b": Int32 }, f: ({ "b": Int32 }) => { "b": Int32 }) => f(o)
 val run = (o: { "b": Int32 }) => app(o, x => x)
 val runAlias = (o: { "b": Int32 }) =>
   val f = (x: { "b": Int32 }) => x
-  app(o, f)
+  return app(o, f)
 val mkVal = (o: { "b": Int32 }) =>
   val g = () => [o]
-  g
+  return g
 val mkArr = (o: { "b": Int32 }) => [() => [o]]
 val mkP = (o: { "b": Int32 }) => (x: { "b": Int32 }) => [o, x]
 val mkObj = (o: { "b": Int32 }) => { "f": () => [o], "n": 1 }
 val local = (o: { "b": Int32 }) =>
   val g = () => o
-  g()["b"]
+  return g()["b"]
 val viaMap = (o: { "b": Int32 }) => [o].map(x => x["b"])
 val mkIf = (o: { "b": Int32 }, c: Boolean) =>
   val g = () => [o]
   val h = () => [o, o]
-  if c then g else h
+  return if c then g else h
 val w = { "b": 11, "a": "s" }
 val w3 = { "c": 2.5, "b": 13, "a": "t" }
 val n = { "b": 15 }
@@ -2851,12 +2853,12 @@ const P_OR_ERROR_DECLS: &str = r#"import { print } from "std/io"
 import { for, range } from "std/iter"
 type P = { "x": Int32, "name": String }
 val parseP = (s: String): P | Error =>
-  if s == "bad" then
+  return if s == "bad" then
     { "type": "error", "message": "bad ${s}" }
   else
     { "x": 1, "name": s }
 val step2 = (p: P | Error): String | Error =>
-  match p
+  return match p
     is Error => p
     else => p["name"]
 "#;
@@ -2897,7 +2899,7 @@ range(0, COUNT).for(r =>
   range(0, 20).for(i =>
     push(toks, mkTok(i))
     push(pts, { "x": i, "y": r })
-    push(lines, mkLine(i))
+    return push(lines, mkLine(i))
   )
   val shared = mkTok(r)
   val again: Tok[] = []
@@ -2914,7 +2916,7 @@ export type Item = { "n": Int32, "s": String }
 export val pick = (m: { String: Item }, k: String): Int32 =>
   val a = m[k]
   val b = m[k]
-  match a
+  return match a
     is Null => 0
     else =>
       match b
@@ -2925,7 +2927,7 @@ export val sumKeys = (m: { String: Int32 }, n: Int32): Int32 =>
   val y = m["b"]
   val x2 = m["a"]
   val y2 = m["b"]
-  (x ?? 0) + (y ?? 0) + (x2 ?? 0) + (y2 ?? 0) + n
+  return (x ?? 0) + (y ?? 0) + (x2 ?? 0) + (y2 ?? 0) + n
 "#;
 
 const IMPORTED_REPEATED_READ_MAIN: &str = r#"import { print } from "std/io"
@@ -2957,13 +2959,13 @@ import {{ length }} from "std/array"
 {decl}
 
 val f = (t: {ty}, n: Int32): Int32 =>
-  if n > 3 then
+  return if n > 3 then
     {read}
   else
     g(t, n + 1) + 1
 
 val g = (t: {ty}, n: Int32): Int32 =>
-  f(t, n)
+  return f(t, n)
 
 val init: {ty} = {init}
 print(toString(g(init, 0)))
@@ -2978,13 +2980,13 @@ import {{ length }} from "std/array"
 {decl}
 
 val f = (n: Int32): {ty} =>
-  if n > 3 then
+  return if n > 3 then
     {init}
   else
     g(n + 1)
 
 val g = (n: Int32): {ty} =>
-  f(n)
+  return f(n)
 
 val r = g(0)
 print(toString({read}))
