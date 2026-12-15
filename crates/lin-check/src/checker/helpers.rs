@@ -470,6 +470,17 @@ pub(crate) fn integer_range(ty: &Type) -> Option<(i128, i128)> {
 /// only by MOVE (CAP_MOVE, Stage 7), which the transfer-copy path must never attempt (brief §9).
 /// `Opaque("TarEntry")` shares a live cursor into the parent stream — it is neither
 /// deep-copyable nor movable across a thread boundary.
+/// A value `frozen` cannot seal: a stateful cursor (iterator, stream, archive entry), possibly inside an array or union.
+pub(crate) fn is_unfreezable_handle(ty: &Type) -> bool {
+    match ty {
+        Type::Iterator(_) | Type::Stream(_) => true,
+        Type::Opaque(n, _) if n == "TarEntry" => true,
+        Type::Array(inner) => is_unfreezable_handle(inner),
+        Type::Union(ts) => ts.iter().any(is_unfreezable_handle),
+        _ => false,
+    }
+}
+
 pub(crate) fn is_definitely_non_transferable(ty: &Type) -> bool {
     match ty {
         Type::Function { .. } | Type::Iterator(_) | Type::Stream(_) | Type::Never => true,

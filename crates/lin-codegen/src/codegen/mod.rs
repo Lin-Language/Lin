@@ -223,6 +223,10 @@ pub struct Codegen<'ctx> {
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
     /// compare against a constant operand.
     str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
+    /// Immortal constant record globals (`static_record`), keyed by layout + field values.
+    static_record_globals: std::cell::RefCell<HashMap<String, inkwell::values::PointerValue<'ctx>>>,
+    /// The pointers in `static_record_globals`, so a record literal nested in another can recognise them.
+    static_record_ptrs: std::cell::RefCell<std::collections::HashSet<inkwell::values::PointerValue<'ctx>>>,
     /// Generated equality functions by canonical layout key (`data/eq.rs`).
     eq_fns: std::cell::RefCell<HashMap<String, FunctionValue<'ctx>>>,
     /// VA.1 CPR return-flattening: the set of IR functions that return a simple scalar nullable
@@ -364,6 +368,8 @@ impl<'ctx> Codegen<'ctx> {
             unroll_hint: Default::default(),
             unroll_hint_used: false,
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
+            static_record_globals: std::cell::RefCell::new(HashMap::new()),
+            static_record_ptrs: std::cell::RefCell::new(std::collections::HashSet::new()),
             eq_fns: std::cell::RefCell::new(HashMap::new()),
             flat_union_return_fns: HashSet::new(),
             tbaa: TbaaNodes::new(context),
@@ -3431,7 +3437,14 @@ impl<'ctx> Codegen<'ctx> {
                                     // (no heap field needs RC) — the escape pass only sets `stack`
                                     // for all-scalar records, but re-check here so a heap-field record
                                     // can never reach the alloca path.
-                                    let obj = if (*stack || repr.is_copy()) && sf.values().all(Self::is_sealed_scalar_field) {
+                                    let static_obj = if !*stack && !repr.is_copy() && module.immutable_value(ty) {
+                                        self.static_record(sf, &field_vals)
+                                    } else {
+                                        None
+                                    };
+                                    let obj = if let Some(p) = static_obj {
+                                        p
+                                    } else if (*stack || repr.is_copy()) && sf.values().all(Self::is_sealed_scalar_field) {
                                         self.sealed_construct_stack(sf, &field_vals, llvm_fn)
                                     } else if *stack && fields.is_empty() {
                                         // Destination-passing shell: stack storage a `$dps` call fills in.
@@ -3876,7 +3889,7 @@ impl<'ctx> Codegen<'ctx> {
                                 named_fn, None, Some(&ret_ty), Some(&param_tys), None);
                             temp_map.insert(*dst, cls);
                         }
-                        Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, nonneg, proven_inbounds } => {
+                        Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, nonneg: _, proven_inbounds } => {
                             if let Some(&obj_v) = temp_map.get(object) {
                                 let mut result = None;
                                 // Get-set fusion: if this Index is part of a get-set pair, emit
@@ -3921,7 +3934,7 @@ impl<'ctx> Codegen<'ctx> {
                                         _ => None,
                                     };
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
-                                    result = Some(self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *nonneg, *proven_inbounds));
+                                    result = Some(self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds));
                                     self.index_trusted_form = false;
                                     if let Some((by_value, storage)) = fused {
                                         if self.index_copy_into.take().is_none() {
@@ -4344,6 +4357,8 @@ impl<'ctx> Codegen<'ctx> {
                                         // is <sealed T>: non-null ⟺ the ptr is the T branch
                                         self.builder.not(is_null, "nr_is_nonnull")
                                     }
+                                } else if v.is_pointer_value() && func.repr_of(*val).packed_struct_fields().is_some() {
+                                    self.compile_ir_is_type_of_packed_record(v, ty)
                                 } else {
                                     self.compile_ir_is_type(v, ty)
                                 };
@@ -4418,11 +4433,20 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::HasPattern { dst, val, pattern } => {
                             if let Some(&v) = temp_map.get(val) {
                                 let pair = (func.repr_of(*val).is_flat_box() && v.is_struct_value()).then(|| v.into_struct_value());
-                                let result = if pattern.by_type && !r#match::verify_static_is() {
+                                let packed_record = v.is_pointer_value() && func.repr_of(*val).packed_struct_fields().is_some();
+                                let result = if packed_record && pattern.by_type {
+                                    self.context.bool_type().const_int(1, false)
+                                } else if pattern.by_type && !r#match::verify_static_is() {
                                     match pair {
                                         Some(p) => { let tag = self.fb_tag(p); self.is_object_tag(tag) }
                                         None => self.compile_ir_object_tag_test(v),
                                     }
+                                } else if packed_record {
+                                    // A raw packed record has no tag word: probe a box of it, which owns its own reference.
+                                    let boxed = self.builder.call(self.rt.box_record, &[v.into()], "has_boxrec").try_as_basic_value().unwrap_basic();
+                                    let probed = self.compile_ir_has_pattern(boxed, pattern);
+                                    self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                                    probed
                                 } else {
                                     let v = match pair { Some(p) => self.fb_view(p).into(), None => v };
                                     let probed = self.compile_ir_has_pattern(v, pattern);

@@ -483,9 +483,8 @@ pub enum Instruction {
     /// result = [ elements... ]  — allocates array on heap.
     MakeArray { dst: Temp, elements: Vec<Temp>, spreads: Vec<(usize, Temp)>, elem_ty: Type },
     /// result = object[key]  — safe field access (missing key → null temp).
-    /// `nonneg`: the key is provably >= 0 (e.g. a fused range-for IV starting at 0),
-    /// so the flat-array read path can skip the negative-wrap select and emit the
-    /// canonical `0 <= i < len` shape that LLVM IRCE recognises.
+    /// `nonneg`: the key is provably >= 0 (e.g. a fused range-for IV starting at 0). Array reads
+    /// are positive-only (spec §7.1) whatever its value, so codegen does not consult it.
     /// `proven_inbounds`: the bounds-elide pass has proved BOTH `key >= 0` AND
     /// `key < len` for this specific array.  When true, codegen skips the OOB
     /// dispatch entirely.  Set ONLY when the analysis is certain; `false` keeps the

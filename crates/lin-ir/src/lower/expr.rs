@@ -1981,6 +1981,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::Index { object, key, result_type, .. } => {
+            // A recursive sum's child read off a node narrowed to one variant is typed by the alias reference
+            // (`Named`); the value is the sum's node, so give the read the sum's own type.
+            let resolved_sum_result = match result_type {
+                Type::Named(n) => Type::unique_sum_alias_body(n),
+                _ => None,
+            };
+            let result_type = resolved_sum_result.as_ref().unwrap_or(result_type);
             let mut obj_ty = object.ty();
             // A bare `Named` recursive-record reference (an element narrowed off a `(N | Null)[]`
             // field, `x => x is Null || x["s"] != "k2"`) is the record's raw struct pointer, the same
@@ -2331,10 +2338,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // (`finish_owned_box_result`, which already retains a heap result). The result is a
             // fresh +1 on every path — no CloneBox / Retain of its own (each leaked one box).
             let ns_receiver = is_nullable_sum(&obj_ty);
-            // `[]` is positive-only: flat-scalar arrays no longer support negative-index wrap
-            // (`arr[-1]` traps as OOB). Set nonneg so codegen skips the cmovs; a negative value
-            // reinterpreted as a huge unsigned still fails the UGE bounds check → runtime trap.
-            // Use `.at(arr, -1)` from std/array for negative/safe access.
+            // `[]` is positive-only (spec §7.1): `arr[-1]` traps as OOB on every array. Use
+            // `.at(arr, -1)` from std/array for negative/safe access.
             let nonneg = builder.nonneg_range_ivs.contains(&key_temp)
                 || crate::bounds_elide::is_flat_scalar_array_ty(&obj_ty);
             builder.emit(Instruction::Index {

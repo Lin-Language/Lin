@@ -98,7 +98,7 @@ pub unsafe extern "C-unwind" fn lin_sumnode_materialize(node: *mut u8) -> *mut u
 }
 
 /// Zero-copy read of a keep-packed sum element: when `arr` is a tagged array whose slot `idx`
-/// (negative counts from the end) holds a `TAG_SUMNODE` node of descriptor `want_desc`, return the
+/// holds a `TAG_SUMNODE` node of descriptor `want_desc`, return the
 /// node retained (+1); otherwise null, and the caller takes the general read path (which also owns
 /// the out-of-bounds fault). Allocates nothing.
 #[no_mangle]
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn lin_array_get_sumnode(
         return std::ptr::null_mut();
     }
     let len = (*arr).len as i64;
-    let i = if idx < 0 { len + idx } else { idx };
+    let i = idx;
     if i < 0 || i >= len {
         return std::ptr::null_mut();
     }

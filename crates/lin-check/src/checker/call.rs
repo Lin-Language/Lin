@@ -2,7 +2,7 @@ use lin_common::{Diagnostic, Span};
 use lin_parse::ast::Expr;
 
 use super::Checker;
-use super::helpers::{weak_anyval_bind, apply_type_subs, empty_literal_kind, first_mutable_capture, first_non_transferable_capture, integer_range, is_definitely_non_transferable};
+use super::helpers::{weak_anyval_bind, apply_type_subs, empty_literal_kind, first_mutable_capture, first_non_transferable_capture, integer_range, is_definitely_non_transferable, is_unfreezable_handle};
 use crate::resolve::{error_type, any_val_type};
 use crate::typed_ir::*;
 use crate::types::Type;
@@ -1885,6 +1885,14 @@ impl Checker {
                             var_name
                         ),
                     ).with_help("capture an immutable copy: `val snap = n; frozen(() => snap)`".to_string()));
+                }
+            }
+            for arg in &typed_args {
+                if is_unfreezable_handle(&arg.ty()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        span,
+                        format!("cannot freeze a value of type '{}' — iterators and streams are stateful cursors, not shareable data", arg.ty()),
+                    ).with_help("collect it into an array first, then freeze the array".to_string()));
                 }
             }
         }

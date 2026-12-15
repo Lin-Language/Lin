@@ -3269,3 +3269,33 @@ print(h(200))
 "####, &["3", "200"]),
     ]);
 }
+
+#[test]
+fn test_frozen_rejects_iterator_and_stream_handles() {
+    for (ty_src, ty) in [("range(0, 3)", "Iterator"), ("[range(0, 3)]", "Iterator")] {
+        let src = format!(
+            "import {{ range }} from \"std/iter\"\nimport {{ frozen }} from \"std/async\"\nval f = frozen({ty_src})\n"
+        );
+        let (ok, out) = check_source(&src);
+        assert!(!ok, "frozen of {ty_src} must be rejected");
+        assert!(out.contains("cannot freeze") && out.contains(ty), "got: {out}");
+    }
+}
+
+#[test]
+fn test_frozen_of_collected_iterator_is_rc_exact() {
+    let src = r#"import { print } from "std/io"
+import { range, map } from "std/iter"
+import { frozen } from "std/async"
+import { toString } from "std/string"
+import { length } from "std/array"
+val xs = frozen(range(0, 5).map(i => i * 2))
+print(toString(xs.length()))
+"#;
+    let expected = vec!["5"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}

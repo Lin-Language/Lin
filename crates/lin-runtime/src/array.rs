@@ -367,17 +367,16 @@ pub unsafe extern "C" fn lin_sealed_array_alloc(initial_cap: u64, stride: u64, d
     ptr
 }
 
-/// Return a pointer to element `i`'s inline payload (`data + i*stride`). Python-style negative
-/// indices supported; OOB is a runtime fault (spec §6.1). This is an INTERIOR borrowed pointer into
+/// Return a pointer to element `i`'s inline payload (`data + i*stride`). A negative
+/// index is out of bounds (spec §7.1); OOB is a runtime fault. This is an INTERIOR borrowed pointer into
 /// the array buffer — the codegen field-read path GEPs into it directly.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_sealed_array_elem_ptr(arr: *const LinArray, idx: i64) -> *mut u8 {
     let len = (*arr).len as i64;
-    let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len {
+    if idx < 0 || idx >= len {
         crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
     }
-    ((*arr).data as *mut u8).add((actual as u64 * (*arr).elem_stride) as usize)
+    ((*arr).data as *mut u8).add((idx as u64 * (*arr).elem_stride) as usize)
 }
 
 /// Reserve room for one more element and return a pointer to the (uninitialised) new slot, bumping
@@ -667,18 +666,17 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_from_tagged_records(src: *c
     out
 }
 
-/// Get the sealed struct pointer at index `idx` (bounds-checked, Python-style negative index).
+/// Get the sealed struct pointer at index `idx` (bounds-checked, positive-only).
 /// Returns the RAW pointer BORROWED from the array slot — the caller must retain it if it outlives
 /// any potential array mutation. Used by codegen static field-read paths (which GEP into the struct
 /// inline, not outliving the array).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_get_ptr(arr: *const LinArray, idx: i64) -> *mut u8 {
     let len = (*arr).len as i64;
-    let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len {
+    if idx < 0 || idx >= len {
         crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
     }
-    let slot = ((*arr).data as *const *mut u8).add(actual as usize);
+    let slot = ((*arr).data as *const *mut u8).add(idx as usize);
     *slot
 }
 
@@ -813,6 +811,29 @@ pub unsafe extern "C" fn lin_sealed_any_to_tagged(arr: *const LinArray) -> *mut 
             lin_sealed_ptr_array_to_tagged(arr)
         }
     }
+}
+
+/// Take a +1 owned tagged array and return one the caller may rewrite element-wise: the array
+/// itself when this is the only reference, otherwise a shallow copy (each element retained) with
+/// the input reference released. An array shared with other holders, or immortal, is never mutated.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_array_unshare(arr: *mut LinArray) -> *mut LinArray {
+    if arr.is_null() || (*arr).elem_tag != 0xFF {
+        return arr;
+    }
+    if (*arr).refcount == 1 {
+        return arr;
+    }
+    let len = (*arr).len;
+    let out = lin_array_alloc(len.max(4));
+    for i in 0..len as usize {
+        let src = (*arr).data.add(i);
+        crate::tagged::retain_tagged_payload(&*(src as *const crate::tagged::TaggedVal));
+        std::ptr::copy_nonoverlapping(src as *const u8, (*out).data.add(i) as *mut u8, std::mem::size_of::<crate::tagged::TaggedVal>());
+    }
+    (*out).len = len;
+    lin_array_release(arr);
+    out
 }
 
 /// A store into an immortal array (a module global's container) immortalises the stored value.
@@ -1319,15 +1340,14 @@ pub unsafe extern "C" fn lin_flat_to_tagged_f64(flat: *const LinArray) -> *mut L
     tagged
 }
 
-/// Get a pointer to the element payload at index. Supports negative indices (Python-style).
+/// Get a pointer to the element payload at index. A negative index is out of bounds (spec §7.1).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_get(arr: *const LinArray, idx: i64) -> *mut LinArrayElem {
     let len = (*arr).len as i64;
-    let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len {
+    if idx < 0 || idx >= len {
         crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
     }
-    (*arr).data.add(actual as usize)
+    (*arr).data.add(idx as usize)
 }
 
 fn flat_set_value_name(tag: u8) -> &'static str {
@@ -1643,10 +1663,8 @@ pub unsafe extern "C-unwind" fn lin_array_get_tagged(arr: *const LinArray, idx: 
     use crate::tagged::*;
     if arr.is_null() { return std::ptr::null_mut(); }
     let len = (*arr).len as i64;
-    let actual = if idx < 0 { len + idx } else { idx };
-    let idx = actual;
     if idx < 0 || idx >= len {
-        crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", actual, len));
+        crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
     }
     let tag = (*arr).elem_tag;
     // Flat INTEGER arms: route through the small-int box cache (`lin_box_int32`/`_int64`), which
@@ -2502,12 +2520,11 @@ pub unsafe extern "C" fn lin_flat_array_push_i32(arr: *mut LinArray, val: i32) {
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_flat_array_get_i32(arr: *const LinArray, idx: i64) -> i32 {
     let len = (*arr).len as i64;
-    let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len {
+    if idx < 0 || idx >= len {
         crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
     }
     let data = (*arr).data as *const i32;
-    *data.add(actual as usize)
+    *data.add(idx as usize)
 }
 
 #[no_mangle]
@@ -2562,12 +2579,11 @@ pub unsafe extern "C" fn lin_flat_array_push_i64(arr: *mut LinArray, val: i64) {
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_flat_array_get_i64(arr: *const LinArray, idx: i64) -> i64 {
     let len = (*arr).len as i64;
-    let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len {
+    if idx < 0 || idx >= len {
         crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
     }
     let data = (*arr).data as *const i64;
-    *data.add(actual as usize)
+    *data.add(idx as usize)
 }
 
 #[no_mangle]
@@ -2622,12 +2638,11 @@ pub unsafe extern "C" fn lin_flat_array_push_f32(arr: *mut LinArray, val: f32) {
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_flat_array_get_f32(arr: *const LinArray, idx: i64) -> f32 {
     let len = (*arr).len as i64;
-    let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len {
+    if idx < 0 || idx >= len {
         crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
     }
     let data = (*arr).data as *const f32;
-    *data.add(actual as usize)
+    *data.add(idx as usize)
 }
 
 #[no_mangle]
@@ -2682,12 +2697,11 @@ pub unsafe extern "C" fn lin_flat_array_push_f64(arr: *mut LinArray, val: f64) {
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_flat_array_get_f64(arr: *const LinArray, idx: i64) -> f64 {
     let len = (*arr).len as i64;
-    let actual = if idx < 0 { len + idx } else { idx };
-    if actual < 0 || actual >= len {
+    if idx < 0 || idx >= len {
         crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
     }
     let data = (*arr).data as *const f64;
-    *data.add(actual as usize)
+    *data.add(idx as usize)
 }
 
 #[no_mangle]
@@ -2814,8 +2828,8 @@ pub unsafe extern "C" fn lin_flat_array_alloc_filled_f64(len: u64, val: f64) -> 
 // In-place flat setter + slice for all flat scalar element types.
 // -------------------------------------------------------------------------
 //
-// `lin_flat_array_set_<sfx>` writes a raw scalar at `idx` (Python-style negative
-// indices supported; OOB exits like get). `lin_flat_array_slice_<sfx>` copies the
+// `lin_flat_array_set_<sfx>` writes a raw scalar at `idx` (positive-only like get;
+// OOB exits). `lin_flat_array_slice_<sfx>` copies the
 // raw scalar elements arr[start..end] into a freshly allocated flat array of the
 // same element type. Bounds semantics mirror `lin_array_slice_tagged`.
 
@@ -2906,12 +2920,11 @@ macro_rules! flat_small_int {
         #[no_mangle]
         pub unsafe extern "C-unwind" fn $get(arr: *const LinArray, idx: i64) -> $t {
             let len = (*arr).len as i64;
-            let actual = if idx < 0 { len + idx } else { idx };
-            if actual < 0 || actual >= len {
+            if idx < 0 || idx >= len {
                 crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
             }
             let data = (*arr).data as *const $t;
-            *data.add(actual as usize)
+            *data.add(idx as usize)
         }
 
         #[no_mangle]
@@ -3565,5 +3578,47 @@ mod header_layout_tests {
             [0, 4, 8, 16, 24, 32, 40, 48, 56]
         );
         assert_eq!(size_of::<LinArray>(), 64);
+    }
+}
+
+#[cfg(test)]
+mod unshare_tests {
+    use super::*;
+
+    unsafe fn one_elem_array(inner: *mut LinArray) -> *mut LinArray {
+        let arr = lin_array_alloc(4);
+        let slot = (*arr).data;
+        (*slot).tag = crate::tagged::TAG_ARRAY;
+        (*slot).payload = inner as u64;
+        (*arr).len = 1;
+        arr
+    }
+
+    #[test]
+    fn sole_owner_is_returned_unchanged() {
+        unsafe {
+            let arr = one_elem_array(lin_array_alloc(4));
+            assert_eq!(lin_tagged_array_unshare(arr), arr);
+            lin_array_release(arr);
+        }
+    }
+
+    #[test]
+    fn shared_array_is_copied_and_the_original_left_intact() {
+        unsafe {
+            let inner = lin_array_alloc(4);
+            let arr = one_elem_array(inner);
+            crate::string::rc_inc!(arr as *mut u32);
+            let out = lin_tagged_array_unshare(arr);
+            assert_ne!(out, arr);
+            assert_eq!((*arr).refcount, 1);
+            assert_eq!((*out).refcount, 1);
+            assert_eq!((*inner).refcount, 2);
+            (*(*out).data).tag = crate::tagged::TAG_NULL;
+            assert_eq!((*(*arr).data).tag, crate::tagged::TAG_ARRAY);
+            (*(*out).data).tag = crate::tagged::TAG_ARRAY;
+            lin_array_release(out);
+            lin_array_release(arr);
+        }
     }
 }
