@@ -29,7 +29,8 @@ Run it yourself: `benchmarks/compare/raptor/bench.sh` (see "Reproducing" below).
 
 ## Results (single machine, back-to-back, min ms)
 
-The four other languages, measured by `bench.sh` back-to-back:
+The three other languages, measured by `bench.sh` back-to-back (these timings predate the upstream RAPTOR
+changes below, which add routes and scan work, so re-measure before comparing):
 
 ```
 lang     |      LOAD      PREP |     GROUP     RANGE |     setup     query
@@ -37,7 +38,6 @@ lang     |      LOAD      PREP |     GROUP     RANGE |     setup     query
 node     |    1859.3     785.2 |    4499.4   12457.8 |    2644.5   16957.2
 go       |     879.0     527.9 |    4375.0   12806.7 |    1406.9   17181.7
 rust     |    1036.4     504.7 |    7054.8   20344.9 |    1541.1   27399.7
-python   |    6710.3    2779.1 |   11739.5   48249.2 |    9489.4   59988.7
 ```
 
 Lin is not in this table: measure it with `LANGS=lin benchmarks/compare/raptor/bench.sh` (release
@@ -50,11 +50,22 @@ work. Each journey contributes `(dep % 1e9 * 1000003 + arr % 1e9 * 31 + legs) % 
 are its departure and arrival times and `legs` its leg count, summed modulo 1000000007 over the journeys of a workload.
 The digest covers times and leg counts, not leg contents; the Lin unit suite checks those. Results:
 
-- Full GROUP (24 queries): **39 journeys, digest = 26203913** — all five ✓
-- Full RANGE (next-20 ×5): **100 journeys, digest = 773022892** — all five ✓
-- Combined: **139 journeys, group=26203913 range=773022892** — node, go, rust, python,
-  **lin** all agree. Lin now completes the full GROUP+RANGE workload (not a reduced
-  sub-run), byte-identical to the other four.
+- Full GROUP (24 queries): **39 journeys, digest = 26203913** — all four ✓
+- Full RANGE (next-20 ×5): **100 journeys, digest = 773022892** — all four ✓
+- Combined: **139 journeys, group=26203913 range=773022892** — node, go, rust
+  and **lin** all agree. Lin now completes the full GROUP+RANGE workload (not a reduced
+  sub-run), byte-identical to the other three.
+
+### Upstream sync (planarnetwork/raptor `1f7c196..53dddda`)
+
+The ports were brought up to date with the reference's correctness changes: a route is only boarded where it
+picks up; a trip joins the first route of its signature that it does not overtake at any call (several routes per
+signature); the trip scan position is reset for each route traversal; stop times that are neither pick-up nor
+set-down are not calls, and a trip with fewer than two calls is dropped (loader); `transfers.txt` rows read
+`start_time`/`end_time` and skip `transfer_type` 3, 4 and 5. None of these changes a journey on this feed, so the
+digests above are unchanged and still pinned. Upstream's performance-only changes (calendar bitmap, dense route
+queue) and its parent-station/`stop_code` resolution (this feed has no `parent_station`, and its `stop_code` is not
+the CRS id the queries use) were deliberately not ported.
 
 ## Observations
 
@@ -64,8 +75,6 @@ The digest covers times and leg counts, not leg contents; the Lin unit suite che
   not a measurement fluke. The faithful Rust port uses `Rc<Trip>` and clones in the
   journey-reconstruction path; its per-journey allocation is heavier than Go's. (A
   perf-tuned Rust port could close this, but the goal was a faithful 1:1 port.)
-- **Python** is the slowest of the fast four (~5–7× Go on setup, ~3.5× on query) —
-  expected for CPython on an allocation- and dict-heavy workload.
 ## Reproducing
 
 ```bash
@@ -74,9 +83,9 @@ cd <repo>
 mkdir -p benchmarks/compare/raptor/data
 tar xzf benchmarks/compare/raptor/gtfs.tar.gz -C benchmarks/compare/raptor/data
 
-# fast four (recommended):
-LANGS="node go rust python" benchmarks/compare/raptor/bench.sh
-RUNS=3 LANGS="node go rust python" benchmarks/compare/raptor/bench.sh   # min of 3
+# fast three (recommended):
+LANGS="node go rust" benchmarks/compare/raptor/bench.sh
+RUNS=3 LANGS="node go rust" benchmarks/compare/raptor/bench.sh   # min of 3
 
 # include lin (builds a release compiler and runtime first; FAST_BUILD=1 skips the forced runtime rebuild):
 benchmarks/compare/raptor/bench.sh
@@ -86,7 +95,6 @@ Each language's `bench` entry point:
 - node:   `node bench.js [dataDir]`
 - go:     `go run ./cmd/bench [dataDir]`
 - rust:   `cargo run --release --bin bench -- [dataDir]`
-- python: `python3 bench.py [dataDir]`
 - lin:    `target/release/lin run lin-manually-typed/src/bench.lin` (data dir hardcoded)
 
 All emit the same `LOAD/PREP/GROUP/RANGE/DIGEST` line format, which `bench.sh` parses.

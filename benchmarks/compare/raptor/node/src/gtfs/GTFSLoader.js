@@ -114,6 +114,11 @@ export function loadGTFS(dataDir) {
         dropOff: dropOffType === "0" || dropOffType === "" || dropOffType === undefined,
       };
 
+      // a passing point (neither boarding nor alighting) is not a call and is not planned with
+      if (!stopTime.pickUp && !stopTime.dropOff) {
+        continue;
+      }
+
       let list = stopTimes[tripId];
       if (list === undefined) {
         list = [];
@@ -144,16 +149,25 @@ export function loadGTFS(dataDir) {
     for (const row of rows) {
       const from = row[c.from_stop_id];
       const to = row[c.to_stop_id];
+      const type = row[c.transfer_type];
+
+      // 3 forbids a change and 5 requires re-boarding, which is what happens with no row at all.
+      // 4 couples two trips, which is not a footpath and which this port does not model.
+      if (type === "3" || type === "4" || type === "5") {
+        continue;
+      }
 
       if (from === to) {
         interchange[from] = +row[c.min_transfer_time];
       } else {
+        const startTime = row[c.start_time];
+        const endTime = row[c.end_time];
         const t = {
           origin: from,
           destination: to,
           duration: +row[c.min_transfer_time],
-          startTime: 0,
-          endTime: MAX_SAFE_INTEGER,
+          startTime: startTime ? timeParser.getTime(startTime) : 0,
+          endTime: endTime ? timeParser.getTime(endTime) : MAX_SAFE_INTEGER,
         };
 
         if (transfers[from] === undefined) {
@@ -195,19 +209,30 @@ export function loadGTFS(dataDir) {
   // Resolve stopTimes + service per trip; drop trips whose serviceId has no calendar.
   const resolvedTrips = [];
   let dropped = 0;
+  let unusable = 0;
   for (const t of trips) {
     const service = services[t.serviceId];
     if (service === undefined) {
       dropped++;
       continue;
     }
-    t.stopTimes = stopTimes[t.tripId] || [];
+    const calls = stopTimes[t.tripId] || [];
+    // a trip that cannot be both boarded and alighted is of no use
+    if (calls.length < 2) {
+      unusable++;
+      continue;
+    }
+    t.stopTimes = calls;
     t.service = service;
     resolvedTrips.push(t);
   }
 
   if (dropped > 0) {
     process.stderr.write(`dropped ${dropped} trip(s) with no calendar row\n`);
+  }
+
+  if (unusable > 0) {
+    process.stderr.write(`dropped ${unusable} trip(s) with fewer than two calls\n`);
   }
 
   return { trips: resolvedTrips, transfers, interchange };

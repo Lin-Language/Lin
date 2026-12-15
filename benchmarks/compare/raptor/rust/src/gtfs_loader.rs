@@ -139,6 +139,10 @@ pub fn load_gtfs(data_dir: &Path) -> (Vec<Rc<Trip>>, TransfersByOrigin, Intercha
                 pick_up: pickup_type == "0" || pickup_type.is_empty(),
                 drop_off: drop_off_type == "0" || drop_off_type.is_empty(),
             };
+            // a passing point (neither boarding nor alighting) is not a call and is not planned with
+            if !st.pick_up && !st.drop_off {
+                continue;
+            }
             stop_times.entry(trip_id).or_default().push(st);
         }
     }
@@ -176,15 +180,23 @@ pub fn load_gtfs(data_dir: &Path) -> (Vec<Rc<Trip>>, TransfersByOrigin, Intercha
             let to = col(&f, &c, "to_stop_id").to_string();
             let min_transfer_time = parse_int(col(&f, &c, "min_transfer_time"));
 
+            // 3 forbids a change and 5 requires re-boarding, which is what happens with no row at all.
+            // 4 couples two trips, which is not a footpath and which this port does not model.
+            if matches!(col(&f, &c, "transfer_type"), "3" | "4" | "5") {
+                continue;
+            }
+
             if from == to {
                 interchange.insert(from, min_transfer_time);
             } else {
+                let start_time = col(&f, &c, "start_time");
+                let end_time = col(&f, &c, "end_time");
                 let t = Transfer {
                     origin: from.clone(),
                     destination: to,
                     duration: min_transfer_time,
-                    start_time: 0,
-                    end_time: MAX_SAFE_INTEGER,
+                    start_time: if start_time.is_empty() { 0 } else { time_parser.get_time(start_time) },
+                    end_time: if end_time.is_empty() { MAX_SAFE_INTEGER } else { time_parser.get_time(end_time) },
                 };
                 transfers.entry(from).or_default().push(t);
             }
@@ -226,6 +238,7 @@ pub fn load_gtfs(data_dir: &Path) -> (Vec<Rc<Trip>>, TransfersByOrigin, Intercha
     // Resolve stopTimes + service per trip; drop trips whose serviceId has no calendar.
     let mut trips: Vec<Rc<Trip>> = Vec::with_capacity(raw_trips.len());
     let mut dropped = 0usize;
+    let mut unusable = 0usize;
     for (service_id, trip_id) in raw_trips {
         let service = match services.get(&service_id) {
             Some(s) => Rc::clone(s),
@@ -235,6 +248,11 @@ pub fn load_gtfs(data_dir: &Path) -> (Vec<Rc<Trip>>, TransfersByOrigin, Intercha
             }
         };
         let sts = stop_times.remove(&trip_id).unwrap_or_default();
+        // a trip that cannot be both boarded and alighted is of no use
+        if sts.len() < 2 {
+            unusable += 1;
+            continue;
+        }
         trips.push(Rc::new(Trip {
             trip_id,
             stop_times: sts,
@@ -245,6 +263,10 @@ pub fn load_gtfs(data_dir: &Path) -> (Vec<Rc<Trip>>, TransfersByOrigin, Intercha
 
     if dropped > 0 {
         eprintln!("dropped {dropped} trip(s) with no calendar row");
+    }
+
+    if unusable > 0 {
+        eprintln!("dropped {unusable} trip(s) with fewer than two calls");
     }
 
     (trips, transfers, interchange)

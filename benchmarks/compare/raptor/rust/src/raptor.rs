@@ -18,7 +18,6 @@ pub type StopTimes = IndexMap<StopId, Time>;
 pub type Interchange = IndexMap<StopId, Time>;
 pub type TransfersByOrigin = IndexMap<StopId, Vec<Transfer>>;
 
-const OVERTAKING_ROUTE_SUFFIX: &str = "overtakes";
 const DEFAULT_INTERCHANGE_TIME: Time = 0;
 
 pub struct RaptorAlgorithm {
@@ -101,6 +100,9 @@ impl RaptorAlgorithm {
                 let mut boarding_trip: i32 = -1;
                 let mut boarding_pos: u32 = 0;
 
+                // the scan position is only valid within one traversal of a route
+                scan_pos_set[ri as usize] = false;
+
                 for pi in start_pos..num_stops_r {
                     let stop_pi = idx.route_stops[(re.route_stops_base + pi) as usize];
                     let prev_arr = prev_arrivals[stop_pi as usize];
@@ -130,7 +132,7 @@ impl RaptorAlgorithm {
                                 new_marked_set[stop_pi as usize] = true;
                                 new_marked.push(stop_pi);
                             }
-                        } else if pa_truthy {
+                        } else if pa_truthy && trip_obj.stop_times[pi as usize].pick_up {
                             let new_ti = get_trip(
                                 idx, ri, pi, prev_arr, date, dow,
                                 &mut scan_pos, &mut scan_pos_set,
@@ -140,7 +142,7 @@ impl RaptorAlgorithm {
                                 boarding_pos = pi;
                             }
                         }
-                    } else if pa_truthy {
+                    } else if pa_truthy && idx.route_trips[ri as usize][0].stop_times[pi as usize].pick_up {
                         let new_ti = get_trip(
                             idx, ri, pi, prev_arr, date, dow,
                             &mut scan_pos, &mut scan_pos_set,
@@ -291,8 +293,8 @@ impl RaptorAlgorithmFactory {
             trips: Vec<Rc<Trip>>,
         }
         let mut route_list: Vec<RouteBuild> = Vec::new();
-        let mut route_map: IndexMap<String, usize> = IndexMap::new(); // route sig -> index in route_list
-        let mut trips_by_route_sig: HashMap<String, Vec<Rc<Trip>>> = HashMap::new();
+        // A signature can carry several routes: a trip joins the first one it does not overtake at any call.
+        let mut routes_by_sig: HashMap<String, Vec<usize>> = HashMap::new();
 
         let mut useful_stop_seen: HashMap<u32, bool> = HashMap::new();
         let mut useful_stops_order: Vec<u32> = Vec::new();
@@ -310,44 +312,34 @@ impl RaptorAlgorithmFactory {
                 intern_stop(&st.stop, &mut stop_index_of, &mut stop_names);
             }
 
-            let sig = route_sig(trip);
-            let mut route_id = sig.clone();
+            let candidates = routes_by_sig.entry(route_sig(trip)).or_default();
+            let joined = candidates.iter().copied().find(|&ri| {
+                let latest = route_list[ri].trips.last().expect("a route has a trip");
+                !overtakes(latest, trip)
+            });
 
-            let arr_a = trip.stop_times[trip.stop_times.len() - 1].arrival_time;
-            if let Some(prev_trips) = trips_by_route_sig.get(&route_id) {
-                for t in prev_trips {
-                    let arr_b = t.stop_times[t.stop_times.len() - 1].arrival_time;
-                    if arr_a < arr_b {
-                        route_id = sig.clone() + OVERTAKING_ROUTE_SUFFIX;
-                        break;
+            let ri = match joined {
+                Some(ri) => ri,
+                None => {
+                    let path: Vec<String> =
+                        trip.stop_times.iter().map(|s| s.stop.clone()).collect();
+                    let ri = route_list.len();
+                    candidates.push(ri);
+                    // Register useful stops and interchange (reverse order, like original).
+                    for i in (0..path.len()).rev() {
+                        let sidx = intern_stop(&path[i], &mut stop_index_of, &mut stop_names);
+                        track_stop(sidx, &mut useful_stop_seen, &mut useful_stops_order);
+                        interchange
+                            .entry(path[i].clone())
+                            .or_insert(DEFAULT_INTERCHANGE_TIME);
                     }
+                    route_list.push(RouteBuild {
+                        path,
+                        trips: Vec::new(),
+                    });
+                    ri
                 }
-            }
-            trips_by_route_sig
-                .entry(sig)
-                .or_default()
-                .push(Rc::clone(trip));
-
-            if !route_map.contains_key(&route_id) {
-                let path: Vec<String> =
-                    trip.stop_times.iter().map(|s| s.stop.clone()).collect();
-                let ri = route_list.len();
-                route_map.insert(route_id.clone(), ri);
-                // Register useful stops and interchange (reverse order, like original).
-                for i in (0..path.len()).rev() {
-                    let sidx = intern_stop(&path[i], &mut stop_index_of, &mut stop_names);
-                    track_stop(sidx, &mut useful_stop_seen, &mut useful_stops_order);
-                    interchange
-                        .entry(path[i].clone())
-                        .or_insert(DEFAULT_INTERCHANGE_TIME);
-                    // also seed useful transfers side
-                }
-                route_list.push(RouteBuild {
-                    path,
-                    trips: Vec::new(),
-                });
-            }
-            let ri = route_map[&route_id];
+            };
             route_list[ri].trips.push(Rc::clone(trip));
         }
 
@@ -501,6 +493,16 @@ impl RaptorAlgorithmFactory {
             },
         }
     }
+}
+
+/// A trip overtakes a route when it calls earlier than the latest trip on it at any call. Raptor walks a
+/// route's trips backwards and stops at the first that departs too early, which is only sound if the
+/// trips are ordered at every call rather than just the last, so an overtaking trip goes on a route of
+/// its own. Trips are added in departure order, so the trip added last is the latest at every call.
+fn overtakes(latest: &Trip, trip: &Trip) -> bool {
+    trip.stop_times.iter().zip(&latest.stop_times).any(|(st, l)| {
+        st.arrival_time < l.arrival_time || st.departure_time < l.departure_time
+    })
 }
 
 fn route_sig(trip: &Trip) -> String {

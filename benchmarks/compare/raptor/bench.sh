@@ -29,7 +29,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../../.." && pwd)"
 DATA="$HERE/data"
 RUNS="${RUNS:-1}"
-LANGS="${LANGS:-node go rust python lin}"
+LANGS="${LANGS:-node go rust lin}"
 
 if [ ! -d "$DATA" ]; then
   echo "ERROR: $DATA not found. Extract gtfs.tar.gz first:" >&2
@@ -69,7 +69,6 @@ run_lang() {
       node)   out=$(cd "$HERE/node" && node bench.js "$DATA" 2>/dev/null) ;;
       go)     out=$(cd "$HERE/go" && go run ./cmd/bench "$DATA" 2>/dev/null) ;;
       rust)   out=$(cd "$HERE/rust" && cargo run --release --quiet --bin bench -- "$DATA" 2>/dev/null) ;;
-      python) out=$(cd "$HERE/python" && python3 bench.py "$DATA" 2>/dev/null) ;;
       lin)    out=$("$REPO/target/release/lin" run "$HERE/lin-manually-typed/src/bench.lin" 2>/dev/null) ;;
     esac
     parse_out "$out"
@@ -100,7 +99,6 @@ for lang in $LANGS; do
     node)   have node && OK[node]=1 ;;
     go)     have go && OK[go]=1 ;;
     rust)   have cargo && OK[rust]=1 ;;
-    python) have python3 && OK[python]=1 ;;
     lin)    [ -x "$REPO/target/release/lin" ] && OK[lin]=1 ;;
   esac
 done
@@ -108,7 +106,7 @@ done
 echo "RAPTOR cross-language benchmark (RUNS=$RUNS, min ms per phase)" >&2
 echo "feed: $DATA" >&2
 
-ORDER="node go rust python lin"
+ORDER="node go rust lin"
 for lang in $ORDER; do
   [[ " $LANGS " == *" $lang "* ]] || continue
   if [ -z "${OK[$lang]:-}" ]; then echo "skip $lang (toolchain missing)" >&2; continue; fi

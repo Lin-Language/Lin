@@ -709,6 +709,11 @@ struct AnonSubst {
     fixed: HashSet<usize>,
     /// The escaping closure literals ([`closure_key`]): their signatures stay declared.
     frozen_fns: HashSet<(u32, u32, u32)>,
+    /// `val`/`var` slots whose initialiser is not (entirely) derived from a layout param: a fresh
+    /// literal beside the param (`val z: { "b": Int32 } = { "b": 3 }`). They keep their declared type
+    /// (they are in `fixed` too) and the initialiser is converted to it, so the caller's wider layout
+    /// never reaches a value that cannot supply its extra fields.
+    fresh_vals: HashSet<usize>,
 }
 
 fn anon_key(ty: &Type) -> String {
@@ -739,7 +744,7 @@ impl AnonSubst {
             .collect();
         let mut locals = HashSet::new();
         collect_local_slots(func, &mut locals);
-        AnonSubst { by_key, by_slot, locals, intrinsics, fixed: HashSet::new(), frozen_fns: HashSet::new() }
+        AnonSubst { by_key, by_slot, locals, intrinsics, fixed: HashSet::new(), frozen_fns: HashSet::new(), fresh_vals: HashSet::new() }
     }
 
     fn ty(&self, ty: &Type) -> Type {
@@ -771,9 +776,94 @@ impl AnonSubst {
             intrinsics: HashSet::new(),
             fixed: HashSet::new(),
             frozen_fns: HashSet::new(),
+            fresh_vals: HashSet::new(),
+        }
+    }
+
+    /// `ty` is exactly an anon param's declared type: a record literal of it builds a fresh record
+    /// of that shape, so it keeps the declared type under any layout substitution.
+    fn is_declared_anon(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Object { sealed: false, .. }) && self.by_key.contains_key(&anon_key(ty))
+    }
+}
+
+/// Mark the `val`/`var` slots of `body` that hold values not wholly derived from a layout param as
+/// fixed-type fresh values (`AnonSubst::fresh_vals`): an initialiser that is (partly) a fresh record, or
+/// a fresh record stored into the slot later (`z = fresh`, `z[i] = fresh`, `push(z, fresh)`). Walks in
+/// program order, so an alias of a param (or of another derived value) is derived too.
+fn freeze_fresh_vals(body: &TypedExpr, from: &HashSet<usize>, s: &mut AnonSubst, cx: &mut AnonRetCx<'_>) {
+    let mut stores: Vec<(usize, TypedExpr)> = Vec::new();
+    collect_record_stores(body, s, &mut stores);
+    for _ in 0..3 {
+        let before = s.fresh_vals.len();
+        let mut derived = from.clone();
+        freeze_fresh_walk(body, &mut derived, &stores, s, cx);
+        if s.fresh_vals.len() == before {
+            break;
         }
     }
 }
+
+fn is_record_or_array(ty: &Type) -> bool {
+    matches!(ty, Type::Object { .. } | Type::Array(_))
+}
+
+fn collect_record_stores(e: &TypedExpr, s: &AnonSubst, out: &mut Vec<(usize, TypedExpr)>) {
+    match e {
+        TypedExpr::LocalSet { slot, value, .. } if is_record_or_array(&value.ty()) => out.push((*slot, (**value).clone())),
+        TypedExpr::IndexSet { object, value, .. } if is_record_or_array(&value.ty()) => {
+            if let TypedExpr::LocalGet { slot, .. } = object.as_ref() {
+                out.push((*slot, (**value).clone()));
+            }
+        }
+        TypedExpr::Call { func, args, .. } => {
+            if let (TypedExpr::LocalGet { .. }, Some(TypedExpr::LocalGet { slot, ty, .. })) = (func.as_ref(), args.first()) {
+                if s.changes(ty) {
+                    for a in &args[1..] {
+                        if is_record_or_array(&a.ty()) {
+                            out.push((*slot, a.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    for_each_child(e, &mut |c| collect_record_stores(c, s, out));
+}
+
+fn freeze_fresh_walk(e: &TypedExpr, from: &mut HashSet<usize>, stores: &[(usize, TypedExpr)], s: &mut AnonSubst, cx: &mut AnonRetCx<'_>) {
+    if let TypedExpr::Block { stmts, expr, .. } = e {
+        for st in stmts {
+            if let TypedStmt::Val { slot, value, ty, .. } | TypedStmt::Var { slot, value, ty, .. } = st {
+                freeze_fresh_walk(value, from, stores, s, cx);
+                if s.fixed.contains(slot) && !s.fresh_vals.contains(slot) || !s.changes(ty) {
+                    continue;
+                }
+                let mut derived = anon_result_from_params(value, from, s, cx);
+                if derived {
+                    derived = stores
+                        .iter()
+                        .filter(|(t, _)| t == slot)
+                        .all(|(_, v)| anon_result_from_params(v, from, s, cx));
+                }
+                if derived {
+                    from.insert(*slot);
+                } else {
+                    s.fixed.insert(*slot);
+                    s.fresh_vals.insert(*slot);
+                    from.remove(slot);
+                }
+            } else if let TypedStmt::Expr(x) = st {
+                freeze_fresh_walk(x, from, stores, s, cx);
+            }
+        }
+        freeze_fresh_walk(expr, from, stores, s, cx);
+        return;
+    }
+    for_each_child(e, &mut |c| freeze_fresh_walk(c, from, stores, s, cx));
+}
+
 
 /// True when the value of `e`, at its anon-typed positions, is one of the anon params in `params`:
 /// directly, through a `val` alias, merged from such values by `if`/`match`, wrapped in an array or
@@ -784,9 +874,13 @@ fn anon_result_from_params(e: &TypedExpr, params: &mut HashSet<usize>, s: &AnonS
     match e {
         TypedExpr::LocalGet { slot, .. } => params.contains(slot),
         TypedExpr::Block { stmts, expr, .. } => {
+            let mut stores = Vec::new();
+            collect_record_stores(e, s, &mut stores);
             for st in stmts {
                 if let TypedStmt::Val { slot, value, .. } = st {
-                    if anon_result_from_params(value, params, s, cx) {
+                    if anon_result_from_params(value, params, s, cx)
+                        && stores.iter().filter(|(t, _)| t == slot).all(|(_, v)| anon_result_from_params(v, params, s, cx))
+                    {
                         params.insert(*slot);
                     }
                 }
@@ -1026,8 +1120,13 @@ fn subst_expr_anon(expr: &mut TypedExpr, s: &AnonSubst) {
             *result_type = s.ty(result_type);
         }
         TypedExpr::Coerce { from, to, .. } => {
+            // A conversion of a fresh value (one whose type does not mention the param's type) to the
+            // declared anon type stays at it: the caller's wider layout would need fields the value lacks.
+            let fresh_into_declared = !s.changes(from) && s.is_declared_anon(to);
             *from = s.ty(from);
-            *to = s.ty(to);
+            if !fresh_into_declared {
+                *to = s.ty(to);
+            }
         }
         TypedExpr::Call { result_type, .. } => {
             *result_type = s.ty(result_type);
@@ -1058,7 +1157,12 @@ fn subst_expr_anon(expr: &mut TypedExpr, s: &AnonSubst) {
             }
             for c in captures.iter_mut() { c.ty = s.slot_ty(c.outer_slot, &c.ty); }
         }
-        TypedExpr::MakeObject { ty, .. } | TypedExpr::MakeArray { ty, .. } => {
+        TypedExpr::MakeObject { ty, .. } => {
+            if !s.is_declared_anon(ty) {
+                *ty = s.ty(ty);
+            }
+        }
+        TypedExpr::MakeArray { ty, .. } => {
             *ty = s.ty(ty);
         }
         TypedExpr::Index { result_type, .. } | TypedExpr::FieldGet { result_type, .. } => {
@@ -1078,6 +1182,15 @@ fn subst_expr_anon(expr: &mut TypedExpr, s: &AnonSubst) {
         }
     }
     for_each_child_mut(expr, &mut |c| subst_expr_anon(c, s));
+    if let TypedExpr::Block { stmts, .. } = expr {
+        for st in stmts.iter_mut() {
+            if let TypedStmt::Val { slot, value, ty, .. } | TypedStmt::Var { slot, value, ty, .. } = st {
+                if s.fresh_vals.contains(slot) {
+                    sink_result_conversion(value, ty);
+                }
+            }
+        }
+    }
     // An escaping closure keeps its declared signature: its (substituted) body is converted to the
     // declared result. A literal array / record holding one takes the element / field types.
     match expr {
@@ -1090,6 +1203,27 @@ fn subst_expr_anon(expr: &mut TypedExpr, s: &AnonSubst) {
             if let Some(first) = elements.first() {
                 *ty = Type::Array(Box::new(first.ty()));
             }
+        }
+        // A fresh record beside (or instead of) the packed params: the literal keeps its declared
+        // element type and each element is converted to it.
+        TypedExpr::MakeArray { elements, spreads, ty: Type::Array(elem), .. }
+            if spreads.is_empty()
+                && pre_array_elem.as_ref().is_some_and(|p| {
+                    s.is_declared_anon(p)
+                        && anon_key(p) != anon_key(elem)
+                        && elements.iter().any(|e| anon_key(&e.ty()) != anon_key(elem))
+                }) =>
+        {
+            let declared = pre_array_elem.clone().unwrap();
+            for e in elements.iter_mut() {
+                let from = e.ty();
+                if anon_key(&from) != anon_key(&declared) {
+                    let span = e.span();
+                    let inner = std::mem::replace(e, TypedExpr::NullLit(span));
+                    *e = TypedExpr::Coerce { expr: Box::new(inner), from, to: declared.clone(), span };
+                }
+            }
+            **elem = declared;
         }
         // Elements that disagree on the substituted element type (a packed param next to an open
         // value: `[o, x]` with `x` a fixed-type param): the literal keeps its declared element type
@@ -1863,6 +1997,13 @@ fn monomorphize_inner(
             }
             let generics: HashSet<usize> = state.generics.keys().chain(state.aliases.keys()).copied().collect();
             freeze_escaping_closures(body, &generics, &mut anon_subst);
+            let from: HashSet<usize> = layouts.iter().filter_map(|(i, _)| params.get(*i).map(|p| p.slot)).collect();
+            let mut cx = AnonRetCx::new(&state);
+            cx.origin = origin.clone();
+            if origin.is_none() {
+                cx.stack.push((None, anon_layout_key(fn_slot, &layouts.iter().map(|(i, t)| (*i, t)).collect::<Vec<_>>())));
+            }
+            freeze_fresh_vals(body, &from, &mut anon_subst, &mut cx);
         }
         subst_expr_anon(&mut func, &anon_subst);
         if let TypedExpr::Function { ret_type, body, .. } = &mut func {

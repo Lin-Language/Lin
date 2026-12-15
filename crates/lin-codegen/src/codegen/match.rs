@@ -1367,6 +1367,19 @@ impl<'ctx> Codegen<'ctx> {
             }
             return self.sealed_array_project_owned(val, from_ty, to_ty, true);
         }
+        // Two packed record arrays of different element layouts (a view of a wider record array): the
+        // buffer cannot be reinterpreted, so each element is projected into a fresh +1 packed array
+        // through the tagged view. The tagged intermediate is released here.
+        if to_sealed_arr && from_sealed_arr && !Self::is_union_type(from_ty) && val.is_pointer_value() {
+            if let (Some(ff), Some(tf)) = (Self::sealed_array_elem(from_ty), Self::sealed_array_elem(to_ty)) {
+                if !Type::same_layout(ff, tf) {
+                    let tagged = self.sealed_array_to_tagged(val, from_ty);
+                    let rebuilt = self.sealed_array_rebuild_from_boxed(tagged, to_ty, true);
+                    self.builder.call(self.rt.array_release, &[tagged.into()], "");
+                    return rebuilt;
+                }
+            }
+        }
         if from_sealed_arr && !to_sealed_arr {
             if Self::is_union_type(to_ty) {
                 // KEEP-PACKED into a union/AnyVal slot (e.g. a `[T[], ...]` FixedArray tuple element):

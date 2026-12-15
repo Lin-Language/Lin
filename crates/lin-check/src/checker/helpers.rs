@@ -79,10 +79,28 @@ pub(crate) fn union_numeric_literal(expr: &lin_parse::ast::Expr, expected: &Type
     }
 }
 
-/// Check that integer literal `v` fits `ty`'s range. `v` is the i64 bit pattern from the lexer
-/// (a decimal > i64::MAX is stored as a negative pattern; reinterpret as u64 for unsigned
-/// targets). Returns a range-error diagnostic at `span` when it doesn't fit.
+/// Check that the suffixless integer literal `v` fits `ty`'s range. A suffixless negative `v` is a
+/// genuine negative literal (a decimal above `i64::MAX` is lexed with a `u64` suffix). Returns a
+/// range-error diagnostic at `span` when it doesn't fit.
 pub(crate) fn check_int_literal_fits(v: i64, ty: &Type, span: Span) -> Result<(), Diagnostic> {
+    if let Some((lo, hi)) = integer_range(ty) {
+        let signed = v as i128;
+        if signed < lo || signed > hi {
+            let msg = if v < 0 && !ty.is_signed() {
+                format!("negative literal {} cannot be a {}: it is an unsigned type", v, ty)
+            } else {
+                format!("literal {} is out of range for type {}", v, ty)
+            };
+            return Err(Diagnostic::error(span, msg));
+        }
+    }
+    Ok(())
+}
+
+/// [`check_int_literal_fits`] for a literal that pins its own type with a suffix (`300u16`, or a decimal above
+/// `i64::MAX`, which the lexer pins to `u64`): `v` is then the i64 bit pattern, read as a `u64` for an unsigned
+/// type.
+pub(crate) fn check_suffixed_int_literal_fits(v: i64, ty: &Type, span: Span) -> Result<(), Diagnostic> {
     if let Some((lo, hi)) = integer_range(ty) {
         let signed = v as i128;
         let fits = (signed >= lo && signed <= hi)
@@ -91,15 +109,8 @@ pub(crate) fn check_int_literal_fits(v: i64, ty: &Type, span: Span) -> Result<()
                 unsigned >= lo && unsigned <= hi
             });
         if !fits {
-            let shown = if !ty.is_signed() && v < 0 {
-                format!("{}", v as u64)
-            } else {
-                format!("{}", v)
-            };
-            return Err(Diagnostic::error(
-                span,
-                format!("literal {} is out of range for type {}", shown, ty),
-            ));
+            let shown = if !ty.is_signed() && v < 0 { format!("{}", v as u64) } else { format!("{}", v) };
+            return Err(Diagnostic::error(span, format!("literal {} is out of range for type {}", shown, ty)));
         }
     }
     Ok(())
