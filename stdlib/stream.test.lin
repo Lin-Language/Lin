@@ -2,6 +2,7 @@ import { expect, toBe, test, suite, run } from "std/test"
 import { readStream, lines, linesMax, chunks, writeStream, writeLines, drain, collect, readText, close } from "std/stream"
 import { writeFile, readFile } from "std/fs"
 import { length } from "std/array"
+import { pid } from "std/process"
 import { isEmpty } from "std/object"
 import { split, join } from "std/string"
 // Generic combinators now come from std/iter and dispatch to the lazy stream backend on a stream
@@ -10,9 +11,9 @@ import { pairwise, sliding, intersperse, map as amap, map, filter, take, drop, r
 
 // Each test writes its own fixture file (a unique path) then reads it back through a stream.
 // Streams are affine (single-use), so a fresh stream is opened per test.
-val fixture = "/tmp/lin_stream_test_fixture.txt"
-val csvIn = "/tmp/lin_stream_test_in.csv"
-val csvOut = "/tmp/lin_stream_test_out.csv"
+val fixture = "/tmp/lin_stream_test_fixture.txt.${pid()}"
+val csvIn = "/tmp/lin_stream_test_in.csv.${pid()}"
+val csvOut = "/tmp/lin_stream_test_out.csv.${pid()}"
 
 val notEmpty = (line: String): Boolean => length(line) > 0
 val quoteFields = (line: String): String =>
