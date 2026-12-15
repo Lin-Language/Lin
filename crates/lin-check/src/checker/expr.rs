@@ -1219,7 +1219,7 @@ impl Checker {
         }
         // A sum-typed identifier narrowed to one variant by an `if` test keeps its whole-sum slot (reads
         // are not re-typed), so a declared field of that variant is read at the variant's field type.
-        if let (Expr::Ident(name, _), TypedExpr::StringLit(key_str, _, _)) = (object, &typed_key) {
+        if let (Expr::Ident(name, _), TypedExpr::StringLit(key_str, _, _), false) = (object, &typed_key, self.plain_sum_field_reads) {
             let hint = self.index_narrowings.iter().rev().find(|n| matches!(&n.path, PlacePath::Root(r) if r == name));
             if let Some(IndexNarrow { ty: Type::Object { fields, .. }, .. }) = hint {
                 if let Some(field_ty) = fields.get(key_str) {
@@ -2194,8 +2194,8 @@ impl Checker {
                     NarrowPlace::Ident(name) => {
                         // A sum-typed identifier is one `*SumNode`: narrowing its static type to a
                         // variant would need a projected copy at every read. Record the variant as a
-                        // hint instead, consulted only by a field write (`infer_index_assign`), and
-                        // leave reads at the whole sum.
+                        // hint instead: a field write (`infer_index_assign`) and a field read
+                        // (`infer_index`) consult it, while the binding itself stays typed as the whole sum.
                         let info_ty = self.env.lookup(name).map(|i| i.declared_ty.clone().unwrap_or_else(|| i.ty.clone()));
                         if let Some(sum_ty) = info_ty.as_ref().and_then(|t| self.resolve_named_body(t).or_else(|| Some(t.clone()))) {
                             if Type::sum_type_eligible(&sum_ty) {
@@ -2542,7 +2542,11 @@ impl Checker {
         // never does.
         let outer_tail = self.in_tail_position;
         self.in_tail_position = false;
+        // A `x["f"] ?? d` on a sum identifier narrowed to a variant reads the field as a possibly-missing one,
+        // as it did before such reads were narrowed, so existing defaults stay valid.
+        let prev_plain_sum_reads = std::mem::replace(&mut self.plain_sum_field_reads, matches!(left, Expr::Index { .. }));
         let typed_left = self.infer_expr(left);
+        self.plain_sum_field_reads = prev_plain_sum_reads;
         self.in_tail_position = outer_tail;
         let typed_left = typed_left?;
         let left_ty = typed_left.ty();

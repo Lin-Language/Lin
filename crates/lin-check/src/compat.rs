@@ -523,13 +523,16 @@ fn concrete_into_anyval(from: &Type, to: &Type) -> bool {
 pub fn function_signature_anyval_crossing(value: &Type, target: &Type, env: Option<&TypeEnv>) -> bool {
     match (value, target) {
         (Type::Function { params: vp, ret: vr, .. }, Type::Function { params: tp, ret: tr, opaque, .. }) => {
-            // A bare `Function` target takes any function, and an all-`AnyVal` signature is the dynamic handler
-            // shape (a router passed to `serve`) that is accepted as any function of its arity.
-            let dynamic_sig = vp.iter().chain(std::iter::once(&**vr)).all(|t| t.is_any_val());
-            !*opaque
-                && !dynamic_sig
-                && vp.len() == tp.len()
-                && (anyval_into_concrete(vr, tr, env) || vp.iter().zip(tp.iter()).any(|(v, t)| anyval_into_concrete(t, v, env)))
+            // A bare `Function` target takes any function. Parameters are compared pairwise up to the
+            // shorter list (a function may take fewer parameters than the target passes); the return is
+            // always checked. An all-`AnyVal` parameter list is the dynamic handler shape, accepted for any
+            // parameter types, but its `AnyVal` return still must not reach a concrete one.
+            if *opaque {
+                return false;
+            }
+            let dynamic_params = vp.iter().all(|t| t.is_any_val());
+            anyval_into_concrete(vr, tr, env)
+                || (!dynamic_params && vp.iter().zip(tp.iter()).any(|(v, t)| anyval_into_concrete(t, v, env)))
         }
         _ => false,
     }

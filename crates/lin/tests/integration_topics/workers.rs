@@ -4281,7 +4281,7 @@ val run = (): Null =>
         else => print("nil")
     else => print("none")
   range(0, 3).for(i =>
-    if a is Cons then a["v"] = a["v"] + i
+    if a is Cons then a["v"] = (a["v"] ?? 0) + i
   )
   print(toString(a["v"]))
   null

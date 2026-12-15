@@ -3359,3 +3359,33 @@ type O = { "x": Int32 | Null }
         assert!(err.contains("an AnyVal value used as Int32 | Null is String"), "{bad}: {err}");
     }
 }
+
+// #552 review: a dynamic-parameter function is not accepted for a concrete return, a function taking fewer
+// parameters than the target passes is still return-checked, and a std callee's dynamic handler is allowed.
+#[test]
+fn test_function_value_return_direction_anyval_crossing_is_rejected() {
+    let dyn_ret = run_expect_err(r#"import { print } from "std/io"
+val g = (x: AnyVal): AnyVal => "s"
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+print(apply(g) * 2)
+"#);
+    assert!(dyn_ret.contains("expected (Int32) => Int32"), "{dyn_ret}");
+    let fewer = run_expect_err(r#"import { print } from "std/io"
+val g = (x: Int32): AnyVal => "s"
+val apply = (h: (Int32, Int32) => Int32): Int32 => h(1, 2)
+print(apply(g) * 2)
+"#);
+    assert!(fewer.contains("expected (Int32, Int32) => Int32"), "{fewer}");
+}
+
+// #552 review: `x["f"] ?? d` on a sum identifier narrowed to a variant keeps working.
+#[test]
+fn test_coalesce_on_narrowed_sum_variant_field_still_accepted() {
+    let out = run(r#"import { print } from "std/io"
+type A = { "k": "a", "x": Int32 }
+type B = { "k": "b", "y": Int32 }
+val f = (u: A | B): Int32 => if u is A then u["x"] ?? 0 else 1
+print(f({ "k": "a", "x": 5 }))
+"#);
+    assert_eq!(out, vec!["5"]);
+}

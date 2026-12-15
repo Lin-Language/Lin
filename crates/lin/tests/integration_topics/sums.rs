@@ -1434,10 +1434,10 @@ fn test_crossmod_recursive_union_type_does_not_hang() {
 import {{ Ast }} from "{dir}/ast"
 
 val ev = (node: Ast): Int32 =>
-  if node["kind"] == "num" then node["value"]
+  if node["kind"] == "num" then node["value"] ?? 0
   else
-    val left: Ast = node["left"]
-    val right: Ast = node["right"]
+    val left: Ast = node["left"] ?? {{ "kind": "num", "value": 0 }}
+    val right: Ast = node["right"] ?? {{ "kind": "num", "value": 0 }}
     ev(left) + ev(right)
 
 val lit: Ast = {{ "kind": "num", "value": 42 }}
