@@ -261,6 +261,8 @@ val unique = <T>(arr: T[]): T[]
 Return a new array with duplicate elements removed, keeping the first occurrence of each in
 source order. Elements are compared by deep structural value.
 Scalar integer arrays (Int32, Int64, UInt64) use an int-keyed seen set (zero format! allocs).
+Record arrays hash and compare the fields directly; a record holding NaN equals nothing, itself
+included (§9), so it is never treated as a duplicate.
 - **`arr`** — the source array.
 - **Returns** a new `T[]` of the distinct elements, in first-seen order.
 

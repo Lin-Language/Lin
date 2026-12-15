@@ -3173,6 +3173,79 @@ pub unsafe extern "C" fn lin_flat_to_tagged_u64(flat: *const LinArray) -> *mut L
     tagged
 }
 
+/// `unique` over a sealed-record array: a structural hash of each record's fields plus the typed
+/// same-layout equality (`records_eq_same_layout`), with no per-element key string or box. Keeps
+/// first-occurrence order. `None` when any element has a slot kind or layout the typed paths cannot
+/// decide (array/map/tagged fields, a null element, mixed layouts), so the caller takes the dynamic
+/// key path for the whole array.
+unsafe fn unique_sealed_typed(arr: *const LinArray) -> Option<*mut LinArray> {
+    use crate::sealed::{fields_eq_with_desc, fields_hash_with_desc, record_hash_same_layout, records_eq_same_layout, SEALED_HEADER};
+    use crate::tagged::{lin_tagged_release, TaggedVal};
+    let len = (*arr).len as usize;
+    let inline = (*arr).elem_tag == SEALED_ARRAY_TAG;
+    let stride = (*arr).elem_stride as usize;
+    let desc = (*arr).elem_named_desc;
+    if inline && desc.is_null() {
+        return None;
+    }
+    let base = |i: usize| -> *const u8 {
+        if inline {
+            ((*arr).data as *const u8).add(i * stride).sub(SEALED_HEADER)
+        } else {
+            *(((*arr).data as *const *const u8).add(i))
+        }
+    };
+    let hash_of = |p: *const u8| -> Option<u64> {
+        if p.is_null() {
+            None
+        } else if inline {
+            fields_hash_with_desc(desc, p)
+        } else {
+            record_hash_same_layout(p)
+        }
+    };
+    let eq_of = |a: *const u8, b: *const u8| -> Option<bool> {
+        if inline { fields_eq_with_desc(desc, a, b) } else { records_eq_same_layout(a, b) }
+    };
+
+    let cap = (len * 2).next_power_of_two().max(8);
+    let mask = cap - 1;
+    let mut table: Vec<u32> = vec![0; cap];
+    let mut hashes: Vec<u64> = Vec::with_capacity(len);
+    let mut keep: Vec<u32> = Vec::with_capacity(len);
+    'elems: for i in 0..len {
+        let p = base(i);
+        let h = hash_of(p)?;
+        let mut slot = (h as usize) & mask;
+        loop {
+            let e = table[slot];
+            if e == 0 {
+                table[slot] = keep.len() as u32 + 1;
+                hashes.push(h);
+                keep.push(i as u32);
+                continue 'elems;
+            }
+            let k = (e - 1) as usize;
+            if hashes[k] == h && eq_of(base(keep[k] as usize), p)? {
+                continue 'elems;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    let out = alloc_like(arr, 0);
+    for &i in &keep {
+        if inline {
+            let boxed = lin_array_get_tagged(arr, i as i64);
+            lin_push_dyn(out, boxed as *const TaggedVal);
+            lin_tagged_release(boxed as *mut u8);
+        } else {
+            lin_sealed_ptr_array_push(out, base(i as usize) as *mut u8);
+        }
+    }
+    Some(out)
+}
+
 /// Return a new array with duplicate elements removed, keeping the first occurrence in source order.
 ///
 /// For flat INT32/INT64/UINT32/UINT64 arrays the seen-set is an int-keyed LinMap — zero per-element
@@ -3258,6 +3331,12 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
         }
         lin_map_release(seen);
         return alloc_tagged(TAG_ARRAY, out as u64);
+    }
+
+    if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
+        if let Some(out) = unique_sealed_typed(arr) {
+            return alloc_tagged(TAG_ARRAY, out as u64);
+        }
     }
 
     // ── Generic fallback: string-keyed seen map via lin_value_key ────────────────────────────
