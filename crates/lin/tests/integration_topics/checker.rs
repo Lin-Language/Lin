@@ -143,3 +143,3314 @@ print(u >= 2)
 "#);
     assert_eq!(ok, vec!["true", "true", "false", "true"]);
 }
+
+#[test]
+fn test_pattern_matching_is() {
+    let output = run(r#"import { print } from "std/io"
+
+val describe = (input: AnyVal): String =>
+  match input
+    is Null => "null"
+    is Int32 => "int"
+    is String => "string"
+    else => "other"
+
+print(describe(null))
+print(describe(42))
+print(describe("hi"))
+print(describe(true))
+"#);
+    assert_eq!(output, vec!["null", "int", "string", "other"]);
+}
+
+#[test]
+fn test_pattern_matching_has() {
+    let output = run(r#"import { print } from "std/io"
+
+val describe = (input: AnyVal): String =>
+  match input
+    has { name, age } when age > 30 => "old: ${name}"
+    has { name } => "young: ${name}"
+    else => "other"
+
+print(describe({ "name": "Bob", "age": 42 }))
+print(describe({ "name": "Alice", "age": 20 }))
+print(describe("hello"))
+"#);
+    assert_eq!(output, vec!["old: Bob", "young: Alice", "other"]);
+}
+
+// Regression for stack-allocated non-escaping `var` cells (escape::analyze_cells). A `var`
+// accumulator mutated inside a `range().for()` callback is a heap cell PROVEN non-escaping (it has
+// a scope-exit FreeCell and its pointer is never captured by a surviving closure), so the pass
+// lowers it to an entry-block alloca. This pins that the stack path computes the SAME sum as the
+// heap path. The SECOND half exercises the ESCAPING case in the SAME program: a `makeCounter`
+// factory whose `var count` IS captured by a returned closure that outlives the frame MUST stay
+// heap (the direct-use scan sees the MakeClosure capture and refuses the stack alloca). Two
+// independent counters must not share state — a use-after-return or aliased stack cell would
+// corrupt one of them.
+#[test]
+fn test_var_cell_stack_accumulator_and_escaping_counter() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+// Non-escaping accumulator -> stack alloca path.
+val sumRange = (n: Int32) =>
+  var sum = 0
+  range(0, n).for(i =>
+    sum = sum + i
+  )
+  sum
+
+// Escaping captured var -> must stay heap.
+val makeCounter = () =>
+  var count = 0
+  () =>
+    count = count + 1
+    count
+
+print(toString(sumRange(1000)))
+val c = makeCounter()
+val d = makeCounter()
+print(toString(c()))
+print(toString(c()))
+print(toString(d()))
+print(toString(c()))
+"#);
+    // sum 0..999 = 499500; c counts 1,2,_,3 ; d counts independently 1.
+    assert_eq!(output, vec!["499500", "1", "2", "1", "3"]);
+}
+
+// Regression (scalar variant): a non-owning (Int32) plain-SSA `var` reassigned only in the THEN
+// branch and read after the join must merge correctly via the join phi (no heap cell involved).
+#[test]
+fn test_local_int_var_reassigned_in_if_read_after_join() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (c: Boolean): Int32 =>
+  var n = 1
+  if c then
+    n = 42
+  n
+print(toString(f(true)))
+print(toString(f(false)))
+"#);
+    assert_eq!(output, vec!["42", "1"]);
+}
+
+// Regression: nested loops where the outer `.for` body mutates a top-level var by calling a
+// helper that itself runs a `.for` over an inner mutable var.
+#[test]
+fn test_nested_loops_with_var_accumulators() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+val work = (n: Int32): Int32 =>
+  var s = 0
+  range(0, n).for(i => s = s + i)
+  s
+
+var total = 0
+range(0, 5).for(i => total = total + work(10))
+print(toString(total))
+"#);
+    // work(10) = 0+1+..+9 = 45; summed 5 times = 225.
+    assert_eq!(output, vec!["225"]);
+}
+
+#[test]
+fn test_if_expressions() {
+    let output = run(r#"import { print } from "std/io"
+
+val a = if true then "yes" else "no"
+print(a)
+
+val b = if false then "yes" else "no"
+print(b)
+
+val x = 10
+val c = if x > 5 then
+  "big"
+else
+  "small"
+print(c)
+"#);
+    assert_eq!(output, vec!["yes", "no", "big"]);
+}
+
+#[test]
+fn test_if_old_syntax_error() {
+    let err = run_expect_err(r#"val x = if true
+  then "yes"
+  else "no"
+"#);
+    assert!(err.contains("same line"), "got: {}", err);
+}
+
+#[test]
+fn test_if_without_else() {
+    let output = run(r#"import { print } from "std/io"
+
+val arr: Int32[] = []
+if true then print("ran")
+if false then print("skipped")
+print("done")
+"#);
+    assert_eq!(output, vec!["ran", "done"]);
+}
+
+#[test]
+fn test_division_by_zero_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val x = 10 / 0
+print(toString(x))
+"#);
+    assert!(err.contains("division") || err.contains("zero"), "got: {}", err);
+}
+
+#[test]
+fn test_assignment_as_expression() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+var count = 0
+val result = count = count + 1
+print(toString(result))
+print(toString(count))
+"#);
+    assert_eq!(output, vec!["1", "1"]);
+}
+
+#[test]
+fn test_non_exhaustive_match_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+
+val x = 42
+val y = match x
+  is String => "string"
+print(y)
+"#);
+    assert!(err.contains("non-exhaustive") || err.contains("match"), "got: {}", err);
+}
+
+#[test]
+fn test_is_has_as_boolean_expressions() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val person = { "name": "Bob", "age": 42 }
+val hasName = person has { name }
+print(toString(hasName))
+val isNull = null is Null
+print(toString(isNull))
+val isStr = "hello" is String
+print(toString(isStr))
+val isInt = "hello" is Int32
+print(toString(isInt))
+"#);
+    assert_eq!(output, vec!["true", "true", "true", "false"]);
+}
+
+// Concrete (non-generic) `is Int32` must still work — the fix must not disturb the
+// ordinary scalar tag-check path.
+#[test]
+fn test_is_concrete_int32_still_works() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val concreteIsT = (v: Int32 | Null, d: Int32): Int32 =>
+  match v
+    is Int32 => v
+    else => d
+
+val run = (): Null =>
+  print(toString(concreteIsT(7, -1)))
+  print(toString(concreteIsT(null, -1)))
+
+run()
+"#);
+    assert_eq!(output, vec!["7", "-1"]);
+}
+
+#[test]
+fn test_logical_not_non_bool_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val x = !5
+print(toString(x))
+"#);
+    assert!(
+        err.contains("logical operator !") || err.contains("boolean operand"),
+        "got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_if_block_branches() {
+    let output = run(r#"import { print } from "std/io"
+
+val x = 10
+val result = if x > 5 then
+  val prefix = "bi"
+  "${prefix}g"
+else
+  val prefix = "sm"
+  "${prefix}all"
+print(result)
+"#);
+    assert_eq!(output, vec!["big"]);
+}
+
+#[test]
+fn test_float_ieee754() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val inf = 1.0 / 0.0
+print(toString(inf))
+val neg_inf = -1.0 / 0.0
+print(toString(neg_inf))
+val nan = 0.0 / 0.0
+print(toString(nan))
+"#);
+    assert_eq!(output, vec!["inf", "-inf", "NaN"]);
+}
+
+// ── Integer-literal union types ─────────────────────────────────────────────────────────────────
+
+/// `type DaysOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6` — basic round-trip: assign a member value,
+/// pass to a function, match exhaustively, get the right result.
+#[test]
+fn test_int_lit_type_member_ok() {
+    let output = run(r#"import { print } from "std/io"
+
+type DaysOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6
+
+val dayName = (d: DaysOfWeek): String =>
+  match d
+    is 0 => "Sunday"
+    is 1 => "Monday"
+    is 2 => "Tuesday"
+    is 3 => "Wednesday"
+    is 4 => "Thursday"
+    is 5 => "Friday"
+    is 6 => "Saturday"
+
+val today: DaysOfWeek = 3
+print(dayName(today))
+"#);
+    assert_eq!(output, vec!["Wednesday"]);
+}
+
+/// A non-exhaustive match on an integer-literal union emits a compile-time error listing
+/// the uncovered cases.
+#[test]
+fn test_int_lit_type_non_exhaustive_match_is_error() {
+    let err = run_expect_err(r#"type DaysOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6
+val dayName = (d: DaysOfWeek): String =>
+  match d
+    is 0 => "Sunday"
+    is 1 => "Monday"
+"#);
+    assert!(
+        err.contains("non-exhaustive") && err.contains("2"),
+        "expected non-exhaustive match error, got: {err}"
+    );
+}
+
+#[test]
+fn test_compound_base_narrowing_invalidated_by_key_reassignment() {
+    // Soundness: reassigning the KEY variable after the null-test means `o["a"][k]` may denote a
+    // different slot, so the narrowing must be dropped and the re-read re-widened to `T | Null`.
+    // (`place_path_mentions` finds `k` as an identifier key in the path.)
+    let err = run_expect_err(r#"type Inner = { String: Int32 }
+type Outer = { "a": Inner }
+val f = (o: Outer): Int32 =>
+  var k = "x"
+  if o["a"][k] != null then
+    k = "y"
+    o["a"][k]
+  else
+    0
+"#);
+    assert!(
+        err.contains("Int32 | Null"),
+        "expected re-widened `Int32 | Null` after key reassignment, got:\n{err}"
+    );
+}
+
+#[test]
+fn test_compound_base_narrowing_invalidated_by_write_through_root() {
+    // Soundness: a write through the same root (`o["a"][j] = …`) may alias the narrowed slot
+    // (`o["a"]["x"]`), so the narrowing rooted at `o` is conservatively cleared and the sibling
+    // re-read re-widens to `T | Null`.
+    let err = run_expect_err(r#"type Inner = { String: Int32 }
+type Outer = { "a": Inner }
+val f = (o: Outer, j: String): Int32 =>
+  if o["a"]["x"] != null then
+    o["a"][j] = 5
+    o["a"]["x"]
+  else
+    0
+"#);
+    assert!(
+        err.contains("Int32 | Null"),
+        "expected re-widened `Int32 | Null` after write through the root, got:\n{err}"
+    );
+}
+
+#[test]
+fn test_assign_narrowing_invalidated_by_key_reassignment() {
+    // Soundness: reassigning the KEY variable after the assignment means `m[k]` may denote a
+    // different slot, so the narrowing is dropped and the re-read re-widens to `String[] | Null`.
+    let err = run_expect_err(r#"import { push } from "std/array"
+val f = (m: { String: String[] }, otherKey: String) =>
+  var k: String = "a"
+  m[k] = m[k] ?? []
+  k = otherKey
+  m[k].push("x")
+"#);
+    assert!(
+        err.contains("String[] | Null"),
+        "expected re-widened `String[] | Null` after key reassignment, got:\n{err}"
+    );
+}
+
+#[test]
+fn test_assign_narrowing_invalidated_by_nested_key_root_reassignment() {
+    // Soundness: the nested key path `row["id"]` mentions `row`; reassigning `row` may make the
+    // place denote a different slot, so the narrowing is dropped (re-widened to `String[] | Null`).
+    let err = run_expect_err(r#"import { push } from "std/array"
+val f = (m2: { String: String[] }, other: AnyVal) =>
+  var row: AnyVal = { "id": "a" }
+  m2[row["id"]] = m2[row["id"]] ?? []
+  row = other
+  m2[row["id"]].push("x")
+"#);
+    assert!(
+        err.contains("String[] | Null"),
+        "expected re-widened `String[] | Null` after nested-key root reassignment, got:\n{err}"
+    );
+}
+
+#[test]
+fn test_assign_narrowing_invalidated_by_base_reassignment() {
+    // Soundness: reassigning the BASE map binding means `m[k]` reads a different map, so the
+    // narrowing rooted at `m` is cleared and the re-read re-widens to `String[] | Null`.
+    let err = run_expect_err(r#"import { push } from "std/array"
+val f = (k: String) =>
+  var m: { String: String[] } = {}
+  var m2: { String: String[] } = {}
+  m[k] = m[k] ?? []
+  m = m2
+  m[k].push("x")
+"#);
+    assert!(
+        err.contains("String[] | Null"),
+        "expected re-widened `String[] | Null` after base reassignment, got:\n{err}"
+    );
+}
+
+#[test]
+fn test_assign_narrowing_cleared_by_intervening_call() {
+    // Soundness: a function CALL between the assignment and the read could mutate the map (delete
+    // the key), so all index-narrowings are conservatively cleared after a call — the re-read
+    // re-widens to `String[] | Null`. (The receiver of `m[k].push(...)` is evaluated BEFORE the
+    // push call, so the narrowed-read idiom itself is unaffected — see the positive tests above.)
+    let err = run_expect_err(r#"import { push } from "std/array"
+val touch = (m: { String: String[] }): Int32 => 1
+val f = (m: { String: String[] }, k: String) =>
+  m[k] = m[k] ?? []
+  val z = touch(m)
+  m[k].push("x")
+"#);
+    assert!(
+        err.contains("String[] | Null"),
+        "expected re-widened `String[] | Null` after an intervening call, got:\n{err}"
+    );
+}
+
+#[test]
+fn test_float32_widens_to_float64() {
+    // A Float32 must widen to Float64 (fpext) across every numeric context, per spec §21
+    // (widening is always to a type that represents both). Codegen's Coerce had no
+    // float→float arm and its binary-op path didn't reconcile two floats of different
+    // widths, so each of these failed with "Call parameter type does not match" /
+    // "Both operands ... not of the same type". 0.5 is exact in both f32 and f64.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { toFloat32 } from "std/number"
+
+val a: Float32 = toFloat32(0.5)
+
+// (C) Float32 -> Float64 binding (Coerce).
+val b: Float64 = a
+print(toString(b))                 // 0.5
+
+// (A) Float32 argument to a Float64 parameter.
+val takesF64 = (x: Float64): Float64 => x * 2.0
+print(toString(takesF64(a)))       // 1.0
+
+// (B) Float32 + Float64 arithmetic widens to Float64.
+print(toString(a + 1.0))           // 1.5
+print(toString(a + a))             // 1.0 (f32 + f32 still works)
+
+// Narrowing back is explicit via toFloat32 and must still round-trip.
+val c: Float32 = toFloat32(b)
+print(toString(c))                 // 0.5
+"#);
+    assert_eq!(output, vec!["0.5", "1.0", "1.5", "1.0", "0.5"]);
+}
+
+#[test]
+fn test_scalar_float32_widening_return() {
+    // A `Float32` value (`f32FromBe` → LLVM `float`) returned where the function declares `Float64`
+    // (LLVM `double`) must be `fpext`'d at the return. Previously NO coercion was inserted on the
+    // scalar return path (`type_repr_differs` only covers the union/AnyVal box boundary, not a scalar
+    // numeric width change), so codegen emitted invalid LLVM (a `float` operand where the signature
+    // declares `double`) and the verifier aborted. The fix checks `scalar_numeric_repr_differs` on
+    // the return path too, mirroring the binding/slot store — codegen's numeric arm emits the fpext.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { f32FromBe } from "std/bytes"
+val read = (b: UInt8[]): Float64 =>
+  f32FromBe(b, 0)
+val buf: UInt8[] = [63, 0, 0, 0]
+print(read(buf).toString())  // 0.5
+"#);
+    assert_eq!(output, vec!["0.5"]);
+}
+
+#[test]
+fn test_float_constants_link_under_pie() {
+    // Float constants land in .rodata and, with a non-PIC reloc model, emit
+    // R_X86_64_32S absolute relocations that the system `cc`'s default PIE link
+    // rejects ("can not be used when making a PIE object"). Codegen uses RelocMode::PIC
+    // so this links. A function returning different float arrays per branch is the
+    // shape that reliably surfaced it. Regression for the PIE link failure.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val pick = (k: Int32): Float64[] =>
+  if k == 1 then [0.5, 1.5]
+  else if k == 2 then [2.5, 3.5]
+  else [0.0, 0.0]
+
+print(toString(pick(1)[0]))
+print(toString(pick(2)[1]))
+print(toString(pick(9)[0]))
+"#);
+    assert_eq!(output, vec!["0.5", "3.5", "0.0"]);
+}
+
+#[test]
+fn test_modulo_by_zero_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val x = 10 % 0
+print(toString(x))
+"#);
+    assert!(err.contains("modulo") || err.contains("zero") || err.contains("division"), "got: {}", err);
+}
+
+#[test]
+fn test_val_bound_multiline_chain_in_fn_body() {
+    // Regression: a `val`-bound multi-line dot-chain INSIDE a function body used to
+    // misparse. The `.map` continuation line is indented deeper than the `val`, so the
+    // lexer emitted an INDENT that the postfix loop consumed to continue the chain,
+    // leaving the enclosing inline-block's INDENT/DEDENT accounting unbalanced — the
+    // `val ys` and trailing `ys` were misattributed (→ "Undefined variable 'ys'").
+    // Fix: the lexer suppresses INDENT/DEDENT for a line beginning with `.method`,
+    // mirroring its `&&`/`||` continuation handling. (block/dot-chain indent-balance bug)
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter } from "std/iter"
+
+val f = (xs: Int32[]): Int32[] =>
+  val ys = xs
+    .map(x => x + 1)
+    .filter(x => x > 2)
+  ys
+print(toString(f([1, 2, 3])))
+"#);
+    assert_eq!(output, vec!["[3, 4]"]);
+}
+
+#[test]
+fn test_match_with_block_body() {
+    let output = run(r#"import { print } from "std/io"
+
+val describe = (x: Int32 | String): String =>
+  match x
+    is Int32 =>
+      val doubled = x * 2
+      "int doubled: ${doubled}"
+    is String => "str: ${x}"
+    else => "other"
+
+print(describe(5))
+print(describe("hi"))
+"#);
+    assert_eq!(output, vec!["int doubled: 10", "str: hi"]);
+}
+
+#[test]
+fn test_intrinsic_rejected_in_user_code() {
+    // ADR-032: `lin_*` compiler intrinsics must not be callable from user code; they are
+    // resolvable only when type-checking a trusted stdlib module (or with the LIN_ALLOW_INTRINSICS
+    // test escape hatch). This test invokes `lin check` WITHOUT the escape hatch.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_intr_{}.lin", id));
+    fs::write(
+        &src_path,
+        "import { print } from \"std/io\"\nvar o: AnyVal = {}\nlin_object_set(o, \"k\", 1)\nprint(\"x\")\n",
+    )
+    .unwrap();
+    // NOTE: bare Command, no .env("LIN_ALLOW_INTRINSICS", ...) — the gate must be ACTIVE.
+    let out = Command::new(lin_bin())
+        .args(["check", src_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "expected check to fail; stderr:\n{}",
+        stderr
+    );
+    assert!(
+        stderr.contains("compiler-internal intrinsic"),
+        "wrong error:\n{}",
+        stderr
+    );
+
+    // The escape hatch re-enables intrinsics for the compiler's own fixtures.
+    let out_hatch = Command::new(lin_bin())
+        .args(["check", src_path.to_str().unwrap()])
+        .env("LIN_ALLOW_INTRINSICS", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let _ = fs::remove_file(&src_path);
+    assert!(
+        out_hatch.status.success(),
+        "LIN_ALLOW_INTRINSICS escape hatch should permit the intrinsic; stderr:\n{}",
+        String::from_utf8_lossy(&out_hatch.stderr)
+    );
+}
+
+/// Issue #77 (ADR-019): integer arithmetic checked against a wider / signed integer type widens its
+/// operands first, so `UInt8 - UInt8` into an `Int32` slot is a signed difference, not a wrap.
+#[test]
+fn test_contextual_int_widening() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+val d: Int32 = a - b
+print(toString(d))
+val e: Int32 = (a - b) * 2
+print(toString(e))
+val neg: Int32 = -a
+print(toString(neg))
+val k = (m: Int32): Int32 => m
+print(toString(k(a - b)))
+val f = (p: UInt8, q: UInt8): Int32 => p - q
+print(toString(f(a, b)))
+val xs: [Int32, UInt8][] = [[1, 4], [2, 1], [3, 9], [4, 5]]
+val s = xs.sort(([i1, f1], [i2, f2]) => f2 - f1)
+print(toString(s))
+"#);
+    assert_eq!(output, vec!["-3", "-6", "-1", "-3", "-3", "[[3, 9], [4, 5], [1, 4], [2, 1]]"]);
+}
+
+/// ADR-019: a narrow expected type, or no expected type, keeps wraparound semantics.
+#[test]
+fn test_contextual_int_widening_narrow_context_still_wraps() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+val c: UInt8 = a - b
+print(toString(c))
+val x = a - b
+print(toString(x))
+"#);
+    assert_eq!(output, vec!["253", "253"]);
+}
+
+/// Issue #37 / #77: the unsigned-subtraction warning no longer fires where contextual widening
+/// applies (the wrap cannot happen), including the sort-comparator case.
+#[test]
+fn test_unsigned_subtraction_into_signed_no_warning() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let check = |name: &str, src: &str| -> (bool, String) {
+        let p = ws.join(format!("target/lin_test_usub_{}_{}.lin", id, name));
+        fs::write(&p, src).unwrap();
+        let out = Command::new(lin_bin())
+            .args(["check", p.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&p);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout),
+        )
+    };
+    let msg = "wraps on underflow";
+    let (ok, o) = check(
+        "cmp",
+        "val apply = (f: (UInt8, UInt8) => Int32): Int32 => f(1, 5)\nval r = apply((a, b) => b - a)\n",
+    );
+    assert!(ok && !o.contains(msg), "comparator must not warn: {o}");
+    let (ok, o) = check("val", "val a: UInt8 = 1\nval b: UInt8 = 5\nval d: Int32 = a - b\n");
+    assert!(ok && !o.contains(msg), "annotated val must not warn: {o}");
+    let (ok, o) = check(
+        "arg",
+        "val k = (n: Int32): Int32 => n\nval a: UInt8 = 1\nval b: UInt8 = 5\nval z = k(a - b)\n",
+    );
+    assert!(ok && !o.contains(msg), "signed param arg must not warn: {o}");
+}
+
+#[test]
+fn test_default_args_too_few_is_error() {
+    // Supplying fewer than the required (non-defaulted) arguments is an error.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val f = (a: Int32, b: Int32 = 1) => a + b
+print(f())
+"#);
+    assert!(err.contains("Too few arguments"), "got: {}", err);
+}
+
+#[test]
+fn test_default_args_required_after_optional_is_error() {
+    // A required parameter may not follow one with a default value.
+    let err = run_expect_err(r#"
+val bad = (a: Int32, b: Int32 = 1, c: Int32) => a + b + c
+"#);
+    assert!(err.contains("cannot follow a parameter with a default"), "got: {}", err);
+}
+
+#[test]
+fn test_undefined_variable_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString(xyz))
+"#);
+    assert!(err.contains("Undefined") || err.contains("undefined") || err.contains("xyz"), "got: {}", err);
+}
+
+#[test]
+fn test_cannot_assign_immutable_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val x = 5
+x = 10
+print(toString(x))
+"#);
+    assert!(
+        err.contains("Cannot assign") || err.contains("immutable") || err.contains("not a mutable") || err.contains("expected"),
+        "got: {}", err
+    );
+}
+
+#[test]
+fn test_tco_in_match() {
+    let output = run(r#"import { print } from "std/io"
+
+val countdown = (n: Int32): String =>
+  match n
+    is 0 => "done"
+    else => countdown(n - 1)
+
+print(countdown(50000))
+"#);
+    assert_eq!(output, vec!["done"]);
+}
+
+#[test]
+fn test_non_tail_self_call_in_discriminated_match_arm() {
+    // Regression: a `val` whose RHS is a self-recursive call, inside a `match` arm body
+    // that is checked bidirectionally against a string-literal-discriminated union, used to
+    // be mis-marked a TAIL call. TCO then replaced the call with a loop back-edge, leaving
+    // its result temp undefined while the (live) inner `match` still read it — a codegen
+    // "undefined lhs temp" crash. The call is NOT in tail position (its value is consumed),
+    // so it must be a plain call. A recursive tree evaluator exercises exactly this shape.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+type Num = { "kind": "num", "value": Int32 }
+type Bin = { "kind": "bin", "op": String, "left": Expr, "right": Expr }
+type Expr = Num | Bin
+
+type Failure = { "type": "failure", "error": String }
+type EvalSuccess = { "type": "success", "value": Int32 }
+type Evaluated = EvalSuccess | Failure
+
+val fail = (msg: String): Failure => { "type": "failure", "error": msg }
+
+val apply = (op: String, a: Int32, b: Int32): Evaluated =>
+  if op == "+" then { "type": "success", "value": a + b }
+  else if op == "*" then { "type": "success", "value": a * b }
+  else if b == 0 then fail("division by zero")
+  else { "type": "success", "value": a / b }
+
+val evalNode = (node: Expr): Evaluated =>
+  match node
+    is Num => { "type": "success", "value": node["value"] }
+    is Bin =>
+      val left = evalNode(node["left"])
+      match left
+        is EvalSuccess =>
+          val right = evalNode(node["right"])
+          match right
+            is EvalSuccess => apply(node["op"], left["value"], right["value"])
+            else => right
+        else => left
+
+val tree: Expr = { "kind": "bin", "op": "*", "left": { "kind": "bin", "op": "+", "left": { "kind": "num", "value": 2 }, "right": { "kind": "num", "value": 3 } }, "right": { "kind": "num", "value": 4 } }
+
+match evalNode(tree)
+  has { "type": "success", value } => print("= ${toString(value)}")
+  else => print("error")
+"#);
+    assert_eq!(output, vec!["= 20"]);
+}
+
+#[test]
+fn test_continuation_in_if_condition() {
+    let output = run(r#"import { print } from "std/io"
+
+val age = 25
+val active = true
+val result = if age >= 18
+  && active then "active adult"
+else "other"
+print(result)
+"#);
+    assert_eq!(output, vec!["active adult"]);
+}
+
+#[test]
+fn test_chained_if_else() {
+    let output = run(r#"import { print } from "std/io"
+
+val classify = (x: Int32): String =>
+  if x > 100 then "big"
+  else if x > 10 then "medium"
+  else "small"
+
+print(classify(200))
+print(classify(50))
+print(classify(5))
+"#);
+    assert_eq!(output, vec!["big", "medium", "small"]);
+}
+
+#[test]
+fn test_at_omitted_default_is_t_or_null_sound() {
+    // SOUNDNESS: with the default OMITTED, `at = <T, D>(…, default: D = null)` must infer `D = Null`,
+    // so `arr.at(i)` is `T | Null` — NOT bare `T`. Binding it to a bare `Int32` must be REJECTED.
+    let err = run_expect_err(
+        r#"import { at } from "std/array"
+import { print } from "std/io"
+
+val ints: Int32[] = [1, 2, 3]
+val bad: Int32 = ints.at(9)
+print("unreachable")
+"#,
+    );
+    assert!(
+        err.contains("Int32 | Null") || (err.contains("Int32") && err.contains("Null")),
+        "expected a `T | Null` type error for an omitted-default `at`, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_at_independent_default_type_t_or_d() {
+    // The default's type `D` is INDEPENDENT of the element type `T`: `at(ints, i, "x")` over an
+    // `Int32[]` is `Int32 | String`. Both arms must survive monomorphization (a flat-scalar element
+    // vs a boxed string default in one phi) and dispatch correctly at runtime.
+    let output = run(r#"import { at } from "std/array"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+val ints: Int32[] = [10, 20, 30]
+val present = ints.at(1, "n/a")
+match present
+  is String => print("then-str")
+  else => print("then-int")
+val fallback = ints.at(9, "n/a")
+match fallback
+  is String => print(toString(fallback))
+  else => print("else-int")
+"#);
+    assert_eq!(output, vec!["then-int", "n/a"]);
+}
+
+#[test]
+fn test_get_independent_default_type_t_or_d() {
+    // `std/object.get` mirrors `at`: an independent default type `D` over a `{ String: Int32 }`
+    // map. `get(k, "x")` is `Int32 | String`; an omitted default would be `Int32 | Null`.
+    let output = run(r#"import { get } from "std/object"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+var m: { String: Int32 } = {}
+m["a"] = 7
+val present = m.get("a", "n/a")
+match present
+  is String => print("then-str")
+  else => print(toString(present))
+val fallback = m.get("z", "n/a")
+match fallback
+  is String => print(fallback)
+  else => print("else-int")
+"#);
+    assert_eq!(output, vec!["7", "n/a"]);
+}
+
+#[test]
+fn test_is_error_matches_faulted_thunk() {
+    // §24.2.2: a thunk fault surfaces as an Error value; `is Error` discriminates it, and a
+    // successful result falls through to `else`.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+
+val z = 0
+match await(async(() => 42 / z))
+  is Error => print("error")
+  else => print("value")
+
+match await(async(() => 99))
+  is Error => print("error")
+  else => print("value")
+"#);
+    assert_eq!(output, vec!["error", "value"]);
+}
+
+/// #882: `Scalar | Null` and `Scalar | Error` values are register pairs. Inside a function the pair
+/// merges as two scalar phis (LLVM does not if-convert a branch whose join is an aggregate phi), an
+/// `is Error` test on `Int64 | Error` is decided by the tag (every non-`Int64` inhabitant is an
+/// `Error` by typing), and a record enters the pair by pointer with no box.
+#[test]
+fn test_pair_unions_merge_as_scalars_and_is_error_is_a_tag_test() {
+    let source = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+import { for, range } from "std/iter"
+val DIV_ZERO = error("division by zero")
+val halve = (x: Int64): Int64 | Null =>
+  if x % 2i64 == 0i64 then
+    x / 2i64
+  else
+    null
+val divide = (a: Int64, b: Int64): Int64 | Error =>
+  if b == 0i64 then
+    DIV_ZERO
+  else
+    a / b
+val addOne = (v: Int64 | Error): Int64 | Error =>
+  match v
+    is Error => v
+    else => v + 1i64
+var sum = 0i64
+var errs = 0i64
+var misses = 0i64
+range(0, 50).for(i =>
+  val x: Int64 = i
+  val h = halve(x)
+  match h
+    is Int64 => sum = sum + h
+    else => misses = misses + 1i64
+  val r = addOne(divide(x, x % 5i64))
+  match r
+    is Error => errs = errs + 1i64
+    else => sum = sum + r
+)
+print("${toString(sum)} ${toString(errs)} ${toString(misses)} ${DIV_ZERO["message"]}")
+"#;
+    assert_eq!(run(source), vec!["840 10 25 division by zero"]);
+    let ir = build_ir(source);
+    for f in ["halve", "divide", "addOne"] {
+        let body = ir_function(&ir, f);
+        assert!(!body.contains("= phi { i"), "{f}: a pair must merge as scalar phis:\n{body}");
+    }
+    let add_one = ir_function(&ir, "addOne");
+    assert!(
+        !add_one.contains("@lin_value_has_field") && !add_one.contains("@lin_value_field_is_str"),
+        "`is Error` on `Int64 | Error` must be a tag test:\n{add_one}"
+    );
+    let divide = ir_function(&ir, "divide");
+    assert!(
+        !divide.contains("@lin_box_record") && !divide.contains("@lin_tagged_release"),
+        "the error record must enter the pair without a box:\n{divide}"
+    );
+}
+
+/// #882: the static `is` fold applies only when the union's static type decides the pattern. An
+/// object member that does not declare the pattern's fields, a nullable field, a value constraint
+/// the type does not fix, or a dynamic member all keep the structural probe; and the fold agrees with
+/// the probe for values that reach a union through `AnyVal`, `fromJson` and a generic.
+#[test]
+fn test_static_is_fold_only_when_the_type_decides() {
+    let out = run_env(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { error } from "std/object"
+type Tagged = { "kind": String, "n": Int32 }
+type Opt = { "a": Int32 | Null }
+val viaAny = (j: AnyVal): String =>
+  match j
+    is Error => "err"
+    is Int64 => "int"
+    else => "other"
+val open = (v: Int64 | Tagged): String =>
+  match v
+    is { "kind": "a" } => "kind-a"
+    is { "kind": k } => "kind-${k}"
+    else => "int"
+val nullable = (v: Int32 | Opt): String =>
+  match v
+    has { "a": a } => "has-a"
+    is Int32 => "int"
+    else => "no-a"
+val res = (v: String | Error): String =>
+  match v
+    is Error => "E:${v["message"]}"
+    else => v
+val orErr = (b: Boolean): Int64 | Error => if b then error("bad") else 7i64
+val toAny = (s: String): AnyVal => s
+val dec: Int64 | Error = Int64.fromJson(toAny("x"))
+print(viaAny(error("x")))
+print(viaAny({ "type": "error" }))
+print(viaAny(5i64))
+print(open({ "kind": "a", "n": 1 }))
+print(open({ "kind": "b", "n": 1 }))
+print(open(3i64))
+print(nullable({ "a": 1 }))
+print(nullable({ "a": null }))
+print(nullable(4))
+print(res("ok"))
+print(res(error("no")))
+print(match orErr(true)
+  is Error => "err"
+  else => "val")
+print(if orErr(false) is Error then "err" else "val")
+print(match dec
+  is Error => "decode-err"
+  else => "decoded")
+"#, &[("LIN_VERIFY_STATIC_IS", "1")]);
+    assert_eq!(
+        out,
+        vec!["err", "other", "int", "kind-a", "kind-b", "int", "has-a", "has-a", "int", "ok", "E:no", "err", "val", "decode-err"]
+    );
+}
+
+#[test]
+fn test_retry_all_fail_returns_error() {
+    let output = run(r#"import { print } from "std/io"
+import { async, await, retry } from "std/async"
+
+val z = 0
+val p = retry(() => 1 / z, 3)
+val r = await(p)
+print(r["type"])
+"#);
+    assert_eq!(output, vec!["error"]);
+}
+
+#[test]
+fn test_if_else_wrapped_inside_parens_parses_and_round_trips() {
+    // Regression: a WRAPPED (multi-line) `if/else` as the RHS of a `val`
+    // INSIDE a parenthesised closure body (`.for(... => …)`) used to fail with
+    // `unexpected token Else`. ADR-001 suppresses Indent/Dedent inside `()`, so the branch
+    // offside floor must anchor on the indentation of the LINE the `if` sits on, not on the
+    // `if` keyword's (far-right) column — else the then-branch collapses to empty and the
+    // newline `else` is orphaned. The one-line form always parsed; only the wrapped form broke.
+    let src = "\
+import { print } from \"std/io\"
+import { for } from \"std/iter\"
+val f = (raptor: AnyVal, marked: AnyVal): Null =>
+  marked.for(stopP =>
+    val transfers = if raptor[stopP] != null then
+      raptor[stopP]
+    else
+      []
+    transfers.for(t => print(t))
+  )
+val run = (): Null => f({ \"a\": [\"x\"] }, [\"a\"])
+run()
+";
+    // It must compile and run (this was the original failure).
+    assert_eq!(run(src), vec!["x"], "wrapped if/else inside .for(...) should run");
+
+    // And the formatter must round-trip it: `fmt()` panics on a parse error, so if the
+    // formatted output were unparseable (the bug that corrupted raptor.lin), this fails.
+    let out = fmt(src);
+    assert_eq!(out, fmt(&out), "wrapped if/else inside parens not idempotent:\n{}", out);
+}
+
+#[test]
+fn test_nested_if_else_if_in_parens_outer_else_attaches_to_outer_if() {
+    // Regression: a nested `if … else if …` chain inside a parenthesised lambda body
+    // (`.for(... => …)`, where ADR-001 suppresses Indent/Dedent) used to mis-attach the OUTER
+    // `else if` to the nearest INNER `if`, making it DEAD whenever the inner condition path was
+    // not taken. With no Dedent to close the inner `if`, the `else` was bound greedily; the fix
+    // is an offside guard — an `else` whose line-start column is left of the chain's `if` belongs
+    // to the ENCLOSING `if`, so it is left for the outer parser. (This silently produced 0
+    // journeys in the RAPTOR scanRoutes port: boarding's outer `else if prevArrival != 0` never
+    // ran, so setTrip never fired.)
+    let src = "\
+import { print } from \"std/io\"
+import { for, range } from \"std/iter\"
+val go = (): Null =>
+  range(0, 2).for(i =>
+    var t = false
+    if t then
+      print(\"then\")
+      if i == 0 then
+        print(\"inner-then\")
+      else if i == 1 then
+        print(\"inner-elseif\")
+    else if i == 0 then
+      print(\"outer-elseif\")
+  )
+go()
+";
+    // `t` is always false, so neither the outer `then` nor the inner chain runs; only the OUTER
+    // `else if i == 0` may fire — exactly once, for i == 0. Before the fix this printed nothing.
+    assert_eq!(
+        run(src),
+        vec!["outer-elseif"],
+        "outer else-if inside .for(...) must attach to the outer if, not the inner one"
+    );
+
+    // The formatter must also round-trip the structure without changing meaning.
+    let out = fmt(src);
+    assert_eq!(out, fmt(&out), "nested else-if inside parens not idempotent:\n{}", out);
+}
+
+#[test]
+fn test_bitwise_basic_ops() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString(5 & 3))
+print(toString(5 | 2))
+print(toString(5 ^ 1))
+print(toString(1 << 4))
+print(toString(256 >> 2))
+print(toString(~0))
+"#);
+    assert_eq!(output, vec!["1", "7", "4", "16", "64", "-1"]);
+}
+
+#[test]
+fn test_bitwise_precedence() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+// & binds tighter than |  =>  1 | (2 & 3) == 1 | 2 == 3
+print(toString(1 | 2 & 3))
+// shift looser than +  =>  (1 + 1) << 2 == 8
+print(toString(1 + 1 << 2))
+// hex masking
+print(toString(0xFF & 0x0F))
+"#);
+    assert_eq!(output, vec!["3", "8", "15"]);
+}
+
+#[test]
+fn test_bitwise_nal_masking() {
+    // The NAL-type extraction example from spec §27.2.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val header = 0x67
+print(toString(header & 0x1F))
+"#);
+    assert_eq!(output, vec!["7"]);
+}
+
+#[test]
+fn test_bitwise_boxed_operands() {
+    // Bitwise ops on reduce-lambda params, which arrive boxed (TypeVar). The boxed
+    // operand must be unboxed before the LLVM int op — regression for a panic where
+    // `.into_int_value()` was called on a pointer value.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { reduce } from "std/iter"
+
+print(toString([1, 2, 4, 8].reduce(0, (acc, x) => acc | x)))
+print(toString([15, 7, 3].reduce(255, (acc, x) => acc & x)))
+print(toString([1, 2, 3].reduce(1, (acc, x) => acc << x)))
+"#);
+    assert_eq!(output, vec!["15", "3", "64"]);
+}
+
+#[test]
+fn test_bitwise_boxed_projection_operand() {
+    // Regression: a bitwise op whose operand is a boxed-AnyVal projection (`bytes[i]` out of a
+    // AnyVal array), used in a recursive call argument, must unbox the operand before the LLVM
+    // integer op. Previously only Add/Sub/Mul/Div/Mod unboxed union operands; bitwise ops did
+    // not, so the boxed `TaggedVal*` reached codegen as an int operand → codegen type-mismatch
+    // crash. A recursive XOR checksum exercises exactly this path.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+val checksum = (bytes: AnyVal, i: Int32, acc: Int32): Int32 =>
+  if i >= length(bytes) then acc
+  else checksum(bytes, i + 1, acc ^ bytes[i])
+
+print(toString(checksum([1, 2, 3], 0, 0)))
+print(toString(checksum([255, 1, 2], 0, 0)))
+"#);
+    // 1^2^3 = 0 ; 255^1^2 = 252
+    assert_eq!(output, vec!["0", "252"]);
+}
+
+#[test]
+fn test_bitwise_xor_precedence() {
+    // `^` binds between `&` and `|`:  1 | 6 ^ 3 & 2  ==  1 | (6 ^ (3 & 2))  ==  1 | (6 ^ 2)  ==  1 | 4  ==  5
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString(1 | 6 ^ 3 & 2))
+"#);
+    assert_eq!(output, vec!["5"]);
+}
+
+#[test]
+fn test_bitwise_float_operand_rejected() {
+    // A floating-point operand to a bitwise operator is a compile-time type error.
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val x = 3.0 & 1
+print(toString(x))
+"#);
+    assert!(
+        err.contains("requires integer operand"),
+        "expected a bitwise integer-operand type error, got:\n{}",
+        err
+    );
+}
+
+#[test]
+fn test_to_uint8_narrowing() {
+    // std/number toUInt8 truncates a wider integer to a byte (two's-complement / `as`).
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { toUInt8 } from "std/number"
+
+val v: UInt32 = 0x11223344
+print(toString(toUInt8((v >> 24) & 0xFF)))   // 17 (0x11)
+print(toString(toUInt8(0x1FF)))               // 255 (truncated)
+print(toString(toUInt8(256)))                 // 0 (wraps)
+"#);
+    assert_eq!(out, vec!["17", "255", "0"]);
+}
+
+#[test]
+fn test_unsigned_int_display() {
+    // Boxed unsigned integers must display as unsigned, even when their value would be a
+    // negative bit pattern if read signed (u32 >= 2^31, u64 >= 2^63). Regression for the
+    // "prints -1 instead of 4294967295" bug.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt32 = 4294967295
+val b: UInt32 = 2864434397
+val c: UInt8 = 255
+val d: UInt16 = 65535
+val e: UInt64 = 18446744073709551615
+
+print(toString(a))   // 4294967295
+print(toString(b))   // 2864434397
+print(toString(c))   // 255
+print(toString(d))   // 65535
+print(toString(e))   // 18446744073709551615
+"#);
+    assert_eq!(out, vec![
+        "4294967295",
+        "2864434397",
+        "255",
+        "65535",
+        "18446744073709551615",
+    ]);
+}
+
+#[test]
+fn test_unsigned_int_cross_compare() {
+    // A boxed UInt32 (now stored as TAG_INT64) still compares correctly against a boxed Int32,
+    // both for equality and ordering of large values.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val x: UInt32 = 5
+val y: Int32 = 5
+print(toString(x == y))   // true
+
+val big: UInt32 = 4000000000
+val one: Int32 = 1
+print(toString(big > one))   // true
+"#);
+    assert_eq!(out, vec!["true", "true"]);
+}
+
+#[test]
+fn test_unsigned_int_arithmetic_roundtrip() {
+    // Boxing then using a UInt32 in arithmetic preserves the high-bit value.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt32 = 4294967290
+val b: UInt32 = a + 3
+print(toString(b))   // 4294967293
+"#);
+    assert_eq!(out, vec!["4294967293"]);
+}
+
+#[test]
+fn test_match_binding_pattern_matches_and_unboxes() {
+    // Two bugs in `is <binding>` match arms:
+    // (1) the binding was bound to the BOXED scrutinee pointer, so a concrete binding
+    //     (`is n` where n: Int32) used in a guard reinterpreted the pointer as the scalar
+    //     (`ptrtoint`) — `when n > 5` compared a heap address (always true).
+    // (2) the binding pattern was lowered as a type-CHECK (IsType against the binding's
+    //     declared type), so `match req["path"] is p when ...` never matched a concrete
+    //     value inside an AnyVal scrutinee. A binding is a named catch-all: it always matches.
+    let out = run(r#"import { print } from "std/io"
+val f = (x: Int32): String =>
+  match x
+    is n when n > 5 => "big"
+    is m when m > 0 => "pos"
+    else => "other"
+print(f(10))
+print(f(3))
+print(f(0 - 1))
+"#);
+    assert_eq!(out, vec!["big", "pos", "other"]);
+
+    // A binding over an AnyVal scrutinee mixed with a literal arm: the binding must match
+    // unconditionally (it was lowered as a type-check that failed for a concrete value
+    // inside an AnyVal scrutinee, so the literal-or-else path was taken instead).
+    // `examples/web-server/router.test.lin` exercises the full guarded router shape.
+    let out = run(r#"import { print } from "std/io"
+val classify = (req: AnyVal): String =>
+  match req["kind"]
+    is "a" => "is-a"
+    is other => "bound-other"
+print(classify({ "kind": "a" }))
+print(classify({ "kind": "z" }))
+"#);
+    assert_eq!(out, vec!["is-a", "bound-other"]);
+}
+
+#[test]
+fn test_void_function_body_may_end_in_assignment() {
+    // A `: Null` (void) function's body value is DISCARDED, so it may now END in an assignment
+    // expression (value-typed per spec §8) without an artificial `; null` tail. This is the
+    // `addPair`-style multimap accumulator from `std/encoding`'s query parser. The heap (`String[]`)
+    // value the assignment produces must be RELEASED at scope exit (void functions `Return(None)`),
+    // not leaked — the ASan CI leg and the constant-RSS check guard that; here we assert behaviour.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+
+val addPair = (m: { String: String[] }, k: String, v: String): Null =>
+  val cur = m[k]
+  if cur == null then
+    val fresh: String[] = [v]
+    m[k] = fresh
+  else
+    push(cur, v)
+
+var m: { String: String[] } = {}
+addPair(m, "a", "x")
+addPair(m, "a", "y")
+addPair(m, "b", "z")
+print(toString(length(m["a"])))
+print(toString(length(m["b"])))
+"#);
+    assert_eq!(out, vec!["2", "1"]);
+}
+
+// Regression: `==` against a boxed-key projection operand was ORDER-DEPENDENT. Inside a
+// for/map callback, `m[k]` (with `k` the boxed callback param) is a boxed-AnyVal projection,
+// not a raw value. `compile_eq` dispatched on the static operand type and called
+// `lin_string_eq`/etc. expecting a raw pointer, so it misread the box: `m[k] == "abc"` was
+// true but `"abc" == m[k]` was FALSE. The fix routes BOTH orderings through the tagged
+// runtime ops (lin_tagged_eq) when either operand is a boxed union, boxing the concrete
+// side — so the comparison is symmetric. This silently broke `schema[k]["type"] == "string"`
+// validation.
+#[test]
+fn eq_boxed_key_projection_is_order_symmetric() {
+    // String: boxed-key projection vs literal, both orderings.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for } from "std/iter"
+val m = { "host": "abc" }
+["host"].for(k =>
+  print(toString(m[k] == "abc"))
+  print(toString("abc" == m[k]))
+  print(toString(m[k] == "nope"))
+  print(toString("nope" == m[k]))
+)
+"#);
+    assert_eq!(out, vec!["true", "true", "false", "false"]);
+
+    // Int: boxed-key projection vs literal, both orderings.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for } from "std/iter"
+val m = { "n": 42 }
+["n"].for(k =>
+  print(toString(m[k] == 42))
+  print(toString(42 == m[k]))
+  print(toString(m[k] == 7))
+  print(toString(7 == m[k]))
+)
+"#);
+    assert_eq!(out, vec!["true", "true", "false", "false"]);
+
+    // Nested projection-in-closure config-validation shape: sch[k]["type"] == "string"
+    // compared both orderings (and `!=`).
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for } from "std/iter"
+val sch = { "host": { "type": "string" }, "port": { "type": "number" } }
+["host", "port"].for(k =>
+  print(toString(sch[k]["type"] == "string"))
+  print(toString("string" == sch[k]["type"]))
+  print(toString(sch[k]["type"] != "string"))
+)
+"#);
+    assert_eq!(out, vec!["true", "true", "false", "false", "false", "true"]);
+}
+
+#[test]
+fn test_keys_rejects_scalar_argument() {
+    // `keys`/`values`/`entries` take `{ String: AnyVal } | {}`, so a scalar argument is a
+    // compile error (closing the old `keys(obj: AnyVal)` hole where `keys(1)` type-checked).
+    let err = run_expect_err(r#"import { keys } from "std/object"
+import { print } from "std/io"
+val r = keys(1)
+print("${r}")
+"#);
+    assert!(
+        err.contains("Int32") || err.contains("String") || err.to_lowercase().contains("expected"),
+        "expected a type error rejecting a scalar to keys, got:\n{}",
+        err
+    );
+}
+
+#[test]
+fn test_is_narrowing_still_works() {
+    // is-narrowing of an AnyVal value into a concrete branch still compiles + runs.
+    let out = run(r#"import { print } from "std/io"
+val pick = (j: AnyVal): String =>
+  if j is String then j else "not-a-string"
+print(pick("hi"))
+print(pick(42))
+"#);
+    assert_eq!(out, vec!["hi", "not-a-string"]);
+}
+
+// ── `T | Null` complement narrowing on a null-test guard (== null / != null / is Null) ──
+// Before this change all four forms FAILED to type-check: the branch that excludes Null still
+// saw `v: Int32 | Null`, so a function declared `: Int32` rejected with
+// "Function body has type Int32 | Null, declared return type is Int32".
+
+#[test]
+fn test_null_narrow_guard_forms() {
+    // Consolidated `T | Null` complement narrowing on a null-test guard (4 former one-build tests
+    // → one program). Each form excludes Null in the branch a function declared `: Int32` returns
+    // from; before the change all four FAILED to type-check ("body has type Int32 | Null").
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+// (a) `if v == null then 0 else v` — Null excluded in ELSE.
+val eqElse = (v: Int32 | Null): Int32 =>
+  if v == null then 0 else v
+// (b) `if v is Null then 0 else v` — Null excluded in ELSE.
+val isElse = (v: Int32 | Null): Int32 =>
+  if v is Null then 0 else v
+// (c) `match v / is Null => 0 / else => v` — else arm narrows v to Int32.
+val matchElse = (v: Int32 | Null): Int32 =>
+  match v
+    is Null => 0
+    else => v
+// (d) `if v != null then v else 0` — POSITIVE guard: Null excluded in THEN.
+val neqThen = (v: Int32 | Null): Int32 =>
+  if v != null then v else 0
+print(eqElse(7).toString())
+print(eqElse(null).toString())
+print(isElse(7).toString())
+print(isElse(null).toString())
+print(matchElse(7).toString())
+print(matchElse(null).toString())
+print(neqThen(7).toString())
+print(neqThen(null).toString())
+"#);
+    assert_eq!(out, vec!["7", "0", "7", "0", "7", "0", "7", "0"]);
+}
+
+// ── Generalized complement narrowing: ANY guard-free `is X` arm subtracts `X` from the union in
+// the branch that excluded it (not just `is Null`). The motivating category is `T | Error`. ──
+
+#[test]
+fn test_complement_narrow_forms() {
+    // Consolidated generalized complement narrowing (5 former one-build tests → one program; each
+    // case keeps a uniquely-named function and its assertions in order). ANY guard-free `is X` arm
+    // subtracts `X` from the union in the branch that excluded it (not just `is Null`).
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+// match_error_else: `match r / is Error => fallback / else => r` narrows the else arm to bare
+// `String`, even though `Error` is the STRUCTURAL alias { "type", "message" }, not a named member.
+val unwrapMatch = (r: String | Error): String =>
+  match r
+    is Error => "fallback"
+    else => r
+print(unwrapMatch("hello"))
+print(unwrapMatch({ "type": "error", "message": "boom" }))
+
+// if_error_else: if-form of the Error case narrows the else branch (Error excluded) to `String`.
+val unwrapIf = (r: String | Error): String =>
+  if r is Error then "fallback" else r
+print(unwrapIf("hi"))
+print(unwrapIf({ "type": "error", "message": "bad" }))
+
+// match_nonerror_member: `Int32 | String` minus the `is Int32` arm = `String` in the else arm.
+val pickStr = (v: Int32 | String): String =>
+  match v
+    is Int32 => "was int"
+    else => v
+print(pickStr(42))
+print(pickStr("plain"))
+
+// three_member_minus_two: two guard-free `is` arms subtract BOTH tested types, leaving `String`.
+val classify = (v: Int32 | String | Boolean): String =>
+  match v
+    is Boolean => "bool"
+    is Int32 => "int"
+    else => v
+print(classify(true))
+print(classify(7))
+print(classify("hi"))
+
+// guard_does_not_exclude (SOUNDNESS): a `when`-guarded `is` arm does NOT guarantee exclusion, so
+// it must NOT contribute to the complement. The only Int32-testing arm here is guarded, so the
+// `else` can still be reached with an Int32 (guard false) — it must STAY `Int32 | String`, NOT
+// narrow to `String`. Proven by declaring the return `Int32 | String` and flowing an unnarrowed
+// Int32 through `else`.
+val guarded = (v: Int32 | String): Int32 | String =>
+  match v
+    is Int32 when v > 100 => "big"
+    else => v
+print(guarded(5).toString())
+print(guarded("hi").toString())
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "hello", "fallback",  // match_error_else
+            "hi", "fallback",     // if_error_else
+            "was int", "plain",   // match_nonerror_member
+            "bool", "int", "hi",  // three_member_minus_two
+            "5", "hi",            // guard_does_not_exclude
+        ]
+    );
+}
+
+#[test]
+fn test_is_person_first_arm_no_longer_faults() {
+    // Regression (ADR-029): with required-field checking, `is Person` as the FIRST arm no longer
+    // swallows a decode-error object — the ADR-028 ordering footgun is gone. A decode failure
+    // (which lacks name/age) falls through to the Error arm instead of faulting on r["name"].
+    let out = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Person = { "name": String, "age": Int32 }
+val describe = (r: Person | Error): Null =>
+  match r
+    is Person => print("ok:${r["name"]}")
+    is Error => print("err")
+val main = (): Null =>
+  describe(Person.fromJson({ "name": "Ada", "age": 36 }))
+  describe(Person.fromJson({ "name": "Bob", "age": "old" }))
+main()
+"#);
+    assert_eq!(out, vec!["ok:Ada", "err"]);
+}
+
+#[test]
+fn test_is_error_still_discriminates_after_deep() {
+    // ADR-029 regression: `is Error` (a value-constrained object pattern, NOT TypeCheckDeep) is
+    // untouched and still discriminates a decode failure from a decoded value, in either arm order.
+    let out = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Person = { "name": String, "age": Int32 }
+val describe = (r: Person | Error): Null =>
+  match r
+    is Error => print("err")
+    is Person => print("ok:${r["name"]}")
+val main = (): Null =>
+  describe(Person.fromJson({ "name": "Ada", "age": 36 }))
+  describe(Person.fromJson({ "name": "Bob", "age": "old" }))
+main()
+"#);
+    assert_eq!(out, vec!["ok:Ada", "err"]);
+}
+
+#[test]
+fn test_intermediate_alloc_user_annotation_is_respected() {
+    // A user-annotated intermediate binding (`val result: AnyVal[] = lin_array_allocate(n)`)
+    // must NOT be re-pinned by the refinement — the explicit annotation wins, so the
+    // binding stays tagged and the program is correct under the tagged accessor it uses.
+    // Guards the `type_ann.is_some()` bail in intermediate_array_allocate_binding.
+    let out = run(r#"import { length } from "std/array"
+import { for as afor } from "std/iter"
+import { print } from "std/io"
+import { toString } from "std/string"
+val mymap = <T>(arr: T[]): AnyVal[] =>
+  val n = length(arr)
+  val result: AnyVal[] = lin_array_allocate(n)
+  var i = 0
+  arr.afor(x =>
+    result[i] = x
+    i = i + 1
+  )
+  result
+val ys: AnyVal[] = mymap([7, 8, 9])
+print(toString(length(ys)))
+print(toString(ys[0]))
+"#);
+    assert_eq!(out, vec!["3", "7"]);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_print_broken_pipe_exits_cleanly() {
+    // A Lin program that prints a lot, piped into a reader that closes early (`head -1`), must
+    // NOT panic across the `extern "C"` boundary in `lin_print` (a `writeln!(..).unwrap()` on
+    // EPIPE used to abort the process). We assert the Lin process terminates without an abort
+    // signal (SIGABRT/SIGSEGV) and emits no Rust panic message.
+    use std::os::unix::process::ExitStatusExt;
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_pipe_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_pipe_{}", id));
+
+    fs::write(
+        &src_path,
+        r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+range(0, 1000000).for(i => print("line ${i}"))
+"#,
+    )
+    .unwrap();
+
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(
+        compile.status.success(),
+        "compilation failed:\nstderr: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    // Spawn the Lin program with piped stdout, feed it into `head -1`, then drop the reader so
+    // the pipe closes while the Lin process is still trying to print.
+    let mut producer = Command::new(&bin_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn lin producer");
+
+    let producer_stdout = producer.stdout.take().unwrap();
+    let head = Command::new("head")
+        .arg("-1")
+        .stdin(Stdio::from(producer_stdout))
+        .stdout(Stdio::null())
+        .output()
+        .expect("failed to run head");
+    assert!(head.status.success(), "head should succeed");
+
+    let out = producer.wait_with_output().expect("failed to wait on producer");
+    let _ = fs::remove_file(&bin_path);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    // Must not have been killed by an abort/segv signal (a panic-across-FFI aborts with SIGABRT).
+    if let Some(sig) = out.status.signal() {
+        assert!(
+            sig != libc_sigabrt() && sig != 11,
+            "lin process died from signal {} (abort/segv) on broken pipe:\nstderr: {}",
+            sig,
+            stderr
+        );
+    }
+    // And no Rust panic should have leaked to stderr.
+    assert!(
+        !stderr.contains("panicked") && !stderr.contains("BrokenPipe"),
+        "lin process panicked on broken pipe:\nstderr: {}",
+        stderr
+    );
+}
+
+#[test]
+fn test_coalesce_short_circuits_rhs() {
+    // The RHS is only evaluated when the left is Null. A side-effecting default function must
+    // NOT run when the left is non-null, and MUST run (exactly once) when it is null.
+    let output = run(r#"import { print } from "std/io"
+
+val sideEffect = (label: String): Int32 =>
+  print("evaluated ${label}")
+  -1
+
+val nonNull: Int32 | Null = 5
+val nullVal: Int32 | Null = null
+
+print("${nonNull ?? sideEffect("A")}")
+print("${nullVal ?? sideEffect("B")}")
+"#);
+    // "A" never printed (left non-null); "B" printed once before its result is used.
+    assert_eq!(output, vec!["5", "evaluated B", "-1"]);
+}
+
+#[test]
+fn test_coalesce_chaining() {
+    // `x ?? y ?? z` is left-associative. First-wins and fall-through-to-last.
+    let output = run(r#"import { print } from "std/io"
+
+val a: Int32 | Null = null
+val b: Int32 | Null = null
+val c: Int32 | Null = 3
+
+val firstWins: Int32 | Null = 1
+print("${firstWins ?? b ?? 7}")
+print("${a ?? c ?? 7}")
+print("${a ?? b ?? 7}")
+"#);
+    assert_eq!(output, vec!["1", "3", "7"]);
+}
+
+#[test]
+fn test_coalesce_error_passes_through() {
+    // Left of type `T | Null | Error` holding an Error value: `??` yields the Error, NOT the
+    // default. Lin's value-based error convention stays explicit.
+    let output = run(r#"import { print } from "std/io"
+type Trip = { "id": Int32 }
+
+val lookup = (k: String): Trip | Null | Error =>
+  if k == "bad" then { "type": "error", "message": "nope" }
+  else if k == "miss" then null
+  else { "id": 42 }
+
+val onError = lookup("bad") ?? { "id": 0 }
+match onError
+  is Error => print("error: ${onError["message"]}")
+  has { id } => print("value: ${id}")
+  else => print("other")
+
+val onMiss = lookup("miss") ?? { "id": 0 }
+match onMiss
+  is Error => print("error")
+  has { id } => print("default: ${id}")
+  else => print("other")
+"#);
+    assert_eq!(output, vec!["error: nope", "default: 0"]);
+}
+
+#[test]
+fn test_coalesce_continuation_line() {
+    // The RHS may sit on a continuation line, mirroring `||`/`&&` (ADR-001).
+    let output = run(r#"import { print } from "std/io"
+val a: Int32 | Null = null
+val r = a
+  ?? 42
+print("${r}")
+"#);
+    assert_eq!(output, vec!["42"]);
+}
+
+#[test]
+fn test_coalesce_precedence_below_equality() {
+    // `a ?? b == c` groups as `a ?? (b == c)` (`??` is the lowest binary rung, like JS).
+    let output = run(r#"import { print } from "std/io"
+val a: Boolean | Null = null
+val r = a ?? 1 == 1
+print("${r}")
+"#);
+    // a is null → result is `1 == 1` → true. (If `??` bound tighter than `==`, this would be a
+    // type error comparing a Boolean to an Int32.)
+    assert_eq!(output, vec!["true"]);
+}
+
+#[test]
+fn test_coalesce_parenthesized_logical_rhs() {
+    // `a ?? (b || c)` is legal (the logical op is parenthesised) and runs.
+    let output = run(r#"import { print } from "std/io"
+val y: Boolean | Null = null
+val z = y ?? (false || true)
+print("${z}")
+"#);
+    assert_eq!(output, vec!["true"]);
+}
+
+#[test]
+fn test_coalesce_never_null_left_is_compile_error() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val x = 5 ?? 1
+print("${x}")
+"#);
+    assert!(
+        err.contains("never null"),
+        "expected never-null diagnostic, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_coalesce_unparenthesized_mix_or_is_parse_error() {
+    // `a || b ?? c` — left operand mixes `||` with `??` unparenthesised.
+    let err = run_expect_err(r#"val x = true || false ?? false
+"#);
+    assert!(
+        err.contains("cannot mix") && err.contains("??"),
+        "expected mixing diagnostic, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_coalesce_unparenthesized_mix_rhs_is_parse_error() {
+    // `a ?? b || c` — right operand mixes `??` with `||` unparenthesised.
+    let err = run_expect_err(r#"val y: Boolean | Null = null
+val x = y ?? false || true
+"#);
+    assert!(
+        err.contains("cannot mix") && err.contains("??"),
+        "expected mixing diagnostic, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_coalesce_mismatched_default_still_unions() {
+    // When the RHS default is genuinely a different type, `??` still produces a union result
+    // (the documented `stripped | D` behaviour is preserved — no regression).
+    // ADR-026: the present-key read is sourced from a function-PARAM map (`use`), so it stays the
+    // nullable map-read `Int32 | Null` and the mismatched `?? "fallback"` is a live union — an
+    // assign-then-coalesce of the SAME key would narrow to non-null `Int32` and make the default
+    // dead. The absent-key coalesce (`"missing"`) is unaffected either way.
+    let output = run(r#"import { print } from "std/io"
+
+val use = (m: { String: Int32 }) =>
+  val r = m["x"] ?? "fallback"
+  val s = m["missing"] ?? "fallback"
+  match r
+    is String => print("string: ${r}")
+    is Int32 => print("int: ${r}")
+    else => print("other")
+  match s
+    is String => print("string: ${s}")
+    is Int32 => print("int: ${s}")
+    else => print("other")
+var m: { String: Int32 } = {}
+m["x"] = 7
+use(m)
+"#);
+    assert_eq!(output, vec!["int: 7", "string: fallback"]);
+}
+
+/// #931: a nested mismatch header is always followed by a concrete leaf explanation.
+#[test]
+fn test_check_nested_leaf_mismatch_has_explanation() {
+    let (ok, output) = check_source(
+        r#"import { map } from "std/iter"
+val xs: Int32[] = [1]
+val f = (g: (Int32) => String[]): Int32 => 1
+val r = f((x: Int32) => "a")
+"#,
+    );
+    assert!(!ok, "expected type error");
+    assert!(
+        output.contains("expected an array (`String[]`), found `String`"),
+        "got:\n{output}"
+    );
+    assert!(!output.contains("flatMap's callback"), "hint must be flatMap-only, got:\n{output}");
+}
+
+/// A simple scalar-vs-scalar mismatch must NOT produce a drill-down (message stays byte-identical).
+#[test]
+fn test_check_no_drill_down_scalar_mismatch() {
+    let (ok, output) = check_source(
+        r#"import { trim } from "std/string"
+val x = trim(42)
+"#,
+    );
+    assert!(!ok, "expected type error");
+    // The ↳ character must NOT appear for a plain scalar mismatch.
+    assert!(
+        !output.contains("\u{21b3}"),
+        "unexpected drill-down for scalar mismatch, got:\n{}",
+        output
+    );
+}
+
+/// Passing a bare function to a data-typed `AnyVal` param is now a compile-time type error.
+#[test]
+fn test_function_as_anyval_param_is_type_error() {
+    let (ok, output) = check_source(r#"
+val acceptsData = (x: AnyVal): Null => null
+acceptsData(n => n + 1)
+"#);
+    assert!(
+        !ok,
+        "Expected a type error for passing a lambda to AnyVal param, got Ok"
+    );
+    // The error should mention the argument type is a function.
+    assert!(
+        output.contains("Argument") || output.contains("argument"),
+        "Expected argument error in output, got:\n{}",
+        output
+    );
+}
+
+// ── ADR-016: inner-scope shadowing is a hard error ──────────────────────────
+
+/// A nested `val` that reuses an outer `val` name is a compile-time error.
+#[test]
+fn test_shadowing_nested_val_is_rejected() {
+    // `y` is bound in the outer scope; the inner lambda tries to rebind it.
+    let (ok, output) = check_source(
+        r#"import { print } from "std/io"
+val y = 1
+val f = (): Int32 =>
+  val y = 2
+  y
+print("${f()}")
+"#,
+    );
+    assert!(
+        !ok,
+        "expected shadowing to be rejected, but it compiled:\n{}",
+        output
+    );
+    assert!(
+        output.contains("shadows a binding from an enclosing scope"),
+        "expected the shadowing diagnostic, got:\n{}",
+        output
+    );
+}
+
+/// A `val` in the same scope that binds a name already bound at that scope level is still
+/// accepted (same-scope redefinition is not shadowing — it is sequencing in the same block).
+#[test]
+fn test_shadowing_same_scope_reuse_accepted() {
+    // Both `val n` bindings are in the *same* block scope; the second is a sequenced rebind,
+    // not an inner-scope shadow.
+    let (ok, output) = check_source(
+        r#"import { print } from "std/io"
+val f = (): Int32 =>
+  val n = 1
+  val n = 2
+  n
+print("${f()}")
+"#,
+    );
+    // Same-scope rebind is currently accepted (not a shadowing error). If the language later
+    // disallows it this test should be updated to assert !ok.
+    assert!(
+        ok,
+        "expected same-scope rebind to be accepted (not a shadowing error), got:\n{}",
+        output
+    );
+}
+
+#[test]
+fn test_utility_pick_bad_key_errors() {
+    // Pick with a key that is not a field of T must be a compile error naming the bad key.
+    let err = run_expect_err(r#"import { print } from "std/io"
+
+type User = { "id": Int32, "name": String }
+type Bad = Pick<User, "naem">
+
+print("unreachable")
+"#);
+    assert!(err.contains("naem"), "expected error to name bad key, got: {}", err);
+}
+
+/// Regression: flow-narrowing a `var` binding (e.g. `var x: Int32|Null`) inside an `if x != null`
+/// guard used to flip the binding to immutable, so `x = 5` inside the narrowed branch errored with
+/// "Cannot assign to immutable binding". The narrowed shadow now preserves the `var` mutability.
+#[test]
+fn test_narrowed_var_is_still_assignable() {
+    // Basic repro: assign through a narrowed var.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val main = () =>
+  var x: Int32 | Null = null
+  if x != null then
+    x = 5
+  print(toString(x))
+main()
+"#);
+    assert_eq!(output, vec!["null"]);
+
+    // After assignment inside a narrowing scope, the stale refinement is invalidated:
+    // a subsequent `val y: Int32 = x` must fail because `x` is back to `Int32 | Null`.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val main = () =>
+  var x: Int32 | Null = 42
+  if x != null then
+    x = null
+    val y: Int32 = x
+  x
+main()
+"#);
+    assert!(err.contains("Int32 | Null") || err.contains("Null"), "expected type error after assignment invalidates narrowing, got: {}", err);
+}
+
+/// Regression: assigning through a narrowed var in a loop must converge correctly at runtime.
+#[test]
+fn test_narrowed_var_assign_in_loop() {
+    let output = run(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+
+val main = () =>
+  var best: Int32 | Null = null
+  range(0, 5).for(i =>
+    if best == null || i < best then
+      best = i
+  )
+  print(toString(best))
+main()
+"#);
+    assert_eq!(output, vec!["0"]);
+}
+
+// ── Compound boolean-condition narrowing (`||`, `&&`, `!`) ──────────────────────────────────────
+// Before this change, flow-narrowing only applied to ATOMIC conditions (`x != null`,
+// `x == null`, `x is T`). Compound connectives (`||`, `&&`, `!`) now decompose into branch facts
+// using Boolean algebra:
+//   `A || B` else-branch → facts of (A-false) AND (B-false) (De Morgan: ¬A ∧ ¬B)
+//   `A && B` then-branch → facts of (A-true)  AND (B-true)
+//   `!A`                 → swap A's then/else facts
+
+#[test]
+fn test_compound_or_else_branch_narrows_non_null() {
+    // `if x == null || x > 5 then 0 else x` — else-branch: both `x == null` (false) and
+    // `x > 5` (false) → `x` is non-null in the else branch.
+    // Before this fix this failed: "Function body has type Int32 | Null".
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (x: Int32 | Null): Int32 =>
+  if x == null || x > 5 then 0 else x
+print(toString(f(null)))
+print(toString(f(3)))
+print(toString(f(10)))
+"#);
+    assert_eq!(out, vec!["0", "3", "0"]);
+}
+
+#[test]
+fn test_compound_and_then_branch_narrows_non_null() {
+    // `if x != null && x > 5 then x else 0` — then-branch: both `x != null` (true) and
+    // `x > 5` (true) → `x` is non-null in the then branch.
+    // Before this fix this failed: "Function body has type Int32 | Null".
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val g = (x: Int32 | Null): Int32 =>
+  if x != null && x > 5 then x else 0
+print(toString(g(null)))
+print(toString(g(3)))
+print(toString(g(10)))
+"#);
+    assert_eq!(out, vec!["0", "0", "10"]);
+}
+
+#[test]
+fn test_compound_not_negation_narrows_is_type() {
+    // `!(v is Int32)` — else-branch (condition false) means `v is Int32` was true → v: Int32.
+    // Also: `v is Int32 && v > 0` — then-branch knows v: Int32.
+    // Before this fix both failed to type-check.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type U = Int32 | String
+val h1 = (v: U): Int32 =>
+  if !(v is Int32) then 0 else v
+val h2 = (v: U): Int32 =>
+  if v is Int32 && v > 0 then v else 0
+print(toString(h1(42)))
+print(toString(h1("hello")))
+print(toString(h2(10)))
+print(toString(h2(0 - 5)))
+"#);
+    assert_eq!(out, vec!["42", "0", "10", "0"]);
+}
+
+#[test]
+fn test_or_right_operand_narrows_into_call_arg() {
+    // `x == null || isBefore(x, stop)` — the right side of `||` is reached only when `x != null`,
+    // so `x` must be narrowed to String inside the call argument. Before this fix the checker
+    // rejected the call with "Argument 1 has type String | Null, expected String".
+    let out = run(r#"import { print } from "std/io"
+val isBefore = (a: String, b: String): Boolean => a < b
+val pick = (cur: String | Null, stop: String): String =>
+  if cur == null || isBefore(cur, stop) then stop else cur
+print(pick(null, "x"))
+print(pick("a", "b"))
+print(pick("z", "b"))
+"#);
+    assert_eq!(out, vec!["x", "b", "z"]);
+}
+
+#[test]
+fn test_or_right_operand_narrows_into_negated_call_arg() {
+    // `x == null || !isBefore(x, stop)` — the `!` wraps the call; `x` must still be narrowed
+    // to String when the call argument is checked. Before this fix the checker rejected this too.
+    let out = run(r#"import { print } from "std/io"
+val isBefore = (a: String, b: String): Boolean => a < b
+val pick = (cur: String | Null, stop: String): String =>
+  if cur == null || !isBefore(cur, stop) then stop else cur
+print(pick(null, "x"))
+print(pick("z", "b"))
+print(pick("a", "b"))
+"#);
+    // pick(null,"x")  -> null → take stop → "x"
+    // pick("z","b")   -> !isBefore("z","b") = !("z"<"b") = true → take stop → "b"
+    // pick("a","b")   -> !isBefore("a","b") = !("a"<"b") = false → take cur → "a"
+    assert_eq!(out, vec!["x", "b", "a"]);
+}
+
+#[test]
+fn test_is_elision_no_cross_numeric_widening() {
+    // REGRESSION (CK.2 `is`/null elision): `is T` elision must mirror the runtime TAG check
+    // (`lin_get_tag`), NOT assignment-compatibility. `is_compatible` returns true for numeric
+    // *widening* (Int32 -> Int64/Float64), but an `Int32` value carries TAG_INT32, so
+    // `(x: Int32) is Int64` is FALSE at runtime. An earlier version of the elision used
+    // `is_compatible` and folded it to `true` (the full suite still passed — the unsound path had
+    // no test). The fix requires exact tag identity in `definitely_is_tag`. The legitimate
+    // same-type elision (`a is Int32`) and genuine union narrowing must still behave correctly.
+    let out = run(r#"
+import { print } from "std/io"
+val a: Int32 = 5
+print(if a is Int32 then "a:yes" else "a:no")
+print(if a is Int64 then "a:is64" else "a:not64")
+print(if a is Float64 then "a:isf" else "a:notf")
+val b: Int32 | Null = 7
+print(if b is Int32 then "b:int" else "b:other")
+val c: Int32 | Null = null
+print(if c is Int32 then "c:int" else "c:other")
+"#);
+    assert_eq!(out, vec!["a:yes", "a:not64", "a:notf", "b:int", "c:other"]);
+}
+
+// Regression (perf/loopvar-stack-promote): scalar `var` cells (`Int32`/`Bool`) captured only by
+// an inlined `while` body (no `MakeClosure`) must be stack-promoted (entry-block `alloca`) even
+// when the `MakeCell` instruction lands in a NON-entry block (e.g. after an RC-release
+// continuation block). Previously, `escape::analyze_cells` required a `FreeCell` (signal 1) as a
+// gate; `FreeCell` is only emitted for entry-block cells, so these were stuck on the heap.
+// Fix: scalar cells with no RC requirement are promoted on signal-2 alone (direct-use scan).
+//
+// Test structure:
+//   (a) Correctness — `sumDown` with 3 Int32 vars (models RAPTOR `getTrip`'s `i`/`lastFoundPosition`
+//       /`lastFound`) computes the right answer across multiple calls.
+//   (b) Stack safety — the same function called 100 k times verifies no per-call stack growth from
+//       alloca-in-loop-body (the brief's prior-bug). The alloca must be in the ENTRY block so it
+//       is allocated once per call, not once per iteration.
+//   (c) Escaping counter stays heap — a `var` returned via a closure still behaves correctly
+//       (stack-promotion must not fire when the pointer escapes into a `MakeClosure`).
+#[test]
+fn test_scalar_var_cell_stack_promote_non_entry_block() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { while } from "std/iter"
+import { range, for } from "std/iter"
+
+// (a) correctness: 3-var backwards scan, mirrors RAPTOR getTrip structure.
+// var i/lastPos/lastFound all land in a non-entry block after RC-release.
+val scan = (n: Int32): Int32 =>
+  var i = n
+  var lastPos = i
+  var lastFound: Int32 = -1
+  while(() =>
+    if i < 0 then
+      false
+    else
+      val hi = i > 50
+      if hi then lastFound = i
+      val lo = i < lastPos
+      if lo then lastPos = i
+      i = i - 1
+      true
+  )
+  lastFound
+
+print(toString(scan(100)))
+print(toString(scan(49)))
+
+// (b) stack-safety: 100k rounds with 101-iteration inner loop = 10.1M total loop steps.
+// Stack overflow would occur here if alloca were placed inside the loop body (not entry block).
+var total = 0
+range(0, 100000).for(_ =>
+  total = total + scan(100)
+)
+print(toString(total))
+
+// (c) escaping counter must stay heap-allocated — must not corrupt independent counters.
+val makeCounter = () =>
+  var count = 0
+  () =>
+    count = count + 1
+    count
+val c = makeCounter()
+val d = makeCounter()
+print(toString(c()))
+print(toString(c()))
+print(toString(d()))
+"#);
+    // scan(100) = 51 (first i > 50 found descending from 100 is 51); scan(49) = -1 (none > 50).
+    // 100k * 51 = 5100000.
+    // Counters c,d independent: c→1, c→2, d→1.
+    assert_eq!(output, vec!["51", "-1", "5100000", "1", "2", "1"]);
+}
+
+#[test]
+fn test_scalar_match_native_compare_semantics_preserved() {
+    // Native-compare correctness across the scalar families the fast path now covers: negative
+    // literals against a WIDE scrutinee (must sign-extend, not zero-extend), unsigned scrutinees
+    // (must zero-extend), floats, Boolean, and a binding arm with a guard.
+    let out = run(r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+val id = (a: Int64): Int64 => a
+val neg = (n: Int64): String =>
+  match n
+    is -1 => "minus-one"
+    is -2 => "minus-two"
+    is 0 => "zero"
+    else => "other"
+val u = (n: UInt8): Int32 =>
+  match n
+    is 250 => 1
+    is 0 => 2
+    else => 3
+val f = (x: Float64): Int32 =>
+  match x
+    is 0.5 => 1
+    is 2 => 2
+    else => 3
+val b = (v: Boolean): String =>
+  match v
+    is true => "T"
+    else => "F"
+val g = (n: Int64): String =>
+  match n
+    is 0 => "z"
+    is m when m > 10 => "big"
+    else => "small"
+print("${neg(id(-1))} ${neg(id(-2))} ${neg(id(0))} ${neg(id(5))}")
+print("${u(250).toString()}${u(0).toString()}${u(9).toString()}")
+print("${f(0.5).toString()}${f(2.0).toString()}${f(9.0).toString()}")
+print("${b(true)}${b(false)}")
+print("${g(id(0))} ${g(id(99))} ${g(id(3))}")
+"#);
+    assert_eq!(
+        out,
+        vec!["minus-one minus-two zero other", "123", "123", "TF", "z big small"]
+    );
+}
+
+#[test]
+fn test_run_rejects_a_non_suite_argument() {
+    let (ok, stderr) = run_test_human(
+        r#"import { run } from "std/test"
+
+run([1, 2])
+"#,
+    );
+    assert!(!ok);
+    assert!(stderr.contains("no matching overload"), "got:\n{}", stderr);
+}
+
+#[test]
+fn bundled_toolchain_examples_match_system_cc_output() {
+    let Some(tc) = bundled_toolchain_dir() else { return };
+    for example in ["calc", "int-lit-types", "int-map", "overloading", "report"] {
+        let main = workspace_root().join(format!("examples/{}/main.lin", example));
+        assert_bundled_matches_system(&tc, &main, &format!("example_{}", example), true);
+    }
+}
+
+#[test]
+fn forced_bundled_linker_rejects_foreign_libraries_clearly() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    // No toolchain needed: the rejection happens before the toolchain is located.
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_bundled_foreign_{}.lin", id));
+    let bin = ws.join(format!("target/lin_bundled_foreign_{}", id));
+    fs::write(
+        &src_path,
+        r#"import foreign "examples/sdl/clib/libmathlib.a"
+  val gcd: (Int32, Int32) => Int32
+import { print } from "std/io"
+print("unreachable")
+"#,
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .env("LIN_LINKER", "bundled")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&bin);
+    let msg = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    assert!(!out.status.success());
+    assert!(msg.contains("LIN_LINKER=bundled cannot be used"), "got:\n{msg}");
+    assert!(msg.contains("import foreign"), "got:\n{msg}");
+}
+
+#[test]
+fn missing_c_compiler_gives_actionable_error() {
+    // System linker forced, nothing on PATH: the user must get an install hint, not
+    // "No such file or directory (os error 2)".
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_no_cc_{}.lin", id));
+    let bin = ws.join(format!("target/lin_no_cc_{}", id));
+    fs::write(&src_path, "import { print } from \"std/io\"\nprint(\"hi\")\n").unwrap();
+    let out = lin_cmd()
+        .env("PATH", empty_path_dir())
+        .env("LIN_LINKER", "system")
+        .args(["build", src_path.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&bin);
+    let msg = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    assert!(!out.status.success());
+    assert!(msg.contains("no C compiler was found"), "got:\n{msg}");
+    assert!(!msg.contains("os error"), "got:\n{msg}");
+}
+
+// ---------------------------------------------------------------------------
+// ADR-018: a `val` function literal is checked AGAINST its function-type annotation (issue #38)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_val_fn_annotation_unannotated_params_take_annotation_types() {
+    let out = run(r#"import { print } from "std/io"
+val inc: (Int32) => Int32 = (x) => x + 1
+type H = (Int32, Int32) => Int32
+val add: H = (x, y) => x + y
+val first: H = (x) => x
+val h: (Int32, Int32) => Null = (x) => print(x)
+print(inc(3))
+print(add(1, 2))
+print(first(7, 9))
+h(5, 6)
+"#);
+    assert_eq!(out, vec!["4", "3", "7", "5"]);
+}
+
+#[test]
+fn test_val_fn_annotation_numeric_widening_at_boundary() {
+    let out = run(r#"import { print } from "std/io"
+val w: (Int8) => Int32 = (x: Int32): Int32 => x + 1
+val k: (UInt8) => Int32 = (x: UInt8): UInt8 => x
+val f: (Int32) => Float64 = (x) => x
+val u: (Int32) => Int32 | String = (x) => x
+val g: (Int32, Int32) => Int32 = (x: Int32, y: Int32 = 1): Int32 => x + y
+print(w(3))
+print(k(200))
+print(f(2))
+print(u(3))
+print(g(3, 4))
+"#);
+    assert_eq!(out, vec!["4", "200", "2.0", "3", "7"]);
+}
+
+#[test]
+fn test_val_fn_annotation_function_alias_and_anyval_thunks() {
+    let out = run(r#"import { print } from "std/io"
+val f: Function = (a: Int32): Int32 => a + 1
+val a: () => AnyVal = () => 5
+val b: () => AnyVal = () => "s"
+val ts: (() => AnyVal)[] = [a, b]
+print(f(1))
+print(ts[0]())
+print(ts[1]())
+"#);
+    assert_eq!(out, vec!["2", "5", "s"]);
+}
+
+#[test]
+fn test_val_fn_annotation_self_and_mutual_recursion_keep_tco() {
+    let out = run(r#"import { print } from "std/io"
+val loop: (Int32, Int32) => Int64 = (n, acc) => if n == 0 then acc else loop(n - 1, acc + 1)
+val wl: (Int8, Int32) => Int64 = (n: Int32, acc: Int32): Int64 => if n == 0 then acc else wl(0, acc + 1)
+val isEven: (Int32) => Boolean = (n) => if n == 0 then true else isOdd(n - 1)
+val isOdd: (Int32) => Boolean = (n: Int32): Boolean => if n == 0 then false else isEven(n - 1)
+print(loop(10000000, 0))
+print(wl(5, 0))
+print(isEven(10))
+"#);
+    assert_eq!(out, vec!["10000000", "1", "true"]);
+}
+
+#[test]
+fn test_val_fn_annotation_alias_of_anyval_fn_type_is_not_opaque() {
+    // `type Handler = (AnyVal) => AnyVal` resolves to the same shape as `Function` but is a
+    // written signature: the literal is checked against it, not treated as opaque.
+    let out = run(r#"import { print } from "std/io"
+type Handler = (AnyVal) => AnyVal
+val h: Handler = (x: Int32): Int32 => x + 1
+val g: Handler = (x) => x
+print(h(1))
+print(g("s"))
+"#);
+    assert_eq!(out, vec!["2", "s"]);
+}
+
+#[test]
+fn test_val_fn_annotation_function_typed_param_must_match_exactly() {
+    for src in [
+        "val apply: ((Int32) => Int32) => Int64 = (g: (Int64) => Int64) => g(5)\n",
+        "val apply: ((Int32) => Int32) => Int64 = (g: (Int32) => Int64) => g(5)\n",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{}print(1)\n", src));
+        assert!(err.contains("function-typed parameters"), "got:\n{}", err);
+    }
+    let out = run(r#"import { print } from "std/io"
+val apply: ((Int32) => Int32) => Int32 = (g: (Int32) => Int32) => g(5)
+val inc: (Int32) => Int32 = (x) => x + 1
+print(apply(inc))
+"#);
+    assert_eq!(out, vec!["6"]);
+}
+
+#[test]
+fn test_unannotated_fn_widening_int_return_is_coerced() {
+    let out = run(r#"import { print } from "std/io"
+val f = (x: Int8): Int32 => x
+val h = (x: UInt8): Int16 => x
+print(f(3))
+print(h(200))
+"#);
+    assert_eq!(out, vec!["3", "200"]);
+}
+
+// ---------------------------------------------------------------------------
+// #109: exhaustiveness for discriminated unions (is/has), Boolean literals, tuple arities
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_spec_section19_has_arms_exhaustive_and_run() {
+    let out = run(r#"import { print } from "std/io"
+type Result<T, E> =
+  | { "type": "success", "value": T }
+  | { "type": "failure", "error": E }
+val divide = (a: Float64, b: Float64): Result<Float64, String> =>
+  if b == 0.0 then {
+    "type": "failure",
+    "error": "Cannot divide by zero"
+  }
+  else {
+    "type": "success",
+    "value": a / b
+  }
+val message = match divide(10.0, 2.0)
+  has { "type": "success", value } =>
+    "Result: ${value}"
+
+  has { "type": "failure", error } =>
+    "Error: ${error}"
+print(message)
+"#);
+    assert_eq!(out, vec!["Result: 5.0"]);
+}
+
+#[test]
+fn test_exhaustiveness_genuine_gaps_still_error() {
+    for src in [
+        // missing discriminant variant (is arms)
+        "type R = { \"type\": \"a\", \"v\": Int32 } | { \"type\": \"b\", \"w\": String }\nval f = (r: R): String =>\n  match r\n    is { \"type\": \"a\", v } => \"a\"\n",
+        // `is true` alone
+        "val f = (x: Boolean | Null): String =>\n  match x\n    is true => \"t\"\n    is Null => \"n\"\n",
+        // missing arity
+        "val f = (x: [Int32] | [Int32, Int32]): Int32 =>\n  match x\n    is [a] => a\n",
+    ] {
+        let (ok, output) = check_source(src);
+        assert!(!ok && output.contains("non-exhaustive"), "expected error for:\n{src}\ngot: {output}");
+    }
+}
+
+#[test]
+fn coalesce_right_operand_still_tail_calls_no_opt() {
+    let out = run_no_opt(r#"import { print } from "std/io"
+val lookup = (i: Int32): Int32 | Null => if i >= 10000000 then 42 else null
+val find = (i: Int32): Int32 | Null => lookup(i) ?? find(i + 1)
+print(find(0))
+"#);
+    assert_eq!(out, vec!["42"]);
+}
+
+#[test]
+fn test_float_display_consistent() {
+    // Issue #111: Float32 shows its shortest f32 round-trip decimal; whole floats keep `.0`
+    // everywhere (scalar, interpolation, objects, maps, arrays, JSON).
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { toJson } from "std/json"
+type P = { "x": Float32, "y": Float64 }
+val a: Float32 = 0.1
+val b: Float64 = 1.0
+val c: Float32 = 2.0
+val big: Float32 = 16777216.0
+print(a)
+print(toString(a))
+print("i ${a} ${b} ${c}")
+print(c)
+print(big)
+print(0.1)
+print({ "a": 1.0, "b": a, "c": 0.1 })
+print(toString({ "a": 1.0 }))
+print({ "o": { "a": 1.0 } })
+print([1.0, 2.5])
+val fa: Float32[] = [0.1, 2.0]
+print(fa)
+val m: { String: Float64 } = { "k": 3.0 }
+print(m)
+val mf: { String: Float32 } = { "k": 0.1 }
+print(mf)
+val p: P = { "x": 0.1, "y": 2.0 }
+print(p)
+print(toJson({ "a": 1.0, "b": a }))
+print(toJson(fa))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "0.1",
+            "0.1",
+            "i 0.1 1.0 2.0",
+            "2.0",
+            "16777216.0",
+            "0.1",
+            r#"{"a": 1.0, "b": 0.1, "c": 0.1}"#,
+            r#"{"a": 1.0}"#,
+            r#"{"o": {"a": 1.0}}"#,
+            "[1.0, 2.5]",
+            "[0.1, 2.0]",
+            r#"{"k": 3.0}"#,
+            r#"{"k": 0.1}"#,
+            r#"{"x": 0.1, "y": 2.0}"#,
+            r#"{"a":1.0,"b":0.1}"#,
+            "[0.1,2.0]",
+        ]
+    );
+}
+
+#[test]
+fn test_float32_boxed_agrees_with_static() {
+    // Issue #111 rework: boxing a Float32 is EXACT (TAG_FLOAT32, f32 bits). Only display formats it
+    // at f32 precision, so every boxed (AnyVal / object / union) computation matches the static one.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val a: Float32 = 0.1
+val a2z: Float32 = 0.0
+val j: AnyVal = a
+val o: AnyVal = { "x": a }
+val n: Float32 | Null = a
+print(a * 3.0)
+print(j * 3.0)
+print(o["x"] * 3.0)
+print(a == 0.1)
+print(j == 0.1)
+print({ "x": a } == { "x": 0.1 })
+print(a > 0.1)
+print(j > 0.1)
+print(o["x"] > 0.1)
+print(j == a)
+print(a < 0.2)
+print(j < 0.2)
+val r1 = match n
+  is 0.1 => "lit"
+  is Float32 => "f32"
+  else => "null"
+print(r1)
+val r2 = match j
+  is Float32 => "isf32"
+  else => "no"
+print(r2)
+val un = (v: AnyVal): Float32 =>
+  match v
+    is Float32 => v
+    else => a2z
+val back = un(j)
+print(back == a)
+print(back)
+print(toString(n))
+print("${n}")
+val fa: Float32[] = [0.1, 0.2]
+val ja: AnyVal = fa
+print(ja[0] == a)
+print(ja[0] * 3.0)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            // arithmetic: static == boxed == object field (all exact f32 widened to f64)
+            "0.30000000447034836", "0.30000000447034836", "0.30000000447034836",
+            // equality: Float32 0.1 is not the Float64 literal 0.1, boxed or not
+            "false", "false", "false",
+            // ordering
+            "true", "true", "true", "true", "true", "true",
+            // match on Float32 | Null: literal arm does not match, `is Float32` does
+            "f32", "isf32",
+            // round trip through AnyVal is lossless and displays as f32
+            "true", "0.1", "0.1", "0.1",
+            // flat Float32[] element vs scalar Float32 agree
+            "true", "0.30000000447034836",
+        ]
+    );
+}
+
+/// #183: a `var` assigned in match arms and read after the match referenced an arm-local SSA temp
+/// (codegen panic "Binary: undefined lhs temp"); the join now merges plain var slots with phis.
+#[test]
+fn test_match_arms_assign_var_read_after_183() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { for } from "std/iter"
+type N = { "v": Int32, "next": N | Null }
+val mkN = (v: Int32): N | Null => { "v": v, "next": null }
+val f = (x: Int32 | Null): Int32 =>
+  var c = 0
+  match x
+    is Null => c = 0
+    is Int32 => c = x
+  c + 1
+print(f(3))
+print(f(null))
+val g = (x: Int32 | Null): String =>
+  var s = "init"
+  match x
+    is Null => s = "null"
+    is Int32 when x > 5 => s = "big${x}"
+    else => print("small")
+  s
+print(g(null))
+print(g(9))
+print(g(2))
+var sink = 0
+[1, 2, 3].for(i =>
+  val cur = mkN(i)
+  var c = 0
+  match cur
+    is Null => c = 0
+    is N => c = cur["v"]
+  sink = sink + c)
+print(sink)
+"#);
+    assert_eq!(output, vec!["4", "1", "null", "big9", "small", "init", "6"]);
+}
+
+/// #197 review: a bad escape in an object-type key, a string singleton type, an object pattern
+/// key and an import path reports the escape error, not a generic one.
+#[test]
+fn test_invalid_escape_reported_in_type_and_pattern_positions() {
+    for (src, what) in [
+        ("type T = { \"a\\q\": Int32 }\n", "type key"),
+        ("type T = \"a\\q\"\n", "string singleton type"),
+        ("val f = (x: AnyVal) =>\n  match x\n    is { \"a\\q\": v } => v\n    else => 0\n", "pattern key"),
+        ("import { z } from \"a\\q\"\n", "import path"),
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains("unknown escape sequence `\\q`"), "{what}: {err}");
+    }
+}
+
+/// #295 review (4): declaration ids (`Name@<tag>`) are an internal identity; no diagnostic may show
+/// them. Covers the generic-arity message, the recursive-map key message, and a recursive type that
+/// reaches the error through an import.
+#[test]
+fn test_diagnostics_never_show_declaration_ids() {
+    // Generic recursive alias used without its type argument: the FULL message, display name only.
+    let err = run_expect_err("type Box<T> = { \"v\": T, \"self\": Box<T> | Null }\nval f = (b: Box): Int32 => 1\n");
+    assert!(err.contains("Type 'Box' requires 1 type argument(s)"), "{err}");
+    assert!(!err.contains('@'), "{err}");
+    // Recursive map keyed by String indexed by Int32.
+    let err = run_expect_err("type Tree = { String: Tree }\nval f = (t: Tree, k: Int32): Int32 => t[k]\n");
+    assert!(err.contains("a `Tree` is keyed by `String`, but the key is `Int32`"), "{err}");
+    assert!(!err.contains('@'), "{err}");
+    // An imported recursive record in a mismatch diagnostic.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_diag_{}", id));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.lin"), "export type Node = { \"v\": Int32, \"next\": Node | Null }\nexport val one = (): Node => { \"v\": 1, \"next\": null }\n").unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, "import { Node, one } from \"./lib\"\nval f = (n: Node): Int32 => n\nval g = (n: Node): Int32 => n[\"next\"][\"v\"]\nval x: Int32 = one()\n").unwrap();
+    let out = lin_cmd().args(["check", main.to_str().unwrap()]).current_dir(&ws).output().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("Node"), "{text}");
+    assert!(!text.contains('@'), "{text}");
+}
+
+#[test]
+fn test_slot_store_cse_alias_escape_and_self_assign_stage8() {
+    // Stage 8: one record-slot store (`Codegen::store_field_slot`) serves literal construction and
+    // field writes. CSE aliases (read, write, read), two names for one record, a record stored into a
+    // literal and mutated afterwards, self-assignment of heap / tagged / nullable-record slots (master
+    // released the old value BEFORE the new one was retained: a use-after-free that printed garbage),
+    // function-local records escaping through a union / closure / record field, and narrowed union
+    // values written to heap and tagged slots.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+
+type Pt = { "x": Int32, "y": Int32 }
+type Node = { "name": String, "tag": String | Null, "pt": Pt, "opt": Pt | Null, "xs": Int32[], "any": AnyVal }
+
+val mk = (n: Int32): Node => { "name": "n${n}", "tag": null, "pt": { "x": n, "y": n }, "opt": null, "xs": [n], "any": n }
+
+// CSE alias: a read, a write to the same field, a second read must see the write
+val cse1 = (r: Node): String =>
+  val a = r["name"]
+  r["name"] = "changed"
+  val b = r["name"]
+  "${a}/${b}"
+
+// two names for one record: writes through one are visible through the other
+val cse2 = (r: Node): String =>
+  val alias = r
+  val before = r["pt"]["x"]
+  alias["pt"]["x"] = 99
+  "${before}/${r["pt"]["x"]}"
+
+// record stored into a fresh literal, original mutated afterwards
+val cse3 = (): String =>
+  val orig: Pt = { "x": 1, "y": 2 }
+  val w: { "f": Pt } = { "f": orig }
+  orig["x"] = 50
+  "${w["f"]["x"]}"
+
+// self assignment of heap / tagged / nullable-record slots (retain before release)
+val selfAssign = (r: Node): String =>
+  range(0, 50).for(i =>
+    r["name"] = r["name"]
+    r["xs"] = r["xs"]
+    r["tag"] = r["tag"]
+    r["any"] = r["any"]
+    r["opt"] = r["opt"]
+    r["pt"] = r["pt"]
+  )
+  "${r["name"]} ${length(r["xs"])} ${toString(r["any"])}"
+
+// escape: a function-local record leaves through a union, an array, a closure and a record field
+val escUnion = (n: Int32): Pt | String =>
+  val p: Pt = { "x": n, "y": n + 1 }
+  if n > 0 then p else "none"
+
+val escClosure = (n: Int32): () => Int32 =>
+  val p: Pt = { "x": n, "y": 7 }
+  () => p["x"] + p["y"]
+
+val escField = (r: Node, n: Int32): Null =>
+  val p: Pt = { "x": n, "y": n * 2 }
+  r["opt"] = p
+  r["pt"] = p
+  null
+
+// narrowed union value written to a heap field and a tagged field
+val narrowSet = (r: Node, v: String | Int32): String =>
+  if v is String then
+    r["name"] = v
+    r["tag"] = v
+  else
+    r["any"] = v
+  "${r["name"]} ${toString(r["tag"])} ${toString(r["any"])}"
+
+val r = mk(3)
+print(cse1(r))
+print(cse2(r))
+print(cse3())
+print(selfAssign(mk(4)))
+val u = escUnion(5)
+print(toString(u))
+val c = escClosure(6)
+var acc: Int32 = 0
+range(0, 3).for(i => acc = acc + c())
+print(toString(acc))
+val n2 = mk(8)
+escField(n2, 9)
+n2["pt"]["x"] = 1
+print("${n2["opt"]["x"]} ${n2["pt"]["x"]}")
+print(narrowSet(mk(1), "word"))
+print(narrowSet(mk(2), 77))
+var arr: Node[] = []
+range(0, 5).for(i => push(arr, mk(i)))
+arr[2]["name"] = "two"
+arr[2]["pt"]["y"] = 20
+print("${arr[2]["name"]} ${arr[2]["pt"]["y"]} ${arr[1]["name"]}")
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"n3/changed"#,
+            r#"3/99"#,
+            r#"50"#,
+            r#"n4 1 4"#,
+            r#"{"x": 5, "y": 6}"#,
+            r#"39"#,
+            r#"1 1"#,
+            r#"word word 1"#,
+            r#"n2 null 77"#,
+            r#"two 20 n1"#,
+        ]
+    );
+}
+
+/// Review of #335 (7), DEFAULT build: the clone of a mutable module variable (or a captured `var`) is
+/// not elided across a call that assigns it, which freed the value the read still pointed at.
+#[test]
+fn test_clone_of_a_mutable_slot_survives_a_call_that_assigns_it() {
+    let global = r#"import { print } from "std/io"
+var g: String | Int32 = "a${1}"
+val set = () => g = 5
+val f = (): Int32 =>
+  val x = g
+  set()
+  print(x)
+  0
+f()
+"#;
+    let cell = r#"import { print } from "std/io"
+val cellCase = (n: Int32): Int32 =>
+  var v: String | Int32 = "c${n}"
+  val set = () => v = 7
+  val x = v
+  set()
+  print(x)
+  0
+cellCase(1)
+"#;
+    for (src, want) in [(global, "a1"), (cell, "c1")] {
+        for asan in [false, true] {
+            if let Some(output) = run_asan_case(src, asan, false) {
+                assert_eq!(output, vec![want], " asan={asan}\n{src}");
+            }
+        }
+    }
+}
+
+/// Review of #336, default build: the borrowed read of a mutable module slot / cell must stay valid across
+/// every way of assigning it. Each case is run with and without ASan.
+#[test]
+fn test_borrowed_read_of_a_mutable_variable_survives_every_assigning_call() {
+    // (1) an import stores a closure that assigns the variable and runs it from a call with no code argument
+    let lib = r#"export var cb: () => String | Int32 = () => 0
+export val on = (f: () => String | Int32): Null =>
+  cb = f
+  null
+export val fire = (): String | Int32 => cb()
+"#;
+    let imported = r#"import { print } from "std/io"
+import { on, fire } from "./{LIB}"
+var g: String | Int32 = "a${1}"
+on(() => g = 5)
+val f = (): Int32 =>
+  val x = g
+  fire()
+  print(x)
+  0
+f()
+"#;
+    // (2) an alias (a `val` binding of the read) between the read and the clone
+    let alias = r#"import { print } from "std/io"
+var g: String | Int32 = "b${1}"
+val set = () => g = 5
+val f = (): Int32 =>
+  val x = g
+  val y = x
+  set()
+  print(y)
+  0
+f()
+"#;
+    // (3) a plain refcounted global and a captured cell: the retain/release pair of the owning read
+    let plain_global = r#"import { print } from "std/io"
+var g: String = "c${1}"
+val set = () => g = "d${2}"
+val f = (): Int32 =>
+  val x = g
+  set()
+  print(x)
+  0
+f()
+"#;
+    let plain_cell = r#"import { print } from "std/io"
+val run = (n: Int32): Int32 =>
+  var v: String = "e${n}"
+  val set = () => v = "f${n}"
+  val x = v
+  set()
+  print(x)
+  0
+run(1)
+"#;
+    let cases: [(&str, Option<&str>, &str); 4] =
+        [(imported, Some(lib), "a1"), (alias, None, "b1"), (plain_global, None, "c1"), (plain_cell, None, "e1")];
+    for (src, l, want) in cases {
+        for asan in [false, true] {
+            if let Some(output) = run_asan_case_lib(src, l, asan, false) {
+                assert_eq!(output, vec![want], " asan={asan}\n{src}");
+            }
+        }
+    }
+}
+
+/// Review of #340 (1): a `fresh` tail-call argument that equals an ENTRY pointer owns its own +1, so the next back-edge
+/// must still drop it (the entry guard applies only to values merely borrowed from the caller). Counted with ASan's
+/// leak detector over many runs: a leaked reference keeps one array alive per run.
+#[test]
+fn test_tail_call_fresh_arg_equal_to_an_entry_pointer_is_released() {
+    let src = r#"import { print } from "std/io"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+val f = (a: Int32[], b: Int32[][], n: Int32): Int32 =>
+  if n == 0 then length(a) + length(b)
+  else
+    val q = b[0]
+    f(q, b, n - 1)
+val run = (k: Int32): Int32 =>
+  val o: Int32[][] = [[k, 2], [3]]
+  f(o[0], o, 5)
+range(0, 200).for(i => run(i))
+print("done")
+"#;
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, vec!["done"]);
+    }
+}
+
+/// #344: a read of a map / record held in a mutable module slot or a captured cell must not be reused
+/// across a call that assigns the variable (`redundant_read` aliased the two `GlobalValGet`s and kept the
+/// first `Index` / `FieldGet` available). Covers global map + record, a cell, an import that runs a stored
+/// closure which assigns the variable, and a loop. Run with and without ASan.
+#[test]
+fn test_issue_344_repeated_read_of_a_mutable_variable_is_not_reused_across_an_assigning_call() {
+    let global = r#"import { print } from "std/io"
+var m: { String: Int64 } = {"a": 1}
+type P = { "x": Int64, "y": Int64 }
+var p: P = { "x": 1, "y": 2 }
+val swap = () =>
+  m = {"a": 5}
+  p = { "x": 10, "y": 20 }
+val f = () =>
+  val a = m["a"]
+  val b = p["x"]
+  swap()
+  print(a)
+  print(m["a"])
+  print(b)
+  print(p["x"])
+f()
+"#;
+    let cell = r#"import { print } from "std/io"
+val run = (n: Int64): Int64 =>
+  var c: { String: Int64 } = {"a": n}
+  val set = () => c = {"a": n + 4}
+  val a = c["a"]
+  set()
+  print(a)
+  print(c["a"])
+  0
+run(1)
+"#;
+    let lib = r#"export var cb: () => Int64 = () => 0
+export val on = (f: () => Int64): Null =>
+  cb = f
+  null
+export val fire = (): Int64 => cb()
+"#;
+    let imported = r#"import { print } from "std/io"
+import { on, fire } from "./{LIB}"
+var m: { String: Int64 } = {"a": 1}
+on(() =>
+  m = {"a": 5}
+  0
+)
+val f = () =>
+  val a = m["a"]
+  fire()
+  print(a)
+  print(m["a"])
+f()
+"#;
+    let looped = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+var m: { String: Int64 } = {"a": 1}
+var n: Int64 = 1
+val bump = () =>
+  n = n + 1
+  m = {"a": n}
+val f = () =>
+  range(0, 3).for(i =>
+    val before = m["a"]
+    bump()
+    print(before)
+    print(m["a"])
+  )
+f()
+"#;
+    let cases: [(&str, Option<&str>, Vec<&str>); 4] = [
+        (global, None, vec!["1", "5", "1", "10"]),
+        (cell, None, vec!["1", "5"]),
+        (imported, Some(lib), vec!["1", "5"]),
+        (looped, None, vec!["1", "2", "2", "3", "3", "4"]),
+    ];
+    for (src, l, want) in cases {
+        for asan in [false, true] {
+            if let Some(output) = run_asan_case_lib(src, l, asan, false) {
+                assert_eq!(output, want, " asan={asan}\n{src}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_anyval_function_too_few_args_is_a_checker_error() {
+    // #347: params + return all AnyVal used to bypass the arity check (garbage read / segfault).
+    for call in ["id()", "h3(1)", "h3(1, 2)"] {
+        let out = run_expect_err(&format!(
+            "import {{ print }} from \"std/io\"\n\
+             val id = (a: AnyVal): AnyVal => a\n\
+             val h3 = (a: AnyVal, b: AnyVal, c: AnyVal): AnyVal => c\n\
+             print(\"${{{call}}}\")\n"
+        ));
+        assert!(out.contains("Too few arguments"), "{call}: got: {out}");
+    }
+}
+
+#[test]
+fn test_type_variable_callee_arity_mismatch_is_a_user_error() {
+    // `f` is a type variable at check time; the 2-param argument is only seen after
+    // specialisation. That must be a normal diagnostic, not a panic or a garbage read.
+    let out = run_expect_err(
+        r#"
+import { print } from "std/io"
+val call1 = (f) => f(1)
+val two = (a: Int32, b: Int32): Int32 => a + b
+print("${call1(two)}")
+"#,
+    );
+    assert!(out.contains("Too few arguments: expected at least 2, got 1"), "got: {out}");
+    assert!(!out.contains("panicked"), "got: {out}");
+}
+
+#[test]
+fn test_defaulted_anyval_function_too_many_args_is_a_checker_error() {
+    let out = run_expect_err(
+        "import { print } from \"std/io\"\nval d = (a: AnyVal = null): AnyVal => a\nprint(\"${d(1, 2)}\")\n",
+    );
+    assert!(out.contains("Too many arguments"), "got: {out}");
+}
+
+#[test]
+fn lin_version_rejects_a_malformed_version() {
+    let out = Command::new(lin_bin()).args(["version", "1.3"]).output().expect("failed to invoke lin");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a version"));
+}
+
+#[test]
+fn test_emitter_is_typed_by_payload_and_state() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { emitter, send, drain, stop, Emitter } from "std/event"
+
+val sink: Emitter<Int32, Int32> = emitter((x: Int32, n: Int32): Int32 => n + x, 0, 0)
+send(sink, 4)
+send(sink, 6)
+val total: Int32 | Error = drain(sink, 0)
+stop(sink)
+print(toString(total))
+"#);
+    assert_eq!(out, vec!["10"]);
+    let bad = run_expect_err(r#"import { emitter, send } from "std/event"
+val sink = emitter((x: Int32, n: Int32): Int32 => n + x, 0, 0)
+send(sink, "not an int")
+"#);
+    assert!(bad.contains("Int32"), "{bad}");
+}
+
+/// #454 follow-up: `std/test` discriminates its assertion and result records with `is Fail` /
+/// `match ... is Fail` / `is TestPass` / `is TestFail` / `is TestSkip` (the `x["type"] == ...` workaround for #455 is
+/// gone). A failing assertion that carries `null` expected/actual fields, and one that carries
+/// real pairs, must both be reported as failures, and the pass/fail counts must be exact.
+#[test]
+fn test_std_test_reports_failures_via_is_checks() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { expect, toBe, toSatisfy, test, suite, report } from "std/test"
+
+val s = suite("is-checks", [
+  test("passes", () => [expect(1).toBe(1)]),
+  test("fails with a pair", () => [expect(1).toBe(2)]),
+  test("fails with null fields", () => [expect(5).toSatisfy(x => false)]),
+  test("passes again", () => [expect("a").toBe("a")])
+])
+val failures = report(s)
+print("failures=${toString(failures)}")
+"#);
+    assert!(out.iter().any(|l| l == "2 failed, 2 passed"), "{out:?}");
+    assert!(out.iter().any(|l| l == "  FAIL  fails with a pair"), "{out:?}");
+    assert!(out.iter().any(|l| l == "  FAIL  fails with null fields"), "{out:?}");
+    assert!(out.iter().any(|l| l == "  ok  passes again"), "{out:?}");
+    assert_eq!(out.last().map(String::as_str), Some("failures=2"));
+}
+
+/// #477 review: the stdlib exemption for a function-containing value reaching an `AnyVal` parameter is a NAMED allowlist of
+/// pure observers (`length`, `toString`, `print`, ...). A std function that returns or forwards its `AnyVal` argument
+/// (`unwrapOr`, `request`) must still reject it, or the closure is called back with unchecked arguments / sent to another thread.
+#[test]
+fn test_a_std_function_that_forwards_its_anyval_rejects_a_function_containing_value() {
+    let unwrap = run_expect_err(r#"import { print } from "std/io"
+import { jq } from "std/jq"
+val hs = jq([(y: Int32): Int32 => y + 1], ".")
+print("unreachable")
+"#);
+    assert!(unwrap.contains("Argument 1 has type ((Int32) => Int32)[], expected AnyVal"), "unexpected error: {unwrap}");
+    let request = run_expect_err(r#"import { print } from "std/io"
+import { worker, request, close } from "std/async"
+val cb = (y: Int32): Int32 => y + 1
+val w = worker((msg: AnyVal): AnyVal => msg, () => null)
+val r = request(w, { "cb": cb })
+close(w)
+print("unreachable")
+"#);
+    // With a typed `request` (ADR-040) the closure-carrying record cannot reach the worker's
+    // `AnyVal` message either: it is rejected against the handle's message type.
+    assert!(
+        request.contains("expected AnyVal") || request.contains(r#"expected Worker<{ "cb": (Int32) => Int32 }, AnyVal>"#),
+        "unexpected error: {request}"
+    );
+}
+
+/// #491 review: a `match` on a raw sum builds one boxed copy for its schema walks, owned by the
+/// match's scope. An `x is R` after that scope (here: the match sits in an `if` branch) must not reuse
+/// that already-released box; it read freed memory and answered `false`.
+#[test]
+fn test_is_after_branch_local_match_does_not_reuse_its_released_box() {
+    let src = format!(
+        "{SUM_491_TYPES}{}",
+        r#"val g = (r: TestResult, c: Boolean): Boolean =>
+  val a = if c then (match r
+    is TestFail => true
+    else => false) else false
+  a && r is TestFail
+print(toString(g(mk("a", [f]), true)))
+print(toString(g(mk("a", [f]), false)))
+print(toString(g(mk("s", []), true)))
+"#
+    );
+    let expected = vec!["true", "false", "false"];
+    assert_eq!(run(&src), expected);
+    if let Some(output) = run_asan_case(&src, true, true) {
+        assert_eq!(output, expected);
+    }
+}
+
+/// #525 review round 5: an integer of at most 24 bits with a `Float32` is typed `Float32` by the
+/// checker (`widen_int_float`), so codegen must compute in `float`, not `double`. Computing in
+/// `double` and boxing with `lin_box_float32(float)` was an LLVM signature mismatch, which
+/// `(n + 1) * f` with `n = UInt8` reached once the literal adopted `UInt8`. Every int width, every
+/// arithmetic op, both operand orders, and an unsigned int that must convert as unsigned.
+#[test]
+fn test_int_float32_mixed_arith_all_widths() {
+    let types = ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64"];
+    let mut src = String::from("import { print } from \"std/io\"\nval f: Float32 = 2.5\n");
+    for t in types {
+        let v = t.to_lowercase();
+        src.push_str(&format!("val {v}: {t} = 5\n"));
+        src.push_str(&format!(
+            "print(\"{t} ${{{v} + f}} ${{{v} - f}} ${{{v} * f}} ${{{v} / f}} ${{f + {v}}} ${{f - {v}}} ${{f * {v}}} ${{f / {v}}} ${{{v} < f}}\")\n"
+        ));
+    }
+    src.push_str(
+        r#"val scale = (n: Number, g: Float32) => (n + 1) * g
+val b: UInt8 = 3
+print(scale(b, 1.5))
+val gen = (n: Number, m: Number) => (n + 1) * m
+val i8: Int8 = 3
+print(gen(i8, f))
+val u: UInt8 = 250
+print(u + f)
+"#,
+    );
+    let mut expected: Vec<String> = types
+        .iter()
+        .map(|t| format!("{t} 7.5 2.5 12.5 2.0 7.5 -2.5 12.5 0.5 false"))
+        .collect();
+    expected.extend(["6.0", "10.0", "252.5"].map(String::from));
+    assert_eq!(run(&src), expected);
+}
+
+/// ADR-030: `unwrapOr` is `<T, D>(T | Error | Null, D): T | D`, so its result is the success type when the default
+/// is a `T`, and `T | D` otherwise (a `null` default gives `T | Null`, as before the retyping).
+#[test]
+fn test_unwrapor_is_typed_as_the_success_type() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { unwrapOr, error } from "std/object"
+val parse = (s: String): Int32 | Error => if s == "1" then 1 else error("bad")
+val m: { String: String } = { "a": "x" }
+val n = parse("1").unwrapOr(9)
+val d = parse("2").unwrapOr(9)
+val s = m["b"].unwrapOr("anon")
+val j: AnyVal = 5
+val w = parse("2").unwrapOr("none")
+print(toString(n + d))
+print(s)
+print(toString(j.unwrapOr(0)))
+print(toString(w))
+"#;
+    assert_eq!(run(src), vec!["10", "anon", "5", "none"]);
+    let err = run_expect_err(r#"import { unwrapOr, error } from "std/object"
+val parse = (s: String): Int32 | Error => if s == "1" then 1 else error("bad")
+val n: Int32 = parse("2").unwrapOr("none")
+"#);
+    assert!(err.contains("Int32 | String"), "expected the result to be typed Int32 | String: {err}");
+}
+
+/// ADR-030 review (u7, u8): over an `AnyVal` receiver `unwrapOr`'s result is `AnyVal | D`. Into an `Int32`
+/// slot with an `Int32` default that is a checked unbox (ADR-009), so a `String` behind the key is a clear
+/// runtime fault (it used to be read as an integer, then segfault); into a `String` slot with an `Int32`
+/// default it is a compile error, because the default's arm is not a `String`.
+#[test]
+fn test_unwrapor_over_anyval_does_not_launder_into_a_concrete_slot() {
+    let e = run_expecting_fault(r#"import { print } from "std/io"
+import { unwrapOr } from "std/object"
+import { range, for } from "std/iter"
+val run = (j: AnyVal) =>
+  val b: Int32 = j["b"].unwrapOr(5)
+  print(b * 2)
+  var t = 0
+  range(0, 3).for(i =>
+    t = t + j["b"].unwrapOr(1))
+  print(t)
+  val a: Int32 = j["a"].unwrapOr(5)
+  print(a * 2)
+run({ "a": "str", "b": 41 })
+"#);
+    assert!(e.contains("AnyVal value used as Int32 is String"), "{e}");
+    let out = run_failing_binary_stdout(r#"import { print } from "std/io"
+import { unwrapOr } from "std/object"
+import { range, for } from "std/iter"
+val run = (j: AnyVal) =>
+  val b: Int32 = j["b"].unwrapOr(5)
+  print(b * 2)
+  var t = 0
+  range(0, 3).for(i =>
+    t = t + j["b"].unwrapOr(1))
+  print(t)
+  val a: Int32 = j["a"].unwrapOr(5)
+  print(a * 2)
+run({ "a": "str", "b": 41 })
+"#);
+    assert_eq!(out, "82\n123\n");
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { unwrapOr } from "std/object"
+val run = (j: AnyVal) =>
+  val q: String = j["b"].unwrapOr(5)
+  print(q)
+run({ "a": "str", "b": 41 })
+"#);
+    assert!(err.contains("AnyVal | Int32"), "expected the AnyVal | Int32 result to be rejected: {err}");
+}
+
+/// ADR-009 (#536, u9): an `AnyVal` value crossing into a concretely typed slot (a parameter, an
+/// annotated `val`, a generic bound to `AnyVal` returned into an `Int32`) is a checked unbox: a value of the
+/// wrong kind is a clear runtime fault instead of its payload being read as an integer.
+#[test]
+fn test_anyval_into_a_typed_slot_is_a_checked_unbox() {
+    let prelude = "import { print } from \"std/io\"\nval dbl = (x: Int32): Int32 => x * 2\nval id = <T>(x: T, d: T): T => x\n";
+    let e = run_expecting_fault(&format!("{prelude}val run = (j: AnyVal) =>\n  print(dbl(j[\"a\"]))\nrun({{ \"a\": \"str\" }})\n"));
+    assert!(e.contains("AnyVal value used as Int32 is String"), "{e}");
+    let e = run_expecting_fault(&format!("{prelude}val run = (j: AnyVal) =>\n  val b: Int32 = id(j[\"a\"], 5)\n  print(b * 2)\nrun({{ \"a\": \"str\" }})\n"));
+    assert!(e.contains("AnyVal value used as Int32 is String"), "{e}");
+    let e = run_expecting_fault(&format!("{prelude}val s = (x: String): String => x\nval run = (j: AnyVal) =>\n  print(s(j[\"a\"]))\nrun({{ \"a\": 41 }})\n"));
+    assert!(e.contains("AnyVal value used as String is Int32"), "{e}");
+    let e = run_expecting_fault(&format!("{prelude}val run = (j: AnyVal) =>\n  print(dbl(j[\"missing\"]))\nrun({{ \"a\": 1 }})\n"));
+    assert!(e.contains("AnyVal value used as Int32 is Null"), "{e}");
+    let e = run_expecting_fault(&format!("{prelude}val b8 = (x: UInt8): UInt8 => x\nval run = (j: AnyVal) =>\n  print(b8(j[\"a\"]))\nrun({{ \"a\": 300 }})\n"));
+    assert!(e.contains("AnyVal value used as UInt8 is the integer 300"), "{e}");
+    // The valid encodings still convert: another integer width that fits, an integer into a float, a
+    // packed record into an object type.
+    let ok = run(&format!("{prelude}val f = (x: Float64): Float64 => x\nval i64 = (x: Int64): Int64 => x\nval b8 = (x: UInt8): UInt8 => x\nval run = (j: AnyVal) =>\n  print(dbl(j[\"a\"]))\n  print(f(j[\"a\"]))\n  print(i64(j[\"a\"]))\n  print(b8(j[\"a\"]))\n  print(f(j[\"f\"]))\nrun({{ \"a\": 21, \"f\": 1.5 }})\n"));
+    assert_eq!(ok, vec!["42", "21.0", "21", "21", "1.5"]);
+}
+
+/// #529 round 6: converting an inferred `if`'s record/array literal does not retype the whole `if` as
+/// the slot type, so a branch that does not fit (`else null` against `P`, a `String[]` against `Int32[]`)
+/// is still a compile error, as on master.
+#[test]
+fn test_converted_if_branch_does_not_hide_a_mismatched_branch() {
+    let pre = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\ntype P = { \"x\": Int32 }\n";
+    let cases = [
+        (
+            "val go = (j: AnyVal, c: Int32): Int32 =>\n  val p: P = if c == 1 then { \"x\": j[\"a\"] } else null\n  p[\"x\"] + 1\nprint(toString(go({ \"a\": 5 }, 0)))\n",
+            "Expected type P, got",
+        ),
+        (
+            "val mk = (j: AnyVal, c: Int32): P => if c == 1 then { \"x\": j[\"a\"] } else null\nprint(toString(mk({ \"a\": 5 }, 0)[\"x\"] + 1))\n",
+            "Expected type P, got",
+        ),
+        (
+            "val go = (j: AnyVal, c: Int32, names: String[]): Int32 =>\n  val xs: Int32[] = if c == 1 then [j[\"a\"]] else names\n  xs[0] + 1\nprint(toString(go({ \"a\": 5 }, 0, [\"a\", \"b\"])))\n",
+            "Expected type Int32[], got",
+        ),
+    ];
+    for (body, want) in cases {
+        let err = run_expect_err(&format!("{pre}{body}"));
+        assert!(err.contains(want), "{body}\n{err}");
+    }
+}

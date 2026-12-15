@@ -3,19 +3,10 @@
 // erasure (`LIN_NO_LIT_ERASE=1`), and both builds must print exactly the expected lines: the
 // representation is invisible to the program.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
-
-static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
-}
+use super::*;
 
 fn build_run(source: &str, legacy: bool) -> Vec<String> {
-    let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let ws = workspace_root();
     let src = ws.join(format!("target/lit_union_{}_{}.lin", std::process::id(), id));
     let bin = ws.join(format!("target/lit_union_{}_{}", std::process::id(), id));
@@ -388,4 +379,42 @@ print(match nd
             "v1",
         ],
     );
+}
+
+/// A record sum with a literal-union field, reached through a recursive `Named` child and a
+/// `Cursor | Failure` result, must compile in seconds. The sum-eligibility predicates recurse
+/// through the nested sums of such a type, and without memoisation the compile took minutes (the
+/// CI slowdown after literal-union erasure landed).
+#[test]
+fn recursive_sum_with_literal_union_field_compiles_promptly() {
+    for field in [r#""+" | "-""#, "1 | 2"] {
+        let source = format!(
+            r####"import {{ print }} from "std/io"
+type Failure = {{ "type": "failure", "error": String }}
+type Success<T> = {{ "type": "success", "value": T }}
+type Op = {field}
+type Num = {{ "kind": "num", "value": Int32 }}
+type Bin = {{ "kind": "bin", "op": Op, "left": Ast, "right": Ast }}
+type Ast = Num | Bin
+type Cursor = {{ "type": "cursor", "node": Ast, "pos": Int32 }}
+type Step = Cursor | Failure
+type Parsed = Success<Ast> | Failure
+val step = (n: Int32): Step =>
+  if n > 0 then
+    {{ "type": "cursor", "node": {{ "kind": "num", "value": n }}, "pos": n }}
+  else
+    {{ "type": "failure", "error": "x" }}
+val parse = (n: Int32): Parsed =>
+  val result = step(n)
+  match result
+    is Failure => result
+    else => {{ "type": "success", "value": result["node"] }}
+print(parse(1)["type"])
+"####
+        );
+        let started = std::time::Instant::now();
+        let out = build_run(&source, false);
+        assert_eq!(out, ["success"]);
+        assert!(started.elapsed().as_secs() < 60, "compile took {:?}", started.elapsed());
+    }
 }

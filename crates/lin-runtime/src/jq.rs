@@ -1,5 +1,5 @@
-//! `std/jq` runtime support: run a jq filter program against a Json value using the
-//! pure-Rust `jaq` engine. Outputs are collected into a Json array.
+//! `std/jq` runtime support: run a jq filter program against an AnyVal value using the
+//! pure-Rust `jaq` engine. Outputs are collected into an AnyVal array.
 
 use crate::fs::{make_error_tagged, resolve_lin_str};
 use crate::json::{json_to_tagged, tagged_to_json};
@@ -8,9 +8,9 @@ use jaq_core::load::{Arena, File, Loader};
 use jaq_core::{data, unwrap_valr, Compiler, Ctx, Vars};
 use jaq_json::Val;
 
-/// Run a jq filter (`filter`) over a Json input (`input`).
+/// Run a jq filter (`filter`) over an AnyVal input (`input`).
 ///
-/// Returns a tagged Json *array* of all output values produced by the filter, or the canonical
+/// Returns a tagged AnyVal *array* of all output values produced by the filter, or the canonical
 /// `{ "type": "error", "message": ... }` value on a compile/parse/runtime error.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_jq_query(input: *const u8, filter: *const u8) -> *mut u8 {
