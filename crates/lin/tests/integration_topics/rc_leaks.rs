@@ -928,3 +928,67 @@ range(0, {n}).for(i =>
 print(total)
 "#), "for_heap_elems");
 }
+
+#[test]
+fn test_recursive_record_tail_walk_frees_the_narrowed_child_read() {
+    // `t["l"]` re-read after `t["l"] == null` is narrowed non-null: the read is the child record's raw pointer, not a
+    // box the read leaves behind (#548 item 1: two 16-byte boxes leaked under ASan).
+    let src = r#"import { print } from "std/io"
+type Tree = { "v": Int32, "l": Tree | Null, "r": Tree | Null }
+val leftmost = (t: Tree | Null): Tree | Null =>
+  if t == null then null else (if t["l"] == null then t else leftmost(t["l"]))
+val tree: Tree = { "v": 1, "l": { "v": 2, "l": { "v": 3, "l": null, "r": null }, "r": null }, "r": null }
+val lm = leftmost(tree)
+print(lm)
+"#;
+    let expected = vec![r#"{"v": 3, "l": null, "r": null}"#.to_string()];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn test_boxed_tree_or_null_element_slot_store_array_literal_and_capture() {
+    // (#707 items 1, 2, 3, 5) a boxed `Tree | Null` element stored to a var, put twice into an array literal, captured
+    // by a closure and returned in `[c, c]`.
+    let src = r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { range, for } from "std/iter"
+type Tree = { "value": Int32, "children": Tree[] }
+var last: Tree | Null = null
+var t = 0
+range(0, 50).for(i =>
+  val tr = Tree.fromJson({ "value": 1, "children": [{ "value": i, "children": [] }] })
+  val c = tr["children"][0]
+  last = c
+  t = t + (if c == null then 0 else c["value"])
+)
+print(last)
+print(t)
+val tr = Tree.fromJson({ "value": 1, "children": [{ "value": 7, "children": [] }] })
+val c = tr["children"][0]
+val xs = [c, c]
+print(xs)
+print(c)
+var cur: Tree | Null = tr["children"][0]
+val get = () => cur
+print(get())
+val two = (e: Tree | Null): (Tree | Null)[] => [e, e]
+print(two(c))
+"#;
+    let expected = vec![
+        r#"{"value": 49, "children": []}"#.to_string(),
+        "1225".to_string(),
+        r#"[{"value": 7, "children": []}, {"value": 7, "children": []}]"#.to_string(),
+        r#"{"value": 7, "children": []}"#.to_string(),
+        r#"{"value": 7, "children": []}"#.to_string(),
+        r#"[{"value": 7, "children": []}, {"value": 7, "children": []}]"#.to_string(),
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}

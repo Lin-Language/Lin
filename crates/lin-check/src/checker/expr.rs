@@ -695,9 +695,12 @@ impl Checker {
                 .flat_union_members(expected)
                 .iter()
                 .any(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_)));
+            // And against a nullable SUM (`L | Null`): the variant literal in the other branch must be checked
+            // against the sum's members, or its tag field is inferred as `String` and rejected.
+            let nullable_sum_target = is_nullable_discriminated_sum_union(expected);
             if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
                 && array_branches_pushable(expected, expr)
-                && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target || literal_target)
+                && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target || literal_target || nullable_sum_target)
             {
                 let in_tail = self.in_tail_position;
                 self.in_tail_position = false;
@@ -742,7 +745,7 @@ impl Checker {
                 // is what the sealed-stack RC-suppression analysis is tuned for — overriding it
                 // there regressed that optimisation (it keys off the unified result type), so we
                 // leave it untouched.
-                let result_type = if is_discriminated_sum_union(expected) {
+                let result_type = if is_discriminated_sum_union(expected) || nullable_sum_target {
                     expected.clone()
                 } else {
                     unify_types(&[typed_then.ty(), typed_else.ty()])
@@ -2200,9 +2203,11 @@ impl Checker {
                     // `infer_index` consults. The caller (`infer_if`) records the stack depth
                     // before the branch and truncates back to it afterwards.
                     NarrowPlace::Index(path) => {
+                        // A recursive record slot narrowed non-null reads as the record itself, like the unrolled
+                        // `Named | Null` read it narrows (`unroll_named_nullable_record`), not the bare alias.
                         self.index_narrowings.push(IndexNarrow {
                             path: path.clone(),
-                            ty: narrowed_ty.clone(),
+                            ty: self.unroll_named_record_elem(narrowed_ty.clone()),
                         });
                     }
                 }
@@ -4290,6 +4295,13 @@ pub(crate) fn is_discriminated_sum_union(ty: &Type) -> bool {
         Type::Object { fields, .. } => fields.values().any(|t| matches!(t, Type::StrLit(_))),
         _ => false,
     })
+}
+
+/// A discriminated sum plus `Null` (`L | Null`, flattened to `[Nil, Cons, Null]`).
+fn is_nullable_discriminated_sum_union(ty: &Type) -> bool {
+    let Type::Union(variants) = ty else { return false };
+    let non_null: Vec<Type> = variants.iter().filter(|v| !matches!(v, Type::Null)).cloned().collect();
+    non_null.len() + 1 == variants.len() && is_discriminated_sum_union(&Type::Union(non_null))
 }
 
 /// True when `ty` mentions `Named(name)` anywhere (a self-referential alias body).

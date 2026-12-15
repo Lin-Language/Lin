@@ -269,6 +269,8 @@ fn join(a: &Repr, b: &Repr) -> Repr {
         (Packed(Layout::NullableSumNode { sum_ty: s1 }), Packed(Layout::SumNode { sum_ty: s2 })) if Type::same_sum_tags(s1, s2) => a.clone(),
         (Packed(Layout::SumNode { sum_ty: s1 }), Packed(Layout::NullableSumNode { sum_ty: s2 })) if Type::same_sum_tags(s1, s2) => b.clone(),
         (Packed(Layout::NullableSumNode { sum_ty: s1 }), Packed(Layout::NullableSumNode { sum_ty: s2 })) if Type::same_sum_tags(s1, s2) => a.clone(),
+        // Two spellings of one sum (the same variants in another order, or another recursive expansion) are one layout.
+        (Packed(Layout::SumNode { sum_ty: s1 }), Packed(Layout::SumNode { sum_ty: s2 })) if Type::same_sum_tags(s1, s2) => a.clone(),
         (Packed(l1), Packed(l2)) => {
             if l1 == l2 {
                 Packed(l1.clone())
@@ -2944,7 +2946,8 @@ pub fn declared_violations(func: &LinFunction, a: &Analysis) -> Vec<String> {
     let mut out = Vec::new();
     for t in 0..func.temp_count as usize {
         let (dec, res) = (&a.declared[t], &a.result[t]);
-        if matches!(dec, Repr::Unknown) || dec == res {
+        let same_sum = matches!((dec, res), (Repr::Packed(Layout::SumNode { sum_ty: d }), Repr::Packed(Layout::SumNode { sum_ty: r })) if Type::same_sum_tags(d, r));
+        if matches!(dec, Repr::Unknown) || dec == res || same_sum {
             continue;
         }
         out.push(format!(

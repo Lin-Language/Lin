@@ -1342,3 +1342,127 @@ print(length(keys(rest)))
         assert_eq!(out, expected);
     }
 }
+
+fn assert_clean_under_rc_checks(src: &str, expected: &[&str]) {
+    let expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn test_else_narrowed_sum_child_read_in_tail_recursive_walk() {
+    // `else` after `is Leaf` narrows `a` to the node record, so `a["r"]` is read straight off the sum node with the
+    // child typed by the alias: rc_insert used to leave the read untaken, and the join of the two arms' reprs
+    // (`Node` against the nullable accumulator narrowed to the sum in another variant order) used to demote a
+    // SumNode to Boxed. (#707 item 4)
+    let src = r#"import { print } from "std/io"
+type Leaf = { "k": "leaf", "v": Int32 }
+type Node = { "k": "node", "l": Tr, "r": Tr, "v": Int32 }
+type Tr = Leaf | Node
+val build = (d: Int32): Tr =>
+  if d == 0 then { "k": "leaf", "v": 1 } else { "k": "node", "l": build(d - 1), "r": build(d - 1), "v": d }
+val total = (a: Tr, acc: Int32): Int32 =>
+  match a
+    is Leaf => acc + a["v"]
+    else => total(a["r"], total(a["l"], acc + a["v"]))
+val lastLeaf = (a: Tr, acc: Tr | Null): Tr | Null =>
+  match a
+    is Leaf => a
+    else => lastLeaf(a["r"], lastLeaf(a["l"], a))
+val firstSeen = (a: Tr, acc: Tr | Null): Tr | Null =>
+  match a
+    is Leaf => acc
+    else => firstSeen(a["r"], if acc == null then a else acc)
+print(total(build(3), 0))
+print(lastLeaf(build(3), null))
+print(firstSeen(build(2), null))
+"#;
+    let node = r#"{"k": "node", "l": {"k": "leaf", "v": 1}, "r": {"k": "leaf", "v": 1}, "v": 1}"#;
+    let big = r#"{"k": "node", "l": __N__, "r": __N__, "v": 2}"#.replace("__N__", node);
+    assert_clean_under_rc_checks(src, &["19", r#"{"k": "leaf", "v": 1}"#, &big]);
+}
+
+#[test]
+fn test_if_with_variant_literal_and_null_against_nullable_sum() {
+    // (#736 item 5) the variant literal in the other arm of `if c then { ... } else null` is checked against the
+    // sum's members instead of inferring its tag as `String`.
+    let src = r#"import { print } from "std/io"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int32, "rest": L }
+type L = Nil | Cons
+val mk = (c: Boolean): L | Null => if c then { "k": "cons", "v": 1, "rest": { "k": "nil" } } else null
+print(mk(true))
+print(mk(false))
+val y: L | Null = if true then { "k": "cons", "v": 3, "rest": { "k": "nil" } } else null
+print(y)
+"#;
+    assert_clean_under_rc_checks(
+        src,
+        &[r#"{"k": "cons", "v": 1, "rest": {"k": "nil"}}"#, "null", r#"{"k": "cons", "v": 3, "rest": {"k": "nil"}}"#],
+    );
+}
+
+#[test]
+fn test_p_or_error_result_and_sum_closures_and_generic_pick() {
+    // (#736 items 1, 3, 4) shapes that crashed or printed the wrong value before and run clean now.
+    assert_clean_under_rc_checks(
+        r#"import { print } from "std/io"
+type P = { "x": Int32, "name": String }
+val f = (s: String): P | Error =>
+  if s == "bad" then { "type": "error", "message": "boom ${s}" } else { "x": 1, "name": s }
+val g = (s: String): String | Error =>
+  val r = f(s)
+  if r is Error then r else r["name"]
+val show = (r: P | Error): String =>
+  match r
+    is Error => "E:${r["message"]}"
+    is P => "P:${r["name"]}"
+print(show(f("bad")))
+print(show(f("ok")))
+print(g("bad"))
+print(g("ok"))
+"#,
+        &["E:boom bad", "P:ok", r#"{"type": "error", "message": "boom bad"}"#, "ok"],
+    );
+    assert_clean_under_rc_checks(r#"import { print } from "std/io"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int32, "rest": L }
+type L = Nil | Cons
+val mk = (n: Int32): L => if n == 0 then { "k": "nil" } else { "k": "cons", "v": n, "rest": mk(n - 1) }
+val f = (q: L): Int32 =>
+  val lenL = (x: L): Int32 =>
+    match x
+      is Nil => 0
+      is Cons => 1 + lenL(x["rest"])
+  lenL(q)
+print(f(mk(5)))
+val h = (q: Cons): Int32 =>
+  val lenL = (x: L): Int32 =>
+    match x
+      is Nil => 0
+      is Cons => 1 + lenL(x["rest"])
+  1 + lenL(q["rest"])
+print(h({ "k": "cons", "v": 1, "rest": mk(3) }))
+val h2 = (q: L): Int32 =>
+  val lenL = (x: L): Int32 =>
+    match x
+      is Nil => 0
+      is Cons => 1 + lenL(x["rest"])
+  match q
+    is Cons => 1 + lenL(q["rest"])
+    else => 0
+print(h2(mk(3)))
+"#, &["5", "4", "3"]);
+    assert_clean_under_rc_checks(r#"import { print } from "std/io"
+val pick = <T>(c: Boolean, a: T, b: T): T => if c then a else b
+val u: String | Int32 | Null = pick(true, "u", null)
+print(u)
+val v: String | Int32 | Null = pick(false, "u", null)
+print(v)
+val w: String | Int32 | Null = pick(true, 5, "x")
+print(w)
+"#, &["u", "null", "5"]);
+}
