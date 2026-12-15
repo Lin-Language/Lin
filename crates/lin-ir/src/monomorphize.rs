@@ -252,6 +252,11 @@ fn unroll_named_nullable_binding(ty: &Type) -> Type {
     if !lin_check::classify::is_named_nullable_union(ty) {
         return ty.clone();
     }
+    // `nullable_record_fields` resolves the first `Named` member only; applying its fields to a second
+    // one would read it at the wrong layout.
+    if matches!(ty, Type::Union(ms) if ms.iter().filter(|m| matches!(m, Type::Named(_))).count() != 1) {
+        return ty.clone();
+    }
     let (Type::Union(ms), Some(fields)) = (ty, Type::nullable_record_fields(ty)) else { return ty.clone() };
     Type::Union(
         ms.iter()
@@ -616,6 +621,8 @@ fn is_anon_struct_param(ty: &Type) -> bool {
 struct AnonFn {
     name: String,
     func: TypedExpr,
+    /// The origin's overload symbol, when the export is one member of an overloaded name.
+    symbol: Option<String>,
     /// Set when this function was imported from another module (the origin module path). Used to
     /// re-home the cloned body into the importing module's slot space, exactly like cross-module
     /// generic specializations.
@@ -1562,7 +1569,7 @@ fn monomorphize_inner(
                 // A function that is ALSO generic is handled by the generic path (its TypeVar subs
                 // already change the body; the anon params in a generic fn are resolved there too).
                 if !is_generic && params.iter().any(|p| is_anon_struct_param(&p.ty)) {
-                    anon_fns.insert(*slot, AnonFn { name: name.clone(), func: value.clone(), origin: None });
+                    anon_fns.insert(*slot, AnonFn { name: name.clone(), func: value.clone(), symbol: None, origin: None });
                 }
             }
         }
@@ -1605,7 +1612,7 @@ fn monomorphize_inner(
                             // Register keyed by the IMPORTER's binding slot; origin path drives re-homing.
                             anon_fns.insert(
                                 b.slot,
-                                AnonFn { name: b.name.clone(), func, origin: Some(path.clone()) },
+                                AnonFn { name: b.name.clone(), func, symbol: b.symbol.clone(), origin: Some(path.clone()) },
                             );
                         }
                     }
@@ -2550,6 +2557,23 @@ fn rehome_free_slot(
     }
 }
 
+/// The lowest slot registered for the same imported function as `slot` (same origin, name and
+/// overload symbol): a direct import and a re-homed sibling reference register one function under
+/// different importer slots, and specialising through each would emit the same layout twice.
+fn canonical_anon_slot(slot: usize, state: &MonoState<'_>) -> usize {
+    let Some(af) = state.anon_fns.get(&slot) else { return slot };
+    if af.origin.is_none() {
+        return slot;
+    }
+    state
+        .anon_fns
+        .iter()
+        .filter(|(_, o)| o.origin == af.origin && o.name == af.name && o.symbol == af.symbol)
+        .map(|(s, _)| *s)
+        .min()
+        .unwrap_or(slot)
+}
+
 /// A re-homed sibling reference (`b1` inside an imported `b2 = (o: { "b": Int32 }) => b1(o)`) that
 /// names an anonymous-structural-param function is registered under its fresh importer slot,
 /// exactly as a direct import of it is (step 1a). The call through it in the cloned body is then
@@ -2579,7 +2603,7 @@ fn register_rehomed_anon_fn(slot: usize, path: &str, name: &str, symbol: Option<
     let mut m = 0usize;
     max_slot_expr(&func, &mut m);
     state.next_slot = state.next_slot.max(m + 1);
-    state.anon_fns.insert(slot, AnonFn { name: name.to_string(), func, origin: Some(path.to_string()) });
+    state.anon_fns.insert(slot, AnonFn { name: name.to_string(), func, symbol: symbol.map(str::to_string), origin: Some(path.to_string()) });
 }
 
 /// The body of `module`'s top-level generic function `name`. An overloaded name (ADR-014) is
@@ -3887,7 +3911,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     // specialisation so the body reads/writes at the caller's concrete offsets (sharing, no copy).
     if let TypedExpr::Call { func, args, .. } = expr {
         if let TypedExpr::LocalGet { slot: fn_slot, .. } = func.as_ref() {
-            let fn_slot = *fn_slot;
+            let fn_slot = canonical_anon_slot(*fn_slot, state);
             if state.anon_fns.contains_key(&fn_slot) {
                 // Collect per-param concrete layouts for params that are anon structural types AND
                 // whose argument is a wider/different concrete sealed type.
@@ -5807,6 +5831,20 @@ mod tests {
 
     fn fields(pairs: &[(&str, Type)]) -> IndexMap<String, Type> {
         pairs.iter().map(|(k, t)| (k.to_string(), t.clone())).collect()
+    }
+
+    // #714: the first `Named` member's fields must not be applied to a second one.
+    #[test]
+    fn unroll_named_nullable_binding_needs_exactly_one_named_member() {
+        let reg = |n: &str, f: &[(&str, Type)]| {
+            assert!(Type::register_record_alias(n, &Type::sealed_object(fields(f))));
+        };
+        reg("UnrollA", &[("x", Type::Int32), ("next", Type::Union(vec![Type::Named("UnrollA".into()), Type::Null]))]);
+        reg("UnrollB", &[("y", Type::Str)]);
+        let one = Type::Union(vec![Type::Named("UnrollA".into()), Type::Null]);
+        assert_ne!(unroll_named_nullable_binding(&one), one);
+        let two = Type::Union(vec![Type::Named("UnrollA".into()), Type::Named("UnrollB".into()), Type::Null]);
+        assert_eq!(unroll_named_nullable_binding(&two), two);
     }
 
     // F1 invariant: whenever two instantiations have DISTINCT `instantiation_key`s, they must get

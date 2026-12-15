@@ -701,6 +701,10 @@ impl<'ctx> Codegen<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         let void_ty = self.context.void_type();
+        // An already-tagged input comes back shared with its owner; the rewrite below must not
+        // reach through to the owner's elements.
+        let unshare = self.get_or_declare_fn("lin_tagged_array_unshare", ptr_ty.fn_type(&[ptr_ty.into()], false));
+        let tagged = self.builder.call(unshare, &[tagged.into()], "smap_unshared").try_as_basic_value().unwrap_basic();
         let len_fn = self.get_or_declare_fn("lin_array_length", i64_ty.fn_type(&[ptr_ty.into()], false));
         let get_fn = self.get_or_declare_fn("lin_array_get", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
         let to_map_fn = self.get_or_declare_fn("lin_union_force_to_map", ptr_ty.fn_type(&[ptr_ty.into()], false));

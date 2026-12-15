@@ -817,6 +817,29 @@ pub unsafe extern "C" fn lin_sealed_any_to_tagged(arr: *const LinArray) -> *mut 
     }
 }
 
+/// Take a +1 owned tagged array and return one the caller may rewrite element-wise: the array
+/// itself when this is the only reference, otherwise a shallow copy (each element retained) with
+/// the input reference released. An array shared with other holders, or immortal, is never mutated.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_array_unshare(arr: *mut LinArray) -> *mut LinArray {
+    if arr.is_null() || (*arr).elem_tag != 0xFF {
+        return arr;
+    }
+    if (*arr).refcount == 1 {
+        return arr;
+    }
+    let len = (*arr).len;
+    let out = lin_array_alloc(len.max(4));
+    for i in 0..len as usize {
+        let src = (*arr).data.add(i);
+        crate::tagged::retain_tagged_payload(&*(src as *const crate::tagged::TaggedVal));
+        std::ptr::copy_nonoverlapping(src as *const u8, (*out).data.add(i) as *mut u8, std::mem::size_of::<crate::tagged::TaggedVal>());
+    }
+    (*out).len = len;
+    lin_array_release(arr);
+    out
+}
+
 /// A store into an immortal array (a module global's container) immortalises the stored value.
 #[cfg(feature = "shared-rc")]
 #[inline]
@@ -3567,5 +3590,47 @@ mod header_layout_tests {
             [0, 4, 8, 16, 24, 32, 40, 48, 56]
         );
         assert_eq!(size_of::<LinArray>(), 64);
+    }
+}
+
+#[cfg(test)]
+mod unshare_tests {
+    use super::*;
+
+    unsafe fn one_elem_array(inner: *mut LinArray) -> *mut LinArray {
+        let arr = lin_array_alloc(4);
+        let slot = (*arr).data;
+        (*slot).tag = crate::tagged::TAG_ARRAY;
+        (*slot).payload = inner as u64;
+        (*arr).len = 1;
+        arr
+    }
+
+    #[test]
+    fn sole_owner_is_returned_unchanged() {
+        unsafe {
+            let arr = one_elem_array(lin_array_alloc(4));
+            assert_eq!(lin_tagged_array_unshare(arr), arr);
+            lin_array_release(arr);
+        }
+    }
+
+    #[test]
+    fn shared_array_is_copied_and_the_original_left_intact() {
+        unsafe {
+            let inner = lin_array_alloc(4);
+            let arr = one_elem_array(inner);
+            crate::string::rc_inc!(arr as *mut u32);
+            let out = lin_tagged_array_unshare(arr);
+            assert_ne!(out, arr);
+            assert_eq!((*arr).refcount, 1);
+            assert_eq!((*out).refcount, 1);
+            assert_eq!((*inner).refcount, 2);
+            (*(*out).data).tag = crate::tagged::TAG_NULL;
+            assert_eq!((*(*arr).data).tag, crate::tagged::TAG_ARRAY);
+            (*(*out).data).tag = crate::tagged::TAG_ARRAY;
+            lin_array_release(out);
+            lin_array_release(arr);
+        }
     }
 }

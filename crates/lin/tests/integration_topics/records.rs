@@ -843,3 +843,98 @@ range(0, {n}).for(i => body(i))
         "nested_anon_record_field_read",
     );
 }
+
+// #724 item 4: an anon-param function reached both by a direct import and as a re-homed sibling of another import was
+// registered under two slots and specialised twice at the same layout.
+#[test]
+fn test_anon_param_function_imported_and_rehomed_is_specialised_once() {
+    let proj = TempProject::new("anon_spec_once", &[(
+        "lib.lin",
+        "export val b1 = (o: { \"b\": Int32 }): Int32 => o[\"b\"]\n\
+         export val b2 = (o: { \"b\": Int32 }): Int32 => b1(o) + 1\n",
+    )]);
+    let main = format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ b1, b2 }} from "{}"
+val w = {{ "b": 1, "a": "s" }}
+print(toString(b2(w) + b1(w)))
+"#,
+        proj.path("lib")
+    );
+    assert_eq!(run(&main), vec!["3"]);
+
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_anon_once_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_anon_once_{}", id));
+    fs::write(&src_path, &main).unwrap();
+    let out = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let ll = fs::read_to_string(bin_path.with_extension("ll")).unwrap_or_default();
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(bin_path.with_extension("ll"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let defs = ll.lines().filter(|l| l.starts_with("define") && l.contains("b1$Lp0_")).count();
+    assert!(defs > 0 && !ll.contains("__g"), "b1 was specialised more than once:\n{}", ll);
+}
+
+// #724 items 1 and 2, #577 item 1: a call result that only passes the param through an unrelated call is not
+// param-derived, and closures over an anon param inside returned values survive the specialisation.
+#[test]
+fn test_anon_param_specialisation_call_result_and_returned_closures() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+val k = (o: { "b": Int32 }, p: { "b": Int32 }) => p
+val h = (o: { "b": Int32 }) => k(o, { "b": 9 })
+print(toString(h({ "b": 5, "a": "s" })))
+val bound = (o: { "b": Int32 }) =>
+  val g = () => [o]
+  g
+print(toString(bound({ "b": 1, "a": "s" })()[0]["b"]))
+val inArr = (o: { "b": Int32 }) => [() => [o]]
+print(toString(inArr({ "b": 2, "a": "s" })[0]()[0]["b"]))
+val app = (o: { "b": Int32 }, f: ({ "b": Int32 }) => { "b": Int32 }) => f(o)
+print(toString(app({ "b": 3, "a": "s" }, x => x)["b"]))
+"##;
+    let expected = vec![r#"{"b": 9}"#, "1", "2", "3"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// #714 items 1 and 2: pushing a record onto a recursive record's array field, and filtering an `(N | Null)[]` field.
+#[test]
+fn test_recursive_record_array_field_push_and_nullable_filter() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { for, filter } from "std/iter"
+type Tree = { "v": Int32, "kids": Tree[] }
+val t: Tree = { "v": 1, "kids": [{ "v": 2, "kids": [] }] }
+val e: Tree = { "v": 9, "kids": [] }
+push(t["kids"], e)
+val ks = t["kids"]
+print(toString(ks[1]["v"]))
+type N = { "s": String, "ks": (N | Null)[] }
+val ln = (s: String): N => { "s": s, "ks": [] }
+val xs: (N | Null)[] = [ln("k0"), null, ln("k2"), ln("k3")]
+val ys = xs.filter(x => x is Null || x["s"] != "k2")
+print(toString(ys.length))
+ys.for(x => print(if x is Null then "N" else x["s"]))
+"##;
+    let expected = vec!["9", "3", "k0", "N", "k3"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
