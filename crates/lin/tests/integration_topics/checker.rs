@@ -158,15 +158,18 @@ fn test_frozen_rejects_iterator_and_stream_handles() {
 
 #[test]
 fn test_frozen_of_collected_iterator_is_rc_exact() {
-    let out = run_rc_exact(
-        r#"import { print } from "std/io"
+    let src = r#"import { print } from "std/io"
 import { range, map } from "std/iter"
 import { frozen } from "std/async"
 import { toString } from "std/string"
 import { length } from "std/array"
 val xs = frozen(range(0, 5).map(i => i * 2))
 print(toString(xs.length()))
-"#,
-    );
-    assert_eq!(out, vec!["5"]);
+"#;
+    let expected = vec!["5"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
 }
