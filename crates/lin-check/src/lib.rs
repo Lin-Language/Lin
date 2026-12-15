@@ -4,6 +4,7 @@ pub mod compat;
 pub mod env;
 pub mod exhaustiveness;
 pub mod lambda_set_stats;
+pub mod program_check;
 pub mod resolve;
 pub mod signature;
 pub mod typed_ir;

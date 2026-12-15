@@ -4,9 +4,6 @@
 use super::*;
 
 const STORE_READ_BODY: &str = r#"
-registry["k"] = ["a", "b"]
-lists.push(["x", "y"])
-
 val work = (): Int64 =>
   range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 =>
     val a = registry["k"]
@@ -32,9 +29,10 @@ const DYNAMIC_WRITE_BODY: &str = r#"
 val k: K = "b"
 o[k] = 5
 val read = (): Int32 => o["a"] + o["b"]
-print(toString(await(async(read))))
+val spawned = await(async(() => 1))
+print(toString(read()))
 o[k] = 7
-print(toString(await(async(read))))
+print(toString(read()))
 print(toString(o["b"]))
 "#;
 
@@ -52,6 +50,11 @@ fn test_dynamic_key_write_to_an_imported_record_val_in_a_threaded_program() {
         proj.path("lib")
     );
     assert_eq!(run(&src), vec!["6", "8", "7"]);
+
+    // The same write is a compile error as soon as a thread reads the written record.
+    let shared = src.replace("await(async(() => 1))", "await(async(read))");
+    let err = run_expect_err(&shared);
+    assert!(err.contains("runs on another thread") && err.contains("`o`"), "{err}");
 }
 
 const PUSHED_OBJECT_BODY: &str = r#"
@@ -62,7 +65,7 @@ val k: K = "b"
 r[k] = "z"
 print(toString(items[0]["b"]))
 print(toString(cache["c"]["b"]))
-print(toString(await(async(() => items[0]["b"]))))
+print(toString(await(async(() => 3))))
 "#;
 
 #[test]
@@ -78,7 +81,11 @@ fn test_object_pushed_into_an_imported_container_stays_writable_through_its_own_
         "{STORE_READ_IMPORTS}import {{ K, R, items, cache }} from \"{}\"\n{PUSHED_OBJECT_BODY}",
         proj.path("lib")
     );
-    assert_eq!(run(&src), vec!["z", "z", "z"]);
+    assert_eq!(run(&src), vec!["z", "z", "3"]);
+
+    let shared = src.replace("async(() => 3)", "async(() => items[0][\"b\"])");
+    let err = run_expect_err(&shared);
+    assert!(err.contains("runs on another thread") && err.contains("`items`"), "{err}");
 }
 
 #[test]
@@ -192,14 +199,11 @@ fn test_value_written_into_a_global_record_field_survives_concurrent_reads() {
         "record_field_write",
         &[(
             "lib.lin",
-            "export type K = \"a\" | \"b\"\nexport type P = { \"a\": String[], \"b\": String[] }\nexport val p: P = { \"a\": [\"x\"], \"b\": [\"y\"] }\n",
+            "export type K = \"a\" | \"b\"\nexport type P = { \"a\": String[], \"b\": String[] }\nval build = (): P =>\n  val q: P = { \"a\": [\"x\"], \"b\": [\"y\"] }\n  val k: K = \"b\"\n  q[\"a\"] = [\"s\", \"t\"]\n  q[k] = [\"u\", \"v\"]\n  q\nexport val p: P = build()\n",
         )],
     );
     let src = format!(
         r#"{STORE_READ_IMPORTS}import {{ K, P, p }} from "{}"
-val k: K = "b"
-p["a"] = ["s", "t"]
-p[k] = ["u", "v"]
 val work = (): Int64 =>
   range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 =>
     val a = p["a"]
@@ -222,13 +226,11 @@ fn test_record_pushed_into_a_global_record_array_survives_concurrent_reads() {
         "record_array_push",
         &[(
             "lib.lin",
-            "export type R = { \"name\": String, \"tags\": String[] }\nexport val rs: R[] = []\n",
+            "import { push } from \"std/array\"\nexport type R = { \"name\": String, \"tags\": String[] }\nval build = (): R[] =>\n  val out: R[] = []\n  out.push({ \"name\": \"a\", \"tags\": [\"x\", \"y\"] })\n  out.push({ \"name\": \"b\", \"tags\": [\"z\"] })\n  out\nexport val rs: R[] = build()\n",
         )],
     );
     let src = format!(
         r#"{STORE_READ_IMPORTS}import {{ R, rs }} from "{}"
-rs.push({{ "name": "a", "tags": ["x", "y"] }})
-rs.push({{ "name": "b", "tags": ["z"] }})
 val work = (): Int64 =>
   range(0, 100000).reduce(0, (acc: Int64, i: Int32): Int64 =>
     val r = rs[i % 2]
@@ -254,7 +256,7 @@ fn test_values_stored_into_an_imported_val_container_survive_concurrent_reads() 
         "store_imported_container",
         &[(
             "lib.lin",
-            "export val registry: { String: String[] } = {}\nexport val lists: String[][] = []\n",
+            "import { push } from \"std/array\"\nval buildRegistry = (): { String: String[] } =>\n  val r: { String: String[] } = {}\n  r[\"k\"] = [\"a\", \"b\"]\n  r\nval buildLists = (): String[][] =>\n  val l: String[][] = []\n  l.push([\"x\", \"y\"])\n  l\nexport val registry: { String: String[] } = buildRegistry()\nexport val lists: String[][] = buildLists()\n",
         )],
     );
     let src = format!(
@@ -386,7 +388,7 @@ print(toString(once))
 }
 
 #[test]
-fn test_imported_aggregate_vals_stay_mutable_and_survive_thread_refcount_hammering() {
+fn test_imported_aggregate_vals_survive_thread_refcount_hammering() {
     let proj = TempProject::new("val_hammer", &[(
         "lib.lin",
         "import { length } from \"std/array\"\n\
@@ -398,19 +400,17 @@ fn test_imported_aggregate_vals_stay_mutable_and_survive_thread_refcount_hammeri
     let main = format!(r#"import {{ print }} from "std/io"
 import {{ async, await }} from "std/async"
 import {{ map, range, reduce }} from "std/iter"
-import {{ length, push }} from "std/array"
+import {{ length }} from "std/array"
 import {{ toString }} from "std/string"
 import {{ table, cfg, readA }} from "{}"
-cfg["a"] = 9
-table.push(5)
 val work = (): Int64 =>
-  range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 => acc + [table, table].length() + [cfg, cfg].length())
+  range(0, 200000).reduce(0, (acc: Int64, i: Int32): Int64 => acc + [table, table].length() + [cfg, cfg].length() + readA())
 val ps = [async(work), async(work), async(work), async(work)]
 print(toString(ps.map(p => await(p))))
 print(toString(readA()))
 print(toString(table))
 "#, proj.path("lib"));
-    assert_eq!(run(&main), vec!["[800000, 800000, 800000, 800000]", "9", "[1, 2, 3, 4, 5]"]);
+    assert_eq!(run(&main), vec!["[1400000, 1400000, 1400000, 1400000]", "3", "[1, 2, 3, 4]"]);
 }
 
 #[test]
@@ -4327,14 +4327,14 @@ run()
 fn test_thread_thunks_reject_shared_module_globals_737() {
     // Directly, through a called function, from `parallel` / `worker`, and a module-level `var`.
     let cases = [
-        ("val g: Tree[] = [mk(2)]\nval p = async(() => sumT(g))\nprint(await(p))\n", "module-level `val g`"),
+        ("val g: Tree[] = [mk(2)]\ng[0][\"v\"] = 5\nval p = async(() => sumT(g))\nprint(await(p))\n", "module-level `val g`"),
         (
-            "val g: Tree[] = [mk(2)]\nval work = (n: Int32): Int32 => sumT(g) + n\nval p = async(() => work(1))\nprint(await(p))\n",
+            "val g: Tree[] = [mk(2)]\ng[0][\"v\"] = 5\nval work = (n: Int32): Int32 => sumT(g) + n\nval p = async(() => work(1))\nprint(await(p))\n",
             "through `work`",
         ),
-        ("val g: Tree[] = [mk(2)]\nval ps = parallel([() => sumT(g), () => 1])\n", "module-level `val g`"),
+        ("val g: Tree[] = [mk(2)]\ng[0][\"v\"] = 5\nval ps = parallel([() => sumT(g), () => 1])\n", "module-level `val g`"),
         (
-            "val g: Tree[] = [mk(2)]\nval w = worker((n: Int32): Int32 => sumT(g) + n, () => null)\nprint(request(w, 1))\nclose(w)\n",
+            "val g: Tree[] = [mk(2)]\ng[0][\"v\"] = 5\nval w = worker((n: Int32): Int32 => sumT(g) + n, () => null)\nprint(request(w, 1))\nclose(w)\n",
             "module-level `val g`",
         ),
         (
@@ -4439,7 +4439,7 @@ fn test_thread_thunks_reject_stream_pipeline_stage_state_788() {
 
 #[test]
 fn test_thread_global_check_holes_788() {
-    let pre = "import { print } from \"std/io\"\nimport { map, range } from \"std/iter\"\nimport { async as go, async, await, parallel } from \"std/async\"\n";
+    let pre = "import { print } from \"std/io\"\nimport { map, range } from \"std/iter\"\nimport { async as go, async, await, parallel } from \"std/async\"\nimport { push } from \"std/array\"\n";
     let cases = [
         // a renamed spawn import is still a spawn
         (
@@ -4447,27 +4447,27 @@ fn test_thread_global_check_holes_788() {
             "counter",
         ),
         (
-            "val xs = [1, 2, 3]\nval r = go(() => xs[0])\n",
+            "val xs = [1, 2, 3]\nxs.push(4)\nval r = go(() => xs[0])\n",
             "module-level `val xs`",
         ),
         // a factory returns the function that runs on the other thread
         (
-            "val xs = [1, 2, 3]\nval mk = () => () => xs[0]\nval r = async(mk())\n",
+            "val xs = [1, 2, 3]\nxs.push(4)\nval mk = () => () => xs[0]\nval r = async(mk())\n",
             "module-level `val xs`",
         ),
         // a function stored in a module record
         (
-            "val xs = [1, 2, 3]\nval cfg = { \"job\": () => xs[0] }\nval r = async(cfg[\"job\"])\n",
+            "val xs = [1, 2, 3]\nxs.push(4)\nval cfg = { \"job\": () => xs[0] }\nval r = async(cfg[\"job\"])\n",
             "module-level `val xs`",
         ),
         // thunks inside a module-level array handed to `parallel`
         (
-            "val xs = [1, 2, 3]\nval tasks = [() => xs[0], () => 2]\nval r = parallel(tasks)\n",
+            "val xs = [1, 2, 3]\nxs.push(4)\nval tasks = [() => xs[0], () => 2]\nval r = parallel(tasks)\n",
             "module-level `val xs`",
         ),
         // a factory that returns a named module function
         (
-            "val xs = [1, 2, 3]\nval job = () => xs[0]\nval mk = () => job\nval r = async(mk())\n",
+            "val xs = [1, 2, 3]\nxs.push(4)\nval job = () => xs[0]\nval mk = () => job\nval r = async(mk())\n",
             "module-level `val xs`",
         ),
         // a module `val` closure over a `var` cell
@@ -4619,5 +4619,242 @@ fn test_shared_state_crosses_an_import_cycle_788() {
         );
         let (ok, msg) = build_main_in(&proj, &main);
         assert!(!ok && msg.contains("runs on another thread"), "{name}: {msg}");
+    }
+}
+
+const READONLY_HEAD: &str = "import { print } from \"std/io\"\nimport { async, await, frozen } from \"std/async\"\nimport { length, push, slice, sort, at } from \"std/array\"\nimport { map, range, reduce, filter, for, find } from \"std/iter\"\nimport { toString } from \"std/string\"\ntype Cfg = { \"a\": Int32, \"b\": Int32 }\nval g: Int32[] = [1, 2, 3]\nval gg: Int32[][] = [[1], [2]]\nval cfg: Cfg = { \"a\": 1, \"b\": 2 }\nval m: { String: Int32 } = { \"a\": 1 }\n";
+
+fn thread_reads(what: &str) -> String {
+    format!("val p = async(() => {what})\nprint(await(p))\n")
+}
+
+// ADR-042 (#788c): a thread may read a module-level aggregate only if nothing in the program can mutate it.
+#[test]
+fn test_thread_reads_of_a_module_aggregate_are_rejected_when_it_is_mutated_788() {
+    let read_g = thread_reads("g[0] + length(g)");
+    let read_gg = thread_reads("gg[0][0] + length(gg)");
+    let read_cfg = thread_reads("cfg[\"a\"]");
+    let read_m = thread_reads("m[\"a\"] ?? 0");
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("push", "g.push(4)\n", "g"),
+        ("element write", "g[0] = 9\n", "g"),
+        ("alias", "val h = g\nh.push(1)\n", "g"),
+        ("var alias", "var cur = g\ncur.push(1)\n", "g"),
+        ("parameter alias", "val grow = (xs: Int32[]): Null => xs.push(1)\ngrow(g)\n", "g"),
+        ("never-called function", "val adder = (x: Int32): Null => g.push(x)\n", "g"),
+        ("returned alias", "val get = (): Int32[] => g\nget().push(1)\n", "g"),
+        ("held in a container", "val boxes = [g]\nboxes[0].push(1)\n", "g"),
+        ("callback", "[1, 2].for(x => g.push(x))\n", "g"),
+        ("nested push", "gg[0].push(5)\n", "gg"),
+        ("nested element write", "gg[0][0] = 5\n", "gg"),
+        ("element taken first", "val inner = gg[1]\ninner[0] = 7\n", "gg"),
+        ("field write", "cfg[\"a\"] = 5\n", "cfg"),
+        ("map write", "val k: String = \"z\"\nm[k] = 5\n", "m"),
+    ];
+    for (name, mutation, global) in cases {
+        let read = match global {
+            "g" => &read_g,
+            "gg" => &read_gg,
+            "m" => &read_m,
+            _ => &read_cfg,
+        };
+        let (ok, msg) = check_source(&format!("{READONLY_HEAD}{mutation}{read}"));
+        assert!(
+            !ok && msg.contains("runs on another thread") && msg.contains(&format!("`val {global}`")),
+            "{name}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn test_thread_reads_of_an_unmutated_module_aggregate_are_allowed_788() {
+    let src = format!(
+        r#"{READONLY_HEAD}type Row = {{ "name": String, "n": Int32 }}
+val rows: Row[] = [{{ "name": "a", "n": 3 }}, {{ "name": "b", "n": 1 }}]
+val ages: {{ String: Int32 }} = {{ "ann": 30, "bob": 25 }}
+val alias = g
+val work = (k: Int32): Int32 =>
+  range(0, k).reduce(0, (acc, i) =>
+    val copy = g.slice(0, 2)
+    copy.push(i)
+    val local: Int32[] = []
+    local.push(alias[i % 3])
+    val firstRow = rows[0]
+    acc + length(g) + g[i % 3] + gg[1][0] + cfg["b"] + length(copy) + length(local) + rows.filter(r => r["n"] > 1).length() + firstRow["n"] + (ages["ann"] ?? 0)
+  )
+val ps = range(0, 4).map(i => async(() => work(2000)))
+val mine = work(2000)
+print(mine)
+ps.map(p => print(await(p)))
+"#
+    );
+    let out = run(&src);
+    assert_eq!(out.len(), 5, "{out:?}");
+    assert!(out[1..].iter().all(|l| *l == out[0]), "{out:?}");
+    assert_eq!(out[0], "93999");
+    if let Some(asan) = run_asan_case_full(&src, None, true, true, false) {
+        assert_eq!(asan, out);
+    }
+}
+
+fn check_main_in(proj: &TempProject, main_src: &str) -> (bool, String) {
+    let main_path = proj.path("main.lin");
+    fs::write(&main_path, main_src).unwrap();
+    let out = lin_cmd()
+        .args(["check", &main_path])
+        .current_dir(proj.path(""))
+        .output()
+        .expect("failed to invoke lin binary");
+    (
+        out.status.success(),
+        format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout)),
+    )
+}
+
+const SHARED_TABLES_LIB: &str = "export type Row = { \"name\": String, \"n\": Int32 }\n\
+     export val table: Int32[] = [1, 2, 3]\n\
+     export val rows: Row[] = [{ \"name\": \"a\", \"n\": 1 }]\n\
+     export val readTable = (): Int32 => table[0] + rows[0][\"n\"]\n";
+
+fn shared_tables_main(proj: &TempProject, mutation: &str, thread_body: &str) -> String {
+    format!(
+        "import {{ print }} from \"std/io\"\nimport {{ async, await }} from \"std/async\"\nimport {{ push, length }} from \"std/array\"\nimport {{ for }} from \"std/iter\"\nimport {{ Row, table, rows, readTable }} from \"{}\"\n{mutation}val p = async(() => {thread_body})\nprint(await(p))\n",
+        proj.path("lib")
+    )
+}
+
+#[test]
+fn test_cross_module_thread_reads_follow_mutation_anywhere_in_the_program_788() {
+    // A mutation in the defining module, in the importer, in a third module, through a parameter
+    // alias and through a nested element each make the thread's read an error.
+    let proj = TempProject::new(
+        "thread_ro_xmod_788",
+        &[
+            (
+                "lib.lin",
+                "import { push } from \"std/array\"\n\
+                 export type Row = { \"name\": String, \"n\": Int32 }\n\
+                 export val table: Int32[] = [1, 2, 3]\n\
+                 export val rows: Row[] = [{ \"name\": \"a\", \"n\": 1 }]\n\
+                 export val readTable = (): Int32 => table[0] + rows[0][\"n\"]\n",
+            ),
+            (
+                "grows.lin",
+                "import { push } from \"std/array\"\nimport { table } from \"./lib\"\nexport val grow = (): Null => table.push(4)\n",
+            ),
+            (
+                "bumps.lin",
+                "import { Row } from \"./lib\"\nexport val bump = (xs: Row[]): Null =>\n  xs[0][\"n\"] = 7\n  null\n",
+            ),
+        ],
+    );
+    let grows = proj.path("grows");
+    let bumps = proj.path("bumps");
+    let cases: Vec<(&str, String, &str, &str)> = vec![
+        ("importer push", "table.push(9)\n".to_string(), "table[0]", "table"),
+        ("importer element write", "table[1] = 9\n".to_string(), "length(table)", "table"),
+        ("importer nested write", "rows[0][\"n\"] = 5\n".to_string(), "rows[0][\"n\"]", "rows"),
+        ("function reaching it", "rows[0][\"n\"] = 5\n".to_string(), "readTable()", "rows"),
+        (
+            "other module, never called",
+            format!("import {{ grow }} from \"{grows}\"\n"),
+            "table[0]",
+            "table",
+        ),
+        (
+            "parameter alias in another module",
+            format!("import {{ bump }} from \"{bumps}\"\nbump(rows)\n"),
+            "readTable()",
+            "rows",
+        ),
+        ("alias then write", "val r0 = rows[0]\nr0[\"n\"] = 3\n".to_string(), "readTable()", "rows"),
+        ("callback", "[1].for(x => table.push(x))\n".to_string(), "table[0]", "table"),
+    ];
+    for (name, mutation, read, global) in cases {
+        let (ok, msg) = check_main_in(&proj, &shared_tables_main(&proj, &mutation, read));
+        assert!(
+            !ok && msg.contains("runs on another thread") && msg.contains(&format!("`{global}`")),
+            "{name}: {msg}"
+        );
+    }
+    // Reading without mutating, directly and through a function of the defining module, is fine.
+    let main = shared_tables_main(&proj, "", "table[0] + length(table) + readTable() + rows[0][\"n\"]");
+    assert_eq!(run_in(&proj, &main), vec!["7"]);
+}
+
+fn run_in(proj: &TempProject, main_src: &str) -> Vec<String> {
+    let main_path = proj.path("main.lin");
+    fs::write(&main_path, main_src).unwrap();
+    let out = lin_cmd()
+        .args(["build", &main_path, "-o", &proj.path("main.bin")])
+        .current_dir(proj.path(""))
+        .output()
+        .expect("failed to invoke lin binary");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let run = Command::new(proj.path("main.bin")).output().expect("failed to run the program");
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    String::from_utf8_lossy(&run.stdout).lines().map(|l| l.to_string()).collect()
+}
+
+#[test]
+fn test_thread_read_check_sees_a_mutation_added_to_another_module_between_builds_788() {
+    // The importer and the defining module are unchanged and cached; only a third module is edited.
+    let proj = TempProject::new(
+        "thread_ro_cache_788",
+        &[
+            ("lib.lin", SHARED_TABLES_LIB),
+            ("other.lin", "export val noop = (): Int32 => 1\n"),
+        ],
+    );
+    let main = format!(
+        "import {{ print }} from \"std/io\"\nimport {{ async, await }} from \"std/async\"\nimport {{ table }} from \"{}\"\nimport {{ noop }} from \"{}\"\nprint(await(async(() => table[0] + noop())))\n",
+        proj.path("lib"),
+        proj.path("other")
+    );
+    let (ok, msg) = build_main_in(&proj, &main);
+    assert!(ok, "{msg}");
+    let (ok, msg) = build_main_in(&proj, &main);
+    assert!(ok, "{msg}");
+    fs::write(
+        proj.path("other.lin"),
+        format!(
+            "import {{ push }} from \"std/array\"\nimport {{ table }} from \"{}\"\nexport val noop = (): Int32 =>\n  table.push(1)\n  1\n",
+            proj.path("lib")
+        ),
+    )
+    .unwrap();
+    let (ok, msg) = build_main_in(&proj, &main);
+    assert!(!ok && msg.contains("runs on another thread") && msg.contains("`table`"), "{msg}");
+}
+
+// Real threads reading imported tables nothing mutates, under ASan and the exact-RC verifier.
+#[test]
+fn test_threads_share_read_only_imported_tables_under_asan_788() {
+    let lib = "import { push } from \"std/array\"\n\
+         export type Row = { \"name\": String, \"tags\": String[] }\n\
+         val build = (): Row[] =>\n  val out: Row[] = []\n  out.push({ \"name\": \"a\", \"tags\": [\"x\", \"y\"] })\n  out.push({ \"name\": \"b\", \"tags\": [\"z\"] })\n  out\n\
+         export val rows: Row[] = build()\n\
+         export val weights: { String: Int32 } = { \"a\": 3, \"b\": 4 }\n\
+         export val primes: Int32[] = [2, 3, 5, 7, 11]\n";
+    let main = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length } from "std/array"
+import { map, range, reduce } from "std/iter"
+import { toString } from "std/string"
+import { rows, weights, primes } from "./{LIB}"
+val work = (): Int64 =>
+  range(0, 50000).reduce(0, (acc: Int64, i: Int32): Int64 =>
+    val r = rows[i % 2]
+    val keep = [r["tags"], r["tags"], rows[0]["tags"]]
+    acc + keep.length() + length(r["tags"]) + (weights[r["name"]] ?? 0) + primes[i % 5]
+  )
+val ps = range(0, 4).map(i => async(work))
+print(toString(ps.map(p => await(p))))
+"#;
+    if let Some(out) = run_asan_case_full(main, Some(lib), true, true, false) {
+        assert_eq!(out.len(), 1, "{out:?}");
+        let first = out[0].trim_matches(|c| c == '[' || c == ']').split(", ").map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(first.len(), 4, "{out:?}");
+        assert!(first.iter().all(|v| *v == first[0]), "{out:?}");
     }
 }

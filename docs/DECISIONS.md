@@ -539,21 +539,39 @@ type-variable member.
 
 ## ADR-042: Off-thread code cannot reach mutable module state
 
-**Decision.** A function that runs on another thread (a thunk of `async`, `parallel`, `retry`, `poolAsync`; a worker
-or emitter handler), and the same module's functions it calls, may not capture a `var`, use a module-level `var`, or
-read a module-level `val` whose type is not immutably shareable (scalars, `String`, literals, `Null`, functions,
-`Shared`, `Promise`, handles, unions of these) unless its initialiser is `frozen(…)`. The error suggests `frozen`,
-`Shared<T>` or passing the value in.
+**Decision.** A function that runs on another thread (a thunk of `async`, `parallel`, `retry`, `poolAsync`; a
+`worker`, `emitter` or `serve` handler; a stream pipeline handed to `promise`), and every function it reaches, in its
+own module and in other modules, may not capture a `var`, use a module-level `var`, or use a module-level `val` whose
+closure captures a `var`. It may read a module-level `val` holding a mutable aggregate (an array, record, map, or a type
+containing one) only if that value is never mutated anywhere in the program: no element or field write, no `push` or
+other in-place stdlib or runtime mutator, reaches the value, an alias of it, or anything inside it, in any module,
+including through function parameters that alias it. The same rule applies inside the defining module and across
+modules, so an unfrozen read-only table is fine everywhere; a `frozen(...)` value is always fine. The error suggests
+`frozen`, `Shared<T>` or passing the value in.
 
-**Rejected.** Freezing or copying globals at the spawn point: hidden immortality or hidden copies, and the thread
-would no longer see the same value.
+The check is whole-program (`lin_check::program_check`, run by the driver after the main module is checked). Each module
+records the aggregates its thread code reaches (`TypedModule::thread_reads`) and, per top-level function, the aggregates it
+reaches (`agg_reach`). For each one the driver runs a flow-insensitive taint analysis over every function of every
+module: the value is tracked through bindings, destructuring, containers, argument passing and returns, and it is
+mutable if a tracked value is the target of a write or an in-place mutator, is stored where the analysis cannot follow,
+or reaches a function it cannot resolve, an `import foreign` function or an unmodelled intrinsic. The decision is made on
+the typed modules at every build, so an edit to any module is seen even when every other module comes from the cache.
 
-**Cross-module.** Each module records the top-level names that reach its own shared mutable state
-(`TypedModule::shared_state_exports`, transitively through the modules it imports); an importer rejects a spawned
-thunk that names one, and a stream pipeline driven by `promise` is checked stage by stage like a thunk (a pipeline
-bound to a `val` first is followed; one passed in as a parameter is not).
+**Rationale.** Reference counts of module globals are atomic in a threaded program, so concurrent reads are memory safe;
+what breaks is a writer racing a reader. A value nothing writes cannot race, so forbidding only the mutable case keeps
+the rule honest, and it removes the `frozen(...)` ceremony from the common lookup table.
 
-**Limit.** Only a module-level `var` is exported as shared state across modules: an imported aggregate `val`, or an imported function that reads its module's aggregate `val`, is not rejected (the worker tests share them on purpose). A function value that arrives through a parameter or a call result is not followed.
+**Rejected.** (a) Requiring `frozen(...)` for every shared aggregate (the earlier rule): it rejects correct programs and
+pushes a runtime-visible immortality onto data that was already read-only. (b) Freezing or copying globals at the spawn
+point: hidden immortality or hidden copies, and the thread would no longer see the same value. (c, chosen) Allowing a
+read when the program provably never writes the value. Reusing the IR-level facts (`immut` record layouts,
+`static_array`) was rejected because they run after lowering and only know record layouts or entry-module scalar arrays,
+and `lin check` must give the same answer as `lin build`.
+
+**Limits.** A write on a fresh local before the value is published (`val table = build()`) is not a mutation of the
+global. The global's initialiser contributes the globals it directly reads, not the ones a function it calls may return.
+A function value captured inside a module value (`val f = makeLookup(table)`) is not followed. `frozen(...)` is the
+escape hatch for anything the analysis refuses.
 
 ## ADR-043: `Shared<T>`: shared mutable state
 

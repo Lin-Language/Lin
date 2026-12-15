@@ -193,6 +193,22 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     let (typed_module, check_warnings) = check_module_with_imports(&ast_module, &imported_modules, false, &main_tag, &imported_modules.values().map(|m| m.generic_tv_base).collect())
         .map_err(CompileError::TypeCheck)?;
 
+    // ADR-042: a module-level aggregate read from a thread must be one nothing in the program mutates.
+    // Judged here, over the main module and every import together, because the writer may be in
+    // any of them.
+    let thread_errors = lin_check::program_check::check_thread_reads(&typed_module, &imported_modules, &entry_key);
+    if !thread_errors.is_empty() {
+        return Err(CompileError::TypeCheck(
+            thread_errors
+                .into_iter()
+                .map(|(module, d)| match module.and_then(|k| import_sources.get(&k).map(|(path, _)| path.clone())) {
+                    Some(path) => d.with_file(path),
+                    None => d,
+                })
+                .collect(),
+        ));
+    }
+
     // Path-11 Leg 2, Stage 1 — shadow lambda-set statistics (env-gated; zero cost when off).
     // Aggregates the main module + every (transitively) imported module so the distribution covers
     // user code AND the stdlib combinators it pulls in. Pure measurement — no IR/codegen effect.
