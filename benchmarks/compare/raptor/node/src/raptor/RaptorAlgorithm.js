@@ -77,6 +77,7 @@ export class RaptorAlgorithm {
     const routeStops = this.routeStops;
     const interchange = this.interchange;
     const arrivals = this.arrivals;
+    const routeTrips = this.routeTrips;
 
     for (const [routeIdx, startPos] of queue) {
       let boardingPoint = -1;
@@ -84,6 +85,9 @@ export class RaptorAlgorithm {
       let tripBase = -1;  // index into global arrivals/departures for current trip
 
       const { stopTimesBase, numStops, numTrips, routeStopsBase } = this.routes[routeIdx];
+
+      // the scan position is only valid within one traversal of a route
+      routeScanner.routeScanPosition[routeIdx] = -1;
 
       for (let pi = startPos; pi < numStops; pi++) {
         const stopIdx = routeStops[routeStopsBase + pi];
@@ -95,7 +99,7 @@ export class RaptorAlgorithm {
 
           if (trip.stopTimes[pi].dropOff && arrTime < results.bestArrival(stopIdx)) {
             results.setTrip(trip, boardingPoint, pi, iVal, stopIdx, arrivals[tripBase + pi]);
-          } else if (previousArrival !== -1 && previousArrival < arrivals[tripBase + pi] + iVal) {
+          } else if (trip.stopTimes[pi].pickUp && previousArrival !== -1 && previousArrival < arrivals[tripBase + pi] + iVal) {
             const [newTrip, newBase] = routeScanner.getTrip(routeIdx, pi, previousArrival, stopTimesBase, numStops, numTrips);
             if (newTrip !== null) {
               trip = newTrip;
@@ -103,7 +107,7 @@ export class RaptorAlgorithm {
               boardingPoint = pi;
             }
           }
-        } else if (previousArrival !== -1) {
+        } else if (previousArrival !== -1 && routeTrips[routeIdx][0].stopTimes[pi].pickUp) {
           const [newTrip, newBase] = routeScanner.getTrip(routeIdx, pi, previousArrival, stopTimesBase, numStops, numTrips);
           if (newTrip !== null) {
             trip = newTrip;
@@ -130,7 +134,7 @@ export class RaptorAlgorithm {
         const arrival = prevArr + transfer.duration + interchange[destIdx];
 
         if (transfer.startTime <= arrival && transfer.endTime >= arrival && arrival < results.bestArrival(destIdx)) {
-          results.setTransfer(transfer, arrival, destIdx);
+          results.setTransfer(transfer.leg, arrival, destIdx);
         }
       }
     }

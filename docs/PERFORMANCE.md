@@ -40,7 +40,7 @@ optres, bytecode, analytics, csvparse, hashjoin.
   md5 in the results header, because cargo's staleness detection cannot be trusted across worktrees.
 
 **RAPTOR** (`benchmarks/compare/raptor/`, `bench.sh`). A port of the planarnetwork RAPTOR journey planner
-over the full UK rail GTFS feed, in five languages; the Lin version is `lin-manually-typed/`. Phases are
+over the full UK rail GTFS feed, in four languages; the Lin version is `lin-manually-typed/`. Phases are
 reported separately: LOAD (parse the feed), PREP (build indexes), GROUP (24 group-station queries), RANGE
 (next 20 journeys for 5 pairs). The digest gate requires `group=26203913 range=773022892 journeys=139` in
 every language. Run Lin with `LANGS=lin` (it is skipped by default); `bench.sh` builds a release compiler
