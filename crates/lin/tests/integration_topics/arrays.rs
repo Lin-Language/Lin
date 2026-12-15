@@ -1115,3 +1115,30 @@ val neg = (n: Int32): Int32 => 0 - n
         assert!(err.contains(want), "{name}: expected `{want}`, got: {err}");
     }
 }
+
+/// A loop that reads a module-level `val` array and also grows it must see the new length and data
+/// pointer on every pass: the header loads of a flat array are hoisted only out of loops that cannot
+/// resize it.
+#[test]
+fn test_global_flat_array_grown_in_loop_is_read_fresh() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { range, while } from "std/iter"
+val xs: Int32[] = [1, 2, 3, 4]
+var i = 0
+var total = 0
+while(() =>
+  if i < 64 then
+    push(xs, i)
+    total = total + xs[length(xs) - 1] + xs[0]
+    i = i + 1
+    true
+  else
+    false
+)
+print(toString(total))
+print(toString(length(xs)))
+"#);
+    assert_eq!(out, vec!["2080", "68"]);
+}

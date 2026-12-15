@@ -245,7 +245,7 @@ impl<'ctx> Codegen<'ctx> {
     /// and the zext is free on x86-64 (a 32-bit move already clears the upper half). The caller keeps the
     /// original signed `idx` for the cold fault path so the message still reports the negative value.
     pub(crate) fn unsigned_index(&mut self, idx: inkwell::values::IntValue<'ctx>) -> inkwell::values::IntValue<'ctx> {
-        use inkwell::values::{AnyValue, InstructionOpcode};
+        use inkwell::values::InstructionOpcode;
         if let Some(inst) = idx.as_instruction() {
             if inst.get_opcode() == InstructionOpcode::SExt {
                 if let Some(inkwell::values::BasicValueEnum::IntValue(src)) =

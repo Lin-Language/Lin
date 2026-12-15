@@ -733,7 +733,29 @@ impl<'ctx> Codegen<'ctx> {
             .map_err(|e| e.to_string())
     }
 
+    /// Mark what an array allocator returns: a non-null, 8-aligned pointer to a full array header
+    /// (32 bytes cover `len` at +8 and `data` at +24). With that fact on the allocation result, the
+    /// header loads of an access in a conditional arm of a loop are safe to speculate, so LICM hoists
+    /// them out of the loop whenever no write to the header can happen in it (a resize is a call that
+    /// may write memory and blocks the hoist through ordinary alias analysis).
+    fn mark_array_allocator_returns(&self) {
+        let ret = AttributeLoc::Return;
+        for f in self.module.get_functions() {
+            let name = f.get_name().to_string_lossy().into_owned();
+            if name != "lin_array_alloc" && !name.starts_with("lin_flat_array_alloc") {
+                continue;
+            }
+            for (attr, v) in [("nonnull", 0u64), ("dereferenceable", 32), ("align", 8)] {
+                let id = inkwell::attributes::Attribute::get_named_enum_kind_id(attr);
+                if id != 0 {
+                    f.add_attribute(ret, self.context.create_enum_attribute(id, v));
+                }
+            }
+        }
+    }
+
     pub fn run_optimization_passes(&self, pgo: &crate::PgoMode) -> Result<(), String> {
+        self.mark_array_allocator_returns();
         Target::initialize_all(&InitializationConfig::default());
         let triple = TargetMachine::get_default_triple();
         let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
@@ -4031,7 +4053,10 @@ impl<'ctx> Codegen<'ctx> {
                                 // release-old here) for unions, so `emit_release` dispatches the
                                 // tag-aware `lin_tagged_release` (null-safe: the global's zero
                                 // initial value is a no-op release).
-                                if Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty) {
+                                // An immutable `val` is stored once, so its slot is still zero here: there is no
+                                // previous reference to drop. Emitting the load anyway keeps the global opaque to
+                                // LLVM, hiding the allocator's non-null / dereferenceable result from its readers.
+                                if !*immutable && (Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty)) {
                                     let old = self.builder
                                         .load(llvm_ty, glob.as_pointer_value(), "ir_gv_old");
                                     self.emit_release(old, ty);
@@ -4970,7 +4995,7 @@ impl<'ctx> Codegen<'ctx> {
         let by_id = |id: lir::BlockId| func.blocks.iter().find(|b| b.id == id);
         let starts_with_phi = |id: lir::BlockId| by_id(id).is_none_or(|b| matches!(b.instructions.first(), Some(Instruction::Phi { .. })));
         let mut cases: Vec<(u32, lir::BlockId)> = Vec::new();
-        let mut push = |disc: &str, target: lir::BlockId, cases: &mut Vec<(u32, lir::BlockId)>| -> Option<()> {
+        let push = |disc: &str, target: lir::BlockId, cases: &mut Vec<(u32, lir::BlockId)>| -> Option<()> {
             if starts_with_phi(target) {
                 return None;
             }
