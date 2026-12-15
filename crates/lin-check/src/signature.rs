@@ -38,6 +38,10 @@ pub struct ModuleSignature {
     /// calling a function symbol.
     #[serde(default)]
     pub value_exports: std::collections::BTreeSet<String>,
+    /// Exported names that reach this module's shared mutable state (`TypedModule::shared_state_exports`).
+    /// Part of the content hash, so a dependent's cached check is invalidated when it changes.
+    #[serde(default)]
+    pub shared_state_exports: std::collections::BTreeSet<String>,
 }
 
 impl ModuleSignature {
@@ -91,7 +95,7 @@ impl ModuleSignature {
         for (name, members) in &overloads {
             exports.insert(name.clone(), members[0].ty.clone());
         }
-        Self { exports, type_exports: module.exported_types.clone(), overloads, module_tag: module.module_tag.clone(), value_exports }
+        Self { exports, type_exports: module.exported_types.clone(), overloads, module_tag: module.module_tag.clone(), value_exports, shared_state_exports: module.shared_state_exports.clone() }
     }
 
     /// Serialize to bytes (for caching).

@@ -432,6 +432,25 @@ impl Checker {
             }
         };
 
+        // A dynamic operand of a bitwise or shift operator is converted to the integer type the operation
+        // computes in: the checked unbox faults on a non-integer instead of reading the box's bits.
+        if matches!(
+            op,
+            BinOp::BAnd | BinOp::BOr | BinOp::BXor | BinOp::Shl | BinOp::Shr
+        ) {
+            if typed_left.ty().is_any_val() {
+                typed_left = Self::coerce_to(typed_left, &result_type);
+            }
+            if typed_right.ty().is_any_val() {
+                let target = if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    Type::Int32
+                } else {
+                    result_type.clone()
+                };
+                typed_right = Self::coerce_to(typed_right, &target);
+            }
+        }
+
         // Record the WHOLE binary expression's result type, spanning both operands. Only identifier
         // uses, method names and binder definition sites were recorded before, so a compound
         // expression had no type at any offset — which left the LSP unable to type a parenthesised
@@ -557,6 +576,8 @@ impl Checker {
                 }
                 if operand_ty.is_integer() {
                     operand_ty.clone()
+                } else if operand_ty.is_any_val() {
+                    Type::Int32
                 } else if matches!(operand_ty, Type::TypeVar(_)) {
                     // The result tracks the operand, so a specialisation at `Int64` / `UInt8` computes in that width.
                     operand_ty.clone()
@@ -582,6 +603,11 @@ impl Checker {
             }
         };
 
+        let typed_operand = if op == UnaryOp::BNot && operand_ty.is_any_val() {
+            Self::coerce_to(typed_operand, &Type::Int32)
+        } else {
+            typed_operand
+        };
         Ok(TypedExpr::UnaryOp {
             op,
             operand: Box::new(typed_operand),

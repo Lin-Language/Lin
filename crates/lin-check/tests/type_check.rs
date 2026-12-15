@@ -1184,6 +1184,7 @@ fn test_cache_loaded_opaque_ids_are_registered_for_display() {
         overloads: HashMap::new(),
         module_tag: String::new(),
         value_exports: Default::default(),
+        shared_state_exports: Default::default(),
     };
     sig(&a).register_opaque_ids();
     assert_eq!(a.to_string(), "YyyHandle");

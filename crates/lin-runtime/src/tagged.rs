@@ -389,6 +389,9 @@ pub const ANYVAL_EXPECT_OBJECT: u32 = 13;
 pub const ANYVAL_EXPECT_FUNCTION: u32 = 14;
 /// A union target: `lit` is a bit set of the kinds its members accept (`ANYVAL_KIND_*`).
 pub const ANYVAL_EXPECT_KINDS: u32 = 15;
+/// A string-literal (or literal-union) target: the generated code already compared the value against
+/// the literals inline and found no match, so this only raises the fault.
+pub const ANYVAL_EXPECT_MISMATCH: u32 = 16;
 pub const ANYVAL_KIND_NULL: i64 = 1;
 pub const ANYVAL_KIND_BOOL: i64 = 2;
 pub const ANYVAL_KIND_INT: i64 = 4;
@@ -459,6 +462,7 @@ pub unsafe extern "C-unwind" fn lin_anyval_expect(p: *const u8, expect: u32, lit
         ANYVAL_EXPECT_OBJECT => matches!(tag, TAG_OBJECT | TAG_MAP | TAG_RECORD | TAG_SUMNODE),
         ANYVAL_EXPECT_FUNCTION => tag == TAG_FUNCTION,
         ANYVAL_EXPECT_KINDS => anyval_kinds_accept(tag, lit),
+        ANYVAL_EXPECT_MISMATCH => false,
         _ => true,
     };
     if ok {
@@ -471,9 +475,13 @@ pub unsafe extern "C-unwind" fn lin_anyval_expect(p: *const u8, expect: u32, lit
         std::str::from_utf8_unchecked(s)
     };
     let actual = if is_int_tag(tag) && !matches!(expect, ANYVAL_EXPECT_FLOAT | ANYVAL_EXPECT_BOOL | ANYVAL_EXPECT_STRING
-        | ANYVAL_EXPECT_ARRAY | ANYVAL_EXPECT_OBJECT | ANYVAL_EXPECT_FUNCTION | ANYVAL_EXPECT_KINDS)
+        | ANYVAL_EXPECT_ARRAY | ANYVAL_EXPECT_OBJECT | ANYVAL_EXPECT_FUNCTION | ANYVAL_EXPECT_KINDS | ANYVAL_EXPECT_MISMATCH)
     {
         format!("the integer {}", crate::decode::num_as_i128(tag, (*(p as *const TaggedVal)).payload))
+    } else if expect == ANYVAL_EXPECT_MISMATCH && tag == TAG_STR {
+        let ls = (*(p as *const TaggedVal)).payload as *const crate::string::LinString;
+        let bytes = std::slice::from_raw_parts((*ls).data.as_ptr(), (*ls).len as usize);
+        format!("the string {:?}", String::from_utf8_lossy(bytes))
     } else {
         anyval_kind_name(tag).to_string()
     };

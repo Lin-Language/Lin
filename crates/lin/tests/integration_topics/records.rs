@@ -3,6 +3,15 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// A loopback port nothing is bound to right now, so concurrent test processes never share a fixed one.
+fn free_tcp_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
 const DEAD_RECORD_LOOP: &str = r#"
 import { print } from "std/io"
 import { toString } from "std/string"
@@ -6684,26 +6693,27 @@ if fj is Error then print("fetchJson error") else print("unexpected")
         "fetchJson error",
     ]);
     // UDP/TCP on loopback.
-    let out = run(r#"import { print } from "std/io"
+    let (udp, tcp) = (free_udp_port(), free_tcp_port());
+    let out = run(&r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { udpBind, udpSendTo, udpRecvFrom, udpClose, tcpListen, tcpConnect, tcpAccept, tcpClose } from "std/net"
 
-val sock = udpBind(39427)
+val sock = udpBind(UDPPORT)
 if sock is Error then print("udp err") else
-  udpSendTo(sock, "127.0.0.1", 39427, [72, 105, 33])
+  udpSendTo(sock, "127.0.0.1", UDPPORT, [72, 105, 33])
   val buf: UInt8[] = [0, 0, 0, 0, 0, 0, 0, 0]
   val d = udpRecvFrom(sock, buf)
   if d is Error then print("recv err") else if d == null then print("none") else print("${toString(d["len"])} ${d["addr"]} ${toString(d["port"])}")
   udpClose(sock)
-val l = tcpListen(39428)
+val l = tcpListen(TCPPORT)
 if l is Error then print("listen err") else
-  val c = tcpConnect("127.0.0.1", 39428)
+  val c = tcpConnect("127.0.0.1", TCPPORT)
   val p = tcpAccept(l)
   if p is Error then print("accept err") else if p == null then print("none") else print("peer ${p["addr"]} ${toString(p["fd"] > 0)}")
   if c is Error then null else tcpClose(c)
   tcpClose(l)
-"#);
-    assert_eq!(out, vec!["3 127.0.0.1 39427", "peer 127.0.0.1 true"]);
+"#.replace("UDPPORT", &udp.to_string()).replace("TCPPORT", &tcp.to_string()));
+    assert_eq!(out, vec![format!("3 127.0.0.1 {udp}"), "peer 127.0.0.1 true".to_string()]);
     let prog = |n: u32| format!(r#"import {{ fetch, parse }} from "std/http"
 import {{ exec, memInfo }} from "std/process"
 import {{ range, for }} from "std/iter"

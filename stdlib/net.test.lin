@@ -1,6 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { udpBind, udpRecv, udpRecvFrom, udpSendTo, udpSetNonblocking, udpClose, tcpListen, tcpAccept, tcpConnect, tcpRecv, tcpSend, tcpSetNonblocking, tcpClose, TcpPeer, Datagram } from "std/net"
 import { sleep } from "std/time"
+import { pid } from "std/process"
 
 // std/net: UDP loopback on a single thread is deterministic — send to self on
 // 127.0.0.1, then a blocking recv returns the buffered datagram. The TCP
@@ -16,7 +17,9 @@ import { sleep } from "std/time"
 //     connection lands (bounded, so it can never hang);
 //   - data written with send() is buffered in the kernel and is available to a
 //     recv() on the peer fd straight away on loopback.
-// High ports are used to avoid privileged-port and collision issues. Nothing
+// Ports are never hard-coded: concurrent test processes (parallel CI jobs, worktrees) would race for
+// them. `listenFree` / `udpBindFree` probe upward from a pid-derived base until a bind succeeds, so the
+// test owns the port it then connects or sends to. Nothing
 // here can block indefinitely: the listener is non-blocking, accept is bounded,
 // and recv only runs after a successful send has buffered the bytes on loopback.
 // Poll a non-blocking listener until accept() yields a connection (or the retry
@@ -37,6 +40,36 @@ val unwrapFd = (r: Int32 | Error): Int32 =>
   match r
     is Error => -1
     else => r
+// A socket bound by the test itself, with the port it holds.
+type Bound = { "fd": Int32, "port": Int32 }
+
+val portBase = (): Int32 => 20000 + pid() % 30000
+
+// Bind a TCP listener on the first free port at or above `port` (bounded probe).
+val listenFree = (port: Int32, tries: Int32): Bound =>
+  val r = tcpListen(port)
+  match r
+    is Error =>
+      if tries > 0 then
+        listenFree(port + 1, tries - 1)
+      else
+        { "fd": -1, "port": port }
+    else => { "fd": r, "port": port }
+
+// Bind a UDP socket on the first free port at or above `port` (bounded probe).
+val udpBindFree = (port: Int32, tries: Int32): Bound =>
+  val r = udpBind(port)
+  match r
+    is Error =>
+      if tries > 0 then
+        udpBindFree(port + 1, tries - 1)
+      else
+        { "fd": -1, "port": port }
+    else => { "fd": r, "port": port }
+
+val newListener = (): Bound => listenFree(portBase(), 500)
+val newUdp = (): Bound => udpBindFree(portBase(), 500)
+
 val s = suite("std/net", [
   // ── return shapes: error arms and the Null | Error / Int32 | Error values of the FFI-backed calls ──
   test("tcpConnect to a closed port returns an Error carrying a message", () =>
@@ -48,10 +81,12 @@ val s = suite("std/net", [
   ),
 
   test("binding an already-bound UDP / TCP port returns an Error", () =>
-    val first = unwrapFd(udpBind(39311))
-    val again = udpBind(39311)
-    val lis = unwrapFd(tcpListen(39411))
-    val lisAgain = tcpListen(39411)
+    val u = newUdp()
+    val first = u["fd"]
+    val again = udpBind(u["port"])
+    val l = newListener()
+    val lis = l["fd"]
+    val lisAgain = tcpListen(l["port"])
     udpClose(first)
     tcpClose(lis)
     [
@@ -95,12 +130,12 @@ val s = suite("std/net", [
       expect(tcpSend(-1, buf) is Error).toBe(true),
       expect(tcpRecv(-1, buf) is Error).toBe(true),
       expect(udpRecv(-1, buf) is Error).toBe(true),
-      expect(udpSendTo(-1, "127.0.0.1", 39313, buf) is Error).toBe(true)
+      expect(udpSendTo(-1, "127.0.0.1", 9, buf) is Error).toBe(true)
     ]
   ),
 
   test("udpBind returns a non-error fd handle", () =>
-    val sock = udpBind(39301)
+    val sock = udpBind(0)
     val ok = match sock
       is Error => false
       else => true
@@ -111,7 +146,7 @@ val s = suite("std/net", [
   ),
 
   test("non-blocking udpRecv with no data returns Null", () =>
-    val sock = unwrapFd(udpBind(39302))
+    val sock = newUdp()["fd"]
     udpSetNonblocking(sock, true)
     val empty: UInt8[] = [0, 0, 0, 0]
     val r = udpRecv(sock, empty)
@@ -122,9 +157,10 @@ val s = suite("std/net", [
   ),
 
   test("UDP loopback send-to-self round-trips bytes", () =>
-    val sock = unwrapFd(udpBind(39303))
+    val bound = newUdp()
+    val sock = bound["fd"]
     val msg: UInt8[] = [72, 105, 33]
-    val sent = udpSendTo(sock, "127.0.0.1", 39303, msg)
+    val sent = udpSendTo(sock, "127.0.0.1", bound["port"], msg)
     val buf: UInt8[] = [
       0,
       0,
@@ -151,7 +187,7 @@ val s = suite("std/net", [
   ),
 
   test("tcpListen returns a non-error fd handle", () =>
-    val lis = tcpListen(39401)
+    val lis = tcpListen(0)
     val ok = match lis
       is Error => false
       else => true
@@ -162,7 +198,7 @@ val s = suite("std/net", [
   ),
 
   test("non-blocking tcpAccept with no pending connection returns Null", () =>
-    val lis = unwrapFd(tcpListen(39402))
+    val lis = newListener()["fd"]
     tcpSetNonblocking(lis, true)
     val acc = tcpAccept(lis)
     tcpClose(lis)
@@ -172,9 +208,10 @@ val s = suite("std/net", [
   ),
 
   test("TCP loopback connect/accept/send/recv round-trips bytes", () =>
-    val lis = unwrapFd(tcpListen(39403))
+    val bound = newListener()
+    val lis = bound["fd"]
     tcpSetNonblocking(lis, true)
-    val cli = unwrapFd(tcpConnect("127.0.0.1", 39403))
+    val cli = unwrapFd(tcpConnect("127.0.0.1", bound["port"]))
     val acc = acceptWithRetry(lis, 50)
     match acc
       is TcpPeer =>

@@ -87,6 +87,11 @@ pub struct Checker {
     /// `(import path, export name)` of imported exports that are values rather than function
     /// declarations (see `ImportSlot::is_value`).
     pub import_value_exports: std::collections::HashSet<(String, String)>,
+    /// `(import path, export)` pairs whose use from another thread touches the exporting module's
+    /// shared mutable state (`TypedModule::shared_state_exports` of the imports).
+    pub import_shared_state: std::collections::HashSet<(String, String)>,
+    /// This module's own `shared_state_exports`, computed by `check_thread_global_access`.
+    pub(crate) shared_state_exports: std::collections::BTreeSet<String>,
     /// Stdlib export index: export-name -> list of stdlib module paths that export it. Used to
     /// suggest the RIGHT module when an `import { x } from "m"` names an `x` that `m` doesn't
     /// export but some other stdlib module does (e.g. `gunzip` lives in `std/compress`).
@@ -352,6 +357,8 @@ impl Checker {
             import_types: std::collections::HashMap::new(),
             import_overloads: std::collections::HashMap::new(),
             import_value_exports: std::collections::HashSet::new(),
+            import_shared_state: std::collections::HashSet::new(),
+            shared_state_exports: std::collections::BTreeSet::new(),
             stdlib_export_index: std::collections::HashMap::new(),
             import_type_decls: std::collections::HashMap::new(),
             fully_resolved_import_paths: std::collections::HashSet::new(),
@@ -601,6 +608,7 @@ impl Checker {
                 spec_origins: std::collections::HashMap::new(),
                 sum_aliases: std::mem::take(&mut self.own_sum_aliases),
                 module_tag: self.module_tag.clone(),
+                shared_state_exports: std::mem::take(&mut self.shared_state_exports),
                 generic_tv_base: self.generic_tv_base,
                 decls: self.collect_own_decls(module),
                 lenient_json: self.lenient_json,

@@ -165,6 +165,20 @@ fn expr(e: &mut TypedExpr) {
         *e = TypedExpr::Coerce { expr: Box::new(inner), from, to, span };
         return;
     }
+    // A dynamic value crossing into a string-literal union is checked against the literals before the
+    // union becomes a plain `String`, so the check keeps the union type and the conversion to the
+    // erased type follows it.
+    if matches!(e, TypedExpr::Coerce { from, to, .. } if from.is_any_val() && is_str_lit_enum(to)) {
+        let span = e.span();
+        for_each_child_mut(e, &mut |c| expr(c));
+        let TypedExpr::Coerce { expr: inner, from, to, .. } = std::mem::replace(e, TypedExpr::NullLit(span)) else {
+            unreachable!()
+        };
+        let erased = erase_type(&to);
+        let checked = TypedExpr::Coerce { expr: inner, from, to: to.clone(), span };
+        *e = TypedExpr::Coerce { expr: Box::new(checked), from: to, to: erased, span };
+        return;
+    }
     match e {
         TypedExpr::IntLit(_, ty, _) | TypedExpr::FloatLit(_, ty, _) | TypedExpr::StringLit(_, ty, _) => set(ty),
         TypedExpr::BoolLit(..) | TypedExpr::NullLit(_) | TypedExpr::StringInterp { .. } => {}

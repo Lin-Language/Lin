@@ -3,6 +3,15 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// A loopback port nothing is bound to right now, so concurrent test processes never share a fixed one.
+fn free_tcp_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
 #[test]
 fn test_generic_specialised_across_modules_calls_overloaded_sibling() {
     let proj = TempProject::new("generic_overload_sibling", &[
@@ -1331,11 +1340,11 @@ fn test_net_tcp_loopback_echo() {
     // completes the handshake into the listener backlog), then a blocking accept
     // immediately returns the pending connection. The server then reads the
     // client's bytes. After the client closes, the server's recv returns 0.
-    let out = run(r#"import { tcpListen, tcpAccept, tcpConnect, tcpRecv, tcpSend, tcpClose, TcpPeer } from "std/net"
+    let out = run(&r#"import { tcpListen, tcpAccept, tcpConnect, tcpRecv, tcpSend, tcpClose, TcpPeer } from "std/net"
 import { print } from "std/io"
 import { toString } from "std/string"
 
-val port = 39202
+val port = PORT
 val lis = tcpListen(port)
 print("listening: ${toString(!(lis is Error))}")
 val cli = tcpConnect("127.0.0.1", port)
@@ -1373,7 +1382,7 @@ else
     val lc = tcpClose(listener)
   else
     print("(accept failed)")
-"#);
+"#.replace("PORT", &free_tcp_port().to_string()));
     assert_eq!(
         out,
         vec![
@@ -1433,11 +1442,11 @@ stdinStream().lines().for(line => print("got: ${line}"))
 // reach EOF, so readText returns the full payload.
 #[test]
 fn test_stream_tcp_source() {
-    let out = run(r#"import { tcpListen, tcpAccept, tcpConnect, tcpSend, tcpClose, tcpStream, TcpPeer } from "std/net"
+    let out = run(&r#"import { tcpListen, tcpAccept, tcpConnect, tcpSend, tcpClose, tcpStream, TcpPeer } from "std/net"
 import { readText } from "std/stream"
 import { print } from "std/io"
 
-val port = 39271
+val port = PORT
 val lis = tcpListen(port)
 val cli = tcpConnect("127.0.0.1", port)
 if lis is Error then
@@ -1458,7 +1467,7 @@ else
     tcpClose(listener)
   else
     print("(accept failed)")
-"#);
+"#.replace("PORT", &free_tcp_port().to_string()));
     assert_eq!(out, vec!["got: Hi!"]);
 }
 
