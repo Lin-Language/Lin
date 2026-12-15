@@ -304,6 +304,8 @@ mod copy_records;
 mod static_records;
 #[path = "integration_topics/arrays.rs"]
 mod arrays;
+#[path = "integration_topics/static_arrays.rs"]
+mod static_arrays;
 #[path = "integration_topics/maps.rs"]
 mod maps;
 #[path = "integration_topics/strings.rs"]
@@ -826,7 +828,7 @@ print(toString(length(acc)))
     assert_eq!(output, vec!["2"]);
 }
 
-// Regression: a fresh-alloc heap literal (array/object) passed to a AnyVal/union parameter,
+// Regression: a fresh-alloc heap literal (array/object) passed to an AnyVal/union parameter,
 // where the call RESULT ESCAPES (is returned / outlives the literal), must NOT have its
 // backing store released at the caller's scope exit while the escaping result still aliases
 // it. The lowerer registers the literal as owned in the caller scope and would release it on
@@ -1391,7 +1393,7 @@ print(toString(total))
 // (`AnyVal`) — the dynamic `lin_tagged_arith` path, or bitwise-on-union — produces a FRESHLY boxed
 // `TaggedVal*` (+1). `rc_insert` defines it owned so scope exit (or a move) reclaims it; previously its consumers (a cell store, a return) each `CloneBox`'d a
 // fresh +1 and the original arith-result box was orphaned (the residual after the operand-box
-// leak-#4b fix — `acc = acc + x` with a `AnyVal` `acc` leaked one box/iteration). The accumulator
+// leak-#4b fix — `acc = acc + x` with an `AnyVal` `acc` leaked one box/iteration). The accumulator
 // must still compute correctly; an over-eager free would corrupt or crash it.
 #[test]
 fn test_dynamic_arith_union_result_released_and_correct() {
@@ -1549,7 +1551,7 @@ print(toString(total))
     assert_eq!(output, vec!["100"]);
 }
 
-// Regression (L2 — fresh heap literal passed to a AnyVal param, result dropped): a fresh array/object
+// Regression (L2 — fresh heap literal passed to an AnyVal param, result dropped): a fresh array/object
 // literal passed DIRECTLY as an argument to a function whose parameter is `AnyVal` is boxed
 // (`lin_box_array`/`box_object`); the caller owns and must reclaim the box shell after the call.
 // Two bugs leaked it: (1) when the call result is a SCALAR (`f([1,2,3]): Int32`), codegen's
@@ -1612,7 +1614,7 @@ val keep = (only: String, name: String): Int32 =>
   val wanted = split(only, ",").filter(n => n == name)
   length(wanted)
 
-// Non-inline map over a AnyVal array, callback projects each element.
+// Non-inline map over an AnyVal array, callback projects each element.
 val sizes = (src: AnyVal): Int32 =>
   val m = map(src, x => x)
   length(m)
@@ -1632,7 +1634,7 @@ print(toString(total))
     assert_eq!(output, vec!["250"]);
 }
 
-// Regression (L4 — non-cached scalar boxed into a AnyVal param): passing a SCALAR (a large int or any
+// Regression (L4 — non-cached scalar boxed into an AnyVal param): passing a SCALAR (a large int or any
 // float) to a function whose parameter is `AnyVal` boxes it via `lin_box_int32`/`box_float64` into a
 // fresh 16-byte `TaggedVal*` shell the callee borrows and never releases. `arg_box_is_caller_owned_shell`
 // only covered HEAP args, so the scalar box shell leaked every call (cached small-int/bool boxes are
@@ -1852,7 +1854,7 @@ print(toString(n3))
     assert_eq!(output, vec!["1", "2", "3"]);
 }
 
-// Regression (call-arg-box leak): passing a CONCRETE array to a AnyVal-typed param (`for`'s
+// Regression (call-arg-box leak): passing a CONCRETE array to an AnyVal-typed param (`for`'s
 // iterable) inside an outer loop boxes the array into a fresh TaggedVal* shell each outer
 // iteration. The shell was never freed → one-box-per-iteration leak. Caller now frees the
 // shell after the call. This runs the nested loop under churn; correctness here also guards
@@ -1954,7 +1956,7 @@ print(toString(last))
     assert_eq!(output, vec!["5", "-3"]);
 }
 
-// Regression (call-arg-box leak): a concrete Object passed to a AnyVal-typed param (`keys`)
+// Regression (call-arg-box leak): a concrete Object passed to an AnyVal-typed param (`keys`)
 // repeatedly under churn. Each call boxes the object into a fresh shell; the shell free must
 // not touch the object's inner payload (which the object's own scope-exit release owns).
 #[test]
@@ -2913,7 +2915,7 @@ print("${eqstr()}")
 
 #[test]
 fn test_dynamic_json_arith_fault_catchable_in_async() {
-    // A AnyVal-arithmetic fault raised inside an async thunk unwinds to the boundary and is
+    // An AnyVal-arithmetic fault raised inside an async thunk unwinds to the boundary and is
     // caught as an `Error` (proving lin_tagged_arith's `extern "C-unwind"` ABI), exactly like
     // a division-by-zero / OOB fault inside a boundary.
     let output = run(r#"import { print } from "std/io"
@@ -4292,20 +4294,18 @@ ds({})
 fn test_flat_array_index_set_inline() {
     // The flat-scalar index-assign (`arr[i] = x`) is INLINED in codegen when the element type is a
     // flat scalar AND the value type matches it: a bounds-checked raw store instead of boxing +
-    // the cross-staticlib `lin_array_set`. A store past the end is a silent no-op. Cover Int32 and
-    // Float64, the in-bounds store and an out-of-bounds store (must not corrupt or fault). Read
-    // every slot back.
+    // the cross-staticlib `lin_array_set`. Cover Int32 and Float64 in-bounds stores and read every slot
+    // back (a store past the end faults: see `test_past_the_end_array_write_faults_for_every_array_kind`).
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { length } from "std/array"
 
 val a: Int32[] = [10, 20, 30, 40]
 a[1] = 99            // in-bounds inline store
-a[100] = 7           // OOB -> silent no-op
 print(toString(a[0]))      // 10
 print(toString(a[1]))      // 99
 print(toString(a[3]))      // 40
-print(toString(length(a))) // 4 (OOB store did not grow)
+print(toString(length(a))) // 4
 
 val f: Float64[] = [1.5, 2.5, 3.5]
 f[0] = 9.25
@@ -9197,7 +9197,7 @@ print(lookup(d6))
 #[test]
 fn test_json_not_assignable_to_typed_map() {
     // Type-soundness: there is intentionally NO implicit `AnyVal -> { String: T }` coercion
-    // (§5.1.1, §6.3, ADR-026). A `AnyVal` value's runtime payload is a `LinObject` (or any tag),
+    // (§5.1.1, §6.3, ADR-026). An `AnyVal` value's runtime payload is a `LinObject` (or any tag),
     // NOT a `LinMap`; relabelling it to the index-signature map type at the call boundary does
     // not convert the representation, so the callee would then read `LinObject` memory as a
     // `LinMap` and corrupt it. The value must be decoded via `fromJson` / narrowing instead.
@@ -9695,7 +9695,7 @@ fn test_union_if_null_else_json_collapses_to_json() {
     // When exactly one branch is literal Null and the other is `AnyVal` (the dynamic top type
     // that already subsumes Null), the result collapses to `AnyVal` rather than `AnyVal | Null`.
     // This both avoids a redundant union and keeps the internal `?T…` sentinel out of
-    // diagnostics. A `AnyVal` result is assignable to `Int32` under the lenient-json rule.
+    // diagnostics. An `AnyVal` result is assignable to `Int32` under the lenient-json rule.
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 
@@ -14121,7 +14121,7 @@ run(s)
 }
 
 // Variants of the mutual-recursion-record-return fix: a multi-field sealed record, a boxed record
-// (a `AnyVal` field forces the boxed `LinObject` repr), a `String` return, and a scalar return
+// (an `AnyVal` field forces the boxed `LinObject` repr), a `String` return, and a scalar return
 // (the non-record case that always worked — a regression guard). All must round-trip correctly.
 #[test]
 fn test_mutual_recursion_record_return_variants() {
@@ -14139,7 +14139,7 @@ print(toString(r["y"]))
 "#);
     assert_eq!(sealed2, vec!["20", "2.5"]);
 
-    // Boxed record: a `AnyVal`-typed field is not a sealed-scalar field, so the record is the
+    // Boxed record: an `AnyVal`-typed field is not a sealed-scalar field, so the record is the
     // boxed `LinObject` repr — the cross-function return must stay boxed on both sides.
     let boxed = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -14174,7 +14174,7 @@ print(toString(f(5)))
     assert_eq!(scalar, vec!["1"]);
 }
 
-// Reading a PACKED sealed-record array through a `AnyVal` view, then unboxing a scalar field out of
+// Reading a PACKED sealed-record array through an `AnyVal` view, then unboxing a scalar field out of
 // the dynamic index read, used to leak ~104 B/call (a LINEAR per-call leak, exit 0, no UAF):
 //   (1) `val j: AnyVal = ps` materialized a fresh tagged `Object[]` view of the packed `P[]` but the
 //       binding-coercion ALSO dropped the source sealed array's ownership (assuming the box took
@@ -14188,7 +14188,7 @@ print(toString(f(5)))
 // wrong RC release would corrupt the result or crash).
 #[test]
 fn test_json_view_packed_array_read_round_trip() {
-    // Sealed packed P[] read through a AnyVal view, scalar field unboxed out (fix #1 + #2).
+    // Sealed packed P[] read through an AnyVal view, scalar field unboxed out (fix #1 + #2).
     let sealed_view = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
 type P = { "x": Int32, "y": Int32 }
@@ -17153,7 +17153,7 @@ print(prepend(ss, "z")[0])           // z
 }
 
 // Generic push/append/prepend are `<T>(arr: T[], item: T)` (ADR-012), so the element type is
-// enforced — closing the prior soundness hole where a `AnyVal` `push` accepted any item. Pushing a
+// enforced — closing the prior soundness hole where an `AnyVal` `push` accepted any item. Pushing a
 // String into an Int32[] is now a COMPILE ERROR.
 #[test]
 fn test_generic_push_element_type_hole_closed() {
@@ -17177,14 +17177,14 @@ append(intArr, "str")
 
 // `sort`/`sortBy`/`minBy`/`maxBy` are now generic over the element `T` (`sort` is
 // `<T>(arr: T[], cmp: (T, T) => Int32): T[]`), so the comparator/keyFn is element-type-checked at
-// the call site — closing the prior soundness hole where a `AnyVal` `cmp` accepted any operation on
+// the call site — closing the prior soundness hole where an `AnyVal` `cmp` accepted any operation on
 // its arguments. A comparator that indexes a field the element type lacks is now a COMPILE ERROR.
 #[test]
 fn test_generic_sort_comparator_element_type_hole_closed() {
     // A comparator typed for String elements, applied to an Int32[]: the comparator's parameter
     // type now pins `T = String`, which mismatches the `Int32[]` array argument. Under the old
     // `cmp: (AnyVal, AnyVal) => Int32` signature this was SILENTLY ACCEPTED (a String comparator was
-    // assignable to a AnyVal comparator); it is now a compile error mentioning the element mismatch.
+    // assignable to an AnyVal comparator); it is now a compile error mentioning the element mismatch.
     let err = run_expect_err(r#"import { sort } from "std/array"
 val xs: Int32[] = [1, 2, 3]
 val cmp = (a: String, b: String): Int32 => if a < b then -1 else 1
@@ -17351,7 +17351,7 @@ print(toString(p[0]))
     assert_eq!(out, vec!["30", "5"]);
 }
 
-// SILENT DATA-LOSS regression: `push(obj[k], rec)` into an array stored inside a AnyVal
+// SILENT DATA-LOSS regression: `push(obj[k], rec)` into an array stored inside an AnyVal
 // object/map field, where `rec`'s record type is packable. The packable element pinned the
 // generic `push`'s `T` to a packed-sealed element, selecting the `push$Obj_…` specialization
 // whose arg coercion MATERIALIZED a fresh detached packed buffer (`lin_sealed_array_alloc`) from
@@ -18074,7 +18074,7 @@ print(b["type"])
 
 #[test]
 fn test_concrete_string_into_json_var_loop() {
-    // Regression: reassigning a fresh CONCRETE value (toString -> String) into a AnyVal/union
+    // Regression: reassigning a fresh CONCRETE value (toString -> String) into an AnyVal/union
     // `var` inside a loop boxes the value via Coerce, producing a transient TaggedVal* shell.
     // The LocalSet store path used to clone that box for the global/cell AND for the result
     // but never freed the transient shell, leaking ~36 bytes per iteration. The fix frees the
@@ -18093,7 +18093,7 @@ print(toString(last))
 
 #[test]
 fn test_concrete_object_into_json_var_loop() {
-    // Regression companion to the String case: a fresh concrete Object boxed into a AnyVal var
+    // Regression companion to the String case: a fresh concrete Object boxed into an AnyVal var
     // each iteration. Exercises the same transient-coercion-box free path with an Object payload
     // and confirms the final stored value is correct.
     let out = run(r#"import { range, for } from "std/iter"
@@ -18153,7 +18153,7 @@ fn test_match_binding_pattern_matches_and_unboxes() {
     //     (`ptrtoint`) — `when n > 5` compared a heap address (always true).
     // (2) the binding pattern was lowered as a type-CHECK (IsType against the binding's
     //     declared type), so `match req["path"] is p when ...` never matched a concrete
-    //     value inside a AnyVal scrutinee. A binding is a named catch-all: it always matches.
+    //     value inside an AnyVal scrutinee. A binding is a named catch-all: it always matches.
     let out = run(r#"import { print } from "std/io"
 val f = (x: Int32): String =>
   match x
@@ -18166,9 +18166,9 @@ print(f(0 - 1))
 "#);
     assert_eq!(out, vec!["big", "pos", "other"]);
 
-    // A binding over a AnyVal scrutinee mixed with a literal arm: the binding must match
+    // A binding over an AnyVal scrutinee mixed with a literal arm: the binding must match
     // unconditionally (it was lowered as a type-check that failed for a concrete value
-    // inside a AnyVal scrutinee, so the literal-or-else path was taken instead).
+    // inside an AnyVal scrutinee, so the literal-or-else path was taken instead).
     // `examples/web-server/router.test.lin` exercises the full guarded router shape.
     let out = run(r#"import { print } from "std/io"
 val classify = (req: AnyVal): String =>
@@ -18183,7 +18183,7 @@ print(classify({ "kind": "z" }))
 
 #[test]
 fn test_discarded_map_result_in_loop_correct() {
-    // Regression for the AnyVal call-result leak: a `map` call returns a `AnyVal` (boxed `TaggedVal*`)
+    // Regression for the AnyVal call-result leak: a `map` call returns an `AnyVal` (boxed `TaggedVal*`)
     // that is bound to a per-iteration `val m` and DISCARDED. The former lowerer's owned-registration
     // `is_rc_type` gate excluded unions, so the owned box (and its inner array) was never released — a per-
     // iteration leak. The fix registers union import-fn call results so scope exit tag-releases
@@ -18254,7 +18254,7 @@ print(toString(doubled([5, 6, 7])))
 
 #[test]
 fn test_union_projection_returned_no_double_free() {
-    // Regression: a AnyVal/union projection (`obj[k]` / `obj.field`) RETURNED from a function
+    // Regression: an AnyVal/union projection (`obj[k]` / `obj.field`) RETURNED from a function
     // double-freed. `lin_object_get` hands back a BORROWED INTERIOR `*TaggedVal` pointing into
     // the container's entry array — NOT an ownable heap box. The lowerer deliberately does not
     // own a union projection (correct for transient in-place use), but the uniform call
@@ -18529,12 +18529,12 @@ main()
 
 #[test]
 fn test_tostring_of_boxed_nullable_record_then_reuse_no_uaf() {
-    // Regression (use-after-free): `toString(v)` (or any Json-coercing call) on a `T | Null`
+    // Regression (use-after-free): `toString(v)` (or any AnyVal-coercing call) on a `T | Null`
     // NullableRecord that is PHYSICALLY BOXED — e.g. bound to a union field-index result
     // (`r["value"]`) — then reusing `v`. `is_union_ty` reports a NullableRecord `false` (it is a
     // raw-pointer repr), so the arg slipped through `arg_box_is_caller_owned_scalar_shell`'s
     // "not-union, not-heap → scalar-like" gate and got a `FreeBoxShellIfDistinct` after the call.
-    // But the box→Json coerce of an already-boxed value is an IDENTITY sharing the box, so freeing
+    // But the box→AnyVal coerce of an already-boxed value is an IDENTITY sharing the box, so freeing
     // the "shell" freed the live `v` → the later reuse read freed memory (hang/crash). Fix: exclude
     // NullableRecord from the scalar-shell predicate. Here `v` is boxed (union-index result), passed
     // to `toString`, then reused via a field read AND another `toString`.
@@ -18934,7 +18934,7 @@ main()
 
 #[test]
 fn test_json_to_concrete_now_errors() {
-    // The TWO-STEP form: a AnyVal-typed identifier assigned to a structured concrete object is a
+    // The TWO-STEP form: an AnyVal-typed identifier assigned to a structured concrete object is a
     // type error (ADR-030). NOTE: this form already worked before the headline fix — see
     // test_json_call_result_to_concrete_now_errors for the real call-result hazard.
     let err = run_expect_err(r#"type Person = { "name": String, "age": Int32 }
@@ -18984,7 +18984,7 @@ val p: Person = getJson()
 
 #[test]
 fn test_json_arg_to_concrete_param_errors() {
-    // Passing a AnyVal value into a concrete structured-object parameter is rejected (ADR-009).
+    // Passing an AnyVal value into a concrete structured-object parameter is rejected (ADR-009).
     let err = run_expect_err(r#"type Person = { "name": String, "age": Int32 }
 val greet = (p: Person): String => p["name"]
 val j: AnyVal = { "name": "Bob", "age": 30 }
@@ -19055,7 +19055,7 @@ print("${r}")
 #[test]
 fn test_keys_values_entries_accept_record_map_json() {
     // The `{ String: AnyVal } | {}` parameter still accepts all three valid object shapes: a record
-    // literal, a typed index-signature map, and a `AnyVal` value carrying an object.
+    // literal, a typed index-signature map, and an `AnyVal` value carrying an object.
     let out = run(r#"import { keys, values, entries } from "std/object"
 import { length } from "std/array"
 import { print } from "std/io"
@@ -19083,7 +19083,7 @@ print("${f(p)["name"]}")
 
 #[test]
 fn test_is_narrowing_still_works() {
-    // is-narrowing of a AnyVal value into a concrete branch still compiles + runs.
+    // is-narrowing of an AnyVal value into a concrete branch still compiles + runs.
     let out = run(r#"import { print } from "std/io"
 val pick = (j: AnyVal): String =>
   if j is String then j else "not-a-string"
@@ -19542,7 +19542,7 @@ print(showB(b))
 #[test]
 fn test_match_json_arm_plus_object_arm_against_declared_object_return() {
     // Regression: the match-arm-union-vs-declared-object bug. A handler declared to return a named
-    // object type `R`, whose `match` has one arm yielding a `AnyVal` value and another yielding a
+    // object type `R`, whose `match` has one arm yielding an `AnyVal` value and another yielding a
     // concrete object literal, previously formed `AnyVal | {concrete}` and rejected it against `R`.
     // Each arm is now checked against `R` directly (bidirectional push). Both arms must produce a
     // value indexable as `R` at runtime.
@@ -20208,7 +20208,7 @@ print(strs[1])
 
 #[test]
 fn test_generic_map_intermediate_alloc_json_stays_tagged() {
-    // A AnyVal (wildcard) instantiation of the same combinator stays TAGGED and correct —
+    // An AnyVal (wildcard) instantiation of the same combinator stays TAGGED and correct —
     // the heterogeneous element representation is preserved.
     let out = run(r#"import { length } from "std/array"
 import { for as afor } from "std/iter"
@@ -20646,7 +20646,7 @@ print(toString(length(strs)))
 
 #[test]
 fn test_generic_t_array_param_with_json_arg_is_correct() {
-    // GAP 1: a generic `T[]` param unified against a `AnyVal` value binds `T = AnyVal` (the wildcard),
+    // GAP 1: a generic `T[]` param unified against an `AnyVal` value binds `T = AnyVal` (the wildcard),
     // monomorphizing to a TAGGED `$AnyVal` instance — NOT leaving `T` unbound (which previously read
     // the array at a bogus element type → null/garbage). The SAME generic applied to a concrete
     // `Int32[]` still specializes to the flat `$Int32` instance. Both must produce correct values.
@@ -22444,10 +22444,10 @@ print(toString(firstTwo([5, 6])))
 
 #[test]
 fn test_number_json_arg_accepted_direct_and_projected_consistent() {
-    // ADR-008 (reversed) §AnyVal: a `AnyVal` value is ACCEPTED at a `Number` parameter — consistent
+    // ADR-008 (reversed) §AnyVal: an `AnyVal` value is ACCEPTED at a `Number` parameter — consistent
     // with the `AnyVal → Int32` scalar coercion gap (ADR-009), monomorphizing to the default `Int32`
     // family with an unchecked unbox. This was previously INCONSISTENT: a DIRECT `AnyVal`
-    // (`val x: AnyVal = 42`, the bare `TypeVar(u32::MAX)` marker) was REJECTED while a `AnyVal`
+    // (`val x: AnyVal = 42`, the bare `TypeVar(u32::MAX)` marker) was REJECTED while an `AnyVal`
     // PROJECTION (`config["count"]`, a fresh inference var) slipped past the bound guard and ran.
     // BOTH forms must now compile AND produce the SAME runtime answer (`isEven$AnyVal` unboxes the
     // AnyVal as Int32 and `srem`s — byte-identical specializations). 42 is even ⇒ `true` for both.
@@ -22464,7 +22464,7 @@ print(toString(isEven(config["count"])))
 
 #[test]
 fn test_number_json_arg_arithmetic_returns_right_number() {
-    // A AnyVal-int through a `Number` param USED IN ARITHMETIC (a Number-returning body, not just a
+    // An AnyVal-int through a `Number` param USED IN ARITHMETIC (a Number-returning body, not just a
     // Bool predicate) must monomorphize to `triple$AnyVal` (param unboxed Int32, native `mul i32`),
     // box the scalar result back to the AnyVal the surrounding `toString` expects, and return the
     // RIGHT number. Both the direct `AnyVal` binding and the `config[...]` projection of 14 ⇒ 42.
@@ -22980,14 +22980,14 @@ print("${wide["a"]}")
 }
 
 // ───────────────────── Stage 6a: TAG_RECORD (sealed ptr as tagged dynamic value) ─────────────────
-// A typed sealed record placed in a AnyVal/dynamic slot must be observable as a TAG_RECORD value
+// A typed sealed record placed in an AnyVal/dynamic slot must be observable as a TAG_RECORD value
 // (Stage 6a). The runtime routes `lin_box_record` (O(1) pointer wrap, no field copy) instead of
 // materializing to a LinObject. Consumer arms (eq, toString, json, field access via descriptor)
 // must all dispatch correctly on TAG_RECORD. The test below is the directed proof.
 
 #[test]
 fn test_tag_record_anyval_round_trip() {
-    // Stage 6a directed test: put a typed sealed record into a AnyVal binding, read fields back,
+    // Stage 6a directed test: put a typed sealed record into an AnyVal binding, read fields back,
     // compare equality (TAG_RECORD == TAG_RECORD, TAG_RECORD == TAG_OBJECT same-shape), and
     // serialize to string. Proves TAG_RECORD boxing + all consumer arms are correct.
     let out = run(r#"
@@ -23011,7 +23011,7 @@ print("${plain == j}")
 
 #[test]
 fn test_sealed_to_json_roundtrip_prints() {
-    // (c) A sealed value flowing into a AnyVal slot materializes a boxed object that prints/serializes
+    // (c) A sealed value flowing into an AnyVal slot materializes a boxed object that prints/serializes
     // correctly (sealed → AnyVal boundary).
     let out = run(r#"
 import { print } from "std/io"
@@ -23963,7 +23963,7 @@ fn test_tco_typed_record_array_param_no_per_iteration_leak() {
     // (the `push` receiver AND the tail-call arg), and the matching scope-exit releases land in the
     // dead `tco_post` block — so without releasing every read-retain on the live back-edge block
     // of a PASS-THROUGH param, the array (header + element buffer + ~20 element records) leaked
-    // once per outer `build()` call (~2800 B/call; 8.4 MB at n=3000). A `AnyVal[]` tail-param is fine
+    // once per outer `build()` call (~2800 B/call; 8.4 MB at n=3000). An `AnyVal[]` tail-param is fine
     // (no read-retain) and a non-tail typed array is fine (scope-exit release runs) — the leak fired
     // only at the intersection. ASan (ci.yml `asan` leg + the synthetic repro) is the actual leak/
     // double-free guard; this test pins the OBSERVABLE behavior: correct length + value, no crash.
@@ -24221,7 +24221,7 @@ print("${length(pts)}")
 
 #[test]
 fn test_sealed_array_to_json_tostring() {
-    // A sealed array flowing to a AnyVal slot / toString MATERIALIZES a boxed Object[] (the fail-safe
+    // A sealed array flowing to an AnyVal slot / toString MATERIALIZES a boxed Object[] (the fail-safe
     // boundary view) and serializes identically to a boxed array of objects.
     let out = run(r#"
 import { print } from "std/io"
@@ -24280,7 +24280,7 @@ print("${loop(1000, 0)}")
 fn test_nested_string_record_array_push_iter() {
     // REGRESSION (RAPTOR `Trip { stopTimes: StopTime[] }`): a packed record whose element has a
     // NESTED record-array field (`StopTime[]`) where the nested element carries a HEAP (String) field
-    // — built via `push` of a AnyVal object literal, then iterated with the outer/inner `.for(...)`.
+    // — built via `push` of an AnyVal object literal, then iterated with the outer/inner `.for(...)`.
     // The push path projects the AnyVal object into the packed Trip layout; for the `stopTimes` array
     // field it must PROJECT the boxed `Object[]` into a packed `StopTime[]` buffer (not store the
     // boxed array verbatim). Storing it verbatim made the later materialize-on-read interpret the
@@ -24387,7 +24387,7 @@ print(toString(ps))
 
 // Regression: a SEALED-record array returned through a `[T[], Int32]` FixedArray TUPLE, then
 // destructured and read with the fused field-get `arr[i]["field"]`. The tuple element type is a
-// union/Json slot, so the `T[]` was coerced into it via `compile_ir_coerce`. That coerce used to
+// union/AnyVal slot, so the `T[]` was coerced into it via `compile_ir_coerce`. That coerce used to
 // O(n)-MATERIALIZE the sealed array into a 0xFF dynamic-tagged `Object[]` (each element a boxed
 // LinMap) — which (a) the typed fused field-get `arr[i].field` could not read (it only handled
 // 0xFE/0xFD), so it SEGFAULTED, and (b) deep-copied every element into a LinMap and re-copied on
@@ -24953,7 +24953,7 @@ main()
 
 #[test]
 fn test_json_object_field_used_as_typed_map() {
-    // Regression: a `{}` that is a FIELD of a AnyVal object literal is physically a `LinObject`, but
+    // Regression: a `{}` that is a FIELD of an AnyVal object literal is physically a `LinObject`, but
     // reading it back and using it where a `{ String: T }` map is expected (e.g. passing it to
     // `std/object.get`, or to a `{ String: Int32 }` parameter) used to call the map accessors
     // (`lin_map_get`/`_set`) on a `LinObject*` — `find_slot` probed its bytes as a hash table and
@@ -25844,7 +25844,7 @@ main()
 }
 
 // Regression: sealed-record array extracted from a FixedArray (tuple) then passed to toString.
-// A borrowing projection's kp path in a non-union Coerce (Array<Json>→R[]) aliased the source
+// A borrowing projection's kp path in a non-union Coerce (Array<AnyVal>→R[]) aliased the source
 // pointer `ir_arr_alloc`, so both scope-exit releases hit the SAME pointer while the tuple's slot
 // still held it → UAF. Fix: use `sealed_array_project_owned` (which retains in kp) for non-union
 // sources, keeping RC balanced across both IR paths.
@@ -31885,7 +31885,7 @@ print(r)
 fn test_nullable_sumnode_values() {
     // Issue #87 stage 1 (PERFORMANCE.md § Nullable sums): an `S | Null` value (S an eligible sum) is a raw nullable
     // `*SumNode`. Params, returns, `if`/`match` results, `==`, `var`s, arrays, map reads, record
-    // fields, Json round trips, tail calls, closures and generics. The `fromJson` line printed `100`
+    // fields, AnyVal round trips, tail calls, closures and generics. The `fromJson` line printed `100`
     // before #159 / PERFORMANCE.md § Nullable sums (the narrowed boxed result was read as a node).
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -35333,7 +35333,7 @@ print(toString(run(xs, 20000000)))
 }
 
 // A recursive sum type folded through `reduce` as the accumulator. The generic boxed-accumulator
-// path must materialize the raw `*SumNode` init into a Json box (and project the result back), the
+// path must materialize the raw `*SumNode` init into an AnyVal box (and project the result back), the
 // closure wrapper must release the node it projects for the callback, and a pure-IntLit-union
 // field (`op: Op`, an inline i32 slot) must be stored/loaded as i32 across materialize/project.
 #[test]
@@ -39382,9 +39382,9 @@ print(ha)
 }
 
 #[test]
-fn test_nullable_record_set_into_flat_and_sealed_and_oob_no_leak() {
+fn test_nullable_record_set_into_flat_and_sealed_no_leak() {
     // Re-review of #140: `lin_array_set` only MOVES a box into a tagged (0xFF) in-range slot. A flat
-    // scalar buffer, a sealed record array, and an out-of-range index must not leak the box's struct
+    // scalar buffer and a sealed record array must not leak the box's struct
     // reference (the runtime-decided `lin_array_set_owned`).
     let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
 import { for, range } from "std/iter"
@@ -39392,12 +39392,10 @@ type Z = { "z": Int32, "s": String }
 val mk = (b: Boolean): Z | Null => if b then { "z": 5, "s": "a fairly long payload string for the record" } else null
 val zs: Z[] = [{ "z": 1, "s": "a" }, { "z": 2, "s": "b" }]
 var sealed: AnyVal = zs
-val ha: AnyVal[] = [1, "x"]
 var n = 0
 range(0, 1000000).for(i =>
   sealed[0] = mk(true)
   sealed[1] = mk(false)
-  ha[5] = mk(true)
   n = n + 1
 )
 print(n)
@@ -39683,7 +39681,6 @@ t[1] = { "a": 1 }
 print(t)
 var j: AnyVal = [1, 2]
 j[0] = 7
-j[5] = "oob"
 print(j)
 "#);
     assert_eq!(output, vec![r#"["s", {"a": 1}]"#, "[7, 2]"]);
@@ -39980,7 +39977,7 @@ print(xs)
 fn test_anyval_int_key_union_value_set_balanced_no_leak() {
     // A concrete or runtime-typed int key with a UNION value on an AnyVal container: the runtime
     // decides move vs copy+release (`lin_array_set_owned`), so the IR's retain stays balanced for
-    // tagged, flat, and out-of-range destinations.
+    // tagged and flat destinations.
     let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
 import { for, range } from "std/iter"
 val un: Int32 | String = "u"
@@ -40000,7 +39997,6 @@ range(0, 1000000).for(i =>
   j7[0] = mk(true)
   j7[1] = mk(false)
   j8[0] = mk(true)
-  j8[2] = mk(true)
   j8[k] = mk(true)
   n = n + 1
 )
@@ -42083,6 +42079,55 @@ print(toString(a[0]["rest"]["v"]))
     }
 }
 
+/// `lin_sort_perm` is declared `=> Int32[]` and the runtime always builds that array flat, so the
+/// gather loop in `sortBy` reads the permutation with typed flat loads. A tagged read there boxes and
+/// frees every element (`lin_array_get_tagged` + `lin_tagged_release`).
+#[test]
+fn test_sort_by_reads_runtime_permutation_flat() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_sortperm_flat_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_sortperm_flat_{}", id));
+    let ll_path = bin_path.with_extension("ll");
+    fs::write(&src_path, r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sortBy } from "std/array"
+val keys: Int32[] = [5, 3, 9, 3, 1]
+print(toString(keys.sortBy(x => x)))
+print(toString([2.5, -1.0, 2.5, 0.0].sortBy(x => x)))
+print(toString(["pear", "fig", "apple"].sortBy(s => s)))
+"#).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(&ll_path).expect("LLVM IR not emitted");
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(&ll_path);
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "[1, 3, 3, 5, 9]\n[-1.0, 0.0, 2.5, 2.5]\n[\"apple\", \"fig\", \"pear\"]"
+    );
+    let mut checked = 0;
+    for line in ll.lines() {
+        if let Some((dst, _)) = line.trim().split_once(" = call ptr @lin_sort_perm(") {
+            checked += 1;
+            let tagged_read = format!("@lin_array_get_tagged(ptr {dst},");
+            assert!(
+                !ll.contains(&tagged_read),
+                "the permutation {dst} returned by lin_sort_perm was read through the tagged getter"
+            );
+        }
+    }
+    assert!(checked >= 3, "expected the sortBy specialisations to call lin_sort_perm, found {checked}");
+}
+
 /// `sortBy` hands its key array to `lin_sort_perm` as a boxed union; the exact ownership verifier and
 /// ASan's leak detector must see that box released (the symbol is an audited borrower in `rc_insert`).
 #[test]
@@ -42099,6 +42144,28 @@ print(toString(["pear", "fig"].sortBy(s => s)))
     let src = src.replace("import { sortBy }", "import { map } from \"std/iter\"\nimport { sortBy }");
     if let Some(output) = run_asan_case(&src, true, true) {
         assert_eq!(output, vec!["[2, 1, 3]", "[1, 2, 3]", "[\"fig\", \"pear\"]"]);
+    }
+}
+
+/// The flat `Int32[]` permutation from `lin_sort_perm` is read and released without a per-element box;
+/// ASan and the exact ownership verifier see no leak or invalid access over flat Int32/Int64/Float64 keys
+/// and an empty array.
+#[test]
+fn test_sort_by_flat_permutation_is_leak_free() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { sortBy } from "std/array"
+val ids: Int32[] = [0, 1, 2, 3]
+val wide: Int64[] = [7, -5000000000, 7, 0]
+val halves: Float64[] = [1.5, -0.5, 1.5, -3.5]
+val none: Int32[] = []
+print(toString(ids.sortBy(i => wide[i])))
+print(toString(ids.sortBy(i => halves[i])))
+print(toString([3, 1, 3, 2].sortBy(x => x)))
+print(toString(none.sortBy(x => x)))
+"##;
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, vec!["[1, 3, 0, 2]", "[3, 1, 0, 2]", "[1, 2, 3, 3]", "[]"]);
     }
 }
 
@@ -43337,7 +43404,7 @@ match r
     ]);
 }
 
-// #249 (review): a Json/AnyVal source into `S[][]` still round-trips element-wise.
+// #249 (review): an `AnyVal` source into `S[][]` still round-trips element-wise.
 #[test]
 fn test_anyval_nested_array_into_sum_array() {
     let output = run_rc_strict(r#"import { print } from "std/io"
@@ -43986,7 +44053,7 @@ match j
     assert_eq!(output, vec!["3.0", "3.0", "2"]);
 }
 
-// Packed `O[]` / self-recursive `T[]` built from boxed (Json / fromJson) elements; the named
+// Packed `O[]` / self-recursive `T[]` built from boxed (AnyVal / fromJson) elements; the named
 // descriptor's nested row must be non-NULL for the nullable-record slot.
 #[test]
 fn test_packed_nullable_record_array_from_boxed_elements() {
@@ -47257,7 +47324,7 @@ print("${arr[2]["name"]} ${arr[2]["pt"]["y"]} ${arr[1]["name"]}")
 }
 
 /// Stage 8 review (#325): a FIELD WRITE whose value needs a representation change must not take an
-/// extra reference. `Json` into a `Pt | Null` slot (project) and `AnyVal` into a flat `Int32[]` slot
+/// extra reference. `AnyVal` into a `Pt | Null` slot (project) and `AnyVal` into a flat `Int32[]` slot
 /// (restride) both return a fresh +1; the store used to retain them again (one leak per write).
 #[cfg(target_os = "linux")]
 #[test]
@@ -57607,7 +57674,7 @@ fn test_sum_chain_through_var_and_reduce_does_not_leak() {
 }
 
 /// #692 review: the chain's sum child is kept packed only into the sum's own recursive slot. A sum-typed
-/// value stored into a `AnyVal`-typed field of another sum's variant is materialized, so it
+/// value stored into an `AnyVal`-typed field of another sum's variant is materialized, so it
 /// prints, compares and narrows like any object.
 #[test]
 fn test_sealed_variant_into_sum_non_recursive_sum_field_is_materialized() {

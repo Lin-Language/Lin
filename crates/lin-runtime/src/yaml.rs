@@ -1,4 +1,4 @@
-//! `std/yaml` runtime support: parse and serialise YAML to/from the tagged Json
+//! `std/yaml` runtime support: parse and serialise YAML to/from the tagged AnyVal
 //! representation, reusing the existing `serde_json::Value` <-> tagged bridge.
 
 use crate::fs::{make_error_tagged, make_string, resolve_lin_str};
@@ -29,7 +29,7 @@ fn split_yaml_documents(src: &str) -> Vec<&str> {
     docs
 }
 
-/// Parse a single YAML document into a tagged Json value, or an error value on failure.
+/// Parse a single YAML document into a tagged AnyVal value, or an error value on failure.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_yaml_parse(s: *const u8) -> *mut u8 {
     let src = match resolve_lin_str(s) {
@@ -42,7 +42,7 @@ pub unsafe extern "C-unwind" fn lin_yaml_parse(s: *const u8) -> *mut u8 {
     }
 }
 
-/// Parse a multi-document YAML stream (`---`-separated) into a tagged Json array, or an error.
+/// Parse a multi-document YAML stream (`---`-separated) into a tagged AnyVal array, or an error.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_yaml_parse_all(s: *const u8) -> *mut u8 {
     let src = match resolve_lin_str(s) {
@@ -66,7 +66,7 @@ pub unsafe extern "C-unwind" fn lin_yaml_parse_all(s: *const u8) -> *mut u8 {
     json_to_tagged(&serde_json::Value::Array(docs))
 }
 
-/// Serialise a tagged Json value to a block-style YAML string.
+/// Serialise a tagged AnyVal value to a block-style YAML string.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_yaml_stringify(v: *const u8) -> *mut LinString {
     let val = tagged_to_json(v);
@@ -74,7 +74,7 @@ pub unsafe extern "C-unwind" fn lin_yaml_stringify(v: *const u8) -> *mut LinStri
     make_string(&s)
 }
 
-/// Serialise a tagged Json *array* into multiple YAML documents joined by `---\n`.
+/// Serialise a tagged AnyVal *array* into multiple YAML documents joined by `---\n`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_yaml_stringify_all(v: *const u8) -> *mut LinString {
     let val = tagged_to_json(v);

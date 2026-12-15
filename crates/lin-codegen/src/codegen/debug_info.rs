@@ -211,7 +211,7 @@ impl<'ctx> DebugInfoState<'ctx> {
                 self.runtime_ptr_type(context, "LinMap")
             }
             Type::Object { .. } => self.runtime_ptr_type(context, "TaggedVal"),
-            // Everything else is a boxed `TaggedVal*` at runtime (union / Json / Null / Named /
+            // Everything else is a boxed `TaggedVal*` at runtime (union / AnyVal / Null / Named /
             // function / shared / stream / map): the TaggedVal summary+synthetic dispatcher decodes
             // the tag and renders/expands whatever it holds.
             _ => self.runtime_ptr_type(context, "TaggedVal"),

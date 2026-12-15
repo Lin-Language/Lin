@@ -121,9 +121,9 @@ pub struct Checker {
     /// per branch and merge conservatively (a binding consumed in ANY branch is consumed after).
     /// Dropping (never consuming) is FINE — the RC finalizer closes the fd; only double-use errors.
     consumed_streams: std::collections::HashSet<usize>,
-    /// When true, a `Json` value is permitted to flow into a fully-concrete target without
+    /// When true, an `AnyVal` value is permitted to flow into a fully-concrete target without
     /// an explicit `fromJson` decode (ADR-009). Set only for the trusted stdlib, whose
-    /// wrappers forward `Json` handles into concrete intrinsic/foreign params by design.
+    /// wrappers forward `AnyVal` handles into concrete intrinsic/foreign params by design.
     /// User modules check with `false`, so `val p: Person = readJson(...)` is a type error.
     pub lenient_json: bool,
     /// When true, `lin_*` compiler intrinsics may be referenced by name (as call targets or
@@ -1356,7 +1356,7 @@ struct HandleCall {
     args: Vec<Type>,
 }
 
-/// Every `TypeVar` id inside `ty` (the Json marker included; callers compare against known ids).
+/// Every `TypeVar` id inside `ty` (the AnyVal marker included; callers compare against known ids).
 pub(crate) fn collect_type_var_ids(ty: &Type, out: &mut Vec<u32>) {
     match ty {
         Type::TypeVar(id) => out.push(*id),

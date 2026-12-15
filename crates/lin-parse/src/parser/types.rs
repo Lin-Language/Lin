@@ -95,11 +95,11 @@ impl Parser {
                 }
                 self.expect(TokenKind::RParen);
                 // In return-type position, a single parenthesised type that is ITSELF a complete
-                // function type is a GROUPED return type (`(h): ((Json) => Json) => body`): the
+                // function type is a GROUPED return type (`(h): ((AnyVal) => AnyVal) => body`): the
                 // outer parens already closed the type, so a trailing `=>` is the function-body
                 // arrow, not a type-level arrow. Returning the inner function type here leaves the
                 // body `=>` for `parse_function_expr` to consume. (A genuine higher-order type
-                // alias `((Json) => Json) => Json` is never parsed in return position, so it is
+                // alias `((AnyVal) => AnyVal) => AnyVal` is never parsed in return position, so it is
                 // unaffected.)
                 let grouped_fn_return = in_return_type
                     && !saw_comma
@@ -112,9 +112,9 @@ impl Parser {
                 if !grouped_fn_return && (self.check(TokenKind::Arrow) || saw_comma || params.len() != 1) {
                     self.expect(TokenKind::Arrow);
                     // The return parses with FULL type-expression precedence so a `|`/`&`
-                    // continuation binds to the RETURN, e.g. `(Json) => Int64 | Error` is
-                    // `(Json) => (Int64 | Error)` (a callable returning a union), not the
-                    // non-callable `((Json) => Int64) | Error` that `parse_type_primary`
+                    // continuation binds to the RETURN, e.g. `(AnyVal) => Int64 | Error` is
+                    // `(AnyVal) => (Int64 | Error)` (a callable returning a union), not the
+                    // non-callable `((AnyVal) => Int64) | Error` that `parse_type_primary`
                     // (single-leaf) produced. The grouped-type path below is unaffected: it
                     // only fires when NO `=>` follows, so `(Int32 | Null)[]` still parses as a
                     // grouped union with an array suffix.

@@ -296,7 +296,7 @@ impl<'ctx> Codegen<'ctx> {
             Intrinsic::Print => {
                 if let Some(&arg) = args.first() {
                     // lin_print takes a raw LinString*. The argument may be any value (its
-                    // declared param is Json), so convert it to a string first — mirroring
+                    // declared param is AnyVal), so convert it to a string first — mirroring
                     // the AST `lin_print` handler. Without this, a boxed TaggedVal* would be
                     // dereferenced as a LinString and print garbage.
                     let in_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
@@ -327,8 +327,8 @@ impl<'ctx> Codegen<'ctx> {
                 let arg_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
                 // Dispatch on the argument's STATIC type, mirroring the AST `lin_length`:
                 // string→lin_string_length, array→inline header length load, object→lin_object_length,
-                // Json/union→lin_length_dyn (runtime tag dispatch). Calling lin_array_length on
-                // a boxed Json (TaggedVal*) would read garbage.
+                // AnyVal/union→lin_length_dyn (runtime tag dispatch). Calling lin_array_length on
+                // a boxed AnyVal (TaggedVal*) would read garbage.
                 let raw_len = match &arg_ty {
                     Type::Str | Type::StrLit(_) => {
                         self.builder.call(self.rt.string_length, &[arg.into()], "ir_slen").try_as_basic_value().unwrap_basic()
@@ -359,7 +359,7 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.call(map_len_fn, &[arg.into()], "ir_mlen").try_as_basic_value().unwrap_basic()
                     }
                     _ => {
-                        // Json / TypeVar / Union — dynamic dispatch on the runtime tag.
+                        // AnyVal / TypeVar / Union — dynamic dispatch on the runtime tag.
                         let len_dyn_fn = self.get_or_declare_fn("lin_length_dyn",
                             i32_ty.fn_type(&[ptr_ty.into()], false));
                         self.builder.call(len_dyn_fn, &[arg.into()], "ir_dynlen").try_as_basic_value().unwrap_basic()
@@ -485,20 +485,20 @@ impl<'ctx> Codegen<'ctx> {
                             return ptr_ty.const_null().into();
                         }
                     }
-                    // A `Json[]` array (`Array(TypeVar(MAX))`, the Json/wildcard element) can hold a
-                    // FLAT runtime array at runtime — a concrete `Int32[]` boxed into a `Json`-typed
+                    // An `AnyVal[]` array (`Array(TypeVar(MAX))`, the AnyVal/wildcard element) can hold a
+                    // FLAT runtime array at runtime — a concrete `Int32[]` boxed into an `AnyVal`-typed
                     // slot keeps its flat representation. A static tagged push would do a 16-byte
                     // TaggedVal write into a 4-byte flat slot → heap corruption (`free(): invalid
                     // pointer`). Route the dynamic-element case through `lin_push_dyn`, which reads
                     // the array's runtime `elem_tag` and coerces the boxed element into the correct
-                    // (flat or tagged) slot. This is the `push$Json` / `push(jsonArr, …)` case (e.g.
-                    // `(a: Json) => push(a, 1)` applied to a flat `Int32[]`).
-                    // An `Iterator` buffer (`lin_iter`'s eager output, a tagged array of boxed `Json`
+                    // (flat or tagged) slot. This is the `push$AnyVal` / `push(jsonArr, …)` case (e.g.
+                    // `(a: AnyVal) => push(a, 1)` applied to a flat `Int32[]`).
+                    // An `Iterator` buffer (`lin_iter`'s eager output, a tagged array of boxed `AnyVal`
                     // elements) is the same case: the ownership contract says `Push` RETAINS a union
                     // element's inner, so the move push would hand the slot a reference the caller's
                     // release then drops (every heap element of `iterOf(local)` read back freed, #737).
                     let arr_elem_dynamic = matches!(&arr_ty, Type::Array(e) | Type::Iterator(e) if Self::is_union_type(e));
-                    // A UNION/Json element pushed into a CONCRETE heap `T[]` (e.g. a `Json`-typed
+                    // A UNION/AnyVal element pushed into a CONCRETE heap `T[]` (e.g. an `AnyVal`-typed
                     // loop element flowing into a `String[]` accumulator — flatMap's inner
                     // `inner.for(x => push(result, x))`). `rc_insert` models `Push` of a union
                     // element as a borrow (it RETAINS the element's inner, `union_use`), so the move push (`lin_array_push_tagged`,
@@ -568,7 +568,7 @@ impl<'ctx> Codegen<'ctx> {
                             && (matches!(&arr_ty, Type::TypeVar(_))
                                 || matches!(&arr_ty, Type::Array(e) if matches!(**e, Type::TypeVar(_))))
                         {
-                            // A sealed record pushed into a Json/AnyVal array:
+                            // A sealed record pushed into an `AnyVal` array:
                             // wrap it O(1) as TAG_RECORD, the same box the sealed→AnyVal Coerce uses
                             // (Stage 6a), instead of materialising an O(fields) LinMap per push.
                             self.builder.call(self.rt.box_record, &[elem.into()], "boxrec")
@@ -694,7 +694,7 @@ impl<'ctx> Codegen<'ctx> {
                 // async(thunk): hand the UNEVALUATED thunk closure to the runtime, which spawns
                 // an OS thread, deep-copies the captured env (Option C), runs the thunk inside a
                 // fault boundary, and returns a LinPromise*. The thunk may arrive boxed (a
-                // Json-typed parameter, as in std/async's `async(f: Json)`) — unbox to the raw
+                // AnyVal-typed parameter, as in std/async's `async(f: AnyVal)`) — unbox to the raw
                 // closure struct first.
                 //
                 // The `pool.async(f)` dot form desugars to `lin_async(pool, f)` (2 args): the
@@ -748,7 +748,7 @@ impl<'ctx> Codegen<'ctx> {
             // parallel(tasks): hand the (unboxed) array of thunk closures to the runtime, which
             // spawns all of them on OS threads then joins in order (order-preserving) and
             // returns a fresh tagged array of boxed results. A faulting task yields an Error in
-            // its slot. `tasks` arrives boxed (Json-typed param) — unbox to the raw LinArray*.
+            // its slot. `tasks` arrives boxed (AnyVal-typed param) — unbox to the raw LinArray*.
             Intrinsic::Parallel => {
                 let tasks = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 // Unbox only when the arg arrives boxed (an `AnyVal`/union `TaggedVal*`); a concrete
@@ -766,7 +766,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(par_fn, &[arr_unboxed.into()], "ir_parallel").try_as_basic_value().unwrap_basic()
             }
             // race(promises): hand the promise array to lin_race → first-to-complete promise.
-            // Unbox only when the arg arrives boxed (a `Json`/union-typed `TaggedVal*` wrapping the
+            // Unbox only when the arg arrives boxed (an `AnyVal`/union-typed `TaggedVal*` wrapping the
             // `LinArray*`); a concrete `Promise<T>[]` param is already a bare `LinArray*` — unboxing
             // that would read garbage (the array header is not a tagged box).
             Intrinsic::Race => {
@@ -819,7 +819,7 @@ impl<'ctx> Codegen<'ctx> {
                 let pool_fn = self.get_or_declare_fn("lin_thread_pool_new",
                     ptr_ty.fn_type(&[i32_ty.into()], false));
                 let raw = self.builder.call(pool_fn, &[n_i32.into()], "ir_pool").try_as_basic_value().unwrap_basic();
-                // Box the raw *LinThreadPool so it round-trips through TypeVar slots / Json params.
+                // Box the raw *LinThreadPool so it round-trips through TypeVar slots / AnyVal params.
                 self.box_handle(raw)
             }
             // worker(handler, onClose) → lin_worker_new(h_fn, h_env, h_has, c_fn, c_env, c_has).
@@ -844,7 +844,7 @@ impl<'ctx> Codegen<'ctx> {
                 let raw = self.builder.call(worker_fn,
                     &[h_fn.into(), h_env.into(), h_has.into(), c_fn.into(), c_env.into(), c_has.into(), h_cls.into(), c_cls.into()],
                     "ir_worker").try_as_basic_value().unwrap_basic();
-                // Box the raw *LinWorker so it round-trips through TypeVar slots / Json params.
+                // Box the raw *LinWorker so it round-trips through TypeVar slots / AnyVal params.
                 self.box_handle(raw)
             }
             // serve(handler, port) → lin_serve(h_fn, h_env, h_has, port). Dot-syntax
@@ -1066,7 +1066,7 @@ impl<'ctx> Codegen<'ctx> {
                 // pointer but is NOT a boxed TaggedVal. The old `|| msg.is_pointer_value()` short-
                 // circuit passed such a raw object straight through, and the worker thread then read
                 // its first bytes as a TaggedVal tag → misaligned-pointer deref (the cross-module
-                // generic-emitter crash). Only an already-boxed value (`is_union_type`: Json / union /
+                // generic-emitter crash). Only an already-boxed value (`is_union_type`: AnyVal / union /
                 // TypeVar / Named / Shared / Stream) is passed through unboxed.
                 let msg_nr = Self::arg_is_raw_nullable_record(arg_reprs, 1);
                 let msg_ptr = self.box_arg_for_runtime(msg, &msg_ty, msg_nr);
@@ -1333,7 +1333,7 @@ impl<'ctx> Codegen<'ctx> {
                 let init = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let init_ty = arg_tys.get(1).cloned().unwrap_or(Type::Null);
                 // The runtime takes the accumulator as a boxed TaggedVal*; box a concrete/scalar
-                // init. An already-boxed union/Json init is passed through (no double-box).
+                // init. An already-boxed union/AnyVal init is passed through (no double-box).
                 let init = if Self::is_union_type(&init_ty) {
                     init
                 } else {
@@ -1369,7 +1369,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(fnv, &[s.into()], "ir_stream_pairwise_dedup").try_as_basic_value().unwrap_basic()
             }
             // intersperse(stream, sep): (stream, boxed value) → Stream. The separator is a VALUE
-            // (not a closure): box a concrete/scalar `sep`; pass an already-boxed union/Json through.
+            // (not a closure): box a concrete/scalar `sep`; pass an already-boxed union/AnyVal through.
             Intrinsic::StreamIntersperse => {
                 let s = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let sep = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
@@ -1384,7 +1384,7 @@ impl<'ctx> Codegen<'ctx> {
                 r
             }
             // zipWith(stream, b, f): (stream, boxed b array, closure) → Stream. `b` is a value (box a
-            // concrete array; pass a boxed Json through); the closure may arrive boxed — unbox it.
+            // concrete array; pass a boxed AnyVal through); the closure may arrive boxed — unbox it.
             Intrinsic::StreamZipWith => {
                 let s = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let b = args.get(1).copied().unwrap_or_else(|| ptr_ty.const_null().into());
@@ -1433,7 +1433,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.release_materialised_sum_box(value_orig, value, &value_ty, value_nr, arg_reprs.get(0));
                 r
             }
-            // cycle(arr): (boxed array) → Stream<T>. Box a concrete array; pass a boxed Json through.
+            // cycle(arr): (boxed array) → Stream<T>. Box a concrete array; pass a boxed AnyVal through.
             Intrinsic::StreamCycle => {
                 let arr = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let arr_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
@@ -1486,7 +1486,7 @@ impl<'ctx> Codegen<'ctx> {
             //   native integer keys (ADR-026, revised). Codegen knows the static `K`; the runtime
             //   only knows the i64 storage, so the width conversion happens HERE.
             // Otherwise (String-keyed map / record / AnyVal → `String[]`):
-            //   union/Json → lin_tagged_keys (handles TAG_MAP, TAG_RECORD, TAG_SUMNODE);
+            //   union/AnyVal → lin_tagged_keys (handles TAG_MAP, TAG_RECORD, TAG_SUMNODE);
             //   sealed concrete Object → box as TAG_RECORD + lin_tagged_keys (materialized path);
             //   non-sealed concrete Object / Named / Map → lin_map_keys directly on the LinMap*.
             Intrinsic::Keys => {
@@ -1558,8 +1558,8 @@ impl<'ctx> Codegen<'ctx> {
                     r
                 } else { ptr_ty.const_null().into() }
             }
-            // lin_to_json(val) => String. The arg is declared Json, so it may already be a boxed
-            // TaggedVal* (union/Json/TypeVar) or a concrete value needing boxing; a raw sum value or
+            // lin_to_json(val) => String. The arg is declared AnyVal, so it may already be a boxed
+            // TaggedVal* (union/AnyVal/TypeVar) or a concrete value needing boxing; a raw sum value or
             // nullable record is boxed too. lin_to_json BORROWS its input and returns a fresh owned
             // String, so the box made for the call is released afterwards.
             Intrinsic::ToJson => {
@@ -1584,7 +1584,7 @@ impl<'ctx> Codegen<'ctx> {
             // `lin_flat_array_get_<suffix>`). `lin_array_allocate(n)` yields a length-`n` array
             // of default slots, so the flat path uses the filled-with-zero allocator to pre-size
             // to `n` — a subsequent `result[i] = v` index-set then lands in-bounds, exactly like
-            // the tagged `alloc_null(n)`. For Json/TypeVar/union or heap (String, …) element
+            // the tagged `alloc_null(n)`. For AnyVal/TypeVar/union or heap (String, …) element
             // types stay TAGGED (existing behaviour). The READ path already dispatches on the
             // static element type; this aligns the WRITE path so a flat-allocated array is only
             // ever flat-written and flat-read (alloc/set/get/length/release all agree).
@@ -1674,8 +1674,8 @@ impl<'ctx> Codegen<'ctx> {
                         ptr_ty.fn_type(&[i64_ty.into()], false));
                     let arr = self.builder.call(alloc_fn, &[n_i64.into()], "ir_fillgen").try_as_basic_value().unwrap_basic();
                     // The fill must reach `lin_array_set` as a `TaggedVal*`. When `fill_ty` is a
-                    // union/Json type the value arrives ALREADY boxed as a `TaggedVal*` (e.g. the
-                    // stdlib wrapper's `fill: Json` param), so pass it through directly —
+                    // union/AnyVal type the value arrives ALREADY boxed as a `TaggedVal*` (e.g. the
+                    // stdlib wrapper's `fill: AnyVal` param), so pass it through directly —
                     // re-wrapping it via `build_tagged_val_alloca` would build a NULL-tagged box
                     // around the box pointer (every slot would read back as `null`). Only a
                     // concrete unboxed scalar needs a fresh stack `TaggedVal` built around it.
@@ -1713,13 +1713,13 @@ impl<'ctx> Codegen<'ctx> {
                     } else {
                         self.build_tagged_val_alloca(&fill_val, &fill_ty)
                     };
-                    // Does the fill carry a heap (refcounted) payload? A boxed union/Json arrives as
+                    // Does the fill carry a heap (refcounted) payload? A boxed union/AnyVal arrives as
                     // a TaggedVal* that may wrap one; a CONCRETE heap type (String/Array/Object/
                     // Function — `ty_is_concrete_rc`) also does. Either way the SAME heap value is
                     // stored into all n slots, and `lin_array_release` will release each slot's
                     // payload, so each slot needs its OWN reference. A flat scalar / Bool / Null fill
                     // carries no heap payload and needs no retain. (Before generics, `arrayAllocateFilled`
-                    // was `(n, fill: Json)`, so this was ALWAYS the boxed-union case; a monomorphized
+                    // was `(n, fill: AnyVal)`, so this was ALWAYS the boxed-union case; a monomorphized
                     // concrete heap fill like `arrayAllocateFilled(3, [1,2])` now hits the concrete-rc
                     // branch — without this retain, releasing the result double-freed the shared array.)
                     let fill_has_heap_payload = is_boxed_union || Self::ty_is_concrete_rc(&fill_ty);
@@ -1761,7 +1761,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             // fromJson(value, descriptor) => T | Error (ADR-028). Emit the compile-time schema
             // descriptor as a static i8 global, then call the generic runtime walker. `args[0]`
-            // is the (already boxed-to-Json) input value. The result is owned by the caller
+            // is the (already boxed-to-AnyVal) input value. The result is owned by the caller
             // (the input retained on success, or a fresh Error).
             Intrinsic::FromJson { target, named_defs } => {
                 let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
@@ -1879,7 +1879,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Box an opaque runtime handle (ThreadPool/Worker) as TaggedVal*(TAG_HANDLE) so it
-    /// round-trips through TypeVar slots / Json params like any tagged value.
+    /// round-trips through TypeVar slots / AnyVal params like any tagged value.
     fn box_handle(&mut self, raw: BasicValueEnum<'ctx>) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let f = self.get_or_declare_fn("lin_box_handle", ptr_ty.fn_type(&[ptr_ty.into()], false));
@@ -1940,7 +1940,7 @@ impl<'ctx> Codegen<'ctx> {
 // fromJson schema-descriptor encoding (ADR-028)
 //
 // The descriptor is a flat byte blob describing the target type tree. The runtime walker
-// `lin_from_json` interprets it in lockstep with the Json value. All multi-byte integers are
+// `lin_from_json` interprets it in lockstep with the AnyVal value. All multi-byte integers are
 // little-endian. Offsets are absolute byte indices into the same blob (so recursion is just a
 // back-edge to an already-emitted node). The encoding MUST match the runtime decoder in
 // `crates/lin-runtime/src/decode.rs`.
@@ -2184,7 +2184,7 @@ impl<'a> DescEncoder<'a> {
             Type::UInt64 => { self.put_u8(KIND_INT); self.put_u8(8); self.put_u8(0); }
             Type::Float32 => { self.put_u8(KIND_FLOAT); self.put_u8(4); }
             Type::Float64 => { self.put_u8(KIND_FLOAT); self.put_u8(8); }
-            // Json / unconstrained TypeVar / opaque handles / functions / iterators / Shared:
+            // AnyVal / unconstrained TypeVar / opaque handles / functions / iterators / Shared:
             // accept any. `Shared<T>` is an opaque mutable-state box (ADR-043), not a JSON shape,
             // so a `fromJson` target containing it imposes no structural check.
             Type::TypeVar(_)
@@ -2283,11 +2283,11 @@ impl<'a> DescEncoder<'a> {
             }
             Type::Named(n) => {
                 // Reached only if `encode` did not resolve it (no body provided): back-edge if
-                // memoised, else opaque Json.
+                // memoised, else opaque AnyVal.
                 if let Some(&off) = self.memo.get(n) {
                     // Re-emit as an alias node is not supported; the simplest correct behaviour is
                     // to inline a back-edge via KIND_UNION-of-one is overkill. We instead duplicate
-                    // by encoding Json (safe, accept-any). Recursive named types always have a body
+                    // by encoding AnyVal (safe, accept-any). Recursive named types always have a body
                     // in `named`, so this path is for truly-unknown names only.
                     let _ = off;
                     self.put_u8(KIND_JSON);
@@ -2299,7 +2299,7 @@ impl<'a> DescEncoder<'a> {
     }
 }
 
-/// A target object FIELD is "nullable" (its absence in the Json is allowed) when its type
+/// A target object FIELD is "nullable" (its absence in the AnyVal is allowed) when its type
 /// includes `Null` — mirrors the object compatibility rule in `lin-check/src/compat.rs`.
 fn field_is_nullable(t: &Type) -> bool {
     match t {

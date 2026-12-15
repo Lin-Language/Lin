@@ -378,6 +378,16 @@ The struct is exactly 16 bytes with `tag` at offset 0 and `payload` at offset 8 
 
 `Codegen::fault_loc_arg` turns the span of the instruction being compiled (`BasicBlock::instr_spans`) into a static `path:line:col` `LinString` constant. It is passed only to cold fault calls: `lin_panic(msg, loc)` (division/modulo by zero, destructuring a non-array, non-exhaustive match) and `lin_flat_array_oob_at(arr, idx, loc)` (the out-of-line block of an inline bounds check). `runtime_fault_at` prefixes the message with the location, so a fault caught at an async boundary keeps it in the resulting `Error`. The hot path takes no extra argument, and `loc` is null (message unprefixed) for modules whose source is not tracked (stdlib) and for faults raised inside the runtime's general accessors (`lin_array_get`, record/sum field accessors, ...).
 
+### Static numeric arrays (`static_array.rs`)
+
+`lin_ir::static_array::analyze` runs on the entry module after the pass pipeline and returns the module-level array literals of flat scalars that nothing resizes, reassigns or lets escape. A `val` qualifies when its literal has no spread and at most 4096 elements, one `GlobalValSet` in the initialiser's straight-line code stores it, and every use of it (through `Copy` / `Bind` / `Phi`) is an `Index` or `IndexSet` with the array as the object, a `length`, a `Retain` / `Release`, or an argument of a direct call (or the self tail call) whose parameter is itself used only so (`element_only_params`, a greatest fixed point over the module's functions). `LIN_STATIC_ARRAY_REPORT=1` prints the verdict and first rejecting use per array; `LIN_NO_STATIC_ARRAY=1` disables the pass.
+
+Codegen (`codegen/data/const_data.rs`, `static_array_storage`) emits a constant immortal `LinArray` header, with the array's length and capacity and a pointer to a private mutable `[N x T]` global, per chosen slot. The `MakeArray` of the literal stores its elements into the buffer and yields the header; `GlobalValGet` of the slot is the header itself and `GlobalValSet` emits nothing. The array keeps the `LinArray` ABI, so runtime calls that read it still work, and retain/release see the immortal count. LLVM folds the header's length and data pointer, so bounds checks fold and distinct static arrays do not alias.
+
+### Constant-trip tail loops (`unroll_hint.rs`)
+
+`lin_ir::unroll_hint::constant_trip_tail_loops` names the small self-tail-recursive functions that are inlined and fully unrolled: at most 160 IR instructions, an integer counter parameter compared with a constant and only passed on unchanged or advanced by a constant, and at most three call sites that each pass a constant within 16 of that bound; plus thin driver functions (at most 24 instructions, no loop) that only call such functions. Codegen marks them `alwaysinline` and puts `!llvm.loop` `llvm.loop.unroll.full` on the tail-call back edge (`mark_loop_unroll_full`). Entry module only; `LIN_NO_UNROLL_HINT=1` disables it.
+
 ### Unboxed scalar arrays
 
 When the element type of an array is a known concrete scalar (any of `Int8`/`UInt8`, `Int16`/`UInt16`, `Int32`/`UInt32`, `Int64`/`UInt64`, `Float32`, `Float64` — see `is_flat_scalar`), the codegen emits flat (unboxed) array operations keyed on a width/signedness suffix:

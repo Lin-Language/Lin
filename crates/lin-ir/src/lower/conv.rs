@@ -43,9 +43,9 @@ pub enum ConvKind {
     /// checker: the lowerer's predicates never named it, codegen did it anyway.
     NestedArrayReproject,
     // ---- nullable records (`T | Null` as a raw nullable pointer) ----
-    /// Nullable record -> boxed union / Json (null-guarded box).
+    /// Nullable record -> boxed union / AnyVal (null-guarded box).
     NullableRecordBox,
-    /// Boxed union / Json -> nullable record (project, null-guarded).
+    /// Boxed union / AnyVal -> nullable record (project, null-guarded).
     NullableRecordProject,
     /// Nullable record of one layout -> nullable record of another.
     NullableRecordReproject,
@@ -57,13 +57,13 @@ pub enum ConvKind {
     /// `S | Null` (raw nullable `*SumNode`) <-> anything with different tags / a boxed form.
     NullableSumConv,
     // ---- boxed unions ----
-    /// A flat `Scalar | Null` ({ i1, i64 }) -> a boxed union / Json.
+    /// A flat `Scalar | Null` ({ i1, i64 }) -> a boxed union / AnyVal.
     FlatUnionBox,
-    /// A boxed union / Json -> a flat `Scalar | Null` ({ i1, i64 }).
+    /// A boxed union / AnyVal -> a flat `Scalar | Null` ({ i1, i64 }).
     FlatUnionUnbox,
-    /// Concrete -> `TaggedVal*` (union / Json / generic): O(1) for every kind. A fresh box.
+    /// Concrete -> `TaggedVal*` (union / AnyVal / generic): O(1) for every kind. A fresh box.
     Box,
-    /// `TaggedVal*` (union / Json / generic) -> concrete: checked unbox / projection. What the
+    /// `TaggedVal*` (union / AnyVal / generic) -> concrete: checked unbox / projection. What the
     /// result owns depends on the target (see [`Ownership`]).
     Unbox,
 }
@@ -195,7 +195,7 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
     use ConvKind::*;
     // PERFORMANCE.md § Nullable sums NullableSumNode: `S | Null` is a raw nullable `*SumNode`. Between it and `S` (or
     // another `S | Null`) with the SAME tag assignment, `Null`, or the recursive `Named` alias, the
-    // pointer carries unchanged. Anything else (a boxed union / Json, a variant record, a sum with a
+    // pointer carries unchanged. Anything else (a boxed union / AnyVal, a variant record, a sum with a
     // different tag layout) is a real conversion (box / project).
     if is_nullable_sum(from) || is_nullable_sum(to) {
         if matches!(from, Type::Null | Type::Named(_)) || matches!(to, Type::Null | Type::Named(_)) {
@@ -226,7 +226,7 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
         return Some(SumReproject);
     }
     // Stage 3 NullableRecord boundary. sealed -> NullableRecord and Null -> NullableRecord are
-    // IDENTITY; NullableRecord -> union/Json boxes; union/Json -> NullableRecord projects.
+    // IDENTITY; NullableRecord -> union/AnyVal boxes; union/AnyVal -> NullableRecord projects.
     if is_nullable_sealed_record(from) || is_nullable_sealed_record(to) {
         // A nullable record against the self-recursive `Named("T") | Null` form of a record (#511): both are
         // raw nullable struct pointers. Resolve `T`'s layout with the resolver codegen uses
@@ -303,7 +303,7 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
     if is_flat_union_scalar_nullable(from) != is_flat_union_scalar_nullable(to) {
         return Some(if is_flat_union_scalar_nullable(from) { FlatUnionBox } else { FlatUnionUnbox });
     }
-    // The union/Json box boundary: concrete -> boxed is a Box, boxed -> concrete an Unbox.
+    // The union/AnyVal box boundary: concrete -> boxed is a Box, boxed -> concrete an Unbox.
     if is_union_ty(from) != is_union_ty(to) {
         return Some(if is_union_ty(to) { Box } else { Unbox });
     }
