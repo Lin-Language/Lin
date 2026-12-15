@@ -777,7 +777,7 @@ fn nr_target_is_inner(scrut_ty: &Type, target: &Type, named_defs: &[(String, Typ
     false
 }
 
-/// The non-null record type of a raw nullable sealed record scrutinee, when `tp` is an object
+/// The resolved sealed record type of a raw nullable record scrutinee (inline or `Named | Null`), when `tp` is an object
 /// pattern a non-null test plus plain field reads can serve: no `...rest`, no value constraint or
 /// type sub-pattern, and every key a declared field of the record (so its presence is static).
 fn nr_simple_object_pattern(tp: &TypedPattern, scrut_ty: &Type) -> Option<Type> {
@@ -786,12 +786,7 @@ fn nr_simple_object_pattern(tp: &TypedPattern, scrut_ty: &Type) -> Option<Type> 
     if !fields.iter().all(|f| f.type_test.is_none() && f.value_pattern.is_none() && record.contains_key(&f.key)) {
         return None;
     }
-    let Type::Union(members) = scrut_ty else { return None };
-    let mut non_null = members.iter().filter(|m| !matches!(m, Type::Null));
-    match (non_null.next(), non_null.next()) {
-        (Some(inner), None) => Some(inner.clone()),
-        _ => None,
-    }
+    Some(Type::Object { fields: record, sealed: true, name: None })
 }
 
 /// Whether a match arm over a raw nullable sealed record scrutinee is served without boxing it.
@@ -1734,8 +1729,9 @@ pub(crate) fn lower_typed_pattern_bindings(
             // A raw nullable record scrutinee that passed the non-null test is the record itself (same pointer).
             if is_nullable_sealed_record(&scrut_ty) || crate::repr::is_named_nullable_union(&scrut_ty) {
                 if let Some(inner) = nr_simple_object_pattern(pattern, &scrut_ty) {
+                    // Same pointer: a borrowed alias of the scrutinee, so it carries no ownership of its own.
                     let narrowed = builder.alloc_temp(inner.clone());
-                    builder.emit(Instruction::Coerce { dst: narrowed, src: scrut, from_ty: scrut_ty.clone(), to_ty: inner.clone() });
+                    builder.emit(Instruction::Bind { dst: narrowed, src: scrut, ty: inner.clone() });
                     scrut = narrowed;
                     scrut_ty = inner;
                 }
