@@ -4093,3 +4093,63 @@ print(toString(a[i]))
     assert!(ll.contains("2147483648"), "the clamp is not 2^31");
     assert!(ll.contains("= zext i32"), "the index is not zero-extended");
 }
+
+#[test]
+fn test_unique_over_record_arrays_uses_structural_equality() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length, unique, push } from "std/array"
+import { for, map, range } from "std/iter"
+
+type Inner = { "k": Int32, "tag": String }
+type Row = { "id": Int32, "name": String, "inner": Inner, "w": Float64 }
+type Opt = { "id": Int32, "note": String | Null }
+type Tags = { "id": Int32, "tags": String[] }
+
+val mk = (id: Int32, name: String, k: Int32, w: Float64): Row => { "id": id, "name": name, "inner": { "k": k, "tag": "t${k}" }, "w": w }
+val zero: Float64 = 0.0
+val nan: Float64 = zero / zero
+val rows: Row[] = [mk(1, "a", 1, 1.5), mk(2, "b", 1, 1.5), mk(1, "a", 1, 1.5), mk(1, "a", 2, 1.5), mk(2, "b", 1, 1.5), mk(1, "a", 1, 2.5)]
+print(unique(rows).map(r => "${r["id"]}${r["name"]}${r["inner"]["k"]}${r["w"]}").toString())
+
+val nans: Row[] = [mk(1, "a", 1, nan), mk(1, "a", 1, nan), mk(2, "b", 1, 1.0), mk(2, "b", 1, 1.0)]
+print(length(unique(nans)))
+val sameNan = mk(9, "z", 1, nan)
+print(length(unique([sameNan, sameNan])))
+
+val negz: Float64 = -1.0 * zero
+print(length(unique([mk(1, "a", 1, zero), mk(1, "a", 1, negz)])))
+
+val opts: Opt[] = [{ "id": 1, "note": null }, { "id": 1, "note": "x" }, { "id": 1, "note": null }, { "id": 1, "note": "x" }]
+print(length(unique(opts)))
+
+val tags: Tags[] = [{ "id": 1, "tags": ["a", "b"] }, { "id": 1, "tags": ["a", "b"] }, { "id": 1, "tags": ["a"] }]
+print(length(unique(tags)))
+
+val empty: Row[] = []
+print(length(unique(empty)))
+
+val big: Row[] = range(0, 2000).map((i: Int32): Row => mk(i % 700, "n${i % 700}", i % 7, 0.5))
+val u = unique(big)
+print("${length(u)} ${u[0]["id"]} ${u[699]["id"]}")
+val src = [mk(5, "s", 1, 1.0), mk(5, "s", 1, 1.0)]
+val dd = unique(src)
+dd[0]["name"] = "changed"
+print("${src[0]["name"]} ${dd[0]["name"]}")"#;
+    let expected: Vec<&str> = vec![
+        r#"["1a11.5", "2b11.5", "1a21.5", "1a12.5"]"#,
+        "3",
+        "2",
+        "1",
+        "2",
+        "2",
+        "0",
+        "700 0 699",
+        "changed changed",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}

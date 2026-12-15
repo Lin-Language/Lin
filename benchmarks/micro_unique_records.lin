@@ -1,0 +1,15 @@
+import { print } from "std/io"
+import { toString } from "std/string"
+import { toFloat64 } from "std/number"
+import { length, unique } from "std/array"
+import { for, map, range } from "std/iter"
+
+type P = { "id": Int32, "name": String, "w": Float64 }
+
+val xs: P[] = range(0, 100000).map((i: Int32): P => { "id": i % 60000, "name": "n${i % 60000}", "w": toFloat64(i % 60000) })
+
+var total: Int64 = 0
+range(0, 10).for(rep =>
+  total = total + length(unique(xs))
+)
+print(toString(total))
