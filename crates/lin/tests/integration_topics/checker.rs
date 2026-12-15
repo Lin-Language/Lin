@@ -144,42 +144,6 @@ print(u >= 2)
     assert_eq!(ok, vec!["true", "true", "false", "true"]);
 }
 
-#[test]
-fn test_pattern_matching_is() {
-    let output = run(r#"import { print } from "std/io"
-
-val describe = (input: AnyVal): String =>
-  match input
-    is Null => "null"
-    is Int32 => "int"
-    is String => "string"
-    else => "other"
-
-print(describe(null))
-print(describe(42))
-print(describe("hi"))
-print(describe(true))
-"#);
-    assert_eq!(output, vec!["null", "int", "string", "other"]);
-}
-
-#[test]
-fn test_pattern_matching_has() {
-    let output = run(r#"import { print } from "std/io"
-
-val describe = (input: AnyVal): String =>
-  match input
-    has { name, age } when age > 30 => "old: ${name}"
-    has { name } => "young: ${name}"
-    else => "other"
-
-print(describe({ "name": "Bob", "age": 42 }))
-print(describe({ "name": "Alice", "age": 20 }))
-print(describe("hello"))
-"#);
-    assert_eq!(output, vec!["old: Bob", "young: Alice", "other"]);
-}
-
 // Regression for stack-allocated non-escaping `var` cells (escape::analyze_cells). A `var`
 // accumulator mutated inside a `range().for()` callback is a heap cell PROVEN non-escaping (it has
 // a scope-exit FreeCell and its pointer is never captured by a surviving closure), so the pass
@@ -261,44 +225,12 @@ print(toString(total))
 }
 
 #[test]
-fn test_if_expressions() {
-    let output = run(r#"import { print } from "std/io"
-
-val a = if true then "yes" else "no"
-print(a)
-
-val b = if false then "yes" else "no"
-print(b)
-
-val x = 10
-val c = if x > 5 then
-  "big"
-else
-  "small"
-print(c)
-"#);
-    assert_eq!(output, vec!["yes", "no", "big"]);
-}
-
-#[test]
 fn test_if_old_syntax_error() {
     let err = run_expect_err(r#"val x = if true
   then "yes"
   else "no"
 "#);
     assert!(err.contains("same line"), "got: {}", err);
-}
-
-#[test]
-fn test_if_without_else() {
-    let output = run(r#"import { print } from "std/io"
-
-val arr: Int32[] = []
-if true then print("ran")
-if false then print("skipped")
-print("done")
-"#);
-    assert_eq!(output, vec!["ran", "done"]);
 }
 
 #[test]
@@ -338,45 +270,6 @@ print(y)
 }
 
 #[test]
-fn test_is_has_as_boolean_expressions() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val person = { "name": "Bob", "age": 42 }
-val hasName = person has { name }
-print(toString(hasName))
-val isNull = null is Null
-print(toString(isNull))
-val isStr = "hello" is String
-print(toString(isStr))
-val isInt = "hello" is Int32
-print(toString(isInt))
-"#);
-    assert_eq!(output, vec!["true", "true", "true", "false"]);
-}
-
-// Concrete (non-generic) `is Int32` must still work — the fix must not disturb the
-// ordinary scalar tag-check path.
-#[test]
-fn test_is_concrete_int32_still_works() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val concreteIsT = (v: Int32 | Null, d: Int32): Int32 =>
-  match v
-    is Int32 => v
-    else => d
-
-val run = (): Null =>
-  print(toString(concreteIsT(7, -1)))
-  print(toString(concreteIsT(null, -1)))
-
-run()
-"#);
-    assert_eq!(output, vec!["7", "-1"]);
-}
-
-#[test]
 fn test_logical_not_non_bool_error() {
     let err = run_expect_err(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -389,63 +282,6 @@ print(toString(x))
         "got: {}",
         err
     );
-}
-
-#[test]
-fn test_if_block_branches() {
-    let output = run(r#"import { print } from "std/io"
-
-val x = 10
-val result = if x > 5 then
-  val prefix = "bi"
-  "${prefix}g"
-else
-  val prefix = "sm"
-  "${prefix}all"
-print(result)
-"#);
-    assert_eq!(output, vec!["big"]);
-}
-
-#[test]
-fn test_float_ieee754() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val inf = 1.0 / 0.0
-print(toString(inf))
-val neg_inf = -1.0 / 0.0
-print(toString(neg_inf))
-val nan = 0.0 / 0.0
-print(toString(nan))
-"#);
-    assert_eq!(output, vec!["inf", "-inf", "NaN"]);
-}
-
-// ── Integer-literal union types ─────────────────────────────────────────────────────────────────
-
-/// `type DaysOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6` — basic round-trip: assign a member value,
-/// pass to a function, match exhaustively, get the right result.
-#[test]
-fn test_int_lit_type_member_ok() {
-    let output = run(r#"import { print } from "std/io"
-
-type DaysOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6
-
-val dayName = (d: DaysOfWeek): String =>
-  match d
-    is 0 => "Sunday"
-    is 1 => "Monday"
-    is 2 => "Tuesday"
-    is 3 => "Wednesday"
-    is 4 => "Thursday"
-    is 5 => "Friday"
-    is 6 => "Saturday"
-
-val today: DaysOfWeek = 3
-print(dayName(today))
-"#);
-    assert_eq!(output, vec!["Wednesday"]);
 }
 
 /// A non-exhaustive match on an integer-literal union emits a compile-time error listing
@@ -577,79 +413,6 @@ val f = (m: { String: String[] }, k: String) =>
 }
 
 #[test]
-fn test_float32_widens_to_float64() {
-    // A Float32 must widen to Float64 (fpext) across every numeric context, per spec §21
-    // (widening is always to a type that represents both). Codegen's Coerce had no
-    // float→float arm and its binary-op path didn't reconcile two floats of different
-    // widths, so each of these failed with "Call parameter type does not match" /
-    // "Both operands ... not of the same type". 0.5 is exact in both f32 and f64.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { toFloat32 } from "std/number"
-
-val a: Float32 = toFloat32(0.5)
-
-// (C) Float32 -> Float64 binding (Coerce).
-val b: Float64 = a
-print(toString(b))                 // 0.5
-
-// (A) Float32 argument to a Float64 parameter.
-val takesF64 = (x: Float64): Float64 => x * 2.0
-print(toString(takesF64(a)))       // 1.0
-
-// (B) Float32 + Float64 arithmetic widens to Float64.
-print(toString(a + 1.0))           // 1.5
-print(toString(a + a))             // 1.0 (f32 + f32 still works)
-
-// Narrowing back is explicit via toFloat32 and must still round-trip.
-val c: Float32 = toFloat32(b)
-print(toString(c))                 // 0.5
-"#);
-    assert_eq!(output, vec!["0.5", "1.0", "1.5", "1.0", "0.5"]);
-}
-
-#[test]
-fn test_scalar_float32_widening_return() {
-    // A `Float32` value (`f32FromBe` → LLVM `float`) returned where the function declares `Float64`
-    // (LLVM `double`) must be `fpext`'d at the return. Previously NO coercion was inserted on the
-    // scalar return path (`type_repr_differs` only covers the union/AnyVal box boundary, not a scalar
-    // numeric width change), so codegen emitted invalid LLVM (a `float` operand where the signature
-    // declares `double`) and the verifier aborted. The fix checks `scalar_numeric_repr_differs` on
-    // the return path too, mirroring the binding/slot store — codegen's numeric arm emits the fpext.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { f32FromBe } from "std/bytes"
-val read = (b: UInt8[]): Float64 =>
-  f32FromBe(b, 0)
-val buf: UInt8[] = [63, 0, 0, 0]
-print(read(buf).toString())  // 0.5
-"#);
-    assert_eq!(output, vec!["0.5"]);
-}
-
-#[test]
-fn test_float_constants_link_under_pie() {
-    // Float constants land in .rodata and, with a non-PIC reloc model, emit
-    // R_X86_64_32S absolute relocations that the system `cc`'s default PIE link
-    // rejects ("can not be used when making a PIE object"). Codegen uses RelocMode::PIC
-    // so this links. A function returning different float arrays per branch is the
-    // shape that reliably surfaced it. Regression for the PIE link failure.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val pick = (k: Int32): Float64[] =>
-  if k == 1 then [0.5, 1.5]
-  else if k == 2 then [2.5, 3.5]
-  else [0.0, 0.0]
-
-print(toString(pick(1)[0]))
-print(toString(pick(2)[1]))
-print(toString(pick(9)[0]))
-"#);
-    assert_eq!(output, vec!["0.5", "3.5", "0.0"]);
-}
-
-#[test]
 fn test_modulo_by_zero_error() {
     let err = run_expect_err(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -658,47 +421,6 @@ val x = 10 % 0
 print(toString(x))
 "#);
     assert!(err.contains("modulo") || err.contains("zero") || err.contains("division"), "got: {}", err);
-}
-
-#[test]
-fn test_val_bound_multiline_chain_in_fn_body() {
-    // Regression: a `val`-bound multi-line dot-chain INSIDE a function body used to
-    // misparse. The `.map` continuation line is indented deeper than the `val`, so the
-    // lexer emitted an INDENT that the postfix loop consumed to continue the chain,
-    // leaving the enclosing inline-block's INDENT/DEDENT accounting unbalanced — the
-    // `val ys` and trailing `ys` were misattributed (→ "Undefined variable 'ys'").
-    // Fix: the lexer suppresses INDENT/DEDENT for a line beginning with `.method`,
-    // mirroring its `&&`/`||` continuation handling. (block/dot-chain indent-balance bug)
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { map, filter } from "std/iter"
-
-val f = (xs: Int32[]): Int32[] =>
-  val ys = xs
-    .map(x => x + 1)
-    .filter(x => x > 2)
-  ys
-print(toString(f([1, 2, 3])))
-"#);
-    assert_eq!(output, vec!["[3, 4]"]);
-}
-
-#[test]
-fn test_match_with_block_body() {
-    let output = run(r#"import { print } from "std/io"
-
-val describe = (x: Int32 | String): String =>
-  match x
-    is Int32 =>
-      val doubled = x * 2
-      "int doubled: ${doubled}"
-    is String => "str: ${x}"
-    else => "other"
-
-print(describe(5))
-print(describe("hi"))
-"#);
-    assert_eq!(output, vec!["int doubled: 10", "str: hi"]);
 }
 
 #[test]
@@ -745,49 +467,6 @@ fn test_intrinsic_rejected_in_user_code() {
         "LIN_ALLOW_INTRINSICS escape hatch should permit the intrinsic; stderr:\n{}",
         String::from_utf8_lossy(&out_hatch.stderr)
     );
-}
-
-/// Issue #77 (ADR-019): integer arithmetic checked against a wider / signed integer type widens its
-/// operands first, so `UInt8 - UInt8` into an `Int32` slot is a signed difference, not a wrap.
-#[test]
-fn test_contextual_int_widening() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { sort } from "std/array"
-
-val a: UInt8 = 1
-val b: UInt8 = 4
-val d: Int32 = a - b
-print(toString(d))
-val e: Int32 = (a - b) * 2
-print(toString(e))
-val neg: Int32 = -a
-print(toString(neg))
-val k = (m: Int32): Int32 => m
-print(toString(k(a - b)))
-val f = (p: UInt8, q: UInt8): Int32 => p - q
-print(toString(f(a, b)))
-val xs: [Int32, UInt8][] = [[1, 4], [2, 1], [3, 9], [4, 5]]
-val s = xs.sort(([i1, f1], [i2, f2]) => f2 - f1)
-print(toString(s))
-"#);
-    assert_eq!(output, vec!["-3", "-6", "-1", "-3", "-3", "[[3, 9], [4, 5], [1, 4], [2, 1]]"]);
-}
-
-/// ADR-019: a narrow expected type, or no expected type, keeps wraparound semantics.
-#[test]
-fn test_contextual_int_widening_narrow_context_still_wraps() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val a: UInt8 = 1
-val b: UInt8 = 4
-val c: UInt8 = a - b
-print(toString(c))
-val x = a - b
-print(toString(x))
-"#);
-    assert_eq!(output, vec!["253", "253"]);
 }
 
 /// Issue #37 / #77: the unsigned-subtraction warning no longer fires where contextual widening
@@ -870,99 +549,6 @@ print(toString(x))
 }
 
 #[test]
-fn test_tco_in_match() {
-    let output = run(r#"import { print } from "std/io"
-
-val countdown = (n: Int32): String =>
-  match n
-    is 0 => "done"
-    else => countdown(n - 1)
-
-print(countdown(50000))
-"#);
-    assert_eq!(output, vec!["done"]);
-}
-
-#[test]
-fn test_non_tail_self_call_in_discriminated_match_arm() {
-    // Regression: a `val` whose RHS is a self-recursive call, inside a `match` arm body
-    // that is checked bidirectionally against a string-literal-discriminated union, used to
-    // be mis-marked a TAIL call. TCO then replaced the call with a loop back-edge, leaving
-    // its result temp undefined while the (live) inner `match` still read it — a codegen
-    // "undefined lhs temp" crash. The call is NOT in tail position (its value is consumed),
-    // so it must be a plain call. A recursive tree evaluator exercises exactly this shape.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-type Num = { "kind": "num", "value": Int32 }
-type Bin = { "kind": "bin", "op": String, "left": Expr, "right": Expr }
-type Expr = Num | Bin
-
-type Failure = { "type": "failure", "error": String }
-type EvalSuccess = { "type": "success", "value": Int32 }
-type Evaluated = EvalSuccess | Failure
-
-val fail = (msg: String): Failure => { "type": "failure", "error": msg }
-
-val apply = (op: String, a: Int32, b: Int32): Evaluated =>
-  if op == "+" then { "type": "success", "value": a + b }
-  else if op == "*" then { "type": "success", "value": a * b }
-  else if b == 0 then fail("division by zero")
-  else { "type": "success", "value": a / b }
-
-val evalNode = (node: Expr): Evaluated =>
-  match node
-    is Num => { "type": "success", "value": node["value"] }
-    is Bin =>
-      val left = evalNode(node["left"])
-      match left
-        is EvalSuccess =>
-          val right = evalNode(node["right"])
-          match right
-            is EvalSuccess => apply(node["op"], left["value"], right["value"])
-            else => right
-        else => left
-
-val tree: Expr = { "kind": "bin", "op": "*", "left": { "kind": "bin", "op": "+", "left": { "kind": "num", "value": 2 }, "right": { "kind": "num", "value": 3 } }, "right": { "kind": "num", "value": 4 } }
-
-match evalNode(tree)
-  has { "type": "success", value } => print("= ${toString(value)}")
-  else => print("error")
-"#);
-    assert_eq!(output, vec!["= 20"]);
-}
-
-#[test]
-fn test_continuation_in_if_condition() {
-    let output = run(r#"import { print } from "std/io"
-
-val age = 25
-val active = true
-val result = if age >= 18
-  && active then "active adult"
-else "other"
-print(result)
-"#);
-    assert_eq!(output, vec!["active adult"]);
-}
-
-#[test]
-fn test_chained_if_else() {
-    let output = run(r#"import { print } from "std/io"
-
-val classify = (x: Int32): String =>
-  if x > 100 then "big"
-  else if x > 10 then "medium"
-  else "small"
-
-print(classify(200))
-print(classify(50))
-print(classify(5))
-"#);
-    assert_eq!(output, vec!["big", "medium", "small"]);
-}
-
-#[test]
 fn test_at_omitted_default_is_t_or_null_sound() {
     // SOUNDNESS: with the default OMITTED, `at = <T, D>(…, default: D = null)` must infer `D = Null`,
     // so `arr.at(i)` is `T | Null` — NOT bare `T`. Binding it to a bare `Int32` must be REJECTED.
@@ -980,28 +566,6 @@ print("unreachable")
         "expected a `T | Null` type error for an omitted-default `at`, got: {}",
         err
     );
-}
-
-#[test]
-fn test_at_independent_default_type_t_or_d() {
-    // The default's type `D` is INDEPENDENT of the element type `T`: `at(ints, i, "x")` over an
-    // `Int32[]` is `Int32 | String`. Both arms must survive monomorphization (a flat-scalar element
-    // vs a boxed string default in one phi) and dispatch correctly at runtime.
-    let output = run(r#"import { at } from "std/array"
-import { print } from "std/io"
-import { toString } from "std/string"
-
-val ints: Int32[] = [10, 20, 30]
-val present = ints.at(1, "n/a")
-match present
-  is String => print("then-str")
-  else => print("then-int")
-val fallback = ints.at(9, "n/a")
-match fallback
-  is String => print(toString(fallback))
-  else => print("else-int")
-"#);
-    assert_eq!(output, vec!["then-int", "n/a"]);
 }
 
 #[test]
@@ -1248,64 +812,6 @@ go()
 }
 
 #[test]
-fn test_bitwise_basic_ops() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-print(toString(5 & 3))
-print(toString(5 | 2))
-print(toString(5 ^ 1))
-print(toString(1 << 4))
-print(toString(256 >> 2))
-print(toString(~0))
-"#);
-    assert_eq!(output, vec!["1", "7", "4", "16", "64", "-1"]);
-}
-
-#[test]
-fn test_bitwise_precedence() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-// & binds tighter than |  =>  1 | (2 & 3) == 1 | 2 == 3
-print(toString(1 | 2 & 3))
-// shift looser than +  =>  (1 + 1) << 2 == 8
-print(toString(1 + 1 << 2))
-// hex masking
-print(toString(0xFF & 0x0F))
-"#);
-    assert_eq!(output, vec!["3", "8", "15"]);
-}
-
-#[test]
-fn test_bitwise_nal_masking() {
-    // The NAL-type extraction example from spec §27.2.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val header = 0x67
-print(toString(header & 0x1F))
-"#);
-    assert_eq!(output, vec!["7"]);
-}
-
-#[test]
-fn test_bitwise_boxed_operands() {
-    // Bitwise ops on reduce-lambda params, which arrive boxed (TypeVar). The boxed
-    // operand must be unboxed before the LLVM int op — regression for a panic where
-    // `.into_int_value()` was called on a pointer value.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { reduce } from "std/iter"
-
-print(toString([1, 2, 4, 8].reduce(0, (acc, x) => acc | x)))
-print(toString([15, 7, 3].reduce(255, (acc, x) => acc & x)))
-print(toString([1, 2, 3].reduce(1, (acc, x) => acc << x)))
-"#);
-    assert_eq!(output, vec!["15", "3", "64"]);
-}
-
-#[test]
 fn test_bitwise_boxed_projection_operand() {
     // Regression: a bitwise op whose operand is a boxed-AnyVal projection (`bytes[i]` out of a
     // AnyVal array), used in a recursive call argument, must unbox the operand before the LLVM
@@ -1328,17 +834,6 @@ print(toString(checksum([255, 1, 2], 0, 0)))
 }
 
 #[test]
-fn test_bitwise_xor_precedence() {
-    // `^` binds between `&` and `|`:  1 | 6 ^ 3 & 2  ==  1 | (6 ^ (3 & 2))  ==  1 | (6 ^ 2)  ==  1 | 4  ==  5
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-print(toString(1 | 6 ^ 3 & 2))
-"#);
-    assert_eq!(output, vec!["5"]);
-}
-
-#[test]
 fn test_bitwise_float_operand_rejected() {
     // A floating-point operand to a bitwise operator is a compile-time type error.
     let err = run_expect_err(r#"import { print } from "std/io"
@@ -1352,81 +847,6 @@ print(toString(x))
         "expected a bitwise integer-operand type error, got:\n{}",
         err
     );
-}
-
-#[test]
-fn test_to_uint8_narrowing() {
-    // std/number toUInt8 truncates a wider integer to a byte (two's-complement / `as`).
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { toUInt8 } from "std/number"
-
-val v: UInt32 = 0x11223344
-print(toString(toUInt8((v >> 24) & 0xFF)))   // 17 (0x11)
-print(toString(toUInt8(0x1FF)))               // 255 (truncated)
-print(toString(toUInt8(256)))                 // 0 (wraps)
-"#);
-    assert_eq!(out, vec!["17", "255", "0"]);
-}
-
-#[test]
-fn test_unsigned_int_display() {
-    // Boxed unsigned integers must display as unsigned, even when their value would be a
-    // negative bit pattern if read signed (u32 >= 2^31, u64 >= 2^63). Regression for the
-    // "prints -1 instead of 4294967295" bug.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val a: UInt32 = 4294967295
-val b: UInt32 = 2864434397
-val c: UInt8 = 255
-val d: UInt16 = 65535
-val e: UInt64 = 18446744073709551615
-
-print(toString(a))   // 4294967295
-print(toString(b))   // 2864434397
-print(toString(c))   // 255
-print(toString(d))   // 65535
-print(toString(e))   // 18446744073709551615
-"#);
-    assert_eq!(out, vec![
-        "4294967295",
-        "2864434397",
-        "255",
-        "65535",
-        "18446744073709551615",
-    ]);
-}
-
-#[test]
-fn test_unsigned_int_cross_compare() {
-    // A boxed UInt32 (now stored as TAG_INT64) still compares correctly against a boxed Int32,
-    // both for equality and ordering of large values.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val x: UInt32 = 5
-val y: Int32 = 5
-print(toString(x == y))   // true
-
-val big: UInt32 = 4000000000
-val one: Int32 = 1
-print(toString(big > one))   // true
-"#);
-    assert_eq!(out, vec!["true", "true"]);
-}
-
-#[test]
-fn test_unsigned_int_arithmetic_roundtrip() {
-    // Boxing then using a UInt32 in arithmetic preserves the high-bit value.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val a: UInt32 = 4294967290
-val b: UInt32 = a + 3
-print(toString(b))   // 4294967293
-"#);
-    assert_eq!(out, vec!["4294967293"]);
 }
 
 #[test]
@@ -1563,56 +983,6 @@ print("${r}")
     );
 }
 
-#[test]
-fn test_is_narrowing_still_works() {
-    // is-narrowing of an AnyVal value into a concrete branch still compiles + runs.
-    let out = run(r#"import { print } from "std/io"
-val pick = (j: AnyVal): String =>
-  if j is String then j else "not-a-string"
-print(pick("hi"))
-print(pick(42))
-"#);
-    assert_eq!(out, vec!["hi", "not-a-string"]);
-}
-
-// ── `T | Null` complement narrowing on a null-test guard (== null / != null / is Null) ──
-// Before this change all four forms FAILED to type-check: the branch that excludes Null still
-// saw `v: Int32 | Null`, so a function declared `: Int32` rejected with
-// "Function body has type Int32 | Null, declared return type is Int32".
-
-#[test]
-fn test_null_narrow_guard_forms() {
-    // Consolidated `T | Null` complement narrowing on a null-test guard (4 former one-build tests
-    // → one program). Each form excludes Null in the branch a function declared `: Int32` returns
-    // from; before the change all four FAILED to type-check ("body has type Int32 | Null").
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-// (a) `if v == null then 0 else v` — Null excluded in ELSE.
-val eqElse = (v: Int32 | Null): Int32 =>
-  if v == null then 0 else v
-// (b) `if v is Null then 0 else v` — Null excluded in ELSE.
-val isElse = (v: Int32 | Null): Int32 =>
-  if v is Null then 0 else v
-// (c) `match v / is Null => 0 / else => v` — else arm narrows v to Int32.
-val matchElse = (v: Int32 | Null): Int32 =>
-  match v
-    is Null => 0
-    else => v
-// (d) `if v != null then v else 0` — POSITIVE guard: Null excluded in THEN.
-val neqThen = (v: Int32 | Null): Int32 =>
-  if v != null then v else 0
-print(eqElse(7).toString())
-print(eqElse(null).toString())
-print(isElse(7).toString())
-print(isElse(null).toString())
-print(matchElse(7).toString())
-print(matchElse(null).toString())
-print(neqThen(7).toString())
-print(neqThen(null).toString())
-"#);
-    assert_eq!(out, vec!["7", "0", "7", "0", "7", "0", "7", "0"]);
-}
-
 // ── Generalized complement narrowing: ANY guard-free `is X` arm subtracts `X` from the union in
 // the branch that excluded it (not just `is Null`). The motivating category is `T | Error`. ──
 
@@ -1679,45 +1049,6 @@ print(guarded("hi").toString())
             "5", "hi",            // guard_does_not_exclude
         ]
     );
-}
-
-#[test]
-fn test_is_person_first_arm_no_longer_faults() {
-    // Regression (ADR-029): with required-field checking, `is Person` as the FIRST arm no longer
-    // swallows a decode-error object — the ADR-028 ordering footgun is gone. A decode failure
-    // (which lacks name/age) falls through to the Error arm instead of faulting on r["name"].
-    let out = run(r#"import { print } from "std/io"
-import { fromJson } from "std/json"
-type Person = { "name": String, "age": Int32 }
-val describe = (r: Person | Error): Null =>
-  match r
-    is Person => print("ok:${r["name"]}")
-    is Error => print("err")
-val main = (): Null =>
-  describe(Person.fromJson({ "name": "Ada", "age": 36 }))
-  describe(Person.fromJson({ "name": "Bob", "age": "old" }))
-main()
-"#);
-    assert_eq!(out, vec!["ok:Ada", "err"]);
-}
-
-#[test]
-fn test_is_error_still_discriminates_after_deep() {
-    // ADR-029 regression: `is Error` (a value-constrained object pattern, NOT TypeCheckDeep) is
-    // untouched and still discriminates a decode failure from a decoded value, in either arm order.
-    let out = run(r#"import { print } from "std/io"
-import { fromJson } from "std/json"
-type Person = { "name": String, "age": Int32 }
-val describe = (r: Person | Error): Null =>
-  match r
-    is Error => print("err")
-    is Person => print("ok:${r["name"]}")
-val main = (): Null =>
-  describe(Person.fromJson({ "name": "Ada", "age": 36 }))
-  describe(Person.fromJson({ "name": "Bob", "age": "old" }))
-main()
-"#);
-    assert_eq!(out, vec!["ok:Ada", "err"]);
 }
 
 #[test]
@@ -1858,33 +1189,6 @@ print("${a ?? b ?? 7}")
 }
 
 #[test]
-fn test_coalesce_error_passes_through() {
-    // Left of type `T | Null | Error` holding an Error value: `??` yields the Error, NOT the
-    // default. Lin's value-based error convention stays explicit.
-    let output = run(r#"import { print } from "std/io"
-type Trip = { "id": Int32 }
-
-val lookup = (k: String): Trip | Null | Error =>
-  if k == "bad" then { "type": "error", "message": "nope" }
-  else if k == "miss" then null
-  else { "id": 42 }
-
-val onError = lookup("bad") ?? { "id": 0 }
-match onError
-  is Error => print("error: ${onError["message"]}")
-  has { id } => print("value: ${id}")
-  else => print("other")
-
-val onMiss = lookup("miss") ?? { "id": 0 }
-match onMiss
-  is Error => print("error")
-  has { id } => print("default: ${id}")
-  else => print("other")
-"#);
-    assert_eq!(output, vec!["error: nope", "default: 0"]);
-}
-
-#[test]
 fn test_coalesce_continuation_line() {
     // The RHS may sit on a continuation line, mirroring `||`/`&&` (ADR-001).
     let output = run(r#"import { print } from "std/io"
@@ -1906,17 +1210,6 @@ print("${r}")
 "#);
     // a is null → result is `1 == 1` → true. (If `??` bound tighter than `==`, this would be a
     // type error comparing a Boolean to an Int32.)
-    assert_eq!(output, vec!["true"]);
-}
-
-#[test]
-fn test_coalesce_parenthesized_logical_rhs() {
-    // `a ?? (b || c)` is legal (the logical op is parenthesised) and runs.
-    let output = run(r#"import { print } from "std/io"
-val y: Boolean | Null = null
-val z = y ?? (false || true)
-print("${z}")
-"#);
     assert_eq!(output, vec!["true"]);
 }
 
@@ -2155,82 +1448,6 @@ main()
     assert_eq!(output, vec!["0"]);
 }
 
-// ── Compound boolean-condition narrowing (`||`, `&&`, `!`) ──────────────────────────────────────
-// Before this change, flow-narrowing only applied to ATOMIC conditions (`x != null`,
-// `x == null`, `x is T`). Compound connectives (`||`, `&&`, `!`) now decompose into branch facts
-// using Boolean algebra:
-//   `A || B` else-branch → facts of (A-false) AND (B-false) (De Morgan: ¬A ∧ ¬B)
-//   `A && B` then-branch → facts of (A-true)  AND (B-true)
-//   `!A`                 → swap A's then/else facts
-
-#[test]
-fn test_compound_or_else_branch_narrows_non_null() {
-    // `if x == null || x > 5 then 0 else x` — else-branch: both `x == null` (false) and
-    // `x > 5` (false) → `x` is non-null in the else branch.
-    // Before this fix this failed: "Function body has type Int32 | Null".
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val f = (x: Int32 | Null): Int32 =>
-  if x == null || x > 5 then 0 else x
-print(toString(f(null)))
-print(toString(f(3)))
-print(toString(f(10)))
-"#);
-    assert_eq!(out, vec!["0", "3", "0"]);
-}
-
-#[test]
-fn test_compound_and_then_branch_narrows_non_null() {
-    // `if x != null && x > 5 then x else 0` — then-branch: both `x != null` (true) and
-    // `x > 5` (true) → `x` is non-null in the then branch.
-    // Before this fix this failed: "Function body has type Int32 | Null".
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val g = (x: Int32 | Null): Int32 =>
-  if x != null && x > 5 then x else 0
-print(toString(g(null)))
-print(toString(g(3)))
-print(toString(g(10)))
-"#);
-    assert_eq!(out, vec!["0", "0", "10"]);
-}
-
-#[test]
-fn test_compound_not_negation_narrows_is_type() {
-    // `!(v is Int32)` — else-branch (condition false) means `v is Int32` was true → v: Int32.
-    // Also: `v is Int32 && v > 0` — then-branch knows v: Int32.
-    // Before this fix both failed to type-check.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type U = Int32 | String
-val h1 = (v: U): Int32 =>
-  if !(v is Int32) then 0 else v
-val h2 = (v: U): Int32 =>
-  if v is Int32 && v > 0 then v else 0
-print(toString(h1(42)))
-print(toString(h1("hello")))
-print(toString(h2(10)))
-print(toString(h2(0 - 5)))
-"#);
-    assert_eq!(out, vec!["42", "0", "10", "0"]);
-}
-
-#[test]
-fn test_or_right_operand_narrows_into_call_arg() {
-    // `x == null || isBefore(x, stop)` — the right side of `||` is reached only when `x != null`,
-    // so `x` must be narrowed to String inside the call argument. Before this fix the checker
-    // rejected the call with "Argument 1 has type String | Null, expected String".
-    let out = run(r#"import { print } from "std/io"
-val isBefore = (a: String, b: String): Boolean => a < b
-val pick = (cur: String | Null, stop: String): String =>
-  if cur == null || isBefore(cur, stop) then stop else cur
-print(pick(null, "x"))
-print(pick("a", "b"))
-print(pick("z", "b"))
-"#);
-    assert_eq!(out, vec!["x", "b", "z"]);
-}
-
 #[test]
 fn test_or_right_operand_narrows_into_negated_call_arg() {
     // `x == null || !isBefore(x, stop)` — the `!` wraps the call; `x` must still be narrowed
@@ -2466,43 +1683,6 @@ fn missing_c_compiler_gives_actionable_error() {
     assert!(!msg.contains("os error"), "got:\n{msg}");
 }
 
-// ---------------------------------------------------------------------------
-// ADR-018: a `val` function literal is checked AGAINST its function-type annotation (issue #38)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_val_fn_annotation_unannotated_params_take_annotation_types() {
-    let out = run(r#"import { print } from "std/io"
-val inc: (Int32) => Int32 = (x) => x + 1
-type H = (Int32, Int32) => Int32
-val add: H = (x, y) => x + y
-val first: H = (x) => x
-val h: (Int32, Int32) => Null = (x) => print(x)
-print(inc(3))
-print(add(1, 2))
-print(first(7, 9))
-h(5, 6)
-"#);
-    assert_eq!(out, vec!["4", "3", "7", "5"]);
-}
-
-#[test]
-fn test_val_fn_annotation_numeric_widening_at_boundary() {
-    let out = run(r#"import { print } from "std/io"
-val w: (Int8) => Int32 = (x: Int32): Int32 => x + 1
-val k: (UInt8) => Int32 = (x: UInt8): UInt8 => x
-val f: (Int32) => Float64 = (x) => x
-val u: (Int32) => Int32 | String = (x) => x
-val g: (Int32, Int32) => Int32 = (x: Int32, y: Int32 = 1): Int32 => x + y
-print(w(3))
-print(k(200))
-print(f(2))
-print(u(3))
-print(g(3, 4))
-"#);
-    assert_eq!(out, vec!["4", "200", "2.0", "3", "7"]);
-}
-
 #[test]
 fn test_val_fn_annotation_function_alias_and_anyval_thunks() {
     let out = run(r#"import { print } from "std/io"
@@ -2515,34 +1695,6 @@ print(ts[0]())
 print(ts[1]())
 "#);
     assert_eq!(out, vec!["2", "5", "s"]);
-}
-
-#[test]
-fn test_val_fn_annotation_self_and_mutual_recursion_keep_tco() {
-    let out = run(r#"import { print } from "std/io"
-val loop: (Int32, Int32) => Int64 = (n, acc) => if n == 0 then acc else loop(n - 1, acc + 1)
-val wl: (Int8, Int32) => Int64 = (n: Int32, acc: Int32): Int64 => if n == 0 then acc else wl(0, acc + 1)
-val isEven: (Int32) => Boolean = (n) => if n == 0 then true else isOdd(n - 1)
-val isOdd: (Int32) => Boolean = (n: Int32): Boolean => if n == 0 then false else isEven(n - 1)
-print(loop(10000000, 0))
-print(wl(5, 0))
-print(isEven(10))
-"#);
-    assert_eq!(out, vec!["10000000", "1", "true"]);
-}
-
-#[test]
-fn test_val_fn_annotation_alias_of_anyval_fn_type_is_not_opaque() {
-    // `type Handler = (AnyVal) => AnyVal` resolves to the same shape as `Function` but is a
-    // written signature: the literal is checked against it, not treated as opaque.
-    let out = run(r#"import { print } from "std/io"
-type Handler = (AnyVal) => AnyVal
-val h: Handler = (x: Int32): Int32 => x + 1
-val g: Handler = (x) => x
-print(h(1))
-print(g("s"))
-"#);
-    assert_eq!(out, vec!["2", "s"]);
 }
 
 #[test]
@@ -2560,47 +1712,6 @@ val inc: (Int32) => Int32 = (x) => x + 1
 print(apply(inc))
 "#);
     assert_eq!(out, vec!["6"]);
-}
-
-#[test]
-fn test_unannotated_fn_widening_int_return_is_coerced() {
-    let out = run(r#"import { print } from "std/io"
-val f = (x: Int8): Int32 => x
-val h = (x: UInt8): Int16 => x
-print(f(3))
-print(h(200))
-"#);
-    assert_eq!(out, vec!["3", "200"]);
-}
-
-// ---------------------------------------------------------------------------
-// #109: exhaustiveness for discriminated unions (is/has), Boolean literals, tuple arities
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_spec_section19_has_arms_exhaustive_and_run() {
-    let out = run(r#"import { print } from "std/io"
-type Result<T, E> =
-  | { "type": "success", "value": T }
-  | { "type": "failure", "error": E }
-val divide = (a: Float64, b: Float64): Result<Float64, String> =>
-  if b == 0.0 then {
-    "type": "failure",
-    "error": "Cannot divide by zero"
-  }
-  else {
-    "type": "success",
-    "value": a / b
-  }
-val message = match divide(10.0, 2.0)
-  has { "type": "success", value } =>
-    "Result: ${value}"
-
-  has { "type": "failure", error } =>
-    "Error: ${error}"
-print(message)
-"#);
-    assert_eq!(out, vec!["Result: 5.0"]);
 }
 
 #[test]
@@ -3453,4 +2564,708 @@ fn test_converted_if_branch_does_not_hide_a_mismatched_branch() {
         let err = run_expect_err(&format!("{pre}{body}"));
         assert!(err.contains(want), "{body}\n{err}");
     }
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_checker_1() {
+    run_cases(&[
+        ("test_pattern_matching_is", r####"import { print } from "std/io"
+
+val describe = (input: AnyVal): String =>
+  match input
+    is Null => "null"
+    is Int32 => "int"
+    is String => "string"
+    else => "other"
+
+print(describe(null))
+print(describe(42))
+print(describe("hi"))
+print(describe(true))
+"####, &["null", "int", "string", "other"]),
+        ("test_if_expressions", r####"import { print } from "std/io"
+
+val a = if true then "yes" else "no"
+print(a)
+
+val b = if false then "yes" else "no"
+print(b)
+
+val x = 10
+val c = if x > 5 then
+  "big"
+else
+  "small"
+print(c)
+"####, &["yes", "no", "big"]),
+        ("test_if_without_else", r####"import { print } from "std/io"
+
+val arr: Int32[] = []
+if true then print("ran")
+if false then print("skipped")
+print("done")
+"####, &["ran", "done"]),
+        ("test_is_has_as_boolean_expressions", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val person = { "name": "Bob", "age": 42 }
+val hasName = person has { name }
+print(toString(hasName))
+val isNull = null is Null
+print(toString(isNull))
+val isStr = "hello" is String
+print(toString(isStr))
+val isInt = "hello" is Int32
+print(toString(isInt))
+"####, &["true", "true", "true", "false"]),
+        // Concrete (non-generic) `is Int32` must still work — the fix must not disturb the
+        // ordinary scalar tag-check path.
+        ("test_is_concrete_int32_still_works", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val concreteIsT = (v: Int32 | Null, d: Int32): Int32 =>
+  match v
+    is Int32 => v
+    else => d
+
+val run = (): Null =>
+  print(toString(concreteIsT(7, -1)))
+  print(toString(concreteIsT(null, -1)))
+
+run()
+"####, &["7", "-1"]),
+        ("test_float_ieee754", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val inf = 1.0 / 0.0
+print(toString(inf))
+val neg_inf = -1.0 / 0.0
+print(toString(neg_inf))
+val nan = 0.0 / 0.0
+print(toString(nan))
+"####, &["inf", "-inf", "NaN"]),
+        // ── Integer-literal union types ─────────────────────────────────────────────────────────────────
+        // `type DaysOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6` — basic round-trip: assign a member value,
+        // pass to a function, match exhaustively, get the right result.
+        ("test_int_lit_type_member_ok", r####"import { print } from "std/io"
+
+type DaysOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6
+
+val dayName = (d: DaysOfWeek): String =>
+  match d
+    is 0 => "Sunday"
+    is 1 => "Monday"
+    is 2 => "Tuesday"
+    is 3 => "Wednesday"
+    is 4 => "Thursday"
+    is 5 => "Friday"
+    is 6 => "Saturday"
+
+val today: DaysOfWeek = 3
+print(dayName(today))
+"####, &["Wednesday"]),
+        // Float constants land in .rodata and, with a non-PIC reloc model, emit
+        // R_X86_64_32S absolute relocations that the system `cc`'s default PIE link
+        // rejects ("can not be used when making a PIE object"). Codegen uses RelocMode::PIC
+        // so this links. A function returning different float arrays per branch is the
+        // shape that reliably surfaced it. Regression for the PIE link failure.
+        ("test_float_constants_link_under_pie", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val pick = (k: Int32): Float64[] =>
+  if k == 1 then [0.5, 1.5]
+  else if k == 2 then [2.5, 3.5]
+  else [0.0, 0.0]
+
+print(toString(pick(1)[0]))
+print(toString(pick(2)[1]))
+print(toString(pick(9)[0]))
+"####, &["0.5", "3.5", "0.0"]),
+        ("test_tco_in_match", r####"import { print } from "std/io"
+
+val countdown = (n: Int32): String =>
+  match n
+    is 0 => "done"
+    else => countdown(n - 1)
+
+print(countdown(50000))
+"####, &["done"]),
+        ("test_bitwise_basic_ops", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString(5 & 3))
+print(toString(5 | 2))
+print(toString(5 ^ 1))
+print(toString(1 << 4))
+print(toString(256 >> 2))
+print(toString(~0))
+"####, &["1", "7", "4", "16", "64", "-1"]),
+        ("test_bitwise_precedence", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+// & binds tighter than |  =>  1 | (2 & 3) == 1 | 2 == 3
+print(toString(1 | 2 & 3))
+// shift looser than +  =>  (1 + 1) << 2 == 8
+print(toString(1 + 1 << 2))
+// hex masking
+print(toString(0xFF & 0x0F))
+"####, &["3", "8", "15"]),
+        // The NAL-type extraction example from spec §27.2.
+        ("test_bitwise_nal_masking", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val header = 0x67
+print(toString(header & 0x1F))
+"####, &["7"]),
+        // `^` binds between `&` and `|`:  1 | 6 ^ 3 & 2  ==  1 | (6 ^ (3 & 2))  ==  1 | (6 ^ 2)  ==  1 | 4  ==  5
+        ("test_bitwise_xor_precedence", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString(1 | 6 ^ 3 & 2))
+"####, &["5"]),
+        // Left of type `T | Null | Error` holding an Error value: `??` yields the Error, NOT the
+        // default. Lin's value-based error convention stays explicit.
+        ("test_coalesce_error_passes_through", r####"import { print } from "std/io"
+type Trip = { "id": Int32 }
+
+val lookup = (k: String): Trip | Null | Error =>
+  if k == "bad" then { "type": "error", "message": "nope" }
+  else if k == "miss" then null
+  else { "id": 42 }
+
+val onError = lookup("bad") ?? { "id": 0 }
+match onError
+  is Error => print("error: ${onError["message"]}")
+  has { id } => print("value: ${id}")
+  else => print("other")
+
+val onMiss = lookup("miss") ?? { "id": 0 }
+match onMiss
+  is Error => print("error")
+  has { id } => print("default: ${id}")
+  else => print("other")
+"####, &["error: nope", "default: 0"]),
+        // `a ?? (b || c)` is legal (the logical op is parenthesised) and runs.
+        ("test_coalesce_parenthesized_logical_rhs", r####"import { print } from "std/io"
+val y: Boolean | Null = null
+val z = y ?? (false || true)
+print("${z}")
+"####, &["true"]),
+        // `!(v is Int32)` — else-branch (condition false) means `v is Int32` was true → v: Int32.
+        // Also: `v is Int32 && v > 0` — then-branch knows v: Int32.
+        // Before this fix both failed to type-check.
+        ("test_compound_not_negation_narrows_is_type", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type U = Int32 | String
+val h1 = (v: U): Int32 =>
+  if !(v is Int32) then 0 else v
+val h2 = (v: U): Int32 =>
+  if v is Int32 && v > 0 then v else 0
+print(toString(h1(42)))
+print(toString(h1("hello")))
+print(toString(h2(10)))
+print(toString(h2(0 - 5)))
+"####, &["42", "0", "10", "0"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_checker_2() {
+    run_cases(&[
+        ("test_pattern_matching_has", r####"import { print } from "std/io"
+
+val describe = (input: AnyVal): String =>
+  match input
+    has { name, age } when age > 30 => "old: ${name}"
+    has { name } => "young: ${name}"
+    else => "other"
+
+print(describe({ "name": "Bob", "age": 42 }))
+print(describe({ "name": "Alice", "age": 20 }))
+print(describe("hello"))
+"####, &["old: Bob", "young: Alice", "other"]),
+        ("test_if_block_branches", r####"import { print } from "std/io"
+
+val x = 10
+val result = if x > 5 then
+  val prefix = "bi"
+  "${prefix}g"
+else
+  val prefix = "sm"
+  "${prefix}all"
+print(result)
+"####, &["big"]),
+        // A `Float32` value (`f32FromBe` → LLVM `float`) returned where the function declares `Float64`
+        // (LLVM `double`) must be `fpext`'d at the return. Previously NO coercion was inserted on the
+        // scalar return path (`type_repr_differs` only covers the union/AnyVal box boundary, not a scalar
+        // numeric width change), so codegen emitted invalid LLVM (a `float` operand where the signature
+        // declares `double`) and the verifier aborted. The fix checks `scalar_numeric_repr_differs` on
+        // the return path too, mirroring the binding/slot store — codegen's numeric arm emits the fpext.
+        ("test_scalar_float32_widening_return", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { f32FromBe } from "std/bytes"
+val read = (b: UInt8[]): Float64 =>
+  f32FromBe(b, 0)
+val buf: UInt8[] = [63, 0, 0, 0]
+print(read(buf).toString())  // 0.5
+"####, &["0.5"]),
+        // Regression: a `val` whose RHS is a self-recursive call, inside a `match` arm body
+        // that is checked bidirectionally against a string-literal-discriminated union, used to
+        // be mis-marked a TAIL call. TCO then replaced the call with a loop back-edge, leaving
+        // its result temp undefined while the (live) inner `match` still read it — a codegen
+        // "undefined lhs temp" crash. The call is NOT in tail position (its value is consumed),
+        // so it must be a plain call. A recursive tree evaluator exercises exactly this shape.
+        ("test_non_tail_self_call_in_discriminated_match_arm", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+type Num = { "kind": "num", "value": Int32 }
+type Bin = { "kind": "bin", "op": String, "left": Expr, "right": Expr }
+type Expr = Num | Bin
+
+type Failure = { "type": "failure", "error": String }
+type EvalSuccess = { "type": "success", "value": Int32 }
+type Evaluated = EvalSuccess | Failure
+
+val fail = (msg: String): Failure => { "type": "failure", "error": msg }
+
+val apply = (op: String, a: Int32, b: Int32): Evaluated =>
+  if op == "+" then { "type": "success", "value": a + b }
+  else if op == "*" then { "type": "success", "value": a * b }
+  else if b == 0 then fail("division by zero")
+  else { "type": "success", "value": a / b }
+
+val evalNode = (node: Expr): Evaluated =>
+  match node
+    is Num => { "type": "success", "value": node["value"] }
+    is Bin =>
+      val left = evalNode(node["left"])
+      match left
+        is EvalSuccess =>
+          val right = evalNode(node["right"])
+          match right
+            is EvalSuccess => apply(node["op"], left["value"], right["value"])
+            else => right
+        else => left
+
+val tree: Expr = { "kind": "bin", "op": "*", "left": { "kind": "bin", "op": "+", "left": { "kind": "num", "value": 2 }, "right": { "kind": "num", "value": 3 } }, "right": { "kind": "num", "value": 4 } }
+
+match evalNode(tree)
+  has { "type": "success", value } => print("= ${toString(value)}")
+  else => print("error")
+"####, &["= 20"]),
+        // The default's type `D` is INDEPENDENT of the element type `T`: `at(ints, i, "x")` over an
+        // `Int32[]` is `Int32 | String`. Both arms must survive monomorphization (a flat-scalar element
+        // vs a boxed string default in one phi) and dispatch correctly at runtime.
+        ("test_at_independent_default_type_t_or_d", r####"import { at } from "std/array"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+val ints: Int32[] = [10, 20, 30]
+val present = ints.at(1, "n/a")
+match present
+  is String => print("then-str")
+  else => print("then-int")
+val fallback = ints.at(9, "n/a")
+match fallback
+  is String => print(toString(fallback))
+  else => print("else-int")
+"####, &["then-int", "n/a"]),
+        // std/number toUInt8 truncates a wider integer to a byte (two's-complement / `as`).
+        ("test_to_uint8_narrowing", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { toUInt8 } from "std/number"
+
+val v: UInt32 = 0x11223344
+print(toString(toUInt8((v >> 24) & 0xFF)))   // 17 (0x11)
+print(toString(toUInt8(0x1FF)))               // 255 (truncated)
+print(toString(toUInt8(256)))                 // 0 (wraps)
+"####, &["17", "255", "0"]),
+        // is-narrowing of an AnyVal value into a concrete branch still compiles + runs.
+        ("test_is_narrowing_still_works", r####"import { print } from "std/io"
+val pick = (j: AnyVal): String =>
+  if j is String then j else "not-a-string"
+print(pick("hi"))
+print(pick(42))
+"####, &["hi", "not-a-string"]),
+        ("test_val_fn_annotation_self_and_mutual_recursion_keep_tco", r####"import { print } from "std/io"
+val loop: (Int32, Int32) => Int64 = (n, acc) => if n == 0 then acc else loop(n - 1, acc + 1)
+val wl: (Int8, Int32) => Int64 = (n: Int32, acc: Int32): Int64 => if n == 0 then acc else wl(0, acc + 1)
+val isEven: (Int32) => Boolean = (n) => if n == 0 then true else isOdd(n - 1)
+val isOdd: (Int32) => Boolean = (n: Int32): Boolean => if n == 0 then false else isEven(n - 1)
+print(loop(10000000, 0))
+print(wl(5, 0))
+print(isEven(10))
+"####, &["10000000", "1", "true"]),
+        // ---------------------------------------------------------------------------
+        // #109: exhaustiveness for discriminated unions (is/has), Boolean literals, tuple arities
+        // ---------------------------------------------------------------------------
+        ("test_spec_section19_has_arms_exhaustive_and_run", r####"import { print } from "std/io"
+type Result<T, E> =
+  | { "type": "success", "value": T }
+  | { "type": "failure", "error": E }
+val divide = (a: Float64, b: Float64): Result<Float64, String> =>
+  if b == 0.0 then {
+    "type": "failure",
+    "error": "Cannot divide by zero"
+  }
+  else {
+    "type": "success",
+    "value": a / b
+  }
+val message = match divide(10.0, 2.0)
+  has { "type": "success", value } =>
+    "Result: ${value}"
+
+  has { "type": "failure", error } =>
+    "Error: ${error}"
+print(message)
+"####, &["Result: 5.0"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_checker_3() {
+    run_cases(&[
+        // A Float32 must widen to Float64 (fpext) across every numeric context, per spec §21
+        // (widening is always to a type that represents both). Codegen's Coerce had no
+        // float→float arm and its binary-op path didn't reconcile two floats of different
+        // widths, so each of these failed with "Call parameter type does not match" /
+        // "Both operands ... not of the same type". 0.5 is exact in both f32 and f64.
+        ("test_float32_widens_to_float64", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { toFloat32 } from "std/number"
+
+val a: Float32 = toFloat32(0.5)
+
+// (C) Float32 -> Float64 binding (Coerce).
+val b: Float64 = a
+print(toString(b))                 // 0.5
+
+// (A) Float32 argument to a Float64 parameter.
+val takesF64 = (x: Float64): Float64 => x * 2.0
+print(toString(takesF64(a)))       // 1.0
+
+// (B) Float32 + Float64 arithmetic widens to Float64.
+print(toString(a + 1.0))           // 1.5
+print(toString(a + a))             // 1.0 (f32 + f32 still works)
+
+// Narrowing back is explicit via toFloat32 and must still round-trip.
+val c: Float32 = toFloat32(b)
+print(toString(c))                 // 0.5
+"####, &["0.5", "1.0", "1.5", "1.0", "0.5"]),
+        // Regression: a `val`-bound multi-line dot-chain INSIDE a function body used to
+        // misparse. The `.map` continuation line is indented deeper than the `val`, so the
+        // lexer emitted an INDENT that the postfix loop consumed to continue the chain,
+        // leaving the enclosing inline-block's INDENT/DEDENT accounting unbalanced — the
+        // `val ys` and trailing `ys` were misattributed (→ "Undefined variable 'ys'").
+        // Fix: the lexer suppresses INDENT/DEDENT for a line beginning with `.method`,
+        // mirroring its `&&`/`||` continuation handling. (block/dot-chain indent-balance bug)
+        ("test_val_bound_multiline_chain_in_fn_body", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter } from "std/iter"
+
+val f = (xs: Int32[]): Int32[] =>
+  val ys = xs
+    .map(x => x + 1)
+    .filter(x => x > 2)
+  ys
+print(toString(f([1, 2, 3])))
+"####, &["[3, 4]"]),
+        ("test_match_with_block_body", r####"import { print } from "std/io"
+
+val describe = (x: Int32 | String): String =>
+  match x
+    is Int32 =>
+      val doubled = x * 2
+      "int doubled: ${doubled}"
+    is String => "str: ${x}"
+    else => "other"
+
+print(describe(5))
+print(describe("hi"))
+"####, &["int doubled: 10", "str: hi"]),
+        ("test_continuation_in_if_condition", r####"import { print } from "std/io"
+
+val age = 25
+val active = true
+val result = if age >= 18
+  && active then "active adult"
+else "other"
+print(result)
+"####, &["active adult"]),
+        ("test_chained_if_else", r####"import { print } from "std/io"
+
+val classify = (x: Int32): String =>
+  if x > 100 then "big"
+  else if x > 10 then "medium"
+  else "small"
+
+print(classify(200))
+print(classify(50))
+print(classify(5))
+"####, &["big", "medium", "small"]),
+        // Bitwise ops on reduce-lambda params, which arrive boxed (TypeVar). The boxed
+        // operand must be unboxed before the LLVM int op — regression for a panic where
+        // `.into_int_value()` was called on a pointer value.
+        ("test_bitwise_boxed_operands", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { reduce } from "std/iter"
+
+print(toString([1, 2, 4, 8].reduce(0, (acc, x) => acc | x)))
+print(toString([15, 7, 3].reduce(255, (acc, x) => acc & x)))
+print(toString([1, 2, 3].reduce(1, (acc, x) => acc << x)))
+"####, &["15", "3", "64"]),
+        // `if x != null && x > 5 then x else 0` — then-branch: both `x != null` (true) and
+        // `x > 5` (true) → `x` is non-null in the then branch.
+        // Before this fix this failed: "Function body has type Int32 | Null".
+        ("test_compound_and_then_branch_narrows_non_null", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val g = (x: Int32 | Null): Int32 =>
+  if x != null && x > 5 then x else 0
+print(toString(g(null)))
+print(toString(g(3)))
+print(toString(g(10)))
+"####, &["0", "0", "10"]),
+        // ---------------------------------------------------------------------------
+        // ADR-018: a `val` function literal is checked AGAINST its function-type annotation (issue #38)
+        // ---------------------------------------------------------------------------
+        ("test_val_fn_annotation_unannotated_params_take_annotation_types", r####"import { print } from "std/io"
+val inc: (Int32) => Int32 = (x) => x + 1
+type H = (Int32, Int32) => Int32
+val add: H = (x, y) => x + y
+val first: H = (x) => x
+val h: (Int32, Int32) => Null = (x) => print(x)
+print(inc(3))
+print(add(1, 2))
+print(first(7, 9))
+h(5, 6)
+"####, &["4", "3", "7", "5"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_checker_4() {
+    run_cases(&[
+        // Issue #77 (ADR-019): integer arithmetic checked against a wider / signed integer type widens its
+        // operands first, so `UInt8 - UInt8` into an `Int32` slot is a signed difference, not a wrap.
+        ("test_contextual_int_widening", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { sort } from "std/array"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+val d: Int32 = a - b
+print(toString(d))
+val e: Int32 = (a - b) * 2
+print(toString(e))
+val neg: Int32 = -a
+print(toString(neg))
+val k = (m: Int32): Int32 => m
+print(toString(k(a - b)))
+val f = (p: UInt8, q: UInt8): Int32 => p - q
+print(toString(f(a, b)))
+val xs: [Int32, UInt8][] = [[1, 4], [2, 1], [3, 9], [4, 5]]
+val s = xs.sort(([i1, f1], [i2, f2]) => f2 - f1)
+print(toString(s))
+"####, &["-3", "-6", "-1", "-3", "-3", "[[3, 9], [4, 5], [1, 4], [2, 1]]"]),
+        // A boxed UInt32 (now stored as TAG_INT64) still compares correctly against a boxed Int32,
+        // both for equality and ordering of large values.
+        ("test_unsigned_int_cross_compare", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val x: UInt32 = 5
+val y: Int32 = 5
+print(toString(x == y))   // true
+
+val big: UInt32 = 4000000000
+val one: Int32 = 1
+print(toString(big > one))   // true
+"####, &["true", "true"]),
+        // Regression (ADR-029): with required-field checking, `is Person` as the FIRST arm no longer
+        // swallows a decode-error object — the ADR-028 ordering footgun is gone. A decode failure
+        // (which lacks name/age) falls through to the Error arm instead of faulting on r["name"].
+        ("test_is_person_first_arm_no_longer_faults", r####"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Person = { "name": String, "age": Int32 }
+val describe = (r: Person | Error): Null =>
+  match r
+    is Person => print("ok:${r["name"]}")
+    is Error => print("err")
+val main = (): Null =>
+  describe(Person.fromJson({ "name": "Ada", "age": 36 }))
+  describe(Person.fromJson({ "name": "Bob", "age": "old" }))
+main()
+"####, &["ok:Ada", "err"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_checker_5() {
+    run_cases(&[
+        // ADR-019: a narrow expected type, or no expected type, keeps wraparound semantics.
+        ("test_contextual_int_widening_narrow_context_still_wraps", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt8 = 1
+val b: UInt8 = 4
+val c: UInt8 = a - b
+print(toString(c))
+val x = a - b
+print(toString(x))
+"####, &["253", "253"]),
+        // ADR-029 regression: `is Error` (a value-constrained object pattern, NOT TypeCheckDeep) is
+        // untouched and still discriminates a decode failure from a decoded value, in either arm order.
+        ("test_is_error_still_discriminates_after_deep", r####"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Person = { "name": String, "age": Int32 }
+val describe = (r: Person | Error): Null =>
+  match r
+    is Error => print("err")
+    is Person => print("ok:${r["name"]}")
+val main = (): Null =>
+  describe(Person.fromJson({ "name": "Ada", "age": 36 }))
+  describe(Person.fromJson({ "name": "Bob", "age": "old" }))
+main()
+"####, &["ok:Ada", "err"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_checker_6() {
+    run_cases(&[
+        // Boxed unsigned integers must display as unsigned, even when their value would be a
+        // negative bit pattern if read signed (u32 >= 2^31, u64 >= 2^63). Regression for the
+        // "prints -1 instead of 4294967295" bug.
+        ("test_unsigned_int_display", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt32 = 4294967295
+val b: UInt32 = 2864434397
+val c: UInt8 = 255
+val d: UInt16 = 65535
+val e: UInt64 = 18446744073709551615
+
+print(toString(a))   // 4294967295
+print(toString(b))   // 2864434397
+print(toString(c))   // 255
+print(toString(d))   // 65535
+print(toString(e))   // 18446744073709551615
+"####, &["4294967295", "2864434397", "255", "65535", "18446744073709551615"]),
+        // ── Compound boolean-condition narrowing (`||`, `&&`, `!`) ──────────────────────────────────────
+        // Before this change, flow-narrowing only applied to ATOMIC conditions (`x != null`,
+        // `x == null`, `x is T`). Compound connectives (`||`, `&&`, `!`) now decompose into branch facts
+        // using Boolean algebra:
+        //   `A || B` else-branch → facts of (A-false) AND (B-false) (De Morgan: ¬A ∧ ¬B)
+        //   `A && B` then-branch → facts of (A-true)  AND (B-true)
+        //   `!A`                 → swap A's then/else facts
+        // `if x == null || x > 5 then 0 else x` — else-branch: both `x == null` (false) and
+        // `x > 5` (false) → `x` is non-null in the else branch.
+        // Before this fix this failed: "Function body has type Int32 | Null".
+        ("test_compound_or_else_branch_narrows_non_null", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val f = (x: Int32 | Null): Int32 =>
+  if x == null || x > 5 then 0 else x
+print(toString(f(null)))
+print(toString(f(3)))
+print(toString(f(10)))
+"####, &["0", "3", "0"]),
+        // `type Handler = (AnyVal) => AnyVal` resolves to the same shape as `Function` but is a
+        // written signature: the literal is checked against it, not treated as opaque.
+        ("test_val_fn_annotation_alias_of_anyval_fn_type_is_not_opaque", r####"import { print } from "std/io"
+type Handler = (AnyVal) => AnyVal
+val h: Handler = (x: Int32): Int32 => x + 1
+val g: Handler = (x) => x
+print(h(1))
+print(g("s"))
+"####, &["2", "s"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_checker_7() {
+    run_cases(&[
+        // Boxing then using a UInt32 in arithmetic preserves the high-bit value.
+        ("test_unsigned_int_arithmetic_roundtrip", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt32 = 4294967290
+val b: UInt32 = a + 3
+print(toString(b))   // 4294967293
+"####, &["4294967293"]),
+        ("test_val_fn_annotation_numeric_widening_at_boundary", r####"import { print } from "std/io"
+val w: (Int8) => Int32 = (x: Int32): Int32 => x + 1
+val k: (UInt8) => Int32 = (x: UInt8): UInt8 => x
+val f: (Int32) => Float64 = (x) => x
+val u: (Int32) => Int32 | String = (x) => x
+val g: (Int32, Int32) => Int32 = (x: Int32, y: Int32 = 1): Int32 => x + y
+print(w(3))
+print(k(200))
+print(f(2))
+print(u(3))
+print(g(3, 4))
+"####, &["4", "200", "2.0", "3", "7"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_checker_8() {
+    run_cases(&[
+        // ── `T | Null` complement narrowing on a null-test guard (== null / != null / is Null) ──
+        // Before this change all four forms FAILED to type-check: the branch that excludes Null still
+        // saw `v: Int32 | Null`, so a function declared `: Int32` rejected with
+        // "Function body has type Int32 | Null, declared return type is Int32".
+        // Consolidated `T | Null` complement narrowing on a null-test guard (4 former one-build tests
+        // → one program). Each form excludes Null in the branch a function declared `: Int32` returns
+        // from; before the change all four FAILED to type-check ("body has type Int32 | Null").
+        ("test_null_narrow_guard_forms", r####"import { print } from "std/io"
+import { toString } from "std/string"
+// (a) `if v == null then 0 else v` — Null excluded in ELSE.
+val eqElse = (v: Int32 | Null): Int32 =>
+  if v == null then 0 else v
+// (b) `if v is Null then 0 else v` — Null excluded in ELSE.
+val isElse = (v: Int32 | Null): Int32 =>
+  if v is Null then 0 else v
+// (c) `match v / is Null => 0 / else => v` — else arm narrows v to Int32.
+val matchElse = (v: Int32 | Null): Int32 =>
+  match v
+    is Null => 0
+    else => v
+// (d) `if v != null then v else 0` — POSITIVE guard: Null excluded in THEN.
+val neqThen = (v: Int32 | Null): Int32 =>
+  if v != null then v else 0
+print(eqElse(7).toString())
+print(eqElse(null).toString())
+print(isElse(7).toString())
+print(isElse(null).toString())
+print(matchElse(7).toString())
+print(matchElse(null).toString())
+print(neqThen(7).toString())
+print(neqThen(null).toString())
+"####, &["7", "0", "7", "0", "7", "0", "7", "0"]),
+        // `x == null || isBefore(x, stop)` — the right side of `||` is reached only when `x != null`,
+        // so `x` must be narrowed to String inside the call argument. Before this fix the checker
+        // rejected the call with "Argument 1 has type String | Null, expected String".
+        ("test_or_right_operand_narrows_into_call_arg", r####"import { print } from "std/io"
+val isBefore = (a: String, b: String): Boolean => a < b
+val pick = (cur: String | Null, stop: String): String =>
+  if cur == null || isBefore(cur, stop) then stop else cur
+print(pick(null, "x"))
+print(pick("a", "b"))
+print(pick("z", "b"))
+"####, &["x", "b", "z"]),
+        ("test_unannotated_fn_widening_int_return_is_coerced", r####"import { print } from "std/io"
+val f = (x: Int8): Int32 => x
+val h = (x: UInt8): Int16 => x
+print(f(3))
+print(h(200))
+"####, &["3", "200"]),
+    ]);
 }

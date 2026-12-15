@@ -48,155 +48,11 @@ print(toString(line3 == "${toString(t)} ${toString(n)} ${s} ${toString(i16)}${s}
 }
 
 #[test]
-fn test_interpolation_many_parts_and_long_floats() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val big: Float64 = 1.7976931348623157e308
-val tiny: Float64 = 5.0e-324
-val k: Int32 = 7
-val s = "${k}${big}${k}${tiny}${big}${tiny}${k}${big}${k}${tiny}${k}${k}${k}${k}${k}${k}${k}${k}${k}${k}"
-val t = "${toString(k)}${toString(big)}${toString(k)}${toString(tiny)}${toString(big)}${toString(tiny)}${toString(k)}${toString(big)}${toString(k)}${toString(tiny)}7777777777"
-print(toString(s == t))
-"#);
-    assert_eq!(output, vec!["true"]);
-}
-
-#[test]
-fn test_single_character_substrings_behave_as_ordinary_strings() {
-    let out = run(r#"
-import { print } from "std/io"
-import { toString, substring, at } from "std/string"
-val s = "12+345 é"
-val a = s.substring(0, 1)
-val b = s.substring(2, 3)
-val c = s.substring(3, 6)
-print(a)
-print(b)
-print(c)
-print("${a}${b}${c}")
-print(toString(a == s.at(0)))
-print(toString(substring(s, 1, 2) == "2"))
-print(toString(s.substring(3, 3) == ""))
-print(substring(s, 7, 8))
-"#);
-    assert_eq!(out, vec!["1", "+", "345", "1+345", "true", "true", "true", "é"]);
-}
-
-#[test]
-fn test_single_byte_substring_bytes_behave_as_ordinary_strings() {
-    let out = run(r#"
-import { print } from "std/io"
-import { toString, substringBytes } from "std/string"
-import { length } from "std/array"
-val s = "2+3é"
-val plus = s.substringBytes(1, 2)
-val two = s.substringBytes(0, 1)
-val empty = s.substringBytes(2, 2)
-print(plus)
-print("${two}${plus}${s.substringBytes(2, 3)}")
-print(toString(plus == "+"))
-print(toString(length(empty)))
-print(toString(substringBytes(s, 3, 5) == "é"))
-"#);
-    assert_eq!(out, vec!["+", "2+3", "true", "0", "true"]);
-}
-
-#[test]
 fn test_unary_negation_of_string_is_error() {
     let err = run_expect_err(r#"val s = "a"
 val t = -s
 "#);
     assert!(!err.is_empty());
-}
-
-#[test]
-fn test_string_interpolation() {
-    let output = run(r#"import { print } from "std/io"
-
-val name = "Bob"
-val age = 42
-print("Hello ${name}, age ${age}")
-"#);
-    assert_eq!(output, vec!["Hello Bob, age 42"]);
-}
-
-#[test]
-fn test_string_literal_eq_inline() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val parts: String[] = ["", "xyz"]
-val dyn = (head: String, tail: String): String => "${head}${tail}"
-
-print(toString(dyn("", "") == ""))
-print(toString(dyn("", "a") == ""))
-print(toString(dyn("", "") != ""))
-print(toString(dyn("", "a") == "a"))
-print(toString("a" == dyn("", "a")))
-print(toString(dyn("", "a") != "a"))
-print(toString(dyn("", "") == "a"))
-print(toString(dyn("", "az") == "a"))
-print(toString(dyn("", "~") == "a"))
-print(toString(dyn("~", "") == "a"))
-print(toString(dyn("abc", "defg") == "abcdefg"))
-print(toString("abcdefg" == dyn("abc", "defg")))
-print(toString(dyn("abc", "defg") != "abcdefg"))
-print(toString(dyn("abc", "def") == "abcdefg"))
-print(toString(dyn("abc", "defgz") == "abcdefg"))
-print(toString(dyn("abc", "def~") == "abcdefg"))
-print(toString(dyn("~", "bcdefg") == "abcdefg"))
-print(toString(dyn("abcd", "efgh") == "abcdefgh"))
-print(toString("abcdefgh" == dyn("abcd", "efgh")))
-print(toString(dyn("abcd", "efgh") != "abcdefgh"))
-print(toString(dyn("abcd", "efg") == "abcdefgh"))
-print(toString(dyn("abcd", "efghz") == "abcdefgh"))
-print(toString(dyn("abcd", "efg~") == "abcdefgh"))
-print(toString(dyn("~", "bcdefgh") == "abcdefgh"))
-print(toString(dyn("abcd", "efghi") == "abcdefghi"))
-print(toString("abcdefghi" == dyn("abcd", "efghi")))
-print(toString(dyn("abcd", "efghi") != "abcdefghi"))
-print(toString(dyn("abcd", "efgh") == "abcdefghi"))
-print(toString(dyn("abcd", "efghiz") == "abcdefghi"))
-print(toString(dyn("abcd", "efgh~") == "abcdefghi"))
-print(toString(dyn("~", "bcdefghi") == "abcdefghi"))
-print(toString(dyn("abcdefgh", "ijklmnop") == "abcdefghijklmnop"))
-print(toString("abcdefghijklmnop" == dyn("abcdefgh", "ijklmnop")))
-print(toString(dyn("abcdefgh", "ijklmnop") != "abcdefghijklmnop"))
-print(toString(dyn("abcdefgh", "ijklmno") == "abcdefghijklmnop"))
-print(toString(dyn("abcdefgh", "ijklmnopz") == "abcdefghijklmnop"))
-print(toString(dyn("abcdefgh", "ijklmno~") == "abcdefghijklmnop"))
-print(toString(dyn("~", "bcdefghijklmnop") == "abcdefghijklmnop"))
-print(toString(dyn("abcdefgh", "ijklmnopq") == "abcdefghijklmnopq"))
-print(toString("abcdefghijklmnopq" == dyn("abcdefgh", "ijklmnopq")))
-print(toString(dyn("abcdefgh", "ijklmnopq") != "abcdefghijklmnopq"))
-print(toString(dyn("abcdefgh", "ijklmnop") == "abcdefghijklmnopq"))
-print(toString(dyn("abcdefgh", "ijklmnopqz") == "abcdefghijklmnopq"))
-print(toString(dyn("abcdefgh", "ijklmnop~") == "abcdefghijklmnopq"))
-print(toString(dyn("~", "bcdefghijklmnopq") == "abcdefghijklmnopq"))
-print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
-print(toString("abcdefghijklmnopqrstuvwxyz0123456789ABCD" == dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD")))
-print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD") != "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
-print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABC") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
-print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCDz") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
-print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABC~") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
-print(toString(dyn("~", "bcdefghijklmnopqrstuvwxyz0123456789ABCD") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
-print(toString(dyn("héllo ", "wörld ✓") == "héllo wörld ✓"))
-print(toString("héllo wörld ✓" == dyn("héllo ", "wörld ✓")))
-print(toString(dyn("héllo ", "wörld ✓") != "héllo wörld ✓"))
-print(toString(dyn("héllo ", "wörld ") == "héllo wörld ✓"))
-print(toString(dyn("héllo ", "wörld ✓z") == "héllo wörld ✓"))
-print(toString(dyn("héllo ", "wörld ~") == "héllo wörld ✓"))
-print(toString(dyn("~", "éllo wörld ✓") == "héllo wörld ✓"))
-print(toString(dyn("日", "本語") == "日本語"))
-print(toString("日本語" == dyn("日", "本語")))
-print(toString(dyn("日", "本語") != "日本語"))
-print(toString(dyn("日", "本") == "日本語"))
-print(toString(dyn("日", "本語z") == "日本語"))
-print(toString(dyn("日", "本~") == "日本語"))
-print(toString(dyn("~", "本語") == "日本語"))
-"#);
-    assert_eq!(output, vec!["true", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false"]);
 }
 
 // Regression: elements of a `split()` (and `lines()`) result must iterate correctly under the
@@ -260,21 +116,6 @@ print(toString(total))
 }
 
 #[test]
-fn test_string_literal_pattern() {
-    let output = run(r#"import { print } from "std/io"
-
-val greet = (name: String): String =>
-  match name
-    is "Dave" => "Big Dave!"
-    is String => "Hello ${name}"
-
-print(greet("Dave"))
-print(greet("Bob"))
-"#);
-    assert_eq!(output, vec!["Big Dave!", "Hello Bob"]);
-}
-
-#[test]
 fn test_string_escape_sequences() {
     // "hello\tworld\n" has an embedded newline; print adds another.
     // Raw output: "hello\tworld\n\nshe said \"hi\"\nback\\slash\n"
@@ -289,19 +130,6 @@ val bs = "back\\slash"
 print(bs)
 "#);
     assert_eq!(output, vec!["hello\tworld", "she said \"hi\"", "back\\slash"]);
-}
-
-#[test]
-fn test_string_comparison() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-print(toString("a" < "b"))
-print(toString("b" < "a"))
-print(toString("abc" <= "abc"))
-print(toString("z" > "a"))
-"#);
-    assert_eq!(output, vec!["true", "false", "true", "true"]);
 }
 
 #[test]
@@ -323,36 +151,6 @@ print(toString(obj["k"] != null))
 print(toString(obj["missing"] != null))
 "#);
     assert_eq!(output, vec!["false", "true", "false", "true", "false"]);
-}
-
-#[test]
-fn test_interp_with_expressions() {
-    let output = run(r#"import { print } from "std/io"
-
-val x = 10
-val y = 20
-print("sum = ${x + y}")
-print("cond = ${if x > 5 then "big" else "small"}")
-"#);
-    assert_eq!(output, vec!["sum = 30", "cond = big"]);
-}
-
-#[test]
-fn test_stdlib_string_extended() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-import { contains, startsWith, endsWith, split, join, replace } from "std/string"
-
-print(toString("hello world".contains("world")))
-print(toString("hello".startsWith("hel")))
-print(toString("hello".endsWith("xyz")))
-
-val parts = "a,b,c".split(",")
-print(parts.join("-"))
-print("foo bar".replace("bar", "baz"))
-"#);
-    assert_eq!(output, vec!["true", "true", "false", "a-b-c", "foo baz"]);
 }
 
 // WAVE D — BARRIER SPLITS, NOT KILLS: a chain with a mid-chain UNFUSABLE stage (a `map` with a
@@ -382,21 +180,6 @@ print(toString([1, 2, 3].flatMap(x => [x, x * 10]).map(x => [x, x]).map(ys => le
         // flatMap → [1,10,2,20,3,30]; map [x,x]; length → six 2s; sum=12
         "12",
     ]);
-}
-
-#[test]
-fn test_yaml_parse_and_stringify() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { parse, stringify } from "std/yaml"
-
-val doc = parse("name: Bob\nage: 30\n")
-print(doc["name"])
-print(toString(doc["age"]))
-val back = parse(stringify(doc))
-print(back["name"])
-"#);
-    assert_eq!(output, vec!["Bob", "30", "Bob"]);
 }
 
 #[test]
@@ -468,33 +251,6 @@ import foreign "target/does_not_matter.a"
   val make_text: (Int32) => String
 "#);
     assert!(out.contains("illegal FFI type") && out.contains("String (argument only)"), "{out}");
-}
-
-#[test]
-fn test_uint64_high_bit_compare_and_stringify() {
-    // A UInt64 with the high bit set (>= 2^63) must compare UNSIGNED and stringify UNSIGNED.
-    // The compare predicate selection forced signed predicates for any 64-bit operand, so a
-    // UInt64 >= 2^63 compared as negative; direct stringification routed UInt64 through the
-    // signed lin_int_to_string. Both now treat UInt64 as unsigned.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val big: UInt64 = 18446744073709551615
-val mid: UInt64 = 9223372036854775808
-val one: UInt64 = 1
-
-print(toString(big > one))     // true  (was false: big read as -1)
-print(toString(mid > one))     // true  (was false: mid read as i64::MIN)
-print(toString(one < mid))     // true
-print(toString(mid >= mid))    // true
-print(toString(mid))           // 9223372036854775808 (was -9223372036854775808)
-print(toString(big))           // 18446744073709551615 (was -1)
-"#);
-    assert_eq!(out, vec![
-        "true", "true", "true", "true",
-        "9223372036854775808",
-        "18446744073709551615",
-    ]);
 }
 
 #[test]
@@ -710,20 +466,6 @@ print("${ get([5, 6], u) }")
 }
 
 #[test]
-fn nested_self_call_not_tail_interpolation() {
-    let out = run(r#"import { print } from "std/io"
-val g = (n: Int32): String => if n == 0 then "z" else "${g(n - 1)}${n}"
-print(g(2))
-val h = (n: Int32): String =>
-  match n
-    is 0 => "z"
-    else => "[${h(n - 1)}|${n}]"
-print(h(2))
-"#);
-    assert_eq!(out, vec!["z12", "[[z|1]|2]"]);
-}
-
-#[test]
 fn test_rest_binding_interpolation_non_scalar() {
     // Issue #98 companion: string/record array rest and object rest through interpolation,
     // toString and print.
@@ -780,15 +522,6 @@ fn test_interpolation_errors_are_reported() {
         let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nprint({interp})\n"));
         assert!(err.contains(msg), "interpolation {interp}: expected `{msg}`, got:\n{err}");
     }
-}
-
-#[test]
-fn test_valid_string_escapes_accepted() {
-    let output = run(r#"import { print } from "std/io"
-print("a\tb\\c\"d\u{41}\$x")
-print("${1 + 1}\u{1F600}")
-"#);
-    assert_eq!(output, vec!["a\tb\\c\"dA$x", "2😀"]);
 }
 
 // #369: a Stream used ONCE inside the argument of an overloaded AnyVal wrapper (`toString`,
@@ -923,4 +656,223 @@ if shared is Error then null else
         return;
     };
     assert_eq!(a, b, "live allocations grew with compile count ({a} -> {b}): regex handle leak");
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_strings_1() {
+    run_cases(&[
+        ("test_interpolation_many_parts_and_long_floats", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val big: Float64 = 1.7976931348623157e308
+val tiny: Float64 = 5.0e-324
+val k: Int32 = 7
+val s = "${k}${big}${k}${tiny}${big}${tiny}${k}${big}${k}${tiny}${k}${k}${k}${k}${k}${k}${k}${k}${k}${k}"
+val t = "${toString(k)}${toString(big)}${toString(k)}${toString(tiny)}${toString(big)}${toString(tiny)}${toString(k)}${toString(big)}${toString(k)}${toString(tiny)}7777777777"
+print(toString(s == t))
+"####, &["true"]),
+        ("test_string_interpolation", r####"import { print } from "std/io"
+
+val name = "Bob"
+val age = 42
+print("Hello ${name}, age ${age}")
+"####, &["Hello Bob, age 42"]),
+        ("test_string_literal_eq_inline", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val parts: String[] = ["", "xyz"]
+val dyn = (head: String, tail: String): String => "${head}${tail}"
+
+print(toString(dyn("", "") == ""))
+print(toString(dyn("", "a") == ""))
+print(toString(dyn("", "") != ""))
+print(toString(dyn("", "a") == "a"))
+print(toString("a" == dyn("", "a")))
+print(toString(dyn("", "a") != "a"))
+print(toString(dyn("", "") == "a"))
+print(toString(dyn("", "az") == "a"))
+print(toString(dyn("", "~") == "a"))
+print(toString(dyn("~", "") == "a"))
+print(toString(dyn("abc", "defg") == "abcdefg"))
+print(toString("abcdefg" == dyn("abc", "defg")))
+print(toString(dyn("abc", "defg") != "abcdefg"))
+print(toString(dyn("abc", "def") == "abcdefg"))
+print(toString(dyn("abc", "defgz") == "abcdefg"))
+print(toString(dyn("abc", "def~") == "abcdefg"))
+print(toString(dyn("~", "bcdefg") == "abcdefg"))
+print(toString(dyn("abcd", "efgh") == "abcdefgh"))
+print(toString("abcdefgh" == dyn("abcd", "efgh")))
+print(toString(dyn("abcd", "efgh") != "abcdefgh"))
+print(toString(dyn("abcd", "efg") == "abcdefgh"))
+print(toString(dyn("abcd", "efghz") == "abcdefgh"))
+print(toString(dyn("abcd", "efg~") == "abcdefgh"))
+print(toString(dyn("~", "bcdefgh") == "abcdefgh"))
+print(toString(dyn("abcd", "efghi") == "abcdefghi"))
+print(toString("abcdefghi" == dyn("abcd", "efghi")))
+print(toString(dyn("abcd", "efghi") != "abcdefghi"))
+print(toString(dyn("abcd", "efgh") == "abcdefghi"))
+print(toString(dyn("abcd", "efghiz") == "abcdefghi"))
+print(toString(dyn("abcd", "efgh~") == "abcdefghi"))
+print(toString(dyn("~", "bcdefghi") == "abcdefghi"))
+print(toString(dyn("abcdefgh", "ijklmnop") == "abcdefghijklmnop"))
+print(toString("abcdefghijklmnop" == dyn("abcdefgh", "ijklmnop")))
+print(toString(dyn("abcdefgh", "ijklmnop") != "abcdefghijklmnop"))
+print(toString(dyn("abcdefgh", "ijklmno") == "abcdefghijklmnop"))
+print(toString(dyn("abcdefgh", "ijklmnopz") == "abcdefghijklmnop"))
+print(toString(dyn("abcdefgh", "ijklmno~") == "abcdefghijklmnop"))
+print(toString(dyn("~", "bcdefghijklmnop") == "abcdefghijklmnop"))
+print(toString(dyn("abcdefgh", "ijklmnopq") == "abcdefghijklmnopq"))
+print(toString("abcdefghijklmnopq" == dyn("abcdefgh", "ijklmnopq")))
+print(toString(dyn("abcdefgh", "ijklmnopq") != "abcdefghijklmnopq"))
+print(toString(dyn("abcdefgh", "ijklmnop") == "abcdefghijklmnopq"))
+print(toString(dyn("abcdefgh", "ijklmnopqz") == "abcdefghijklmnopq"))
+print(toString(dyn("abcdefgh", "ijklmnop~") == "abcdefghijklmnopq"))
+print(toString(dyn("~", "bcdefghijklmnopq") == "abcdefghijklmnopq"))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString("abcdefghijklmnopqrstuvwxyz0123456789ABCD" == dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD")))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD") != "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABC") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCDz") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABC~") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("~", "bcdefghijklmnopqrstuvwxyz0123456789ABCD") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("héllo ", "wörld ✓") == "héllo wörld ✓"))
+print(toString("héllo wörld ✓" == dyn("héllo ", "wörld ✓")))
+print(toString(dyn("héllo ", "wörld ✓") != "héllo wörld ✓"))
+print(toString(dyn("héllo ", "wörld ") == "héllo wörld ✓"))
+print(toString(dyn("héllo ", "wörld ✓z") == "héllo wörld ✓"))
+print(toString(dyn("héllo ", "wörld ~") == "héllo wörld ✓"))
+print(toString(dyn("~", "éllo wörld ✓") == "héllo wörld ✓"))
+print(toString(dyn("日", "本語") == "日本語"))
+print(toString("日本語" == dyn("日", "本語")))
+print(toString(dyn("日", "本語") != "日本語"))
+print(toString(dyn("日", "本") == "日本語"))
+print(toString(dyn("日", "本語z") == "日本語"))
+print(toString(dyn("日", "本~") == "日本語"))
+print(toString(dyn("~", "本語") == "日本語"))
+"####, &["true", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false"]),
+        ("test_string_comparison", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString("a" < "b"))
+print(toString("b" < "a"))
+print(toString("abc" <= "abc"))
+print(toString("z" > "a"))
+"####, &["true", "false", "true", "true"]),
+        ("nested_self_call_not_tail_interpolation", r####"import { print } from "std/io"
+val g = (n: Int32): String => if n == 0 then "z" else "${g(n - 1)}${n}"
+print(g(2))
+val h = (n: Int32): String =>
+  match n
+    is 0 => "z"
+    else => "[${h(n - 1)}|${n}]"
+print(h(2))
+"####, &["z12", "[[z|1]|2]"]),
+        ("test_valid_string_escapes_accepted", r####"import { print } from "std/io"
+print("a\tb\\c\"d\u{41}\$x")
+print("${1 + 1}\u{1F600}")
+"####, &["a\tb\\c\"dA$x", "2😀"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_strings_2() {
+    run_cases(&[
+        ("test_single_character_substrings_behave_as_ordinary_strings", r####"
+import { print } from "std/io"
+import { toString, substring, at } from "std/string"
+val s = "12+345 é"
+val a = s.substring(0, 1)
+val b = s.substring(2, 3)
+val c = s.substring(3, 6)
+print(a)
+print(b)
+print(c)
+print("${a}${b}${c}")
+print(toString(a == s.at(0)))
+print(toString(substring(s, 1, 2) == "2"))
+print(toString(s.substring(3, 3) == ""))
+print(substring(s, 7, 8))
+"####, &["1", "+", "345", "1+345", "true", "true", "true", "é"]),
+        ("test_string_literal_pattern", r####"import { print } from "std/io"
+
+val greet = (name: String): String =>
+  match name
+    is "Dave" => "Big Dave!"
+    is String => "Hello ${name}"
+
+print(greet("Dave"))
+print(greet("Bob"))
+"####, &["Big Dave!", "Hello Bob"]),
+        ("test_interp_with_expressions", r####"import { print } from "std/io"
+
+val x = 10
+val y = 20
+print("sum = ${x + y}")
+print("cond = ${if x > 5 then "big" else "small"}")
+"####, &["sum = 30", "cond = big"]),
+        ("test_yaml_parse_and_stringify", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { parse, stringify } from "std/yaml"
+
+val doc = parse("name: Bob\nage: 30\n")
+print(doc["name"])
+print(toString(doc["age"]))
+val back = parse(stringify(doc))
+print(back["name"])
+"####, &["Bob", "30", "Bob"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_strings_3() {
+    run_cases(&[
+        ("test_single_byte_substring_bytes_behave_as_ordinary_strings", r####"
+import { print } from "std/io"
+import { toString, substringBytes } from "std/string"
+import { length } from "std/array"
+val s = "2+3é"
+val plus = s.substringBytes(1, 2)
+val two = s.substringBytes(0, 1)
+val empty = s.substringBytes(2, 2)
+print(plus)
+print("${two}${plus}${s.substringBytes(2, 3)}")
+print(toString(plus == "+"))
+print(toString(length(empty)))
+print(toString(substringBytes(s, 3, 5) == "é"))
+"####, &["+", "2+3", "true", "0", "true"]),
+        ("test_stdlib_string_extended", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+import { contains, startsWith, endsWith, split, join, replace } from "std/string"
+
+print(toString("hello world".contains("world")))
+print(toString("hello".startsWith("hel")))
+print(toString("hello".endsWith("xyz")))
+
+val parts = "a,b,c".split(",")
+print(parts.join("-"))
+print("foo bar".replace("bar", "baz"))
+"####, &["true", "true", "false", "a-b-c", "foo baz"]),
+        // A UInt64 with the high bit set (>= 2^63) must compare UNSIGNED and stringify UNSIGNED.
+        // The compare predicate selection forced signed predicates for any 64-bit operand, so a
+        // UInt64 >= 2^63 compared as negative; direct stringification routed UInt64 through the
+        // signed lin_int_to_string. Both now treat UInt64 as unsigned.
+        ("test_uint64_high_bit_compare_and_stringify", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val big: UInt64 = 18446744073709551615
+val mid: UInt64 = 9223372036854775808
+val one: UInt64 = 1
+
+print(toString(big > one))     // true  (was false: big read as -1)
+print(toString(mid > one))     // true  (was false: mid read as i64::MIN)
+print(toString(one < mid))     // true
+print(toString(mid >= mid))    // true
+print(toString(mid))           // 9223372036854775808 (was -9223372036854775808)
+print(toString(big))           // 18446744073709551615 (was -1)
+"####, &["true", "true", "true", "true", "9223372036854775808", "18446744073709551615"]),
+    ]);
 }

@@ -492,19 +492,6 @@ fn test_typed_closure_entry_record_parameters_do_not_box_or_leak() {
 }
 
 #[test]
-fn test_functions_and_partial_application() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val add = (a: Int32, b: Int32): Int32 => a + b
-val addTen = add(10,)
-print(toString(addTen(5)))
-print(toString(add(3, 4)))
-"#);
-    assert_eq!(output, vec!["15", "7"]);
-}
-
-#[test]
 fn test_closures_and_var() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -581,26 +568,6 @@ run()
     assert_eq!(output, vec!["[2, 2, 2, 0, 0]"]);
 }
 
-// Regression: an Array (or any heap value) passed as an argument to an INDIRECT call
-// through a closure value must be boxed to AnyVal to match the closure's `AnyVal` parameter,
-// exactly as the named/imported call paths do. Previously the indirect-call lowering passed
-// the raw `LinArray*` instead of a boxed `TaggedVal*`, so the callee read its tag/payload
-// from garbage and mutations through it were silently lost (the array stayed empty).
-#[test]
-fn test_array_passed_to_closure_value_mutates() {
-    let output = run(r#"import { print } from "std/io"
-import { push, length } from "std/array"
-import { toString } from "std/string"
-
-val acc: Int32[] = []
-val f = (a: Int32[]) => push(a, 1)
-f(acc)
-f(acc)
-print(toString(length(acc)))
-"#);
-    assert_eq!(output, vec!["2"]);
-}
-
 // Regression: a locally-defined TCO function that also captures outer vars/params must not
 // capture ITS OWN forward-declared slot. Previously the checker added the function's own binding
 // slot to its captures set (var_scope_depth < fn_entry_depth for the body's block scope), causing
@@ -663,53 +630,6 @@ print(toString(c()))
 print(toString(c()))
 "#);
     assert_eq!(output, vec!["1", "2", "3"]);
-}
-
-#[test]
-fn test_combinator_bare_fn_widening_callback() {
-    // Regression: a bare (named) combinator callback whose numeric param is WIDER than the source
-    // array's element type. The bare-fn eta-expansion routes this through the inline loop; without a
-    // width coercion at the element bind (and at the flat-result push) it emitted invalid LLVM
-    // (`shl i32 %x, i64 1` / i32-into-i64 flat-push). Covers map (Int32→Int64, Int32→Float64) and a
-    // widening filter predicate. The same-width and lambda forms already worked.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { map, filter } from "std/iter"
-
-val widenMul = (x: Int64) => x * 2
-print(toString([1, 2, 3].map(widenMul)))
-
-val toFloat = (x: Int32) => x * 1.5
-print(toString([1, 2, 3].map(toFloat)))
-
-val widenPred = (x: Int64) => x > 1
-print(toString([1, 2, 3].filter(widenPred)))
-"#);
-    assert_eq!(output, vec!["[2, 4, 6]", "[1.5, 3.0, 4.5]", "[2, 3]"]);
-}
-
-#[test]
-fn test_multi_param_lambda() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { reduce } from "std/iter"
-
-val total = [1, 2, 3].reduce(0, (sum, x) => sum + x)
-print(toString(total))
-"#);
-    assert_eq!(output, vec!["6"]);
-}
-
-#[test]
-fn test_dot_partial_application() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val add = (a: Int32, b: Int32): Int32 => a + b
-val addFive = 5.add
-print(toString(addFive(3)))
-"#);
-    assert_eq!(output, vec!["8"]);
 }
 
 #[test]
@@ -879,68 +799,6 @@ print(toString(c["inc"]()))
 print(toString(c["inc"]()))
 "#);
     assert_eq!(output, vec!["1", "2"]);
-}
-
-#[test]
-fn test_partial_application_chain() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val add3 = (a: Int32, b: Int32, c: Int32): Int32 => a + b + c
-val step1 = add3(1,)
-val step2 = step1(2,)
-val result = step2(3)
-print(toString(result))
-"#);
-    assert_eq!(output, vec!["6"]);
-}
-
-#[test]
-fn test_partial_application_of_local_generic_function() {
-    // Regression: partial application of a generic function crashed codegen (panicked in
-    // intrinsics.rs or emitted an invalid ZExt). The monomorphizer was overwriting the Call's
-    // result_type with the callee's concrete return type instead of preserving the
-    // partial-application closure type.
-    let output = run(r#"import { print } from "std/io"
-
-val second = <T>(a: T, b: T): T => b
-val g = second(1u32,)
-print("${g(7u32)}")
-"#);
-    assert_eq!(output, vec!["7"]);
-}
-
-#[test]
-fn test_partial_application_of_generic_stdlib_function_bound_to_val() {
-    // Regression: partial application of a generic stdlib function (`push`) bound to a val
-    // and passed to a combinator crashed with "ZExt only operates on integer".
-    let output = run(r#"import { push, length } from "std/array"
-import { for } from "std/iter"
-import { print } from "std/io"
-
-val src: UInt32[] = [1u32, 2u32, 3u32]
-val acc: UInt32[] = []
-val f = push(acc,)
-src.for(f)
-print("${acc.length()}")
-"#);
-    assert_eq!(output, vec!["3"]);
-}
-
-#[test]
-fn test_partial_application_of_generic_stdlib_function_inline() {
-    // Regression: partial application of a generic stdlib function directly in argument
-    // position (`src.for(push(acc,))`) also crashed with the same monomorphizer bug.
-    let output = run(r#"import { push, length } from "std/array"
-import { for } from "std/iter"
-import { print } from "std/io"
-
-val src: UInt32[] = [1u32, 2u32, 3u32]
-val acc: UInt32[] = []
-src.for(push(acc,))
-print("${acc.length()}")
-"#);
-    assert_eq!(output, vec!["3"]);
 }
 
 #[test]
@@ -1231,72 +1089,6 @@ print(toString(empty.sort((a, b) => a - b)))
     );
 }
 
-#[test]
-fn test_map_returns_capturing_closures() {
-    // Regression (PERFORMANCE.md § Closure captures owning captures): a `map` callback that RETURNS a closure capturing
-    // the callback parameter. The returned thunks ESCAPE into the result array; each must own
-    // its captured value (the element box), not borrow a per-iteration box that is freed and
-    // reused. Before the owning-capture fix, calling a thunk returned garbage (`[[object]…]`)
-    // because the captured value pointed at freed-then-reused memory.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { map } from "std/iter"
-
-val thunks = map([5, 6, 7], i => () => i)
-print(toString(thunks[0]()))
-print(toString(thunks[1]()))
-print(toString(thunks[2]()))
-"#);
-    assert_eq!(output, vec!["5", "6", "7"]);
-}
-
-#[test]
-fn test_closure_captures_string_escapes() {
-    // A capturing closure over a String that ESCAPES its creating scope: `makeGreeter` returns a
-    // thunk capturing the `name` parameter, and the returned thunk outlives `makeGreeter`'s
-    // frame. The env must OWN the captured string (retain on capture / release on free) so it
-    // stays alive after the call returns.
-    let output = run(r#"import { print } from "std/io"
-
-val makeGreeter = (name: String) => () => "hi ${name}"
-val g0 = makeGreeter("alice")
-val g1 = makeGreeter("bob")
-print(g0())
-print(g1())
-print(g0())
-"#);
-    assert_eq!(output, vec!["hi alice", "hi bob", "hi alice"]);
-}
-
-#[test]
-fn test_multi_statement_lambda_in_parens() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { for } from "std/iter"
-
-val data = [1, 2, 3]
-data.for(x =>
-  val doubled = x * 2
-  print(toString(doubled))
-)
-"#);
-    assert_eq!(output, vec!["2", "4", "6"]);
-}
-
-#[test]
-fn test_bare_expr_side_effects_in_inline_lambda() {
-    let output = run(r#"import { print } from "std/io"
-import { for } from "std/iter"
-
-val data = [1, 2, 3]
-data.for(x =>
-  print("a")
-  print("b")
-)
-"#);
-    assert_eq!(output, vec!["a", "b", "a", "b", "a", "b"]);
-}
-
 // Inside a parenthesised lambda body, a multi-statement `if`-then block must keep ALL its
 // statements (the ADR-001 newline-suppression bug used to drop all but the first, making the
 // rest run unconditionally). The offside rule (column > the `if` keyword) delimits the block.
@@ -1347,26 +1139,6 @@ print(toString(b))
     assert_eq!(output, vec!["11", "200"]);
 }
 
-// A `match` expression inside a parenthesised lambda body must parse: ADR-001 suppresses the
-// Indent/Dedent that the top-level arm-block relies on, so the parser falls back to the offside
-// rule (arms line up at one column). Single-expression arm bodies. Regression for the
-// "unexpected token Arrow" bug.
-#[test]
-fn test_match_in_inline_lambda() {
-    let output = run(r#"import { print } from "std/io"
-import { range, for } from "std/iter"
-
-range(0, 3).for(i =>
-  val label = match i
-    is 0 => "zero"
-    is 1 => "one"
-    else => "many"
-  print(label)
-)
-"#);
-    assert_eq!(output, vec!["zero", "one", "many"]);
-}
-
 // The statement AFTER a `match` inside a parenthesised lambda body (dedented to the body level)
 // must NOT be swallowed into the last arm — it runs every iteration. Distinguishes "swallowed
 // too little" (arms truncated) from "swallowed too much" (trailing stmt eaten as an arm body).
@@ -1385,109 +1157,6 @@ range(0, 2).for(i =>
 "#);
     // Each iteration prints the match result; `print` is after the match, not an arm.
     assert_eq!(output, vec!["10", "20"]);
-}
-
-// A multi-statement arm body inside a parenthesised match keeps ALL its statements (offside
-// floor = the arm column), while the NEXT arm (aligned at the same column) terminates the body.
-#[test]
-fn test_multi_statement_match_arm_in_inline_lambda() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { range, for } from "std/iter"
-
-range(0, 3).for(i =>
-  val r = match i
-    is 0 =>
-      val a = 1
-      val b = 2
-      a + b
-    is 1 =>
-      val x = 10
-      x + 5
-    else => 99
-  print(toString(r))
-)
-"#);
-    assert_eq!(output, vec!["3", "15", "99"]);
-}
-
-// A parenthesised `match (x is T)` scrutinee inside an inline lambda still parses its inner `is`
-// type-test: the delimited group resets the scrutinee's is/has suppression. Guards against the
-// fix over-suppressing `is`/`has`.
-#[test]
-fn test_match_paren_is_scrutinee_in_inline_lambda() {
-    let output = run(r#"import { print } from "std/io"
-import { range, for } from "std/iter"
-
-range(0, 2).for(i =>
-  val tagged = match (i is Int32)
-    is true => "is-int"
-    else => "no"
-  print(tagged)
-)
-"#);
-    assert_eq!(output, vec!["is-int", "is-int"]);
-}
-
-// A dot-chain split across newlines inside a parenthesised lambda body must parse as ONE
-// expression (ADR-001). The offside guard only runs BETWEEN statements, never within a single
-// `parse_expr()`, so continuation lines of one expression are never split.
-#[test]
-fn test_dot_chain_across_newlines_in_inline_lambda() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { range, for, map, filter } from "std/iter"
-
-val run = (): Null =>
-  range(0, 5)
-    .map(x => x * 2)
-    .filter(x => x > 2)
-    .for(x =>
-      print(toString(x))
-    )
-run()
-"#);
-    assert_eq!(output, vec!["4", "6", "8"]);
-}
-
-// A line-leading `[` after a statement inside an inline lambda body starts a NEW array-literal
-// statement, not a postfix index on the previous expression. Inside `()` the line break is
-// suppressed as a token (ADR-001), so the parser relies on each token's `newline_before` flag.
-// Without this, `f` below parsed as `push(acc, 4)[ ... ]` and the body's value was the index
-// result (Null) instead of the array. Mirrors the post-Dedent `[` suppression of ADR-001.
-#[test]
-fn test_line_leading_array_after_statement_in_inline_lambda() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { push, length } from "std/array"
-
-val f = (): AnyVal =>
-  val acc = [1, 2, 3]
-  push(acc, 4)
-  [
-    length(acc),
-    acc[0]
-  ]
-
-print(toString(f()))
-"#);
-    assert_eq!(output, vec!["[4, 1]"]);
-}
-
-#[test]
-fn test_bare_expr_side_effects_top_level_func() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val myFunc = () =>
-  print("first")
-  print("second")
-  42
-
-val result = myFunc()
-print(toString(result))
-"#);
-    assert_eq!(output, vec!["first", "second", "42"]);
 }
 
 // Wave C: find/some/every called with a NAMED no-capture function (not an inline lambda) are
@@ -1813,22 +1482,6 @@ print(app(bang, "late"))
 }
 
 #[test]
-fn test_lifted_lambda_in_generic_body_has_no_unresolved_type_variable() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { length } from "std/array"
-val applyN = (f: (Int64) => Int64, n: Int64, x: Int64): Int64 => if n <= 0 then x else applyN(f, n - 1, f(x))
-val g = <T>(x: T): Int64 =>
-  applyN((v: Int64): Int64 =>
-    val e: T[] = []
-    v + e.length(), 3, 1)
-print(toString(g(5)))
-print(toString(g("s")))
-"#);
-    assert_eq!(out, vec!["1", "1"]);
-}
-
-#[test]
 fn test_combinator_literal_lambdas_stay_inline_in_ir() {
     let src = r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -1848,21 +1501,6 @@ print(toString(ps.map(p => p["n"]).reduce(0, (a, x) => a + x)))
     assert!(!ir.contains("__cblam"), "a combinator's literal lambda must stay visible to the lowerer");
     let out = run(src);
     assert_eq!(out, vec!["{\"n\": 2}", "true", "true", "6", "3", "2", "6"]);
-}
-
-#[test]
-fn test_nongeneric_hof_partial_application_is_untouched() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { range, for } from "std/iter"
-val dec = (v: Int64): Int64 => v - 1
-val ap = (f: (Int64) => Int64, x: Int64): Int64 => f(x)
-val p = ap(dec,)
-print(toString(p(3)))
-print(toString(ap(dec, 10)))
-range(0, 1).for(i => print(toString(i)))
-"#);
-    assert_eq!(out, vec!["2", "9", "0"]);
 }
 
 #[test]
@@ -1984,18 +1622,6 @@ fn test_typed_closure_entry_calls() {
 }
 
 #[test]
-fn test_typed_closure_string_returning_capturing_closure() {
-    let out = run(r#"import { print } from "std/io"
-val makeGreeter = (name: String) => () => "hi ${name}"
-val g0 = makeGreeter("alice")
-val g1 = makeGreeter("bob")
-print(g0())
-print(g1())
-"#);
-    assert_eq!(out, vec!["hi alice", "hi bob"]);
-}
-
-#[test]
 fn test_typed_closure_call_has_no_per_call_boxing_in_ir() {
     let ir = build_ir(r#"import { print } from "std/io"
 import { for, range } from "std/iter"
@@ -2083,54 +1709,6 @@ print(toString(go([1], inc, neg, 5000000, 1)))
 }
 
 #[test]
-fn test_anon_layout_spec_body_with_lambda_callback() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val app = (f: (Int32) => Int32, x: Int32): Int32 => f(x)
-val area = (p: { "w": Int32, "h": Int32 }): Int32 => app((v: Int32): Int32 => v * 2, p["w"] * p["h"])
-val big = { "w": 3, "h": 4, "name": "x" }
-print(toString(area(big)))
-"#);
-    assert_eq!(out, vec!["24"]);
-}
-
-#[test]
-fn test_forward_reference_in_closure() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { map } from "std/iter"
-import { for } from "std/iter"
-
-val process = (items: Int32[]): Int32[] =>
-  items.map(x => transform(x))
-
-val transform = (x: Int32): Int32 => x * 10
-
-val result = process([1, 2, 3])
-result.for(x => print(toString(x)))
-"#);
-    assert_eq!(output, vec!["10", "20", "30"]);
-}
-
-#[test]
-fn test_at_with_matching_default_is_bare_t() {
-    // The dual of the soundness reject: with a same-typed default supplied, `at(arr, i, 0)` over
-    // an `Int32[]` collapses `Int32 | Int32` to bare `Int32`, so `val x: Int32 = …` MUST pass and
-    // run. In-bounds reads the element; out-of-bounds yields the default.
-    let output = run(r#"import { at } from "std/array"
-import { print } from "std/io"
-import { toString } from "std/string"
-
-val ints: Int32[] = [1, 2, 3]
-val present: Int32 = ints.at(1, 0)
-val fallback: Int32 = ints.at(9, 0)
-print(toString(present))
-print(toString(fallback))
-"#);
-    assert_eq!(output, vec!["2", "0"]);
-}
-
-#[test]
 fn test_timeout_expires_when_thunk_captures_function_param() {
     // Regression: a thunk whose body calls a captured FUNCTION-VALUED parameter (`runner`) must
     // spawn a real worker just like a thunk calling a top-level function. Previously the captured
@@ -2191,52 +1769,6 @@ main()
     // `g` references `add` ONLY through the dot-call `r[\"n\"].add()`; it must still capture it.
     // Before the fix this printed 0 (call dropped); after, 5 + 100 = 105.
     assert_eq!(run(src), vec!["105"], "dot-call-only reference to a captured closure must capture it");
-}
-
-#[test]
-fn test_bare_literal_overflowing_int32_preserved() {
-    // Regression: a bare integer literal larger than the default Int32 range, with no wider
-    // context, used to SILENTLY TRUNCATE to its low 32 bits (1705314600000 -> 212583488).
-    // It must now default to the smallest type that PRESERVES the value (Int64 here), so the
-    // full value survives — no truncation, and no annotation required.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val c = 1705314600000
-print(toString(c))
-val big = 3000000000   // > Int32 max, fits Int64
-print(toString(big))
-"#);
-    assert_eq!(out, vec!["1705314600000", "3000000000"]);
-}
-
-#[test]
-fn test_smallint_value_with_bare_literal_arith() {
-    // A small-int value combined with a bare integer literal must keep the small-int width:
-    // the literal adopts the operand's type (spec §21) so no spurious widening crashes codegen
-    // and the arithmetic result is correct.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val a: UInt8 = 250
-print(toString(a + 5))
-val header: UInt8 = 0x67
-print(toString(header & 0x1F))
-"#);
-    assert_eq!(out, vec!["255", "7"]);
-}
-
-#[test]
-fn test_smallint_array_elem_with_bare_literal_bitwise() {
-    // Bitwise/shift ops between a UInt8[] element and a bare literal stay byte-width.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val buf: UInt8[] = [255, 4, 8]
-print(toString(buf[0] & 0x0F))
-print(toString(buf[1] << 1))
-print(toString(buf[2] >> 1))
-"#);
-    assert_eq!(out, vec!["15", "8", "4"]);
 }
 
 #[test]
@@ -2431,19 +1963,6 @@ val needsInt = (n: Int32): Int32 => n + 1
 }
 
 #[test]
-fn test_bare_string_literal_still_string() {
-    // §25: a bare string-literal VALUE still infers to String, usable everywhere a String is.
-    let out = run(r#"import { print } from "std/io"
-val x = "foo"
-val y: String = x
-val use = (s: String): String => s
-print(use(x))
-print(y)
-"#);
-    assert_eq!(out, vec!["foo", "foo"]);
-}
-
-#[test]
 fn test_cross_module_generic_call_with_capturing_closure() {
     // Regression: an IMPORTED function that (a) calls a generic with a CONCRETE element type — so
     // the importer monomorphizes the import (e.g. `sort` → `sort$Object`) — AND (b) contains a
@@ -2481,23 +2000,6 @@ main()
     let output = run(&main);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(output, vec!["2"]);
-}
-
-#[test]
-fn test_map_callback_returns_curried_closure_full_apply() {
-    // PERFORMANCE.md § Combinator inlining and fusion: a `map` callback that RETURNS a closure (curried `i => () => i`) is a FULL
-    // application of the 1-arg callback, not under-application — the indirect-call path must CALL it
-    // (returning the thunk), not bundle it into a partial-application closure. Before the arg-count
-    // vs arity disambiguation it returned garbage (a pointer reinterpreted as the value).
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { map } from "std/iter"
-val thunks = map([5, 6, 7], i => () => i)
-print(toString(thunks[0]()))
-print(toString(thunks[1]()))
-print(toString(thunks[2]()))
-"#);
-    assert_eq!(out, vec!["5", "6", "7"]);
 }
 
 #[test]
@@ -2541,24 +2043,6 @@ fn test_index_sig_bare_record_hint_newline_separated() {
         "got raw 'expected RBrace' instead of the hint:\n{}",
         output
     );
-}
-
-#[test]
-fn test_sealed_captured_by_closure() {
-    // A sealed scalar record CAPTURED by a closure: the env owns it (retained on capture) and
-    // releases it via the sealed self-sized release on closure teardown — NOT lin_object_release
-    // (which would mis-walk the packed struct). ASan-gated in the asan CI job; here we check the
-    // functional result.
-    let out = run(r#"
-import { print } from "std/io"
-type Point = { "x": Int32, "y": Int32 }
-val makeGetter = (): Int32 =>
-  val p: Point = { "x": 3, "y": 4 }
-  val getX = (): Int32 => p["x"] + p["y"]
-  getX()
-print("${makeGetter()}")
-"#);
-    assert_eq!(out, vec!["7"]);
 }
 
 #[test]
@@ -2792,25 +2276,6 @@ main()
     assert_eq!(output, vec!["4"]);
 }
 
-// Capturing `.map` and `.reduce`: a captured `offset`/`base` is read inside the inlined body.
-#[test]
-fn test_capturing_map_and_reduce() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { map, reduce, for } from "std/iter"
-
-val main = () =>
-  val offset = 100
-  val shifted = [1, 2, 3].map(x => x + offset)
-  shifted.for(x => print(toString(x)))
-  val base = 1000
-  val total = [1, 2, 3].reduce(0, (acc, x) => acc + x + base)
-  print(toString(total))
-main()
-"#);
-    assert_eq!(output, vec!["101", "102", "103", "3006"]);
-}
-
 // A NON-LITERAL closure (a lambda bound to a `val` then passed by name) must take the UNCHANGED
 // boxed path — it is not a literal at the call site, so the inliner bails. Correct sum 15.
 #[test]
@@ -2852,30 +2317,6 @@ main()
     assert_eq!(output, vec!["4"]);
 }
 
-// ---------------------------------------------------------------------------
-// CL.4 LSS: stored capturing-lambda callbacks inlined at combinator call sites.
-// A lambda bound to a local `val` that captures an outer binding must be inlined by
-// `inlinable_local_fn` when passed to a combinator, not dispatched via the boxed-closure
-// indirect call. Regression gate: output must be correct (no UAF / double-free from RC).
-
-// `map` with a stored capturing lambda: val cb = (x) => x + offset; nums.map(cb).
-// The inlined body accesses `offset` directly via the enclosing function's slot, not via
-// an env pointer — equivalent to an inline lambda, zero per-element closure calls.
-#[test]
-fn test_cl4_lss_stored_capturing_lambda_map() {
-    let output = run(r#"import { print } from "std/io"
-import { map } from "std/iter"
-
-val processWithOffset = (nums: Int32[], offset: Int32): Int32[] =>
-  val addOffset = (x: Int32) => x + offset
-  nums.map(addOffset)
-
-val result = processWithOffset([10, 20, 30], 5)
-print(result)
-"#);
-    assert_eq!(output, vec!["[15, 25, 35]"]);
-}
-
 // `for` with a stored capturing lambda that mutates a captured var accumulator.
 #[test]
 fn test_cl4_lss_stored_capturing_lambda_for_var() {
@@ -2892,21 +2333,6 @@ val sumWithBase = (nums: Int32[], base: Int32): Int32 =>
 print(toString(sumWithBase([1, 2, 3, 4, 5], 100)))
 "#);
     assert_eq!(output, vec!["115"]);
-}
-
-// `filter` with a stored capturing predicate lambda.
-#[test]
-fn test_cl4_lss_stored_capturing_lambda_filter() {
-    let output = run(r#"import { print } from "std/io"
-import { filter } from "std/iter"
-
-val keepAbove = (nums: Int32[], threshold: Int32): Int32[] =>
-  val isAbove = (x: Int32) => x > threshold
-  nums.filter(isAbove)
-
-print(keepAbove([1, 5, 3, 8, 2, 7], 4))
-"#);
-    assert_eq!(output, vec!["[5, 8, 7]"]);
 }
 
 #[test]
@@ -2930,41 +2356,6 @@ val annotated: Int32 = m["b"] ?? 10
 print("${annotated * 2}")
 "#);
     assert_eq!(output, vec!["6", "100", "20"]);
-}
-
-#[test]
-fn test_coalesce_bare_null_left() {
-    // A bare `Null` left is allowed; the result is just the right operand's type/value.
-    let output = run(r#"import { print } from "std/io"
-val d = null ?? "fallback"
-print(d)
-"#);
-    assert_eq!(output, vec!["fallback"]);
-}
-
-// D3a regression: 4-cell matrix — all combinations of (direct/closure-captured param) ×
-// (inferred-literal arg / annotated-sealed arg) must produce the correct value.
-// The bug was: spec's inner closure `get` and the original's inner closure `get` shared the same
-// LLVM symbol, causing the original's closure to run the spec's sealed-offset body → garbage.
-#[test]
-fn test_d3a_closure_captured_param_inferred_literal_matrix() {
-    let out = run(r#"import { print } from "std/io"
-type Sealed = { "n": Int32, "extra": String }
-val direct = (r: { "n": Int32 }): Int32 => r["n"]
-val direct2 = (r: { "n": Int32 }): Int32 => r["n"]
-val viaClosure = (r: { "n": Int32 }): Int32 =>
-  val get = () => r["n"]
-  get()
-val main = () =>
-  val jLit = { "n": 7, "extra": "e" }
-  val sLit: Sealed = { "n": 7, "extra": "e" }
-  print("case1=${direct(jLit)}")
-  print("case2=${direct2(sLit)}")
-  print("case3=${viaClosure(sLit)}")
-  print("case4=${viaClosure(jLit)}")
-main()
-"#);
-    assert_eq!(out, vec!["case1=7", "case2=7", "case3=7", "case4=7"]);
 }
 
 // D3b: stored closure — wide arg projected at call boundary → extras dropped, mutation severed.
@@ -3135,19 +2526,6 @@ val g = f
     assert!(err.contains("cannot be used as a value"), "got: {err}");
 }
 
-#[test]
-fn test_overload_partial_application() {
-    // Partial application of an overloaded function selects on the supplied prefix.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val h = (a: Int32, b: Int32): Int32 => a + b
-val h = (a: String, b: String): String => "${a}${b}"
-val add5 = h(5,)
-print(toString(add5(3)))
-"#);
-    assert_eq!(out, vec!["8"]);
-}
-
 /// #931: a callback returning a scalar where an array is expected must say what was expected
 /// (not end in an empty "the return type doesn't match:"), show the alias by name, and hint at
 /// `map` for flatMap.
@@ -3174,28 +2552,6 @@ val r = ps.flatMap((p: P) => 1)
         output.contains("flatMap's callback must return an array; use map to return a single value"),
         "missing flatMap hint, got:\n{output}"
     );
-}
-
-// ── Function-as-AnyVal rejection: integration tests (ADR-009) ────────────────────────────────────
-//
-// These tests verify that the stdlib signatures repaired by the function-into-`AnyVal` rejection (ADR-009) still compile and
-// run correctly after the signature tightening, and that the Function-vs-AnyVal guard fires at the
-// call site when a bare function is passed where only data is valid.
-
-/// `iter` with proper function params compiles and runs (stdlib/iter.lin signature fix).
-#[test]
-fn test_iter_with_typed_closures_compiles_and_runs() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { iter, for } from "std/iter"
-import { push } from "std/array"
-
-val it = iter(() => 0, i => i < 5, i => i + 1, i => i * 2)
-val result: Int32[] = []
-it.for(x => push(result, x))
-print(toString(result))
-"#);
-    assert_eq!(output, vec!["[0, 2, 4, 6, 8]"]);
 }
 
 // ADR-012 amendment: an empty `{}` seed takes its type from an explicitly-annotated lambda
@@ -3241,66 +2597,6 @@ print(ints[2])
     assert_eq!(output, vec![r#"["a!", "b!", "b!"]"#, "3", "6"]);
 }
 
-// ADR-012 amendment: an empty `[]` into a receiver-polymorphic generic `T[]` param next to a
-// scalar-annotated callback must bind `T` from the annotation (it used to stay unbound and crash
-// codegen / emit mismatched LLVM calls).
-#[test]
-fn test_empty_array_receiver_typed_from_scalar_callback_annotation() {
-    let output = run(r#"import { print } from "std/io"
-import { map, reduce, filter } from "std/iter"
-import { length } from "std/array"
-val a = map([], (x: Int64) => x * 2)
-print(length(a))
-val b = reduce([], 7, (acc: Int64, x: Int64) => acc + x)
-print(b)
-val c = filter([], (x: Int64) => x > 1)
-print(length(c))
-val d = [].map((x: Float64) => x * 1.5)
-print(length(d))
-"#);
-    assert_eq!(output, vec!["0", "7", "0", "0"]);
-}
-
-// ADR-012 amendment: a `[]` typed at a sibling's width (`UInt8`) before the callback rebinds `T`
-// to `Int64` must end up with the callee's `Int64[]` representation (pushing a wide value back
-// in the caller reads it intact).
-#[test]
-fn test_empty_array_arg_width_follows_callback_rebinding() {
-    let output = run(r#"import { print } from "std/io"
-import { push } from "std/array"
-val f = <T>(arr: T[], item: T, g: (T) => Boolean): T[] =>
-  arr.push(item)
-  arr.push(item)
-  arr
-val u: UInt8 = 200
-val r = f([], u, (x: Int64) => x > 1)
-val big: Int64 = 5000000000
-r.push(big)
-print(r)
-print(r[2])
-"#);
-    assert_eq!(output, vec!["[200, 200, 5000000000]", "5000000000"]);
-}
-
-// A tuple literal with an unannotated lambda element pushed onto a tuple-array accumulator, and
-// an `Int32`-inferred literal flowing into an `Int64[]` union arm, both read back correctly.
-#[test]
-fn test_tuple_lambda_element_and_wide_union_array_arm() {
-    let output = run(r#"import { print } from "std/io"
-import { push } from "std/array"
-import { for } from "std/iter"
-type I64s = Int64[]
-val handlers: [String, (Int32) => Int32][] = []
-handlers.push(["click", (e) => e + 1])
-print(handlers[0][1](41))
-val show = (b: Int64[]) => b.for(x => print(x * 1000000000))
-val k = <T>(a: T, b: [Int64, Int64] | Int64[]): Null =>
-  if b is I64s then show(b) else print("tuple")
-k(1, [1, 5])
-"#);
-    assert_eq!(output, vec!["42", "1000000000", "5000000000"]);
-}
-
 // ADR-012 amendment: with no annotation anywhere, the hint does not fire and behaviour is
 // unchanged. An empty `{}` seed keeps its bottom-up empty-record typing — it is NOT a
 // `{ String: Int32 }` map, so a map-style body still fails to check — and an un-annotated `[]`
@@ -3334,61 +2630,6 @@ print(out)
     assert_eq!(output, vec!["{}", r#"["a"]"#]);
 }
 
-// ---------------------------------------------------------------------------
-// Destructuring lambda parameters (ADR-002) — bare + parenthesized, array + object.
-// ---------------------------------------------------------------------------
-
-/// Bare array-destructuring lambda in argument position: `[a, b] => …` binds `a`,`b`.
-#[test]
-fn test_destructure_lambda_bare_array() {
-    let output = run(r#"import { print } from "std/io"
-import { for } from "std/iter"
-
-val pairs: Int32[][] = [[1, 2], [3, 4]]
-pairs.for([a, b] => print(a + b))
-"#);
-    assert_eq!(output, vec!["3", "7"]);
-}
-
-/// Parenthesized array-destructuring lambda: `([a, b]) => …` binds and runs.
-#[test]
-fn test_destructure_lambda_paren_array() {
-    let output = run(r#"import { print } from "std/io"
-import { for } from "std/iter"
-
-val pairs: Int32[][] = [[1, 2], [3, 4]]
-pairs.for(([a, b]) => print(a * b))
-"#);
-    assert_eq!(output, vec!["2", "12"]);
-}
-
-/// Object-destructuring lambda, both bare and parenthesized.
-#[test]
-fn test_destructure_lambda_object_both_forms() {
-    let output = run(r#"import { print } from "std/io"
-import { for } from "std/iter"
-
-type P = { "name": String, "age": Int32 }
-val items: P[] = [{ "name": "ann", "age": 30 }, { "name": "bob", "age": 40 }]
-items.for(({ name, age }) => print(name))
-items.for({ name, age } => print(age))
-"#);
-    assert_eq!(output, vec!["ann", "bob", "30", "40"]);
-}
-
-/// Multi-param lambdas mixing an ordinary param and a destructuring param, both orders.
-#[test]
-fn test_destructure_lambda_multi_param_mixed() {
-    let output = run(r#"import { print } from "std/io"
-
-val f = (x: Int32, [a, b]: Int32[]) => print(x + a + b)
-f(1, [2, 3])
-val g = ([a, b]: Int32[], y: Int32) => print(a + b + y)
-g([10, 20], 5)
-"#);
-    assert_eq!(output, vec!["6", "35"]);
-}
-
 /// Nested array-destructuring param `([a, [b, c]]) => …`.
 #[test]
 fn test_destructure_lambda_nested_array() {
@@ -3411,20 +2652,6 @@ f([10, 1, 2, 3])
 "#);
     // a = 10, rest = [1,2,3] → 10 + 3 = 13
     assert_eq!(output, vec!["13"]);
-}
-
-/// Map-entries-style motivating case: a `[K, V][]` iterated by a destructuring lambda,
-/// both bare and parenthesized — binds `routeId`,`stopP`.
-#[test]
-fn test_destructure_lambda_entries_motivating() {
-    let output = run(r#"import { print } from "std/io"
-import { for } from "std/iter"
-
-val entries: Int32[][] = [[10, 100], [20, 200]]
-entries.for([routeId, stopP] => print(routeId + stopP))
-entries.for(([routeId, stopP]) => print(routeId * stopP))
-"#);
-    assert_eq!(output, vec!["110", "220", "1000", "4000"]);
 }
 
 /// Negative: an array LITERAL argument (no trailing `=>`) must still parse as a literal, not be
@@ -3480,28 +2707,6 @@ val result = [1, 2, 3].map(x => x * 2).filter(x => x > 2)
         "expected sibling-lambda param reuse to be accepted, but it failed:\n{}",
         output
     );
-}
-
-/// Bug B: a `.for` loop capturing an outer array while calling a function that runs its OWN `.for`
-/// used to lose pushes to the captured array. All pushes must now be retained.
-#[test]
-fn test_captured_array_nested_for_regression() {
-    let output = run(r#"import { print } from "std/io"
-import { for, range } from "std/iter"
-import { push, length } from "std/array"
-import { toString } from "std/string"
-val fill = (dst: String[]): Null =>
-  range(0, 2).for(j => push(dst, "f"))
-val rows: String[] = []
-range(0, 4).for(i =>
-  val tmp: String[] = []
-  fill(tmp)
-  push(rows, "row-${length(tmp)}")
-)
-print(toString(length(rows)))
-print(rows[3])
-"#);
-    assert_eq!(output, vec!["4", "row-2"]);
 }
 
 // ── TypeScript-style utility types (Partial/Required/Pick/Omit/NonNullable/Exclude/
@@ -3600,135 +2805,6 @@ print(h({{ "k": "b", "w": 2 }}))
 print(h({{ "k": "c", "s": "z" }}))
 "#));
     assert_eq!(output, vec!["0", "1", "2", "6", "B", "C"]);
-}
-
-#[test]
-fn test_inner_fn_capture_sibling_out_of_order() {
-    // Regression: a block-local function (processZip) that captures sibling functions (addLink,
-    // addCalendar) defined textually LATER in the same block caused a misaligned-pointer crash at
-    // lin_rc_retain. The type checker forward-declares all inner fns so they can reference each
-    // other, but IR lowering was sequential: when processZip was lowered, addLink's closure value
-    // was not yet in builder.slots. The capture loop fell back to alloc_temp (uninitialised), which
-    // codegen's filter_map silently dropped — the env was allocated for 1 capture but the capdesc
-    // said 3, so the function body read heap garbage through offsets 16 and 24, hitting
-    // lin_rc_retain(0x41) → SIGBUS. Fix: lower_block_stmts topo-sorts inner fn stmts so that
-    // dependencies are lowered before their capturers.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { push } from "std/array"
-
-val outer = () =>
-  val result: Int32[] = []
-
-  val dispatch = (tag: String) =>
-    if tag == "a" then addA()
-    else if tag == "b" then addB()
-    else addC()
-
-  val addA = () =>
-    result.push(1)
-
-  val addB = () =>
-    result.push(2)
-
-  val addC = () =>
-    result.push(3)
-
-  dispatch("a")
-  dispatch("b")
-  dispatch("c")
-  dispatch("a")
-  "${toString(result[0])},${toString(result[1])},${toString(result[2])},${toString(result[3])}"
-
-print(outer())
-"#);
-    assert_eq!(output, vec!["1,2,3,1"]);
-}
-
-#[test]
-fn test_bare_fn_combinator_callbacks() {
-    // Path-8-B devirtualization: a BARE statically-known fn passed to map/filter/for is called
-    // directly per element (no heap closure + boxed indirect dispatch). Covers a LOCAL fn val
-    // (Direct target) and an IMPORTED fn (Named target), plus a heap (String) element through map.
-    let output = run(r#"import { print } from "std/io"
-import { toString, toUpper } from "std/string"
-import { map, filter, for, reduce } from "std/iter"
-
-val square = (x: Int64): Int64 => x * x
-val isEven = (x: Int64): Boolean => x % 2 == 0
-
-val sq = [1, 2, 3, 4].map(square)
-sq.for(x => print(toString(x)))
-
-val ev = [1, 2, 3, 4, 5, 6].filter(isEven)
-ev.for(x => print(toString(x)))
-
-// imported bare fn (Named target) over heap String elements
-val up = ["ab", "cd"].map(toUpper)
-up.for(s => print(s))
-"#);
-    assert_eq!(output, vec!["1", "4", "9", "16", "2", "4", "6", "AB", "CD"]);
-}
-
-#[test]
-fn test_sumunion_map_callback_return_segfault() {
-    // Regression: a function returning a sum-eligible union used as a `.map()` callback
-    // previously segfaulted. Root cause: the Push intrinsic's lin_push_dyn path treated
-    // sum-type union elements as already-boxed TaggedVal* (via is_union_type check), but a
-    // sum-type function returns a raw *SumNode — not a TaggedVal*. Passing the raw *SumNode
-    // to lin_push_dyn caused garbage tag reads → SIGSEGV.
-    // Fix: intrinsics.rs Push now boxes sum-type elements (materializes *SumNode → LinMap →
-    // TaggedVal*) before lin_push_dyn, then releases the fresh box. The SumNode itself is
-    // released by the IR's scope-exit Release (ContainerInsert::Nothing leaves it owned).
-    let output = run(r#"import { print } from "std/io"
-import { map, for } from "std/iter"
-type Rec = { "name": String, "score": Int32 }
-type Success = { "type": "success", "value": Rec }
-type Failure = { "type": "failure", "error": String }
-type Parsed = Success | Failure
-val mk = (s: String): Parsed =>
-  if s == "" then { "type": "failure", "error": "e" }
-  else { "type": "success", "value": { "name": s, "score": 1 } }
-["a", ""].map(mk).for(r => print(r["type"]))
-"#);
-    assert_eq!(output, vec!["success", "failure"]);
-}
-
-#[test]
-fn test_flat_nullable_closure() {
-    // A flat nullable call result captured by a closure.
-    let out = run(r##"import { print } from "std/io"
-import { range, for, map } from "std/iter"
-import { push, length } from "std/array"
-import { toString } from "std/string"
-
-val pick = (i: Int32): Int32 | Null => if i % 3 == 0 then null else i * 100000
-
-val f = (n: Int32): () => Int32 =>
-  val x = pick(n)
-  () => if x is Int32 then x else -1
-print(toString(f(4)()))
-print(toString(f(3)()))
-"##);
-    assert_eq!(out, vec!["400000", "-1"]);
-}
-
-// ── Implicit numeric widening at return / call / literal positions ──────────────────────────────
-
-#[test]
-fn test_lambda_return_widens_unsigned_to_expected_int32() {
-    // A sort comparator whose body is `UInt8` arithmetic flows into the callback's declared
-    // `Int32` return. The lambda return used to skip the int-width coercion, so codegen boxed an
-    // `i8` as `lin_box_int32(i8)` (invalid LLVM). Since ADR-019 `y - x` is computed in `Int32`
-    // (contextual widening), so both sorts give the intended descending order.
-    let output = run(r#"import { print } from "std/io"
-import { sort } from "std/array"
-val toWide = (v: UInt8): Int32 => v
-val pairs: [Int32, UInt8][] = [[1, 5], [2, 9], [3, 1]]
-print(pairs.sort(([a, x], [b, y]) => y - x))
-print(pairs.sort(([a, x], [b, y]) => toWide(y) - toWide(x)))
-"#);
-    assert_eq!(output, vec!["[[2, 9], [1, 5], [3, 1]]", "[[2, 9], [1, 5], [3, 1]]"]);
 }
 
 #[test]
@@ -4293,27 +3369,6 @@ print(toString(run(1)))
     if let Some(out) = run_asan_case_lib(main, Some(lib), true, false) {
         assert_eq!(out, want, "ASan");
     }
-}
-
-// ADR-010: callbacks keep their literal tails through a block, `??` and an array literal when
-// the expected return mentions a literal type; other tails infer as before.
-#[test]
-fn test_callback_literal_tail_shapes() {
-    let out = run(r#"
-import { print } from "std/io"
-import { map } from "std/iter"
-type Side = "l" | "r"
-val a: Side[] = [1, 2].map(n =>
-  val big = n > 1
-  if big then "r" else "l"
-)
-val b: Side[][] = [1].map(n => ["l", "r"])
-val c: (Side | Null)[] = ["x"].map(s => null)
-print(a)
-print(b)
-print(c)
-"#);
-    assert_eq!(out, vec!["[\"l\", \"r\"]", "[[\"l\", \"r\"]]", "[null]"]);
 }
 
 /// #399 / #397 review: a partial application (`f(x,)`) outlives the call that built it, so it must OWN what it was
@@ -4960,28 +4015,6 @@ range(0, {k}).for(i =>
     assert_looped_program_sound(&prog, &expected, "narrowed_capture_737");
 }
 
-/// #692 review: an un-annotated reduce callback whose body is not a variant record of the accumulator sum
-/// (a generic call, an `AnyVal` read, another variant) is left alone.
-#[test]
-fn test_reduce_callback_with_generic_or_anyval_body_keeps_its_own_return_type() {
-    let out = run(r##"import { print } from "std/io"
-import { toString } from "std/string"
-import { range, reduce } from "std/iter"
-type Nil = { "k": "nil" }
-type Cons = { "k": "cons", "v": Int64, "rest": L }
-type L = Nil | Cons
-val pick = <T>(x: T, i: Int32): T => x
-val nil: L = { "k": "nil" }
-val viaGeneric: L = range(0, 5).reduce(nil, (a, i) => pick(a, i))
-val viaAnyVal: L = range(0, 5).reduce(nil, (a: L, i: Int32): L => if i > 100 then { "k": "nil" } else a)
-val grown: L = range(0, 5).reduce(nil, (a, i) => { "k": "cons", "v": i, "rest": a })
-print(toString(viaGeneric["k"]))
-print(toString(viaAnyVal["k"]))
-print(toString(grown["v"]))
-"##);
-    assert_eq!(out, vec!["nil", "nil", "4"]);
-}
-
 /// #809: a `match` on a captured-cell `var` of a recursive sum whose variant has an `L | Null` child
 /// narrows the cell's node to the variant record. The conversion materialises the node into a fresh map
 /// (a fresh reference, like the other sum-to-record narrowings); the ownership pass modelled it as an
@@ -5110,4 +4143,753 @@ fn test_stray_bracket_in_lambda_params_is_parse_error() {
         err
     );
     assert!(!err.contains("expected a function with 2 parameters"), "arity error leaked: {}", err);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_closures_1() {
+    run_cases(&[
+        ("test_functions_and_partial_application", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val add = (a: Int32, b: Int32): Int32 => a + b
+val addTen = add(10,)
+print(toString(addTen(5)))
+print(toString(add(3, 4)))
+"####, &["15", "7"]),
+        // Regression: an Array (or any heap value) passed as an argument to an INDIRECT call
+        // through a closure value must be boxed to AnyVal to match the closure's `AnyVal` parameter,
+        // exactly as the named/imported call paths do. Previously the indirect-call lowering passed
+        // the raw `LinArray*` instead of a boxed `TaggedVal*`, so the callee read its tag/payload
+        // from garbage and mutations through it were silently lost (the array stayed empty).
+        ("test_array_passed_to_closure_value_mutates", r####"import { print } from "std/io"
+import { push, length } from "std/array"
+import { toString } from "std/string"
+
+val acc: Int32[] = []
+val f = (a: Int32[]) => push(a, 1)
+f(acc)
+f(acc)
+print(toString(length(acc)))
+"####, &["2"]),
+        // Regression: a bare (named) combinator callback whose numeric param is WIDER than the source
+        // array's element type. The bare-fn eta-expansion routes this through the inline loop; without a
+        // width coercion at the element bind (and at the flat-result push) it emitted invalid LLVM
+        // (`shl i32 %x, i64 1` / i32-into-i64 flat-push). Covers map (Int32→Int64, Int32→Float64) and a
+        // widening filter predicate. The same-width and lambda forms already worked.
+        ("test_combinator_bare_fn_widening_callback", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter } from "std/iter"
+
+val widenMul = (x: Int64) => x * 2
+print(toString([1, 2, 3].map(widenMul)))
+
+val toFloat = (x: Int32) => x * 1.5
+print(toString([1, 2, 3].map(toFloat)))
+
+val widenPred = (x: Int64) => x > 1
+print(toString([1, 2, 3].filter(widenPred)))
+"####, &["[2, 4, 6]", "[1.5, 3.0, 4.5]", "[2, 3]"]),
+        ("test_multi_param_lambda", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { reduce } from "std/iter"
+
+val total = [1, 2, 3].reduce(0, (sum, x) => sum + x)
+print(toString(total))
+"####, &["6"]),
+        ("test_partial_application_chain", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val add3 = (a: Int32, b: Int32, c: Int32): Int32 => a + b + c
+val step1 = add3(1,)
+val step2 = step1(2,)
+val result = step2(3)
+print(toString(result))
+"####, &["6"]),
+        // Regression: partial application of a generic function crashed codegen (panicked in
+        // intrinsics.rs or emitted an invalid ZExt). The monomorphizer was overwriting the Call's
+        // result_type with the callee's concrete return type instead of preserving the
+        // partial-application closure type.
+        ("test_partial_application_of_local_generic_function", r####"import { print } from "std/io"
+
+val second = <T>(a: T, b: T): T => b
+val g = second(1u32,)
+print("${g(7u32)}")
+"####, &["7"]),
+        // Regression (PERFORMANCE.md § Closure captures owning captures): a `map` callback that RETURNS a closure capturing
+        // the callback parameter. The returned thunks ESCAPE into the result array; each must own
+        // its captured value (the element box), not borrow a per-iteration box that is freed and
+        // reused. Before the owning-capture fix, calling a thunk returned garbage (`[[object]…]`)
+        // because the captured value pointed at freed-then-reused memory.
+        ("test_map_returns_capturing_closures", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+
+val thunks = map([5, 6, 7], i => () => i)
+print(toString(thunks[0]()))
+print(toString(thunks[1]()))
+print(toString(thunks[2]()))
+"####, &["5", "6", "7"]),
+        // A capturing closure over a String that ESCAPES its creating scope: `makeGreeter` returns a
+        // thunk capturing the `name` parameter, and the returned thunk outlives `makeGreeter`'s
+        // frame. The env must OWN the captured string (retain on capture / release on free) so it
+        // stays alive after the call returns.
+        ("test_closure_captures_string_escapes", r####"import { print } from "std/io"
+
+val makeGreeter = (name: String) => () => "hi ${name}"
+val g0 = makeGreeter("alice")
+val g1 = makeGreeter("bob")
+print(g0())
+print(g1())
+print(g0())
+"####, &["hi alice", "hi bob", "hi alice"]),
+        ("test_multi_statement_lambda_in_parens", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { for } from "std/iter"
+
+val data = [1, 2, 3]
+data.for(x =>
+  val doubled = x * 2
+  print(toString(doubled))
+)
+"####, &["2", "4", "6"]),
+        // A `match` expression inside a parenthesised lambda body must parse: ADR-001 suppresses the
+        // Indent/Dedent that the top-level arm-block relies on, so the parser falls back to the offside
+        // rule (arms line up at one column). Single-expression arm bodies. Regression for the
+        // "unexpected token Arrow" bug.
+        ("test_match_in_inline_lambda", r####"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+range(0, 3).for(i =>
+  val label = match i
+    is 0 => "zero"
+    is 1 => "one"
+    else => "many"
+  print(label)
+)
+"####, &["zero", "one", "many"]),
+        // A multi-statement arm body inside a parenthesised match keeps ALL its statements (offside
+        // floor = the arm column), while the NEXT arm (aligned at the same column) terminates the body.
+        ("test_multi_statement_match_arm_in_inline_lambda", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+range(0, 3).for(i =>
+  val r = match i
+    is 0 =>
+      val a = 1
+      val b = 2
+      a + b
+    is 1 =>
+      val x = 10
+      x + 5
+    else => 99
+  print(toString(r))
+)
+"####, &["3", "15", "99"]),
+        // A parenthesised `match (x is T)` scrutinee inside an inline lambda still parses its inner `is`
+        // type-test: the delimited group resets the scrutinee's is/has suppression. Guards against the
+        // fix over-suppressing `is`/`has`.
+        ("test_match_paren_is_scrutinee_in_inline_lambda", r####"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+range(0, 2).for(i =>
+  val tagged = match (i is Int32)
+    is true => "is-int"
+    else => "no"
+  print(tagged)
+)
+"####, &["is-int", "is-int"]),
+        // A dot-chain split across newlines inside a parenthesised lambda body must parse as ONE
+        // expression (ADR-001). The offside guard only runs BETWEEN statements, never within a single
+        // `parse_expr()`, so continuation lines of one expression are never split.
+        ("test_dot_chain_across_newlines_in_inline_lambda", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, filter } from "std/iter"
+
+val run = (): Null =>
+  range(0, 5)
+    .map(x => x * 2)
+    .filter(x => x > 2)
+    .for(x =>
+      print(toString(x))
+    )
+run()
+"####, &["4", "6", "8"]),
+        // The dual of the soundness reject: with a same-typed default supplied, `at(arr, i, 0)` over
+        // an `Int32[]` collapses `Int32 | Int32` to bare `Int32`, so `val x: Int32 = …` MUST pass and
+        // run. In-bounds reads the element; out-of-bounds yields the default.
+        ("test_at_with_matching_default_is_bare_t", r####"import { at } from "std/array"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+val ints: Int32[] = [1, 2, 3]
+val present: Int32 = ints.at(1, 0)
+val fallback: Int32 = ints.at(9, 0)
+print(toString(present))
+print(toString(fallback))
+"####, &["2", "0"]),
+        // Bitwise/shift ops between a UInt8[] element and a bare literal stay byte-width.
+        ("test_smallint_array_elem_with_bare_literal_bitwise", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val buf: UInt8[] = [255, 4, 8]
+print(toString(buf[0] & 0x0F))
+print(toString(buf[1] << 1))
+print(toString(buf[2] >> 1))
+"####, &["15", "8", "4"]),
+        // A sealed scalar record CAPTURED by a closure: the env owns it (retained on capture) and
+        // releases it via the sealed self-sized release on closure teardown — NOT lin_object_release
+        // (which would mis-walk the packed struct). ASan-gated in the asan CI job; here we check the
+        // functional result.
+        ("test_sealed_captured_by_closure", r####"
+import { print } from "std/io"
+type Point = { "x": Int32, "y": Int32 }
+val makeGetter = (): Int32 =>
+  val p: Point = { "x": 3, "y": 4 }
+  val getX = (): Int32 => p["x"] + p["y"]
+  getX()
+print("${makeGetter()}")
+"####, &["7"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_closures_2() {
+    run_cases(&[
+        ("test_dot_partial_application", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val add = (a: Int32, b: Int32): Int32 => a + b
+val addFive = 5.add
+print(toString(addFive(3)))
+"####, &["8"]),
+        // Regression: partial application of a generic stdlib function (`push`) bound to a val
+        // and passed to a combinator crashed with "ZExt only operates on integer".
+        ("test_partial_application_of_generic_stdlib_function_bound_to_val", r####"import { push, length } from "std/array"
+import { for } from "std/iter"
+import { print } from "std/io"
+
+val src: UInt32[] = [1u32, 2u32, 3u32]
+val acc: UInt32[] = []
+val f = push(acc,)
+src.for(f)
+print("${acc.length()}")
+"####, &["3"]),
+        ("test_bare_expr_side_effects_in_inline_lambda", r####"import { print } from "std/io"
+import { for } from "std/iter"
+
+val data = [1, 2, 3]
+data.for(x =>
+  print("a")
+  print("b")
+)
+"####, &["a", "b", "a", "b", "a", "b"]),
+        ("test_bare_expr_side_effects_top_level_func", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val myFunc = () =>
+  print("first")
+  print("second")
+  42
+
+val result = myFunc()
+print(toString(result))
+"####, &["first", "second", "42"]),
+        ("test_typed_closure_string_returning_capturing_closure", r####"import { print } from "std/io"
+val makeGreeter = (name: String) => () => "hi ${name}"
+val g0 = makeGreeter("alice")
+val g1 = makeGreeter("bob")
+print(g0())
+print(g1())
+"####, &["hi alice", "hi bob"]),
+        // Regression: a bare integer literal larger than the default Int32 range, with no wider
+        // context, used to SILENTLY TRUNCATE to its low 32 bits (1705314600000 -> 212583488).
+        // It must now default to the smallest type that PRESERVES the value (Int64 here), so the
+        // full value survives — no truncation, and no annotation required.
+        ("test_bare_literal_overflowing_int32_preserved", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val c = 1705314600000
+print(toString(c))
+val big = 3000000000   // > Int32 max, fits Int64
+print(toString(big))
+"####, &["1705314600000", "3000000000"]),
+        // PERFORMANCE.md § Combinator inlining and fusion: a `map` callback that RETURNS a closure (curried `i => () => i`) is a FULL
+        // application of the 1-arg callback, not under-application — the indirect-call path must CALL it
+        // (returning the thunk), not bundle it into a partial-application closure. Before the arg-count
+        // vs arity disambiguation it returned garbage (a pointer reinterpreted as the value).
+        ("test_map_callback_returns_curried_closure_full_apply", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+val thunks = map([5, 6, 7], i => () => i)
+print(toString(thunks[0]()))
+print(toString(thunks[1]()))
+print(toString(thunks[2]()))
+"####, &["5", "6", "7"]),
+        // `filter` with a stored capturing predicate lambda.
+        ("test_cl4_lss_stored_capturing_lambda_filter", r####"import { print } from "std/io"
+import { filter } from "std/iter"
+
+val keepAbove = (nums: Int32[], threshold: Int32): Int32[] =>
+  val isAbove = (x: Int32) => x > threshold
+  nums.filter(isAbove)
+
+print(keepAbove([1, 5, 3, 8, 2, 7], 4))
+"####, &["[5, 8, 7]"]),
+        // A bare `Null` left is allowed; the result is just the right operand's type/value.
+        ("test_coalesce_bare_null_left", r####"import { print } from "std/io"
+val d = null ?? "fallback"
+print(d)
+"####, &["fallback"]),
+        // D3a regression: 4-cell matrix — all combinations of (direct/closure-captured param) ×
+        // (inferred-literal arg / annotated-sealed arg) must produce the correct value.
+        // The bug was: spec's inner closure `get` and the original's inner closure `get` shared the same
+        // LLVM symbol, causing the original's closure to run the spec's sealed-offset body → garbage.
+        ("test_d3a_closure_captured_param_inferred_literal_matrix", r####"import { print } from "std/io"
+type Sealed = { "n": Int32, "extra": String }
+val direct = (r: { "n": Int32 }): Int32 => r["n"]
+val direct2 = (r: { "n": Int32 }): Int32 => r["n"]
+val viaClosure = (r: { "n": Int32 }): Int32 =>
+  val get = () => r["n"]
+  get()
+val main = () =>
+  val jLit = { "n": 7, "extra": "e" }
+  val sLit: Sealed = { "n": 7, "extra": "e" }
+  print("case1=${direct(jLit)}")
+  print("case2=${direct2(sLit)}")
+  print("case3=${viaClosure(sLit)}")
+  print("case4=${viaClosure(jLit)}")
+main()
+"####, &["case1=7", "case2=7", "case3=7", "case4=7"]),
+        // Partial application of an overloaded function selects on the supplied prefix.
+        ("test_overload_partial_application", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val h = (a: Int32, b: Int32): Int32 => a + b
+val h = (a: String, b: String): String => "${a}${b}"
+val add5 = h(5,)
+print(toString(add5(3)))
+"####, &["8"]),
+        // A tuple literal with an unannotated lambda element pushed onto a tuple-array accumulator, and
+        // an `Int32`-inferred literal flowing into an `Int64[]` union arm, both read back correctly.
+        ("test_tuple_lambda_element_and_wide_union_array_arm", r####"import { print } from "std/io"
+import { push } from "std/array"
+import { for } from "std/iter"
+type I64s = Int64[]
+val handlers: [String, (Int32) => Int32][] = []
+handlers.push(["click", (e) => e + 1])
+print(handlers[0][1](41))
+val show = (b: Int64[]) => b.for(x => print(x * 1000000000))
+val k = <T>(a: T, b: [Int64, Int64] | Int64[]): Null =>
+  if b is I64s then show(b) else print("tuple")
+k(1, [1, 5])
+"####, &["42", "1000000000", "5000000000"]),
+        // ---------------------------------------------------------------------------
+        // Destructuring lambda parameters (ADR-002) — bare + parenthesized, array + object.
+        // ---------------------------------------------------------------------------
+        // Bare array-destructuring lambda in argument position: `[a, b] => …` binds `a`,`b`.
+        ("test_destructure_lambda_bare_array", r####"import { print } from "std/io"
+import { for } from "std/iter"
+
+val pairs: Int32[][] = [[1, 2], [3, 4]]
+pairs.for([a, b] => print(a + b))
+"####, &["3", "7"]),
+        // Object-destructuring lambda, both bare and parenthesized.
+        ("test_destructure_lambda_object_both_forms", r####"import { print } from "std/io"
+import { for } from "std/iter"
+
+type P = { "name": String, "age": Int32 }
+val items: P[] = [{ "name": "ann", "age": 30 }, { "name": "bob", "age": 40 }]
+items.for(({ name, age }) => print(name))
+items.for({ name, age } => print(age))
+"####, &["ann", "bob", "30", "40"]),
+        // Map-entries-style motivating case: a `[K, V][]` iterated by a destructuring lambda,
+        // both bare and parenthesized — binds `routeId`,`stopP`.
+        ("test_destructure_lambda_entries_motivating", r####"import { print } from "std/io"
+import { for } from "std/iter"
+
+val entries: Int32[][] = [[10, 100], [20, 200]]
+entries.for([routeId, stopP] => print(routeId + stopP))
+entries.for(([routeId, stopP]) => print(routeId * stopP))
+"####, &["110", "220", "1000", "4000"]),
+        // Path-8-B devirtualization: a BARE statically-known fn passed to map/filter/for is called
+        // directly per element (no heap closure + boxed indirect dispatch). Covers a LOCAL fn val
+        // (Direct target) and an IMPORTED fn (Named target), plus a heap (String) element through map.
+        ("test_bare_fn_combinator_callbacks", r####"import { print } from "std/io"
+import { toString, toUpper } from "std/string"
+import { map, filter, for, reduce } from "std/iter"
+
+val square = (x: Int64): Int64 => x * x
+val isEven = (x: Int64): Boolean => x % 2 == 0
+
+val sq = [1, 2, 3, 4].map(square)
+sq.for(x => print(toString(x)))
+
+val ev = [1, 2, 3, 4, 5, 6].filter(isEven)
+ev.for(x => print(toString(x)))
+
+// imported bare fn (Named target) over heap String elements
+val up = ["ab", "cd"].map(toUpper)
+up.for(s => print(s))
+"####, &["1", "4", "9", "16", "2", "4", "6", "AB", "CD"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_closures_3() {
+    run_cases(&[
+        // Regression: partial application of a generic stdlib function directly in argument
+        // position (`src.for(push(acc,))`) also crashed with the same monomorphizer bug.
+        ("test_partial_application_of_generic_stdlib_function_inline", r####"import { push, length } from "std/array"
+import { for } from "std/iter"
+import { print } from "std/io"
+
+val src: UInt32[] = [1u32, 2u32, 3u32]
+val acc: UInt32[] = []
+src.for(push(acc,))
+print("${acc.length()}")
+"####, &["3"]),
+        ("test_lifted_lambda_in_generic_body_has_no_unresolved_type_variable", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+val applyN = (f: (Int64) => Int64, n: Int64, x: Int64): Int64 => if n <= 0 then x else applyN(f, n - 1, f(x))
+val g = <T>(x: T): Int64 =>
+  applyN((v: Int64): Int64 =>
+    val e: T[] = []
+    v + e.length(), 3, 1)
+print(toString(g(5)))
+print(toString(g("s")))
+"####, &["1", "1"]),
+        ("test_nongeneric_hof_partial_application_is_untouched", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+val dec = (v: Int64): Int64 => v - 1
+val ap = (f: (Int64) => Int64, x: Int64): Int64 => f(x)
+val p = ap(dec,)
+print(toString(p(3)))
+print(toString(ap(dec, 10)))
+range(0, 1).for(i => print(toString(i)))
+"####, &["2", "9", "0"]),
+        ("test_forward_reference_in_closure", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { for } from "std/iter"
+
+val process = (items: Int32[]): Int32[] =>
+  items.map(x => transform(x))
+
+val transform = (x: Int32): Int32 => x * 10
+
+val result = process([1, 2, 3])
+result.for(x => print(toString(x)))
+"####, &["10", "20", "30"]),
+        // A small-int value combined with a bare integer literal must keep the small-int width:
+        // the literal adopts the operand's type (spec §21) so no spurious widening crashes codegen
+        // and the arithmetic result is correct.
+        ("test_smallint_value_with_bare_literal_arith", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: UInt8 = 250
+print(toString(a + 5))
+val header: UInt8 = 0x67
+print(toString(header & 0x1F))
+"####, &["255", "7"]),
+        // Bug B: a `.for` loop capturing an outer array while calling a function that runs its OWN `.for`
+        // used to lose pushes to the captured array. All pushes must now be retained.
+        ("test_captured_array_nested_for_regression", r####"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { push, length } from "std/array"
+import { toString } from "std/string"
+val fill = (dst: String[]): Null =>
+  range(0, 2).for(j => push(dst, "f"))
+val rows: String[] = []
+range(0, 4).for(i =>
+  val tmp: String[] = []
+  fill(tmp)
+  push(rows, "row-${length(tmp)}")
+)
+print(toString(length(rows)))
+print(rows[3])
+"####, &["4", "row-2"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_closures_4() {
+    run_cases(&[
+        // A line-leading `[` after a statement inside an inline lambda body starts a NEW array-literal
+        // statement, not a postfix index on the previous expression. Inside `()` the line break is
+        // suppressed as a token (ADR-001), so the parser relies on each token's `newline_before` flag.
+        // Without this, `f` below parsed as `push(acc, 4)[ ... ]` and the body's value was the index
+        // result (Null) instead of the array. Mirrors the post-Dedent `[` suppression of ADR-001.
+        ("test_line_leading_array_after_statement_in_inline_lambda", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+
+val f = (): AnyVal =>
+  val acc = [1, 2, 3]
+  push(acc, 4)
+  [
+    length(acc),
+    acc[0]
+  ]
+
+print(toString(f()))
+"####, &["[4, 1]"]),
+        // §25: a bare string-literal VALUE still infers to String, usable everywhere a String is.
+        ("test_bare_string_literal_still_string", r####"import { print } from "std/io"
+val x = "foo"
+val y: String = x
+val use = (s: String): String => s
+print(use(x))
+print(y)
+"####, &["foo", "foo"]),
+        // Parenthesized array-destructuring lambda: `([a, b]) => …` binds and runs.
+        ("test_destructure_lambda_paren_array", r####"import { print } from "std/io"
+import { for } from "std/iter"
+
+val pairs: Int32[][] = [[1, 2], [3, 4]]
+pairs.for(([a, b]) => print(a * b))
+"####, &["2", "12"]),
+        // Regression: a block-local function (processZip) that captures sibling functions (addLink,
+        // addCalendar) defined textually LATER in the same block caused a misaligned-pointer crash at
+        // lin_rc_retain. The type checker forward-declares all inner fns so they can reference each
+        // other, but IR lowering was sequential: when processZip was lowered, addLink's closure value
+        // was not yet in builder.slots. The capture loop fell back to alloc_temp (uninitialised), which
+        // codegen's filter_map silently dropped — the env was allocated for 1 capture but the capdesc
+        // said 3, so the function body read heap garbage through offsets 16 and 24, hitting
+        // lin_rc_retain(0x41) → SIGBUS. Fix: lower_block_stmts topo-sorts inner fn stmts so that
+        // dependencies are lowered before their capturers.
+        ("test_inner_fn_capture_sibling_out_of_order", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+
+val outer = () =>
+  val result: Int32[] = []
+
+  val dispatch = (tag: String) =>
+    if tag == "a" then addA()
+    else if tag == "b" then addB()
+    else addC()
+
+  val addA = () =>
+    result.push(1)
+
+  val addB = () =>
+    result.push(2)
+
+  val addC = () =>
+    result.push(3)
+
+  dispatch("a")
+  dispatch("b")
+  dispatch("c")
+  dispatch("a")
+  "${toString(result[0])},${toString(result[1])},${toString(result[2])},${toString(result[3])}"
+
+print(outer())
+"####, &["1,2,3,1"]),
+        // Regression: a function returning a sum-eligible union used as a `.map()` callback
+        // previously segfaulted. Root cause: the Push intrinsic's lin_push_dyn path treated
+        // sum-type union elements as already-boxed TaggedVal* (via is_union_type check), but a
+        // sum-type function returns a raw *SumNode — not a TaggedVal*. Passing the raw *SumNode
+        // to lin_push_dyn caused garbage tag reads → SIGSEGV.
+        // Fix: intrinsics.rs Push now boxes sum-type elements (materializes *SumNode → LinMap →
+        // TaggedVal*) before lin_push_dyn, then releases the fresh box. The SumNode itself is
+        // released by the IR's scope-exit Release (ContainerInsert::Nothing leaves it owned).
+        ("test_sumunion_map_callback_return_segfault", r####"import { print } from "std/io"
+import { map, for } from "std/iter"
+type Rec = { "name": String, "score": Int32 }
+type Success = { "type": "success", "value": Rec }
+type Failure = { "type": "failure", "error": String }
+type Parsed = Success | Failure
+val mk = (s: String): Parsed =>
+  if s == "" then { "type": "failure", "error": "e" }
+  else { "type": "success", "value": { "name": s, "score": 1 } }
+["a", ""].map(mk).for(r => print(r["type"]))
+"####, &["success", "failure"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_closures_5() {
+    run_cases(&[
+        ("test_anon_layout_spec_body_with_lambda_callback", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val app = (f: (Int32) => Int32, x: Int32): Int32 => f(x)
+val area = (p: { "w": Int32, "h": Int32 }): Int32 => app((v: Int32): Int32 => v * 2, p["w"] * p["h"])
+val big = { "w": 3, "h": 4, "name": "x" }
+print(toString(area(big)))
+"####, &["24"]),
+        // Capturing `.map` and `.reduce`: a captured `offset`/`base` is read inside the inlined body.
+        ("test_capturing_map_and_reduce", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, reduce, for } from "std/iter"
+
+val main = () =>
+  val offset = 100
+  val shifted = [1, 2, 3].map(x => x + offset)
+  shifted.for(x => print(toString(x)))
+  val base = 1000
+  val total = [1, 2, 3].reduce(0, (acc, x) => acc + x + base)
+  print(toString(total))
+main()
+"####, &["101", "102", "103", "3006"]),
+        // ---------------------------------------------------------------------------
+        // CL.4 LSS: stored capturing-lambda callbacks inlined at combinator call sites.
+        // A lambda bound to a local `val` that captures an outer binding must be inlined by
+        // `inlinable_local_fn` when passed to a combinator, not dispatched via the boxed-closure
+        // indirect call. Regression gate: output must be correct (no UAF / double-free from RC).
+        // `map` with a stored capturing lambda: val cb = (x) => x + offset; nums.map(cb).
+        // The inlined body accesses `offset` directly via the enclosing function's slot, not via
+        // an env pointer — equivalent to an inline lambda, zero per-element closure calls.
+        ("test_cl4_lss_stored_capturing_lambda_map", r####"import { print } from "std/io"
+import { map } from "std/iter"
+
+val processWithOffset = (nums: Int32[], offset: Int32): Int32[] =>
+  val addOffset = (x: Int32) => x + offset
+  nums.map(addOffset)
+
+val result = processWithOffset([10, 20, 30], 5)
+print(result)
+"####, &["[15, 25, 35]"]),
+        // ADR-012 amendment: an empty `[]` into a receiver-polymorphic generic `T[]` param next to a
+        // scalar-annotated callback must bind `T` from the annotation (it used to stay unbound and crash
+        // codegen / emit mismatched LLVM calls).
+        ("test_empty_array_receiver_typed_from_scalar_callback_annotation", r####"import { print } from "std/io"
+import { map, reduce, filter } from "std/iter"
+import { length } from "std/array"
+val a = map([], (x: Int64) => x * 2)
+print(length(a))
+val b = reduce([], 7, (acc: Int64, x: Int64) => acc + x)
+print(b)
+val c = filter([], (x: Int64) => x > 1)
+print(length(c))
+val d = [].map((x: Float64) => x * 1.5)
+print(length(d))
+"####, &["0", "7", "0", "0"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_closures_6() {
+    run_cases(&[
+        // ── Function-as-AnyVal rejection: integration tests (ADR-009) ────────────────────────────────────
+        //
+        // These tests verify that the stdlib signatures repaired by the function-into-`AnyVal` rejection (ADR-009) still compile and
+        // run correctly after the signature tightening, and that the Function-vs-AnyVal guard fires at the
+        // call site when a bare function is passed where only data is valid.
+        // `iter` with proper function params compiles and runs (stdlib/iter.lin signature fix).
+        ("test_iter_with_typed_closures_compiles_and_runs", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { iter, for } from "std/iter"
+import { push } from "std/array"
+
+val it = iter(() => 0, i => i < 5, i => i + 1, i => i * 2)
+val result: Int32[] = []
+it.for(x => push(result, x))
+print(toString(result))
+"####, &["[0, 2, 4, 6, 8]"]),
+        // ADR-012 amendment: a `[]` typed at a sibling's width (`UInt8`) before the callback rebinds `T`
+        // to `Int64` must end up with the callee's `Int64[]` representation (pushing a wide value back
+        // in the caller reads it intact).
+        ("test_empty_array_arg_width_follows_callback_rebinding", r####"import { print } from "std/io"
+import { push } from "std/array"
+val f = <T>(arr: T[], item: T, g: (T) => Boolean): T[] =>
+  arr.push(item)
+  arr.push(item)
+  arr
+val u: UInt8 = 200
+val r = f([], u, (x: Int64) => x > 1)
+val big: Int64 = 5000000000
+r.push(big)
+print(r)
+print(r[2])
+"####, &["[200, 200, 5000000000]", "5000000000"]),
+        // ── Implicit numeric widening at return / call / literal positions ──────────────────────────────
+        // A sort comparator whose body is `UInt8` arithmetic flows into the callback's declared
+        // `Int32` return. The lambda return used to skip the int-width coercion, so codegen boxed an
+        // `i8` as `lin_box_int32(i8)` (invalid LLVM). Since ADR-019 `y - x` is computed in `Int32`
+        // (contextual widening), so both sorts give the intended descending order.
+        ("test_lambda_return_widens_unsigned_to_expected_int32", r####"import { print } from "std/io"
+import { sort } from "std/array"
+val toWide = (v: UInt8): Int32 => v
+val pairs: [Int32, UInt8][] = [[1, 5], [2, 9], [3, 1]]
+print(pairs.sort(([a, x], [b, y]) => y - x))
+print(pairs.sort(([a, x], [b, y]) => toWide(y) - toWide(x)))
+"####, &["[[2, 9], [1, 5], [3, 1]]", "[[2, 9], [1, 5], [3, 1]]"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_closures_7() {
+    run_cases(&[
+        // Multi-param lambdas mixing an ordinary param and a destructuring param, both orders.
+        ("test_destructure_lambda_multi_param_mixed", r####"import { print } from "std/io"
+
+val f = (x: Int32, [a, b]: Int32[]) => print(x + a + b)
+f(1, [2, 3])
+val g = ([a, b]: Int32[], y: Int32) => print(a + b + y)
+g([10, 20], 5)
+"####, &["6", "35"]),
+        // #692 review: an un-annotated reduce callback whose body is not a variant record of the accumulator sum
+        // (a generic call, an `AnyVal` read, another variant) is left alone.
+        ("test_reduce_callback_with_generic_or_anyval_body_keeps_its_own_return_type", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+type Nil = { "k": "nil" }
+type Cons = { "k": "cons", "v": Int64, "rest": L }
+type L = Nil | Cons
+val pick = <T>(x: T, i: Int32): T => x
+val nil: L = { "k": "nil" }
+val viaGeneric: L = range(0, 5).reduce(nil, (a, i) => pick(a, i))
+val viaAnyVal: L = range(0, 5).reduce(nil, (a: L, i: Int32): L => if i > 100 then { "k": "nil" } else a)
+val grown: L = range(0, 5).reduce(nil, (a, i) => { "k": "cons", "v": i, "rest": a })
+print(toString(viaGeneric["k"]))
+print(toString(viaAnyVal["k"]))
+print(toString(grown["v"]))
+"####, &["nil", "nil", "4"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_closures_8() {
+    run_cases(&[
+        // A flat nullable call result captured by a closure.
+        ("test_flat_nullable_closure", r####"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { toString } from "std/string"
+
+val pick = (i: Int32): Int32 | Null => if i % 3 == 0 then null else i * 100000
+
+val f = (n: Int32): () => Int32 =>
+  val x = pick(n)
+  () => if x is Int32 then x else -1
+print(toString(f(4)()))
+print(toString(f(3)()))
+"####, &["400000", "-1"]),
+        // ADR-010: callbacks keep their literal tails through a block, `??` and an array literal when
+        // the expected return mentions a literal type; other tails infer as before.
+        ("test_callback_literal_tail_shapes", r####"
+import { print } from "std/io"
+import { map } from "std/iter"
+type Side = "l" | "r"
+val a: Side[] = [1, 2].map(n =>
+  val big = n > 1
+  if big then "r" else "l"
+)
+val b: Side[][] = [1].map(n => ["l", "r"])
+val c: (Side | Null)[] = ["x"].map(s => null)
+print(a)
+print(b)
+print(c)
+"####, &["[\"l\", \"r\"]", "[[\"l\", \"r\"]]", "[null]"]),
+    ]);
 }
