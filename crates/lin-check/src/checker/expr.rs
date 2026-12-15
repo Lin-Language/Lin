@@ -2404,25 +2404,6 @@ impl Checker {
         })
     }
 
-    /// Resolve the static type of an `if`/`else` expression given the independently-inferred types
-    /// of its two branches. This is a lattice join over Lin's type structure; the arms below encode
-    /// a fixed precedence — earlier arms override later ones. The ordering is load-bearing:
-    ///
-    /// 1. **Empty-array wins**: `Never[]` (the bottom array `[]`) yields to any non-empty-array
-    ///    branch; `types_compatible` otherwise picks `Never[]` and discards the real element type.
-    /// 2. **Distinct generic params**: two different quantified `TypeVar`s (`T9001 × D9002`) must
-    ///    form a union — `types_compatible` collapses them to one and breaks monomorphization.
-    /// 3. **Exactly-one-Null**: keep the union so the value-producing branch survives
-    ///    monomorphization; `AnyVal | Null` collapses to `AnyVal` (redundant, leaks the sentinel id).
-    /// 4. **Dynamic top type**: one `AnyVal`/unconstrained-inference-var branch means the result
-    ///    IS `AnyVal` — `types_compatible` would otherwise pick the concrete branch, giving the
-    ///    `AnyVal` value a wrong static tag at the phi merge → crash/corruption on unbox.
-    /// 5. **`types_compatible` collapse**: standard structural subtype check (then⊆else, or vice
-    ///    versa); picks the more general side.
-    /// 6. **Fallback union**: neither is a subtype of the other → honest union.
-    ///
-    /// Lambda-set stamping (`Path-11`) is applied by the caller AFTER this function so it can
-    /// snapshot the branch sets before they are consumed by the merge.
     /// Function-valued branches of one `if`/`match` are joined into a single function type, and a function
     /// value is not wrapped: branches whose signatures differ by an `AnyVal` crossing (`(Int32) => AnyVal`
     /// against `(Int32) => Int32`) would be called through the wrong representation (#552).
@@ -2454,6 +2435,25 @@ impl Checker {
         Ok(())
     }
 
+    /// Resolve the static type of an `if`/`else` expression given the independently-inferred types
+    /// of its two branches. This is a lattice join over Lin's type structure; the arms below encode
+    /// a fixed precedence — earlier arms override later ones. The ordering is load-bearing:
+    ///
+    /// 1. **Empty-array wins**: `Never[]` (the bottom array `[]`) yields to any non-empty-array
+    ///    branch; `types_compatible` otherwise picks `Never[]` and discards the real element type.
+    /// 2. **Distinct generic params**: two different quantified `TypeVar`s (`T9001 × D9002`) must
+    ///    form a union — `types_compatible` collapses them to one and breaks monomorphization.
+    /// 3. **Exactly-one-Null**: keep the union so the value-producing branch survives
+    ///    monomorphization; `AnyVal | Null` collapses to `AnyVal` (redundant, leaks the sentinel id).
+    /// 4. **Dynamic top type**: one `AnyVal`/unconstrained-inference-var branch means the result
+    ///    IS `AnyVal` — `types_compatible` would otherwise pick the concrete branch, giving the
+    ///    `AnyVal` value a wrong static tag at the phi merge → crash/corruption on unbox.
+    /// 5. **`types_compatible` collapse**: standard structural subtype check (then⊆else, or vice
+    ///    versa); picks the more general side.
+    /// 6. **Fallback union**: neither is a subtype of the other → honest union.
+    ///
+    /// Lambda-set stamping (`Path-11`) is applied by the caller AFTER this function so it can
+    /// snapshot the branch sets before they are consumed by the merge.
     pub(crate) fn join_branch_types(&self, then_ty: Type, else_ty: Type) -> Type {
         // TypeVar ids ≥ 9001 are quantified generic params; the AnyVal wildcard is u32::MAX.
         const GENERIC_TV_BASE: u32 = 9000;

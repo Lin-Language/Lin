@@ -584,7 +584,7 @@ impl Checker {
         // shared state: another module reading this module's aggregate `val` from threads is allowed.
         let var_hazards: HashMap<usize, Hazard> = hazards
             .iter()
-            .filter(|(_, h)| h.is_var || h.imported_from.is_some())
+            .filter(|(_, h)| h.is_var || h.imported_from.is_some() || h.closure_var.is_some())
             .map(|(k, h)| {
                 (
                     *k,
@@ -614,7 +614,7 @@ impl Checker {
                 } => (*slot, n),
                 _ => continue,
             };
-            let hit = if hazards.get(&slot).is_some_and(|h| h.is_var) {
+            let hit = if hazards.get(&slot).is_some_and(|h| h.is_var || h.closure_var.is_some()) {
                 true
             } else if let Some((_, f)) = fns.get(&slot) {
                 let mut walk = Walk {
@@ -750,11 +750,22 @@ impl Checker {
                 ) {
                     match strip_coerce(e) {
                         f @ TypedExpr::Function { .. } => out.push(f),
-                        l @ TypedExpr::LocalGet { slot, .. } => {
+                        l @ TypedExpr::LocalGet { slot, ty, .. } => {
                             if seen.insert(*slot) {
                                 match vals.get(slot) {
                                     Some(init) => stage_fns(init, vals, seen, out),
-                                    None => out.push(l),
+                                    None if matches!(ty, Type::Function { .. }) => out.push(l),
+                                    None => {}
+                                }
+                            }
+                        }
+                        // A stage: its upstream stream and its function arguments run on the worker;
+                        // the other arguments (a path, a count) and the callee are evaluated on the
+                        // calling thread while the pipeline is built.
+                        TypedExpr::Call { args, .. } => {
+                            for a in args {
+                                if matches!(a.ty(), Type::Stream(_) | Type::Function { .. }) {
+                                    stage_fns(a, vals, seen, out);
                                 }
                             }
                         }

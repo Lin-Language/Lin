@@ -4530,3 +4530,94 @@ if r is Tree then
         assert_eq!(out, want);
     }
 }
+
+fn build_main_in(proj: &TempProject, main_src: &str) -> (bool, String) {
+    let main_path = proj.path("main.lin");
+    fs::write(&main_path, main_src).unwrap();
+    let out = lin_cmd()
+        .args(["build", &main_path, "-o", &proj.path("main.bin")])
+        .current_dir(proj.path(""))
+        .output()
+        .expect("failed to invoke lin binary");
+    (
+        out.status.success(),
+        format!("{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout)),
+    )
+}
+
+#[test]
+fn test_thread_check_follows_an_imported_module_edited_between_builds_788() {
+    let proj = TempProject::new("thread_cache_788", &[("state.lin", "export val bump = (): Int32 => 1\n")]);
+    let main = format!(
+        "import {{ print }} from \"std/io\"\nimport {{ async, await }} from \"std/async\"\nimport {{ bump }} from \"{}\"\nprint(await(async(() => bump())))\n",
+        proj.path("state")
+    );
+    let (ok, msg) = build_main_in(&proj, &main);
+    assert!(ok, "{msg}");
+    fs::write(
+        proj.path("state.lin"),
+        "var hits = 0\nexport val bump = (): Int32 =>\n  hits = hits + 1\n  hits\n",
+    )
+    .unwrap();
+    let (ok, msg) = build_main_in(&proj, &main);
+    assert!(!ok && msg.contains("runs on another thread"), "{msg}");
+}
+
+#[test]
+fn test_stream_pipeline_builder_calls_run_on_the_calling_thread_788() {
+    let src = r#"import { print } from "std/io"
+import { await } from "std/async"
+import { readStream, lines, promise } from "std/stream"
+import { map } from "std/iter"
+var reads = 0
+val logPath = (): String =>
+  reads = reads + 1
+  "/dev/null"
+val p = readStream(logPath()).lines().map(l => 1).promise()
+print(await(p))
+print(reads)
+"#;
+    assert_eq!(run(src), vec!["null", "1"]);
+    assert_eq!(run_rc_exact(src), vec!["null", "1"]);
+    if let Some(asan) = run_asan_case_full(src, None, true, true, false) {
+        assert_eq!(asan, vec!["null", "1"]);
+    }
+}
+
+#[test]
+fn test_exported_closure_over_var_is_shared_state_across_modules_788() {
+    let proj = TempProject::new("thread_closure_788", &[(
+        "counter.lin",
+        "val makeCounter = (): (() => Int32) =>\n  var c = 0\n  () =>\n    c = c + 1\n    c\nexport val next = makeCounter()\nexport val twice = (): Int32 => next() + next()\n",
+    )]);
+    for call in ["next()", "twice()"] {
+        let main = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ async, await }} from \"std/async\"\nimport {{ next, twice }} from \"{}\"\nprint(await(async(() => {call})))\n",
+            proj.path("counter")
+        );
+        let (ok, msg) = build_main_in(&proj, &main);
+        assert!(!ok && msg.contains("runs on another thread"), "{call}: {msg}");
+    }
+}
+
+#[test]
+fn test_shared_state_crosses_an_import_cycle_788() {
+    let proj = TempProject::new("thread_cycle_788", &[
+        (
+            "a.lin",
+            "import { fromB } from \"./b\"\nvar hits = 0\nexport val bumpA = (): Int32 =>\n  hits = hits + 1\n  hits\nexport val useB = (): Int32 => fromB()\n",
+        ),
+        (
+            "b.lin",
+            "import { bumpA } from \"./a\"\nexport val fromB = (): Int32 => bumpA()\nexport val callsA = (): Int32 => bumpA()\n",
+        ),
+    ]);
+    for (name, from) in [("bumpA", "a"), ("callsA", "b"), ("useB", "a")] {
+        let main = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ async, await }} from \"std/async\"\nimport {{ {name} }} from \"{}\"\nprint(await(async(() => {name}())))\n",
+            proj.path(from)
+        );
+        let (ok, msg) = build_main_in(&proj, &main);
+        assert!(!ok && msg.contains("runs on another thread"), "{name}: {msg}");
+    }
+}

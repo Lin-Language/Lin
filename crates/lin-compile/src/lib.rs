@@ -974,6 +974,7 @@ fn check_module_with_seeded_imports(
     seeded: &HashMap<(String, String), Type>,
     seeded_types: &HashMap<(String, String), (Vec<String>, Type)>,
     seeded_values: &std::collections::HashSet<(String, String)>,
+    seeded_shared: &std::collections::HashSet<(String, String)>,
     peer_tags: &HashMap<String, String>,
     lenient_json: bool,
     tag: &str,
@@ -1009,6 +1010,7 @@ fn check_module_with_seeded_imports(
         }
     }
     import_value_exports.extend(seeded_values.iter().cloned());
+    import_shared_state.extend(seeded_shared.iter().cloned());
     // Provisional peer signatures from within the SCC override/augment the map (a peer is not in
     // `imported_modules` yet, so this is the only source of its type).
     for ((path, name), ty) in seeded {
@@ -1724,18 +1726,42 @@ fn check_scc(
     let mut provisional: HashMap<(String, String), Type> = HashMap::new();
     let mut provisional_values: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     let no_values: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut provisional_shared: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for m in &members {
         let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &no_values, &peer_tags, m.is_stdlib, &m.tag, &scc_bases)
+            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &no_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases)
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
         let sig = ModuleSignature::from_module(&typed);
         for name in &sig.value_exports {
             provisional_values.insert((m.key.clone(), name.clone()));
         }
+        for name in &sig.shared_state_exports {
+            provisional_shared.insert((m.key.clone(), name.clone()));
+        }
         for (name, ty) in sig.exports {
             // Seed under every path string this member is reached by, so a peer importing it by
             // any spelling finds the provisional type.
             provisional.insert((m.key.clone(), name), ty);
+        }
+    }
+    // A peer's shared-state names reach the members that import it, and through them their own
+    // importers: re-check with the names found so far until no member adds one (a chain through the
+    // cycle is at most `members.len()` long). Nothing to propagate when no member has any.
+    for _ in 0..members.len() {
+        if provisional_shared.is_empty() {
+            break;
+        }
+        let before = provisional_shared.len();
+        for m in &members {
+            let (typed, _w) =
+                check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &no_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases)
+                    .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
+            for name in &typed.shared_state_exports {
+                provisional_shared.insert((m.key.clone(), name.clone()));
+            }
+        }
+        if provisional_shared.len() == before {
+            break;
         }
     }
 
@@ -1789,7 +1815,7 @@ fn check_scc(
     // import-type map, so cross-module references resolve to concrete types.
     for (identity, m) in scc.iter().zip(members.iter()) {
         let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, &provisional_values, &peer_tags, m.is_stdlib, &m.tag, &scc_bases)
+            check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, &provisional_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases)
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
         let sig = ModuleSignature::from_module(&typed);
         // Cyclic members are always freshly checked (their type depends on peers), so their `.typed`

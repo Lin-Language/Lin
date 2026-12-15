@@ -3674,3 +3674,33 @@ print(toString(length(k())))
         assert!(err.contains("got AnyVal"), "{ret}: {err}");
     }
 }
+
+// #552: an `AnyVal` into a union of string literals is checked for membership, not just "is a String".
+#[test]
+fn test_anyval_into_string_literal_union_checks_membership_552() {
+    let src = |t: &str, ty: &str| {
+        format!(
+            r#"{ANYVAL_CROSSING_HEAD}type Shape = {ty}
+type S = {{ "shape": Shape }}
+val j: AnyVal = {{ "t": {t} }}
+val s: S = {{ "shape": j["t"] }}
+print(toString(s["shape"]))
+"#
+        )
+    };
+    let two = "\"circle\" | \"square\"";
+    let err = run_expect_err(&src("\"triangle\"", two));
+    assert!(err.contains("the string \"triangle\""), "{err}");
+    let err = run_expect_err(&src("7", two));
+    assert!(err.contains("an AnyVal value used as"), "{err}");
+    assert_eq!(run(&src("\"square\"", two)), vec!["square"]);
+    assert_eq!(run(&src("\"circle\"", two)), vec!["circle"]);
+    let nullable = "\"circle\" | \"square\" | Null";
+    assert_eq!(run(&src("null", nullable)), vec!["null"]);
+    assert_eq!(run(&src("\"circle\"", nullable)), vec!["circle"]);
+    let err = run_expect_err(&src("\"x\"", nullable));
+    assert!(err.contains("the string \"x\""), "{err}");
+    if let Some(asan) = run_asan_case_full(&src("\"square\"", two), None, true, true, false) {
+        assert_eq!(asan, vec!["square"]);
+    }
+}

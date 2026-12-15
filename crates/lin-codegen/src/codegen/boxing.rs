@@ -500,8 +500,31 @@ impl<'ctx> Codegen<'ctx> {
         if !val.is_pointer_value() {
             return;
         }
+        // A string literal or a union of string literals (and `Null`): compared inline against the
+        // literals; the cold call only raises the fault.
+        let str_lits: Option<(Vec<&str>, bool)> = match to_ty {
+            Type::StrLit(l) => Some((vec![l.as_str()], false)),
+            Type::Union(ms)
+                if ms.iter().any(|m| matches!(m, Type::StrLit(_)))
+                    && ms.iter().all(|m| matches!(m, Type::StrLit(_) | Type::Null)) =>
+            {
+                Some((
+                    ms.iter()
+                        .filter_map(|m| match m {
+                            Type::StrLit(l) => Some(l.as_str()),
+                            _ => None,
+                        })
+                        .collect(),
+                    ms.iter().any(|m| matches!(m, Type::Null)),
+                ))
+            }
+            _ => None,
+        };
         // (expect code, inline primary tag; `None` = always take the runtime check)
-        let (expect, primary): (u32, Option<u8>) = match to_ty {
+        let (expect, primary): (u32, Option<u8>) = if str_lits.is_some() {
+            (16, None)
+        } else {
+            match to_ty {
             Type::Int8 => (0, Some(TAG_INT8)),
             Type::Int16 => (1, Some(TAG_INT16)),
             Type::Int32 => (2, Some(TAG_INT32)),
@@ -529,6 +552,7 @@ impl<'ctx> Codegen<'ctx> {
                 _ => return,
             },
             _ => return,
+            }
         };
         let union_tags = match to_ty {
             Type::Union(members) => Self::union_kind_mask(members).map(Self::accepted_tag_set),
@@ -546,6 +570,46 @@ impl<'ctx> Codegen<'ctx> {
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let slow_bb = self.context.append_basic_block(llvm_fn, "av_expect_slow");
         let ok_bb = self.context.append_basic_block(llvm_fn, "av_expect_ok");
+        if let Some((lits, null_ok)) = &str_lits {
+            // Null and non-string boxes go to the fault; a string is compared with each literal.
+            let p = val.into_pointer_value();
+            let load_bb = self.context.append_basic_block(llvm_fn, "av_expect_tag");
+            let str_bb = self.context.append_basic_block(llvm_fn, "av_expect_str");
+            let is_null = self.builder.build_is_null(p, "av_isnull").unwrap();
+            let null_target = if *null_ok { ok_bb } else { slow_bb };
+            let br = self.builder.conditional_branch(is_null, null_target, load_bb);
+            self.set_branch_weights(br, 1, 2000);
+            self.builder.position_at_end(load_bb);
+            let t = self.builder.build_load(i8_ty, p, "av_tag").unwrap().into_int_value();
+            let hit = self.builder.int_compare(inkwell::IntPredicate::EQ, t, i8_ty.const_int(TAG_STR as u64, false), "av_hit");
+            if *null_ok {
+                let not_str_bb = self.context.append_basic_block(llvm_fn, "av_expect_notstr");
+                let br = self.builder.conditional_branch(hit, str_bb, not_str_bb);
+                self.set_branch_weights(br, 2000, 1);
+                self.builder.position_at_end(not_str_bb);
+                let is_null_tag = self.builder.int_compare(inkwell::IntPredicate::EQ, t, i8_ty.const_int(TAG_NULL as u64, false), "av_nulltag");
+                self.builder.conditional_branch(is_null_tag, ok_bb, slow_bb);
+            } else {
+                let br = self.builder.conditional_branch(hit, str_bb, slow_bb);
+                self.set_branch_weights(br, 2000, 1);
+            }
+            self.builder.position_at_end(str_bb);
+            let payload_ptr = unsafe { self.builder.gep(i8_ty, p, &[i32_ty.const_int(8, false)], "av_payload") };
+            let sp = self.builder.build_load(ptr_ty, payload_ptr, "av_str").unwrap().into_pointer_value();
+            for (i, l) in lits.iter().enumerate() {
+                let lit_ptr = self.compile_string_lit(l).into_pointer_value();
+                let eq = self.emit_string_eq_literal(sp, lit_ptr, l.as_bytes());
+                let next = if i + 1 == lits.len() {
+                    slow_bb
+                } else {
+                    self.context.append_basic_block(llvm_fn, "av_expect_next")
+                };
+                self.builder.conditional_branch(eq, ok_bb, next);
+                if i + 1 < lits.len() {
+                    self.builder.position_at_end(next);
+                }
+            }
+        } else {
         match primary {
             Some(tag) => {
                 // The hot path is call-free: a null test and an inline load of the box's tag byte
@@ -586,6 +650,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
             },
         }
+        }
         self.builder.position_at_end(slow_bb);
         let f = match self.module.get_function("lin_anyval_expect") {
             Some(f) => f,
@@ -611,13 +676,7 @@ impl<'ctx> Codegen<'ctx> {
             }
         };
         let name = self.compile_string_lit(&to_ty.to_string());
-        let lit_val = match to_ty {
-            Type::StrLit(s) => {
-                let lit_ptr = self.compile_string_lit(s).into_pointer_value();
-                self.builder.build_ptr_to_int(lit_ptr, i64_ty, "av_strlit").unwrap()
-            }
-            _ => i64_ty.const_int(lit as u64, true),
-        };
+        let lit_val = i64_ty.const_int(lit as u64, true);
         self.builder.call(
             f,
             &[val.into(), i32_ty.const_int(expect as u64, false).into(), lit_val.into(), name.into()],
