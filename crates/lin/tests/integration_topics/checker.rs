@@ -3390,4 +3390,122 @@ print(modv["name"])
     if let Some(out) = run_asan_case_full(src, None, true, true, true) {
         assert_eq!(out, expected);
     }
+
+// #552: a named function value is not converted at a call or binding boundary, so an `AnyVal` crossing
+// its signature is rejected instead of being read back in the wrong representation.
+#[test]
+fn test_named_function_value_with_anyval_crossing_signature_is_rejected() {
+    let ret = run_expect_err(r#"import { print } from "std/io"
+val g = (x: Int32): AnyVal => "notint"
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+print(apply(g) * 2)
+"#);
+    assert!(ret.contains("Argument 1 has type (Int32) => AnyVal, expected (Int32) => Int32"), "{ret}");
+    let param = run_expect_err(r#"import { print } from "std/io"
+val g = (x: Int32): Int32 => x * 2
+val apply = (h: (AnyVal) => Int32, v: AnyVal): Int32 => h(v)
+print(apply(g, "s"))
+"#);
+    assert!(param.contains("expected (AnyVal) => Int32"), "{param}");
+    let bound = run_expect_err(r#"import { print } from "std/io"
+val g = (x: Int32): AnyVal => "notint"
+val h: (Int32) => Int32 = g
+print(h(1))
+"#);
+    assert!(bound.contains("(Int32) => AnyVal"), "{bound}");
+    let ok = run(r#"import { print } from "std/io"
+val f = (x: Int32): Int32 => x + 1
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+val dyn = (x: AnyVal): AnyVal => x
+val applyDyn = (h: (AnyVal) => AnyVal): AnyVal => h(7)
+val widen: (Int32) => AnyVal = f
+print(apply(f))
+print(applyDyn(dyn))
+print(widen(3))
+print(apply(x => x + 1))
+"#);
+    assert_eq!(ok, vec!["2", "7", "4", "2"]);
+}
+
+// #552: an `AnyVal` crossing into a union-typed slot is checked against the union's member kinds.
+#[test]
+fn test_anyval_into_union_slot_is_checked_for_member_kind() {
+    let prelude = r#"import { print } from "std/io"
+val str = (s: String): AnyVal => s
+val num = (n: Int32): AnyVal => n
+val nul = (): AnyVal => null
+val show = (u: Int32 | Null): String => if u == null then "null" else "${u + 1}"
+type O = { "x": Int32 | Null }
+"#;
+    let ok = run(&format!(
+        "{prelude}val o: O = {{ \"x\": num(4) }}\nval v: Int32 | Null = nul()\nprint(show(num(1)))\nprint(show(nul()))\nprint(show(o[\"x\"]))\nprint(show(v))\n"
+    ));
+    assert_eq!(ok, vec!["2", "null", "5", "null"]);
+    for bad in [
+        "print(show(str(\"s\")))",
+        "val v: Int32 | Null = str(\"s\")\nprint(show(v))",
+        "val o: O = { \"x\": str(\"s\") }\nprint(show(o[\"x\"]))",
+    ] {
+        let err = run_expecting_fault(&format!("{prelude}{bad}\n"));
+        assert!(err.contains("an AnyVal value used as Int32 | Null is String"), "{bad}: {err}");
+    }
+}
+
+// #552 review: a dynamic-parameter function is not accepted for a concrete return, a function taking fewer
+// parameters than the target passes is still return-checked, and a std callee's dynamic handler is allowed.
+#[test]
+fn test_function_value_return_direction_anyval_crossing_is_rejected() {
+    let dyn_ret = run_expect_err(r#"import { print } from "std/io"
+val g = (x: AnyVal): AnyVal => "s"
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+print(apply(g) * 2)
+"#);
+    assert!(dyn_ret.contains("expected (Int32) => Int32"), "{dyn_ret}");
+    let fewer = run_expect_err(r#"import { print } from "std/io"
+val g = (x: Int32): AnyVal => "s"
+val apply = (h: (Int32, Int32) => Int32): Int32 => h(1, 2)
+print(apply(g) * 2)
+"#);
+    assert!(fewer.contains("expected (Int32, Int32) => Int32"), "{fewer}");
+}
+
+// #552 review: `x["f"] ?? d` on a sum identifier narrowed to a variant keeps working.
+#[test]
+fn test_coalesce_on_narrowed_sum_variant_field_still_accepted() {
+    let out = run(r#"import { print } from "std/io"
+type A = { "k": "a", "x": Int32 }
+type B = { "k": "b", "y": Int32 }
+val f = (u: A | B): Int32 => if u is A then u["x"] ?? 0 else 1
+print(f({ "k": "a", "x": 5 }))
+"#);
+    assert_eq!(out, vec!["5"]);
+}
+
+// #552: a lambda is checked against the return type its context fixes, instead of leaving a deferred `AnyVal`
+// return that the caller reads as the concrete type; a lambda over a dynamic value is rejected there.
+#[test]
+fn test_lambda_dynamic_body_is_checked_against_the_expected_return() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val toAny = (s: String): AnyVal => s
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+print(apply(x => toAny("notint")) * 2)
+"#);
+    assert!(err.contains("(Int32) => AnyVal, expected (Int32) => Int32"), "{err}");
+    let router = run_expect_err(r#"import { print } from "std/io"
+val router = (r: AnyVal): AnyVal => r
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+print(apply(router))
+"#);
+    assert!(router.contains("expected (Int32) => Int32"), "{router}");
+    let ok = run(r#"import { print } from "std/io"
+val toAny = (s: String): AnyVal => s
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+val dyn = (h: (AnyVal) => AnyVal): AnyVal => h(2)
+print(apply(x => x + 1))
+print(dyn(x => x))
+print(apply(x => match toAny("5")
+  is Int32 => 5
+  else => 0))
+"#);
+    assert_eq!(ok, vec!["2", "2", "0"]);
 }

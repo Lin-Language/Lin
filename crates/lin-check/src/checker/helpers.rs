@@ -354,6 +354,19 @@ pub fn dynamic_container_record_item_bind(params: &[Type], args: &[Type], subs: 
     }
 }
 
+/// True when `ty` mentions a quantified generic type parameter anywhere in a function's signature.
+pub(crate) fn mentions_quantified_tv(ty: &Type) -> bool {
+    match ty {
+        t if is_quantified_tv(t) => true,
+        Type::Function { params, ret, .. } => params.iter().any(mentions_quantified_tv) || mentions_quantified_tv(ret),
+        Type::Array(e) | Type::Iterator(e) | Type::Stream(e) | Type::Promise(e) | Type::Shared(e) => mentions_quantified_tv(e),
+        Type::Union(ms) | Type::FixedArray(ms) => ms.iter().any(mentions_quantified_tv),
+        Type::Map { key, value, .. } => mentions_quantified_tv(key) || mentions_quantified_tv(value),
+        Type::Object { fields, .. } => fields.values().any(mentions_quantified_tv),
+        _ => false,
+    }
+}
+
 /// True for a QUANTIFIED generic type parameter (`TypeVar` in the ≥9001 range, excluding the
 /// `AnyVal` wildcard) — the only TypeVars a function's own `<K, V>` params resolve into.
 pub(crate) fn is_quantified_tv(ty: &Type) -> bool {
@@ -804,7 +817,12 @@ impl crate::Checker {
     /// it here, where `lin check` can too.
     pub(crate) fn reject_unpinned_generic_value(&self, e: &lin_parse::ast::Expr, position: &str) -> Result<(), Diagnostic> {
         let lin_parse::ast::Expr::Ident(name, span) = e else { return Ok(()) };
-        if self.function_typed_context || !self.generic_fn_params.contains_key(name) {
+        if self.function_typed_context {
+            return Ok(());
+        }
+        let imported_generic = self.import_origins.contains_key(name)
+            && matches!(self.env.lookup(name).map(|i| &i.ty), Some(t @ Type::Function { .. }) if mentions_quantified_tv(t));
+        if !self.generic_fn_params.contains_key(name) && !imported_generic {
             return Ok(());
         }
         match self.env.lookup(name).map(|i| &i.ty) {
@@ -813,7 +831,7 @@ impl crate::Checker {
                 format!("generic function '{name}' is used as {position} here, where its type parameters are not determined"),
             )
             .with_help(format!(
-                "annotate the target with the function type you want (e.g. `val xs: ((Int32) => Boolean)[] = [{name}]`), or call `{name}` directly"
+                "annotate the target with the function type you want (e.g. `val xs: ((Int32) => Boolean)[] = [{name}]`, or `((AnyVal) => Boolean)[]` to accept any value), or call `{name}` directly"
             ))),
             _ => Ok(()),
         }

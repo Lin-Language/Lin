@@ -516,6 +516,26 @@ fn concrete_into_anyval(from: &Type, to: &Type) -> bool {
     to.is_any_val() && !from.contains_type_var() && !matches!(from, Type::Never)
 }
 
+/// A function value of type `value` offered where a function of type `target` is expected, with an `AnyVal`
+/// crossing the signature: the value returns `AnyVal` where the target returns a concrete type, or takes a
+/// concrete parameter where the target passes `AnyVal`. A function value is not wrapped, so nothing converts
+/// across that boundary and the caller reads the box as the wrong representation (#552).
+pub fn function_signature_anyval_crossing(value: &Type, target: &Type, env: Option<&TypeEnv>) -> bool {
+    match (value, target) {
+        (Type::Function { params: vp, ret: vr, .. }, Type::Function { params: tp, ret: tr, opaque, .. }) => {
+            // A bare `Function` target takes any function. Parameters are compared pairwise up to the
+            // shorter list (a function may take fewer parameters than the target passes); the return is
+            // always checked. An all-`AnyVal` parameter list is the dynamic handler shape, accepted for any
+            // parameter types, but its `AnyVal` return still must not reach a concrete one.
+            if *opaque {
+                return false;
+            }
+            anyval_into_concrete(vr, tr, env) || vp.iter().zip(tp.iter()).any(|(v, t)| anyval_into_concrete(t, v, env))
+        }
+        _ => false,
+    }
+}
+
 fn anyval_into_concrete(from: &Type, to: &Type, env: Option<&TypeEnv>) -> bool {
     mentions_anyval(from, env, false, 0) && !mentions_anyval(to, env, true, 0)
 }

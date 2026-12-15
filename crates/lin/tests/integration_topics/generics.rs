@@ -4071,3 +4071,49 @@ match ri
 "####, &["3.0", "3.5", "{\"id\": 1, \"price\": 3.0}", "4.5", "1.5", "2.5", "2.5", "4.25", "5.5", "1.5", "3.5", "2.5", "2.5", "5"]),
     ]);
 }
+
+// #535: an annotated binding of a generic function value instantiates inside nested function bodies
+// and lambdas, as it does at top level.
+#[test]
+fn test_annotated_generic_function_value_binding_inside_function_bodies() {
+    let src = r##"import { print } from "std/io"
+import { isError, isNull } from "std/object"
+val viaVal = (f: (Int32) => Boolean): Boolean =>
+  val p: (Int32) => Boolean = isError
+  p(1)
+val viaArray = (n: Int32): Boolean =>
+  val ps: ((Int32 | Null) => Boolean)[] = [isNull, isError]
+  ps[0](n)
+val viaIf = (c: Boolean): Boolean =>
+  val p: (Int32 | Null) => Boolean = if c then isNull else isError
+  p(null)
+val viaVar = (n: Int32): Boolean =>
+  var p: (Int32) => Boolean = isError
+  p = isNull
+  p(n)
+print(viaVal(isNull))
+print(viaArray(3))
+print(viaIf(true))
+print(viaIf(false))
+print(viaVar(3))
+"##;
+    let expected = vec!["false", "false", "true", "false", "false"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// #535: an unanchored generic function value has no concrete type to instantiate at, so `lin check` rejects
+// it (imported generics included) with a hint to annotate, instead of only `lin build` failing.
+#[test]
+fn test_unanchored_imported_generic_function_value_is_rejected_by_check() {
+    for body in ["val ps = [isNull, isError]", "val q = if c then isError else isNull"] {
+        let err = run_expect_err(&format!(
+            "import {{ print }} from \"std/io\"\nimport {{ isError, isNull }} from \"std/object\"\nval c = true\n{body}\nprint(\"x\")\n"
+        ));
+        assert!(err.contains("where its type parameters are not determined"), "{body}: {err}");
+        assert!(err.contains("(AnyVal) => Boolean"), "{err}");
+    }
+}

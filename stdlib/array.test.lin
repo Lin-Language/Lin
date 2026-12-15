@@ -611,7 +611,8 @@ val s = suite("std/array", [
   ),
 
   test("sort empty array returns empty array", () =>
-    val result = [].sort((a, b) => a - b)
+    val emptyInts: Int32[] = []
+    val result = emptyInts.sort((a, b) => a - b)
     [
       expect(result.length()).toBe(0)
     ]
@@ -1282,7 +1283,8 @@ val s = suite("std/array", [
   ),
 
   test("scan on empty array returns array with only initial value", () =>
-    val result = [].scan(0, (acc, x) => acc + x)
+    val emptyInts: Int32[] = []
+    val result = emptyInts.scan(0, (acc, x) => acc + x)
     [
       expect(result.toString()).toBe("[0]")
     ]
