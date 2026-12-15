@@ -76,3 +76,3168 @@ print(stringifyAll([[1.5, 2.5, 3.5]]))
         assert_eq!(output.join("\n"), "---\na: 1\n---\nb: 2\n\n[\"Ada\", \"Bob\"]\n---\n- 1.5\n- 2.5\n- 3.5\n");
     }
 }
+
+// Regression (Iterator RC): an `Iterator<T>` value is a freshly-materialised heap `LinArray`
+// (`range`/`iter`/`iterOf`), but `is_rc_type`/`ty_is_concrete_rc` used to OMIT `Type::Iterator`,
+// so the lowerer never registered it owned and never released it at scope exit — every bound
+// `range(...)` / iterator-combinator result leaked its whole array (the RAPTOR LOAD/PREP-phase
+// leak; unbounded RSS in a hot loop). Both predicates now include `Iterator` (kept in lockstep:
+// an asymmetry would be a double-free). Iterators have no borrowed alias, so this is sound — the
+// ASan stdlib/example leg guards the no-double-free half. This test guards that binding + consuming
+// an iterator in a loop still computes correctly (an over-eager free would corrupt the sum / crash).
+#[test]
+fn test_iterator_bound_value_released_and_correct() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+import { length } from "std/array"
+
+val build = (): Int32 =>
+  val r = range(0, 100)
+  var s = 0
+  r.for(i => s = s + i)
+  s + length(r)
+
+var total = 0
+range(0, 50).for(i => total = total + build())
+print(toString(total))
+"#);
+    // build() = (0+..+99) + 100 = 4950 + 100 = 5050; summed 50 times = 252500.
+    assert_eq!(output, vec!["252500"]);
+}
+
+// Regression (box-shell of a fresh heap value coerced to AnyVal — the dominant RAPTOR query-phase
+// leak, "leak B"): binding a FRESHLY-ALLOCATED concrete heap value (`{}`, `[..]`, a String/Array
+// call result) to a `val`/`var` of UNION (`AnyVal`) type boxes it via `lin_box_object`/`box_array`/
+// `box_str` — a 16-byte `TaggedVal*` shell wrapping the raw inner without bumping its rc. The IR
+// owning model registered only the RAW INNER, so scope exit released the inner but ORPHANED the box
+// shell → 16 B leaked per binding (unbounded RSS in a hot loop). Fix: `lower_value_into_slot` / the
+// plain-`var` arm now route through `coerce_to_slot_type_owning_bind`, which transfers ownership of
+// the box into the scope (register the box owned, unregister the raw inner) so scope-exit releases
+// the box via `lin_tagged_release` (frees shell AND drops the inner) and the inner's single +1 flows
+// into the box — no leak, no double-free. A WRONG fix (releasing both, or failing to unregister the
+// inner) would double-free the inner and crash / corrupt; ASan (stdlib+examples leg) guards the
+// no-leak / no-double-free halves. This test guards that discarding fresh AnyVal-typed bindings in a
+// hot loop — and a returned/moved one — stays CORRECT (an over-eager free would corrupt the result).
+#[test]
+fn test_fresh_json_binding_box_released_and_correct() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+import { keys } from "std/object"
+import { length } from "std/array"
+
+// Discarded fresh AnyVal-typed `val`/`var` bindings (the box shell must be reclaimed).
+val churn = (): Int32 =>
+  val m: AnyVal = {}
+  var a: AnyVal = [1, 2, 3]
+  val s: AnyVal = "hi"
+  0
+
+// A returned fresh AnyVal binding MOVES its +1 box out — must NOT be freed at scope exit.
+val makeStored = (): Int32 =>
+  val o: AnyVal = {}
+  o["k"] = 7
+  o["j"] = 11
+  length(keys(o))
+
+var total = 0
+range(0, 50).for(i =>
+  total = total + churn()
+  total = total + makeStored()
+)
+print(toString(total))
+"#);
+    // churn() = 0; makeStored() = 2 (two keys). 50 * (0 + 2) = 100.
+    assert_eq!(output, vec!["100"]);
+}
+
+// Regression (L2 — fresh heap literal passed to an AnyVal param, result dropped): a fresh array/object
+// literal passed DIRECTLY as an argument to a function whose parameter is `AnyVal` is boxed
+// (`lin_box_array`/`box_object`); the caller owns and must reclaim the box shell after the call.
+// Two bugs leaked it: (1) when the call result is a SCALAR (`f([1,2,3]): Int32`), codegen's
+// `FreeBoxShellIfDistinct` silently skipped the free because the result temp was not a pointer →
+// the shell leaked; fixed to free unconditionally when the result can't alias the box. (2) when the
+// result is `AnyVal` (`firstOr([1,2,3], d)` / accumulator-threading), a now-obsolete transfer-on-escape
+// alias kept the literal alive on the assumption the callee returns its param BY REFERENCE — but
+// union returns CLONE (the function-return path takes an independent +1), so the literal's own +1
+// leaked every call; fixed by removing the escape-alias. A WRONG fix double-frees the returned value;
+// ASan (stdlib+examples leg) + the no-UAF escape test guard that. This guards correctness in a loop.
+#[test]
+fn test_fresh_literal_json_arg_released_and_correct() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+// Scalar-result callee (leak #1): the boxed array arg's shell must be reclaimed.
+val takesJson = (x: AnyVal): Int32 => 0
+// AnyVal-result pass-through (leak #2): the literal flows out via the cloned union return.
+val firstOr = (arr: AnyVal, d: AnyVal): AnyVal => if arr == null then d else arr
+
+val build = (): Int32 =>
+  val a = takesJson([1, 2, 3])
+  val r = firstOr([4, 5, 6], 0)
+  a + length(r)
+
+var total = 0
+val loop = (i: Int32, n: Int32): Int32 =>
+  if i >= n then 0
+  else
+    total = total + build()
+    loop(i + 1, n)
+val _ = loop(0, 50)
+print(toString(total))
+"#);
+    // build() = 0 + length([4,5,6]) = 3; summed 50 times = 150.
+    assert_eq!(output, vec!["150"]);
+}
+
+// Regression (L4 — non-cached scalar boxed into an AnyVal param): passing a SCALAR (a large int or any
+// float) to a function whose parameter is `AnyVal` boxes it via `lin_box_int32`/`box_float64` into a
+// fresh 16-byte `TaggedVal*` shell the callee borrows and never releases. `arg_box_is_caller_owned_shell`
+// only covered HEAP args, so the scalar box shell leaked every call (cached small-int/bool boxes are
+// immortal statics, so only NON-cached scalars leak). Fix: a scalar→AnyVal arg box is now reclaimed via
+// `FreeBoxShellIfDistinct` (cached-box safe: immortal boxes are never freed; result-alias safe: a
+// pass-through callee returning its AnyVal param hands the same box back, skipped when shell == result).
+// This guards correctness in a loop over large-int, float, AND cached-small-int args, plus a scalar
+// returned as AnyVal (the box must survive as the result).
+#[test]
+fn test_scalar_json_arg_box_released_and_correct() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val takesJson = (x: AnyVal): Int32 => 0
+val identJson = (x: AnyVal): AnyVal => x
+
+val build = (): Int32 =>
+  val a = takesJson(1000000)   // large (non-cached) int box shell must be reclaimed
+  val b = takesJson(3.14159)   // float box shell must be reclaimed
+  val c = takesJson(5)         // cached small-int box is immortal — must NOT be double-freed
+  val r = identJson(2000000)   // scalar RETURNED as AnyVal — box survives as the result
+  a + b + c + (if r is Int32 then r else 0)
+
+var total = 0
+val loop = (i: Int32, n: Int32): Int32 =>
+  if i >= n then 0
+  else
+    total = total + build()
+    loop(i + 1, n)
+val _ = loop(0, 50)
+print(toString(total))
+"#);
+    // build() = 0 + 0 + 0 + 2000000 = 2000000; summed 50 times = 100000000.
+    assert_eq!(output, vec!["100000000"]);
+}
+
+// Regression (var-cell loop leak): a `var` declared INSIDE an inlined outer loop body (e.g.
+// `range(0,N).for(_ => var arr = []; ...)`) allocates a MakeCell in the loop-body block (non-
+// entry). The function-exit FreeCell only fires for entry-block cells (dominance), so the cell
+// leaked on every outer iteration — O(N) RSS growth. Fix: `inline_lambda_body_tracking_elem_boxes`
+// now emits FreeCell for cells created during the inline body before popping the body scope.
+// This test asserts: (a) values are correct (no double-free / UAF), and (b) the loop executes
+// without visible corruption regardless of REPS count.
+#[test]
+fn test_var_in_inline_loop_body_cell_freed_per_iteration() {
+    let output = run(r#"import { push } from "std/array"
+import { range, for } from "std/iter"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+type P = { "x": Int32, "y": Int32 }
+// Each outer iteration allocates a fresh arr, fills it with 5 elements, then drops it.
+// If the cell isn't freed each iteration, RSS grows with REPS (the leak).
+// Assertion: last iteration's arr length = 5 (no corruption from over-release or UAF).
+var last_len = 0
+range(0, 10).for(_ =>
+  var arr: P[] = []
+  range(0, 5).for(i => push(arr, { "x": i, "y": i * 2 }))
+  last_len = length(arr)
+)
+print(toString(last_len))
+"#);
+    assert_eq!(output, vec!["5"]);
+}
+
+#[test]
+fn test_dynamic_json_arith_missing_key_faults_cleanly() {
+    // RAPTOR #5: dynamic `AnyVal` arithmetic on a missing object key (which reads as Null)
+    // must route through the null-safe tagged-arith runtime path and produce a CLEAN runtime
+    // fault, NOT a raw null-pointer-dereference panic from unboxing a null payload.
+    // Operand order must not matter, and a present key must still compute normally.
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val run = (): Null =>
+  val obj: AnyVal = { "a": 5 }
+  val sum = 10 + obj["b"]
+  print("sum=${toString(sum)}")
+run()
+"#);
+    assert!(
+        err.contains("cannot apply operator") && err.contains("Null"),
+        "expected clean tagged-arith fault, got: {}",
+        err
+    );
+    // CRUCIALLY: not a raw null-pointer-dereference panic.
+    assert!(!err.contains("null pointer dereference"), "got raw panic: {}", err);
+
+    // Operand-flipped form faults the same way.
+    let err2 = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val run = (): Null =>
+  val obj: AnyVal = { "a": 5 }
+  val sum = obj["b"] + 10
+  print("sum=${toString(sum)}")
+run()
+"#);
+    assert!(
+        err2.contains("cannot apply operator") && err2.contains("Null"),
+        "expected clean tagged-arith fault (flipped), got: {}",
+        err2
+    );
+    assert!(!err2.contains("null pointer dereference"), "got raw panic (flipped): {}", err2);
+
+    // A present key computes normally through the boxed tagged path.
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val run = (): Null =>
+  val obj: AnyVal = { "a": 5 }
+  val sum = 10 + obj["a"]
+  print("sum=${toString(sum)}")
+run()
+"#);
+    assert_eq!(out, vec!["sum=15"]);
+}
+
+#[test]
+fn test_dynamic_json_arith_missing_key_faults() {
+    // #5: dynamic `AnyVal` arithmetic where an operand is a missing object key. The key reads
+    // as `Null` at runtime; the static path already rejects `Int32 + Null`, but two boxed
+    // `AnyVal` operands type-check, so the runtime previously read the null payload as 0 and
+    // silently produced `5 + null = 5` / `5 * null = 0`. It must now FAULT with a clear
+    // message (not silently garble, and NOT invent JS NaN) — mirroring array-OOB faulting.
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_json_arith_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_json_arith_{}", id));
+    fs::write(&src_path, r#"import { print } from "std/io"
+import { toString } from "std/string"
+val run = (): Null =>
+  val obj: AnyVal = { "a": 5 }
+  val x: AnyVal = obj["b"]
+  val sum: AnyVal = obj["a"] + x
+  print(toString(sum))
+run()
+"#).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    assert!(!run_out.status.success(),
+        "dynamic AnyVal arithmetic with a missing (Null) key must fault (non-zero exit)");
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(stderr.contains("dynamic AnyVal operands") && stderr.contains("Null"),
+        "expected a clear AnyVal-arithmetic runtime fault naming Null, got stderr:\n{}", stderr);
+    // And it must NOT have printed a silently-garbled numeric result on stdout.
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(stdout.trim().is_empty(),
+        "must not silently produce a numeric result before faulting, got stdout:\n{}", stdout);
+}
+
+#[test]
+fn test_default_args_runtime_fill() {
+    // Consolidated default-argument runtime behaviours (4 former one-build tests → one program,
+    // distinct function names, every assertion preserved in order). The compile-error cases
+    // (`too_few_is_error`, `required_after_optional_is_error`) and the file-writing
+    // `cross_module` case keep their own tests below — they need `run_expect_err` / fixtures.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+// basic: omitting a trailing optional argument fills it from its default.
+val greet = (name: String, greeting: String = "Hello") => "${greeting}, ${name}"
+print(greet("World"))
+print(greet("World", "Hi"))
+
+// chained: a default may reference earlier parameters, including earlier defaults.
+val box = (w: Int32, h: Int32 = w, area: Int32 = w * h) => area
+print(toString(box(4)))
+print(toString(box(4, 3)))
+print(toString(box(4, 3, 99)))
+
+// object: an object-typed default literal.
+val config = (name: String, opts: AnyVal = { "v": false }) => "${name}:${opts}"
+print(config("a"))
+print(config("b", { "v": true }))
+
+// indirect_value: default-fill works when the function is held as a first-class value
+// (the closure carries a descriptor so the indirect call fills defaults).
+val scale = (x: Int32, factor: Int32 = 2) => x * factor
+val g = scale
+print(toString(g(5)))
+print(toString(g(5, 3)))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "Hello, World",        // basic
+            "Hi, World",           // basic (explicit)
+            "16",                  // chained box(4)
+            "12",                  // chained box(4, 3)
+            "99",                  // chained box(4, 3, 99)
+            "a:{\"v\": false}",    // object (default)
+            "b:{\"v\": true}",     // object (explicit)
+            "10",                  // indirect g(5)
+            "15",                  // indirect g(5, 3)
+        ]
+    );
+}
+
+#[test]
+fn test_imported_val_whose_initialiser_faults_inside_a_stream_transform_does_not_hang() {
+    let proj = TempProject::new("val_stream_fault", &[
+        ("lib.lin", "export val pick = (n: Int64): Int64 => [1, 2][n]\n\
+                     export val boom: Int64 = pick(5)\n"),
+        ("data.txt", "one\ntwo\n"),
+    ]);
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ async, await }} from "std/async"
+import {{ map }} from "std/iter"
+import {{ readStream, lines, collect }} from "std/stream"
+import {{ boom }} from "{lib}"
+val run = (): Int64[] | Error => readStream("{data}").lines().map((l: String): Int64 => boom).collect()
+val a = async(run)
+val b = async(run)
+val ra = await(a)
+val rb = await(b)
+print(if ra is Error then "error" else "value")
+print(if rb is Error then "error" else "value")
+"#, lib = proj.path("lib"), data = proj.path("data.txt"));
+    let out = run_with_timeout(&main, "val_stream_fault", 20);
+    assert_eq!(out.lines().collect::<Vec<_>>(), vec!["error", "error"]);
+}
+
+#[test]
+fn test_concurrent_lin_test_runs_in_one_directory_all_succeed() {
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = Dir(std::env::temp_dir().join(format!("lin_concurrent_test_{}_{}", std::process::id(), id)));
+    fs::create_dir_all(&dir.0).unwrap();
+    for n in 0..6u32 {
+        let src = format!(
+            "import {{ expect, toBe, test, suite, run }} from \"std/test\"\n\
+             val s = suite(\"case {n}\", [\n  test(\"adds\", () => [expect({n} + 1).toBe({m})])\n])\nrun(s)\n",
+            m = n + 1
+        );
+        fs::write(dir.0.join(format!("case{n}.test.lin")), src).unwrap();
+    }
+    let runs: Vec<_> = (0..4)
+        .map(|_| {
+            lin_cmd()
+                .args(["test", dir.0.to_str().unwrap()])
+                .current_dir(workspace_root())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("failed to spawn lin test")
+        })
+        .collect();
+    for child in runs {
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "a concurrent `lin test` run failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let leftovers = fs::read_dir(dir.0.join(".lin-cache/test-bins"))
+        .map(|d| d.flatten().count())
+        .unwrap_or(0);
+    assert_eq!(leftovers, 0, "test run directories were left behind");
+}
+
+#[test]
+fn test_lin_test_sweeps_only_finished_run_directories() {
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = Dir(std::env::temp_dir().join(format!("lin_sweep_test_{}_{}", std::process::id(), id)));
+    let bins = dir.0.join(".lin-cache/test-bins");
+    let stale = bins.join("111-stale");
+    let live = bins.join("222-live");
+    fs::create_dir_all(&stale).unwrap();
+    fs::create_dir_all(&live).unwrap();
+    fs::write(stale.join("lock"), "").unwrap();
+    fs::write(stale.join("case.bin"), "").unwrap();
+    fs::write(bins.join("old.bin"), "").unwrap();
+    let live_lock = fs::File::create(live.join("lock")).unwrap();
+    live_lock.lock().unwrap();
+    fs::write(live.join("case.bin"), "").unwrap();
+    fs::write(
+        dir.0.join("case.test.lin"),
+        "import { expect, toBe, test, suite, run } from \"std/test\"\n\
+         val s = suite(\"case\", [\n  test(\"adds\", () => [expect(1 + 1).toBe(2)])\n])\nrun(s)\n",
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .args(["test", dir.0.to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .expect("failed to run lin test");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!stale.exists(), "the unlocked run directory should have been swept");
+    assert!(!bins.join("old.bin").exists(), "a pid-less binary should have been swept");
+    assert!(live.join("case.bin").exists(), "a run directory whose lock is held must be left alone");
+    drop(live_lock);
+}
+
+#[test]
+fn test_missing_stdlib_import_gives_module_not_found_with_suggestion() {
+    // A doubled `std/` typo (`std/std/stream`) is not an embedded stdlib module and must not
+    // fall through to a raw io error. We want an actionable "module not found" diagnostic that
+    // names the import, the path we tried, and a did-you-mean for the real module `std/stream`.
+    let dir = std::env::temp_dir().join(format!("lin_missing_std_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(
+        dir.join("main.lin"),
+        "import { collect } from \"std/std/stream\"\nprint(\"hi\")\n",
+    )
+    .unwrap();
+
+    let bin_path = dir.join("a.out");
+    let compile = lin_cmd()
+        .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let stderr = String::from_utf8_lossy(&compile.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&compile.stdout).to_string();
+    let combined = format!("{stderr}{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(!compile.status.success(), "expected failure, got success: {combined}");
+    assert!(combined.contains("module not found"), "expected 'module not found', got: {combined}");
+    assert!(combined.contains("std/std/stream"), "expected the import path, got: {combined}");
+    assert!(
+        combined.contains("not a built-in stdlib module"),
+        "expected the stdlib note, got: {combined}"
+    );
+    assert!(
+        combined.contains("did you mean \"std/stream\""),
+        "expected the did-you-mean suggestion 'std/stream', got: {combined}"
+    );
+}
+
+#[test]
+fn test_stdlib_unified_accessors_at_and_get() {
+    // The unified defaulted accessors (`std/object.get`, `std/array.at`) over the cross-module
+    // monomorphization path. Both take an INDEPENDENT default-type param `D` and return `T | D`;
+    // the `D = T` case (a matching-type default) collapses to bare `T` for a known element type.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { get } from "std/object"
+import { at } from "std/array"
+
+var m: { String: Int32 } = {}
+m["a"] = 7
+// Defaulted map reads; the result is `Int32 | Int32` collapsed to `Int32` via the annotation.
+val a: Int32 = m.get("a", 0)
+val miss: Int32 = m.get("missing", 5)
+print(toString(a + 1))
+print(toString(miss + 1))
+
+// Over an `Int32[]`, `at(i, d)` with an Int32 default is the bare-Int32 "definitely present" form.
+print(toString([10, 20, 30].at(1, -1)))
+print(toString([10, 20, 30].at(5, -1)))
+print(toString([10, 20, 30].at(-1, -1)))
+print(toString([10, 20, 30].at(-9, 99)))
+"#);
+    assert_eq!(output, vec!["8", "6", "20", "-1", "30", "99"]);
+}
+
+#[test]
+fn test_emitter_reducer_closing_over_a_var_fails_creation_with_a_clear_error() {
+    // `emitter(...)` hands the reducer to a worker, which copies what it captures: a reducer that
+    // closes over a `var` cannot be copied, so creation fails clearly (documented in std/event).
+    let src = r#"import { emitter, stop } from "std/event"
+
+val run = (): Null =>
+  var seen = 0
+  val note = (x: Int32): Int32 =>
+    seen = seen + x
+    seen
+  val e = emitter((x: Int32, s: Int32): Int32 => s + note(x), 0, 0)
+  stop(e)
+  null
+
+run()
+"#;
+    let err = run_expecting_fault(src);
+    assert!(err.contains("captured state"), "unexpected error: {err}");
+}
+
+#[test]
+fn test_timeout_expires_to_null() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await, timeout } from "std/async"
+import { sleep } from "std/time"
+
+val slow = async(() =>
+  sleep(300)
+  "done"
+)
+val r = await(timeout(slow, 30))
+print(toString(r))
+"#);
+    assert_eq!(output, vec!["null"]);
+}
+
+#[test]
+fn test_timeout_completes_in_time() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await, timeout } from "std/async"
+
+val quick = async(() => 99)
+val r = await(timeout(quick, 5000))
+print(toString(r))
+"#);
+    assert_eq!(output, vec!["99"]);
+}
+
+#[test]
+fn test_iterator_restart() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { iter } from "std/iter"
+import { for } from "std/iter"
+
+val counter = iter(
+  () => 0,
+  i => i < 3,
+  i => i + 1,
+  i => i
+)
+counter.for(i => print(toString(i)))
+counter.for(i => print(toString(i)))
+"#);
+    assert_eq!(output, vec!["0", "1", "2", "0", "1", "2"],
+        "Iterator should restart from initial state on second .for call");
+}
+
+#[test]
+fn test_fs_write_read_roundtrip() {
+    let tmp = std::env::temp_dir().join(format!("lin_ctest_rw_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let path = tmp.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+
+import {{ writeFile, readFile }} from "std/fs"
+writeFile("{path}", "hello from lin")
+val content = readFile("{path}")
+print(content)
+"#));
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(output, vec!["hello from lin"]);
+}
+
+// Stage 3 (streams): open a file as a byte Stream<UInt8[]>, pull chunks until EOF, and count
+// the bytes read. Exercises lin_fs_open → lin_stream_read end-to-end (open + read bytes), the
+// TAG_STREAM box flowing through a `val`, and the EOF (Null) / chunk discrimination.
+#[test]
+fn test_stream_open_read_bytes_end_to_end() {
+    let tmp = std::env::temp_dir().join(format!("lin_ctest_stream_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let path = tmp.display().to_string();
+    // 13 bytes of content.
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ length }} from "std/array"
+import {{ writeFile, openRead, readChunk }} from "std/fs"
+
+val countBytes = (s, acc: Int32): Int32 =>
+  val chunk = readChunk(s)
+  match chunk
+    is Null => acc
+    is Error => acc
+    else => countBytes(s, acc + length(chunk))
+
+writeFile("{path}", "hello, stream")
+val stream = openRead("{path}")
+val total = match stream
+  is Error => 0 - 1
+  else => countBytes(stream, 0)
+print(toString(total))
+"#));
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(output, vec!["13"]);
+}
+
+// Stage 4 (streams): the worked CSV example from the design brief. readStream → lines → filter
+// → map → writeLines → drain, run on the calling thread. Asserts the exact transformed output
+// file (`a,b,c` -> `"a"|"b"|"c"`), plus lazy adapters + in-band drain + sink working together.
+#[test]
+fn test_stream_csv_pipeline_drain() {
+    let indir = std::env::temp_dir();
+    let inp = indir.join(format!("lin_ctest_csvin_{}.csv", std::process::id()));
+    let outp = indir.join(format!("lin_ctest_csvout_{}.csv", std::process::id()));
+    let _ = fs::remove_file(&inp);
+    let _ = fs::remove_file(&outp);
+    fs::write(&inp, "a,b,c\nx,y,z\n\nfoo,bar,baz").unwrap();
+    let inp_s = inp.display().to_string();
+    let outp_s = outp.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ readStream, lines, writeLines, drain }} from "std/stream"
+import {{ split, join }} from "std/string"
+import {{ length }} from "std/array"
+import {{ map as amap, map, filter }} from "std/iter"
+
+val notEmpty = (line: String): Boolean => length(line) > 0
+val quoteFields = (line: String): String =>
+  amap(split(line, ","), f => "\"${{f}}\"").join("|")
+
+readStream("{inp_s}").lines().filter(notEmpty).map(quoteFields).writeLines("{outp_s}").drain()
+print("ok")
+"#));
+    let written = fs::read_to_string(&outp).unwrap_or_default();
+    let _ = fs::remove_file(&inp);
+    let _ = fs::remove_file(&outp);
+    assert_eq!(output, vec!["ok"]);
+    assert_eq!(written, "\"a\"|\"b\"|\"c\"\n\"x\"|\"y\"|\"z\"\n\"foo\"|\"bar\"|\"baz\"\n");
+}
+
+// std/iter unification (Stage 3/4): find/some/every terminals over a stream.
+#[test]
+fn test_stream_iter_find_some_every() {
+    let inp = std::env::temp_dir().join(format!("lin_ctest_fse_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&inp);
+    fs::write(&inp, "x\ny\nz").unwrap();
+    let inp_s = inp.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ readStream, lines }} from "std/stream"
+import {{ find, some, every }} from "std/iter"
+import {{ length }} from "std/array"
+
+val f = match readStream("{inp_s}")
+  is Error => "e"
+  else => unwrapS(readStream("{inp_s}").lines().find(l => l == "y"))
+val s = match readStream("{inp_s}")
+  is Error => false
+  else => unwrapB(readStream("{inp_s}").lines().some(l => l == "z"))
+val e = match readStream("{inp_s}")
+  is Error => false
+  else => unwrapB(readStream("{inp_s}").lines().every(l => length(l) == 1))
+print("find=${{f}} some=${{s}} every=${{e}}")
+
+val unwrapS = (r: AnyVal): String =>
+  match r
+    is Error => "err"
+    else => r
+val unwrapB = (r: Boolean | Error): Boolean =>
+  match r
+    is Error => false
+    else => r
+"#));
+    let _ = fs::remove_file(&inp);
+    assert_eq!(output, vec!["find=y some=true every=true"]);
+}
+
+// Stage 6 (streams): affine use-after-move + placement restriction (negative cases).
+#[test]
+fn test_stream_use_after_move_rejected() {
+    let err = run_expect_err(r#"import { readStream, lines, readText } from "std/stream"
+import { writeFile } from "std/fs"
+writeFile("/tmp/lin_uam.txt", "x")
+val s = readStream("/tmp/lin_uam.txt")
+val a = s.lines()
+val b = s.readText()
+"#);
+    assert!(
+        err.contains("used more than once") || err.contains("affine"),
+        "expected a use-after-move error, got:\n{err}"
+    );
+}
+
+#[test]
+fn test_stream_in_var_rejected() {
+    let err = run_expect_err(r#"import { readStream } from "std/stream"
+import { writeFile } from "std/fs"
+writeFile("/tmp/lin_sv.txt", "x")
+var s = readStream("/tmp/lin_sv.txt")
+"#);
+    assert!(
+        err.contains("cannot be stored in a `var`") || err.contains("Stream"),
+        "expected a var-placement error, got:\n{err}"
+    );
+}
+
+// Positive: a stream used exactly once (bound, then consumed by one terminal) type-checks + runs.
+#[test]
+fn test_stream_single_use_ok() {
+    let tmp = std::env::temp_dir().join(format!("lin_ctest_single_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let path = tmp.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ readStream, readText }} from "std/stream"
+import {{ writeFile }} from "std/fs"
+
+writeFile("{path}", "hello affine")
+val s = readStream("{path}")
+val text = s.readText()
+print(text)
+"#));
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(output, vec!["hello affine"]);
+}
+
+#[test]
+fn test_fs_append_file() {
+    let tmp = std::env::temp_dir().join(format!("lin_ctest_append_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let path = tmp.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+
+import {{ appendFile, readFile }} from "std/fs"
+appendFile("{path}", "line1\n")
+appendFile("{path}", "line2\n")
+val content = readFile("{path}")
+print(content)
+"#));
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(output, vec!["line1", "line2"]);
+}
+
+#[test]
+fn test_fs_exists() {
+    let tmp = std::env::temp_dir().join(format!("lin_ctest_exists_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let path = tmp.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+import {{ writeFile, exists }} from "std/fs"
+print(toString(exists("{path}")))
+writeFile("{path}", "hi")
+print(toString(exists("{path}")))
+"#));
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(output, vec!["false", "true"]);
+}
+
+#[test]
+fn test_fs_read_missing_file_returns_error() {
+    let output = run(r#"import { print } from "std/io"
+
+import { readFile } from "std/fs"
+val result = readFile("/nonexistent/path/that/does/not/exist.lin")
+print(result["type"])
+"#);
+    assert_eq!(output, vec!["error"]);
+}
+
+#[test]
+fn test_fs_read_lines() {
+    let tmp = std::env::temp_dir().join(format!("lin_ctest_lines_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    fs::write(&tmp, "alpha\nbeta\ngamma\n").unwrap();
+    let path = tmp.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ length }} from "std/array"
+
+import {{ readLines }} from "std/fs"
+val lines = readLines("{path}")
+print(toString(length(lines)))
+print(lines[0])
+print(lines[2])
+"#));
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(output, vec!["3", "alpha", "gamma"]);
+}
+
+#[test]
+fn test_fs_read_write_json() {
+    let tmp = std::env::temp_dir().join(format!("lin_ctest_json_{}.json", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let path = tmp.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+import {{ writeJson, readJson }} from "std/fs"
+val data = {{ "name": "Lin", "version": 1 }}
+writeJson("{path}", data, {{}})
+val loaded = readJson("{path}")
+print(loaded["name"])
+print(toString(loaded["version"]))
+"#));
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(output, vec!["Lin", "1"]);
+}
+
+#[test]
+fn test_fs_is_file() {
+    let tmp = std::env::temp_dir().join(format!("lin_ctest_isfile_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let path = tmp.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+import {{ writeFile, isFile, isDir }} from "std/fs"
+print(toString(isFile("{path}")))
+print(toString(isDir("{path}")))
+writeFile("{path}", "hello")
+print(toString(isFile("{path}")))
+print(toString(isDir("{path}")))
+"#));
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(output, vec!["false", "false", "true", "false"]);
+}
+
+#[test]
+fn test_fs_is_dir() {
+    let tmp_dir = std::env::temp_dir();
+    let dir_path = tmp_dir.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+import {{ isFile, isDir }} from "std/fs"
+print(toString(isDir("{dir_path}")))
+print(toString(isFile("{dir_path}")))
+"#));
+    assert_eq!(output, vec!["true", "false"]);
+}
+
+#[test]
+fn test_fs_stat() {
+    let tmp = std::env::temp_dir().join(format!("lin_ctest_stat_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let path = tmp.display().to_string();
+    fs::write(&tmp, "hello lin").unwrap();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+import {{ stat }} from "std/fs"
+val s = stat("{path}")
+print(toString(s["size"]))
+print(toString(s["isFile"]))
+print(toString(s["isDir"]))
+"#));
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(output, vec!["9", "true", "false"]);
+}
+
+#[test]
+fn test_fs_stat_missing_returns_error() {
+    let output = run(r#"import { print } from "std/io"
+
+import { stat } from "std/fs"
+val s = stat("/nonexistent/path/that/does/not/exist.txt")
+print(s["type"])
+"#);
+    assert_eq!(output, vec!["error"]);
+}
+
+#[test]
+fn test_fs_list_dir() {
+    let tmp_dir = std::env::temp_dir().join(format!("lin_ctest_listdir_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    fs::write(tmp_dir.join("a.txt"), "").unwrap();
+    fs::write(tmp_dir.join("b.txt"), "").unwrap();
+    let dir_path = tmp_dir.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ length }} from "std/array"
+
+import {{ ls }} from "std/fs"
+val entries = ls("{dir_path}", {{}})
+print(toString(length(entries)))
+"#));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    assert_eq!(output, vec!["2"]);
+}
+
+#[test]
+fn test_fs_list_dir_missing_returns_error() {
+    let output = run(r#"import { print } from "std/io"
+
+import { ls } from "std/fs"
+val result = ls("/nonexistent/path/that/does/not/exist", {})
+print(result["type"])
+"#);
+    assert_eq!(output, vec!["error"]);
+}
+
+#[test]
+fn test_fs_mkdir() {
+    let tmp_dir = std::env::temp_dir().join(format!("lin_ctest_mkdir_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let dir_path = tmp_dir.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+import {{ mkdir, isDir }} from "std/fs"
+val before = isDir("{dir_path}")
+mkdir("{dir_path}", {{}})
+val after = isDir("{dir_path}")
+print(toString(before))
+print(toString(after))
+"#));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    assert_eq!(output, vec!["false", "true"]);
+}
+
+#[test]
+fn test_fs_mkdir_all() {
+    let root = std::env::temp_dir().join(format!("lin_ctest_mkdirall_{}", std::process::id()));
+    let tmp_dir = root.join("a").join("b");
+    let _ = fs::remove_dir_all(&root);
+    let dir_path = tmp_dir.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+import {{ mkdir, isDir }} from "std/fs"
+mkdir("{dir_path}", {{ "parents": true }})
+print(toString(isDir("{dir_path}")))
+"#));
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(output, vec!["true"]);
+}
+
+#[test]
+fn test_fs_delete_file() {
+    let tmp = std::env::temp_dir().join(format!("lin_ctest_deletefile_{}.txt", std::process::id()));
+    fs::write(&tmp, "hello").unwrap();
+    let path = tmp.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+import {{ rm, exists }} from "std/fs"
+val before = exists("{path}")
+rm("{path}", {{}})
+val after = exists("{path}")
+print(toString(before))
+print(toString(after))
+"#));
+    let _ = fs::remove_file(&tmp);
+    assert_eq!(output, vec!["true", "false"]);
+}
+
+#[test]
+fn test_fs_delete_file_missing_returns_error() {
+    let output = run(r#"import { print } from "std/io"
+
+import { rm } from "std/fs"
+val result = rm("/nonexistent/path/that/does/not/exist.txt", {})
+print(result["type"])
+"#);
+    assert_eq!(output, vec!["error"]);
+}
+
+#[test]
+fn test_fs_rename() {
+    let src = std::env::temp_dir().join(format!("lin_ctest_rename_src_{}.txt", std::process::id()));
+    let dst = std::env::temp_dir().join(format!("lin_ctest_rename_dst_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&dst);
+    fs::write(&src, "hello rename").unwrap();
+    let src_path = src.display().to_string();
+    let dst_path = dst.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+import {{ mv, exists, readFile }} from "std/fs"
+mv("{src_path}", "{dst_path}")
+print(toString(exists("{src_path}")))
+print(toString(exists("{dst_path}")))
+print(readFile("{dst_path}"))
+"#));
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&dst);
+    assert_eq!(output, vec!["false", "true", "hello rename"]);
+}
+
+/// End-to-end test of the real HTTP `serve` intrinsic (spec §25.5). `serve` blocks
+/// forever, so the compiled program runs as a background child process; we poll-connect
+/// a raw TCP client, send an HTTP/1.1 request, and assert the wire response. The child is
+/// always killed via a guard so a hung server never leaks past the test.
+#[test]
+fn test_serve_real_http() {
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    let lin_bin = lin_bin();
+    if !lin_bin.exists() {
+        eprintln!("SKIP test_serve_real_http: lin binary not built");
+        return;
+    }
+
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    // Use a project dir with a SEPARATE router module: `main.lin` imports `router` and calls
+    // `router.serve(port)`. This is the real example's shape and also guards the imported-fn-
+    // as-value lowering fix — passing an imported function value to serve (see
+    // test_imported_fn_passed_as_value).
+    let dir = ws.join(format!("target/lin_serve_{}", id));
+    let _ = fs::create_dir_all(&dir);
+    let src_path = dir.join("main.lin");
+    let bin_path = dir.join("server_bin");
+    // A high, fixed-ish port derived from the test id to avoid collisions across the suite.
+    let port: u16 = 41_900 + (id as u16 % 50);
+
+    fs::write(dir.join("router.lin"),
+        r#"import { json, text, matchPath } from "std/http"
+
+export val router = (req: AnyVal): AnyVal =>
+  match req["path"]
+    is "/" => text(200, "hello from lin")
+    is path when matchPath(path, "/users/:id") != null =>
+      val m = matchPath(path, "/users/:id")
+      json(200, { "id": m["id"] })
+    else => json(404, { "error": "not found" })
+"#).unwrap();
+
+    let source = format!(
+        r#"import {{ serve }} from "std/http"
+import {{ router }} from "./router"
+
+router.serve({port})
+"#
+    );
+    fs::write(&src_path, &source).unwrap();
+
+    let compile = Command::new(&lin_bin)
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    assert!(
+        compile.status.success(),
+        "serve program compilation failed:\nstderr: {}\nsource:\n{}",
+        String::from_utf8_lossy(&compile.stderr),
+        source
+    );
+
+    // Guard that always kills the spawned server and removes the project dir on drop.
+    struct ChildGuard {
+        child: std::process::Child,
+        dir: PathBuf,
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    let child = Command::new(&bin_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn serve binary");
+    let mut guard = ChildGuard { child, dir: dir.clone() };
+
+    // Poll-connect until the server is accepting (or time out).
+    let addr = format!("127.0.0.1:{}", port);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let request = |path: &str| -> String {
+        let mut last_err = String::new();
+        while Instant::now() < deadline {
+            match TcpStream::connect(&addr) {
+                Ok(mut stream) => {
+                    let req = format!("GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", path);
+                    stream.write_all(req.as_bytes()).unwrap();
+                    let mut resp = String::new();
+                    stream.read_to_string(&mut resp).unwrap();
+                    return resp;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        panic!("server never came up on {}: {}", addr, last_err);
+    };
+
+    let root = request("/");
+    assert!(root.starts_with("HTTP/1.1 200 OK"), "GET / status: {}", root);
+    assert!(root.contains("hello from lin"), "GET / body: {}", root);
+
+    let user = request("/users/42");
+    assert!(user.starts_with("HTTP/1.1 200 OK"), "GET /users/42 status: {}", user);
+    assert!(user.contains("\"id\": \"42\""), "GET /users/42 body: {}", user);
+
+    let missing = request("/nope");
+    assert!(missing.starts_with("HTTP/1.1 404"), "GET /nope status: {}", missing);
+
+    // Explicit kill (the guard would also do this on drop).
+    let _ = guard.child.kill();
+    let _ = guard.child.wait();
+}
+
+#[test]
+fn test_server_json_helper() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+import { json } from "std/http"
+val resp = json(200, "hello")
+print(toString(resp["status"]))
+print(resp["headers"]["Content-Type"])
+"#);
+    assert_eq!(output, vec!["200", "application/json"]);
+}
+
+// HTTP live tests using an in-process tiny_http server
+
+#[test]
+#[ignore = "loopback-contention flake: passes isolated and single-threaded, but the in-process tiny_http server can miss the request under full parallel load (fetchJson then yields null). Run with `--ignored` to exercise deliberately."]
+fn test_http_fetch_json() {
+    use std::thread;
+    use std::time::Duration;
+    // Bind on the test thread to an OS-assigned ephemeral port (port 0) so concurrent
+    // test runs can never collide on a fixed port. Reading the port back after the bind
+    // also guarantees the listener is open before the client runs — no startup sleep race.
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    thread::spawn(move || {
+        if let Ok(Some(req)) = server.recv_timeout(Duration::from_secs(10)) {
+            let _ = req.respond(tiny_http::Response::from_string(r#"{"value": 42}"#));
+        }
+    });
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+
+import {{ fetchJson }} from "std/http"
+val result = fetchJson("http://127.0.0.1:{}")
+print(toString(result["value"]))
+"#, port));
+    assert_eq!(output, vec!["42"]);
+}
+
+#[test]
+fn test_http_transport_failure_is_error() {
+    let output = run(r#"import { print } from "std/io"
+import { fetch } from "std/http"
+val result = fetch("http://127.0.0.1:1")
+print(result["type"])
+"#);
+    assert_eq!(output, vec!["error"]);
+}
+
+// #497: `fetchWith` must send `options.headers`. They can arrive as a header record literal, as a
+// `{ String: String }` map, or inside an options value built ahead of time (the http guide example).
+// `postJson` sends its JSON `Content-Type`. Numbers and booleans are stringified, a null value omits
+// the header, and a structured value or a CR/LF value is rejected as an Error instead of being sent.
+// The framing/routing headers (Content-Length, Transfer-Encoding, Host), case-only duplicate names,
+// a method that isn't a token (request-line injection) and a non-ASCII value are rejected too, and
+// the value is never echoed in the error.
+#[test]
+fn test_http_fetch_with_sends_headers() {
+    let port = spawn_header_echo_server();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ fetchWith, postJson }} from "std/http"
+
+val url = "http://127.0.0.1:{port}/items/7"
+val show = (r) => if r is Error then "error: ${{r["message"]}}" else r["body"]
+
+print(show(fetchWith(url, {{ "method": "GET", "headers": {{ "X-One": "1", "X-Two": "two" }} }})))
+val h: {{ String: String }} = {{ "X-Map": "from a map" }}
+print(show(fetchWith(url, {{ "method": "POST", "headers": h, "body": "x" }})))
+val opts = {{ "method": "PUT", "headers": {{ "Content-Type": "application/json" }}, "body": "{{\"done\": true}}" }}
+print(show(fetchWith(url, opts)))
+print(show(fetchWith(url, {{ "method": "DELETE" }})))
+print(show(postJson(url, {{ "name": "Ada" }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-N": 5, "X-B": true, "X-Gone": null }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Bad": [1, 2] }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Inject": "a\r\nX-Evil: 1" }} }})))
+print(show(fetchWith(url, {{ "method": "POST", "headers": {{ "Content-Length": "2" }}, "body": "12345678" }})))
+print(show(fetchWith(url, {{ "headers": {{ "transfer-encoding": "chunked" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "Host": "evil.example" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Dup": "1", "x-dup": "2" }} }})))
+print(show(fetchWith(url, {{ "method": "GET /evil HTTP/1.1\r\nX-Evil: 1\r\n\r\nGET" }})))
+print(show(fetchWith(url, {{ "method": "GET /x" }})))
+print(show(fetchWith(url, {{ "headers": {{ "Authorization": "Bearer sécret" }} }})))
+print(show(fetchWith(url, {{ "headers": {{ "X-Spaced": "a b\tc" }} }})))
+"#));
+    assert_eq!(output, vec![
+        "GET x-one=1|x-two=two",
+        "POST x-map=from a map",
+        "PUT content-type=application/json",
+        "DELETE ",
+        "POST content-type=application/json",
+        "GET x-b=true|x-n=5",
+        "error: header \"X-Bad\" must be a String",
+        "error: header \"X-Inject\" contains a line break or NUL",
+        "error: header \"Content-Length\" is set by the HTTP client and cannot be overridden",
+        "error: header \"transfer-encoding\" is set by the HTTP client and cannot be overridden",
+        "error: header \"Host\" is set by the HTTP client and cannot be overridden",
+        "error: duplicate header \"x-dup\" (header names are case-insensitive)",
+        "error: invalid HTTP method: it must be a token such as GET or POST",
+        "error: invalid HTTP method: it must be a token such as GET or POST",
+        "error: header \"Authorization\" must contain only visible ASCII characters",
+        "GET x-spaced=a b\tc",
+    ]);
+    // The secret in the rejected Authorization value must not be echoed anywhere in the output.
+    assert!(!output.iter().any(|l| l.contains("cret")), "{output:?}");
+}
+
+#[test]
+fn test_nonliteral_int32_to_uint8_still_rejected() {
+    // A NON-literal Int32 value assigned to UInt8 is still a narrowing error: literal
+    // context-typing must not loosen the numeric-compatibility rules for computed values.
+    let err = run_expect_err(r#"import { print } from "std/io"
+val x: Int32 = 100
+val y: UInt8 = x
+print("unreachable")
+"#);
+    assert!(
+        err.contains("Expected type UInt8") || err.contains("UInt8"),
+        "expected a narrowing type error, got:\n{}",
+        err
+    );
+}
+
+// ===========================================================================
+// std/net — TCP sockets (Milestone 21, Layer 2)
+//
+// This exercises REAL loopback sockets. It is consolidated into a single test
+// function so that all socket work runs single-threaded with deterministic
+// ordering, and so that fixed high ports don't collide across parallel test
+// threads. (The former UDP loopback test was removed — it required a UDP bind
+// that is unavailable in sandboxed CI/dev environments.)
+// ===========================================================================
+
+#[test]
+fn test_net_tcp_loopback_echo() {
+    // Single-threaded TCP ordering: listen, connect (blocking — the kernel
+    // completes the handshake into the listener backlog), then a blocking accept
+    // immediately returns the pending connection. The server then reads the
+    // client's bytes. After the client closes, the server's recv returns 0.
+    let out = run(r#"import { tcpListen, tcpAccept, tcpConnect, tcpRecv, tcpSend, tcpClose, TcpPeer } from "std/net"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+val port = 39202
+val lis = tcpListen(port)
+print("listening: ${toString(!(lis is Error))}")
+val cli = tcpConnect("127.0.0.1", port)
+print("connected: ${toString(!(cli is Error))}")
+if lis is Error then
+  print("(listen failed)")
+else if cli is Error then
+  print("(connect failed)")
+else
+  val listener = lis
+  val client = cli
+  val accepted = tcpAccept(listener)
+  print("accepted: ${toString(accepted is TcpPeer)}")
+  if accepted is TcpPeer then
+    val server = accepted["fd"]
+    val payload: UInt8[] = [76, 105, 110, 33]
+    val sent = tcpSend(client, payload)
+    print("sent: ${toString(sent)}")
+
+    val buf: UInt8[] = [0, 0, 0, 0, 0, 0]
+    val n = tcpRecv(server, buf)
+    print("recv: ${toString(n)}")
+    print("b0: ${toString(buf[0])}")
+    print("b1: ${toString(buf[1])}")
+    print("b2: ${toString(buf[2])}")
+    print("b3: ${toString(buf[3])}")
+
+    // Close the client; the server's next recv must return 0 (peer closed).
+    val cc = tcpClose(client)
+    val buf2: UInt8[] = [0, 0, 0, 0]
+    val n2 = tcpRecv(server, buf2)
+    print("recv-after-close: ${toString(n2)}")
+
+    val sc = tcpClose(server)
+    val lc = tcpClose(listener)
+  else
+    print("(accept failed)")
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "listening: true",
+            "connected: true",
+            "accepted: true",
+            "sent: 4",
+            "recv: 4",
+            "b0: 76",
+            "b1: 105",
+            "b2: 110",
+            "b3: 33",
+            "recv-after-close: 0",
+        ]
+    );
+}
+
+// Stage 5 (streams): the unified process-stdout source. `spawn` a child, wrap its piped stdout
+// as a Stream<UInt8[]>, and `readText` the whole output through the stream layer.
+#[test]
+fn test_stream_process_stdout_source() {
+    let out = run(r#"import { spawn } from "std/process"
+import { stdoutStream } from "std/process"
+import { readText } from "std/stream"
+import { print } from "std/io"
+
+val h = spawn("sh", ["-c", "printf 'line1\nline2\n'"])
+if h is Error then
+  print("(spawn failed)")
+else
+  val text = stdoutStream(h).readText()
+  if text is Error then
+    print("(read failed)")
+  else
+    print(text)
+"#);
+    assert_eq!(out, vec!["line1", "line2"]);
+}
+
+// Stage 5 (streams): the unified stdin source. Feed lines on stdin, read them back through a
+// stdinStream → lines → for pipeline.
+#[test]
+fn test_stream_stdin_source() {
+    let output = run_with_stdin(r#"import { stdinStream } from "std/io"
+import { lines } from "std/stream"
+import { for } from "std/iter"
+import { print } from "std/io"
+
+stdinStream().lines().for(line => print("got: ${line}"))
+"#, "aaa\nbbb\nccc\n");
+    let parts: Vec<&str> = output.lines().collect();
+    assert_eq!(parts, vec!["got: aaa", "got: bbb", "got: ccc"]);
+}
+
+// Stage 5 (streams): the unified TCP source. Loopback connect, send bytes, close the client, and
+// read the server side through a tcpStream → readText. The client close makes the server stream
+// reach EOF, so readText returns the full payload.
+#[test]
+fn test_stream_tcp_source() {
+    let out = run(r#"import { tcpListen, tcpAccept, tcpConnect, tcpSend, tcpClose, tcpStream, TcpPeer } from "std/net"
+import { readText } from "std/stream"
+import { print } from "std/io"
+
+val port = 39271
+val lis = tcpListen(port)
+val cli = tcpConnect("127.0.0.1", port)
+if lis is Error then
+  print("(listen failed)")
+else if cli is Error then
+  print("(connect failed)")
+else
+  val listener = lis
+  val client = cli
+  val accepted = tcpAccept(listener)
+  if accepted is TcpPeer then
+    val server = accepted["fd"]
+    val payload: UInt8[] = [72, 105, 33]
+    tcpSend(client, payload)
+    tcpClose(client)
+    val text = tcpStream(server).readText()
+    print("got: ${text}")
+    tcpClose(listener)
+  else
+    print("(accept failed)")
+"#);
+    assert_eq!(out, vec!["got: Hi!"]);
+}
+
+#[test]
+fn test_process_wait_exit_code() {
+    // `sh -c 'exit 3'` exits with code 3.
+    let out = run(r#"import { spawn, wait } from "std/process"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+val h = spawn("sh", ["-c", "exit 3"])
+if h is Error then
+  print("(spawn failed)")
+else
+  val code = wait(h)
+  print("code: ${toString(code)}")
+"#);
+    assert_eq!(out, vec!["code: 3"]);
+}
+
+#[test]
+fn test_process_exec_and_shell_batch() {
+    // Batch API: exec collects status + full stdout into an ExecResult; shell runs
+    // through /bin/sh; a non-zero exit is reported in `status`; cwd is non-empty.
+    let out = run(r#"import { exec, shell, cwd } from "std/process"
+import { contains } from "std/string"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+val r = exec("printf", ["Hello"])
+print("exec status: ${toString(r["status"])}")
+print("exec stdout: ${r["stdout"]}")
+
+val r2 = shell("printf one; printf two")
+print("shell stdout: ${r2["stdout"]}")
+
+val r3 = exec("sh", ["-c", "exit 7"])
+print("fail status: ${toString(r3["status"])}")
+
+print("cwd ok: ${toString(contains(cwd(), "/"))}")
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "exec status: 0",
+            "exec stdout: Hello",
+            "shell stdout: onetwo",
+            "fail status: 7",
+            "cwd ok: true",
+        ]
+    );
+}
+
+#[test]
+fn test_tty_rawmode_on_non_tty_returns_error() {
+    // Under the test harness stdin is not a TTY, so tcgetattr fails and rawMode
+    // must return an Error object (type == "error") rather than panicking. We
+    // assert "error" (not crash) without depending on the exact message.
+    let out = run(r#"import { rawMode } from "std/tty"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+val r = rawMode(true)
+print("type: ${toString(r["type"])}")
+"#);
+    assert_eq!(out, vec!["type: error"]);
+}
+
+#[test]
+fn test_time_sleep_micros() {
+    // sleepMicros(500) should sleep ~0.5ms and then return; the program must run
+    // to completion and print after the sleep. (waitSignal is not tested here as it
+    // would block; see the lin-runtime signal.rs sigwait/raise unit test.)
+    let out = run(r#"import { sleepMicros } from "std/time"
+import { print } from "std/io"
+
+sleepMicros(500)
+print("done")
+"#);
+    assert_eq!(out, vec!["done"]);
+}
+
+// ---------------------------------------------------------------------------
+// fromJson type-directed decode (ADR-028)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_from_json_decoding() {
+    // Consolidated `fromJson` decoder behaviours. These were 15 separate one-build tests; each
+    // compiles+links the whole stdlib, so they are merged into a single program — one build,
+    // every original assertion preserved in order (one labelled output line per former test).
+    // Shapes that were identical across the originals share the `Person = {name,age}` type;
+    // distinct shapes keep their own named type. The match/`is`-arm idiom keeps its own test
+    // below (different program shape + a non-deterministic message assertion).
+    let out = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Person = { "name": String, "age": Int32 }
+type Opt = { "name": String, "nick": String | Null }
+type IntBox = { "n": Int32 }
+type FloatT = Float64
+type Addr = { "city": String }
+type NestedPerson = { "name": String, "address": Addr }
+type IntArr = Int32[]
+type Pair = [String, Int32]
+type Shape = { "k": String, "r": Float64 } | { "k": String, "w": Int32 }
+type Tree = { "value": Int32, "children": Tree[] }
+
+// object_success
+val obj = Person.fromJson({ "name": "Bob", "age": 30 })
+print(if obj["type"] == "error" then "ERR" else "${obj["name"]} ${obj["age"]}")
+
+// direct_call_form: fromJson(T, j) equals T.fromJson(j)
+val direct = fromJson(Person, { "name": "Zoe", "age": 9 })
+print(if direct["type"] == "error" then "ERR" else "${direct["name"]} ${direct["age"]}")
+
+// missing_required_field
+val missing = Person.fromJson({ "name": "Bob" })
+print(if missing["type"] == "error" then "ERR" else "OK")
+
+// missing_nullable_field_ok
+val nullable = Opt.fromJson({ "name": "Bob" })
+print(if nullable["type"] == "error" then "ERR" else "OK ${nullable["name"]}")
+
+// extra_field_ignored
+val extra = Person.fromJson({ "name": "Bob", "age": 30, "extra": true })
+print(if extra["type"] == "error" then "ERR" else "OK ${extra["name"]}")
+
+// wrong_type
+val wrong = Person.fromJson({ "name": "Bob", "age": "x" })
+print(if wrong["type"] == "error" then "ERR ${wrong["path"]}" else "OK")
+
+// int_range_reject: `3.14` is non-integral; `5000000000.0` is integral but exceeds Int32's
+// range. (A bare suffixless integer literal like 5000000000 is truncated to Int32 by the lexer
+// before it ever reaches the decoder — spec §21 — so the overflow case is expressed as a float.)
+val rangeA = IntBox.fromJson({ "n": 3.14 })
+val rangeB = IntBox.fromJson({ "n": 5000000000.0 })
+print(if rangeA["type"] == "error" then "a ERR" else "a OK")
+print(if rangeB["type"] == "error" then "b ERR" else "b OK")
+
+// float_accepts_int
+val flt = FloatT.fromJson(5)
+print(if flt["type"] == "error" then "ERR" else "OK ${flt}")
+
+// nested_object
+val nestedOk = NestedPerson.fromJson({ "name": "A", "address": { "city": "NYC" } })
+val nestedBad = NestedPerson.fromJson({ "name": "A", "address": { "city": 5 } })
+print(if nestedOk["type"] == "error" then "ERR" else "OK ${nestedOk["address"]["city"]}")
+print(if nestedBad["type"] == "error" then "ERR ${nestedBad["path"]}" else "OK")
+
+// array
+val arrBad = IntArr.fromJson([1, 2, "x"])
+print(if arrBad["type"] == "error" then "ERR ${arrBad["path"]}" else "OK")
+
+// fixed_array
+val pairOk = Pair.fromJson(["a", 7])
+val pairLen = Pair.fromJson(["a", 7, 9])
+print(if pairOk["type"] == "error" then "ERR" else "OK ${pairOk[0]} ${pairOk[1]}")
+print(if pairLen["type"] == "error" then "LEN_ERR" else "OK")
+
+// union_variant: first structurally-matching variant wins (ADR-028)
+val unionOk = Shape.fromJson({ "k": "circle", "r": 1.5 })
+val unionNone = Shape.fromJson({ "k": "x", "z": 9 })
+print(if unionOk["type"] == "error" then "ERR" else "OK ${unionOk["k"]}")
+print(if unionNone["type"] == "error" then "NONE" else "OK")
+
+// recursive_type: exercises the descriptor back-edge: a recursive type must terminate
+val treeOk = Tree.fromJson({ "value": 1, "children": [{ "value": 2, "children": [] }] })
+val treeBad = Tree.fromJson({ "value": 1, "children": [{ "value": "x", "children": [] }] })
+print(if treeOk["type"] == "error" then "ERR" else "OK ${treeOk["children"][0]["value"]}")
+print(if treeBad["type"] == "error" then "ERR ${treeBad["path"]}" else "OK")
+
+// error_value_shape: a decode Error carries type/message/path
+val errVal = Person.fromJson({ "name": "Bob", "age": "x" })
+print("${errVal["type"]}")
+print(if errVal["message"] == null then "NO_MSG" else "HAS_MSG")
+print("${errVal["path"]}")
+
+// is_error_discriminates: `is Error` (ADR-028) distinguishes a decode FAILURE from a
+// successfully-decoded value: the Error object carries `"type": "error"`, a decoded Person does
+// not. `is Error` desugars to the value-constrained object pattern `{ "type": "error", .. }`.
+val good = Person.fromJson({ "name": "Ada", "age": 36 })
+val bad = Person.fromJson({ "name": "Bob", "age": "old" })
+print(if good is Error then "good:ERR" else "good:OK")
+print(if bad is Error then "bad:ERR" else "bad:OK")
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "Bob 30",              // object_success
+            "Zoe 9",               // direct_call_form
+            "ERR",                 // missing_required_field
+            "OK Bob",              // missing_nullable_field_ok
+            "OK Bob",              // extra_field_ignored
+            "ERR $.age",           // wrong_type
+            "a ERR",               // int_range_reject (non-integral)
+            "b ERR",               // int_range_reject (overflow)
+            "OK 5.0",              // float_accepts_int
+            "OK NYC",              // nested_object (ok)
+            "ERR $.address.city",  // nested_object (bad)
+            "ERR $[2]",            // array
+            "OK a 7",              // fixed_array (ok)
+            "LEN_ERR",             // fixed_array (wrong length)
+            "OK circle",           // union_variant (ok)
+            "NONE",                // union_variant (no match)
+            "OK 2",                // recursive_type (ok)
+            "ERR $.children[0].value", // recursive_type (bad)
+            "error",               // error_value_shape (type)
+            "HAS_MSG",             // error_value_shape (message)
+            "$.age",               // error_value_shape (path)
+            "good:OK",             // is_error_discriminates (good)
+            "bad:ERR",             // is_error_discriminates (bad)
+        ]
+    );
+}
+
+#[test]
+fn test_from_json_match_is_error_idiom() {
+    // The idiom `match result | is Error => .. | is Person => ..`. As of ADR-029 the arm order
+    // is no longer load-bearing (`is Person` checks required fields, so it does not match the
+    // Error object), but the Error-first form remains valid. Exhaustiveness accepts `is Error`
+    // as covering the Error variant of `Person | Error`.
+    let out = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Person = { "name": String, "age": Int32 }
+val describe = (r: Person | Error): Null =>
+  match r
+    is Error => print("err:${r["message"]}")
+    is Person => print("ok:${r["name"]}")
+val main = (): Null =>
+  describe(Person.fromJson({ "name": "Ada", "age": 36 }))
+  describe(Person.fromJson({ "name": "Bob", "age": "old" }))
+main()
+"#);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0], "ok:Ada");
+    assert!(out[1].starts_with("err:"), "expected decode error, got {}", out[1]);
+}
+
+// Cast-hole closing (ADR-009): AnyVal -> concrete structured object is now a type error.
+
+#[test]
+fn test_json_to_concrete_now_errors() {
+    // The TWO-STEP form: an AnyVal-typed identifier assigned to a structured concrete object is a
+    // type error (ADR-030). NOTE: this form already worked before the headline fix — see
+    // test_json_call_result_to_concrete_now_errors for the real call-result hazard.
+    let err = run_expect_err(r#"type Person = { "name": String, "age": Int32 }
+val j: AnyVal = { "name": "Bob", "age": 30 }
+val p: Person = j
+"#);
+    assert!(
+        err.contains("Person") || err.contains("4294967295") || (err.to_lowercase().contains("json") || err.to_lowercase().contains("anyval")),
+        "expected a AnyVal->Person type error, got:\n{}",
+        err
+    );
+}
+
+#[test]
+fn test_json_call_result_to_concrete_now_errors() {
+    // HEADLINE case (ADR-009): the RHS is a *call* whose return type is AnyVal (here the stdlib
+    // `readJson`), assigned to a structured concrete object. This must be a type error. Before
+    // the fix this type-checked clean because the bidirectional `val` path propagated the
+    // expected concrete type down and a zero/AnyVal-param function was misclassified as opaque,
+    // freshening its AnyVal return into a permissive inference var.
+    let err = run_expect_err(r#"import { readJson } from "std/fs"
+type Person = { "name": String, "age": Int32 }
+val p: Person = readJson("p.json")
+"#);
+    assert!(
+        err.contains("Person") || err.contains("4294967295") || (err.to_lowercase().contains("json") || err.to_lowercase().contains("anyval")),
+        "expected a AnyVal call-result -> Person type error, got:\n{}",
+        err
+    );
+}
+
+#[test]
+fn test_json_local_call_result_to_concrete_now_errors() {
+    // Same headline hazard with a LOCAL AnyVal-returning function (zero params). The opaque-
+    // Function misclassification used to freshen its `AnyVal` return for zero-param functions,
+    // letting `val p: Person = getJson()` slip through. Must now error.
+    let err = run_expect_err(r#"type Person = { "name": String, "age": Int32 }
+val getJson = (): AnyVal => { "name": "Bob", "age": 30 }
+val p: Person = getJson()
+"#);
+    assert!(
+        err.contains("Person") || err.contains("4294967295") || (err.to_lowercase().contains("json") || err.to_lowercase().contains("anyval")),
+        "expected a local AnyVal call-result -> Person type error, got:\n{}",
+        err
+    );
+}
+
+#[test]
+fn test_json_arg_to_concrete_param_errors() {
+    // Passing an AnyVal value into a concrete structured-object parameter is rejected (ADR-009).
+    let err = run_expect_err(r#"type Person = { "name": String, "age": Int32 }
+val greet = (p: Person): String => p["name"]
+val j: AnyVal = { "name": "Bob", "age": 30 }
+val r = greet(j)
+"#);
+    assert!(
+        err.contains("Person") || err.contains("4294967295") || (err.to_lowercase().contains("json") || err.to_lowercase().contains("anyval")),
+        "expected a AnyVal-arg type error, got:\n{}",
+        err
+    );
+}
+
+#[test]
+fn test_literal_type_wrong_tag_rejected() {
+    // An object with a tag that matches no variant is a compile error naming the valid tags.
+    let err = run_expect_err(r#"import { print } from "std/io"
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+val bad: Result<Int32, String> = { "type": "nope", "value": 1 }
+print("x")
+"#);
+    assert!(err.contains("nope") || err.contains("success") || err.contains("failure"),
+        "expected the wrong-tag error to mention the bad/valid tags, got:\n{}", err);
+}
+
+#[test]
+fn test_from_json_strlit_rejects_wrong_tag() {
+    // ADR-028: a wrong discriminant value is a decode error (was a silent mis-decode under the
+    // old KIND_STRING placeholder), with a path-located message.
+    let out = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Tagged = { "kind": "alpha", "n": Int32 }
+val r = Tagged.fromJson({ "kind": "beta", "n": 1 })
+match r
+  is Error => print("err: ${r["message"]}")
+  else => print("ok")
+"#);
+    assert_eq!(out.len(), 1);
+    assert!(out[0].contains("alpha") && out[0].contains("beta"),
+        "expected literal-mismatch message naming both tags, got: {}", out[0]);
+}
+
+#[test]
+fn test_check_and_build_agree_on_import_dependent_case() {
+    // The bad program: both `check` and `build` must reject it.
+    let bad = r#"import { trim } from "std/string"
+val x = trim(42)
+"#;
+    let (check_ok, _) = check_source(bad);
+    let build_ok = build_succeeds(bad);
+    assert!(!check_ok, "check should reject the bad program");
+    assert!(!build_ok, "build should reject the bad program");
+    assert_eq!(check_ok, build_ok, "check and build must agree (reject)");
+
+    // The good program: both must accept it.
+    let good = r#"import { trim } from "std/string"
+import { print } from "std/io"
+val x = trim("  hi  ")
+print(x)
+"#;
+    let (check_ok, check_out) = check_source(good);
+    let build_ok = build_succeeds(good);
+    assert!(check_ok, "check should accept the good program:\n{}", check_out);
+    assert!(build_ok, "build should accept the good program");
+    assert_eq!(check_ok, build_ok, "check and build must agree (accept)");
+}
+
+#[test]
+fn test_iter_stream_reduce_and_while_widen_to_error() {
+    // reduce over a stream → `U | Error`; while over a stream → `Null | Error`. Assert the `| Error`
+    // arm is present (accept the union annotation) and absent forms are rejected.
+    // Each terminal consumes its stream (affine resource), so use TWO separate streams — a
+    // single stream cannot feed both `reduce` and `while`.
+    let ok_src = r#"import { stdinStream } from "std/io"
+import { reduce, while } from "std/iter"
+val s1: Stream = stdinStream()
+val r: Int32 | Error = s1.reduce(0, (acc, x) => acc)
+val s2: Stream = stdinStream()
+val w: Null | Error = s2.while(x => true)
+"#;
+    let (ok, out) = check_source(ok_src);
+    assert!(ok, "stream reduce/while should widen to `| Error`:\n{}", out);
+
+    // reduce over a stream is `Int32 | Error`, so a bare `Int32` annotation must be rejected.
+    let bad_src = r#"import { stdinStream } from "std/io"
+import { reduce } from "std/iter"
+val s: Stream = stdinStream()
+val r: Int32 = s.reduce(0, (acc, x) => acc)
+"#;
+    let (ok, out) = check_source(bad_src);
+    assert!(
+        !ok,
+        "stream reduce is `Int32 | Error`, must NOT satisfy a bare `Int32`:\n{}",
+        out
+    );
+}
+
+// -----------------------------------------------------------------------------
+// std/iter unification — Stage 5: affine consume-check re-keyed off the DISPATCH FACT.
+//
+// The use-after-move check no longer keys on a hardcoded name allowlist; it consumes any
+// DEFINITELY-stream argument passed to a call that ROUTES to a stream op (a std/iter combinator
+// dispatched to a stream backend, or a std/stream stream-specific op). This mirrors the IR's
+// `move_streamish_arg` (lin-ir/src/lower.rs) exactly, so the checker and IR cannot diverge. These
+// adversarial programs reuse a stream AFTER it was moved and MUST be rejected; the positives reuse
+// fresh pipeline values / arrays and MUST pass. `stdinStream()` gives a bare concrete `Stream`.
+// -----------------------------------------------------------------------------
+
+#[test]
+fn test_stream_affine_lines_then_reuse_rejected() {
+    // Control (was already caught): `lines` moves the stream; a later `collect` of the same
+    // binding is a use-after-move.
+    let src = r#"import { stdinStream } from "std/io"
+import { lines, collect } from "std/stream"
+val s: Stream = stdinStream()
+val a: Stream = s.lines()
+val b: AnyVal = s.collect()
+"#;
+    let (ok, out) = check_source(src);
+    assert!(!ok, "lines-then-reuse must be rejected:\n{}", out);
+    assert!(
+        out.contains("used after it was consumed"),
+        "rejection should be the affine use-after-move error:\n{}",
+        out
+    );
+}
+
+#[test]
+fn test_stream_affine_linesmax_then_reuse_rejected() {
+    // HOLE #1 (was wrongly accepted): `linesMax` was absent from the old allowlist, so the checker
+    // permitted a later `collect` while the IR moved the stream into `linesMax`.
+    let src = r#"import { stdinStream } from "std/io"
+import { linesMax, collect } from "std/stream"
+val s: Stream = stdinStream()
+val a: Stream = s.linesMax(1024)
+val b: AnyVal = s.collect()
+"#;
+    let (ok, out) = check_source(src);
+    assert!(!ok, "linesMax-then-reuse must be rejected:\n{}", out);
+    assert!(
+        out.contains("used after it was consumed"),
+        "rejection should be the affine use-after-move error:\n{}",
+        out
+    );
+}
+
+#[test]
+fn test_stream_affine_close_then_reuse_rejected() {
+    // HOLE #3: `close` ENDS the stream's life (releases the box); a later use is meaningless and
+    // a use-after-free. `close` was absent from the old allowlist (there are NO borrow ops).
+    let src = r#"import { stdinStream } from "std/io"
+import { close, collect } from "std/stream"
+val s: Stream = stdinStream()
+val unit: Null = s.close()
+val c: AnyVal = s.collect()
+"#;
+    let (ok, out) = check_source(src);
+    assert!(!ok, "close-then-reuse must be rejected:\n{}", out);
+    assert!(
+        out.contains("used after it was consumed"),
+        "rejection should be the affine use-after-move error:\n{}",
+        out
+    );
+}
+
+#[test]
+fn test_json_reporter_ndjson_contract() {
+    let fixture = write_test_fixture(TWO_TEST_FIXTURE);
+    let (success, lines) = run_test_json(&fixture, &[]);
+    let _ = fs::remove_file(&fixture);
+
+    // A file with a failing test exits non-zero.
+    assert!(!success, "fixture with a failing test should exit non-zero");
+
+    // Every non-empty stdout line must be valid JSON (the core contract guard).
+    let records: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("invalid JSON line {:?}: {}", l, e)))
+        .collect();
+
+    // First line is the schema meta record.
+    assert_eq!(
+        records[0],
+        serde_json::json!({"event": "meta", "schema": 2}),
+        "first NDJSON line must be the meta/schema record"
+    );
+
+    // A passing `test` record exists.
+    let has_pass = records.iter().any(|r| {
+        r["event"] == "test" && r["status"] == "pass" && r["name"] == "passing test"
+    });
+    assert!(has_pass, "expected a pass test record; got:\n{:?}", records);
+
+    // A failing `test` record exists with a diff message.
+    let fail_rec = records.iter().find(|r| {
+        r["event"] == "test" && r["status"] == "fail" && r["name"] == "failing test"
+    });
+    let fail_rec = fail_rec.unwrap_or_else(|| panic!("expected a fail test record; got:\n{:?}", records));
+    let msg = fail_rec["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("expected") && msg.contains("actual"),
+        "fail message should contain expected/actual diff; got {:?}",
+        msg
+    );
+
+    // A `file` record with the right (fail) status.
+    let has_file_fail = records.iter().any(|r| r["event"] == "file" && r["status"] == "fail");
+    assert!(has_file_fail, "expected a file record with status fail; got:\n{:?}", records);
+}
+
+#[test]
+fn test_json_reporter_forwards_user_print() {
+    let fixture = write_test_fixture(PRINT_FIXTURE);
+    let (_success, lines) = run_test_json(&fixture, &[]);
+    let _ = fs::remove_file(&fixture);
+
+    let records: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("invalid JSON line {:?}: {}", l, e)))
+        .collect();
+
+    // Meta record carries schema 2.
+    assert_eq!(
+        records[0],
+        serde_json::json!({"event": "meta", "schema": 2}),
+        "meta record must report schema 2"
+    );
+
+    // The user's print output is forwarded as an `output` record containing the printed text.
+    let out_rec = records
+        .iter()
+        .find(|r| r["event"] == "output")
+        .unwrap_or_else(|| panic!("expected an output record; got:\n{:?}", records));
+    let text = out_rec["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("hello from test"),
+        "output record should carry the printed text; got {:?}",
+        text
+    );
+    // It must NOT leak any `##LINTEST##` runner line into the output blob.
+    assert!(
+        !text.contains("##LINTEST##"),
+        "output record must exclude runner records; got {:?}",
+        text
+    );
+}
+
+#[test]
+fn test_json_reporter_filter_test() {
+    let fixture = write_test_fixture(TWO_TEST_FIXTURE);
+    // Select ONLY the passing test by exact name. The unselected "failing test" must be
+    // skipped (no record) AND must not cause a non-zero exit.
+    let (success, lines) = run_test_json(&fixture, &["--filter-test", "passing test"]);
+    let _ = fs::remove_file(&fixture);
+
+    let records: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("invalid JSON line {:?}: {}", l, e)))
+        .collect();
+
+    // The selected test's record appears.
+    let test_recs: Vec<&serde_json::Value> = records.iter().filter(|r| r["event"] == "test").collect();
+    assert_eq!(test_recs.len(), 1, "exactly one test record expected; got:\n{:?}", records);
+    assert_eq!(test_recs[0]["name"], "passing test");
+    assert_eq!(test_recs[0]["status"], "pass");
+
+    // The unselected (deliberately failing) test produced NO record...
+    let has_failing = records.iter().any(|r| r["event"] == "test" && r["name"] == "failing test");
+    assert!(!has_failing, "unselected test must not emit a record; got:\n{:?}", records);
+
+    // ...and skipping it means the run does NOT fail.
+    assert!(success, "filtered run with only a passing test must exit zero");
+    let file_rec = records.iter().find(|r| r["event"] == "file").expect("expected a file record");
+    assert_eq!(file_rec["status"], "pass", "file status should be pass when the only failing test is skipped");
+}
+
+#[test]
+fn test_runtime_fault_fails_only_the_running_test() {
+    let fixture = write_test_fixture(&format!(
+        "import {{ length }} from \"std/array\"\n{}",
+        FAULTING_FIXTURE
+    ));
+    let ws = workspace_root();
+    let out = lin_cmd()
+        .args(["test", fixture.to_str().unwrap(), "--reporter", "json"])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin test - run `cargo build -p lin` first");
+    let _ = fs::remove_file(&fixture);
+    assert!(!out.status.success(), "a faulting test must fail the file");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let records: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let status_of = |name: &str| {
+        records
+            .iter()
+            .find(|r| r["event"] == "test" && r["name"] == name)
+            .map(|r| r["status"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(status_of("before fault").as_deref(), Some("pass"), "{}", stdout);
+    assert_eq!(status_of("faulting test").as_deref(), Some("fail"), "{}", stdout);
+    assert_eq!(status_of("after fault").as_deref(), Some("pass"), "{}", stdout);
+    assert!(
+        stdout.contains("array index") && stdout.contains("out of bounds"),
+        "the fault message must be reported; got:\n{}",
+        stdout
+    );
+}
+
+#[test]
+fn test_timeout_names_the_hung_test_human_reporter() {
+    use std::time::{Duration, Instant};
+    let fixture = write_test_fixture(HANGING_FIXTURE);
+    let ws = workspace_root();
+    let started = Instant::now();
+    let out = lin_cmd()
+        .args(["test", fixture.to_str().unwrap(), "--timeout", "1"])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin test - run `cargo build -p lin` first");
+    let elapsed = started.elapsed();
+    let _ = fs::remove_file(&fixture);
+
+    assert!(!out.status.success(), "a timing-out file must exit non-zero");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("TIMEOUT"), "expected a TIMEOUT line; got:\n{}", stderr);
+    assert!(
+        stderr.contains("timed out during test: \"hangs forever\""),
+        "the TIMEOUT report must name the hung test; got:\n{}",
+        stderr
+    );
+    // The runner records are machine chatter - human mode must not dump them.
+    assert!(
+        !stderr.contains("##LINTEST##"),
+        "human output must not leak runner marker lines; got:\n{}",
+        stderr
+    );
+    // The parent must not block waiting on the killed child: the whole invocation returns shortly
+    // after the 1s timeout (the bulk of the remaining time is the compile, which happens first).
+    // NOTE: we deliberately do NOT assert "no stray process" - there is no portable way to observe
+    // another process's liveness from a test without shelling out to `ps`, and any such check
+    // would be racy. `kill()` + `wait()` in `run_binary` is what reaps it.
+    assert!(
+        elapsed < Duration::from_secs(120),
+        "lin test should return promptly after killing the child; took {:?}",
+        elapsed
+    );
+}
+
+#[test]
+fn test_timeout_names_the_hung_test_json_reporter() {
+    let fixture = write_test_fixture(HANGING_FIXTURE);
+    let (success, lines) = run_test_json(&fixture, &["--timeout", "1"]);
+    let _ = fs::remove_file(&fixture);
+
+    assert!(!success, "a timing-out file must exit non-zero");
+    let records: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("invalid JSON line {:?}: {}", l, e)))
+        .collect();
+
+    let file_rec = records
+        .iter()
+        .find(|r| r["event"] == "file")
+        .unwrap_or_else(|| panic!("expected a file record; got:\n{:?}", records));
+    assert_eq!(file_rec["status"], "timeout");
+    assert!(
+        file_rec["message"].as_str().unwrap_or("").contains("during test \"hangs forever\""),
+        "the timeout file record must name the hung test; got:\n{:?}",
+        file_rec
+    );
+
+    // `start` markers are runner records, not results: they must not become `test` records
+    // (which would show up as nameless/statusless entries in the Test Explorer)...
+    for r in records.iter().filter(|r| r["event"] == "test") {
+        assert!(
+            r["status"] == "pass" || r["status"] == "fail",
+            "every emitted test record must carry a real status; got:\n{:?}",
+            r
+        );
+    }
+    // ...nor leak into the user-output record.
+    for r in records.iter().filter(|r| r["event"] == "output") {
+        assert!(
+            !r["text"].as_str().unwrap_or("").contains("##LINTEST##"),
+            "output record must exclude runner records; got:\n{:?}",
+            r
+        );
+    }
+}
+
+#[test]
+fn test_background_process_holding_pipes_does_not_stall_runner() {
+    let fixture = write_test_fixture(ORPHAN_PIPE_FIXTURE);
+    let ws = workspace_root();
+    let out = lin_cmd()
+        .args(["test", fixture.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin test - run `cargo build -p lin` first");
+    let _ = fs::remove_file(&fixture);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "fixture should pass; got:\n{}", stderr);
+
+    // Assert on the duration the runner itself reports. That number is measured around
+    // `run_binary` ONLY, so it excludes the (load-sensitive) compile phase and isolates exactly
+    // the thing under test. Pre-fix it read 5.00s — the sleeper's whole lifetime; post-fix it is
+    // the binary's own runtime plus at most the ~300ms reader grace (measured: 0.33s).
+    let pass_line = stderr
+        .lines()
+        .find(|l| l.starts_with("PASS"))
+        .unwrap_or_else(|| panic!("expected a PASS line in:\n{}", stderr));
+    let secs = parse_reported_secs(pass_line)
+        .unwrap_or_else(|| panic!("could not parse a duration from {:?}", pass_line));
+
+    assert!(
+        secs < 3.0,
+        "a spawned background process must not hold the runner hostage: run phase took {:.2}s \
+         (expected well under the 5s sleeper's lifetime); full output:\n{}",
+        secs,
+        stderr
+    );
+}
+
+#[test]
+fn test_if_json_branch_vs_concrete_branch_not_collapsed_to_concrete() {
+    // The non-tail-recursive minimal form of the same `infer_if` mistyping bug: a plain `if`
+    // whose then-branch is `AnyVal` and else-branch is a concrete heap type. The merge must be
+    // `AnyVal`, not the concrete type — otherwise lowering boxes the AnyVal branch with the concrete
+    // representation and corrupts it on read.
+    let out = run(r#"
+import { print } from "std/io"
+
+val mkErr = (msg: String): AnyVal => { "type": "error", "message": msg }
+
+val pick = (rows: String[][], state: Int64): AnyVal =>
+  if state == 1 then mkErr("x") else rows
+
+print("${pick([["a"]], 1)}")
+print("${pick([["a"]], 0)}")
+"#);
+    assert_eq!(
+        out,
+        vec![
+            // Phase 2: open objects use LinMap (hash-ordered keys → alphabetical in toString).
+            r#"{"type": "error", "message": "x"}"#.to_string(),
+            r#"[["a"]]"#.to_string(),
+        ]
+    );
+}
+
+#[test]
+fn test_if_branch_calling_json_function_not_mistyped_as_other_branch() {
+    // ROOT: calling a value typed `(AnyVal) => AnyVal` (or the bare opaque `Function` annotation)
+    // returned a FRESH, never-constrained inference TypeVar instead of `AnyVal`. Both the opaque
+    // `Function` and a concrete `(AnyVal) => AnyVal` resolve to the structurally-identical
+    // `func([TypeVar(MAX)], TypeVar(MAX))`, so the call-site `is_opaque` heuristic misclassified
+    // the concrete signature and freshened its return into a dangling var. Nothing ever solves that
+    // var, so an `if` whose then-branch is `jsonFn(x)` (typed `?T`) and whose else-branch is a
+    // concrete `Bool` collapsed the merge onto `Bool` via `types_compatible` (an unconstrained
+    // TypeVar is vacuously compatible with everything). Codegen then unboxed the AnyVal branch's value
+    // AS a raw Bool — a NULL-pointer dereference when that value is `null` (`onRow` returns `null`).
+    // Fix: an opaque/AnyVal-function call yields the dynamic top type `AnyVal`, which is concrete, so
+    // the merge stays `AnyVal` and each branch boxes into its own correct representation.
+    //
+    // This is the minimal closure-free form. The then-branch (the AnyVal call returning `null`) is
+    // forced taken; on the buggy build this null-derefs in `lin_unbox_bool`.
+    let out = run(r#"
+import { print } from "std/io"
+val onRow = (row: AnyVal): AnyVal => null
+var hd = true
+val x = if hd then
+    onRow([1])
+  else
+    hd = false
+print("${x}")
+"#);
+    assert_eq!(out, vec!["null".to_string()]);
+}
+
+#[test]
+fn test_cli_args_read_in_compiled_binary() {
+    // Regression: a compiled `lin build` binary can read its command-line arguments
+    // via std/io.args(). args() excludes argv[0] and returns the user args in order.
+    let src = r#"
+import { args, print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+import { toString } from "std/string"
+val a = args()
+print("count=${toString(length(a))}")
+a.for(x => print(x))
+"#;
+    let out = run_with_args(src, &["alpha", "beta", "gamma"]);
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        vec!["count=3", "alpha", "beta", "gamma"]
+    );
+}
+
+#[test]
+fn test_cli_args_empty_when_none_passed() {
+    let src = r#"
+import { args, print } from "std/io"
+import { length } from "std/array"
+import { toString } from "std/string"
+print("count=${toString(length(args()))}")
+"#;
+    let out = run_with_args(src, &[]);
+    assert_eq!(out, "count=0");
+}
+
+#[test]
+fn test_coalesce_empty_literal_refines_to_stripped_type() {
+    // `m[k] ?? {}` where m's value type is itself a map/record should refine `{}` to that value
+    // type, not produce a `ValueType | {}` union. Regression for the case where `infer_coalesce`
+    // inferred the right operand with no expected type.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+// Nested map: { String: { UInt32: Boolean } } — the exact pattern from the original bug.
+// dates[key] is { UInt32: Boolean } | Null; `?? {}` must refine to { UInt32: Boolean }.
+var dates: { String: { UInt32: Boolean } } = {}
+dates["svc1"][1u32] = true
+val entry: { UInt32: Boolean } = dates["missing"] ?? {}
+print(toString(entry[1u32] ?? false))
+
+// { String: Int32[] } — empty-array default refines to Int32[].
+var lists: { String: Int32[] } = {}
+val xs: Int32[] = lists["k"] ?? []
+print(toString(length(xs)))
+"#);
+    assert_eq!(output, vec!["false", "0"]);
+}
+
+// TarEntry entries/header/body composable adapter end-to-end tests.
+// Fixtures live at stdlib/fixtures/sample.tar (3 entries: alpha.txt/17B, bravo.txt/31B, large.txt/4390B).
+
+// entries() lists all entry names via header(); body() is drained inline.
+#[test]
+fn test_tar_entries_header_body_drain() {
+    let tar = workspace_root().join("stdlib/fixtures/sample.tar");
+    let tar_path = tar.to_str().unwrap();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ readStream, drain }} from "std/stream"
+import {{ entries, header, body }} from "std/archive"
+import {{ for }} from "std/iter"
+import {{ push, length }} from "std/array"
+import {{ toString }} from "std/string"
+
+val names: String[] = []
+readStream("{tar_path}")
+  .entries()
+  .for(e =>
+    names.push(e.header()["name"])
+    e.body().drain()
+  )
+print(toString(length(names)))
+print(names[0])
+print(names[1])
+print(names[2])
+"#));
+    assert_eq!(output, vec!["3", "alpha.txt", "bravo.txt", "large.txt"]);
+}
+
+// entries() with bodies auto-skipped (header-only scan).
+#[test]
+fn test_tar_entries_header_only_auto_skip() {
+    let tar = workspace_root().join("stdlib/fixtures/sample.tar");
+    let tar_path = tar.to_str().unwrap();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ readStream, drain }} from "std/stream"
+import {{ entries, header }} from "std/archive"
+import {{ for }} from "std/iter"
+import {{ push, length }} from "std/array"
+import {{ toString }} from "std/string"
+
+val names: String[] = []
+readStream("{tar_path}")
+  .entries()
+  .for(e =>
+    names.push(e.header()["name"])
+  )
+print(toString(length(names)))
+print(names[0])
+"#));
+    assert_eq!(output, vec!["3", "alpha.txt"]);
+}
+
+// body() returns the correct bytes via readText.
+#[test]
+fn test_tar_entries_body_readtext() {
+    let tar = workspace_root().join("stdlib/fixtures/sample.tar");
+    let tar_path = tar.to_str().unwrap();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ readStream, readText, drain }} from "std/stream"
+import {{ entries, header, body }} from "std/archive"
+import {{ for }} from "std/iter"
+import {{ toString }} from "std/string"
+
+readStream("{tar_path}")
+  .entries()
+  .for(e =>
+    val h = e.header()
+    if h["name"] == "alpha.txt" then
+      val raw = e.body().readText()
+      val text = match raw
+        is Error => "err"
+        else => raw
+      print(text)
+    else
+      e.body().drain()
+  )
+"#));
+    // alpha.txt has content "hello from alpha\n" — print trims trailing newline
+    assert_eq!(output, vec!["hello from alpha"]);
+}
+
+// entries() correctly reports header size in Int64.
+#[test]
+fn test_tar_entries_header_size() {
+    let tar = workspace_root().join("stdlib/fixtures/sample.tar");
+    let tar_path = tar.to_str().unwrap();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ readStream }} from "std/stream"
+import {{ entries, header }} from "std/archive"
+import {{ for }} from "std/iter"
+import {{ toString }} from "std/string"
+
+readStream("{tar_path}")
+  .entries()
+  .for(e =>
+    val h = e.header()
+    print("${{h["name"]}}:${{toString(h["size"])}}")
+  )
+"#));
+    assert_eq!(output, vec!["alpha.txt:17", "bravo.txt:31", "large.txt:4390"]);
+}
+
+// TarEntry handles can be stored in variables and used after the stream step. This verifies that
+// TarEntry is refcounted (not affine) — a handle held across a stream step stays usable for
+// header reads (though body would be expired at that point).
+#[test]
+fn test_tar_entry_stored_in_variable() {
+    let tar = workspace_root().join("stdlib/fixtures/sample.tar");
+    let tar_path = tar.to_str().unwrap();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ readStream, drain }} from "std/stream"
+import {{ entries, header, body }} from "std/archive"
+import {{ for }} from "std/iter"
+import {{ push, length }} from "std/array"
+import {{ toString }} from "std/string"
+
+// TarEntry is refcounted: store headers from all entries in a var array.
+// (Bodies are drained inline; header reads after the loop are still valid.)
+val headers: AnyVal[] = []
+readStream("{tar_path}")
+  .entries()
+  .for(e =>
+    headers.push(e.header()["name"])
+    e.body().drain()
+  )
+print(toString(length(headers)))
+print(headers[0])
+"#));
+    assert_eq!(output, vec!["3", "alpha.txt"]);
+}
+
+// ADR-017 + ADR-012: a genuinely uninferrable empty literal in a call argument must point the
+// caret AT the `{}` / `[]` and emit the annotation-required message, not a misleading
+// "Expected type X, got {}" at the enclosing call span.
+#[test]
+fn test_empty_literal_arg_uninferrable_points_at_literal() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val add = (x: Int32, y: Int32): Int32 => x + y
+val result = add({}, 1)
+print("unreachable")
+"#);
+    assert!(
+        err.contains("cannot infer the value type of an empty map/object literal"),
+        "expected the ADR-012 annotation-required diagnostic at the `{{}}` site, got: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_toolchain_runs_stdlib_suites() {
+    let Some(tc) = bundled_toolchain_dir() else { return };
+    let poison = poisoned_cc_path_dir("stdlib");
+    let mut path = std::ffi::OsString::from(poison.as_os_str());
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    // Runtime-heavy suites: strings/arrays/objects/iterators, JSON/YAML/regex/templates (big Rust
+    // deps), fs/process/env (syscalls through musl), threads, crypto, compression, ffi memory.
+    let suites = [
+        "string", "array", "object", "iter", "number", "math", "json", "yaml", "regex", "template",
+        "fs", "path", "process", "env", "async", "crypto", "compress", "archive", "bignum",
+        "decimal", "datetime", "time", "encoding", "bytes", "csv", "jq", "ffi", "random", "stream",
+    ];
+    let files: Vec<String> = suites.iter().map(|s| format!("stdlib/{}.test.lin", s)).collect();
+    let out = bundled_lin_cmd(&tc, &path, true)
+        .arg("test")
+        .args(&files)
+        .current_dir(workspace_root())
+        .output()
+        .unwrap();
+    let invoked = poison.join("invoked").exists();
+    let _ = fs::remove_dir_all(&poison);
+    assert!(
+        out.status.success(),
+        "stdlib suites failed with the bundled toolchain:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!invoked, "a system C compiler/linker was invoked despite LIN_LINKER=bundled");
+}
+
+#[test]
+fn test_val_fn_annotation_incompatible_literals_are_clean_errors() {
+    for src in [
+        // return String vs Int32 (inferred and declared)
+        "val f: (Int32) => Int32 = (x) => \"s\"\n",
+        "val s: (Int32) => Int32 = (x: Int32): String => \"a\"\n",
+        // narrower annotated return than the literal's
+        "val n: (Int8) => Int8 = (x: Int32): Int32 => x\n",
+        // literal parameter narrower than / unrelated to the annotated one
+        "val e: (Int32) => Boolean = (n: UInt8) => true\n",
+        "val e: (Int32) => Int32 = (x: String): Int32 => 1\n",
+        // more parameters than the annotation (callers could never supply them)
+        "val g: (Int32) => Int32 = (x: Int32, y: Int32 = 1): Int32 => x + y\n",
+        "val g: (Int32) => Int32 = (x: Int32, y: Int32): Int32 => x + y\n",
+        // default value under a different annotated parameter type
+        "val g: (Int32) => Int32 = (x: Int64 = 1) => 0\n",
+        // generic literal under a concrete annotation
+        "val f: (Int32) => Int32 = <T>(a: T): String => \"s\"\n",
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{}print(1)\n", src));
+        assert!(!err.contains("panicked"), "crash instead of a clean error for:\n{}\n{}", src, err);
+        assert!(!err.contains("codegen error"), "codegen error instead of a type error for:\n{}\n{}", src, err);
+        assert!(!err.is_empty(), "expected a type error for:\n{}", src);
+    }
+}
+
+#[test]
+fn test_anyval_container_target_containing_anyval_still_allowed() {
+    // ADR-009: a target that itself mentions AnyVal (union / alias) is not "concrete".
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Blob = AnyVal
+val a: AnyVal[] = ["s"]
+val u: (AnyVal | Null)[] = a
+val b: Blob[] = a
+val m: { String: AnyVal } = { "q": "s" }
+val e: { String: AnyVal | Error } = m
+print(toString(u))
+print(toString(b))
+print(toString(e))
+"#);
+    assert_eq!(output, vec![r#"["s"]"#, r#"["s"]"#, r#"{"q": "s"}"#]);
+}
+
+#[test]
+fn nested_self_call_not_tail_match_scrutinee_guard_and_fromjson() {
+    let out = run(r#"import { print } from "std/io"
+val p = (n: Int32): Int32 => if n == 0 then 0 else match p(n - 1)
+  is 0 => 1
+  else => 2
+print(p(1))
+print(p(2))
+val gd = (n: Int32): Int32 => if n == 0 then 0 else match n
+  is Int32 when gd(n - 1) == 0 => 10
+  else => 20
+print(gd(1))
+print(gd(2))
+type T = { "a": Int32 }
+val fj = (n: Int32): AnyVal => if n == 0 then { "a": 7 } else fromJson(T, fj(n - 1))
+print(fj(2))
+val fj2 = (n: Int32): AnyVal => if n == 0 then { "a": 7 } else T.fromJson(fj2(n - 1))
+print(fj2(2))
+"#);
+    assert_eq!(out, vec!["1", "2", "10", "20", r#"{"a": 7}"#, r#"{"a": 7}"#]);
+}
+
+#[test]
+fn test_anyval_literal_regressions_compile_and_run_as_before() {
+    // Review of the checker-level attempt at #154: none of these may change. (Thunk literals bound to a user
+    // `AnyVal` are now rejected, #473; the stdlib's own `parallel` AnyVal parameter still takes them.) `parallel` still runs, an opaque `Function` callee
+    // still reads its `Int32[]` argument flat, and `[1, 2.5]` keeps its unified Float64 values.
+    let output = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+import { toString } from "std/string"
+import { parallel, async, await } from "std/async"
+val tk = [() => 10, () => 20]
+print(toString(parallel(tk)))
+val ps = [async(() => 7)]
+print(toString(await(ps[0])))
+val apply = (f: Function): Int32 => f([4, 5, 6])
+print(apply((xs: Int32[]) => xs[2]))
+val mixed = [1, 2.5]
+print(mixed)
+val mx: AnyVal = [1, 2.5]
+print(mx)
+"#);
+    assert_eq!(output, vec!["[10, 20]", "7", "6", "[1.0, 2.5]", "[1.0, 2.5]"]);
+}
+
+#[test]
+fn test_reduce_anyval_param_identity_is_not_double_freed() {
+    // Review of #199: the accumulator param's repr (AnyVal) differs from the Map acc type, so the
+    // coerce back is a +0 unbox of the same pointer; the old accumulator must not be released.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { reduce, for, range } from "std/iter"
+
+var n = 0
+range(0, 50).for(i =>
+  val m = [1, 2, 3].reduce({}, (acc: AnyVal, k) => acc)
+  n = n + 1
+)
+print(n)
+"#);
+    assert_eq!(output, vec!["50"]);
+}
+
+/// #244: the expected result type seeds a generic call's type parameters through a nested literal argument.
+#[test]
+fn test_from_entries_literal_takes_expected_value_type() {
+    let out = run(r#"import { print } from "std/io"
+import { fromEntries } from "std/object"
+val v1: { String: Int64 } = fromEntries([["k", 1]])
+val v2: { String: Float64 } = fromEntries([["k", 1]])
+print(v1)
+print(v2)
+"#);
+    assert_eq!(out, vec![r#"{"k": 1}"#, r#"{"k": 1.0}"#]);
+}
+
+#[test]
+fn test_literal_compare_fallback_operand_shapes_balance() {
+    // #677 review: a literal compared against sum-node / nullable-record / plain-string operands and
+    // at several sites in different branches keeps one box per literal, freed on every path.
+    let output = run_rc_strict_mem_capped(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+type A = { "kind": "a", "n": Int32 }
+type B = { "kind": "b", "s": String }
+type Sum = A | B
+type Rec = { "type": "x", "v": Int32 }
+val sumKind = (v: Sum): String =>
+  match v
+    is { "kind": "a" } => "a"
+    is { "kind": "b" } => "b"
+val nullableKind = (r: Rec | Null): String =>
+  match r
+    is { "type": "x" } => "x"
+    else => "none"
+val branchy = (c: Boolean, v: AnyVal): Int32 =>
+  if c then
+    match v
+      is { "type": "error" } => 1
+      else => 2
+  else
+    match v
+      is { "type": "error" } => 3
+      else => 4
+val plain = (s: String, t: String | Null): Int32 =>
+  (if s == "error" then 1 else 0) + (if t == "error" then 10 else 0) + (if t != "error" then 100 else 0)
+var t = 0
+range(0, 200000).for(i =>
+  val sv: Sum = if i % 2 == 0 then { "kind": "a", "n": i } else { "kind": "b", "s": "q" }
+  if sumKind(sv) == "a" then t = t + 1
+  val r: Rec | Null = if i % 3 == 0 then null else { "type": "x", "v": i }
+  if nullableKind(r) == "x" then t = t + 1
+  val e: AnyVal = if i % 5 == 0 then { "type": "error" } else { "type": "ok" }
+  t = t + branchy(i % 2 == 0, e)
+  t = t + plain(if i % 4 == 0 then "error" else "fine", if i % 6 == 0 then null else if i % 2 == 0 then "error" else "z")
+)
+print(t)
+print(branchy(true, { "type": "error" }))
+print(branchy(false, { "type": "error" }))
+print(branchy(true, null))
+print(nullableKind(null))
+print(plain("error", null))
+"#);
+    assert_eq!(output, vec!["14843393", "1", "3", "2", "none", "101"]);
+}
+
+/// A scalar-accumulator `reduce` whose body returns the (boxed) element: the element box is released
+/// once, after the body result is unboxed.
+#[test]
+fn test_scalar_reduce_returning_the_element_box() {
+    let out = run(r##"import { print } from "std/io"
+import { reduce } from "std/iter"
+
+val xs: AnyVal[] = [1000000, 2000000]
+val r: Int32 = xs.reduce(0, (acc: Int32, x) => x)
+print(r)
+val r2: Int32 = xs.reduce(0, (acc: Int32, x) => x)
+print(r2)
+"##);
+    assert_eq!(out, vec!["2000000", "2000000"]);
+}
+
+#[test]
+fn test_from_json_missing_target_type_is_a_checker_error() {
+    let out = run_expect_err(
+        "import { print } from \"std/io\"\nimport { fromJson } from \"std/json\"\nprint(\"${fromJson(\"1\")}\")\n",
+    );
+    assert!(out.contains("Too few arguments: expected at least 2, got 1"), "got: {out}");
+}
+
+#[test]
+fn test_debug_build_calls_to_inlinable_helpers_have_dbg_location() {
+    // `lin_get_tag` / `lin_unbox_*` are module-local `alwaysinline` definitions, and LLVM's verifier
+    // rejects a call to an inlinable function from a function with a DISubprogram unless the call
+    // has a `!dbg`. Unboxes in a function/closure prologue (before the first spanned instruction)
+    // used to carry none under `--debug`; a function-level fallback location now covers them.
+    // Also covers the TCO entry allocas, which used to inherit the previous function's location.
+    let progs: [(&str, &str); 3] = [
+        (
+            r#"import { print } from "std/io"
+val mk = (n: Int32 | Null) =>
+  () => if n == null then 0 else n + 1
+print(mk(4)())
+print(mk(null)())
+"#,
+            "5\n0\n",
+        ),
+        (
+            r#"import { print } from "std/io"
+val f = (a: Int32 | String, b: Float64 | Null): Int32 =>
+  val x = if a is Int32 then a else 1
+  if b == null then x else x + 1
+print(f(3, null))
+print(f("s", 2.5))
+"#,
+            "3\n2\n",
+        ),
+        (
+            r#"import { print } from "std/io"
+val sumTo = (n: Int32, acc: Int32): Int32 => if n == 0 then acc else sumTo(n - 1, acc + n)
+print(sumTo(10, 0))
+"#,
+            "55\n",
+        ),
+    ];
+    let ws = workspace_root();
+    for (src, expected) in progs {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src_path = ws.join(format!("target/lin_test_{}.lin", id));
+        let bin_path = ws.join(format!("target/lin_test_{}", id));
+        fs::write(&src_path, src).unwrap();
+        let compile = lin_cmd()
+            .args(["build", "--debug", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+        let _ = fs::remove_file(&src_path);
+        assert!(compile.status.success(), "debug build failed for:\n{src}\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+        let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+        let _ = fs::remove_file(&bin_path);
+        assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{src}");
+
+    }
+}
+
+// ADR-010: the narrowed literal type is still checked — a non-member literal is rejected, and the
+// un-narrowed else branch keeps `String`.
+#[test]
+fn test_is_literal_narrowing_still_rejects() {
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId =>
+  if c is StopId then c else "x"
+"#);
+    assert!(err.contains("Expected type"), "{err}");
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId | Null =>
+  if c is StopId then null else c
+"#);
+    assert!(err.contains("String"), "{err}");
+    let err = run_expect_err(r#"
+val f = (c: String): "r" =>
+  match c
+    is "o" => c
+    else => "r"
+"#);
+    assert!(err.contains("Expected"), "{err}");
+}
+
+#[test]
+fn test_literal_in_branch_rejects_non_member() {
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId | Null => if c == "r" then "x" else null
+"#);
+    assert!(err.contains("Expected type"), "{err}");
+    let err = run_expect_err(r#"
+type StopId = "r" | "o"
+val f = (c: String): StopId | Null =>
+  match c
+    is "r" => "q"
+    else => null
+"#);
+    assert!(err.contains("Expected type"), "{err}");
+}
+
+// ADR-040: `is Worker` / `is ThreadPool` are real runtime tests that tell the handle kinds apart.
+#[test]
+fn test_is_opaque_handle_kinds_at_runtime() {
+    let output = run(r#"import { print } from "std/io"
+import { worker, close, threadPool, Worker, ThreadPool } from "std/async"
+
+val isW = (x: Worker<String, String> | ThreadPool): Boolean => x is Worker
+val isP = (x: Worker<String, String> | ThreadPool): Boolean => x is ThreadPool
+val isWorkerOrStr = (x: Worker<String, String> | String): Boolean => x is Worker
+val kind = (x: Worker<String, String> | String): String =>
+  match x
+    is Worker => "worker"
+    is String => "string"
+
+val w = worker((m: String): String => m, (): Null => null)
+val p = threadPool(1)
+print("${isW(w)} ${isW(p)} ${isP(w)} ${isP(p)}")
+print("${isWorkerOrStr(w)} ${isWorkerOrStr("s")}")
+print(kind(w))
+print(kind("s"))
+close(w)
+"#);
+    assert_eq!(output, vec!["true false false true", "true false", "worker", "string"]);
+}
+
+/// #468 / #473: a function LITERAL bound to an `AnyVal` is rejected, as a named function already is. Called back through
+/// the `AnyVal` its arguments are never checked against the signature: the module-level form segfaulted (#468) and
+/// `h("str")` on a `(Int32) => Int32` returned garbage integers (#473).
+#[test]
+fn test_a_function_literal_cannot_be_bound_to_anyval() {
+    let global = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val apply = (f: (AnyVal) => AnyVal, x: AnyVal): AnyVal => f(x)
+
+val f: AnyVal = (x: AnyVal): AnyVal => x
+print(toString(apply(f, 5)))
+"#);
+    assert!(global.contains("Expected type AnyVal, got (AnyVal) => AnyVal"), "unexpected error: {global}");
+    let typed = run_expect_err(r#"import { print } from "std/io"
+val h: AnyVal = (y: Int32): Int32 => y + 1
+print("unreachable")
+"#);
+    assert!(typed.contains("Expected type AnyVal, got (Int32) => Int32"), "unexpected error: {typed}");
+    let in_fn = run_expect_err(r#"import { print } from "std/io"
+val main = (): Null =>
+  val h: AnyVal = (y: Int32): Int32 => y + 1
+  print("unreachable")
+"#);
+    assert!(in_fn.contains("Expected type AnyVal"), "unexpected error: {in_fn}");
+}
+
+/// #473: the same rule at the other widening sites: a function in a record literal checked against
+/// `AnyVal`, and a function passed to a written `(AnyVal) => AnyVal` callee (whose call path did not
+/// check its arguments at all).
+#[test]
+fn test_a_function_cannot_widen_to_anyval_in_a_literal_or_call_argument() {
+    let field = run_expect_err(r#"import { print } from "std/io"
+val o: AnyVal = { "f": (y: Int32): Int32 => y + 1 }
+print("unreachable")
+"#);
+    assert!(field.contains("Expected type AnyVal, got { \"f\": (Int32) => Int32 }"), "unexpected error: {field}");
+    let arg = run_expect_err(r#"import { print } from "std/io"
+val g = (y: Int32): Int32 => y + 1
+val take = (a: AnyVal): AnyVal => a
+val r = take(g)
+print("unreachable")
+"#);
+    assert!(arg.contains("Argument has type (Int32) => Int32, expected AnyVal"), "unexpected error: {arg}");
+}
+
+/// A function that is only USED while building an `AnyVal` literal (called, not stored) is fine: the literal's own
+/// type holds no function. The check must not leak into nested calls/lambdas.
+#[test]
+fn test_a_function_used_inside_an_anyval_literal_is_not_rejected() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val g = (y: Int32): Int32 => y + 1
+val id = <T>(x: T): T => x
+val o: AnyVal = { "x": id({ "cb": g })["cb"](1), "ys": [(() => 3)()] }
+val p: AnyVal = [((): Int32 =>
+  val z = { "k": g }
+  z["k"](5)
+)()]
+print(toString(o["x"]))
+print(toString(p))
+"#);
+    assert_eq!(out[0], "2");
+}
+
+/// #529 round 7: an `if` / `match` argument whose branch literal has `AnyVal` parts is checked against
+/// the parameter (its literal parts converted), as on master; a branch that does not fit is still
+/// rejected.
+#[test]
+fn test_if_or_match_argument_with_anyval_literal_branch_is_converted() {
+    let pre = "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\ntype P = { \"x\": Int32 }\n";
+    let rec = format!("{pre}val use = (p: P): Int32 => p[\"x\"] + 1\nval go = (j: AnyVal, c: Int32): Int32 => use(if c == 1 then {{ \"x\": j[\"a\"] }} else {{ \"x\": 2 }})\nprint(toString(go({{ \"a\": 5 }}, 0)))\nprint(toString(go({{ \"a\": 5 }}, 1)))\n");
+    assert_eq!(run(&rec), vec!["3", "6"]);
+    let m = format!("{pre}val use = (p: P): Int32 => p[\"x\"] + 1\nval go = (j: AnyVal, c: Int32): Int32 => use(match c\n  is 1 => {{ \"x\": j[\"a\"] }}\n  else => {{ \"x\": 2 }})\nprint(toString(go({{ \"a\": 5 }}, 1)))\n");
+    assert_eq!(run(&m), vec!["6"]);
+    let nullable = format!("{pre}val use = (p: P | Null): String => match p\n  is Null => \"null\"\n  else => toString(p[\"x\"] + 1)\nval go = (j: AnyVal, c: Int32): String => use(if c == 1 then {{ \"x\": j[\"a\"] }} else null)\nprint(go({{ \"a\": 5 }}, 0))\nprint(go({{ \"a\": 5 }}, 1))\n");
+    assert_eq!(run(&nullable), vec!["null", "6"]);
+    let wrong = run_expecting_fault(&format!("{pre}val use = (p: P): Int32 => p[\"x\"] + 1\nval go = (j: AnyVal, c: Int32): Int32 => use(if c == 1 then {{ \"x\": j[\"a\"] }} else {{ \"x\": 2 }})\nprint(toString(go({{ \"a\": \"s\" }}, 1)))\n"));
+    assert!(wrong.contains("AnyVal value used as Int32 is String"), "{wrong}");
+    let bad = run_expect_err(&format!("{pre}val use = (p: P): Int32 => p[\"x\"] + 1\nval go = (j: AnyVal, c: Int32): Int32 => use(if c == 1 then {{ \"x\": j[\"a\"] }} else null)\nprint(toString(go({{ \"a\": 5 }}, 0)))\n"));
+    assert!(bad.contains("expected P"), "{bad}");
+}
+
+/// #529 round 6: an Error subtype whose `"message"` is a string literal is cancelled too.
+#[test]
+fn test_unwrapor_cancels_an_error_subtype_with_a_literal_message() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { unwrapOr } from "std/object"
+type ML = { "type": "error", "message": "boom" }
+val k2 = (s: String): Int32 | ML => if s == "" then { "type": "error", "message": "boom" } else 3
+val z: Int32 = k2("").unwrapOr(9)
+print(toString(z + 1))
+"#;
+    assert_eq!(run(src), vec!["10"]);
+}
+
+#[test]
+fn test_p_or_error_literal_error_branch_matches_and_narrows_736() {
+    let prog = |k: u32| {
+        format!(
+            "{P_OR_ERROR_DECLS}range(0, {k}).for(i =>
+  val s = if i % 2 == 0 then \"bad\" else \"ok${{i}}\"
+  val r = parseP(s)
+  match r
+    is Error => print(\"E:${{r[\"message\"]}}\")
+    else => print(r[\"name\"])
+  val q = step2(parseP(s))
+  match q
+    is Error => print(\"F:${{q[\"message\"]}}\")
+    is String => print(q)
+)
+"
+        )
+    };
+    assert_looped_program_sound(&prog, &["E:bad bad", "F:bad bad", "ok1", "ok1"], "p_or_error_736");
+}
+
+#[test]
+fn test_error_literal_needs_the_error_tag_736() {
+    // `is Error` tests `"type" == "error"` at runtime, so a record with any other tag is not an
+    // `Error` (it used to type-check and then take the wrong arm / crash).
+    let err = run_expect_err(
+        r#"type P = { "x": Int32, "name": String }
+val parseP = (s: String): P | Error =>
+  if s == "bad" then { "type": "parse", "message": "bad" } else { "x": 1, "name": s }
+"#,
+    );
+    assert!(err.contains("must be the literal \"error\""), "{err}");
+    let err = run_expect_err("val e: Error = { \"type\": \"parse\", \"message\": \"bad\" }\n");
+    assert!(err.contains("Expected literal type \"error\", got \"parse\""), "{err}");
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_stdlib_1() {
+    run_cases(&[
+        ("test_stdlib_imports", r####"
+import { trim, toUpper } from "std/string"
+import { print } from "std/io"
+
+val cleaned = "  hello  ".trim().toUpper()
+print(cleaned)
+"####, &["HELLO"]),
+        ("test_negative_literals", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val x = -5
+print(toString(x))
+val f = (a: Int32, b: Int32): Int32 => a + b
+val y = f(-5, 10 - 3)
+print(toString(y))
+"####, &["-5", "2"]),
+        // Regression: arithmetic on two BOXED (AnyVal/union) operands — e.g. Float64 fields
+        // destructured from an object by a `has` pattern — dispatched on a hardcoded Int32
+        // unbox, so `3.0 * 4.0` reinterpreted the float bits as an integer and returned 0.
+        // Codegen now routes boxed-operand Add/Sub/Mul/Div/Mod through lin_tagged_arith,
+        // which dispatches on the runtime tag (float result if either operand is a float).
+        ("test_boxed_json_float_arithmetic", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val o: AnyVal = { "a": 3.0, "b": 4.0 }
+val mul = match o
+  has { a, b } => a * b
+  else => -1.0
+val add = match o
+  has { a, b } => a + b
+  else => -1.0
+val div = match o
+  has { a, b } => a / b
+  else => -1.0
+print(toString(mul))
+print(toString(add))
+print(toString(div))
+
+// Integer operands still use the integer path.
+val oi: AnyVal = { "a": 3, "b": 4 }
+val imul = match oi
+  has { a, b } => a * b
+  else => -1
+print(toString(imul))
+
+// Mixed int/float widens to float.
+val om: AnyVal = { "a": 3, "b": 4.0 }
+val mmul = match om
+  has { a, b } => a * b
+  else => -1.0
+print(toString(mmul))
+"####, &["12.0", "7.0", "0.75", "12", "12.0"]),
+        // The fault must be narrow: arithmetic over two PRESENT numeric AnyVal keys is unaffected.
+        ("test_dynamic_json_arith_present_keys_still_works", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val run = (): Null =>
+  val obj: AnyVal = { "a": 5, "b": 3 }
+  print(toString(obj["a"] + obj["b"]))
+  print(toString(obj["a"] * obj["b"]))
+run()
+"####, &["8", "15"]),
+        // The omitted-default runtime path: `at(arr, i)` => `T | Null`, with the value present
+        // in-bounds and `null` out-of-bounds, over both Int32[] and String[].
+        ("test_at_omitted_default_runtime_t_or_null", r####"import { at } from "std/array"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+val ints: Int32[] = [10, 20, 30]
+val hit = ints.at(1)
+match hit
+  is Null => print("int-null")
+  else => print(toString(hit))
+val miss = ints.at(9)
+match miss
+  is Null => print("int-null")
+  else => print("int-value")
+
+val strs: String[] = ["a", "b"]
+val shit = strs.at(0)
+match shit
+  is Null => print("str-null")
+  else => print(shit)
+val smiss = strs.at(9)
+match smiss
+  is Null => print("str-null")
+  else => print("str-value")
+"####, &["20", "int-null", "a", "str-null"]),
+        // The annotation route to the same value: `: Int64` gives the literal Int64 context.
+        ("test_int64_annotation_preserves_large_literal", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val ts: Int64 = 1705314600000
+print(toString(ts))
+"####, &["1705314600000"]),
+        // Plain Int32 bitwise arithmetic against literals is unaffected by the small-int rule.
+        ("test_int32_bitwise_with_literal_unchanged", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString(255 & 15))
+print(toString(0x3 << 5 | 0x07))
+"####, &["15", "103"]),
+        // A boxed float in a union must satisfy `is Float64` / `is Float32`. Codegen's tag table
+        // (type_tag_const, used by the `is` check) once mapped Float64 to TAG_FLOAT32 (4) while
+        // box_value tagged it TAG_FLOAT64 (5), so `x is Float64` compared 5 against a value tagged
+        // 4 → always-false dead arm. Both float widths box as TAG_FLOAT64, so both must match.
+        ("test_float_is_type_matches_runtime_tag", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { toFloat32 } from "std/number"
+
+val mk64 = (b: Boolean): Float64 | String =>
+  match (b)
+    is true => 3.5
+    else => "hi"
+
+print(toString(mk64(true) is Float64))    // true
+print(toString(mk64(false) is Float64))   // false
+
+val mk32 = (b: Boolean): Float32 | String =>
+  match (b)
+    is true => toFloat32(2.5)
+    else => "hi"
+
+print(toString(mk32(true) is Float32))     // true
+print(toString(mk32(false) is Float32))    // false
+"####, &["true", "false", "true", "false"]),
+        // ── singleton string-literal types (ADR-010) ──────────────────────────────────
+        // A discriminated tagged-union value with the correct literal tag is accepted, and the
+        // match/has arms discriminate at runtime.
+        ("test_literal_type_good_assignment", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+val r: Result<Int32, String> = { "type": "success", "value": 7 }
+val msg = match r
+  has { "type": "success", value } => "ok ${toString(value)}"
+  has { "type": "failure", error } => "err ${error}"
+  else => "?"
+print(msg)
+"####, &["ok 7"]),
+        // #246: a bare float literal default collapses into `Float32`.
+        ("test_coalesce_float_literal_default_collapses_to_float32", r####"import { print } from "std/io"
+val h: Float32 | Null = null
+print((h ?? 0.0) + 1)
+val m: { String: Float32 } = { "k": 3 }
+print((m["k"] ?? 0.0) / 2)
+"####, &["1.0", "1.5"]),
+        // ADR-010: `is <int literal type>` on an `Int64` / `UInt8` / `AnyVal` place tests by value but
+        // does not narrow (the literal is an `Int32` at runtime); the matched arm keeps the place's own
+        // type, as `if` does, instead of retyping a raw scalar slot as a boxed union.
+        ("test_is_int_literal_type_on_non_int32_place_keeps_its_type", r####"
+import { print } from "std/io"
+import { toString } from "std/string"
+type Port = 80 | 443
+type Mode = "a" | "b"
+val show64 = (a: Int64): String => match a
+  is Port => "port ${toString(a + 1)}"
+  else => "other ${a}"
+val show8 = (b: UInt8): String => match b
+  is Port => "port ${toString(b)}"
+  else => "other ${b}"
+val showAny = (v: AnyVal): String => match v
+  is Port => "port ${toString(v)}"
+  is Mode => "mode ${toString(v)}"
+  else => "other ${toString(v)}"
+print(show64(80))
+print(show64(81))
+print(show8(80))
+print(show8(7))
+print(showAny(443))
+print(showAny("b"))
+print(showAny(7))
+print(showAny("c"))
+"####, &["port 81", "other 81", "port 80", "other 7", "port 443", "mode b", "other 7", "other c"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_stdlib_2() {
+    run_cases(&[
+        // A suffixless float literal defaults to Float64, but when the expected/context type is
+        // precisely Float32 it must adopt Float32 — mirroring how a suffixless integer literal
+        // adapts to Int8/UInt8/etc. Previously the checker rejected `val x: Float32 = 0.5` with
+        // "Expected type Float32, got Float64", which then cascaded to "Undefined variable 'x'".
+        // Exercises val-binding, array-literal element, function arg, and function return contexts.
+        ("test_float_literal_adopts_float32_context", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+// (1) val binding context.
+val x: Float32 = 0.5
+print(toString(x))                 // 0.5
+
+// (2) Array-literal element context (Float32[]).
+val xs: Float32[] = [0.5, 0.25]
+print(toString(xs))                // [0.5, 0.25]
+
+// (3) Function argument context: a bare float literal into a Float32 parameter.
+val takesF32 = (v: Float32): Float32 => v
+print(toString(takesF32(0.75)))    // 0.75
+
+// (4) Function return context: a bare float literal body declared Float32.
+val g = (): Float32 => 0.125
+print(toString(g()))               // 0.125
+
+// A bare literal with no Float32 context still defaults to Float64.
+val d = 0.5
+print(toString(d))                 // 0.5
+"####, &["0.5", "[0.5, 0.25]", "0.75", "0.125", "0.5"]),
+        // A multiline JSON object literal passed as an argument is delimited by `{`/`}`/`,`, NOT by the
+        // offside column. The column guard must not fire inside a literal (literals have their own
+        // parser). Sanity that the offside change didn't disturb ADR-001 multiline literals in parens.
+        ("test_multiline_json_literal_in_parens_unaffected", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val show = (o): Null =>
+  print(toString(o["a"] + o["b"]))
+show({
+  "a": 1,
+  "b": 2
+})
+"####, &["3"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_stdlib_3() {
+    run_cases(&[
+        ("test_iter_builtin", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { iter } from "std/iter"
+import { for } from "std/iter"
+
+val myIter = iter(
+  () => 0,
+  i => i < 3,
+  i => i + 1,
+  i => i * 10
+)
+myIter.for(x => print(toString(x)))
+"####, &["0", "10", "20"]),
+        // ADR-012: an empty literal WITH contextual evidence still works — an annotation on the binding,
+        // a typed function parameter (argument position), and a typed function return are all evidence.
+        ("test_empty_literal_with_context_still_works", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+// annotation on the binding
+val a: Int32[] = []
+// annotation on a map binding
+val m: { String: Int32 } = {}
+// argument position: the typed param supplies the element type
+val sized = (xs: Int32[]): Int32 => length(xs)
+// return position: the declared return supplies the element type
+val mkEmpty = (): Int32[] => []
+print(toString(length(a)))
+print(toString(length(m)))
+print(toString(sized([])))
+print(toString(length(mkEmpty())))
+"####, &["0", "0", "0", "0"]),
+        // Concrete value -> AnyVal (covariant sink) still compiles.
+        ("test_concrete_to_json_still_ok", r####"import { print } from "std/io"
+val f = (x: AnyVal): AnyVal => x
+val p = { "name": "Bob", "age": 30 }
+print("${f(p)["name"]}")
+"####, &["Bob"]),
+        // #277: the decode error's `path` is readable (documented route: view the narrowed `Error` as `AnyVal`).
+        ("test_from_json_error_path_readable", r####"import { print } from "std/io"
+import { fromJson } from "std/json"
+type P = { "x": Int32 }
+val r = P.fromJson({ "x": "no" })
+match r
+  is Error =>
+    val raw: AnyVal = r
+    print(raw["path"])
+  else => print("ok")
+"####, &["$.x"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_stdlib_4() {
+    run_cases(&[
+        // An `i64` suffix pins the literal to Int64 (spec §2.6), so a value beyond Int32's range
+        // is preserved exactly rather than truncated. (The suffix used to be lexed then discarded.)
+        ("test_i64_suffix_preserves_large_literal", r####"import { print } from "std/io"
+import { toString } from "std/string"
+print(toString(1705314600000i64))
+val x = 1705314600000i64
+print(toString(x + 1i64))
+"####, &["1705314600000", "1705314600001"]),
+        // Regression: a suffixless integer literal returned from an `Int64`-declared function — bare,
+        // or in an `if`/`match`/block tail — must adopt the declared width (Int64), not the Int32
+        // literal default. The checker accepted the widening but codegen emitted an `i32` value into
+        // an `i64`-returning function ("ret i32 … i64" / invalid IR). Covers the bare-literal, the
+        // nested-if (the std/time daysInMonth shape), and a block-tail form.
+        ("test_int64_return_width_literal", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val bare = (): Int64 => 28
+
+val nestedIf = (y: Int64, m: Int64): Int64 =>
+  if m == 2 then
+    if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 then 29 else 28
+  else if m == 4 || m == 6 || m == 9 || m == 11 then 30 else 31
+
+val blockTail = (n: Int64): Int64 =>
+  val doubled = n * 2
+  doubled + 1
+
+print(toString(bare()))
+print(toString(nestedIf(2024, 2)))
+print(toString(nestedIf(2023, 2)))
+print(toString(nestedIf(2024, 1)))
+print(toString(blockTail(10)))
+"####, &["28", "29", "28", "31", "21"]),
+    ]);
+}

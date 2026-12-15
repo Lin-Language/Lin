@@ -48,8 +48,621 @@ print(toString(line3 == "${toString(t)} ${toString(n)} ${s} ${toString(i16)}${s}
 }
 
 #[test]
-fn test_interpolation_many_parts_and_long_floats() {
+fn test_unary_negation_of_string_is_error() {
+    let err = run_expect_err(r#"val s = "a"
+val t = -s
+"#);
+    assert!(!err.is_empty());
+}
+
+// Regression: elements of a `split()` (and `lines()`) result must iterate correctly under the
+// generic `for`/`map` path. `lin_string_split` previously pushed each element with tag 0
+// (TAG_NULL) instead of TAG_STR, so generic iteration read every element as `null` (index access
+// happened to work because codegen knew the static String[] element type). The runtime now tags
+// split elements TAG_STR, so `.for`/`.map` see the real strings.
+#[test]
+fn test_split_result_iterates_as_strings() {
     let output = run(r#"import { print } from "std/io"
+import { split } from "std/string"
+import { for, map } from "std/iter"
+
+val parts = split("alpha,beta,gamma", ",")
+parts.for(s => print(s))
+val wrapped = parts.map(s => "<${s}>")
+wrapped.for(s => print(s))
+"#);
+    assert_eq!(
+        output,
+        vec!["alpha", "beta", "gamma", "<alpha>", "<beta>", "<gamma>"]
+    );
+}
+
+// Regression (string-interpolation transient-use RC, leak #3): a string interpolation
+// `"${expr}"` used TRANSIENTLY — the RAPTOR query-phase hot path `m["${k}"] = v`, where the
+// interp string is an index-write KEY — leaked its +1 on every write (~19 B / write; unbounded
+// RSS in a scan). Two distinct leaks: (a) the per-part `ToString` result, which `lin_string_concat`
+// only BORROWS; (b) the final accumulator, which the container `set` RETAINS internally (so the
+// interp string's own +1 was never reclaimed). The fix makes `ToString` UNIFORMLY return an owned
+// (+1) string (the codegen Str arm now retains, matching the fresh numeric/json arms), then
+// each per-part temp is released after the concat and the final result is owned — so transient uses release at scope exit while moves (val binding / return /
+// stored VALUE) transfer the single +1 through the existing escape machinery. A wrong (over-eager)
+// free of a key the map still holds would be a use-after-free corrupting the map / crashing; ASan
+// (the stdlib+examples leg) guards the no-leak / no-double-free halves. This test guards that
+// building interp-keyed maps in a hot loop and reading them back stays CORRECT.
+#[test]
+fn test_string_interp_key_in_loop_released_and_correct() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+val build = (n: Int32): Int32 =>
+  var m: AnyVal = {}
+  range(0, n).for(k => m["${k}"] = k * 2)
+  // Read back through an interp key used as a transient lookup operand too.
+  var sum = 0
+  range(0, n).for(k =>
+    val v = m["${k}"]
+    if v is Int32 then sum = sum + v else sum = sum
+  )
+  sum
+
+var total = 0
+range(0, 50).for(i => total = total + build(20))
+print(toString(total))
+"#);
+    // build(20) writes m["0"]..m["19"] = 0,2,..,38; sum = 2*(0+..+19) = 2*190 = 380.
+    // Summed 50 times = 19000.
+    assert_eq!(output, vec!["19000"]);
+}
+
+#[test]
+fn test_string_escape_sequences() {
+    // "hello\tworld\n" has an embedded newline; print adds another.
+    // Raw output: "hello\tworld\n\nshe said \"hi\"\nback\\slash\n"
+    // After lines() + empty-filter the embedded \n splits into two entries.
+    let output = run(r#"import { print } from "std/io"
+
+val s = "hello\tworld\n"
+print(s)
+val q = "she said \"hi\""
+print(q)
+val bs = "back\\slash"
+print(bs)
+"#);
+    assert_eq!(output, vec!["hello\tworld", "she said \"hi\"", "back\\slash"]);
+}
+
+#[test]
+fn test_string_vs_null_equality() {
+    // Regression: comparing a String to `null` (the ubiquitous `s != null` guard) must be a
+    // plain boolean, not a null-pointer deref. `lin_string_eq` previously dereferenced both
+    // operands unconditionally; a Lin `null` is a null pointer, so `"s" == null` / `s != null`
+    // crashed. Now null-safe (matching lin_object_eq / lin_array_eq).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val s = "hello"
+print(toString(s == null))
+print(toString(s != null))
+print(toString(null == s))
+
+val obj = { "k": "v" }
+print(toString(obj["k"] != null))
+print(toString(obj["missing"] != null))
+"#);
+    assert_eq!(output, vec!["false", "true", "false", "true", "false"]);
+}
+
+// WAVE D — BARRIER SPLITS, NOT KILLS: a chain with a mid-chain UNFUSABLE stage (a `map` with a
+// heap/non-scalar output, which the fuser gates off) must terminate the current fused run by
+// materialising ONE intermediate array and start a fresh fused run for the downstream stages — two
+// fused passes, not N unfused. This already falls out of the recursive lowering: `extract_fuse_chain`
+// stops peeling at the barrier and `lower_expr(base)` recursively re-fuses the prefix. Locks in the
+// value equivalence across the split (and over a flatMap-bearing downstream run).
+#[test]
+fn test_stdlib_fusion_barrier_split() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { filter, map, reduce, flatMap } from "std/iter"
+import { length } from "std/array"
+
+// filter+map (fused) → map(heap-out) BARRIER → map+filter+reduce (fused)
+print(toString([1, 2, 3, 4, 5, 6].filter(x => x > 1).map(x => x + 1).map(x => [x, x, x]).map(ys => length(ys)).filter(n => n > 0).reduce(0, (a, n) => a + n)))
+// barrier with a flatMap downstream run
+print([1, 2, 3].map(x => [x, x]).flatMap(ys => ys).toString())
+// flatMap upstream, heap-out map barrier, scalar map+reduce downstream
+print(toString([1, 2, 3].flatMap(x => [x, x * 10]).map(x => [x, x]).map(ys => length(ys)).reduce(0, (a, n) => a + n)))
+"#);
+    assert_eq!(output, vec![
+        // filter>1 → [2,3,4,5,6]; +1 → [3,4,5,6,7]; →[[x,x,x]]; length → [3,3,3,3,3]; >0 all; sum=15
+        "15",
+        "[1, 1, 2, 2, 3, 3]",
+        // flatMap → [1,10,2,20,3,30]; map [x,x]; length → six 2s; sum=12
+        "12",
+    ]);
+}
+
+#[test]
+fn test_ffi_string_argument_read_through_lin_h() {
+    // A foreign function receives a `String` as a pointer to the runtime string header; the
+    // `LinString` in `lin.h` must describe that layout (len and inline bytes).
+    let ws = workspace_root();
+    let lin_bin = lin_bin();
+    if !lin_bin.exists() {
+        eprintln!("SKIP: lin binary not built; run `cargo build -p lin` first");
+        return;
+    }
+    let c_src = ws.join("target/ffi_lin_h_str.c");
+    let obj = ws.join("target/ffi_lin_h_str.o");
+    let lib = ws.join("target/ffi_lin_h_str.a");
+    let lin_src = ws.join("target/ffi_lin_h_str.lin");
+    let bin = ws.join("target/ffi_lin_h_str");
+    std::fs::write(&c_src, concat!(
+        "#include \"lin.h\"\n",
+        "int32_t lin_h_str_len(const LinString *s) { return (int32_t)s->len; }\n",
+        "int32_t lin_h_str_sum(const LinString *s) {\n",
+        "  int32_t t = 0;\n",
+        "  for (uint32_t i = 0; i < s->len; i++) t += s->data[i];\n",
+        "  return t;\n",
+        "}\n",
+    )).unwrap();
+    let cc = Command::new("cc")
+        .args(["-c", "-I", ws.join("crates/lin-runtime").to_str().unwrap(),
+               c_src.to_str().unwrap(), "-o", obj.to_str().unwrap()])
+        .status();
+    if cc.map(|s| !s.success()).unwrap_or(true) {
+        eprintln!("SKIP: failed to compile C library");
+        return;
+    }
+    let ar = Command::new("ar").args(["rcs", lib.to_str().unwrap(), obj.to_str().unwrap()]).status();
+    if ar.map(|s| !s.success()).unwrap_or(true) {
+        eprintln!("SKIP: failed to create static archive");
+        return;
+    }
+    std::fs::write(&lin_src, concat!(
+        "import { print } from \"std/io\"\n",
+        "import { toString } from \"std/string\"\n",
+        "import foreign \"target/ffi_lin_h_str.a\"\n",
+        "  val lin_h_str_len: (String) => Int32\n",
+        "  val lin_h_str_sum: (String) => Int32\n",
+        "print(toString(lin_h_str_len(\"hello, world\")))\n",
+        "print(toString(lin_h_str_sum(\"AB\")))\n",
+    )).unwrap();
+    let compile = Command::new(&lin_bin)
+        .args(["build", "target/ffi_lin_h_str.lin", "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .expect("failed to run lin build");
+    assert!(compile.status.success(), "lin build failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new(&bin).output().expect("failed to run ffi binary");
+    assert!(run_out.status.success());
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), vec!["12", "131"]);
+    for f in [&c_src, &obj, &lib, &lin_src, &bin] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+#[test]
+fn test_ffi_string_return_type_rejected() {
+    // `String` is argument-only in a foreign signature; the checker must reject it as a return.
+    let out = run_expect_err(r#"
+import foreign "target/does_not_matter.a"
+  val make_text: (Int32) => String
+"#);
+    assert!(out.contains("illegal FFI type") && out.contains("String (argument only)"), "{out}");
+}
+
+#[test]
+fn test_concrete_string_into_json_var_loop() {
+    // Regression: reassigning a fresh CONCRETE value (toString -> String) into an AnyVal/union
+    // `var` inside a loop boxes the value via Coerce, producing a transient TaggedVal* shell.
+    // The LocalSet store path used to clone that box for the global/cell AND for the result
+    // but never freed the transient shell, leaking ~36 bytes per iteration. The fix frees the
+    // shell (FreeBoxShell) after both clones. This asserts correctness: the var must hold the
+    // last assigned value and the program must not crash (no use-after-free / double-free).
+    let out = run(r#"import { range, for } from "std/iter"
+import { toString } from "std/string"
+import { print } from "std/io"
+
+var last: AnyVal = ""
+range(0, 5).for(i => last = toString(i))
+print(toString(last))
+"#);
+    assert_eq!(out, vec!["4"]);
+}
+
+#[test]
+fn test_string_not_assignable_to_literal() {
+    // A plain String value is NOT assignable to a singleton literal type (load-bearing reject).
+    let err = run_expect_err(r#"import { print } from "std/io"
+type Tag = "ok"
+val s: String = "ok"
+val t: Tag = s
+print("x")
+"#);
+    assert!(err.contains("ok") && (err.contains("Expected") || err.contains("String")),
+        "expected a literal-type rejection, got:\n{}", err);
+}
+
+#[test]
+fn test_literal_assignable_to_string() {
+    // A literal-typed value widens to String (ADR-010 rule 2).
+    let out = run(r#"import { print } from "std/io"
+type Tag = "ok"
+val t: Tag = "ok"
+val s: String = t
+print(s)
+"#);
+    assert_eq!(out, vec!["ok"]);
+}
+
+// ADR-036: `replace` is a TEST-ONLY mock. In a normal `lin build` program (this harness writes a
+// `.lin`, not a `.test.lin`) it must be a hard compile error — a shipped binary must never silently
+// swap a real import. The positive cases (mocking user modules + stdlib, internal call-sites seeing
+// the mock, spies, val mocks, type-drift rejection) are exercised end-to-end by `lin test` over
+// `crates/lin/tests/replace_mocking/*.test.lin` and under ASan in the CI example-suite leg.
+#[test]
+fn test_replace_rejected_in_non_test_program() {
+    let err = run_expect_err(
+        r#"import { print } from "std/io"
+import { readFile } from "std/fs"
+replace readFile = (path: String): AnyVal => "mock"
+print(readFile("x"))
+"#,
+    );
+    assert!(
+        err.contains("`replace` is only allowed in a `*.test.lin`"),
+        "expected test-only rejection, got:\n{}",
+        err
+    );
+}
+
+#[test]
+fn test_replace_inline_lowered_exports_rejected() {
+    let cases = [
+        ("std/iter", "reduce", "<T, U>(arr: T[], init: U, f: (U, T, Int32) => U): U => init"),
+        ("std/iter", "map", "<T, U>(arr: T[], f: (T) => U): U[] => []"),
+        ("std/array", "length", "(x: AnyVal): Int32 => 0"),
+    ];
+    for (module, name, mock) in cases {
+        let (ok, out) = check_test_lin(&format!("import {{ {name} }} from \"{module}\"\nreplace {name} = {mock}\n"));
+        assert!(
+            !ok && out.contains(&format!("`{name}` from `{module}` is lowered inline")),
+            "{module} {name}: got:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn test_replace_stream_only_redirected_exports_allowed() {
+    // Redirected only for a Stream receiver (#89), so arrays can mock them: each gets a type-correct body.
+    let cases = [
+        ("intersperse", "<T>(src: T[] | Iterator | Stream, sep: T): T[] => []"),
+        ("dedup", "<T>(src: T[] | Iterator | Stream): T[] => []"),
+        ("zipWith", "<A, B, C>(a: A[] | Stream, b: B[], f: (A, B) => C): C[] => []"),
+        ("take", "<T>(arr: T[] | Iterator | Stream, n: Int32): T[] => []"),
+        ("drop", "<T>(arr: T[] | Iterator | Stream, n: Int32): T[] => []"),
+        ("takeWhile", "<T>(arr: T[] | Iterator | Stream, f: (T, Int32) => Boolean): T[] => []"),
+        ("dropWhile", "<T>(arr: T[] | Iterator | Stream, f: (T, Int32) => Boolean): T[] => []"),
+        ("sliding", "<T>(src: T[] | Iterator | Stream, size: Int32): T[][] => []"),
+        ("pairwise", "<T>(src: T[] | Iterator | Stream): [T, T][] => []"),
+        ("flatten", "<T>(arr: T[][]): T[] => []"),
+    ];
+    for (name, mock) in cases {
+        let (ok, out) = check_test_lin(&format!("import {{ {name} }} from \"std/iter\"\nreplace {name} = {mock}\n"));
+        assert!(ok, "{name} should be mockable:\n{out}");
+    }
+}
+
+#[test]
+fn test_replace_stream_receiver_call_of_mocked_export_rejected() {
+    let (ok, out) = check_test_lin(
+        "import { dedup, count, take } from \"std/iter\"\nreplace dedup = <T>(src: T[] | Iterator | Stream): T[] => []\nval s = count(0).take(3).dedup()\n",
+    );
+    assert!(
+        !ok && out.contains("`dedup` is mocked in this test, but calls on a Stream use the built-in lazy version"),
+        "got:\n{out}"
+    );
+}
+
+#[test]
+fn test_replace_ordinary_std_iter_export_still_allowed() {
+    let (ok, out) = check_test_lin(
+        "import { repeat } from \"std/iter\"\nreplace repeat = <T>(value: T, n: Int32 = -1): Stream => repeat(value, n)\n",
+    );
+    assert!(!out.contains("lowered inline"), "repeat wrongly rejected:\n{out}");
+    let _ = ok;
+}
+
+#[test]
+fn test_string_interpolation_in_loop_does_not_grow_stack() {
+    let out = run(INTERP_LOOP_SRC);
+    assert_eq!(out, vec!["0"]);
+}
+
+#[test]
+fn test_string_interpolation_parts_alloca_only_in_entry_block() {
+    let ir = build_ir(INTERP_LOOP_SRC);
+    let mut offenders = Vec::new();
+    let mut fn_name = String::new();
+    let mut in_entry = false;
+    let mut labels_seen = 0;
+    for line in ir.lines() {
+        if line.starts_with("define ") {
+            fn_name = line.to_string();
+            in_entry = true;
+            labels_seen = 0;
+        } else if line.starts_with('}') {
+            in_entry = false;
+        } else if !line.starts_with(' ') && line.trim_end().ends_with(':') {
+            labels_seen += 1;
+            in_entry = labels_seen == 1;
+        } else if !in_entry && line.contains("= alloca ") && line.contains("bldn_parts") {
+            offenders.push(format!("{fn_name}\n  {line}"));
+        }
+    }
+    assert!(offenders.is_empty(), "bldn_parts alloca outside entry block:\n{}", offenders.join("\n"));
+}
+
+#[test]
+fn test_substr_fuse_soundness_escape_disqualifies() {
+    // Soundness: if the substring result ESCAPES (used outside map-key positions),
+    // fusion must NOT fire — the full LinString must be preserved and printed correctly.
+    let output = run(r#"import { print } from "std/io"
+import { substring } from "std/string"
+import { while } from "std/iter"
+var counts: { String: Int64 } = {}
+var i = 0
+var last = ""
+while(() =>
+  if i >= 4 then
+    false
+  else
+    val key = substring("ACGT", i, i + 1)
+    last = key
+    val cur = counts[key]
+    counts[key] = if cur == null then 1i64 else cur + 1i64
+    i = i + 1
+    true
+)
+print(last)
+"#);
+    // last should be "T" (the final character)
+    assert_eq!(output, vec!["T"]);
+}
+
+#[test]
+fn test_substr_fuse_soundness_value_use_disqualifies() {
+    // Soundness regression: a substring STORED AS A MAP VALUE (not a key) must NOT be
+    // fused — the materialized LinString is what gets stored. The original pass only
+    // checked the KEY operand of IndexSet, so `m[k] = substring(...)` mis-fused the value
+    // and stored an empty/undefined string. This locks that fix.
+    let output = run(r#"import { print } from "std/io"
+import { substring } from "std/string"
+val s = "HELLOWORLD"
+var m: { String: String | Null } = {}
+m["k"] = substring(s, 0, 5)
+val got = m["k"]
+print(got)
+"#);
+    assert_eq!(output, vec!["HELLO"]);
+}
+
+#[test]
+fn test_anyval_key_non_int_non_string_key_is_null() {
+    // Float / Bool / Null keys match nothing: `Null`, never a `LinString*` read of their bits.
+    // Unsigned int keys still index arrays.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+val get = (j: AnyVal, k: AnyVal): AnyVal => j[k]
+print("${ get({ "a": 1 }, 1.5) }")
+print("${ get({ "a": 1 }, true) }")
+print("${ get({ "a": 1 }, null) }")
+print("${ get([5, 6], 1.5) }")
+val u: UInt8 = 1
+print("${ get([5, 6], u) }")
+"#);
+    assert_eq!(output, vec!["null", "null", "null", "null", "6"]);
+}
+
+#[test]
+fn test_rest_binding_interpolation_non_scalar() {
+    // Issue #98 companion: string/record array rest and object rest through interpolation,
+    // toString and print.
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val [h3, ...t3] = ["a", "b", "c"]
+print("${t3}")
+print(toString(t3))
+val [h4, ...t4] = [{"k": 1}, {"k": 2}, {"k": 3}]
+print("${t4}")
+val { "a": x, ...rest } = { "a": 1, "b": 2, "c": "z" }
+print("${rest}")
+print(toString(rest))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"["b", "c"]"#, r#"["b", "c"]"#, r#"[{"k": 2}, {"k": 3}]"#,
+            r#"{"b": 2, "c": "z"}"#, r#"{"b": 2, "c": "z"}"#,
+        ]
+    );
+}
+
+/// #197: only the escapes in spec 2.5.1 are accepted; everything else is a diagnostic.
+#[test]
+fn test_invalid_string_escapes_rejected() {
+    for (lit, msg) in [
+        (r#""[\q]""#, "unknown escape sequence `\\q`"),
+        (r#""[\x41]""#, "unknown escape sequence `\\x`"),
+        (r#""C:\path""#, "unknown escape sequence `\\p`"),
+        (r#""[\u0041]""#, "invalid unicode escape: expected `\\u{HHHH}`"),
+        (r#""[\u{110000}]""#, "invalid unicode escape `\\u{110000}`"),
+        (r#""[\u{zz}]""#, "invalid unicode escape `\\u{zz}`"),
+        (r#""[\u{}]""#, "invalid unicode escape `\\u{}`"),
+        (r#""[\u{41]""#, "unterminated unicode escape"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nprint({lit})\n"));
+        assert!(err.contains(msg), "literal {lit}: expected `{msg}`, got:\n{err}");
+    }
+}
+
+/// Diagnostics from inside a `${ ... }` interpolation (a bad escape in a nested string, a malformed
+/// expression, a second expression) used to be dropped with the sub-parser: the expression compiled
+/// to `null` and the program printed `null` instead of failing.
+#[test]
+fn test_interpolation_errors_are_reported() {
+    for (interp, msg) in [
+        (r#""A ${"a\u0001b"} B""#, "invalid unicode escape"),
+        (r#""A ${"x\qy"} B""#, "unknown escape sequence `\\q`"),
+        (r#""A ${1 +} B""#, "unexpected token"),
+        (r#""A ${} B""#, "unexpected token"),
+        (r#""A ${1 2} B""#, "holds exactly one expression"),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nprint({interp})\n"));
+        assert!(err.contains(msg), "interpolation {interp}: expected `{msg}`, got:\n{err}");
+    }
+}
+
+// #369: a Stream used ONCE inside the argument of an overloaded AnyVal wrapper (`toString`,
+// `length`) must not be counted as consumed twice (the retried argument inference used to leave
+// the first attempt's consumption behind).
+#[test]
+fn test_stream_single_use_in_tostring_length_arg_accepted() {
+    let src = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { take, repeat } from "std/iter"
+val a = repeat("cd", 2)
+print(toString(a.take(5)))
+val b = repeat("cd", 2)
+print(length(b.take(5)))
+val d = repeat("cd", 2)
+print("${toString(d.take(5))}")
+"#;
+    let (ok, out) = check_source(src);
+    assert!(ok, "single use inside toString/length arg must type-check:\n{}", out);
+}
+
+#[test]
+fn test_stream_reuse_after_tostring_arg_still_rejected() {
+    // Real reuse stays rejected through every wrapper shape that used to double-count.
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { take, repeat } from "std/iter"
+val a = repeat("cd", 2)
+"#;
+    for use_twice in [
+        "print(toString(a.take(5)))\nprint(toString(a.take(5)))\n",
+        "print(length(a.take(5)))\nprint(length(a.take(5)))\n",
+        "print(\"${toString(a.take(5))}\")\nprint(\"${toString(a.take(5))}\")\n",
+    ] {
+        let src = format!("{prelude}{use_twice}");
+        let (ok, out) = check_source(&src);
+        assert!(!ok, "real reuse must still be rejected:\n{src}\n{out}");
+        assert!(out.contains("used after it was consumed"), "{src}\n{out}");
+    }
+}
+
+// ADR-010: `is` with a string/integer literal type narrows a `String`/`Int32` (or `String | X`)
+// to the literal(s), and the runtime test compares the VALUE (a literal type has no tag of its own).
+#[test]
+fn test_is_literal_type_narrows_string() {
+    let out = run(r#"
+import { print } from "std/io"
+type StopId = "r" | "o" | "y" | "g" | "b" | "v"
+val viaIf = (c: String): StopId | Null => if c is StopId then c else null
+val viaMatch = (c: String): StopId | Null =>
+  match c
+    is StopId => c
+    else => null
+val viaLit = (c: String): StopId | Null =>
+  match c
+    is "r" => c
+    is "o" => c
+    else => null
+val ifLit = (c: String): StopId | Null => if c is "g" then c else null
+val nullable = (c: String | Null): StopId | Null => if c is StopId then c else null
+val asBool = (c: String): Boolean => c is StopId
+val litBool = (c: String): Boolean => c is "rb"
+val intLit = (n: Int32): Boolean => n is 3
+print(viaIf("r"))
+print(viaIf("x"))
+print(viaMatch("o"))
+print(viaMatch("x"))
+print(viaLit("o"))
+print(viaLit("y"))
+print(ifLit("g"))
+print(ifLit("r"))
+print(nullable(null))
+print(nullable("y"))
+print(nullable("q"))
+print(asBool("b"))
+print(asBool("x"))
+print(litBool("rb"))
+print(litBool("r"))
+print(intLit(3))
+print(intLit(4))
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "r", "null", "o", "null", "o", "null", "g", "null", "null", "y", "null", "true", "false", "true",
+            "false", "true", "false",
+        ]
+    );
+}
+
+// #518: `compile` leaked every compiled pattern (`Box::leak`). A `Regex` is now a refcounted
+// `TAG_HANDLE`: compiling in a loop (and sharing a pattern with a worker) must not grow live
+// allocations, and a pattern stays usable while any value still refers to it.
+#[test]
+fn test_regex_handles_are_freed() {
+    let out = run(r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { compile, isMatch, replace } from "std/regex"
+import { map } from "std/iter"
+
+val mk = (p: String) => compile(p)
+val res = ["a+", "[0-9]+", "x"].map(p => mk(p))
+val r0 = res[0]
+if r0 is Error then print("bad") else print(toString(isMatch(r0, "baaa")))
+val r1 = res[1]
+if r1 is Error then print("bad") else print(replace(r1, "a1b22", "#"))
+val bad = compile("(")
+if bad is Error then print("error") else print("unexpected")
+"##);
+    assert_eq!(out, vec!["true", "a#b22", "error"]);
+    let prog = |n: u32| format!(r#"import {{ compile, isMatch }} from "std/regex"
+import {{ range, for }} from "std/iter"
+import {{ worker, request, close }} from "std/async"
+
+range(0, {n}).for(i =>
+  val re = compile("(?P<w>[a-z]+)[0-9]*")
+  if re is Error then null else isMatch(re, "ab12")
+)
+range(0, {n}).for(i => compile("("))
+val shared = compile("[0-9]+")
+if shared is Error then null else
+  val w = worker(s => isMatch(shared, s), () => null)
+  range(0, {n}).for(i => request(w, "a1"))
+  close(w)
+"#);
+    let (Some(a), Some(b)) = (
+        live_allocs_with_leak_runtime(&prog(5), "regex_handles_a"),
+        live_allocs_with_leak_runtime(&prog(200), "regex_handles_b"),
+    ) else {
+        return;
+    };
+    assert_eq!(a, b, "live allocations grew with compile count ({a} -> {b}): regex handle leak");
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_strings_1() {
+    run_cases(&[
+        ("test_interpolation_many_parts_and_long_floats", r####"import { print } from "std/io"
 import { toString } from "std/string"
 
 val big: Float64 = 1.7976931348623157e308
@@ -58,13 +671,115 @@ val k: Int32 = 7
 val s = "${k}${big}${k}${tiny}${big}${tiny}${k}${big}${k}${tiny}${k}${k}${k}${k}${k}${k}${k}${k}${k}${k}"
 val t = "${toString(k)}${toString(big)}${toString(k)}${toString(tiny)}${toString(big)}${toString(tiny)}${toString(k)}${toString(big)}${toString(k)}${toString(tiny)}7777777777"
 print(toString(s == t))
-"#);
-    assert_eq!(output, vec!["true"]);
+"####, &["true"]),
+        ("test_string_interpolation", r####"import { print } from "std/io"
+
+val name = "Bob"
+val age = 42
+print("Hello ${name}, age ${age}")
+"####, &["Hello Bob, age 42"]),
+        ("test_string_literal_eq_inline", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val parts: String[] = ["", "xyz"]
+val dyn = (head: String, tail: String): String => "${head}${tail}"
+
+print(toString(dyn("", "") == ""))
+print(toString(dyn("", "a") == ""))
+print(toString(dyn("", "") != ""))
+print(toString(dyn("", "a") == "a"))
+print(toString("a" == dyn("", "a")))
+print(toString(dyn("", "a") != "a"))
+print(toString(dyn("", "") == "a"))
+print(toString(dyn("", "az") == "a"))
+print(toString(dyn("", "~") == "a"))
+print(toString(dyn("~", "") == "a"))
+print(toString(dyn("abc", "defg") == "abcdefg"))
+print(toString("abcdefg" == dyn("abc", "defg")))
+print(toString(dyn("abc", "defg") != "abcdefg"))
+print(toString(dyn("abc", "def") == "abcdefg"))
+print(toString(dyn("abc", "defgz") == "abcdefg"))
+print(toString(dyn("abc", "def~") == "abcdefg"))
+print(toString(dyn("~", "bcdefg") == "abcdefg"))
+print(toString(dyn("abcd", "efgh") == "abcdefgh"))
+print(toString("abcdefgh" == dyn("abcd", "efgh")))
+print(toString(dyn("abcd", "efgh") != "abcdefgh"))
+print(toString(dyn("abcd", "efg") == "abcdefgh"))
+print(toString(dyn("abcd", "efghz") == "abcdefgh"))
+print(toString(dyn("abcd", "efg~") == "abcdefgh"))
+print(toString(dyn("~", "bcdefgh") == "abcdefgh"))
+print(toString(dyn("abcd", "efghi") == "abcdefghi"))
+print(toString("abcdefghi" == dyn("abcd", "efghi")))
+print(toString(dyn("abcd", "efghi") != "abcdefghi"))
+print(toString(dyn("abcd", "efgh") == "abcdefghi"))
+print(toString(dyn("abcd", "efghiz") == "abcdefghi"))
+print(toString(dyn("abcd", "efgh~") == "abcdefghi"))
+print(toString(dyn("~", "bcdefghi") == "abcdefghi"))
+print(toString(dyn("abcdefgh", "ijklmnop") == "abcdefghijklmnop"))
+print(toString("abcdefghijklmnop" == dyn("abcdefgh", "ijklmnop")))
+print(toString(dyn("abcdefgh", "ijklmnop") != "abcdefghijklmnop"))
+print(toString(dyn("abcdefgh", "ijklmno") == "abcdefghijklmnop"))
+print(toString(dyn("abcdefgh", "ijklmnopz") == "abcdefghijklmnop"))
+print(toString(dyn("abcdefgh", "ijklmno~") == "abcdefghijklmnop"))
+print(toString(dyn("~", "bcdefghijklmnop") == "abcdefghijklmnop"))
+print(toString(dyn("abcdefgh", "ijklmnopq") == "abcdefghijklmnopq"))
+print(toString("abcdefghijklmnopq" == dyn("abcdefgh", "ijklmnopq")))
+print(toString(dyn("abcdefgh", "ijklmnopq") != "abcdefghijklmnopq"))
+print(toString(dyn("abcdefgh", "ijklmnop") == "abcdefghijklmnopq"))
+print(toString(dyn("abcdefgh", "ijklmnopqz") == "abcdefghijklmnopq"))
+print(toString(dyn("abcdefgh", "ijklmnop~") == "abcdefghijklmnopq"))
+print(toString(dyn("~", "bcdefghijklmnopq") == "abcdefghijklmnopq"))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString("abcdefghijklmnopqrstuvwxyz0123456789ABCD" == dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD")))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCD") != "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABC") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABCDz") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("abcdefghijklmnopqrst", "uvwxyz0123456789ABC~") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("~", "bcdefghijklmnopqrstuvwxyz0123456789ABCD") == "abcdefghijklmnopqrstuvwxyz0123456789ABCD"))
+print(toString(dyn("héllo ", "wörld ✓") == "héllo wörld ✓"))
+print(toString("héllo wörld ✓" == dyn("héllo ", "wörld ✓")))
+print(toString(dyn("héllo ", "wörld ✓") != "héllo wörld ✓"))
+print(toString(dyn("héllo ", "wörld ") == "héllo wörld ✓"))
+print(toString(dyn("héllo ", "wörld ✓z") == "héllo wörld ✓"))
+print(toString(dyn("héllo ", "wörld ~") == "héllo wörld ✓"))
+print(toString(dyn("~", "éllo wörld ✓") == "héllo wörld ✓"))
+print(toString(dyn("日", "本語") == "日本語"))
+print(toString("日本語" == dyn("日", "本語")))
+print(toString(dyn("日", "本語") != "日本語"))
+print(toString(dyn("日", "本") == "日本語"))
+print(toString(dyn("日", "本語z") == "日本語"))
+print(toString(dyn("日", "本~") == "日本語"))
+print(toString(dyn("~", "本語") == "日本語"))
+"####, &["true", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false", "true", "true", "false", "false", "false", "false", "false"]),
+        ("test_string_comparison", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString("a" < "b"))
+print(toString("b" < "a"))
+print(toString("abc" <= "abc"))
+print(toString("z" > "a"))
+"####, &["true", "false", "true", "true"]),
+        ("nested_self_call_not_tail_interpolation", r####"import { print } from "std/io"
+val g = (n: Int32): String => if n == 0 then "z" else "${g(n - 1)}${n}"
+print(g(2))
+val h = (n: Int32): String =>
+  match n
+    is 0 => "z"
+    else => "[${h(n - 1)}|${n}]"
+print(h(2))
+"####, &["z12", "[[z|1]|2]"]),
+        ("test_valid_string_escapes_accepted", r####"import { print } from "std/io"
+print("a\tb\\c\"d\u{41}\$x")
+print("${1 + 1}\u{1F600}")
+"####, &["a\tb\\c\"dA$x", "2😀"]),
+    ]);
 }
 
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
 #[test]
-fn test_single_character_substrings_behave_as_ordinary_strings() {
-    let out = run(r#"
+fn batch_strings_2() {
+    run_cases(&[
+        ("test_single_character_substrings_behave_as_ordinary_strings", r####"
 import { print } from "std/io"
 import { toString, substring, at } from "std/string"
 val s = "12+345 é"
@@ -79,13 +794,42 @@ print(toString(a == s.at(0)))
 print(toString(substring(s, 1, 2) == "2"))
 print(toString(s.substring(3, 3) == ""))
 print(substring(s, 7, 8))
-"#);
-    assert_eq!(out, vec!["1", "+", "345", "1+345", "true", "true", "true", "é"]);
+"####, &["1", "+", "345", "1+345", "true", "true", "true", "é"]),
+        ("test_string_literal_pattern", r####"import { print } from "std/io"
+
+val greet = (name: String): String =>
+  match name
+    is "Dave" => "Big Dave!"
+    is String => "Hello ${name}"
+
+print(greet("Dave"))
+print(greet("Bob"))
+"####, &["Big Dave!", "Hello Bob"]),
+        ("test_interp_with_expressions", r####"import { print } from "std/io"
+
+val x = 10
+val y = 20
+print("sum = ${x + y}")
+print("cond = ${if x > 5 then "big" else "small"}")
+"####, &["sum = 30", "cond = big"]),
+        ("test_yaml_parse_and_stringify", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { parse, stringify } from "std/yaml"
+
+val doc = parse("name: Bob\nage: 30\n")
+print(doc["name"])
+print(toString(doc["age"]))
+val back = parse(stringify(doc))
+print(back["name"])
+"####, &["Bob", "30", "Bob"]),
+    ]);
 }
 
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
 #[test]
-fn test_single_byte_substring_bytes_behave_as_ordinary_strings() {
-    let out = run(r#"
+fn batch_strings_3() {
+    run_cases(&[
+        ("test_single_byte_substring_bytes_behave_as_ordinary_strings", r####"
 import { print } from "std/io"
 import { toString, substringBytes } from "std/string"
 import { length } from "std/array"
@@ -98,6 +842,37 @@ print("${two}${plus}${s.substringBytes(2, 3)}")
 print(toString(plus == "+"))
 print(toString(length(empty)))
 print(toString(substringBytes(s, 3, 5) == "é"))
-"#);
-    assert_eq!(out, vec!["+", "2+3", "true", "0", "true"]);
+"####, &["+", "2+3", "true", "0", "true"]),
+        ("test_stdlib_string_extended", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+import { contains, startsWith, endsWith, split, join, replace } from "std/string"
+
+print(toString("hello world".contains("world")))
+print(toString("hello".startsWith("hel")))
+print(toString("hello".endsWith("xyz")))
+
+val parts = "a,b,c".split(",")
+print(parts.join("-"))
+print("foo bar".replace("bar", "baz"))
+"####, &["true", "true", "false", "a-b-c", "foo baz"]),
+        // A UInt64 with the high bit set (>= 2^63) must compare UNSIGNED and stringify UNSIGNED.
+        // The compare predicate selection forced signed predicates for any 64-bit operand, so a
+        // UInt64 >= 2^63 compared as negative; direct stringification routed UInt64 through the
+        // signed lin_int_to_string. Both now treat UInt64 as unsigned.
+        ("test_uint64_high_bit_compare_and_stringify", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val big: UInt64 = 18446744073709551615
+val mid: UInt64 = 9223372036854775808
+val one: UInt64 = 1
+
+print(toString(big > one))     // true  (was false: big read as -1)
+print(toString(mid > one))     // true  (was false: mid read as i64::MIN)
+print(toString(one < mid))     // true
+print(toString(mid >= mid))    // true
+print(toString(mid))           // 9223372036854775808 (was -9223372036854775808)
+print(toString(big))           // 18446744073709551615 (was -1)
+"####, &["true", "true", "true", "true", "9223372036854775808", "18446744073709551615"]),
+    ]);
 }

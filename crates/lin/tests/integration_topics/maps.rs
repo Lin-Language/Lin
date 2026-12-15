@@ -132,28 +132,6 @@ print(toString(keys(counts)))
 }
 
 #[test]
-fn test_map_read_without_write_on_every_path_does_not_insert() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { for, range } from "std/iter"
-import { length } from "std/array"
-import { keys } from "std/object"
-
-val seen: { String: Int64 } = {}
-val words: String[] = ["x", "y", "x", "z"]
-range(0, 4).for(i =>
-  val k = words[i]
-  val cur = seen[k]
-  match cur
-    is Int64 => seen[k] = cur + 10
-    else => null
-)
-print(toString(length(keys(seen))))
-"#);
-    assert_eq!(output, vec!["0"]);
-}
-
-#[test]
 fn test_map_read_modify_write_key_set_elsewhere_and_dynamic_keys() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -313,27 +291,6 @@ print(toString(signed[0] ?? -1))
 }
 
 #[test]
-fn test_map_integer_read_without_write_on_every_path_does_not_insert() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { for, range } from "std/iter"
-import { length } from "std/array"
-import { keys } from "std/object"
-
-val seen: { Int32: Int32 } = {}
-range(0, 5).for(i =>
-  val b = i % 2
-  val cur = seen[b]
-  match cur
-    is Int32 => seen[b] = cur + 1
-    else => null
-)
-print(toString(length(keys(seen))))
-"#);
-    assert_eq!(output, vec!["0"]);
-}
-
-#[test]
 fn test_map_integer_second_read_of_the_key_in_the_window_still_sees_absent() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -463,4 +420,1997 @@ print(sum)
     if let Some(out) = run_asan_case_full(src, None, true, true, true) {
         assert_eq!(out, expected);
     }
+}
+
+// Path-8 Step 8.1 regression: a 3-stage fused chain whose FIRST stage is a `map` consuming the source
+// record, followed by a `filter`, then a terminal. The map frees the per-iteration source materialize;
+// the downstream filter's drop path must NOT free it again (double-free → `lin_sealed_release` UAF on
+// the 24-byte packed element). Covers map.filter.reduce, map.filter (array terminal) and map.filter.for.
+// id 0..5 → dist*2 → keep >4 → {6,8,10} sum 24 / count 3 / for-sum 24.
+#[test]
+fn test_fused_map_first_then_filter_chain() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, reduce, for } from "std/iter"
+import { length } from "std/array"
+
+type Rec = { "id": Int32, "dur": Int32 }
+val recs: Rec[] = [
+  { "id": 0, "dur": 0 },
+  { "id": 1, "dur": 1 },
+  { "id": 2, "dur": 2 },
+  { "id": 3, "dur": 3 },
+  { "id": 4, "dur": 4 },
+  { "id": 5, "dur": 5 }
+]
+// map FIRST, then filter, then reduce
+val total = recs.map(r => r["dur"] * 2).filter(x => x > 4).reduce(0, (a, x) => a + x)
+print(toString(total))
+// map FIRST, then filter -> array terminal
+val kept: Int32[] = recs.map(r => r["dur"] * 2).filter(x => x > 4)
+print(toString(length(kept)))
+// map FIRST, then filter, then for
+var s = 0
+recs.map(r => r["dur"] * 2).filter(x => x > 4).for(x => s = s + x)
+print(toString(s))
+"#);
+    assert_eq!(output, vec!["24", "3", "24"]);
+}
+
+#[test]
+fn test_map_index_place_narrows_through_if_null_test() {
+    // Repro 2: the `{String:T}` map-build idiom. A map-index read `m[k]` is typed `T | Null`
+    // (safe-bracket §6.1); `if m[k] != null then m[k] else []` must narrow the then-branch re-read
+    // of `m[k]` to `T` so it is assignable to a `T[]` binding. Before the fix this failed with
+    // "Expected type Int32[], got Int32[] | Null" — narrowing only fired for simple identifiers,
+    // not index places. The whole loop builds a 2-key map (k = "r0"/"r1"), 3 entries each.
+    let output = run(r#"import { range, for } from "std/iter"
+import { push, length } from "std/array"
+import { keys } from "std/object"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+var m: { String: Int32[] } = {}
+range(0, 6).for(i =>
+  val k = "r${i % 2}"
+  var cur: Int32[] = if m[k] != null then m[k] else []
+  m[k] = cur
+  push(cur, i))
+print(toString(length(keys(m))))
+print(toString(length(m["r0"])))
+print(toString(length(m["r1"])))
+"#);
+    assert_eq!(output, vec!["2", "3", "3"]);
+}
+
+#[test]
+fn test_index_sig_string_key_still_map_and_bad_key_errors() {
+    // The `{ String: V }` map form is UNCHANGED: arbitrary string keys, read yields `V | Null`.
+    let output = run(r#"import { print } from "std/io"
+
+type Seen = { String: Boolean }
+var s: Seen = {}
+s["x"] = true
+print(if s["x"] != null then "present" else "absent")
+print(if s["y"] != null then "present" else "absent")
+"#);
+    assert_eq!(output, vec!["present", "absent"]);
+
+    // A key type that is Float (not String, not integer, not string-literal union) is rejected.
+    let err = run_expect_err(r#"type R = { Float64: Boolean }
+"#);
+    assert!(
+        err.contains("Index-signature key type must be String"),
+        "expected index-sig key error, got: {err}"
+    );
+    // Int32 is now a VALID index-signature key (numeric-key maps feature).
+    let _accepted = check_source(r#"type R = { Int32: Boolean }"#);
+    // A String-keyed map read with an int key is still rejected.
+    let err2 = run_expect_err(r#"type M = { String: Boolean }
+val f = (m: M, k: Int32): Boolean => m[k] ?? false
+"#);
+    assert!(
+        err2.contains("keyed by") && err2.contains("String") && err2.contains("Int32"),
+        "expected String-key error with Int32, got: {err2}"
+    );
+}
+
+#[test]
+fn test_keys_over_non_string_keyed_map_returns_native_key_type() {
+    // ADR-026 (revised): `keys`/`values`/`entries` accept a map with ANY key type (`{ UInt8: V }`,
+    // `{ DateNumber: V }`, …), not just `{ String: V }`. `keys()` returns the keys in their NATIVE
+    // type `K[]` — a `{ UInt8: V }` map yields a `UInt8[]` of INTEGERS (3, 10), usable to re-index
+    // the map and in arithmetic, NOT a stringified `String[]`.
+    let output = run(r#"import { print } from "std/io"
+import { keys, values } from "std/object"
+import { length } from "std/array"
+import { toString } from "std/string"
+import { for } from "std/iter"
+
+type M = { UInt8: String }
+
+var m: M = {}
+m[3] = "three"
+m[10] = "ten"
+val k: UInt8[] = m.keys()
+print(toString(length(k)))
+// Native int keys: iterate them, re-index the map with them, and do arithmetic.
+k.for(key => print(toString(key)))
+k.for(key => print(toString(m[key] ?? "?")))
+print(toString(k[0] + 1))
+m.values().for(v => print(v))
+"#);
+    assert_eq!(
+        output,
+        vec!["2", "3", "10", "three", "ten", "4", "three", "ten"]
+    );
+
+    // A non-map argument is still rejected: `keys(5)`, `keys("s")`, `keys([1,2])` are errors.
+    for bad in ["keys(5)", "keys(\"s\")", "keys([1, 2])"] {
+        let err = run_expect_err(&format!(
+            "import {{ keys }} from \"std/object\"\nval x = {bad}\n"
+        ));
+        assert!(
+            err.contains("Argument 1 has type"),
+            "expected arg-type rejection for {bad}, got: {err}"
+        );
+    }
+
+    // A String-keyed map keeps working exactly as before.
+    let s = run(r#"import { print } from "std/io"
+import { keys } from "std/object"
+import { for } from "std/iter"
+type S = { String: String }
+var m: S = {}
+m["a"] = "alpha"
+m["b"] = "beta"
+m.keys().for(key => print(key))
+"#);
+    assert_eq!(s, vec!["a", "b"]);
+}
+
+#[test]
+fn test_chained_nested_map_index_resolves_value_type_and_narrows() {
+    // A chained index `idx[a][b]` over a nested map `{ String: { K: V } }` resolves to
+    // `V | Null` — identical to binding the intermediate — rather than collapsing to a fresh
+    // TypeVar (`?T | Null`), which previously defeated downstream `is`/narrowing. Here the inner
+    // value is a union; the chained read must narrow to `Transfer` and read its field back.
+    let output = run(r#"import { print } from "std/io"
+
+type Trip = { "tripId": String }
+type Transfer = { "origin": String, "destination": String, "duration": UInt32 }
+type Connection = [Trip, Int32, Int32]
+type Inner = { UInt8: Connection | Transfer }
+type Index = { String: Inner }
+
+val f = (idx: Index, dest: String): String =>
+  val c = idx[dest][3]
+  if c is Transfer then c["origin"] else "none"
+
+val t: Transfer = { "origin": "PADTON", "destination": "READING", "duration": 25 }
+var inner: Inner = {}
+inner[3] = t
+var idx: Index = {}
+idx["A"] = inner
+
+print(f(idx, "A"))
+print(f(idx, "B"))
+"#);
+    assert_eq!(output, vec!["PADTON", "none"]);
+
+    // The pure type-check repro (chained read names the inner value type, not `?T`).
+    let (ok, msg) = check_source(r#"type V = { "x": Int32 }
+type Index = { String: { UInt8: V } }
+val f = (idx: Index, dest: String): V | Null =>
+  idx[dest][3]
+"#);
+    assert!(ok, "chained nested-map index should type-check to `V | Null`, got: {msg}");
+}
+
+#[test]
+fn test_map_read_with_non_string_key_rejected() {
+    // A `{ String: T }` map READ must reject a non-String key (mirrors the index-ASSIGN guard,
+    // which already did). Previously a numeric key passed type-checking and emitted invalid LLVM
+    // (`lin_map_get` takes a string pointer, so an integer key produced a malformed call — "Call
+    // parameter type does not match function signature"). Now it is a clear type error.
+    let err = run_expect_err(r#"type M = { String: Boolean }
+val f = (m: M, k: UInt32): Boolean => m[k] ?? false
+"#);
+    assert!(
+        err.contains("keyed by") && err.contains("String") && err.contains("UInt32"),
+        "expected a String-key error mentioning UInt32, got:\n{err}"
+    );
+
+    // A genuine String key still reads fine (guard does not over-reject).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type M = { String: Boolean }
+var store: M = {}
+store["x"] = true
+val f = (tbl: M, k: String): Boolean => tbl[k] ?? false
+print(toString(f(store, "x")))
+print(toString(f(store, "y")))
+"#);
+    assert_eq!(output, vec!["true", "false"]);
+}
+
+/// #881 (0c): a negative integer is a key of an integer-keyed map, not a position: the write stores
+/// under it, through `[]=` on a map, a map behind a union and a nested map.
+#[test]
+fn test_int_keyed_map_negative_key_still_writes() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { keys } from "std/object"
+import { length } from "std/array"
+val neg = (n: Int32): Int32 => 0 - n
+var m: { Int32: String } = {}
+m[neg(1)] = "neg"
+m[-5] = "five"
+m[0] = "zero"
+print("${m[neg(1)] ?? "?"} ${m[-5] ?? "?"} ${m[0] ?? "?"} ${toString(length(keys(m)))}")
+var nested: { String: { Int64: Int32 } } = {}
+nested["a"][0i64 - 7i64] = 70
+print(toString(nested["a"][-7i64] ?? 0))
+val either: { Int32: Int32 } | Int32[] = if neg(1) < 0 then { 1: 10 } else [1, 2]
+either[neg(2)] = 20
+print(toString(either))
+"#);
+    assert_eq!(out, vec!["neg five zero 3", "70", r#"{"1": 10, "-2": 20}"#]);
+}
+
+#[test]
+fn test_cyclic_imports_exported_map_alias_indexed_across_cycle() {
+    // ADR-033 follow-up: an exported MAP alias (`type ST = { String: UInt32 }`) defined in one SCC
+    // member, imported by a peer and used as a PARAMETER type that the peer then INDEXES. Before the
+    // type-alias seeding became a fixpoint that tolerated unresolved member bodies, the first sweep
+    // checked the peer with `ST` still a placeholder TypeVar, so `src[k]` lost its value type and
+    // nullability — `src[k] ?? d` errored "left operand of `??` is never null (its type is ?Tn)" and
+    // that body error aborted the whole SCC before `ST`'s alias was ever harvested. Now `ST` resolves
+    // to its real map definition, so indexing yields `UInt32 | Null` and the `??` is legal.
+    let dir = std::env::temp_dir().join(format!("lin_cyc_mapalias_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("a.lin"),
+        "import { helper } from \"b\"\n\
+         export type ST = { String: UInt32 }\n\
+         export val go = (): UInt32 =>\n  \
+           val m: ST = { \"x\": 1 }\n  \
+           helper(m, \"x\")\n").unwrap();
+    std::fs::write(dir.join("b.lin"),
+        "import { ST } from \"a\"\n\
+         export val helper = (src: ST, k: String): UInt32 =>\n  \
+           src[k] ?? 99\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ go }} from "{d}/a"
+print(toString(go()))
+"#, d = dir.to_str().unwrap());
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output, vec!["1"]);
+}
+
+#[test]
+fn test_cyclic_imports_map_keyed_by_imported_alias_across_cycle() {
+    // Regression: a MAP type whose KEY is a type alias IMPORTED from a module OUTSIDE the import
+    // cycle. `a` <-> `b` form an SCC; `c` (which exports `type Sid = String`) sits outside it.
+    // `a` defines `type M = { Sid: UInt32 }` — a String-keyed map, because `Sid` is an alias of
+    // String. The SCC's type-alias harvest (sweep A in `check_scc`) used to resolve `M`'s body with
+    // only its SCC-peer aliases in scope, so the imported key alias `Sid` fell back to a placeholder
+    // TypeVar; the index-signature arm then could not prove a String key and `M` degraded to a
+    // fixed-shape RECORD with a literal field named "Sid". The peer `b`, indexing `m[k]` dynamically,
+    // was rejected with "`M` is a fixed-shape record and cannot be indexed dynamically". The harvest
+    // now also seeds each SCC member's ACYCLIC imported type aliases, so `Sid` resolves to String and
+    // `M` is correctly a `{ String: UInt32 }` map — `m[k]` is legal and an empty map yields `?? 99`.
+    let dir = std::env::temp_dir().join(format!("lin_cyc_impkey_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("c.lin"), "export type Sid = String\n").unwrap();
+    std::fs::write(dir.join("a.lin"),
+        "import { useM } from \"b\"\n\
+         import { Sid } from \"c\"\n\
+         export type M = { Sid: UInt32 }\n\
+         val seed: M = {}\n\
+         export val go = (): UInt32 => useM(seed, \"x\")\n").unwrap();
+    std::fs::write(dir.join("b.lin"),
+        "import { M } from \"a\"\n\
+         export val useM = (m: M, k: String): UInt32 => m[k] ?? 99\n").unwrap();
+    let main = format!(r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ go }} from "{d}/a"
+print(toString(go()))
+"#, d = dir.to_str().unwrap());
+    let output = run(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output, vec!["99"]);
+}
+
+#[test]
+fn test_typed_map_index_signature() {
+    // Typed index-signature map `{ String: T }` (ADR-026): the hashed `LinMap` backing.
+    // Insert/lookup of distinct keys, overwrite (length stays put), missing key -> Null,
+    // and keys()/values() over the map. The empty `{}` literal infers `{ String: Int32 }`
+    // from its annotation context.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { keys, values } from "std/object"
+import { length } from "std/array"
+
+var m: { String: Int32 } = {}
+m["apple"] = 3
+m["banana"] = 7
+m["apple"] = 10
+print(toString(m["apple"]))
+print(toString(m["banana"]))
+print(toString(m["missing"]))
+print(toString(length(keys(m))))
+print(toString(length(values(m))))
+"#);
+    assert_eq!(output, vec!["10", "7", "null", "2", "2"]);
+}
+
+#[test]
+fn test_json_not_assignable_to_typed_map() {
+    // Type-soundness: there is intentionally NO implicit `AnyVal -> { String: T }` coercion
+    // (§5.1.1, §6.3, ADR-026). An `AnyVal` value's runtime payload is a `LinObject` (or any tag),
+    // NOT a `LinMap`; relabelling it to the index-signature map type at the call boundary does
+    // not convert the representation, so the callee would then read `LinObject` memory as a
+    // `LinMap` and corrupt it. The value must be decoded via `fromJson` / narrowing instead.
+    // This closes the trusted-stdlib (`lenient_json`) hole: even the stdlib's permissive
+    // AnyVal-widening must NOT manufacture this coercion (compat.rs `(TypeVar(MAX), Map) => false`,
+    // which fires AHEAD of the lenient `AnyVal -> concrete` arm). The same rejection holds in user
+    // code, exercised here.
+    let err = run_expect_err(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val sink = (m: { String: Int32 }): Int32 => 0
+
+val j: AnyVal = { "a": 1, "b": 2 }
+print(toString(sink(j)))
+"#);
+    assert!(
+        err.contains("expected { String: Int32 }"),
+        "expected a AnyVal -> map argument-type rejection, got: {err}"
+    );
+}
+
+#[test]
+fn test_typed_map_still_widens_to_json_sink() {
+    // The SOUND direction `{ String: T } -> AnyVal` must keep working: a typed map flows into a
+    // `AnyVal` parameter of a tag-aware reader (keys/values/entries dispatch on the runtime tag),
+    // which is representation-safe. This is the companion to `test_json_not_assignable_to_typed_map`
+    // — the carve-out closes only the unsound direction, not this one.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { keys, values } from "std/object"
+import { length } from "std/array"
+
+var m: { String: Int32 } = {}
+m["a"] = 1
+m["b"] = 2
+// `keys`/`values` are typed `(AnyVal): ...`; passing the typed map here is `{String:Int32} -> AnyVal`.
+print(toString(length(keys(m))))
+print(toString(length(values(m))))
+"#);
+    assert_eq!(output, vec!["2", "2"]);
+}
+
+#[test]
+fn test_typed_map_scales_linear_not_quadratic() {
+    // The O(1)-average hashed backing: insert N distinct keys then look every one back up.
+    // With the old O(n) assoc-list this is O(n^2); the LinMap makes it O(n). A correctness
+    // check (every key reads back its value, summed) doubles as the bench oracle.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { keys } from "std/object"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+
+var m: { String: Int32 } = {}
+range(0, 5000).for(i => m["k${toString(i)}"] = i)
+var sum = 0i64
+range(0, 5000).for(i =>
+  val v = m["k${toString(i)}"]
+  match v
+    is Int32 => sum = sum + v
+    else => sum = sum
+)
+print(toString(length(keys(m))))
+print(toString(sum))
+"#);
+    // sum_{i=0..4999} i = 4999*5000/2 = 12497500
+    assert_eq!(output, vec!["5000", "12497500"]);
+}
+
+#[test]
+fn test_typed_map_flat_scalar() {
+    // Consolidated ADR-026 flat-scalar typed-map behaviours (5 former one-build tests → one
+    // program; each case keeps a uniquely-named map/binding and its assertions, preserved in
+    // order). Flat-scalar value types store the scalar UNBOXED inline in the slot (no per-value
+    // heap box); the union `T|Null` carries the boxed-scalar tag for T on read-back.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { keys, values, entries } from "std/object"
+import { length } from "std/array"
+
+// unboxed: insert/overwrite/lookup, missing key -> Null, keys/values/entries.
+var mu: { String: Int64 } = {}
+mu["a"] = 100i64
+mu["b"] = 200i64
+mu["a"] = 111i64
+print(toString(mu["a"]))
+print(toString(mu["b"]))
+print(toString(mu["nope"]))
+print(toString(length(keys(mu))))
+print(toString(length(values(mu))))
+print(toString(length(entries(mu))))
+
+// numeric_width: an Int32 source value stored into a { String: Int64 } map widens to T before
+// storing, so `is Int64` matches and the value is byte-correct. A wrong tag (TAG_INT32) would
+// miss the arm and yield 0. sum_{i=0..999} i = 499500.
+var mw: { String: Int64 } = {}
+range(0, 1000).for(i => mw["k${toString(i)}"] = i)
+var sumw = 0i64
+range(0, 1000).for(i =>
+  val v = mw["k${toString(i)}"]
+  match v
+    is Int64 => sumw = sumw + v
+    else => sumw = sumw
+)
+print(toString(sumw))
+
+// float: Float64 flat-scalar values stored unboxed (TAG_FLOAT64 payload = f64 bits).
+var mf: { String: Float64 } = {}
+mf["pi"] = 3.5
+mf["e"] = 2.5
+mf["pi"] = 1.25
+val fa = mf["pi"]
+val fb = mf["e"]
+val sumf = match fa
+  is Float64 => match fb
+    is Float64 => fa + fb
+    else => 0.0
+  else => 0.0
+print(toString(sumf))
+
+// rc_stress: build/free many flat-scalar maps in a tail-recursive loop. A scalar value carries
+// NO heap payload, so set/overwrite/free must do NO retain/release on it — an erroneous RC op on
+// an unboxed scalar would crash or corrupt before the loop ends. sum_{i=1..30000}(i+2) =
+// 450015000 + 60000 = 450075000.
+val rcloop = (i: Int64, acc: Int64): Int64 =>
+  if i == 0i64 then acc
+  else
+    var ms: { String: Int64 } = {}
+    ms["x"] = i
+    ms["y"] = i + 1i64
+    ms["x"] = i + 2i64
+    val a = ms["x"]
+    val n = match a
+      is Int64 => a
+      else => 0i64
+    rcloop(i - 1i64, acc + n)
+print(toString(rcloop(30000i64, 0i64)))
+
+// literal: a non-empty flat-scalar map LITERAL checked against { String: Int64 } stores each
+// value unboxed (narrower literal widened to T) via the same path as `m[k]=v`.
+val ml: { String: Int64 } = { "a": 1, "b": 2, "c": 3 }
+print(toString(ml["a"]))
+print(toString(ml["c"]))
+print(toString(ml["z"]))
+print(toString(length(values(ml))))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            "111", "200", "null", "2", "2", "2", // unboxed
+            "499500",                             // numeric_width
+            "3.75",                               // float
+            "450075000",                          // rc_stress
+            "1", "3", "null", "3",                // literal
+        ]
+    );
+}
+
+#[test]
+fn test_typed_map_nested() {
+    // Regression: a NESTED typed map `{ String: { String: Int32 } }`. The inner write
+    // `outer[k][k2] = v` and the chained read `outer[k][k2]` go through codegen's union/`T|Null`
+    // string-key write + index paths (the inner `outer[k]` is `{ String: Int32 } | Null`, which is
+    // NOT spellable as an `is`-pattern to narrow — ADR-026 §5.1.1 — so it stays a union at the
+    // store/read site). Before the fix those paths only dispatched TAG_OBJECT, so a TAG_MAP inner
+    // container had its nested writes silently dropped (reads returned the default) — and at scale
+    // the mistyped pointer became a misaligned-pointer crash. With the fix the writes land and read
+    // back correctly.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+val intOr = (v: Int32 | Null, d: Int32): Int32 =>
+  match v
+    is Int32 => v
+    else => d
+
+val run = (): Null =>
+  var outer: { String: { String: Int32 } } = {}
+  outer["r1"] = {}
+  outer["r1"]["a"] = 10
+  outer["r1"]["b"] = 20
+  outer["r2"] = {}
+  outer["r2"]["c"] = 30
+  // mutate an existing inner map through the outer key
+  outer["r1"]["a"] = 100
+  print(toString(intOr(outer["r1"]["a"], -1)))
+  print(toString(intOr(outer["r1"]["b"], -1)))
+  print(toString(intOr(outer["r2"]["c"], -1)))
+  print(toString(intOr(outer["r2"]["missing"], -1)))
+
+run()
+"#);
+    // r1.a was overwritten 10 -> 100; r1.b = 20; r2.c = 30; a genuinely-absent key -> default -1.
+    assert_eq!(output, vec!["100", "20", "30", "-1"]);
+}
+
+// std/iter unification (Stage 3/4): flatMap over a stream (each line split into fields, flattened),
+// counted via reduce. "a,b,c\nd,e\nf" → 6 fields.
+#[test]
+fn test_stream_iter_flat_map() {
+    let inp = std::env::temp_dir().join(format!("lin_ctest_fm_{}.txt", std::process::id()));
+    let _ = fs::remove_file(&inp);
+    fs::write(&inp, "a,b,c\nd,e\nf").unwrap();
+    let inp_s = inp.display().to_string();
+    let output = run(&format!(r#"import {{ print }} from "std/io"
+import {{ readStream, lines }} from "std/stream"
+import {{ flatMap, reduce }} from "std/iter"
+import {{ split }} from "std/string"
+
+val r = readStream("{inp_s}")
+val out = match r
+  is Error => "open-error"
+  else =>
+    val total = r.lines().flatMap(l => split(l, ",")).reduce(0, (a, f) => a + 1)
+    match total
+      is Error => "drive-error"
+      else => "fields=${{total}}"
+print(out)
+"#));
+    let _ = fs::remove_file(&inp);
+    assert_eq!(output, vec!["fields=6"]);
+}
+
+#[test]
+fn test_discarded_map_result_in_loop_correct() {
+    // Regression for the AnyVal call-result leak: a `map` call returns an `AnyVal` (boxed `TaggedVal*`)
+    // that is bound to a per-iteration `val m` and DISCARDED. The former lowerer's owned-registration
+    // `is_rc_type` gate excluded unions, so the owned box (and its inner array) was never released — a per-
+    // iteration leak. The fix registers union import-fn call results so scope exit tag-releases
+    // them. Correctness gate: over 20000 iterations, summing the lengths must stay exact and the
+    // process must not abort (a wrong release would double-free the map result). 20000 * 3 = 60000.
+    let out = run(r#"import { length } from "std/array"
+import { range, for, map } from "std/iter"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+var c = 0
+range(0, 20000).for(i =>
+  val m = [1, 2, 3].map(x => x + i)
+  c = c + length(m)
+)
+print(toString(c))
+"#);
+    assert_eq!(out, vec!["60000"]);
+}
+
+#[test]
+fn test_map_result_bound_and_returned_from_function() {
+    // A function binds a `map` result to a `val` and RETURNS it: the returned union box must be
+    // KEPT (transferred to the caller at +1), not released by the callee's scope-exit teardown
+    // (which would hand back freed memory). Also exercises the concrete-rc return path: `val r =
+    // [..]; r` must return the array at exactly +1 (the read-retain of the trailing expression is
+    // released as a redundant extra registration, fixing the return-retain leak). Calling it many
+    // times and summing lengths must stay exact.
+    let out = run(r#"import { length } from "std/array"
+import { range, for, map } from "std/iter"
+import { print } from "std/io"
+import { toString } from "std/string"
+
+val doubled = (xs: AnyVal): AnyVal =>
+  val m = xs.map(x => x * 2)
+  m
+var c = 0
+range(0, 10000).for(i =>
+  c = c + length(doubled([1, 2, 3, 4]))
+)
+print(toString(c))
+print(toString(doubled([5, 6, 7])))
+"#);
+    assert_eq!(out, vec!["40000", "[10, 12, 14]"]);
+}
+
+#[test]
+fn test_index_sig_map_key_string_alias_checks() {
+    // A type alias that resolves to `String` is a valid index-signature (map) key. The literal
+    // `String` key form must keep working too.
+    let (ok, output) = check_source(
+        r#"type StopID = String
+type Stops = { StopID: { String: UInt8 } }
+val s: Stops = {}
+"#,
+    );
+    assert!(
+        ok,
+        "expected a String-alias map key to type-check, but it failed:\n{}",
+        output
+    );
+}
+
+#[test]
+fn test_index_sig_map_key_non_string_alias_rejected() {
+    // An index-signature key whose alias resolves to an Integer type is now accepted
+    // (numeric-key maps feature). Float aliases are still rejected.
+    let (ok, _output) = check_source(
+        r#"type Bad = Int32
+val m: { Bad: Int32 } = {}
+"#,
+    );
+    assert!(
+        ok,
+        "expected an Int32 alias key to be accepted (numeric-key map), but it was rejected"
+    );
+    // A Float alias key is still rejected.
+    let (ok2, output2) = check_source(
+        r#"type Bad = Float64
+val m: { Bad: Int32 } = {}
+"#,
+    );
+    assert!(
+        !ok2,
+        "expected a Float64 map key alias to be rejected, but it passed:\n{}",
+        output2
+    );
+    assert!(
+        output2.contains("Index-signature key type must be String"),
+        "expected the index-sig key error, got:\n{}",
+        output2
+    );
+}
+
+#[test]
+fn test_int_map_basic_operations() {
+    // Smoke test for { Int32: String } maps: insert, read hit, read miss, overwrite.
+    let output = run(r#"import { print } from "std/io"
+
+var m: { Int32: String } = {}
+m[0] = "zero"
+m[-1] = "neg"
+m[42] = "forty-two"
+m[1000000] = "million"
+print(m[0] ?? "null")
+print(m[-1] ?? "null")
+print(m[42] ?? "null")
+print(m[1000000] ?? "null")
+print(m[7] ?? "null")
+m[42] = "overwritten"
+print(m[42] ?? "null")
+"#);
+    assert_eq!(output, vec![
+        "zero",
+        "neg",
+        "forty-two",
+        "million",
+        "null",
+        "overwritten",
+    ]);
+}
+
+#[test]
+fn test_int_map_key_zero_stores_correctly() {
+    // Key 0 is the tricky case: the occupancy rule is hash==0 (not key==0), so key 0 must
+    // be stored using fmix64(0) != 0 as the hash. Verifies it survives a round-trip.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+var m: { Int32: Int32 } = {}
+m[0] = 99
+print(toString(m[0] ?? -1))
+print(toString(m[1] ?? -1))
+"#);
+    assert_eq!(output, vec!["99", "-1"]);
+}
+
+#[test]
+fn test_int_map_wrong_key_type_rejected() {
+    // Using a String key on an Int-keyed map must be a type error.
+    let err = run_expect_err(r#"import { print } from "std/io"
+var m: { Int32: String } = {}
+m["hello"] = "world"
+"#);
+    assert!(
+        err.contains("keyed by") || err.contains("Int32") || err.contains("String"),
+        "expected Int-map string-key type error, got: {err}"
+    );
+}
+
+#[test]
+fn test_int_map_literal_mixed_keys_rejected() {
+    // Mixing integer and string keys in the same literal is a type error.
+    let err = run_expect_err(r#"import { print } from "std/io"
+
+val m = { 1: "a", "b": "c" }
+print(m[1] ?? "?")
+"#);
+    assert!(
+        err.contains("mixed") || err.contains("integer") || err.contains("string"),
+        "expected mixed-key type error, got: {err}"
+    );
+}
+
+#[test]
+fn test_nested_int_keyed_map_literal_roundtrip() {
+    // Regression: an int-keyed map nested as the VALUE of an outer map was read back as null.
+    // Root cause: `o["B"]` yields `{ UInt8: Int32 } | Null` (union), and when the inner `[1]`
+    // index was compiled the codegen fell through to the `is_array_access` check (because
+    // `key_ty.is_numeric()` is true), calling `lin_array_get_tagged` on the unboxed LinMap*
+    // instead of `lin_map_get_int`. Both the literal-built and write-then-read variants are
+    // exercised here.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+// Literal-built nested int-keyed map: o["B"][1] must return 77.
+type Outer = { String: { UInt8: Int32 } }
+val o: Outer = { "B": { 1: 77 } }
+print(toString(o["B"][1] ?? -1))
+
+// Write-then-read: o2["B"][1] = 99 then read back must return 99.
+val o2: Outer = { "B": {} }
+o2["B"][1] = 99
+print(toString(o2["B"][1] ?? -1))
+
+// Missing key still returns null: o["B"][99] is absent.
+print(toString(o["B"][99] ?? -1))
+"#);
+    assert_eq!(output, vec!["77", "99", "-1"]);
+}
+
+#[test]
+fn test_nested_map_write_auto_vivifies_intermediate_levels() {
+    // Auto-vivification: a nested write `m[k1][k2] = v` creates absent intermediate MAP levels
+    // (an empty map of the static value type, stored back) so the write succeeds, instead of the
+    // previous silent no-op. Deep nesting vivifies every level; reads still null-propagate WITHOUT
+    // mutating the intermediate.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+
+// Single-level: kConn["StopB"] is absent; the write must create it and persist.
+type Conn = { String: String }
+type CIdx = { String: { UInt8: Conn } }
+val kConn: CIdx = {}
+val c: Conn = { "x": "y" }
+kConn["StopB"][1] = c
+print(if kConn["StopB"][1] == null then "LOST" else "stored")
+
+// Deep (3-level): o["a"] and o["a"]["b"] are both auto-created.
+type T = { String: { String: { String: Int32 } } }
+val o: T = {}
+o["a"]["b"]["c"] = 5
+print(toString(o["a"]["b"]["c"] ?? -1))
+
+// A read through an absent intermediate must NOT vivify it.
+type R = { String: { String: Int32 } }
+val r: R = {}
+val got = r["a"]["b"]
+print(if got == null then "read-null" else "read-val")
+print(if r["a"] == null then "still-absent" else "MUTATED")
+"#);
+    assert_eq!(output, vec!["stored", "5", "read-null", "still-absent"]);
+}
+
+// -----------------------------------------------------------------------------
+// std/iter unification — Stage 2: receiver-dependent combinator return TYPING.
+//
+// A `std/iter` combinator (`map`/`filter`/`reduce`/`while`) applied to a Stream receiver yields a
+// stream-shaped result (`Stream<U>` / `U | Error` / `Null | Error`), while the same combinator on an
+// array keeps its eager array-shaped result UNCHANGED. These are `lin check`-level assertions: the
+// stream combinator backends do not codegen until Stage 3, so no run tests here. Stream values come
+// from `stdinStream()` (a bare `Stream`, no `| Error` open arm) to keep the receiver concrete.
+// -----------------------------------------------------------------------------
+
+#[test]
+fn test_iter_stream_map_yields_stream_not_array() {
+    // `stream.map(f)` must type-check AND its result must be a `Stream`, NOT an array: assert via a
+    // `: Stream` annotation (accept) and a `: Int32[]` annotation (reject — the result is a Stream).
+    let ok_src = r#"import { stdinStream } from "std/io"
+import { map } from "std/iter"
+val s: Stream = stdinStream()
+val mapped: Stream = s.map(x => x)
+"#;
+    let (ok, out) = check_source(ok_src);
+    assert!(ok, "stream.map(f) should type-check as a Stream:\n{}", out);
+
+    let bad_src = r#"import { stdinStream } from "std/io"
+import { map } from "std/iter"
+val s: Stream = stdinStream()
+val mapped: Int32[] = s.map(x => x)
+"#;
+    let (ok, out) = check_source(bad_src);
+    assert!(
+        !ok,
+        "stream.map(f) is a Stream, must NOT satisfy an Int32[] annotation:\n{}",
+        out
+    );
+    assert!(
+        out.contains("Stream"),
+        "rejection should mention the Stream result type:\n{}",
+        out
+    );
+}
+
+#[test]
+fn test_iter_array_map_still_yields_array_unchanged() {
+    // The HARD GATE: an array receiver keeps the eager `U[]` result. Assert by chaining an
+    // array-only op (`.length()` from std/array) on the map result, and by an explicit `Int32[]`
+    // annotation. A `: Stream` annotation on the array result must be REJECTED.
+    let ok_src = r#"import { print } from "std/io"
+import { range, map } from "std/iter"
+import { length } from "std/array"
+val xs: Int32[] = range(0, 5).map(x => x * 2)
+print(xs.length())
+"#;
+    let (ok, out) = check_source(ok_src);
+    assert!(ok, "array map must still yield an array (chain .length()):\n{}", out);
+
+    let bad_src = r#"import { range, map } from "std/iter"
+val xs: Stream = range(0, 5).map(x => x * 2)
+"#;
+    let (ok, out) = check_source(bad_src);
+    assert!(
+        !ok,
+        "array map yields an array, must NOT satisfy a `: Stream` annotation:\n{}",
+        out
+    );
+}
+
+#[test]
+fn test_typed_map_through_function_value() {
+    // Regression: a typed index-signature map (`{ String: T }`, `Type::Map`) passed through an
+    // opaque `Function`-value call must survive the closure-ABI wrapper. The wrapper calls
+    // `unbox_value`, which previously omitted `Type::Map` from its pointer-unboxing arm, so the
+    // callee received a TAG_MAP TaggedVal box instead of the raw `LinMap*` — flattening the map
+    // (flat read -> -1) or crashing on a null-pointer deref in lin-runtime/src/map.rs.
+    let src = r#"
+import { print } from "std/io"
+import { keys } from "std/object"
+import { length } from "std/array"
+
+val buildFlat = (): { String: Int32 } =>
+  var m: { String: Int32 } = {}
+  m["x"] = 7
+  m
+
+val readX = (m: { String: Int32 }): Int32 =>
+  val v = m["x"]
+  match v
+    is Null => -1
+    else => v
+
+val applyFlat = (fn: Function, m: { String: Int32 }): Int32 =>
+  fn(m)
+
+val buildNested = (): { String: { String: Int32 } } =>
+  var m: { String: { String: Int32 } } = {}
+  var inner: { String: Int32 } = {}
+  inner["a"] = 1
+  inner["b"] = 2
+  m["k"] = inner
+  m
+
+val countInner = (m: { String: { String: Int32 } }): Int32 =>
+  val inner = m["k"]
+  match inner
+    is Null => -1
+    else => length(keys(inner))
+
+val applyNested = (fn: Function, m: { String: { String: Int32 } }): Int32 =>
+  fn(m)
+
+val main = (): Null =>
+  val f = buildFlat()
+  print("flat=${applyFlat(readX, f)}")
+  val n = buildNested()
+  print("nested=${applyNested(countInner, n)}")
+
+main()
+"#;
+    let out = run(src);
+    assert_eq!(out, vec!["flat=7".to_string(), "nested=2".to_string()]);
+}
+
+/// A named index-signature (map) alias must render by its alias name in diagnostics, not its
+/// expanded `{ K: V }` form — including when reached as a NESTED alias (the value type of an
+/// outer map alias, surfaced via indexing). Regression for map-keyed alias display.
+#[test]
+fn test_check_map_alias_renders_by_name() {
+    // `Arrivals` is the value type of `ArrivalsByNumChanges`; m[k] yields `Arrivals | Null`.
+    let (ok, output) = check_source(
+        r#"import { keys } from "std/object"
+type Arrivals = { String: UInt32 }
+type ArrivalsByNumChanges = { UInt8: Arrivals }
+val f = (m: ArrivalsByNumChanges, k: UInt8): String[] =>
+  m[k].keys()
+"#,
+    );
+    assert!(!ok, "expected type error, got:\n{}", output);
+    assert!(
+        output.contains("Arrivals | Null"),
+        "expected the nested map alias to render as `Arrivals | Null`, got:\n{}",
+        output
+    );
+    // The expanded form must NOT leak into the headline type.
+    assert!(
+        !output.contains("{ String: UInt32 } | Null"),
+        "map alias should not appear expanded, got:\n{}",
+        output
+    );
+}
+
+/// A direct map-alias argument also renders by name.
+#[test]
+fn test_check_direct_map_alias_renders_by_name() {
+    let (ok, output) = check_source(
+        r#"import { trim } from "std/string"
+type Arrivals = { String: UInt32 }
+val a: Arrivals = { "x": 3 }
+val r = trim(a)
+"#,
+    );
+    assert!(!ok, "expected type error");
+    assert!(
+        output.contains("has type Arrivals"),
+        "expected `has type Arrivals`, got:\n{}",
+        output
+    );
+}
+
+// ADR-017: expected-RESULT-type-driven generic inference, propagated through method chains.
+// `Object.fromEntries(stops.map(stop => [stop, v]))` — the TS-faithful, fully-UNANNOTATED form —
+// must type-check and run. The lambda's `[stop, 100]` infers as a TUPLE (not the unioned
+// `(String|Int32)[]`) because the call's expected result `{ String: UInt32 }` solves
+// `fromEntries`'s `T = UInt32`, which flows back through `.map` to give the lambda the expected
+// return `[String, UInt32]`.
+#[test]
+fn test_expected_result_drives_map_fromentries_tuple() {
+    let output = run(r#"import { map } from "std/iter"
+import { fromEntries } from "std/object"
+import { print } from "std/io"
+import { toString } from "std/string"
+type M = { String: UInt32 }
+val build = (stops: String[]): M =>
+  stops.map(stop => [stop, 100]).fromEntries()
+val m = build(["a", "b"])
+print(toString(m["a"]))
+print(toString(m["b"]))
+"#);
+    assert_eq!(output, vec!["100", "100"]);
+}
+
+// ADR-017: the PREFIX-call mirror of the dot-chain — `fromEntries(map(stops, stop => [stop, v]))`.
+// The expected result `{ String: UInt32 }` drives `fromEntries`'s `T`, whose substituted parameter
+// type is then pushed into the nested `map(...)` CALL argument, solving `map`'s `U` so the lambda's
+// tuple is formed. No annotations anywhere.
+#[test]
+fn test_expected_result_drives_prefix_map_fromentries_tuple() {
+    let output = run(r#"import { map } from "std/iter"
+import { fromEntries } from "std/object"
+import { print } from "std/io"
+import { toString } from "std/string"
+type M = { String: UInt32 }
+val stops = ["a", "b"]
+val m: M = fromEntries(map(stops, stop => [stop, 100]))
+print(toString(m["a"]))
+"#);
+    assert_eq!(output, vec!["100"]);
+}
+
+// ADR-017 + ADR-012: `reduce(xs, {}, f): Q` where Q is a typed map — the empty `{}` init must
+// be accepted without an explicit annotation when the function's declared return type pins U.
+// Before this fix, the expected-result seed bound U = Q but the {} routing still fell through to
+// plain inference (Object{}), and the compat check fired "Expected type Q, got {}" at .reduce.
+#[test]
+fn test_reduce_empty_map_init_from_expected_return() {
+    let output = run(r#"import { reduce } from "std/iter"
+import { print } from "std/io"
+import { toString } from "std/string"
+type Q = { String: Int32 }
+val build = (xs: String[]): Q =>
+  xs.reduce({}, (acc, x) => acc)
+val m = build(["a", "b"])
+if m["a"] == null then print("null") else print("non-null")
+"#);
+    assert_eq!(output, vec!["null"]);
+}
+
+#[test]
+fn test_map_literal_integer_keys_are_range_checked() {
+    // An integer-literal key must fit the (inferred or expected) key type's width/signedness;
+    // `compat` alone accepts any literal, which silently truncated `300` / `-1` to UInt8.
+    for (src, needle) in [
+        ("val u: UInt8 = 5\nval m = { [u]: \"a\", -1: \"b\" }\n", "integer key -1 is out of range"),
+        ("val u: UInt8 = 5\nval m = { [u]: \"a\", 300: \"c\" }\n", "integer key 300 is out of range"),
+        ("val m: { UInt8: String } = { 1: \"a\" }\nval y = { ...m, 300: \"big\" }\n", "integer key 300 is out of range"),
+        ("val i: Int32 = 1\nval y = { [i]: \"a\", 3000000000: \"big\" }\n", "integer key 3000000000 is out of range"),
+        ("val m: { UInt8: String } = { 300: \"x\" }\n", "integer key 300 is out of range"),
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains(needle), "for:\n{src}\ngot: {err}");
+    }
+    // A literal-only int map widens to Int64 when a key doesn't fit Int32 (was truncated).
+    let output = run(r#"import { print } from "std/io"
+val big = { 3000000000: "big", 1: "one" }
+val b2: { Int64: String } = big
+print(b2[3000000000] ?? "none")
+val u: UInt8 = 5
+print({ [u]: "a", 255: "b" })
+"#);
+    assert_eq!(output, vec!["big", r#"{"5": "a", "255": "b"}"#]);
+}
+
+#[test]
+fn test_uint64_map_dynamic_key_iteration_is_unsigned() {
+    // `lin_map_raw_key_at` (dynamic key iteration) boxes an unsigned-keyed map's keys as UInt64.
+    let output = run(r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { entries } from "std/object"
+val w: UInt64 = 18446744073709551615
+val m = { [w]: 1 }
+m.entries(([k, v]) => print("${k}=${v}"))
+"#);
+    assert_eq!(output, vec!["18446744073709551615=1"]);
+}
+
+#[test]
+fn test_uint64_map_inlined_entries_key_is_unsigned() {
+    // Annotated `{ UInt64: V }` receiver + an inlinable capturing lambda: this takes the
+    // `lower_entries_inline` slot-walk (`lin_map_raw_key_at`). Verified to FAIL when the
+    // TAG_UINT64 boxing in `lin_map_raw_key_at` is reverted.
+    let output = run(r#"import { print } from "std/io"
+import { entries } from "std/object"
+val w: UInt64 = 18446744073709551615
+val m: { UInt64: Int32 } = { [w]: 1 }
+var total = 0
+m.entries(([k, v]) =>
+  total = total + v
+  print("${k}=${v}")
+)
+print(total)
+"#);
+    assert_eq!(output, vec!["18446744073709551615=1", "1"]);
+}
+
+#[test]
+fn test_uint64_map_entries_and_keys_are_unsigned() {
+    // An unsigned-keyed map's keys are UInt64, not Int64 (was "-1"). Since ADR-026 `entries`
+    // returns the NATIVE key type (`[UInt64, Int32][]`), so the key prints as an unsigned integer.
+    let output = run(r#"import { print } from "std/io"
+import { entries } from "std/object"
+val w: UInt64 = 18446744073709551615
+val m = { [w]: 1 }
+print(m.entries())
+"#);
+    assert_eq!(output, vec![r#"[[18446744073709551615, 1]]"#]);
+}
+
+#[test]
+fn test_uint64_map_keys_display_unsigned() {
+    // Unsigned map keys ≥ 2^63 are formatted as u64 by display / JSON / toString (were negative).
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val w: UInt64 = 18446744073709551615
+val m = { [w]: 1 }
+print(m)
+print(m[w] ?? 0)
+print(toString(m))
+val e: { UInt64: String } = {}
+e[w] = "max"
+print(e)
+"#);
+    assert_eq!(output, vec![
+        r#"{"18446744073709551615": 1}"#,
+        "1",
+        r#"{"18446744073709551615": 1}"#,
+        r#"{"18446744073709551615": "max"}"#,
+    ]);
+}
+
+#[test]
+fn test_map_literal_string_key_diagnostic_points_at_key() {
+    // A string key mixed into an integer map literal is reported at the key, not the whole literal.
+    let err = run_expect_err(r#"val m: { Int32: String } = { 1: "a" }
+val x = { ...m, "s": "b" }
+"#);
+    assert!(err.contains("mixed key types"), "got: {err}");
+    assert!(err.contains("2:17"), "expected the diagnostic at the \"s\" key (2:17), got: {err}");
+}
+
+// Substring map-key fusion: when substring() result is ONLY used as a string-map key,
+// we skip the heap LinString and pass raw bytes to lin_map_get_bytes/lin_map_set_bytes.
+// These tests verify correctness (RESULT matches), not just that it compiles.
+
+#[test]
+fn test_substr_fuse_map_key_only_counts_correctly() {
+    // Hot-path: substring used ONLY as a map key (get + set) — fusion must fire and
+    // produce the correct counts. This is the minimal kernel of knucleotide.
+    let output = run(r#"import { print } from "std/io"
+import { substring, toString } from "std/string"
+import { while } from "std/iter"
+import { toInt32 } from "std/number"
+val seq = "ACGTACGTACGT"
+var counts: { String: Int64 } = {}
+var i = 0
+while(() =>
+  if i >= 8 then
+    false
+  else
+    val key = substring(seq, i, i + 4)
+    val cur = counts[key]
+    counts[key] = if cur == null then 1i64 else cur + 1i64
+    i = i + 1
+    true
+)
+val ac = counts["ACGT"]
+val cg = counts["CGTA"]
+print("ac=${toString(ac ?? 0i64)}")
+print("cg=${toString(cg ?? 0i64)}")
+"#);
+    // seq="ACGTACGTACGT", K=4, i=0..7:
+    // ACGT: i=0,4 => 2; CGTA: i=1,5 => 2; GTAC: i=2,6 => 2; TACG: i=3,7 => 2
+    assert_eq!(output, vec!["ac=2", "cg=2"]);
+}
+
+#[test]
+fn test_anyval_map_not_assignable_to_concrete_map() {
+    // Issue #30 / ADR-009: `{ String: AnyVal } -> { String: Int64 }` does no value conversion,
+    // so it must be rejected (the string would be read back as an Int64).
+    let err = run_expect_err(r#"import { print } from "std/io"
+val m: { String: AnyVal } = { "q": "str" }
+val z: { String: Int64 } = m
+print(((z["q"] ?? 0) + 1))
+"#);
+    assert!(err.contains("fromJson"), "expected the fromJson hint, got: {err}");
+}
+
+#[test]
+fn test_concrete_map_and_array_widen_to_anyval_as_a_whole_not_element_wise() {
+    // Simplification stage 7 / decision 4: containers are invariant in their element type for a
+    // non-fresh value. The WHOLE container may still be passed where `AnyVal` is expected, and a fresh
+    // literal adopts the expected element type.
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val m: { String: Int64 } = { "q": 1 }
+val w: AnyVal = m
+val a: Int64[] = [1, 2]
+val b: AnyVal = a
+val fresh: AnyVal[] = [1, [2, 3]]
+val freshMap: { String: AnyVal } = { "k": 1, "l": [1] }
+val ret = (): AnyVal[] => [[1, 2], [3]]
+print(toString(w))
+print(toString(b))
+print(toString(fresh))
+print(toString(freshMap))
+print(toString(ret()))
+"#);
+    assert_eq!(output, vec![r#"{"q": 1}"#, "[1, 2]", "[1, [2, 3]]", r#"{"k": 1, "l": [1]}"#, "[[1, 2], [3]]"]);
+}
+
+#[test]
+fn test_concrete_array_and_map_are_not_assignable_to_anyval_containers() {
+    let err = run_expect_err(r#"import { print } from "std/io"
+val a: Int64[] = [1, 2]
+val b: AnyVal[] = a
+print(b)
+"#);
+    assert!(err.contains("AnyVal[]"), "expected an element-type mismatch, got: {err}");
+    let err = run_expect_err(r#"import { print } from "std/io"
+val m: { String: Int64 } = { "q": 1 }
+val w: { String: AnyVal } = m
+print(w)
+"#);
+    assert!(err.contains("AnyVal"), "expected a map value-type mismatch, got: {err}");
+}
+
+#[test]
+fn test_anyval_map_decodes_via_fromjson() {
+    let output = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { toString } from "std/string"
+type Counts = { String: Int64 }
+val m: AnyVal = { "q": 5 }
+val z = Counts.fromJson(m)
+print(toString(z))
+"#);
+    assert_eq!(output, vec![r#"{"q": 5}"#]);
+}
+
+#[test]
+fn test_map_expected_type_reaches_if_block_and_pinned_init() {
+    let head = "import { print } from \"std/io\"\nimport { reduce } from \"std/iter\"\nval nums: Int32[] = [5, 3, 5]\n";
+    for lambda_and_body in [
+        // `if` body, with and without a return annotation
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
+        "(acc: { Int32: UInt8 }, id) =>\n  if id > 3 then { ...acc, [id]: 1 } else acc",
+        // multi-statement block body
+        "(acc: { Int32: UInt8 }, id): { Int32: UInt8 } =>\n  val one: UInt8 = 1\n  { ...acc, [id]: one }",
+    ] {
+        let out = run(&format!("{head}val f = nums.reduce({{}}, {lambda_and_body})\nprint(f[5])\n"));
+        assert_eq!(out, vec!["1"], "for {lambda_and_body}");
+    }
+    // The init pins a concrete map type: the body is checked against it, not a param annotation.
+    let out = run(&format!(
+        "{head}val init: {{ Int32: UInt8 }} = {{}}\nval f = nums.reduce(init, (acc, id) => {{ ...acc, [id]: 1 }})\nprint(f[5])\n"
+    ));
+    assert_eq!(out, vec!["1"]);
+    // A user HOF over AnyVal: the AnyVal sentinel must not be mistaken for a free generic slot.
+    let out = run(
+        "import { print } from \"std/io\"\nval app = (x: AnyVal, f: (AnyVal) => AnyVal): AnyVal => f(x)\nprint(app({ \"a\": 1 }, (r: { String: AnyVal }) => r[\"a\"]))\n",
+    );
+    assert_eq!(out, vec!["1"]);
+}
+
+// Issue #106: expected array/map types reach array and map literals through declared returns,
+// if/match/block tails, nested record fields and arrays of inline records.
+#[test]
+fn test_array_map_literals_take_expected_type() {
+    let out = run(r#"import { print } from "std/io"
+type P = { "a": Int8 }
+val c = true
+val f = (): Int8[] => [-1, -2]
+val g = (): { UInt8: Int8 } => { 200: -5 }
+val l = (): P[] => [{ "a": -1 }]
+val b: UInt8[] = if c then [1, 2] else [3]
+val o: { "xs": UInt8[] } = { "xs": [1, 2] }
+val k: { "k": Int8 }[] = [{ "k": -1 }]
+val m = (): Int8[] =>
+  match c
+    is true => [1]
+    else => [2]
+val bl = (): Int8[] =>
+  val z = 1
+  [-3, 4]
+val lam: () => Int8[] = () => [-7]
+val nested = (): Int8[][] => [[1, -2], [3]]
+print(f())
+print(g())
+print(l())
+print(b)
+print(o)
+print(k)
+print(m())
+print(bl())
+print(lam())
+print(nested())
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "[-1, -2]", "{\"200\": -5}", "[{\"a\": -1}]", "[1, 2]", "{\"xs\": [1, 2]}",
+            "[{\"k\": -1}]", "[1]", "[-3, 4]", "[-7]", "[[1, -2], [3]]",
+        ]
+    );
+}
+
+#[test]
+fn test_array_map_literals_expected_type_rejects_out_of_range() {
+    for (src, msg) in [
+        ("val f = (): Int8[] => [-1, 200]\n", "out of range for type Int8"),
+        ("val g = (): { UInt8: Int8 } => { 300: -5 }\n", "out of range"),
+        ("type P = { \"a\": Int8 }\nval l = (): P[] => [{ \"a\": 500 }]\n", "out of range for type Int8"),
+        ("val c = true\nval b: UInt8[] = if c then [1, 2] else [300]\n", "out of range for type UInt8"),
+        ("val o: { \"xs\": UInt8[] } = { \"xs\": [1, 256] }\n", "out of range for type UInt8"),
+        ("val k: { \"k\": Int8 }[] = [{ \"k\": 128 }]\n", "out of range for type Int8"),
+    ] {
+        let err = run_expect_err(src);
+        assert!(err.contains(msg), "for {src}: got {err}");
+    }
+}
+
+#[test]
+fn test_float32_value_key_width_independent_and_fused_map() {
+    // PR #134 review: `unique` keys (lin_value_key) must not depend on float width (a boxed
+    // Float32 0.5 equals the Float64 0.5), and the get-set-fused string-map counter must work on a
+    // `{ String: Float32 }` map.
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { substring } from "std/string"
+import { while } from "std/iter"
+import { unique } from "std/array"
+val x: Float32 = 0.5
+val y: Float64 = 0.5
+val arr: AnyVal[] = [x, y, 0.25]
+print(unique(arr))
+val fa: Float32[] = [0.5, 0.5, 0.25]
+print(unique(fa))
+val one: Float32 = 1.0
+val seq = "ACGTACGTACGT"
+var counts: { String: Float32 } = {}
+var i = 0
+while(() =>
+  if i >= 8 then
+    false
+  else
+    val key = substring(seq, i, i + 4)
+    val cur = counts[key]
+    counts[key] = if cur == null then one else cur + one
+    i = i + 1
+    true
+)
+print(counts)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "[0.5, 0.25]",
+            "[0.5, 0.25]",
+            r#"{"ACGT": 2.0, "CGTA": 2.0, "GTAC": 2.0, "TACG": 2.0}"#,
+        ]
+    );
+}
+
+// #143: a `{ String: T }` map decoded via `fromJson`/`readJson` must narrow (`is M`) and
+// assign into a `var` from a match arm; `is M` must not match the decode Error object.
+#[test]
+fn decoded_map_narrows_and_assigns_issue_143() {
+    let out = run(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type M = { String: Int64 }
+type F = { String: Float64 }
+val raw: AnyVal = { "a": 1, "b": 2 }
+val r = M.fromJson(raw)
+print(r is Error)
+print(r is M)
+var counts: M = {}
+match r
+  is Error => print("err")
+  else => counts = r
+print(counts)
+print(counts["b"])
+val rf = F.fromJson(raw)
+print(rf is Error)
+print(rf is F)
+var cf: F = {}
+match rf
+  is Error => print("err")
+  else => cf = rf
+print(cf)
+val err: AnyVal = { "type": "error", "message": "boom" }
+print(err is M)
+print(raw is M)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "false", "true", r#"{"a": 1, "b": 2}"#, "2",
+            "false", "true", r#"{"a": 1.0, "b": 2.0}"#,
+            "false", "true",
+        ]
+    );
+}
+
+// #148: `fromJson` / `is` on `{ String: T }` validate every value and convert numerics.
+#[test]
+fn from_json_string_map_validates_and_converts_issue_148() {
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type F = { String: Float64 }
+type I = { String: Int64 }
+type S = { String: String }
+type U = { String: Int64 } | Int32
+type N = { String: { String: Float64 } }
+type Rec = { "a": Int32, "b": Int32 }
+val raw: AnyVal = { "a": 1, "b": 2 }
+val r = F.fromJson(raw)
+match r
+  is Error => print("err")
+  else => print((r["a"] ?? 0.0) + 0.5)
+print(r)
+val fl: AnyVal = { "a": 2.0, "b": 3.5 }
+print(I.fromJson(fl) is Error)
+val fl2: AnyVal = { "a": 2.0 }
+val r3 = I.fromJson(fl2)
+match r3
+  is Error => print("err")
+  else => print((r3["a"] ?? 0) + 1)
+val rec: Rec = { "a": 1, "b": 2 }
+val recAny: AnyVal = rec
+val r4 = F.fromJson(recAny)
+match r4
+  is Error => print("err")
+  else => print((r4["b"] ?? 0.0) + 0.25)
+val im: { Int32: Int32 } = { 1: 2 }
+val imAny: AnyVal = im
+print(imAny is S)
+print(F.fromJson(imAny) is Error)
+val e: AnyVal = { "type": "error", "message": "x" }
+print(e is S)
+print(S.fromJson(e) is Error)
+val strs: AnyVal = { "a": "x" }
+print(strs is S)
+print(strs is F)
+print(F.fromJson(strs) is Error)
+print(raw is U)
+print(strs is U)
+print(5 is U)
+val nested: AnyVal = { "o": { "p": 1 } }
+val rn = N.fromJson(nested)
+match rn
+  is Error => print("err")
+  else => print(((rn["o"] ?? {})["p"] ?? 0.0) + 0.5)
+val bad: AnyVal = { "o": { "p": "x" } }
+print(N.fromJson(bad) is Error)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "1.5", r#"{"a": 1.0, "b": 2.0}"#,
+            "true", "3", "2.25",
+            "false", "true",
+            "false", "true",
+            "true", "false", "true",
+            "true", "false", "true",
+            "1.5", "true",
+        ]
+    );
+}
+
+// #148 review follow-ups: union/nested conversion, strict `is`, int range, Error-shaped data.
+#[test]
+fn from_json_string_map_review_cases_issue_148() {
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+type F = { String: Float64 }
+type FN = { String: Float64 | Null }
+type FS = { String: Float64 | String }
+type SN = { String: String | Null }
+type S = { String: String }
+type R = { "m": { String: Float64 } }
+type A = { String: Float64 }[]
+type I32 = Int32
+type I8 = Int8
+type W = { "inner": S }
+type N2 = { String: S }
+val raw: AnyVal = { "a": 1, "b": 2 }
+val r1 = FN.fromJson(raw)
+match r1
+  is Error => print("err")
+  else => print((r1["a"] ?? 0.0) + 0.5)
+val r2 = FS.fromJson(raw)
+match r2
+  is Error => print("err")
+  else => print(r2["b"] ?? 0.0)
+print(raw is F)
+val rr: AnyVal = { "m": { "a": 1 } }
+val r3 = R.fromJson(rr)
+match r3
+  is Error => print("err")
+  else => print((r3["m"]["a"] ?? 0.0) + 0.5)
+val ra: AnyVal = [{ "a": 1 }]
+val r4 = A.fromJson(ra)
+match r4
+  is Error => print("err")
+  else => print((r4[0]["a"] ?? 0.0) + 0.5)
+val u: UInt32 = 4000000000
+val ua: AnyVal = u
+print(I32.fromJson(ua) is Error)
+val u8: UInt8 = 200
+val u8a: AnyVal = u8
+print(I8.fromJson(u8a) is Error)
+val e: AnyVal = { "type": "error", "message": "x" }
+val w: AnyVal = { "inner": e }
+print(W.fromJson(w) is Error)
+val n2: AnyVal = { "k": e }
+print(N2.fromJson(n2) is Error)
+print(e is S)
+val sn: AnyVal = { "a": "x", "b": null }
+print(SN.fromJson(sn) is Error)
+val m: F = { "a": 1.5 }
+print(m is F)
+val ff: AnyVal = { "a": 1.5 }
+print(ff is F)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "1.5", "2.0", "false", "1.5", "1.5", "true", "true", "false", "false", "false",
+            "false", "true", "true",
+        ]
+    );
+}
+
+#[test]
+fn read_json_decoded_map_narrows_and_assigns_issue_143() {
+    let path = std::env::temp_dir().join(format!("lin_issue143_{}.json", std::process::id()));
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ readJson, writeFile }} from "std/fs"
+import {{ fromJson }} from "std/json"
+type M = {{ String: Int64 }}
+writeFile("{p}", "{{\"a\": 1, \"b\": 2}}")
+val r = M.fromJson(readJson("{p}"))
+print(r is Error)
+print(r is M)
+var counts: M = {{}}
+match r
+  is Error => print("err")
+  else => counts = r
+print(counts)
+"#,
+        p = path.display()
+    );
+    let out = run(&src);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(out, vec!["false", "true", r#"{"a": 1, "b": 2}"#]);
+}
+
+/// #188: `fromJson` into `{ String: T }` -- the fast value pass must leave the map unchanged when
+/// nothing needs converting, still convert integral numbers into float targets, and report a bad
+/// entry with its path.
+#[test]
+fn test_fromjson_string_map_values_fast_pass_semantics() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { fromJson } from "std/json"
+type Ints = { String: Int64 }
+type Floats = { String: Float64 }
+val ok: { String: AnyVal } = { "a": 1, "b": 2, "c": 3 }
+val bad: { String: AnyVal } = { "z": 1, "b": "x", "a": "y", "c": 4 }
+val mixed: { String: AnyVal } = { "p": 1, "q": 2.5 }
+print(toString(Ints.fromJson(ok)))
+print(toString(Ints.fromJson(bad)))
+print(toString(Floats.fromJson(mixed)))
+"#);
+    assert_eq!(output.len(), 3, "{output:?}");
+    assert_eq!(output[0], r#"{"a": 1, "b": 2, "c": 3}"#);
+    assert!(output[1].contains(".b"), "{}", output[1]);
+    assert_eq!(output[2], r#"{"p": 1.0, "q": 2.5}"#);
+}
+
+// #247: `fromJson` into an integer-keyed map parses/validates the JSON string keys against the key
+// type's range and builds a real int-keyed map with converted values.
+#[test]
+fn test_from_json_integer_keyed_map() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { keys } from "std/object"
+type MI = { Int32: Float64 }
+type MD = { "m": { UInt8: String } }
+type Rec = { "name": String, "scores": { Int64: Int32 } }
+val show = (r: AnyVal): Null =>
+  match r
+    is Error => print(r["message"])
+    else => print(r)
+show(MI.fromJson({ "x": 2 }))
+show(MI.fromJson({ "1": "s" }))
+show(MI.fromJson({ "2147483648": 1 }))
+show(MI.fromJson({ "01": 1 }))
+show(MI.fromJson([1]))
+show(MD.fromJson({ "m": { "256": "a" } }))
+val r = MI.fromJson({ "1": 2, "7": 3 })
+match r
+  is Error => print("err")
+  else =>
+    print(keys(r))
+    print(r[1])
+    print((r[7] ?? 0.0) / 4)
+val d = MD.fromJson({ "m": { "7": "a", "200": "b" } })
+match d
+  is Error => print("err")
+  else =>
+    print(keys(d["m"]))
+    print(d["m"][200])
+val rec = Rec.fromJson({ "name": "n", "scores": { "5": 6, "9": 1 } })
+match rec
+  is Error => print(rec["message"])
+  else =>
+    print(keys(rec["scores"]))
+    print(rec["scores"][5])
+show(Rec.fromJson({ "name": "n", "scores": { "5": "x" } }))
+"#);
+    assert_eq!(output, vec![
+        "expected an integer key at $.x",
+        "expected a number at $.1",
+        "key out of range at $.2147483648",
+        "expected an integer key at $.01",
+        "expected a string-keyed object at $",
+        "key out of range at $.m.256",
+        "[1, 7]",
+        "2.0",
+        "0.75",
+        "[7, 200]",
+        "b",
+        "[5, 9]",
+        "6",
+        "expected an integer at $.scores.5",
+    ]);
+}
+
+// #247 (review): an ALREADY int-keyed source map is re-checked against the target key range in
+// insertion order, instead of being copied verbatim.
+#[test]
+fn test_from_json_int_keyed_source_map_rechecked() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+import { fromJson } from "std/json"
+import { keys } from "std/object"
+type MI = { Int32: Float64 }
+type MS = { Int8: Float64 }
+val bad: MI = { 5: 1.5, 300: 2.0 }
+print(MS.fromJson(bad))
+val ok: MI = { 7: 2.0, 5: 1.5 }
+val r = MS.fromJson(ok)
+match r
+  is Error => print("err")
+  else =>
+    print(keys(r))
+    print(r[5])
+"#);
+    assert_eq!(output, vec![
+        r#"{"type": "error", "message": "key out of range at $.300", "path": "$.300"}"#,
+        "[7, 5]",
+        "1.5",
+    ]);
+}
+
+#[test]
+fn test_match_is_error_on_dense_keyed_map_in_anyval() {
+    // Issue #256: a string-key lookup on a dense integer-keyed map (UInt8/UInt16/UInt32) probed its
+    // presence bitmap as `cap` control bytes (out of bounds under ASan). `is Error` must be false and
+    // the map must pass through unchanged.
+    let out = run(r#"import { print } from "std/io"
+val mk8 = (): AnyVal =>
+  var m: { UInt8: String } = {}
+  m[1] = "a"
+  m[2] = "b"
+  m
+val mk16 = (): AnyVal =>
+  var m: { UInt16: Int32 } = {}
+  m[300] = 1
+  m
+val mk32 = (): AnyVal =>
+  var m: { UInt32: Int32 } = {}
+  m[3] = 1
+  m
+val show = (r: AnyVal): String =>
+  match r
+    is Error => "err"
+    else => "ok"
+val show2 = (r: AnyVal): AnyVal =>
+  match r
+    is Error => r["message"]
+    else => r
+print(show(mk8()))
+print(show(mk16()))
+print(show(mk32()))
+print(show2(mk8()))
+print(show2(mk16()))
+print(show2(mk32()))
+"#);
+    assert_eq!(out, vec!["ok", "ok", "ok", r#"{"1": "a", "2": "b"}"#, r#"{"300": 1}"#, r#"{"3": 1}"#]);
+}
+
+// #257: `x is { Int32: T }` validates deeply (key kind + values), not just the tag.
+#[test]
+fn test_is_int_keyed_map_deep() {
+    let output = run_rc_strict(r#"import { print } from "std/io"
+type MI = { Int32: String }
+val a: MI = { [1]: "a" }
+val x: AnyVal = { "x": 2 }
+print(x is MI)
+print(a is MI)
+val y: AnyVal = a
+print(y is MI)
+val z: AnyVal = { [1]: 5 }
+print(z is MI)
+val w: AnyVal = { [1]: "q", [7]: "r" }
+print(w is MI)
+val v: AnyVal = [1, 2]
+print(v is MI)
+val u: AnyVal = { [1]: 5 }
+print(if u is MI then "yes" else "no")
+"#);
+    assert_eq!(output, vec!["false", "true", "true", "false", "true", "false", "no"]);
+}
+
+/// Review of #340 (2) and (3): the other receivers of an `Index` over a record array (object field, sealed record
+/// field, union) keep their own retain, and Map temps with merge / narrowing registrations are not double-released at
+/// a tail-call pre-release. ASan with the leak detector.
+#[test]
+fn test_index_receivers_and_map_temps_at_a_tail_call_stay_balanced() {
+    let receivers = r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+type Tr = { "origin": String, "duration": UInt16 }
+type Holder = { "items": Tr[], "name": String }
+val total = (h: Holder, u: { String: Tr[] } | Null, n: Int32): Int32 =>
+  val items = h["items"]
+  val viaMap = (u ?? {})["a"] ?? []
+  if n == 0 then length(items) + length(viaMap)
+  else
+    items.push({ "origin": "o${n}", "duration": 1 })
+    total(h, u, n - 1)
+val run = (k: Int32): Int32 =>
+  val h: Holder = { "items": [{ "origin": "x${k}", "duration": 2 }], "name": "h" }
+  val m: { String: Tr[] } = {}
+  m["a"] = [{ "origin": "y${k}", "duration": 3 }]
+  total(h, m, 3)
+range(0, 200).for(i => run(i))
+print("done")
+"#;
+    let maps = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { keys } from "std/object"
+import { length } from "std/array"
+val pick = (m: { Int32: Int32 } | Null, n: Int32): { Int32: Int32 } | Null => if n % 2 == 0 then m else null
+val go = (m: { Int32: Int32 } | Null, acc: { Int32: Int32 }, n: Int32): Int32 =>
+  val merged = m ?? {}
+  val again = m ?? acc
+  if n == 0 then length(merged.keys()) + length(again.keys()) + length(acc.keys())
+  else
+    match m
+      is Null => go(pick(acc, n), merged, n - 1)
+      else =>
+        val mm: { Int32: Int32 } = m
+        mm[n] = n
+        go(pick(mm, n), again, n - 1)
+val run = (k: Int32): Int32 =>
+  val a: { Int32: Int32 } = {}
+  a[k] = 1
+  go(a, {}, 6)
+range(0, 200).for(i => run(i))
+print("done")
+"#;
+    for src in [receivers, maps] {
+        if let Some(output) = run_asan_case(src, true, true) {
+            assert_eq!(output, vec!["done"], "\n{src}");
+        }
+    }
+}
+
+#[test]
+fn test_ascii_state_hash_word_agrees_between_literals_and_built_strings() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, repeat, charCode, at } from "std/string"
+import { length } from "std/array"
+import { for, range } from "std/iter"
+
+var m: { String: Int32 } = {}
+m["key"] = 7
+m["h\u{e9}llo"] = 8
+val a = "k"
+val b = "h"
+val built = "${a}ey"
+val builtU = "${b}\u{e9}llo"
+print(toString(m[built] ?? -1))
+print(toString(m[builtU] ?? -1))
+m[built] = 9
+print(toString(m["key"] ?? -1))
+
+val s = repeat("abcdefghij", 5000)
+var t: Int64 = 0
+range(0, length(s)).for(i =>
+  t = t + charCode(s, i)
+  if at(s, i) == "a" then t = t + 1
+)
+print(toString(t))
+val u = repeat("h\u{e9}", 40)
+print(toString(charCode(u, 79)))
+print(toString(charCode(u, 80)))
+print(toString(charCode(u, -1)))
+print(toString(charCode(s, -1)))
+"#);
+    assert_eq!(output, vec!["7", "8", "9", "5080000", "233", "-1", "233", "106"]);
+}
+
+#[test]
+fn test_range_step_zero_faults_in_eager_map() {
+    let err = run_expecting_fault(&range_step_zero_src("print(range(0, 3, zero()).map(i => i))"));
+    assert!(err.contains("range: step must not be 0"), "stderr: {err}");
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_maps_1() {
+    run_cases(&[
+        ("test_map_read_without_write_on_every_path_does_not_insert", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { keys } from "std/object"
+
+val seen: { String: Int64 } = {}
+val words: String[] = ["x", "y", "x", "z"]
+range(0, 4).for(i =>
+  val k = words[i]
+  val cur = seen[k]
+  match cur
+    is Int64 => seen[k] = cur + 10
+    else => null
+)
+print(toString(length(keys(seen))))
+"####, &["0"]),
+        ("test_map_filter_reduce", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, reduce } from "std/iter"
+import { for } from "std/iter"
+
+val doubled = [1, 2, 3].map(x => x * 2)
+doubled.for(x => print(toString(x)))
+
+val evens = [1, 2, 3, 4].filter(x => x % 2 == 0)
+evens.for(x => print(toString(x)))
+
+val total = [1, 2, 3, 4].reduce(0, (sum, x) => sum + x)
+print(toString(total))
+"####, &["2", "4", "6", "2", "4", "10"]),
+        // The motivating case (ADR-026): reading a `{ String: Int32 }` value yields `Int32 | Null`;
+        // binding it and null-testing narrows it to Int32 in the non-null branch. Covers all four
+        // forms over a real index-signature map read (present key + missing key).
+        ("test_null_narrow_json_map_read", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val m: { String: Int32 } = { "a": 5 }
+val viaEq = (k: String): Int32 =>
+  val v = m[k]
+  if v == null then 0 else v
+val viaNeq = (k: String): Int32 =>
+  val v = m[k]
+  if v != null then v else -1
+val viaMatch = (k: String): Int32 =>
+  val v = m[k]
+  match v
+    is Null => 0
+    else => v
+print(viaEq("a").toString())
+print(viaEq("missing").toString())
+print(viaNeq("a").toString())
+print(viaNeq("missing").toString())
+print(viaMatch("a").toString())
+print(viaMatch("missing").toString())
+"####, &["5", "0", "5", "-1", "5", "0"]),
+        // Without annotation: infers { Int32: String } from the int literal keys.
+        ("test_int_map_literal_inferred_type", r####"import { print } from "std/io"
+
+val n = { 0: "false", 1: "true" }
+print(n[0] ?? "?")
+print(n[1] ?? "?")
+print(n[2] ?? "?")
+"####, &["false", "true", "?"]),
+        // Regression: a union of literal-discriminant records (sum-type-eligible) piped through
+        // `.filter(...)` then `.map(r => match r has { "type": "success", value } => value ...)`
+        // previously segfaulted. Root cause: the closure parameter `r: Parsed` was compiled with
+        // `Packed(SumNode)` repr (from `type_seed`), but the stdlib `std_iter_filter` callback ABI
+        // passes each element as a `TaggedVal*` (from `lin_array_get_tagged`). The boxed-ABI
+        // wrapper in `unbox_value` passed `Union` types through unchanged, so the body's
+        // `lin_summat(r)` read at offsets 16 and 24 of a 16-byte allocation — OOB → SIGSEGV.
+        // Fix: `unbox_value` now projects TaggedVal* → *SumNode for sum-type-eligible Union params.
+        ("test_litunion_filter_map_has_match_segfault", r####"import { print } from "std/io"
+import { map, filter, for } from "std/iter"
+type Rec = { "name": String, "score": Int32 }
+type Success = { "type": "success", "value": Rec }
+type Failure = { "type": "failure", "error": String }
+type Parsed = Success | Failure
+val rows: Parsed[] = [
+  { "type": "success", "value": { "name": "a", "score": 1 } },
+  { "type": "failure", "error": "bad" },
+  { "type": "success", "value": { "name": "b", "score": 2 } }
+]
+val ok = rows.filter(r => r["type"] == "success").map(r =>
+  match r
+    has { "type": "success", value } => value
+    else => { "name": "?", "score": 0 }
+)
+ok.for(v => print(v["name"]))
+"####, &["a", "b"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_maps_2() {
+    run_cases(&[
+        ("test_map_integer_read_without_write_on_every_path_does_not_insert", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { keys } from "std/object"
+
+val seen: { Int32: Int32 } = {}
+range(0, 5).for(i =>
+  val b = i % 2
+  val cur = seen[b]
+  match cur
+    is Int32 => seen[b] = cur + 1
+    else => null
+)
+print(toString(length(keys(seen))))
+"####, &["0"]),
+        // ── Integer-keyed map LITERALS (§5.1.1) ──────────────────────────────────────────────────────────
+        // Basic int-map literal: { 1: "one", 2: "two", 42: "forty-two" }
+        ("test_int_map_literal_basic", r####"import { print } from "std/io"
+
+val m: { Int32: String } = { 1: "one", 2: "two", 42: "forty-two" }
+print(m[1] ?? "?")
+print(m[2] ?? "?")
+print(m[42] ?? "?")
+print(m[99] ?? "?")
+"####, &["one", "two", "forty-two", "?"]),
+        // ADR-017: the same chain nested inside a one-element ARRAY literal whose expected element type is
+        // the map `{ String: UInt32 }`. The expected element flows into the inner `.map(...).fromEntries()`
+        // exactly as a direct binding does, so `k[0]["a"]` reads back the value.
+        ("test_expected_result_drives_map_fromentries_array_of_one", r####"import { map } from "std/iter"
+import { fromEntries } from "std/object"
+import { print } from "std/io"
+import { toString } from "std/string"
+val stops = ["a", "b"]
+val k: { String: UInt32 }[] = [ stops.map(stop => [stop, 100]).fromEntries() ]
+print(toString(k[0]["a"]))
+"####, &["100"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_maps_3() {
+    run_cases(&[
+        // Negative integer literal keys in an int-map literal.
+        ("test_int_map_literal_negative_keys", r####"import { print } from "std/io"
+
+val m: { Int32: String } = { -1: "minus-one", 0: "zero", -99: "neg-ninety-nine" }
+print(m[0] ?? "?")
+print(m[-1] ?? "?")
+print(m[-99] ?? "?")
+print(m[1] ?? "?")
+"####, &["zero", "minus-one", "neg-ninety-nine", "?"]),
+        // ADR-017: the empty-map-VALUE case — the tuple's second element is an empty `{}` whose type must
+        // be taken from the expected inner-map type `{ String: String }`. The chain type-checks, a stop key
+        // is present, and its inner map is empty.
+        ("test_expected_result_drives_map_fromentries_empty_map_value", r####"import { map } from "std/iter"
+import { fromEntries } from "std/object"
+import { print } from "std/io"
+type Inner = { String: String }
+type Conn = { String: Inner }
+val stops = ["a", "b"]
+val c: Conn = stops.map(stop => [stop, {}]).fromEntries()
+val inner = c["a"]
+if inner != null then print("has-a") else print("no-a")
+val missing = c["zzz"]
+if missing != null then print("has-zzz") else print("no-zzz")
+"####, &["has-a", "no-zzz"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_maps_4() {
+    run_cases(&[
+        // Regression: 3-arg `range(start, end, step)` used `lin_iter` which typed elements as `AnyVal`.
+        // An `AnyVal`-boxed int does not match a numeric map key (stored unboxed), so `m[i]` returned null.
+        // Fix: 3-arg range materialises a flat `Int32[]` so the loop variable has type `Int32`.
+        ("test_range_3arg_loop_var_indexes_numeric_map", r####"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { toString } from "std/string"
+type M = { UInt8: String }
+val m: M = { 1: "one", 2: "two", 3: "three" }
+range(1, 4, 1).for(i => print(m[i] ?? "NULL"))
+range(3, 0, -1).for(i => print(m[i] ?? "NULL"))
+print(toString(range(0, 10, 2).map(i => i)))
+print(toString(range(5, 0, -1).map(i => i)))
+print(toString(range(3, 3, -1).map(i => i)))
+"####, &["one", "two", "three", "three", "two", "one", "[0, 2, 4, 6, 8]", "[5, 4, 3, 2, 1]", "[]"]),
+        ("test_map_eq_swiss_int_vs_dense", r####"import { print } from "std/io"
+val k: Int64 = 3
+val a: { Int64: String } = { [k]: "x", 5: "y" }
+val u: UInt32 = 3
+val b: { UInt32: String } = { [u]: "x", 5: "y" }
+print(a == b)
+print(b == a)
+val c: { Int64: String } = { [k]: "x", 5: "z" }
+print(c == b)
+print(b == c)
+val n: { Int64: String } = { [k]: "x", -1: "y" }
+print(n == b)
+print(b == n)
+"####, &["true", "true", "false", "false", "false", "false"]),
+    ]);
 }

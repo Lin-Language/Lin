@@ -639,7 +639,7 @@ are plain integer or string compares, record fields are plain slots and arrays a
 - `Map` key types are not erased (a closed non-negative integer-literal key selects the dense layout).
 - A read through a union-typed receiver (a sum discriminant, a field present in every variant) keeps its
   union type and is converted by an explicit `Coerce`.
-- `LIN_NO_LIT_ERASE=1` restores the boxed form; `crates/lin/tests/literal_unions.rs` requires both builds
+- `LIN_NO_LIT_ERASE=1` restores the boxed form; `crates/lin/tests/integration_topics/literal_unions.rs` requires both builds
   to print the same output.
 
 **Effect.** It removes the cost of writing the idiomatic type rather than beating the carrier: RAPTOR's

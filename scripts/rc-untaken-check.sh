@@ -15,7 +15,7 @@
 #                            project's main.lin and the docs-site programs; set it empty to skip)
 #   RC_UNTAKEN_INLINE=0      skip the inline programs of crates/lin/tests/integration.rs (default: build every
 #                            one `scripts/extract-inline-programs.py` extracts)
-#   RC_UNTAKEN_JOBS=n        parallel builds of the inline programs (default 4)
+#   RC_UNTAKEN_JOBS=n        parallel builds of the programs and inline programs (default: the CPU count)
 #   RC_UNTAKEN_BUDGET=n      allow up to n untaken classes (for bisecting locally; CI leaves it at 0)
 # Find the offenders by building or testing the program (the internal compiler error lists each class with its
 # function, type and reason) or with `LIN_RC_INSERT_WHY=bad` (`[rc-bad]` lines for every untaken class; `=1`
@@ -45,9 +45,21 @@ trap 'rm -rf "$log" "$out"' EXIT
 # A failing test is not this gate's business: the stats lines are printed by every compilation.
 # shellcheck disable=SC2086
 LIN_RC_INSERT_STATS=1 "$LIN" test $paths --timeout 300 < /dev/null > "$log" 2>&1 || true
+# Each program builds into its own log (in parallel), appended to the main log in order afterwards; one that fails to
+# build is counted the way `lin test` reports a compile failure.
+jobs=${RC_UNTAKEN_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
+mkdir "$out/prog-log"
+export LIN out
+n=0
 for p in $progs; do
-  # a program that fails to build is counted the way `lin test` reports a compile failure
-  LIN_RC_INSERT_STATS=1 "$LIN" build --no-opt "$p" -o "$out/bin" < /dev/null >> "$log" 2>&1 || echo "FAIL (compile) $p" >> "$log"
+  n=$((n + 1))
+  printf '%s\0%s\0' "$n" "$p"
+done | xargs -0 -r -P "$jobs" -n 2 sh -c \
+  'LIN_RC_INSERT_STATS=1 "$LIN" build --no-opt "$2" -o "$out/prog-log/$1.bin" < /dev/null > "$out/prog-log/$1.log" 2>&1 || echo "FAIL (compile) $2" >> "$out/prog-log/$1.log"; rm -f "$out/prog-log/$1.bin"' sh
+i=1
+while [ "$i" -le "$n" ]; do
+  cat "$out/prog-log/$i.log" >> "$log"
+  i=$((i + 1))
 done
 if [ "${RC_UNTAKEN_INLINE:-1}" != 0 ]; then
   mkdir "$out/inline" "$out/inline-log"
@@ -55,7 +67,7 @@ if [ "${RC_UNTAKEN_INLINE:-1}" != 0 ]; then
   # Each build writes its own log (the stats line, and an internal compiler error if any); the exit status is
   # ignored, since a rejected program is what some of these tests check.
   export LIN out
-  find "$out/inline" -name '*.lin' -print0 | xargs -0 -r -P "${RC_UNTAKEN_JOBS:-4}" -n 1 sh -c \
+  find "$out/inline" -name '*.lin' -print0 | xargs -0 -r -P "$jobs" -n 1 sh -c \
     'b=$(basename "$1" .lin); LIN_RC_INSERT_STATS=1 "$LIN" build --no-opt "$1" -o "$out/inline-log/$b.bin" < /dev/null > "$out/inline-log/$b.log" 2>&1; rm -f "$out/inline-log/$b.bin"; true' sh
   for f in "$out"/inline-log/*.log; do
     [ -e "$f" ] || continue
