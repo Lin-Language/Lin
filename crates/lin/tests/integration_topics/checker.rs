@@ -143,3 +143,30 @@ print(u >= 2)
 "#);
     assert_eq!(ok, vec!["true", "true", "false", "true"]);
 }
+
+#[test]
+fn test_frozen_rejects_iterator_and_stream_handles() {
+    for (ty_src, ty) in [("range(0, 3)", "Iterator"), ("[range(0, 3)]", "Iterator")] {
+        let src = format!(
+            "import {{ range }} from \"std/iter\"\nimport {{ frozen }} from \"std/async\"\nval f = frozen({ty_src})\n"
+        );
+        let (ok, out) = check_source(&src);
+        assert!(!ok, "frozen of {ty_src} must be rejected");
+        assert!(out.contains("cannot freeze") && out.contains(ty), "got: {out}");
+    }
+}
+
+#[test]
+fn test_frozen_of_collected_iterator_is_rc_exact() {
+    let out = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, map } from "std/iter"
+import { frozen } from "std/async"
+import { toString } from "std/string"
+import { length } from "std/array"
+val xs = frozen(range(0, 5).map(i => i * 2))
+print(toString(xs.length()))
+"#,
+    );
+    assert_eq!(out, vec!["5"]);
+}

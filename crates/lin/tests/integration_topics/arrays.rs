@@ -1093,3 +1093,43 @@ print(third["message"])
     assert!(lines[1].contains(".lin:12:") && lines[1].ends_with("array index 8 out of bounds (len 3)"), "{stdout}");
     assert!(lines[2].contains(".lin:16:") && lines[2].ends_with("division by zero"), "{stdout}");
 }
+
+/// #910: an array read is positive-only (spec §7.1). A negative index is the out-of-bounds error for
+/// every array representation; it used to wrap to `len + idx` outside Int32/Int64/Float64 arrays.
+/// `std/array.at` is the negative-aware accessor and keeps working.
+#[test]
+fn test_array_read_negative_index_is_out_of_bounds() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { at } from "std/array"
+type R = { "a": Int32, "b": Int32 }
+type N = { "a": String }
+type S = { "kind": "a", "v": Int32 } | { "kind": "b", "w": String }
+val neg = (n: Int32): Int32 => 0 - n
+"#;
+    let cases = [
+        ("flat Int32", "val a = [1, 2, 3]\nprint(toString(a[neg(1)]))", "array index -1 out of bounds (len 3)"),
+        ("flat Float64", "val a = [1.5, 2.5]\nprint(toString(a[neg(2)]))", "array index -2 out of bounds (len 2)"),
+        ("flat literal index", "val a = [1, 2, 3]\nprint(toString(a[-1]))", "array index -1 out of bounds (len 3)"),
+        ("flat UInt8", "val a: UInt8[] = [1u8, 2u8]\nprint(toString(a[neg(1)]))", "array index -1 out of bounds (len 2)"),
+        ("flat UInt32", "val a: UInt32[] = [1u32, 2u32]\nprint(toString(a[neg(1)]))", "array index -1 out of bounds (len 2)"),
+        ("Boolean[]", "val a = [true, false, true]\nprint(toString(a[neg(1)]))", "array index -1 out of bounds (len 3)"),
+        ("String[]", "val a = [\"x\", \"y\", \"z\"]\nprint(a[neg(1)])", "array index -1 out of bounds (len 3)"),
+        ("record[] scalar field", "val a: R[] = [{ \"a\": 1, \"b\": 2 }, { \"a\": 3, \"b\": 4 }]\nprint(toString(a[neg(1)][\"a\"]))", "array index -1 out of bounds (len 2)"),
+        ("record[] whole element", "val a: R[] = [{ \"a\": 1, \"b\": 2 }, { \"a\": 3, \"b\": 4 }]\nval r = a[neg(1)]\nprint(toString(r))", "array index -1 out of bounds (len 2)"),
+        ("record[] string field", "val a: N[] = [{ \"a\": \"p\" }, { \"a\": \"q\" }]\nprint(a[neg(1)][\"a\"])", "array index -1 out of bounds (len 2)"),
+        ("sum[]", "val a: S[] = [{ \"kind\": \"a\", \"v\": 1 }, { \"kind\": \"b\", \"w\": \"x\" }]\nprint(toString(a[neg(1)]))", "array index -1 out of bounds (len 2)"),
+        ("union[]", "val a: (Int32 | String)[] = [1, \"y\", 3]\nprint(toString(a[neg(3)]))", "array index -3 out of bounds (len 3)"),
+        ("nested", "val a = [[1, 2], [3, 4]]\nprint(toString(a[neg(1)]))", "array index -1 out of bounds (len 2)"),
+        ("function[]", "val a: (() => Int32)[] = [() => 1, () => 2]\nprint(toString(a[neg(1)]()))", "array index -1 out of bounds (len 2)"),
+        ("AnyVal", "val a: AnyVal = [1, \"y\"]\nprint(toString(a[neg(1)]))", "array index -1 out of bounds (len 2)"),
+    ];
+    for (name, body, want) in cases {
+        let err = run_expecting_fault(&format!("{prelude}{body}\n"));
+        assert!(err.contains(want), "{name}: expected `{want}`, got: {err}");
+    }
+    let out = run(&format!(
+        "{prelude}val a = [\"x\", \"y\", \"z\"]\nprint(a.at(neg(1)))\nval r: R[] = [{{ \"a\": 1, \"b\": 2 }}, {{ \"a\": 3, \"b\": 4 }}]\nprint(toString(r.at(neg(1))))\n"
+    ));
+    assert_eq!(out, vec!["z", "{\"a\": 3, \"b\": 4}"]);
+}

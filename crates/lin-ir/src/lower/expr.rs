@@ -2330,10 +2330,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // (`finish_owned_box_result`, which already retains a heap result). The result is a
             // fresh +1 on every path — no CloneBox / Retain of its own (each leaked one box).
             let ns_receiver = is_nullable_sum(&obj_ty);
-            // `[]` is positive-only: flat-scalar arrays no longer support negative-index wrap
-            // (`arr[-1]` traps as OOB). Set nonneg so codegen skips the cmovs; a negative value
-            // reinterpreted as a huge unsigned still fails the UGE bounds check → runtime trap.
-            // Use `.at(arr, -1)` from std/array for negative/safe access.
+            // `[]` is positive-only (spec §7.1): `arr[-1]` traps as OOB on every array. Use
+            // `.at(arr, -1)` from std/array for negative/safe access.
             let nonneg = builder.nonneg_range_ivs.contains(&key_temp)
                 || crate::bounds_elide::is_flat_scalar_array_ty(&obj_ty);
             builder.emit(Instruction::Index {

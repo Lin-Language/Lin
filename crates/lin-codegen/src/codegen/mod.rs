@@ -3773,7 +3773,7 @@ impl<'ctx> Codegen<'ctx> {
                                 named_fn, None, Some(&ret_ty), Some(&param_tys), None);
                             temp_map.insert(*dst, cls);
                         }
-                        Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, nonneg, proven_inbounds } => {
+                        Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, nonneg: _, proven_inbounds } => {
                             if let Some(&obj_v) = temp_map.get(object) {
                                 let mut result = None;
                                 // Get-set fusion: if this Index is part of a get-set pair, emit
@@ -3818,7 +3818,7 @@ impl<'ctx> Codegen<'ctx> {
                                         _ => None,
                                     };
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
-                                    result = Some(self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *nonneg, *proven_inbounds));
+                                    result = Some(self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds));
                                     self.index_trusted_form = false;
                                     if let Some((by_value, storage)) = fused {
                                         if self.index_copy_into.take().is_none() {
