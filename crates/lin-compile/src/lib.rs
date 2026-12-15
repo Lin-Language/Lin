@@ -187,10 +187,11 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
         let identity = module_identity_of_file(source_path);
         module_key("<entry>", &identity, &base_dir)
     };
+    let entry_source_dir = base_dir.canonicalize().unwrap_or_else(|_| base_dir.clone());
     // 3b. Type check main module with pre-resolved import types.
     // `check_warnings` carries non-error diagnostics (e.g. the streams must-use WARNING); the
     // callers (`check()` / `compile()`) render them — `check_front_end` only collects.
-    let (typed_module, check_warnings) = check_module_with_imports(&ast_module, &imported_modules, false, &main_tag, &imported_modules.values().map(|m| m.generic_tv_base).collect())
+    let (typed_module, check_warnings) = check_module_with_imports(&ast_module, &imported_modules, false, &main_tag, &imported_modules.values().map(|m| m.generic_tv_base).collect(), Some(&entry_source_dir))
         .map_err(CompileError::TypeCheck)?;
 
     // Path-11 Leg 2, Stage 1 — shadow lambda-set statistics (env-gated; zero cost when off).
@@ -414,13 +415,27 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
 
     // Compile the main module through LinIR.
     {
-        // Collect foreign-library link paths from the main module's ForeignImport stmts so
-        // the linker receives them.
-        for stmt in &typed_module.statements {
-            if let lin_check::typed_ir::TypedStmt::ForeignImport { path, .. } = stmt {
-                if path != "lin-runtime" && !cg.foreign_lib_paths.contains(path) {
-                    cg.foreign_lib_paths.push(path.clone());
+        // Collect foreign-library link paths from the main module and every imported module
+        // (deduplicated). Each path is resolved against the directory of the file that declares it.
+        let mut declare = |decl_dir: &Path, stmts: &[lin_check::typed_ir::TypedStmt]| {
+            for stmt in stmts {
+                if let lin_check::typed_ir::TypedStmt::ForeignImport { path, .. } = stmt {
+                    if path == "lin-runtime" {
+                        continue;
+                    }
+                    let resolved = resolve_foreign_path(decl_dir, path);
+                    if !cg.foreign_lib_paths.contains(&resolved) {
+                        cg.foreign_lib_paths.push(resolved);
+                    }
                 }
+            }
+        };
+        let entry_dir = opts.source_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        declare(entry_dir, &typed_module.statements);
+        for path in &import_order {
+            if let (Some(m), Some((abs, _))) = (imported_modules.get(path), import_sources.get(path)) {
+                let dir = Path::new(abs).parent().unwrap_or(Path::new("."));
+                declare(dir, &m.statements);
             }
         }
         let (mut ir_module, mono_diags) = lin_ir::lower_entry_module_with_imports(
@@ -902,6 +917,7 @@ fn check_module_with_imports(
     lenient_json: bool,
     tag: &str,
     taken_bases: &std::collections::HashSet<u32>,
+    source_dir: Option<&Path>,
 ) -> Result<(TypedModule, Vec<lin_common::Diagnostic>), Vec<lin_common::Diagnostic>> {
     let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
@@ -932,6 +948,7 @@ fn check_module_with_imports(
         }
     }
     let mut checker = Checker::new();
+    checker.source_dir = source_dir.map(|d| d.to_string_lossy().into_owned());
     checker.set_module_tag_avoiding(tag.to_string(), taken_bases.iter().copied());
     checker.import_module_tags = import_module_tags;
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
@@ -979,6 +996,7 @@ fn check_module_with_seeded_imports(
     lenient_json: bool,
     tag: &str,
     taken_bases: &std::collections::HashSet<u32>,
+    source_dir: Option<&Path>,
 ) -> Result<(TypedModule, Vec<lin_common::Diagnostic>), Vec<lin_common::Diagnostic>> {
     let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
@@ -1024,6 +1042,7 @@ fn check_module_with_seeded_imports(
     }
     let mut checker = Checker::new();
     checker.set_module_tag_avoiding(tag.to_string(), scc_taken_generic_bases(tag, taken_bases, peer_tags));
+    checker.source_dir = source_dir.map(|d| d.to_string_lossy().into_owned());
     checker.import_module_tags = import_module_tags;
     checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
     checker.import_types = import_type_map;
@@ -1509,7 +1528,11 @@ fn module_cache_key(m: &LoadedModule, dep_hashes: &HashMap<String, String>) -> S
         .iter()
         .filter_map(|dep| dep_hashes.get(dep).cloned())
         .collect();
-    compute_cache_key(&m.src_text, &m.tag, &import_hashes)
+    // `std/process.sourceDir()` bakes the file's directory into the typed module, so a module that
+    // uses it must not be served from a cache entry written for another location.
+    let src_dir = m.source_dir().filter(|_| m.src_text.contains("sourceDir"));
+    let located = src_dir.map(|d| format!("{}\0dir\0{}", m.src_text, d.display()));
+    compute_cache_key(located.as_deref().unwrap_or(&m.src_text), &m.tag, &import_hashes)
 }
 
 /// Resolve one acyclic module: consult the `.lin-cache`, else type-check it against the already
@@ -1545,7 +1568,7 @@ fn resolve_singleton(
         return Ok(());
     }
 
-    let (typed, _warnings) = check_module_with_imports(&m.ast, cache, m.is_stdlib, &m.tag, &transitive_import_bases(&[identity], graph, cache))
+    let (typed, _warnings) = check_module_with_imports(&m.ast, cache, m.is_stdlib, &m.tag, &transitive_import_bases(&[identity], graph, cache), m.source_dir())
         .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
     let sig = ModuleSignature::from_module(&typed);
     save_cache(&key, &typed, &m.base_dir);
@@ -1729,7 +1752,7 @@ fn check_scc(
     let mut provisional_shared: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for m in &members {
         let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &no_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases)
+            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &no_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases, m.source_dir())
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
         let sig = ModuleSignature::from_module(&typed);
         for name in &sig.value_exports {
@@ -1754,7 +1777,7 @@ fn check_scc(
         let before = provisional_shared.len();
         for m in &members {
             let (typed, _w) =
-                check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &no_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases)
+                check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &no_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases, m.source_dir())
                     .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
             for name in &typed.shared_state_exports {
                 provisional_shared.insert((m.key.clone(), name.clone()));
@@ -1815,7 +1838,7 @@ fn check_scc(
     // import-type map, so cross-module references resolve to concrete types.
     for (identity, m) in scc.iter().zip(members.iter()) {
         let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, &provisional_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases)
+            check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, &provisional_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases, m.source_dir())
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
         let sig = ModuleSignature::from_module(&typed);
         // Cyclic members are always freshly checked (their type depends on peers), so their `.typed`
@@ -2040,6 +2063,29 @@ fn select_link_detail_lines(detail: &str) -> Vec<&str> {
 /// (`scripts/build-asan-runtime.sh`) so heap use-after-frees are visible to ASan's allocator.
 fn sanitize_address_enabled() -> bool {
     matches!(std::env::var("LIN_SANITIZE").as_deref(), Ok("address"))
+}
+
+impl LoadedModule {
+    /// The directory of a user module's source file (`None` for the embedded stdlib).
+    fn source_dir(&self) -> Option<&Path> {
+        (!self.is_stdlib).then_some(self.base_dir.as_path())
+    }
+}
+
+/// Resolve an `import foreign` path declared in a file under `decl_dir`. A relative path is taken
+/// relative to the declaring file when it exists there; otherwise it is left as written
+/// (relative to the working directory) so programs that name libraries from the repo root keep linking.
+fn resolve_foreign_path(decl_dir: &Path, path: &str) -> String {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        return path.to_string();
+    }
+    let beside = decl_dir.join(p);
+    if beside.exists() {
+        beside.to_string_lossy().into_owned()
+    } else {
+        path.to_string()
+    }
 }
 
 fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: bool, pgo: &PgoMode, debug: bool, shared_runtime: bool) -> Result<(), CompileError> {

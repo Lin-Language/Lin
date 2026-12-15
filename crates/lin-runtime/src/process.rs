@@ -174,6 +174,16 @@ pub unsafe extern "C" fn lin_process_cwd() -> *mut u8 {
     make_string(&dir) as *mut u8
 }
 
+/// executableDir: () => String. The directory holding the running binary ("" if the OS cannot say).
+#[no_mangle]
+pub unsafe extern "C" fn lin_process_executable_dir() -> *mut u8 {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    make_string(&dir) as *mut u8
+}
+
 /// chdir: (path: String) => Null | Error.
 #[no_mangle]
 pub unsafe extern "C" fn lin_process_chdir(path: *const u8) -> *mut u8 {

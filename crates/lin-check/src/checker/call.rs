@@ -485,6 +485,19 @@ impl Checker {
         }
     }
 
+    /// The directory of the module being checked when `func(args)` is a direct call of
+    /// `std/process`'s `sourceDir`, which is a compile-time constant of the calling file.
+    pub(crate) fn source_dir_literal(&self, func: &Expr, args: &[Expr], partial: bool) -> Option<String> {
+        let Expr::Ident(name, _) = func else { return None };
+        if partial || !args.is_empty() {
+            return None;
+        }
+        match self.import_origins.get(name) {
+            Some((m, e)) if m == "std/process" && e == "sourceDir" => self.source_dir.clone(),
+            _ => None,
+        }
+    }
+
     /// True when `func` is a direct reference to one of std/number's numeric cast functions.
     fn callee_is_numeric_cast(&self, func: &Expr) -> bool {
         let Expr::Ident(name, _) = func else { return false };

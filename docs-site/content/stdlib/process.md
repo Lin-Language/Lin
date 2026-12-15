@@ -84,6 +84,39 @@ The absolute path of the current working directory.
 cwd()   // "/home/alice/project"
 ```
 
+#### `sourceDir`
+
+```lin
+val sourceDir = (): String
+```
+
+The directory of the source file that calls this, as an absolute path fixed when the program
+is compiled. Use it to find assets that live next to the source regardless of the working
+directory the program is later run from. It must be called directly (`sourceDir()`); the
+compiler replaces the call with a string literal.
+
+**Example:**
+
+```lin
+sourceDir() + "/shaders/tri.spv"   // "/home/alice/game/shaders/tri.spv"
+```
+
+#### `executableDir`
+
+```lin
+val executableDir = (): String
+```
+
+The directory containing the running executable, resolved at runtime. Under `lin run` the
+binary lives in a temporary directory, so prefer `sourceDir` for assets kept beside the source.
+- **Returns** the absolute directory path, or "" if the operating system cannot report it.
+
+**Example:**
+
+```lin
+executableDir()   // "/usr/local/bin"
+```
+
 #### `chdir`
 
 ```lin

@@ -604,6 +604,9 @@ resource, so it is its own type.
 - Foreign shared libraries are found relative to the binary (`$ORIGIN` on Linux; on macOS `@loader_path`, with the
   recorded install name rewritten to `@rpath/<leaf>` by `install_name_tool` after linking), so a binary and its
   libraries can be moved together.
+- Libraries are collected from the entry module and every imported module (deduplicated), so a wrapper module can
+  own its foreign dependency. A relative path is resolved against the directory of the declaring file when it
+  exists there, and otherwise against the working directory of `lin build`.
 - `import foreign "lin-runtime"` is reserved for the stdlib: it is always linked, skips FFI type validation and is
   not added to the library paths.
 
