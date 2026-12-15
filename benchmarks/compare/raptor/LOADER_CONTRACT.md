@@ -121,7 +121,7 @@ The runner should print timing to STDERR only (e.g. `load=...ms plan=...ms`), ne
 stdout, so stdout stays a pure diffable result. Keep the loader reasonably efficient —
 2.37M stop_times rows; avoid O(n²) grouping (use a hash map trip_id -> stopTimes list).
 
-## Directory / invocation per language (add to each NOTES.md)
+## Directory / invocation per language
 - node:   `node run.js <dataDir> <orig> <dest> <date> <time>`
 - go:     a `cmd/` main or `go run .` (keep tests still passing — main in package main or a subdir)
 - rust:   a `src/bin/run.rs` → `cargo run --release --bin run -- <args>`

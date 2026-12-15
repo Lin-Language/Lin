@@ -6,7 +6,7 @@ import { writeFile } from "std/fs"
 import { readStream, lines } from "std/stream"
 import { sliding, pairwise, zipWith, intersperse, dedup, count, repeat, cycle, take, map, for, while, findMap, range } from "std/iter"
 
-// Empty-literal sources need an annotation to pin the element type (ADR-058): an unannotated `[]`
+// Empty-literal sources need an annotation to pin the element type (ADR-012): an unannotated `[]`
 // is `Never[]`, which a `T`-element combinator rejects. These module-level empties stand in for the
 // boundary cases below.
 val emptyI: Int32[] = []

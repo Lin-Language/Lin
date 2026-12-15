@@ -329,7 +329,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`set`](#shared--get--set--withlock) | `<T>(Shared<T>, T) -> Null` | Replace a `Shared`'s value |
 | [`shared`](#shared--get--set--withlock) | `<T>(T) -> Shared<T>` | Create opt-in shared mutable state |
 | [`threadPool`](#threadPool) | `(Int32) -> ThreadPool` | Create a thread pool with n workers |
-| [`timeout`](#timeout) | `<T>(Promise<T>, Int32) -> Promise<T>` | Add a millisecond timeout to a promise |
+| [`timeout`](#timeout) | `<T>(Promise<T>, Int32) -> Promise<T \| Null>` | Add a millisecond timeout to a promise |
 | [`withLock`](#shared--get--set--withlock) | `<T, R>(Shared<T>, (T) -> R) -> R` | Atomic read-modify-write on a `Shared` |
 | [`worker`](#worker) | `<Msg, Reply>((Msg) -> Reply, () -> Null) -> Worker<Msg, Reply>` | Create a background worker |
 
@@ -1714,7 +1714,7 @@ val product: (arr: Number[]) -> Number
 
 Returns the product of all elements in `arr`. Returns `1` for an empty array.
 
-Overloaded: `Int32[]`, `Int64[]` and `Float64[]` take a native typed fold (no boxing); every other element type (narrow integers, mixed literals, `AnyVal[]`) uses the generic `<T>(arr: T[]) -> T` fallback with the same results. Integer overflow wraps. A test `replace` of the name mocks every overload.
+Overloaded once per numeric element type (`Int8`/`Int16`/`Int32`/`Int64`, `UInt8`/`UInt16`/`UInt32`/`UInt64`, `Float32`/`Float64`), each a native typed fold (no boxing) returning the element type, plus a `Number[]` overload so `Number`-generic callers (`(xs: Number[]) => xs.sum()`) work. A non-numeric element type (`String[]`, `Int32[][]`) is rejected when the call is compiled (`lin build`), not by `lin check`. Integer overflow wraps. A test `replace` of the name mocks every overload.
 
 ```txt
 product([1, 2, 3, 4])      // 24
@@ -1913,7 +1913,7 @@ val sum: (arr: Number[]) -> Number
 
 Returns the sum of all elements in `arr`. Returns `0` for an empty array.
 
-Overloaded: `Int32[]`, `Int64[]` and `Float64[]` take a native typed fold (no boxing); every other element type (narrow integers, mixed literals, `AnyVal[]`) uses the generic `<T>(arr: T[]) -> T` fallback with the same results. Integer overflow wraps. A test `replace` of the name mocks every overload.
+Overloaded once per numeric element type (`Int8`/`Int16`/`Int32`/`Int64`, `UInt8`/`UInt16`/`UInt32`/`UInt64`, `Float32`/`Float64`), each a native typed fold (no boxing) returning the element type, plus a `Number[]` overload so `Number`-generic callers (`(xs: Number[]) => xs.sum()`) work. A non-numeric element type (`String[]`, `Int32[][]`) is rejected when the call is compiled (`lin build`), not by `lin check`. Integer overflow wraps. A test `replace` of the name mocks every overload.
 
 ```txt
 sum([1, 2, 3, 4])      // 10
@@ -2049,7 +2049,7 @@ toFloat64(42)   // 42.0
 val toInt32: (v: Float64) -> Int32   // and  (v: Int64) -> Int32
 ```
 
-Converts to `Int32`, overloaded by argument type (ADR-074/075): a `Float64` is truncated toward
+Converts to `Int32`, overloaded by argument type (ADR-014): a `Float64` is truncated toward
 zero; a signed `Int64` is truncated to its low 32 bits (two's-complement). See [Narrowing
 casts](#narrowing-casts) for the integer overloads of the whole `to*` family.
 
@@ -2074,7 +2074,7 @@ val toUInt64: (v: UInt64) -> UInt64  // and  (v: Int64) -> UInt64
 val toInt32:  (v: Float64) -> Int32  // and  (v: Int64) -> Int32
 ```
 
-Explicit integer narrowing. Implicit narrowing — assigning a wider numeric to a narrower one — is a compile-time error; these casts perform it explicitly, truncating to the target width with two's-complement (`as`-cast) semantics. Each width is **overloaded on the source type** (ADR-074/075):
+Explicit integer narrowing. Implicit narrowing — assigning a wider numeric to a narrower one — is a compile-time error; these casts perform it explicitly, truncating to the target width with two's-complement (`as`-cast) semantics. Each width is **overloaded on the source type** (ADR-014):
 
 - an **unsigned** argument selects the `UInt64` overload — any narrower *unsigned* integer (or a value masked down to a byte/word) widens into it without range loss;
 - a **signed/computed `Int64`** argument selects the `Int64` overload — a value **computed in `Int64`** cannot reach the `UInt64` overload (`Int64 → UInt64` is not an implicit coercion: it could wrap a negative), so it resolves to the signed overload instead. A suffixless integer literal is `Int32`, which widens only into the `Int64` overload.
@@ -2661,7 +2661,7 @@ import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, map
 >   value types (`<K, V>(obj: { K: V })`) and return them in their **native** types (`K[]`, `V[]`,
 >   `[K, V][]`), for a typed map of any key type. They also accept a plain `{}` record or an `AnyVal`
 >   object — the way to introspect *any* object — for which `K = String` and `V = AnyVal`
->   (ADR-086, ADR-090). Only a *direct* call of these imports accepts a record (not an alias such
+>   (ADR-026). Only a *direct* call of these imports accepts a record (not an alias such
 >   as `val ks = keys`, nor a user generic over `{ K: V }`). `length` and `isEmpty` take `AnyVal`. Over a typed map results are in
 >   **hash order**, not insertion order; over a plain `{}` record they preserve insertion order.
 > - **Typed map producers** — `merge`, `pick`, `omit`, `mapValues` are generic over `{ String: T }`
@@ -2685,7 +2685,7 @@ val entries: <K, V>(obj: { K: V }) -> [K, V][]
 val entries: <K, V, R>(obj: { K: V }, f: ([K, V]) -> R) -> Null
 ```
 
-Returns an array of `[key, value]` pairs, both halves in their **native** types: a `{ String: Int32 }` map gives `[String, Int32][]`, and an integer-keyed map gives integer keys — a `{ UInt8: Float64 }` map gives `[UInt8, Float64][]`, so `e[0][0] + 1` and `m[e[0][0]]` work directly. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of any key type (hash order). A plain record or an `AnyVal` object gives `[String, AnyVal][]` (a record's field types are heterogeneous in general). A null-valued entry is kept (`[k, null]`). A non-object argument is a compile error. See ADR-090.
+Returns an array of `[key, value]` pairs, both halves in their **native** types: a `{ String: Int32 }` map gives `[String, Int32][]`, and an integer-keyed map gives integer keys — a `{ UInt8: Float64 }` map gives `[UInt8, Float64][]`, so `e[0][0] + 1` and `m[e[0][0]]` work directly. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of any key type (hash order). A plain record or an `AnyVal` object gives `[String, AnyVal][]` (a record's field types are heterogeneous in general). A null-valued entry is kept (`[k, null]`). A non-object argument is a compile error. See ADR-026.
 
 The callback-taking overload iterates the pairs in dot-application style (like `for`/`map`), calling `f` with each `[key, value]` pair — handy for side-effecting loops over a map. The pair is typed `[K, V]`, so destructured `k`/`v` carry the map's native types.
 
@@ -2703,7 +2703,7 @@ entries({ "a": 1, "b": 2 })                          // [["a", 1], ["b", 2]]
 val fromEntries: <K, V>(pairs: [K, V][]) -> { K: V }
 ```
 
-Builds a typed map from an array of `[key, value]` pairs. This is the inverse of `entries`: the key type is generic, so `m.entries().fromEntries()` round-trips an integer-keyed `{ UInt8: V }` map as well as a `{ String: V }` one. If the same key appears more than once, the last value wins. The value type can also be pinned by the expected result type (`val m: { String: UInt32 } = pairs.fromEntries()`, ADR-085).
+Builds a typed map from an array of `[key, value]` pairs. This is the inverse of `entries`: the key type is generic, so `m.entries().fromEntries()` round-trips an integer-keyed `{ UInt8: V }` map as well as a `{ String: V }` one. If the same key appears more than once, the last value wins. The value type can also be pinned by the expected result type (`val m: { String: UInt32 } = pairs.fromEntries()`, ADR-017).
 
 ```txt
 fromEntries([["a", 1], ["b", 2]])   // { "a": 1, "b": 2 }
@@ -2794,7 +2794,7 @@ isEmpty("hi")        // false
 val keys: <K, V>(obj: { K: V }) -> K[]
 ```
 
-Returns an array of the object's keys, in their **native key type** `K[]`. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of ANY key type (hash order). A `{ UInt8: T }` map yields a `UInt8[]` of INTEGER keys (`3`, `10`) — usable to re-index the map (`m[k]`) and in arithmetic (`k + 1`); a `{ DateNumber: T }` (UInt32) map yields `UInt32[]`; a `{ String: T }` map, a plain record, and an `AnyVal` object all yield `String[]`. A non-object argument (`keys(5)`, `keys("s")`, `keys([…])`) is a compile error. See ADR-086.
+Returns an array of the object's keys, in their **native key type** `K[]`. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of ANY key type (hash order). A `{ UInt8: T }` map yields a `UInt8[]` of INTEGER keys (`3`, `10`) — usable to re-index the map (`m[k]`) and in arithmetic (`k + 1`); a `{ DateNumber: T }` (UInt32) map yields `UInt32[]`; a `{ String: T }` map, a plain record, and an `AnyVal` object all yield `String[]`. A non-object argument (`keys(5)`, `keys("s")`, `keys([…])`) is a compile error. See ADR-026.
 
 ```txt
 keys({ "a": 1, "b": 2 })   // ["a", "b"]
@@ -2893,13 +2893,13 @@ xs.filter(isOk).length()       // 2
 val unwrapOr: <T, D>(x: T | Error | Null, default: D) -> T | D
 ```
 
-Collapses the failure arm of a fallible value: returns `x` when it is neither an `Error` nor `null`, otherwise `default`. `T` binds to the success type of a `T | Error`, `T | Null` or `T | Error | Null` value. Like [`get`](#get), the default's type `D` is independent, so the result is `T | D` (ADR-142):
+Collapses the failure arm of a fallible value: returns `x` when it is neither an `Error` nor `null`, otherwise `default`. `T` binds to the success type of a `T | Error`, `T | Null` or `T | Error | Null` value. Like [`get`](#get), the default's type `D` is independent, so the result is `T | D` (ADR-030):
 
 - a same-typed default collapses the union: `parsePort(s).unwrapOr(80)` is `Int32`, usable in arithmetic;
 - a `null` default keeps the value nullable: `parse(s).unwrapOr(null)` over an `Int32 | Error` is `Int32 | Null`;
 - a differently-typed default keeps both arms: `parse(s).unwrapOr("none")` is `Int32 | String`.
 
-Over an `AnyVal` receiver `T` is `AnyVal`, so the result is `AnyVal | D`, which is dynamic (ADR-143). Arithmetic on it is checked at run time, and binding it to a concrete type the default fits (`val n: Int32 = j["n"].unwrapOr(0)`) is a checked conversion: a value of the wrong kind is a runtime fault, not a misread. Binding it to a type the default does not fit (`val s: String = j["n"].unwrapOr(0)`) is a compile error. To handle a wrong-kind value yourself, narrow it with `match` (or decode it) first.
+Over an `AnyVal` receiver `T` is `AnyVal`, so the result is `AnyVal | D`, which is dynamic (ADR-009). Arithmetic on it is checked at run time, and binding it to a concrete type the default fits (`val n: Int32 = j["n"].unwrapOr(0)`) is a checked conversion: a value of the wrong kind is a runtime fault, not a misread. Binding it to a type the default does not fit (`val s: String = j["n"].unwrapOr(0)`) is a compile error. To handle a wrong-kind value yourself, narrow it with `match` (or decode it) first.
 
 ```txt
 val port = parsePort(input).unwrapOr(8080)     // Int32
@@ -2915,7 +2915,7 @@ val v = parse(s).unwrapOr(null)                // Int32 | Null
 val values: <K, V>(obj: { K: V }) -> V[]
 ```
 
-Returns an array of the object's values in their **native** type `V[]`: a `{ String: Float64 }` map gives a `Float64[]` (usable in arithmetic with no decode), a `{ String: Point }` map gives `Point[]`. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of any key type (hash order). A plain record or an `AnyVal` object gives `AnyVal[]`. A null-valued entry is kept. A non-object argument is a compile error. See ADR-090.
+Returns an array of the object's values in their **native** type `V[]`: a `{ String: Float64 }` map gives a `Float64[]` (usable in arithmetic with no decode), a `{ String: Point }` map gives `Point[]`. Tag-aware: works on a plain `{}`/`AnyVal` record (insertion order) or a typed map of any key type (hash order). A plain record or an `AnyVal` object gives `AnyVal[]`. A null-valued entry is kept. A non-object argument is a compile error. See ADR-026.
 
 ```txt
 values({ "a": 1, "b": 2 })        // [1, 2]
@@ -4204,7 +4204,7 @@ val win = withCstr("title", (p) => create_window_titled(p, 320, 240))
 
 The bare `cstr` does **not** free its allocation — use it (paired with `free`) only when the C API *retains* the pointer and you must manage its lifetime explicitly. Calling `cstr` without a matching `free` leaks; in a hot loop that leaks unboundedly. (`withCstr` itself can only leak if the callback faults, since Lin has no try/finally — accepted for this prototype.)
 
-Real foreign calls (`import foreign "lib.so"`) require `lin build`; `alloc`/`poke`/`peek`/`free`/`withCstr` are plain runtime symbols and also run under `lin test`. The compiler emits a **`$ORIGIN`-relative rpath** to a vendored `.so`'s directory (Linux/ELF): the produced binary and its co-located `.so` are **relocatable** — copy both together (preserving their relative layout) anywhere and the binary still finds the library at runtime without `LD_LIBRARY_PATH`, because `$ORIGIN` is resolved by the loader to wherever the binary actually lives. Vendor the `.so` next to (or at a fixed relative path from) the binary. If a relative path can't be computed the compiler falls back to an absolute rpath (robust, not relocatable). macOS `@loader_path`/`install_name` is a follow-up. See `examples/sdl/` for an end-to-end demo: two programs (`bounce.lin`, `ai_worker.lin`) drive the real SDL3 C ABI from pure Lin via `Ptr` handles, a `withCstr` title, and an `SDL_FRect` built with `pokeF32`, linking a committed headless SDL3 stub (`libs/libSDL3.so`) so they run without a display; `ai_worker.lin` also offloads a pure planning step to an `async` worker (values cross the boundary, SDL handles stay on the main thread).
+Real foreign calls (`import foreign "lib.so"`) require `lin build`; `alloc`/`poke`/`peek`/`free`/`withCstr` are plain runtime symbols and also run under `lin test`. The compiler emits a **`$ORIGIN`-relative rpath** to a vendored `.so`'s directory (Linux/ELF): the produced binary and its co-located `.so` are **relocatable** — copy both together (preserving their relative layout) anywhere and the binary still finds the library at runtime without `LD_LIBRARY_PATH`, because `$ORIGIN` is resolved by the loader to wherever the binary actually lives. Vendor the `.so` next to (or at a fixed relative path from) the binary. If a relative path can't be computed the compiler falls back to an absolute rpath (robust, not relocatable). On macOS the rpath token is `@loader_path`, and after linking the compiler rewrites the library's recorded install name to `@rpath/<leaf>` with `install_name_tool`. See `examples/sdl/` for an end-to-end demo: two programs (`bounce.lin`, `ai_worker.lin`) drive the real SDL3 C ABI from pure Lin via `Ptr` handles, a `withCstr` title, and an `SDL_FRect` built with `pokeF32`, linking a committed headless SDL3 stub (`libs/libSDL3.so`) so they run without a display; `ai_worker.lin` also offloads a pure planning step to an `async` worker (values cross the boundary, SDL handles stay on the main thread).
 
 ```lin
 import { alloc, free, peekU32, pokeU32 } from "std/ffi"
@@ -4396,7 +4396,7 @@ val collect: (Stream<UInt8[]>) -> UInt8[] | Error      // byte overload
 val collect: <T>(Stream<T>) -> T[] | Error             // general overload
 ```
 
-Terminal. Drives a stream to completion on the calling thread. `collect` is **overloaded on the receiver's element type** (the overload is chosen statically, ADR-074):
+Terminal. Drives a stream to completion on the calling thread. `collect` is **overloaded on the receiver's element type** (the overload is chosen statically, ADR-014):
 
 - **`Stream<UInt8[]>`** (a byte stream: `readStream`, `chunks`, `gzip`, `tcpStream`, ...) concatenates every chunk into one `UInt8[]` buffer.
 - **any other `Stream<T>`** (`lines`, `map`, `filter`, ...) gathers the items, in order, into a `T[]`.
@@ -4947,10 +4947,10 @@ not capture `var`). A fault inside the thunk is isolated and surfaces as an `Err
 ### timeout
 
 ```txt
-val timeout: <T>(Promise<T>, Int32) -> Promise<T>
+val timeout: <T>(Promise<T>, Int32) -> Promise<T | Null>
 ```
 
-Returns a promise that adds a millisecond timeout to `promise`. If `promise` does not resolve within `ms` milliseconds, awaiting the result yields `Null` (timed out); otherwise it passes the original value through.
+Returns a promise that adds a millisecond timeout to `promise`. If `promise` does not resolve within `ms` milliseconds, awaiting the result yields `Null` (timed out), so its type is `T | Null | Error` and `await(timeout(p, ms)) ?? default` is accepted; otherwise it passes the original value through.
 
 ---
 
@@ -5737,6 +5737,19 @@ In `--reporter json` mode the same information rides on the `file` record's `mes
 (`test binary exceeded the timeout during test "<name>"`). Consumers that ignore unknown `event`
 values are unaffected by the `start` record, so the schema version is unchanged.
 
+**Runtime faults and crashes.** Each test body runs inside a fault boundary (the same one
+`async` thunks use). A runtime fault in a body (array index out of bounds, division by zero, a
+non-exhaustive `match`, ...) fails only that test: it is reported with its name and the fault
+message as `runtime fault: <message>`, and the remaining tests still run. If the test binary is
+killed by a signal (a segfault, an abort), `lin test` reports it, naming the signal and, from the
+last `start` marker, the test that was running:
+
+```txt
+FAIL  crash.test.lin  (0.04s)
+  --- stderr ---
+  crashed: segmentation fault (signal 11) during test "parses nested input"
+```
+
 **Running a subset by name.** Pass `--filter-test "<name>"` (repeatable) to run only the named
 test(s) within the matched files; every other test is *skipped* — its body is never evaluated
 (so no side effects, and no `withFixture` setup/teardown) and it emits no record. A skipped test
@@ -5921,7 +5934,7 @@ The value types:
 | `Weekday` | `0 \| 1 \| … \| 6` | Day of week, 0=Sunday..6=Saturday — a numeric literal union |
 | `OffsetDateTime` | `DateTime & { offsetMinutes }` | A DateTime at a fixed UTC offset — java.time OffsetDateTime |
 
-`DateTime` is the record intersection `Date & Time` (see ADR-061), so by structural width-subtyping
+`DateTime` is the record intersection `Date & Time` (see ADR-013), so by structural width-subtyping
 every `DateTime` is *also* a `Date` and a `Time` — you can pass one straight to any `Date`/`Time`
 function (and an `OffsetDateTime` is likewise structurally a `DateTime`). The record fields are
 `Int64` and `year` may be negative (astronomical numbering; no year-0 gap). `weekday` returns the

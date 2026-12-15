@@ -1096,7 +1096,7 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
     for (path, imp_module) in &imported {
         // Build the export view via ModuleSignature (the same path lin-compile uses) so that an
-        // OVERLOADED export name (e.g. a 2-arg and 3-arg `range`, ADR-074) is handled correctly:
+        // OVERLOADED export name (e.g. a 2-arg and 3-arg `range`, ADR-014) is handled correctly:
         // `exports` carries the PRIMARY (first) overload — not a last-wins HashMap collision that
         // would otherwise leave the call site resolving against the wrong arm — and the full member
         // set is fed into `import_overloads` so arity-based selection works in this lightweight
@@ -1539,7 +1539,7 @@ fn pre_resolve_imports_in(
             checker.seed_foreign_decls(cache.values().flat_map(|m| m.decls.iter()));
             checker.import_types = import_type_map;
             checker.import_type_decls = import_type_decls;
-            // Trusted stdlib modules legitimately reference `lin_*` intrinsics (ADR-060); allow
+            // Trusted stdlib modules legitimately reference `lin_*` intrinsics (ADR-032); allow
             // them here so resolving an imported `std/...` dependency doesn't spuriously error.
             let is_stdlib = stdlib_source(spelling.as_str()).is_some();
             checker.lenient_json = is_stdlib;
@@ -2802,7 +2802,7 @@ fn collect_scope_bindings(
     let mut out = Vec::new();
     let off = offset as u32;
     // Top-level statements form the outermost scope: every top-level binding is in scope for the
-    // whole module (Lin top-level `val`/fns are mutually visible — ADR-012 forward-decl), so we
+    // whole module (Lin top-level `val`/fns are mutually visible — ADR-024 forward-decl), so we
     // don't gate them on textual order.
     for stmt in &module.statements {
         collect_bindings_from_stmt(stmt, off, &mut out);
@@ -3137,7 +3137,7 @@ fn stdlib_dot_completion_items_with<'a>(
         if !applies {
             continue;
         }
-        // Overloads (ADR-074) export the same name more than once (`run(Suite)` / `run(Suite[])`);
+        // Overloads (ADR-014) export the same name more than once (`run(Suite)` / `run(Suite[])`);
         // offer it once per module — the first arm that fits the receiver. The import edit is
         // per-name anyway. (Same-named exports of DIFFERENT modules are left as they were.)
         if !seen.insert((cand.module.as_str(), cand.name.as_str())) {
@@ -3209,7 +3209,7 @@ fn stdlib_identifier_completion_items<'a>(
         if !cand.name.starts_with(prefix) || already.contains(&cand.name) {
             continue;
         }
-        // Overloads (ADR-074) export the same name more than once; offer it a single time.
+        // Overloads (ADR-014) export the same name more than once; offer it a single time.
         if !seen.insert(cand.name.as_str()) {
             continue;
         }
@@ -3460,11 +3460,11 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
 
     let mut checker = Checker::new();
     // Same declaration identity as lin-compile (a stdlib module's tag is the hash of its `std/...`
-    // path), so same-named types from different modules stay distinct (ADR-132).
+    // path), so same-named types from different modules stay distinct (ADR-040).
     checker.set_module_tag_avoiding(Type::module_tag_for(module_id), cache.values().map(|m| m.generic_tv_base));
     checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
     checker.import_types = import_type_map;
-    // Trusted stdlib: it legitimately references `lin_*` intrinsics and forwards Json (ADR-060).
+    // Trusted stdlib: it legitimately references `lin_*` intrinsics and forwards Json (ADR-032).
     checker.lenient_json = true;
     checker.allow_intrinsics = true;
     match checker.check_module(&ast) {
@@ -5995,7 +5995,7 @@ fn resolve_owner(module: &lin_parse::ast::Module, name: &str, at: usize) -> Call
 ///      isn't imported) the DECLARED signature(s) of what `resolve_owner` says the name is: an
 ///      imported stdlib/userland export, or — for an unbound name — every stdlib export of that
 ///      name, narrowed by the receiver type when it is known.
-/// Several candidates (an ADR-074 overload set, or same-named exports of different stdlib modules)
+/// Several candidates (an ADR-014 overload set, or same-named exports of different stdlib modules)
 /// yield one `SignatureInformation` each; the active one is the member the checker resolved when
 /// known, else the best match for the receiver type / argument count (`best_overload`).
 ///
@@ -6376,7 +6376,7 @@ fn callee_param_names(module: &lin_parse::ast::Module, callee_name: &str) -> Opt
 }
 
 /// Parameter names of EVERY top-level `val`/`var` function binding named `callee_name` in `module`,
-/// in declaration order (overloads declare the same name more than once, ADR-074).
+/// in declaration order (overloads declare the same name more than once, ADR-014).
 fn function_param_names(module: &lin_parse::ast::Module, callee_name: &str) -> Vec<Vec<String>> {
     use lin_parse::ast::Expr as E;
     let mut out = Vec::new();
@@ -6578,7 +6578,7 @@ fn call_args_contain(source: &str, open: usize, offset: usize) -> Option<usize> 
 }
 
 /// CHAR offset of the receiver's last character for a method name starting at CHAR offset
-/// `method_start`: back over whitespace (dot-chains may break lines, ADR-005) to the `.`, then back
+/// `method_start`: back over whitespace (dot-chains may break lines, ADR-001) to the `.`, then back
 /// over whitespace again. `None` when no `.` precedes the name.
 fn receiver_end_before(source: &str, method_start: usize) -> Option<usize> {
     let bytes = source.as_bytes();
@@ -8084,7 +8084,7 @@ fn whole_word_spans(source: &str, name: &str) -> Vec<lin_common::Span> {
 /// file and keeps only `TokenKind::Ident` spans, so matches inside COMMENTS and STRING LITERALS are
 /// excluded (the lexer emits those as `Comment`/`StringLit`, never `Ident`). Identifiers inside
 /// `${...}` string interpolations ARE real uses and are collected by recursing into the
-/// interpolation's sub-token-stream (ADR-004). It does NOT do scope resolution, so a same-named
+/// interpolation's sub-token-stream (COMPILER.md § String interpolation token). It does NOT do scope resolution, so a same-named
 /// local that shadows the symbol is still matched — callers that need shadow-safety must guard with
 /// `file_rebinds_name` first.
 fn identifier_token_spans(source: &str, name: &str) -> Vec<lin_common::Span> {
@@ -12702,7 +12702,7 @@ export val thingCount = 7
         );
     }
 
-    /// An overloaded export (`toInt32` has a Float64 and an Int64 arm, ADR-074) is one list entry.
+    /// An overloaded export (`toInt32` has a Float64 and an Int64 arm, ADR-014) is one list entry.
     #[test]
     fn identifier_position_offers_an_overloaded_name_once() {
         let uri = Url::parse("file:///w/a.lin").unwrap();

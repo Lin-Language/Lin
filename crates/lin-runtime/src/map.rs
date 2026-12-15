@@ -1,5 +1,5 @@
 //! `LinMap` — the runtime backing for the typed index-signature object type `{ K: V }`
-//! (ADR-055 + numeric-key extension). A hashed dictionary giving O(1) average
+//! (ADR-026 + numeric-key extension). A hashed dictionary giving O(1) average
 //! lookup/insert, in contrast to `LinObject`'s O(n) association-list scan.
 //!
 //! Two key kinds are supported, selected by `LinMap::key_kind`:
@@ -1428,7 +1428,7 @@ unsafe fn tagged_map_key(key: *const TaggedVal) -> Option<Result<i64, *mut LinSt
     }
 }
 
-/// Look up a BOXED key whose static type is a generic `K` (ADR-090): the type-erased body of a
+/// Look up a BOXED key whose static type is a generic `K` (ADR-026): the type-erased body of a
 /// `<K, V>(m: { K: V })` generic cannot know at compile time whether the map is String- or
 /// Int-keyed, so dispatch on the key's runtime tag. Returns a borrowed pointer, or null if absent or
 /// the key kind does not match the map's.
@@ -1443,7 +1443,7 @@ pub unsafe extern "C" fn lin_map_get_tagged_key(map: *const LinMap, key: *const 
     }
 }
 
-/// Insert / overwrite with a BOXED generic key (ADR-090; the set twin of `lin_map_get_tagged_key`).
+/// Insert / overwrite with a BOXED generic key (ADR-026; the set twin of `lin_map_get_tagged_key`).
 /// A type-erased `var m: { K: V } = {}` is allocated String-keyed; while it is still EMPTY (no
 /// entries and no backing storage yet) it is re-committed to the kind of the first key stored, so an
 /// int-keyed `fromEntries` builds a real Int map (and a String key re-commits an empty Int / Dense
@@ -1482,7 +1482,7 @@ pub unsafe extern "C-unwind" fn lin_map_set_tagged_key(map: *mut LinMap, key: *c
         }
         // Not a String / integer key (Null, Bool, Float, …). A declared map key type must be
         // String, an integer, or a string-literal union (resolve.rs), and when a generic `K` is
-        // bound from a non-map argument the checker applies the same rule at the call (ADR-090,
+        // bound from a non-map argument the checker applies the same rule at the call (ADR-026,
         // `{}` fallback in `infer_call`). A dynamic `AnyVal` value can still carry any tag at
         // runtime, so this is a fault rather than a silent drop.
         None => crate::fault::runtime_fault("map key must be a String or an integer"),
@@ -2172,7 +2172,7 @@ unsafe fn check_merge_key_kinds(dst: *const LinMap, src: *const LinMap) {
 }
 
 /// Copy one entry (identified by its raw order-array key bits) from `src` into `dst`,
-/// reconciling the two maps' KEY KINDS (ADR-092). The checker types every merge, but a source
+/// reconciling the two maps' KEY KINDS (ADR-027). The checker types every merge, but a source
 /// that is statically a generic `T` / `AnyVal` can be a map of the other key kind at runtime:
 /// - same kind: copied verbatim;
 /// - int-keyed `src` → String-keyed `dst`: the integer key becomes its decimal string (signed or
@@ -2343,7 +2343,7 @@ mod tests {
         }
     }
 
-    /// ADR-092: a String-keyed source merged into an int-keyed map is a RUNTIME FAULT (an Error
+    /// ADR-027: a String-keyed source merged into an int-keyed map is a RUNTIME FAULT (an Error
     /// at an async boundary — never `process::exit` there, never a silent key conversion that
     /// could wrap `"18446744073709551615"` to -1 or drop a key out of the destination's range).
     #[test]
@@ -2365,7 +2365,7 @@ mod tests {
         }
     }
 
-    /// ADR-092: an int-keyed source merged into a String-keyed map converts each key to its
+    /// ADR-027: an int-keyed source merged into a String-keyed map converts each key to its
     /// decimal string — unsigned when the source map is unsigned-keyed.
     #[test]
     fn merge_int_keys_into_string_map_stringifies() {
@@ -2520,7 +2520,7 @@ mod tests {
 
     #[test]
     fn test_tagged_key_set_recommits_empty_map_and_reads_back() {
-        // ADR-090: a type-erased `{ K: V }` map is allocated String-keyed; the first int key
+        // ADR-026: a type-erased `{ K: V }` map is allocated String-keyed; the first int key
         // re-commits it (empty, no storage) to an Int map, and the tagged-key read finds it.
         unsafe {
             let m = lin_map_alloc(0, KEY_KIND_STRING);

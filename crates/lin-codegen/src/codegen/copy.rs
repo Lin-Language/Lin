@@ -1,4 +1,4 @@
-//! By-value records and sums (`Repr::Copy`, `lin_ir::copy`, ADR-147).
+//! By-value records and sums (`Repr::Copy`, `lin_ir::copy`, PERFORMANCE.md § Copy records).
 //!
 //! A `Repr::Copy` temp is a pointer to storage in the function's entry block shaped like the packed
 //! object (header, then payload), so a field read or tag test is the packed one. The storage is

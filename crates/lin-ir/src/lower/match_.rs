@@ -315,7 +315,7 @@ pub(crate) fn lower_short_circuit(
 //
 // SOUNDNESS: this is sound IFF the scrutinee really is such a closed concrete
 // union. For `Json`/`TypeVar`/any-typevar/open-or-non-object unions, the full
-// `MatchesSchema` is mandatory (ADR-036 narrowing depends on it). When in doubt
+// `MatchesSchema` is mandatory (ADR-029 narrowing depends on it). When in doubt
 // we return `None` and the caller emits the existing `MatchesSchema`.
 // -------------------------------------------------------------------------
 
@@ -534,7 +534,7 @@ pub(crate) fn emit_discriminator(
             let sum_view = if crate::repr::sum_type_eligible(scrut_ty) {
                 Some(scrut_ty.clone())
             } else if scrut_is_raw_ns {
-                // ADR-099: a raw `S | Null` scrutinee — codegen null-guards the tag compare.
+                // PERFORMANCE.md § Nullable sums: a raw `S | Null` scrutinee — codegen null-guards the tag compare.
                 crate::repr::nullable_sum(scrut_ty)
             } else {
                 None
@@ -712,7 +712,7 @@ fn scrutinee_needs_boxing(scrut_ty: &Type, arms: &[TypedMatchArm]) -> bool {
 }
 
 /// The type a sum object LITERAL is built against when it flows into `result_type`: the sum itself,
-/// or `S` for an ADR-099 `S | Null` result (the literal is a non-null node).
+/// or `S` for an PERFORMANCE.md § Nullable sums `S | Null` result (the literal is a non-null node).
 pub(crate) fn sum_literal_target(result_type: &Type) -> Option<Type> {
     if crate::repr::sum_type_eligible(result_type) {
         Some(result_type.clone())
@@ -721,7 +721,7 @@ pub(crate) fn sum_literal_target(result_type: &Type) -> Option<Type> {
     }
 }
 
-/// ADR-099: whether a match arm over a raw `S | Null` scrutinee is served without boxing it — a
+/// PERFORMANCE.md § Nullable sums: whether a match arm over a raw `S | Null` scrutinee is served without boxing it — a
 /// catch-all, an `is Null` pointer test, or an `is Variant` with a sound tag discriminator.
 fn ns_arm_is_raw(pattern: &TypedMatchPattern, scrut_ty: &Type) -> bool {
     match pattern {
@@ -805,7 +805,7 @@ pub(crate) fn lower_match(
     let scrutinee = widened.as_ref().unwrap_or(scrutinee);
     let scrut_ty = scrutinee.ty();
     let raw_scrut = lower_expr(scrutinee, builder, ctx);
-    // ADR-099: a `S | Null` scrutinee is a raw nullable `*SumNode`. Variant arms test the inline
+    // PERFORMANCE.md § Nullable sums: a `S | Null` scrutinee is a raw nullable `*SumNode`. Variant arms test the inline
     // tag (null-guarded `SumTagEq`) and `is Null` is a pointer test, so it is NOT boxed when every
     // arm is one of those (or a catch-all). Otherwise it is boxed (a fresh +1 materialized map or
     // the null box) and the arms run the boxed tests.
@@ -881,7 +881,7 @@ pub(crate) fn lower_match(
     // (same scheme as `lower_if`); otherwise a read after the match sees an arm-local temp.
     let pre_slots = builder.plain_var_slot_snapshot(ctx);
     let mut arm_branches: Vec<(Vec<(usize, Temp)>, Option<BlockId>)> = Vec::new();
-    // ADR-099: when the result is `S | Null`, or a boxed union that some arm reaches from a
+    // PERFORMANCE.md § Nullable sums: when the result is `S | Null`, or a boxed union that some arm reaches from a
     // `*SumNode` / `S | Null` (a fresh materialized box), every arm goes through
     // `coerce_if_branch` (as `lower_if` does) so each yields an independent +1 the merge owns.
     // A plain sum result (`S`) likewise: an arm that builds a fresh node and an arm that
@@ -1164,7 +1164,7 @@ pub(crate) fn lower_match_pattern(
         // never matched). Bindings always match; the value is bound in lower_match_bindings.
         TypedMatchPattern::Is(TypedPattern::Binding(..))
         | TypedMatchPattern::Is(TypedPattern::Wildcard(..)) => PatternTest::Always,
-        // ADR-099: `is Null` on a raw `S | Null` scrutinee is a pointer-null test.
+        // PERFORMANCE.md § Nullable sums: `is Null` on a raw `S | Null` scrutinee is a pointer-null test.
         TypedMatchPattern::Is(TypedPattern::TypeCheck(Type::Null, _) | TypedPattern::TypeCheckDeep(Type::Null, _, _))
             if is_nullable_sum(scrut_ty) && builder.temp_types.get(&scrut).is_some_and(is_nullable_sum) =>
         {
@@ -1194,9 +1194,9 @@ pub(crate) fn lower_match_pattern(
         }
         // `is <Named>` where the name resolves to a non-empty object shape (a user object-type
         // alias like `Person`): a bare tag check (or the mere field-presence the earlier rule
-        // folded into ADR-036 checked) matches
+        // folded into ADR-029 checked) matches
         // objects with the WRONG field types, which is unsound once the arm narrows the binding.
-        // Deep-validate field types recursively via the `fromJson` structural walker (ADR-036).
+        // Deep-validate field types recursively via the `fromJson` structural walker (ADR-029).
         // `scrut` is the already-boxed scrutinee; `MatchesSchema` borrows it (no ownership change).
         TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
             // FAST PATH: when the scrutinee's static type is a closed concrete union
@@ -1252,7 +1252,7 @@ pub(crate) fn lower_match_pattern(
     }
 }
 
-/// ADR-128: `is L` where `L` is (or is a union containing) a string/integer LITERAL type tests by
+/// ADR-010: `is L` where `L` is (or is a union containing) a string/integer LITERAL type tests by
 /// VALUE — a literal type has no runtime tag of its own (`"r"` is a `String`, `3` an `Int32`), so
 /// the bare `IsType` tag check would accept every string / integer. Each literal member becomes a
 /// literal-pattern equality test and every other member a plain `is T` test; the results are
@@ -1435,7 +1435,7 @@ pub(crate) fn lower_object_pattern_test(
     let json_ty = Type::TypeVar(u32::MAX);
     let actual_scrut = {
         let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(json_ty.clone());
-        // ADR-099: a raw `S | Null` node too (a null node materialises to the null box, which no
+        // PERFORMANCE.md § Nullable sums: a raw `S | Null` node too (a null node materialises to the null box, which no
         // object pattern matches).
         if crate::repr::sum_type_eligible(&scrut_ty) || is_nullable_sum(&scrut_ty) {
             let materialized = builder.alloc_temp(json_ty.clone());
@@ -1747,7 +1747,7 @@ pub(crate) fn lower_typed_pattern_bindings(
             // `...rest` binds a new object with all fields except the matched ones.
             if let Some(rest_slot) = rest {
                 let rest_ty = Type::TypeVar(u32::MAX);
-                // A raw sum node (`S`, or ADR-099's raw `S | Null`) is a `*SumNode`, not a box or a
+                // A raw sum node (`S`, or a raw `S | Null`, PERFORMANCE.md § Nullable sums) is a `*SumNode`, not a box or a
                 // map: `ObjectRest` would read it as a `TaggedVal`. Materialise it to a boxed map first,
                 // as `lower_object_pattern_test` does for the arm's test.
                 let (src, src_ty) = if crate::repr::sum_type_eligible(&scrut_ty) || is_nullable_sum(&scrut_ty) {

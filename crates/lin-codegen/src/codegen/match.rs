@@ -55,7 +55,7 @@ impl<'ctx> Codegen<'ctx> {
                 return self.builder.int_truncate_or_bit_cast(r, bool_ty, "ir_is_smap_b");
             }
         }
-        // `is <Opaque>` (ADR-132): a real runtime test on the handle's kind / tag.
+        // `is <Opaque>` (ADR-040): a real runtime test on the handle's kind / tag.
         if let Type::Opaque(..) = ty {
             return self.compile_ir_is_opaque(val, ty);
         }
@@ -187,7 +187,7 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
-    /// Box a NullableSumNode value (ADR-099: a raw `*SumNode`, or null) into a `TaggedVal*` for a
+    /// Box a NullableSumNode value (PERFORMANCE.md § Nullable sums: a raw `*SumNode`, or null) into a `TaggedVal*` for a
     /// dynamic consumer: null stays the null box (`lin_box_null` is the null pointer), a node is
     /// MATERIALIZED to a fresh `LinMap` and boxed `TAG_MAP` (the same shape `box_value` gives a
     /// non-null sum value). The result is a fresh +1 (or null); release with `lin_tagged_release`.
@@ -220,7 +220,7 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
-    /// Project a boxed / Json value (`val`, statically `from_ty`) into a NullableSumNode (ADR-099):
+    /// Project a boxed / Json value (`val`, statically `from_ty`) into a NullableSumNode (PERFORMANCE.md § Nullable sums):
     /// a null / `TAG_NULL` source becomes the null pointer, anything else goes through
     /// `sumnode_project_from_boxed` (a kept-packed `TAG_SUMNODE` is unwrapped + retained, a
     /// `TAG_MAP` is projected into a fresh node). The result is a fresh +1 node, or null.
@@ -369,7 +369,7 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// `is <ObjectType>` deep type validation (ADR-036). Emits the SAME schema descriptor the
+    /// `is <ObjectType>` deep type validation (ADR-029). Emits the SAME schema descriptor the
     /// `fromJson` path builds (`emit_from_json_descriptor`) and calls `lin_matches_schema(value,
     /// descriptor)`, which runs the `fromJson` structural walker and returns an `i8` bool (`1` iff
     /// `val` recursively conforms to `target`). `val` is a boxed `TaggedVal*`, borrowed (no
@@ -482,7 +482,7 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// ADR-099 NullableSumNode SOURCE: a raw `*SumNode` or null.
+    /// PERFORMANCE.md § Nullable sums NullableSumNode SOURCE: a raw `*SumNode` or null.
     fn conv_nullable_sum_source(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type, src_repr: &lin_ir::repr::Repr, llvm_fn: inkwell::values::FunctionValue<'ctx>) -> BasicValueEnum<'ctx> {
         let sum_ty = src_repr.nullable_sumnode_sum_ty().expect("guarded").clone();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -528,7 +528,7 @@ impl<'ctx> Codegen<'ctx> {
         return boxed;
     }
 
-    /// ADR-099 NullableSumNode TARGET from a non-NullableSumNode source.
+    /// PERFORMANCE.md § Nullable sums NullableSumNode TARGET from a non-NullableSumNode source.
     fn conv_nullable_sum_target(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type, src_repr: &lin_ir::repr::Repr, llvm_fn: inkwell::values::FunctionValue<'ctx>) -> BasicValueEnum<'ctx> {
         let to_sum = Self::nullable_sum_type(to_ty).expect("guarded");
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -1398,7 +1398,7 @@ impl<'ctx> Codegen<'ctx> {
                 "conversion table disagrees with the legacy nested-array gate: {from_ty:?} -> {to_ty:?}"
             );
         }
-        // Json/Object → typed map `{ String: T }` (ADR-055). A value reaching a map-typed context
+        // Json/Object → typed map `{ String: T }` (ADR-026). A value reaching a map-typed context
         // through the Json supertype — an empty object literal `{}`, a `Json` field read, a `Json`
         // parameter — may be a TAG_MAP (LinMap*) or TAG_RECORD (packed sealed struct). The map
         // accessors require a real `LinMap`. MATERIALIZE via `lin_to_map` which handles both.

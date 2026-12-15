@@ -1,6 +1,6 @@
 import { print } from "std/io"
 
-// A `val` function literal is checked against its function-type annotation (ADR-094).
+// A `val` function literal is checked against its function-type annotation (ADR-018).
 
 // Unannotated params take the annotated types.
 val inc: (Int32) => Int32 = (x) => x + 1

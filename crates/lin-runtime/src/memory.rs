@@ -155,7 +155,7 @@ pub unsafe extern "C" fn lin_cell_release(cell: *mut u8) {
 ///   offset 48: ptr  typed_fn `(env, T...) -> R`, valid when the signature id is non-zero
 ///
 /// The env struct is `{ u64 size, cap0, cap1, ... }` — captures at byte offset `8 + i*8`.
-/// The capture descriptor (ADR-041) is `{ u32 count, u8 kinds[count] }`: when non-null, the
+/// The capture descriptor (PERFORMANCE.md § Closure captures) is `{ u32 count, u8 kinds[count] }`: when non-null, the
 /// closure OWNS one reference per owning capture, so each is released here before the env is
 /// freed (mirroring `lin_array_release`/`lin_object_release` recursive element release). A null
 /// capture descriptor means there are no owning captures (a capture-less closure); a partial
@@ -217,7 +217,7 @@ pub(crate) unsafe fn release_captures(env_ptr: *mut u8, cap_desc: *const u8) {
             // release (reads the byte size from the struct's offset-4 header); NEVER lin_object_release
             // (that would walk the struct as a LinObject — heap-buffer-overflow, ASan-caught).
             7 => crate::sealed::lin_sealed_release_self(word),
-            // 8 SumNode: a captured `S | Null` (raw nullable `*SumNode`, ADR-099) — null-safe.
+            // 8 SumNode: a captured `S | Null` (raw nullable `*SumNode`, PERFORMANCE.md § Nullable sums) — null-safe.
             8 => crate::sumnode::lin_sumnode_release_self(word),
             // >= CAP_CELL_BASE: the env's reference on a shared captured-`var` cell (the cell's own
             // content kind, not this byte, decides how its value is dropped).

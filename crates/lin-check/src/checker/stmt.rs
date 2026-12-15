@@ -7,7 +7,7 @@ use crate::resolve::resolve_type_spanned;
 use crate::typed_ir::*;
 use crate::types::Type;
 
-/// Build the unique LLVM symbol for one member of a function overload set (ADR-074):
+/// Build the unique LLVM symbol for one member of a function overload set (ADR-014):
 /// `base$<param-type-tokens>_<slot>`. The trailing slot guarantees uniqueness regardless of the
 /// token encoder; the type tokens make IR dumps / coverage readable. `$` is not a legal Lin
 /// identifier character, so this never collides with a user-written name.
@@ -143,12 +143,12 @@ impl Checker {
                     _ => None,
                 };
 
-                // ADR-096: only a TypeVar-free WRITTEN annotation lets the monomorphizer re-widen the
+                // ADR-019: only a TypeVar-free WRITTEN annotation lets the monomorphizer re-widen the
                 // value (decided here, once, so a re-substituted body can't re-trigger it).
                 let annotated_concrete = expected.as_ref().map_or(false, |t| !t.contains_type_var());
                 let mut typed_value = match (value, binding_name) {
                     (Expr::Function { type_params, params, return_type, body, span, .. }, Some(name)) => {
-                        // ADR-094: a function literal bound to a function-TYPE annotation is
+                        // ADR-018: a function literal bound to a function-TYPE annotation is
                         // checked AGAINST it (as `var` is): unannotated params take the annotation's
                         // types, the return is checked against the annotation's, and the emitted
                         // function takes the annotation's signature (the binding's type).
@@ -184,7 +184,7 @@ impl Checker {
                             // No annotation and no allocation hint: this is the genuinely
                             // evidence-free position. A bare `[]`/`{}` here has no element/value
                             // type to fix, so require an annotation rather than inferring the
-                            // degenerate `Array(Never)` / empty-record type (ADR-058).
+                            // degenerate `Array(Never)` / empty-record type (ADR-012).
                             if let Some(kind) = empty_literal_kind(value) {
                                 return Err(Diagnostic::error(value.span(), kind.message()));
                             }
@@ -205,7 +205,7 @@ impl Checker {
 
                 // `val f: Function = <literal>`: the opaque `Function` annotation carries no
                 // signature to honour, so the binding takes the literal's own (more precise)
-                // function type — callers then call it with its real parameter types (ADR-094).
+                // function type — callers then call it with its real parameter types (ADR-018).
                 let opaque_fn_literal = matches!(
                     (value, &expected, type_ann),
                     (Expr::Function { .. }, Some(Type::Function { params: ep, ret: er, .. }), Some(ann))
@@ -254,7 +254,7 @@ impl Checker {
                             } else if let Some(t) = self.nullable_record_field_ty(&ty, &key) {
                                 t
                             } else { Type::TypeVar(u32::MAX) };
-                            // ADR-095: a recursive record's `Named | Null` field is unrolled one level
+                            // PERFORMANCE.md § Nullable records: a recursive record's `Named | Null` field is unrolled one level
                             // at the read, exactly as `n["next"]` is (#538).
                             let field_ty = self.unroll_named_nullable_record(field_ty);
                             let slot = match &f.pattern {
@@ -323,7 +323,7 @@ impl Checker {
                                 // rest slice) keep their type.
                                 self.unroll_named_record_elem(elem_ty_inner.clone())
                             };
-                            // ADR-095: a recursive record's `Named | Null` element is unrolled one level, as `xs[0]` is (#563).
+                            // PERFORMANCE.md § Nullable records: a recursive record's `Named | Null` element is unrolled one level, as `xs[0]` is (#563).
                             let pos_ty = self.unroll_named_nullable_record(pos_ty);
                             let slot = match elem {
                                 lin_parse::ast::Pattern::Ident(name, name_span) => {
@@ -376,7 +376,7 @@ impl Checker {
                     _ => None,
                 };
 
-                // ADR-074: give each member of a function overload set a unique LLVM symbol.
+                // ADR-014: give each member of a function overload set a unique LLVM symbol.
                 // Calls dispatch via slot→FuncId, so only the emitted *symbol* (the
                 // `TypedExpr::Function.name`) must be unique; the `TypedStmt::Val.name` — used for
                 // cross-module exports and DWARF — stays the source name.
@@ -425,14 +425,14 @@ impl Checker {
                         if let Some(h) = help { d.with_help(h) } else { d }
                     })?;
 
-                // ADR-096: only a TypeVar-free WRITTEN annotation lets the monomorphizer re-widen the
+                // ADR-019: only a TypeVar-free WRITTEN annotation lets the monomorphizer re-widen the
                 // value (decided here, once, so a re-substituted body can't re-trigger it).
                 let annotated_concrete = expected.as_ref().map_or(false, |t| !t.contains_type_var());
                 let typed_value = if let Some(ref expected_ty) = expected {
                     self.check_expr(value, expected_ty)?
                 } else {
                     // Evidence-free empty `[]`/`{}` with no annotation: require an annotation
-                    // rather than inferring the degenerate element/value type (ADR-058).
+                    // rather than inferring the degenerate element/value type (ADR-012).
                     if let Some(kind) = empty_literal_kind(value) {
                         return Err(Diagnostic::error(value.span(), kind.message()));
                     }
@@ -510,7 +510,7 @@ impl Checker {
                     let local_name = binding.alias.as_ref().unwrap_or(&binding.name);
                     // Use pre-resolved type if available, else fall back to TypeVar.
                     let key = (path.clone(), binding.name.clone());
-                    // ADR-074 cross-module: an imported name backed by an overload set is registered
+                    // ADR-014 cross-module: an imported name backed by an overload set is registered
                     // as an overload set locally (one slot per member), so the ordinary call-site
                     // resolution selects among them. Each member carries the exporting module's exact
                     // mangled symbol so lowering emits the right `Named` target.
@@ -573,7 +573,7 @@ impl Checker {
                         .get(&(path.clone(), binding.name.clone()))
                         .cloned()
                         .unwrap_or_else(|| self.env.fresh_type_var());
-                    // ADR-074 cross-module merge: if another import already bound this name to a
+                    // ADR-014 cross-module merge: if another import already bound this name to a
                     // function in scope, treat this import as an additional overload rather than
                     // shadowing the previous binding. Same-named imports from different modules
                     // form an overload set exactly like same-module overloads do.
@@ -598,7 +598,7 @@ impl Checker {
                         self.std_push_slots.insert(slot);
                     }
                     // Record this binding's origin so a later `replace <local_name> = ...`
-                    // (ADR-046) can resolve the imported export it targets.
+                    // (ADR-036) can resolve the imported export it targets.
                     self.import_origins.insert(
                         local_name.clone(),
                         (path.clone(), binding.name.clone()),
@@ -645,7 +645,7 @@ impl Checker {
                 })
             }
             Stmt::Replace { name, value, span } => {
-                // Test-only mock (ADR-046). Resolve which imported export this targets, check the
+                // Test-only mock (ADR-036). Resolve which imported export this targets, check the
                 // body against the export's real signature, and record it as a symbol override.
                 // Produces NO runtime statement itself — lowering reads `TypedModule::replacements`
                 // and emits the body under the export's canonical symbol (suppressing the original).
@@ -655,7 +655,7 @@ impl Checker {
                     return Err(Diagnostic::error(
                         *span,
                         format!(
-                            "`replace {0}` must target an imported binding; `{0}` is not imported in this file. Add `import {{ {0} }} from \"...\"` first (ADR-046).",
+                            "`replace {0}` must target an imported binding; `{0}` is not imported in this file. Add `import {{ {0} }} from \"...\"` first (ADR-036).",
                             name
                         ),
                     ));
@@ -671,7 +671,7 @@ impl Checker {
                         return Err(Diagnostic::error(
                             *span,
                             format!(
-                                "`replace {}` targets a compiler intrinsic, which cannot be mocked (it is not a linkable symbol). Mock the stdlib wrapper that calls it instead (ADR-046).",
+                                "`replace {}` targets a compiler intrinsic, which cannot be mocked (it is not a linkable symbol). Mock the stdlib wrapper that calls it instead (ADR-036).",
                                 name
                             ),
                         ));
@@ -687,13 +687,13 @@ impl Checker {
                     return Err(Diagnostic::error(
                         *span,
                         format!(
-                            "`{}` from `{}` is lowered inline by the compiler and cannot be mocked with `replace` (ADR-046).",
+                            "`{}` from `{}` is lowered inline by the compiler and cannot be mocked with `replace` (ADR-036).",
                             export_name, module_path
                         ),
                     ));
                 }
 
-                // An overloaded export (ADR-074) is one symbol per member; the mock is checked against
+                // An overloaded export (ADR-014) is one symbol per member; the mock is checked against
                 // and emitted under EVERY member symbol so a call resolving to any overload reaches it.
                 // A plain export is the single target `(declared type, canonical symbol)`.
                 let module_key: String = lin_common::mangle_module_key(&module_path);
@@ -730,7 +730,7 @@ impl Checker {
                                 return Err(Diagnostic::error(
                                     *span,
                                     format!(
-                                        "`replace {}` body has type `{}`, which does not match the declared type `{}` (ADR-046).",
+                                        "`replace {}` body has type `{}`, which does not match the declared type `{}` (ADR-036).",
                                         name, actual, ty
                                     ),
                                 ));
@@ -783,13 +783,13 @@ impl Checker {
     }
 }
 
-/// std/array's keyed sort, whose key function's return type must be orderable (ADR-127).
+/// std/array's keyed sort, whose key function's return type must be orderable (ADR-031).
 fn is_sort_key_checked(path: &str, export: &str) -> bool {
     path == "std/array" && export == "sortBy"
 }
 
 /// std/object's read-only introspection wrappers, which alone accept a record / `AnyVal` object
-/// into their generic `{ K: V }` param (ADR-090).
+/// into their generic `{ K: V }` param (ADR-026).
 fn is_object_map_reader(path: &str, export: &str) -> bool {
     path == "std/object" && matches!(export, "keys" | "values" | "entries")
 }

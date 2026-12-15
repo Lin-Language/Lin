@@ -9,7 +9,7 @@ use crate::types::Type;
 use crate::env::TypeDecl;
 
 /// Whether a lambda body's tail can yield a bare string/int literal that needs an expected
-/// literal type to keep it (ADR-128): a literal, an `if`/`match` (a branch may be one), a block
+/// literal type to keep it (ADR-010): a literal, an `if`/`match` (a branch may be one), a block
 /// ending in one, an array literal holding one, or the fallback of `??`. Anything else infers the
 /// same type either way, so the speculative check against the expected return is skipped.
 fn literal_tail_candidate(body: &Expr) -> bool {
@@ -145,7 +145,7 @@ impl Checker {
 
     /// The TAIL expression a function body evaluates to: the body itself, or a `Block`'s final
     /// expression. Used by the body-dispatch to detect a generic-call tail so the expected return
-    /// type can drive its inference (ADR-085).
+    /// type can drive its inference (ADR-017).
     fn body_tail_expr(body: &lin_parse::ast::Expr) -> Option<&lin_parse::ast::Expr> {
         use lin_parse::ast::Expr;
         match body {
@@ -157,7 +157,7 @@ impl Checker {
     /// Whether a caller-supplied `expected_ret` (for a lambda WITHOUT a written return annotation)
     /// is concrete and structured enough that checking the body against it bidirectionally CHANGES
     /// the body's inferred type — the expected-result-type-driven propagation into a lambda body
-    /// (ADR-085). Restricted to a TUPLE (`FixedArray`) shape with NO remaining generic type var:
+    /// (ADR-017). Restricted to a TUPLE (`FixedArray`) shape with NO remaining generic type var:
     /// that is precisely the case the bottom-up path mis-infers (a 2+-element array literal unions
     /// to `(A|B)[]` instead of forming a tuple), and it covers the nested-tuple-into-`fromEntries`
     /// chain (`.map(stop => [stop, v])`). An ARRAY of tuples is included for the same reason, so a
@@ -222,14 +222,14 @@ impl Checker {
     }
 
     /// Resolve a parameter/return type annotation, lowering every `Number` occurrence to a FRESH
-    /// numerically-constrained quantified generic TypeVar (ADR-014, reversed). `Number` is sugar for
+    /// numerically-constrained quantified generic TypeVar (ADR-008, reversed). `Number` is sugar for
     /// an implicit `<T: numeric>`: the body type-checks because the bound guarantees a numeric family
     /// (arithmetic on the var is permitted in `infer_binary_op`), and monomorphization specializes the
     /// var per call site to the concrete family — native unboxed ops, zero runtime cost. Each `Number`
     /// (even nested, e.g. `Number[]` or `(Number) => Number`) mints its OWN id, so independent numeric
     /// params don't get tied together. A non-`Number` annotation resolves exactly as before.
     /// True for an annotation that is exactly the bare name `Number`. A `Number` RETURN annotation
-    /// is special-cased (ADR-014, reversed): unlike a `Number` PARAMETER (which mints a fresh bound
+    /// is special-cased (ADR-008, reversed): unlike a `Number` PARAMETER (which mints a fresh bound
     /// var the call site pins from the argument), a `Number` return can't be pinned from arguments,
     /// so it would be an un-inferrable free var. Instead the function's actual return is taken from
     /// the BODY's (already numeric, bound-guaranteed) type, and we only check the body is numeric.
@@ -367,7 +367,7 @@ impl Checker {
                         // AnyVal is the correct static type for a field destructured from a dynamic record.
                         Type::TypeVar(u32::MAX)
                     };
-                    // ADR-095: a recursive record's `Named | Null` field is unrolled one level at the
+                    // PERFORMANCE.md § Nullable records: a recursive record's `Named | Null` field is unrolled one level at the
                     // read, exactly as `n["next"]` is (#538).
                     let field_ty = self.unroll_named_nullable_record(field_ty);
                     let fslot = match &f.pattern {
@@ -418,7 +418,7 @@ impl Checker {
                 let mut typed_elements = Vec::new();
                 let mut nested: Vec<(usize, Pattern, Type)> = Vec::new();
                 for (i, elem) in elements.iter().enumerate() {
-                    // Read like `xs[i]`: a recursive record's element is unrolled one level (ADR-095), a
+                    // Read like `xs[i]`: a recursive record's element is unrolled one level (PERFORMANCE.md § Nullable records), a
                     // `Named | Null` one (#563) and a bare `Named` one (#569); the rest slice below keeps
                     // the array's element type.
                     let et = self.unroll_named_record_elem(self.unroll_named_nullable_record(elem_ty_at(i)));
@@ -470,7 +470,7 @@ impl Checker {
         body: &Expr,
         span: Span,
         fn_name: Option<&str>,
-        // ADR-094: the signature (param types, return type) of the function-TYPE annotation of the
+        // ADR-018: the signature (param types, return type) of the function-TYPE annotation of the
         // `val` this literal is bound to. When present the literal is checked AGAINST it: the
         // emitted function takes exactly this signature (the binding's type, which every caller
         // uses), and any difference in the literal's own annotated types is bridged at the function
@@ -518,7 +518,7 @@ impl Checker {
 
         for (i, param) in params.iter().enumerate() {
             let sig_param: Option<&Type> = sig_params.get(i);
-            // ADR-094: the ABI type of this parameter when it must differ from the literal's own
+            // ADR-018: the ABI type of this parameter when it must differ from the literal's own
             // declared type (set below; `None` = the parameter IS the ABI slot).
             let mut abi_ty: Option<Type> = None;
             let ty = if let Some(ref type_ann) = param.type_ann {
@@ -614,7 +614,7 @@ impl Checker {
                 self.param_def_span_types.push((ns, ty.clone()));
             }
             if let Some(abi) = abi_ty {
-                // ADR-094 entry coercion: the emitted function's parameter has the ANNOTATED type
+                // ADR-018 entry coercion: the emitted function's parameter has the ANNOTATED type
                 // (so callers and the function agree); a leading `val` binds the literal's own
                 // (wider) parameter from it through the ordinary slot-store coercion.
                 let abi_slot = self.env.define(format!("__abi{}", i), abi.clone(), false);
@@ -638,12 +638,12 @@ impl Checker {
 
             // For destructuring patterns, emit synthetic Destructure/ArrayDestructure stmts into
             // the body preamble. Shares the `val`-destructuring code path (bind_destructure_param),
-            // which also runs the inner-scope shadowing check (ADR-078) on each bound name.
+            // which also runs the inner-scope shadowing check (ADR-016) on each bound name.
             let param_slot = slot;
             self.bind_destructure_param(&param.pattern, param_slot, &ty, span, &mut param_destr_stmts)?;
         }
 
-        // ADR-094: a literal with FEWER parameters than its annotation (arity-width subtyping, as
+        // ADR-018: a literal with FEWER parameters than its annotation (arity-width subtyping, as
         // for `var`): callers still pass every annotated argument, so the emitted function gains
         // trailing unused parameters of the annotated types.
         if expected_sig.is_some() && params.len() < sig_params.len() {
@@ -679,7 +679,7 @@ impl Checker {
 
         // Resolve the declared return type up front so the body can be CHECKED against it
         // (bidirectional), pushing the expected type into the body. Needed for singleton
-        // string-literal refinement (ADR-034) — see infer_function_with_hints for the rationale.
+        // string-literal refinement (ADR-010) — see infer_function_with_hints for the rationale.
         // A bare `Number` RETURN is treated as un-annotated (the body's numeric type flows through);
         // we record `number_return` so the post-check can require the body to be numeric.
         let number_return = return_type.as_ref().is_some_and(|rt| Self::is_bare_number(rt));
@@ -687,7 +687,7 @@ impl Checker {
             Some(rt) if !Self::is_bare_number(rt) => {
                 Some(self.resolve_type_with_number(rt).map_err(|e| Diagnostic::error(span, e))?)
             }
-            // ADR-094: no written return type, but the binding's annotation fixes a concrete one —
+            // ADR-018: no written return type, but the binding's annotation fixes a concrete one —
             // check the body against it (so literals adopt its width, string-literal singletons
             // refine, etc.) exactly as if it had been written on the literal.
             _ => match sig_ret {
@@ -698,7 +698,7 @@ impl Checker {
         // CHECK the body bidirectionally against the declared return type when that type is
         // structured (an object/named/union, or one mentioning a `StrLit` singleton). This pushes
         // the expected type into `if`/`match` arms (see `check_branch_against`), which:
-        //   - refines object/string literals against the declared shape (ADR-034), and
+        //   - refines object/string literals against the declared shape (ADR-010), and
         //   - lets one arm yield a `Json` value while another yields a concrete object literal,
         //     each checked against the declared return — fixing the match-arm-union-vs-declared-
         //     object bug (previously the arms were inferred independently, unioned into
@@ -841,7 +841,7 @@ impl Checker {
             }
             // A typed index-signature MAP declared return (`{ String: T }`) whose body is a generic
             // CALL / DOT-CALL: route through `check_expr` so the expected map type drives the call's
-            // generic inference (ADR-085) — e.g. `(stops): M => stops.map(...).fromEntries()`, where
+            // generic inference (ADR-017) — e.g. `(stops): M => stops.map(...).fromEntries()`, where
             // the expected `M = { String: UInt32 }` solves `fromEntries`'s `T` and flows back up the
             // chain. `check_expr` falls through to `infer_expr` + the SAME post-pass compatibility
             // check for any other map-returning body, so non-call bodies are unaffected. (`Map` is also
@@ -957,7 +957,7 @@ impl Checker {
                 if df == bf);
             if promote_to_sealed { body_ty } else { declared }
         } else {
-            // A bare `Number` return (ADR-014, reversed): require the body to be numeric (or itself
+            // A bare `Number` return (ADR-008, reversed): require the body to be numeric (or itself
             // a numeric-bounded var that monomorphizes to a numeric family), then return the body's
             // type so the call site can pin it. A non-numeric body is rejected here.
             if number_return
@@ -972,7 +972,7 @@ impl Checker {
             body_ty
         };
 
-        // ADR-094: the emitted function returns the ANNOTATED type (what every caller expects).
+        // ADR-018: the emitted function returns the ANNOTATED type (what every caller expects).
         // A literal whose own return type differs (a narrower numeric, a concrete type under a
         // union/AnyVal annotation) is widened by the function's return coercion; one that cannot
         // flow into the annotation is a clean type error.
@@ -1034,7 +1034,7 @@ impl Checker {
         for (i, param) in params.iter().enumerate() {
             // Use the declared annotation if present; otherwise use the hint from expected_params.
             let ty = if let Some(ref type_ann) = param.type_ann {
-                // NESTED-`Number` UNIFICATION (ADR-014, reversed): a bare `Number` lambda parameter
+                // NESTED-`Number` UNIFICATION (ADR-008, reversed): a bare `Number` lambda parameter
                 // whose EXPECTED type (from the enclosing combinator — e.g. `.map`'s callback param,
                 // which is the receiver's element type) is ALSO a numeric-bounded var should REUSE
                 // that var rather than mint a fresh independent one. This ties the inner callback's
@@ -1117,7 +1117,7 @@ impl Checker {
             typed_params.push(TypedParam { slot, name, ty: ty.clone(), default: typed_default });
 
             // Destructuring param → preamble stmts, via the shared val-destructuring code path
-            // (also runs the inner-scope shadowing check, ADR-078, on each bound name).
+            // (also runs the inner-scope shadowing check, ADR-016, on each bound name).
             let param_slot = typed_params.last().unwrap().slot;
             self.bind_destructure_param(&param.pattern, param_slot, &ty, span, &mut param_destr_stmts)?;
         }
@@ -1132,7 +1132,7 @@ impl Checker {
         // extra trailing expected param is `Int32`, PAD the typed function with synthetic, unused
         // `Int32` parameters (`__idx{n}`). This is the in-place "adapter": the runtime closure gains
         // the trailing index slot(s) the caller supplies, the body ignores them, and the inline fast
-        // path (ADR-044) is preserved (no captures added, no thunk). A non-`Int32` extra expected
+        // path (PERFORMANCE.md § Combinator inlining and fusion) is preserved (no captures added, no thunk). A non-`Int32` extra expected
         // param is NOT padded (it would be a genuine arity mismatch, rejected at the call site).
         if params.len() < expected_params.len() {
             for (k, extra) in expected_params[params.len()..].iter().enumerate() {
@@ -1198,7 +1198,7 @@ impl Checker {
 
         // Resolve the declared return type up front so the body can be CHECKED against it
         // (bidirectional). This pushes the expected type into the body — needed for singleton
-        // string-literal refinement (ADR-034): a `{ "type": "success", .. }` literal in the
+        // string-literal refinement (ADR-010): a `{ "type": "success", .. }` literal in the
         // body narrows its discriminant to the expected `StrLit` variant. Falls back to plain
         // inference when there is no annotation. A bare `Number` return is treated as un-annotated
         // (see `infer_function`); the body's numeric type flows through.
@@ -1270,7 +1270,7 @@ impl Checker {
             }
             // A typed index-signature MAP declared return (`{ String: T }`) whose body is a generic
             // CALL / DOT-CALL: route through `check_expr` so the expected map type drives the call's
-            // generic inference (ADR-085) — e.g. `(stops): M => stops.map(...).fromEntries()`, where
+            // generic inference (ADR-017) — e.g. `(stops): M => stops.map(...).fromEntries()`, where
             // the expected `M = { String: UInt32 }` solves `fromEntries`'s `T` and flows back up the
             // chain. `check_expr` falls through to `infer_expr` + the SAME post-pass compatibility
             // check for any other map-returning body, so non-call bodies are unaffected. (`Map` is also
@@ -1316,7 +1316,7 @@ impl Checker {
                 typed
             }
             // No DECLARED (written) return on this lambda, but the calling context supplied a
-            // CONCRETE expected return type (ADR-085). Check the body against it bidirectionally so
+            // CONCRETE expected return type (ADR-017). Check the body against it bidirectionally so
             // a structured expected return (especially a TUPLE / record / map) flows into the body
             // — e.g. `.map(stop => [stop, 100])` where the callback's expected return is the solved
             // `[String, UInt32]`: the body's array literal is then checked against that tuple shape
@@ -1363,7 +1363,7 @@ impl Checker {
                 self.check_expr(body, hint)?
             }
             // A concrete expected return that mentions a LITERAL type (`StopId | Null` seeded
-            // from `val xs: (StopId | Null)[] = arr.map(c => …)`, ADR-128): check the body against
+            // from `val xs: (StopId | Null)[] = arr.map(c => …)`, ADR-010): check the body against
             // it so a bare literal in a branch keeps its literal type instead of widening to
             // `String`. Speculative, like the record case above, and only tried when the body's
             // tail can produce a bare literal (`literal_tail_candidate`), so a nest of lambdas
@@ -1419,7 +1419,7 @@ impl Checker {
         let mut captures: Vec<Capture> = captures_map.into_values().collect();
         captures.sort_by_key(|c| c.outer_slot);
 
-        // A bare `Number` return (ADR-014, reversed): require the body to be numeric (or a
+        // A bare `Number` return (ADR-008, reversed): require the body to be numeric (or a
         // numeric-bounded var), then surface the body's type so the call site can pin it.
         if number_return {
             if !body_ty.is_numeric()
@@ -1470,7 +1470,7 @@ impl Checker {
             // `U[]` becomes `Int32[]`, so monomorphization can specialize. Forcing the bare
             // generic TypeVar here (as the polymorphic-slot case below does) would leave `U`
             // uninferrable and the call would fall back to a boxed copy.
-            // A body that is a numeric-bounded `Number` var (ADR-014, reversed) is ALSO surfaced
+            // A body that is a numeric-bounded `Number` var (ADR-008, reversed) is ALSO surfaced
             // here (not a free polymorphic slot): it pins the combinator's `U` to that var so a
             // nested `(xs: Number[]) => xs.map((v: Number) => v*2)` propagates the element family
             // (`v` reuses `xs`'s element var) into the return — otherwise `U` stays an independent
@@ -1487,7 +1487,7 @@ impl Checker {
             && body_ty != *expected_ret
             && self.types_compatible(&body_ty, expected_ret)
         {
-            // Implicit numeric WIDENING at the lambda's return (spec §21, ADR-091): the expected
+            // Implicit numeric WIDENING at the lambda's return (spec §21, ADR-019): the expected
             // function type declares a wider numeric return (a `([Int32, UInt8], …) => Int32` sort
             // comparator whose body is a `UInt8` subtraction). Record the EXPECTED type as the
             // lambda's return so its signature matches the slot it flows into; lowering then

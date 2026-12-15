@@ -22,7 +22,7 @@
 //! | `Scalar` | numerics, `Bool`, `IntLit`, `Null`, `Never` | register value |
 //! | `Heap(kind)` | `Str`/`StrLit`, arrays, objects, maps, iterators, functions | raw refcounted pointer |
 //! | `NullableRecord` | `T \| Null`, `T` a sealed record | raw nullable `*sealed_T` |
-//! | `NullableSum` | `S \| Null`, `S` an eligible sum (ADR-099) | raw nullable `*SumNode` |
+//! | `NullableSum` | `S \| Null`, `S` an eligible sum (PERFORMANCE.md § Nullable sums) | raw nullable `*SumNode` |
 //! | `Sum` | an eligible sum union | `*SumNode` (but treated as a union by the legacy predicates) |
 //! | `NamedNullable` | `Named(n) \| Null`, `n` not a sum alias | raw `*sealed` if `n` is a sealable record, else boxed |
 //! | `Boxed(kind)` | every other union, `TypeVar`, `Named`, `Shared`, `Stream`, `Promise`, `Opaque` | `TaggedVal*` |
@@ -169,7 +169,7 @@ impl TypeClass {
 
     /// Codegen's `is_union_type`: like [`is_boxed_union`] but a nullable RECORD still counts as a
     /// union (codegen dispatches the raw-pointer form off the temp's repr, not off the type); only a
-    /// nullable SUM is excluded (ADR-099).
+    /// nullable SUM is excluded (PERFORMANCE.md § Nullable sums).
     pub fn is_boxed_union_codegen(self) -> bool {
         matches!(self, TypeClass::NullableRecord) || self.is_boxed_union()
     }
