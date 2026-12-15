@@ -2408,3 +2408,49 @@ print(toString(apply(f, 5)))
 "####, &["5"]),
     ]);
 }
+
+/// Emission order of functions and globals (#722) must not depend on per-process HashMap seeds:
+/// repeated builds of the same program have to produce byte-identical LLVM IR. The program pulls
+/// in several stdlib modules with default-argument functions (default-descriptor globals), a
+/// generic instantiated at several types, and closures over imported functions.
+#[test]
+fn test_emitted_llvm_ir_is_deterministic_across_builds() {
+    let src = r#"import { print } from "std/io"
+import { toString, padStart, stripMargin, repeat } from "std/string"
+import { range, map, filter, reduce, count } from "std/iter"
+import { push, length, sort } from "std/array"
+
+val twice = <T>(x: T, f: (T) => T): T => f(f(x))
+val id = <T>(x: T): T => x
+
+val fs = [padStart, stripMargin, repeat]
+val total = range(0, 10).map(i => twice(i, x => x + 1)).reduce(0, (a, b) => a + b)
+val words = ["b", "a", "c"].sort((a, b) => if a < b then -1 else 1)
+print("${total}${id(1.5)}${id("s")}${length(words)}${length(fs)}")
+"#;
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_test_det_ir_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let src_path = dir.join("det.lin");
+    fs::write(&src_path, src).unwrap();
+    let build = || {
+        let out = lin_cmd()
+            .args(["build", src_path.to_str().unwrap(), "-o", dir.join("det").to_str().unwrap()])
+            .env("LIN_EMIT_IR", "1")
+            .env_remove("LIN_SANITIZE")
+            .env_remove("LIN_UNWIND_PADS")
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        assert!(out.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        fs::read_to_string(dir.join("det.ll")).expect("LLVM IR .ll not emitted")
+    };
+    let first = build();
+    for round in 1..6 {
+        assert!(
+            build() == first,
+            "LLVM IR differs between builds of the same program (round {round}); some emission order depends on HashMap iteration"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
