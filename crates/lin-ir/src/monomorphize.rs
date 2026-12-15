@@ -888,6 +888,8 @@ fn anon_result_from_arms<'e>(
             any_param = true;
         } else if !anon_fresh_record(arm, cx) {
             all_ok = false;
+        } else {
+            cx.partial = true;
         }
     }
     any_param && all_ok
@@ -909,6 +911,8 @@ struct AnonRetCx<'a> {
     stack: Vec<(Option<String>, AnonLayoutKey)>,
     /// Slots bound to a fresh record literal in the body being analysed (`val z: { "b": Int32 } = { "b": 3 }`).
     fresh: HashSet<usize>,
+    /// A fresh record was joined with the caller's: the result may carry fewer fields than its layout names.
+    partial: bool,
 }
 
 impl<'a> AnonRetCx<'a> {
@@ -921,6 +925,7 @@ impl<'a> AnonRetCx<'a> {
             origin: None,
             stack: Vec::new(),
             fresh: HashSet::new(),
+            partial: false,
         }
     }
 
@@ -1459,13 +1464,28 @@ fn anon_spec_ret(fn_slot: usize, layouts: &[(usize, Type)], state: &MonoState<'_
     }
 }
 
+/// The result of the anon-layout specialisation of `fn_slot` at `layouts` may be a record built beside the
+/// caller's (a join with a fresh literal), which names fewer fields than its layout.
+fn anon_spec_ret_partial(fn_slot: usize, layouts: &[(usize, Type)], state: &MonoState<'_>) -> bool {
+    let Some(af) = state.anon_fns.get(&fn_slot) else { return false };
+    let TypedExpr::Function { params, body, .. } = &af.func else { return false };
+    let s = AnonSubst::new(&af.func, layouts, HashSet::new());
+    let mut from: HashSet<usize> = layouts.iter().filter_map(|(i, _)| params.get(*i).map(|p| p.slot)).collect();
+    let mut cx = AnonRetCx::new(state);
+    if af.origin.is_none() {
+        cx.stack.push((None, anon_layout_key(fn_slot, &layouts.iter().map(|(i, t)| (*i, t)).collect::<Vec<_>>())));
+    }
+    cx.origin = af.origin.clone();
+    anon_result_from_params(body, &mut from, &s, &mut cx) && cx.partial
+}
+
 /// A call just repointed to an anon-layout specialisation returning `spec_ret` (#507). The call node
 /// takes that type. Where the call site was checked at another type, the call is wrapped in a
 /// `Coerce` to it, so the conversion happens at the call site, not inside the callee: a caller
 /// outside any specialisation (`val x = id(wide)`, typed by the checker as the open `{ "b": Int32 }`)
 /// converts the packed result, and a caller that is itself a specialisation of the same layout
 /// (`outer$L` calling `inner$L`), whose call node was already rewritten to the packed type, does not.
-fn anon_spec_call(expr: &mut TypedExpr, spec_ret: Type) {
+fn anon_spec_call(expr: &mut TypedExpr, spec_ret: Type, partial: bool) {
     let TypedExpr::Call { result_type, span, .. } = expr else { return };
     if format!("{:?}", result_type.erase_lambda_sets()) == format!("{:?}", spec_ret.erase_lambda_sets()) {
         return;
@@ -1473,6 +1493,14 @@ fn anon_spec_call(expr: &mut TypedExpr, spec_ret: Type) {
     let site_ty = std::mem::replace(result_type, spec_ret.clone());
     let span = *span;
     let call = std::mem::replace(expr, TypedExpr::NullLit(span));
+    // A record that may name fewer fields than its layout is opened through its descriptor (a boxed record
+    // read by name), which lists the fields it carries; the static field list would invent the others as null.
+    if partial && matches!(spec_ret, Type::Object { .. }) {
+        let any = Type::TypeVar(u32::MAX);
+        let boxed = TypedExpr::Coerce { expr: Box::new(call), from: spec_ret, to: any.clone(), span };
+        *expr = TypedExpr::Coerce { expr: Box::new(boxed), from: any, to: site_ty, span };
+        return;
+    }
     *expr = TypedExpr::Coerce { expr: Box::new(call), from: spec_ret, to: site_ty, span };
 }
 
@@ -3391,13 +3419,25 @@ fn is_anon_record_view(to: &Type, packed: &Type) -> bool {
     }
 }
 
+/// The call-site conversion of a possibly partial record result is two steps (through `AnyVal`); the keep-packed
+/// analysis reads the inner one, which names the packed type.
+fn peel_anon_call_conversion(e: &TypedExpr) -> &TypedExpr {
+    if let TypedExpr::Coerce { expr, from: Type::TypeVar(u32::MAX), .. } = e {
+        if matches!(expr.as_ref(), TypedExpr::Coerce { .. }) {
+            return expr;
+        }
+    }
+    e
+}
+
 /// The packed result under a call-site conversion added by [`anon_spec_call`]: `Coerce` from a
 /// sealed record to an open one around a call. The conversion materialises the packed record as a
 /// map, so a consumer that can read the packed record directly should take the call instead.
 fn anon_spec_packed_result(e: &TypedExpr) -> Option<Type> {
-    let TypedExpr::Coerce { expr, from, to, .. } = e else { return None };
+    let TypedExpr::Coerce { to: site, .. } = e else { return None };
+    let TypedExpr::Coerce { expr, from, .. } = peel_anon_call_conversion(e) else { return None };
     let packed = matches!(from, Type::Object { sealed: true, .. }) && crate::lower::is_sealed_scalar_repr(from);
-    (packed && is_anon_record_view(to, from) && matches!(expr.as_ref(), TypedExpr::Call { .. })).then(|| from.clone())
+    (packed && is_anon_record_view(site, from) && matches!(expr.as_ref(), TypedExpr::Call { .. })).then(|| from.clone())
 }
 
 /// Every read of the local `slot` in `stmts`/`tail` takes the PACKED record as well as the open type
@@ -3642,6 +3682,12 @@ fn keep_packed_array_local(
 fn keep_packed_binding(stmt: &mut TypedStmt, rest: &mut [TypedStmt], tail: &mut TypedExpr, state: &MonoState<'_>) {
     let TypedStmt::Val { slot, value, ty, annotated: false, .. } = stmt else { return };
     let strip = |value: &mut TypedExpr| {
+        if let TypedExpr::Coerce { expr: inner, from: Type::TypeVar(u32::MAX), .. } = value {
+            if matches!(inner.as_ref(), TypedExpr::Coerce { .. }) {
+                let inner = std::mem::replace(inner.as_mut(), TypedExpr::NullLit(lin_common::Span::dummy()));
+                *value = inner;
+            }
+        }
         if let TypedExpr::Coerce { expr: call, .. } = value {
             let call = std::mem::replace(call.as_mut(), TypedExpr::NullLit(lin_common::Span::dummy()));
             *value = call;
@@ -4314,7 +4360,8 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         *fslot = spec_slot;
                         *ty = spec_fn_ty;
                     }
-                    anon_spec_call(expr, spec_ret);
+                    let partial = anon_spec_ret_partial(fn_slot, &layouts, &state);
+                    anon_spec_call(expr, spec_ret, partial);
                 }
             }
         }
