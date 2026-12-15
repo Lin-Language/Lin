@@ -700,6 +700,24 @@ const FIXED_ROWS: &[(&str, &str)] = &[
     ("float_op", "UInt32"),
     ("float_op_mul", "UInt8"),
     ("float_op_mul", "UInt32"),
+    // An unsuffixed literal beside a `Number` operand takes the instantiated type, as in the concrete
+    // program: `n + 1` at `UInt8` 255 wraps to 0, `1 - n` at `UInt8` 4 is 253. An integer literal in an
+    // array with a float element is a float.
+    ("lit_minus", "UInt32"),
+    ("lit_minus", "UInt64"),
+    ("lit_minus", "UInt8"),
+    ("minmax", "Float32"),
+    ("minmax", "Float64"),
+    ("mul_lit_chain", "Int16"),
+    ("mul_lit_chain", "Int8"),
+    ("mul_lit_chain", "UInt32"),
+    ("mul_lit_chain", "UInt8"),
+    ("plus_lit", "Int16"),
+    ("plus_lit", "Int8"),
+    ("plus_lit", "UInt32"),
+    ("plus_lit", "UInt8"),
+    ("neg_op_declP", "Int16"),
+    ("neg_op_declP", "Int8"),
 ];
 
 fn shape_template(def: &str, takes_array: bool) -> String {

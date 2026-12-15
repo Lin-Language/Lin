@@ -970,7 +970,14 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
 pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     match expr {
         TypedExpr::IntLit(v, ty, _) => {
-            builder.const_temp(Const::Int(*v, ty.clone()))
+            // A literal typed as a `Number` parameter that no specialisation resolved (the boxed
+            // original) is an ordinary default-width integer.
+            let ty = if matches!(ty, Type::TypeVar(_)) {
+                if i32::try_from(*v).is_ok() { Type::Int32 } else { Type::Int64 }
+            } else {
+                ty.clone()
+            };
+            builder.const_temp(Const::Int(*v, ty))
         }
         TypedExpr::FloatLit(v, ty, _) => {
             builder.const_temp(Const::Float(*v, ty.clone()))
