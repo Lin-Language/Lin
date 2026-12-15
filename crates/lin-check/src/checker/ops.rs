@@ -31,6 +31,12 @@ impl Checker {
         }
         if let TypedExpr::IntLit(v, _cur_ty, lit_span) = cand {
             let target = other.ty();
+            // Against a `Number` type parameter the literal takes the parameter's type, so each
+            // instantiation types it as the concrete program would (`n + 1` wraps at `UInt8`).
+            if matches!(target, Type::TypeVar(id) if self.numeric_tvs.contains(&id)) {
+                *cand = TypedExpr::IntLit(*v, target, *lit_span);
+                return Ok(());
+            }
             // Only re-type against a concrete integer width (not Int32-default unless the
             // other side genuinely is Int32; widening to the same width is harmless).
             if let Some((lo, hi)) = integer_range(&target) {

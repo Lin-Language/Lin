@@ -1671,6 +1671,7 @@ fn monomorphize_inner(
         worklist: Vec::new(),
         per_generic_count: HashMap::new(),
         boxed_fallback_used: std::collections::HashSet::new(),
+        local_generic_tvs: std::collections::HashSet::new(),
         force_boxed,
         replaced,
         next_slot,
@@ -2820,6 +2821,9 @@ struct MonoState<'a> {
     per_generic_count: HashMap<usize, usize>,
     /// Generic slots that have emitted the one-time budget-overflow diagnostic.
     boxed_fallback_used: std::collections::HashSet<usize>,
+    /// Type parameters of generic functions nested inside a specialised body: the nested function is
+    /// not specialised, so inside it these are dynamic values.
+    local_generic_tvs: std::collections::HashSet<u32>,
     /// ADR-036: generic slots mocked by a test `replace`; calls always take the boxed fallback.
     force_boxed: HashSet<usize>,
     /// The mocked exports (`replace`), per module path: a re-homed sibling generic that is mocked
@@ -3167,6 +3171,13 @@ fn specialise_concrete_calls_in_template(expr: &mut TypedExpr, state: &mut MonoS
                 state.node_only = true;
                 rewrite_expr(expr, state);
                 state.node_only = false;
+            } else if generic {
+                // The call stays on the callee's boxed original, which must outlive the drop of
+                // unreferenced originals.
+                let gslot = state.aliases.get(slot).copied().unwrap_or(*slot);
+                if state.generics.contains_key(&gslot) {
+                    state.boxed_fallback_used.insert(gslot);
+                }
             }
         }
     }
@@ -3365,6 +3376,12 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     // rewritten before we handle this node. Doing it first also means that after we (possibly) wrap
     // a generic call in a `Coerce` for the boxed fallback, we do NOT re-descend into the wrapped
     // call — which would otherwise re-trigger the rewrite and loop forever.
+    if let TypedExpr::Function { params, ret_type, .. } = &*expr {
+        for p in params {
+            collect_quantified_ids(&p.ty, &mut state.local_generic_tvs);
+        }
+        collect_quantified_ids(ret_type, &mut state.local_generic_tvs);
+    }
     if !std::mem::take(&mut state.node_only) {
         for_each_child_mut(expr, &mut |c| rewrite_expr(c, state));
     }
@@ -3670,6 +3687,11 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                             *v = Type::TypeVar(u32::MAX);
                         } else {
                             *v = erase_nonconcrete_typevars(v);
+                        }
+                        if !state.local_generic_tvs.is_empty() {
+                            let dynamic: HashMap<u32, Type> =
+                                state.local_generic_tvs.iter().map(|id| (*id, Type::TypeVar(u32::MAX))).collect();
+                            *v = subst_type(v, &dynamic);
                         }
                         *v = unroll_named_nullable_binding(v);
                         *v = unroll_named_record_binding(v);
@@ -5329,6 +5351,15 @@ fn widen_value_to_type(v: &mut TypedExpr, target: &Type) {
 }
 
 fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
+    // An integer literal typed as a `Number` parameter instantiated at `Float64` is the float literal;
+    // at `Float32` it stays an `Int32` literal, which the arithmetic widens as the concrete program's does.
+    if let TypedExpr::IntLit(v, ty @ Type::TypeVar(_), span) = &*expr {
+        let inst = subst_type(ty, subs);
+        if inst == Type::Float64 {
+            *expr = TypedExpr::FloatLit(*v as f64, inst, *span);
+            return;
+        }
+    }
     // A Function whose WRITTEN/expected return was a concrete type (not a generic var) keeps that
     // return after substitution; its body is then re-widened to it below (ADR-019). A generic-var
     // return is instead re-synced from the body by the `Number` fix further down.
@@ -5337,10 +5368,18 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         TypedExpr::Function { ret_type: Type::TypeVar(_), .. }
     ) || matches!(expr, TypedExpr::Function { ret_type: Type::Union(ms), .. } if ms.iter().all(|m| matches!(m, Type::TypeVar(_))));
     let set_was_generic = matches!(expr, TypedExpr::LocalSet { ty: Type::TypeVar(_), .. });
+    let array_of_type_var = matches!(expr, TypedExpr::MakeArray { ty: Type::Array(e), .. } if e.contains_type_var());
     match expr {
-        TypedExpr::IntLit(_, ty, _)
-        | TypedExpr::FloatLit(_, ty, _)
-        | TypedExpr::StringLit(_, ty, _) => *ty = subst_type(ty, subs),
+        TypedExpr::IntLit(v, ty, _) => {
+            let was_var = matches!(ty, Type::TypeVar(_));
+            *ty = subst_type(ty, subs);
+            // A literal typed as a `Number` parameter adopts an instantiated integer type that holds
+            // it; any other instantiation keeps the default literal type.
+            if was_var && !lin_check::integer_range(ty).is_some_and(|(lo, hi)| (*v as i128) >= lo && (*v as i128) <= hi) {
+                *ty = if i32::try_from(*v).is_ok() { Type::Int32 } else { Type::Int64 };
+            }
+        }
+        TypedExpr::FloatLit(_, ty, _) | TypedExpr::StringLit(_, ty, _) => *ty = subst_type(ty, subs),
         TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => {}
         TypedExpr::LocalGet { ty, .. } | TypedExpr::LocalSet { ty, .. } => {
             *ty = subst_type(ty, subs);
@@ -5443,6 +5482,21 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
                 if let (Type::Array(pe), Type::Array(te)) = (pre, &*ty) {
                     if !pe.contains_type_var() {
                         for v in elements.iter_mut() { widen_into(v, te); }
+                    }
+                    // `[x, 0]` with `x: Number` instantiated at a float: the concrete array unifies
+                    // `Float64` with the integer literal to `Float64[]`, where the generic body
+                    // typed the elements `T | Int32`.
+                    if array_of_type_var && !te.is_numeric() {
+                        let float = elements.iter().map(|e| e.ty()).find(|t| t.is_float());
+                        let only_literals_else = elements.iter().all(|e| e.ty().is_float() && Some(e.ty()) == float || matches!(e, TypedExpr::IntLit(..)));
+                        if let (Some(elem), true) = (float, only_literals_else) {
+                            *ty = Type::Array(Box::new(elem.clone()));
+                            for v in elements.iter_mut() {
+                                if let TypedExpr::IntLit(n, _, sp) = v {
+                                    *v = TypedExpr::FloatLit(*n as f64, elem.clone(), *sp);
+                                }
+                            }
+                        }
                     }
                 }
             }

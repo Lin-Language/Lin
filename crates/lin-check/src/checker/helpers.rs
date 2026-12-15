@@ -448,7 +448,7 @@ pub(crate) fn apply_type_subs(ty: &Type, subs: &std::collections::HashMap<u32, T
 
 /// Inclusive [min, max] range of values representable by an integer numeric type.
 /// Returns None for non-integer types.
-pub(crate) fn integer_range(ty: &Type) -> Option<(i128, i128)> {
+pub fn integer_range(ty: &Type) -> Option<(i128, i128)> {
     match ty {
         Type::Int8 => Some((i8::MIN as i128, i8::MAX as i128)),
         Type::Int16 => Some((i16::MIN as i128, i16::MAX as i128)),
