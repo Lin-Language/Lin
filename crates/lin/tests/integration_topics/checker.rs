@@ -3390,6 +3390,7 @@ print(modv["name"])
     if let Some(out) = run_asan_case_full(src, None, true, true, true) {
         assert_eq!(out, expected);
     }
+}
 
 // #552: a named function value is not converted at a call or binding boundary, so an `AnyVal` crossing
 // its signature is rejected instead of being read back in the wrong representation.
