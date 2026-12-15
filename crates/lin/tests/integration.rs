@@ -116,6 +116,81 @@ fn lin_cmd() -> Command {
     cmd
 }
 
+/// Several independent programs compiled and run as ONE binary. Each case is `(test name, source,
+/// expected stdout lines)`; its source is a section of the combined program, after a marker line, so
+/// the output splits back into per-case results. Imports are merged and the cases were selected so
+/// their top-level names do not clash. When the combined build fails or any case's output differs,
+/// every case is rerun on its own, so the failure names the case that is broken (and says so when a
+/// case passes alone but fails combined).
+fn run_cases(cases: &[(&str, &str, &[&str])]) {
+    let mut imports: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+    imports.entry("std/io".into()).or_default().insert("print".into());
+    let mut body = String::new();
+    for (i, (_, src, _)) in cases.iter().enumerate() {
+        let mut rest = String::new();
+        let mut text = *src;
+        while let Some(pos) = text.find("import {") {
+            if pos == 0 || text.as_bytes()[pos - 1] == b'\n' {
+                let close = text[pos..].find('}').expect("import without a closing brace") + pos;
+                let names = &text[pos + "import {".len()..close];
+                let path = text[close..].split('"').nth(1).expect("import path");
+                for n in names.split(',') {
+                    let n = n.trim();
+                    if !n.is_empty() {
+                        imports.entry(path.to_string()).or_default().insert(n.to_string());
+                    }
+                }
+                let end = text[close..].find('\n').map_or(text.len(), |e| close + e + 1);
+                rest.push_str(&text[..pos]);
+                text = &text[end..];
+            } else {
+                rest.push_str(&text[..pos + "import {".len()]);
+                text = &text[pos + "import {".len()..];
+            }
+        }
+        rest.push_str(text);
+        body.push_str(&format!("print(\"@@case {}\")\n{}\n", i, rest));
+    }
+    let mut combined = String::new();
+    for (path, names) in &imports {
+        combined.push_str(&format!("import {{ {} }} from \"{}\"\n", names.iter().cloned().collect::<Vec<_>>().join(", "), path));
+    }
+    combined.push_str(&body);
+    let combined_result = std::panic::catch_unwind(|| run(&combined));
+    let mut failures: Vec<String> = Vec::new();
+    if let Ok(lines) = &combined_result {
+        let mut sections: Vec<Vec<&str>> = vec![Vec::new(); cases.len()];
+        let mut cur = None;
+        for l in lines {
+            if let Some(n) = l.strip_prefix("@@case ") {
+                cur = n.parse::<usize>().ok();
+            } else if let Some(c) = cur {
+                sections[c].push(l);
+            }
+        }
+        for (i, (name, _, expected)) in cases.iter().enumerate() {
+            if sections[i] != *expected {
+                failures.push(format!("{name}: expected {expected:?}, got {:?}", sections[i]));
+            }
+        }
+        if failures.is_empty() {
+            return;
+        }
+    }
+    let mut alone: Vec<String> = Vec::new();
+    for (name, src, expected) in cases {
+        match std::panic::catch_unwind(|| run(src)) {
+            Ok(out) if out == *expected => {}
+            Ok(out) => alone.push(format!("{name}: expected {expected:?}, got {out:?}")),
+            Err(_) => alone.push(format!("{name}: fails on its own (see the panic above)")),
+        }
+    }
+    if alone.is_empty() {
+        panic!("every case passes on its own but the combined build fails or differs: {failures:?}\ncombined source:\n{combined}");
+    }
+    panic!("failing cases:\n{}", alone.join("\n"));
+}
+
 /// Compile `source` to a temp binary and return stdout lines.
 /// Panics if compilation or execution fails.
 fn run(source: &str) -> Vec<String> {
@@ -1250,62 +1325,6 @@ val eval = (e: Expr): Int32 =>
       else if e["op"] == 1 then l - r
       else l * r
 "#;
-
-// D3a cross-module: an imported anon-param fn is now monomorphised per-layout in the importing
-// module (D3 cross-module leg). The specialised body reads/writes at the CALLER's concrete record
-// offsets, so mutation through the param IS visible in the caller — same as same-module D3a.
-#[test]
-fn test_d3a_cross_module_anon_param_shares() {
-    // Two-module fixture: imported anon-param fn `stamp`, wider record arg `w`.
-    // D3 cross-module: mutation through the param IS visible (same-module D3a behaviour).
-    let dir = std::env::temp_dir().join(format!("lin_d3a_xmod_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    std::fs::write(dir.join("stamp.lin"),
-        "export val stamp = (r: { \"v\": Int32 }) => r[\"v\"] = 99\n").unwrap();
-    let main = format!(r#"import {{ print }} from "std/io"
-import {{ stamp }} from "{}/stamp"
-type Wide = {{ "v": Int32, "extra": String }}
-val main = () =>
-  val w: Wide = {{ "v": 1, "extra": "x" }}
-  stamp(w)
-  print("v=${{w["v"]}}")
-main()
-"#, dir.to_str().unwrap());
-    let output = run(&main);
-    let _ = std::fs::remove_dir_all(&dir);
-    // D3 cross-module: mutation through the imported anon-param is now visible (shares, not copies).
-    assert_eq!(output, vec!["v=99"]);
-}
-
-// D3a cross-module inner-closure symbol collision guard: when the imported anon-param fn contains
-// an inner named closure, cross-module specialisation must call rename_inner_fns so the spec's
-// inner closure gets a distinct LLVM symbol from the original's. Without the rename, both specs
-// (original + layout-specialised clone) would register the same symbol `@inner`; codegen's
-// get_function dedup would keep the first body for both → wrong closure body runs for one caller.
-#[test]
-fn test_d3a_cross_module_inner_closure_symbol_dedup() {
-    let dir = std::env::temp_dir().join(format!("lin_d3a_xmod_inner_{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    // `apply` has an inner named closure `adder` and an anon-structural param `r`.
-    std::fs::write(dir.join("apply.lin"), concat!(
-        "export val apply = (r: { \"v\": Int32 }, delta: Int32) =>\n",
-        "  val adder = (x: Int32) => x + delta\n",
-        "  r[\"v\"] = adder(r[\"v\"])\n",
-    )).unwrap();
-    let main = format!(r#"import {{ print }} from "std/io"
-import {{ apply }} from "{}/apply"
-type Wide = {{ "v": Int32, "extra": String }}
-val main = () =>
-  val w: Wide = {{ "v": 10, "extra": "x" }}
-  apply(w, 5)
-  print("v=${{w["v"]}}")
-main()
-"#, dir.to_str().unwrap());
-    let output = run(&main);
-    let _ = std::fs::remove_dir_all(&dir);
-    // Inner closure runs correctly in the specialised body (v = 10 + 5 = 15).
-    assert_eq!(output, vec!["v=15"]);
-}
 
 const ANYVAL_OVERLOAD_PRELUDE: &str = r#"import { print } from "std/io"
 import { length } from "std/array"

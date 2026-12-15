@@ -532,49 +532,6 @@ print(toString(total({ "k": "b", "n": 7 })))
 }
 
 #[test]
-fn test_sum_shared_field_name_with_different_types() {
-    let output = run(r#"import { print } from "std/io"
-
-type A = { "type": "a", "v": Int32 }
-type B = { "type": "b", "v": String }
-type C = { "type": "c", "w": Float64, "v": Int64 }
-type S = A | B | C
-
-val show = (s: S): String =>
-  match s
-    has { "v": v } => "v=${v}"
-    else => "none"
-
-val x: S = { "type": "a", "v": 42 }
-val y: S = { "type": "b", "v": "hi" }
-val z: S = { "type": "c", "w": 1.5, "v": 7 }
-print(show(x))
-print(show(y))
-print(show(z))
-"#);
-    assert_eq!(output, vec!["v=42", "v=hi", "v=7"]);
-}
-
-#[test]
-fn test_sum_shared_field_same_type_at_different_offsets() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-type A = { "type": "a", "v": Int32 }
-type C = { "type": "c", "w": Float64, "v": Int32 }
-type S = A | C
-
-val get = (s: S): Int32 => s["v"] + 1
-
-val x: S = { "type": "a", "v": 41 }
-val z: S = { "type": "c", "w": 1.5, "v": 99 }
-print(toString(get(x)))
-print(toString(get(z)))
-"#);
-    assert_eq!(output, vec!["42", "100"]);
-}
-
-#[test]
 fn test_sum_shared_field_array_and_recursive_child() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -821,29 +778,6 @@ print(build(3) == build(3))
             "true",
         ]
     );
-}
-
-// An un-narrowed read of a tagged field (`f["expected"]` on the whole sum) hands back an owned copy.
-#[test]
-fn test_sum_tagged_field_read_without_narrowing_is_owned() {
-    let out = run(r##"import { print } from "std/io"
-import { for } from "std/iter"
-import { toJson } from "std/json"
-type Pass = { "type": "pass" }
-type Fail = { "type": "fail", "message": String, "expected": Int32 | String | Null, "actual": Int32 | String | Null }
-type Assertion = Pass | Fail
-val mk = (message: String, expected: Int32 | String | Null, actual: Int32 | String | Null): Assertion =>
-  { "type": "fail", "message": message, "expected": expected, "actual": actual }
-val a = mk("m", 3, "two")
-val arr: Assertion[] = [a, { "type": "pass" }]
-arr.for(f =>
-  print("${toJson(f["expected"])} ${toJson(f["actual"])}")
-)
-print("${toJson(a["expected"])} ${toJson(a["actual"])}")
-val passed: Assertion = { "type": "pass" }
-print(toJson(passed["expected"]))
-"##);
-    assert_eq!(out, vec!["3 \"two\"", "null null", "3 \"two\"", "null"]);
 }
 
 #[test]
@@ -1386,92 +1320,6 @@ main()
     assert_eq!(output, vec!["7 3 486 586", "7 9 100 200"]);
 }
 
-#[test]
-fn test_tagged_unions() {
-    let output = run(r#"import { print } from "std/io"
-
-val divide = (a: Float64, b: Float64): AnyVal =>
-  if b == 0.0 then { "type": "failure", "error": "div by zero" }
-  else { "type": "success", "value": a / b }
-
-val msg = match divide(10.0, 2.0)
-  has { "type": "success", value } => "ok: ${value}"
-  has { "type": "failure", error } => "err: ${error}"
-
-print(msg)
-
-val err = match divide(1.0, 0.0)
-  has { "type": "success", value } => "ok: ${value}"
-  has { "type": "failure", error } => "err: ${error}"
-
-print(err)
-"#);
-    assert_eq!(output, vec!["ok: 5.0", "err: div by zero"]);
-}
-
-// A LOCAL (nested-in-a-function-body) recursive function-`val` whose RETURN type is a
-// union must be forward-declared so its body can call itself — exactly like the non-union case.
-// Before the fix, a local function whose enclosing function declared a Union/Named/Object return
-// went through the expected-type-directed block-check path (`check_expr` block-push), which —
-// unlike `infer_block` — never hoisted inner function-vals, so a recursive self-call reported
-// "Undefined variable". This also exercises two codegen fixes the type-check fix newly reached:
-//   - the TCO arg→slot store offset for a self-tail-recursive CLOSURE (the implicit env param at
-//     slot 0 must be skipped, else the counter is stored into the env slot → infinite loop);
-//   - the NullableRecord indirect-call ABI bridge (a closure returns a BOXED union; the call result
-//     must be Coerced boxed → NullableRecord so the consumer's `is T` narrowing sees a real record).
-#[test]
-fn test_local_recursive_fn_with_union_return() {
-    // Annotated `T | Null` return, recursing to a base that yields a record; `is T` after must
-    // narrow correctly (would print "none" if the closure-return repr were mishandled).
-    let output = run(r#"import { print } from "std/io"
-type Trip = { "id": Int32 }
-val getTrip = (target: Int32): Trip | Null =>
-  val scan = (i: Int32, lastFound: Trip | Null): Trip | Null =>
-    if i < 0 then lastFound
-    else if i == target then scan(i - 1, { "id": i })
-    else scan(i - 1, lastFound)
-  scan(20, null)
-val r = getTrip(5)
-if r is Trip then print("found") else print("none")
-"#);
-    assert_eq!(output, vec!["found"]);
-}
-
-#[test]
-fn test_local_recursive_fn_with_inferred_union_return() {
-    // INFERRED union return (no annotation on `go`): the inner function-val must still be
-    // forward-declared so `go` is in scope in its own body.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val outer = (): Int32 | Null =>
-  val go = (n: Int32) => if n < 0 then null else if n == 0 then 42 else go(n - 1)
-  go(5)
-val r = outer()
-if r is Int32 then print(toString(r)) else print("none")
-"#);
-    assert_eq!(output, vec!["42"]);
-}
-
-#[test]
-fn test_local_recursive_union_fn_deep_tco() {
-    // A self-tail-recursive local function (a CLOSURE) returning a union must tail-call-optimize:
-    // 5,000,000 iterations must terminate without a stack overflow AND produce the right answer.
-    // Regression for the TCO arg→slot store landing in the env slot (infinite loop) instead of the
-    // counter slot.
-    let output = run(r#"import { print } from "std/io"
-type Trip = { "id": Int32 }
-val getTrip = (target: Int32): Trip | Null =>
-  val scan = (i: Int32, lastFound: Trip | Null): Trip | Null =>
-    if i < 0 then lastFound
-    else if i == target then scan(i - 1, { "id": i })
-    else scan(i - 1, lastFound)
-  scan(5000000, null)
-val r = getTrip(5)
-if r is Trip then print("found") else print("none")
-"#);
-    assert_eq!(output, vec!["found"]);
-}
-
 // The type-check fix also enables MUTUAL local recursion (two inner function-vals calling
 // each other) with union returns to TYPE-CHECK. (Runtime mutual local recursion is gated by a
 // separate, pre-existing closure-env construction-order limitation that also affects non-union
@@ -1545,36 +1393,6 @@ print(toString(total))
 }
 
 #[test]
-fn test_scalar_error_union_narrows_and_phi() {
-    // A union of a SCALAR with Error (`Int64 | Error`):
-    //   (a) NARROWING under `is Error` must refine the binding to the bare scalar in the
-    //       else/non-error branch, so it can flow into an `Int64`-parameter use.
-    //   (b) The if/match merge that consumes the narrowed scalar alongside an int LITERAL must
-    //       not MISCOMPILE its PHI. The literal `0`/`-1` defaults to Int32 while the merge result
-    //       is Int64; without a width coercion at the merge the emitted PHI mixed an i32 and an
-    //       i64 incoming and LLVM rejected the module ("PHI node operands are not the same type as
-    //       the result"). The fix coerces the narrower-int branch to the merge's result width.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val mk = (n: Int64): Int64 | Error => if n < 0 then { "type": "error", "message": "neg" } else n
-val use = (n: Int64): Int64 => n + 100
-val r1 = mk(5)
-val out1 = if r1 is Error then 0 else use(r1)
-print(toString(out1))
-val r2 = mk(0 - 3)
-val out2: Int64 = match r2
-  is Error => 0 - 1
-  else => use(r2)
-print(toString(out2))
-// bare narrowed scalar as the else-arm, merged with an int literal then used in arithmetic
-val r3 = mk(7)
-val out3 = if r3 is Error then 0 else r3
-print(toString(out3))
-"#);
-    assert_eq!(output, vec!["105", "-1", "7"]);
-}
-
-#[test]
 fn test_scalar_error_union_error_branch_not_narrowed() {
     // The COMPLEMENT of the narrowing: in the `then` (Error) branch of `is Error` the binding is
     // NOT refined to the scalar — it stays `Int64 | Error` — so passing it where an `Int64` is
@@ -1590,105 +1408,6 @@ print(toString(out))
         err.contains("expected Int64") || err.contains("Argument 1 has type"),
         "expected a narrowing type error in the Error branch, got:\n{err}"
     );
-}
-
-#[test]
-fn test_object_index_by_total_literal_union_drops_null() {
-    // Indexing a record by a key whose TYPE is a closed union of string literals, ALL of which
-    // are declared fields, is provably total: the safe-bracket `Null` (§6.1, missing-key
-    // fallback) must NOT be added. `dow: DayOfWeek` (= the seven day literals) indexing a
-    // `ServiceDays` record keyed by exactly those seven reads precisely `Boolean` — so a
-    // `: Boolean` return annotation type-checks. Before the fix the body inferred
-    // `Boolean | … | Boolean | Null` and failed the return-type check. This is the exact shape
-    // from the user's GTFS `service.lin`, run end-to-end: the literal-union argument refinement
-    // (a bare `"Monday"` narrows to the `DayOfWeek` member) lets `runsOn` be CALLED with a literal.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-type DayOfWeek = "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday"
-type ServiceDays = { "Monday": Boolean, "Tuesday": Boolean, "Wednesday": Boolean, "Thursday": Boolean, "Friday": Boolean, "Saturday": Boolean, "Sunday": Boolean }
-
-val runsOn = (days: ServiceDays, dow: DayOfWeek): Boolean => days[dow]
-
-val d: ServiceDays = { "Monday": true, "Tuesday": false, "Wednesday": false, "Thursday": false, "Friday": false, "Saturday": false, "Sunday": false }
-print(toString(runsOn(d, "Monday")))
-print(toString(d.runsOn("Tuesday")))
-"#);
-    assert_eq!(output, vec!["true", "false"]);
-}
-
-#[test]
-fn test_index_sig_literal_union_key_expands_to_record() {
-    // `{ <literal-union>: V }` is sugar for a fixed record with one field per literal (value type
-    // V). `{ DayOfWeek: Boolean }` ≡ `{ "Monday": Boolean, …, "Sunday": Boolean }`. Indexing it by
-    // a key of the same union is provably total (no `Null`), so `runsOn` returns `Boolean`. Run
-    // end-to-end with a record literal supplying all seven fields.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-type DayOfWeek = "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday"
-type Calendar = { DayOfWeek: Boolean }
-
-val runsOn = (c: Calendar, dow: DayOfWeek): Boolean => c[dow]
-
-val c: Calendar = { "Monday": true, "Tuesday": false, "Wednesday": false, "Thursday": false, "Friday": false, "Saturday": false, "Sunday": false }
-print(toString(runsOn(c, "Monday")))
-print(toString(c.runsOn("Sunday")))
-"#);
-    assert_eq!(output, vec!["true", "false"]);
-}
-
-#[test]
-fn test_index_sig_literal_union_record_equiv_to_handwritten() {
-    // The sugar produces a record STRUCTURALLY IDENTICAL to the hand-written one: a `Calendar`
-    // (= `{ DayOfWeek: Boolean }`) value is assignable to the equivalent explicit record type and
-    // vice versa. This pins that the expansion is plain structural typing, not a distinct kind.
-    let output = run(r#"import { print } from "std/io"
-
-type DayOfWeek = "Mon" | "Tue"
-type Calendar = { DayOfWeek: Boolean }
-type Hand = { "Mon": Boolean, "Tue": Boolean }
-
-val asHand = (c: Calendar): Hand => c
-val asCal = (h: Hand): Calendar => h
-
-val c: Calendar = { "Mon": true, "Tue": false }
-val h: Hand = asHand(c)
-val back: Calendar = asCal(h)
-print(if back["Mon"] then "ok" else "no")
-"#);
-    assert_eq!(output, vec!["ok"]);
-}
-
-#[test]
-fn test_speculative_reads_typed_union() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-type MyType = { "level1": { "level2": String } | Null }
-
-val obj1: MyType = { "level1": { "level2": "str" } }
-val obj2: MyType = { }
-
-print(obj1["level1"]["level2"])
-print(toString(obj2["level1"]["level2"]))
-"#);
-    assert_eq!(output, vec!["str", "null"]);
-}
-
-#[test]
-fn test_recursive_fibonacci() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val fib = (n: Int32): Int32 =>
-  if n <= 1 then n else fib(n - 1) + fib(n - 2)
-
-print(toString(fib(0)))
-print(toString(fib(1)))
-print(toString(fib(10)))
-"#);
-    assert_eq!(output, vec!["0", "1", "55"]);
 }
 
 #[test]
@@ -1801,33 +1520,6 @@ fn test_cross_module_flat_union_return_call_signature_matches() {
 }
 
 #[test]
-fn test_int_literal_union_keyed_object_dynamic_lookup() {
-    // Regression: `{ DayOfWeek: Boolean }` where `DayOfWeek = 0|1|...|6` expands at type-check
-    // time to a sealed record with string field names "0".."6" (closed-int-literal-union sugar).
-    // When accessed with a DYNAMIC integer key (`dow: DayOfWeek = 1`), the codegen must convert
-    // the integer key to its string form (via lin_int_to_string) before looking up in the
-    // materialized string-keyed LinMap, not pass the raw integer as a LinString* (which caused
-    // a misaligned-pointer panic in lin-runtime's hash_string_key). All seven day-keys round-trip.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type DayOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6
-type ServiceDays = { DayOfWeek: Boolean }
-val days: ServiceDays = { 0: true, 1: false, 2: true, 3: true, 4: true, 5: true, 6: true }
-val lookup = (dow: DayOfWeek): String =>
-  if days[dow] then "yes" else "no"
-val d0: DayOfWeek = 0
-val d1: DayOfWeek = 1
-val d2: DayOfWeek = 2
-val d6: DayOfWeek = 6
-print(lookup(d0))
-print(lookup(d1))
-print(lookup(d2))
-print(lookup(d6))
-"#);
-    assert_eq!(output, vec!["yes", "no", "yes", "yes"]);
-}
-
-#[test]
 fn test_union_if_null_nested_dedups_to_single_null() {
     // `if … then null else (if … then v else null)` unions a literal Null with a nested
     // union that also ends in Null. `flatten_union` must drop the NON-adjacent duplicate
@@ -1844,23 +1536,6 @@ val y = match x
 print(toString(y))
 "#);
     assert!(err.contains("not covered: Null") && !err.contains("Null | Null"), "got: {}", err);
-}
-
-#[test]
-fn test_union_if_null_else_json_collapses_to_json() {
-    // When exactly one branch is literal Null and the other is `AnyVal` (the dynamic top type
-    // that already subsumes Null), the result collapses to `AnyVal` rather than `AnyVal | Null`.
-    // This both avoids a redundant union and keeps the internal `?T…` sentinel out of
-    // diagnostics. An `AnyVal` result is assignable to `Int32` under the lenient-json rule.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val j: AnyVal = 7
-val c = false
-val x: Int32 = if c then null else j
-print(toString(x))
-"#);
-    assert_eq!(output, vec!["7"]);
 }
 
 #[test]
@@ -2005,26 +1680,6 @@ type Ex = Num | Neg
 }
 
 #[test]
-fn test_narrowing_anyval_to_a_valid_sum_still_projects() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-type Num = { "k": "num", "v": Int32 }
-type Neg = { "k": "neg", "x": Ex }
-type Add = { "k": "add", "l": Ex, "r": Ex }
-type Ex = Num | Neg | Add
-val eval = (e: Ex): Int32 => match e
-  is Num => e["v"]
-  is Neg => 0 - eval(e["x"])
-  is Add => eval(e["l"]) + eval(e["r"])
-val j: AnyVal = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
-val e: Ex = j
-print(toString(eval(e)))
-"#);
-    assert_eq!(output, vec!["2"]);
-}
-
-#[test]
 fn test_sum_node_of_a_different_sum_type_is_not_reused_on_narrowing() {
     // #412: a kept-packed node of another sum type must not be reinterpreted as the target type.
     let err = run_expect_err(r#"import { print } from "std/io"
@@ -2042,31 +1697,6 @@ val x: SumCD = j["v"]
 print("unreachable")
 "#);
     assert!(err.contains("not of the expected sum type"), "unexpected error: {err}");
-}
-
-#[test]
-fn test_if_is_error_narrows_then_branch_non_json_union() {
-    // ADR-030: the TRUE branch of `if x is Error` must narrow a NON-AnyVal `T | Error` scrutinee to
-    // `Error` (the matched member), so returning `x` where `Error` is expected type-checks. The
-    // FALSE branch narrows to the value type `T`. Previously the then-branch was left as the full
-    // `T | Error` union and only happened to work for AnyVal (which is universally assignable);
-    // `UInt8[] | Error` / `Int32[] | Error` spuriously errored.
-    let output = run(r#"import { print } from "std/io"
-import { length } from "std/array"
-
-val f = (b: UInt8[] | Error): String | Error =>
-  if b is Error then b else "ok"
-
-val g = (b: Int32[] | Error): Int32 | Error =>
-  if b is Error then b else length(b)
-
-val ok = f([1u8, 2u8, 3u8])
-if ok is Error then print("ok-was-error") else print(ok)
-
-val n = g([10, 20, 30])
-if n is Error then print("n-was-error") else print("len ${n}")
-"#);
-    assert_eq!(output, vec!["ok", "len 3"]);
 }
 
 // Regression: compound index-set `outer["key"][int_key] = value` where the outer read produces a
@@ -2139,52 +1769,6 @@ print(toString(total))
 }
 
 #[test]
-fn test_field_read_of_union_extracted_sealed_record() {
-    // Regression (release segfault): a sealed record extracted from a UNION via field/index access
-    // (`parsed["value"]`) is physically a BOXED `TaggedVal*` (union-index results stay boxed by
-    // design), but its static type is the sealed `Record`. A subsequent typed field read
-    // (`rec["name"]`) had `obj_ty` narrowed to the sealed record while `repr` was `Boxed`; codegen's
-    // boxed FieldGet path then did a raw `lin_map_get` on the box → `find_slot_string` on garbage →
-    // segfault (the report/parse.lin example). Fix: the boxed FieldGet path projects a boxed value
-    // with a sealed `obj_ty` to a packed struct before the field read (releasing the temporary
-    // projection); the repr oracle/verifier accept a Boxed object for a sealed-obj_ty FieldGet.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Record = { "name": String, "score": Int32 }
-type Success = { "type": "success", "value": Record }
-type Failure = { "type": "failure", "error": String }
-type Parsed = Success | Failure
-val parse = (ok: Boolean): Parsed =>
-  if ok then { "type": "success", "value": { "name": "Alice", "score": 85 } }
-  else { "type": "failure", "error": "bad" }
-val main = () =>
-  val rec = parse(true)["value"]
-  print(rec["name"])
-  print(toString(rec["score"]))
-main()
-"#);
-    assert_eq!(out, vec!["Alice", "85"]);
-}
-
-#[test]
-fn test_null_narrow_three_member_union_keeps_rest() {
-    // `A | B | Null` minus Null = `A | B` (not collapsed to a single member). The narrowed branch
-    // accepts a value typed `Int32 | String`, and a subsequent `is` arm discriminates it.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val describe = (v: Int32 | String | Null): String =>
-  if v == null then "null" else
-    match v
-      is Int32 => "int:${v.toString()}"
-      else => "str"
-print(describe(7))
-print(describe("hi"))
-print(describe(null))
-"#);
-    assert_eq!(out, vec!["int:7", "str", "null"]);
-}
-
-#[test]
 fn test_is_union_alias_of_records_structural_check() {
     // Soundness regression: when a named type alias resolves to a Union whose members include
     // non-empty Object types, `is <Alias>` must use structural field-type validation (MatchesSchema)
@@ -2248,79 +1832,6 @@ narrow(intVal)
             "narrowed-radius=7", "not-circle",          // narrowed field read
         ]
     );
-}
-
-#[test]
-fn test_multiline_union_leading_pipe() {
-    // The spec §19 canonical form: a multi-line tagged union with a leading `|` on each
-    // variant in a `type` alias. Previously failed to parse ("unexpected token Pipe")
-    // because the indented body's INDENT token sat between `=` and the first `|`.
-    let out = run(r#"import { print } from "std/io"
-type Result =
-  | { "type": "success", "value": Int32 }
-  | { "type": "failure", "error": String }
-val r: Result = { "type": "success", "value": 7 }
-val msg = match r
-  has { "type": "success", "value": v } => "ok ${v}"
-  has { "type": "failure", "error": e } => "err ${e}"
-  else => "?"
-print(msg)
-"#);
-    assert_eq!(out, vec!["ok 7"]);
-}
-
-#[test]
-fn test_multiline_union_no_leading_pipe() {
-    // Multi-line union whose first variant has no leading pipe and a `|` continues the
-    // next line. Previously this STACK-OVERFLOWED the parser; now it parses and runs.
-    let out = run(r#"import { print } from "std/io"
-type Result =
-  { "type": "success", "value": Int32 }
-  | { "type": "failure", "error": String }
-val r: Result = { "type": "failure", "error": "boom" }
-val msg = match r
-  has { "type": "success", "value": v } => "ok ${v}"
-  has { "type": "failure", "error": e } => "err ${e}"
-  else => "?"
-print(msg)
-"#);
-    assert_eq!(out, vec!["err boom"]);
-}
-
-#[test]
-fn test_multiline_single_variant_body_then_decl() {
-    // An indented single-variant body (no pipe) must not swallow the following decl:
-    // the trailing Dedent is consumed without over-running the statement boundary.
-    let out = run(r#"import { print } from "std/io"
-type Box =
-  { "value": Int32 }
-type Other = { "x": String }
-val b: Box = { "value": 9 }
-val o: Other = { "x": "hi" }
-print("${b["value"]} ${o["x"]}")
-"#);
-    assert_eq!(out, vec!["9 hi"]);
-}
-
-#[test]
-fn test_from_json_strlit_discriminates_union() {
-    // ADR-028: fromJson validates the exact literal value of a StrLit field, so a tagged-union
-    // decode discriminates by the discriminant tag. Correct tags decode to the right variant;
-    // first-match-wins probes each variant's KIND_STRLIT check.
-    let out = run(r#"import { print } from "std/io"
-import { fromJson } from "std/json"
-type Result = { "type": "success", "value": Int32 } | { "type": "failure", "error": String }
-val show = (j: AnyVal): String =>
-  val r = Result.fromJson(j)
-  match r
-    is Error => "decode-error"
-    has { "type": "success", "value": v } => "ok ${v}"
-    has { "type": "failure", "error": e } => "fail ${e}"
-    else => "?"
-print(show({ "type": "success", "value": 7 }))
-print(show({ "type": "failure", "error": "boom" }))
-"#);
-    assert_eq!(out, vec!["ok 7", "fail boom"]);
 }
 
 #[test]
@@ -2564,129 +2075,6 @@ print("${err}")
 }
 
 #[test]
-fn test_sealed_array_sum_field_via_recursion_and_length() {
-    // Sum a field across the array (fused arr[i].field reads) and read length().
-    let out = run(r#"
-import { print } from "std/io"
-import { length } from "std/array"
-type Point = { "x": Int64, "y": Int64 }
-val pts: Point[] = [{ "x": 10i64, "y": 1i64 }, { "x": 20i64, "y": 2i64 }, { "x": 30i64, "y": 3i64 }]
-val sumX = (arr: Point[], i: Int64, acc: Int64): Int64 =>
-  if i == 3i64 then acc else sumX(arr, i + 1i64, acc + arr[i]["x"])
-print("${sumX(pts, 0i64, 0i64)}")
-print("${length(pts)}")
-"#);
-    assert_eq!(out, vec!["60", "3"]);
-}
-
-// ---------------------------------------------------------------------------
-// Unboxed-sum-type Stage 0 — checker warm-up (type-check-only) fixes.
-// Gap 3: `infer_index` now resolves a `Type::Named` (or a Named-aliased union)
-//        to its record/union body before indexing.
-// Gap 2: an `is V` arm per variant of a discriminated union counts as exhaustive
-//        coverage (matched by StrLit discriminant), so no redundant `else` is
-//        required — while a genuinely missing variant STILL errors.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_st0_index_named_record_value() {
-    // Gap 3: a value whose static type is a named record (`Node`) can be indexed.
-    // The `build` fn returns `Node` (a `Type::Named`/record); `r["node"]` previously
-    // hit the `_ => "Cannot index into type Node"` arm. Now it resolves + indexes.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Node = { "tag": String, "node": Int32 }
-val build = (n: Int32): Node =>
-  if n <= 0 then { "tag": "leaf", "node": 0 }
-  else { "tag": "branch", "node": n }
-val r: Node = build(7)
-print(r["node"].toString())
-"#);
-    assert_eq!(out, vec!["7"]);
-}
-
-#[test]
-fn test_st0_index_recursive_named_child_field() {
-    // Gap 3 (recursive shape, the interp `Ast`): `node["left"]` is typed `Ast`
-    // (a Named alias resolving to `Num | BinOp`); indexing `["value"]` over it
-    // resolves the alias + each variant. `value` is present on `Num` but not on
-    // `BinOp`, so the precise result is `Int32 | Null` (the safe-bracket Null) —
-    // the program guards the Null and runs.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Num   = { "kind": "num", "value": Int32 }
-type BinOp = { "kind": "op",  "op": String, "left": Ast, "right": Ast }
-type Ast   = Num | BinOp
-val leftVal = (node: BinOp): Int32 =>
-  val v = node["left"]["value"]
-  if v == null then -1 else v
-val n: BinOp = { "kind": "op", "op": "+", "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
-print(leftVal(n).toString())
-"#);
-    assert_eq!(out, vec!["3"]);
-}
-
-#[test]
-fn test_st0_match_union_variants_exhaustive_no_else_2variant() {
-    // Gap 2: `is Num / is BinOp` covers every variant of `Ast = Num | BinOp` →
-    // exhaustive WITHOUT an `else`. Previously flagged non-exhaustive.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Num   = { "kind": "num", "value": Int32 }
-type BinOp = { "kind": "op",  "value": Int32 }
-type Ast   = Num | BinOp
-val classify = (x: Ast): Int32 =>
-  match x
-    is Num => 1
-    is BinOp => 2
-val n: Ast = { "kind": "num", "value": 5 }
-print(classify(n).toString())
-"#);
-    assert_eq!(out, vec!["1"]);
-}
-
-#[test]
-fn test_st0_match_union_variants_exhaustive_no_else_3variant() {
-    // Gap 2, 3-variant discriminated union — all covered → exhaustive, no `else`.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type A = { "kind": "a", "x": Int32 }
-type B = { "kind": "b", "x": Int32 }
-type C = { "kind": "c", "x": Int32 }
-type T = A | B | C
-val f = (v: T): Int32 =>
-  match v
-    is A => 1
-    is B => 2
-    is C => 3
-val a: T = { "kind": "c", "x": 9 }
-print(f(a).toString())
-"#);
-    assert_eq!(out, vec!["3"]);
-}
-
-#[test]
-fn test_st0_match_recursive_union_variants_exhaustive_no_else() {
-    // Gap 2 on the recursive interp `Ast`: the variant `BinOp` has recursive
-    // `Ast` fields whose expansion depth differs between the pattern-resolved
-    // type and the scrutinee union variant. StrLit-discriminant coverage makes
-    // `is Num / is BinOp` exhaustive without an `else` regardless of depth.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Num   = { "kind": "num", "value": Int32 }
-type BinOp = { "kind": "op",  "op": String, "left": Ast, "right": Ast }
-type Ast   = Num | BinOp
-val tag = (node: Ast): Int32 =>
-  match node
-    is Num => 1
-    is BinOp => 2
-val n: Ast = { "kind": "num", "value": 5 }
-print(tag(n).toString())
-"#);
-    assert_eq!(out, vec!["1"]);
-}
-
-#[test]
 fn test_st0_match_union_missing_variant_still_errors() {
     // SOUNDNESS GUARD: a genuinely non-exhaustive match (the `BinOp`/`C` variant
     // is not covered and there is no `else`) must STILL be a hard error. The
@@ -2731,231 +2119,6 @@ print(ev(n))
         "expected a non-exhaustive error, got:\n{}",
         output
     );
-}
-
-// ---------------------------------------------------------------------------
-// Unboxed-sum-type Stage 2 — RECURSIVE sum types pack as unboxed SumNodes.
-//
-// A `type Ast = Num | BinOp` whose `BinOp` carries recursive `left`/`right : Ast`
-// children packs end-to-end: each node is an unboxed heap `SumNode` with the
-// recursive children stored as 8-byte owned `*SumNode` pointer slots (KIND_SUMNODE
-// in the static SumDesc). Construction packs nested literals directly (no boxed
-// round-trip), `match is` dispatches on the inline tag, a recursive-child read is
-// a const-offset pointer load (borrowed interior `*SumNode`), and the whole tree
-// is freed by the runtime's recursive drop walk. The RC drop (the dominant risk)
-// is ASan-verified separately; these assert end-to-end CORRECTNESS.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_st2_recursive_sum_tree_eval() {
-    // The interp `Ast`: construct a 2-level tree, dispatch with `match is`, read
-    // the recursive children, and recurse. `3 + 4 = 7`.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Num   = { "kind": "num", "value": Int32 }
-type BinOp = { "kind": "op",  "left": Ast, "right": Ast }
-type Ast   = Num | BinOp
-val evalNode = (node: Ast): Int32 =>
-  match node
-    is Num   => node["value"]
-    is BinOp => evalNode(node["left"]) + evalNode(node["right"])
-val tree: Ast = { "kind": "op", "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
-print(evalNode(tree).toString())
-"#);
-    assert_eq!(out, vec!["7"]);
-}
-
-#[test]
-fn test_st2_recursive_sum_deep_tree_with_scalar_field() {
-    // A deeper full binary tree whose `BinOp` ALSO carries a scalar `op` field
-    // (read directly from the SumNode, not via materialize): `((3+4)*(5+6)) = 77`.
-    // Exercises the recursive drop walk over a 7-node tree at scope exit.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Num   = { "kind": "num", "value": Int32 }
-type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
-type Ast   = Num | BinOp
-val evalNode = (node: Ast): Int32 =>
-  match node
-    is Num   => node["value"]
-    is BinOp =>
-      val l = evalNode(node["left"])
-      val r = evalNode(node["right"])
-      if node["op"] == 0 then l + r
-      else l * r
-val tree: Ast = {
-  "kind": "op", "op": 1,
-  "left":  { "kind": "op", "op": 0, "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } },
-  "right": { "kind": "op", "op": 0, "left": { "kind": "num", "value": 5 }, "right": { "kind": "num", "value": 6 } }
-}
-print(evalNode(tree).toString())
-"#);
-    assert_eq!(out, vec!["77"]);
-}
-
-#[test]
-fn test_st2_recursive_sum_three_variant() {
-    // A 3-variant recursive sum (`Num | Neg | Add`) with a unary recursive child
-    // (`Neg.operand`) and a binary one (`Add.left/right`): `10 - 3 = 7`.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Num = { "kind": "num", "value": Int32 }
-type Neg = { "kind": "neg", "operand": Expr }
-type Add = { "kind": "add", "left": Expr, "right": Expr }
-type Expr = Num | Neg | Add
-val eval = (e: Expr): Int32 =>
-  match e
-    is Num => e["value"]
-    is Neg => 0 - eval(e["operand"])
-    is Add => eval(e["left"]) + eval(e["right"])
-val t: Expr = { "kind": "add", "left": { "kind": "num", "value": 10 }, "right": { "kind": "neg", "operand": { "kind": "num", "value": 3 } } }
-print(eval(t).toString())
-"#);
-    assert_eq!(out, vec!["7"]);
-}
-
-// ---------------------------------------------------------------------------
-// Unboxed-sum-type Stage 2 — TAIL-RETURN construction pushdown.
-//
-// Regression for the tail-return pushdown bug: a recursive sum literal built in a
-// function and RETURNED (the canonical parser shape) — directly, from an `if`/`else`
-// tail, or from a `match` arm — must construct its nested recursive children AS
-// `SumNode`s (the per-variant expected type is pushed into the children), exactly like
-// a `val n: <Sum> = {…}; n` binding. Before the fix the children were boxed as plain
-// `LinObject`s and stored into the parent's `*SumNode` child slots, so reading a
-// child's discriminant read boxed memory → garbage tag → "non-exhaustive match"
-// (ASan-clean, hence missed by the inline-construct-then-traverse Stage-2 tests).
-// ---------------------------------------------------------------------------
-
-#[test]
-fn test_st2_sum_build_and_return_then_read_child() {
-    // (a) Build a recursive BinOp INSIDE a function, return it, then traverse a child.
-    // The returned tree's children must be unboxed SumNodes (the disc reads correctly).
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Num   = { "kind": "num", "value": Int32 }
-type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
-type Ast   = Num | BinOp
-val build = (): Ast =>
-  { "kind": "op", "op": 0, "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
-val t: Ast = build()
-val r = match t
-  is Num   => -1
-  is BinOp => match t["left"]
-    is Num   => t["left"]["value"]
-    is BinOp => -2
-print(r.toString())
-"#);
-    assert_eq!(out, vec!["3"]);
-}
-
-#[test]
-fn test_st2_sum_if_else_tail_return_then_eval() {
-    // (b) An if/else whose tail VALUE is a nested sum literal, returned from a function,
-    // then evaluated recursively. `mk(1)` → (3+4) = 7; `mk(0)` → the Num leaf 9.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Num   = { "kind": "num", "value": Int32 }
-type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
-type Ast   = Num | BinOp
-val eval = (e: Ast): Int32 =>
-  match e
-    is Num   => e["value"]
-    is BinOp => eval(e["left"]) + eval(e["right"])
-val mk = (n: Int32): Ast =>
-  if n == 1 then
-    { "kind": "op", "op": 0, "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
-  else
-    { "kind": "num", "value": 9 }
-print(eval(mk(1)).toString())
-print(eval(mk(0)).toString())
-"#);
-    assert_eq!(out, vec!["7", "9"]);
-}
-
-#[test]
-fn test_st2_sum_match_arm_tail_return_then_eval() {
-    // A `match`-arm tail VALUE that is a nested sum literal, returned from a function.
-    // `mk(1)` → (3*4) = 12; `mk(0)` → the Num leaf 5.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Num   = { "kind": "num", "value": Int32 }
-type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
-type Ast   = Num | BinOp
-val eval = (e: Ast): Int32 =>
-  match e
-    is Num   => e["value"]
-    is BinOp => eval(e["left"]) * eval(e["right"])
-val mk = (n: Int32): Ast =>
-  match n
-    is 0 => { "kind": "num", "value": 5 }
-    else => { "kind": "op", "op": 2, "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
-print(eval(mk(1)).toString())
-print(eval(mk(0)).toString())
-"#);
-    assert_eq!(out, vec!["12", "5"]);
-}
-
-#[test]
-fn test_st2_sum_parser_style_recursive_build_and_return() {
-    // (c) A small parser-style function that RECURSIVELY builds and returns a tree:
-    // `chain(n)` folds `n` additions of leaf `1` into a left-leaning BinOp spine,
-    // returning a fresh sub-tree at each level. Evaluating it sums to `n` (n leaves of 1).
-    // Exercises the tail-return pushdown at every recursion depth + the recursive drop.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Num   = { "kind": "num", "value": Int32 }
-type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
-type Ast   = Num | BinOp
-val eval = (e: Ast): Int32 =>
-  match e
-    is Num   => e["value"]
-    is BinOp => eval(e["left"]) + eval(e["right"])
-val chain = (n: Int32): Ast =>
-  if n <= 1 then
-    { "kind": "num", "value": 1 }
-  else
-    { "kind": "op", "op": 0, "left": chain(n - 1), "right": { "kind": "num", "value": 1 } }
-print(eval(chain(1)).toString())
-print(eval(chain(4)).toString())
-print(eval(chain(10)).toString())
-"#);
-    assert_eq!(out, vec!["1", "4", "10"]);
-}
-
-#[test]
-fn test_st2_litunion_record_nested_if_else() {
-    // Regression: a named record type whose discriminant field is a string-literal union
-    // (e.g. `"rpwm" | "lpwm" | "stop"`) used in a nested if/else chain previously panicked
-    // in the repr Stage-2 ORACLE with
-    //   "MakeObject(sumnode) on t6 — old predicate says Packed(SumNode), repr says Boxed(Opaque)"
-    // and then segfaulted after the oracle fix because the Coerce at function return treated
-    // the LinMap* produced for the sub-union branch as a TaggedVal*.
-    //
-    // Root cause: the outer if produces a 3-variant sum Union; the else branch's inner if
-    // produces a 2-variant sub-union — two different SumNode seeds in the same Phi carry class
-    // → join() → Boxed(Opaque) → codegen took the LinMap path → Coerce read LinMap* as TaggedVal*.
-    //
-    // Fix: lower_if propagates the outer result_type into a nested-if else branch when both are
-    // sum-eligible, ensuring all MakeObject sites share one SumNode descriptor.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type MotorCommand = { "channel": "rpwm" | "lpwm" | "stop", "duty": Int32 }
-val motorCommand = (speed: Float64): MotorCommand =>
-  if speed > 0.0 then { "channel": "rpwm", "duty": 1 }
-  else if speed < 0.0 then { "channel": "lpwm", "duty": 2 }
-  else { "channel": "stop", "duty": 0 }
-val fwd = motorCommand(0.5)
-val rev = motorCommand(-0.5)
-val stp = motorCommand(0.0)
-print(fwd["channel"])
-print(toString(fwd["duty"]))
-print(rev["channel"])
-print(toString(rev["duty"]))
-print(stp["channel"])
-print(toString(stp["duty"]))
-"#);
-    assert_eq!(out, vec!["rpwm", "1", "lpwm", "2", "stop", "0"]);
 }
 
 #[test]
@@ -3252,65 +2415,6 @@ print(catU(acc, [["z", 6]]))
             r#"[["a", 1], ["y", 5000000000], ["z", 6]]"#,
         ]
     );
-}
-
-// ADR-012 amendment: when the resolved param is a union with several array arms, an empty `[]`
-// adopts the arm whose declared form mentions the type parameter (`T[]`, not `String[]`).
-#[test]
-fn test_empty_array_arg_into_multi_array_union_param() {
-    let output = run(r#"import { print } from "std/io"
-import { length } from "std/array"
-val h = <T>(a: T[] | String[], b: T[], g: (T) => Boolean): Int32 => length(a) + length(b)
-val u: Int64[] = [1, 2]
-print(h([], u, (x: Int64) => x > 1))
-"#);
-    assert_eq!(output, vec!["2"]);
-}
-
-// An array literal into a union param with BOTH a tuple arm and a plain array arm keeps its
-// bottom-up array typing when that fits; the tuple arm is used only when the bottom-up typing fits
-// no arm (`["x", 5]` into `[String, Int64] | Int64[]`, `[1, 5]` into `[Int64, Int64] | String[]`).
-#[test]
-fn test_array_literal_into_tuple_or_array_union_param() {
-    let output = run(r#"import { print } from "std/io"
-import { length } from "std/array"
-val f = <T>(a: T, b: [Int32, Int32] | Int32[]): Int32 => length(b)
-print(f(1, [1, 2]))
-print(f(1, [1, 2, 3]))
-val g = <T>(a: T, b: [String, Int64] | Int64[]): T => a
-print(g(1, ["x", 5]))
-val k = <T>(a: T, b: [Int64, Int64] | String[]): T => a
-print(k(2, [1, 5]))
-"#);
-    assert_eq!(output, vec!["2", "3", "1", "2"]);
-}
-
-#[test]
-fn test_push_object_literal_into_union_array() {
-    // Regression: pushing an object literal with computed field values into a union-typed array
-    // degraded the literal's field types to AnyVal instead of checking it against the union's
-    // element type. `push<T>(arr: T[], item: T)` must solve T from the array arg first, then
-    // check the literal against the substituted param type (the union variant), not infer it
-    // bottom-up and degrade it.
-    let output = run(r#"import { print } from "std/io"
-import { push } from "std/array"
-type Leg = { "origin": String, "destination": String }
-type TimetableLeg = Leg & { "tripId": String }
-type Transfer = Leg & { "duration": Int32 }
-type AnyLeg = Transfer | TimetableLeg
-val makeLeg = (tripId: String, origin: String, dest: String): AnyLeg[] =>
-  val legs: AnyLeg[] = []
-  legs.push({ "tripId": tripId, "origin": origin, "destination": dest })
-  legs
-val result = makeLeg("IC123", "Amsterdam", "Utrecht")
-val leg = result[0]
-if leg is TimetableLeg then
-  print(leg["tripId"])
-  print(leg["origin"])
-else
-  print("not a timetable leg")
-"#);
-    assert_eq!(output, vec!["IC123", "Amsterdam"]);
 }
 
 #[test]
@@ -5527,32 +4631,6 @@ print(toString(use_range_map(5) + use_alloc(5)))
     }
 }
 
-#[test]
-fn test_sumnode_kind5_namespace_violation_regression() {
-    // Regression: a SumNode whose variant carries a non-recursive sum-type field (e.g. Cursor
-    // holding an `Ast` field where `Ast = Num | BinOp`) caused the SumDesc to record
-    // KIND_SUMNODE_FIELD (5) for that slot. `sumnode::release_field` only handles kinds 1–4;
-    // on the next `lin_sumnode_release` of the outer sum it hit the debug_assert("unknown kind
-    // 5 — possible namespace violation") and aborted. Fix: translate KIND_SUMNODE_FIELD →
-    // KIND_SUMNODE (4) in `sumnode_descriptor` so the drop walk calls `lin_sumnode_release_self`.
-    let out = run(r#"import { print } from "std/io"
-type Num = { "kind": "num", "value": Int32 }
-type BinOp = { "kind": "binop", "op": String, "left": Ast, "right": Ast }
-type Ast = Num | BinOp
-type Failure = { "type": "failure", "error": String }
-type Cursor = { "type": "cursor", "node": Ast, "pos": Int32 }
-type Step = Cursor | Failure
-val run = (): String =>
-  val ast: Ast = { "kind": "num", "value": 42 }
-  val step: Step = { "type": "cursor", "node": ast, "pos": 1 }
-  match step
-    is Failure => "failed"
-    else => "ok"
-print(run())
-"#);
-    assert_eq!(out, vec!["ok"]);
-}
-
 // ---------------------------------------------------------------------------
 // Scalar-scrutinee match dispatch: native integer compares, no tagged boxing.
 // ---------------------------------------------------------------------------
@@ -5756,34 +4834,6 @@ print("t6=${t6(tenth).toString()} t6b=${t6b(half).toString()} t7a=${t7(44).toStr
     );
 }
 
-// A recursive sum type folded through `reduce` as the accumulator. The generic boxed-accumulator
-// path must materialize the raw `*SumNode` init into an AnyVal box (and project the result back), the
-// closure wrapper must release the node it projects for the callback, and a pure-IntLit-union
-// field (`op: Op`, an inline i32 slot) must be stored/loaded as i32 across materialize/project.
-#[test]
-fn test_reduce_recursive_sum_type_accumulator() {
-    let out = run(r#"
-import { print } from "std/io"
-import { range, reduce } from "std/iter"
-type Op = 0 | 1 | 2
-val ZERO: Op = 0
-type Num = { "kind": "num", "value": Int32 }
-type Bin = { "kind": "op", "op": Op, "left": Expr, "right": Expr }
-type Expr = Num | Bin
-val num = (v: Int32): Expr => { "kind": "num", "value": v }
-val bin = (o: Op, l: Expr, r: Expr): Expr => { "kind": "op", "op": o, "left": l, "right": r }
-val ev = (e: Expr): Int32 =>
-  match e
-    is Num => e["value"]
-    is Bin => ev(e["left"]) + ev(e["right"])
-val t = range(1, 5).reduce(num(1), (acc, _) => bin(ZERO, acc, num(1)))
-print(ev(t))
-val deep = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].reduce(num(1), (acc, _) => bin(ZERO, acc, num(1)))
-print(ev(deep))
-"#);
-    assert_eq!(out, vec!["5", "13"]);
-}
-
 // A discriminated sum read back from a `{ String: Expr }` map is `Expr | Null`; after the
 // `is Null` arm the `else` arm passes it to a sum-typed parameter, which must project the boxed
 // read rather than treat the box as a node.
@@ -5915,37 +4965,6 @@ print(m3["a"])
             r#"{"v": 1, "l": {"v": 2, "l": {"v": 3, "l": null}}}"#,
         ]
     );
-}
-
-#[test]
-fn test_is_discriminant_literal_arms_exhaustive_run() {
-    let out = run(r#"import { print } from "std/io"
-type R = { "type": "a", "v": Int32 } | { "type": "b", "w": String }
-val f = (r: R): String =>
-  match r
-    is { "type": "a", v } => "a${v}"
-    is { "type": "b", w } => w
-val x: R = { "type": "a", "v": 1 }
-val y: R = { "type": "b", "w": "bee" }
-print(f(x))
-print(f(y))
-"#);
-    assert_eq!(out, vec!["a1", "bee"]);
-}
-
-#[test]
-fn test_bool_literal_arms_in_union_exhaustive_run() {
-    let out = run(r#"import { print } from "std/io"
-val f = (x: Boolean | Null): String =>
-  match x
-    is true => "t"
-    is false => "f"
-    is Null => "n"
-print(f(true))
-print(f(false))
-print(f(null))
-"#);
-    assert_eq!(out, vec!["t", "f", "n"]);
 }
 
 #[test]
@@ -6201,28 +5220,6 @@ print(m["n"]["i"])
 }
 
 #[test]
-fn test_place_narrowed_nullable_union_and_array_fields() {
-    let output = run(r#"import { print } from "std/io"
-import { length } from "std/array"
-type Z1 = { "k": "a", "z": Int32 }
-type Z2 = { "k": "b", "w": Int32 }
-type U = { "i": Z1 | Z2 | Null }
-val u: U = { "i": { "k": "a", "z": 1 } }
-if u["i"] != null then
-  match u["i"]
-    is Z1 => print(u["i"]["z"])
-    else => print("other")
-type Z = { "z": Int32 }
-type A = { "i": Z[] | Null }
-val a: A = { "i": [{ "z": 5 }, { "z": 6 }] }
-if a["i"] != null then
-  print(length(a["i"]))
-  print(a["i"][1]["z"])
-"#);
-    assert_eq!(output, vec!["1", "2", "6"]);
-}
-
-#[test]
 fn test_anyval_literal_is_tagged_dynamic_store_works() {
     // #154: a fresh array literal flowing into an AnyVal var/val, return, `AnyVal[]` element or
     // `{ String: AnyVal }` value is built tagged, so a non-number store just works. Block / if /
@@ -6409,67 +5406,6 @@ range(0, 50).for(i =>
 print(t)
 "#);
     assert_eq!(output, vec!["1200"]);
-}
-
-#[test]
-fn test_numeric_literals_take_union_member_and_wide_literal_arithmetic() {
-    // Issues #176 (an Int/Float literal bound to `Int64 | String` / `Float64 | String` takes the
-    // numeric member type, so the runtime tag matches and the match is exhaustive) and #190 (a wide
-    // literal in arithmetic under an Int64 context; Float32 | Null accepts a Float64 literal).
-    let output = run(r#"import { print } from "std/io"
-
-val a: Int64 | String = 3
-print(a is Int64)
-print(a is Int32)
-print(a is String)
-val z: Int64 = 3
-val w: Int64 | String = z
-print(w is Int64)
-val fl: Float64 | String = 3
-print(fl is Float64)
-val d = (x: Int64 | String): String =>
-  match x
-    is String => "s"
-    is Int64 => "i"
-print(d(3))
-print(d("q"))
-val b: (Int64 | String)[] = [3, "x"]
-print(d(b[0]))
-type R = { "n": Int64 | Null, "f": Float64 | Null }
-val r: R = { "n": 7, "f": 2 }
-print(r["n"] is Int64)
-print(r["f"] is Float64)
-val g = (x: Float64 | String): String =>
-  match x
-    is String => "s"
-    is Float64 => "f"
-print(g(2))
-val mk = (): Int64 | String => 4
-print(mk() is Int64)
-val big: Int64 | String = 5000000000
-print(big is Int64)
-val f32: Float32 | Null = 2.5
-print(f32 is Float32)
-val n32: Int32 | String = 3
-print(n32 is Int32)
-
-val c: Int64 = 5000000000 + 1
-print(c)
-val e: Int64 = 9223372036854775807 - 1
-print(e)
-val h: Int64 = -5000000000 - 1
-print(h)
-val m: Int64 = -9223372036854775807 - 1
-print(m)
-val d32: Float32 | Null = 2.5
-print(d32)
-val arr: (Float32 | Null)[] = [1.5, null, 2.5]
-print(arr)
-val e32: Float32 | String = 2.5
-print(e32)
-print(e32 is Float32)
-"#);
-    assert_eq!(output, vec!["true", "false", "false", "true", "true", "i", "s", "i", "true", "true", "f", "true", "true", "true", "true", "5000000001", "9223372036854775806", "-5000000001", "-9223372036854775808", "2.5", "[1.5, null, 2.5]", "2.5", "true"]);
 }
 
 /// #194: `arr[i] = <sum-typed value>` into a `Sh[]` stored a raw `*SumNode` where the boxed array
@@ -6781,40 +5717,6 @@ print("${ls[0]}")
     ]);
 }
 
-/// #175: an `is <UnionAlias>` arm tests the whole union, so it covers every variant (including the
-/// documented `fromJson` idiom and a literal-discriminated alias beside another variant).
-#[test]
-fn test_is_union_alias_arm_covers_all_variants() {
-    let output = run(r#"import { print } from "std/io"
-import { fromJson } from "std/json"
-type A = { "r": Float64 }
-type B = { "w": Float64 }
-type S1 = A | B
-type Circle = { "kind": "circle", "r": Int32 }
-type Square = { "kind": "square", "s": Int32 }
-type Shape = Circle | Square
-val f = (x: S1 | Null): String =>
-  match x
-    is Null => "null"
-    is S1 => "shape"
-val g = (x: Shape | Int32): String =>
-  match x
-    is Int32 => "int"
-    is Shape => "shape"
-val h = (j: AnyVal): String =>
-  match Shape.fromJson(j)
-    is Error => "bad"
-    is Shape => "ok"
-print(f(null))
-print(f({ "r": 1.0 }))
-print(g(3))
-print(g({ "kind": "circle", "r": 1 }))
-print(h({ "kind": "square", "s": 2 }))
-print(h({ "kind": "tri" }))
-"#);
-    assert_eq!(output, vec!["null", "shape", "int", "shape", "ok", "bad"]);
-}
-
 /// #175 soundness: an `is <UnionAlias>` arm must NOT paper over a genuinely uncovered variant.
 #[test]
 fn test_is_union_alias_arm_still_requires_other_variants() {
@@ -6848,23 +5750,6 @@ match nx
 "#);
     assert!(ok, "expected the match to type-check, got:\n{out}");
     assert!(!out.contains("non-exhaustive"), "{out}");
-}
-
-/// #180: the same record walked through the `else` arm runs and prints the nested value.
-#[test]
-fn test_recursive_record_two_nullable_fields_runs() {
-    let output = run(r#"import { print } from "std/io"
-
-type Node = { "v": Int32, "next": Node | Null, "w": Int32 | Null }
-
-val mk = (): Node => { "v": 1, "next": { "v": 2, "next": null, "w": null }, "w": null }
-val n = mk()
-val nx = n["next"]
-match nx
-  is Null => print("no next")
-  else => print(nx["v"])
-"#);
-    assert_eq!(output, vec!["2"]);
 }
 
 /// #180 review: `Named`/`Object` coverage must not match by bare name across modules. An imported
@@ -6946,43 +5831,6 @@ range(0, 800000).for(i =>
 print(toString(t))
 "#);
     assert_eq!(output, vec!["-2399995"]);
-}
-
-/// #206: building a recursive sum list through a self tail call (the literal flows into the
-/// unboxed-sum param directly) and through a `reduce` accumulator (the closure returns a
-/// keep-packed sum box) is O(n), not O(n^2), and keeps the right contents. 20000 nodes took
-/// ~30 s before; the structure is also checked element by element.
-#[test]
-fn test_sum_list_built_by_tail_call_and_reduce_is_linear() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { range, reduce } from "std/iter"
-type Leaf = { "k": "leaf", "v": Int64 }
-type Cons = { "k": "cons", "v": Int64, "rest": List }
-type List = Leaf | Cons
-val build = (i: Int64, n: Int64, acc: List): List =>
-  if i >= n then
-    acc
-  else
-    build(i + 1, n, { "k": "cons", "v": i, "rest": acc })
-val sumL = (e: List, s: Int64): Int64 =>
-  match e
-    is Leaf => s + e["v"]
-    is Cons => sumL(e["rest"], s + e["v"])
-val head = (e: List): Int64 =>
-  match e
-    is Leaf => -1
-    is Cons => e["v"]
-val viaReduce = (n: Int64): List =>
-  range(0, n).reduce({ "k": "leaf", "v": 0 }, (acc: List, i: Int64): List => { "k": "cons", "v": i, "rest": acc })
-val a = build(0, 20000, { "k": "leaf", "v": 0 })
-val b = viaReduce(20000)
-print(toString(sumL(a, 0)))
-print(toString(sumL(b, 0)))
-print(toString(head(a)))
-print(toString(head(b)))
-"#);
-    assert_eq!(output, vec!["199990000", "199990000", "19999", "19999"]);
 }
 
 /// A `Shape[]` built by literal, `push`, `map`, `filter`, `reverse`, `slice` and `fromJson` stores its sum elements keep-packed; every read-back (match, `==`, toString, JSON, spread) gives the same result as the materialised form (#591).
@@ -7781,31 +6629,6 @@ print(w)
     assert_eq!(out, vec![r#"{"xs": [1], "m": {"a": 1}}"#, "[1, 2]", "[1.0, 2.0]", r#"{"a": [1], "b": null}"#, "[1]", "[1.0, 2.0]"]);
 }
 
-/// #235: a variable sub-pattern on a nullable field is irrefutable and covers its variant, and the
-/// arm matches a record whose nullable key is null or absent.
-#[test]
-fn test_nullable_field_variable_pattern_covers_variant() {
-    let out = run(r#"import { print } from "std/io"
-type U = { "k": "a" } | { "k": "b", "x": Int32 | Null }
-val h = (u: U): Int32 =>
-  match u
-    is { "k": "a" } => 1
-    is { "k": "b", "x": x } => 2
-val absent: U = { "k": "b" }
-print(h({ "k": "b", "x": null }))
-print(h(absent))
-type E = { "k": "num", "v": Int32 } | { "k": "neg", "e": E | Null }
-val ev = (e: E | Null): Int32 =>
-  match e
-    is Null => 0
-    is { "k": "num", "v": v } => v
-    is { "k": "neg", "e": x } => 0 - ev(x)
-print(ev({ "k": "neg", "e": { "k": "num", "v": 4 } }))
-print(ev({ "k": "neg", "e": null }))
-"#);
-    assert_eq!(out, vec!["2", "2", "-4", "0"]);
-}
-
 /// #235 follow-ups: `_` on a nullable declared field covers like a variable (the `else` is never
 /// reached for an absent key); a string-map `is { "a": a }` still requires the key; reading a
 /// field (numeric and heap) declared by every variant of a recursive / untagged union is concrete.
@@ -8568,16 +7391,6 @@ print(f(3))
 }
 
 #[test]
-fn test_s7b_records_of_different_field_order_compare_equal() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-print(toString({ "a": 1, "b": 2 } == { "b": 2, "a": 1 }))
-print(toString({ "a": 1, "b": 2 } == { "b": 3, "a": 1 }))
-"#);
-    assert_eq!(output, vec!["true", "false"]);
-}
-
-#[test]
 fn test_s7b_push_a_record_literal_into_an_array_held_as_anyval() {
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { length, push } from "std/array"
@@ -9099,118 +7912,12 @@ nested(m)
     }
 }
 
-// ADR-010: over a literal-union scrutinee, a literal test narrows the else branch / later arms to
-// the remaining members.
-#[test]
-fn test_is_literal_narrows_literal_union_remainder() {
-    let out = run(r#"
-import { print } from "std/io"
-type StopId = "r" | "o" | "y"
-val name = (c: StopId): String =>
-  match c
-    is "r" => "red"
-    else =>
-      val rest: "o" | "y" = c
-      rest
-val flip = (c: StopId): "o" | "y" => if c is "r" then "o" else c
-print(name("r"))
-print(name("y"))
-print(flip("r"))
-print(flip("y"))
-"#);
-    assert_eq!(out, vec!["red", "y", "o", "y"]);
-}
-
-// ADR-010: a literal in an `if`/`match` branch, block tail or callback body keeps its literal type
-// when the expected type is a literal union mixed with other members (`StopId | Null`).
-#[test]
-fn test_literal_in_branch_checked_against_expected_literal_union() {
-    let out = run(r#"
-import { print } from "std/io"
-import { map } from "std/iter"
-type StopId = "r" | "o" | "y"
-type Port = 80 | 443
-val viaIf = (c: String): StopId | Null => if c == "r" then "r" else null
-val viaMatch = (c: String): StopId | Null =>
-  match c
-    is "o" => "o"
-    else => null
-val viaBlock = (c: String): StopId | Null =>
-  val y = "y"
-  if c == y then "y" else if c == "o" then "o" else null
-val port = (n: Int32): Port | Null => if n == 1 then 443 else null
-val direct: StopId | Null = "y"
-val arr: (StopId | Null)[] = ["r", null]
-val mapped: (StopId | Null)[] = ["r", "x"].map(c => if c == "r" then "r" else null)
-print(viaIf("r"))
-print(viaIf("q"))
-print(viaMatch("o"))
-print(viaBlock("y"))
-print(viaBlock("z"))
-print(port(1))
-print(direct)
-print(arr)
-print(mapped)
-"#);
-    assert_eq!(out, vec!["r", "null", "o", "y", "null", "443", "y", "[\"r\", null]", "[\"r\", null]"]);
-}
-
 // Diagnostics print an array of a union with parentheses: `(Int32 | Null)[]`, not `Int32 | Null[]`.
 #[test]
 fn test_diagnostic_parenthesises_array_of_union() {
     let err = run_expect_err("val src: (Int32 | Null)[] = [1, null]\nval b: Int32[] = src\n");
     assert!(err.contains("got (Int32 | Null)[]"), "{err}");
     assert!(!err.contains("Int32 | Null[]"), "{err}");
-}
-
-// ADR-010: a literal union reached through aliases (`Wrapped = StopId`) narrows and checks the
-// same as the direct alias: aliases resolve to their structural type before either test runs.
-#[test]
-fn test_literal_union_alias_of_alias_narrows_everywhere() {
-    let out = run(r#"
-import { print } from "std/io"
-import { map } from "std/iter"
-type StopId = "A" | "B"
-type Wrapped = StopId
-val viaIf = (s: String): Wrapped | Null => if s is Wrapped then s else null
-val viaMatch = (s: String): Wrapped | Null => match s
-  is Wrapped => s
-  else => null
-val viaAnd = (s: String): Boolean => s is Wrapped && s == "A"
-val branch = (n: Int32): Wrapped => if n > 0 then "A" else "B"
-val ids: Wrapped[] = [1, 0].map(n => if n > 0 then "A" else "B")
-print(viaIf("B"))
-print(viaIf("C"))
-print(viaMatch("A"))
-print(viaMatch("Z"))
-print(viaAnd("A"))
-print(viaAnd("B"))
-print(branch(0))
-print(ids)
-"#);
-    assert_eq!(out, vec!["B", "null", "A", "null", "true", "false", "B", "[\"A\", \"B\"]"]);
-}
-
-// ADR-010: a union mixing a literal and a record (`"none" | { "k": Int32 }`) deep-checks the
-// record member's field types: `{ "k": "str" }` is not a `T`, through `if` and `match`.
-#[test]
-fn test_is_mixed_literal_record_union_checks_field_types() {
-    let out = run(r#"
-import { print } from "std/io"
-type T = "none" | { "k": Int32 }
-val viaIf = (v: AnyVal): String => if v is T then "T" else "not T"
-val viaMatch = (v: AnyVal): String => match v
-  is T => "T"
-  else => "not T"
-print(viaIf("none"))
-print(viaIf({ "k": 1 }))
-print(viaIf({ "k": "str" }))
-print(viaIf("other"))
-print(viaMatch({ "k": "str" }))
-print(viaMatch({ "k": 2 }))
-print(viaMatch("nope"))
-"#);
-    assert_eq!(out, vec!["T", "T", "not T", "not T", "not T", "T", "not T"]);
 }
 
 /// #453 review: a sum value returned through a variant-narrowed (object-typed) temp is already a `SumNode`, so the
@@ -10684,4 +9391,1110 @@ print(toString(build({n})))
     assert_eq!(live_a, live_b, "live allocations grew with chain length: {live_a} -> {live_b}");
     let per_step = (total_b - total_a) as f64 / 2000.0;
     assert!(per_step <= 16.0, "{per_step} allocations per step (a re-projected chain costs hundreds)");
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_1() {
+    run_cases(&[
+        ("test_sum_shared_field_name_with_different_types", r####"import { print } from "std/io"
+
+type A = { "type": "a", "v": Int32 }
+type B = { "type": "b", "v": String }
+type C = { "type": "c", "w": Float64, "v": Int64 }
+type S = A | B | C
+
+val show = (s: S): String =>
+  match s
+    has { "v": v } => "v=${v}"
+    else => "none"
+
+val x: S = { "type": "a", "v": 42 }
+val y: S = { "type": "b", "v": "hi" }
+val z: S = { "type": "c", "w": 1.5, "v": 7 }
+print(show(x))
+print(show(y))
+print(show(z))
+"####, &["v=42", "v=hi", "v=7"]),
+        ("test_tagged_unions", r####"import { print } from "std/io"
+
+val divide = (a: Float64, b: Float64): AnyVal =>
+  if b == 0.0 then { "type": "failure", "error": "div by zero" }
+  else { "type": "success", "value": a / b }
+
+val msg = match divide(10.0, 2.0)
+  has { "type": "success", value } => "ok: ${value}"
+  has { "type": "failure", error } => "err: ${error}"
+
+print(msg)
+
+val err = match divide(1.0, 0.0)
+  has { "type": "success", value } => "ok: ${value}"
+  has { "type": "failure", error } => "err: ${error}"
+
+print(err)
+"####, &["ok: 5.0", "err: div by zero"]),
+        // A LOCAL (nested-in-a-function-body) recursive function-`val` whose RETURN type is a
+        // union must be forward-declared so its body can call itself — exactly like the non-union case.
+        // Before the fix, a local function whose enclosing function declared a Union/Named/Object return
+        // went through the expected-type-directed block-check path (`check_expr` block-push), which —
+        // unlike `infer_block` — never hoisted inner function-vals, so a recursive self-call reported
+        // "Undefined variable". This also exercises two codegen fixes the type-check fix newly reached:
+        //   - the TCO arg→slot store offset for a self-tail-recursive CLOSURE (the implicit env param at
+        //     slot 0 must be skipped, else the counter is stored into the env slot → infinite loop);
+        //   - the NullableRecord indirect-call ABI bridge (a closure returns a BOXED union; the call result
+        //     must be Coerced boxed → NullableRecord so the consumer's `is T` narrowing sees a real record).
+        // Annotated `T | Null` return, recursing to a base that yields a record; `is T` after must
+        // narrow correctly (would print "none" if the closure-return repr were mishandled).
+        ("test_local_recursive_fn_with_union_return", r####"import { print } from "std/io"
+type Trip = { "id": Int32 }
+val getTrip = (target: Int32): Trip | Null =>
+  val scan = (i: Int32, lastFound: Trip | Null): Trip | Null =>
+    if i < 0 then lastFound
+    else if i == target then scan(i - 1, { "id": i })
+    else scan(i - 1, lastFound)
+  scan(20, null)
+val r = getTrip(5)
+if r is Trip then print("found") else print("none")
+"####, &["found"]),
+        // A union of a SCALAR with Error (`Int64 | Error`):
+        //   (a) NARROWING under `is Error` must refine the binding to the bare scalar in the
+        //       else/non-error branch, so it can flow into an `Int64`-parameter use.
+        //   (b) The if/match merge that consumes the narrowed scalar alongside an int LITERAL must
+        //       not MISCOMPILE its PHI. The literal `0`/`-1` defaults to Int32 while the merge result
+        //       is Int64; without a width coercion at the merge the emitted PHI mixed an i32 and an
+        //       i64 incoming and LLVM rejected the module ("PHI node operands are not the same type as
+        //       the result"). The fix coerces the narrower-int branch to the merge's result width.
+        ("test_scalar_error_union_narrows_and_phi", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val mk = (n: Int64): Int64 | Error => if n < 0 then { "type": "error", "message": "neg" } else n
+val use = (n: Int64): Int64 => n + 100
+val r1 = mk(5)
+val out1 = if r1 is Error then 0 else use(r1)
+print(toString(out1))
+val r2 = mk(0 - 3)
+val out2: Int64 = match r2
+  is Error => 0 - 1
+  else => use(r2)
+print(toString(out2))
+// bare narrowed scalar as the else-arm, merged with an int literal then used in arithmetic
+val r3 = mk(7)
+val out3 = if r3 is Error then 0 else r3
+print(toString(out3))
+"####, &["105", "-1", "7"]),
+        // Indexing a record by a key whose TYPE is a closed union of string literals, ALL of which
+        // are declared fields, is provably total: the safe-bracket `Null` (§6.1, missing-key
+        // fallback) must NOT be added. `dow: DayOfWeek` (= the seven day literals) indexing a
+        // `ServiceDays` record keyed by exactly those seven reads precisely `Boolean` — so a
+        // `: Boolean` return annotation type-checks. Before the fix the body inferred
+        // `Boolean | … | Boolean | Null` and failed the return-type check. This is the exact shape
+        // from the user's GTFS `service.lin`, run end-to-end: the literal-union argument refinement
+        // (a bare `"Monday"` narrows to the `DayOfWeek` member) lets `runsOn` be CALLED with a literal.
+        ("test_object_index_by_total_literal_union_drops_null", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+type DayOfWeek = "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday"
+type ServiceDays = { "Monday": Boolean, "Tuesday": Boolean, "Wednesday": Boolean, "Thursday": Boolean, "Friday": Boolean, "Saturday": Boolean, "Sunday": Boolean }
+
+val runsOn = (days: ServiceDays, dow: DayOfWeek): Boolean => days[dow]
+
+val d: ServiceDays = { "Monday": true, "Tuesday": false, "Wednesday": false, "Thursday": false, "Friday": false, "Saturday": false, "Sunday": false }
+print(toString(runsOn(d, "Monday")))
+print(toString(d.runsOn("Tuesday")))
+"####, &["true", "false"]),
+        ("test_speculative_reads_typed_union", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+type MyType = { "level1": { "level2": String } | Null }
+
+val obj1: MyType = { "level1": { "level2": "str" } }
+val obj2: MyType = { }
+
+print(obj1["level1"]["level2"])
+print(toString(obj2["level1"]["level2"]))
+"####, &["str", "null"]),
+        ("test_recursive_fibonacci", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val fib = (n: Int32): Int32 =>
+  if n <= 1 then n else fib(n - 1) + fib(n - 2)
+
+print(toString(fib(0)))
+print(toString(fib(1)))
+print(toString(fib(10)))
+"####, &["0", "1", "55"]),
+        // Regression (release segfault): a sealed record extracted from a UNION via field/index access
+        // (`parsed["value"]`) is physically a BOXED `TaggedVal*` (union-index results stay boxed by
+        // design), but its static type is the sealed `Record`. A subsequent typed field read
+        // (`rec["name"]`) had `obj_ty` narrowed to the sealed record while `repr` was `Boxed`; codegen's
+        // boxed FieldGet path then did a raw `lin_map_get` on the box → `find_slot_string` on garbage →
+        // segfault (the report/parse.lin example). Fix: the boxed FieldGet path projects a boxed value
+        // with a sealed `obj_ty` to a packed struct before the field read (releasing the temporary
+        // projection); the repr oracle/verifier accept a Boxed object for a sealed-obj_ty FieldGet.
+        ("test_field_read_of_union_extracted_sealed_record", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Record = { "name": String, "score": Int32 }
+type Success = { "type": "success", "value": Record }
+type Failure = { "type": "failure", "error": String }
+type Parsed = Success | Failure
+val parse = (ok: Boolean): Parsed =>
+  if ok then { "type": "success", "value": { "name": "Alice", "score": 85 } }
+  else { "type": "failure", "error": "bad" }
+val main = () =>
+  val rec = parse(true)["value"]
+  print(rec["name"])
+  print(toString(rec["score"]))
+main()
+"####, &["Alice", "85"]),
+        // `A | B | Null` minus Null = `A | B` (not collapsed to a single member). The narrowed branch
+        // accepts a value typed `Int32 | String`, and a subsequent `is` arm discriminates it.
+        ("test_null_narrow_three_member_union_keeps_rest", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val describe = (v: Int32 | String | Null): String =>
+  if v == null then "null" else
+    match v
+      is Int32 => "int:${v.toString()}"
+      else => "str"
+print(describe(7))
+print(describe("hi"))
+print(describe(null))
+"####, &["int:7", "str", "null"]),
+        // ---------------------------------------------------------------------------
+        // Unboxed-sum-type Stage 2 — RECURSIVE sum types pack as unboxed SumNodes.
+        //
+        // A `type Ast = Num | BinOp` whose `BinOp` carries recursive `left`/`right : Ast`
+        // children packs end-to-end: each node is an unboxed heap `SumNode` with the
+        // recursive children stored as 8-byte owned `*SumNode` pointer slots (KIND_SUMNODE
+        // in the static SumDesc). Construction packs nested literals directly (no boxed
+        // round-trip), `match is` dispatches on the inline tag, a recursive-child read is
+        // a const-offset pointer load (borrowed interior `*SumNode`), and the whole tree
+        // is freed by the runtime's recursive drop walk. The RC drop (the dominant risk)
+        // is ASan-verified separately; these assert end-to-end CORRECTNESS.
+        // ---------------------------------------------------------------------------
+        // The interp `Ast`: construct a 2-level tree, dispatch with `match is`, read
+        // the recursive children, and recurse. `3 + 4 = 7`.
+        ("test_st2_recursive_sum_tree_eval", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Num   = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "op",  "left": Ast, "right": Ast }
+type Ast   = Num | BinOp
+val evalNode = (node: Ast): Int32 =>
+  match node
+    is Num   => node["value"]
+    is BinOp => evalNode(node["left"]) + evalNode(node["right"])
+val tree: Ast = { "kind": "op", "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
+print(evalNode(tree).toString())
+"####, &["7"]),
+        // Regression: a named record type whose discriminant field is a string-literal union
+        // (e.g. `"rpwm" | "lpwm" | "stop"`) used in a nested if/else chain previously panicked
+        // in the repr Stage-2 ORACLE with
+        //   "MakeObject(sumnode) on t6 — old predicate says Packed(SumNode), repr says Boxed(Opaque)"
+        // and then segfaulted after the oracle fix because the Coerce at function return treated
+        // the LinMap* produced for the sub-union branch as a TaggedVal*.
+        //
+        // Root cause: the outer if produces a 3-variant sum Union; the else branch's inner if
+        // produces a 2-variant sub-union — two different SumNode seeds in the same Phi carry class
+        // → join() → Boxed(Opaque) → codegen took the LinMap path → Coerce read LinMap* as TaggedVal*.
+        //
+        // Fix: lower_if propagates the outer result_type into a nested-if else branch when both are
+        // sum-eligible, ensuring all MakeObject sites share one SumNode descriptor.
+        ("test_st2_litunion_record_nested_if_else", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type MotorCommand = { "channel": "rpwm" | "lpwm" | "stop", "duty": Int32 }
+val motorCommand = (speed: Float64): MotorCommand =>
+  if speed > 0.0 then { "channel": "rpwm", "duty": 1 }
+  else if speed < 0.0 then { "channel": "lpwm", "duty": 2 }
+  else { "channel": "stop", "duty": 0 }
+val fwd = motorCommand(0.5)
+val rev = motorCommand(-0.5)
+val stp = motorCommand(0.0)
+print(fwd["channel"])
+print(toString(fwd["duty"]))
+print(rev["channel"])
+print(toString(rev["duty"]))
+print(stp["channel"])
+print(toString(stp["duty"]))
+"####, &["rpwm", "1", "lpwm", "2", "stop", "0"]),
+        // Regression: pushing an object literal with computed field values into a union-typed array
+        // degraded the literal's field types to AnyVal instead of checking it against the union's
+        // element type. `push<T>(arr: T[], item: T)` must solve T from the array arg first, then
+        // check the literal against the substituted param type (the union variant), not infer it
+        // bottom-up and degrade it.
+        ("test_push_object_literal_into_union_array", r####"import { print } from "std/io"
+import { push } from "std/array"
+type Leg = { "origin": String, "destination": String }
+type TimetableLeg = Leg & { "tripId": String }
+type Transfer = Leg & { "duration": Int32 }
+type AnyLeg = Transfer | TimetableLeg
+val makeLeg = (tripId: String, origin: String, dest: String): AnyLeg[] =>
+  val legs: AnyLeg[] = []
+  legs.push({ "tripId": tripId, "origin": origin, "destination": dest })
+  legs
+val result = makeLeg("IC123", "Amsterdam", "Utrecht")
+val leg = result[0]
+if leg is TimetableLeg then
+  print(leg["tripId"])
+  print(leg["origin"])
+else
+  print("not a timetable leg")
+"####, &["IC123", "Amsterdam"]),
+        ("test_s7b_records_of_different_field_order_compare_equal", r####"import { print } from "std/io"
+import { toString } from "std/string"
+print(toString({ "a": 1, "b": 2 } == { "b": 2, "a": 1 }))
+print(toString({ "a": 1, "b": 2 } == { "b": 3, "a": 1 }))
+"####, &["true", "false"]),
+        // ADR-010: a union mixing a literal and a record (`"none" | { "k": Int32 }`) deep-checks the
+        // record member's field types: `{ "k": "str" }` is not a `T`, through `if` and `match`.
+        ("test_is_mixed_literal_record_union_checks_field_types", r####"
+import { print } from "std/io"
+type T = "none" | { "k": Int32 }
+val viaIf = (v: AnyVal): String => if v is T then "T" else "not T"
+val viaMatch = (v: AnyVal): String => match v
+  is T => "T"
+  else => "not T"
+print(viaIf("none"))
+print(viaIf({ "k": 1 }))
+print(viaIf({ "k": "str" }))
+print(viaIf("other"))
+print(viaMatch({ "k": "str" }))
+print(viaMatch({ "k": 2 }))
+print(viaMatch("nope"))
+"####, &["T", "T", "not T", "not T", "not T", "T", "not T"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_2() {
+    run_cases(&[
+        ("test_sum_shared_field_same_type_at_different_offsets", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+type A = { "type": "a", "v": Int32 }
+type C = { "type": "c", "w": Float64, "v": Int32 }
+type S = A | C
+
+val get = (s: S): Int32 => s["v"] + 1
+
+val x: S = { "type": "a", "v": 41 }
+val z: S = { "type": "c", "w": 1.5, "v": 99 }
+print(toString(get(x)))
+print(toString(get(z)))
+"####, &["42", "100"]),
+        // INFERRED union return (no annotation on `go`): the inner function-val must still be
+        // forward-declared so `go` is in scope in its own body.
+        ("test_local_recursive_fn_with_inferred_union_return", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val outer = (): Int32 | Null =>
+  val go = (n: Int32) => if n < 0 then null else if n == 0 then 42 else go(n - 1)
+  go(5)
+val r = outer()
+if r is Int32 then print(toString(r)) else print("none")
+"####, &["42"]),
+        // Regression: `{ DayOfWeek: Boolean }` where `DayOfWeek = 0|1|...|6` expands at type-check
+        // time to a sealed record with string field names "0".."6" (closed-int-literal-union sugar).
+        // When accessed with a DYNAMIC integer key (`dow: DayOfWeek = 1`), the codegen must convert
+        // the integer key to its string form (via lin_int_to_string) before looking up in the
+        // materialized string-keyed LinMap, not pass the raw integer as a LinString* (which caused
+        // a misaligned-pointer panic in lin-runtime's hash_string_key). All seven day-keys round-trip.
+        ("test_int_literal_union_keyed_object_dynamic_lookup", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type DayOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6
+type ServiceDays = { DayOfWeek: Boolean }
+val days: ServiceDays = { 0: true, 1: false, 2: true, 3: true, 4: true, 5: true, 6: true }
+val lookup = (dow: DayOfWeek): String =>
+  if days[dow] then "yes" else "no"
+val d0: DayOfWeek = 0
+val d1: DayOfWeek = 1
+val d2: DayOfWeek = 2
+val d6: DayOfWeek = 6
+print(lookup(d0))
+print(lookup(d1))
+print(lookup(d2))
+print(lookup(d6))
+"####, &["yes", "no", "yes", "yes"]),
+        // A 3-variant recursive sum (`Num | Neg | Add`) with a unary recursive child
+        // (`Neg.operand`) and a binary one (`Add.left/right`): `10 - 3 = 7`.
+        ("test_st2_recursive_sum_three_variant", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Num = { "kind": "num", "value": Int32 }
+type Neg = { "kind": "neg", "operand": Expr }
+type Add = { "kind": "add", "left": Expr, "right": Expr }
+type Expr = Num | Neg | Add
+val eval = (e: Expr): Int32 =>
+  match e
+    is Num => e["value"]
+    is Neg => 0 - eval(e["operand"])
+    is Add => eval(e["left"]) + eval(e["right"])
+val t: Expr = { "kind": "add", "left": { "kind": "num", "value": 10 }, "right": { "kind": "neg", "operand": { "kind": "num", "value": 3 } } }
+print(eval(t).toString())
+"####, &["7"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_3() {
+    run_cases(&[
+        // An un-narrowed read of a tagged field (`f["expected"]` on the whole sum) hands back an owned copy.
+        ("test_sum_tagged_field_read_without_narrowing_is_owned", r####"import { print } from "std/io"
+import { for } from "std/iter"
+import { toJson } from "std/json"
+type Pass = { "type": "pass" }
+type Fail = { "type": "fail", "message": String, "expected": Int32 | String | Null, "actual": Int32 | String | Null }
+type Assertion = Pass | Fail
+val mk = (message: String, expected: Int32 | String | Null, actual: Int32 | String | Null): Assertion =>
+  { "type": "fail", "message": message, "expected": expected, "actual": actual }
+val a = mk("m", 3, "two")
+val arr: Assertion[] = [a, { "type": "pass" }]
+arr.for(f =>
+  print("${toJson(f["expected"])} ${toJson(f["actual"])}")
+)
+print("${toJson(a["expected"])} ${toJson(a["actual"])}")
+val passed: Assertion = { "type": "pass" }
+print(toJson(passed["expected"]))
+"####, &["3 \"two\"", "null null", "3 \"two\"", "null"]),
+        // A self-tail-recursive local function (a CLOSURE) returning a union must tail-call-optimize:
+        // 5,000,000 iterations must terminate without a stack overflow AND produce the right answer.
+        // Regression for the TCO arg→slot store landing in the env slot (infinite loop) instead of the
+        // counter slot.
+        ("test_local_recursive_union_fn_deep_tco", r####"import { print } from "std/io"
+type Trip = { "id": Int32 }
+val getTrip = (target: Int32): Trip | Null =>
+  val scan = (i: Int32, lastFound: Trip | Null): Trip | Null =>
+    if i < 0 then lastFound
+    else if i == target then scan(i - 1, { "id": i })
+    else scan(i - 1, lastFound)
+  scan(5000000, null)
+val r = getTrip(5)
+if r is Trip then print("found") else print("none")
+"####, &["found"]),
+        // `{ <literal-union>: V }` is sugar for a fixed record with one field per literal (value type
+        // V). `{ DayOfWeek: Boolean }` ≡ `{ "Monday": Boolean, …, "Sunday": Boolean }`. Indexing it by
+        // a key of the same union is provably total (no `Null`), so `runsOn` returns `Boolean`. Run
+        // end-to-end with a record literal supplying all seven fields.
+        ("test_index_sig_literal_union_key_expands_to_record", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+type DayOfWeek = "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday"
+type Calendar = { DayOfWeek: Boolean }
+
+val runsOn = (c: Calendar, dow: DayOfWeek): Boolean => c[dow]
+
+val c: Calendar = { "Monday": true, "Tuesday": false, "Wednesday": false, "Thursday": false, "Friday": false, "Saturday": false, "Sunday": false }
+print(toString(runsOn(c, "Monday")))
+print(toString(c.runsOn("Sunday")))
+"####, &["true", "false"]),
+        // An indented single-variant body (no pipe) must not swallow the following decl:
+        // the trailing Dedent is consumed without over-running the statement boundary.
+        ("test_multiline_single_variant_body_then_decl", r####"import { print } from "std/io"
+type Box =
+  { "value": Int32 }
+type Other = { "x": String }
+val b: Box = { "value": 9 }
+val o: Other = { "x": "hi" }
+print("${b["value"]} ${o["x"]}")
+"####, &["9 hi"]),
+        // Gap 3 (recursive shape, the interp `Ast`): `node["left"]` is typed `Ast`
+        // (a Named alias resolving to `Num | BinOp`); indexing `["value"]` over it
+        // resolves the alias + each variant. `value` is present on `Num` but not on
+        // `BinOp`, so the precise result is `Int32 | Null` (the safe-bracket Null) —
+        // the program guards the Null and runs.
+        ("test_st0_index_recursive_named_child_field", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Num   = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "op",  "op": String, "left": Ast, "right": Ast }
+type Ast   = Num | BinOp
+val leftVal = (node: BinOp): Int32 =>
+  val v = node["left"]["value"]
+  if v == null then -1 else v
+val n: BinOp = { "kind": "op", "op": "+", "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
+print(leftVal(n).toString())
+"####, &["3"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_4() {
+    run_cases(&[
+        // The sugar produces a record STRUCTURALLY IDENTICAL to the hand-written one: a `Calendar`
+        // (= `{ DayOfWeek: Boolean }`) value is assignable to the equivalent explicit record type and
+        // vice versa. This pins that the expansion is plain structural typing, not a distinct kind.
+        ("test_index_sig_literal_union_record_equiv_to_handwritten", r####"import { print } from "std/io"
+
+type DayOfWeek = "Mon" | "Tue"
+type Calendar = { DayOfWeek: Boolean }
+type Hand = { "Mon": Boolean, "Tue": Boolean }
+
+val asHand = (c: Calendar): Hand => c
+val asCal = (h: Hand): Calendar => h
+
+val c: Calendar = { "Mon": true, "Tue": false }
+val h: Hand = asHand(c)
+val back: Calendar = asCal(h)
+print(if back["Mon"] then "ok" else "no")
+"####, &["ok"]),
+        ("test_narrowing_anyval_to_a_valid_sum_still_projects", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+type Num = { "k": "num", "v": Int32 }
+type Neg = { "k": "neg", "x": Ex }
+type Add = { "k": "add", "l": Ex, "r": Ex }
+type Ex = Num | Neg | Add
+val eval = (e: Ex): Int32 => match e
+  is Num => e["v"]
+  is Neg => 0 - eval(e["x"])
+  is Add => eval(e["l"]) + eval(e["r"])
+val j: AnyVal = { "k": "add", "l": { "k": "num", "v": 3 }, "r": { "k": "neg", "x": { "k": "num", "v": 1 } } }
+val e: Ex = j
+print(toString(eval(e)))
+"####, &["2"]),
+        // Sum a field across the array (fused arr[i].field reads) and read length().
+        ("test_sealed_array_sum_field_via_recursion_and_length", r####"
+import { print } from "std/io"
+import { length } from "std/array"
+type Point = { "x": Int64, "y": Int64 }
+val pts: Point[] = [{ "x": 10i64, "y": 1i64 }, { "x": 20i64, "y": 2i64 }, { "x": 30i64, "y": 3i64 }]
+val sumX = (arr: Point[], i: Int64, acc: Int64): Int64 =>
+  if i == 3i64 then acc else sumX(arr, i + 1i64, acc + arr[i]["x"])
+print("${sumX(pts, 0i64, 0i64)}")
+print("${length(pts)}")
+"####, &["60", "3"]),
+        ("test_bool_literal_arms_in_union_exhaustive_run", r####"import { print } from "std/io"
+val f = (x: Boolean | Null): String =>
+  match x
+    is true => "t"
+    is false => "f"
+    is Null => "n"
+print(f(true))
+print(f(false))
+print(f(null))
+"####, &["t", "f", "n"]),
+        ("test_place_narrowed_nullable_union_and_array_fields", r####"import { print } from "std/io"
+import { length } from "std/array"
+type Z1 = { "k": "a", "z": Int32 }
+type Z2 = { "k": "b", "w": Int32 }
+type U = { "i": Z1 | Z2 | Null }
+val u: U = { "i": { "k": "a", "z": 1 } }
+if u["i"] != null then
+  match u["i"]
+    is Z1 => print(u["i"]["z"])
+    else => print("other")
+type Z = { "z": Int32 }
+type A = { "i": Z[] | Null }
+val a: A = { "i": [{ "z": 5 }, { "z": 6 }] }
+if a["i"] != null then
+  print(length(a["i"]))
+  print(a["i"][1]["z"])
+"####, &["1", "2", "6"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_5() {
+    run_cases(&[
+        // When exactly one branch is literal Null and the other is `AnyVal` (the dynamic top type
+        // that already subsumes Null), the result collapses to `AnyVal` rather than `AnyVal | Null`.
+        // This both avoids a redundant union and keeps the internal `?T…` sentinel out of
+        // diagnostics. An `AnyVal` result is assignable to `Int32` under the lenient-json rule.
+        ("test_union_if_null_else_json_collapses_to_json", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val j: AnyVal = 7
+val c = false
+val x: Int32 = if c then null else j
+print(toString(x))
+"####, &["7"]),
+        // ADR-030: the TRUE branch of `if x is Error` must narrow a NON-AnyVal `T | Error` scrutinee to
+        // `Error` (the matched member), so returning `x` where `Error` is expected type-checks. The
+        // FALSE branch narrows to the value type `T`. Previously the then-branch was left as the full
+        // `T | Error` union and only happened to work for AnyVal (which is universally assignable);
+        // `UInt8[] | Error` / `Int32[] | Error` spuriously errored.
+        ("test_if_is_error_narrows_then_branch_non_json_union", r####"import { print } from "std/io"
+import { length } from "std/array"
+
+val f = (b: UInt8[] | Error): String | Error =>
+  if b is Error then b else "ok"
+
+val g = (b: Int32[] | Error): Int32 | Error =>
+  if b is Error then b else length(b)
+
+val ok = f([1u8, 2u8, 3u8])
+if ok is Error then print("ok-was-error") else print(ok)
+
+val n = g([10, 20, 30])
+if n is Error then print("n-was-error") else print("len ${n}")
+"####, &["ok", "len 3"]),
+        // A deeper full binary tree whose `BinOp` ALSO carries a scalar `op` field
+        // (read directly from the SumNode, not via materialize): `((3+4)*(5+6)) = 77`.
+        // Exercises the recursive drop walk over a 7-node tree at scope exit.
+        ("test_st2_recursive_sum_deep_tree_with_scalar_field", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Num   = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
+type Ast   = Num | BinOp
+val evalNode = (node: Ast): Int32 =>
+  match node
+    is Num   => node["value"]
+    is BinOp =>
+      val l = evalNode(node["left"])
+      val r = evalNode(node["right"])
+      if node["op"] == 0 then l + r
+      else l * r
+val tree: Ast = {
+  "kind": "op", "op": 1,
+  "left":  { "kind": "op", "op": 0, "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } },
+  "right": { "kind": "op", "op": 0, "left": { "kind": "num", "value": 5 }, "right": { "kind": "num", "value": 6 } }
+}
+print(evalNode(tree).toString())
+"####, &["77"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_6() {
+    run_cases(&[
+        // The spec §19 canonical form: a multi-line tagged union with a leading `|` on each
+        // variant in a `type` alias. Previously failed to parse ("unexpected token Pipe")
+        // because the indented body's INDENT token sat between `=` and the first `|`.
+        ("test_multiline_union_leading_pipe", r####"import { print } from "std/io"
+type Result =
+  | { "type": "success", "value": Int32 }
+  | { "type": "failure", "error": String }
+val r: Result = { "type": "success", "value": 7 }
+val msg = match r
+  has { "type": "success", "value": v } => "ok ${v}"
+  has { "type": "failure", "error": e } => "err ${e}"
+  else => "?"
+print(msg)
+"####, &["ok 7"]),
+        // Gap 2: `is Num / is BinOp` covers every variant of `Ast = Num | BinOp` →
+        // exhaustive WITHOUT an `else`. Previously flagged non-exhaustive.
+        ("test_st0_match_union_variants_exhaustive_no_else_2variant", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Num   = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "op",  "value": Int32 }
+type Ast   = Num | BinOp
+val classify = (x: Ast): Int32 =>
+  match x
+    is Num => 1
+    is BinOp => 2
+val n: Ast = { "kind": "num", "value": 5 }
+print(classify(n).toString())
+"####, &["1"]),
+        // Gap 2, 3-variant discriminated union — all covered → exhaustive, no `else`.
+        ("test_st0_match_union_variants_exhaustive_no_else_3variant", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type A = { "kind": "a", "x": Int32 }
+type B = { "kind": "b", "x": Int32 }
+type C = { "kind": "c", "x": Int32 }
+type T = A | B | C
+val f = (v: T): Int32 =>
+  match v
+    is A => 1
+    is B => 2
+    is C => 3
+val a: T = { "kind": "c", "x": 9 }
+print(f(a).toString())
+"####, &["3"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_7() {
+    run_cases(&[
+        // Multi-line union whose first variant has no leading pipe and a `|` continues the
+        // next line. Previously this STACK-OVERFLOWED the parser; now it parses and runs.
+        ("test_multiline_union_no_leading_pipe", r####"import { print } from "std/io"
+type Result =
+  { "type": "success", "value": Int32 }
+  | { "type": "failure", "error": String }
+val r: Result = { "type": "failure", "error": "boom" }
+val msg = match r
+  has { "type": "success", "value": v } => "ok ${v}"
+  has { "type": "failure", "error": e } => "err ${e}"
+  else => "?"
+print(msg)
+"####, &["err boom"]),
+        // Gap 2 on the recursive interp `Ast`: the variant `BinOp` has recursive
+        // `Ast` fields whose expansion depth differs between the pattern-resolved
+        // type and the scrutinee union variant. StrLit-discriminant coverage makes
+        // `is Num / is BinOp` exhaustive without an `else` regardless of depth.
+        ("test_st0_match_recursive_union_variants_exhaustive_no_else", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Num   = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "op",  "op": String, "left": Ast, "right": Ast }
+type Ast   = Num | BinOp
+val tag = (node: Ast): Int32 =>
+  match node
+    is Num => 1
+    is BinOp => 2
+val n: Ast = { "kind": "num", "value": 5 }
+print(tag(n).toString())
+"####, &["1"]),
+        // ADR-012 amendment: when the resolved param is a union with several array arms, an empty `[]`
+        // adopts the arm whose declared form mentions the type parameter (`T[]`, not `String[]`).
+        ("test_empty_array_arg_into_multi_array_union_param", r####"import { print } from "std/io"
+import { length } from "std/array"
+val h = <T>(a: T[] | String[], b: T[], g: (T) => Boolean): Int32 => length(a) + length(b)
+val u: Int64[] = [1, 2]
+print(h([], u, (x: Int64) => x > 1))
+"####, &["2"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_8() {
+    run_cases(&[
+        // ADR-028: fromJson validates the exact literal value of a StrLit field, so a tagged-union
+        // decode discriminates by the discriminant tag. Correct tags decode to the right variant;
+        // first-match-wins probes each variant's KIND_STRLIT check.
+        ("test_from_json_strlit_discriminates_union", r####"import { print } from "std/io"
+import { fromJson } from "std/json"
+type Result = { "type": "success", "value": Int32 } | { "type": "failure", "error": String }
+val show = (j: AnyVal): String =>
+  val r = Result.fromJson(j)
+  match r
+    is Error => "decode-error"
+    has { "type": "success", "value": v } => "ok ${v}"
+    has { "type": "failure", "error": e } => "fail ${e}"
+    else => "?"
+print(show({ "type": "success", "value": 7 }))
+print(show({ "type": "failure", "error": "boom" }))
+"####, &["ok 7", "fail boom"]),
+        // (b) An if/else whose tail VALUE is a nested sum literal, returned from a function,
+        // then evaluated recursively. `mk(1)` → (3+4) = 7; `mk(0)` → the Num leaf 9.
+        ("test_st2_sum_if_else_tail_return_then_eval", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Num   = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
+type Ast   = Num | BinOp
+val eval = (e: Ast): Int32 =>
+  match e
+    is Num   => e["value"]
+    is BinOp => eval(e["left"]) + eval(e["right"])
+val mk = (n: Int32): Ast =>
+  if n == 1 then
+    { "kind": "op", "op": 0, "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
+  else
+    { "kind": "num", "value": 9 }
+print(eval(mk(1)).toString())
+print(eval(mk(0)).toString())
+"####, &["7", "9"]),
+        // An array literal into a union param with BOTH a tuple arm and a plain array arm keeps its
+        // bottom-up array typing when that fits; the tuple arm is used only when the bottom-up typing fits
+        // no arm (`["x", 5]` into `[String, Int64] | Int64[]`, `[1, 5]` into `[Int64, Int64] | String[]`).
+        ("test_array_literal_into_tuple_or_array_union_param", r####"import { print } from "std/io"
+import { length } from "std/array"
+val f = <T>(a: T, b: [Int32, Int32] | Int32[]): Int32 => length(b)
+print(f(1, [1, 2]))
+print(f(1, [1, 2, 3]))
+val g = <T>(a: T, b: [String, Int64] | Int64[]): T => a
+print(g(1, ["x", 5]))
+val k = <T>(a: T, b: [Int64, Int64] | String[]): T => a
+print(k(2, [1, 5]))
+"####, &["2", "3", "1", "2"]),
+        // ADR-010: over a literal-union scrutinee, a literal test narrows the else branch / later arms to
+        // the remaining members.
+        ("test_is_literal_narrows_literal_union_remainder", r####"
+import { print } from "std/io"
+type StopId = "r" | "o" | "y"
+val name = (c: StopId): String =>
+  match c
+    is "r" => "red"
+    else =>
+      val rest: "o" | "y" = c
+      rest
+val flip = (c: StopId): "o" | "y" => if c is "r" then "o" else c
+print(name("r"))
+print(name("y"))
+print(flip("r"))
+print(flip("y"))
+"####, &["red", "y", "o", "y"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_9() {
+    run_cases(&[
+        // ---------------------------------------------------------------------------
+        // Unboxed-sum-type Stage 0 — checker warm-up (type-check-only) fixes.
+        // Gap 3: `infer_index` now resolves a `Type::Named` (or a Named-aliased union)
+        //        to its record/union body before indexing.
+        // Gap 2: an `is V` arm per variant of a discriminated union counts as exhaustive
+        //        coverage (matched by StrLit discriminant), so no redundant `else` is
+        //        required — while a genuinely missing variant STILL errors.
+        // ---------------------------------------------------------------------------
+        // Gap 3: a value whose static type is a named record (`Node`) can be indexed.
+        // The `build` fn returns `Node` (a `Type::Named`/record); `r["node"]` previously
+        // hit the `_ => "Cannot index into type Node"` arm. Now it resolves + indexes.
+        ("test_st0_index_named_record_value", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Node = { "tag": String, "node": Int32 }
+val build = (n: Int32): Node =>
+  if n <= 0 then { "tag": "leaf", "node": 0 }
+  else { "tag": "branch", "node": n }
+val r: Node = build(7)
+print(r["node"].toString())
+"####, &["7"]),
+        // A `match`-arm tail VALUE that is a nested sum literal, returned from a function.
+        // `mk(1)` → (3*4) = 12; `mk(0)` → the Num leaf 5.
+        ("test_st2_sum_match_arm_tail_return_then_eval", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Num   = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
+type Ast   = Num | BinOp
+val eval = (e: Ast): Int32 =>
+  match e
+    is Num   => e["value"]
+    is BinOp => eval(e["left"]) * eval(e["right"])
+val mk = (n: Int32): Ast =>
+  match n
+    is 0 => { "kind": "num", "value": 5 }
+    else => { "kind": "op", "op": 2, "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
+print(eval(mk(1)).toString())
+print(eval(mk(0)).toString())
+"####, &["12", "5"]),
+        // #235: a variable sub-pattern on a nullable field is irrefutable and covers its variant, and the
+        // arm matches a record whose nullable key is null or absent.
+        ("test_nullable_field_variable_pattern_covers_variant", r####"import { print } from "std/io"
+type U = { "k": "a" } | { "k": "b", "x": Int32 | Null }
+val h = (u: U): Int32 =>
+  match u
+    is { "k": "a" } => 1
+    is { "k": "b", "x": x } => 2
+val absent: U = { "k": "b" }
+print(h({ "k": "b", "x": null }))
+print(h(absent))
+type E = { "k": "num", "v": Int32 } | { "k": "neg", "e": E | Null }
+val ev = (e: E | Null): Int32 =>
+  match e
+    is Null => 0
+    is { "k": "num", "v": v } => v
+    is { "k": "neg", "e": x } => 0 - ev(x)
+print(ev({ "k": "neg", "e": { "k": "num", "v": 4 } }))
+print(ev({ "k": "neg", "e": null }))
+"####, &["2", "2", "-4", "0"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_10() {
+    run_cases(&[
+        // ---------------------------------------------------------------------------
+        // Unboxed-sum-type Stage 2 — TAIL-RETURN construction pushdown.
+        //
+        // Regression for the tail-return pushdown bug: a recursive sum literal built in a
+        // function and RETURNED (the canonical parser shape) — directly, from an `if`/`else`
+        // tail, or from a `match` arm — must construct its nested recursive children AS
+        // `SumNode`s (the per-variant expected type is pushed into the children), exactly like
+        // a `val n: <Sum> = {…}; n` binding. Before the fix the children were boxed as plain
+        // `LinObject`s and stored into the parent's `*SumNode` child slots, so reading a
+        // child's discriminant read boxed memory → garbage tag → "non-exhaustive match"
+        // (ASan-clean, hence missed by the inline-construct-then-traverse Stage-2 tests).
+        // ---------------------------------------------------------------------------
+        // (a) Build a recursive BinOp INSIDE a function, return it, then traverse a child.
+        // The returned tree's children must be unboxed SumNodes (the disc reads correctly).
+        ("test_st2_sum_build_and_return_then_read_child", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Num   = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
+type Ast   = Num | BinOp
+val build = (): Ast =>
+  { "kind": "op", "op": 0, "left": { "kind": "num", "value": 3 }, "right": { "kind": "num", "value": 4 } }
+val t: Ast = build()
+val r = match t
+  is Num   => -1
+  is BinOp => match t["left"]
+    is Num   => t["left"]["value"]
+    is BinOp => -2
+print(r.toString())
+"####, &["3"]),
+        // #180: the same record walked through the `else` arm runs and prints the nested value.
+        ("test_recursive_record_two_nullable_fields_runs", r####"import { print } from "std/io"
+
+type Node = { "v": Int32, "next": Node | Null, "w": Int32 | Null }
+
+val mk = (): Node => { "v": 1, "next": { "v": 2, "next": null, "w": null }, "w": null }
+val n = mk()
+val nx = n["next"]
+match nx
+  is Null => print("no next")
+  else => print(nx["v"])
+"####, &["2"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_11() {
+    run_cases(&[
+        // (c) A small parser-style function that RECURSIVELY builds and returns a tree:
+        // `chain(n)` folds `n` additions of leaf `1` into a left-leaning BinOp spine,
+        // returning a fresh sub-tree at each level. Evaluating it sums to `n` (n leaves of 1).
+        // Exercises the tail-return pushdown at every recursion depth + the recursive drop.
+        ("test_st2_sum_parser_style_recursive_build_and_return", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Num   = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "op", "op": Int32, "left": Ast, "right": Ast }
+type Ast   = Num | BinOp
+val eval = (e: Ast): Int32 =>
+  match e
+    is Num   => e["value"]
+    is BinOp => eval(e["left"]) + eval(e["right"])
+val chain = (n: Int32): Ast =>
+  if n <= 1 then
+    { "kind": "num", "value": 1 }
+  else
+    { "kind": "op", "op": 0, "left": chain(n - 1), "right": { "kind": "num", "value": 1 } }
+print(eval(chain(1)).toString())
+print(eval(chain(4)).toString())
+print(eval(chain(10)).toString())
+"####, &["1", "4", "10"]),
+        ("test_is_discriminant_literal_arms_exhaustive_run", r####"import { print } from "std/io"
+type R = { "type": "a", "v": Int32 } | { "type": "b", "w": String }
+val f = (r: R): String =>
+  match r
+    is { "type": "a", v } => "a${v}"
+    is { "type": "b", w } => w
+val x: R = { "type": "a", "v": 1 }
+val y: R = { "type": "b", "w": "bee" }
+print(f(x))
+print(f(y))
+"####, &["a1", "bee"]),
+        // ADR-010: a literal union reached through aliases (`Wrapped = StopId`) narrows and checks the
+        // same as the direct alias: aliases resolve to their structural type before either test runs.
+        ("test_literal_union_alias_of_alias_narrows_everywhere", r####"
+import { print } from "std/io"
+import { map } from "std/iter"
+type StopId = "A" | "B"
+type Wrapped = StopId
+val viaIf = (s: String): Wrapped | Null => if s is Wrapped then s else null
+val viaMatch = (s: String): Wrapped | Null => match s
+  is Wrapped => s
+  else => null
+val viaAnd = (s: String): Boolean => s is Wrapped && s == "A"
+val branch = (n: Int32): Wrapped => if n > 0 then "A" else "B"
+val ids: Wrapped[] = [1, 0].map(n => if n > 0 then "A" else "B")
+print(viaIf("B"))
+print(viaIf("C"))
+print(viaMatch("A"))
+print(viaMatch("Z"))
+print(viaAnd("A"))
+print(viaAnd("B"))
+print(branch(0))
+print(ids)
+"####, &["B", "null", "A", "null", "true", "false", "B", "[\"A\", \"B\"]"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_12() {
+    run_cases(&[
+        // Regression: a SumNode whose variant carries a non-recursive sum-type field (e.g. Cursor
+        // holding an `Ast` field where `Ast = Num | BinOp`) caused the SumDesc to record
+        // KIND_SUMNODE_FIELD (5) for that slot. `sumnode::release_field` only handles kinds 1–4;
+        // on the next `lin_sumnode_release` of the outer sum it hit the debug_assert("unknown kind
+        // 5 — possible namespace violation") and aborted. Fix: translate KIND_SUMNODE_FIELD →
+        // KIND_SUMNODE (4) in `sumnode_descriptor` so the drop walk calls `lin_sumnode_release_self`.
+        ("test_sumnode_kind5_namespace_violation_regression", r####"import { print } from "std/io"
+type Num = { "kind": "num", "value": Int32 }
+type BinOp = { "kind": "binop", "op": String, "left": Ast, "right": Ast }
+type Ast = Num | BinOp
+type Failure = { "type": "failure", "error": String }
+type Cursor = { "type": "cursor", "node": Ast, "pos": Int32 }
+type Step = Cursor | Failure
+val run = (): String =>
+  val ast: Ast = { "kind": "num", "value": 42 }
+  val step: Step = { "type": "cursor", "node": ast, "pos": 1 }
+  match step
+    is Failure => "failed"
+    else => "ok"
+print(run())
+"####, &["ok"]),
+        // Issues #176 (an Int/Float literal bound to `Int64 | String` / `Float64 | String` takes the
+        // numeric member type, so the runtime tag matches and the match is exhaustive) and #190 (a wide
+        // literal in arithmetic under an Int64 context; Float32 | Null accepts a Float64 literal).
+        ("test_numeric_literals_take_union_member_and_wide_literal_arithmetic", r####"import { print } from "std/io"
+
+val a: Int64 | String = 3
+print(a is Int64)
+print(a is Int32)
+print(a is String)
+val z: Int64 = 3
+val w: Int64 | String = z
+print(w is Int64)
+val fl: Float64 | String = 3
+print(fl is Float64)
+val d = (x: Int64 | String): String =>
+  match x
+    is String => "s"
+    is Int64 => "i"
+print(d(3))
+print(d("q"))
+val b: (Int64 | String)[] = [3, "x"]
+print(d(b[0]))
+type R = { "n": Int64 | Null, "f": Float64 | Null }
+val r: R = { "n": 7, "f": 2 }
+print(r["n"] is Int64)
+print(r["f"] is Float64)
+val g = (x: Float64 | String): String =>
+  match x
+    is String => "s"
+    is Float64 => "f"
+print(g(2))
+val mk = (): Int64 | String => 4
+print(mk() is Int64)
+val big: Int64 | String = 5000000000
+print(big is Int64)
+val f32: Float32 | Null = 2.5
+print(f32 is Float32)
+val n32: Int32 | String = 3
+print(n32 is Int32)
+
+val c: Int64 = 5000000000 + 1
+print(c)
+val e: Int64 = 9223372036854775807 - 1
+print(e)
+val h: Int64 = -5000000000 - 1
+print(h)
+val m: Int64 = -9223372036854775807 - 1
+print(m)
+val d32: Float32 | Null = 2.5
+print(d32)
+val arr: (Float32 | Null)[] = [1.5, null, 2.5]
+print(arr)
+val e32: Float32 | String = 2.5
+print(e32)
+print(e32 is Float32)
+"####, &["true", "false", "false", "true", "true", "i", "s", "i", "true", "true", "f", "true", "true", "true", "true", "5000000001", "9223372036854775806", "-5000000001", "-9223372036854775808", "2.5", "[1.5, null, 2.5]", "2.5", "true"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_sums_13() {
+    run_cases(&[
+        // A recursive sum type folded through `reduce` as the accumulator. The generic boxed-accumulator
+        // path must materialize the raw `*SumNode` init into an AnyVal box (and project the result back), the
+        // closure wrapper must release the node it projects for the callback, and a pure-IntLit-union
+        // field (`op: Op`, an inline i32 slot) must be stored/loaded as i32 across materialize/project.
+        ("test_reduce_recursive_sum_type_accumulator", r####"
+import { print } from "std/io"
+import { range, reduce } from "std/iter"
+type Op = 0 | 1 | 2
+val ZERO: Op = 0
+type Num = { "kind": "num", "value": Int32 }
+type Bin = { "kind": "op", "op": Op, "left": Expr, "right": Expr }
+type Expr = Num | Bin
+val num = (v: Int32): Expr => { "kind": "num", "value": v }
+val bin = (o: Op, l: Expr, r: Expr): Expr => { "kind": "op", "op": o, "left": l, "right": r }
+val ev = (e: Expr): Int32 =>
+  match e
+    is Num => e["value"]
+    is Bin => ev(e["left"]) + ev(e["right"])
+val t = range(1, 5).reduce(num(1), (acc, _) => bin(ZERO, acc, num(1)))
+print(ev(t))
+val deep = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].reduce(num(1), (acc, _) => bin(ZERO, acc, num(1)))
+print(ev(deep))
+"####, &["5", "13"]),
+        // #175: an `is <UnionAlias>` arm tests the whole union, so it covers every variant (including the
+        // documented `fromJson` idiom and a literal-discriminated alias beside another variant).
+        ("test_is_union_alias_arm_covers_all_variants", r####"import { print } from "std/io"
+import { fromJson } from "std/json"
+type A = { "r": Float64 }
+type B = { "w": Float64 }
+type S1 = A | B
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "s": Int32 }
+type Shape = Circle | Square
+val f = (x: S1 | Null): String =>
+  match x
+    is Null => "null"
+    is S1 => "shape"
+val g = (x: Shape | Int32): String =>
+  match x
+    is Int32 => "int"
+    is Shape => "shape"
+val h = (j: AnyVal): String =>
+  match Shape.fromJson(j)
+    is Error => "bad"
+    is Shape => "ok"
+print(f(null))
+print(f({ "r": 1.0 }))
+print(g(3))
+print(g({ "kind": "circle", "r": 1 }))
+print(h({ "kind": "square", "s": 2 }))
+print(h({ "kind": "tri" }))
+"####, &["null", "shape", "int", "shape", "ok", "bad"]),
+        // #206: building a recursive sum list through a self tail call (the literal flows into the
+        // unboxed-sum param directly) and through a `reduce` accumulator (the closure returns a
+        // keep-packed sum box) is O(n), not O(n^2), and keeps the right contents. 20000 nodes took
+        // ~30 s before; the structure is also checked element by element.
+        ("test_sum_list_built_by_tail_call_and_reduce_is_linear", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, reduce } from "std/iter"
+type Leaf = { "k": "leaf", "v": Int64 }
+type Cons = { "k": "cons", "v": Int64, "rest": List }
+type List = Leaf | Cons
+val build = (i: Int64, n: Int64, acc: List): List =>
+  if i >= n then
+    acc
+  else
+    build(i + 1, n, { "k": "cons", "v": i, "rest": acc })
+val sumL = (e: List, s: Int64): Int64 =>
+  match e
+    is Leaf => s + e["v"]
+    is Cons => sumL(e["rest"], s + e["v"])
+val head = (e: List): Int64 =>
+  match e
+    is Leaf => -1
+    is Cons => e["v"]
+val viaReduce = (n: Int64): List =>
+  range(0, n).reduce({ "k": "leaf", "v": 0 }, (acc: List, i: Int64): List => { "k": "cons", "v": i, "rest": acc })
+val a = build(0, 20000, { "k": "leaf", "v": 0 })
+val b = viaReduce(20000)
+print(toString(sumL(a, 0)))
+print(toString(sumL(b, 0)))
+print(toString(head(a)))
+print(toString(head(b)))
+"####, &["199990000", "199990000", "19999", "19999"]),
+        // ADR-010: a literal in an `if`/`match` branch, block tail or callback body keeps its literal type
+        // when the expected type is a literal union mixed with other members (`StopId | Null`).
+        ("test_literal_in_branch_checked_against_expected_literal_union", r####"
+import { print } from "std/io"
+import { map } from "std/iter"
+type StopId = "r" | "o" | "y"
+type Port = 80 | 443
+val viaIf = (c: String): StopId | Null => if c == "r" then "r" else null
+val viaMatch = (c: String): StopId | Null =>
+  match c
+    is "o" => "o"
+    else => null
+val viaBlock = (c: String): StopId | Null =>
+  val y = "y"
+  if c == y then "y" else if c == "o" then "o" else null
+val port = (n: Int32): Port | Null => if n == 1 then 443 else null
+val direct: StopId | Null = "y"
+val arr: (StopId | Null)[] = ["r", null]
+val mapped: (StopId | Null)[] = ["r", "x"].map(c => if c == "r" then "r" else null)
+print(viaIf("r"))
+print(viaIf("q"))
+print(viaMatch("o"))
+print(viaBlock("y"))
+print(viaBlock("z"))
+print(port(1))
+print(direct)
+print(arr)
+print(mapped)
+"####, &["r", "null", "o", "y", "null", "443", "y", "[\"r\", null]", "[\"r\", null]"]),
+    ]);
 }
