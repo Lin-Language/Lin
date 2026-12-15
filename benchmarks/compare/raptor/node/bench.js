@@ -1,6 +1,6 @@
 // Cross-language RAPTOR benchmark — complex queries over the full GTFS feed.
 //
-// Two workloads, identical across all five language ports:
+// Two workloads, identical across all four language ports:
 //   GROUP  — the 24 group-station origin/destination-set queries from the reference
 //            test/performance.ts, planned at 10:00 (36000s) on 2025-09-02 with the
 //            default MultipleCriteriaFilter (earliestArrival + leastChanges).

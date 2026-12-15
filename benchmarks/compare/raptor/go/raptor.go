@@ -162,6 +162,9 @@ func (r *RaptorAlgorithm) scanRoutes(
 		boardingTripIdx := int32(-1)
 		boardingPos := uint32(0)
 
+		// the scan position is only valid within one traversal of a route
+		rs.scanPosSet[ri] = false
+
 		for pi := startPos; pi < numStops; pi++ {
 			stopPi := idx.routeStops[re.RouteStopsBase+pi]
 			prevArr := prevArrivals[stopPi]
@@ -188,7 +191,7 @@ func (r *RaptorAlgorithm) scanRoutes(
 						markedThisRound[stopPi] = true
 						newMarked = append(newMarked, stopPi)
 					}
-				} else if prevArr != InfArrival && prevArr < arrTime {
+				} else if trip.StopTimes[pi].PickUp && prevArr != InfArrival && prevArr < arrTime {
 					// Try to get a better trip: person arrived before the current trip does here.
 					newTripIdx := rs.GetTrip(ri, pi, prevArr)
 					if newTripIdx >= 0 {
@@ -196,7 +199,7 @@ func (r *RaptorAlgorithm) scanRoutes(
 						boardingPos = pi
 					}
 				}
-			} else if paTruthy {
+			} else if paTruthy && idx.routeTrips[ri][0].StopTimes[pi].PickUp {
 				newTripIdx := rs.GetTrip(ri, pi, prevArr)
 				if newTripIdx >= 0 {
 					boardingTripIdx = newTripIdx
