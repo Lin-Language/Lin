@@ -28,6 +28,8 @@ struct Hazard {
     name: String,
     ty: Type,
     is_var: bool,
+    /// For a function-typed `val` built by a call: the mutable variable its closure captures.
+    closure_var: Option<String>,
 }
 
 /// `(module, export)` pairs whose arguments run on another thread, and which of their arguments.
@@ -194,6 +196,64 @@ fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
     }
 }
 
+/// The first mutable variable captured by a closure that the function value `e` evaluates to: `e`
+/// itself, or what a call to one of this module's functions returns. A `val` of function type built
+/// by `make()` shares the `var` cell its returned closure captured with every thread that calls it;
+/// closures `make` merely uses internally are not part of the value.
+fn closure_mutable_capture(
+    e: &TypedExpr,
+    fns: &HashMap<usize, (String, &TypedExpr)>,
+    seen: &mut HashSet<usize>,
+) -> Option<String> {
+    let mut returned = Vec::new();
+    returned_functions(e, &mut returned);
+    for f in returned {
+        match f {
+            TypedExpr::Function { captures, .. } => {
+                if let Some(c) = captures.iter().find(|c| c.is_mutable) {
+                    return Some(c.name.clone());
+                }
+            }
+            TypedExpr::Call { func, .. } => {
+                if let TypedExpr::LocalGet { slot, .. } = strip_coerce(func) {
+                    if let Some((_, TypedExpr::Function { body, .. })) = fns.get(slot) {
+                        if seen.insert(*slot) {
+                            if let Some(n) = closure_mutable_capture(body, fns, seen) {
+                                return Some(n);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The tail expressions of a function body that can yield a function value (a literal, a call or a
+/// named function), through blocks and branches.
+fn returned_functions<'e>(e: &'e TypedExpr, out: &mut Vec<&'e TypedExpr>) {
+    match strip_coerce(e) {
+        f @ (TypedExpr::Function { .. } | TypedExpr::Call { .. } | TypedExpr::LocalGet { .. }) => {
+            out.push(f)
+        }
+        TypedExpr::Block { expr, .. } => returned_functions(expr, out),
+        TypedExpr::If {
+            then_br, else_br, ..
+        } => {
+            returned_functions(then_br, out);
+            returned_functions(else_br, out);
+        }
+        TypedExpr::Match { arms, .. } => {
+            for a in arms {
+                returned_functions(&a.body, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 struct Walk<'a> {
     hazards: &'a HashMap<usize, Hazard>,
     fns: &'a HashMap<usize, (String, &'a TypedExpr)>,
@@ -208,7 +268,10 @@ impl Walk<'_> {
             // A `val` read narrowed to a shareable type (`if re is Error then .. else isMatch(re, ..)`
             // over a `Regex | Error` global) touches no shared refcount.
             let narrowed_shareable = matches!(e, TypedExpr::LocalGet { ty, .. } if immutable_shareable(ty))
-                && self.hazards.get(slot).is_some_and(|h| !h.is_var);
+                && self
+                    .hazards
+                    .get(slot)
+                    .is_some_and(|h| !h.is_var && h.closure_var.is_none());
             if self.hazards.contains_key(slot) && !narrowed_shareable {
                 return Some((*slot, via.clone()));
             }
@@ -270,6 +333,22 @@ impl Checker {
         };
         let mut hazards: HashMap<usize, Hazard> = HashMap::new();
         let mut fns: HashMap<usize, (String, &TypedExpr)> = HashMap::new();
+        // Module `val`s initialised by an array or record literal: the function values stored in
+        // them are the code that runs when `parallel(tasks)` / `async(cfg["job"])` spawns them.
+        let mut literals: HashMap<usize, &TypedExpr> = HashMap::new();
+        for s in stmts {
+            if let TypedStmt::Val { slot, value, .. } = s {
+                match strip_coerce(value) {
+                    f @ TypedExpr::Function { .. } => {
+                        fns.insert(*slot, (String::new(), f));
+                    }
+                    l @ (TypedExpr::MakeArray { .. } | TypedExpr::MakeObject { .. }) => {
+                        literals.insert(*slot, l);
+                    }
+                    _ => {}
+                }
+            }
+        }
         for s in stmts {
             match s {
                 TypedStmt::Val {
@@ -280,9 +359,25 @@ impl Checker {
                     ..
                 } => {
                     let name = name.clone().unwrap_or_else(|| "_".to_string());
+                    let captured = if matches!(ty, Type::Function { .. }) {
+                        closure_mutable_capture(strip_coerce(value), &fns, &mut HashSet::new())
+                    } else {
+                        None
+                    };
                     match strip_coerce(value) {
                         f @ TypedExpr::Function { .. } => {
                             fns.insert(*slot, (name, f));
+                        }
+                        _ if captured.is_some() => {
+                            hazards.insert(
+                                *slot,
+                                Hazard {
+                                    name,
+                                    ty: ty.clone(),
+                                    is_var: false,
+                                    closure_var: captured,
+                                },
+                            );
                         }
                         _ if is_frozen(value) || immutable_shareable(ty) => {}
                         _ => {
@@ -292,6 +387,7 @@ impl Checker {
                                     name,
                                     ty: ty.clone(),
                                     is_var: false,
+                                    closure_var: None,
                                 },
                             );
                         }
@@ -305,6 +401,7 @@ impl Checker {
                             name,
                             ty: ty.clone(),
                             is_var: true,
+                            closure_var: None,
                         },
                     );
                 }
@@ -324,6 +421,7 @@ impl Checker {
                                         name: name.clone(),
                                         ty: ty.clone(),
                                         is_var: false,
+                                        closure_var: None,
                                     },
                                 );
                             }
@@ -335,6 +433,7 @@ impl Checker {
                                     name: "...rest".to_string(),
                                     ty: obj_ty.clone(),
                                     is_var: false,
+                                    closure_var: None,
                                 },
                             );
                         }
@@ -348,14 +447,15 @@ impl Checker {
                     ..
                 } => {
                     if !is_frozen(value) {
-                        for (_, slot, ty) in elements {
+                        for (idx, slot, ty) in elements {
                             if !immutable_shareable(ty) {
                                 hazards.insert(
                                     *slot,
                                     Hazard {
-                                        name: format!("element of slot {slot}"),
+                                        name: format!("element {idx} of a destructured array"),
                                         ty: ty.clone(),
                                         is_var: false,
+                                        closure_var: None,
                                     },
                                 );
                             }
@@ -367,6 +467,7 @@ impl Checker {
                                     name: "...rest".to_string(),
                                     ty: Type::Array(Box::new(elem_ty.clone())),
                                     is_var: false,
+                                    closure_var: None,
                                 },
                             );
                         }
@@ -416,26 +517,88 @@ impl Checker {
             // The code that runs on the other thread: a function literal's body, a module function
             // named as the thunk, or each of those in an array literal (`parallel([...])`). Any other
             // argument expression runs on the CALLING thread to produce the function value.
-            fn push_thunk<'e>(t: &'e TypedExpr, thunks: &mut Vec<&'e TypedExpr>) {
+            fn push_thunk<'e>(
+                t: &'e TypedExpr,
+                thunks: &mut Vec<&'e TypedExpr>,
+                fns: &HashMap<usize, (String, &'e TypedExpr)>,
+                literals: &HashMap<usize, &'e TypedExpr>,
+                depth: usize,
+            ) {
                 let t = strip_coerce(t);
-                if matches!(t, TypedExpr::Function { .. } | TypedExpr::LocalGet { .. }) {
-                    thunks.push(t);
+                match t {
+                    TypedExpr::Function { .. } => thunks.push(t),
+                    TypedExpr::LocalGet { slot, .. } => match literals.get(slot) {
+                        Some(TypedExpr::MakeArray { elements, .. }) if depth < 2 => {
+                            for el in elements {
+                                push_thunk(el, thunks, fns, literals, depth + 1);
+                            }
+                        }
+                        _ => thunks.push(t),
+                    },
+                    // `async(cfg["job"])` / `async(cfg.job)`: the function stored in a module record.
+                    TypedExpr::Index { object, key, .. } => {
+                        if let (TypedExpr::LocalGet { slot, .. }, TypedExpr::StringLit(name, ..)) =
+                            (strip_coerce(object), strip_coerce(key))
+                        {
+                            push_field_thunk(*slot, name, thunks, fns, literals, depth);
+                        }
+                    }
+                    TypedExpr::FieldGet { object, field, .. } => {
+                        if let TypedExpr::LocalGet { slot, .. } = strip_coerce(object) {
+                            push_field_thunk(*slot, field, thunks, fns, literals, depth);
+                        }
+                    }
+                    // `async(mkThunk())`: the function the factory returns runs on the other thread.
+                    TypedExpr::Call { func, .. } => {
+                        if let TypedExpr::LocalGet { slot, .. } = strip_coerce(func) {
+                            if let Some((_, f)) = fns.get(slot) {
+                                if let TypedExpr::Function { body, .. } = f {
+                                    let mut ret = Vec::new();
+                                    returned_functions(body, &mut ret);
+                                    thunks.extend(ret.into_iter().filter(|r| {
+                                        matches!(
+                                            r,
+                                            TypedExpr::Function { .. } | TypedExpr::LocalGet { .. }
+                                        )
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            fn push_field_thunk<'e>(
+                slot: usize,
+                field: &str,
+                thunks: &mut Vec<&'e TypedExpr>,
+                fns: &HashMap<usize, (String, &'e TypedExpr)>,
+                literals: &HashMap<usize, &'e TypedExpr>,
+                depth: usize,
+            ) {
+                if let Some(TypedExpr::MakeObject { fields, .. }) = literals.get(&slot) {
+                    for (k, v) in fields {
+                        if k == field && depth < 2 {
+                            push_thunk(v, thunks, fns, literals, depth + 1);
+                        }
+                    }
                 }
             }
             let mut thunks: Vec<&TypedExpr> = Vec::new();
             match strip_coerce(arg) {
                 TypedExpr::MakeArray { elements, .. } => {
                     for el in elements {
-                        push_thunk(el, &mut thunks);
+                        push_thunk(el, &mut thunks, &fns, &literals, 0);
                     }
                 }
-                other => push_thunk(other, &mut thunks),
+                other => push_thunk(other, &mut thunks, &fns, &literals, 0),
             }
             for t in thunks {
                 // A module-level value passed as the argument (`parallel(tasks)`) is read on the
                 // calling thread and handed over by the runtime; only a named module function's body
                 // runs on the other thread.
-                if matches!(t, TypedExpr::LocalGet { slot, .. } if hazards.contains_key(slot)) {
+                if matches!(t, TypedExpr::LocalGet { slot, .. } if hazards.get(slot).is_some_and(|h| h.closure_var.is_none()))
+                {
                     continue;
                 }
                 let mut walk = Walk {
@@ -462,7 +625,12 @@ impl Checker {
                 } else {
                     format!(" (through `{}`)", via.join("` -> `"))
                 };
-                let (what, help) = if h.is_var {
+                let (what, help) = if let Some(v) = &h.closure_var {
+                    (
+                        format!("module-level `val {}`, a closure over the mutable variable `{v}`", h.name),
+                        "the closure's `var` is one cell every thread shares; keep the state in a `Shared` box (`shared`/`withLock` from std/async), or build the closure inside the thunk".to_string(),
+                    )
+                } else if h.is_var {
                     (
                         format!("module-level `var {}`", h.name),
                         "a module-level `var` is one global every thread shares; keep the state in a `Shared` box (`shared`/`withLock` from std/async), or return the result from the thunk and update the `var` on this thread".to_string(),
