@@ -40,87 +40,6 @@ print(range(0, 100000).reduce(0i64, (acc, i) => acc + i * 3))
     let _ = fs::remove_file(&bin_path);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Core language tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn test_arithmetic() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val x = 1 + 2 * 3
-print(toString(x))
-val y = 10 / 3
-print(toString(y))
-val m = 10 % 3
-print(toString(m))
-"#);
-    assert_eq!(output, vec!["7", "3", "1"]);
-}
-
-#[test]
-fn test_unary_negation_numeric_types() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val a: Int32 = 5
-val b: Int64 = 7
-val c: Float64 = 2.5
-val d: Int8 = 3
-val e: Float32 = 1.5
-print(toString(-a))
-print(toString(-b))
-print(toString(-c))
-print(toString(-d))
-print(toString(-e))
-print(toString(-(a + 1)))
-print(toString(-(-a)))
-print(toString(2 * -a))
-print(toString(a - -a))
-"#);
-    assert_eq!(output, vec!["-5", "-7", "-2.5", "-3", "-1.5", "-6", "5", "-10", "10"]);
-}
-
-#[test]
-fn test_dot_application() {
-    let output = run(r#"import { print } from "std/io"
-
-val greet = (name: String): String => "Hello ${name}"
-print("world".greet())
-"#);
-    assert_eq!(output, vec!["Hello world"]);
-}
-
-#[test]
-fn test_equality() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-print(toString(1 == 1))
-print(toString("a" == "a"))
-print(toString(null == null))
-print(toString({ "a": 1, "b": 2 } == { "b": 2, "a": 1 }))
-print(toString([1, 2] == [1, 2]))
-print(toString([1, 2] == [2, 1]))
-"#);
-    assert_eq!(output, vec!["true", "true", "true", "true", "true", "false"]);
-}
-
-#[test]
-fn test_recursion() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val factorial = (n: Int32): Int32 =>
-  if n == 0 then 1 else n * factorial(n - 1)
-
-print(toString(factorial(5)))
-print(toString(factorial(0)))
-"#);
-    assert_eq!(output, vec!["120", "1"]);
-}
-
 // Regression: a top-level mutable `var` accumulated from inside a `.for` loop body closure.
 // The closure can't see main's SSA temps, so the var must be a module global written via
 // GlobalValSet and read via GlobalValGet; and `acc + i` must unbox the boxed (TypeVar) loop
@@ -182,66 +101,6 @@ print(toString(total))
 }
 
 #[test]
-fn test_chaining() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { map, filter, reduce } from "std/iter"
-
-val result = [1, 2, 3, 4, 5]
-  .map(x => x * x)
-  .filter(x => x > 5)
-  .reduce(0, (sum, x) => sum + x)
-print(toString(result))
-"#);
-    assert_eq!(output, vec!["50"]);
-}
-
-#[test]
-fn test_parenthesized_function_return_type() {
-    // Regression: a parenthesised (grouped) function type in RETURN position —
-    // `((AnyVal) => AnyVal)` — used to be a parse error ("expected Arrow, got ...") because the
-    // type parser greedily consumed the function-BODY `=>`. It must parse, type-check, and run
-    // identically to a named-alias / unparenthesised return type.
-    let output = run(r#"import { print } from "std/io"
-
-val mk = (h: AnyVal): ((AnyVal) => AnyVal) => (x: AnyVal): AnyVal => x
-
-val f = mk({})
-print(f(42))
-"#);
-    assert_eq!(output, vec!["42"]);
-}
-
-#[test]
-fn test_block_expression() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val result = (a: Int32): Int32 =>
-  val doubled = a * 2
-  val added = doubled + 1
-  added
-
-print(toString(result(5)))
-"#);
-    assert_eq!(output, vec!["11"]);
-}
-
-#[test]
-fn test_boolean_negation() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val ready = true
-val notReady = !ready
-print(toString(notReady))
-val also = false == false
-print(toString(also))
-"#);
-    assert_eq!(output, vec!["false", "true"]);
-}
-
-#[test]
 fn test_logical_not_behaviours() {
     // Consolidated logical-`!` behaviours (5 former one-build success tests → one program; each
     // case keeps its own bindings and assertions in order). The non-bool `!5` type error keeps
@@ -300,21 +159,6 @@ print(toString(negate(false)))
             "true",        // typevar: negate(false)
         ]
     );
-}
-
-#[test]
-fn test_numeric_comparison() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-print(toString(1 < 2))
-print(toString(2 < 1))
-print(toString(5 >= 5))
-print(toString(5 > 5))
-print(toString(3.14 > 3.0))
-print(toString(1 <= 1))
-"#);
-    assert_eq!(output, vec!["true", "false", "true", "false", "true", "true"]);
 }
 
 #[test]
@@ -476,143 +320,6 @@ print(m["a"])
 }
 
 #[test]
-fn test_null_propagation_deep() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val x = null
-print(toString(x["a"]["b"]["c"]["d"]))
-val obj = { "a": { "b": null } }
-print(toString(obj["a"]["b"]["c"]))
-print(toString(obj["missing"]["deep"]["chain"]))
-"#);
-    assert_eq!(output, vec!["null", "null", "null"]);
-}
-
-#[test]
-fn test_comments() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-// This is a comment
-val x = 1 // inline comment
-// Another comment
-val y = 2
-print(toString(x + y))
-"#);
-    assert_eq!(output, vec!["3"]);
-}
-
-#[test]
-fn test_mixed_numeric_operations() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val x = 5 + 3.0
-print(toString(x))
-val y = 10.0 - 3
-print(toString(y))
-val z = 2 * 3.5
-print(toString(z))
-"#);
-    assert_eq!(output, vec!["8.0", "7.0", "7.0"]);
-}
-
-#[test]
-fn test_not_equal() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-print(toString(1 != 2))
-print(toString(1 != 1))
-print(toString("a" != "b"))
-print(toString("a" != "a"))
-"#);
-    assert_eq!(output, vec!["true", "false", "true", "false"]);
-}
-
-#[test]
-fn test_integer_modulo() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-print(toString(7 % 3))
-print(toString(-7 % 3))
-print(toString(7 % -3))
-"#);
-    assert_eq!(output, vec!["1", "-1", "1"]);
-}
-
-#[test]
-fn test_nested_function_calls() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val double = (x: Int32): Int32 => x * 2
-val addOne = (x: Int32): Int32 => x + 1
-print(toString(addOne(double(5))))
-"#);
-    assert_eq!(output, vec!["11"]);
-}
-
-#[test]
-fn test_length_function() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { length } from "std/array"
-
-print(toString(length("hello")))
-print(toString(length([1, 2, 3])))
-print(toString(length({ "a": 1, "b": 2 })))
-"#);
-    assert_eq!(output, vec!["5", "3", "2"]);
-}
-
-#[test]
-fn test_multiline_chain() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { map, filter, reduce } from "std/iter"
-
-val nums = [1, 2, 3, 4, 5, 6]
-val result = nums
-  .filter(x => x % 2 == 0)
-  .map(x => x * 10)
-  .reduce(0, (sum, x) => sum + x)
-print(toString(result))
-"#);
-    assert_eq!(output, vec!["120"]);
-}
-
-#[test]
-fn test_default_args_trailing_comma_still_curries() {
-    // A trailing comma requests partial application even when defaults exist,
-    // rather than filling the default.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val scale = (x: Int32, factor: Int32 = 2) => x * factor
-val triple = scale(3,)
-print(toString(triple(4)))
-"#);
-    assert_eq!(output, vec!["12"]);
-}
-
-#[test]
-fn test_tail_call_optimization() {
-    // Use Int64 to avoid Int32 overflow at 100000 iterations.
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val sum = (n: Int64, acc: Int64): Int64 =>
-  if n == 0 then acc else sum(n - 1, acc + n)
-
-print(toString(sum(100000, 0)))
-"#);
-    assert_eq!(output, vec!["5000050000"]);
-}
-
-#[test]
 fn test_from_contextual_keyword_as_identifier() {
     // `from` is a contextual keyword: reserved only as the import separator, usable
     // as an ordinary identifier (parameter, variable, field, function name) elsewhere.
@@ -633,20 +340,6 @@ print(toString(labelled["from"]))
 }
 
 #[test]
-fn test_continuation_lines_and() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val person = { "age": 25, "name": "Bob", "active": true }
-val result = person["age"] >= 18
-  && person["name"] == "Bob"
-  && person["active"]
-print(toString(result))
-"#);
-    assert_eq!(output, vec!["true"]);
-}
-
-#[test]
 fn test_continuation_lines_or() {
     let output = run(r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -658,109 +351,6 @@ val result = x
 print(toString(result))
 "#);
     assert_eq!(output, vec!["true"]);
-}
-
-#[test]
-fn test_higher_order_functions() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val apply = (f: (Int32) => Int32, x: Int32): Int32 => f(x)
-val double = (n: Int32): Int32 => n * 2
-print(toString(apply(double, 5)))
-
-val adder = (n: Int32) => (x: Int32) => x + n
-val add5 = adder(5)
-print(toString(add5(10)))
-"#);
-    assert_eq!(output, vec!["10", "15"]);
-}
-
-#[test]
-fn test_multi_statement_paren_function() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { map } from "std/iter"
-import { for } from "std/iter"
-
-val result = [10, 20, 30].map((x) =>
-  val y = x + 1
-  y * 2
-)
-result.for(r => print(toString(r)))
-"#);
-    assert_eq!(output, vec!["22", "42", "62"]);
-}
-
-#[test]
-fn test_keys_values_entries() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { keys, values } from "std/object"
-import { for } from "std/iter"
-
-val obj = { "a": 1, "b": 2 }
-val ks = keys(obj)
-ks.for(k => print(k))
-val vs = values(obj)
-vs.for(v => print(toString(v)))
-"#);
-    assert_eq!(output, vec!["a", "b", "1", "2"]);
-}
-
-#[test]
-fn test_one_body_two_declared_signatures_get_distinct_typed_entries() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val inc = (x: Int32): Int32 => x + 1
-val a: ((Int32) => Int32)[] = [inc]
-val b: ((Int32) => Int64)[] = [inc]
-print(toString(a[0](41)))
-print(toString(b[0](41)))
-"#);
-    assert_eq!(out, vec!["42", "42"]);
-}
-
-#[test]
-fn test_devirt_keeps_tail_recursion_loops() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { range, for } from "std/iter"
-val inc = (v: Int64): Int64 => v + 1
-val dbl = (v: Int64): Int64 => v * 2
-val applyN = (f: (Int64) => Int64, n: Int64): Int64 =>
-  val loop = (i: Int64, acc: Int64): Int64 =>
-    if i >= n then acc else loop(i + 1, f(acc) % 1000003)
-  loop(0, 1)
-val go = (f: (Int64) => Int64, g: (Int64) => Int64, n: Int64, acc: Int64): Int64 =>
-  if n <= 0 then acc else go(g, f, n - 1, f(acc) % 1000003)
-val skip = (f: (Int64) => Int64, n: Int64, acc: Int64): Int64 =>
-  if n <= 0 then acc else skip(dbl, n - 1, f(acc) % 1000003)
-print(toString(applyN(inc, 10000000)))
-print(toString(go(inc, dbl, 5000000, 1)))
-print(toString(skip(inc, 5000000, 1)))
-range(0, 1).for(i => print(toString(i)))
-"#);
-    assert_eq!(out, vec!["999974", "31248", "395509", "0"]);
-}
-
-#[test]
-fn test_forward_reference_between_functions() {
-    let output = run(r#"import { print } from "std/io"
-
-val isEvenDesc = (n: Int32): String =>
-  if n == 0 then "even"
-  else isOddDesc(n - 1)
-
-val isOddDesc = (n: Int32): String =>
-  if n == 0 then "odd"
-  else isEvenDesc(n - 1)
-
-print(isEvenDesc(4))
-print(isOddDesc(4))
-print(isEvenDesc(3))
-"#);
-    assert_eq!(output, vec!["even", "odd", "odd"]);
 }
 
 #[test]
@@ -935,25 +525,6 @@ val body = parseBody(req)
 print(toString(body["x"]))
 "#);
     assert_eq!(output, vec!["1"]);
-}
-
-#[test]
-fn test_mutual_recursion_via_forward_decl() {
-    let output = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val isEven = (n: Int32): Boolean =>
-  if n == 0 then true
-  else isOdd(n - 1)
-
-val isOdd = (n: Int32): Boolean =>
-  if n == 0 then false
-  else isEven(n - 1)
-
-print(toString(isEven(4)))
-print(toString(isOdd(3)))
-"#);
-    assert_eq!(output, vec!["true", "true"]);
 }
 
 #[test]
@@ -1214,29 +785,6 @@ fn test_mixed_integer_width_arithmetic_widens_to_result() {
 }
 
 #[test]
-fn test_mixed_int32_int64_arithmetic_widens_int32_operand() {
-    // Regression: `x * 1000003i64` where `x: Int32` used to compute the
-    // product in Int32 (overflowing to -194043216) and only THEN widen the result to Int64.
-    // The `i64` literal operand was being re-typed DOWN to Int32 to match `x` before the op.
-    // A mixed Int32 * Int64 op must now widen the Int32 operand to Int64 so the arithmetic
-    // happens at Int64. Cover both operand orders, +, and -. Pure-Int32 arithmetic must STILL
-    // wrap (semantics unchanged): 90000 * 50000 = 4_500_000_000 wraps to 205032704 in Int32.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-val run = (): Null =>
-  val x = 90000
-  val mulR: Int64 = x * 1000003i64
-  val mulL: Int64 = 1000003i64 * x
-  val add: Int64 = x + 3000000000i64
-  val sub: Int64 = 5000000000i64 - x
-  val pureI32 = 90000 * 50000
-  print("${toString(mulR)} ${toString(mulL)} ${toString(add)} ${toString(sub)} ${toString(pureI32)}")
-run()
-"#);
-    assert_eq!(out, vec!["90000270000 90000270000 3000090000 4999910000 205032704"]);
-}
-
-#[test]
 fn test_suffix_overrides_expected_context_conflict() {
     // A suffix pins the type; assigning an i64-suffixed literal to an Int32 binding is a
     // type error (the suffix wins over context, then compatibility is checked) — not a
@@ -1300,77 +848,6 @@ print(prepend(ss, "z")[0])           // z
 }
 
 #[test]
-fn test_group_by_even_odd_and_empty() {
-    // groupBy now returns a typed index-signature map `{ String: T[] }` (ADR-026): ONE hash lookup
-    // per item + push. Grouping by even/odd
-    // splits correctly. The map itself stringifies as `{}` (TAG_MAP now has structural toString);
-    // the per-key array values print normally.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { groupBy } from "std/array"
-
-val g = groupBy([1, 2, 3, 4, 5], x => if x % 2 == 0 then "even" else "odd")
-print(toString(g["even"]))   // [2, 4]
-print(toString(g["odd"]))    // [1, 3, 5]
-
-val empty: Int32[] = []
-val ge = groupBy(empty, x => "k")
-print(toString(ge))          // [object] (empty map)
-
-// Single bucket: every item lands under one key.
-val one = groupBy([7, 9, 11], x => "all")
-print(toString(one["all"]))  // [7, 9, 11]
-"#);
-    assert_eq!(out, vec!["[2, 4]", "[1, 3, 5]", "{}", "[7, 9, 11]"]);
-}
-
-#[test]
-fn test_u32_be_round_trip() {
-    // std/bytes: a UInt32 survives a big-endian write then read.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { length } from "std/array"
-import { u32ToBe, u32FromBe } from "std/bytes"
-
-val v: UInt32 = 0xDEADBEEF
-val b: UInt8[] = u32ToBe(v)
-print(toString(length(b)))          // 4
-print(toString(b[0]))               // 222 (0xDE)
-print(toString(u32FromBe(b, 0) == v))   // true
-"#);
-    assert_eq!(out, vec!["4", "222", "true"]);
-}
-
-#[test]
-fn test_signed_widening_sign_extends() {
-    // Widening a signed integer to a wider type must SIGN-extend: `0 - 1` is an Int32 -1
-    // (0xFFFFFFFF); storing it into an Int64 slot must give -1, not 4294967295. Regression
-    // for a Coerce path that zero-extended unconditionally. Unsigned widening must still
-    // zero-extend (a UInt8 200 → UInt32 stays 200), so both directions are checked.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val a: Int64 = 0 - 1
-val b: Int64 = 5 - 10
-val c: Int32 = 0 - 1
-val big: Int64 = 3000000000
-
-val u8v: UInt8 = 200
-val uwide: UInt32 = u8v
-val u16v: UInt16 = 65000
-val uwide2: UInt64 = u16v
-
-print(toString(a))       // -1
-print(toString(b))       // -5
-print(toString(c))       // -1
-print(toString(big))     // 3000000000 (positive widening unaffected)
-print(toString(uwide))   // 200 (unsigned still zero-extends)
-print(toString(uwide2))  // 65000
-"#);
-    assert_eq!(out, vec!["-1", "-5", "-1", "3000000000", "200", "65000"]);
-}
-
-#[test]
 fn test_discarded_filter_result_in_loop_correct() {
     // Companion to the map case for `filter` (also returns a fresh `AnyVal` array). Each iteration
     // discards the filtered array; the per-iteration release must reclaim it without corrupting
@@ -1390,26 +867,6 @@ range(0, 20000).for(i =>
 print(toString(c))
 "#);
     assert_eq!(out, vec!["40000"]);
-}
-
-#[test]
-fn test_spec18_divide_discriminates() {
-    // The spec §19 divide()/Result example runs and discriminates both branches at runtime.
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
-val divide = (a: Float64, b: Float64): Result<Float64, String> =>
-  if b == 0.0 then { "type": "failure", "error": "Cannot divide by zero" }
-  else { "type": "success", "value": a / b }
-val message = (r: Result<Float64, String>): String =>
-  match r
-    has { "type": "success", value } => "Result: ${toString(value)}"
-    has { "type": "failure", error } => "Error: ${error}"
-    else => "?"
-print(message(divide(10.0, 2.0)))
-print(message(divide(1.0, 0.0)))
-"#);
-    assert_eq!(out, vec!["Result: 5.0", "Error: Cannot divide by zero"]);
 }
 
 #[test]
@@ -1463,22 +920,6 @@ print(toString(growInPlace(g, 50)))
     // unionLoop returns k at the base case = 0.
     // growInPlace pushes 50 elements into the same array → length 50.
     assert_eq!(out, vec!["3", "0", "50"]);
-}
-
-// Negative: a Function PARAMETER (unknown lambda set) must stay on the indirect boxed path.
-// `applyFn(f)` receives `f` as a parameter — its lambda set is Top (unknown) — so the combinator
-// must dispatch through the closure struct, not inline.
-#[test]
-fn test_cl4_lss_unknown_function_param_stays_indirect() {
-    let output = run(r#"import { print } from "std/io"
-import { map } from "std/iter"
-
-val applyFn = (nums: Int32[], f: (Int32) => Int32): Int32[] =>
-  nums.map(f)
-
-print(applyFn([10, 20, 30], (x: Int32) => x * 2))
-"#);
-    assert_eq!(output, vec!["[20, 40, 60]"]);
 }
 
 // D3a: mutation-through-param for both packed and boxed wide records.
@@ -1595,36 +1036,6 @@ print(f({ "x": 0, "s": "a" }, mkO(7), 5))
             r#"7"#,
         ]
     );
-}
-
-#[test]
-fn test_forward_declared_void_fn_call_result_type() {
-    // Regression: a top-level function with no return annotation whose body is a side-effecting
-    // `.for()`/`.entries()` call (returns Null / void in LLVM) was forward-declared with a fresh
-    // TypeVar as its return type. A call to it from a sibling function that appears TEXTUALLY
-    // EARLIER in the file recorded that TypeVar as the IR Call's ret_ty. The checker never solved
-    // TypeVar -> Null in solved_type_vars, so the zonking pass left it unresolved. Codegen then
-    // saw a Direct call whose LLVM function returns void but ret_ty != Null/Never and panicked
-    // on unwrap_basic(). Fixed by solving the TypeVar when bind_pattern updates the forward-
-    // declared slot with the body's concrete return type.
-    //
-    // The minimal trigger is: caller (scan) before callee (doSideEffect) in source order, no
-    // return annotation on the callee, callee body = side-effecting `.for()` call.
-    let output = run(r#"import { print } from "std/io"
-import { for } from "std/iter"
-
-val scan = (items: Int32[]) =>
-  doSideEffect(items)
-  print("scan done")
-
-val doSideEffect = (items: Int32[]) =>
-  items.for(x =>
-    print("item")
-  )
-
-scan([1, 2])
-"#);
-    assert_eq!(output, vec!["item", "item", "scan done"]);
 }
 
 #[test]
@@ -1805,50 +1216,6 @@ val viaNested = (n: Int32, acc: Int64): Int64 =>
 print(viaNested(10000000, 0))
 "#);
     assert_eq!(out, vec!["10000000", "20000000", "10000000", "10000000"]);
-}
-
-#[test]
-fn test_numeric_repr_review_fixes_205() {
-    // PR #205 review: narrow int arrays decoded from float JSON, underscore/leading-zero/negative
-    // wide literals, a > i64::MAX int literal into a float union, same-width union-member ties.
-    let output = run(r#"import { print } from "std/io"
-import { fromJson } from "std/json"
-
-type U8 = UInt8[]
-type I16 = Int16[]
-type U32 = UInt32[]
-type I64A = Int64[]
-val u = U8.fromJson([1.0, 2.0])
-match u
-  is Error => print("ERR")
-  is U8 => print(u[1] + 1u8)
-val i = I16.fromJson([3.0, -4.0])
-match i
-  is Error => print("ERR")
-  is I16 => print(i[1])
-val w = U32.fromJson([5.0, 6.0])
-match w
-  is Error => print("ERR")
-  is U32 => print(w[0])
-val l = I64A.fromJson([7, 8])
-match l
-  is Error => print("ERR")
-  is I64A => print(l[1])
-
-val big = 10_000_000_000_000_000_000
-print(big)
-val z: Int64 = 0000005000000000
-print(z)
-val nz: Int64 = -0000005000000000
-print(nz)
-val f: Float64 | Null = 10000000000000000000
-print(f)
-val s: Int64 | UInt64 | String = 3
-print(s is Int64)
-val s2: UInt64 | Int64 | String = 3
-print(s2 is Int64)
-"#);
-    assert_eq!(output, vec!["3", "-4", "5", "8", "10000000000000000000", "5000000000", "-5000000000", "10000000000000000000", "true", "true"]);
 }
 
 #[test]
@@ -2299,20 +1666,6 @@ fn lin_update_refuses_a_dev_build() {
     }
 }
 
-/// The supported spelling of #468: bind the function at its own type and pass it to the function-typed parameter.
-#[test]
-fn test_a_typed_function_value_passed_to_a_function_parameter_runs() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-
-val apply = (f: (AnyVal) => AnyVal, x: AnyVal): AnyVal => f(x)
-
-val f = (x: AnyVal): AnyVal => x
-print(toString(apply(f, 5)))
-"#);
-    assert_eq!(out, vec!["5"]);
-}
-
 /// #473: the rule lives in compat.rs: a source type that CONTAINS a function (record field, array element, nested,
 /// via a spread, or through a typed binding) must not widen to `AnyVal`.
 #[test]
@@ -2328,20 +1681,6 @@ fn test_a_value_containing_a_function_cannot_widen_to_anyval() {
         let err = run_expect_err(&format!("{head}{case}\nprint(\"unreachable\")\n"));
         assert!(err.contains(want), "case `{case}`: unexpected error: {err}");
     }
-}
-
-/// The observers still take a function-containing value (an array of records with a closure field).
-#[test]
-fn test_std_observers_still_accept_a_function_containing_value() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { length } from "std/array"
-type B = { "id": Int32, "f": (Int32) => Int32 }
-val bs: B[] = [{ "id": 1, "f": (x: Int32) => x + 1 }]
-print(length(bs))
-print(toString(bs[0]["id"]))
-"#);
-    assert_eq!(out, vec!["1", "1"]);
 }
 
 /// #519: a borrowed union read `v = m["a"]` stays valid across a call that stores over `m["a"]` (a module-level `var`
@@ -2542,4 +1881,530 @@ fn test_alias_param_and_return_through_mutual_recursion() {
         assert_eq!(run(&src), vec![expected], "{name}");
         assert_eq!(run_rc_exact(&src), vec![expected], "{name} (exact)");
     }
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_misc_1() {
+    run_cases(&[
+        // ─────────────────────────────────────────────────────────────────────────────
+        // Core language tests
+        // ─────────────────────────────────────────────────────────────────────────────
+        ("test_arithmetic", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val x = 1 + 2 * 3
+print(toString(x))
+val y = 10 / 3
+print(toString(y))
+val m = 10 % 3
+print(toString(m))
+"####, &["7", "3", "1"]),
+        ("test_unary_negation_numeric_types", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: Int32 = 5
+val b: Int64 = 7
+val c: Float64 = 2.5
+val d: Int8 = 3
+val e: Float32 = 1.5
+print(toString(-a))
+print(toString(-b))
+print(toString(-c))
+print(toString(-d))
+print(toString(-e))
+print(toString(-(a + 1)))
+print(toString(-(-a)))
+print(toString(2 * -a))
+print(toString(a - -a))
+"####, &["-5", "-7", "-2.5", "-3", "-1.5", "-6", "5", "-10", "10"]),
+        ("test_dot_application", r####"import { print } from "std/io"
+
+val greet = (name: String): String => "Hello ${name}"
+print("world".greet())
+"####, &["Hello world"]),
+        ("test_recursion", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val factorial = (n: Int32): Int32 =>
+  if n == 0 then 1 else n * factorial(n - 1)
+
+print(toString(factorial(5)))
+print(toString(factorial(0)))
+"####, &["120", "1"]),
+        ("test_boolean_negation", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val ready = true
+val notReady = !ready
+print(toString(notReady))
+val also = false == false
+print(toString(also))
+"####, &["false", "true"]),
+        ("test_numeric_comparison", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString(1 < 2))
+print(toString(2 < 1))
+print(toString(5 >= 5))
+print(toString(5 > 5))
+print(toString(3.14 > 3.0))
+print(toString(1 <= 1))
+"####, &["true", "false", "true", "false", "true", "true"]),
+        ("test_integer_modulo", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString(7 % 3))
+print(toString(-7 % 3))
+print(toString(7 % -3))
+"####, &["1", "-1", "1"]),
+        // Use Int64 to avoid Int32 overflow at 100000 iterations.
+        ("test_tail_call_optimization", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val sum = (n: Int64, acc: Int64): Int64 =>
+  if n == 0 then acc else sum(n - 1, acc + n)
+
+print(toString(sum(100000, 0)))
+"####, &["5000050000"]),
+        ("test_continuation_lines_and", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val person = { "age": 25, "name": "Bob", "active": true }
+val result = person["age"] >= 18
+  && person["name"] == "Bob"
+  && person["active"]
+print(toString(result))
+"####, &["true"]),
+        ("test_devirt_keeps_tail_recursion_loops", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+val inc = (v: Int64): Int64 => v + 1
+val dbl = (v: Int64): Int64 => v * 2
+val applyN = (f: (Int64) => Int64, n: Int64): Int64 =>
+  val loop = (i: Int64, acc: Int64): Int64 =>
+    if i >= n then acc else loop(i + 1, f(acc) % 1000003)
+  loop(0, 1)
+val go = (f: (Int64) => Int64, g: (Int64) => Int64, n: Int64, acc: Int64): Int64 =>
+  if n <= 0 then acc else go(g, f, n - 1, f(acc) % 1000003)
+val skip = (f: (Int64) => Int64, n: Int64, acc: Int64): Int64 =>
+  if n <= 0 then acc else skip(dbl, n - 1, f(acc) % 1000003)
+print(toString(applyN(inc, 10000000)))
+print(toString(go(inc, dbl, 5000000, 1)))
+print(toString(skip(inc, 5000000, 1)))
+range(0, 1).for(i => print(toString(i)))
+"####, &["999974", "31248", "395509", "0"]),
+        ("test_forward_reference_between_functions", r####"import { print } from "std/io"
+
+val isEvenDesc = (n: Int32): String =>
+  if n == 0 then "even"
+  else isOddDesc(n - 1)
+
+val isOddDesc = (n: Int32): String =>
+  if n == 0 then "odd"
+  else isEvenDesc(n - 1)
+
+print(isEvenDesc(4))
+print(isOddDesc(4))
+print(isEvenDesc(3))
+"####, &["even", "odd", "odd"]),
+        ("test_mutual_recursion_via_forward_decl", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val isEven = (n: Int32): Boolean =>
+  if n == 0 then true
+  else isOdd(n - 1)
+
+val isOdd = (n: Int32): Boolean =>
+  if n == 0 then false
+  else isEven(n - 1)
+
+print(toString(isEven(4)))
+print(toString(isOdd(3)))
+"####, &["true", "true"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_misc_2() {
+    run_cases(&[
+        ("test_equality", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString(1 == 1))
+print(toString("a" == "a"))
+print(toString(null == null))
+print(toString({ "a": 1, "b": 2 } == { "b": 2, "a": 1 }))
+print(toString([1, 2] == [1, 2]))
+print(toString([1, 2] == [2, 1]))
+"####, &["true", "true", "true", "true", "true", "false"]),
+        ("test_chaining", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, reduce } from "std/iter"
+
+val result = [1, 2, 3, 4, 5]
+  .map(x => x * x)
+  .filter(x => x > 5)
+  .reduce(0, (sum, x) => sum + x)
+print(toString(result))
+"####, &["50"]),
+        // Regression: a parenthesised (grouped) function type in RETURN position —
+        // `((AnyVal) => AnyVal)` — used to be a parse error ("expected Arrow, got ...") because the
+        // type parser greedily consumed the function-BODY `=>`. It must parse, type-check, and run
+        // identically to a named-alias / unparenthesised return type.
+        ("test_parenthesized_function_return_type", r####"import { print } from "std/io"
+
+val mk = (h: AnyVal): ((AnyVal) => AnyVal) => (x: AnyVal): AnyVal => x
+
+val f = mk({})
+print(f(42))
+"####, &["42"]),
+        ("test_not_equal", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+print(toString(1 != 2))
+print(toString(1 != 1))
+print(toString("a" != "b"))
+print(toString("a" != "a"))
+"####, &["true", "false", "true", "false"]),
+        ("test_nested_function_calls", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val double = (x: Int32): Int32 => x * 2
+val addOne = (x: Int32): Int32 => x + 1
+print(toString(addOne(double(5))))
+"####, &["11"]),
+        ("test_length_function", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+
+print(toString(length("hello")))
+print(toString(length([1, 2, 3])))
+print(toString(length({ "a": 1, "b": 2 })))
+"####, &["5", "3", "2"]),
+        // A trailing comma requests partial application even when defaults exist,
+        // rather than filling the default.
+        ("test_default_args_trailing_comma_still_curries", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val scale = (x: Int32, factor: Int32 = 2) => x * factor
+val triple = scale(3,)
+print(toString(triple(4)))
+"####, &["12"]),
+        ("test_keys_values_entries", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { keys, values } from "std/object"
+import { for } from "std/iter"
+
+val obj = { "a": 1, "b": 2 }
+val ks = keys(obj)
+ks.for(k => print(k))
+val vs = values(obj)
+vs.for(v => print(toString(v)))
+"####, &["a", "b", "1", "2"]),
+        // Regression: `x * 1000003i64` where `x: Int32` used to compute the
+        // product in Int32 (overflowing to -194043216) and only THEN widen the result to Int64.
+        // The `i64` literal operand was being re-typed DOWN to Int32 to match `x` before the op.
+        // A mixed Int32 * Int64 op must now widen the Int32 operand to Int64 so the arithmetic
+        // happens at Int64. Cover both operand orders, +, and -. Pure-Int32 arithmetic must STILL
+        // wrap (semantics unchanged): 90000 * 50000 = 4_500_000_000 wraps to 205032704 in Int32.
+        ("test_mixed_int32_int64_arithmetic_widens_int32_operand", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val run = (): Null =>
+  val x = 90000
+  val mulR: Int64 = x * 1000003i64
+  val mulL: Int64 = 1000003i64 * x
+  val add: Int64 = x + 3000000000i64
+  val sub: Int64 = 5000000000i64 - x
+  val pureI32 = 90000 * 50000
+  print("${toString(mulR)} ${toString(mulL)} ${toString(add)} ${toString(sub)} ${toString(pureI32)}")
+run()
+"####, &["90000270000 90000270000 3000090000 4999910000 205032704"]),
+        // The spec §19 divide()/Result example runs and discriminates both branches at runtime.
+        ("test_spec18_divide_discriminates", r####"import { print } from "std/io"
+import { toString } from "std/string"
+type Result<T, E> = { "type": "success", "value": T } | { "type": "failure", "error": E }
+val divide = (a: Float64, b: Float64): Result<Float64, String> =>
+  if b == 0.0 then { "type": "failure", "error": "Cannot divide by zero" }
+  else { "type": "success", "value": a / b }
+val message = (r: Result<Float64, String>): String =>
+  match r
+    has { "type": "success", value } => "Result: ${toString(value)}"
+    has { "type": "failure", error } => "Error: ${error}"
+    else => "?"
+print(message(divide(10.0, 2.0)))
+print(message(divide(1.0, 0.0)))
+"####, &["Result: 5.0", "Error: Cannot divide by zero"]),
+        // Regression: a top-level function with no return annotation whose body is a side-effecting
+        // `.for()`/`.entries()` call (returns Null / void in LLVM) was forward-declared with a fresh
+        // TypeVar as its return type. A call to it from a sibling function that appears TEXTUALLY
+        // EARLIER in the file recorded that TypeVar as the IR Call's ret_ty. The checker never solved
+        // TypeVar -> Null in solved_type_vars, so the zonking pass left it unresolved. Codegen then
+        // saw a Direct call whose LLVM function returns void but ret_ty != Null/Never and panicked
+        // on unwrap_basic(). Fixed by solving the TypeVar when bind_pattern updates the forward-
+        // declared slot with the body's concrete return type.
+        //
+        // The minimal trigger is: caller (scan) before callee (doSideEffect) in source order, no
+        // return annotation on the callee, callee body = side-effecting `.for()` call.
+        ("test_forward_declared_void_fn_call_result_type", r####"import { print } from "std/io"
+import { for } from "std/iter"
+
+val scan = (items: Int32[]) =>
+  doSideEffect(items)
+  print("scan done")
+
+val doSideEffect = (items: Int32[]) =>
+  items.for(x =>
+    print("item")
+  )
+
+scan([1, 2])
+"####, &["item", "item", "scan done"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_misc_3() {
+    run_cases(&[
+        ("test_block_expression", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val result = (a: Int32): Int32 =>
+  val doubled = a * 2
+  val added = doubled + 1
+  added
+
+print(toString(result(5)))
+"####, &["11"]),
+        ("test_null_propagation_deep", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val x = null
+print(toString(x["a"]["b"]["c"]["d"]))
+val obj = { "a": { "b": null } }
+print(toString(obj["a"]["b"]["c"]))
+print(toString(obj["missing"]["deep"]["chain"]))
+"####, &["null", "null", "null"]),
+        // PR #205 review: narrow int arrays decoded from float JSON, underscore/leading-zero/negative
+        // wide literals, a > i64::MAX int literal into a float union, same-width union-member ties.
+        ("test_numeric_repr_review_fixes_205", r####"import { print } from "std/io"
+import { fromJson } from "std/json"
+
+type U8 = UInt8[]
+type I16 = Int16[]
+type U32 = UInt32[]
+type I64A = Int64[]
+val u = U8.fromJson([1.0, 2.0])
+match u
+  is Error => print("ERR")
+  is U8 => print(u[1] + 1u8)
+val i = I16.fromJson([3.0, -4.0])
+match i
+  is Error => print("ERR")
+  is I16 => print(i[1])
+val w = U32.fromJson([5.0, 6.0])
+match w
+  is Error => print("ERR")
+  is U32 => print(w[0])
+val l = I64A.fromJson([7, 8])
+match l
+  is Error => print("ERR")
+  is I64A => print(l[1])
+
+val big = 10_000_000_000_000_000_000
+print(big)
+val z: Int64 = 0000005000000000
+print(z)
+val nz: Int64 = -0000005000000000
+print(nz)
+val f: Float64 | Null = 10000000000000000000
+print(f)
+val s: Int64 | UInt64 | String = 3
+print(s is Int64)
+val s2: UInt64 | Int64 | String = 3
+print(s2 is Int64)
+"####, &["3", "-4", "5", "8", "10000000000000000000", "5000000000", "-5000000000", "10000000000000000000", "true", "true"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_misc_4() {
+    run_cases(&[
+        ("test_comments", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+// This is a comment
+val x = 1 // inline comment
+// Another comment
+val y = 2
+print(toString(x + y))
+"####, &["3"]),
+        // std/bytes: a UInt32 survives a big-endian write then read.
+        ("test_u32_be_round_trip", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { u32ToBe, u32FromBe } from "std/bytes"
+
+val v: UInt32 = 0xDEADBEEF
+val b: UInt8[] = u32ToBe(v)
+print(toString(length(b)))          // 4
+print(toString(b[0]))               // 222 (0xDE)
+print(toString(u32FromBe(b, 0) == v))   // true
+"####, &["4", "222", "true"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_misc_5() {
+    run_cases(&[
+        ("test_mixed_numeric_operations", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val x = 5 + 3.0
+print(toString(x))
+val y = 10.0 - 3
+print(toString(y))
+val z = 2 * 3.5
+print(toString(z))
+"####, &["8.0", "7.0", "7.0"]),
+        // Widening a signed integer to a wider type must SIGN-extend: `0 - 1` is an Int32 -1
+        // (0xFFFFFFFF); storing it into an Int64 slot must give -1, not 4294967295. Regression
+        // for a Coerce path that zero-extended unconditionally. Unsigned widening must still
+        // zero-extend (a UInt8 200 → UInt32 stays 200), so both directions are checked.
+        ("test_signed_widening_sign_extends", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val a: Int64 = 0 - 1
+val b: Int64 = 5 - 10
+val c: Int32 = 0 - 1
+val big: Int64 = 3000000000
+
+val u8v: UInt8 = 200
+val uwide: UInt32 = u8v
+val u16v: UInt16 = 65000
+val uwide2: UInt64 = u16v
+
+print(toString(a))       // -1
+print(toString(b))       // -5
+print(toString(c))       // -1
+print(toString(big))     // 3000000000 (positive widening unaffected)
+print(toString(uwide))   // 200 (unsigned still zero-extends)
+print(toString(uwide2))  // 65000
+"####, &["-1", "-5", "-1", "3000000000", "200", "65000"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_misc_6() {
+    run_cases(&[
+        ("test_multiline_chain", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, filter, reduce } from "std/iter"
+
+val nums = [1, 2, 3, 4, 5, 6]
+val result = nums
+  .filter(x => x % 2 == 0)
+  .map(x => x * 10)
+  .reduce(0, (sum, x) => sum + x)
+print(toString(result))
+"####, &["120"]),
+        ("test_higher_order_functions", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val apply = (f: (Int32) => Int32, x: Int32): Int32 => f(x)
+val double = (n: Int32): Int32 => n * 2
+print(toString(apply(double, 5)))
+
+val adder = (n: Int32) => (x: Int32) => x + n
+val add5 = adder(5)
+print(toString(add5(10)))
+"####, &["10", "15"]),
+        ("test_one_body_two_declared_signatures_get_distinct_typed_entries", r####"import { print } from "std/io"
+import { toString } from "std/string"
+val inc = (x: Int32): Int32 => x + 1
+val a: ((Int32) => Int32)[] = [inc]
+val b: ((Int32) => Int64)[] = [inc]
+print(toString(a[0](41)))
+print(toString(b[0](41)))
+"####, &["42", "42"]),
+        // The observers still take a function-containing value (an array of records with a closure field).
+        ("test_std_observers_still_accept_a_function_containing_value", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+type B = { "id": Int32, "f": (Int32) => Int32 }
+val bs: B[] = [{ "id": 1, "f": (x: Int32) => x + 1 }]
+print(length(bs))
+print(toString(bs[0]["id"]))
+"####, &["1", "1"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_misc_7() {
+    run_cases(&[
+        ("test_multi_statement_paren_function", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+import { for } from "std/iter"
+
+val result = [10, 20, 30].map((x) =>
+  val y = x + 1
+  y * 2
+)
+result.for(r => print(toString(r)))
+"####, &["22", "42", "62"]),
+        // Negative: a Function PARAMETER (unknown lambda set) must stay on the indirect boxed path.
+        // `applyFn(f)` receives `f` as a parameter — its lambda set is Top (unknown) — so the combinator
+        // must dispatch through the closure struct, not inline.
+        ("test_cl4_lss_unknown_function_param_stays_indirect", r####"import { print } from "std/io"
+import { map } from "std/iter"
+
+val applyFn = (nums: Int32[], f: (Int32) => Int32): Int32[] =>
+  nums.map(f)
+
+print(applyFn([10, 20, 30], (x: Int32) => x * 2))
+"####, &["[20, 40, 60]"]),
+    ]);
+}
+
+// Folded single-program tests: one compiled program per batch, each case a labelled section of it.
+#[test]
+fn batch_misc_8() {
+    run_cases(&[
+        // groupBy now returns a typed index-signature map `{ String: T[] }` (ADR-026): ONE hash lookup
+        // per item + push. Grouping by even/odd
+        // splits correctly. The map itself stringifies as `{}` (TAG_MAP now has structural toString);
+        // the per-key array values print normally.
+        ("test_group_by_even_odd_and_empty", r####"import { print } from "std/io"
+import { toString } from "std/string"
+import { groupBy } from "std/array"
+
+val g = groupBy([1, 2, 3, 4, 5], x => if x % 2 == 0 then "even" else "odd")
+print(toString(g["even"]))   // [2, 4]
+print(toString(g["odd"]))    // [1, 3, 5]
+
+val empty: Int32[] = []
+val ge = groupBy(empty, x => "k")
+print(toString(ge))          // [object] (empty map)
+
+// Single bucket: every item lands under one key.
+val one = groupBy([7, 9, 11], x => "all")
+print(toString(one["all"]))  // [7, 9, 11]
+"####, &["[2, 4]", "[1, 3, 5]", "{}", "[7, 9, 11]"]),
+        // The supported spelling of #468: bind the function at its own type and pass it to the function-typed parameter.
+        ("test_a_typed_function_value_passed_to_a_function_parameter_runs", r####"import { print } from "std/io"
+import { toString } from "std/string"
+
+val apply = (f: (AnyVal) => AnyVal, x: AnyVal): AnyVal => f(x)
+
+val f = (x: AnyVal): AnyVal => x
+print(toString(apply(f, 5)))
+"####, &["5"]),
+    ]);
 }

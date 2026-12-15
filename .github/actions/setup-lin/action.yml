@@ -1,0 +1,112 @@
+name: Set up the Lin build
+description: >
+  Installs LLVM 22 and the Rust toolchain, restores the third-party dependency cache, builds the
+  workspace, and (on master) saves the cache. Every CI job that compiles Lin starts here.
+inputs:
+  cache-prefix:
+    description: Cache key prefix; legs with different toolchains or feature sets need their own.
+    required: true
+  toolchain:
+    description: Rust toolchain.
+    default: stable
+  targets:
+    description: Extra rust targets.
+    default: ""
+  components:
+    description: Extra rust components.
+    default: ""
+  apt-extra:
+    description: Extra apt packages (Linux).
+    default: ""
+  system-lld:
+    description: Replace /usr/bin/ld with lld on Linux (faster links for the per-test program links).
+    default: "true"
+  build:
+    description: Command that builds what the job needs; empty skips the build.
+    default: cargo build --workspace
+runs:
+  using: composite
+  steps:
+    - name: Install LLVM 22 (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+          | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+        echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-22 main" \
+          | sudo tee /etc/apt/sources.list.d/llvm-22.list
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          llvm-22 llvm-22-dev llvm-22-runtime clang-22 libpolly-22-dev lld-22 ${{ inputs.apt-extra }}
+        echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
+        # Every test links its program with the system `cc`/`clang` against the ~120 MB runtime
+        # archive. GNU ld spends 1.5-6 s per link there, lld ~0.3 s, and the integration suite is
+        # link-bound. Replacing /usr/bin/ld also speeds cargo's own link steps.
+        if [ "${{ inputs.system-lld }}" = "true" ]; then
+          sudo ln -sf /usr/lib/llvm-22/bin/ld.lld /usr/bin/ld
+        fi
+
+    - name: Install LLVM 22 (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install llvm@22 || brew install llvm
+        PREFIX=$(brew --prefix llvm@22 2>/dev/null || brew --prefix llvm)
+        echo "LLVM_SYS_221_PREFIX=${PREFIX}" >> "$GITHUB_ENV"
+        echo "${PREFIX}/bin" >> "$GITHUB_PATH"
+
+    - name: Install Rust toolchain
+      id: rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        toolchain: ${{ inputs.toolchain }}
+        targets: ${{ inputs.targets }}
+        components: ${{ inputs.components }}
+
+    - name: Restore cargo cache
+      id: cache
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ inputs.cache-prefix }}-${{ runner.os }}-
+
+    - name: Drop restored workspace artifacts
+      # Only third-party dependency artifacts may come from the cache. A restored workspace-crate
+      # artifact can have an mtime newer than this checkout, so cargo would treat the crate as
+      # fresh and test stale code (it did: PRs compiled against master's lin-common).
+      shell: bash
+      run: scripts/ci-prune-target.sh
+
+    - name: Build
+      if: inputs.build != ''
+      shell: bash
+      run: ${{ inputs.build }}
+
+    # Only master saves the cache (a PR-branch cache is invisible to other PRs and each upload eats
+    # the 10 GB repo quota). Saved right after the build, not at job end: master runs are often
+    # cancelled by the next push long before their tests finish.
+    - name: Drop workspace artifacts before saving
+      if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: scripts/ci-prune-target.sh
+
+    - name: Save cargo cache
+      if: github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ inputs.cache-prefix }}-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.lock') }}
+
+    - name: Rebuild the workspace after pruning
+      if: inputs.build != '' && github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: ${{ inputs.build }}
