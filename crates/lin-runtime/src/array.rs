@@ -836,6 +836,40 @@ pub unsafe extern "C" fn lin_tagged_array_unshare(arr: *mut LinArray) -> *mut Li
     out
 }
 
+/// Replace every packed-record element of an unshared tagged array with an open map of its fields.
+/// Slots that hold the same record (`[o, o]`) share one map, so a write through any of them is
+/// seen through all (records are reference types).
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_array_records_to_maps(arr: *mut LinArray) {
+    use crate::tagged::{TaggedVal, TAG_MAP, TAG_RECORD};
+    if arr.is_null() || (*arr).elem_tag != 0xFF {
+        return;
+    }
+    let mut seen: std::collections::HashMap<u64, *mut crate::map::LinMap> = std::collections::HashMap::new();
+    for i in 0..(*arr).len as usize {
+        let slot = (*arr).data.add(i) as *mut TaggedVal;
+        if (*slot).tag != TAG_RECORD {
+            continue;
+        }
+        let rec = (*slot).payload;
+        let map = match seen.get(&rec) {
+            Some(&m) => m,
+            None => {
+                let m = crate::map::dynamic_to_map(slot);
+                seen.insert(rec, m);
+                m
+            }
+        };
+        crate::map::lin_map_retain(map);
+        crate::sealed::lin_sealed_release_self(rec as *mut u8);
+        (*slot).tag = TAG_MAP;
+        (*slot).payload = map as u64;
+    }
+    for (_, m) in seen {
+        crate::map::lin_map_release(m);
+    }
+}
+
 /// A store into an immortal array (a module global's container) immortalises the stored value.
 #[cfg(feature = "shared-rc")]
 #[inline]

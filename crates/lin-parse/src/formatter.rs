@@ -1488,11 +1488,11 @@ fn format_float(f: f64) -> String {
 fn fmt_int_lit(n: i64, suffix: &Option<NumSuffix>, span: &Span) -> String {
     if let Some(spelled) = radix_spelling_at(span, n) {
         format!("{}{}", spelled, suffix_str(suffix))
-    } else if let Some(spelled) = big_unsigned_decimal_at(span, n) {
+    } else if let Some((spelled, spelled_suffix)) = big_unsigned_decimal_at(span, n) {
         // A decimal literal above i64::MAX (e.g. `18446744073709551615` for UInt64) is stored as a
         // negative i64 bit pattern; rendering `{n}` would flatten it to a misleading negative (the
         // u64::MAX literal would print as `-1`). Recover the author's positive decimal spelling.
-        format!("{}{}", spelled, suffix_str(suffix))
+        format!("{}{}", spelled, if spelled_suffix { suffix_str(suffix) } else { "" })
     } else {
         format!("{}{}", n, suffix_str(suffix))
     }
@@ -1502,7 +1502,7 @@ fn fmt_int_lit(n: i64, suffix: &Option<NumSuffix>, span: &Span) -> String {
 /// u64 value reinterprets to the stored bit pattern `n`, return its digit spelling. Restricted to
 /// `n < 0` so in-range decimals stay on the normal `{n}` path (preserving their existing rendering,
 /// e.g. underscore stripping) and synthetic nodes don't match.
-fn big_unsigned_decimal_at(span: &Span, n: i64) -> Option<String> {
+fn big_unsigned_decimal_at(span: &Span, n: i64) -> Option<(String, bool)> {
     if n >= 0 {
         return None;
     }
@@ -1534,7 +1534,7 @@ fn big_unsigned_decimal_at(span: &Span, n: i64) -> Option<String> {
         if parsed as i64 != n {
             return None;
         }
-        Some(cleaned)
+        Some((cleaned, core.len() != body.len()))
     })
 }
 

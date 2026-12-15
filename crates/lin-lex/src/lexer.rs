@@ -547,9 +547,20 @@ impl Lexer {
             // Parse as i64 when in range; otherwise fall back to u64 and store its bit
             // pattern (so UInt64 literals > i64::MAX, e.g. 18446744073709551615, survive into
             // codegen — they are re-read as u64 via the UInt64 tag).
+            let mut suffix = suffix;
             let val: i64 = match num_str.parse::<i64>() {
                 Ok(v) => v,
-                Err(_) => num_str.parse::<u64>().map(|u| u as i64).unwrap_or(0),
+                Err(_) => match num_str.parse::<u64>() {
+                    Ok(u) => {
+                        // A decimal above `i64::MAX` is a `UInt64`. Pinning that type keeps its bit
+                        // pattern from being mistaken for a genuine negative literal such as `-1`.
+                        if !negative && suffix.is_none() {
+                            suffix = Some(NumSuffix::U64);
+                        }
+                        u as i64
+                    }
+                    Err(_) => 0,
+                },
             };
             // wrapping_neg so -9223372036854775808 (i64::MIN) lexes correctly:
             // its magnitude overflows i64, but the bit pattern is already i64::MIN

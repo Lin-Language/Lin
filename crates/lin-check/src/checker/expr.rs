@@ -3,7 +3,7 @@ use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{ArrayElement, BinOp, Expr, MatchArm, ObjectField, Stmt, StringPart};
 
 use super::Checker;
-use super::helpers::{check_int_literal_fits, default_int_literal_type, suffix_to_type, unify_types};
+use super::helpers::{check_int_literal_fits, check_suffixed_int_literal_fits, default_int_literal_type, suffix_to_type, unify_types};
 use crate::resolve::resolve_type;
 use crate::typed_ir::*;
 use crate::types::Type;
@@ -1002,7 +1002,7 @@ impl Checker {
                     Some(suf) => {
                         let ty = suffix_to_type(*suf);
                         if ty.is_integer() {
-                            check_int_literal_fits(*v, &ty, *span)?;
+                            check_suffixed_int_literal_fits(*v, &ty, *span)?;
                             Ok(TypedExpr::IntLit(*v, ty, *span))
                         } else {
                             // Float suffix on an integer literal (e.g. `42f32`).
