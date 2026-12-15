@@ -825,6 +825,106 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// A record literal whose every field is a compile-time constant, of a layout no instruction of
+    /// the program writes (`lin_ir::immut`), is one immortal global instead of an allocation per
+    /// evaluation: its reference count is `IMMORTAL_RC`, so retain and release are no-ops and it is
+    /// never freed. The header keeps the real size, which a cross-thread transfer copies by.
+    /// Fields are scalars, string literals (themselves
+    /// immortal globals) and nested records of this kind. Returns `None` for anything else.
+    pub(crate) fn static_record(
+        &mut self,
+        fields: &indexmap::IndexMap<String, Type>,
+        field_vals: &[(String, BasicValueEnum<'ctx>, Type, bool)],
+    ) -> Option<BasicValueEnum<'ctx>> {
+        if field_vals.len() != fields.len() {
+            return None;
+        }
+        let ctx = self.context;
+        let i8_ty = ctx.i8_type();
+        let mut members: Vec<inkwell::values::BasicValueEnum<'ctx>> = Vec::new();
+        let mut key = Self::record_layout_key(fields);
+        let mut offset = Self::SEALED_HEADER;
+        let pad_to = |members: &mut Vec<inkwell::values::BasicValueEnum<'ctx>>, offset: &mut u64, to: u64| {
+            if to > *offset {
+                members.push(i8_ty.array_type((to - *offset) as u32).const_zero().into());
+                *offset = to;
+            }
+        };
+        members.push(ctx.i32_type().const_int(Self::SEALED_IMMORTAL_RC as u64, false).into());
+        members.push(ctx.i32_type().const_int(Self::sealed_struct_size(fields), false).into());
+        members.push(self.sealed_descriptor(fields).into());
+        members.push(self.sealed_named_descriptor(fields).into());
+        for (name, fty) in fields.iter() {
+            let (_, val, val_ty, _) = field_vals.iter().find(|(n, ..)| n == name)?;
+            let size = Self::sealed_slot_size(fty);
+            let align = size.min(8);
+            let at = (offset + align - 1) / align * align;
+            pad_to(&mut members, &mut offset, at);
+            let member: BasicValueEnum<'ctx> = match Self::field_slot(fty) {
+                FieldSlot::Scalar if !fty.is_pure_int_lit_union() && (fty.bit_width().is_some() || matches!(fty, Type::Bool)) => {
+                    if val.is_int_value() {
+                        let iv = val.into_int_value();
+                        let w = iv.get_type().get_bit_width();
+                        if !(w as u64 == size * 8 || (w == 1 && size == 1)) || !fty.is_integer() && !matches!(fty, Type::Bool) {
+                            return None;
+                        }
+                        let c = iv.get_zero_extended_constant()?;
+                        match size {
+                            1 => ctx.i8_type(),
+                            2 => ctx.i16_type(),
+                            4 => ctx.i32_type(),
+                            _ => ctx.i64_type(),
+                        }
+                        .const_int(c, false)
+                        .into()
+                    } else if val.is_float_value() {
+                        let (c, _) = val.into_float_value().get_constant()?;
+                        match fty {
+                            Type::Float64 if size == 8 => ctx.f64_type().const_float(c).into(),
+                            Type::Float32 if size == 4 => ctx.f32_type().const_float(c).into(),
+                            _ => return None,
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                FieldSlot::Ptr(PtrSlot::Str) => {
+                    let p = val.is_pointer_value().then(|| val.into_pointer_value())?;
+                    if !self.str_literal_contents.borrow().contains_key(&p) {
+                        return None;
+                    }
+                    p.into()
+                }
+                FieldSlot::Ptr(PtrSlot::Sealed) if Self::sealed_fields(fty).is_some() => {
+                    let p = val.is_pointer_value().then(|| val.into_pointer_value())?;
+                    if !self.static_record_ptrs.borrow().contains(&p) || self.sealed_repr_differs(val_ty, fty) {
+                        return None;
+                    }
+                    p.into()
+                }
+                _ => return None,
+            };
+            key.push_str(&format!("|{name}={}", inkwell::values::AnyValue::print_to_string(&member)));
+            members.push(member);
+            offset = at + size;
+        }
+        let total = Self::sealed_struct_size(fields);
+        pad_to(&mut members, &mut offset, total);
+        if let Some(&p) = self.static_record_globals.borrow().get(&key) {
+            return Some(p.into());
+        }
+        let init = ctx.const_struct(&members, true);
+        let global = self.module.add_global(init.get_type(), None, "static_record");
+        global.set_constant(true);
+        global.set_initializer(&init);
+        global.set_linkage(inkwell::module::Linkage::Internal);
+        global.set_alignment(8);
+        let ptr = global.as_pointer_value();
+        self.static_record_globals.borrow_mut().insert(key, ptr);
+        self.static_record_ptrs.borrow_mut().insert(ptr);
+        Some(ptr.into())
+    }
+
     pub(crate) fn sealed_construct(
         &mut self,
         fields: &indexmap::IndexMap<String, Type>,

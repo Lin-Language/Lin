@@ -1093,3 +1093,26 @@ print(third["message"])
     assert!(lines[1].contains(".lin:12:") && lines[1].ends_with("array index 8 out of bounds (len 3)"), "{stdout}");
     assert!(lines[2].contains(".lin:16:") && lines[2].ends_with("division by zero"), "{stdout}");
 }
+
+const RECORD_PUSH_GROWTH: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length, partition } from "std/array"
+import { range, for } from "std/iter"
+
+type Row = { "id": Int32, "tag": String }
+
+val rows: Row[] = []
+range(0, 1000).for(i => push(rows, { "id": i, "tag": "t${toString(i % 7)}" }))
+val parts = rows.partition(r => r["id"] % 3 == 0)
+print(toString(length(parts[0])))
+print(toString(length(parts[1])))
+print(toString(parts[0][333]["id"]))
+print(toString(parts[1][665]["tag"]))
+"#;
+
+#[test]
+fn test_record_array_push_inline_path_grows_and_keeps_every_element() {
+    assert_eq!(run(RECORD_PUSH_GROWTH), vec!["334", "666", "999", "t4"]);
+    assert!(build_ir(RECORD_PUSH_GROWTH).contains("spush_fast"), "a pointer-backed record push should have an inline fast path");
+}
