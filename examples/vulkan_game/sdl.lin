@@ -21,16 +21,17 @@ val INIT_VIDEO: UInt64 = 32
 val WINDOW_VULKAN: UInt64 = 268435456
 val EVENT_QUIT = 256
 val EVENT_BYTES = 128
+val REVERSE_THRUST = 0.5
 
-export val SCANCODE_A = 4
-export val SCANCODE_D = 7
-export val SCANCODE_S = 22
-export val SCANCODE_W = 26
+val SCANCODE_A = 4
+val SCANCODE_D = 7
+val SCANCODE_S = 22
+val SCANCODE_W = 26
 export val SCANCODE_ESCAPE = 41
-export val SCANCODE_RIGHT = 79
-export val SCANCODE_LEFT = 80
-export val SCANCODE_DOWN = 81
-export val SCANCODE_UP = 82
+val SCANCODE_RIGHT = 79
+val SCANCODE_LEFT = 80
+val SCANCODE_DOWN = 81
+val SCANCODE_UP = 82
 
 // Force SDL's video driver (e.g. "offscreen" for headless runs) before `initVideo`.
 export val setVideoDriver = (name: String): Null =>
@@ -40,9 +41,10 @@ export val setVideoDriver = (name: String): Null =>
 export val initVideo = (): Boolean =>
   SDL_Init(INIT_VIDEO) != 0
 
-// A window the Vulkan renderer can present to; 0 if SDL could not create one.
-export val createWindow = (title: String, width: Int32, height: Int32): Ptr =>
-  withCstr(title, t => SDL_CreateWindow(t, width, height, WINDOW_VULKAN))
+// A window the Vulkan renderer can present to; Null if SDL could not create one.
+export val createWindow = (title: String, width: Int32, height: Int32): Ptr | Null =>
+  val window = withCstr(title, t => SDL_CreateWindow(t, width, height, WINDOW_VULKAN))
+  if window == 0 then null else window
 
 export val setTitle = (window: Ptr, title: String): Null =>
   withCstr(title, t => SDL_SetWindowTitle(window, t))
@@ -78,14 +80,20 @@ export val keyboard = (): Ptr =>
 export val isDown = (keys: Ptr, scancode: Int64): Boolean =>
   peekU8(keys, scancode) != 0
 
+val eitherDown = (keys: Ptr, a: Int64, b: Int64): Boolean =>
+  isDown(keys, a) || isDown(keys, b)
+
+val amount = (held: Boolean, size: Float64): Float64 =>
+  if held then size else 0.0
+
 // Arrow keys or WASD: left/right turn the craft (positive turn is anticlockwise seen from above,
-// which is to the left of the chase camera), up/down thrust.
+// which is to the left of the chase camera), up/down thrust; reversing is half power.
 export val readInput = (keys: Ptr): Input =>
-  val left = isDown(keys, SCANCODE_LEFT) || isDown(keys, SCANCODE_A)
-  val right = isDown(keys, SCANCODE_RIGHT) || isDown(keys, SCANCODE_D)
-  val up = isDown(keys, SCANCODE_UP) || isDown(keys, SCANCODE_W)
-  val down = isDown(keys, SCANCODE_DOWN) || isDown(keys, SCANCODE_S)
+  val left = eitherDown(keys, SCANCODE_LEFT, SCANCODE_A)
+  val right = eitherDown(keys, SCANCODE_RIGHT, SCANCODE_D)
+  val up = eitherDown(keys, SCANCODE_UP, SCANCODE_W)
+  val down = eitherDown(keys, SCANCODE_DOWN, SCANCODE_S)
   {
-    "turn": (if left then 1.0 else 0.0) - (if right then 1.0 else 0.0),
-    "thrust": (if up then 1.0 else 0.0) - (if down then 0.5 else 0.0)
+    "turn": amount(left, 1.0) - amount(right, 1.0),
+    "thrust": amount(up, 1.0) - amount(down, REVERSE_THRUST)
   }
