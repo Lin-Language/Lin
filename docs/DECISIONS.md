@@ -568,10 +568,10 @@ read when the program provably never writes the value. Reusing the IR-level fact
 `static_array`) was rejected because they run after lowering and only know record layouts or entry-module scalar arrays,
 and `lin check` must give the same answer as `lin build`.
 
-**Limits.** A write on a fresh local before the value is published (`val table = build()`) is not a mutation of the
-global. The global's initialiser contributes the globals it directly reads, not the ones a function it calls may return.
-A function value captured inside a module value (`val f = makeLookup(table)`) is not followed. `frozen(...)` is the
-escape hatch for anything the analysis refuses.
+A write on a fresh local before the value is published (`val table = build()`) is not a mutation of the global. A global
+built by a call is judged together with every aggregate the called functions can reach, and a function value built by a
+call (`val f = makeLookup(table)`) with the aggregates it closes over; a call the analysis cannot name reaches all of
+them. `frozen(...)` is the escape hatch for anything the analysis refuses.
 
 ## ADR-043: `Shared<T>`: shared mutable state
 

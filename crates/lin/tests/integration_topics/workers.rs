@@ -4858,3 +4858,45 @@ print(toString(ps.map(p => await(p))))
         assert!(first.iter().all(|v| *v == first[0]), "{out:?}");
     }
 }
+
+// The analysis fails closed on aliasing it cannot see directly: values reached through a called
+// function's result and through a closure built by a call.
+#[test]
+fn test_thread_reads_reach_aliases_through_calls_and_closures_788() {
+    let head = "import { print } from \"std/io\"\nimport { async, await } from \"std/async\"\nimport { push } from \"std/array\"\nval g: Int32[] = [1, 2, 3]\nval getG = (): Int32[] => g\n";
+    let rejected = [
+        // the global's initialiser calls a function that returns another global
+        ("val h: Int32[] = getG()\ng.push(4)\nval p = async(() => h[0])\nprint(await(p))\n", "`h`"),
+        // a closure built by a call over a global the program mutates
+        (
+            "val lookup = (xs: Int32[]) => () => xs[0]\nval f = lookup(g)\ng.push(4)\nval p = async(f)\nprint(await(p))\n",
+            "`f`",
+        ),
+        (
+            "val lookup = (xs: Int32[]) => () => xs[0]\nval f = lookup(g)\ng.push(4)\nval p = async(() => f())\nprint(await(p))\n",
+            "`f`",
+        ),
+        // the closure itself writes the captured global
+        (
+            "val adder = (xs: Int32[]) => () => xs.push(1)\nval f = adder(g)\nval p = async(f)\nprint(await(p))\n",
+            "`f`",
+        ),
+        // the closure reads a different global its builder returns it from
+        (
+            "val mk = () => () => g[0]\nval f = mk()\ng.push(4)\nval p = async(f)\nprint(await(p))\n",
+            "`f`",
+        ),
+    ];
+    for (body, want) in rejected {
+        let (ok, msg) = check_source(&format!("{head}{body}"));
+        assert!(!ok && msg.contains("runs on another thread") && msg.contains(want), "{body}\n{msg}");
+    }
+    let accepted = [
+        "val h: Int32[] = getG()\nval p = async(() => h[0])\nprint(await(p))\n",
+        "val lookup = (xs: Int32[]) => () => xs[0]\nval f = lookup(g)\nval p = async(f)\nprint(await(p))\n",
+    ];
+    for body in accepted {
+        let (ok, msg) = check_source(&format!("{head}{body}"));
+        assert!(ok, "{body}\n{msg}");
+    }
+}

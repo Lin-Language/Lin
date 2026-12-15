@@ -244,10 +244,7 @@ impl<'a> Prog<'a> {
                 if let Some(slots) = self.mods[tm].by_name.get(name.as_str()) {
                     for s in slots {
                         let t = &self.mods[tm].tops[s];
-                        if !t.is_var
-                            && !matches!(strip_coerce(t.init), TypedExpr::Function { .. })
-                            && !matches!(t.ty, Type::Function { .. })
-                        {
+                        if !t.is_var && !matches!(strip_coerce(t.init), TypedExpr::Function { .. }) {
                             out.push((tm, *s));
                         }
                     }
@@ -1028,50 +1025,110 @@ impl<'p, 'a> Analysis<'p, 'a> {
     }
 }
 
-/// The globals a global's initialiser directly reads: they may be the same object.
-fn origin_seeds(p: &Prog, m: usize, e: &TypedExpr, out: &mut Vec<Key>, depth: usize) {
-    if depth > 8 {
-        return;
-    }
+/// What an initialiser may alias: the aggregate globals it reads, and those the functions it calls
+/// or mentions can read. A call through a function value the analysis cannot name may reach any.
+#[derive(Default)]
+struct Seeds {
+    out: Vec<Key>,
+    visited_fns: HashSet<usize>,
+    any: bool,
+}
+
+fn origin_seeds(p: &Prog, m: usize, e: &TypedExpr, sd: &mut Seeds) {
     match e {
-        TypedExpr::Function { .. } => return,
         TypedExpr::LocalGet { slot, .. } => {
-            let info = &p.mods[m];
-            if let Some(t) = info.tops.get(slot) {
-                if !matches!(t.ty, Type::Function { .. }) && !out.contains(&(m, *slot)) {
-                    out.push((m, *slot));
-                    origin_seeds(p, m, t.init, out, depth + 1);
-                }
-            } else if let Some((Some(tm), _, name)) = info.imports.get(slot) {
-                for s in p.mods[*tm].by_name.get(name).into_iter().flatten() {
-                    let t = &p.mods[*tm].tops[s];
-                    if !matches!(t.ty, Type::Function { .. }) && !out.contains(&(*tm, *s)) {
-                        out.push((*tm, *s));
-                        origin_seeds(p, *tm, t.init, out, depth + 1);
-                    }
-                }
-            }
+            seed_slot(p, m, *slot, sd);
             return;
+        }
+        TypedExpr::Call { func, .. } => {
+            let known = match strip_coerce(func) {
+                TypedExpr::Function { .. } => true,
+                // A callee that is a parameter or local is a function the caller passed in: it is
+                // walked where it appears as an argument.
+                TypedExpr::LocalGet { .. } => true,
+                _ => false,
+            };
+            if !known {
+                sd.any = true;
+            }
         }
         _ => {}
     }
-    for_each_child(e, &mut |c| origin_seeds(p, m, c, out, depth));
+    for_each_child(e, &mut |c| origin_seeds(p, m, c, sd));
+}
+
+fn seed_slot(p: &Prog, m: usize, slot: usize, sd: &mut Seeds) {
+    let info = &p.mods[m];
+    let visit = |tm: usize, s: usize, sd: &mut Seeds| {
+        let t = &p.mods[tm].tops[&s];
+        if matches!(t.ty, Type::Function { .. }) || matches!(strip_coerce(t.init), TypedExpr::Function { .. }) {
+            if let f @ TypedExpr::Function { .. } = strip_coerce(t.init) {
+                reach_fn(p, f, sd);
+            } else {
+                origin_seeds(p, tm, t.init, sd);
+            }
+        } else if !sd.out.contains(&(tm, s)) {
+            sd.out.push((tm, s));
+            origin_seeds(p, tm, t.init, sd);
+        }
+    };
+    if info.tops.contains_key(&slot) {
+        visit(m, slot, sd);
+    } else if let Some((Some(tm), _, name)) = info.imports.get(&slot) {
+        for s in p.mods[*tm].by_name.get(name).into_iter().flatten() {
+            visit(*tm, *s, sd);
+        }
+    } else if let Some(f) = info.fn_by_slot.get(&slot) {
+        reach_fn(p, f, sd);
+    }
+}
+
+fn reach_fn(p: &Prog, f: &TypedExpr, sd: &mut Seeds) {
+    if !sd.visited_fns.insert(ptr_of(f)) {
+        return;
+    }
+    if let Some((fm, TypedExpr::Function { body, .. })) = p.fn_info.get(&ptr_of(f)) {
+        origin_seeds(p, *fm, body, sd);
+    }
 }
 
 /// Why `root` can change after construction, or `None` when nothing in the program can change it.
+/// A function value built by a call (`val f = makeLookup(table)`) is judged by the aggregates it may
+/// reach: it may read or write them from the thread that calls it.
 fn mutation_reason(p: &Prog, root: Key) -> Option<String> {
     let t = p.mods[root.0].tops.get(&root.1)?;
-    if is_frozen_init(p, root.0, t.init) || immutable_shareable(t.ty) {
+    if is_frozen_init(p, root.0, t.init) {
         return None;
     }
-    let mut seeds = vec![root];
-    origin_seeds(p, root.0, t.init, &mut seeds, 0);
+    let is_fn = matches!(t.ty, Type::Function { .. });
+    if !is_fn && immutable_shareable(t.ty) {
+        return None;
+    }
+    let mut sd = Seeds::default();
+    if !is_fn {
+        sd.out.push(root);
+    }
+    origin_seeds(p, root.0, t.init, &mut sd);
+    let mut seeds = sd.out;
+    if sd.any {
+        for (m, info) in p.mods.iter().enumerate() {
+            for s in info.tops.keys() {
+                if !seeds.contains(&(m, *s)) {
+                    seeds.push((m, *s));
+                }
+            }
+        }
+    }
     seeds.retain(|k| {
-        p.mods[k.0]
-            .tops
-            .get(&k.1)
-            .is_some_and(|t| !is_frozen_init(p, k.0, t.init) && !immutable_shareable(t.ty))
+        p.mods[k.0].tops.get(&k.1).is_some_and(|t| {
+            !is_frozen_init(p, k.0, t.init)
+                && !immutable_shareable(t.ty)
+                && !matches!(t.ty, Type::Function { .. })
+        })
     });
+    if seeds.is_empty() {
+        return None;
+    }
     let mut a = Analysis::new(p);
     a.run(&seeds)
 }

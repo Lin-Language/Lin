@@ -298,7 +298,7 @@ impl Walk<'_> {
                 && self
                     .hazards
                     .get(slot)
-                    .is_some_and(|h| !h.is_var && h.closure_var.is_none() && h.imported_from.is_none());
+                    .is_some_and(|h| !h.is_var && h.closure_var.is_none() && h.imported_from.is_none() && !matches!(h.ty, Type::Function { .. }));
             if let Some(h) = self.hazards.get(slot) {
                 if !narrowed_shareable {
                     if h.deferred.is_some() {
@@ -414,6 +414,21 @@ impl Checker {
                                     closure_var: captured,
                                     imported_from: None,
                                     deferred: None,
+                                },
+                            );
+                        }
+                        // A function value built by a call may close over aggregates; the
+                        // whole-program pass decides whether any of them is mutated.
+                        _ if matches!(ty, Type::Function { .. }) && !is_frozen(value) => {
+                            hazards.insert(
+                                *slot,
+                                Hazard {
+                                    name: name.clone(),
+                                    ty: ty.clone(),
+                                    is_var: false,
+                                    imported_from: None,
+                                    closure_var: None,
+                                    deferred: Some(ThreadRoot::Own { slot: *slot, name }),
                                 },
                             );
                         }
@@ -902,7 +917,7 @@ impl Checker {
                 // A module-level value passed as the argument (`parallel(tasks)`) is read on the
                 // calling thread and handed over by the runtime; only a named module function's body
                 // runs on the other thread.
-                if matches!(t, TypedExpr::LocalGet { slot, .. } if hazards.get(slot).is_some_and(|h| h.closure_var.is_none()
+                if matches!(t, TypedExpr::LocalGet { slot, .. } if hazards.get(slot).is_some_and(|h| h.closure_var.is_none() && !matches!(h.ty, Type::Function { .. })
                     && (h.imported_from.is_none() || (h.deferred.is_some() && !matches!(h.ty, Type::Function { .. })))))
                 {
                     continue;
