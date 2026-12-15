@@ -3,19 +3,10 @@
 // erasure (`LIN_NO_LIT_ERASE=1`), and both builds must print exactly the expected lines: the
 // representation is invisible to the program.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
-
-static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
-}
+use super::*;
 
 fn build_run(source: &str, legacy: bool) -> Vec<String> {
-    let id = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let ws = workspace_root();
     let src = ws.join(format!("target/lit_union_{}_{}.lin", std::process::id(), id));
     let bin = ws.join(format!("target/lit_union_{}_{}", std::process::id(), id));
