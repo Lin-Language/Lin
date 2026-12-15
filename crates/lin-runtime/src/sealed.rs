@@ -1412,6 +1412,12 @@ pub(crate) unsafe fn records_eq_same_layout(a: *const u8, b: *const u8) -> Optio
     if da.is_null() || db.is_null() || (da != db && !named_desc_same(da, db)) {
         return None;
     }
+    fields_eq_with_desc(da, a, b)
+}
+
+/// [`records_eq_same_layout`] for two structs already known to share `desc`. `a` and `b` are
+/// struct-relative base pointers (an inline array element passes its payload minus `SEALED_HEADER`).
+pub(crate) unsafe fn fields_eq_with_desc(da: *const u8, a: *const u8, b: *const u8) -> Option<bool> {
     let mut verdict = Some(true);
     record_walk_fields(da, |_, offset, nkind, _| {
         if verdict != Some(true) {
@@ -1450,6 +1456,69 @@ pub(crate) unsafe fn records_eq_same_layout(a: *const u8, b: *const u8) -> Optio
         verdict = eq;
     });
     verdict
+}
+
+#[inline]
+fn hash_mix(h: u64, x: u64) -> u64 {
+    (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
+}
+
+/// Structural hash of a headed record, consistent with [`records_eq_same_layout`]: records that
+/// compare equal hash equal (`-0.0` hashes as `0.0`; a `NaN` record never compares equal so its
+/// hash is irrelevant). `None` for a slot kind the typed equality cannot decide (array, map, sum
+/// node, tagged), so the caller keeps its dynamic path.
+pub(crate) unsafe fn record_hash_same_layout(rec: *const u8) -> Option<u64> {
+    if rec.is_null() {
+        return None;
+    }
+    let desc = *((rec.add(16)) as *const *const u8);
+    if desc.is_null() {
+        return None;
+    }
+    fields_hash_with_desc(desc, rec)
+}
+
+/// [`record_hash_same_layout`] for a struct whose descriptor is already known (`rec` is the
+/// struct-relative base pointer).
+pub(crate) unsafe fn fields_hash_with_desc(desc: *const u8, rec: *const u8) -> Option<u64> {
+    let mut h: Option<u64> = Some(0x2545_F491_4F6C_DD1D);
+    record_walk_fields(desc, |_, offset, nkind, _| {
+        let Some(acc) = h else { return };
+        let slot = rec.add(offset as usize);
+        h = match NKind::from_u32(nkind) {
+            Some(NKind::Int32) | Some(NKind::UInt32) => Some(hash_mix(acc, *(slot as *const u32) as u64)),
+            Some(NKind::Int64) | Some(NKind::UInt64) => Some(hash_mix(acc, *(slot as *const u64))),
+            Some(NKind::Int16) | Some(NKind::UInt16) => Some(hash_mix(acc, *(slot as *const u16) as u64)),
+            Some(NKind::Int8) | Some(NKind::UInt8) => Some(hash_mix(acc, *slot as u64)),
+            Some(NKind::Bool) => Some(hash_mix(acc, (*slot != 0) as u64)),
+            Some(NKind::Float64) => {
+                let f = *(slot as *const f64);
+                Some(hash_mix(acc, if f == 0.0 { 0 } else { f.to_bits() }))
+            }
+            Some(NKind::Float32) => {
+                let f = *(slot as *const f32);
+                Some(hash_mix(acc, if f == 0.0 { 0 } else { f.to_bits() as u64 }))
+            }
+            Some(NKind::Str) => {
+                let p = *(slot as *const *const crate::string::LinString);
+                if p.is_null() {
+                    Some(hash_mix(acc, 0x5bd1_e995))
+                } else {
+                    Some(hash_mix(acc, crate::string::LinString::get_or_init_hash(p)))
+                }
+            }
+            Some(NKind::Sealed) => {
+                let p = *(slot as *const *const u8);
+                if p.is_null() {
+                    Some(hash_mix(acc, 0x27d4_eb2f))
+                } else {
+                    record_hash_same_layout(p).map(|n| hash_mix(acc, n))
+                }
+            }
+            _ => None,
+        };
+    });
+    h
 }
 
 /// Walk every field in a named descriptor, invoking `f(name_bytes, offset, nkind, nested_desc)`
