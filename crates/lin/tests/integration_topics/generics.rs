@@ -4071,3 +4071,33 @@ match ri
 "####, &["3.0", "3.5", "{\"id\": 1, \"price\": 3.0}", "4.5", "1.5", "2.5", "2.5", "4.25", "5.5", "1.5", "3.5", "2.5", "2.5", "5"]),
     ]);
 }
+
+// #535: an annotated binding of a generic function value instantiates inside nested function bodies
+// and lambdas, as it does at top level.
+#[test]
+fn test_annotated_generic_function_value_binding_inside_function_bodies() {
+    let src = r##"import { print } from "std/io"
+import { isError, isNull } from "std/object"
+val viaVal = (f: (Int32) => Boolean): Boolean =>
+  val p: (Int32) => Boolean = isError
+  p(1)
+val viaArray = (n: Int32): Boolean =>
+  val ps: ((Int32 | Null) => Boolean)[] = [isNull, isError]
+  ps[0](n)
+val viaIf = (c: Boolean): Boolean =>
+  val p: (Int32 | Null) => Boolean = if c then isNull else isError
+  p(null)
+val viaVar = (n: Int32): Boolean =>
+  var p: (Int32) => Boolean = isError
+  p = isNull
+  p(n)
+print(viaVal(isNull))
+print(viaArray(3))
+print(viaIf(true))
+print(viaIf(false))
+print(viaVar(3))
+"##;
+    let expected = vec!["false", "false", "true", "false", "false"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}

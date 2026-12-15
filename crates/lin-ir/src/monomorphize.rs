@@ -3362,6 +3362,12 @@ fn rewrite_block(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     for i in 0..stmts.len() {
         let (head, rest) = stmts.split_at_mut(i + 1);
         let stmt = &mut head[i];
+        if let TypedStmt::Val { value, ty, .. } | TypedStmt::Var { value, ty, .. } = stmt {
+            if has_generic_value_ref(value, state) {
+                let ty = ty.clone();
+                instantiate_in_value(value, &ty, state);
+            }
+        }
         for_each_child_stmt_mut(stmt, &mut |c| rewrite_expr(c, state));
         if let TypedStmt::Val { slot, value, ty, annotated: false, .. } = stmt {
             let Some(packed) = anon_spec_packed_result(value) else { continue };

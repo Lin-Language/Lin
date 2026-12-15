@@ -440,6 +440,27 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// The runtime kinds (`ANYVAL_KIND_*` in lin-runtime) a union target's members accept, or `None` when a member's
+    /// kind cannot be told from a box (a dynamic, named, opaque or otherwise unresolved member), in which case the
+    /// union is not checked.
+    fn union_kind_mask(members: &[Type]) -> Option<i64> {
+        let mut mask = 0i64;
+        for m in members {
+            mask |= match m {
+                Type::Null => 1,
+                Type::Bool => 2,
+                Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::IntLit(_) => 4,
+                Type::Float32 | Type::Float64 => 8 | 4,
+                Type::Str | Type::StrLit(_) => 16,
+                Type::Array(_) | Type::FixedArray(_) => 32,
+                Type::Object { .. } | Type::Map { .. } => 64,
+                Type::Function { .. } => 128,
+                _ => return None,
+            };
+        }
+        Some(mask)
+    }
+
     /// The checked `AnyVal` -> concrete boundary (ADR-009, #536): before a boxed `AnyVal` value is
     /// unboxed / projected into a slot of the concrete type `to_ty`, test that its runtime kind
     /// matches. The target's primary tag is tested inline; any other tag calls the cold
@@ -473,9 +494,17 @@ impl<'ctx> Codegen<'ctx> {
             Type::Map { key, .. } if matches!(**key, Type::TypeVar(_)) => return,
             Type::Object { .. } | Type::Map { .. } => (13, Some(TAG_MAP)),
             Type::Function { .. } => (14, Some(TAG_FUNCTION)),
+            Type::Union(members) => match Self::union_kind_mask(members) {
+                Some(_) => (15, None),
+                None => return,
+            },
             _ => return,
         };
-        let lit = if let Type::IntLit(n) = to_ty { *n } else { 0 };
+        let lit = match to_ty {
+            Type::IntLit(n) => *n,
+            Type::Union(members) => Self::union_kind_mask(members).unwrap_or(0),
+            _ => 0,
+        };
         let i8_ty = self.context.i8_type();
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();

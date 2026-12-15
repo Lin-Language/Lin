@@ -3299,3 +3299,63 @@ print(toString(xs.length()))
         assert_eq!(out, expected);
     }
 }
+
+// #552: a named function value is not converted at a call or binding boundary, so an `AnyVal` crossing
+// its signature is rejected instead of being read back in the wrong representation.
+#[test]
+fn test_named_function_value_with_anyval_crossing_signature_is_rejected() {
+    let ret = run_expect_err(r#"import { print } from "std/io"
+val g = (x: Int32): AnyVal => "notint"
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+print(apply(g) * 2)
+"#);
+    assert!(ret.contains("Argument 1 has type (Int32) => AnyVal, expected (Int32) => Int32"), "{ret}");
+    let param = run_expect_err(r#"import { print } from "std/io"
+val g = (x: Int32): Int32 => x * 2
+val apply = (h: (AnyVal) => Int32, v: AnyVal): Int32 => h(v)
+print(apply(g, "s"))
+"#);
+    assert!(param.contains("expected (AnyVal) => Int32"), "{param}");
+    let bound = run_expect_err(r#"import { print } from "std/io"
+val g = (x: Int32): AnyVal => "notint"
+val h: (Int32) => Int32 = g
+print(h(1))
+"#);
+    assert!(bound.contains("(Int32) => AnyVal"), "{bound}");
+    let ok = run(r#"import { print } from "std/io"
+val f = (x: Int32): Int32 => x + 1
+val apply = (h: (Int32) => Int32): Int32 => h(1)
+val dyn = (x: AnyVal): AnyVal => x
+val applyDyn = (h: (AnyVal) => AnyVal): AnyVal => h(7)
+val widen: (Int32) => AnyVal = f
+print(apply(f))
+print(applyDyn(dyn))
+print(widen(3))
+print(apply(x => x + 1))
+"#);
+    assert_eq!(ok, vec!["2", "7", "4", "2"]);
+}
+
+// #552: an `AnyVal` crossing into a union-typed slot is checked against the union's member kinds.
+#[test]
+fn test_anyval_into_union_slot_is_checked_for_member_kind() {
+    let prelude = r#"import { print } from "std/io"
+val str = (s: String): AnyVal => s
+val num = (n: Int32): AnyVal => n
+val nul = (): AnyVal => null
+val show = (u: Int32 | Null): String => if u == null then "null" else "${u + 1}"
+type O = { "x": Int32 | Null }
+"#;
+    let ok = run(&format!(
+        "{prelude}val o: O = {{ \"x\": num(4) }}\nval v: Int32 | Null = nul()\nprint(show(num(1)))\nprint(show(nul()))\nprint(show(o[\"x\"]))\nprint(show(v))\n"
+    ));
+    assert_eq!(ok, vec!["2", "null", "5", "null"]);
+    for bad in [
+        "print(show(str(\"s\")))",
+        "val v: Int32 | Null = str(\"s\")\nprint(show(v))",
+        "val o: O = { \"x\": str(\"s\") }\nprint(show(o[\"x\"]))",
+    ] {
+        let err = run_expecting_fault(&format!("{prelude}{bad}\n"));
+        assert!(err.contains("an AnyVal value used as Int32 | Null is String"), "{bad}: {err}");
+    }
+}

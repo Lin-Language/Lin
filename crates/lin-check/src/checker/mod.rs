@@ -920,11 +920,23 @@ impl Checker {
     /// exact, so a field it omits may fill an optional target field (ADR-021). A spread copies an
     /// arbitrary, possibly widened, value's fields, so a spreading literal is not exact.
     pub(crate) fn expr_types_compatible(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
+        if self.function_value_crosses_anyval(expr, value, target) {
+            return false;
+        }
         if Self::is_exact_record_literal(expr) {
             crate::compat::is_compatible_record_literal(value, target, Some(&self.env), self.lenient_json)
         } else {
             self.types_compatible(value, target)
         }
+    }
+
+    /// A NAMED function value (not a lambda, whose signature is still being inferred from its context) used where
+    /// a function type with an `AnyVal` crossing in its signature is expected (#552). Trusted stdlib code
+    /// declares its own dynamic signatures and is exempt.
+    pub(crate) fn function_value_crosses_anyval(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
+        matches!(expr, Expr::Ident(..) | Expr::Index { .. })
+            && !self.lenient_json
+            && crate::compat::function_signature_anyval_crossing(value, target, Some(&self.env))
     }
 
     /// A record literal with no `...spread` field: every field it has is written out.
@@ -945,6 +957,9 @@ impl Checker {
     /// never aliased, so the invariance of mutable containers (ADR-020) does not apply to its
     /// top-level element type (`[1, 2].map((x: Int64) => ...)` binds `T = Int64`).
     pub(crate) fn fresh_arg_compatible(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
+        if self.function_value_crosses_anyval(expr, value, target) {
+            return false;
+        }
         match (expr, value, target) {
             (Expr::Array(els, _, _), Type::Array(a), Type::Array(b)) if !els.is_empty() => {
                 self.types_compatible(a, b)

@@ -1434,10 +1434,10 @@ fn test_crossmod_recursive_union_type_does_not_hang() {
 import {{ Ast }} from "{dir}/ast"
 
 val ev = (node: Ast): Int32 =>
-  if node["kind"] == "num" then node["value"] ?? 0
+  if node["kind"] == "num" then node["value"]
   else
-    val left: Ast = node["left"] ?? {{ "kind": "num", "value": 0 }}
-    val right: Ast = node["right"] ?? {{ "kind": "num", "value": 0 }}
+    val left: Ast = node["left"]
+    val right: Ast = node["right"]
     ev(left) + ev(right)
 
 val lit: Ast = {{ "kind": "num", "value": 42 }}
@@ -10722,4 +10722,28 @@ val c: S = { "k": "c", "w": 5 }
     let partial_has = "val f = (s: S): Int32 =>\n  match s\n    is A => 1\n    is B => 2\n    has { \"k\": \"c\", \"w\": 0 } => 3\nprint(\"${f(c)}\")\n";
     let err = run_expecting_fault(&format!("{prelude}{partial_has}"));
     assert!(err.contains("non-exhaustive match"), "got {err}");
+}
+
+// #976: an `if` test on a record union narrows reads of the tested variant's fields, like `match`.
+#[test]
+fn test_if_is_and_discriminant_test_narrow_a_record_union_field_read() {
+    let src = r##"import { print } from "std/io"
+type A = { "k": "a", "x": Int32, "s": String }
+type B = { "k": "b", "y": String }
+val viaIs = (u: A | B): String =>
+  if u is A then "${u["x"] + 1}${u["s"]}" else u["y"]
+val viaDisc = (u: A | B): Int32 =>
+  if u["k"] == "a" then u["x"] else 0
+val mk = (n: Int32): A | B => if n > 0 then { "k": "a", "x": n, "s": "q" } else { "k": "b", "y": "yy" }
+print(viaIs(mk(5)))
+print(viaIs(mk(0)))
+print(viaDisc(mk(5)))
+print(viaDisc(mk(0)))
+"##;
+    let expected = vec!["6q", "yy", "5", "0"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
 }

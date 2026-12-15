@@ -1217,6 +1217,21 @@ impl Checker {
                 span,
             });
         }
+        // A sum-typed identifier narrowed to one variant by an `if` test keeps its whole-sum slot (reads
+        // are not re-typed), so a declared field of that variant is read at the variant's field type.
+        if let (Expr::Ident(name, _), TypedExpr::StringLit(key_str, _, _)) = (object, &typed_key) {
+            let hint = self.index_narrowings.iter().rev().find(|n| matches!(&n.path, PlacePath::Root(r) if r == name));
+            if let Some(IndexNarrow { ty: Type::Object { fields, .. }, .. }) = hint {
+                if let Some(field_ty) = fields.get(key_str) {
+                    return Ok(TypedExpr::Index {
+                        object: Box::new(typed_obj),
+                        key: Box::new(typed_key),
+                        result_type: field_ty.clone(),
+                        span,
+                    });
+                }
+            }
+        }
         let obj_ty = typed_obj.ty();
         // Indexing an Array or FixedArray with a possibly-null index would silently produce a
         // null-pointer dereference in codegen (lin_unbox_int64 on a null TaggedVal). Reject it

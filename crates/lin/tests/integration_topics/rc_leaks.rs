@@ -10289,7 +10289,7 @@ val once = (i: Int32): Int64 =>
   if a is Cons then
     a["name"] = "m${{i}}"
     a["rest"] = {{ "k": "cons", "v": i, "name": "t", "rest": {{ "k": "nil" }} }}
-    a["v"] = a["v"] ?? 0
+    a["v"] = a["v"]
   match a
     is Cons => a["v"]
     else => 0
