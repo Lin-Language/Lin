@@ -2418,7 +2418,7 @@ impl Checker {
         for (i, a) in branches.iter().enumerate() {
             for (j, b) in branches.iter().enumerate() {
                 if i != j
-                    && crate::compat::function_signature_anyval_crossing(a, b, Some(&self.env))
+                    && crate::compat::nested_function_anyval_crossing(a, b, Some(&self.env), 0)
                 {
                     return Err(Diagnostic::error(
                         span,

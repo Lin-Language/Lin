@@ -949,8 +949,23 @@ impl Checker {
     /// a function type with an `AnyVal` crossing in its signature is expected (#552). Trusted stdlib code
     /// declares its own dynamic signatures and is exempt.
     pub(crate) fn function_value_crosses_anyval(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
-        !self.lenient_json
-            && crate::compat::function_signature_anyval_crossing(value, target, Some(&self.env))
+        if self.lenient_json {
+            return false;
+        }
+        if crate::compat::function_signature_anyval_crossing(value, target, Some(&self.env)) {
+            return true;
+        }
+        Self::is_literal_container(expr)
+            && crate::compat::nested_function_anyval_crossing(value, target, Some(&self.env), 0)
+    }
+
+    /// An array / record literal, or an `if` / `match` / block that yields one: function values inside it are
+    /// built here and so are checked against the slot they land in.
+    fn is_literal_container(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Array(..) | Expr::Object(..) | Expr::If { .. } | Expr::Match { .. } | Expr::Block(..)
+        )
     }
 
     /// A record literal with no `...spread` field: every field it has is written out.
