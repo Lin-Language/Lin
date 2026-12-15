@@ -10723,3 +10723,25 @@ val c: S = { "k": "c", "w": 5 }
     let err = run_expecting_fault(&format!("{prelude}{partial_has}"));
     assert!(err.contains("non-exhaustive match"), "got {err}");
 }
+
+// #788: a user-declared sum variant shaped like the built-in `Error` is an ordinary packed sum variant;
+// only the built-in (unsealed) `Error` alias keeps a `T | Error` union boxed.
+#[test]
+fn test_user_error_shaped_sum_variant_is_packed_788() {
+    let src = r##"import { print } from "std/io"
+type Fail = { "type": "error", "message": String }
+type Okay = { "type": "ok", "n": Int32 }
+type Ev = Fail | Okay
+val show = (e: Ev): String =>
+  match e
+    is Fail => "err ${e["message"]}"
+    is Okay => "ok ${e["n"]}"
+val xs: Ev[] = [{ "type": "error", "message": "x" }, { "type": "ok", "n": 3 }]
+print(show(xs[0]))
+print(show(xs[1]))
+"##;
+    assert_eq!(run(src), vec!["err x", "ok 3"]);
+    assert_eq!(run_rc_exact(src), vec!["err x", "ok 3"]);
+    let ir = build_ir(src);
+    assert!(ir.contains("lin_sumproj_"), "a user Error-shaped variant must stay a packed sum:\n{ir}");
+}

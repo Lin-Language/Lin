@@ -475,6 +475,15 @@ impl Checker {
                 | ("std/object", "isEmpty" | "isError" | "isOk" | "isNull")))
     }
 
+    /// The export name a local identifier was imported from `std/async` under (`go` for
+    /// `import { async as go }` resolves to `async`), or the identifier itself otherwise.
+    fn std_async_export<'a>(&'a self, local: &'a str) -> &'a str {
+        match self.import_origins.get(local) {
+            Some((path, export)) if path == "std/async" => export,
+            _ => local,
+        }
+    }
+
     /// True when `func` is a direct reference to one of std/number's numeric cast functions.
     fn callee_is_numeric_cast(&self, func: &Expr) -> bool {
         let Expr::Ident(name, _) = func else { return false };
@@ -1726,7 +1735,7 @@ impl Checker {
                 };
                 // A promise of a promise is the promise of the inner value: `async` flattens at runtime, so an `await`
                 // of it yields the inner value, not another promise (#865).
-                let concrete_ret = if matches!(func, Expr::Ident(n, _) if n == "async" || n == "lin_async") {
+                let concrete_ret = if matches!(func, Expr::Ident(n, _) if self.std_async_export(n) == "async" || n == "lin_async") {
                     flatten_nested_promise(concrete_ret)
                 } else {
                     concrete_ret
@@ -1869,11 +1878,13 @@ impl Checker {
         // stdlib wrapper `async` (identified by its Promise<T> return type), so that user code
         // like `async(() => t.header())` where `t: TarEntry` (Opaque) is caught at compile time.
         let is_async_spawn = if let Expr::Ident(name, _) = func {
-            name == "lin_async" || (name == "async" && matches!(result_type, Type::Promise(_)))
+            name == "lin_async"
+                || (self.std_async_export(name) == "async"
+                    && matches!(result_type, Type::Promise(_)))
         } else {
             false
         };
-        let is_freeze = matches!(func, Expr::Ident(name, _) if name == "lin_freeze" || name == "frozen");
+        let is_freeze = matches!(func, Expr::Ident(name, _) if name == "lin_freeze" || self.std_async_export(name) == "frozen");
         if is_freeze {
             let globals = self.mutable_global_slots.clone();
             for arg in &typed_args {

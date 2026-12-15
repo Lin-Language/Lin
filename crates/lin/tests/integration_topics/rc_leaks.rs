@@ -10772,3 +10772,30 @@ print(two(c))
         assert_eq!(out, expected);
     }
 }
+
+// #956: a `var` captured by a `.for` callback, created in a branch after an earlier `val x = if ..`
+// (whose merge block is where the cell is made), was never freed: the block-end cleanup only
+// handled cells made in the branch's first block. The docs-site builder leaked one cell and its
+// string per rendered list/table.
+#[test]
+fn test_var_cell_after_if_valued_val_in_a_branch_is_freed_956() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+val rb = (block: AnyVal): String =>
+  if block["kind"] == "list" then
+    val tag = if block["ordered"] then "ol" else "ul"
+    var items = ""
+    block["items"].for(item => items = "${items}${item}")
+    "${tag}${items}"
+  else
+    ""
+val fixed: AnyVal = { "kind": "list", "ordered": false, "items": ["a", "b"] }
+range(0, 3).for(i => print(rb(fixed)))
+"##;
+    let want = vec!["ulab", "ulab", "ulab"];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
