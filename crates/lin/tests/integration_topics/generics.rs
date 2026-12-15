@@ -4100,6 +4100,9 @@ print(viaVar(3))
     let expected = vec!["false", "false", "true", "false", "false"];
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
 }
 
 // #535: an unanchored generic function value has no concrete type to instantiate at, so `lin check` rejects
