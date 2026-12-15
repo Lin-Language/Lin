@@ -389,3 +389,41 @@ print(match nd
         ],
     );
 }
+
+/// A record sum with a literal-union field, reached through a recursive `Named` child and a
+/// `Cursor | Failure` result, must compile in seconds. The sum-eligibility predicates recurse
+/// through the nested sums of such a type, and without memoisation the compile took minutes (the
+/// CI slowdown after literal-union erasure landed).
+#[test]
+fn recursive_sum_with_literal_union_field_compiles_promptly() {
+    for field in [r#""+" | "-""#, "1 | 2"] {
+        let source = format!(
+            r####"import {{ print }} from "std/io"
+type Failure = {{ "type": "failure", "error": String }}
+type Success<T> = {{ "type": "success", "value": T }}
+type Op = {field}
+type Num = {{ "kind": "num", "value": Int32 }}
+type Bin = {{ "kind": "bin", "op": Op, "left": Ast, "right": Ast }}
+type Ast = Num | Bin
+type Cursor = {{ "type": "cursor", "node": Ast, "pos": Int32 }}
+type Step = Cursor | Failure
+type Parsed = Success<Ast> | Failure
+val step = (n: Int32): Step =>
+  if n > 0 then
+    {{ "type": "cursor", "node": {{ "kind": "num", "value": n }}, "pos": n }}
+  else
+    {{ "type": "failure", "error": "x" }}
+val parse = (n: Int32): Parsed =>
+  val result = step(n)
+  match result
+    is Failure => result
+    else => {{ "type": "success", "value": result["node"] }}
+print(parse(1)["type"])
+"####
+        );
+        let started = std::time::Instant::now();
+        let out = build_run(&source, false);
+        assert_eq!(out, ["success"]);
+        assert!(started.elapsed().as_secs() < 60, "compile took {:?}", started.elapsed());
+    }
+}
