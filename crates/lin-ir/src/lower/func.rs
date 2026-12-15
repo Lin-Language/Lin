@@ -383,6 +383,7 @@ pub(crate) fn lower_function_expr_with_id(
         block_counter: 1,
         slots: slot_to_temp,
         intrinsic_slots: builder.intrinsic_slots.clone(),
+        flat_val_slots: Default::default(),
         diverged_blocks: std::collections::HashSet::new(),
         cell_slots: HashMap::new(),
         created_cells: Vec::new(),

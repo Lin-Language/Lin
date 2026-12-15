@@ -142,6 +142,12 @@ pub const fn nkind_size_align(nkind: u32) -> (u32, u32) {
     }
 }
 
+/// `lin-runtime` functions declared to return a flat scalar array (`Int32[]`, `UInt8[]`, ...) whose runtime
+/// implementation always builds the result with a flat allocator (`lin_flat_array_alloc_*`), never a
+/// tagged array. Lowering reads such a result with a typed flat load; a function may be listed only when
+/// that holds on every return path.
+pub const RUNTIME_FLAT_ARRAY_RETURNS: &[&str] = &["lin_sort_perm"];
+
 /// Every `import foreign "lin-runtime"` decl that returns a runtime-built sealed record (PERFORMANCE.md § Runtime-built records),
 /// with its DECLARED argument count. Codegen appends two hidden descriptor args to each call, so
 /// the Rust symbol takes `declared + 2` arguments. Both sides check against this list: lin-runtime

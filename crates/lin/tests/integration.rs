@@ -42081,6 +42081,55 @@ print(toString(a[0]["rest"]["v"]))
     }
 }
 
+/// `lin_sort_perm` is declared `=> Int32[]` and the runtime always builds that array flat, so the
+/// gather loop in `sortBy` reads the permutation with typed flat loads. A tagged read there boxes and
+/// frees every element (`lin_array_get_tagged` + `lin_tagged_release`).
+#[test]
+fn test_sort_by_reads_runtime_permutation_flat() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src_path = ws.join(format!("target/lin_test_sortperm_flat_{}.lin", id));
+    let bin_path = ws.join(format!("target/lin_test_sortperm_flat_{}", id));
+    let ll_path = bin_path.with_extension("ll");
+    fs::write(&src_path, r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { sortBy } from "std/array"
+val keys: Int32[] = [5, 3, 9, 3, 1]
+print(toString(keys.sortBy(x => x)))
+print(toString([2.5, -1.0, 2.5, 0.0].sortBy(x => x)))
+print(toString(["pear", "fig", "apple"].sortBy(s => s)))
+"#).unwrap();
+    let compile = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
+    let _ = fs::remove_file(&src_path);
+    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let ll = fs::read_to_string(&ll_path).expect("LLVM IR not emitted");
+    let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(&ll_path);
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "[1, 3, 3, 5, 9]\n[-1.0, 0.0, 2.5, 2.5]\n[\"apple\", \"fig\", \"pear\"]"
+    );
+    let mut checked = 0;
+    for line in ll.lines() {
+        if let Some((dst, _)) = line.trim().split_once(" = call ptr @lin_sort_perm(") {
+            checked += 1;
+            let tagged_read = format!("@lin_array_get_tagged(ptr {dst},");
+            assert!(
+                !ll.contains(&tagged_read),
+                "the permutation {dst} returned by lin_sort_perm was read through the tagged getter"
+            );
+        }
+    }
+    assert!(checked >= 3, "expected the sortBy specialisations to call lin_sort_perm, found {checked}");
+}
+
 /// `sortBy` hands its key array to `lin_sort_perm` as a boxed union; the exact ownership verifier and
 /// ASan's leak detector must see that box released (the symbol is an audited borrower in `rc_insert`).
 #[test]
@@ -42097,6 +42146,28 @@ print(toString(["pear", "fig"].sortBy(s => s)))
     let src = src.replace("import { sortBy }", "import { map } from \"std/iter\"\nimport { sortBy }");
     if let Some(output) = run_asan_case(&src, true, true) {
         assert_eq!(output, vec!["[2, 1, 3]", "[1, 2, 3]", "[\"fig\", \"pear\"]"]);
+    }
+}
+
+/// The flat `Int32[]` permutation from `lin_sort_perm` is read and released without a per-element box;
+/// ASan and the exact ownership verifier see no leak or invalid access over flat Int32/Int64/Float64 keys
+/// and an empty array.
+#[test]
+fn test_sort_by_flat_permutation_is_leak_free() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { sortBy } from "std/array"
+val ids: Int32[] = [0, 1, 2, 3]
+val wide: Int64[] = [7, -5000000000, 7, 0]
+val halves: Float64[] = [1.5, -0.5, 1.5, -3.5]
+val none: Int32[] = []
+print(toString(ids.sortBy(i => wide[i])))
+print(toString(ids.sortBy(i => halves[i])))
+print(toString([3, 1, 3, 2].sortBy(x => x)))
+print(toString(none.sortBy(x => x)))
+"##;
+    if let Some(output) = run_asan_case(src, true, true) {
+        assert_eq!(output, vec!["[1, 3, 0, 2]", "[3, 1, 0, 2]", "[1, 2, 3, 3]", "[]"]);
     }
 }
 

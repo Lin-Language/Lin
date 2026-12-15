@@ -932,6 +932,10 @@ pub(crate) struct LowerCtx {
     /// record. A call through one gets the record's descriptors as hidden trailing args (PERFORMANCE.md § Runtime-built records,
     /// `runtime_ffi`).
     runtime_record_ret_slots: HashMap<usize, Type>,
+    /// `lin-runtime` FFI slots whose declared return is a flat scalar array that the runtime
+    /// guarantees to build in flat form (`lin_common::tags::RUNTIME_FLAT_ARRAY_RETURNS`), so a read
+    /// of the call's result is a typed flat load instead of the tagged read.
+    runtime_flat_ret_slots: std::collections::HashSet<usize>,
     /// Import binding slots for non-function exported vals. slot → (val-wrapper symbol
     /// name `{module_key}_{name}__val`, value type). Reading the binding calls the
     /// zero-arg wrapper to compute the value.
@@ -1082,6 +1086,7 @@ impl LowerCtx {
             global_var_slots: std::collections::HashSet::new(),
             import_fn_slots: HashMap::new(),
             runtime_record_ret_slots: HashMap::new(),
+            runtime_flat_ret_slots: std::collections::HashSet::new(),
             import_val_slots: HashMap::new(),
             replaced_syms: std::collections::HashSet::new(),
             literal_val_slots: std::collections::HashSet::new(),
@@ -1140,6 +1145,9 @@ pub(crate) struct FuncBuilder {
     /// Lin slot → temp mapping for the current scope.
     slots: HashMap<usize, Temp>,
     intrinsic_slots: HashMap<usize, String>,
+    /// `val` slots in this function bound directly to a provably flat runtime-returned array, so
+    /// a later read of the slot is as flat as the call that produced it (a `val` is never rebound).
+    flat_val_slots: std::collections::HashSet<usize>,
     /// Blocks that are dead continuations after a diverging TailCall. They carry a fresh
     /// temp so `lower_expr` can return one, but control never reaches them; they must not
     /// become phi predecessors of an enclosing if/match merge.
@@ -1227,6 +1235,7 @@ impl FuncBuilder {
             block_counter: 1,
             slots: HashMap::new(),
             intrinsic_slots,
+            flat_val_slots: std::collections::HashSet::new(),
             diverged_blocks: std::collections::HashSet::new(),
             cell_slots: HashMap::new(),
             created_cells: Vec::new(),
