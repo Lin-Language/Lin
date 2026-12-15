@@ -1313,6 +1313,7 @@ val h = Ins.fromJson(one)
 print(if h is Error then "ERR" else show(h))
 "#);
     assert_eq!(out, vec![r#"["push 5", "load 2", "add", "halt"]"#, "rejected", "halt"]);
+}
 
 #[test]
 fn test_tuple_in_union_map_slot_roundtrips() {

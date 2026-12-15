@@ -1144,13 +1144,6 @@ print(third["message"])
     assert!(lines[2].contains(".lin:16:") && lines[2].ends_with("division by zero"), "{stdout}");
 }
 
-/// A read with a negative `Int32` index reports the signed index in the fault, for flat scalar arrays
-/// and for packed sum arrays, with an index just past the end for contrast.
-#[test]
-fn test_array_read_negative_index_reports_signed_index() {
-    let prelude = r#"import { print } from "std/io"
-import { toString } from "std/string"
-
 // Regression for the fused `range(a, b).for(f)` lowering (perf/foreach-closure): the receiver is a
 // literal `range(...)` call, so `for` lowers to a counted i32 loop driving the callback directly —
 // no materialized range array. This MUST stay observably identical to iterating the array:
@@ -1426,12 +1419,6 @@ type S = { "kind": "a", "v": Int32 } | { "kind": "b", "w": String }
 val neg = (n: Int32): Int32 => 0 - n
 "#;
     let cases = [
-        ("flat Int32", "val a = [1, 2, 3]\nprint(toString(a[neg(1)]))", "array index -1 out of bounds (len 3)"),
-        ("flat Int32 large negative", "val a = [1, 2, 3]\nprint(toString(a[neg(2147483647)]))", "array index -2147483647 out of bounds (len 3)"),
-        ("flat Float64", "val a = [1.5, 2.5]\nprint(toString(a[neg(2)]))", "array index -2 out of bounds (len 2)"),
-        ("flat Int32 past end", "val a = [1, 2, 3]\nprint(toString(a[neg(0 - 3)]))", "array index 3 out of bounds (len 3)"),
-        ("sum[]", "val a: S[] = [{ \"kind\": \"a\", \"v\": 1 }, { \"kind\": \"b\", \"w\": \"x\" }]\nprint(toString(a[neg(2)]))", "array index -2 out of bounds (len 2)"),
-
         ("flat Int32", "val a = [1, 2, 3]\na[neg(1)] = 9\nprint(toString(a))", "array index -1 out of bounds (len 3)"),
         ("flat Float64", "val a = [1.5, 2.5]\na[neg(2)] = 9.5\nprint(toString(a))", "array index -2 out of bounds (len 2)"),
         ("flat literal index", "val a = [1, 2, 3]\na[-1] = 9\nprint(toString(a))", "array index -1 out of bounds (len 3)"),
@@ -1449,34 +1436,6 @@ val neg = (n: Int32): Int32 => 0 - n
         let err = run_expecting_fault(&format!("{prelude}{body}\n"));
         assert!(err.contains(want), "{name}: expected `{want}`, got: {err}");
     }
-}
-
-/// A loop that reads a module-level `val` array and also grows it must see the new length and data
-/// pointer on every pass: the header loads of a flat array are hoisted only out of loops that cannot
-/// resize it.
-#[test]
-fn test_global_flat_array_grown_in_loop_is_read_fresh() {
-    let out = run(r#"import { print } from "std/io"
-import { toString } from "std/string"
-import { push, length } from "std/array"
-import { range, while } from "std/iter"
-val xs: Int32[] = [1, 2, 3, 4]
-var i = 0
-var total = 0
-while(() =>
-  if i < 64 then
-    push(xs, i)
-    total = total + xs[length(xs) - 1] + xs[0]
-    i = i + 1
-    true
-  else
-    false
-)
-print(toString(total))
-print(toString(length(xs)))
-"#);
-    assert_eq!(out, vec!["2080", "68"]);
-
     // The packed sum-array read is positive-only too.
     let err = run_expecting_fault(&format!(
         "{prelude}val a: S[] = [{{ \"kind\": \"a\", \"v\": 1 }}, {{ \"kind\": \"b\", \"w\": \"x\" }}]\nprint(toString(a[neg(1)]))\n"
@@ -3996,4 +3955,53 @@ print(viaCompact("byx"))
 print(target)
 "####, &["[\"r\", \"o\"]", "[\"g\", \"o\", \"v\"]", "[\"b\", \"y\"]", "[\"r\", \"o\", \"y\", \"g\", \"b\"]"]),
     ]);
+}
+
+/// A read with a negative `Int32` index reports the signed index in the fault, for flat scalar arrays
+/// and for packed sum arrays, with an index just past the end for contrast.
+#[test]
+fn test_array_read_negative_index_reports_signed_index() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type S = { "kind": "a", "v": Int32 } | { "kind": "b", "w": String }
+val neg = (n: Int32): Int32 => 0 - n
+"#;
+    let cases = [
+        ("flat Int32", "val a = [1, 2, 3]\nprint(toString(a[neg(1)]))", "array index -1 out of bounds (len 3)"),
+        ("flat Int32 large negative", "val a = [1, 2, 3]\nprint(toString(a[neg(2147483647)]))", "array index -2147483647 out of bounds (len 3)"),
+        ("flat Float64", "val a = [1.5, 2.5]\nprint(toString(a[neg(2)]))", "array index -2 out of bounds (len 2)"),
+        ("flat Int32 past end", "val a = [1, 2, 3]\nprint(toString(a[neg(0 - 3)]))", "array index 3 out of bounds (len 3)"),
+        ("sum[]", "val a: S[] = [{ \"kind\": \"a\", \"v\": 1 }, { \"kind\": \"b\", \"w\": \"x\" }]\nprint(toString(a[neg(2)]))", "array index -2 out of bounds (len 2)"),
+    ];
+    for (name, body, want) in cases {
+        let err = run_expecting_fault(&format!("{prelude}{body}\n"));
+        assert!(err.contains(want), "{name}: expected `{want}`, got: {err}");
+    }
+}
+
+/// A loop that reads a module-level `val` array and also grows it must see the new length and data
+/// pointer on every pass: the header loads of a flat array are hoisted only out of loops that cannot
+/// resize it.
+#[test]
+fn test_global_flat_array_grown_in_loop_is_read_fresh() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push, length } from "std/array"
+import { while } from "std/iter"
+val xs: Int32[] = [1, 2, 3, 4]
+var i = 0
+var total = 0
+while(() =>
+  if i < 64 then
+    push(xs, i)
+    total = total + xs[length(xs) - 1] + xs[0]
+    i = i + 1
+    true
+  else
+    false
+)
+print(toString(total))
+print(toString(length(xs)))
+"#);
+    assert_eq!(out, vec!["2080", "68"]);
 }
