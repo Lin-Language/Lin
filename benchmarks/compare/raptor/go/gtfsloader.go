@@ -129,6 +129,10 @@ func LoadGTFS(dataDir string) ([]*Trip, TransfersByOrigin, Interchange, error) {
 			PickUp:  pickupType == "0" || pickupType == "",
 			DropOff: dropOffType == "0" || dropOffType == "",
 		}
+		// a passing point (neither boarding nor alighting) is not a call and is not planned with
+		if !st.PickUp && !st.DropOff {
+			return
+		}
 		stopTimes[tripID] = append(stopTimes[tripID], st)
 	}); err != nil {
 		return nil, nil, nil, fmt.Errorf("stop_times.txt: %w", err)
@@ -148,15 +152,30 @@ func LoadGTFS(dataDir string) ([]*Trip, TransfersByOrigin, Interchange, error) {
 	if err := scanCsv(filepath.Join(dataDir, "transfers.txt"), func(c map[string]int, r []string) {
 		from := r[c["from_stop_id"]]
 		to := r[c["to_stop_id"]]
+
+		// 3 forbids a change and 5 requires re-boarding, which is what happens with no row at all.
+		// 4 couples two trips, which is not a footpath and which this port does not model.
+		switch r[c["transfer_type"]] {
+		case "3", "4", "5":
+			return
+		}
+
 		if from == to {
 			interchange[from] = Time(atoiInt(r[c["min_transfer_time"]]))
 		} else {
+			startTime, endTime := Time(0), Time(MaxSafeInteger)
+			if i, ok := c["start_time"]; ok && r[i] != "" {
+				startTime = tp.GetTime(r[i])
+			}
+			if i, ok := c["end_time"]; ok && r[i] != "" {
+				endTime = tp.GetTime(r[i])
+			}
 			transfers[from] = append(transfers[from], &Transfer{
 				Origin:      from,
 				Destination: to,
 				Duration:    Duration(atoiInt(r[c["min_transfer_time"]])),
-				StartTime:   0,
-				EndTime:     MaxSafeInteger,
+				StartTime:   startTime,
+				EndTime:     endTime,
 			})
 		}
 	}); err != nil {
@@ -187,19 +206,30 @@ func LoadGTFS(dataDir string) ([]*Trip, TransfersByOrigin, Interchange, error) {
 	// calendar row.
 	resolved := trips[:0]
 	dropped := 0
+	unusable := 0
 	for _, t := range trips {
 		service := services[t.ServiceID]
 		if service == nil {
 			dropped++
 			continue
 		}
-		t.StopTimes = stopTimes[t.TripID]
+		calls := stopTimes[t.TripID]
+		// a trip that cannot be both boarded and alighted is of no use
+		if len(calls) < 2 {
+			unusable++
+			continue
+		}
+		t.StopTimes = calls
 		t.Service = service
 		resolved = append(resolved, t)
 	}
 
 	if dropped > 0 {
 		fmt.Fprintf(os.Stderr, "dropped %d trip(s) with no calendar row\n", dropped)
+	}
+
+	if unusable > 0 {
+		fmt.Fprintf(os.Stderr, "dropped %d trip(s) with fewer than two calls\n", unusable)
 	}
 
 	return resolved, transfers, interchange, nil

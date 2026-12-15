@@ -1,4 +1,4 @@
-# GTFS loader + CLI runner contract (shared across all 5 languages)
+# GTFS loader + CLI runner contract (shared across all 4 languages)
 
 The unit-test phase is done (all 5 ports green). This phase adds a **GTFS loader** and
 a **CLI runner** so every port can plan a real journey over the supplied feed
@@ -6,7 +6,7 @@ a **CLI runner** so every port can plan a real journey over the supplied feed
 
 The reference loader is `/tmp/raptor-ref/src/gtfs/GTFSLoader.ts` (+ `TimeParser.ts`).
 It uses the Node-only `gtfs-stream` lib; we reimplement its logic as a plain CSV reader.
-Node.js is the golden reference — its output pins the expected answer; the other four
+Node.js is the golden reference — its output pins the expected answer; the other three
 must match it exactly.
 
 ## The feed
@@ -49,6 +49,11 @@ In THIS feed pickup_type/drop_off_type ∈ {0,1,3}. Only "0" (and empty) is true
 and "3" are false. (The reference treats undefined as true; an empty CSV field counts
 as undefined.) Group stop_times by trip_id preserving file order.
 
+A stop time that is neither pick-up nor set-down (`pickUp` and `dropOff` both false: a passing point, e.g.
+`pickup_type=3, drop_off_type=3`) is not a call and is NOT loaded. A trip left with fewer than two calls
+cannot be both boarded and alighted and is dropped (reported on stderr). This is upstream's `normalise`
+(6ef15fb); it keeps passing points from lengthening and fragmenting routes. Leg `stopTimes` therefore list calls only.
+
 ### calendar.txt → Calendar/Service
 ```
 startDate = +start_date  (e.g. 20250826, integer)
@@ -65,11 +70,14 @@ include = {} ; exclude = {}   // filled from calendar_dates
 `dates` map is `dates[service_id]` (default `{}` if the service has none).
 
 ### transfers.txt → interchange + transfers
-For each row:
+Rows with `transfer_type` 3 (change forbidden), 4 (couples two trips; not modelled) or 5 (must re-board) are
+skipped. For each remaining row:
 - if `from_stop_id === to_stop_id`: `interchange[from_stop_id] = +min_transfer_time`
   (this is the per-station interchange time).
 - else: a Transfer `{ origin: from, destination: to, duration: +min_transfer_time,
-  startTime: 0, endTime: MAX_SAFE_INTEGER }`, pushNested into `transfers[from]`.
+  startTime: <start_time column if present and non-empty, else 0>,
+  endTime: <end_time column if present and non-empty, else MAX_SAFE_INTEGER> }`, pushNested into `transfers[from]`.
+  (This feed has neither column.)
 
 ### links.txt → transfers (the "link"/footpath rows)
 For each row, a Transfer `{ origin: from_stop_id, destination: to_stop_id,
@@ -96,7 +104,7 @@ Each port builds an executable/script that:
 2. Loads the feed, builds `RaptorAlgorithmFactory.create(trips, transfers, interchange)`
    (NO date pre-filter — pass the date through the query, matching DepartAfterQuery),
    runs `DepartAfterQuery(raptor, journeyFactory).plan(origin, dest, date, timeSeconds)`.
-3. Prints results to stdout in a FIXED, language-independent format so all five can be
+3. Prints results to stdout in a FIXED, language-independent format so all four can be
    diff'd. Use this exact format, one line per journey, legs separated by " | ":
 ```
 JOURNEY dep=<HH:MM:SS> arr=<HH:MM:SS> changes=<n>
@@ -125,7 +133,6 @@ stdout, so stdout stays a pure diffable result. Keep the loader reasonably effic
 - node:   `node run.js <dataDir> <orig> <dest> <date> <time>`
 - go:     a `cmd/` main or `go run .` (keep tests still passing — main in package main or a subdir)
 - rust:   a `src/bin/run.rs` → `cargo run --release --bin run -- <args>`
-- python: `python3 run.py <args>`
 - lin:    a `run.lin` built with `lin build` → run the binary, OR `lin run` if available.
 
 Keep the unit tests passing. Do NOT modify the algorithm modules except to export what

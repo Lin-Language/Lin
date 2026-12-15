@@ -4,51 +4,82 @@
 import { sin, cos, atan2, abs, clamp } from "std/math"
 import { range, filter, find, reduce, map } from "std/iter"
 import { length } from "std/array"
+import { toFloat64 } from "std/number"
 import { Vec3, vec3, add, sub, scale, groundDistance, ZERO } from "./vec3"
 
 // Half the arena's width and depth; the walls are at +-ARENA on x and z.
 export val ARENA = 20.0
 // The simulation always advances in fixed 1/60 s steps, so a run is fully deterministic.
-export val DT = 1.0 / 60.0
+val DT = 1.0 / 60.0
 
 val TURN_RATE = 2.6
 val ACCEL = 16.0
 val DRAG = 0.97
 val SHIP_RADIUS = 0.8
+val SHIP_WALL_MARGIN = 1.0
 val ORB_RADIUS = 0.55
 val ORB_COUNT = 5
 val DRIFTER_COUNT = 4
+val DRIFTER_SPEED = 4.0
+val DRIFTER_MIN_SIZE = 1.4
+val KNOCKBACK = 4.0
+val SPAWN_MARGIN = 3.0
 export val START_LIVES = 3
 val INVULNERABLE_FRAMES = 90
 export val ORB_HEIGHT = 0.9
+
+// Seed offsets that keep the random streams for orbs, drifters and respawns apart.
+val DRIFTER_SPOT_SEED = 1000
+val DRIFTER_VX_SEED = 2000
+val DRIFTER_VZ_SEED = 3000
+val DRIFTER_SIZE_SEED = 4000
+val RESPAWN_SEED = 100
+val RESPAWN_SEEDS_PER_ORB = 16
+
+// Autopilot: how hard it steers per radian of heading error, and how closely it must face an orb
+// before it thrusts.
+val STEER_GAIN = 2.0
+val THRUST_ARC = 0.7
 
 export type Input = { "turn": Float64, "thrust": Float64 }
 export type Ship = { "pos": Vec3, "vel": Vec3, "heading": Float64 }
 export type Drifter = { "pos": Vec3, "vel": Vec3, "size": Float64 }
 export type Game = { "ship": Ship, "orbs": Vec3[], "drifters": Drifter[], "score": Int32, "lives": Int32, "invulnerable": Int32, "respawns": Int32, "tick": Int32 }
 
+val PRIME_MODULUS = 2147483647
+val SEED_STRIDE = 7919
+val MULTIPLIER = 48271
+
 // A repeatable pseudo-random number in [0, 1) for `n`: the Park-Miller "minimal standard"
-// generator (multiplier 48271, modulus 2^31 - 1) run for a few rounds from a spread-out seed, so a
-// given game always plays out the same way.
+// generator run for a few rounds from a spread-out seed, so a given game always plays out the
+// same way.
 export val unit = (n: Int64): Float64 =>
-  val seed = (n + 1) * 7919 % 2147483647
-  val round = (x: Int64): Int64 => x * 48271 % 2147483647
-  round(round(round(seed))) / 2147483647.0
+  val seed = (n + 1) * SEED_STRIDE % PRIME_MODULUS
+  val round = (x: Int64): Int64 => x * MULTIPLIER % PRIME_MODULUS
+  round(round(round(seed))) / PRIME_MODULUS.toFloat64()
+
+// A repeatable pseudo-random number in [-1, 1) for `n`.
+val signedUnit = (n: Int64): Float64 =>
+  unit(n) * 2.0 - 1.0
 
 // A random position on the arena floor, kept clear of the walls.
 val spot = (n: Int64): Vec3 =>
   vec3(
-    (unit(n * 2) * 2.0 - 1.0) * (ARENA - 3.0),
+    signedUnit(n * 2) * (ARENA - SPAWN_MARGIN),
     ORB_HEIGHT,
-    (unit(n * 2 + 1) * 2.0 - 1.0) * (ARENA - 3.0)
+    signedUnit(n * 2 + 1) * (ARENA - SPAWN_MARGIN)
   )
 
 val newDrifter = (i: Int64): Drifter =>
-  val p = spot(1000 + i)
+  val p = spot(DRIFTER_SPOT_SEED + i)
   {
     "pos": vec3(p["x"], 0.0, p["z"]),
-    "vel": vec3((unit(2000 + i) * 2.0 - 1.0) * 4.0, 0.0, (unit(3000 + i) * 2.0 - 1.0) * 4.0),
-    "size": 1.4 + unit(4000 + i)
+    "vel": vec3(
+      signedUnit(DRIFTER_VX_SEED + i) * DRIFTER_SPEED,
+      0.0,
+      signedUnit(DRIFTER_VZ_SEED + i) * DRIFTER_SPEED
+    ),
+    "size": DRIFTER_MIN_SIZE + unit(DRIFTER_SIZE_SEED + i)
   }
 
 export val newGame = (): Game => {
@@ -57,8 +88,8 @@ export val newGame = (): Game => {
     "vel": ZERO,
     "heading": 0.0
   },
-  "orbs": range(0, ORB_COUNT).map(i => spot(i)),
-  "drifters": range(0, DRIFTER_COUNT).map(i => newDrifter(i)),
+  "orbs": range(0, ORB_COUNT).map(spot),
+  "drifters": range(0, DRIFTER_COUNT).map(newDrifter),
   "score": 0,
   "lives": START_LIVES,
   "invulnerable": 0,
@@ -85,8 +116,8 @@ val moveShip = (s: Ship, input: Input): Ship =>
   val thrust = scale(forward(heading), input["thrust"] * ACCEL * DT)
   val vel = scale(add(s["vel"], thrust), DRAG)
   val next = add(s["pos"], scale(vel, DT))
-  val x = bounce(next["x"], vel["x"], ARENA - 1.0)
-  val z = bounce(next["z"], vel["z"], ARENA - 1.0)
+  val x = bounce(next["x"], vel["x"], ARENA - SHIP_WALL_MARGIN)
+  val z = bounce(next["z"], vel["z"], ARENA - SHIP_WALL_MARGIN)
   {
     "pos": vec3(x["pos"], 0.0, z["pos"]),
     "vel": vec3(x["vel"], 0.0, z["vel"]),
@@ -109,30 +140,44 @@ val touchesOrb = (s: Ship, orb: Vec3): Boolean =>
 val touchesDrifter = (s: Ship, d: Drifter): Boolean =>
   groundDistance(s["pos"], d["pos"]) < SHIP_RADIUS + d["size"] / 2.0
 
+// Touching an orb moves it to a fresh spot; the respawn seed depends on how many have respawned.
+val respawnTouched = (g: Game, ship: Ship): Vec3[] =>
+  g["orbs"].map((o, i) =>
+    if touchesOrb(ship, o) then
+      spot(RESPAWN_SEED + g["respawns"] * RESPAWN_SEEDS_PER_ORB + i)
+    else
+      o
+  )
+
+val nextInvulnerable = (g: Game, struck: Boolean): Int32 =>
+  if struck then
+    INVULNERABLE_FRAMES
+  else if g["invulnerable"] > 0 then
+    g["invulnerable"] - 1
+  else
+    0
+
 // Advance the game by one fixed step.
 export val step = (g: Game, input: Input): Game =>
-  if g["lives"] <= 0 then
+  if gameOver(g) then
     { ...g, "tick": g["tick"] + 1 }
   else
     val ship = moveShip(g["ship"], input)
-    val drifters = g["drifters"].map(d => moveDrifter(d))
+    val drifters = g["drifters"].map(moveDrifter)
     val collected = g["orbs"].filter(o => touchesOrb(ship, o)).length()
-    val orbs = g["orbs"].map((o, i) => if touchesOrb(ship, o) then spot(100 + g["respawns"] * 16 + i) else o)
     val hitBy = drifters.find(d => touchesDrifter(ship, d))
     val struck = hitBy != null && g["invulnerable"] == 0
-    val knock = if hitBy != null then scale(sub(ship["pos"], hitBy["pos"]), 4.0) else ZERO
+    val knock = if hitBy != null then
+      scale(sub(ship["pos"], hitBy["pos"]), KNOCKBACK)
+    else
+      ZERO
     {
       "ship": if struck then { ...ship, "vel": knock } else ship,
-      "orbs": orbs,
+      "orbs": respawnTouched(g, ship),
       "drifters": drifters,
       "score": g["score"] + collected,
       "lives": if struck then g["lives"] - 1 else g["lives"],
-      "invulnerable": if struck then
-        INVULNERABLE_FRAMES
-      else if g["invulnerable"] > 0 then
-        g["invulnerable"] - 1
-      else
-        0,
+      "invulnerable": nextInvulnerable(g, struck),
       "respawns": g["respawns"] + collected,
       "tick": g["tick"] + 1
     }
@@ -142,12 +187,14 @@ export val gameOver = (g: Game): Boolean =>
 
 // The orb nearest the craft, or Null if there are none.
 export val nearestOrb = (g: Game): Vec3 | Null =>
+  val distance = (o: Vec3): Float64 => groundDistance(g["ship"]["pos"], o)
   g["orbs"].reduce(null, (best: Vec3 | Null, o) =>
-    if best == null || groundDistance(g["ship"]["pos"], o) < groundDistance(g["ship"]["pos"], best) then
-      o
-    else
-      best
+    if best == null || distance(o) < distance(best) then o else best
   )
+
+// The angle `a` wrapped into [-PI, PI].
+val wrapAngle = (a: Float64): Float64 =>
+  atan2(sin(a), cos(a))
 
 // A scripted pilot used by the headless mode: turn towards the nearest orb and thrust once roughly
 // facing it.
@@ -157,10 +204,8 @@ export val autopilot = (g: Game): Input =>
     { "turn": 0.0, "thrust": 0.0 }
   else
     val to = sub(target, g["ship"]["pos"])
-    val wanted = atan2(to["x"], to["z"])
-    val diff = g["ship"]["heading"] - wanted
-    val error = atan2(sin(diff), cos(diff))
+    val error = wrapAngle(g["ship"]["heading"] - atan2(to["x"], to["z"]))
     {
-      "turn": clamp(-error * 2.0, -1.0, 1.0),
-      "thrust": if abs(error) < 0.7 then 1.0 else 0.0
+      "turn": clamp(-error * STEER_GAIN, -1.0, 1.0),
+      "thrust": if abs(error) < THRUST_ARC then 1.0 else 0.0
     }

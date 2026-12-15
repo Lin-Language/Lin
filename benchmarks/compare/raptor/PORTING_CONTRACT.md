@@ -1,7 +1,7 @@
-# RAPTOR porting contract (shared across all 5 languages)
+# RAPTOR porting contract (shared across all 4 languages)
 
 We are porting the **planarnetwork/raptor** TypeScript journey planner to Go, Rust,
-Python, Node.js and Lin. The reference source is checked out at `/tmp/raptor-ref`
+Node.js and Lin. The reference source is checked out at `/tmp/raptor-ref`
 (src/ and test/). Read it. This file records the cross-language semantic traps —
 get these wrong and the unit tests diverge silently.
 
@@ -47,9 +47,8 @@ keys are a JS special case, but RAPTOR's stop IDs are non-numeric strings like "
   rounds. `MultipleCriteriaFilter` re-sorts, but several DepartAfterQuery tests run WITH
   NO FILTER and assert an exact array order — so the kConnections round order and the
   destination order must match JS.
-→ **Use an insertion-ordered map** everywhere a JS object is iterated: Python `dict`
-  (ordered ✓), Go must use a **slice of keys recording insertion order** alongside the
-  map (Go map iteration is randomized — NEVER range a Go map for output), Rust use
+→ **Use an insertion-ordered map** everywhere a JS object is iterated: Go must use a
+  **slice of keys recording insertion order** alongside the map (Go map iteration is randomized — NEVER range a Go map for output), Rust use
   `indexmap::IndexMap` OR a Vec<(K,V)>; Lin objects preserve insertion order (verify).
   EXCEPTION: the per-destination round map keyed by integer `k` must iterate in
   **numeric ascending** order — sort the keys numerically, don't rely on insertion.
@@ -60,13 +59,15 @@ JS `Array.join()` with no arg uses **","** as separator. So routeId is e.g.
 `"A10,B11,C01"` (stop + pickUp-bit + dropOff-bit, comma-joined). `pickUp`/`dropOff`
 are booleans; `+ (bool?1:0)` appends "1" or "0" as a CHARACTER to the stop string.
 Reproduce exactly: `stop + (pickUp?"1":"0") + (dropOff?"1":"0")`, joined by ",".
-Overtaking suffix: append literal `"overtakes"` when an earlier trip on the same
-routeId arrives later (see RaptorAlgorithmFactory.getRouteId).
+Overtaking: trips are added in departure order and a trip joins the first route of
+its signature that it does not overtake, i.e. that it does not call earlier than the
+latest trip on it at ANY call (arrival or departure). A signature can carry any number
+of routes. (Upstream 09217c9; the original "append `overtakes` when the final arrival is
+earlier" rule left unordered trips on one route.)
 
 ### 3. Trip sort is by first departureTime, must be STABLE
 `trips.sort((a,b) => a.stopTimes[0].departureTime - b.stopTimes[0].departureTime)`.
-JS Array.sort is **stable** (guaranteed since ES2019). Go `sort.SliceStable`, Python
-`sorted` (stable ✓), Rust `sort_by` (stable ✓), Lin `sort` — verify stability or the
+JS Array.sort is **stable** (guaranteed since ES2019). Go `sort.SliceStable`, Rust `sort_by` (stable ✓), Lin `sort` — verify stability or the
 overtaking/route-grouping tie order can differ. Same for MultipleCriteriaFilter.sort.
 
 ### 4. MultipleCriteriaFilter sort + filter
@@ -130,11 +131,12 @@ its origin. Timetable connection [trip,start,end] → leg stopTimes = trip.stopT
 slice(start, end+1), origin = that slice[0].stop. Then `legs.reverse()`.
 
 ### 11. RouteScanner.getTrip backward scan + routeScanPosition memo
-Per route, remembers the last index it scanned from (init = trips.length-1). Iterates
+Per route, remembers the last index it scanned from (init = trips.length-1). The memo is only
+valid within ONE traversal of a route: reset it each time the scan starts a route (upstream 61c4b3b). Iterates
 **backward** from there; breaks when `stopTime.departureTime < time` (unreachable);
 records lastFound when service runs that day; updates routeScanPosition under the
 documented condition (`!lastFound || lastFound === trip`). This memo is STATEFUL across
-calls within one scan — preserve it. A fresh RouteScanner is created per `scan()` call
+calls within one traversal — preserve it there, reset it between traversals. A fresh RouteScanner is created per `scan()` call
 (per day), via RouteScannerFactory.
 
 ### 12. GraphResults / StringResults string details
@@ -147,6 +149,12 @@ calls within one scan — preserve it. A fresh RouteScanner is created per `scan
   comparison `>`). pathString = tail joined by "," (reversed if origin>destination).
   finalize returns Record<key, Set<string>>. Replicate the Set + ordering. The spec
   feeds the same synthetic kConnections shape. `getPath` uses `unshift` (prepend).
+
+### 12b. Boarding needs pickUp
+A route is only boarded (the first trip, or switching to an earlier trip because the
+stop was reached sooner by other means) at a position where it picks up. Set-down-only
+and pass-through positions are never boarded (upstream d19d277). `pickUp`/`dropOff` are
+route-signature properties, so any trip on the route answers.
 
 ### 13. A stored `0` is falsy in the scan
 `previousArrival` returning `undefined` *or* `0` is falsy in JS (`if (previousArrival)`), and origin departure times
@@ -164,7 +172,6 @@ are traceable. Match each language's local idiom:
 - **Go**: standard `go test` with table-driven tests; one module under raptor/go/.
 - **Rust**: `#[cfg(test)]` + `cargo test` in a standalone crate raptor/rust/ (NOT a
   workspace member — keep it out of the root Cargo.toml; use its own Cargo.toml).
-- **Python**: stdlib `unittest` (pytest is NOT installed). `python3 -m unittest`.
 - **Lin**: `*.test.lin` using `std/test` (expect/toBe/toEqual via toSatisfy + suite/run).
   Run via the freshly built `lin` binary: `<repo>/target/debug/lin test <dir>`. Lin has
   no class system — model the algorithm with closures over records (Json objects) or
@@ -175,5 +182,4 @@ are traceable. Match each language's local idiom:
 - `node/`   — package.json (type:module, no deps), src + *.test.js + runner
 - `go/`     — go.mod, raptor.go (or split), raptor_test.go
 - `rust/`   — Cargo.toml (standalone), src/lib.rs (+ modules), tests inline or tests/
-- `python/` — raptor.py (or package), test_raptor.py
 - `lin-manually-typed/` — *.lin sources + *.test.lin

@@ -5,17 +5,19 @@ import { toFloat64, toInt32 } from "std/number"
 import { toFixed } from "std/math"
 import { range, filter } from "std/iter"
 import { length, append } from "std/array"
-import { vec3 } from "./vec3"
 import { project } from "./mat4"
 import { Game } from "./game"
-import { SKY, viewProjection, craftCentre } from "./scene"
+import { SKY, HUD_SCORE_PIPS, HUD_PIP_Y, viewProjection, craftCentre, lifePipX, pointPipX } from "./scene"
 import { Renderer, Rgb, pixel } from "./renderer"
 
 export type Check = { "name": String, "ok": Boolean, "detail": String }
 
 val TOLERANCE = 2
-val HUD_MARGIN = 16
-val HUD_PIP = 16
+val SAMPLE_STRIDE = 8
+val MIN_GROUND_SHARE = 0.15
+val MIN_CRAFT_BRIGHTNESS = 150
+val MIN_GROUND_BRIGHTNESS = 90
+val MIN_PIP_CHANNEL = 200
 
 val describe = (c: Rgb): String =>
   "rgb(${c["r"]}, ${c["g"]}, ${c["b"]})"
@@ -31,66 +33,71 @@ val brightness = (c: Rgb): Int64 =>
   c["r"] + c["g"] + c["b"]
 
 val isGround = (c: Rgb): Boolean =>
-  c["g"] > c["r"] && c["g"] > c["b"] && brightness(c) > 90
-
-val SAMPLE_STRIDE = 8
+  c["g"] > c["r"] && c["g"] > c["b"] && brightness(c) > MIN_GROUND_BRIGHTNESS
 
 // The fraction of a sparse grid of pixels, sampled every SAMPLE_STRIDE, that satisfy `wanted`.
 val coverage = (r: Renderer, wanted: (Rgb) => Boolean): Float64 =>
   val cols = r["width"] / SAMPLE_STRIDE
   val rows = r["height"] / SAMPLE_STRIDE
-  val hits = range(0, cols * rows).filter(i => wanted(pixel(r, i % cols * SAMPLE_STRIDE, i / cols * SAMPLE_STRIDE))).length()
+  val sampleAt = (i: Int32): Rgb => pixel(r, i % cols * SAMPLE_STRIDE, i / cols * SAMPLE_STRIDE)
+  val hits = range(0, cols * rows).filter(i => wanted(sampleAt(i))).length()
   toFloat64(hits) / toFloat64(cols * rows)
 
-val check = (name: String, ok: Boolean, c: Rgb): Check =>
+val onPixel = (name: String, ok: Boolean, c: Rgb): Check => {
+  "name": name,
+  "ok": ok,
+  "detail": describe(c)
+}
+
+val groundCheck = (r: Renderer): Check =>
+  val share = coverage(r, isGround)
   {
-    "name": name,
-    "ok": ok,
-    "detail": describe(c)
+    "name": "lit green ground fills much of the view",
+    "ok": share > MIN_GROUND_SHARE,
+    "detail": "${toFixed(share * 100.0, 1)}% of sampled pixels"
   }
 
-export val runChecks = (r: Renderer, g: Game): Check[] =>
-  val w = r["width"]
-  val h = r["height"]
-  val corner = pixel(r, 2, 2)
-  val groundShare = coverage(r, isGround)
-  val onScreen = project(
-    viewProjection(g, toFloat64(w) / toFloat64(h)),
-    craftCentre(g),
-    toFloat64(w),
-    toFloat64(h)
-  )
-  val craft = if onScreen == null then
-    pixel(r, 0, 0)
-  else
-    pixel(r, toInt32(onScreen["x"]), toInt32(onScreen["y"]))
-  val pipX = HUD_MARGIN + HUD_PIP / 2
-  val pipY = HUD_MARGIN + HUD_PIP / 2
-  val life = pixel(r, pipX, pipY)
-  val point = pixel(r, w - pipX, pipY)
-  val hud = [
-    check("sky colour at the top-left corner", isSky(corner), corner),
+// The craft's pixel is wherever the camera maths projects its centre.
+val craftCheck = (r: Renderer, g: Game): Check =>
+  val name = "the craft is drawn where the camera projects it"
+  val width = toFloat64(r["width"])
+  val height = toFloat64(r["height"])
+  val screen = project(viewProjection(g, width / height), craftCentre(g), width, height)
+  if screen == null then
     {
-      "name": "lit green ground fills much of the view",
-      "ok": groundShare > 0.15,
-      "detail": "${toFixed(groundShare * 100.0, 1)}% of sampled pixels"
-    },
-    check(
-      "the craft is drawn where the camera projects it",
-      onScreen != null && !isGround(craft) && !isSky(craft) && brightness(craft) > 150,
-      craft
-    ),
-    check(
-      "a life pip is drawn in the HUD corner",
-      life["r"] > 200 && life["g"] < 150,
-      life
-    )
-  ]
-  if g["score"] % 40 > 0 then
-    hud.append(check(
-      "a score pip is drawn in the opposite HUD corner",
-      point["r"] > 200 && point["g"] > 200 && point["b"] < 120,
-      point
-    ))
+      "name": name,
+      "ok": false,
+      "detail": "the craft is behind the camera"
+    }
   else
-    hud
+    val c = pixel(r, toInt32(screen["x"]), toInt32(screen["y"]))
+    onPixel(name, !isGround(c) && !isSky(c) && brightness(c) > MIN_CRAFT_BRIGHTNESS, c)
+
+val lifePipCheck = (r: Renderer): Check =>
+  val c = pixel(r, toInt32(lifePipX(0)), toInt32(HUD_PIP_Y))
+  onPixel(
+    "a life pip is drawn in the HUD corner",
+    c["r"] > MIN_PIP_CHANNEL && c["g"] < 150,
+    c
+  )
+
+val pointPipCheck = (r: Renderer): Check =>
+  val c = pixel(r, toInt32(pointPipX(toFloat64(r["width"]), 0)), toInt32(HUD_PIP_Y))
+  onPixel(
+    "a score pip is drawn in the opposite HUD corner",
+    c["r"] > MIN_PIP_CHANNEL && c["g"] > MIN_PIP_CHANNEL && c["b"] < 120,
+    c
+  )
+
+export val runChecks = (r: Renderer, g: Game): Check[] =>
+  val corner = pixel(r, 2, 2)
+  val checks = [
+    onPixel("sky colour at the top-left corner", isSky(corner), corner),
+    groundCheck(r),
+    craftCheck(r, g),
+    lifePipCheck(r)
+  ]
+  if g["score"] % HUD_SCORE_PIPS > 0 then
+    checks.append(pointPipCheck(r))
+  else
+    checks

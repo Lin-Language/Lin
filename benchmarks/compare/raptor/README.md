@@ -1,9 +1,9 @@
-# RAPTOR — five-language port
+# RAPTOR — four-language port
 
 A near-direct port of the [planarnetwork/raptor](https://github.com/planarnetwork/raptor)
 Round-bAsed Public Transit Optimized Router (a GTFS journey planner) to **Lin, Go,
-Rust, Python and Node.js**. Node.js is the golden reference (a faithful, type-stripped
-copy of the original TypeScript); the other four are checked against the same unit
+Rust and Node.js**. Node.js is the golden reference (a faithful, type-stripped
+copy of the original TypeScript); the other three are checked against the same unit
 tests it passes.
 
 This is the correctness foundation for an eventual cross-language *performance*
@@ -35,14 +35,14 @@ nonzero on failure.
 
 | Language | From | Command | Cases |
 |----------|------|---------|-------|
-| Node.js  | `node/`   | `node --test "test/*.test.js"` (or `npm test`) | 48 |
-| Go       | `go/`     | `go test ./...` | 48 |
-| Rust     | `rust/`   | `cargo test` | 51¹ |
-| Python   | `python/` | `python3 -m unittest discover` | 51¹ |
+| Node.js  | `node/`   | `node --test "test/*.test.js"` (or `npm test`) | 55 |
+| Go       | `go/`     | `go test ./...` | 55 |
+| Rust     | `rust/`   | `cargo test` | 58¹ |
 | Lin      | repo root | `target/debug/lin test benchmarks/compare/raptor/lin-manually-typed/` | 13 |
 
-¹ Rust and Python add a few extra date-arithmetic sanity tests (`getDateNumber`,
-day-of-week, month/year rollover); all 48 reference `it()` cases are covered in every
+¹ Rust adds a few extra date-arithmetic sanity tests (`getDateNumber`,
+day-of-week, month/year rollover); all 48 original reference `it()` cases, plus the 7 added for the upstream
+correctness fixes (see BENCHMARKS.md, Upstream sync), are covered in every
 language.
 
 The Lin suite uses the freshly built `lin` binary, so build the workspace first:
@@ -60,7 +60,6 @@ Each port has a CLI that loads the feed and plans one journey, printing the same
 | Node.js (reference) | `node/` | `node run.js` |
 | Go | `go/` | `go run ./cmd/run` |
 | Rust | `rust/` | `cargo run --release --bin run --` |
-| Python | `python/` | `python3 run.py` |
 | Lin | `lin-manually-typed/` | no single-query runner; `src/bench.lin` is the benchmark (run from the repo root with `target/release/lin run benchmarks/compare/raptor/lin-manually-typed/src/bench.lin`) |
 
 The cross-language benchmark entry points and results are in [`BENCHMARKS.md`](./BENCHMARKS.md);
@@ -68,6 +67,6 @@ the loader semantics every port mirrors are in [`LOADER_CONTRACT.md`](./LOADER_C
 
 ## Toolchains (devcontainer)
 
-Node 24, Go 1.26, Rust/cargo 1.95, Python 3.11, plus the `lin` toolchain. No external
-test dependencies: Node uses built-in `node:test`, Python uses stdlib `unittest`
-(pytest is not installed), Rust's only dependency is `indexmap`, Go is stdlib-only.
+Node 24, Go 1.26, Rust/cargo 1.95, plus the `lin` toolchain. No external
+test dependencies: Node uses built-in `node:test`,
+Rust's only dependency is `indexmap`, Go is stdlib-only.

@@ -81,6 +81,61 @@ val twoDayTrips: Trip[] = [
 ]
 
 val s = suite("GroupStationDepartAfterQuery", [
+  test("returns no results for a destination the feed has no stop for", () => [
+    expect(runPlan(
+      [
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1035u32),
+          st("C", 1100u32, null)
+        ])
+      ],
+      ["A"],
+      ["Z"],
+      900u32
+    ).length()).toBe(0)
+  ]),
+
+  test("still plans to the destinations the feed does have", () => [
+    expect(runPlan(
+      [
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1035u32),
+          st("C", 1100u32, null)
+        ])
+      ],
+      ["A"],
+      ["Z", "C"],
+      900u32
+    )).toSatisfy(r =>
+      journeysEq(r, [
+        j([
+          [
+            st("A", null, 1000u32),
+            st("B", 1030u32, 1035u32),
+            st("C", 1100u32, null)
+          ]
+        ])
+      ])
+    )
+  ]),
+
+  test("returns no results for an origin the feed has no stop for", () => [
+    expect(runPlan(
+      [
+        t([
+          st("A", null, 1000u32),
+          st("B", 1030u32, 1035u32),
+          st("C", 1100u32, null)
+        ])
+      ],
+      ["Z"],
+      ["C"],
+      900u32
+    ).length()).toBe(0)
+  ]),
+
   test("plans to multiple destinations", () => [
     expect(runPlan(
       [

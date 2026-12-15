@@ -5,9 +5,9 @@ import { createTimeParser } from "./time-parser"
 import { gunzip } from "std/compress"
 import { entries, header, body } from "std/archive"
 import { readStream, drain } from "std/stream"
-import { for, map } from "std/iter"
+import { for, map, filter } from "std/iter"
 import { parseFloat32, parseUInt32, parseUInt16 } from "std/number"
-import { push } from "std/array"
+import { push, length } from "std/array"
 import { values } from "std/object"
 import { recordRows } from "std/csv"
 
@@ -114,7 +114,16 @@ export val loadGtfs = (path: String): GtfsData =>
         else if file == "transfers.txt" then
           e
             .body()
-            .recordRows({ "columns": ["from_stop_id", "to_stop_id", "min_transfer_time"] })
+            .recordRows({
+              "columns": [
+                "from_stop_id",
+                "to_stop_id",
+                "transfer_type",
+                "min_transfer_time",
+                "start_time",
+                "end_time"
+              ]
+            })
             .for(addTransfer)
         else if file == "stops.txt" then
           e
@@ -176,30 +185,44 @@ export val loadGtfs = (path: String): GtfsData =>
 
   val addStopTimes = (row: Row) =>
     val tripId = col(row, "trip_id")
-    val list = stopTimes[tripId] ?? []
-    list.push({
-      "stop": col(row, "stop_id"),
-      "departureTime": col(row, "departure_time").parseTime(),
-      "arrivalTime": col(row, "arrival_time").parseTime(),
-      "pickUp": row["pickup_type"] == "0" || row["pickup_type"] == null,
-      "dropOff": row["drop_off_type"] == "0" || row["drop_off_type"] == null
-    })
-    stopTimes[tripId] = list
+    val pickUp = row["pickup_type"] == "0" || row["pickup_type"] == null
+    val dropOff = row["drop_off_type"] == "0" || row["drop_off_type"] == null
 
-  val addTransfer = (row: Row) =>
-    val origin = col(row, "from_stop_id")
-    if origin == col(row, "to_stop_id") then
-      interchange[origin] = col(row, "min_transfer_time").parseUInt32()
-    else
-      val list = transfers[origin] ?? []
+    // a passing point (neither boarding nor alighting) is not a call and is not planned with
+    if pickUp || dropOff then
+      val list = stopTimes[tripId] ?? []
       list.push({
-        "origin": origin,
-        "destination": col(row, "to_stop_id"),
-        "duration": col(row, "min_transfer_time").parseUInt16(),
-        "startTime": 0,
-        "endTime": MAX_TIME
+        "stop": col(row, "stop_id"),
+        "departureTime": col(row, "departure_time").parseTime(),
+        "arrivalTime": col(row, "arrival_time").parseTime(),
+        "pickUp": pickUp,
+        "dropOff": dropOff
       })
-      transfers[origin] = list
+      stopTimes[tripId] = list
+
+  val timeOr = (row: Row, key: String, fallback: Time): Time =>
+    val text = col(row, key)
+    if text == "" then fallback else text.parseTime()
+
+  // transfer_type 3 forbids a change and 5 requires re-boarding, which is what happens with no row at
+  // all. 4 couples two trips, which is not a footpath and which this port does not model.
+  val addTransfer = (row: Row) =>
+    val transferType = col(row, "transfer_type")
+    val origin = col(row, "from_stop_id")
+
+    if transferType != "3" && transferType != "4" && transferType != "5" then
+      if origin == col(row, "to_stop_id") then
+        interchange[origin] = col(row, "min_transfer_time").parseUInt32()
+      else
+        val list = transfers[origin] ?? []
+        list.push({
+          "origin": origin,
+          "destination": col(row, "to_stop_id"),
+          "duration": col(row, "min_transfer_time").parseUInt16(),
+          "startTime": timeOr(row, "start_time", 0),
+          "endTime": timeOr(row, "end_time", MAX_TIME)
+        })
+        transfers[origin] = list
 
   val addStop = (row: Row) =>
     stops[col(row, "stop_id")] = {
@@ -226,13 +249,15 @@ export val loadGtfs = (path: String): GtfsData =>
         }
       )
 
-    trips.map(t =>
-      {
-        ...t,
-        "service": services[t["serviceId"]] ?? emptyService,
-        "stopTimes": stopTimes[t["tripId"]] ?? []
-      }
-    )
+    trips
+      .map(t =>
+        {
+          ...t,
+          "service": services[t["serviceId"]] ?? emptyService,
+          "stopTimes": stopTimes[t["tripId"]] ?? []
+        }
+      )
+      .filter(t => t["stopTimes"].length() >= 2) // a trip that cannot be both boarded and alighted is of no use
 
   processZip()
   val completeTrips: Trip[] = addCalendarsAndStopTimesToTrips()

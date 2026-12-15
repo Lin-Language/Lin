@@ -1,4 +1,4 @@
-// DepartAfterQuery.test.lin — mirrors DepartAfterQuery.test.js (25 TS cases, 25 ported).
+// DepartAfterQuery.test.lin — mirrors DepartAfterQuery.test.js (29 cases).
 // Tests the REAL DepartAfterQuery SUT: scalar origin/destination, NO filters.
 import { expect, toSatisfy, toBe, test, suite, run } from "std/test"
 import { t, st, tf, j, setDefaultTrip, journeysEq } from "../../test/testutil"
@@ -1043,6 +1043,184 @@ val s = suite("DepartAfterQuery", [
       2u8
     )
     [expect(result[0]["arrivalTime"]).toBe(86400u32 + 3700u32 + 3600u32)]
+  ),
+
+  test("does not board at a stop the route only sets down at", () =>
+    // B is set down only, so the only way onto the first and last trips is at A; reaching B at 950
+    // must not let the journey join the 1000 from A there, it has to board at A
+    val result = runPlan(
+      [
+        t([
+          st("A", null, 600u32),
+          st("B", 700u32, null),
+          st("C", 800u32, null)
+        ]),
+        t([
+          st("X", null, 800u32),
+          st("A", 900u32, null)
+        ]),
+        t([
+          st("X", null, 810u32),
+          st("B", 950u32, null)
+        ]),
+        t([
+          st("A", null, 1000u32),
+          st("B", 1100u32, null),
+          st("C", 1200u32, null)
+        ])
+      ],
+      "X",
+      "C",
+      date20181016,
+      700u32
+    )
+    [
+      expect(result).toSatisfy(r =>
+        journeysEq(r, [
+          j([
+            [
+              st("X", null, 800u32),
+              st("A", 900u32, null)
+            ],
+            [
+              st("A", null, 1000u32),
+              st("B", 1100u32, null),
+              st("C", 1200u32, null)
+            ]
+          ])
+        ])
+      )
+    ]
+  ),
+
+  test("separates a trip that overtakes at an intermediate call but not at the last", () =>
+    val result = runPlan(
+      [
+        t([
+          st("A", null, 1000u32),
+          st("B", 1500u32, 1600u32),
+          st("C", 2000u32, null)
+        ]),
+        // reaches B first, but is caught up with again by C
+        t([
+          st("A", null, 1100u32),
+          st("B", 1200u32, 1300u32),
+          st("C", 2100u32, null)
+        ])
+      ],
+      "A",
+      "B",
+      date20181016,
+      900u32
+    )
+    [
+      expect(result).toSatisfy(r =>
+        journeysEq(r, [
+          j([
+            [
+              st("A", null, 1100u32),
+              st("B", 1200u32, 1300u32)
+            ]
+          ])
+        ])
+      )
+    ]
+  ),
+
+  test("separates every overtaking trip, not just the first", () =>
+    val result = runPlan(
+      [
+        t([
+          st("A", null, 1000u32),
+          st("B", 4000u32, null)
+        ]),
+        t([
+          st("A", null, 2000u32),
+          st("B", 3500u32, null)
+        ]),
+        t([
+          st("A", null, 3000u32),
+          st("B", 3200u32, null)
+        ])
+      ],
+      "A",
+      "B",
+      date20181016,
+      900u32
+    )
+    [
+      expect(result).toSatisfy(r =>
+        journeysEq(r, [
+          j([
+            [
+              st("A", null, 3000u32),
+              st("B", 3200u32, null)
+            ]
+          ])
+        ])
+      )
+    ]
+  ),
+
+  test("finds a trip when a route is traversed again from an earlier stop", () =>
+    // O reaches B, so the A-M-B-C route is first traversed from B, boarding its second trip. B then
+    // reaches A, so the route is traversed again from A a round later, where only its third trip can
+    // be caught. A scan position carried over from the traversal at B starts below that trip and
+    // finds nothing.
+    val result = runPlan(
+      [
+        t([
+          st("A", null, 900u32),
+          st("M", 915u32, 915u32),
+          st("B", 930u32, 930u32),
+          st("C", 1000u32, null)
+        ]),
+        t([
+          st("A", null, 1000u32),
+          st("M", 1015u32, 1015u32),
+          st("B", 1030u32, 1030u32),
+          st("C", 1100u32, null)
+        ]),
+        t([
+          st("A", null, 1100u32),
+          st("M", 1115u32, 1115u32),
+          st("B", 1130u32, 1130u32),
+          st("C", 1200u32, null)
+        ]),
+        t([
+          st("O", null, 1000u32),
+          st("B", 1015u32, null)
+        ]),
+        t([
+          st("B", null, 1020u32),
+          st("A", 1040u32, null)
+        ])
+      ],
+      "O",
+      "M",
+      date20181016,
+      900u32
+    )
+    [
+      expect(result).toSatisfy(r =>
+        journeysEq(r, [
+          j([
+            [
+              st("O", null, 1000u32),
+              st("B", 1015u32, null)
+            ],
+            [
+              st("B", null, 1020u32),
+              st("A", 1040u32, null)
+            ],
+            [
+              st("A", null, 1100u32),
+              st("M", 1115u32, 1115u32)
+            ]
+          ])
+        ])
+      )
+    ]
   )
 ])
 
