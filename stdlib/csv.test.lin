@@ -50,7 +50,7 @@ val streamRecordsStr = (path: String): String =>
     .recordRows()
     .reduce(
       "",
-      (acc, rec) => if acc == "" then rec["note"] else "${acc} :: ${rec["note"]}"
+      (acc, rec) => if acc == "" then "${rec["note"]}" else "${acc} :: ${rec["note"]}"
     )
   match outcome
     is Error => "ERR: ${outcome["message"]}"

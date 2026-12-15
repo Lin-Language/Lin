@@ -10724,6 +10724,30 @@ val c: S = { "k": "c", "w": 5 }
     assert!(err.contains("non-exhaustive match"), "got {err}");
 }
 
+// #976: an `if` test on a record union narrows reads of the tested variant's fields, like `match`.
+#[test]
+fn test_if_is_and_discriminant_test_narrow_a_record_union_field_read() {
+    let src = r##"import { print } from "std/io"
+type A = { "k": "a", "x": Int32, "s": String }
+type B = { "k": "b", "y": String }
+val viaIs = (u: A | B): String =>
+  if u is A then "${u["x"] + 1}${u["s"]}" else u["y"]
+val viaDisc = (u: A | B): Int32 =>
+  if u["k"] == "a" then u["x"] else 0
+val mk = (n: Int32): A | B => if n > 0 then { "k": "a", "x": n, "s": "q" } else { "k": "b", "y": "yy" }
+print(viaIs(mk(5)))
+print(viaIs(mk(0)))
+print(viaDisc(mk(5)))
+print(viaDisc(mk(0)))
+"##;
+    let expected = vec!["6q", "yy", "5", "0"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
 // A user-declared sum variant shaped like the built-in `Error` is an ordinary packed sum variant; only
 // the built-in (unsealed) `Error` alias keeps a `T | Error` union boxed. `is Error`, `isError` and an
 // `Okay | Error` parameter behave the same on such a variant.

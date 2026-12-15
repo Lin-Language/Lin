@@ -1647,7 +1647,7 @@ fn test_map_expected_type_reaches_if_block_and_pinned_init() {
     assert_eq!(out, vec!["1"]);
     // A user HOF over AnyVal: the AnyVal sentinel must not be mistaken for a free generic slot.
     let out = run(
-        "import { print } from \"std/io\"\nval app = (x: AnyVal, f: (AnyVal) => AnyVal): AnyVal => f(x)\nprint(app({ \"a\": 1 }, (r: { String: AnyVal }) => r[\"a\"]))\n",
+        "import { print } from \"std/io\"\nval app = (x: AnyVal, f: (AnyVal) => AnyVal): AnyVal => f(x)\nprint(app({ \"a\": 1 }, (r) => r[\"a\"]))\n",
     );
     assert_eq!(out, vec!["1"]);
 }

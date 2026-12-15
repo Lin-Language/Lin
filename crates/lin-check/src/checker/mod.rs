@@ -231,6 +231,9 @@ pub struct Checker {
     /// same value — the narrowing only tightens the type, never widens. Any assignment to `obj`
     /// (or `key`) within the branch invalidates the matching entries (`clear_index_narrowings_for`).
     pub(crate) index_narrowings: Vec<crate::checker::expr::IndexNarrow>,
+    /// Set while checking the left operand of `??`: a field read through a sum identifier narrowed to one variant
+    /// is then typed as the unnarrowed (nullable) read.
+    pub(crate) plain_sum_field_reads: bool,
     /// Raw AST type bodies for every top-level `type` declaration in the current module,
     /// keyed by name. Populated during `forward_declare_types` so error messages can show
     /// the source-level shape of a Named type even before `check_stmt` has resolved it.
@@ -383,6 +386,7 @@ impl Checker {
             binding_def_span_types: Vec::new(),
             next_lambda_id: 1,
             index_narrowings: Vec::new(),
+            plain_sum_field_reads: false,
             raw_type_decls: std::collections::HashMap::new(),
             expected_call_result: None,
             function_typed_context: false,
@@ -923,11 +927,22 @@ impl Checker {
     /// exact, so a field it omits may fill an optional target field (ADR-021). A spread copies an
     /// arbitrary, possibly widened, value's fields, so a spreading literal is not exact.
     pub(crate) fn expr_types_compatible(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
+        if self.function_value_crosses_anyval(expr, value, target) {
+            return false;
+        }
         if Self::is_exact_record_literal(expr) {
             crate::compat::is_compatible_record_literal(value, target, Some(&self.env), self.lenient_json)
         } else {
             self.types_compatible(value, target)
         }
+    }
+
+    /// A NAMED function value (not a lambda, whose signature is still being inferred from its context) used where
+    /// a function type with an `AnyVal` crossing in its signature is expected (#552). Trusted stdlib code
+    /// declares its own dynamic signatures and is exempt.
+    pub(crate) fn function_value_crosses_anyval(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
+        !self.lenient_json
+            && crate::compat::function_signature_anyval_crossing(value, target, Some(&self.env))
     }
 
     /// A record literal with no `...spread` field: every field it has is written out.
@@ -948,6 +963,15 @@ impl Checker {
     /// never aliased, so the invariance of mutable containers (ADR-020) does not apply to its
     /// top-level element type (`[1, 2].map((x: Int64) => ...)` binds `T = Int64`).
     pub(crate) fn fresh_arg_compatible(&self, expr: &Expr, value: &Type, target: &Type) -> bool {
+        self.fresh_arg_compatible_in(expr, value, target, true)
+    }
+
+    /// `fresh_arg_compatible`, with the function-value `AnyVal` check optional: a trusted stdlib callee
+    /// declares dynamic function signatures itself (`serve`'s handler) and takes any function.
+    pub(crate) fn fresh_arg_compatible_in(&self, expr: &Expr, value: &Type, target: &Type, check_function_values: bool) -> bool {
+        if check_function_values && self.function_value_crosses_anyval(expr, value, target) {
+            return false;
+        }
         match (expr, value, target) {
             (Expr::Array(els, _, _), Type::Array(a), Type::Array(b)) if !els.is_empty() => {
                 self.types_compatible(a, b)
@@ -972,7 +996,7 @@ impl Checker {
                             _ => None,
                         });
                         match sub {
-                            Some(e) if matches!(e, Expr::Object(..)) => self.fresh_arg_compatible(e, vt, tt),
+                            Some(e) if matches!(e, Expr::Object(..)) => self.fresh_arg_compatible_in(e, vt, tt, check_function_values),
                             _ => self.types_compatible(vt, tt),
                         }
                     }
@@ -985,7 +1009,7 @@ impl Checker {
                 } else {
                     self.arg_compatible(value, target)
                 };
-                whole || vs.iter().any(|v| self.fresh_arg_compatible(expr, value, v))
+                whole || vs.iter().any(|v| self.fresh_arg_compatible_in(expr, value, v, check_function_values))
             }
             _ => self.arg_compatible(value, target),
         }

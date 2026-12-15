@@ -1396,11 +1396,25 @@ impl Checker {
                 span,
             }
         };
-        let typed_body = match &declared_ret {
+        let mut typed_body = match &declared_ret {
             Some(d) if d.is_integer() => Self::widen_arith_to(typed_body, d),
             None if expected_ret.is_integer() => Self::widen_arith_to(typed_body, expected_ret),
             _ => typed_body,
         };
+        // A lambda whose context fixes a concrete return type but whose body is still an unresolved `AnyVal`
+        // (an operator over a generic `Number` operand, resolved at monomorphisation) returns that type: the body
+        // is converted to it here, rather than leaving a deferred `AnyVal` return (#552).
+        if declared_ret.is_none()
+            && !self.lenient_json
+            && typed_body.ty().is_any_val()
+            && matches!(typed_body, TypedExpr::BinaryOp { .. } | TypedExpr::UnaryOp { .. })
+            && !expected_ret.is_any_val()
+            && !expected_ret.contains_type_var()
+            && !matches!(expected_ret, Type::Never)
+        {
+            let from = typed_body.ty();
+            typed_body = TypedExpr::Coerce { span, from, to: expected_ret.clone(), expr: Box::new(typed_body) };
+        }
         let body_ty = typed_body.ty();
 
         self.current_function = prev_fn;
