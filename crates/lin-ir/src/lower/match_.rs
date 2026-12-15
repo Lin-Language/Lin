@@ -777,9 +777,24 @@ fn nr_target_is_inner(scrut_ty: &Type, target: &Type, named_defs: &[(String, Typ
     false
 }
 
+/// The resolved sealed record type of a raw nullable record scrutinee (inline or `Named | Null`), when `tp` is an object
+/// pattern a non-null test plus plain field reads can serve: no `...rest`, no value constraint or
+/// type sub-pattern, and every key a declared field of the record (so its presence is static).
+fn nr_simple_object_pattern(tp: &TypedPattern, scrut_ty: &Type) -> Option<Type> {
+    let TypedPattern::Object { fields, rest: None, .. } = tp else { return None };
+    let record = Type::nullable_record_fields(scrut_ty)?;
+    if !fields.iter().all(|f| f.type_test.is_none() && f.value_pattern.is_none() && record.contains_key(&f.key)) {
+        return None;
+    }
+    Some(Type::Object { fields: record, sealed: true, name: None })
+}
+
 /// Whether a match arm over a raw nullable sealed record scrutinee is served without boxing it.
 fn nr_arm_is_raw(pattern: &TypedMatchPattern, scrut_ty: &Type) -> bool {
     match pattern {
+        TypedMatchPattern::Is(tp @ TypedPattern::Object { .. }) | TypedMatchPattern::Has(tp @ TypedPattern::Object { .. }) => {
+            nr_simple_object_pattern(tp, scrut_ty).is_some()
+        }
         TypedMatchPattern::Else => true,
         TypedMatchPattern::Is(TypedPattern::Wildcard(_)) => true,
         TypedMatchPattern::Is(TypedPattern::Binding(_, ty, _)) => ty == scrut_ty,
@@ -1141,6 +1156,17 @@ pub(crate) fn lower_match_pattern(
     }
     match pattern {
         TypedMatchPattern::Else => PatternTest::Always,
+        // Raw nullable sealed record scrutinee, simple object pattern (see `nr_raw`): matches exactly when the
+        // pointer is non-null; the fields are read straight off the record by `lower_typed_pattern_bindings`.
+        TypedMatchPattern::Is(tp @ TypedPattern::Object { .. }) | TypedMatchPattern::Has(tp @ TypedPattern::Object { .. })
+            if builder.temp_types.get(&scrut).is_some_and(|t| t == scrut_ty && nr_simple_object_pattern(tp, t).is_some()) =>
+        {
+            let is_null = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::IsType { dst: is_null, val: scrut, ty: Type::Null });
+            let dst = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::Unary { dst, op: UnaryOp::Not, operand: is_null, ty: Type::Bool });
+            PatternTest::Cond(dst)
+        }
         // A literal pattern matches by VALUE, not type: compare the scrutinee to the
         // literal (e.g. `"yes" => ...` must only match the string "yes", not every string).
         TypedMatchPattern::Is(TypedPattern::Literal(lit)) => {
@@ -1698,7 +1724,18 @@ pub(crate) fn lower_typed_pattern_bindings(
         TypedPattern::Object { fields, rest, .. } => {
             // KEEP: same defensive fallback — the scrutinee type drives FieldGet dispatch; AnyVal
             // causes a tagged lin_map_get path which is safe even if slower.
-            let scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(Type::TypeVar(u32::MAX));
+            let mut scrut = scrut;
+            let mut scrut_ty = builder.temp_types.get(&scrut).cloned().unwrap_or(Type::TypeVar(u32::MAX));
+            // A raw nullable record scrutinee that passed the non-null test is the record itself (same pointer).
+            if is_nullable_sealed_record(&scrut_ty) || crate::repr::is_named_nullable_union(&scrut_ty) {
+                if let Some(inner) = nr_simple_object_pattern(pattern, &scrut_ty) {
+                    // Same pointer: a borrowed alias of the scrutinee, so it carries no ownership of its own.
+                    let narrowed = builder.alloc_temp(inner.clone());
+                    builder.emit(Instruction::Bind { dst: narrowed, src: scrut, ty: inner.clone() });
+                    scrut = narrowed;
+                    scrut_ty = inner;
+                }
+            }
             for field in fields {
                 // A recursive sum's child field is typed by its alias reference (`Named`); read it as the sum itself.
                 let resolved_field;

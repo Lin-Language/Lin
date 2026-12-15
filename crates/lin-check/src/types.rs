@@ -1060,8 +1060,14 @@ impl Type {
         for v in variants {
             // The built-in `Error` is a structural alias that may carry extra fields (a decode
             // error's `"path"`), so it is never a packed sum variant, even though its `"type"` tag
-            // is a literal (ADR-030): `T | Error` over a tagged sum `T` stays a boxed union.
-            if let Type::Object { fields, .. } = v {
+            // is a literal (ADR-030): `T | Error` over a tagged sum `T` stays a boxed union. A user
+            // record with the same shape is sealed (the built-in alias is not) and is a normal variant.
+            if let Type::Object {
+                fields,
+                sealed: false,
+                ..
+            } = v
+            {
                 if fields.len() == 2
                     && fields.get("type") == Some(&Type::StrLit("error".to_string()))
                     && fields.get("message") == Some(&Type::Str)
@@ -1459,14 +1465,6 @@ impl Type {
         id.split_once('@').map_or(id, |(n, _)| n)
     }
 
-    /// True iff a `Named(name) | Null` slot names a UNION (a sum or other multi-variant union), not a
-    /// raw sealed-record pointer (#224). `Named(n)` only ever arises as the cycle-breaking reference
-    /// INSIDE alias `n`'s own expansion, so the check is structural, never a bare-name lookup: some
-    /// registered expansion under `name` must be a recursive union that mentions `Named(name)`, and no
-    /// SELF-REFERENTIAL sealed-record layout may be registered under the same name (an unrelated
-    /// module's recursive record `name` would make the reference ambiguous — then the old record
-    /// reading stands). A non-recursive same-named record (`std/datetime`'s `Duration`) can never
-    /// produce `Named("Duration")`, so it neither matches nor conflicts.
     /// The eligible sum registered under the declaration id `name`, when exactly one layout is
     /// (an ambiguous or unregistered name yields `None`). Used to resolve the `Named(name)` element
     /// of a recursive sum's own `S[]` field (#736).
@@ -1483,6 +1481,14 @@ impl Type {
         })
     }
 
+    /// True iff a `Named(name) | Null` slot names a UNION (a sum or other multi-variant union), not a
+    /// raw sealed-record pointer (#224). `Named(n)` only ever arises as the cycle-breaking reference
+    /// INSIDE alias `n`'s own expansion, so the check is structural, never a bare-name lookup: some
+    /// registered expansion under `name` must be a recursive union that mentions `Named(name)`, and no
+    /// SELF-REFERENTIAL sealed-record layout may be registered under the same name (an unrelated
+    /// module's recursive record `name` would make the reference ambiguous — then the old record
+    /// reading stands). A non-recursive same-named record (`std/datetime`'s `Duration`) can never
+    /// produce `Named("Duration")`, so it neither matches nor conflicts.
     pub fn is_sum_alias_name(name: &str) -> bool {
         // (`name` is a declaration id; see `decl_id`.)
         let union_hit = UNION_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| !v.is_empty()))

@@ -8569,6 +8569,100 @@ ys.for(x => print(if x is Null then "N" else x["s"]))
     }
 }
 
+const NULLABLE_OBJECT_PATTERN: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type Node = { "v": Int64, "label": String, "next": Node | Null }
+type Pt = { "x": Int64, "name": String | Null }
+val sum = (n: Node | Null, acc: Int64): Int64 =>
+  match n
+    is { "next": nx, "v": v } => sum(nx, acc + v)
+    else => acc
+val labels = (n: Node | Null, acc: String): String =>
+  match n
+    has { "label": l, "next": nx } => labels(nx, "${acc}${l},")
+    else => acc
+val describe = (p: Pt | Null): String =>
+  match p
+    is { "x": x, "name": _ } => "pt ${x}"
+    is Null => "none"
+    else => "other"
+var head: Node | Null = null
+range(0, 5).for(i =>
+  val v: Int64 = i
+  head = { "v": v, "label": "n${i}", "next": head }
+)
+print(toString(sum(head, 0)))
+print(labels(head, ""))
+print(describe(null))
+print(describe({ "x": 7, "name": null }))
+print(describe({ "x": 8, "name": "q" }))
+"#;
+
+#[test]
+fn test_object_pattern_over_nullable_record_reads_fields_directly() {
+    let expected = vec!["10", "n4,n3,n2,n1,n0,", "none", "pt 7", "pt 8"];
+    assert_eq!(run_rc_exact(NULLABLE_OBJECT_PATTERN), expected);
+}
+
+#[test]
+fn test_object_pattern_over_nullable_record_does_not_box_scrutinee() {
+    let ir = build_ir(NULLABLE_OBJECT_PATTERN);
+    assert!(!ir.contains("call ptr @lin_box_record"), "scrutinee was boxed:\n{ir}");
+}
+
+const NULLABLE_OBJECT_PATTERN_NAMED: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type Node = { "v": Int64, "label": String, "next": Node | Null }
+val second = (n: Node): String =>
+  match n["next"]
+    is { "label": l, "v": v } => "${l}:${v}"
+    else => "end"
+val third = (n: Node): Int64 =>
+  match n["next"]
+    is { "next": nx } =>
+      match nx
+        is { "v": v } => v
+        else => -1
+    else => -2
+var head: Node = { "v": 0, "label": "n0", "next": null }
+range(1, 6).for(i =>
+  val v: Int64 = i
+  head = { "v": v, "label": "n${i}", "next": head }
+)
+print(second(head))
+print(second({ "v": 9, "label": "solo", "next": null }))
+print(toString(third(head)))
+print(toString(third({ "v": 9, "label": "solo", "next": null })))
+"#;
+
+#[test]
+fn test_object_pattern_over_named_nullable_record_field_read() {
+    let expected = vec!["n4:4", "end", "3", "-2"];
+    assert_eq!(run(NULLABLE_OBJECT_PATTERN_NAMED), expected);
+    assert_eq!(run_rc_exact(NULLABLE_OBJECT_PATTERN_NAMED), expected);
+    if let Some(out) = run_asan_case_full(NULLABLE_OBJECT_PATTERN_NAMED, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn test_object_pattern_over_named_nullable_record_does_not_box_scrutinee() {
+    let ir = build_ir(NULLABLE_OBJECT_PATTERN_NAMED);
+    assert!(!ir.contains("call ptr @lin_box_record"), "scrutinee was boxed:\n{ir}");
+}
+
+#[test]
+fn test_object_pattern_over_nullable_record_asan() {
+    let expected = vec!["10", "n4,n3,n2,n1,n0,", "none", "pt 7", "pt 8"];
+    if let Some(out) = run_asan_case_full(NULLABLE_OBJECT_PATTERN, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
 // #737 item 4: a record array handed to a view whose element layout differs (`{ "w": Int32 }[]` of a wider
 // record, an `AnyVal` field over a typed one) was read at the view's offsets, so it printed the wrong field.
 #[test]
