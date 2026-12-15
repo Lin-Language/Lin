@@ -1,18 +1,20 @@
 //! ADR-042: code that runs on another thread must not reach shared mutable module state.
 //!
-//! A thunk handed to `async` / `parallel` / `retry` / `poolAsync`, a `worker` handler and an
-//! `emitter` reducer run on another OS thread. Their CAPTURES are deep-copied at the boundary
-//! (§24.7), but a module-level binding is not a capture: every thread that names it touches the one
-//! program global. So the thunk, and every function of this module it reaches through calls or
-//! function values, may only name module-level bindings whose value cannot change under it:
-//! functions, scalars and strings, `Shared<T>` boxes, opaque handles, and `frozen(...)` values.
-//! A `var`, or a `val` holding an array, record, map, iterator, stream or dynamic value, is a
-//! compile-time error (a data race: `push` from two threads, or a representation conversion done
-//! in place on read, #737).
+//! A thunk handed to `async` / `parallel` / `retry` / `poolAsync`, a `worker` handler, an `emitter`
+//! reducer and the stages of a stream pipeline given to `promise` run on another OS thread. Their
+//! CAPTURES are deep-copied at the boundary (§24.7), but a module-level binding is not a capture:
+//! every thread that names it touches the one program global. So the thunk, and every function of
+//! this module it reaches through calls or function values, may only name module-level bindings
+//! whose value cannot change under it.
 //!
-//! The analysis is per module. Functions of OTHER modules are not followed (their bodies are not
-//! checked here; their own module-level state is their module's concern), and neither is a function
-//! VALUE that arrives through a parameter or a call result.
+//! Some of those are rejected here: a `var`, a function closing over a `var`, an iterator or stream,
+//! and an import that reaches another module's `var`. A module-level `val` holding an array, record,
+//! map or dynamic value, and any imported function or aggregate, is judged by the whole program:
+//! it is recorded in `TypedModule::thread_reads` and accepted by `program_check` unless something
+//! in the program can mutate it (the writer may be in any module).
+//!
+//! The walk is per module. Other modules' functions are followed through `agg_reach` (which
+//! aggregates each top-level function reaches) and `shared_state_exports` (which reach a `var`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -33,6 +35,10 @@ struct Hazard {
     imported_from: Option<String>,
     /// For a function-typed `val` built by a call: the mutable variable its closure captures.
     closure_var: Option<String>,
+    /// Set for a module-level aggregate (or an import) whose danger depends on the rest of the
+    /// program: the whole-program pass (`program_check`) rejects the read only when something can
+    /// mutate it. Everything else here is rejected at once.
+    deferred: Option<ThreadRoot>,
 }
 
 /// `(module, export)` pairs whose arguments run on another thread, and which of their arguments.
@@ -58,7 +64,7 @@ fn intrinsic_thunk_args(name: &str) -> Option<&'static [usize]> {
 /// True when a value of type `ty` cannot be changed through a shared reference: a scalar, a string,
 /// a function, a `Shared` box (its own lock) or a handle. Anything else (arrays, records, maps,
 /// iterators, streams, dynamic values) may be mutated, or re-represented in place, by a reader.
-fn immutable_shareable(ty: &Type) -> bool {
+pub(crate) fn immutable_shareable(ty: &Type) -> bool {
     match ty {
         Type::Null
         | Type::Bool
@@ -85,14 +91,29 @@ fn immutable_shareable(ty: &Type) -> bool {
     }
 }
 
-fn strip_coerce(e: &TypedExpr) -> &TypedExpr {
+/// A value whose sharing across threads the whole-program pass can judge: plain data (arrays,
+/// records, maps, tuples, dynamic values). Iterators and streams are stateful, so they stay
+/// rejected outright.
+fn deferrable(ty: &Type) -> bool {
+    match ty {
+        Type::Stream(_) | Type::Iterator(_) => false,
+        Type::Array(e) => deferrable(e),
+        Type::FixedArray(ts) => ts.iter().all(deferrable),
+        Type::Object { fields, .. } => fields.values().all(deferrable),
+        Type::Map { value, .. } => deferrable(value),
+        Type::Union(ms) => ms.iter().all(deferrable),
+        _ => true,
+    }
+}
+
+pub(crate) fn strip_coerce(e: &TypedExpr) -> &TypedExpr {
     match e {
         TypedExpr::Coerce { expr, .. } => strip_coerce(expr),
         other => other,
     }
 }
 
-fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
+pub(crate) fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
     match expr {
         TypedExpr::BinaryOp { left, right, .. } => {
             f(left);
@@ -261,11 +282,14 @@ struct Walk<'a> {
     hazards: &'a HashMap<usize, Hazard>,
     fns: &'a HashMap<usize, (String, &'a TypedExpr)>,
     visited: HashSet<usize>,
+    /// Deferred hazards met on the way (slot, chain of functions), in discovery order. They do not
+    /// stop the walk: the whole-program pass judges each.
+    deferred: Vec<(usize, Vec<String>)>,
 }
 
 impl Walk<'_> {
-    /// The first hazardous module-level binding `e` names (directly, or through this module's
-    /// functions), with the chain of functions it went through.
+    /// The first immediate hazard `e` names (directly, or through this module's functions), with
+    /// the chain of functions it went through. Deferred hazards are collected in `self.deferred`.
     fn find(&mut self, e: &TypedExpr, via: &mut Vec<String>) -> Option<(usize, Vec<String>)> {
         if let TypedExpr::LocalGet { slot, .. } | TypedExpr::LocalSet { slot, .. } = e {
             // A `val` read narrowed to a shareable type (`if re is Error then .. else isMatch(re, ..)`
@@ -274,9 +298,17 @@ impl Walk<'_> {
                 && self
                     .hazards
                     .get(slot)
-                    .is_some_and(|h| !h.is_var && h.closure_var.is_none() && h.imported_from.is_none());
-            if self.hazards.contains_key(slot) && !narrowed_shareable {
-                return Some((*slot, via.clone()));
+                    .is_some_and(|h| !h.is_var && h.closure_var.is_none() && h.imported_from.is_none() && !matches!(h.ty, Type::Function { .. }));
+            if let Some(h) = self.hazards.get(slot) {
+                if !narrowed_shareable {
+                    if h.deferred.is_some() {
+                        if !self.deferred.iter().any(|(s, v)| s == slot && v == via) {
+                            self.deferred.push((*slot, via.clone()));
+                        }
+                    } else {
+                        return Some((*slot, via.clone()));
+                    }
+                }
             }
             if let Some((name, f)) = self.fns.get(slot) {
                 if self.visited.insert(*slot) {
@@ -381,11 +413,31 @@ impl Checker {
                                     is_var: false,
                                     closure_var: captured,
                                     imported_from: None,
+                                    deferred: None,
+                                },
+                            );
+                        }
+                        // A function value built by a call may close over aggregates; the
+                        // whole-program pass decides whether any of them is mutated.
+                        _ if matches!(ty, Type::Function { .. }) && !is_frozen(value) => {
+                            hazards.insert(
+                                *slot,
+                                Hazard {
+                                    name: name.clone(),
+                                    ty: ty.clone(),
+                                    is_var: false,
+                                    imported_from: None,
+                                    closure_var: None,
+                                    deferred: Some(ThreadRoot::Own { slot: *slot, name }),
                                 },
                             );
                         }
                         _ if is_frozen(value) || immutable_shareable(ty) => {}
                         _ => {
+                            let deferred = deferrable(ty).then(|| ThreadRoot::Own {
+                                slot: *slot,
+                                name: name.clone(),
+                            });
                             hazards.insert(
                                 *slot,
                                 Hazard {
@@ -394,6 +446,7 @@ impl Checker {
                                     is_var: false,
                                     imported_from: None,
                                     closure_var: None,
+                                    deferred,
                                 },
                             );
                         }
@@ -409,6 +462,7 @@ impl Checker {
                             is_var: true,
                             imported_from: None,
                             closure_var: None,
+ deferred: None,
                         },
                     );
                 }
@@ -430,6 +484,10 @@ impl Checker {
                                         is_var: false,
                                         imported_from: None,
                                         closure_var: None,
+                                        deferred: deferrable(ty).then(|| ThreadRoot::Own {
+                                            slot: *slot,
+                                            name: name.clone(),
+                                        }),
                                     },
                                 );
                             }
@@ -443,6 +501,10 @@ impl Checker {
                                     is_var: false,
                                     imported_from: None,
                                     closure_var: None,
+                                    deferred: deferrable(obj_ty).then(|| ThreadRoot::Own {
+                                        slot: *r,
+                                        name: "...rest".to_string(),
+                                    }),
                                 },
                             );
                         }
@@ -466,6 +528,10 @@ impl Checker {
                                         is_var: false,
                                         imported_from: None,
                                         closure_var: None,
+                                        deferred: deferrable(ty).then(|| ThreadRoot::Own {
+                                            slot: *slot,
+                                            name: format!("element {idx} of a destructured array"),
+                                        }),
                                     },
                                 );
                             }
@@ -479,6 +545,10 @@ impl Checker {
                                     is_var: false,
                                     imported_from: None,
                                     closure_var: None,
+                                    deferred: deferrable(elem_ty).then(|| ThreadRoot::Own {
+                                        slot: *r,
+                                        name: "...rest".to_string(),
+                                    }),
                                 },
                             );
                         }
@@ -490,9 +560,8 @@ impl Checker {
         for s in stmts {
             if let TypedStmt::Import { path, bindings, .. } = s {
                 for b in bindings {
-                    // Only imported functions: an imported aggregate `val` named in a thunk is not
-                    // rejected (the imported-val worker tests share one on purpose).
-                    if matches!(b.ty, Type::Function { .. })
+                    let is_fn = matches!(b.ty, Type::Function { .. });
+                    if is_fn
                         && self
                             .import_shared_state
                             .contains(&(path.clone(), b.name.clone()))
@@ -505,6 +574,26 @@ impl Checker {
                                 is_var: false,
                                 imported_from: Some(path.clone()),
                                 closure_var: None,
+                                deferred: None,
+                            },
+                        );
+                    } else if (is_fn || (!immutable_shareable(&b.ty) && deferrable(&b.ty)))
+                        && !matches!(b.ty, Type::Never)
+                    {
+                        // An imported function may reach its module's aggregates, an imported
+                        // aggregate is one: either is judged by the whole-program pass.
+                        hazards.insert(
+                            b.slot,
+                            Hazard {
+                                name: b.name.clone(),
+                                ty: b.ty.clone(),
+                                is_var: false,
+                                imported_from: Some(path.clone()),
+                                closure_var: None,
+                                deferred: Some(ThreadRoot::Imported {
+                                    path: path.clone(),
+                                    name: b.name.clone(),
+                                }),
                             },
                         );
                     }
@@ -584,7 +673,9 @@ impl Checker {
         // shared state: another module reading this module's aggregate `val` from threads is allowed.
         let var_hazards: HashMap<usize, Hazard> = hazards
             .iter()
-            .filter(|(_, h)| h.is_var || h.imported_from.is_some() || h.closure_var.is_some())
+            .filter(|(_, h)| {
+                h.is_var || (h.imported_from.is_some() && h.deferred.is_none()) || h.closure_var.is_some()
+            })
             .map(|(k, h)| {
                 (
                     *k,
@@ -594,6 +685,24 @@ impl Checker {
                         is_var: h.is_var,
                         imported_from: h.imported_from.clone(),
                         closure_var: h.closure_var.clone(),
+                        deferred: None,
+                    },
+                )
+            })
+            .collect();
+        let deferred_hazards: HashMap<usize, Hazard> = hazards
+            .iter()
+            .filter(|(_, h)| h.deferred.is_some())
+            .map(|(k, h)| {
+                (
+                    *k,
+                    Hazard {
+                        name: h.name.clone(),
+                        ty: h.ty.clone(),
+                        is_var: false,
+                        imported_from: h.imported_from.clone(),
+                        closure_var: None,
+                        deferred: h.deferred.clone(),
                     },
                 )
             })
@@ -621,11 +730,32 @@ impl Checker {
                     hazards: &var_hazards,
                     fns: &fns,
                     visited: HashSet::new(),
+                    deferred: Vec::new(),
                 };
                 walk.find(f, &mut Vec::new()).is_some()
             } else {
                 false
             };
+            if let Some((_, f)) = fns.get(&slot) {
+                let mut walk = Walk {
+                    hazards: &deferred_hazards,
+                    fns: &fns,
+                    visited: HashSet::new(),
+                    deferred: Vec::new(),
+                };
+                walk.find(f, &mut Vec::new());
+                let mut roots: Vec<ThreadRoot> = Vec::new();
+                for (hs, _) in &walk.deferred {
+                    if let Some(r) = &hazards[hs].deferred {
+                        if !roots.contains(r) {
+                            roots.push(r.clone());
+                        }
+                    }
+                }
+                if !roots.is_empty() {
+                    self.agg_reach.insert(name.clone(), roots);
+                }
+            }
             if hit {
                 self.shared_state_exports.insert(name.clone());
             }
@@ -787,7 +917,8 @@ impl Checker {
                 // A module-level value passed as the argument (`parallel(tasks)`) is read on the
                 // calling thread and handed over by the runtime; only a named module function's body
                 // runs on the other thread.
-                if matches!(t, TypedExpr::LocalGet { slot, .. } if hazards.get(slot).is_some_and(|h| h.closure_var.is_none() && h.imported_from.is_none()))
+                if matches!(t, TypedExpr::LocalGet { slot, .. } if hazards.get(slot).is_some_and(|h| h.closure_var.is_none() && !matches!(h.ty, Type::Function { .. })
+                    && (h.imported_from.is_none() || (h.deferred.is_some() && !matches!(h.ty, Type::Function { .. })))))
                 {
                     continue;
                 }
@@ -795,9 +926,28 @@ impl Checker {
                     hazards: &hazards,
                     fns: &fns,
                     visited: HashSet::new(),
+                    deferred: Vec::new(),
                 };
                 let mut via = Vec::new();
-                let Some((slot, via)) = walk.find(t, &mut via) else {
+                let found = walk.find(t, &mut via);
+                for (dslot, dvia) in std::mem::take(&mut walk.deferred) {
+                    let h = &hazards[&dslot];
+                    let Some(root) = h.deferred.clone() else { continue };
+                    if !reported.insert((span.file_id, span.start, dslot)) {
+                        continue;
+                    }
+                    let through = if dvia.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (through `{}`)", dvia.join("` -> `"))
+                    };
+                    let what = match &root {
+                        ThreadRoot::Imported { path, .. } => format!("`{}` imported from \"{}\"", h.name, path),
+                        ThreadRoot::Own { .. } => format!("module-level `val {}` (`{}`)", h.name, h.ty),
+                    };
+                    self.thread_reads.push(ThreadRead { span, root, what, through });
+                }
+                let Some((slot, via)) = found else {
                     continue;
                 };
                 if !reported.insert((span.file_id, span.start, slot)) {

@@ -17,7 +17,7 @@ mod intrinsics;
 mod ops;
 mod pattern;
 mod stmt;
-mod thread_globals;
+pub(crate) mod thread_globals;
 
 /// Transient checker state captured by `checker_state_snapshot` and rolled back by
 /// `restore_checker_state` when a speculative check is DISCARDED.
@@ -92,6 +92,9 @@ pub struct Checker {
     pub import_shared_state: std::collections::HashSet<(String, String)>,
     /// This module's own `shared_state_exports`, computed by `check_thread_global_access`.
     pub(crate) shared_state_exports: std::collections::BTreeSet<String>,
+    /// `TypedModule::thread_reads` / `agg_reach`, computed by `check_thread_global_access`.
+    pub(crate) thread_reads: Vec<ThreadRead>,
+    pub(crate) agg_reach: std::collections::BTreeMap<String, Vec<ThreadRoot>>,
     /// Stdlib export index: export-name -> list of stdlib module paths that export it. Used to
     /// suggest the RIGHT module when an `import { x } from "m"` names an `x` that `m` doesn't
     /// export but some other stdlib module does (e.g. `gunzip` lives in `std/compress`).
@@ -361,6 +364,8 @@ impl Checker {
             import_value_exports: std::collections::HashSet::new(),
             import_shared_state: std::collections::HashSet::new(),
             shared_state_exports: std::collections::BTreeSet::new(),
+            thread_reads: Vec::new(),
+            agg_reach: std::collections::BTreeMap::new(),
             stdlib_export_index: std::collections::HashMap::new(),
             import_type_decls: std::collections::HashMap::new(),
             fully_resolved_import_paths: std::collections::HashSet::new(),
@@ -612,6 +617,8 @@ impl Checker {
                 sum_aliases: std::mem::take(&mut self.own_sum_aliases),
                 module_tag: self.module_tag.clone(),
                 shared_state_exports: std::mem::take(&mut self.shared_state_exports),
+                thread_reads: std::mem::take(&mut self.thread_reads),
+                agg_reach: std::mem::take(&mut self.agg_reach),
                 generic_tv_base: self.generic_tv_base,
                 decls: self.collect_own_decls(module),
                 lenient_json: self.lenient_json,
