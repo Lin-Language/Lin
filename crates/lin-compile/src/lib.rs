@@ -521,6 +521,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         // use-after-release imbalances to stderr. Never mutates `ir_module`.
         lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         lin_ir::rc_verify::verify_if_enabled(&ir_module, &opts.source_path.to_string_lossy());
+        cg.set_static_arrays(lin_ir::static_array::analyze(&ir_module));
         cg.compile_module_from_ir(&ir_module);
     }
 
@@ -937,8 +938,8 @@ fn check_module_with_imports(
     checker.import_type_decls = import_type_decls;
     // Every import here is a fully-resolved `TypedModule`, so unknown-export validation is safe.
     checker.fully_resolved_import_paths = imported_modules.keys().cloned().collect();
-    // The trusted stdlib forwards Json handles into concrete intrinsic/foreign params by
-    // design, so it checks Json->concrete leniently (ADR-009). User code does not.
+    // The trusted stdlib forwards AnyVal handles into concrete intrinsic/foreign params by
+    // design, so it checks AnyVal->concrete leniently (ADR-009). User code does not.
     checker.lenient_json = lenient_json;
     // `lin_*` intrinsics are accessible only to trusted stdlib modules; the LIN_ALLOW_INTRINSICS
     // env var is a test-only escape hatch for the compiler's own intrinsic-exercising fixtures.

@@ -599,8 +599,8 @@ fn resolve_named_cycle(
         // raw handles and prevent accidental Int64↔Ptr confusion; this alias is the prototype shortcut.
         "Ptr" => Ok(Type::Int64),
         "String" => Ok(Type::Str),
-        // `AnyVal` is the dynamic top type (the former `Json` — reset §2.5, PERFORMANCE.md § Representation is determined by the type successor):
-        // a JSON-shaped value whose shape is not statically known. `Json` is retained as a
+        // `AnyVal` is the dynamic top type (the former `AnyVal` — reset §2.5, PERFORMANCE.md § Representation is determined by the type successor):
+        // a JSON-shaped value whose shape is not statically known. `AnyVal` is retained as a
         // deprecated alias so existing code keeps compiling; both resolve to the same wildcard.
         "AnyVal" => Ok(any_val_type()),
         // `Error` is the conventional error value (spec §20, §24.2.2) and a structural object
@@ -613,12 +613,12 @@ fn resolve_named_cycle(
         // Function is an opaque type annotation — any arity is acceptable.
         // Params and ret use TypeVar(u32::MAX) so compat check treats it as accepting any function.
         "Function" => Ok(Type::opaque_function()),
-        // Iterator without type argument: use Json wildcard element type
+        // Iterator without type argument: use AnyVal wildcard element type
         "Iterator" => Ok(Type::Iterator(Box::new(any_val_type()))),
-        // Shared without a type argument: Shared<Json>. The opaque shared-mutable-state box
+        // Shared without a type argument: Shared<AnyVal>. The opaque shared-mutable-state box
         // (ADR-043); only the shared/get/set/withLock accessors operate on it.
         "Shared" => Ok(Type::Shared(Box::new(any_val_type()))),
-        // Stream without a type argument: Stream<Json>. The opaque pull-source (streams brief).
+        // Stream without a type argument: Stream<AnyVal>. The opaque pull-source (streams brief).
         // NOTE: the brief's locked decision was "not spellable in source"; we relaxed that to
         // EXACTLY the Shared precedent (a bare `Stream` annotation) so the trusted stdlib's thin
         // wrappers can annotate their `Stream` params (`(s: Stream)`) — the formatter mis-renders
@@ -626,7 +626,7 @@ fn resolve_named_cycle(
         // `val =` RHS. Opacity is unchanged: `compat.rs` still forbids any non-stream op on a
         // `Stream`, so naming it buys a user nothing but the type itself.
         "Stream" => Ok(Type::Stream(Box::new(any_val_type()))),
-        // Promise without a type argument: Promise<Json>. The opaque async-result handle; the only
+        // Promise without a type argument: Promise<AnyVal>. The opaque async-result handle; the only
         // operation is `await` (which yields `T | Error`). Same opacity as Shared/Stream.
         "Promise" => Ok(Type::Promise(Box::new(any_val_type()))),
         // Opaque handle registry — names that map to Type::Opaque(name) rather than a
@@ -858,7 +858,7 @@ pub fn error_type() -> Type {
 }
 
 pub fn any_val_type() -> Type {
-    // AnyVal (formerly Json) is the dynamic top type: any value is compatible.
+    // AnyVal (formerly AnyVal) is the dynamic top type: any value is compatible.
     // TypeVar(u32::MAX) is the special marker that is_compatible always accepts.
     Type::TypeVar(u32::MAX)
 }

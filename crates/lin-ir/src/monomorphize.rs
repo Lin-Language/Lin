@@ -53,7 +53,7 @@ fn specialization_budget() -> usize {
 const GENERIC_TV_BASE: u32 = 9001;
 
 /// True if `ty` mentions any quantified generic TypeVar (≥ `GENERIC_TV_BASE`, excluding the
-/// `u32::MAX` Json wildcard). Such a type is unresolved-polymorphic and must be specialized.
+/// `u32::MAX` AnyVal wildcard). Such a type is unresolved-polymorphic and must be specialized.
 fn mentions_generic_tv(ty: &Type) -> bool {
     match ty {
         Type::TypeVar(id) => *id >= GENERIC_TV_BASE && *id != u32::MAX,
@@ -71,7 +71,7 @@ fn mentions_generic_tv(ty: &Type) -> bool {
 /// True if `ty` is (or contains, transitively) a PACKED SEALED record/array — the representation
 /// codegen lays out as a contiguous unboxed buffer (elem_tag 0xFE) / packed struct (not a
 /// `LinObject`). The unsound generic combinators (see `combinator_unsound_over_sealed`) read such
-/// elements through the boxed `Object[]`/`Json` machinery, a boxed-vs-packed mismatch. When a
+/// elements through the boxed `Object[]`/`AnyVal` machinery, a boxed-vs-packed mismatch. When a
 /// combinator substitution binds a type parameter to such a type we route the call through the
 /// type-erased `boxed_fallback_call`, whose boxed ABI materializes the sealed value to its boxed view
 /// at the argument boundary (`box_value` → `sealed_array_to_tagged`) and re-coerces the boxed result
@@ -123,10 +123,10 @@ fn is_receiver_inplace_mutator(name: &str) -> bool {
     matches!(name, "push" | "set")
 }
 
-/// A non-packed (boxed/Json/union) array representation: the runtime value is a tagged `Object[]`/
+/// A non-packed (boxed/AnyVal/union) array representation: the runtime value is a tagged `Object[]`/
 /// dynamic array, NOT a contiguous packed-sealed buffer. Used to detect when an in-place-mutator
 /// receiver would be MATERIALIZED (detached) by a packed-sealed specialization — `obj[k]` reads a
-/// `Json`/union value whose stored array must be mutated through the boxed path instead.
+/// `AnyVal`/union value whose stored array must be mutated through the boxed path instead.
 fn is_packed_sealed_array(ty: &Type) -> bool {
     Type::sealed_array_elem(ty).is_some()
 }
@@ -135,9 +135,9 @@ fn is_packed_sealed_array(ty: &Type) -> bool {
 /// CONTAINER INDEX READ (`obj[k]` / `m[k]`) that yields a BOXED tagged array (its type is NOT itself a
 /// packed-sealed array). Coercing such a receiver into a packed-sealed param would MATERIALIZE a fresh
 /// detached buffer and lose the mutation (the silent data-loss bug). When this fires, every packable-
-/// sealed binding is rebound to the Json wildcard so the call specializes at the boxed `$Json`
+/// sealed binding is rebound to the AnyVal wildcard so the call specializes at the boxed `$AnyVal`
 /// representation (`lin_push_dyn` / `lin_array_set` mutating the REAL stored array) — the same path
-/// that already makes the direct-`Json`-receiver case correct.
+/// that already makes the direct-`AnyVal`-receiver case correct.
 fn receiver_mutator_over_boxed_indexed_array(name: &str, args: &[TypedExpr]) -> bool {
     if !is_receiver_inplace_mutator(name) {
         return false;
@@ -277,34 +277,34 @@ fn unroll_named_record_binding(ty: &Type) -> Type {
 
 /// Rewrite every LEFTOVER/UNSOLVED inference `TypeVar` mentioned in `ty` (an id `< GENERIC_TV_BASE`,
 /// i.e. a fresh checker inference var that never got solved, e.g. `TypeVar(44)`) to the `u32::MAX`
-/// Json wildcard. The existing Json wildcard (`u32::MAX`) is already a wildcard and is preserved.
+/// AnyVal wildcard. The existing AnyVal wildcard (`u32::MAX`) is already a wildcard and is preserved.
 ///
 /// A quantified generic param id (`>= GENERIC_TV_BASE`, `!= u32::MAX`) is deliberately LEFT
 /// UNTOUCHED: a binding that still mentions one means the generic is genuinely unconstrained at
 /// this call (e.g. `val mk = <T>(): T => 0; mk()`), which must keep producing the clean
-/// "cannot infer a concrete type" diagnostic rather than silently erasing to Json.
+/// "cannot infer a concrete type" diagnostic rather than silently erasing to AnyVal.
 ///
 /// Why erase the leftover inference vars: keying a specialization on a bare unsolved `TypeVar(44)`
 /// mints a garbage `$T44` monomorph that reads/allocates the backing array at a bogus element type
-/// (Gap 2 — runtime capacity overflow / heap corruption). Erasing to the Json wildcard yields a
-/// tagged `$Json` monomorph whose element representation is the uniform tagged value — correct and
+/// (Gap 2 — runtime capacity overflow / heap corruption). Erasing to the AnyVal wildcard yields a
+/// tagged `$AnyVal` monomorph whose element representation is the uniform tagged value — correct and
 /// safe. A concrete type (Int32, String, Object, …) is left untouched, so a real `Int32[]` argument
 /// still produces the flat `$Int32` specialization.
 fn erase_nonconcrete_typevars(ty: &Type) -> Type {
     match ty {
-        // KEEP: leftover/unsolved inference var (below the quantified-generic range): erase to Json
+        // KEEP: leftover/unsolved inference var (below the quantified-generic range): erase to AnyVal
         // so the specialization uses the safe uniform tagged repr rather than a bogus concrete type.
         Type::TypeVar(id) if *id < GENERIC_TV_BASE => Type::TypeVar(u32::MAX),
         // KEEP: a `Never` binding is a DEGENERATE empty-collection element pin (`[]` literal flowing
         // into a generic param fixes `T = Never`), carrying no usable runtime representation — just like
         // an unbound inference var. A native specialization keyed on `Never` (e.g. `push$Never`)
         // emits a malformed call (an `i8`/`ptr` element slot that mismatches the boxed value the
-        // empty array actually stores). Erase it to the `Json` wildcard so the call monomorphizes at
-        // the DYNAMIC `$Json` representation (`lin_push_dyn` / tagged buffer) — the same path a bare
-        // `Json` element takes. Surfaced by generic `shared([])`: the empty payload binds the
+        // empty array actually stores). Erase it to the `AnyVal` wildcard so the call monomorphizes at
+        // the DYNAMIC `$AnyVal` representation (`lin_push_dyn` / tagged buffer) — the same path a bare
+        // `AnyVal` element takes. Surfaced by generic `shared([])`: the empty payload binds the
         // `Shared<T>` element to `Never`, then a later `push` inside `withLock` specializes on it.
         Type::Never => Type::TypeVar(u32::MAX),
-        // Json wildcard, or a quantified generic param: leave as-is.
+        // AnyVal wildcard, or a quantified generic param: leave as-is.
         Type::TypeVar(_) => ty.clone(),
         Type::Array(t) => Type::Array(Box::new(erase_nonconcrete_typevars(t))),
         Type::Iterator(t) => Type::Iterator(Box::new(erase_nonconcrete_typevars(t))),
@@ -353,10 +353,10 @@ pub(crate) fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32
         (Type::FixedArray(ps), Type::FixedArray(ats)) => {
             for (p, a) in ps.iter().zip(ats.iter()) { collect_subs(p, a, subs); }
         }
-        // A generic `T[]` (or `Iterator<T>`) param unified against a `Json` value (the MAX
-        // wildcard) — e.g. a stdlib fn calling a sibling generic on its own `Json` param. Bind
-        // the element TypeVar(s) to the Json wildcard so the specialization is keyed at the
-        // tagged `$Json` representation rather than left unbound (Gap 1, mirrors lin-check's
+        // A generic `T[]` (or `Iterator<T>`) param unified against an `AnyVal` value (the MAX
+        // wildcard) — e.g. a stdlib fn calling a sibling generic on its own `AnyVal` param. Bind
+        // the element TypeVar(s) to the AnyVal wildcard so the specialization is keyed at the
+        // tagged `$AnyVal` representation rather than left unbound (Gap 1, mirrors lin-check's
         // `collect_type_subs`).
         (Type::Array(p), Type::TypeVar(id)) if *id == u32::MAX => {
             collect_subs(p, &Type::TypeVar(u32::MAX), subs)
@@ -382,7 +382,7 @@ pub(crate) fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32
             for (p, a) in ps.iter().zip(as_.iter()) { collect_subs(p, a, subs); }
         }
         // An index-signature map param `{ String: T }` unified against a concrete `{ String: A }`
-        // value (or the `Json` wildcard): recover the element TypeVar from the value type, exactly
+        // value (or the `AnyVal` wildcard): recover the element TypeVar from the value type, exactly
         // like the `Array`/`Iterator` element cases above.
         (Type::Map { key: pk, value: pv, .. }, Type::Map { key: ak, value: av, .. }) => {
             collect_subs(pk, ak, subs);
@@ -453,7 +453,7 @@ pub(crate) fn collect_subs(pattern: &Type, actual: &Type, subs: &mut HashMap<u32
                     // was passed unsubstituted as the call-site `result_type`, so `S` would bind to
                     // itself — leave it unbound. A self-/generic-binding makes `fully_concrete`
                     // false and spuriously trips the "cannot infer" error for a param whose value
-                    // is genuinely determined elsewhere (or legitimately erased to `$Json`).
+                    // is genuinely determined elsewhere (or legitimately erased to `$AnyVal`).
                     if !mentions_generic_tv(&bound) {
                         // Same rule as the plain TypeVar arm (the checker rebinds here too); the
                         // expected-result seed goes through `seed_subs`, which never overrides.
@@ -577,7 +577,7 @@ fn mangle_type(ty: &Type) -> String {
         }
         Type::Union(_) => "Union".into(),
         Type::Function { .. } => "Fn".into(),
-        // The `u32::MAX` AnyVal wildcard (an erased non-concrete type-arg) mangles to `Json`, so a
+        // The `u32::MAX` AnyVal wildcard (an erased non-concrete type-arg) mangles to `AnyVal`, so a
         // type-erased specialization is named `name$AnyVal` rather than `name$T4294967295`.
         Type::TypeVar(id) if *id == u32::MAX => "AnyVal".into(),
         Type::TypeVar(id) => format!("T{}", id),
@@ -1502,7 +1502,7 @@ pub fn monomorphize_entry_with_imports(
 /// IMPORT (`lower_import_module`). Cross-module generic calls it makes (e.g. `examples/report`'s
 /// `records.reduce(0, …)` calling the generic `std/array.reduce`) are specialized HERE using the
 /// program's `imports` map — exactly like the top-level importer — so the boxed-generic fallback
-/// (which returns a type-erased `Json`, mismatching a concrete scalar use site and crashing
+/// (which returns a type-erased `AnyVal`, mismatching a concrete scalar use site and crashing
 /// codegen) is avoided. `keep_all_originals` is true because an external importer of THIS module's
 /// own generics may still issue a boxed `Named` call to the kept originals.
 pub fn monomorphize_import_with_imports(
@@ -2023,7 +2023,7 @@ fn find_exported_fn(module: &TypedModule, name: &str, exact_symbol: Option<&str>
 /// How a free (non-local) slot referenced inside a re-homed cross-module body resolves in the
 /// origin module — used to pick the importer-side construct it should be rewritten into.
 /// If `ty` is a combinator's iterable-union parameter `T[] | Iterator | Stream` (in any order),
-/// return the quantified element TypeVar id of the `T[]` arm. Used to default `T` to the `Json`
+/// return the quantified element TypeVar id of the `T[]` arm. Used to default `T` to the `AnyVal`
 /// wildcard when such a parameter is applied to an OPAQUE `Iterator`/`Stream` argument that carries
 /// no static element type. Only fires for the exact iterable-union shape (an `Array(TypeVar)` arm
 /// alongside `Iterator`/`Stream` arms); a plain `T[]` param is NOT matched (its `T` binds normally
@@ -2171,7 +2171,7 @@ fn classify_origin_slot(
                         // exactly as the direct-sibling arm does. Without this, a generic re-homed
                         // body that calls a re-exported thin wrapper (e.g. `helpers.lin`'s
                         // `import { push } from "std/array"` used inside a generic `mymap<T,U>`)
-                        // re-homes to the boxed `std_array_push` $Json specialization, which routes a
+                        // re-homes to the boxed `std_array_push` $AnyVal specialization, which routes a
                         // monomorphized FLAT `Int32[]` element through `lin_array_push_tagged` (a
                         // 16-byte tagged write into a 4-byte flat slot → heap-buffer-overflow). The
                         // intrinsic dispatches on the array's concrete runtime element type, keeping
@@ -3549,14 +3549,14 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
 
                     // ITERABLE-UNION over a source with NO usable static element type. A combinator
                     // param of the form `T[] | Iterator | Stream` (the `for`/`while`/`map`/… iterable
-                    // union) applied to an opaque `Iterator`/`Stream`, a dynamic `Json` value, or an
+                    // union) applied to an opaque `Iterator`/`Stream`, a dynamic `AnyVal` value, or an
                     // empty `Never[]` literal carries no concrete element, so its element TypeVar `T`
                     // is left unbound or bound to a non-concrete/garbage type. Such a source drives the
                     // combinator through the TAGGED runtime path (`lin_for`/…), the element arriving
-                    // BOXED — so default `T` to the `Json` wildcard. Without this, the call either
+                    // BOXED — so default `T` to the `AnyVal` wildcard. Without this, the call either
                     // errors "cannot infer" (the only-type-param `for`/`while` over an opaque iterator)
                     // or binds `T` to a representation that mismatches the boxed element (`for` over
-                    // `if … else []`, a `Json` value backed at runtime by a tagged array → an
+                    // `if … else []`, an `AnyVal` value backed at runtime by a tagged array → an
                     // `i8`-vs-`ptr` callback-ABI clash at codegen).
                     for (p, a) in params.iter().zip(args.iter()) {
                         if let Some(elem_id) = iterable_union_elem_tv(&p.ty) {
@@ -3566,7 +3566,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                             let unresolved = match subs.get(&elem_id) {
                                 None => true,
                                 // `Never` (an empty `[]` literal element) and any non-concrete
-                                // TypeVar are both "no usable element type" → take the Json default.
+                                // TypeVar are both "no usable element type" → take the AnyVal default.
                                 Some(Type::Never) => true,
                                 Some(t) => mentions_generic_tv(t),
                             };
@@ -3576,31 +3576,31 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         }
                     }
 
-                    // A genuinely-`Json` (wildcard) NON-FIRST argument flowing into a bare-TypeVar
+                    // A genuinely-`AnyVal` (wildcard) NON-FIRST argument flowing into a bare-TypeVar
                     // param that an earlier CONTAINER argument pinned to a concrete type
                     // (`push(uint8Arr, jsonVal)`, `push(out: Field[], field["bytes"]…)`) must REBIND
-                    // that param's TypeVar to the Json wildcard, so the call monomorphizes at the
-                    // DYNAMIC `$Json` representation. A `$Json` push routes through `lin_push_dyn`,
+                    // that param's TypeVar to the AnyVal wildcard, so the call monomorphizes at the
+                    // DYNAMIC `$AnyVal` representation. A `$AnyVal` push routes through `lin_push_dyn`,
                     // which converts the boxed element into the array's runtime element slot at
                     // RUNTIME — the representation the non-generic `push` used. Keeping the concrete
-                    // binding instead forces the scalar-param body to receive a raw boxed Json
+                    // binding instead forces the scalar-param body to receive a raw boxed AnyVal
                     // pointer it then `box_value`s as a scalar (`zext ptr` → codegen verifier error).
-                    // Mirrors lin-check's `infer_call`/`infer_dot_call` Json-item rebind. First arg is
+                    // Mirrors lin-check's `infer_call`/`infer_dot_call` AnyVal-item rebind. First arg is
                     // the container and keeps its concrete element binding.
                     for (i, p) in params.iter().enumerate() {
                         if i == 0 { continue; }
                         if let Type::TypeVar(id) = &p.ty {
                             if *id != u32::MAX {
-                                // A bare-TypeVar item type — the Json wildcard `MAX` OR a leftover
-                                // unsolved checker inference var (e.g. `src[i]` indexing a `Json` is
+                                // A bare-TypeVar item type — the AnyVal wildcard `MAX` OR a leftover
+                                // unsolved checker inference var (e.g. `src[i]` indexing an `AnyVal` is
                                 // typed `TypeVar(2)`) — is a DYNAMIC value with no concrete scalar
                                 // representation. It cannot be soundly stored into a concrete-scalar
                                 // element slot, so route the push dynamically.
-                                let item_is_json = args.get(i)
+                                let item_is_any_val = args.get(i)
                                     .map(|a| matches!(a.ty(), Type::TypeVar(_)))
                                     .unwrap_or(false);
                                 let bound_concrete = subs.get(id).map(|b| !b.contains_type_var()).unwrap_or(false);
-                                if item_is_json && bound_concrete {
+                                if item_is_any_val && bound_concrete {
                                     subs.insert(*id, Type::TypeVar(u32::MAX));
                                 }
                             }
@@ -3615,9 +3615,9 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // MATERIALIZES a fresh detached packed buffer (`sealed_array_project_owned`), the push
                     // mutates the copy, and the array still stored in the container is never written back
                     // (`length(obj[k])` re-reads the empty original). REBIND every packable-sealed binding
-                    // to the Json wildcard so the call specializes at the boxed `$Json` representation
+                    // to the AnyVal wildcard so the call specializes at the boxed `$AnyVal` representation
                     // (`lin_push_dyn` / `lin_array_set`), mutating the REAL stored array — the SAME path
-                    // that already makes the direct-`Json`-receiver `push(arr, rec)` case correct. Only
+                    // that already makes the direct-`AnyVal`-receiver `push(arr, rec)` case correct. Only
                     // fires for an in-place-mutator receiver that is a container index read yielding a
                     // boxed array; a typed `Pt[]` local/param keeps its packed fast path untouched.
                     if receiver_mutator_over_boxed_indexed_array(&g_name(state, gslot), args) {
@@ -3629,25 +3629,25 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     }
 
                     // GAP 2 SAFETY: a quantified type param may be bound to a type that still
-                    // mentions a NON-CONCRETE TypeVar — either the `u32::MAX` Json wildcard (a
-                    // `Json` argument, see Gap 1) or a leftover/unsolved checker inference var
+                    // mentions a NON-CONCRETE TypeVar — either the `u32::MAX` AnyVal wildcard (a
+                    // `AnyVal` argument, see Gap 1) or a leftover/unsolved checker inference var
                     // (e.g. `TypeVar(44)`, id < GENERIC_TV_BASE). Materializing a specialization
                     // keyed on such a value would read/allocate the array at a BOGUS element type
                     // (`$T44` / `$T4294967295` garbage monomorph → runtime capacity overflow /
                     // heap corruption). The MAIN-module path historically tolerated this only
                     // because such cases rarely arose; the IMPORT path (a stdlib fn calling a
-                    // sibling generic on its own `Json` param) hits it routinely. Resolve EVERY
-                    // non-concrete TypeVar (any id) to the Json wildcard, producing a tagged
-                    // `$Json` monomorph that is representation-consistent and correct.
+                    // sibling generic on its own `AnyVal` param) hits it routinely. Resolve EVERY
+                    // non-concrete TypeVar (any id) to the AnyVal wildcard, producing a tagged
+                    // `$AnyVal` monomorph that is representation-consistent and correct.
                     // A quantified param `U` whose return position is determined by a LAMBDA arg's
                     // body — i.e. `U` appears as the RETURN of a function-typed param (`f: (T)=>U`)
                     // — can be left self-bound (`U -> TypeVar(U)`) when that body's inferred type is
-                    // dynamic (the `Json` wildcard or an unresolved/index-derived TypeVar):
+                    // dynamic (the `AnyVal` wildcard or an unresolved/index-derived TypeVar):
                     // bidirectional checking records the lambda's return as the expected `U` rather
-                    // than the dynamic type, so the self-binding is a no-op that hides a `Json`
-                    // result (e.g. `map(arr, x => x + i)` where `i` is a `Json` `for`-lambda param
-                    // so `x + i` is `Json` — the RAPTOR #5 cascade). Resolve such ids to `Json` so
-                    // the call materialises a correct tagged `$Json` monomorph instead of erroring
+                    // than the dynamic type, so the self-binding is a no-op that hides an `AnyVal`
+                    // result (e.g. `map(arr, x => x + i)` where `i` is an `AnyVal` `for`-lambda param
+                    // so `x + i` is `AnyVal` — the RAPTOR #5 cascade). Resolve such ids to `AnyVal` so
+                    // the call materialises a correct tagged `$AnyVal` monomorph instead of erroring
                     // as "cannot infer". A genuinely uninferrable param (e.g. `<T>(): T => 0` called
                     // bare) is NOT a lambda-return param, so it still errors below.
                     let lambda_return_ids = function_param_return_tv_ids(&params);
@@ -3657,8 +3657,8 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     // union) is determined by nothing at the call — no argument carries it and the
                     // value built never inhabits that arm. The union-arm matching binds it to ITSELF
                     // (`E -> TypeVar(E)`), which would trip the "cannot infer" error. Such a param is
-                    // a representation-irrelevant phantom: erase it to the `$Json` wildcard exactly
-                    // like a `Json`-bodied lambda-return param. This is NOT the genuinely-uninferrable
+                    // a representation-irrelevant phantom: erase it to the `$AnyVal` wildcard exactly
+                    // like an `AnyVal`-bodied lambda-return param. This is NOT the genuinely-uninferrable
                     // `mk = <T>(): T => 0` case — there `T` IS the BARE return type (a top-level
                     // occurrence), so it is excluded below and still errors.
                     let phantom_return_ids = phantom_return_param_ids(&params, &ret_type);
@@ -3675,7 +3675,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         *v = unroll_named_record_binding(v);
                     }
 
-                    // Fully instantiated ⇔ every quantified id has a (now Json-erased) binding
+                    // Fully instantiated ⇔ every quantified id has a (now AnyVal-erased) binding
                     // that no longer mentions a quantified generic TypeVar AND nothing is left
                     // unconstrained.
                     let all_quantified = subs
@@ -4960,7 +4960,7 @@ fn try_inline_combinator_wrapper(
 ///   - the generic is the `std/array` export named `sort`;
 ///   - exactly two args: `arr` whose static element type is a flat NUMERIC scalar (Int*/UInt*/Float*),
 ///     and a CAPTURE-LESS literal lambda comparator (`(T, T) => Int32`). A capturing/stored comparator
-///     or a non-scalar (object/string/union/Json) array is NOT eligible and keeps the boxed path.
+///     or a non-scalar (object/string/union/AnyVal) array is NOT eligible and keeps the boxed path.
 ///
 /// Soundness note: the buffers `lower_sort` allocates are FLAT scalar arrays (sound for a numeric
 /// scalar `T`), and the comparator reads them flat — identical to the element representation the
@@ -5021,8 +5021,8 @@ fn try_inline_scalar_sort(
 ///
 /// The specialization returns the CONCRETE return type (e.g. `reduce$Union_Int32` returns a native
 /// `i32`). The checker, however, may have left the Call's `result_type` as the boxed/erased generic
-/// return (the `U` TypeVar surfaced as `Json` in the surrounding context — e.g. `total = s` where
-/// `total: Json`), and the surrounding lowering relies on the result having THAT representation. If
+/// return (the `U` TypeVar surfaced as `AnyVal` in the surrounding context — e.g. `total = s` where
+/// `total: AnyVal`), and the surrounding lowering relies on the result having THAT representation. If
 /// the concrete return and the original `result_type` differ in representation (scalar vs boxed
 /// ptr), we set the Call's own `result_type` to the concrete type and wrap the whole Call in a
 /// `Coerce { from: concrete, to: original }` so the boxed/unboxed handoff to the surrounding context
@@ -5047,17 +5047,17 @@ fn repoint_call_native(
     // function's own re-synced `ret_type`). Re-derive it here so the Call's recorded result type and
     // the spec's signature agree (otherwise the caller reads an `i32` slot the spec fills with a
     // `double`). Fires when the substituted return is numeric, OR (ADR-008 §Json) when it is the
-    // Json wildcard: a `Json` argument binds the `Number` var to `u32::MAX`, so `subst_type` makes
-    // `concrete_ret = Json` (a `ptr`) while the spec body's arithmetic re-widens to a native scalar.
+    // AnyVal wildcard: an `AnyVal` argument binds the `Number` var to `u32::MAX`, so `subst_type` makes
+    // `concrete_ret = AnyVal` (a `ptr`) while the spec body's arithmetic re-widens to a native scalar.
     // Mirrors the spec function's own ret-type re-sync in `subst_expr`; the `repr_differs` Coerce
-    // below then boxes the native result back to the Json the surrounding context expects.
-    let ret_is_json_wildcard = matches!(concrete_ret, Type::TypeVar(id) if id == u32::MAX);
+    // below then boxes the native result back to the AnyVal the surrounding context expects.
+    let ret_is_any_val_wildcard = matches!(concrete_ret, Type::TypeVar(id) if id == u32::MAX);
     // A CONCRETELY declared return (`(x: Number, y: Number): Int32 => x - y`) is the spec's
     // signature as written: its body is widened into it (ADR-019), never the other way round, so
     // the call reports the declared type (#525 review: re-deriving it from the un-widened body
     // gave the call a different integer type than the spec returns, and `print(d(one, five))`
     // printed `4294967292` where `val r = d(one, five)` held `-4`).
-    if ret_type.contains_type_var() && (concrete_ret.is_numeric() || ret_is_json_wildcard) {
+    if ret_type.contains_type_var() && (concrete_ret.is_numeric() || ret_is_any_val_wildcard) {
         let mut sb = body.clone();
         subst_expr(&mut sb, subs);
         let body_ty = function_tail_type(&sb);
@@ -5104,7 +5104,7 @@ fn repoint_call_native(
 }
 
 /// True when two types differ in runtime representation such that a value of one must be
-/// boxed/unboxed to be used as the other: one is a union/Json (boxed `TaggedVal*` / `u32::MAX`
+/// boxed/unboxed to be used as the other: one is a union/AnyVal (boxed `TaggedVal*` / `u32::MAX`
 /// wildcard or a `Union`), the other a concrete non-union type. (Mirrors `lin-ir`'s
 /// `type_repr_differs`; kept local to avoid a cross-module dependency.)
 fn repr_differs(a: &Type, b: &Type) -> bool {
@@ -5184,9 +5184,9 @@ fn mentions_unconstrained(
     })
 }
 
-/// Collect the quantified generic TypeVar ids (≥ base, excluding the Json wildcard) that appear in
+/// Collect the quantified generic TypeVar ids (≥ base, excluding the AnyVal wildcard) that appear in
 /// the RETURN position of any function-typed parameter — i.e. the `U` in an `f: (T) => U` param.
-/// Such an id is determined by the body of the LAMBDA passed for that param, so a `Json`-bodied
+/// Such an id is determined by the body of the LAMBDA passed for that param, so an `AnyVal`-bodied
 /// lambda can legitimately leave it self-bound (see the call site for why).
 fn function_param_return_tv_ids(params: &[TypedParam]) -> std::collections::HashSet<u32> {
     let mut out = std::collections::HashSet::new();
@@ -5202,7 +5202,7 @@ fn function_param_return_tv_ids(params: &[TypedParam]) -> std::collections::Hash
 /// the return type (inside a union member / object field / container element) and NEVER as a bare
 /// top-level return position NOR anywhere in a parameter type. Such an id is determined by nothing
 /// at a call — no argument carries it, and the constructed value does not inhabit the arm it lives
-/// in — so it can be soundly erased to the `$Json` wildcard rather than producing a spurious
+/// in — so it can be soundly erased to the `$AnyVal` wildcard rather than producing a spurious
 /// "cannot infer" error (e.g. the `E` of `ok = <T,E>(v: T): Result<T,E>`).
 ///
 /// The exclusions are what keep the genuinely-uninferrable case erroring: `mk = <T>(): T => 0` has
@@ -5236,7 +5236,7 @@ fn phantom_return_param_ids(
         .collect()
 }
 
-/// Collect every quantified generic TypeVar id (≥ base, excluding the Json wildcard) in `ty`.
+/// Collect every quantified generic TypeVar id (≥ base, excluding the AnyVal wildcard) in `ty`.
 fn collect_quantified_ids(ty: &Type, out: &mut std::collections::HashSet<u32>) {
     match ty {
         Type::TypeVar(id) if *id >= GENERIC_TV_BASE && *id != u32::MAX => {
@@ -5539,17 +5539,17 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     // re-widened above), the function's actual return is the body's tail type — re-sync `ret_type`
     // to it so the emitted function signature matches the value the body returns (no `ret double`
     // vs declared-`i32` mismatch). Fires when `subst_type` left the return either numeric (the
-    // mixed-family case) OR as the Json wildcard (the ADR-008 §Json case below) AND the re-derived
+    // mixed-family case) OR as the AnyVal wildcard (the ADR-008 §Json case below) AND the re-derived
     // body type is numeric — a structural or already-concrete-non-wildcard return is left exactly as
     // `subst_type` produced it.
     //
-    // ADR-008 (reversed) §Json: a `Json` argument binds the `Number` param's bounded var to the Json
-    // wildcard (`u32::MAX`), so `subst_type` makes the spec's `ret_type = Json` (a `ptr`). But the
+    // ADR-008 (reversed) §Json: an `AnyVal` argument binds the `Number` param's bounded var to the AnyVal
+    // wildcard (`u32::MAX`), so `subst_type` makes the spec's `ret_type = AnyVal` (a `ptr`). But the
     // body's arithmetic over the (Int32-unboxed) operand re-widens to a NATIVE scalar (e.g. `x*3` ⇒
-    // `i32`) — so the function returns `i32` against a declared `ptr` (the `triple$Json` mismatch).
+    // `i32`) — so the function returns `i32` against a declared `ptr` (the `triple$AnyVal` mismatch).
     // Re-syncing `ret_type` to the concrete body tail makes the signature honest; the call site's
     // `repoint_call_native` then sees the differing representation and re-coerces (boxes) the scalar
-    // back to the Json the surrounding context expects.
+    // back to the AnyVal the surrounding context expects.
     if let TypedExpr::Function { ret_type, body, .. } = expr {
         if !ret_was_generic && ret_type.is_integer() && body.ty().is_integer() {
             let span = body.span();
@@ -5569,11 +5569,11 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         }
     }
     if let TypedExpr::Function { ret_type, body, .. } = expr {
-        let ret_is_json_wildcard = matches!(ret_type, Type::TypeVar(id) if *id == u32::MAX);
+        let ret_is_any_val_wildcard = matches!(ret_type, Type::TypeVar(id) if *id == u32::MAX);
         // Only a return that was a type variable is re-synced: a concrete declared numeric return
         // (`(x: Number): Float64 => x`) stays as written and the body converts into it (lowering's
         // return coercion); re-syncing made `g(b)` at `Int32` return an `Int32` (#525 review).
-        if ret_was_generic && (ret_type.is_numeric() || ret_is_json_wildcard) {
+        if ret_was_generic && (ret_type.is_numeric() || ret_is_any_val_wildcard) {
             let body_ty = function_tail_type(body);
             if body_ty.is_numeric() && body_ty != *ret_type {
                 *ret_type = body_ty;
@@ -5589,7 +5589,7 @@ fn subst_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
 /// A Coerce normally reports its `to` type. But a `from == to` Coerce is a REPRESENTATION NO-OP that
 /// codegen elides — passing the inner value through unchanged. After substitution this arises for a
 /// `Number` body whose value flows through a `Coerce { from: numvar, to: numvar }` that both
-/// substituted to the SAME type (e.g. the Json wildcard, ADR-008 §Json): codegen returns the inner
+/// substituted to the SAME type (e.g. the AnyVal wildcard, ADR-008 §Json): codegen returns the inner
 /// (re-widened) scalar, so the tail type must be the INNER expression's type, not the elided `to`.
 fn function_tail_type(body: &TypedExpr) -> Type {
     match body {

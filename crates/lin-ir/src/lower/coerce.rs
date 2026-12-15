@@ -223,7 +223,7 @@ pub fn mangle_module_key(path: &str) -> String {
     lin_common::mangle_module_key(path)
 }
 
-/// A type stored at runtime as a TaggedVal* pointer (Json/union/dynamic).
+/// A type stored at runtime as a TaggedVal* pointer (AnyVal/union/dynamic).
 /// Mirrors codegen's `Codegen::is_union_type`. `Shared<T>` is a boxed `TaggedVal*(TAG_SHARED)`,
 /// so it belongs here: it follows the OWNING model and its RC dispatches through the tag-aware
 /// `lin_tagged_retain`/`lin_tagged_release`, whose TAG_SHARED arm does the atomic box rc.
@@ -268,7 +268,7 @@ pub(crate) fn type_is_streamish_ir(ty: &Type) -> bool {
 }
 
 /// A concrete heap-allocated value type whose box wraps a refcounted heap pointer
-/// (Str/Array/FixedArray/Object/Iterator). Boxing one of these into a Json/union param
+/// (Str/Array/FixedArray/Object/Iterator). Boxing one of these into an AnyVal/union param
 /// (via Coerce → `lin_box_str`/`lin_box_array`/`lin_box_object`) allocates a FRESH 16-byte
 /// `TaggedVal*` shell whose inner is the (separately owned) heap pointer. Scalars
 /// (int/bool/float/null) are excluded: their boxes may be cached/immutable.
@@ -303,7 +303,7 @@ pub(crate) fn arg_projects_unsealed_into_nullable_record(arg_ty: &Type, param_ty
 /// belongs to someone else) and scalar args (cached boxes).
 pub(crate) fn arg_box_is_caller_owned_shell(arg_ty: &Type, param_ty: Option<&Type>) -> bool {
     match param_ty {
-        // A SEALED SCALAR RECORD boxed into a Json param MATERIALIZES a FRESH inner heap value
+        // A SEALED SCALAR RECORD boxed into an AnyVal param MATERIALIZES a FRESH inner heap value
         // (`box_object(LinObject)`) whose inner is NOT borrowed, so freeing only the shell would leak
         // the fresh inner object + its field references. It is FULLY released via the owning model
         // instead (see the call-arg loop's `full_release_boxes`), so it is NOT a shell-only box.
@@ -353,7 +353,7 @@ pub(crate) fn expr_is_fresh_alloc(expr: &TypedExpr) -> bool {
 }
 
 /// Coerce a call argument to the callee's declared parameter type: box a concrete value
-/// for a Json/union param, OR widen/narrow a numeric mismatch (e.g. an Int32 literal `0`
+/// for an AnyVal/union param, OR widen/narrow a numeric mismatch (e.g. an Int32 literal `0`
 /// passed to an Int64 param) so the call signature matches.
 pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>, builder: &mut FuncBuilder) -> Temp {
     let Some(param_ty) = param_ty else { return arg; };
@@ -387,7 +387,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     // the self-recursive-call case: the outer binding's function type resolves the param to the
     // sealed `Object`, but inside the body the recursive reference still carries the unexpanded
     // `Named` alias, so `func.ty()` hands us `Named(_)` here. The union arm below would box the
-    // literal as Json — which the callee (reading constant struct offsets) then misreads as a
+    // literal as AnyVal — which the callee (reading constant struct offsets) then misreads as a
     // struct → heap corruption / segfault. Since the literal's fields are all sealed-eligible and
     // structural compatibility guarantees it has the named type's shape, PROJECT it into the
     // sealed struct layout (a fresh +1 owned struct) so the representation matches the callee.
@@ -422,13 +422,13 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     }
     // SEALED-RECORD ARRAY BOUNDARY (Problem A / Stage 3b): a sealed-record array (packed/contiguous
     // representation, elem_tag 0xFE) flowing into a param that is NOT itself that same sealed-array
-    // representation — a generic TypeVar/Json array (the type-erased combinator fallback's param),
+    // representation — a generic TypeVar/AnyVal array (the type-erased combinator fallback's param),
     // an unsealed `Object[]`, or any boxed array — must be MATERIALIZED to the boxed tagged `Object[]`
     // view (`sealed_array_to_tagged`), else the callee reads the packed buffer through the boxed
     // `lin_array_get_tagged`/`lin_object_get` machinery → misaligned deref / corruption. The reverse
     // (boxed → sealed array) is the param's own sealed-scalar-array case, handled by `type_repr_differs`
     // below / the result Coerce. The materialized tagged array is a fresh +1 the arg scope releases.
-    // Fire ONLY when the param element is a genuinely BOXED representation (a generic TypeVar/Json
+    // Fire ONLY when the param element is a genuinely BOXED representation (a generic TypeVar/AnyVal
     // wildcard, a union, or an unsealed `Object` — i.e. the type-erased boxed-fallback combinator's
     // `T[]` param). A param array whose element is a `Named` (an unexpanded self-referential alias,
     // the SELF-RECURSIVE-call case — e.g. `sumX(arr: Point[], …)` calling itself) reads the SAME
@@ -443,15 +443,15 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         let dst = builder.alloc_temp(param_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
         // The materialized tagged `Object[]` is a FRESH fully-owned +1 the callee BORROWS (a TypeVar/
-        // Json-array param is not released by the owning model). It is released right after the call by
+        // AnyVal-array param is not released by the owning model). It is released right after the call by
         // the `sealed_array_arg_materialized` branch in the call-site arg loop (matching the existing
-        // sealed-array→Json-param `full_release_boxes` path) — NOT registered owned here. The source
+        // sealed-array→AnyVal-param `full_release_boxes` path) — NOT registered owned here. The source
         // sealed array keeps its own ownership.
         return dst;
     }
     // PERFORMANCE.md § Nullable sums NullableSumNode PARAM (`S | Null`): a `*SumNode` (any eligible sum / its `Named`
     // alias), `null`, or another `S | Null` is the SAME raw nullable pointer — pass it through. Any
-    // other source (a boxed union / Json / a variant record) is PROJECTED into a fresh +1 node (or
+    // other source (a boxed union / AnyVal / a variant record) is PROJECTED into a fresh +1 node (or
     // null), owned by the call scope.
     if is_nullable_sum(param_ty) {
         if !type_repr_differs(arg_ty, param_ty) {
@@ -462,7 +462,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         return dst;
     }
     // PERFORMANCE.md § Nullable sums NullableSumNode ARG into a non-nullable-sum param. Into a sum param (a narrowed
-    // non-null value) or its `Named` alias it is the same pointer. Into a boxed param (Json / union /
+    // non-null value) or its `Named` alias it is the same pointer. Into a boxed param (AnyVal / union /
     // generic) it is boxed: a fresh +1 materialized map box (or the null box), independent of the
     // source, owned by the call scope.
     if is_nullable_sum(arg_ty) {
@@ -473,7 +473,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
         return dst;
     }
-    // UNBOXED SUM TYPE (unboxed-sumtype Stage 3): a BOXED/Json arg flowing into a sum-typed PARAM
+    // UNBOXED SUM TYPE (unboxed-sumtype Stage 3): a BOXED/AnyVal arg flowing into a sum-typed PARAM
     // (physically a `*SumNode` under the ABI) must be PROJECTED into a fresh `*SumNode` — codegen's
     // call-arg coercion (`compile_ir_coerce_with_repr` / `box_value` reverse) lowers a boxed→sum edge
     // via `sumnode_project_from_boxed`, which allocates a fresh +1 node. Emit an explicit `Coerce`
@@ -481,7 +481,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     // leaks one SumNode subtree per call (ASan: a 48-byte/iteration leak that scales with the loop).
     // Fires when the param IS a Stage-eligible sum type but the arg is NOT already physically a sum
     // value (a boxed `sum|Null`, a partially-expanded recursive union from a container field read, or
-    // a Json source). When the arg IS already the eligible sum union, it is a verbatim SumNode
+    // an AnyVal source). When the arg IS already the eligible sum union, it is a verbatim SumNode
     // pointer pass-through (no coercion) handled by the fall-through `arg` return below.
     if crate::repr::sum_type_eligible(param_ty)
         && !crate::repr::sum_type_eligible(arg_ty)
@@ -518,7 +518,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     // the Named is the sealed record type and passes through identically.
     if is_nullable_record_param(param_ty) {
         // Check that the arg type is a NullableRecord-eligible sealed record (all fields sealable),
-        // NOT just any sealed:true record. Trip{Service{Json}} is sealed:true but NOT NullableRecord.
+        // NOT just any sealed:true record. Trip{Service{AnyVal}} is sealed:true but NOT NullableRecord.
         let arg_is_nullable_record_eligible = crate::repr::sealed_fields(arg_ty).is_some();
         let arg_is_null = matches!(arg_ty, Type::Null);
         let arg_is_nullable = crate::repr::nullable_sealed_record(arg_ty).is_some()
@@ -624,9 +624,9 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
         return dst;
     }
-    // Sealed scalar-record boundary: a wider/Json/unsealed (or differently-shaped sealed) argument
+    // Sealed scalar-record boundary: a wider/AnyVal/unsealed (or differently-shaped sealed) argument
     // flowing into a sealed scalar-record param must be PROJECTED into the param's struct layout
-    // (and a sealed arg into a Json/unsealed param MATERIALIZED). Without this a DIRECT call passes
+    // (and a sealed arg into an AnyVal/unsealed param MATERIALIZED). Without this a DIRECT call passes
     // a boxed LinObject straight into a function that reads struct offsets → garbage. Mirrors
     // `type_repr_differs`'s sealed arm.
     if type_repr_differs(arg_ty, param_ty) {
@@ -671,7 +671,7 @@ pub(crate) fn try_lower_sealed_literal(
         .map(|(k, v)| {
             let t = lower_expr(v, builder, ctx);
             let vty = v.ty();
-            // #224: a BOXED (union / Json) value flowing into a raw nullable-record slot (`m: M | Null`
+            // #224: a BOXED (union / AnyVal) value flowing into a raw nullable-record slot (`m: M | Null`
             // filled by `if c then {..} else null`, whose type is the anonymous union) must be
             // PROJECTED to the raw `*sealed M` / null first — storing the box pointer in the slot made
             // every later read walk a TaggedVal as a struct.
@@ -768,7 +768,7 @@ pub(crate) fn try_lower_sealed_array_field(
 /// Emits a single const-offset `SealedArrayFieldGet` straight off the recorded `(array, index)` —
 /// the SAME instruction the shipped `arr[i]["field"]` fusion uses — instead of the generic path that
 /// would materialize a per-element struct then read it (or, worse, re-box it to a `LinObject` and do
-/// a dynamic `lin_object_get` because the param's declared type is `Json`). Returns `Some(dst)` on
+/// a dynamic `lin_object_get` because the param's declared type is `AnyVal`). Returns `Some(dst)` on
 /// the fast path, `None` (no view, or an unsupported field type) to fall back.
 ///
 /// Sound for SCALAR fields: a pure const-offset load with no RC. Sound for HEAP fields
@@ -809,11 +809,11 @@ pub(crate) fn try_lower_packed_elem_field(
     }
     // Read the field at its CONCRETE type (the const-offset load yields an unboxed scalar or
     // raw pointer). `result_ty` is the static type of `p["field"]`, which — because the element
-    // param `p` is declared `Json` on the callback ABI — is typically `Json`/`TypeVar` (NOT the
+    // param `p` is declared `AnyVal` on the callback ABI — is typically `AnyVal`/`TypeVar` (NOT the
     // concrete scalar). Allocating `dst` at `result_ty` while the instruction stores a raw scalar
     // or pointer would mistype the temp (codegen then mis-handles the value). So read at the
     // concrete type, then COERCE to `result_ty` (boxing the scalar into a `TaggedVal*` when
-    // `result_ty` is Json) and register that fresh box owned so the body scope releases it —
+    // `result_ty` is AnyVal) and register that fresh box owned so the body scope releases it —
     // without this the per-iteration operand box leaks. When `result_ty` already equals the
     // concrete type (a typed-element callback, post-monomorphization), the coerce is a no-op.
     let arr_ty = Type::Array(Box::new(elem_ty));
@@ -914,7 +914,7 @@ pub(crate) fn try_lower_boxed_array_field(
         result_ty: result_ty.clone(),
     });
     // The borrowed field read becomes an owned value (snapshot semantics), exactly like the generic
-    // FieldGet/Index path: a union/Json field is relocated into a fresh owned box; a concrete heap
+    // FieldGet/Index path: a union/AnyVal field is relocated into a fresh owned box; a concrete heap
     // field is retained; a scalar needs nothing (the owning-read trichotomy, `owning_strategy`;
     // `rc_insert` adds the clone or retain).
     Some(dst)
@@ -1184,7 +1184,7 @@ pub(crate) fn is_fresh_nr_projection(value_ty: &Type, slot_ty: &Type) -> bool {
         return true;
     }
     is_nullable_sealed_record(slot_ty)
-        // Only a genuinely BOXED source (Json wildcard / a multi-member union). A bare `Named(..)`
+        // Only a genuinely BOXED source (AnyVal wildcard / a multi-member union). A bare `Named(..)`
         // (e.g. a `match x is n` narrowing of a self-recursive record) is physically the raw
         // sealed pointer, which codegen forwards unchanged (`nr_like_src` / reverse branch) --
         // `is_union_ty` is true for it, so it must be excluded explicitly.
@@ -1195,15 +1195,15 @@ pub(crate) fn is_fresh_nr_projection(value_ty: &Type, slot_ty: &Type) -> bool {
 }
 
 /// PERFORMANCE.md § Nullable sums: a value coerced INTO a `S | Null` slot from anything that is not already a raw
-/// `*SumNode` (a boxed union / Json, a variant record) is a FRESH +1 projection (or null).
+/// `*SumNode` (a boxed union / AnyVal, a variant record) is a FRESH +1 projection (or null).
 pub(crate) fn is_fresh_ns_projection(value_ty: &Type, slot_ty: &Type) -> bool {
     is_nullable_sum(slot_ty) && type_repr_differs(value_ty, slot_ty)
 }
 
-/// A raw nullable record (`P | Null`, resolved) coerced into a BOXED union / Json slot: codegen's
+/// A raw nullable record (`P | Null`, resolved) coerced into a BOXED union / AnyVal slot: codegen's
 /// `box_nullable_record` builds a FRESH +1 box (`lin_box_record` retains the struct; null is the
 /// null box), independent of the source. Nothing else reclaims it (a borrowed field read printed
-/// or passed to a Json param leaked one box + struct reference per evaluation).
+/// or passed to an AnyVal param leaked one box + struct reference per evaluation).
 pub(crate) fn is_fresh_nr_box(value_ty: &Type, slot_ty: &Type) -> bool {
     is_nullable_sealed_record(value_ty)
         && is_union_ty(slot_ty)
@@ -1263,7 +1263,7 @@ pub(crate) fn coerce_if_branch(raw: Temp, value_ty: &Type, result_type: &Type, b
         builder.emit(Instruction::Coerce { dst, src: raw, from_ty: value_ty.clone(), to_ty: result_type.clone() });
         dst
     };
-    // A union/Json value into a CONCRETE rc merge: unbox it.
+    // A union/AnyVal value into a CONCRETE rc merge: unbox it.
     if is_union_ty(value_ty) && !is_union_ty(result_type) && is_rc_type(result_type) {
         return explicit(builder);
     }

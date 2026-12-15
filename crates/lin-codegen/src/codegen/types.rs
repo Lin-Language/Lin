@@ -57,7 +57,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Opaque(..) => self.context.ptr_type(AddressSpace::default()).into(),
             Type::Never => self.context.i8_type().into(), // unreachable
             Type::TypeVar(_) => {
-                // Unresolved type var — use opaque pointer (Json/"any" type at runtime)
+                // Unresolved type var — use opaque pointer (AnyVal/"any" type at runtime)
                 self.context.ptr_type(AddressSpace::default()).into()
             }
             Type::Named(_) => {
@@ -428,7 +428,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Concrete (non-boxed) reference-counted heap types: the IR lowerer tracks these for
     /// scope-exit release (mirrors `lin_ir`'s `is_rc_type`), and a cell/global holding one
-    /// owns an independent reference (the lowerer retains on store). Boxed Json/union/Named
+    /// owns an independent reference (the lowerer retains on store). Boxed AnyVal/union/Named
     /// values are excluded: they follow the legacy borrow model where the value's true owner
     /// frees it, so a cell/global must NOT release them on reassignment (double-free).
     ///
@@ -776,7 +776,7 @@ impl<'ctx> Codegen<'ctx> {
     /// For every other heap field (plain String, plain/flat Array, Map) `box_value` also boxes the
     /// borrowed pointer with no retain.
     ///
-    /// This is the single source of truth for the sealed→Json materializers' post-`object_set_fresh`
+    /// This is the single source of truth for the sealed→AnyVal materializers' post-`object_set_fresh`
     /// cleanup (`sealed_materialize_to_object`): a fresh-owned inner needs a full `tagged_release`;
     /// a borrowed inner needs only the box shell freed. Getting this wrong UAF-s the sealed array
     /// (the RAPTOR `Trip { stopTimes: StopTime[] }` shape and the `unionproj3.lin` TCO crash).

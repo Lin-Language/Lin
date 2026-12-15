@@ -1,0 +1,38 @@
+import { expect, toBe, test, suite, run } from "std/test"
+import { DEFAULT_FRAMES, parseOptions } from "./cli"
+
+val s = suite("cli", [
+  test("no arguments means an interactive game", () =>
+    val o = parseOptions([])
+    [
+      expect(o["headless"]).toBe(false),
+      expect(o["frames"]).toBe(DEFAULT_FRAMES),
+      expect(o["screenshot"]).toBe(null)
+    ]
+  ),
+
+  test("--headless with a frame count and screenshot path", () =>
+    val o = parseOptions([
+      "--headless",
+      "--frames",
+      "42",
+      "--screenshot",
+      "/tmp/a.png"
+    ])
+    [
+      expect(o["headless"]).toBe(true),
+      expect(o["frames"]).toBe(42),
+      expect(o["screenshot"]).toBe("/tmp/a.png")
+    ]
+  ),
+
+  test("an unparseable frame count falls back to the default", () =>
+    [expect(parseOptions(["--frames", "lots"])["frames"]).toBe(DEFAULT_FRAMES)]
+  ),
+
+  test("a trailing flag without a value is ignored", () =>
+    [expect(parseOptions(["--screenshot"])["screenshot"]).toBe(null)]
+  )
+])
+
+run(s)

@@ -1,0 +1,197 @@
+// mat4 — 4x4 matrices as a flat, row-major Float64[16] (m[row * 4 + col]); vectors are columns, so
+// `mul(a, b)` applies b first. The projection follows Vulkan's clip space: y points down and depth
+// runs 0..1.
+import { sin, cos, tan } from "std/math"
+import { range, map } from "std/iter"
+import { Vec3, vec3, sub, cross, dot, normalize } from "./vec3"
+
+export type Mat4 = Float64[]
+
+export val IDENTITY: Mat4 = [
+  1.0,
+  0.0,
+  0.0,
+  0.0,
+  0.0,
+  1.0,
+  0.0,
+  0.0,
+  0.0,
+  0.0,
+  1.0,
+  0.0,
+  0.0,
+  0.0,
+  0.0,
+  1.0
+]
+
+// Row `r` of `a` times column `c` of `b`.
+val cell = (a: Mat4, b: Mat4, r: Int64, c: Int64): Float64 =>
+  a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + a[r * 4 + 3] * b[12 + c]
+
+export val mul = (a: Mat4, b: Mat4): Mat4 =>
+  range(0, 16).map(i => cell(a, b, i / 4, i % 4))
+
+export val translation = (v: Vec3): Mat4 => [
+  1.0,
+  0.0,
+  0.0,
+  v["x"],
+  0.0,
+  1.0,
+  0.0,
+  v["y"],
+  0.0,
+  0.0,
+  1.0,
+  v["z"],
+  0.0,
+  0.0,
+  0.0,
+  1.0
+]
+
+export val scaling = (sx: Float64, sy: Float64, sz: Float64): Mat4 => [
+  sx,
+  0.0,
+  0.0,
+  0.0,
+  0.0,
+  sy,
+  0.0,
+  0.0,
+  0.0,
+  0.0,
+  sz,
+  0.0,
+  0.0,
+  0.0,
+  0.0,
+  1.0
+]
+
+// Rotation about the +Y axis; a positive angle turns +Z towards +X.
+export val rotationY = (a: Float64): Mat4 =>
+  val c = cos(a)
+  val s = sin(a)
+  [
+    c,
+    0.0,
+    s,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.0,
+    -s,
+    0.0,
+    c,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0
+  ]
+
+export val rotationX = (a: Float64): Mat4 =>
+  val c = cos(a)
+  val s = sin(a)
+  [
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    c,
+    -s,
+    0.0,
+    0.0,
+    s,
+    c,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0
+  ]
+
+// Right-handed view matrix looking from `eye` towards `target`.
+export val lookAt = (eye: Vec3, target: Vec3, up: Vec3): Mat4 =>
+  val f = normalize(sub(target, eye))
+  val s = normalize(cross(f, up))
+  val u = cross(s, f)
+  [
+    s["x"],
+    s["y"],
+    s["z"],
+    -dot(s, eye),
+    u["x"],
+    u["y"],
+    u["z"],
+    -dot(u, eye),
+    -f["x"],
+    -f["y"],
+    -f["z"],
+    dot(f, eye),
+    0.0,
+    0.0,
+    0.0,
+    1.0
+  ]
+
+// Perspective projection for Vulkan clip space (y down, z in 0..1).
+export val perspective = (fovY: Float64, aspect: Float64, near: Float64, far: Float64): Mat4 =>
+  val t = 1.0 / tan(fovY / 2.0)
+  [
+    t / aspect,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    -t,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    far / (near - far),
+    (near * far) / (near - far),
+    0.0,
+    0.0,
+    -1.0,
+    0.0
+  ]
+
+// Orthographic projection mapping x in [0, w] and y in [0, h] (y down, like pixels) to clip space,
+// with z in 0..1 passed through. Used for the HUD overlay.
+export val orthographic = (w: Float64, h: Float64): Mat4 => [
+  2.0 / w,
+  0.0,
+  0.0,
+  -1.0,
+  0.0,
+  2.0 / h,
+  0.0,
+  -1.0,
+  0.0,
+  0.0,
+  1.0,
+  0.0,
+  0.0,
+  0.0,
+  0.0,
+  1.0
+]
+
+export type Screen = { "x": Float64, "y": Float64 }
+
+// Project a world point through a view-projection matrix to pixel coordinates on a `w` x `h`
+// screen; Null when the point is behind the camera.
+export val project = (viewProj: Mat4, p: Vec3, w: Float64, h: Float64): Screen | Null =>
+  val x = viewProj[0] * p["x"] + viewProj[1] * p["y"] + viewProj[2] * p["z"] + viewProj[3]
+  val y = viewProj[4] * p["x"] + viewProj[5] * p["y"] + viewProj[6] * p["z"] + viewProj[7]
+  val cw = viewProj[12] * p["x"] + viewProj[13] * p["y"] + viewProj[14] * p["z"] + viewProj[15]
+  if cw <= 0.0 then
+    null
+  else
+    { "x": (x / cw * 0.5 + 0.5) * w, "y": (y / cw * 0.5 + 0.5) * h }

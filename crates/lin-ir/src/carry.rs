@@ -79,7 +79,7 @@ impl UnionFind {
 
 /// True when a `Coerce { from_ty, to_ty }` does NOT change the physical representation, i.e. both
 /// sides are the SAME stack-eligible sealed scalar record (so the coerce is a value-preserving
-/// alias — a carry edge). Any other coerce (projection that allocates, boxing to Json, a different
+/// alias — a carry edge). Any other coerce (projection that allocates, boxing to AnyVal, a different
 /// field set) is representation-changing → NOT a carry edge (the chain breaks; the source's class is
 /// not unified with the dst).
 ///

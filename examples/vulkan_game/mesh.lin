@@ -1,0 +1,150 @@
+// mesh — procedural meshes as flat triangle lists. Every vertex is 10 floats:
+// position(3) normal(3) colour(3) emissive(1). Emissive 0 is fully lit by the scene light; 1 makes
+// the surface glow at its own colour regardless of lighting.
+import { sin, cos, PI } from "std/math"
+import { range, flatMap, flatten } from "std/iter"
+import { Vec3, vec3, sub, cross, dot, normalize, add, scale } from "./vec3"
+
+export val VERTEX_FLOATS = 10
+
+export type Mesh = Float64[]
+
+val vertex = (p: Vec3, n: Vec3, color: Vec3, emissive: Float64): Float64[] => [
+  p["x"],
+  p["y"],
+  p["z"],
+  n["x"],
+  n["y"],
+  n["z"],
+  color["x"],
+  color["y"],
+  color["z"],
+  emissive
+]
+
+val triangleWithNormal = (a: Vec3, b: Vec3, c: Vec3, n: Vec3, color: Vec3, emissive: Float64): Mesh =>
+  [vertex(a, n, color, emissive), vertex(b, n, color, emissive), vertex(c, n, color, emissive)].flatten()
+
+// A triangle whose normal points away from `inside`, a point known to be inside the solid.
+val solidTriangle = (a: Vec3, b: Vec3, c: Vec3, inside: Vec3, color: Vec3, emissive: Float64): Mesh =>
+  val n = normalize(cross(sub(b, a), sub(c, a)))
+  val outward = if dot(n, sub(a, inside)) < 0.0 then scale(n, -1.0) else n
+  triangleWithNormal(a, b, c, outward, color, emissive)
+
+val quad = (a: Vec3, b: Vec3, c: Vec3, d: Vec3, n: Vec3, color: Vec3, emissive: Float64): Mesh =>
+  [triangleWithNormal(a, b, c, n, color, emissive), triangleWithNormal(a, c, d, n, color, emissive)].flatten()
+
+// Unit cube centred on the origin.
+export val cube = (color: Vec3, emissive: Float64): Mesh =>
+  val h = 0.5
+  [
+    quad(
+      vec3(-h, -h, h),
+      vec3(h, -h, h),
+      vec3(h, h, h),
+      vec3(-h, h, h),
+      vec3(0.0, 0.0, 1.0),
+      color,
+      emissive
+    ),
+    quad(
+      vec3(h, -h, -h),
+      vec3(-h, -h, -h),
+      vec3(-h, h, -h),
+      vec3(h, h, -h),
+      vec3(0.0, 0.0, -1.0),
+      color,
+      emissive
+    ),
+    quad(
+      vec3(h, -h, h),
+      vec3(h, -h, -h),
+      vec3(h, h, -h),
+      vec3(h, h, h),
+      vec3(1.0, 0.0, 0.0),
+      color,
+      emissive
+    ),
+    quad(
+      vec3(-h, -h, -h),
+      vec3(-h, -h, h),
+      vec3(-h, h, h),
+      vec3(-h, h, -h),
+      vec3(-1.0, 0.0, 0.0),
+      color,
+      emissive
+    ),
+    quad(
+      vec3(-h, h, h),
+      vec3(h, h, h),
+      vec3(h, h, -h),
+      vec3(-h, h, -h),
+      vec3(0.0, 1.0, 0.0),
+      color,
+      emissive
+    ),
+    quad(
+      vec3(-h, -h, -h),
+      vec3(h, -h, -h),
+      vec3(h, -h, h),
+      vec3(-h, -h, h),
+      vec3(0.0, -1.0, 0.0),
+      color,
+      emissive
+    )
+  ].flatten()
+
+// Unit-diameter sphere centred on the origin, `rings` latitude bands by `segments` longitude slices.
+export val sphere = (rings: Int64, segments: Int64, color: Vec3, emissive: Float64): Mesh =>
+  val point = (ring: Int64, seg: Int64): Vec3 =>
+    val phi = PI * ring / rings
+    val theta = 2.0 * PI * seg / segments
+    vec3(0.5 * sin(phi) * cos(theta), 0.5 * cos(phi), 0.5 * sin(phi) * sin(theta))
+  val patch = (ring: Int64, seg: Int64): Mesh =>
+    val a = point(ring, seg)
+    val b = point(ring, seg + 1)
+    val c = point(ring + 1, seg + 1)
+    val d = point(ring + 1, seg)
+    [
+      triangleWithNormal(a, b, c, normalize(add(add(a, b), c)), color, emissive),
+      triangleWithNormal(a, c, d, normalize(add(add(a, c), d)), color, emissive)
+    ].flatten()
+  range(0, rings).flatMap(ring => range(0, segments).flatMap(seg => patch(ring, seg)))
+
+// A flat checkerboard of `tiles` x `tiles` squares spanning [-half, half] on x and z at y = 0.
+export val ground = (half: Float64, tiles: Int64, light: Vec3, dark: Vec3): Mesh =>
+  val size = 2.0 * half / tiles
+  val tile = (i: Int64, j: Int64): Mesh =>
+    val x0 = -half + i * size
+    val z0 = -half + j * size
+    val color = if (i + j) % 2 == 0 then light else dark
+    quad(
+      vec3(x0, 0.0, z0),
+      vec3(x0, 0.0, z0 + size),
+      vec3(x0 + size, 0.0, z0 + size),
+      vec3(x0 + size, 0.0, z0),
+      vec3(0.0, 1.0, 0.0),
+      color,
+      0.0
+    )
+  range(0, tiles).flatMap(i => range(0, tiles).flatMap(j => tile(i, j)))
+
+// The player's craft: a flat four-sided wedge, nose along +Z, about one unit long.
+export val craft = (hull: Vec3, nose: Vec3): Mesh =>
+  val tip = vec3(0.0, 0.0, 0.9)
+  val left = vec3(-0.55, 0.0, -0.6)
+  val right = vec3(0.55, 0.0, -0.6)
+  val tail = vec3(0.0, 0.0, -0.35)
+  val top = vec3(0.0, 0.3, -0.2)
+  val bottom = vec3(0.0, -0.12, -0.2)
+  val inside = vec3(0.0, 0.0, -0.2)
+  [
+    solidTriangle(tip, left, top, inside, nose, 0.0),
+    solidTriangle(tip, top, right, inside, nose, 0.0),
+    solidTriangle(left, tail, top, inside, hull, 0.0),
+    solidTriangle(tail, right, top, inside, hull, 0.0),
+    solidTriangle(tip, bottom, left, inside, hull, 0.0),
+    solidTriangle(tip, right, bottom, inside, hull, 0.0),
+    solidTriangle(left, bottom, tail, inside, hull, 0.0),
+    solidTriangle(tail, bottom, right, inside, hull, 0.0)
+  ].flatten()
